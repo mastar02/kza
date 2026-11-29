@@ -833,10 +833,12 @@ fn parses_room_as_light_shorthand_and_trailing_wake_word() {
     }
 
     // State questions and natural observations about devices route to SlowLlm, never FastDomotics.
+    // Verbless light descriptions also fall back to SlowLlm instead of failing as incomplete_home_command.
     for text in [
         "¿Está encendida la luz?",
         "Tengo poca luz acá",
         "¿Cómo está el aire del living?",
+        "Alexa, luz blanca en la luz del cuarto",
     ] {
         let turn = router.route(text, clear_wake());
         assert_eq!(turn.route, Route::SlowLlm, "{text}: {turn:?}");

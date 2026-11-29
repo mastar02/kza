@@ -106,7 +106,9 @@ fn silence_room_noise_and_tv_chatter_have_zero_wake_and_vad_triggers() {
 
 #[test]
 fn near_field_wakes_and_completes_a_post_wake_endpoint() {
-    let result = replay(&wav("near_field_burst_2s.wav"));
+    let mut samples = wav("near_field_burst_2s.wav");
+    samples.resize(samples.len() + 4 * FRAME_SAMPLES, 0.0);
+    let result = replay(&samples);
     assert_eq!(result.wakes, 1);
     assert!(result.vad_frames > 0);
     assert_eq!(result.endpoint, EndpointDecision::Complete);

@@ -141,7 +141,11 @@ pub(super) fn light<'a>(verb: Option<Verb>, noun: &str, tail: &'a str) -> Comman
     };
     let mut slots = Slots::default();
     if let Some(settings) = settings {
-        slots = parse_light_settings(settings)?;
+        match parse_light_settings(settings) {
+            Ok(parsed) => slots = parsed,
+            Err(GrammarBlock::Incomplete) if verb.is_none() => return Ok(None),
+            Err(block) => return Err(block),
+        }
     }
     let set = slots != Slots::default();
     let operation = match verb {

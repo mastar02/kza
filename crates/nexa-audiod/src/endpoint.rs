@@ -10,8 +10,8 @@ const NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(2_500);
 const PREROLL_ONLY_SETTLE: Duration = Duration::from_millis(1_200);
 const MIN_VOICE: Duration = Duration::from_millis(240);
 const PREROLL_MIN_POST_VOICE: Duration = Duration::from_millis(80);
-const LEVEL_END_SILENCE: Duration = Duration::from_millis(300);
-const PREROLL_END_SILENCE: Duration = Duration::from_millis(480);
+const LEVEL_END_SILENCE: Duration = Duration::from_millis(600);
+const PREROLL_END_SILENCE: Duration = Duration::from_millis(650);
 const VAD_END_SILENCE: Duration = Duration::from_millis(600);
 const STALL_MARGIN: Duration = Duration::from_secs(1);
 const NOISE_RATIO: f32 = 1.8;
@@ -21,6 +21,9 @@ const AGC_RELEASE_CAP: f32 = NOISE_FLOOR_DEFAULT * NOISE_RATIO;
 const VAD_AGC_MIN_PEAK_RMS: f32 = 0.008;
 const VAD_DROP_RATIO: f32 = 0.45;
 const VAD_MIN_SPEECH_EVIDENCE: f32 = 0.20;
+const STRONG_LEVEL_MIN_VAD: f32 = 0.10;
+const STRONG_LEVEL_MIN_RMS: f32 = 0.025;
+const STRONG_LEVEL_MIN_VOICE: Duration = Duration::from_millis(480);
 const AGC_DOWNWARD_MIN_FRAMES: usize = 3;
 const AGC_DOWNWARD_DROP_RATIO: f32 = 0.85;
 
@@ -215,8 +218,7 @@ impl PostWakeEndpoint {
             && self.elapsed - self.last_strong_level_voice >= LEVEL_END_SILENCE;
         let quiet = level_quiet || vad_agc_quiet;
 
-        let has_speech_evidence =
-            self.preroll_voiced || !self.saw_vad || self.peak_vad >= VAD_MIN_SPEECH_EVIDENCE;
+        let has_speech_evidence = self.has_speech_evidence();
 
         if self.voice >= min_voice && self.elapsed >= MIN_LISTEN && quiet && has_speech_evidence {
             self.decision = EndpointDecision::Complete;
@@ -304,9 +306,17 @@ impl PostWakeEndpoint {
         }
     }
 
+    fn has_speech_evidence(&self) -> bool {
+        self.preroll_voiced
+            || !self.saw_vad
+            || self.peak_vad >= VAD_MIN_SPEECH_EVIDENCE
+            || (self.peak_vad >= STRONG_LEVEL_MIN_VAD
+                && self.peak_voice_rms >= STRONG_LEVEL_MIN_RMS
+                && self.voice >= STRONG_LEVEL_MIN_VOICE)
+    }
+
     fn close_at_max(&mut self) {
-        let has_speech_evidence =
-            self.preroll_voiced || !self.saw_vad || self.peak_vad >= VAD_MIN_SPEECH_EVIDENCE;
+        let has_speech_evidence = self.has_speech_evidence();
         self.decision = if self.voice >= MIN_VOICE && has_speech_evidence {
             EndpointDecision::IncompleteAtMax
         } else {
@@ -353,7 +363,7 @@ mod tests {
             assert_eq!(decision, EndpointDecision::Listening);
         }
         // Trailing post-AGC silence at 0.004 lowers the floor and completes cleanly.
-        for _ in 0..6 {
+        for _ in 0..8 {
             decision = endpoint.observe(0.004, Some(0.02), frame);
             if decision != EndpointDecision::Listening {
                 break;
@@ -402,5 +412,80 @@ mod tests {
             tail_only.observe(0.0046, Some(0.01), Duration::from_millis(840)),
             EndpointDecision::Complete
         );
+    }
+
+    #[test]
+    fn survives_short_post_wake_pause_before_command() {
+        let frame = Duration::from_millis(80);
+        let mut endpoint = PostWakeEndpoint::new(0.0006);
+        // 240 ms wake tail.
+        for _ in 0..3 {
+            assert_eq!(
+                endpoint.observe(0.04, Some(0.45), frame),
+                EndpointDecision::Listening
+            );
+        }
+        // 400 ms pause while speaker finishes saying "Nexa" before stating the command.
+        for _ in 0..5 {
+            assert_eq!(
+                endpoint.observe(0.0005, Some(0.02), frame),
+                EndpointDecision::Listening
+            );
+        }
+        // 640 ms command speech.
+        for _ in 0..8 {
+            assert_eq!(
+                endpoint.observe(0.03, Some(0.85), frame),
+                EndpointDecision::Listening
+            );
+        }
+        // 600 ms trailing silence closes cleanly after the full command.
+        let mut decision = EndpointDecision::Listening;
+        for _ in 0..8 {
+            decision = endpoint.observe(0.0005, Some(0.01), frame);
+            if decision != EndpointDecision::Listening {
+                break;
+            }
+        }
+        assert_eq!(decision, EndpointDecision::Complete);
+        assert!(endpoint.telemetry().voice_ms >= 880);
+    }
+
+    #[test]
+    fn accepts_strong_rms_attns_speech_with_moderate_vad() {
+        let frame = Duration::from_millis(80);
+        // Reproduces live escritorio ch0 ATTNS behavior: strong RMS (0.128) with moderated Silero (0.138).
+        let mut speech = PostWakeEndpoint::new(0.0006);
+        for _ in 0..9 {
+            assert_eq!(
+                speech.observe(0.128, Some(0.138), frame),
+                EndpointDecision::Listening
+            );
+        }
+        let mut decision = EndpointDecision::Listening;
+        for _ in 0..8 {
+            decision = speech.observe(0.0005, Some(0.01), frame);
+            if decision != EndpointDecision::Listening {
+                break;
+            }
+        }
+        assert_eq!(decision, EndpointDecision::Complete);
+
+        // Low-VAD clatter (0.06 < STRONG_LEVEL_MIN_VAD) must still reject as NoSpeech.
+        let mut clatter = PostWakeEndpoint::new(0.0006);
+        for _ in 0..9 {
+            assert_eq!(
+                clatter.observe(0.128, Some(0.06), frame),
+                EndpointDecision::Listening
+            );
+        }
+        let mut clatter_decision = EndpointDecision::Listening;
+        for _ in 0..30 {
+            clatter_decision = clatter.observe(0.0005, Some(0.01), frame);
+            if clatter_decision != EndpointDecision::Listening {
+                break;
+            }
+        }
+        assert_eq!(clatter_decision, EndpointDecision::NoSpeech);
     }
 }

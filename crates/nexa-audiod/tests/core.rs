@@ -185,7 +185,7 @@ fn endpoint_waits_for_minimum_listen_and_ignores_vad_tail_after_level_speech() {
     endpoint.observe(0.0, None, ms(700));
     endpoint.observe(level_boundary, None, ms(240));
     assert_eq!(
-        endpoint.observe(0.0, Some(0.95), ms(299)),
+        endpoint.observe(0.0, Some(0.95), ms(599)),
         EndpointDecision::Listening
     );
     assert_eq!(
@@ -264,7 +264,11 @@ fn endpoint_completes_after_attns_squelched_floor_with_open_agc_room_tone() {
         EndpointDecision::Listening
     );
     assert_eq!(
-        agc_low_tail.observe(0.0022, Some(0.05), ms(320)),
+        agc_low_tail.observe(0.0022, Some(0.05), ms(560)),
+        EndpointDecision::Listening
+    );
+    assert_eq!(
+        agc_low_tail.observe(0.0022, Some(0.05), ms(80)),
         EndpointDecision::Complete
     );
 
