@@ -357,6 +357,12 @@ impl CommandAcceptanceGate {
         {
             return (Some(WordRepetition), false);
         }
+        if normalized.split_whitespace().all(|token| {
+            crate::normalize::WAKE_WORDS.contains(&token)
+                || self.wakes.iter().any(|wake| wake == token)
+        }) {
+            return (Some(FillerWord), false);
+        }
         if self.is_prompt_echo(&normalized) {
             return (Some(PromptEcho), false);
         }

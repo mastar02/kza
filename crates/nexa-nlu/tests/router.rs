@@ -358,7 +358,11 @@ fn gate_orders_hard_rules_and_confidence_shadow_and_detects_prompt_windows() {
         ("...", GateReason::EmptyAfterNormalization),
         ("Aplausos", GateReason::NoisePhrase("aplausos")),
         ("Gracias", GateReason::FillerWord),
+        ("Nexa Nexa", GateReason::FillerWord),
+        ("Nexa Nexa Nexa", GateReason::FillerWord),
+        ("Alexa, Nexa", GateReason::FillerWord),
         ("hola hola hola hola", GateReason::WordRepetition),
+        ("Nexa Nexa Nexa Nexa", GateReason::WordRepetition),
         (
             "Esto es un asistente, apagá, subí.",
             GateReason::NoisePhrase("esto es un asistente"),
