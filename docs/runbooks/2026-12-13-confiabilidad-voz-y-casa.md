@@ -1,0 +1,139 @@
+# Si Nexa no responde o la casa no cambia
+
+Primero mirá la sala, el estado de Home Assistant (HA) y el último recibo. Que el
+servicio esté activo solo indica que su proceso sigue vivo. Una orden puede
+haberse ejecutado aunque falle el parlante. **Antes de repetirla, comprobá el
+estado del dispositivo.**
+
+Esta guía describe las versiones que incorporan los diagnósticos por sala y los
+recibos por dispositivo. En versiones anteriores algunos campos aparecen como
+`?` o `unknown`. Significan que falta telemetría.
+
+## Ubicar el corte sin grabar audio
+
+Desde el checkout, con el alias SSH de la cuenta de ejecución configurado, usar
+la sonda pasiva una vez. Lee metadatos, toma dos muestras y resume categorías
+del journal. No abre un stream de audio ni envía acciones a HA.
+
+```sh
+bash deploy/nexa/watch-audiod-arch.sh --once
+```
+
+Anotar versión, hora con zona y sala. Comparar **incrementos** entre muestras
+del mismo proceso. Los contadores vuelven a cero al reiniciar. En el panel,
+**Casa → Micrófonos** requiere lectura del hogar y de diagnósticos.
+
+| Síntoma | Indicador | Qué verificar |
+| --- | --- | --- |
+| Una sala dejó de escuchar | `stale=1`, edad de trama de al menos 2 s, sin tramas nuevas o en recuperación | Revisar primero el silencio total. En captura activa son esperables unas 12,5 tramas/s de 80 ms por sala. Verificar puerto, dispositivo ALSA, reconexiones y errores USB del mismo instante. |
+| Hay tramas pero todas son ceros | RMS sostenido en cero y cambios en `watchdog_reboots` | Distinguir ceros digitales de ruido bajo. El watchdog usa tramas completas y limita los reinicios a cuatro por hora por sala. Un fallo de inferencia con señal presente se investiga por separado. |
+| Las salas reciben pero nadie contesta | `command_subscribers=0` o `voice_stream=offline` en el estado de brain | Verificar conexión al socket de audio, permisos y cambios de `stream_losses` y `subscribe_failures`. Un suscriptor por sí solo no demuestra que brain esté procesando voz. |
+| Se detectó la activación pero no hay turno | **Actividad de voz** y contadores de brain | Separar detección, recorte, selección de sala, entrega, transcripción y admisión. Confirmar el problema con frases conocidas antes de tocar umbrales. |
+| La orden figura pero no se oyó la respuesta | **Salida de voz**, fallos y reintentos de apertura | Contrastar `playback_degraded_rooms` con los errores de ALSA y del puerto USB. Una salida queda degradada hasta completar una reproducción. Verificar el recibo antes de repetir. |
+| Se oye la respuesta pero nada cambia | Aviso de HA, **Diagnóstico → Acciones recientes** y detalle por dispositivo | Distinguir acceso denegado, datos vencidos, permisos, dispositivo fuera de servicio y efecto sin verificar. |
+
+La ausencia de actividad durante un silencio intencional es esperable. Si el
+diagnóstico del panel lleva 12 s sin actualizarse, volver a consultar la fuente.
+La sonda estima tramas/s con tiempo monótono. En versiones antiguas calcula la
+edad desde el último dato de cada sala, aun si todas se detienen juntas.
+
+## Leer la actividad de voz
+
+- `detected` cuenta activaciones acústicas. `no_speech` e `incomplete`
+  describen recortes sin voz útil o sin final válido. `yielded` indica que
+  otra sala ganó la selección.
+- `selected` identifica una activación elegida. `published` y `dropped`
+  indican entrega al canal o descarte. Estos contadores excluyen conversación
+  ambiental y seguimientos. Una publicación aún puede fallar en etapas posteriores.
+- En brain, `unverified_wake` cuenta activaciones sin evidencia suficiente.
+  `queue_full` indica saturación. Cada sala admite una transcripción y una
+  espera, con 10 s desde la recepción para completar la admisión. Una
+  activación descartada no reemplaza el turno en curso.
+- La suscripción tiene 3 s para abrirse y reconecta con esperas de 250 ms a 2 s.
+  Un corte invalida el contexto de seguimiento. Para volver a hablar, nombrar a Nexa.
+- Si la apertura del parlante falla por un error transitorio, audiod puede
+  reintentar **una vez** tras 120 ms, antes de emitir muestras. Una escritura
+  fallida o un cierre de audio fallido no se repiten.
+
+Un conteo alto de activaciones sin validar no mide cuántos pedidos humanos se
+perdieron. Para medirlo hace falta una serie conocida de intentos por sala. No
+guardar grabaciones, transcripciones, credenciales ni identificadores personales
+en reportes de diagnóstico.
+
+## Cuando HA deniega el acceso
+
+| Señal | Comportamiento y siguiente comprobación |
+| --- | --- |
+| 403 en la lectura completa | Se frenan las acciones y las reconexiones activas. La lectura completa programada detecta la recuperación. El responsable de HA debe revisar el origen del tráfico y los bloqueos que correspondan. |
+| 403 en un servicio aislado | Revisar el permiso de ese servicio o entidad. El rechazo aislado no invalida el catálogo completo. |
+| 401 | Se bloquea el uso de la credencial rechazada. Si una lectura completa posterior vuelve a rechazarla, `credentials_paused` suspende los intentos de ese cliente. Revisar la credencial en su ámbito y coordinar una recarga autorizada. |
+| Error transitorio o datos vencidos | El panel muestra el último estado mientras sea válido. Al vencer la observación pausa los controles. Para consultas por voz se exige una observación vigente de la entidad autorizada. |
+
+No sondear la API con credenciales improvisadas ni ejecutar bucles de prueba.
+Correlacionar horario, dirección de origen y cliente en los registros autorizados.
+Una dirección local puede ser compartida por varios procesos. Un nombre de
+cliente HTTP no identifica por sí solo al responsable. Un bloqueo observado en
+HA se trata en ese sistema, con autorización separada.
+
+Una denegación global invalida las órdenes que esperaban y detiene los efectos
+pendientes de una escena, aunque el acceso vuelva antes de liberarse el dispositivo.
+Los efectos ya enviados pueden haberse producido. Una actualización posterior
+no vuelve a emitir la orden.
+
+## Interpretar los recibos
+
+| Estado | Qué significa |
+| --- | --- |
+| En curso | La orden ya tiene identificador. Usar **Consultar recibo** y esperar. |
+| Confirmado por Home Assistant | HA informó un estado posterior al envío, compatible con el pedido en todos los dispositivos. No acredita una medición física independiente. Nexa responde «Listo». |
+| Orden enviada | HA aceptó la solicitud. Venció la espera o faltó evidencia del efecto. Nexa responde «Mandé la orden». |
+| Incompleta | Abrir **Resultado por dispositivo**. Los pasos restantes se omiten tras el primer fallo. Comprobar qué cambió antes de actuar. |
+| Falló | Revisar el motivo para distinguir una orden que nunca salió de un rechazo de HA. |
+| Sin confirmar o recibo ausente | Consultar por el mismo identificador y revisar el estado real. Un recibo ausente no prueba que la orden haya fallado. |
+
+Si se pierde la respuesta al envío, Casa consulta por identificador y realiza
+hasta tres consultas automáticas adicionales. Las consultas no repiten la
+acción. Tras agotar las consultas con resultado incierto o ausente, **Ya revisé
+el dispositivo** habilita emitir una orden nueva en esa vista. El botón conserva
+el resultado original y no envía una acción. Una orden en curso mantiene el
+bloqueo de su tarjeta.
+
+El proceso de brain conserva hasta 1.024 recibos terminados en memoria. La
+consulta de diagnóstico devuelve hasta 128. La conversación conserva hasta 128
+turnos admitidos y la vista solicita 50. El resultado de la acción y el de
+reproducción son independientes. No hay garantía de deduplicación después de un
+reinicio o del vencimiento por capacidad. La revisión manual pertenece a la vista.
+
+## Comprobar luces, climatización y escenas
+
+Usar las frases de **Casa** en la tarjeta correspondiente. Se generan a partir
+de destinos autorizados y se validan con el enrutador antes de mostrarse. Los
+nombres y capacidades concretos dependen de la instalación.
+
+- «Nexa, ¿está encendida la luz del living?» y «Nexa, ¿qué temperatura hay en el
+  living?» consultan datos recientes sin pedir una modificación.
+- «Nexa, poné la luz del living al 40%» requiere un grupo o una luz regulable.
+- «Nexa, prendé el aire del living en frío» y «Nexa, poné el aire del living a
+  veintidós coma cinco grados» requieren modos y valores admitidos por el equipo.
+- Para una escena con nombre repetido, indicar la sala o usar la frase general
+  ofrecida en Casa. Para escenas de mañana, usar «matutina». La palabra
+  «mañana» conserva el significado de tiempo futuro.
+
+## Validación operativa con autorización
+
+1. Antes de promover, completar la revisión independiente y el
+   [procedimiento de despliegue](../architecture/DEPLOYMENT.md). Publicar,
+   instalar, reiniciar o revertir en producción requiere GO explícito. Conservar
+   el rollback anterior y mantener fuera de la release el estado y los secretos.
+2. Con acceso restablecido por el responsable de HA, verificar una lectura
+   completa nueva y la desaparición del aviso, sin repetir órdenes anteriores.
+3. Con autorización para las pruebas físicas, anotar el estado inicial. Desde
+   cada sala, consultar una luz por voz y verificar destinatario y salida de voz.
+   Luego probar por separado voz y panel para encendido, apagado, intensidad,
+   modo y consigna de clima y una escena revisada. Comparar cada recibo con el
+   cambio observado y volver al estado inicial acordado.
+4. Registrar por sala el total de intentos, activaciones, turnos admitidos,
+   respuestas audibles, efectos observados, errores, duplicados y tiempo de
+   respuesta. Detener la prueba ante un destino incorrecto o una duplicación.
+   Simular cortes, credenciales rechazadas y respuestas perdidas solo en pruebas
+   aisladas. No provocar bloqueos reales para validar el manejo de errores.

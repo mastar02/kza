@@ -20,6 +20,8 @@ La [CI de v2](../../.github/workflows/v2-ci.yml) especifica las dependencias y c
 
 ## Diagnóstico y límites del asiento
 
+Si falta una respuesta de voz o una acción del hogar, seguir la [guía de confiabilidad de voz y Casa](../runbooks/2026-12-13-confiabilidad-voz-y-casa.md) para aislar captura, conexión, reproducción y efecto en Home Assistant antes de repetir la orden.
+
 Como usuario de ejecución, `systemctl --user status nexa.target` y `journalctl --user -u 'nexa-*'` permiten identificar la unit afectada. Comprobar permisos y propietario del UDS, caché offline de ML y rutas escribibles del servicio antes de considerar un reinicio. Los puertos y permisos figuran en el [contrato de despliegue](../architecture/DEPLOYMENT.md).
 
 Para cambios de infraestructura compartida rigen las [convenciones del servidor](../SERVER_CONVENTIONS.md). Notion pág. 8 es la referencia del contrato compartido y se consulta bajo demanda. Su MCP está retirado de KZA. No leer memorias de homelab-infra ni homelab-services.
