@@ -300,6 +300,23 @@ async fn ambient_requires_opt_in_and_never_runs_shadow_stt() {
     .unwrap();
 }
 
+// Hold one inference on the blocking pool so the following sample provably
+// entered the ring before the old subscription retired.
+struct BoundaryDetector {
+    arrived: Option<tokio::sync::oneshot::Sender<()>>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+impl WakeEngine for BoundaryDetector {
+    fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        if samples[0].to_bits() == 0.004_f32.to_bits() {
+            self.arrived.take().unwrap().send(()).unwrap();
+            self.resume.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        Detector.wake_score(samples)
+    }
+}
+
 #[tokio::test]
 async fn ambient_preroll_and_continuity_require_eligible_overlapping_audio() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -319,12 +336,17 @@ async fn ambient_preroll_and_continuity_require_eligible_overlapping_audio() {
                 }))
             };
             let mut stream = subscribe().await.unwrap().into_inner();
+            let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+            let (resume, resume_rx) = std::sync::mpsc::channel();
             let worker = tokio::spawn(
                 RoomPipeline::new(
                     &room("living"),
                     FrameSource(receiver),
                     Detector,
-                    Detector,
+                    BoundaryDetector {
+                        arrived: Some(arrived),
+                        resume: resume_rx,
+                    },
                     0.4,
                 )
                 .run(
@@ -338,12 +360,19 @@ async fn ambient_preroll_and_continuity_require_eligible_overlapping_audio() {
             let first = stream.next().await.unwrap().unwrap();
             assert_eq!(first.pcm_f32le.len(), (150 - tail) * FRAME_SAMPLES * 4);
             if resubscribe {
+                frames(&sender, 1, 0.004).await;
+                arrived_rx.await.unwrap();
+                frames(&sender, 1, 0.003).await;
+                // A third send cannot be received until the single producer
+                // has pushed the sentinel. The ring has ample free space.
+                frames(&sender, 1, 0.001).await;
+                while sender.capacity() != sender.max_capacity() {
+                    tokio::task::yield_now().await;
+                }
                 drop(stream);
                 stream = subscribe().await.unwrap().into_inner();
-                // This sentinel may already be queued when the reader sees the
-                // new subscription. Wait for that boundary before the new onset.
-                frames(&sender, 1, 0.003).await;
-                wait_for_frames(&service, 151).await;
+                resume.send(()).unwrap();
+                wait_for_frames(&service, 153).await;
             }
             frames(&sender, gap, 0.002).await;
             frames(&sender, 10, 0.3).await;
@@ -354,12 +383,7 @@ async fn ambient_preroll_and_continuity_require_eligible_overlapping_audio() {
                 "tail={tail} gap={gap} resubscribe={resubscribe}"
             );
             let mut expected = Vec::new();
-            if resubscribe {
-                let sentinel = 0.003_f32.to_le_bytes().repeat(FRAME_SAMPLES);
-                if next.pcm_f32le.starts_with(&sentinel) {
-                    expected.extend(sentinel);
-                }
-            } else {
+            if !resubscribe {
                 expected.extend(
                     0.2_f32
                         .to_le_bytes()

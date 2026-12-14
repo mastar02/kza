@@ -991,9 +991,24 @@ struct AmbientStamp {
 
 impl AmbientStamp {
     fn now() -> Self {
+        Self::sample(|| (Instant::now(), unix_ms(), Instant::now()))
+    }
+
+    // A scheduler preemption between the monotonic and wall readings must
+    // not look like a clock adjustment. Never widen the actual skew limit.
+    fn sample(mut read: impl FnMut() -> (Instant, u64, Instant)) -> Self {
+        for _ in 0..3 {
+            let (at, unix_ms, end) = read();
+            if end
+                .checked_duration_since(at)
+                .is_some_and(|d| d < Duration::from_millis(1))
+            {
+                return Self { at, unix_ms };
+            }
+        }
         Self {
             at: Instant::now(),
-            unix_ms: unix_ms(),
+            unix_ms: 0,
         }
     }
 
@@ -1001,7 +1016,8 @@ impl AmbientStamp {
         let Some(elapsed) = self.at.checked_duration_since(earlier.at) else {
             return false;
         };
-        earlier.unix_ms > 0
+        self.unix_ms > 0
+            && earlier.unix_ms > 0
             && elapsed <= FRAME_TIMEOUT
             && self
                 .unix_ms
@@ -1803,6 +1819,35 @@ mod onset_tests {
         assert!(producer.try_push(&[0.3; FRAME_SAMPLES]).is_ok());
         assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
         assert!(clock.finish_frame(&consumer, later(start, 260)).is_some());
+    }
+
+    #[test]
+    fn a_preempted_clock_read_retries_but_persistent_skew_invalidates_the_bound() {
+        let start = AmbientStamp::now();
+        let mut calls = 0;
+        let retry = AmbientStamp::sample(|| {
+            calls += 1;
+            let stamp = later(start, 80 * calls);
+            let delay = if calls == 1 { 8 } else { 0 };
+            (
+                stamp.at,
+                stamp.unix_ms + delay,
+                stamp.at + Duration::from_millis(delay),
+            )
+        });
+        assert_eq!(calls, 2);
+        assert!(retry.accepts(start));
+        let invalid = AmbientStamp::sample(|| {
+            let stamp = later(start, 240);
+            (
+                stamp.at,
+                stamp.unix_ms,
+                stamp.at + Duration::from_millis(10),
+            )
+        });
+        assert_eq!(invalid.unix_ms, 0);
+        assert!(!invalid.accepts(start));
+        assert!(!later(start, 320).accepts(invalid));
     }
 
     #[test]
