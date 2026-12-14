@@ -129,6 +129,7 @@ pub fn parse_clock_query(text: &str, wakes: &[String]) -> Option<ClockQuery> {
     let day = match first
         .or(last)
         .or_else(|| m.name("after").map(|m| m.as_str()))
+        .or_else(|| m.name("spoken").map(|m| m.as_str()))
     {
         Some("ayer") => RelativeDay::Yesterday,
         Some("manana") => RelativeDay::Tomorrow,
@@ -527,7 +528,11 @@ regex_patterns! {
         r" la hora(?: que es)?)(?: (?:ahora(?: mismo)?|en este momento|hoy))?$"
     );
     CLOCK_DATE => concat!(
+        // A spoken “es” can arrive as “de”. Require the complete relative
+        // date, with no preceding day, second intent or trailing qualifier.
         r"^(?:(?:",
+        clock_lead!(),
+        r" )?que (?:dia(?: de la semana)?|fecha) de (?P<spoken>hoy|pasado manana|manana|ayer)|(?:",
         clock_lead!(),
         r" )?(?:(?P<first>hoy|pasado manana|manana|ayer) )?que (?:dia(?: de la semana)?|fecha) ",
         r"(?:es|seria|sera|fue|era|tenemos|estamos)(?: (?P<last>hoy|pasado manana|manana|ayer))?|(?:",

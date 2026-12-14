@@ -18,6 +18,19 @@ fn clock_matches_whole_queries_and_formats_local_time_and_date() {
         ),
         ("¿Qué día fue ayer?", "Ayer fue miércoles 30 de diciembre."),
         (
+            "Nexa, ¿qué fecha de hoy?",
+            "Hoy es jueves 31 de diciembre de 2026.",
+        ),
+        (
+            "¿Qué día de la semana de mañana?",
+            "Mañana es viernes 1 de enero.",
+        ),
+        ("¿Qué día de ayer?", "Ayer fue miércoles 30 de diciembre."),
+        (
+            "Decime qué día de pasado mañana, porfa",
+            "Pasado mañana es sábado 2 de enero.",
+        ),
+        (
             "Decime el día de pasado mañana",
             "Pasado mañana es sábado 2 de enero.",
         ),
@@ -31,6 +44,12 @@ fn clock_matches_whole_queries_and_formats_local_time_and_date() {
         "¿Qué día es Navidad?",
         "¿Hoy qué día es mañana?",
         "¿Qué hora es y prendé la luz?",
+        "¿Qué día de mañana prende la luz?",
+        "¿Qué día de agosto?",
+        "¿Qué día de mañana y pasado mañana?",
+        "¿Qué fecha de mañana tiene lluvia?",
+        "Nexa, apagá la luz, ¿qué día de hoy?",
+        "¿Hoy qué día de mañana?",
     ] {
         assert_eq!(parse_clock_query(text, &[]), None, "{text}");
     }

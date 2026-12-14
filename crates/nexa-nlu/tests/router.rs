@@ -76,6 +76,11 @@ fn admits_imperatives_and_routes_the_rioplatense_corpus() {
             PathType::FastHousehold,
         ),
         ("Nexa, ¿qué hora es ahora?", PathType::FastTime),
+        (
+            "Che Nexa, ¿qué día de mañana, por favor?",
+            PathType::FastTime,
+        ),
+        ("Nexa, ¿qué fecha de ayer?", PathType::FastTime),
         ("¿Qué temperatura hay en la sala?", PathType::FastWeather),
         ("¿Va a llover mañana?", PathType::FastWeather),
         (
