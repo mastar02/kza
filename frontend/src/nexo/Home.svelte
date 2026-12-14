@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
   import { Resource, rows, text } from '../lib/resource.svelte'
-  import { messageFor, record } from '../lib/session'
+  import { messageFor } from '../lib/session'
   import type { Session } from '../lib/session'
-  import { receiptLabel, canControl, catalogFrom, catalogNotice, commandFor, controlFor, loadHomeAssets, readReceipt, submitAction } from '../lib/home'
+  import { audioStatus, elapsedLabel, receiptLabel, canControl, catalogFrom, catalogNotice, commandFor, controlFor, loadHomeAssets, readReceipt, submitAction } from '../lib/home'
   import type { ActionReceipt, Entity, Operation } from '../lib/home'
   import { parseHousePlan } from './house-plan'
   import Model from './Model.svelte'
@@ -22,14 +22,20 @@
   const catalog = new Resource(ownerSession, async signal =>
     catalogFrom(await session.request('/api/home/catalog', { permissions: ['home:read'], signal })))
   const assets = new Resource(ownerSession, signal => loadHomeAssets(session, signal))
-  const microphones = new Resource(ownerSession, signal =>
-    session.request('/api/home/microphones', { permissions: ['home:read', 'diagnostics:read'], signal }))
+  const microphones = new Resource(ownerSession, async signal => ({
+    snapshot: await session.request('/api/home/microphones', { permissions: ['home:read', 'diagnostics:read'], signal }),
+    receivedAt: Date.now(),
+  }))
   const room = $derived(catalog.data?.rooms.find(item => item.id === roomId) ?? catalog.data?.rooms[0] ?? null)
   const devices = $derived(catalog.data?.entities.filter(entity => room?.entityIds.includes(entity.id)) ?? [])
   const others = $derived(catalog.data?.entities.filter(entity =>
     !catalog.data?.rooms.some(item => item.entityIds.includes(entity.id))) ?? [])
   const notice = $derived(catalog.data ? catalogNotice(catalog.data, now) : '')
-  const microphoneRows = $derived(rows(microphones.data, 'microphones'))
+  const audioExpired = $derived(microphones.data !== null && now - microphones.data.receivedAt >= 12_000)
+  const microphoneRows = $derived(rows(microphones.data?.snapshot, 'microphones').map(mic => ({
+    name: text(mic.room_name ?? mic.product ?? mic.room_id, 'Micrófono'),
+    ...audioStatus(mic, audioExpired),
+  })))
   let owned = true
 
   $effect(() => {
@@ -216,7 +222,7 @@
         <p class="muted">
           Intentos fallidos consecutivos · {catalog.data.consecutiveFailures}
           {#if catalog.data.snapshotAgeMs !== null}
-            · Última lectura hace {Math.floor(catalog.data.snapshotAgeMs / 1000)} s
+            · Última lectura hace {elapsedLabel(catalog.data.snapshotAgeMs)}
           {/if}
         </p>
       {/if}
@@ -265,14 +271,26 @@
   <section aria-labelledby="mic-title">
     <h2 id="mic-title">Micrófonos</h2>
     {#if microphones.error}<p class="error" role="alert">{microphones.error}</p>{/if}
-    {#if record(microphones.data)?.stale === true}<p class="muted">Lectura de micrófonos vencida.</p>{/if}
+    {#if audioExpired}<p class="error" role="status">No se actualiza el diagnóstico de audio.</p>{/if}
     <div class="grid">
       {#each microphoneRows as mic}
         <article class="card">
-          <h3>{text(mic.room_name ?? mic.product, 'Micrófono')}</h3>
+          <h3>{mic.name}</h3>
           <dl>
-            <div><dt>Conexión</dt><dd>{text(mic.connection)}</dd></div>
-            <div><dt>Captura</dt><dd>{text(record(mic.capture)?.state)}</dd></div>
+            <div><dt>Captura</dt><dd class:error={mic.inputFault}>{mic.input}</dd></div>
+            <div><dt>Salida de voz</dt><dd class:error={mic.outputFault}>{mic.output}</dd></div>
+            {#if mic.age !== null}
+              <div><dt>Antigüedad al consultar</dt><dd>{mic.age}</dd></div>
+            {/if}
+            {#if mic.recoveries}
+              <div><dt>Reconexiones de captura</dt><dd>{mic.recoveries}</dd></div>
+            {/if}
+            {#if mic.failures}
+              <div><dt>Fallos de salida</dt><dd>{mic.failures}</dd></div>
+            {/if}
+            {#if mic.retries}
+              <div><dt>Reintentos de apertura</dt><dd>{mic.retries}</dd></div>
+            {/if}
           </dl>
         </article>
       {:else}

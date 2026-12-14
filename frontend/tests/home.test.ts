@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { canControl, catalogFrom, catalogNotice, commandFor, readReceipt, receiptLabel, submitAction } from '../src/lib/home'
+import { audioStatus, canControl, catalogFrom, catalogNotice, commandFor, readReceipt, receiptLabel, submitAction } from '../src/lib/home'
 import { Session } from '../src/lib/session'
 import { devices, identity, json, transport } from './helpers'
 
@@ -87,6 +87,14 @@ describe('typed home operations', () => {
     expect(receiptLabel(await readReceipt(session, receipt))).toContain('incompleta')
     expect(receiptLabel(await readReceipt(session, receipt))).toContain('denegó')
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+  })
+
+  it('keeps output faults separate from capture staleness and intentional mute', () => {
+    const row = { capture: { state: 'receiving', frame_age_ms: 47 }, playback: { state: 'degraded', failures: 2 } }
+    expect(audioStatus(row)).toMatchObject({ inputFault: false, outputFault: true, age: '47 ms', failures: 2 })
+    expect(audioStatus(row, true)).toMatchObject({ input: 'Lectura vencida', output: 'Lectura vencida', age: null })
+    expect(audioStatus({ capture: { state: 'muted', stale: true } })).toMatchObject({ input: 'Silenciado', inputFault: false })
+    expect(audioStatus({ capture: { state: 'receiving', stale: true } })).toMatchObject({ inputFault: true, outputFault: false })
   })
 
   it('extracts HA attributes and room defaults from catalog', () => {

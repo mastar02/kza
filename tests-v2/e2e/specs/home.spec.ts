@@ -135,3 +135,21 @@ test('El panel pausa los controles al perder acceso y se recupera sin reenviar a
   await expect(page.getByText(/denegó el acceso/)).toHaveCount(0)
   expect(posts).toBe(0)
 })
+
+test('Operación distingue micrófono congelado, salida de voz fallida y silencio intencional', async ({ page }) => {
+  await page.route('**/api/home/microphones', route => route.fulfill({ json: {
+    stale: true,
+    microphones: [
+      { room_name: 'Estudio', capture: { state: 'receiving', frame_age_ms: 48 }, playback: { state: 'degraded', failures: 2 } },
+      { room_name: 'Sala', capture: { state: 'waiting', stale: true }, playback: { state: 'ok' } },
+      { room_name: 'Cocina', capture: { state: 'muted' } },
+    ],
+  } }))
+  await login(page, 'OPERATOR')
+  const card = (name: string) => page.getByRole('article').filter({ has: page.getByRole('heading', { name }) })
+  await expect(card('Estudio')).toContainText('Recibiendo audio')
+  await expect(card('Estudio')).toContainText('Falló la última reproducción')
+  await expect(card('Sala')).toContainText('Sin audio reciente')
+  await expect(card('Sala')).toContainText('Última reproducción correcta')
+  await expect(card('Cocina')).toContainText('Silenciado')
+})

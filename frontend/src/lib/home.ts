@@ -259,6 +259,36 @@ export async function submitAction(session: Session, catalog: Catalog, entity: E
   }
 }
 
+export function elapsedLabel(ms: number): string {
+  if (ms < 1000) return Math.floor(ms) + ' ms'
+  if (ms < 60_000) return Math.floor(ms / 1000) + ' s'
+  if (ms < 3_600_000) return Math.floor(ms / 60_000) + ' min'
+  if (ms < 86_400_000) return Math.floor(ms / 3_600_000) + ' h'
+  return Math.floor(ms / 86_400_000) + ' días'
+}
+
+export function audioStatus(row: Record<string, unknown>, expired = false) {
+  const capture = record(row.capture)
+  const playback = record(row.playback)
+  const age = finiteNumber(capture?.frame_age_ms)
+  const stale = capture?.stale === true && capture.state !== 'muted'
+  const muted = capture?.state === 'muted'
+  const input = expired ? 'Lectura vencida' : muted ? 'Silenciado' : stale ? 'Sin audio reciente'
+    : capture?.state === 'receiving' ? 'Recibiendo audio'
+    : capture?.state === 'recovering' ? 'Reconectando'
+    : capture?.state === 'waiting' ? 'En espera' : 'Sin conexión'
+  const output = expired ? 'Lectura vencida' : playback?.state === 'degraded' ? 'Falló la última reproducción'
+    : playback?.state === 'ok' ? 'Última reproducción correcta' : 'Sin verificar'
+  return {
+    input, output,
+    inputFault: !expired && (stale || capture?.state === 'offline' || capture?.state === 'recovering'),
+    outputFault: !expired && playback?.state === 'degraded',
+    age: expired || muted || age === null ? null : elapsedLabel(age),
+    failures: finiteNumber(playback?.failures), retries: finiteNumber(playback?.open_retries),
+    recoveries: finiteNumber(capture?.recoveries),
+  }
+}
+
 export async function loadHomeAssets(session: Session, signal: AbortSignal) {
   const [model, plan] = await Promise.allSettled([
     session.homeAsset('model', signal), session.homeAsset('plan', signal),
