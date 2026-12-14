@@ -22,7 +22,10 @@ impl Brain {
             return "No tengo ese dispositivo configurado en esa habitación.".into();
         };
         let snapshot = self.catalog();
-        if matches!(snapshot.sync_issue.as_str(), "unauthorized" | "forbidden") {
+        if matches!(
+            snapshot.sync_issue.as_str(),
+            "unauthorized" | "credentials_paused" | "forbidden"
+        ) {
             return "Home Assistant me denegó el acceso.".into();
         }
         if snapshot.stale {

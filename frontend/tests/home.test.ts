@@ -56,7 +56,7 @@ describe('typed home operations', () => {
     const session = new Session(fetcher)
     sessions.push(session)
     await session.start()
-    for (const reason of ['forbidden', 'unauthorized', 'starting', 'disabled']) {
+    for (const reason of ['forbidden', 'unauthorized', 'credentials_paused', 'starting', 'disabled']) {
       const catalog = catalogFrom({ ...devices(), reason, consecutive_failures: 4, snapshot_age_ms: null })
       expect(canControl(session, catalog, catalog.entities[0]!, 'turn_on')).toBe(false)
       expect(catalogNotice(catalog, Date.now())).toContain('Home Assistant')

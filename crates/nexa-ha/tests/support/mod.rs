@@ -107,6 +107,10 @@ pub struct HaOrigin {
 
 impl HaOrigin {
     pub async fn start() -> Self {
+        Self::with_websocket_auth(true).await
+    }
+
+    pub async fn with_websocket_auth(accepted: bool) -> Self {
         let http = MockServer::start().await;
         let backend = *http.address();
         let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -125,6 +129,7 @@ impl HaOrigin {
                     socket,
                     backend,
                     connected.clone(),
+                    accepted,
                     Arc::clone(&pending_holds),
                 ));
             }
@@ -160,6 +165,7 @@ async fn route(
     mut socket: TcpStream,
     backend: SocketAddr,
     connected: mpsc::UnboundedSender<Peer>,
+    accepted: bool,
     holds: Arc<Mutex<Vec<Hold>>>,
 ) -> io::Result<()> {
     let mut prefix = [0; 1024];
@@ -186,6 +192,11 @@ async fn route(
             recv(&mut ws).await,
             json!({"type": "auth", "access_token": TOKEN})
         );
+        if !accepted {
+            send(&mut ws, json!({"type": "auth_invalid"})).await;
+            connected.send(ws).expect("session receiver");
+            return Ok(());
+        }
         send(&mut ws, json!({"type": "auth_ok"})).await;
         let subscribe = recv(&mut ws).await;
         assert_eq!(subscribe["type"], "subscribe_events");

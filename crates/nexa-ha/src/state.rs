@@ -76,10 +76,11 @@ pub(crate) fn is_fresh(as_of: Instant, now: Instant, max_staleness: Duration) ->
         .is_some_and(|age| age < max_staleness)
 }
 
-/// Last full refresh failure. Only bounded, non-sensitive codes reach the dashboard.
+/// Last full refresh failure or rejected credential. Only bounded, non-sensitive codes reach the dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshFailure {
     Unauthorized,
+    CredentialsPaused,
     Forbidden,
     Transport,
     InvalidResponse,
@@ -90,6 +91,7 @@ impl RefreshFailure {
     pub fn code(self) -> &'static str {
         match self {
             Self::Unauthorized => "unauthorized",
+            Self::CredentialsPaused => "credentials_paused",
             Self::Forbidden => "forbidden",
             Self::Transport => "transport",
             Self::InvalidResponse => "invalid_response",
@@ -105,6 +107,7 @@ pub struct StateFrame {
     pub(crate) deletions: HashMap<String, Instant>,
     pub(crate) snapshot_at: Option<Instant>,
     pub(crate) refresh_failure: Option<RefreshFailure>,
+    pub(crate) credential_rejected_at: Option<Instant>,
     pub(crate) consecutive_failures: u64,
     pub(crate) max_staleness: Duration,
 }
@@ -126,6 +129,7 @@ impl StateFrame {
             deletions: HashMap::new(),
             snapshot_at: None,
             refresh_failure: None,
+            credential_rejected_at: None,
             consecutive_failures: 0,
             max_staleness,
         }
@@ -146,7 +150,11 @@ impl StateFrame {
     pub fn access_denied(&self) -> bool {
         matches!(
             self.refresh_failure,
-            Some(RefreshFailure::Unauthorized | RefreshFailure::Forbidden)
+            Some(
+                RefreshFailure::Unauthorized
+                    | RefreshFailure::CredentialsPaused
+                    | RefreshFailure::Forbidden
+            )
         )
     }
 

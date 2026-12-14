@@ -84,20 +84,6 @@ impl Clock for LockedClock {
 pub struct HomeDependencies {
     pub client: HaClient,
     pub control: ControlService,
-    forecast: ForecastReader,
-}
-
-#[derive(Clone)]
-struct ForecastReader {
-    client: reqwest::Client,
-    url: reqwest::Url,
-    token: reqwest::header::HeaderValue,
-}
-
-impl Debug for ForecastReader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ForecastReader").finish_non_exhaustive()
-    }
 }
 
 impl HomeDependencies {
@@ -142,27 +128,7 @@ impl HomeDependencies {
             policy,
             Duration::from_millis(config.state_confirmation_timeout_ms),
         );
-        let mut url = reqwest::Url::parse(&config.url)?;
-        url.path_segments_mut()
-            .map_err(|()| io::Error::other("invalid HA path"))?
-            .pop_if_empty()
-            .extend(["api", "services", "weather", "get_forecasts"]);
-        url.set_query(Some("return_response=true"));
-        let mut token = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))?;
-        token.set_sensitive(true);
-        let forecast = ForecastReader {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_millis(config.timeout_ms))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-            url,
-            token,
-        };
-        Ok(Self {
-            client,
-            control,
-            forecast,
-        })
+        Ok(Self { client, control })
     }
 }
 

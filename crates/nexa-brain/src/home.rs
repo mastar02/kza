@@ -430,7 +430,13 @@ impl Brain {
         let WeatherHorizon::Forecast(horizon) = horizon else {
             return world::describe_current(None);
         };
-        let entries = home.forecast.daily(entity).await;
+        let entries: Vec<ForecastRow> = home
+            .client
+            .daily_forecast()
+            .await
+            .ok()
+            .and_then(|rows| serde_json::from_value(rows).ok())
+            .unwrap_or_default();
         let today = self.local_now().date_naive();
         world::describe_forecast(
             &entries.iter().map(ForecastRow::borrow).collect::<Vec<_>>(),
@@ -464,40 +470,6 @@ impl ForecastRow {
             low: self.templow,
             high: self.temperature,
         }
-    }
-}
-
-impl crate::ForecastReader {
-    async fn daily(&self, entity: &str) -> Vec<ForecastRow> {
-        if !entity.starts_with("weather.") {
-            return Vec::new();
-        }
-        let result = async {
-            let mut response = self
-                .client
-                .post(self.url.clone())
-                .header(reqwest::header::AUTHORIZATION, self.token.clone())
-                .json(&json!({"entity_id": entity, "type": "daily"}))
-                .send()
-                .await?
-                .error_for_status()?;
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                if body.len() + chunk.len() > 128 * 1024 {
-                    return Ok::<_, reqwest::Error>(Vec::new());
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(body)
-        }
-        .await;
-        let Ok(bytes) = result else { return Vec::new() };
-        serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|reply| {
-                serde_json::from_value(reply["service_response"][entity]["forecast"].clone()).ok()
-            })
-            .unwrap_or_default()
     }
 }
 

@@ -114,7 +114,7 @@ function fresh(value: unknown, now: number): boolean {
 }
 
 export function catalogFresh(catalog: Catalog, now: number): boolean {
-  if (catalog.stale || ['unauthorized', 'forbidden', 'starting', 'disabled', 'stale'].includes(catalog.reason ?? '')) return false
+  if (catalog.stale || ['unauthorized', 'credentials_paused', 'forbidden', 'starting', 'disabled', 'stale'].includes(catalog.reason ?? '')) return false
   return catalog.observation != null ? fresh(catalog.observation, now)
     : millis(catalog.observed) <= now + CLOCK_SKEW_MS && now - millis(catalog.observed) < 6000
 }
@@ -122,6 +122,7 @@ export function catalogFresh(catalog: Catalog, now: number): boolean {
 export function catalogNotice(catalog: Catalog, now: number): string {
   switch (catalog.reason) {
     case 'forbidden': return 'Home Assistant denegó el acceso (403). Los controles están pausados hasta recuperar la conexión.'
+    case 'credentials_paused': return 'Home Assistant volvió a rechazar la credencial (401). Se pausaron los intentos hasta revisar la credencial y volver a cargar Nexa.'
     case 'unauthorized': return 'Home Assistant rechazó la credencial (401). Los controles están pausados.'
     case 'disabled': return 'Home Assistant no está configurado.'
     case 'starting': return 'Esperando la primera lectura de Home Assistant.'

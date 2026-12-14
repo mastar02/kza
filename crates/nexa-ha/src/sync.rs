@@ -16,7 +16,7 @@ use tokio_tungstenite::{
 
 use crate::{
     client::{HaClient, HaError, MAX_STATE_BYTES},
-    state::{Delta, EntityState, Observation, RefreshFailure, StateFrame, domain},
+    state::{Delta, EntityState, Observation, RefreshFailure, domain},
 };
 
 const SUBSCRIPTION_ID: u64 = 1;
@@ -82,6 +82,7 @@ impl HaClient {
                                 self.publish_delta(&delta);
                                 continue;
                             }
+                            Some(Update::Reconcile) if self.frame().access_denied() => continue,
                             Some(Update::Reconcile) => {}
                             None => return,
                         }
@@ -89,9 +90,14 @@ impl HaClient {
                 }
             }
             reconcile = false;
+            if self.frame().refresh_failure() == Some(RefreshFailure::CredentialsPaused) {
+                // The token is immutable for this client's lifetime.
+                continue;
+            }
             refresh.reset();
             let mut changes = HashMap::new();
-            let fetch = self.snapshot(Instant::now());
+            let as_of = Instant::now();
+            let fetch = self.snapshot(as_of);
             tokio::pin!(fetch);
             let result = loop {
                 tokio::select! {
@@ -114,13 +120,18 @@ impl HaClient {
                         delta.apply(&mut frame);
                     }
                     let entity_count = frame.entries.len();
-                    self.publish_frame(frame);
-                    tracing::info!(entity_count, "HA full state refresh published");
+                    if self.update_frame(|current| {
+                        if current.credential_rejected_at.is_some_and(|at| at >= as_of) {
+                            return None;
+                        }
+                        Some(frame)
+                    }) {
+                        tracing::info!(entity_count, "HA full state refresh published");
+                    }
                 }
                 Err(error) => {
                     // Deltas can keep individual entities fresh during a REST outage.
                     // A denied access must survive both deltas and other transient failures.
-                    let mut frame = (*self.frame()).clone();
                     let issue = match error {
                         HaError::Http(reqwest::StatusCode::UNAUTHORIZED) => {
                             RefreshFailure::Unauthorized
@@ -130,35 +141,42 @@ impl HaClient {
                         HaError::Transport => RefreshFailure::Transport,
                         _ => RefreshFailure::InvalidResponse,
                     };
-                    if !frame.access_denied()
-                        || matches!(
-                            issue,
-                            RefreshFailure::Unauthorized | RefreshFailure::Forbidden
-                        )
-                    {
-                        frame.refresh_failure = Some(issue);
-                    }
-                    frame.consecutive_failures = frame.consecutive_failures.saturating_add(1);
-                    let failures = frame.consecutive_failures;
-                    self.publish_frame(frame);
-                    tracing::warn!(%error, failures, "HA state snapshot failed");
+                    self.update_frame(|current| {
+                        let mut frame = current.clone();
+                        if issue == RefreshFailure::Unauthorized {
+                            // A second independent rejection of the same token could
+                            // trigger an IP ban. Never count concurrent requests twice.
+                            if current.credential_rejected_at.is_some_and(|at| at < as_of) {
+                                frame.refresh_failure = Some(RefreshFailure::CredentialsPaused);
+                            } else {
+                                frame.credential_rejected_at = Some(Instant::now());
+                                frame.refresh_failure = Some(issue);
+                            }
+                        } else if !current.access_denied() || issue == RefreshFailure::Forbidden {
+                            frame.refresh_failure = Some(issue);
+                        }
+                        frame.consecutive_failures = frame.consecutive_failures.saturating_add(1);
+                        Some(frame)
+                    });
+                    let state = self.frame();
+                    tracing::warn!(%error, failures = state.consecutive_failures(),
+                        reason = state.refresh_failure().map(RefreshFailure::code),
+                        "HA state snapshot failed");
                 }
+            }
+            // Ignore a pending WebSocket reconciliation during a denial. Only the
+            // next periodic snapshot is allowed to check whether access is back.
+            if self.frame().access_denied() {
+                reconcile = false;
             }
         }
     }
 
-    fn publish_frame(&self, frame: StateFrame) {
-        self.inner.frame.store(Arc::new(frame));
-        self.inner.published.send_replace(());
-    }
-
     fn publish_delta(&self, delta: &Delta) -> bool {
-        let mut frame = (*self.frame()).clone();
-        if !delta.apply(&mut frame) {
-            return false;
-        }
-        self.publish_frame(frame);
-        true
+        self.update_frame(|current| {
+            let mut frame = current.clone();
+            delta.apply(&mut frame).then_some(frame)
+        })
     }
 
     async fn websocket_loop(&self, updates: mpsc::Sender<Update>) {
@@ -187,6 +205,10 @@ impl HaClient {
                         return;
                     }
                 }
+                Ok(Err(HaError::Http(reqwest::StatusCode::UNAUTHORIZED))) => {
+                    self.reject_credential();
+                    tracing::warn!("HA WebSocket authentication rejected");
+                }
                 Ok(Err(error)) => tracing::warn!(%error, "HA WebSocket subscription failed"),
                 Err(_) => tracing::warn!(
                     timeout_ms = self.inner.timeout.as_millis(),
@@ -208,7 +230,10 @@ impl HaClient {
             .max_frame_size(Some(MAX_STATE_BYTES));
         let (mut socket, _) = connect_async_with_config(self.inner.ws.as_str(), Some(config), true)
             .await
-            .map_err(|_| HaError::Transport)?;
+            .map_err(|error| match error {
+                tokio_tungstenite::tungstenite::Error::Http(reply) => HaError::Http(reply.status()),
+                _ => HaError::Transport,
+            })?;
         let greeting = read_message(&mut socket).await?;
         if greeting["type"] != "auth_required" {
             return Err(HaError::InvalidResponse);
@@ -219,6 +244,9 @@ impl HaClient {
         )
         .await?;
         let auth = read_message(&mut socket).await?;
+        if auth["type"] == "auth_invalid" {
+            return Err(HaError::Http(reqwest::StatusCode::UNAUTHORIZED));
+        }
         if auth["type"] != "auth_ok" {
             return Err(HaError::InvalidResponse);
         }

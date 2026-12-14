@@ -632,7 +632,7 @@ fn make_receipt(
 
 fn precheck_failure(error: &HaError) -> NotSentReason {
     match error {
-        HaError::Http(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
+        HaError::AccessDenied | HaError::Http(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
             NotSentReason::AccessDenied
         }
         _ => NotSentReason::StateUnverified,
@@ -661,6 +661,7 @@ fn dependency_health(error: &HaError) -> Health {
 
 fn dispatch_failure(error: &HaError) -> ActionStatus {
     match error {
+        HaError::AccessDenied => ActionStatus::NotSent(NotSentReason::AccessDenied),
         HaError::Http(status)
             if status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT =>
         {

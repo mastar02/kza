@@ -16,8 +16,8 @@ use futures_util::poll;
 use nexa_config::HaControlPolicyConfig;
 use nexa_ha::{
     ActionRequest, ActionStatus, Brightness, CircuitBreakerConfig, ControlError, ControlPolicy,
-    ControlService, EffectIntent, HaClient, NotSentReason, Operation, OperationError, PlanError,
-    StateReadError, authorize_action,
+    ControlService, EffectIntent, HaClient, HaError, NotSentReason, Operation, OperationError,
+    PlanError, RefreshFailure, StateReadError, authorize_action,
     readers::{
         self, CameraHealth, DiagnosticHealth, DiagnosticKind, EnergyKind, MediaState, ReadError,
     },
@@ -970,6 +970,164 @@ async fn access_denial_blocks_cached_commands_until_full_recovery_and_never_repl
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn repeated_unauthorized_snapshots_pause_the_immutable_token() {
+    paused(async {
+        let server = MockServer::start().await;
+        let mut settings = config(server.uri());
+        settings.full_refresh_interval_s = 1;
+        let ha = HaClient::new(&settings, TOKEN).expect("client");
+        authenticated("GET", "/api/states")
+            .respond_with(response(401))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(response(401))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let _sync = StateSync::start(&ha);
+        wait_for(|| ha.frame().refresh_failure() == Some(RefreshFailure::Unauthorized)).await;
+        time::advance(Duration::from_millis(1001)).await;
+        wait_for(|| ha.frame().refresh_failure() == Some(RefreshFailure::CredentialsPaused)).await;
+        for _ in 0..12 {
+            time::advance(Duration::from_secs(2)).await;
+            tokio::task::yield_now().await;
+            assert!(matches!(
+                ha.daily_forecast().await,
+                Err(HaError::AccessDenied)
+            ));
+        }
+        assert!(ha.frame().access_denied());
+        assert_eq!(ha.frame().consecutive_failures(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn websocket_auth_invalid_waits_for_rest_and_never_spins_on_503() {
+    paused(async {
+        let mut origin = HaOrigin::with_websocket_auth(false).await;
+        let mut settings = config(origin.url.clone());
+        settings.full_refresh_interval_s = 10;
+        let ha = HaClient::new(&settings, TOKEN).expect("client");
+        authenticated("GET", "/api/states")
+            .respond_with(response(503))
+            .expect(2)
+            .mount(&origin.http)
+            .await;
+        let _sync = StateSync::start(&ha);
+        let _peer = origin
+            .sessions
+            .recv()
+            .await
+            .expect("authentication attempt");
+        wait_for(|| ha.frame().access_denied() && ha.frame().consecutive_failures() == 1).await;
+        for _ in 0..11 {
+            time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        wait_for(|| ha.frame().consecutive_failures() == 2).await;
+        assert_eq!(
+            ha.frame().refresh_failure(),
+            Some(RefreshFailure::Unauthorized)
+        );
+        assert!(origin.sessions.try_recv().is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_service_401_closes_access_even_if_an_older_snapshot_then_succeeds() {
+    paused(async {
+        let mut origin = HaOrigin::start().await;
+        let mut settings = config(origin.url.clone());
+        settings.full_refresh_interval_s = 1;
+        let ha = HaClient::new(&settings, TOKEN).expect("client");
+        let seen = AtomicBool::new(false);
+        authenticated("GET", "/api/states")
+            .respond_with(move |_: &wiremock::Request| {
+                if seen.swap(true, Ordering::SeqCst) {
+                    response(503)
+                } else {
+                    response(200).set_body_json([entity("light.main", "off", json!({}))])
+                }
+            })
+            .expect(2)
+            .mount(&origin.http)
+            .await;
+        mount_state(&origin.http, "light.main", "off", json!({})).await;
+        authenticated("POST", "/api/services/light/turn_on")
+            .respond_with(response(401))
+            .expect(1)
+            .mount(&origin.http)
+            .await;
+        let (arrived, release) = origin.hold_next("/api/states");
+        let _sync = StateSync::start(&ha);
+        let _peer = origin.sessions.recv().await.expect("subscription");
+        arrived.await.expect("older snapshot in flight");
+        let service = ControlService::new(
+            ha.clone(),
+            ControlPolicy::new(grants(&[("light.main", &["turn_on"])])),
+        );
+        assert_eq!(
+            status(&service, "one", "light.main", Operation::TurnOn).await,
+            ActionStatus::Rejected(401)
+        );
+        assert!(ha.frame().access_denied());
+        release.send(()).expect("release 200");
+        time::advance(Duration::from_millis(1001)).await;
+        wait_for(|| ha.frame().consecutive_failures() == 1).await;
+        assert_eq!(
+            ha.frame().refresh_failure(),
+            Some(RefreshFailure::Unauthorized)
+        );
+        assert_eq!(ha.frame().snapshot_age(Instant::now()), None);
+        assert_eq!(
+            status(&service, "two", "light.main", Operation::TurnOn).await,
+            ActionStatus::NotSent(NotSentReason::AccessDenied)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn configured_forecast_uses_shared_denial_and_a_service_403_is_scoped() {
+    let server = MockServer::start().await;
+    let ha = client(server.uri());
+    let index = std::sync::atomic::AtomicUsize::new(0);
+    authenticated("POST", "/api/services/weather/get_forecasts")
+        .and(wiremock::matchers::query_param("return_response", "true"))
+        .and(body_json(
+            json!({"entity_id": "weather.test", "type": "daily"}),
+        ))
+        .respond_with(
+            move |_: &wiremock::Request| match index.fetch_add(1, Ordering::SeqCst) {
+                0 => response(403),
+                1 => response(200).set_body_json(json!({"service_response": {
+                    "weather.test": {"forecast": [{"temperature": 24}]}
+                }})),
+                _ => response(401),
+            },
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    assert!(matches!(ha.daily_forecast().await, Err(HaError::Http(_))));
+    assert!(!ha.frame().access_denied());
+    assert_eq!(
+        ha.daily_forecast().await.expect("forecast"),
+        json!([{"temperature":24}])
+    );
+    assert!(matches!(ha.daily_forecast().await, Err(HaError::Http(_))));
+    assert!(ha.frame().access_denied());
+    assert!(matches!(
+        ha.daily_forecast().await,
+        Err(HaError::AccessDenied)
+    ));
 }
 
 #[tokio::test]
