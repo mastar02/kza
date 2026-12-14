@@ -1,3 +1,5 @@
+#[path = "e2e/light_followup.rs"]
+mod light_followup;
 #[path = "e2e/pre_release.rs"]
 mod pre_release;
 mod support;
@@ -1838,6 +1840,7 @@ async fn a_confirmed_light_names_the_destination_even_when_another_room_heard_it
             .insert("light.escritorio".into(), vec!["turn_off".into()]);
     })
     .await?;
+    // Explicitly address Nexa below the score-only threshold, without a shadow.
     h.capture_from(
         "living",
         "explicit-office",

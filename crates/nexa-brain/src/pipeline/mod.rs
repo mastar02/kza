@@ -6,6 +6,7 @@
 )]
 
 mod dispatch;
+mod followup;
 pub(crate) mod llm;
 mod tts;
 mod turns;

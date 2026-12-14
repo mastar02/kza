@@ -28,6 +28,7 @@ use tonic::Status;
 use crate::{Brain, HomeDependencies, unsigned};
 
 mod confirmation;
+pub(crate) use confirmation::confirmed as confirmed_effect;
 mod hints;
 mod query;
 
@@ -439,11 +440,15 @@ impl Brain {
     }
 
     fn configured_room(&self, room: &str) -> Option<&nexa_config::RoomDefinition> {
-        self.config
-            .rooms
-            .rooms
+        let rooms = &self.config.rooms.rooms;
+        rooms
             .iter()
-            .find(|candidate| candidate.room_id == room || words(&candidate.name) == words(room))
+            .find(|candidate| candidate.room_id == room)
+            .or_else(|| {
+                rooms
+                    .iter()
+                    .find(|candidate| words(&candidate.name) == words(room))
+            })
     }
 
     /// Queries and actions must resolve the same room default, even without a microphone there.

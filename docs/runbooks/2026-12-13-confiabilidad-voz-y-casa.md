@@ -164,6 +164,45 @@ La implementación y las pruebas están en `crates/nexa-audiod/src/arbiter.rs`,
 `crates/nexa-audiod/tests/room_pipeline.rs`, `crates/nexa-nlu/tests/router.rs`
 y `crates/nexa-brain/tests/e2e.rs`.
 
+### Segunda orden de luz en la misma sala
+
+**Estado** `accepted` · 2026-12-14 · decisión del responsable de KZA para
+Nexa v2. Complementa la recuperación entre salas y no cambia sus requisitos.
+
+Al repetir una orden, el detector puede marcar una nueva activación aunque
+el reconocedor omita el nombre. Se perdía una frase local bien formada.
+Permitir cualquier orden posterior podría cambiar otra habitación por error.
+Se eligió una sola oportunidad para encender o apagar la misma luz, durante
+ocho segundos desde que finaliza la respuesta hablada.
+
+1. La orden inicial debe empezar con «Nexa», ser directa y encender o apagar
+   la luz predeterminada de la misma sala que escuchó el pedido. El destino
+   debe ser único. Home Assistant tiene que confirmar todos los efectos y el
+   reproductor completar la respuesta. Un envío aceptado sin confirmación,
+   una escena, una orden compuesta o una recuperación entre salas no habilitan
+   esta excepción.
+2. Para la siguiente captura de esa sala se acepta, por ejemplo, «prendé la
+   luz», «apagá el escritorio» o «encendé la luz del escritorio». El detector
+   puede clasificarla como una nueva activación o un seguimiento. Se exige
+   una orden completa de encendido o apagado, con la misma luz, evidencia
+   acústica y transcripción claras. No se aceptan preguntas, negaciones,
+   pronombres sueltos, escenas, frases compuestas ni cambios de sala por esta
+   vía. Si hay otra transcripción, debe coincidir.
+3. La captura debe ser posterior a la respuesta y la admisión debe terminar
+   antes de los ocho segundos, también dentro de la ventana general. Si se
+   pierde el canal de voz, cambia la época de captura, la sala está ocupada
+   o hay un temporizador sonando, no se recupera la orden. La oportunidad
+   se consume incluso si la frase se rechaza. No hay encadenamiento ni
+   interrupción de otra respuesta.
+4. En los eventos, `confirmed_light_followup` indica admisión, no éxito del
+   dispositivo. El recibo conserva el resultado. El texto recuperado no va a
+   la conversación, al modelo generativo ni al registro de transcripciones.
+   Ante `unverified_light_followup`, repetir el nombre y el pedido completo.
+
+Las reglas están en `crates/nexa-brain/src/pipeline/followup.rs` y
+`dispatch.rs`. Las pruebas en `crates/nexa-brain/tests/e2e/light_followup.rs`
+usan Home Assistant simulado y verifican los envíos por ambas vías.
+
 ### Pregunta breve con activación acústica
 
 En una captura ordinaria sin corroboración del nombre, la implementación

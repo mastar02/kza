@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use nexa_nlu::{
@@ -14,7 +14,10 @@ use tonic::Status;
 
 use crate::Brain;
 
-use super::Turn;
+use super::{
+    Turn,
+    followup::{LightTurn, Previous},
+};
 
 /// Minimum Whisper avg_logprob for uncorroborated SlowLlm transcripts lacking a wake word.
 /// Live captures showed real commands at [-0.69, -0.34] and non-speech hallucinations at <= -1.20.
@@ -26,7 +29,7 @@ const RECOVERY_MAX_AGE_MS: u64 = 10_000;
 const RECOVERY_MAX_SILENCE: f32 = 0.10;
 const RECOVERY_MIN_LOGPROB: f32 = -0.60;
 const RECOVERY_COMPRESSION: std::ops::RangeInclusive<f32> = 0.1..=2.0;
-// The name-free exception is limited to explicit local status questions.
+// Local state questions are independent of the one-use light continuation.
 const LOCAL_STATE_WAKE_FLOOR: f32 = 0.60;
 
 fn recovery_evidence(utterance: &AudioUtterance, stt: &TranscribeResponse, now_ms: u64) -> bool {
@@ -152,7 +155,8 @@ pub(super) struct PreparedVoice {
     transcript: String,
     admitted: bool,
     pub(super) replace: bool,
-    private_query: bool,
+    private_turn: bool,
+    light: Option<Arc<LightTurn>>,
 }
 
 impl Brain {
@@ -160,6 +164,7 @@ impl Brain {
     pub(super) async fn prepare_voice(
         &self,
         utterance: &AudioUtterance,
+        generation: u64,
     ) -> Result<Option<PreparedVoice>, Status> {
         let room = &utterance.room_id;
         let conversation = &utterance.utterance_id;
@@ -168,10 +173,12 @@ impl Brain {
             && utterance.wake_score.is_finite()
             && utterance.wake_score >= self.config.core.audio.wake_threshold;
         let monotonic = self.clock.monotonic();
-        let follow_up = utterance.kind() == UtteranceKind::FollowUp
-            && self
-                .active
-                .can_follow_up(room, utterance.capture_epoch, monotonic);
+        let previous = self
+            .active
+            .followups
+            .claim(utterance, generation, monotonic);
+        let follow_up =
+            utterance.kind() == UtteranceKind::FollowUp && !matches!(previous, Previous::None);
         if wake {
             tracing::info!(room_id = %room, utterance_id = %conversation, wake_score = utterance.wake_score, "Wake received");
             self.event(
@@ -237,8 +244,9 @@ impl Brain {
         );
         // A fallback cannot interrupt a turn, start a follow-up or route to a
         // generative model. Validate its age *after* admission and recognition.
-        let trusted =
-            wake && !ring_open && shadow_veto_ok && recovery_evidence(utterance, &stt, self.now());
+        let now_ms = self.now();
+        let clear = !ring_open && shadow_veto_ok && recovery_evidence(utterance, &stt, now_ms);
+        let trusted = wake && clear;
         let recovery_denied = recovered
             && !(trusted && !unverified_wake && self.router.restrict_recovered_home(&mut routed));
         // Separately, if ONLY the name is missing, a narrow status question
@@ -264,7 +272,27 @@ impl Brain {
                 "outside_pattern"
             });
         }
-        let restricted = recovered || private_query;
+        // A direct light turn never grants a general name-free control window.
+        // The next candidate may be tagged FollowUp or trigger a fresh wake.
+        // Preserve independently allowed time and local status questions.
+        let after_light = matches!(previous, Previous::Light(_))
+            && !recovered
+            && !contains_wake_word(&stt.text)
+            && !routed.acceptance.ring_stop;
+        let light_attempt = after_light
+            && !private_query
+            && !matches!(routed.route, Route::Time(_) | Route::HomeState(_));
+        let light_followup = light_attempt
+            && admitted
+            && clear
+            && previous.permits_light(self.clock.monotonic(), now_ms)
+            && self.local_light_followup(&routed, &stt.text, room);
+        if light_followup {
+            routed.decision.reason = Some("confirmed_light_followup".into());
+            state_check = None;
+        }
+        let private_turn = private_query || light_followup;
+        let restricted = recovered || private_turn;
         let path = routed.decision.path.as_str_name();
         let followup_drop_reason = should_drop_unverified_followup(
             follow_up,
@@ -275,11 +303,15 @@ impl Brain {
         );
         let low_confidence_llm =
             should_drop_low_confidence_llm(&routed.route, stt.avg_logprob, &stt.text);
-        let silent_drop_reason = if recovery_denied {
+        let silent_drop_reason = if self.active.followups.generation() != generation {
+            Some("stale_voice_stream")
+        } else if recovery_denied {
             Some("unverified_recovery")
         } else if restricted && self.active.busy(room) {
             Some("busy_recovery")
-        } else if unverified_wake && !private_query {
+        } else if light_attempt && !light_followup {
+            Some("unverified_light_followup")
+        } else if unverified_wake && !private_turn {
             Some("unverified_wake")
         } else if let Some(drop_reason) = followup_drop_reason {
             Some(drop_reason)
@@ -302,7 +334,7 @@ impl Brain {
             state_check,
             "NLU route resolved"
         );
-        let transcript_preview = (admitted_route && !private_query)
+        let transcript_preview = (admitted_route && !private_turn)
             .then(|| stt.text.chars().take(320).collect::<String>());
         if let Some(preview) = &transcript_preview
             && debug_voice_transcripts()
@@ -327,7 +359,7 @@ impl Brain {
             json!({
                 "kind": utterance.kind().as_str_name(),
                 "transcript": transcript_preview,
-                "normalized": (admitted_route && !private_query).then_some(&routed.decision.normalized_text),
+                "normalized": (admitted_route && !private_turn).then_some(&routed.decision.normalized_text),
                 "avg_logprob": stt.avg_logprob,
                 "compression_ratio": stt.compression_ratio,
                 "path": path,
@@ -343,25 +375,39 @@ impl Brain {
         {
             return Ok(None);
         }
+        let mut light = None;
         if admitted_route && restricted {
-            // Do not inherit another turn's window. Rejected detections,
-            // including noise during a reply, leave that turn untouched.
-            self.active.close_followup(room);
+            // Do not inherit or extend another turn's listening window.
+            self.active.followups.close(room);
         } else if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {
             let window =
                 Duration::from_secs(self.config.core.household.voice_choice_window_s.into());
-            self.active.open_followup(
-                room,
-                utterance.capture_epoch,
+            let direct_light = matches!(&routed.route, Route::Domotics(cmd)
+                if cmd.domain == nexa_nlu::grammar::Domain::Light);
+            let pending = self.active.followups.open(
+                utterance,
+                generation,
                 monotonic.saturating_add(window),
+                direct_light,
             );
+            // Only an explicitly addressed ordinary command can create the
+            // exception. A high score, alias, recovery or LLM is not enough.
+            if direct_light
+                && matches!(&routed.route, Route::Domotics(cmd) if cmd.room.as_deref() == Some(room))
+                && !ring_open
+                && shadow_veto_ok
+                && words(&stt.text).split_whitespace().next() == Some("nexa")
+            {
+                light = pending;
+            }
         }
         Ok(Some(PreparedVoice {
             routed,
             transcript: stt.text,
             admitted,
             replace: admitted_route && !restricted,
-            private_query,
+            private_turn,
+            light,
         }))
     }
 
@@ -379,6 +425,7 @@ impl Brain {
                 .await
                 .map(|_| ());
         }
+        let mut confirmed_light = false;
         let routed = prepared.routed;
         let reply = match routed.route {
             Route::Rejected if routed.decision.reason.as_deref() == Some("security_order") => {
@@ -387,7 +434,11 @@ impl Brain {
             Route::Rejected if routed.earcon_eligible => "No entendí.".into(),
             Route::Rejected => return Ok(()),
             Route::RefusalOnly => "No puedo ejecutar esa acción por voz.".into(),
-            Route::Domotics(command) => self.voice_action(&command, room, conversation).await,
+            Route::Domotics(command) => {
+                let (text, confirmed) = self.voice_action(&command, room, conversation).await;
+                confirmed_light = confirmed;
+                text
+            }
             Route::HomeState(query) => self.home_state_reply(query),
             Route::RoomRequired => {
                 "Repetí el pedido diciendo Nexa y el nombre de la habitación.".into()
@@ -398,7 +449,7 @@ impl Brain {
                     if part.security_refusal {
                         answers.push(crate::tasks::SECURITY_REFUSAL.into());
                     } else if let Some(command) = part.command {
-                        answers.push(self.voice_action(&command, room, conversation).await);
+                        answers.push(self.voice_action(&command, room, conversation).await.0);
                     } else if let Some(intent) = part.intent {
                         answers.push(
                             self.dispatch_household(&intent, &part.segment, turn, conversation)
@@ -432,7 +483,7 @@ impl Brain {
                 }
             }
         };
-        if !prepared.private_query {
+        if !prepared.private_turn {
             self.events.update_turn(
                 conversation,
                 json!({
@@ -448,7 +499,15 @@ impl Brain {
             self.ambient
                 .record_chat_turn(room, conversation, "assistant", &reply);
         }
-        self.say(turn, conversation, reply).await.map(|_| ())
+        let playback = self.say(turn, conversation, reply).await?;
+        if confirmed_light
+            && playback.completed
+            && !turn.lease.cancel.is_cancelled()
+            && let Some(light) = prepared.light
+        {
+            light.complete(self.clock.monotonic(), self.now());
+        }
+        Ok(())
     }
 
     async fn identify_speaker_personality(&self, utterance: &AudioUtterance) -> Option<String> {
@@ -520,7 +579,7 @@ impl Brain {
         command: &nexa_nlu::grammar::HomeCommand,
         room: &str,
         conversation: &str,
-    ) -> String {
+    ) -> (String, bool) {
         let started = Instant::now();
         let Some(action) = self.resolve_voice_action(command, room) else {
             tracing::info!(route = "ha", room_id = %room, utterance_id = %conversation,
@@ -528,17 +587,19 @@ impl Brain {
             self.events
                 .update_turn(conversation, json!({"executed_status": "unresolved"}));
             if command.domain == nexa_nlu::grammar::Domain::Scene {
-                return "No identifiqué la escena. Decime el nombre completo y la habitación."
-                    .into();
+                return (
+                    "No identifiqué la escena. Decime el nombre completo y la habitación.".into(),
+                    false,
+                );
             }
-            return "¿A qué dispositivo te referís?".into();
+            return ("¿A qué dispositivo te referís?".into(), false);
         };
         if command.domain == nexa_nlu::grammar::Domain::Climate
             && command.operation == nexa_nlu::grammar::Operation::On
         {
             self.events
                 .update_turn(conversation, json!({"executed_status":"mode_required"}));
-            return if self
+            let reply = if self
                 .config
                 .ha_controls
                 .allows(&action.entity_id, "set_hvac_mode")
@@ -547,6 +608,7 @@ impl Brain {
             } else {
                 "No tengo un aire configurado para esa habitación.".into()
             };
+            return (reply, false);
         }
         let entity_id = action.entity_id.clone();
         let operation = action.operation.name();
@@ -570,7 +632,11 @@ impl Brain {
                 );
             }
         }
-        self.voice_action_reply(&action, &result)
+        let confirmed_light = self.local_light_switch(&action, room)
+            && result
+                .as_ref()
+                .is_ok_and(|receipt| crate::home::confirmed_effect(&action, receipt));
+        (self.voice_action_reply(&action, &result), confirmed_light)
     }
 
     async fn dispatch_household(

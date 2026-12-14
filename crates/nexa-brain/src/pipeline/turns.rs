@@ -74,13 +74,7 @@ async fn ambient_control(
 pub(crate) struct ActiveTurns {
     zones: Arc<Mutex<HashMap<String, Lease>>>,
     admission: Arc<Mutex<HashMap<String, AdmissionLane>>>,
-    followups: Arc<Mutex<HashMap<String, FollowUpWindow>>>,
-}
-
-#[derive(Debug)]
-struct FollowUpWindow {
-    capture_epoch: u64,
-    expires: Duration,
+    pub(super) followups: Arc<super::followup::FollowUps>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +98,7 @@ struct AdmissionLane {
 }
 
 struct Admission {
+    generation: u64,
     received: tokio::time::Instant,
     _slot: OwnedSemaphorePermit,
     previous: Option<oneshot::Receiver<()>>,
@@ -127,6 +122,7 @@ impl ActiveTurns {
         let slot = Arc::clone(&lane.slots).try_acquire_owned().ok()?;
         let (release, next) = oneshot::channel();
         Some(Admission {
+            generation: self.followups.generation(),
             received: tokio::time::Instant::now(),
             previous: lane.tail.replace(next),
             _slot: slot,
@@ -164,34 +160,6 @@ impl ActiveTurns {
             },
             previous,
         ))
-    }
-
-    pub(super) fn open_followup(&self, room: &str, epoch: u64, expires: Duration) {
-        self.followups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                room.to_owned(),
-                FollowUpWindow {
-                    capture_epoch: epoch,
-                    expires,
-                },
-            );
-    }
-
-    pub(super) fn close_followup(&self, room: &str) {
-        self.followups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(room);
-    }
-
-    pub(super) fn can_follow_up(&self, room: &str, epoch: u64, now: Duration) -> bool {
-        self.followups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(room)
-            .is_some_and(|window| window.capture_epoch == epoch && now < window.expires)
     }
 
     pub(super) fn busy(&self, zone: &str) -> bool {
@@ -271,11 +239,7 @@ impl Brain {
                 break;
             }
             self.events.voice_connection(false);
-            self.active
-                .followups
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+            self.active.followups.disconnect();
             attempts = attempts.saturating_add(1);
             if attempts.is_power_of_two() {
                 tracing::warn!(
@@ -398,11 +362,10 @@ impl Brain {
             UtteranceKind::Command | UtteranceKind::RecoveredCommand | UtteranceKind::FollowUp
         ) {
             if utterance.kind() == UtteranceKind::FollowUp
-                && !self.active.can_follow_up(
-                    &utterance.room_id,
-                    utterance.capture_epoch,
-                    self.clock.monotonic(),
-                )
+                && !self
+                    .active
+                    .followups
+                    .active(&utterance, self.clock.monotonic())
             {
                 self.events.skipped(AdmissionSkip::ExpiredFollowup);
                 return;
@@ -569,7 +532,7 @@ impl Brain {
             if tokio::time::Instant::now() >= admit_by {
                 return Err(Status::deadline_exceeded("voice admission expired"));
             }
-            self.prepare_voice(&utterance).await
+            self.prepare_voice(&utterance, admission.generation).await
         };
         let result = tokio::select! {
             biased;

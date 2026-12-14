@@ -39,6 +39,14 @@ impl Brain {
         action_reply(result)
     }
 
+    pub(crate) fn local_light_switch(&self, action: &EffectIntent, room: &str) -> bool {
+        action.entity_id.starts_with("light.")
+            && matches!(action.operation, Operation::TurnOn | Operation::TurnOff)
+            && self
+                .unique_destination(Domain::Light, &action.entity_id)
+                .is_some_and(|(destination, _)| destination == room)
+    }
+
     fn unique_destination(
         &self,
         domain: Domain,
@@ -63,7 +71,7 @@ fn spoken_location<'a>(room: &str, name: Option<&str>, fallback: &'a str) -> &'a
     }
 }
 
-fn confirmed(action: &EffectIntent, receipt: &HomeActionReceipt) -> bool {
+pub(crate) fn confirmed(action: &EffectIntent, receipt: &HomeActionReceipt) -> bool {
     receipt.status == "confirmed"
         && receipt.entity_id == action.entity_id
         && receipt.operation == action.operation.name()
@@ -230,11 +238,26 @@ mod tests {
                 brain.voice_action_reply(&action, &Ok(receipt.clone())),
                 expected
             );
+            let reply = |r: &HomeActionReceipt| brain.voice_action_reply(&action, &Ok(r.clone()));
+            let unknown = "No pude confirmar la orden.";
+            receipt.effects.push(receipt.effects[0].clone());
+            assert_eq!(reply(&receipt), expected);
+            receipt.effects[1].status = "accepted".into();
+            assert_eq!(reply(&receipt), unknown);
+            receipt.effects.pop();
+            receipt.operation = "different".into();
+            assert_eq!(reply(&receipt), unknown);
+            receipt.operation = action.operation.name().into();
             receipt.entity_id = "light.other".into();
+            assert_eq!(reply(&receipt), unknown);
+            receipt.entity_id = action.entity_id.clone();
+            receipt.effects.clear();
+            assert_eq!(reply(&receipt), unknown);
             assert_eq!(
-                brain.voice_action_reply(&action, &Ok(receipt)),
-                "No pude confirmar la orden."
+                brain.local_light_switch(&action, "hall"),
+                entity == "light.stairs"
             );
+            assert!(!brain.local_light_switch(&action, "living"));
         }
         brain.shutdown();
         Ok(())
