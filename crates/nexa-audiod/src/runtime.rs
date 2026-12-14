@@ -12,7 +12,7 @@ use nexa_proto::v1::{
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::ambient_guard::{AmbientGuard, CaptureOutcome};
-use crate::arbiter::{ArbitrationOutcome, WakeArbiter, WakeClaim};
+use crate::arbiter::{ArbitrationOutcome, PendingWake, WakeArbiter, WakeClaim};
 use crate::capture_seal::{
     CaptureError, CaptureTransition, SharedCapture, change_capture, running_epoch,
 };
@@ -989,6 +989,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut previous_quiet = false;
     let mut near_wake_logged_at: Option<Instant> = None;
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
+    let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
     let mut ambient_demand = service.ambient_demand();
     let mut generation = ambient_demand.borrow_and_update().generation();
@@ -1061,7 +1062,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let follow_up_segment_active =
             matches!(&non_wake, Some(segment) if segment.recording.kind == UtteranceKind::FollowUp);
         capture_busy.store(
-            speaking || current.is_some() || follow_up_window_open || follow_up_segment_active,
+            speaking
+                || current.is_some()
+                || standby.is_some()
+                || follow_up_window_open
+                || follow_up_segment_active,
             Ordering::Release,
         );
         if check_dead_isoch
@@ -1090,7 +1095,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let (speech, score) = tokio::select! {
             biased;
             _ = gate.closed(epoch) => {
-                drop((current, non_wake));
+                drop((current, standby, non_wake));
                 inference_job.await.map_err(|error| unavailable("join room inference worker", error))??;
                 return Ok(ProcessExit::Stopped);
             }
@@ -1110,6 +1115,33 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             tracing::warn!(room_id = %room.room_id, "XVF3800 playback and control both failed; retiring capture");
             return Ok(ProcessExit::StalledOutput(guard));
         }
+        // The reserve never pauses the capture loop, starts follow-up, or
+        // substitutes another room's samples. Drop it on any new activation,
+        // playback, closed epoch or backlog rather than play a stale request.
+        if let Some((hold, mut clip)) = standby.take() {
+            let obsolete = speaking
+                || score >= *wake_threshold
+                || gate.epoch() != Some(epoch)
+                || utterances.capacity() == 0;
+            match hold.poll(now, obsolete) {
+                None => standby = Some((hold, clip)),
+                Some(ArbitrationOutcome::Won) => {
+                    clip.kind = UtteranceKind::RecoveredCommand;
+                    service.record_wake(&room.room_id, WakeEvent::Selected);
+                    service.record_wake(&room.room_id, WakeEvent::Recovered);
+                    guard.record(now, CaptureOutcome::Accepted);
+                    tracing::info!(room_id = %room.room_id, "complete wake recovered after peer rejected its endpoint");
+                    if utterances.try_send(clip).is_err() {
+                        service.drop_command(&room.room_id);
+                    }
+                }
+                Some(ArbitrationOutcome::Yielded { winner_room }) => {
+                    service.record_wake(&room.room_id, WakeEvent::Yielded);
+                    tracing::info!(room_id = %room.room_id, winner_room, "utterance yielded to louder room");
+                }
+                Some(ArbitrationOutcome::Expired) => service.drop_command(&room.room_id),
+            }
+        }
         if let Some((mut endpoint, mut recording, claim)) = current.take() {
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());
@@ -1121,7 +1153,20 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else if decision.dispatches() {
                 recording.endpoint = Some(endpoint.telemetry());
                 let final_rms = recording.decision_rms();
-                match claim.finish(final_rms, now) {
+                let (decision, reserve) = if speaking {
+                    (claim.finish(final_rms, now), None)
+                } else {
+                    claim.finish_or_wait(final_rms, now)
+                };
+                if let Some(hold) = reserve {
+                    standby = Some((hold, recording));
+                    continue;
+                }
+                match decision {
+                    ArbitrationOutcome::Expired => {
+                        service.drop_command(&room.room_id);
+                        guard.record(now, CaptureOutcome::Rejected);
+                    }
                     ArbitrationOutcome::Won => {
                         service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
@@ -1149,7 +1194,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     }
                 }
             } else {
-                drop(claim);
+                claim.reject_endpoint();
                 recording.endpoint = Some(endpoint.telemetry());
                 service.record_wake(
                     &room.room_id,
@@ -1249,7 +1294,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             && generation == ambient_demand.borrow().generation()
             && now >= ambient_after;
         // Barge-in may stop playback, but the turn's own output must not become a new clip.
-        let kind = if speaking {
+        let kind = if speaking || standby.is_some() {
             None
         } else if follow_up {
             Some(UtteranceKind::FollowUp)
@@ -1377,5 +1422,50 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
         {
             tracing::warn!(room_id, %utterance_id, %error, "utterance publication failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod onset_tests {
+    use super::*;
+
+    #[test]
+    fn extra_onset_never_survives_playback_or_decides_which_room_wins() {
+        let mut history: VecDeque<PrerollFrame> = (0..WAKE_HISTORY_FRAMES)
+            .map(|i| {
+                (
+                    [if i < 2 {
+                        0.0
+                    } else if i < WAKE_ONSET_FRAMES {
+                        1.0
+                    } else {
+                        0.02
+                    }; FRAME_SAMPLES],
+                    i >= 2,
+                )
+            })
+            .collect();
+        assert!(preserve_wake_onset(&history, false, false));
+        assert!(!preserve_wake_onset(&history, true, true));
+        let mut capture = Recording::new(UtteranceKind::Command, 0.83);
+        capture.onset_samples = WAKE_ONSET_FRAMES * FRAME_SAMPLES;
+        for (frame, _) in &history {
+            capture.samples.extend_from_slice(frame);
+        }
+        let t = Instant::now();
+        let arb = WakeArbiter::default();
+        let steady = arb.begin("living", t, 0.71, 0.08);
+        let quiet = arb.begin("hall", t, 0.83, 0.02);
+        assert!(frame_rms(&capture.samples) > 0.08);
+        let rms = capture.decision_rms();
+        assert!((rms - 0.02).abs() < 0.0001);
+        let (_, hold) = quiet.finish_or_wait(rms, t);
+        assert_eq!(steady.finish(0.08, t), ArbitrationOutcome::Won);
+        assert!(matches!(
+            hold.and_then(|h| h.poll(t, false)),
+            Some(ArbitrationOutcome::Yielded { .. })
+        ));
+        history.pop_front();
+        assert!(!preserve_wake_onset(&history, true, false));
     }
 }

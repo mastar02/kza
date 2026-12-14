@@ -1128,3 +1128,123 @@ fn status_questions_are_read_only_with_wakes_and_explicit_room_aliases() {
         assert_eq!(query(text), None, "{text}");
     }
 }
+
+#[test]
+fn a_recovered_capture_requires_an_explicit_destination_and_never_guesses() {
+    let router = RouterEngine::default();
+    let context = RouteContext {
+        source_room: None,
+        ..clear_wake()
+    };
+    for text in [
+        "Nexa, prendé la luz del escritorio",
+        "Nexa, poné la luz de la cocina al 40%",
+        "Nexa, poné el aire del living a veintidós grados",
+        "Nexa, activá la escena lectura del living",
+    ] {
+        let mut turn = router.route(text, context);
+        assert!(router.restrict_recovered_home(&mut turn), "{text} {turn:?}");
+        assert!(
+            matches!(turn.route, Route::Domotics(ref c) if c.room.is_some()),
+            "{text} {turn:?}"
+        );
+    }
+    for text in [
+        "Nexa, prendé la luz",
+        "Nexa, apagá el aire",
+        "Nexa, activá la escena lectura",
+        "Nexa, ¿cómo está la luz?",
+        "Nexa, activá la escena general living",
+    ] {
+        let mut turn = router.route(text, context);
+        assert!(router.restrict_recovered_home(&mut turn), "{text} {turn:?}");
+        assert_eq!(turn.route, Route::RoomRequired, "{text}");
+    }
+    for text in [
+        "Nexa, ¿cómo está el aire del living?",
+        "Nexa, ¿qué temperatura hay en el living?",
+        "Nexa, ¿está prendida la luz de la cocina?",
+    ] {
+        let mut turn = router.route(text, context);
+        assert!(router.restrict_recovered_home(&mut turn), "{text} {turn:?}");
+        assert!(matches!(turn.route, Route::HomeState(_)), "{text} {turn:?}");
+    }
+    for text in [
+        "Prendé la luz del living",
+        "Next up, prendé la luz del living",
+        "Nexa, aprendé la luz del living",
+        "Nexa, luz del living al 40%",
+        "Nexa, activá la escena cocina del living",
+        "Nexa, activá la escena cine y lectura del living",
+        "Nexa, no prendas la luz del living",
+        "Nexa, prendé la luz del living mañana",
+        "Nexa, subí la persiana del living",
+        "Nexa, poné un temporizador de cinco minutos",
+        "Nexa, qué hora es",
+        "Nexa, prendé la luz del living y apagá la de la cocina",
+        "Nexa, contame algo",
+    ] {
+        let mut turn = router.route(text, context);
+        assert!(
+            !router.restrict_recovered_home(&mut turn),
+            "{text} {turn:?}"
+        );
+    }
+    for rejected in [
+        RouteContext {
+            tv_signal: true,
+            ..context
+        },
+        RouteContext {
+            gate: GateContext {
+                stt_vetoed: true,
+                ..GateContext::default()
+            },
+            ..context
+        },
+    ] {
+        let mut turn = router.route("Nexa, encendé la luz del living", rejected);
+        assert!(!router.restrict_recovered_home(&mut turn));
+    }
+}
+
+#[test]
+fn acoustic_only_questions_are_an_exact_read_only_subset() {
+    let router = RouterEngine::default();
+    for text in [
+        "¿Cómo está la luz del escritorio?",
+        "Como esta la luz de la oficina",
+        "Cómo están las luces de la cocina",
+        "¿Cómo está el aire del living?",
+        "En qué modo está el aire de la sala",
+        "Qué temperatura hay en el living",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert!(
+            router.explicit_state_question(&turn).is_some(),
+            "{text} {turn:?}"
+        );
+    }
+    for text in [
+        "prendé la luz del living",
+        "¿cómo está la luz?",
+        "Cómo está la luz del patio",
+        "La luz del living está prendida",
+        "¿Cómo está la luz del living y de la cocina?",
+        "Cómo está el aire del living, apagalo",
+        "¿Cómo está la luz del living mañana?",
+        "¿Qué temperatura hay afuera?",
+        "¿Cómo está la luz de la sala de cine?",
+        "next up, como está la luz del living",
+        "Alexa, ¿cómo está la luz del living?",
+        "¿Cómo está tu día?",
+        "Nexa, apagá todo",
+    ] {
+        assert!(
+            router
+                .explicit_state_question(&router.route(text, clear_wake()))
+                .is_none(),
+            "{text}"
+        );
+    }
+}

@@ -3,13 +3,17 @@
 //! Every microphone remains bound 1:1 to its configured room. When multiple rooms
 //! detect the same spoken wake word, each room starts capturing immediately with
 //! zero added latency and tracks its running peak voice RMS. When an endpoint
-//! completes, only the loudest overlapping room dispatches to `nexa-brain`.
+//! completes, the loudest overlapping room has priority. Its explicit rejection
+//! can release one complete capture for restricted, room-qualified admission.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const OVERLAP_WINDOW: Duration = Duration::from_millis(1_500);
 const RETENTION_WINDOW: Duration = Duration::from_secs(15);
+// Never wait on the normal path. A completed second microphone can only
+// outlive the other endpoint for a bounded time, without stopping capture.
+const RESERVE_WINDOW: Duration = Duration::from_millis(2_500);
 
 #[derive(Debug, Clone)]
 struct Claim {
@@ -20,12 +24,33 @@ struct Claim {
     peak_rms: f32,
     wake_score: f32,
     won: bool,
+    peers: u8,
+    // If the stronger peer was rejected *first*, apply exactly the same
+    // restrictions. Store only the highest rejected peak and its room.
+    rejected_peer: Option<(f32, String)>,
 }
 
 #[derive(Debug, Default)]
 struct State {
     next_id: u64,
     claims: Vec<Claim>,
+    reserve: Option<Reserve>,
+}
+
+// There is only one reserve across the entire arbiter. No samples are shared.
+// The recording stays with its original room, epoch and processing loop.
+#[derive(Debug)]
+struct Reserve {
+    candidate: Claim,
+    blocked_by: Option<u64>,
+    expires: Instant,
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingWake {
+    arbiter: WakeArbiter,
+    id: u64,
+    preferred: String,
 }
 
 /// Shared multi-room wake arbiter owned by `nexa-audiod` across all rooms.
@@ -39,6 +64,7 @@ pub struct WakeArbiter {
 pub enum ArbitrationOutcome {
     Won,
     Yielded { winner_room: String },
+    Expired,
 }
 
 /// RAII handle for an active room wake claim; automatically cancels if dropped early.
@@ -64,9 +90,18 @@ impl WakeArbiter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune(&mut state.claims, now);
+        // A newer activation, in any room, always supersedes a deferred one.
+        state.reserve = None;
         state.next_id = state.next_id.wrapping_add(1).max(1);
         let id = state.next_id;
+        let mut peers = 0u8;
+        for claim in state.claims.iter_mut().filter(|claim| !claim.won) {
+            claim.peers = claim.peers.saturating_add(1);
+            peers = peers.saturating_add(1);
+        }
         state.claims.push(Claim {
+            peers,
+            rejected_peer: None,
             id,
             room_id: room_id.to_owned(),
             started_at: now,
@@ -93,15 +128,49 @@ impl WakeArbiter {
         }
     }
 
-    fn cancel(&self, id: u64) {
+    fn withdraw(&self, id: u64, invalid_endpoint: bool) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.claims.retain(|claim| claim.id != id);
+        let Some(index) = state.claims.iter().position(|claim| claim.id == id) else {
+            return;
+        };
+        let withdrawn = state.claims.remove(index);
+        if invalid_endpoint && !withdrawn.won {
+            for candidate in &mut state.claims {
+                if !candidate.won
+                    && candidate.room_id != withdrawn.room_id
+                    && close_starts(candidate, &withdrawn)
+                    && candidate
+                        .rejected_peer
+                        .as_ref()
+                        .is_none_or(|(rms, _)| *rms < withdrawn.peak_rms)
+                {
+                    candidate.rejected_peer = Some((withdrawn.peak_rms, withdrawn.room_id.clone()));
+                }
+            }
+        }
+        if let Some(reserve) = &mut state.reserve
+            && reserve.blocked_by == Some(id)
+        {
+            if !withdrawn.won && invalid_endpoint {
+                // Only an explicit NoSpeech/IncompleteAtMax can release it.
+                reserve.blocked_by = None;
+            } else {
+                // A mute, shutdown or failed device is not a speech decision.
+                state.reserve = None;
+            }
+        }
     }
 
-    fn finish(&self, id: u64, final_rms: f32, now: Instant) -> ArbitrationOutcome {
+    fn finish(
+        &self,
+        id: u64,
+        final_rms: f32,
+        now: Instant,
+        standby: bool,
+    ) -> (ArbitrationOutcome, Option<PendingWake>) {
         let final_rms = sanitize(final_rms);
         let mut state = self
             .state
@@ -109,7 +178,7 @@ impl WakeArbiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune(&mut state.claims, now);
         let Some(index) = state.claims.iter().position(|claim| claim.id == id) else {
-            return ArbitrationOutcome::Won;
+            return (ArbitrationOutcome::Expired, None);
         };
         state.claims[index].peak_rms = state.claims[index].peak_rms.max(final_rms);
         state.claims[index].completed_at = Some(now);
@@ -136,16 +205,48 @@ impl WakeArbiter {
                     }
                 }
             })
-            .map(|other| other.room_id.clone());
+            .cloned();
 
-        if let Some(winner_room) = better {
-            // Remove yielded claim so it never blocks a subsequent room.
-            state.claims.retain(|claim| claim.id != id);
-            ArbitrationOutcome::Yielded { winner_room }
+        // Resolve both endpoint orderings under the same lock. A rejected
+        // equal peak is ambiguous, so err on the side of requiring a room.
+        let (preferred, blocked_by, eligible) = if let Some(other) = better {
+            let eligible = !other.won
+                && other.peers == 1
+                && close_starts(&current, &other)
+                && state.claims.iter().all(|claim| {
+                    claim.id == id || claim.id == other.id || !overlaps(&current, claim, now)
+                });
+            (other.room_id, Some(other.id), eligible)
+        } else if let Some((peak, room)) = &current.rejected_peer
+            && *peak >= current.peak_rms
+        {
+            (room.clone(), None, true)
         } else {
+            state.reserve = None;
             state.claims[index].won = true;
-            ArbitrationOutcome::Won
-        }
+            return (ArbitrationOutcome::Won, None);
+        };
+        // Never change a previous winner or release a third microphone.
+        let can_wait = standby && eligible && current.peers == 1 && state.reserve.is_none();
+        state.claims.remove(index);
+        let pending = can_wait.then(|| {
+            state.reserve = Some(Reserve {
+                expires: (now + RESERVE_WINDOW).min(current.started_at + Duration::from_secs(8)),
+                candidate: current,
+                blocked_by,
+            });
+            PendingWake {
+                arbiter: self.clone(),
+                id,
+                preferred: preferred.clone(),
+            }
+        });
+        (
+            ArbitrationOutcome::Yielded {
+                winner_room: preferred,
+            },
+            pending,
+        )
     }
 }
 
@@ -159,14 +260,80 @@ impl WakeClaim {
     #[must_use]
     pub fn finish(mut self, final_rms: f32, now: Instant) -> ArbitrationOutcome {
         self.settled = true;
-        self.arbiter.finish(self.id, final_rms, now)
+        self.arbiter.finish(self.id, final_rms, now, false).0
+    }
+
+    /// A provisional yield can only be released for restricted admission
+    /// after the competing room explicitly rejects its own capture.
+    pub(crate) fn finish_or_wait(
+        mut self,
+        final_rms: f32,
+        now: Instant,
+    ) -> (ArbitrationOutcome, Option<PendingWake>) {
+        self.settled = true;
+        self.arbiter.finish(self.id, final_rms, now, true)
+    }
+
+    pub(crate) fn reject_endpoint(mut self) {
+        self.settled = true;
+        self.arbiter.withdraw(self.id, true);
+    }
+}
+
+impl PendingWake {
+    pub(crate) fn poll(&self, now: Instant, superseded: bool) -> Option<ArbitrationOutcome> {
+        let mut state = self
+            .arbiter
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let yielded = || {
+            Some(ArbitrationOutcome::Yielded {
+                winner_room: self.preferred.clone(),
+            })
+        };
+        let Some(reserve) = state.reserve.as_ref().filter(|r| r.candidate.id == self.id) else {
+            return yielded();
+        };
+        if superseded || now >= reserve.expires {
+            state.reserve = None;
+            return yielded();
+        }
+        if reserve.blocked_by.is_some() {
+            return None;
+        }
+        // Selection and retirement are atomic. A late detection observes
+        // the same winning claim as it would on the immediate path.
+        let mut winner = reserve.candidate.clone();
+        winner.completed_at = Some(now);
+        winner.won = true;
+        state.reserve = None;
+        state.claims.push(winner);
+        Some(ArbitrationOutcome::Won)
+    }
+}
+
+impl Drop for PendingWake {
+    fn drop(&mut self) {
+        let mut state = self
+            .arbiter
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .reserve
+            .as_ref()
+            .is_some_and(|r| r.candidate.id == self.id)
+        {
+            state.reserve = None;
+        }
     }
 }
 
 impl Drop for WakeClaim {
     fn drop(&mut self) {
         if !self.settled {
-            self.arbiter.cancel(self.id);
+            self.arbiter.withdraw(self.id, false);
         }
     }
 }
@@ -179,13 +346,17 @@ fn sanitize(value: f32) -> f32 {
     }
 }
 
-fn overlaps(current: &Claim, other: &Claim, now: Instant) -> bool {
+fn close_starts(current: &Claim, other: &Claim) -> bool {
     let start_diff = current
         .started_at
         .checked_duration_since(other.started_at)
         .or_else(|| other.started_at.checked_duration_since(current.started_at))
         .unwrap_or(Duration::ZERO);
-    if start_diff <= OVERLAP_WINDOW {
+    start_diff <= OVERLAP_WINDOW
+}
+
+fn overlaps(current: &Claim, other: &Claim, now: Instant) -> bool {
+    if close_starts(current, other) {
         return true;
     }
     // Also consider another room that is still actively recording right now, or finished very recently.
@@ -235,11 +406,33 @@ mod tests {
         let t0 = Instant::now();
         let noisy_false_wake = arbiter.begin("living", t0, 0.90, 0.25);
         let escritorio = arbiter.begin("escritorio", t0 + Duration::from_millis(100), 0.70, 0.05);
-        drop(noisy_false_wake); // e.g. NoSpeech or IncompleteAtMax.
+        drop(noisy_false_wake); // Pipeline cancellation, not an endpoint decision.
         assert_eq!(
             escritorio.finish(0.05, t0 + Duration::from_millis(1_500)),
             ArbitrationOutcome::Won
         );
+    }
+
+    #[test]
+    fn earlier_peer_rejection_never_lets_a_weaker_capture_assume_its_room() {
+        let t = Instant::now();
+        for rms in [0.03, 0.04, 0.05] {
+            let arbiter = WakeArbiter::default();
+            let rejected = arbiter.begin("hall", t, 0.81, 0.04);
+            let complete = arbiter.begin("living", t, 0.72, rms);
+            rejected.reject_endpoint();
+            let (decision, pending) = complete.finish_or_wait(rms, t);
+            if rms > 0.04 {
+                assert_eq!(decision, ArbitrationOutcome::Won);
+                assert!(pending.is_none());
+            } else {
+                assert!(matches!(decision, ArbitrationOutcome::Yielded { .. }));
+                assert_eq!(
+                    pending.and_then(|p| p.poll(t, false)),
+                    Some(ArbitrationOutcome::Won)
+                );
+            }
+        }
     }
 
     #[test]
@@ -257,5 +450,179 @@ mod tests {
             second.finish(0.04, t0 + Duration::from_secs(5)),
             ArbitrationOutcome::Won
         );
+    }
+
+    fn competing_pair(arb: &WakeArbiter, t: Instant) -> (WakeClaim, PendingWake) {
+        let louder = arb.begin("hall", t, 0.75, 0.13);
+        let other = arb.begin("escritorio", t + Duration::from_millis(160), 0.8, 0.07);
+        let (decision, hold) = other.finish_or_wait(0.05, t + Duration::from_millis(1800));
+        assert_eq!(
+            decision,
+            ArbitrationOutcome::Yielded {
+                winner_room: "hall".into()
+            }
+        );
+        let Some(hold) = hold else {
+            panic!("complete contender discarded too early")
+        };
+        (louder, hold)
+    }
+
+    #[test]
+    fn late_peer_rejection_releases_exactly_one_complete_candidate() {
+        let arb = WakeArbiter::default();
+        let t = Instant::now();
+        let (louder, hold) = competing_pair(&arb, t);
+        let at = t + Duration::from_millis(2500);
+        assert_eq!(hold.poll(at, false), None);
+        louder.reject_endpoint();
+        assert_eq!(hold.poll(at, false), Some(ArbitrationOutcome::Won));
+        assert!(matches!(
+            hold.poll(at, false),
+            Some(ArbitrationOutcome::Yielded { .. })
+        ));
+        let late = arb.begin("cocina", at, 1., 1.);
+        assert_eq!(
+            late.finish(0.9, at + Duration::from_millis(500)),
+            ArbitrationOutcome::Yielded {
+                winner_room: "escritorio".into()
+            }
+        );
+    }
+
+    #[test]
+    fn reserve_never_survives_cancellation_success_replacement_or_timeout() {
+        for event in [
+            "device",
+            "completed",
+            "same",
+            "other",
+            "deadline",
+            "speaking",
+            "standby_cancelled",
+        ] {
+            let arb = WakeArbiter::default();
+            let t = Instant::now();
+            let (louder, hold) = competing_pair(&arb, t);
+            let mut at = t + Duration::from_millis(2700);
+            match event {
+                "device" => drop(louder),
+                "completed" => assert_eq!(louder.finish(0.04, at), ArbitrationOutcome::Won),
+                "standby_cancelled" => {
+                    drop(hold);
+                    louder.reject_endpoint();
+                    assert!(
+                        arb.state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .reserve
+                            .is_none()
+                    );
+                    continue;
+                }
+                _ => {
+                    louder.reject_endpoint();
+                    match event {
+                        "deadline" => at = t + Duration::from_millis(4300),
+                        "same" => drop(arb.begin("escritorio", at, 0.95, 0.17)),
+                        "other" => drop(arb.begin("living", at, 0.95, 0.17)),
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                matches!(
+                    hold.poll(at, event == "speaking"),
+                    Some(ArbitrationOutcome::Yielded { .. })
+                ),
+                "{event}"
+            );
+            assert!(
+                matches!(
+                    hold.poll(at, false),
+                    Some(ArbitrationOutcome::Yielded { .. })
+                ),
+                "{event}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_hold_cannot_retire_a_new_one_or_win_after_pruning() {
+        let arb = WakeArbiter::default();
+        let t = Instant::now();
+        let (one, old) = competing_pair(&arb, t);
+        one.reject_endpoint();
+        let (two, new) = competing_pair(&arb, t + Duration::from_secs(4));
+        drop(old);
+        two.reject_endpoint();
+        assert_eq!(
+            new.poll(t + Duration::from_secs(6), false),
+            Some(ArbitrationOutcome::Won)
+        );
+        let stale = arb.begin("cocina", t + Duration::from_secs(7), 0.8, 0.15);
+        assert_eq!(
+            stale.finish(0.8, t + Duration::from_secs(24)),
+            ArbitrationOutcome::Expired
+        );
+    }
+
+    #[test]
+    fn no_reserve_for_distant_activations_or_three_way_interference() {
+        for crowd in [false, true] {
+            let arb = WakeArbiter::default();
+            let t = Instant::now();
+            let a = arb.begin("hall", t, 0.9, 0.1);
+            let b = arb.begin(
+                "living",
+                t + Duration::from_millis(if crowd { 100 } else { 1501 }),
+                0.8,
+                0.04,
+            );
+            if crowd {
+                arb.begin("cocina", t + Duration::from_millis(200), 0.8, 0.02)
+                    .reject_endpoint()
+            }
+            let (out, hold) = b.finish_or_wait(0.04, t + Duration::from_secs(3));
+            assert!(matches!(out, ArbitrationOutcome::Yielded { .. }));
+            assert!(hold.is_none());
+            a.reject_endpoint();
+        }
+    }
+
+    #[test]
+    fn all_orders_of_four_completed_rooms_publish_only_one() {
+        let rooms = ["escritorio", "hall", "living", "cocina"];
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    for d in 0..4 {
+                        let mut order = [a, b, c, d];
+                        order.sort();
+                        if order != [0, 1, 2, 3] {
+                            continue;
+                        }
+                        let t = Instant::now();
+                        let arb = WakeArbiter::default();
+                        let mut active = rooms.map(|s| {
+                            Some(arb.begin(s, t, 0.88, if s == "living" { 0.4 } else { 0.02 }))
+                        });
+                        let mut winners = Vec::new();
+                        for i in [a, b, c, d] {
+                            let Some(claim) = active[i].take() else {
+                                panic!("invalid order")
+                            };
+                            let (out, hold) =
+                                claim.finish_or_wait(0.01, t + Duration::from_secs(1));
+                            assert!(hold.is_none());
+                            if out == ArbitrationOutcome::Won {
+                                winners.push(rooms[i]);
+                            }
+                        }
+                        assert_eq!(winners, ["living"]);
+                    }
+                }
+            }
+        }
     }
 }

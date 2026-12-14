@@ -7,6 +7,7 @@
 | Qué corre y cómo se organiza el repositorio | [Introducción](../README.md) y [guía operativa](referencia/guia-operativa.md) |
 | Qué está integrado, cómo cerrar la Ola 4 y qué se puede retirar después | [Roadmap y cierre de T7.0b](architecture/NEXA_V2_ROADMAP.md) |
 | Cuenta, configuración, migración, empaquetado y rollback | [Despliegue](architecture/DEPLOYMENT.md) y [contrato de migración](../tools/nexa-migrate/README.md) |
+| Diagnóstico de voz y control de la casa, recuperación entre salas y recibos | [Confiabilidad de Nexa](runbooks/2026-12-13-confiabilidad-voz-y-casa.md) |
 | Presupuesto de VRAM y puertos físicos de los micrófonos | [Hardware](architecture/HARDWARE.md) |
 | Convivencia con otros servicios | [Nota operativa y espejo histórico de Notion](SERVER_CONVENTIONS.md) |
 | Desarrollo, pruebas y workflow multi-consola | [AGENTS](../AGENTS.md), [CLAUDE](../CLAUDE.md) y [CI de v2](../.github/workflows/v2-ci.yml) |

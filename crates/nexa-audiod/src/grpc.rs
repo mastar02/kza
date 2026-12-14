@@ -162,6 +162,7 @@ pub(crate) enum WakeEvent {
     Incomplete,
     Yielded,
     Selected,
+    Recovered,
     Published,
     Dropped,
 }
@@ -383,6 +384,11 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         Some(OutputMonitor::new(Arc::clone(&zone.watchdog), probe?))
     }
 
+    pub(crate) fn drop_command(&self, room_id: &str) {
+        self.record_wake(room_id, WakeEvent::Dropped);
+        self.diagnostics.utterances_dropped.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn record_wake(&self, room_id: &str, event: WakeEvent) {
         let Ok(mut snapshot) = lock(&self.microphones) else {
             return;
@@ -401,6 +407,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             WakeEvent::Incomplete => &mut counts.incomplete,
             WakeEvent::Yielded => &mut counts.yielded,
             WakeEvent::Selected => &mut counts.selected,
+            WakeEvent::Recovered => &mut counts.recovered,
             WakeEvent::Published => &mut counts.published,
             WakeEvent::Dropped => &mut counts.dropped,
         };
@@ -538,7 +545,10 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
     pub fn publish_utterance(&self, utterance: AudioUtterance) -> Result<bool, Status> {
         let room_id = utterance.room_id.clone();
         let utterance_id = utterance.utterance_id.clone();
-        let is_command = utterance.kind() == UtteranceKind::Command;
+        let is_command = matches!(
+            utterance.kind(),
+            UtteranceKind::Command | UtteranceKind::RecoveredCommand
+        );
         let kind = utterance.kind().as_str_name();
         let capture = self.capture_status.borrow();
         if running_epoch(&capture) != Some(utterance.capture_epoch) {

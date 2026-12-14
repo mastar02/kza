@@ -70,8 +70,10 @@ No reiniciar el concentrador compartido, que también conecta otros equipos.
 
 - `detected` cuenta activaciones acústicas. `no_speech` e `incomplete`
   describen recortes sin voz útil o sin final válido. `yielded` indica que
-  otra sala ganó la selección.
-- `selected` identifica una activación elegida. `published` y `dropped`
+  una sala cedió la prioridad. La otra sala puede terminar sin voz útil.
+- `selected` identifica una activación elegida. `recovered` es la parte de
+  `selected` rescatada tras el descarte de otra sala. No sumarlos. El panel
+  muestra ambos en **Actividad de voz**. `published` y `dropped`
   indican entrega al canal o descarte. Estos contadores excluyen conversación
   ambiental y seguimientos. Una publicación aún puede fallar en etapas posteriores.
 - En **Sistema → Daemons y ML**, mirar el canal y los turnos en
@@ -104,6 +106,49 @@ Un conteo alto de activaciones sin validar no mide cuántos pedidos humanos se
 perdieron. Para medirlo hace falta una serie conocida de intentos por sala. No
 guardar grabaciones, transcripciones, credenciales ni identificadores personales
 en reportes de diagnóstico.
+
+### Recuperación entre salas
+
+**Estado** `accepted` · 2026-12-14 · decisión del responsable de KZA para
+Nexa v2, aplicable a las consultas de estado y al control de luces, aire y
+escenas revisadas. No reemplaza la selección habitual de un único micrófono.
+
+Cuando dos micrófonos oyen el mismo pedido, el más fuerte puede terminar
+sin habla o sin un final válido. Descartar automáticamente la otra captura
+pierde el pedido. Usar la ubicación del micrófono restante puede encender
+una luz en otra habitación. Se eligió recuperar una única captura completa
+con «Nexa» y sala explícita, independientemente de cuál termina primero.
+Si falta la sala, Nexa pide repetir el pedido con el destino. No elige la
+sala de origen, no abre seguimiento ni consulta al modelo generativo.
+
+Por ejemplo, «Nexa, prendé la luz del living» puede seguir a los controles
+habituales de permisos. «Nexa, prendé la luz» requiere aclaración. Las
+escenas necesitan un nombre local revisado y un calificador como «del
+living». Si hay una pregunta de estado, solo se consultan datos recientes.
+
+Las activaciones deben empezar a no más de 1,5 s de distancia. La captura
+completa puede esperar en memoria hasta 2,5 s, con un límite de 8 s desde
+su activación. Una nueva activación, el cierre de su captura, la reproducción
+durante la espera o el vencimiento invalidan la reserva. Si el otro micrófono
+completa su captura, conserva la prioridad. Se exige evidencia acústica y de
+transcripción válida con menos de 10 s al admitir el turno. El contador de
+recuperadas mide selección en audio. Para conocer el resultado posterior,
+revisar la admisión y el recibo de la acción.
+
+La implementación y las pruebas están en `crates/nexa-audiod/src/arbiter.rs`,
+`crates/nexa-audiod/tests/room_pipeline.rs`, `crates/nexa-nlu/tests/router.rs`
+y `crates/nexa-brain/tests/e2e.rs`.
+
+### Pregunta breve con activación acústica
+
+En una captura ordinaria sin corroboración del nombre, la implementación
+permite una respuesta local para siete formas exactas de pregunta de estado
+con habitación explícita, como «¿cómo está la luz del escritorio?». Exige
+activación de al menos 0,60, confianza suficiente y ausencia de una segunda
+transcripción. La excepción `acoustic_state_query` no habilita acciones,
+seguimiento ni envío al modelo generativo. Omite el texto de la consulta
+en los eventos y el historial de conversación. No se aplica al rescate entre
+salas. Los umbrales generales de activación y de control siguen vigentes.
 
 ## Cuando HA deniega el acceso
 

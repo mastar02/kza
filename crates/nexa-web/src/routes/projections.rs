@@ -186,7 +186,7 @@ pub(super) fn microphone(row: MicrophoneRoomStatus) -> Value {
             "last_success_at":seconds(row.last_playback_success_unix_ms)},
         "voice":{"state":"unknown","wake":row.wake.map(|w| json!({
             "detected":w.detected,"no_speech":w.no_speech,"incomplete":w.incomplete,"yielded":w.yielded,
-            "selected":w.selected,"published":w.published,"dropped":w.dropped
+            "selected":w.selected,"recovered":w.recovered,"published":w.published,"dropped":w.dropped
         }))},"direction":{"state":"unknown"},"physical_validation":{"state":"pending"}})
 }
 
@@ -524,6 +524,8 @@ mod reliability_tests {
                     playback_open_retries: 1,
                     wake: Some(WakeCounters {
                         detected: 7,
+                        selected: 1,
+                        recovered: 1,
                         published: 1,
                         ..Default::default()
                     }),
@@ -544,6 +546,7 @@ mod reliability_tests {
         assert_eq!(data["command_subscribers"], 0);
         assert_eq!(first["voice"]["wake"]["detected"], 7);
         assert_eq!(first["voice"]["wake"]["published"], 1);
+        assert_eq!(first["voice"]["wake"]["recovered"], 1);
         assert_eq!(first["playback"]["state"], "degraded");
         assert_eq!(first["playback"]["failures"], 2);
         assert_eq!(first["playback"]["open_retries"], 1);

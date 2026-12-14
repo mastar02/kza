@@ -288,6 +288,26 @@ async fn streaming_barge_in_and_irreversible_cloud_withdrawal() -> Result {
     assert_eq!(outcome["reason"], "unverified_wake");
     assert!(outcome["transcript"].is_null() && outcome["normalized"].is_null());
     assert!(h.cancelled.try_recv().is_err());
+    for (id, kind, text) in [
+        (
+            "busy-question",
+            Kind::Command,
+            "Cómo está la luz del escritorio",
+        ),
+        (
+            "busy-recovered",
+            Kind::RecoveredCommand,
+            "Nexa, prendé la luz del living",
+        ),
+    ] {
+        h.utterance_with_evidence(id, text, kind, 0.81, "").await?;
+        let payload: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(payload["admitted"], false, "{id}");
+        assert_eq!(payload["reason"], "busy_recovery", "{id}");
+        assert!(payload["transcript"].is_null() && payload["normalized"].is_null());
+        assert!(h.cancelled.try_recv().is_err());
+    }
     let conversations = h
         .client
         .list_conversations(v1::ListConversationsRequest {
@@ -1508,5 +1528,245 @@ async fn stalled_resubscription_degrades_health_then_recovers_without_replaying_
             .detail
             .contains("voice_admitted=2;")
     );
+    h.stop().await
+}
+
+#[tokio::test]
+async fn a_recovered_order_uses_its_explicit_room_and_never_arms_implicit_followup() -> Result {
+    let ha = MockServer::start().await;
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&llm)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/states/light.grupo_living"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"entity_id":"light.grupo_living","state":"off","attributes":{}}),
+            ),
+        )
+        .mount(&ha)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/services/light/turn_on"))
+        .and(body_json(json!({"entity_id":"light.grupo_living"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&ha)
+        .await;
+    let mut h = Harness::start(
+        |cfg| {
+            cfg.core.home_assistant.url = ha.uri();
+            cfg.core.llm.fast_router_url = llm.uri();
+            cfg.core.audio.wake_threshold = 0.4;
+        },
+        true,
+    )
+    .await?;
+    let mut events = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+            )),
+        })
+        .await?
+        .into_inner();
+    for (id, text, score, shadow) in [
+        ("below", "Nexa, prendé la luz del living", 0.399, ""),
+        ("alias", "Next up, prendé la luz del living", 0.93, ""),
+        ("model", "Nexa, hacé algo con la luz del living", 0.77, ""),
+        ("absent", "prendé la luz del living", 0.99, ""),
+        (
+            "conflict",
+            "Nexa, prendé la luz del living",
+            0.88,
+            "otra cosa",
+        ),
+        (
+            "deferred",
+            "Nexa, prendé la luz del living más tarde",
+            0.86,
+            "",
+        ),
+        ("ambient", "Nexa, contame un cuento", 0.81, ""),
+    ] {
+        h.capture_from("hall", id, text, Kind::RecoveredCommand, score, shadow)
+            .await?;
+        let out: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(out["admitted"], false, "{id}");
+        assert!(out["transcript"].is_null() && out["normalized"].is_null());
+    }
+    assert!(h.spoken.try_recv().is_err());
+    // A legitimate earlier wake left a follow-up window. The restricted
+    // clarification must close it even before the next recovered order.
+    h.capture_from(
+        "hall",
+        "ordinary",
+        "Nexa, qué hora es",
+        Kind::Command,
+        0.87,
+        "",
+    )
+    .await?;
+    receive(&mut h.spoken).await?;
+    h.playback().await?;
+    h.capture_from(
+        "hall",
+        "repeat",
+        "Nexa, prendé la luz",
+        Kind::RecoveredCommand,
+        0.7,
+        "",
+    )
+    .await?;
+    assert!(receive(&mut h.spoken).await?.contains("habitación"));
+    h.playback().await?;
+    h.capture_from(
+        "hall",
+        "recovered",
+        "Nexa, prendé la luz del living",
+        Kind::RecoveredCommand,
+        0.71,
+        "",
+    )
+    .await?;
+    assert_eq!(receive(&mut h.spoken).await?, "Mandé la orden.");
+    h.playback().await?;
+    h.capture_from("hall", "follow", "Apagala", Kind::FollowUp, 0.0, "Apagala")
+        .await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let view = h.client.get_health(v1::Empty {}).await?.into_inner();
+            if view.detail.contains("expired_followups=1") {
+                return Ok::<(), tonic::Status>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    assert!(h.spoken.try_recv().is_err());
+    assert_eq!(
+        ha.received_requests()
+            .await
+            .ok_or("mock disabled")?
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .count(),
+        1
+    );
+    h.stop().await
+}
+
+#[tokio::test]
+async fn a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit_state() -> Result {
+    let ha = MockServer::start().await;
+    let llm = MockServer::start().await;
+    for server in [&ha, &llm] {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/states"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"entity_id":"light.grupo_living","state":"on","attributes":{"brightness":128}},
+            {"entity_id":"light.escritorio","state":"off","attributes":{}}
+        ])))
+        .mount(&ha)
+        .await;
+    let mut h = Harness::start_with_sync(|cfg| {
+        cfg.core.home_assistant.url = ha.uri();
+        cfg.core.llm.fast_router_url = llm.uri();
+        cfg.core.audio.wake_threshold = 0.4;
+        cfg.ha_controls
+            .entities
+            .insert("light.escritorio".into(), vec!["turn_on".into()]);
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let view = h
+                .client
+                .get_home_catalog(v1::GetHomeCatalogRequest {
+                    actor: Some(actor(Role::Home, &[P::HomeRead])),
+                })
+                .await?
+                .into_inner();
+            if !view.stale {
+                return Ok::<(), tonic::Status>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    let mut events = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+            )),
+        })
+        .await?
+        .into_inner();
+    for (id, text, score, shadow) in [
+        ("below", "Cómo está la luz del escritorio", 0.599, ""),
+        ("missing", "Cómo está la luz", 0.71, ""),
+        (
+            "conflict",
+            "Cómo está la luz del escritorio",
+            0.7,
+            "desacuerdo",
+        ),
+        ("change", "Prendé la luz del escritorio", 0.91, ""),
+        (
+            "two",
+            "Cómo está la luz del escritorio y prendé la del living",
+            0.71,
+            "",
+        ),
+    ] {
+        h.utterance_with_evidence(id, text, Kind::Command, score, shadow)
+            .await?;
+        let out: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(out["admitted"], false, "{id}");
+    }
+    assert!(h.spoken.try_recv().is_err());
+    h.utterance_with_evidence(
+        "read",
+        "¿Cómo está la luz del escritorio?",
+        Kind::Command,
+        0.61,
+        "",
+    )
+    .await?;
+    let out: Value =
+        serde_json::from_str(&event(&mut events, Event::Turn, "read").await?.payload_json)?;
+    assert_eq!(out["admitted"], true, "{out:?}");
+    assert_eq!(out["reason"], "acoustic_state_query");
+    assert!(out["transcript"].is_null() && out["normalized"].is_null());
+    assert_eq!(receive(&mut h.spoken).await?, "La luz está apagada.");
+    h.playback().await?;
+    h.utterance_with_evidence(
+        "peer",
+        "Nexa, ¿cómo está la luz del living?",
+        Kind::RecoveredCommand,
+        0.75,
+        "",
+    )
+    .await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "La luz está encendida al 50 por ciento."
+    );
+    h.playback().await?;
     h.stop().await
 }

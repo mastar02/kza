@@ -119,6 +119,14 @@ pub enum GrammarMatch {
     Command(HomeCommand),
 }
 
+/// Use the same room qualifier for scene admission and device resolution.
+/// A missing separator is different from an unknown room after one.
+pub fn split_scene_qualifier(target: &str) -> Option<(&str, &str)> {
+    [" en la ", " en el ", " en ", " de la ", " del ", " de "]
+        .iter()
+        .find_map(|sep| target.rsplit_once(sep))
+}
+
 /// An alias must match the entire candidate; there is no fuzzy room substitution.
 pub fn canonical_room(alias: &str) -> Option<&'static str> {
     ROOMS

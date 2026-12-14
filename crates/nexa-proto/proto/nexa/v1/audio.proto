@@ -44,6 +44,7 @@ message WakeCounters {
   uint64 selected = 5;
   uint64 published = 6;
   uint64 dropped = 7;
+  uint64 recovered = 8; // Subset of selected, never a second dispatch.
 }
 
 message MicrophoneRoomStatus {
@@ -131,6 +132,8 @@ enum UtteranceKind {
   UTTERANCE_KIND_COMMAND = 1;
   UTTERANCE_KIND_AMBIENT = 2;
   UTTERANCE_KIND_FOLLOW_UP = 3;
+  // A distinct kind, not a bit on COMMAND. Older consumers must ignore it.
+  UTTERANCE_KIND_RECOVERED_COMMAND = 4;
 }
 
 message AudioUtterance {

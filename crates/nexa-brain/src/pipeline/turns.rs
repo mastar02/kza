@@ -179,6 +179,13 @@ impl ActiveTurns {
             );
     }
 
+    pub(super) fn close_followup(&self, room: &str) {
+        self.followups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(room);
+    }
+
     pub(super) fn can_follow_up(&self, room: &str, epoch: u64, now: Duration) -> bool {
         self.followups
             .lock()
@@ -388,7 +395,7 @@ impl Brain {
             }
         } else if matches!(
             utterance.kind(),
-            UtteranceKind::Command | UtteranceKind::FollowUp
+            UtteranceKind::Command | UtteranceKind::RecoveredCommand | UtteranceKind::FollowUp
         ) {
             if utterance.kind() == UtteranceKind::FollowUp
                 && !self.active.can_follow_up(

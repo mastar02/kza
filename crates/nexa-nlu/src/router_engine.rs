@@ -52,6 +52,7 @@ pub enum Route {
     Compound(HouseholdIntent),
     Domotics(HomeCommand),
     HomeState(grammar::HomeStateQuery),
+    RoomRequired,
     Media(HomeCommand),
     Time(ClockQuery),
     Weather(WeatherHorizon),
@@ -154,6 +155,137 @@ impl RouterEngine {
             source_room,
             matches!(turn.route, Route::Weather(WeatherHorizon::Indoor)),
         )
+    }
+
+    /// Narrow an already gated turn after two microphones overlap. Re-parse
+    /// without a source-room default. This path must never invoke the LLM.
+    pub fn restrict_recovered_home(&self, turn: &mut RoutedTurn) -> bool {
+        use grammar::HomeStateQuery::{Clarify, Climate, Light, RoomTemperature};
+        if !turn.acceptance.accept
+            || turn.requires_veto
+            || turn.acceptance.ring_stop
+            || turn.acceptance.refusal_only
+            || words(&turn.decision.normalized_text)
+                .split_whitespace()
+                .next()
+                != Some("nexa")
+        {
+            return false;
+        }
+        let core = strip_normalized_head(&turn.decision.normalized_text, &self.wakes);
+        let route = match &turn.route {
+            Route::Domotics(cmd)
+                if matches!(cmd.domain, Domain::Light | Domain::Climate | Domain::Scene) =>
+            {
+                // Require an actual action verb. Do not recover inferred
+                // "aprende" elisions, fragments or multiple spoken locations.
+                let plain = words(&core);
+                let mut tokens = plain.split_whitespace().peekable();
+                if matches!(
+                    tokens.peek(),
+                    Some(&("podes" | "puedes" | "podrias" | "podria" | "podre"))
+                ) {
+                    tokens.next();
+                }
+                if tokens.next().and_then(grammar::action).is_none()
+                    || tokens
+                        .clone()
+                        .any(|t| matches!(t, "no" | "y" | "o" | "tambien"))
+                {
+                    return false;
+                }
+                let mut rooms = tokens.filter_map(grammar::canonical_room);
+                let room = rooms.next();
+                if rooms.next().is_some() {
+                    return false;
+                }
+                match explicitly_scoped_home(&core) {
+                    Some(mut parsed) if &parsed == cmd && room.is_some() => {
+                        if cmd.domain == Domain::Scene {
+                            let qualified = grammar::split_scene_qualifier(&cmd.target)
+                                .is_some_and(|(name, alias)| {
+                                    !name.is_empty()
+                                        && !cmd.target.starts_with("general ")
+                                        && grammar::canonical_room(alias) == room
+                                });
+                            if qualified {
+                                parsed.room = room.map(str::to_owned);
+                            }
+                        }
+                        if parsed.room.as_deref() == room {
+                            Route::Domotics(parsed)
+                        } else {
+                            Route::RoomRequired
+                        }
+                    }
+                    _ => Route::RoomRequired,
+                }
+            }
+            Route::SlowLlm | Route::Weather(WeatherHorizon::Indoor) => {
+                match self.home_state_query(turn, "") {
+                    Some(Clarify) => Route::RoomRequired,
+                    Some(Light(ref room) | Climate(ref room) | RoomTemperature(ref room))
+                        if room.is_empty() =>
+                    {
+                        Route::RoomRequired
+                    }
+                    Some(query) => Route::HomeState(query),
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+        turn.route = route;
+        turn.decision.path = PathType::FastDomotics;
+        turn.decision.reason = Some("recovered_room".into());
+        true
+    }
+
+    /// An acoustic hit can arrive after the recognizer has dropped the name.
+    /// Only exact, single-room questions qualify. In particular, a statement
+    /// about a device, an instruction or an unknown prefix must not qualify.
+    pub fn explicit_state_question(&self, turn: &RoutedTurn) -> Option<grammar::HomeStateQuery> {
+        if !turn.acceptance.accept
+            || turn.requires_veto
+            || turn.acceptance.ring_stop
+            || turn.acceptance.refusal_only
+            || !matches!(
+                turn.route,
+                Route::SlowLlm | Route::Weather(WeatherHorizon::Indoor)
+            )
+        {
+            return None;
+        }
+        let plain = words(&turn.decision.normalized_text);
+        let (prefix, target) = plain.rsplit_once(' ')?;
+        let room = grammar::canonical_room(target)?;
+        let question = self.home_state_query(turn, "")?;
+        let device = [" del", " de la", " en el", " en la", " de", " en"]
+            .iter()
+            .find_map(|prep| prefix.strip_suffix(prep))?;
+        let valid = match &question {
+            grammar::HomeStateQuery::Light(r) => {
+                r == room
+                    && matches!(
+                        device,
+                        "como esta la luz" | "como estan las luces" | "que brillo tiene la luz"
+                    )
+            }
+            grammar::HomeStateQuery::Climate(r) => {
+                r == room
+                    && matches!(
+                        device,
+                        "como esta el aire"
+                            | "en que modo esta el aire"
+                            | "a que temperatura esta el aire"
+                    )
+            }
+            grammar::HomeStateQuery::RoomTemperature(r) => {
+                r == room && device == "que temperatura hay"
+            }
+            grammar::HomeStateQuery::Clarify => false,
+        };
+        valid.then_some(question)
     }
 
     /// Classify a full turn. Only the minimum evidence for the selected path is returned.

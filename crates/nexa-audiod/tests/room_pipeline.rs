@@ -1701,3 +1701,118 @@ async fn partial_reads_have_one_frame_deadline_and_model_errors_never_reboot_liv
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_wake() {
+    use nexa_audiod::arbiter::WakeArbiter;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for (speech, quiet, recovered, peer_first) in [
+            (0, 36, true, false),
+            (65, 0, true, false),
+            (4, 11, false, false),
+            (0, 36, true, true),
+            (65, 0, true, true),
+            (4, 11, false, true),
+        ] {
+            let (_, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let mut stream = service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
+                    include_ambient: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let arb = WakeArbiter::default();
+            let start = |id: &str| {
+                let (tx, rx) = mpsc::channel(16);
+                let pipe = RoomPipeline::new(&room(id), FrameSource(rx), Detector, Detector, 0.4)
+                    .with_arbiter(arb.clone());
+                let handle = tokio::spawn(pipe.run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(Shadow)),
+                    shutdown.clone(),
+                ));
+                (tx, handle)
+            };
+            let (peer, hall) = start("hall");
+            let (mine, living) = start("living");
+            let wait_room = |id: &'static str, count: u64| {
+                let service = service.clone();
+                async move {
+                    loop {
+                        let snap = service
+                            .get_microphones(Request::new(Empty {}))
+                            .await
+                            .unwrap()
+                            .into_inner();
+                        if snap
+                            .microphones
+                            .iter()
+                            .any(|r| r.room_id == id && r.frames_captured >= count)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+            };
+            frames(&peer, 1, 0.95).await;
+            frames(&peer, 1, 0.0).await;
+            wait_room("hall", 2).await;
+            frames(&mine, 1, 0.8).await;
+            frames(&mine, 4, 0.2).await;
+            wait_room("living", 5).await;
+            if !peer_first {
+                frames(&mine, 18, 0.).await;
+                wait_room("living", 23).await;
+                assert_quiet(&mut stream).await;
+            }
+            frames(&peer, speech, 0.25).await;
+            frames(&peer, quiet, 0.).await;
+            wait_room("hall", (2 + speech + quiet) as u64).await;
+            if peer_first {
+                frames(&mine, 18, 0.).await;
+                wait_room("living", 23).await;
+            }
+            frames(&mine, 4, 0.).await;
+            let capture = stream.next().await.unwrap().unwrap();
+            assert_eq!(capture.room_id, if recovered { "living" } else { "hall" });
+            assert_eq!(
+                capture.kind(),
+                if recovered {
+                    UtteranceKind::RecoveredCommand
+                } else {
+                    UtteranceKind::Command
+                }
+            );
+            assert_eq!(capture.room_id, capture.parakeet_shadow_text);
+            wait_room("living", 27).await;
+            let snapshot = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            let mut selected = 0;
+            let mut released = 0;
+            let mut published = 0;
+            for row in &snapshot.microphones {
+                let wake = row.wake.as_ref().unwrap();
+                selected += wake.selected;
+                released += wake.recovered;
+                published += wake.published;
+                assert_eq!(wake.dropped, 0);
+            }
+            assert_eq!(
+                (selected, released, published),
+                (1, u64::from(recovered), 1)
+            );
+            assert_quiet(&mut stream).await;
+            stop.send_replace(true);
+            hall.await.unwrap().unwrap();
+            living.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}

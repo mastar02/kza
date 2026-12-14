@@ -417,7 +417,15 @@ impl Brain {
             .or(Some(target.as_str()))
             .is_some_and(|name| grammar::canonical_room(name) == Some(room) || name == words(room));
         let entity_id = if command.domain == D::Scene {
-            scene_target(&self.config.ha_controls, &target, source_room)?
+            let id = scene_target(&self.config.ha_controls, &target, source_room)?;
+            // A restricted scene carries its spoken room. An unrelated
+            // global slug that happens to spell the whole phrase is unsafe.
+            if let Some(expected) = command.room.as_deref()
+                && !scene_matches_room(&id, expected)
+            {
+                return None;
+            }
+            id
         } else if !room_target {
             target_id
         } else {
@@ -542,6 +550,12 @@ fn spoken_scene_key(key: &str) -> std::borrow::Cow<'_, str> {
     key.into()
 }
 
+fn scene_matches_room(id: &str, expected: &str) -> bool {
+    id.strip_prefix("scene.")
+        .and_then(|key| key.split_once('_'))
+        .is_some_and(|(prefix, _)| grammar::canonical_room(prefix).unwrap_or(prefix) == expected)
+}
+
 /// Only unique reviewed names and room-qualified variants are addressable by voice.
 /// An explicit location cannot fall back to the room where the user spoke.
 fn scene_target(
@@ -549,9 +563,7 @@ fn scene_target(
     target: &str,
     source: &str,
 ) -> Option<String> {
-    let qualified = [" en la ", " en el ", " en ", " de la ", " del ", " de "]
-        .iter()
-        .find_map(|sep| target.rsplit_once(sep));
+    let qualified = grammar::split_scene_qualifier(target);
     let local = match qualified {
         Some((name, alias)) => grammar::canonical_room(alias).map(|room| (room, name)),
         None => Some((grammar::canonical_room(source).unwrap_or(source), target)),
@@ -1077,6 +1089,14 @@ mod tests {
     use nexa_config::{HaControlPolicyConfig, RoomDefinition, RoomsConfig, XvfTuning};
     use nexa_ha::StateFrame;
     use std::time::Duration;
+
+    #[test]
+    fn a_room_qualified_recovery_cannot_activate_a_global_scene_with_a_similar_slug() {
+        assert!(scene_matches_room("scene.living_lectura", "living"));
+        assert!(scene_matches_room("scene.sala_lectura", "living"));
+        assert!(!scene_matches_room("scene.lectura_del_living", "living"));
+        assert!(!scene_matches_room("scene.cocina_lectura", "living"));
+    }
 
     #[test]
     fn scene_names_need_one_reviewed_target_and_respect_the_spoken_room() {

@@ -303,6 +303,7 @@ export function elapsedLabel(ms: number): string {
 const wakeLabels = {
   detected: 'Activaciones detectadas', no_speech: 'Sin habla', incomplete: 'Incompletas',
   yielded: 'Cedidas a otro ambiente', selected: 'Seleccionadas en este ambiente',
+  recovered: 'Recuperadas tras descarte de otra sala',
   published: 'Enviadas al canal de voz', dropped: 'Sin entregar',
 }
 

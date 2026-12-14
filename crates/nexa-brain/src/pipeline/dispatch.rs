@@ -8,7 +8,7 @@ use nexa_nlu::{
     router_engine::{Route, RouteContext, RoutedTurn},
     world,
 };
-use nexa_proto::v1::{AudioUtterance, LiveEventKind, SttMode, UtteranceKind};
+use nexa_proto::v1::{AudioUtterance, LiveEventKind, SttMode, TranscribeResponse, UtteranceKind};
 use serde_json::json;
 use tonic::Status;
 
@@ -20,6 +20,19 @@ use super::Turn;
 /// Live captures showed real commands at [-0.69, -0.34] and non-speech hallucinations at <= -1.20.
 const MIN_UNCORROBORATED_LLM_LOGPROB: f32 = -1.10;
 const HIGH_CONFIDENCE_ACOUSTIC_WAKE: f32 = 0.92;
+
+fn recovery_evidence(utterance: &AudioUtterance, stt: &TranscribeResponse, now_ms: u64) -> bool {
+    utterance.captured_at_unix_ms != 0
+        && now_ms
+            .checked_sub(utterance.captured_at_unix_ms)
+            .is_some_and(|age| age < 10_000)
+        && (0.0..=1.0).contains(&utterance.wake_score)
+        && utterance.rms.is_finite()
+        && utterance.rms > 0.0
+        && (0.0..=0.10).contains(&stt.no_speech_prob)
+        && (-0.60..=0.0).contains(&stt.avg_logprob)
+        && (0.1..=2.0).contains(&stt.compression_ratio)
+}
 
 fn contains_wake_word(text: &str) -> bool {
     // Match explicit Nexa wake variants; intentionally exclude common nouns like "casa".
@@ -131,6 +144,7 @@ pub(super) struct PreparedVoice {
     transcript: String,
     admitted: bool,
     pub(super) replace: bool,
+    private_query: bool,
 }
 
 impl Brain {
@@ -141,7 +155,8 @@ impl Brain {
     ) -> Result<Option<PreparedVoice>, Status> {
         let room = &utterance.room_id;
         let conversation = &utterance.utterance_id;
-        let wake = utterance.kind() == UtteranceKind::Command
+        let recovered = utterance.kind() == UtteranceKind::RecoveredCommand;
+        let wake = (recovered || utterance.kind() == UtteranceKind::Command)
             && utterance.wake_score.is_finite()
             && utterance.wake_score >= self.config.core.audio.wake_threshold;
         let monotonic = self.clock.monotonic();
@@ -180,7 +195,7 @@ impl Brain {
             .call(move |db| Ok(!db.ringing_timers(&ring_room)?.is_empty()))
             .await
             .map_err(crate::tasks::household_status)?;
-        let routed = self.router.route(
+        let mut routed = self.router.route(
             &stt.text,
             RouteContext {
                 gate: GateContext {
@@ -194,7 +209,7 @@ impl Brain {
                     ..GateContext::default()
                 },
                 acoustic_wake: wake,
-                source_room: Some(room),
+                source_room: (!recovered).then_some(room),
                 wake_score: utterance.wake_score,
                 rms: utterance.rms,
                 ..RouteContext::default()
@@ -205,7 +220,6 @@ impl Brain {
         let shadow_veto_ok = shadow.is_empty() || corroborated;
         let admitted = (wake || (follow_up && shadow_veto_ok) || routed.acceptance.ring_stop)
             && (!routed.requires_veto || shadow_veto_ok);
-        let path = routed.decision.path.as_str_name();
         let unverified_wake = should_drop_unverified_wake(
             wake,
             utterance.wake_score,
@@ -213,6 +227,29 @@ impl Brain {
             &stt.text,
             routed.acceptance.ring_stop,
         );
+        // A fallback cannot interrupt a turn, start a follow-up or route to a
+        // generative model. Validate its age *after* admission and recognition.
+        let trusted =
+            wake && !ring_open && shadow_veto_ok && recovery_evidence(utterance, &stt, self.now());
+        let recovery_denied = recovered
+            && !(trusted && !unverified_wake && self.router.restrict_recovered_home(&mut routed));
+        // Separately, if ONLY the name is missing, a narrow status question
+        // can be answered locally. Never use that exception to send an order.
+        let mut private_query = false;
+        if !recovered
+            && trusted
+            && unverified_wake
+            && shadow.is_empty()
+            && utterance.wake_score >= 0.60
+            && let Some(query) = self.router.explicit_state_question(&routed)
+        {
+            routed.route = Route::HomeState(query);
+            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+            routed.decision.reason = Some("acoustic_state_query".into());
+            private_query = true;
+        }
+        let restricted = recovered || private_query;
+        let path = routed.decision.path.as_str_name();
         let followup_drop_reason = should_drop_unverified_followup(
             follow_up,
             corroborated,
@@ -222,7 +259,11 @@ impl Brain {
         );
         let low_confidence_llm =
             should_drop_low_confidence_llm(&routed.route, stt.avg_logprob, &stt.text);
-        let silent_drop_reason = if unverified_wake {
+        let silent_drop_reason = if recovery_denied {
+            Some("unverified_recovery")
+        } else if restricted && self.active.busy(room) {
+            Some("busy_recovery")
+        } else if unverified_wake && !private_query {
             Some("unverified_wake")
         } else if let Some(drop_reason) = followup_drop_reason {
             Some(drop_reason)
@@ -244,8 +285,8 @@ impl Brain {
             corroborated,
             "NLU route resolved"
         );
-        let transcript_preview =
-            admitted_route.then(|| stt.text.chars().take(320).collect::<String>());
+        let transcript_preview = (admitted_route && !private_query)
+            .then(|| stt.text.chars().take(320).collect::<String>());
         if let Some(preview) = &transcript_preview
             && debug_voice_transcripts()
         {
@@ -269,7 +310,7 @@ impl Brain {
             json!({
                 "kind": utterance.kind().as_str_name(),
                 "transcript": transcript_preview,
-                "normalized": admitted_route.then_some(&routed.decision.normalized_text),
+                "normalized": (admitted_route && !private_query).then_some(&routed.decision.normalized_text),
                 "avg_logprob": stt.avg_logprob,
                 "compression_ratio": stt.compression_ratio,
                 "path": path,
@@ -285,7 +326,11 @@ impl Brain {
         {
             return Ok(None);
         }
-        if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {
+        if admitted_route && restricted {
+            // Do not inherit another turn's window. Rejected detections,
+            // including noise during a reply, leave that turn untouched.
+            self.active.close_followup(room);
+        } else if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {
             let window =
                 Duration::from_secs(self.config.core.household.voice_choice_window_s.into());
             self.active.open_followup(
@@ -298,7 +343,8 @@ impl Brain {
             routed,
             transcript: stt.text,
             admitted,
-            replace: admitted_route,
+            replace: admitted_route && !restricted,
+            private_query,
         }))
     }
 
@@ -326,6 +372,9 @@ impl Brain {
             Route::RefusalOnly => "No puedo ejecutar esa acción por voz.".into(),
             Route::Domotics(command) => self.voice_action(&command, room, conversation).await,
             Route::HomeState(query) => self.home_state_reply(query),
+            Route::RoomRequired => {
+                "Repetí el pedido diciendo Nexa y el nombre de la habitación.".into()
+            }
             Route::Compound(intent) => {
                 let mut answers = Vec::new();
                 for part in intent.parts {
@@ -372,10 +421,16 @@ impl Brain {
                 "reply": reply.chars().take(320).collect::<String>(),
             }),
         );
-        self.ambient
-            .record_chat_turn(room, conversation, "user", &routed.decision.normalized_text);
-        self.ambient
-            .record_chat_turn(room, conversation, "assistant", &reply);
+        if !prepared.private_query {
+            self.ambient.record_chat_turn(
+                room,
+                conversation,
+                "user",
+                &routed.decision.normalized_text,
+            );
+            self.ambient
+                .record_chat_turn(room, conversation, "assistant", &reply);
+        }
         self.say(turn, conversation, reply).await.map(|_| ())
     }
 
@@ -531,6 +586,50 @@ impl Brain {
 mod tests {
     use super::*;
     use nexa_nlu::grammar::{Domain, HomeCommand, Operation, Slots};
+
+    #[test]
+    fn fallback_requires_recent_finite_and_consistent_evidence() {
+        let mut clip = AudioUtterance {
+            captured_at_unix_ms: 11_000,
+            rms: 0.011,
+            wake_score: 0.611,
+            ..Default::default()
+        };
+        let mut result = TranscribeResponse {
+            avg_logprob: -0.406,
+            compression_ratio: 0.77,
+            ..Default::default()
+        };
+        assert!(recovery_evidence(&clip, &result, 20_999));
+        for now in [10_999, 21_000, u64::MAX] {
+            assert!(!recovery_evidence(&clip, &result, now));
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut corrupted = result.clone();
+            corrupted.avg_logprob = bad;
+            assert!(!recovery_evidence(&clip, &corrupted, 11_100));
+            clip.rms = bad;
+            assert!(!recovery_evidence(&clip, &result, 11_100));
+            clip.rms = 0.011;
+        }
+        for (prob, lp, ratio) in [
+            (0.0, -1.36, 0.77),
+            (0.11, -0.40, 1.0),
+            (0.0, -0.50, 2.01),
+            (0.0, 0.0, 0.0),
+        ] {
+            result.no_speech_prob = prob;
+            result.avg_logprob = lp;
+            result.compression_ratio = ratio;
+            assert!(!recovery_evidence(&clip, &result, 11_100));
+        }
+        result.no_speech_prob = 0.10;
+        result.avg_logprob = -0.60;
+        result.compression_ratio = 2.0;
+        assert!(recovery_evidence(&clip, &result, 11_100));
+        clip.captured_at_unix_ms = 0;
+        assert!(!recovery_evidence(&clip, &result, 1));
+    }
 
     #[test]
     fn drops_low_confidence_uncorroborated_llm_hallucinations_only() {
