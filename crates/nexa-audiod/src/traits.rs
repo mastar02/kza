@@ -22,6 +22,9 @@ pub enum AudioError {
     /// A transient device error. Only opening an output before any PCM is safe to repeat.
     #[error("temporary audio adapter failure: {0}")]
     TransientAdapter(String),
+    /// ALSA EPROTO. Only a repeated open error can request a separate USB health check.
+    #[error("USB audio protocol failure: {0}")]
+    UsbProtocol(String),
 }
 
 impl AudioError {
@@ -45,6 +48,11 @@ pub struct CaptureCounters {
 pub trait DspProbe: Send + Sync {
     /// Poll auto-select beam azimuth in radians (best effort).
     async fn read_azimuth(&self) -> Option<f32>;
+
+    /// True only on corroborated control I/O errors, never on missing telemetry.
+    async fn control_stalled(&self) -> bool {
+        false
+    }
 }
 
 /// One room's mono f32 capture source at 16 kHz.
@@ -76,6 +84,11 @@ pub trait CaptureSource: Send {
     /// Issue a hardware reboot on supported capture devices (e.g. XVF3800 USB).
     fn reboot(&mut self) -> impl Future<Output = Result<(), AudioError>> + Send {
         async { Ok(()) }
+    }
+
+    /// Revalidate and reset a stalled control endpoint after all capture I/O has stopped.
+    fn reset_stalled_usb(&mut self) -> impl Future<Output = Result<bool, AudioError>> + Send {
+        async { Ok(false) }
     }
 
     /// Optional independent handle for out-of-band DSP telemetry (e.g. XVF3800 DoA).

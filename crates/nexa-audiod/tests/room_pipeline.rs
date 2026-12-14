@@ -1195,6 +1195,7 @@ async fn dsp_probe_runs_only_with_ambient_demand_and_pauses_during_active_wake_c
 }
 
 struct NoAudioFailSource {
+    reject_firmware: bool,
     events: Arc<Mutex<Vec<&'static str>>>,
 }
 
@@ -1223,8 +1224,84 @@ impl CaptureSource for NoAudioFailSource {
 
     async fn reboot(&mut self) -> Result<(), AudioError> {
         self.events.lock().unwrap().push("reboot");
+        if self.reject_firmware {
+            return Err(AudioError::Unavailable);
+        }
         Ok(())
     }
+
+    async fn reset_stalled_usb(&mut self) -> Result<bool, AudioError> {
+        self.events.lock().unwrap().push("reset");
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn failed_firmware_reboot_can_request_one_device_check_after_three_silent_failures() {
+    let (capture, _) = services();
+    let service = Arc::new(
+        AudioService::new(
+            capture,
+            Ma1260::new(Ma1260Connection::Simulation),
+            Simulation,
+            [nexa_proto::v1::ZoneState {
+                room_id: "living".into(),
+                zone_id: "zone_living".into(),
+                ma1260_zone: 1,
+                ..Default::default()
+            }],
+        )
+        .unwrap(),
+    );
+    let (stop, shutdown) = watch::channel(false);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let worker = tokio::spawn(
+        RoomPipeline::new(
+            &room("living"),
+            NoAudioFailSource {
+                reject_firmware: true,
+                events: events.clone(),
+            },
+            Detector,
+            Detector,
+            0.4,
+        )
+        .run(
+            service.clone(),
+            Arc::new(SharedShadow::new(SilentShadowStub)),
+            shutdown,
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| **e == "reboot")
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.send_replace(true);
+    worker.await.unwrap().unwrap();
+    let log = events.lock().unwrap().clone();
+    assert_eq!(
+        &log[..8],
+        [
+            "start", "stop", "start", "stop", "start", "stop", "reboot", "reset"
+        ]
+    );
+    assert_eq!(log.iter().filter(|e| **e == "reset").count(), 1);
+    let health = service
+        .get_health(Request::new(Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(health.detail.contains("watchdog_reboots=1"));
 }
 
 #[tokio::test]
@@ -1237,6 +1314,7 @@ async fn watchdog_stops_before_reboot_and_reboots_after_consecutive_no_audio_fai
             RoomPipeline::new(
                 &room("living"),
                 NoAudioFailSource {
+                    reject_firmware: false,
                     events: Arc::clone(&events),
                 },
                 Detector,

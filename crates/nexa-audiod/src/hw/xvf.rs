@@ -156,6 +156,42 @@ mod native {
             Err(AudioError::Unavailable)
         }
 
+        fn control_io_error(handle: &DeviceHandle<rusb::GlobalContext>) -> bool {
+            // Read PP_AGCMAXGAIN. Busy replies, USB timeouts, permission errors and
+            // a missing device do not establish a broken control channel.
+            let setup = ControlSetup::read(17, 11);
+            matches!(
+                handle.read_control(
+                    setup.request_type,
+                    setup.request,
+                    setup.value,
+                    setup.index,
+                    &mut [0; 5],
+                    TIMEOUT,
+                ),
+                Err(rusb::Error::Io)
+            )
+        }
+
+        fn repeated_control_error(handle: &DeviceHandle<rusb::GlobalContext>) -> bool {
+            if !Self::control_io_error(handle) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            Self::control_io_error(handle)
+        }
+
+        /// Called only after the capture worker joined. The same verified USB handle
+        /// serves the final probe and the device reset. Never reset the parent hub.
+        pub(crate) fn reset_if_stalled(&self) -> Result<bool, AudioError> {
+            let handle = self.open()?;
+            if !Self::repeated_control_error(&handle) {
+                return Ok(false);
+            }
+            handle.reset().map_err(usb_error)?;
+            Ok(true)
+        }
+
         pub(crate) fn apply(&self, tuning: &nexa_config::XvfTuning) -> Result<(), AudioError> {
             if !(1.0..=1000.0).contains(&tuning.pp_agc_max_gain)
                 || tuning.pp_attns_mode > 1
@@ -221,6 +257,22 @@ mod native {
 
     #[tonic::async_trait]
     impl DspProbe for XvfUsb {
+        async fn control_stalled(&self) -> bool {
+            let device = self.clone();
+            tokio::task::spawn_blocking(move || {
+                device
+                    .open()
+                    .map(|handle| Self::repeated_control_error(&handle))
+            })
+            .await
+            .map_err(|error| AudioError::Adapter(error.to_string()))
+            .and_then(std::convert::identity)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not verify XVF control failure; skipping reset");
+                false
+            })
+        }
+
         async fn read_azimuth(&self) -> Option<f32> {
             let device = self.clone();
             tokio::task::spawn_blocking(move || device.read_azimuth_blocking())

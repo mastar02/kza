@@ -49,6 +49,7 @@ impl AmpTransport for FakeAmp {
 struct OutputEvents {
     opens: usize,
     transient_opens: usize,
+    usb_faults: usize,
     samples: Vec<f32>,
     finished: usize,
     cancelled: usize,
@@ -90,12 +91,19 @@ impl PlaybackOutput for FakeOutput {
     type Session = FakeSession;
 
     async fn open(&self, spec: &PlaybackSpec) -> Result<Self::Session, AudioError> {
-        assert_eq!(spec.zone_id, "living-speakers");
+        assert!(matches!(
+            spec.zone_id.as_str(),
+            "living-speakers" | "zone_living"
+        ));
         assert_eq!(spec.sample_rate, 24_000);
         {
             let mut events = self.events.lock().unwrap();
             events.opens += 1;
             self.opening.notify_one();
+            if events.usb_faults > 0 {
+                events.usb_faults -= 1;
+                return Err(AudioError::UsbProtocol("injected EPROTO".into()));
+            }
             if events.transient_opens > 0 {
                 events.transient_opens -= 1;
                 return Err(AudioError::TransientAdapter(
@@ -147,6 +155,10 @@ struct Harness {
 
 impl Harness {
     async fn start(control: CaptureControl) -> Self {
+        Self::with_zone(control, "living-speakers").await
+    }
+
+    async fn with_zone(control: CaptureControl, zone: &str) -> Self {
         // Keep the path short on macOS, where sun_path is limited to 104 bytes.
         let temp = tempfile::Builder::new()
             .prefix("nexa-")
@@ -163,7 +175,7 @@ impl Harness {
                 amp.clone(),
                 output.clone(),
                 [ZoneState {
-                    zone_id: "living-speakers".into(),
+                    zone_id: zone.into(),
                     room_id: "living".into(),
                     ma1260_zone: 2,
                     ..ZoneState::default()
@@ -889,5 +901,144 @@ async fn cancellation_during_open_backoff_does_not_reopen_or_degrade_the_device(
     assert_eq!((mic.playback_failures, mic.playback_open_retries), (0, 0));
     assert!(!mic.playback_degraded);
     assert_eq!(h.output.events.lock().unwrap().opens, 1);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn repeated_protocol_errors_recover_only_after_quiet_and_control_failure_over_uds() {
+    use nexa_audiod::dsp::FRAME_SAMPLES;
+    use nexa_audiod::hw::simulation::Simulation;
+    use nexa_audiod::ring::CaptureProducer;
+    use nexa_audiod::runtime::{RoomPipeline, SharedShadow};
+    use nexa_audiod::traits::{CaptureCounters, CaptureSource, DspProbe};
+    use nexa_config::{RoomDefinition, XvfTuning};
+
+    struct Fault;
+    #[tonic::async_trait]
+    impl DspProbe for Fault {
+        async fn read_azimuth(&self) -> Option<f32> {
+            None
+        }
+        async fn control_stalled(&self) -> bool {
+            true
+        }
+    }
+
+    struct Source(Arc<Mutex<Vec<&'static str>>>);
+    impl CaptureSource for Source {
+        async fn start(&mut self) -> Result<(), AudioError> {
+            self.0.lock().unwrap().push("start");
+            Ok(())
+        }
+
+        async fn run(
+            &mut self,
+            mut producer: CaptureProducer,
+            _: Arc<CaptureCounters>,
+        ) -> Result<(), AudioError> {
+            loop {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                if producer.push(&[0.001; FRAME_SAMPLES]).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+
+        async fn stop(&mut self) -> Result<(), AudioError> {
+            self.0.lock().unwrap().push("stop");
+            Ok(())
+        }
+
+        fn supports_dead_isoch_watchdog(&self) -> bool {
+            true
+        }
+        fn dsp_probe(&self) -> Option<Arc<dyn DspProbe>> {
+            Some(Arc::new(Fault))
+        }
+        async fn reset_stalled_usb(&mut self) -> Result<bool, AudioError> {
+            self.0.lock().unwrap().push("reset");
+            Ok(true)
+        }
+    }
+
+    let mut h = Harness::with_zone(running_capture(), "zone_living").await;
+    let mut part = chunk("speaker", true);
+    part.zone_id = "zone_living".into();
+    h.output.events.lock().unwrap().usb_faults = 2;
+    let error = h
+        .client
+        .play_audio_stream(tokio_stream::iter([part.clone()]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    let room = RoomDefinition {
+        room_id: "living".into(),
+        name: "living".into(),
+        mic_usb_port: None,
+        mic_serial: None,
+        mic_channel: 0,
+        ma1260_zone: 2,
+        default_light: None,
+        default_climate: None,
+        xvf_tuning: XvfTuning {
+            pp_agc_max_gain: 16.0,
+            pp_attns_mode: 1,
+            pp_attns_slope: 1.0,
+            pp_min_nn: 0.4,
+        },
+    };
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(
+        RoomPipeline::new(&room, Source(calls.clone()), Simulation, Simulation, 0.4).run(
+            h.service.clone(),
+            Arc::new(SharedShadow::new(Simulation)),
+            shutdown,
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*calls.lock().unwrap(), ["start"]);
+    // Move the test clock in sub-frame-deadline steps with live capture in between.
+    for _ in 0..32 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
+    timeout(TIMEOUT, async {
+        while calls.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["start", "stop", "reset", "start"]);
+    assert_eq!(h.output.events.lock().unwrap().opens, 2);
+    assert!(h.output.events.lock().unwrap().samples.is_empty());
+    let before = h
+        .client
+        .get_microphones(Empty {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(before.microphones[0].playback_degraded);
+    // Only a new TTS request may play samples or clear the alert.
+    let receipt = h
+        .client
+        .play_audio_stream(tokio_stream::iter([part]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(receipt.completed);
+    assert_eq!(h.output.events.lock().unwrap().samples, [-0.25, 0.5]);
+    let after = h
+        .client
+        .get_microphones(Empty {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!after.microphones[0].playback_degraded);
+    stop.send_replace(true);
+    timeout(TIMEOUT, worker).await.unwrap().unwrap().unwrap();
     h.shutdown().await;
 }

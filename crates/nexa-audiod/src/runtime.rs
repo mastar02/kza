@@ -102,6 +102,14 @@ impl RebootRateLimiter {
         }
     }
 
+    fn available(&self, now: Instant) -> bool {
+        self.history.len() < self.limit
+            || self
+                .history
+                .front()
+                .is_some_and(|at| now.saturating_duration_since(*at) >= self.window)
+    }
+
     /// Attempt to reserve one reboot slot at `now`.
     pub fn try_acquire(&mut self, now: Instant) -> bool {
         while self
@@ -133,10 +141,11 @@ fn load_azimuth(slot: &AtomicU32) -> Option<f32> {
     value.is_finite().then_some(value)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum ProcessExit {
     Stopped,
     DeadIsochronous,
+    StalledOutput(tokio::sync::OwnedRwLockWriteGuard<()>),
 }
 
 pub fn zone_id(room_id: &str) -> String {
@@ -410,8 +419,10 @@ where
         let mut reboot_limiter =
             RebootRateLimiter::new(MAX_WATCHDOG_REBOOTS_PER_HOUR, WATCHDOG_WINDOW);
         let mut consecutive_no_audio_failures = 0_u32;
+        let mut output_guard = None;
         loop {
             if gate.epoch().is_none() {
+                drop(output_guard.take());
                 self.processor.room.state = MicCaptureState::Muted as i32;
                 self.processor.room.last_rms = 0.0;
                 update_microphone(&service, &self.processor.room);
@@ -482,11 +493,16 @@ where
             }
             .await;
 
+            // A new playback may now use the re-resolved, retuned device.
+            drop(output_guard.take());
             let (capture_result, processing_result) = if start_result.is_ok()
                 && started_ok
                 && gate.epoch() == Some(epoch)
             {
                 let dsp_probe = self.source.dsp_probe();
+                let output_monitor = check_dead_isoch
+                    .then(|| service.output_monitor(&zone_id(&room_id), dsp_probe.clone()))
+                    .flatten();
                 let dsp_poller = poll_dsp(
                     dsp_probe,
                     service.ambient_demand(),
@@ -517,6 +533,8 @@ where
                         Arc::clone(&capture_busy),
                         Arc::clone(&latest_azimuth),
                         check_dead_isoch,
+                        output_monitor,
+                        &reboot_limiter,
                     )
                     .await;
                     close_room.send_replace(true);
@@ -562,7 +580,12 @@ where
                 tracing::warn!(%room_id, operation = "capture", error = %error.cause(), "room audio failed");
             }
             let dead_isoch = match processing_result {
-                Ok(exit) => exit == ProcessExit::DeadIsochronous,
+                Ok(ProcessExit::DeadIsochronous) => true,
+                Ok(ProcessExit::Stopped) => false,
+                Ok(ProcessExit::StalledOutput(guard)) => {
+                    output_guard = Some(guard);
+                    false
+                }
                 Err(error) => {
                     session_had_error = true;
                     tracing::warn!(%room_id, operation = "processing", error = %error.cause(), "room audio failed");
@@ -578,11 +601,14 @@ where
             }
 
             if gate.epoch() == Some(epoch) {
-                if check_dead_isoch {
+                if output_guard.is_none() && check_dead_isoch {
                     let no_audio_reboot =
                         consecutive_no_audio_failures >= REBOOT_AFTER_NO_AUDIO_FAILURES;
                     if dead_isoch || no_audio_reboot {
-                        if reboot_limiter.try_acquire(Instant::now()) {
+                        let slot = service.firmware_slot(&zone_id(&room_id));
+                        if slot.is_err() {
+                            tracing::info!(%room_id, "XVF3800 firmware reboot deferred during playback");
+                        } else if reboot_limiter.try_acquire(Instant::now()) {
                             let reason = if dead_isoch {
                                 "dead_isoch_zeros"
                             } else {
@@ -594,12 +620,20 @@ where
                                 consecutive_no_audio_failures,
                                 "XVF3800 watchdog issuing hardware reboot"
                             );
-                            if let Err(error) = self.source.reboot().await {
+                            let reboot = self.source.reboot().await;
+                            drop(slot);
+                            if let Err(error) = reboot {
                                 tracing::warn!(
                                     %room_id,
                                     error = %error.cause(),
                                     "XVF3800 watchdog reboot failed"
                                 );
+                                if no_audio_reboot
+                                    && gate.epoch() == Some(epoch)
+                                    && reboot_limiter.available(Instant::now())
+                                {
+                                    output_guard = service.after_failed_reboot(&zone_id(&room_id));
+                                }
                             } else {
                                 service.record_watchdog_reboot();
                             }
@@ -613,6 +647,26 @@ where
                         if no_audio_reboot {
                             consecutive_no_audio_failures = 0;
                         }
+                    }
+                }
+                if output_guard.is_some() && gate.epoch() == Some(epoch) {
+                    // No live PCM handle remains. Output repair shares the room's
+                    // hardware budget and additionally permits just one attempt/hour.
+                    if reboot_limiter.try_acquire(Instant::now()) {
+                        match self.source.reset_stalled_usb().await {
+                            Ok(true) => {
+                                service.record_watchdog_reboot();
+                                tracing::warn!(%room_id, "XVF3800 watchdog reset stalled USB device");
+                            }
+                            Ok(false) => {
+                                tracing::info!(%room_id, "XVF3800 control failure not confirmed; reset skipped")
+                            }
+                            Err(error) => {
+                                tracing::warn!(%room_id, error = %error.cause(), "XVF3800 USB recovery failed")
+                            }
+                        }
+                    } else {
+                        tracing::warn!(%room_id, "XVF3800 USB recovery rate limit reached");
                     }
                 }
                 self.processor.room.state = MicCaptureState::Recovering as i32;
@@ -874,6 +928,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     capture_busy: Arc<AtomicBool>,
     latest_azimuth: Arc<AtomicU32>,
     check_dead_isoch: bool,
+    mut output_monitor: Option<crate::output_watchdog::OutputMonitor>,
+    reboot_limiter: &RebootRateLimiter,
 ) -> Result<ProcessExit, AudioError> {
     let RoomProcessor {
         had_signal,
@@ -1010,6 +1066,18 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         .map_err(|error| unavailable("join room inference worker", error))??;
         let now = Instant::now();
+        let quiet = !capture_busy.load(Ordering::Acquire)
+            && non_wake.is_none()
+            && speech < PREROLL_VAD_THRESHOLD
+            && score < *wake_threshold;
+        if reboot_limiter.available(now)
+            && let Some(guard) = output_monitor
+                .as_mut()
+                .and_then(|monitor| monitor.observe(quiet, tokio::time::Instant::now()))
+        {
+            tracing::warn!(room_id = %room.room_id, "XVF3800 playback and control both failed; retiring capture");
+            return Ok(ProcessExit::StalledOutput(guard));
+        }
         if let Some((mut endpoint, mut recording, claim)) = current.take() {
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());

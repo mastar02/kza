@@ -10,6 +10,7 @@ pub mod endpoint;
 pub mod grpc;
 pub mod hw;
 pub mod ma1260;
+mod output_watchdog;
 pub mod ring;
 pub mod runtime;
 pub mod socket;

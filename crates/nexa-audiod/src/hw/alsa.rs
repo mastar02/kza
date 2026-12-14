@@ -202,6 +202,31 @@ impl CaptureSource for AlsaCapture {
         XvfUsb::new(port).reboot().await
     }
 
+    async fn reset_stalled_usb(&mut self) -> Result<bool, AudioError> {
+        if self.worker.is_some() {
+            return Err(AudioError::Rejected);
+        }
+        let expected = self
+            .port
+            .clone()
+            .or_else(|| self.room.mic_usb_port.clone())
+            .ok_or(AudioError::Unavailable)?;
+        let room = self.room.clone();
+        tokio::task::spawn_blocking(move || {
+            let (port, _) = sysfs::resolve(
+                Path::new(SYSFS),
+                room.mic_usb_port.as_deref(),
+                room.mic_serial.as_deref(),
+            )?;
+            if port != expected {
+                return Err(AudioError::Rejected);
+            }
+            XvfUsb::new(port).reset_if_stalled()
+        })
+        .await
+        .map_err(|error| channel_error("join XVF output recovery", error))?
+    }
+
     fn dsp_probe(&self) -> Option<Arc<dyn DspProbe>> {
         self.port
             .clone()
@@ -554,7 +579,9 @@ fn again(error: alsa::Error) -> bool {
 
 fn alsa_error(error: alsa::Error) -> AudioError {
     use rustix::io::Errno;
-    if [Errno::PROTO, Errno::BUSY, Errno::AGAIN, Errno::INTR]
+    if error.errno() == Errno::PROTO.raw_os_error() {
+        AudioError::UsbProtocol(error.to_string())
+    } else if [Errno::BUSY, Errno::AGAIN, Errno::INTR]
         .iter()
         .any(|code| code.raw_os_error() == error.errno())
     {
@@ -571,7 +598,9 @@ mod tests {
 
     #[test]
     fn alsa_classifies_transient_open_errors_by_errno() {
-        for code in [Errno::PROTO, Errno::BUSY, Errno::AGAIN, Errno::INTR] {
+        let protocol = alsa::Error::new("snd_pcm_hw_params", Errno::PROTO.raw_os_error());
+        assert!(matches!(alsa_error(protocol), AudioError::UsbProtocol(_)));
+        for code in [Errno::BUSY, Errno::AGAIN, Errno::INTR] {
             let native = alsa::Error::new("snd_pcm_hw_params", code.raw_os_error());
             assert!(matches!(
                 alsa_error(native),

@@ -37,6 +37,35 @@ diagnóstico del panel lleva 12 s sin actualizarse, volver a consultar la fuente
 La sonda estima tramas/s con tiempo monótono. En versiones antiguas calcula la
 edad desde el último dato de cada sala, aun si todas se detienen juntas.
 
+## Si el micrófono recibe y el parlante falla por USB
+
+El XVF3800 puede entregar tramas mientras su canal de control rechaza la
+preparación de la salida. Comparar el puerto de la sala en el panel con el que
+informa el kernel en `usb_set_interface failed (-71)`. Una prueba de apertura y
+preparación de ALSA sin enviar muestras no acredita que haya sonido audible.
+
+- Si ambas aperturas de una reproducción devuelven `EPROTO`, audiod espera al
+  menos 30 s y cinco segundos de quietud antes de consultar el canal de control.
+  La evidencia caduca a los cinco minutos. Una apertura posterior exitosa la
+  invalida. El intento nuevo nunca repite la orden ni reproduce el audio anterior.
+- Dos errores de E/S al leer la ganancia permiten retirar la captura de esa sala.
+  Una activación, voz o seguimiento durante el sondeo invalida el resultado.
+  Tras cerrar el PCM se comprueban el puerto, el modelo y otras dos lecturas.
+  Solo un fallo de E/S persistente permite restablecer ese dispositivo. Un
+  dispositivo ocupado, un permiso insuficiente o una espera agotada no bastan.
+- Si la captura tampoco arranca, tres fallos consecutivos sin señal disparan
+  primero la recuperación habitual del firmware. Si falla y el canal de
+  control sigue con errores de E/S se permite la misma comprobación USB.
+- El restablecimiento USB tiene un límite de un intento por sala y hora y
+  comparte el máximo de cuatro intentos de recuperación por hora del proceso.
+  Una reproducción activa lo impide. Al reabrir se reaplica la configuración
+  de la sala. El contador `watchdog_reboots` incluye los restablecimientos.
+  La alerta del parlante requiere una reproducción completa para despejarse.
+
+Si persiste, revisar el cable y el puerto de la sala según el
+[diagnóstico del XVF3800](2026-07-25-diagnostico-mic-mudo-isocronos.md).
+No reiniciar el concentrador compartido, que también conecta otros equipos.
+
 ## Leer la actividad de voz
 
 - `detected` cuenta activaciones acústicas. `no_speech` e `incomplete`
@@ -73,6 +102,10 @@ en reportes de diagnóstico.
 | 401 | Se bloquea el uso de la credencial rechazada. Si una lectura completa posterior vuelve a rechazarla, `credentials_paused` suspende los intentos de ese cliente. Revisar la credencial en su ámbito y coordinar una recarga autorizada. |
 | Error transitorio o datos vencidos | El panel muestra el último estado mientras sea válido. Al vencer la observación pausa los controles. Para consultas por voz se exige una observación vigente de la entidad autorizada. |
 
+Para saber si el servicio está activo, usar `systemctl is-active ha-core.service`
+en su servidor. Para comprobar la integración, buscar una lectura completa
+nueva de Nexa. Una consulta anónima a `/api/` por loopback puede contar como
+fallo de autenticación y bloquear a todos los clientes de esa dirección.
 No sondear la API con credenciales improvisadas ni ejecutar bucles de prueba.
 Correlacionar horario, dirección de origen y cliente en los registros autorizados.
 Una dirección local puede ser compartida por varios procesos. Un nombre de
@@ -94,6 +127,9 @@ no vuelve a emitir la orden.
 | Incompleta | Abrir **Resultado por dispositivo**. Los pasos restantes se omiten tras el primer fallo. Comprobar qué cambió antes de actuar. |
 | Falló | Revisar el motivo para distinguir una orden que nunca salió de un rechazo de HA. |
 | Sin confirmar o recibo ausente | Consultar por el mismo identificador y revisar el estado real. Un recibo ausente no prueba que la orden haya fallado. |
+
+Si el dispositivo ya estaba en el estado pedido, una observación nueva puede
+confirmar que sigue así. El recibo no atribuye la causa de un cambio a Nexa.
 
 Si se pierde la respuesta al envío, Casa consulta por identificador y realiza
 hasta tres consultas automáticas adicionales. Las consultas no repiten la

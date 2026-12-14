@@ -27,6 +27,7 @@ use crate::capture_seal::{
 };
 use crate::dsp::{frame_duration, frame_rms};
 use crate::ma1260::{Command, CommandFrame, LAST_ZONE, percent_to_step, step_to_percent};
+use crate::output_watchdog::{OutputMonitor, OutputWatchdog};
 use crate::traits::{
     AmpTransport, AudioError, CaptureCounters, PlaybackOutput, PlaybackSession, PlaybackSpec,
 };
@@ -61,6 +62,7 @@ struct Zone {
     amp_zone: u8,
     volume: AsyncMutex<ZoneState>,
     output: Mutex<OutputHealth>,
+    watchdog: Arc<OutputWatchdog>,
 }
 
 #[derive(Debug, Default)]
@@ -289,6 +291,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                     amp_zone,
                     volume: AsyncMutex::new(zone),
                     output: Mutex::default(),
+                    watchdog: Arc::default(),
                 },
             );
         }
@@ -348,6 +351,36 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
 
     pub(crate) fn record_watchdog_reboot(&self) {
         self.diagnostics.watchdog_reboots.fetch_add(1, Relaxed);
+    }
+
+    // A capture-only room has no playback path to lock.
+    pub(crate) fn firmware_slot(
+        &self,
+        zone: &str,
+    ) -> Result<Option<tokio::sync::OwnedRwLockWriteGuard<()>>, tokio::sync::TryLockError> {
+        self.zones
+            .get(zone)
+            .map(|zone| zone.watchdog.firmware_slot())
+            .transpose()
+    }
+
+    pub(crate) fn after_failed_reboot(
+        &self,
+        zone: &str,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.zones
+            .get(zone)?
+            .watchdog
+            .after_failed_reboot(tokio::time::Instant::now())
+    }
+
+    pub(crate) fn output_monitor(
+        &self,
+        zone: &str,
+        probe: Option<Arc<dyn crate::traits::DspProbe>>,
+    ) -> Option<OutputMonitor> {
+        let zone = self.zones.get(zone)?;
+        Some(OutputMonitor::new(Arc::clone(&zone.watchdog), probe?))
     }
 
     pub(crate) fn record_wake(&self, room_id: &str, event: WakeEvent) {
@@ -640,10 +673,17 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         mut chunks: impl Stream<Item = Result<PlayAudioChunk, Status>> + Unpin + Send,
         trace: &mut PlaybackTrace<'_>,
     ) -> Result<(), Status> {
+        // Reserve the cancellation token before waiting for a concurrent device reset.
+        let zone = self.zone(&spec.zone_id)?;
+        let _access = tokio::time::timeout(Duration::from_secs(3), zone.watchdog.playback())
+            .await
+            .map_err(|_| Status::unavailable("audio zone is recovering"))?;
         // Only retry the open. Repeating write or drain could play the same words twice.
         // The caller's stop branch can cancel the delay and the second open.
-        let mut session = match self.output.open(spec).await {
-            Err(AudioError::TransientAdapter(error)) => {
+        let mut first_protocol_error = false;
+        let opened = match self.output.open(spec).await {
+            Err(error @ (AudioError::TransientAdapter(_) | AudioError::UsbProtocol(_))) => {
+                first_protocol_error = matches!(error, AudioError::UsbProtocol(_));
                 tracing::warn!(zone_id = %spec.zone_id, playback_id = %trace.id, %error,
                     retry_ms = PLAYBACK_OPEN_RETRY.as_millis(), "retrying playback open before first sample");
                 tokio::time::sleep(PLAYBACK_OPEN_RETRY).await;
@@ -654,7 +694,12 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                 self.output.open(spec).await
             }
             result => result,
-        }.map_err(|error| trace.adapter_error("open", error))?;
+        };
+        zone.watchdog.opened(
+            first_protocol_error && matches!(opened, Err(AudioError::UsbProtocol(_))),
+            tokio::time::Instant::now(),
+        );
+        let mut session = opened.map_err(|error| trace.adapter_error("open", error))?;
         trace.card = session.card().to_owned();
         tracing::info!(
             zone_id = %spec.zone_id, playback_id = %trace.id, card = %trace.card,
@@ -1071,7 +1116,7 @@ fn audio_status(error: AudioError) -> Status {
     match error {
         AudioError::Rejected => Status::failed_precondition(error.to_string()),
         AudioError::Unavailable | AudioError::Io(_) => Status::unavailable(error.to_string()),
-        AudioError::Adapter(_) | AudioError::TransientAdapter(_) => {
+        AudioError::Adapter(_) | AudioError::TransientAdapter(_) | AudioError::UsbProtocol(_) => {
             Status::unavailable("audio adapter unavailable")
         }
     }
