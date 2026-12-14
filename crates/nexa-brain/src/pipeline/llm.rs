@@ -5,7 +5,7 @@ use std::{
 
 use nexa_ha::EffectIntent;
 use nexa_llm::{CancellationToken, ChatTurn, LlmError};
-use nexa_nlu::grammar::InferredActionLimit;
+use nexa_nlu::{grammar::InferredActionLimit, normalize::words};
 use nexa_proto::v1::{self, LiveEventKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -79,6 +79,29 @@ pub(crate) fn strip_json_fences(raw: &str) -> &str {
         }
     }
     trimmed
+}
+
+const REPHRASE: &str = "No entendí la pregunta. ¿Podés decirla de otra forma?";
+
+fn without_name(text: &str) -> &str {
+    text.strip_prefix("nexa ")
+        .or_else(|| text.strip_prefix("next up "))
+        .unwrap_or(text)
+}
+
+/// Compare whole utterances. A repeated subject in a useful answer is fine,
+/// as are short greetings without a wake name. Never feed a verbatim question
+/// (possibly with the wake name reinserted) back to speech and chat history.
+fn answer<'a>(request: &str, reply: &'a str) -> &'a str {
+    let spoken = words(reply);
+    let body = without_name(&spoken);
+    if (body != spoken || body.split_whitespace().nth(2).is_some())
+        && body == without_name(&words(request))
+    {
+        REPHRASE
+    } else {
+        reply
+    }
 }
 
 fn parse_llm_home_decision(raw: &str) -> Option<LlmHomeDecision> {
@@ -360,7 +383,7 @@ impl Brain {
             let fallback = raw.trim();
             let looks_like_broken_json = fallback.starts_with('{') || fallback.starts_with("```");
             let reply: Option<String> = (!fallback.is_empty() && !looks_like_broken_json)
-                .then(|| fallback.chars().take(320).collect());
+                .then(|| answer(text, fallback).chars().take(320).collect());
             if let Some(text) = &reply {
                 self.events
                     .update_turn(conversation, json!({"reply": text}));
@@ -537,8 +560,10 @@ impl Brain {
         );
         let reply = decision
             .reply
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| answer(text, value).to_owned());
         if let Some(text) = &reply {
             self.events
                 .update_turn(conversation, json!({"reply": text}));
@@ -607,6 +632,8 @@ impl Brain {
             let mut started = false;
             let mut length = 0usize;
             let mut reply_buf = String::new();
+            let request_words = words(text);
+            let request = without_name(&request_words);
             let mut emit = |chunk: &str,
                             segment: &mut String,
                             reply_buf: &mut String,
@@ -628,6 +655,15 @@ impl Brain {
                         || segment.len() >= 256 && character.is_whitespace()
                         || segment.len() >= 1024
                     {
+                        // Keep only a possible leading echo until completion.
+                        // Unrelated sentences still stream immediately. Preserve
+                        // the existing hard byte limit even for a long prefix.
+                        if !*started
+                            && segment.len() < 1024
+                            && request.starts_with(without_name(&words(segment)))
+                        {
+                            continue;
+                        }
                         let value = std::mem::take(segment);
                         if tx.try_send(value).is_err() {
                             *truncated = true;
@@ -687,6 +723,12 @@ impl Brain {
                     .await;
             }
             if !segment.trim().is_empty() && !truncated {
+                if !started && answer(text, &segment) != segment {
+                    segment = REPHRASE.into();
+                    reply_buf.clone_from(&segment);
+                    self.events
+                        .update_turn(conversation, json!({"reply": REPHRASE}));
+                }
                 tx.send(segment)
                     .await
                     .map_err(|_| Status::cancelled("speech stopped"))?;
@@ -779,6 +821,27 @@ impl Brain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_echo_is_replaced() {
+        let question = "Nexa, ¿qué comen los peces?";
+        for response in [
+            "Nexa que comen los peces",
+            "«Qué comen los peces»",
+            "NEXT UP: qué comen los peces?",
+        ] {
+            assert_eq!(answer(question, response), REPHRASE);
+        }
+        for reply in [
+            "Los peces comen algas.",
+            "¿Qué comen los peces? Depende.",
+            "Peces.",
+        ] {
+            assert_eq!(answer(question, reply), reply);
+        }
+        assert_eq!(answer("Nexa, buenos días", "Buenos días."), "Buenos días.");
+        assert_eq!(answer("Nexa, hola", "Nexa, hola."), REPHRASE);
+    }
 
     #[test]
     fn parses_plain_and_fenced_llm_home_decisions() {

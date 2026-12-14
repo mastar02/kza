@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     error::Error,
     path::Path,
     sync::{
@@ -498,6 +498,7 @@ pub struct Harness {
     pub cancelled: mpsc::UnboundedReceiver<CancelPlaybackRequest>,
     pub modes: mpsc::UnboundedReceiver<SttMode>,
     pub queries: mpsc::UnboundedReceiver<QueryMemoryRequest>,
+    acoustic_parents: Mutex<HashMap<String, String>>,
     pub observations: mpsc::UnboundedReceiver<(RecordVoiceObservationRequest, ActorContext)>,
     capture: mpsc::Sender<std::result::Result<AudioUtterance, Status>>,
     hang_next_subscription: Arc<AtomicBool>,
@@ -651,6 +652,7 @@ impl Harness {
             modes,
             queries,
             observations,
+            acoustic_parents: Mutex::new(HashMap::new()),
             capture,
             hang_next_subscription,
             shutdown,
@@ -719,6 +721,20 @@ impl Harness {
         clip.sample_rate = 16000;
         clip.rms = 0.3;
         clip.captured_at_unix_ms = u64::try_from(self.clock.now())?;
+        // Simulate the audio service, which does not know the STT verdict.
+        if matches!(
+            clip.kind(),
+            UtteranceKind::Command | UtteranceKind::FollowUp
+        ) {
+            let mut parents = self.acoustic_parents.lock().await;
+            let previous = parents.remove(&clip.room_id);
+            if clip.follow_up_of.is_empty() {
+                clip.follow_up_of = previous.unwrap_or_default();
+            }
+            if clip.kind() == UtteranceKind::Command {
+                parents.insert(clip.room_id.clone(), clip.utterance_id.clone());
+            }
+        }
         if clip.kind() == UtteranceKind::Command {
             clip.audio_start_bound_unix_ms = clip.captured_at_unix_ms.saturating_sub(2_001);
         }

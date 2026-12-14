@@ -324,7 +324,22 @@ async fn streaming_barge_in_and_irreversible_cloud_withdrawal() -> Result {
     assert!(conversations.payload_json.contains("stream"));
     let health = h.client.get_health(v1::Empty {}).await?.into_inner();
     assert!(health.detail.contains("unverified_wake=1"));
-    h.utterance("barge", "Qué hora es", Kind::FollowUp).await?;
+    // A continuation of a rejected detection cannot steal the still
+    // speaking turn. A fresh, verified wake can interrupt immediately.
+    h.utterance("stale", "Qué hora es", Kind::FollowUp).await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let view = h.client.get_health(v1::Empty {}).await?.into_inner();
+            if view.detail.contains("expired_followups=1") {
+                return Ok::<(), tonic::Status>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    assert!(h.cancelled.try_recv().is_err());
+    h.utterance("barge", "Nexa, qué hora es", Kind::Command)
+        .await?;
     let cancelled = receive(&mut h.cancelled).await?;
     assert_eq!(cancelled.barge_in_token, first.barge_in_token);
     tokio::time::timeout(Duration::from_secs(5), closed).await??;
@@ -821,6 +836,123 @@ async fn suggested_living_actions(
     )
     .await?;
     Ok((h, ha, llm))
+}
+
+#[tokio::test]
+async fn a_local_echo_is_not_an_answer_or_a_new_wake() -> Result {
+    let (mut h, ha, llm) = suggested_living_actions(&[]).await?;
+    for (id, words, response, expected) in [
+        (
+            "json-echo",
+            "contame algo sobre trenes",
+            json!({
+                "action": null, "confidence": 0.0, "reply": "¿Nexa, contáme algo sobre trenes?"
+            })
+            .to_string(),
+            "No entendí la pregunta. ¿Podés decirla de otra forma?",
+        ),
+        (
+            "plain-echo",
+            "contame algo sobre barcos",
+            "Contame algo sobre barcos.".to_string(),
+            "No entendí la pregunta. ¿Podés decirla de otra forma?",
+        ),
+        (
+            "real-answer",
+            "contame algo sobre plantas",
+            json!({
+                "action": null, "confidence": 0.0, "reply": "Muchas plantas buscan la luz."
+            })
+            .to_string(),
+            "Muchas plantas buscan la luz.",
+        ),
+    ] {
+        let chunk = json!({"choices": [{"delta": {"content": response}}]});
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(wiremock::matchers::body_string_contains(format!(
+                "utterance: nexa, {words}"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
+            )
+            .expect(1)
+            .mount(&llm)
+            .await;
+        h.utterance(id, &format!("Nexa, {words}"), Kind::Command)
+            .await?;
+        assert_eq!(receive(&mut h.spoken).await?, expected, "{id}");
+        h.playback().await?;
+        let history = h
+            .client
+            .list_conversations(v1::ListConversationsRequest {
+                actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let rows: Vec<Value> = serde_json::from_str(&history.payload_json)?;
+        let row = rows
+            .iter()
+            .find(|r| r["conversation_id"] == id)
+            .ok_or("missing turn")?;
+        assert_eq!(row["routing"]["reply"], expected);
+        h.clock.advance(2);
+    }
+    h.stop().await?;
+    assert!(
+        ha.received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .all(|r| r.method.as_str() != "POST")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_chunked_echo_is_held_through_punctuation_before_speech() -> Result {
+    let llm = MockServer::start().await;
+    let mut stream = String::new();
+    for part in [
+        "Nexa, contame un cuento",
+        " sobre las estrellas.",
+        " ¿Podés?",
+    ] {
+        let chunk = json!({"choices": [{"delta": {"content": part}}]});
+        stream.push_str(&format!("data: {chunk}\n\n"));
+    }
+    stream.push_str("data: [DONE]\n\n");
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(stream),
+        )
+        .expect(1)
+        .mount(&llm)
+        .await;
+    let mut h = Harness::start(
+        |cfg| cfg.core.llm.fast_router_url = format!("{}/v1", llm.uri()),
+        false,
+    )
+    .await?;
+    h.utterance(
+        "stream-echo",
+        "Nexa, contame un cuento sobre las estrellas. ¿Podés?",
+        Kind::Command,
+    )
+    .await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "No entendí la pregunta. ¿Podés decirla de otra forma?"
+    );
+    h.playback().await?;
+    assert!(h.spoken.try_recv().is_err());
+    h.stop().await
 }
 
 #[tokio::test]

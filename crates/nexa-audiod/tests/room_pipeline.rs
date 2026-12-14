@@ -539,6 +539,9 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
         frames(&sender, 8, 0.0).await;
         let follow_up = stream.next().await.unwrap().unwrap();
         assert_eq!(follow_up.kind(), UtteranceKind::FollowUp);
+        assert!(command.follow_up_of.is_empty());
+        assert_eq!(follow_up.follow_up_of, command.utterance_id);
+        assert_ne!(follow_up.utterance_id, command.utterance_id);
         assert_eq!(follow_up.audio_start_bound_unix_ms, 0);
         assert_eq!(follow_up.capture_epoch, command.capture_epoch);
         assert!(!follow_up.uncontested_wake);
@@ -549,6 +552,7 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
         frames(&sender, 8, 0.0).await;
         let ambient = stream.next().await.unwrap().unwrap();
         assert_eq!(ambient.kind(), UtteranceKind::Ambient);
+        assert!(ambient.follow_up_of.is_empty());
         assert_eq!(ambient.audio_start_bound_unix_ms, 0);
         assert!(!ambient.continues_segment);
         assert_eq!(
@@ -574,6 +578,58 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
             (wake.detected, wake.selected, wake.published, wake.dropped),
             (1, 1, 1, 0)
         );
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn each_new_winner_replaces_the_acoustic_parent_before_transcription() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_, service) = services();
+        let (stop, shutdown) = watch::channel(false);
+        let (sender, receiver) = mpsc::channel(32);
+        let mut stream = service
+            .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
+                include_ambient: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let worker = tokio::spawn(
+            RoomPipeline::new(
+                &room("living"),
+                FrameSource(receiver),
+                Detector,
+                Detector,
+                0.4,
+            )
+            .run(service, Arc::new(SharedShadow::new(Shadow)), shutdown),
+        );
+        let mut parent = String::new();
+        for _ in 0..2 {
+            frames(&sender, 1, 0.8).await;
+            frames(&sender, 4, 0.2).await;
+            frames(&sender, 11, 0.0).await;
+            let command = stream.next().await.unwrap().unwrap();
+            assert_eq!(command.kind(), UtteranceKind::Command);
+            assert_eq!(command.follow_up_of, parent);
+            assert_ne!(command.utterance_id, parent);
+            parent = command.utterance_id;
+        }
+        frames(&sender, 4, 0.05).await;
+        frames(&sender, 9, 0.0).await;
+        let next = stream.next().await.unwrap().unwrap();
+        assert_eq!(next.kind(), UtteranceKind::FollowUp);
+        assert_eq!(next.follow_up_of, parent);
+        frames(&sender, 1, 0.8).await;
+        frames(&sender, 4, 0.2).await;
+        frames(&sender, 11, 0.0).await;
+        let fresh = stream.next().await.unwrap().unwrap();
+        assert_eq!(fresh.kind(), UtteranceKind::Command);
+        assert!(fresh.follow_up_of.is_empty());
         stop.send_replace(true);
         worker.await.unwrap().unwrap();
     })

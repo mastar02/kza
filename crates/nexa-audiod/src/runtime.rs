@@ -870,6 +870,7 @@ impl InterruptedSpeech {
 #[derive(Debug)]
 struct Recording {
     id: uuid::Uuid,
+    follow_up_of: Option<uuid::Uuid>,
     kind: UtteranceKind,
     samples: Vec<f32>,
     // Keep transcription context out of arbitration and earcon eligibility.
@@ -890,6 +891,7 @@ impl Recording {
     fn new(kind: UtteranceKind, score: f32) -> Self {
         Self {
             id: uuid::Uuid::new_v4(),
+            follow_up_of: None,
             kind,
             samples: Vec::new(),
             onset_samples: 0,
@@ -958,6 +960,13 @@ impl Recording {
                 0
             },
             utterance_id: self.id.to_string(),
+            follow_up_of: match self.kind {
+                UtteranceKind::Command | UtteranceKind::FollowUp => self
+                    .follow_up_of
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            },
             room_id: room_id.to_owned(),
             kind: self.kind as i32,
             sample_rate: SAMPLE_RATE,
@@ -1351,7 +1360,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut non_wake = None::<NonWakeSegment>;
     let mut ambient_after = Instant::now();
     let mut ambient_history = AmbientHistory::default();
-    let mut follow_up_until = None;
+    let mut continuation: Option<(Instant, uuid::Uuid)> = None;
     let zone = zone_id(&room.room_id);
     let mut frame = [0.0; FRAME_SAMPLES];
     let mut filled = 0;
@@ -1416,7 +1425,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let playback = service.playback_frame(&zone);
         let speaking = !matches!(playback, Ok(None));
         let playback = playback.ok().flatten();
-        let follow_up_window_open = follow_up_until.is_some_and(|expires| Instant::now() < expires);
+        let follow_up_window_open =
+            continuation.is_some_and(|(expires, _)| Instant::now() < expires);
         let follow_up_segment_active =
             matches!(&non_wake, Some(segment) if segment.recording.kind == UtteranceKind::FollowUp);
         capture_busy.store(
@@ -1580,7 +1590,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         recording.uncontested_wake = alone;
                         service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
-                        follow_up_until = Some(now + *follow_up_window);
+                        continuation = Some((now + *follow_up_window, recording.id));
                         tokio::select! {
                             biased;
                             _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
@@ -1590,7 +1600,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     ArbitrationOutcome::Yielded { winner_room } => {
                         service.record_wake(&room.room_id, WakeEvent::Yielded);
                         capture_busy.store(
-                            speaking || follow_up_until.is_some_and(|expires| now < expires),
+                            speaking || continuation.is_some_and(|(expires, _)| now < expires),
                             Ordering::Release,
                         );
                         tracing::info!(
@@ -1617,7 +1627,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.log_endpoint(&room.room_id, decision, 0, false);
                 guard.record(now, CaptureOutcome::Rejected);
                 capture_busy.store(
-                    speaking || follow_up_until.is_some_and(|expires| now < expires),
+                    speaking || continuation.is_some_and(|(expires, _)| now < expires),
                     Ordering::Release,
                 );
             }
@@ -1661,7 +1671,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 "wake word detected"
             );
             non_wake = None;
-            follow_up_until = None;
+            // Consume the old opportunity even if this detection later loses
+            // arbitration or fails STT. Only a new winner can open another.
+            recording.follow_up_of = continuation
+                .take()
+                .filter(|(expires, _)| now < *expires)
+                .map(|(_, parent)| parent);
             ambient_history = AmbientHistory::default();
             previous_quiet = false;
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
@@ -1702,7 +1717,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
 
         let follow_up =
-            follow_up_until.is_some_and(|expires| now < expires) && guard.allow_follow_up(now);
+            continuation.is_some_and(|(expires, _)| now < expires) && guard.allow_follow_up(now);
         // Barge-in may stop playback, but the turn's own output must not become a new clip.
         let available = !speaking && standby.is_none();
         // Cooldown delays opening a new segment, but preserves its eligible onset.
@@ -1767,7 +1782,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             continue;
         };
         if kind == UtteranceKind::FollowUp {
-            follow_up_until = None; // One candidate per completed wake command.
+            let Some((_, parent)) = continuation.take() else {
+                continue;
+            };
+            let mut recording = recording;
+            recording.follow_up_of = Some(parent);
             tokio::select! {
                 biased;
                 _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),

@@ -12,7 +12,7 @@ use nexa_nlu::{
     normalize::fold,
     router_engine::{Route, RoutedTurn},
 };
-use nexa_proto::v1::AudioUtterance;
+use nexa_proto::v1::{AudioUtterance, UtteranceKind};
 
 use crate::Brain;
 
@@ -29,16 +29,28 @@ struct Session {
 
 #[derive(Debug)]
 struct Window {
+    origin: String,
     capture_epoch: u64,
     expires: Duration,
     light: Option<Arc<LightTurn>>,
+}
+
+impl Window {
+    fn matches(&self, u: &AudioUtterance, now: Duration) -> bool {
+        now < self.expires
+            && u.capture_epoch == self.capture_epoch
+            && !u.utterance_id.is_empty()
+            && u.utterance_id != self.origin
+            && !self.origin.is_empty()
+            && u.follow_up_of == self.origin
+            && matches!(u.kind(), UtteranceKind::Command | UtteranceKind::FollowUp)
+    }
 }
 
 /// Only the original reply has a handle to arm this exact window. Replacing
 /// or removing the map entry makes a late receipt harmless, even for reused IDs.
 #[derive(Debug)]
 pub(super) struct LightTurn {
-    origin: String,
     completed: OnceLock<(Duration, u64)>,
 }
 
@@ -109,13 +121,13 @@ impl FollowUps {
         }
         let light = light.then(|| {
             Arc::new(LightTurn {
-                origin: u.utterance_id.clone(),
                 completed: OnceLock::new(),
             })
         });
         session.rooms.insert(
             u.room_id.clone(),
             Window {
+                origin: u.utterance_id.clone(),
                 capture_epoch: u.capture_epoch,
                 expires,
                 light: light.clone(),
@@ -132,40 +144,40 @@ impl FollowUps {
         self.session()
             .rooms
             .get(&u.room_id)
-            .is_some_and(|window| window.capture_epoch == u.capture_epoch && now < window.expires)
+            .is_some_and(|window| window.matches(u, now))
     }
 
-    /// Consume a light opportunity before STT. No lock across async work, no
-    /// retry on a rejected phrase, and no retroactive approval by a late TTS.
+    /// Consume either kind of opportunity before STT, including when a new
+    /// wake supersedes the parent but fails verification. Match the acoustic
+    /// parent again after queueing. A missing/dropped wake cannot lend its
+    /// predecessor's permission, even within the same microphone epoch.
     pub(super) fn claim(&self, u: &AudioUtterance, generation: u64, now: Duration) -> Previous {
         let mut session = self.session();
         if session.generation != generation {
             return Previous::None;
         }
-        let Some(window) = session.rooms.get(&u.room_id) else {
+        let Some(window) = session.rooms.remove(&u.room_id) else {
             return Previous::None;
         };
-        if window.capture_epoch != u.capture_epoch || now >= window.expires {
-            session.rooms.remove(&u.room_id);
+        if !window.matches(u, now) {
             return Previous::None;
         }
         let Some(light) = &window.light else {
-            return Previous::General;
+            return if u.kind() == UtteranceKind::FollowUp {
+                Previous::General
+            } else {
+                Previous::None
+            };
         };
         let permit = light.completed.get().copied().and_then(|(start, ms)| {
             let expires = window.expires.min(start.saturating_add(LIGHT_WINDOW));
-            (start <= now
-                && now < expires
-                && u.utterance_id != light.origin
-                && u.captured_at_unix_ms > ms)
-                .then_some(LightPermit {
-                    started: start,
-                    expires,
-                    started_ms: ms,
-                    captured_ms: u.captured_at_unix_ms,
-                })
+            (start <= now && now < expires && u.captured_at_unix_ms > ms).then_some(LightPermit {
+                started: start,
+                expires,
+                started_ms: ms,
+                captured_ms: u.captured_at_unix_ms,
+            })
         });
-        session.rooms.remove(&u.room_id);
         Previous::Light(permit)
     }
 }
@@ -214,17 +226,72 @@ impl Brain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexa_proto::v1::UtteranceKind;
 
     fn capture(id: &str) -> AudioUtterance {
         AudioUtterance {
             room_id: "escritorio".into(),
             utterance_id: id.into(),
+            follow_up_of: "one".into(),
             capture_epoch: 4,
             captured_at_unix_ms: 1_500,
             kind: UtteranceKind::Command.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_new_detection_supersedes_general_context_before_verification() {
+        let windows = FollowUps::default();
+        let now = Duration::from_secs(1);
+        let origin = capture("one");
+        windows.open(&origin, 0, Duration::from_secs(30), false);
+        // Even if STT subsequently fails, the second command has replaced
+        // the acoustic parent. A third clip must not inherit the first turn.
+        let _ = windows.claim(&capture("two"), 0, now);
+        let mut third = capture("three");
+        third.kind = UtteranceKind::FollowUp.into();
+        third.follow_up_of = "two".into();
+        assert!(!windows.active(&third, now));
+        assert!(matches!(windows.claim(&third, 0, now), Previous::None));
+    }
+
+    #[test]
+    fn a_continuation_has_one_exact_acoustic_parent_even_if_a_wake_was_lost() {
+        let windows = FollowUps::default();
+        let now = Duration::from_secs(1);
+        let origin = capture("one");
+        let open = |light| {
+            if let Some(handle) = windows.open(&origin, 0, Duration::from_secs(20), light) {
+                handle.complete(now, 1_000);
+            }
+        };
+        for light in [false, true] {
+            for kind in [UtteranceKind::Command, UtteranceKind::FollowUp] {
+                for (parent, id) in [
+                    ("", "second"),
+                    ("lost", "third"),
+                    ("one", "one"),
+                    ("one", ""),
+                ] {
+                    open(light);
+                    let mut candidate = capture(id);
+                    candidate.follow_up_of = parent.into();
+                    candidate.kind = kind.into();
+                    assert!(!windows.active(&candidate, now));
+                    assert!(matches!(windows.claim(&candidate, 0, now), Previous::None));
+                }
+            }
+        }
+        let mut next = capture("two");
+        next.kind = UtteranceKind::FollowUp.into();
+        open(false);
+        assert!(windows.active(&next, now));
+        assert!(matches!(windows.claim(&next, 0, now), Previous::General));
+        assert!(matches!(windows.claim(&next, 0, now), Previous::None));
+        open(false);
+        assert!(windows.active(&next, now));
+        windows.open(&capture("other"), 0, Duration::from_secs(30), false);
+        assert!(matches!(windows.claim(&next, 0, now), Previous::None));
     }
 
     #[test]

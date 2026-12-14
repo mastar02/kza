@@ -160,6 +160,10 @@ message AudioUtterance {
   // ALSA buffering, interrupted speech, extra onset and pre-roll. Zero means
   // unverified. Never substitute captured_at_unix_ms (the wake time) for review.
   uint64 audio_start_bound_unix_ms = 18;
+  // Ephemeral acoustic parent, not permission. Set on the first FOLLOW_UP
+  // or new COMMAND within a winner's window. Empty for ambient and recovery.
+  // Receivers must match an admitted turn in the same room and capture epoch.
+  string follow_up_of = 19;
 }
 
 message PlayAudioChunk {
