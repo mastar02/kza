@@ -129,19 +129,23 @@ def health():
           "uptime_ms", h.get(4, 0))
     counters = dict(re.findall(rb"(\w+)=(\d+)(?=;|\s|$)", h.get(5, b"")))
     for key in ("utterance_subscribers", "capture_xruns", "ring_overruns", "watchdog_reboots", "utterances_published",
-                "utterances_dropped", "utterances_lagged", "playbacks_failed"):
+                "utterances_dropped", "utterances_lagged", "playbacks_failed", "stale_rooms",
+                "playback_degraded_rooms"):
         print(key, counters.get(key.encode(), b"?").decode())
 
 def snapshot():
     rooms = {}
-    observed = 0
+    threshold = None
+    subscribers = "?"
     for tag, value in rpc("GetMicrophones"):
-        if tag == 1:
-            observed = value
-        elif tag == 3:
+        if tag == 3:
             row = dict(fields(value))
             rooms[row[1]] = row
-    return observed, rooms
+        elif tag == 4:
+            threshold = value
+        elif tag == 5:
+            subscribers = value
+    return time.monotonic_ns(), rooms, threshold, subscribers
 
 def microphones():
     cards = {}
@@ -150,10 +154,11 @@ def microphones():
             if re.fullmatch(r"\d+-\d+(?:\.\d+)*", part):
                 cards[part] = card.name
                 break
-    t0, first = snapshot()
+    t0, first, _, _ = snapshot()
     time.sleep(1)
-    t1, last = snapshot()
+    t1, last, threshold, subscribers = snapshot()
     now_ms = time.time_ns() // 1_000_000
+    print("command_subscribers", subscribers, "stale_after_ms", threshold or "legacy")
     print("room_id usb_port ALSA state last_rms frames_captured fps_est recoveries frame_age_ms stale playback failures open_retries")
     for room in ("living", "hall", "cocina", "escritorio"):
         key = room.encode()
@@ -166,16 +171,19 @@ def microphones():
             port = "?"
         count = row.get(6, 0)
         delta = count - first.get(key, {}).get(6, 0)
-        fps = f"{1000*delta/(t1-t0):.1f}" if key in first and t1 > t0 and delta >= 0 else "?"
+        fps = f"{1_000_000_000*delta/(t1-t0):.1f}" if key in first and t1 > t0 and delta >= 0 else "?"
         rms, = struct.unpack("<f", row.get(5, bytes(4)))
         state = {1:"waiting", 2:"receiving", 3:"recovering", 4:"muted", 5:"offline"}
         # Older daemons do not send field 10. Use wall time, not another room's frame.
         age = row.get(10, now_ms - row[8] if row.get(8) else None)
-        stale = row.get(4) != 4 and (bool(row.get(9)) or age is None or age < 0 or age >= 2_000)
+        # New daemons know when capture is intentionally sealed, even during a transition.
+        stale = bool(row.get(9)) if threshold else row.get(4) != 4 and (
+            age is None or age < 0 or age >= 2_000
+        )
         playback = "degraded" if row.get(14) else "ok" if row.get(13) else "unknown"
         print(room, port, cards.get(port, "?"), state.get(row.get(4), "?"), f"{rms:.4f}",
               count, fps, row.get(7, 0), age if age is not None else "?", int(stale),
-              playback, row.get(11, 0), row.get(15, 0))
+              playback, row.get(11, 0) if threshold else "?", row.get(15, 0) if threshold else "?")
         if 16 in row:
             wake = dict(fields(row[16]))
             labels = ("detected", "no_speech", "incomplete", "yielded", "selected", "published", "dropped")
