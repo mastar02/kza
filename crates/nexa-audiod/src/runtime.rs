@@ -1085,6 +1085,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_HISTORY_FRAMES);
     let mut previous_quiet = false;
     let mut interrupted = InterruptedSpeech::default();
+    let mut echo_tail = crate::echo::EchoTail::default();
     let mut near_wake_logged_at: Option<Instant> = None;
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut standby: Option<(PendingWake, Recording)> = None;
@@ -1152,10 +1153,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             zero_streak = 0;
             *had_signal = true;
         }
-        let playback = service
-            .playback_frame(&zone)
-            .map_err(|error| unavailable("inspect local playback", error))?;
-        let speaking = playback.is_some();
+        // A registry failure must continue to suppress ambient capture.
+        let playback = service.playback_frame(&zone);
+        let speaking = !matches!(playback, Ok(None));
+        let playback = playback.ok().flatten();
         let follow_up_window_open = follow_up_until.is_some_and(|expires| Instant::now() < expires);
         let follow_up_segment_active =
             matches!(&non_wake, Some(segment) if segment.recording.kind == UtteranceKind::FollowUp);
@@ -1185,18 +1186,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let mut engines = models
                 .lock()
                 .map_err(|error| unavailable("lock room models for inference", error))?;
-            let echo = playback
-                .as_ref()
-                .and_then(|p| p.reference.as_ref())
-                .is_some_and(|reference| reference.matches(&frame));
+            let echo =
+                echo_tail.matches(playback.as_ref().and_then(|p| p.reference.as_ref()), &frame);
             Ok::<_, AudioError>((
                 engines.0.speech_probability(&frame)?,
                 engines.1.wake_score(&frame)?,
                 playback,
                 echo,
+                echo_tail,
             ))
         });
-        let (speech, score, playback, echo) = tokio::select! {
+        let (speech, score, playback, echo, tail) = tokio::select! {
             biased;
             _ = gate.closed(epoch) => {
                 drop((current, standby, non_wake));
@@ -1206,6 +1206,16 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             result = &mut inference_job => result,
         }
         .map_err(|error| unavailable("join room inference worker", error))??;
+        echo_tail = tail;
+        // Discard matching output even on an already-open capture, preserving
+        // elapsed time. Do not let an echo enter a wake or non-wake segment.
+        let speaking = speaking || echo;
+        let (rms, speech) = if echo {
+            frame.fill(0.0);
+            (0.0, 0.0)
+        } else {
+            (rms, speech)
+        };
         let now = Instant::now();
         let wake =
             current.is_none() && !echo && score >= *wake_threshold && guard.allow_wake(now, score);
@@ -1350,7 +1360,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             continue;
         }
 
-        if !speaking && speech < 0.2 {
+        if monitored.is_none() && !echo && speech < 0.2 {
             noise.observe(rms);
         }
         if wake {

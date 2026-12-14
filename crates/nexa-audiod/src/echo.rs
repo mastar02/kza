@@ -78,6 +78,38 @@ impl EchoReference {
     }
 }
 
+/// ALSA can still have a packet in flight on cancellation. Compare the next
+/// two capture frames with the retired output but grant no right to stop a
+/// successor, carry its speech history, or open a new turn on matching echo.
+#[derive(Default)]
+pub(crate) struct EchoTail {
+    last: Option<EchoReference>,
+    remaining: usize,
+}
+
+impl EchoTail {
+    pub(crate) fn matches(
+        &mut self,
+        active: Option<&EchoReference>,
+        frame: &[f32; FRAME_SAMPLES],
+    ) -> bool {
+        if let Some(reference) = active {
+            self.last = Some(reference.clone());
+            self.remaining = 2;
+            return reference.matches(frame);
+        }
+        let Some(reference) = self.last.as_ref() else {
+            return false;
+        };
+        let echo = reference.matches(frame);
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            self.last = None;
+        }
+        echo
+    }
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     // Independent lanes keep the delay search vectorizable without unsafe code.
     let (a8, at) = a.as_chunks::<8>();
@@ -120,6 +152,24 @@ mod tests {
         assert!(!reference.matches(&frame(&white(22, 320))));
         assert!(!reference.matches(&[0.0; FRAME_SAMPLES]));
         assert!(!EchoReference::default().matches(&frame(&out[2_100..])));
+    }
+
+    #[test]
+    fn residual_echo_expires_and_cannot_cross_a_replacement() {
+        let mut tail = EchoTail::default();
+        let mut reference = EchoReference::default();
+        let out = white(73, 320);
+        for v in &out {
+            reference.push(&[*v; 6]);
+        }
+        let mic = std::array::from_fn(|i| out[i / 4]);
+        assert!(tail.matches(Some(&reference), &mic));
+        assert!(tail.matches(None, &mic));
+        assert!(tail.matches(None, &mic));
+        assert!(!tail.matches(None, &mic));
+        assert!(tail.matches(Some(&reference), &mic));
+        assert!(!tail.matches(Some(&EchoReference::default()), &mic));
+        assert!(!tail.matches(None, &mic));
     }
 
     #[test]

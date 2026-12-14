@@ -153,8 +153,12 @@ local sostenida. Se mantiene también la vía original por energía. La vía de
 voz requiere tres de cuatro tramas de 80 ms con probabilidad de voz de al
 menos 0,75 y RMS de al menos 0,0024 y el doble del piso local. Si hay
 coincidencia con la salida reciente de esa reproducción se descarta la
-evidencia de interrupción. La comparación usa una referencia en memoria
-de hasta 640 ms, sin archivos. No se modifican el umbral de activación, los
+trama como evidencia de interrupción o de activación. También se excluye
+de los segmentos de audio y se conserva su duración como silencio si el
+pedido ya estaba abierto. Se comparan hasta 640 ms de salida reciente en
+memoria, incluso en las dos primeras tramas tras el cierre. Si ambas voces
+se parecen demasiado puede perderse una sílaba del usuario. Sin la opción
+de interrupción no se aplica el filtro. No se modifican el umbral de activación, los
 modelos, los permisos ni la selección de la sala.
 
 Solo si el corte se produjo, el próximo pedido con activación acústica
