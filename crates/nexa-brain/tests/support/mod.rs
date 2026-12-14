@@ -186,9 +186,14 @@ impl MlService for Ml {
         if text == "__stall_transcription__" {
             return std::future::pending().await;
         }
+        let (text, avg_logprob) = match text.as_str() {
+            "__weak_fragment__" => ("Nexa, ejemplo.".to_owned(), -1.12),
+            "__weak_light__" => ("Prendé la luz.".to_owned(), -0.61),
+            _ => (text, -0.1),
+        };
         Ok(Response::new(TranscribeResponse {
             text,
-            avg_logprob: -0.1,
+            avg_logprob,
             no_speech_prob: 0.01,
             compression_ratio: 1.1,
             ..TranscribeResponse::default()

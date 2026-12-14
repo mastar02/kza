@@ -124,6 +124,15 @@ agrupa los controles de vigencia, confianza y temporizadores.
 `eligible` aún puede descartarse si la sala está ocupada. Revisar también
 `admitted` y `reason`. Este campo no incluye texto, estado ni dispositivo.
 
+Si la ruta preliminar es de conversación pero solo se reconocen «Nexa» y
+una palabra, sin corroboración y con `avg_logprob` menor a −1,10, el motivo
+`weak_named_fragment` indica que Nexa pide repetir el nombre y la orden. Es
+una respuesta local. No se consulta al modelo generativo, no se ejecuta una
+acción y no se conserva la frase en el historial. Una transcripción en
+conflicto o un temporizador activo impiden esa respuesta. La ruta registrada
+por el clasificador describe la decisión inicial. Para saber qué ocurrió
+finalmente, mirar también el motivo, la admisión y el recibo.
+
 Un conteo alto de activaciones sin validar no mide cuántos pedidos humanos se
 perdieron. Para medirlo hace falta una serie conocida de intentos por sala. No
 guardar grabaciones, transcripciones, credenciales ni identificadores personales

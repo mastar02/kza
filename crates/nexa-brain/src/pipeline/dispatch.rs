@@ -128,6 +128,20 @@ fn should_drop_unverified_followup(
     None
 }
 
+// A recognizer can preserve the name and collapse a full order to one
+// unrelated word. Do not ask a generative model to infer a missing action.
+fn weak_named_fragment(route: &Route, stt: &TranscribeResponse) -> bool {
+    if !matches!(route, Route::SlowLlm)
+        || !stt.avg_logprob.is_finite()
+        || stt.avg_logprob >= MIN_UNCORROBORATED_LLM_LOGPROB
+    {
+        return false;
+    }
+    let plain = words(&stt.text);
+    let mut tokens = plain.split_whitespace();
+    tokens.next() == Some("nexa") && tokens.count() == 1
+}
+
 fn should_drop_low_confidence_llm(route: &Route, avg_logprob: f32, stt_text: &str) -> bool {
     matches!(route, Route::SlowLlm)
         && avg_logprob.is_finite()
@@ -156,6 +170,7 @@ pub(super) struct PreparedVoice {
     admitted: bool,
     pub(super) replace: bool,
     private_turn: bool,
+    repeat: bool,
     light: Option<Arc<LightTurn>>,
 }
 
@@ -291,7 +306,13 @@ impl Brain {
             routed.decision.reason = Some("confirmed_light_followup".into());
             state_check = None;
         }
-        let private_turn = private_query || light_followup;
+        let fragment =
+            !recovered && admitted && !corroborated && weak_named_fragment(&routed.route, &stt);
+        let repeat = fragment && shadow_veto_ok && !ring_open;
+        if repeat {
+            routed.decision.reason = Some(crate::events::WEAK_NAMED_FRAGMENT.into());
+        }
+        let private_turn = private_query || light_followup || repeat;
         let restricted = recovered || private_turn;
         let path = routed.decision.path.as_str_name();
         let followup_drop_reason = should_drop_unverified_followup(
@@ -305,6 +326,8 @@ impl Brain {
             should_drop_low_confidence_llm(&routed.route, stt.avg_logprob, &stt.text);
         let silent_drop_reason = if self.active.followups.generation() != generation {
             Some("stale_voice_stream")
+        } else if fragment && !repeat {
+            Some("fragment_vetoed")
         } else if recovery_denied {
             Some("unverified_recovery")
         } else if restricted && self.active.busy(room) {
@@ -407,6 +430,7 @@ impl Brain {
             admitted,
             replace: admitted_route && !restricted,
             private_turn,
+            repeat,
             light,
         }))
     }
@@ -422,6 +446,16 @@ impl Brain {
         if !prepared.admitted {
             return self
                 .say(turn, conversation, "No entendí con seguridad.")
+                .await
+                .map(|_| ());
+        }
+        if prepared.repeat {
+            return self
+                .say(
+                    turn,
+                    conversation,
+                    "No entendí bien. Repetí mi nombre y el pedido.",
+                )
                 .await
                 .map(|_| ());
         }
@@ -712,6 +746,33 @@ mod tests {
         assert!(recovery_evidence(&clip, &result, 11_100));
         clip.captured_at_unix_ms = 0;
         assert!(!recovery_evidence(&clip, &result, 1));
+    }
+
+    #[test]
+    fn a_weak_named_fragment_must_be_short_unclaimed_and_below_the_floor() {
+        let mut stt = TranscribeResponse {
+            text: "Nexa, ejemplo.".into(),
+            avg_logprob: -1.12,
+            ..Default::default()
+        };
+        assert!(weak_named_fragment(&Route::SlowLlm, &stt));
+        assert!(!weak_named_fragment(&Route::Rejected, &stt));
+        assert!(!weak_named_fragment(&Route::RoomRequired, &stt));
+        for score in [-1.10, -0.50, f32::NAN, f32::NEG_INFINITY] {
+            stt.avg_logprob = score;
+            assert!(!weak_named_fragment(&Route::SlowLlm, &stt));
+        }
+        stt.avg_logprob = -1.16;
+        for text in [
+            "Nexa",
+            "ejemplo",
+            "Nexa, otro ejemplo",
+            "casa ejemplo",
+            "otro Nexa",
+        ] {
+            stt.text = text.into();
+            assert!(!weak_named_fragment(&Route::SlowLlm, &stt), "{text}");
+        }
     }
 
     #[test]

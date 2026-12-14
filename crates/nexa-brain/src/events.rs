@@ -10,6 +10,7 @@ use tokio::sync::broadcast;
 
 const CAPACITY: usize = 128;
 pub(crate) const ACOUSTIC_STATE_QUERY: &str = "acoustic_state_query";
+pub(crate) const WEAK_NAMED_FRAGMENT: &str = "weak_named_fragment";
 
 #[derive(Debug, Clone)]
 pub struct Events {
@@ -130,9 +131,14 @@ impl Events {
                     history.counts.failed = history.counts.failed.saturating_add(1);
                     history.patch(turn, &payload);
                 }
-                // A question without a verified name contributes a count,
-                // never a retained turn that could evict an action receipt.
-                LiveEventKind::Turn if payload["reason"] == ACOUSTIC_STATE_QUERY => {
+                // A private status check or local repetition prompt contributes
+                // a count, never a retained turn that could evict an action receipt.
+                LiveEventKind::Turn
+                    if matches!(
+                        payload["reason"].as_str(),
+                        Some(ACOUSTIC_STATE_QUERY | WEAK_NAMED_FRAGMENT)
+                    ) =>
+                {
                     history.counts.admitted = history.counts.admitted.saturating_add(1);
                 }
                 LiveEventKind::Turn if !turn.is_empty() => {
@@ -296,12 +302,17 @@ mod tests {
         let original = events.conversations("", CAPACITY);
         for i in 0..256 {
             let id = format!("private-{i}");
+            let reason = if i % 2 == 0 {
+                ACOUSTIC_STATE_QUERY
+            } else {
+                WEAK_NAMED_FRAGMENT
+            };
             events.publish(
                 LiveEventKind::Turn,
                 "living",
                 &id,
                 11,
-                json!({"reason":ACOUSTIC_STATE_QUERY,"admitted":true}),
+                json!({"reason":reason,"admitted":true}),
             );
             events.publish(
                 LiveEventKind::Tts,

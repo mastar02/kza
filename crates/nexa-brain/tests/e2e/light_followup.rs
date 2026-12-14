@@ -171,6 +171,7 @@ async fn one_short_switch_after_confirmation_on_either_capture_path() -> Result 
 async fn a_light_continuation_cannot_cross_rooms_or_route_ambiguous_speech() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     let cases = [
+        ("weak-stt", "__weak_light__", Kind::Command, 0.8, "", 1),
         (
             "foreign",
             "Prendé la luz del living",
@@ -254,5 +255,65 @@ async fn explicit_light_switches_reach_the_same_office_entity_without_a_secondar
     }
     h.stop().await?;
     assert_eq!(posts(&ha).await, vec!["/api/services/light/turn_off"; 3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_weak_named_fragment_gets_one_local_prompt_without_sending_remembering_or_guessing()
+-> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for (id, kind, score) in [
+        ("fragment", Kind::Command, 0.55),
+        ("second", Kind::FollowUp, 0.0),
+    ] {
+        if kind == Kind::FollowUp {
+            prime(&mut h, &mut events, "before-fragment").await?;
+            h.clock.advance(1);
+        }
+        h.capture_from("escritorio", id, "__weak_fragment__", kind, score, "")
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{id}: {turn:?}");
+        assert_eq!(turn["reason"], "weak_named_fragment");
+        assert!(turn["normalized"].is_null() && turn["transcript"].is_null());
+        completed(
+            &mut h,
+            &mut events,
+            id,
+            "No entendí bien. Repetí mi nombre y el pedido.",
+        )
+        .await?;
+        h.clock.advance(1);
+        let next = format!("after-{id}");
+        h.capture_from(
+            "escritorio",
+            &next,
+            "Prendé la luz",
+            Kind::Command,
+            0.55,
+            "",
+        )
+        .await?;
+        let rejected: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &next).await?.payload_json)?;
+        assert_eq!(rejected["admitted"], false);
+        assert!(h.queries.try_recv().is_err());
+    }
+    let conversations = h
+        .client
+        .list_conversations(v1::ListConversationsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+            )),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert!(!conversations.payload_json.contains("weak_named_fragment"));
+    assert!(!conversations.payload_json.contains("ejemplo"));
+    h.stop().await?;
+    assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
     Ok(())
 }
