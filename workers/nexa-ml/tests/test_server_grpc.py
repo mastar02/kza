@@ -597,7 +597,9 @@ async def test_tts_close_failure_still_ends_the_rpc(harness: Harness) -> None:
 async def test_shared_single_whisper_prioritizes_command_over_ambient(short_dir) -> None:
     """When command and ambient share one model/device with 1 worker, load once and prioritize COMMAND."""
     import threading
+
     from conftest import Fakes
+
     from nexa_ml.config import MlConfig
     from nexa_ml.pb import ml_pb2_grpc
     from nexa_ml.runtime import MlRuntime
