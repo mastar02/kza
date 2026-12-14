@@ -4,7 +4,7 @@ import type { RequestOptions, Session } from './session'
 export type SocketPath = '/ws/live' | '/ws/voices' | '/ws/evaluation'
 export type Channel = 'live' | 'conversations' | 'voices:profiles' | 'voices:captures' | 'voices:review' | 'evaluation:sample'
 export type StreamStatus = 'connecting' | 'ready' | 'disconnected' | 'closed'
-export type LiveRow = { type: string; ts: string; title: string; text: string; zone: string }
+export type LiveRow = { type: string; ts: string; title: string; text: string; zone: string; status: string }
 export type Projection<T> = (rows: readonly unknown[]) => T
 type Receipt = { ticket: string; nonce: string }
 type Entry = { id: string; receipt: Receipt; data: unknown; wall: number; mono: number }
@@ -252,8 +252,10 @@ export class ReceiptSocket {
     const row: LiveRow = {
       type: frame.type, ts: bounded(frame.ts, 32),
       title: bounded(payload.title ?? payload.intent ?? payload.endpoint_id, 512),
-      text: bounded(payload.stt ?? payload.text ?? payload.body ?? payload.tts, 8192),
+      text: payload.admitted === false ? '' : bounded(payload.stt ?? payload.text ?? payload.body ?? payload.tts ??
+        (payload.admitted === true ? payload.transcript : undefined), 8192),
       zone: bounded(payload.zone, 512),
+      status: bounded(payload.status, 32),
     }
     this.#replace('live', { ...end, id: frame.event_id, receipt: capability, data: row })
   }

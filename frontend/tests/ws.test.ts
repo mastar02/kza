@@ -87,6 +87,19 @@ describe('WebSocket protocol 3', () => {
     expect(contents.size).toBe(0)
   })
 
+  it('proyecta el texto de turnos admitidos y oculta los descartados', async () => {
+    const { socket, contents } = await fixture('/ws/live')
+    socket.frame(reset)
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(2))
+    socket.frame(connected)
+    socket.frame({ ...live(), payload: { admitted: true, transcript: 'Encendé la luz' } })
+    expect(contents.get('live')).toMatchObject({ text: 'Encendé la luz' })
+    socket.frame({ ...live(), payload: { admitted: false, transcript: 'descartada', stt: 'descartada' } })
+    expect(contents.get('live')).toMatchObject({ text: '' })
+    socket.frame({ ...live(), type: 'tts', payload: { status: 'unconfirmed' } })
+    expect(contents.get('live')).toMatchObject({ status: 'unconfirmed', type: 'tts' })
+  })
+
   it('purga todo y no reabre una conexión cerrada con 1008', async () => {
     const { session, client, socket, contents, socketFactory } = await fixture('/ws/live')
     socket.frame(reset)

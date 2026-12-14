@@ -75,3 +75,30 @@ test('Operación puede revisar en diagnóstico una orden enviada desde Casa', as
   await expect(last).toContainText('Confirmado por Home Assistant')
   await expect(last).toContainText('Hora local')
 })
+
+test('En vivo conserva 50 turnos y distingue la orden verificada de una respuesta sin audio', async ({ page }) => {
+  await page.route('**/api/conversations*', async route => {
+    const request = route.request()
+    const limit = new URL(request.url()).searchParams.get('limit')
+    const now = Math.floor(Date.now() / 1000)
+    const rows = Array.from({ length: Number(limit ?? 100) }, (_, index) => ({
+      id: 'turn-' + index, zone: 'Sala', stt: 'Pedido de prueba ' + index,
+      routing: index ? {} : {
+        playback_status: 'unconfirmed',
+        actions: [{ entity_id: 'light.sala', operation: 'turn_on', status: 'confirmed' }],
+      },
+    }))
+    await route.fulfill({ json: {
+      connection_id: request.headers()['x-kza-live-connection'], channel: 'conversations',
+      snapshot: {
+        event_id: crypto.randomUUID(), observed_at: now, expires_at: now + 120, rows,
+        receipt: { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() },
+      },
+    } })
+  })
+  await login(page, 'OPERATOR', '/obs')
+  await expect(page.getByText(/^Pedido de prueba /)).toHaveCount(50)
+  const turn = page.getByRole('article').filter({ hasText: 'Pedido de prueba 0' })
+  await expect(turn).toContainText('light.sala · Encender · Confirmado por Home Assistant')
+  await expect(turn).toContainText('No se confirmó la reproducción')
+})
