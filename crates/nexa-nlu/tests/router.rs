@@ -178,6 +178,28 @@ fn outputs_parameters_and_exact_room_or_microphone_evidence() {
             },
         ),
         (
+            "Poné el aire en modo calor",
+            Climate,
+            SetHvacMode,
+            "",
+            Some("living"),
+            Slots {
+                hvac_mode: Some(HvacMode::Heat),
+                ..Slots::default()
+            },
+        ),
+        (
+            "Nexa, prendé el aire en frío",
+            Climate,
+            SetHvacMode,
+            "",
+            Some("living"),
+            Slots {
+                hvac_mode: Some(HvacMode::Cool),
+                ..Slots::default()
+            },
+        ),
+        (
             "Nexa, poné el aire del salón a 22,5 grados Celsius",
             Climate,
             SetTemperature,

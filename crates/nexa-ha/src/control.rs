@@ -6,7 +6,10 @@ use std::{
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{oneshot, watch};
+use tokio::{
+    sync::{oneshot, watch},
+    time::{Duration, Instant},
+};
 
 use crate::{
     breaker::{CircuitBreaker, CircuitBreakerConfig, Health},
@@ -48,6 +51,7 @@ pub enum NotSentReason {
     Policy(PlanError),
     Unavailable,
     StateUnverified,
+    AccessDenied,
     Capability(OperationError),
     CircuitOpen,
 }
@@ -57,6 +61,8 @@ pub enum ActionStatus {
     NotSent(NotSentReason),
     /// HA accepted the service call. The device's physical effect is unverified.
     Accepted,
+    /// A new HA observation matched every requested leaf after its dispatch.
+    Confirmed,
     Rejected(u16),
     /// The service may have executed. Replaying this request is unsafe.
     Uncertain,
@@ -92,6 +98,7 @@ struct ServiceInner {
     client: HaClient,
     policy: ControlPolicy,
     breaker: CircuitBreaker,
+    confirmation: Option<Duration>,
     ledger: Mutex<Ledger>,
 }
 
@@ -173,8 +180,28 @@ impl ControlService {
         policy: ControlPolicy,
         breaker_config: CircuitBreakerConfig,
     ) -> Self {
+        Self::build(client, policy, breaker_config, None)
+    }
+
+    /// Enable bounded observation when the caller also drives HA state synchronization.
+    pub fn with_confirmation(client: HaClient, policy: ControlPolicy, timeout: Duration) -> Self {
+        Self::build(
+            client,
+            policy,
+            CircuitBreakerConfig::default(),
+            Some(timeout),
+        )
+    }
+
+    fn build(
+        client: HaClient,
+        policy: ControlPolicy,
+        breaker_config: CircuitBreakerConfig,
+        confirmation: Option<Duration>,
+    ) -> Self {
         Self {
             inner: Arc::new(ServiceInner {
+                confirmation,
                 client,
                 policy,
                 breaker: CircuitBreaker::new(breaker_config),
@@ -207,6 +234,14 @@ impl ControlService {
             } else {
                 let (sender, receiver) = watch::channel(None);
                 let worker = match self.inner.policy.plan(&request.action) {
+                    Ok(_) if self.inner.client.frame().access_denied() => {
+                        sender.send_replace(Some(Arc::new(make_receipt(
+                            &request,
+                            ActionStatus::NotSent(NotSentReason::AccessDenied),
+                            Vec::new(),
+                        ))));
+                        None
+                    }
                     Ok(plan) => {
                         let reservation = ledger.reserve_lanes(&plan);
                         Some((sender, plan, reservation))
@@ -275,6 +310,12 @@ impl ControlService {
 
 impl ServiceInner {
     async fn perform(&self, plan: &EffectPlan) -> (ActionStatus, Vec<EffectReceipt>) {
+        if self.client.frame().access_denied() {
+            return (
+                ActionStatus::NotSent(NotSentReason::AccessDenied),
+                Vec::new(),
+            );
+        }
         let Some(permit) = self.breaker.admit() else {
             return (
                 ActionStatus::NotSent(NotSentReason::CircuitOpen),
@@ -296,7 +337,7 @@ impl ServiceInner {
                 Ok(celsius) => celsius,
                 Err(error) => {
                     return (
-                        ActionStatus::NotSent(NotSentReason::StateUnverified),
+                        ActionStatus::NotSent(precheck_failure(&error)),
                         Vec::new(),
                         dependency_health(&error),
                     );
@@ -311,8 +352,13 @@ impl ServiceInner {
             return (ActionStatus::NotSent(reason), Vec::new(), health);
         }
         let mut effects = Vec::with_capacity(plan.leaves.len());
+        let mut dispatched = Vec::with_capacity(plan.leaves.len());
         for intent in &plan.leaves {
             let (status, health) = match self.preflight_leaf(intent, celsius).await {
+                Ok(()) if self.client.frame().access_denied() => (
+                    ActionStatus::NotSent(NotSentReason::AccessDenied),
+                    Health::Unobserved,
+                ),
                 Ok(()) => {
                     let (service, body) = intent.operation.service(&intent.entity_id);
                     // Planning has verified the entity syntax and closed domain allowlist.
@@ -320,6 +366,7 @@ impl ServiceInner {
                         .entity_id
                         .split_once('.')
                         .map_or("", |(domain, _)| domain);
+                    dispatched.push(Instant::now());
                     match self.client.call_service(domain, service, &body).await {
                         Ok(()) => (ActionStatus::Accepted, Health::Healthy),
                         Err(error) => (dispatch_failure(&error), dependency_health(&error)),
@@ -346,7 +393,61 @@ impl ServiceInner {
                 return (overall, effects, health);
             }
         }
+        if let Some(timeout) = self.confirmation
+            && self.confirmed(plan, &dispatched, timeout).await
+        {
+            for effect in &mut effects {
+                effect.status = ActionStatus::Confirmed;
+            }
+            return (ActionStatus::Confirmed, effects, Health::Healthy);
+        }
         (ActionStatus::Accepted, effects, Health::Healthy)
+    }
+
+    // Observe the existing stream while the FIFO lanes are reserved. One deadline covers
+    // the entire plan. A timeout never permits replay, even when the caller disconnects.
+    async fn confirmed(
+        &self,
+        plan: &EffectPlan,
+        dispatched: &[Instant],
+        timeout: Duration,
+    ) -> bool {
+        if dispatched.is_empty()
+            || dispatched.len() != plan.leaves.len()
+            || self.client.inner.sync_slot.available_permits() != 0
+            || plan
+                .leaves
+                .iter()
+                .any(|leaf| matches!(leaf.operation, Operation::StopCover))
+        {
+            return false;
+        }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return false;
+        };
+        let mut updates = self.client.inner.published.subscribe();
+        let observe = async {
+            loop {
+                let frame = self.client.frame();
+                if frame.access_denied() || frame.snapshot_age(Instant::now()).is_none() {
+                    return false;
+                }
+                let now = Instant::now();
+                if plan.leaves.iter().zip(dispatched).all(|(leaf, sent)| {
+                    frame.current(&leaf.entity_id, now).is_ok_and(|entry| {
+                        entry.as_of > *sent && leaf.operation.observed(&entry.state)
+                    })
+                }) {
+                    return true;
+                }
+                if updates.changed().await.is_err() {
+                    return false;
+                }
+            }
+        };
+        tokio::time::timeout_at(deadline, observe)
+            .await
+            .unwrap_or(false)
     }
 
     async fn preflight_plan(
@@ -379,11 +480,14 @@ impl ServiceInner {
     }
 
     async fn available(&self, entity_id: &str) -> Result<Observation, PreflightFailure> {
+        if self.client.frame().access_denied() {
+            return Err((NotSentReason::AccessDenied, Health::Unobserved));
+        }
         let observation = self
             .client
             .current_entity(entity_id)
             .await
-            .map_err(|error| (NotSentReason::StateUnverified, dependency_health(&error)))?;
+            .map_err(|error| (precheck_failure(&error), dependency_health(&error)))?;
         if observation.state.state() == "unavailable" {
             return Err((NotSentReason::Unavailable, Health::Unobserved));
         }
@@ -411,6 +515,15 @@ fn make_receipt(
         operation: request.action.operation.name(),
         status,
         effects,
+    }
+}
+
+fn precheck_failure(error: &HaError) -> NotSentReason {
+    match error {
+        HaError::Http(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
+            NotSentReason::AccessDenied
+        }
+        _ => NotSentReason::StateUnverified,
     }
 }
 

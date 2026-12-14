@@ -137,7 +137,11 @@ impl HomeDependencies {
 
         let config = &bundle.core.home_assistant;
         let client = HaClient::new(config, token)?;
-        let control = ControlService::new(client.clone(), policy);
+        let control = ControlService::with_confirmation(
+            client.clone(),
+            policy,
+            Duration::from_millis(config.state_confirmation_timeout_ms),
+        );
         let mut url = reqwest::Url::parse(&config.url)?;
         url.path_segments_mut()
             .map_err(|()| io::Error::other("invalid HA path"))?

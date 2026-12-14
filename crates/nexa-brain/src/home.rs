@@ -135,10 +135,30 @@ pub(crate) fn scheduled_action(action: &HomeAction) -> Result<EffectIntent, Stat
     })
 }
 
+/// Voice and the panel must describe the same observable outcome.
+pub(crate) fn action_reply(result: &Result<HomeActionReceipt, Status>) -> String {
+    match result
+        .as_ref()
+        .map(|r| (r.status.as_str(), r.detail.as_str()))
+    {
+        Ok(("confirmed", _)) => "Listo.",
+        Ok(("accepted", _)) => "Mandé la orden.",
+        Ok(("not_sent", "AccessDenied") | ("rejected", "401" | "403")) => {
+            "Home Assistant me denegó el acceso."
+        }
+        Ok(("not_sent", "Unavailable")) => "Ese dispositivo no está disponible.",
+        Ok(("partial", _)) => "La orden quedó incompleta. Revisá el estado antes de repetirla.",
+        Ok(("uncertain", _)) => "No pude confirmar la orden.",
+        _ => "No pude enviar la orden.",
+    }
+    .into()
+}
+
 fn receipt(value: &nexa_ha::ActionReceipt, completed: u64) -> HomeActionReceipt {
     let (status, detail) = match value.status {
         ActionStatus::NotSent(reason) => ("not_sent", format!("{reason:?}")),
         ActionStatus::Accepted => ("accepted", String::new()),
+        ActionStatus::Confirmed => ("confirmed", String::new()),
         ActionStatus::Rejected(code) => ("rejected", code.to_string()),
         ActionStatus::Uncertain => ("uncertain", String::new()),
         ActionStatus::Partial => ("partial", String::new()),
@@ -355,7 +375,9 @@ impl Brain {
             .find_map(|prefix| target.strip_prefix(prefix))
             .or(Some(target.as_str()))
             .is_some_and(|name| grammar::canonical_room(name) == Some(room) || name == words(room));
-        let entity_id = if command.domain == D::Scene || !room_target {
+        let entity_id = if command.domain == D::Scene {
+            scene_target(&self.config.ha_controls, &target, source_room)?
+        } else if !room_target {
             target_id
         } else if let Some(configured) = entity {
             configured.clone()
@@ -391,6 +413,9 @@ impl Brain {
         };
         let entity = &self.config.core.home_assistant.weather_entity;
         let frame = home.client.frame();
+        if frame.access_denied() {
+            return "Home Assistant me denegó el acceso al clima.".into();
+        }
         if horizon == WeatherHorizon::Current {
             return world::describe_current(frame.entity(entity, Instant::now()).ok().map(
                 |state| {
@@ -479,6 +504,29 @@ impl crate::ForecastReader {
     }
 }
 
+/// Only exact reviewed names and room-qualified variants are addressable by voice.
+/// An explicit location cannot fall back to the room where the user spoke.
+fn scene_target(
+    policy: &nexa_config::HaControlPolicyConfig,
+    target: &str,
+    source: &str,
+) -> Option<String> {
+    let qualified = [" en la ", " en el ", " en ", " de la ", " del ", " de "]
+        .iter()
+        .find_map(|sep| target.rsplit_once(sep));
+    let local = match qualified {
+        Some((name, alias)) => grammar::canonical_room(alias).map(|room| (room, name)),
+        None => Some((grammar::canonical_room(source).unwrap_or(source), target)),
+    };
+    let exact = format!("scene.{}", target.replace(' ', "_"));
+    let scoped = local.map(|(room, name)| format!("scene.{room}_{}", name.replace(' ', "_")));
+    let mut matches = policy.scenes.keys().filter(|id| {
+        (*id == &exact || scoped.as_ref() == Some(*id)) && policy.allows(id, "activate_scene")
+    });
+    let unique = matches.next()?;
+    matches.next().is_none().then(|| unique.clone())
+}
+
 struct RoomBuilder {
     room_id: String,
     name: String,
@@ -501,9 +549,17 @@ const EXTRA_ROOMS: &[(&str, &str, &[&str])] = &[
             "velador",
         ],
     ),
-    ("bano", "Baño", &["bano", "banio", "bathroom", "ducha", "toilet"]),
+    (
+        "bano",
+        "Baño",
+        &["bano", "banio", "bathroom", "ducha", "toilet"],
+    ),
     ("balcon", "Balcón", &["balcon", "terraza", "exterior"]),
-    ("lavadero", "Lavadero", &["lavadero", "lavanderia", "laundry"]),
+    (
+        "lavadero",
+        "Lavadero",
+        &["lavadero", "lavanderia", "laundry"],
+    ),
     ("escalera", "Escalera", &["escalera", "escaleras", "stairs"]),
     (
         "pasillo",
@@ -543,9 +599,7 @@ fn configured_room_aliases(room_id: &str, name: &str) -> Vec<String> {
 }
 
 fn entity_tokens(entity_id: &str, friendly_name: &str) -> Vec<String> {
-    let object = entity_id
-        .split_once('.')
-        .map_or(entity_id, |(_, obj)| obj);
+    let object = entity_id.split_once('.').map_or(entity_id, |(_, obj)| obj);
     let combined = format!("{object} {friendly_name}");
     words(&combined)
         .replace('_', " ")
@@ -555,9 +609,7 @@ fn entity_tokens(entity_id: &str, friendly_name: &str) -> Vec<String> {
 }
 
 fn matches_aliases(tokens: &[String], aliases: &[&str]) -> bool {
-    tokens
-        .iter()
-        .any(|token| aliases.contains(&token.as_str()))
+    tokens.iter().any(|token| aliases.contains(&token.as_str()))
 }
 
 fn as_u32_rounded(value: &Value) -> Option<u32> {
@@ -629,9 +681,10 @@ fn extract_entity_attrs(
         .and_then(as_u32_rounded)
         .map(|v| v.min(100))
         .or_else(|| {
-            attrs.get("brightness").and_then(Value::as_f64).map(|b| {
-                ((b * 100.0) / 255.0).round().clamp(0.0, 100.0) as u32
-            })
+            attrs
+                .get("brightness")
+                .and_then(Value::as_f64)
+                .map(|b| ((b * 100.0) / 255.0).round().clamp(0.0, 100.0) as u32)
         });
 
     let color_temp_kelvin = attrs
@@ -706,6 +759,22 @@ fn extract_entity_attrs(
     }
 }
 
+pub(crate) fn sync_issue(frame: Option<&nexa_ha::StateFrame>, now: Instant) -> &'static str {
+    let Some(frame) = frame else {
+        return "disabled";
+    };
+    if let Some(issue) = frame.refresh_failure() {
+        return issue.code();
+    }
+    if frame.snapshot_age(now).is_none() {
+        "starting"
+    } else if !frame.snapshot_is_fresh(now) {
+        "stale"
+    } else {
+        ""
+    }
+}
+
 pub(crate) fn build_catalog_from_frame(
     rooms_cfg: &nexa_config::RoomsConfig,
     controls: &nexa_config::HaControlPolicyConfig,
@@ -741,7 +810,15 @@ pub(crate) fn build_catalog_from_frame(
         entries.entry(id.clone()).or_default();
     }
 
+    let issue = sync_issue(frame, instant);
+    let age = frame.and_then(|f| f.snapshot_age(instant));
     let frame_fresh = frame.is_some_and(|f| f.snapshot_is_fresh(instant));
+    let snapshot_age_ms = age.map(|a| u64::try_from(a.as_millis()).unwrap_or(u64::MAX));
+    let valid_for_ms = frame
+        .and_then(|f| f.max_staleness().checked_sub(age?))
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let failures = frame.map_or(0, nexa_ha::StateFrame::consecutive_failures);
+    let frame = frame.filter(|f| !f.access_denied());
     let mut observed_count = 0usize;
     let mut max_reported_at = 0u64;
 
@@ -757,7 +834,10 @@ pub(crate) fn build_catalog_from_frame(
                 .map_or(0, |time| unsigned(time.timestamp_millis()));
             max_reported_at = max_reported_at.max(at);
 
-            let domain = id.split_once('.').map_or("", |(domain, _)| domain).to_owned();
+            let domain = id
+                .split_once('.')
+                .map_or("", |(domain, _)| domain)
+                .to_owned();
             let friendly_name = state
                 .and_then(|s| s.attributes().get("friendly_name"))
                 .and_then(Value::as_str)
@@ -889,12 +969,20 @@ pub(crate) fn build_catalog_from_frame(
         .collect();
 
     let stale = entities.is_empty() || !frame_fresh || observed_count == 0;
-    let catalog_observed_at = if !stale { now_ms } else { max_reported_at };
+    let catalog_observed_at = if !stale {
+        now_ms
+    } else {
+        snapshot_age_ms.map_or(max_reported_at, |age| now_ms.saturating_sub(age))
+    };
     // Sort entities cleanly inside the response for UI predictability.
     entities.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
 
     HomeCatalogSnapshot {
         observed_at_unix_ms: catalog_observed_at,
+        sync_issue: issue.into(),
+        snapshot_age_ms,
+        valid_for_ms: if stale { Some(0) } else { valid_for_ms },
+        consecutive_failures: failures,
         stale,
         rooms,
         entities,
@@ -908,6 +996,67 @@ mod tests {
     use nexa_ha::StateFrame;
     use std::time::Duration;
 
+    #[test]
+    fn scene_names_need_one_reviewed_target_and_respect_the_spoken_room() {
+        let mut policy = HaControlPolicyConfig::default();
+        for id in [
+            "scene.cocina_lectura",
+            "scene.living_lectura",
+            "scene.cine",
+            "scene.living_cine",
+        ] {
+            policy
+                .entities
+                .insert(id.into(), vec!["activate_scene".into()]);
+            policy.scenes.insert(id.into(), vec![]);
+        }
+        assert_eq!(
+            scene_target(&policy, "lectura", "living").as_deref(),
+            Some("scene.living_lectura")
+        );
+        assert_eq!(
+            scene_target(&policy, "lectura en la cocina", "living").as_deref(),
+            Some("scene.cocina_lectura")
+        );
+        assert_eq!(
+            scene_target(&policy, "lectura de la sala", "cocina").as_deref(),
+            Some("scene.living_lectura")
+        );
+        assert!(scene_target(&policy, "lectura del patio", "living").is_none());
+        assert!(scene_target(&policy, "lectura", "hall").is_none());
+        assert!(scene_target(&policy, "cine", "living").is_none());
+        assert_eq!(
+            scene_target(&policy, "living cine", "living").as_deref(),
+            Some("scene.living_cine")
+        );
+        policy.entities.remove("scene.cocina_lectura");
+        assert!(scene_target(&policy, "lectura", "cocina").is_none());
+    }
+
+    #[test]
+    fn voice_describes_the_receipt_instead_of_predicting_success() {
+        for (status, detail, expected) in [
+            ("confirmed", "", "Listo."),
+            ("accepted", "", "Mandé la orden."),
+            (
+                "not_sent",
+                "AccessDenied",
+                "Home Assistant me denegó el acceso.",
+            ),
+            ("rejected", "403", "Home Assistant me denegó el acceso."),
+            ("uncertain", "", "No pude confirmar la orden."),
+        ] {
+            assert_eq!(
+                action_reply(&Ok(HomeActionReceipt {
+                    status: status.into(),
+                    detail: detail.into(),
+                    ..Default::default()
+                })),
+                expected
+            );
+        }
+    }
+
     fn tuning() -> XvfTuning {
         XvfTuning {
             pp_agc_max_gain: 1.0,
@@ -917,7 +1066,12 @@ mod tests {
         }
     }
 
-    fn room(room_id: &str, name: &str, default_light: Option<&str>, default_climate: Option<&str>) -> RoomDefinition {
+    fn room(
+        room_id: &str,
+        name: &str,
+        default_light: Option<&str>,
+        default_climate: Option<&str>,
+    ) -> RoomDefinition {
         RoomDefinition {
             room_id: room_id.into(),
             name: name.into(),
@@ -935,17 +1089,50 @@ mod tests {
     fn catalog_reports_fresh_snapshot_attributes_scenes_and_extra_rooms() {
         let rooms_cfg = RoomsConfig {
             rooms: vec![
-                room("living", "Living", Some("light.living_techo"), Some("climate.aire_living")),
+                room(
+                    "living",
+                    "Living",
+                    Some("light.living_techo"),
+                    Some("climate.aire_living"),
+                ),
                 room("cocina", "Cocina", Some("light.cocina"), None),
             ],
         };
         let mut entities = HashMap::new();
-        entities.insert("light.living_techo".into(), vec!["turn_on".into(), "turn_off".into(), "brightness".into(), "color_temp_kelvin".into()]);
-        entities.insert("climate.aire_living".into(), vec!["turn_on".into(), "turn_off".into(), "set_temperature".into(), "set_hvac_mode".into()]);
-        entities.insert("light.cocina".into(), vec!["turn_on".into(), "turn_off".into()]);
-        entities.insert("light.dormitorio_velador".into(), vec!["turn_on".into(), "turn_off".into()]);
-        entities.insert("switch.bano_extractor".into(), vec!["turn_on".into(), "turn_off".into()]);
-        entities.insert("light.balcon".into(), vec!["turn_on".into(), "turn_off".into()]);
+        entities.insert(
+            "light.living_techo".into(),
+            vec![
+                "turn_on".into(),
+                "turn_off".into(),
+                "brightness".into(),
+                "color_temp_kelvin".into(),
+            ],
+        );
+        entities.insert(
+            "climate.aire_living".into(),
+            vec![
+                "turn_on".into(),
+                "turn_off".into(),
+                "set_temperature".into(),
+                "set_hvac_mode".into(),
+            ],
+        );
+        entities.insert(
+            "light.cocina".into(),
+            vec!["turn_on".into(), "turn_off".into()],
+        );
+        entities.insert(
+            "light.dormitorio_velador".into(),
+            vec!["turn_on".into(), "turn_off".into()],
+        );
+        entities.insert(
+            "switch.bano_extractor".into(),
+            vec!["turn_on".into(), "turn_off".into()],
+        );
+        entities.insert(
+            "light.balcon".into(),
+            vec!["turn_on".into(), "turn_off".into()],
+        );
         entities.insert("scene.living_cine".into(), vec!["activate_scene".into()]);
         entities.insert("light.offline_optional".into(), vec!["turn_on".into()]);
         let controls = HaControlPolicyConfig {
@@ -1020,6 +1207,21 @@ mod tests {
         let snap = build_catalog_from_frame(&rooms_cfg, &controls, Some(&frame), now, wall_now);
         assert!(!snap.stale);
         assert_eq!(snap.observed_at_unix_ms, wall_now);
+        assert_eq!(snap.snapshot_age_ms, Some(0));
+        assert_eq!(snap.valid_for_ms, Some(30_000));
+        let aged = |seconds| {
+            build_catalog_from_frame(
+                &rooms_cfg,
+                &controls,
+                Some(&frame),
+                now + Duration::from_secs(seconds),
+                wall_now + seconds * 1000,
+            )
+        };
+        assert_eq!(aged(29).valid_for_ms, Some(1000));
+        assert!(aged(30).stale);
+        assert_eq!(aged(30).sync_issue, "stale");
+        assert_eq!(aged(30).observed_at_unix_ms, wall_now);
 
         let room_ids: Vec<_> = snap.rooms.iter().map(|r| r.room_id.as_str()).collect();
         assert!(room_ids.contains(&"living"));
@@ -1033,17 +1235,29 @@ mod tests {
         assert_eq!(living.current_humidity, Some(48.0));
         assert!(living.entity_ids.contains(&"scene.living_cine".into()));
 
-        let light = snap.entities.iter().find(|e| e.entity_id == "light.living_techo").unwrap();
+        let light = snap
+            .entities
+            .iter()
+            .find(|e| e.entity_id == "light.living_techo")
+            .unwrap();
         assert_eq!(light.brightness_pct, Some(50));
         assert_eq!(light.color_temp_kelvin, Some(3000));
         assert_eq!(light.color_temp_min, Some(2000));
         assert_eq!(light.color_temp_max, Some(6500));
         assert!(light.available);
 
-        let scene = snap.entities.iter().find(|e| e.entity_id == "scene.living_cine").unwrap();
+        let scene = snap
+            .entities
+            .iter()
+            .find(|e| e.entity_id == "scene.living_cine")
+            .unwrap();
         assert!(scene.available);
 
-        let missing = snap.entities.iter().find(|e| e.entity_id == "light.offline_optional").unwrap();
+        let missing = snap
+            .entities
+            .iter()
+            .find(|e| e.entity_id == "light.offline_optional")
+            .unwrap();
         assert!(!missing.available);
     }
 }

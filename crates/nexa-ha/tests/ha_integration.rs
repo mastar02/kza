@@ -878,3 +878,229 @@ async fn snapshot_accepts_entities_with_empty_state() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn access_denial_blocks_cached_commands_until_full_recovery_and_never_replays() {
+    paused(async {
+        let server = MockServer::start().await;
+        let mut settings = config(server.uri());
+        settings.full_refresh_interval_s = 1;
+        let ha = HaClient::new(&settings, TOKEN).expect("client");
+        let code = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let outcome = code.clone();
+        authenticated("GET", "/api/states")
+            .respond_with(move |_: &wiremock::Request| {
+                response(outcome.load(Ordering::SeqCst)).set_body_json([entity(
+                    "light.main",
+                    "off",
+                    json!({}),
+                )])
+            })
+            .mount(&server)
+            .await;
+        authenticated("POST", "/api/services/light/turn_on")
+            .respond_with(response(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _sync = StateSync::start(&ha);
+        let service = ControlService::new(
+            ha.clone(),
+            ControlPolicy::new(grants(&[("light.main", &["turn_on"])])),
+        );
+        wait_for(|| frame_has(&ha, "light.main", "off")).await;
+        let denied = ActionStatus::NotSent(NotSentReason::AccessDenied);
+        for (i, http_status) in [403, 503, 401].into_iter().enumerate() {
+            code.store(http_status, Ordering::SeqCst);
+            time::advance(Duration::from_millis(1001)).await;
+            wait_for(|| ha.frame().consecutive_failures() == i as u64 + 1).await;
+            let frame = ha.frame();
+            assert!(frame.access_denied());
+            assert!(!frame.snapshot_is_fresh(Instant::now()));
+            assert!(frame.entity("light.main", Instant::now()).is_err());
+            assert_eq!(
+                frame.refresh_failure().expect("reason").code(),
+                if http_status == 401 {
+                    "unauthorized"
+                } else {
+                    "forbidden"
+                }
+            );
+            assert_eq!(
+                status(
+                    &service,
+                    &format!("denied-{i}"),
+                    "light.main",
+                    Operation::TurnOn
+                )
+                .await,
+                denied
+            );
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("log")
+                .iter()
+                .all(|r| r.method == wiremock::http::Method::GET
+                    && matches!(r.url.path(), "/api/states" | "/api/websocket"))
+        );
+        code.store(200, Ordering::SeqCst);
+        time::advance(Duration::from_millis(1001)).await;
+        wait_for(|| frame_has(&ha, "light.main", "off")).await;
+        assert_eq!(ha.frame().consecutive_failures(), 0);
+        assert_eq!(ha.frame().refresh_failure(), None);
+        assert_eq!(
+            status(&service, "denied-0", "light.main", Operation::TurnOn).await,
+            denied
+        );
+        assert_eq!(
+            status(&service, "new", "light.main", Operation::TurnOn).await,
+            ActionStatus::Accepted
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn confirmed_scene_requires_new_matching_state_for_every_reviewed_leaf() {
+    paused(async {
+        let mut origin = HaOrigin::start().await;
+        authenticated("GET", "/api/states")
+            .respond_with(response(200).set_body_json([
+                entity(
+                    "scene.reading",
+                    "unknown",
+                    json!({"entity_id":["light.a","light.b"]}),
+                ),
+                entity("light.a", "on", json!({})),
+                entity(
+                    "light.b",
+                    "off",
+                    json!({"supported_color_modes":["brightness"]}),
+                ),
+            ]))
+            .mount(&origin.http)
+            .await;
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = posts.clone();
+        authenticated("POST", "/api/services/light/turn_on")
+            .respond_with(move |_: &wiremock::Request| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                response(200)
+            })
+            .expect(2)
+            .mount(&origin.http)
+            .await;
+        let ha = client(origin.url.clone());
+        let _sync = StateSync::start(&ha);
+        let mut ws = origin.sessions.recv().await.expect("subscription");
+        wait_for(|| frame_has(&ha, "light.a", "on")).await;
+        let policy = ControlPolicy::new(grants(&[
+            ("scene.reading", &["activate_scene"]),
+            ("light.a", &["turn_on"]),
+            ("light.b", &["brightness"]),
+        ]))
+        .with_effects(
+            HashMap::from([(
+                "scene.reading".into(),
+                vec![
+                    intent("light.a", Operation::TurnOn),
+                    intent(
+                        "light.b",
+                        Operation::Brightness {
+                            brightness: Brightness::Percent(50),
+                        },
+                    ),
+                ],
+            )]),
+            HashMap::new(),
+        );
+        let service = ControlService::with_confirmation(ha.clone(), policy, Duration::from_secs(2));
+        let worker = service.clone();
+        time::advance(Duration::from_millis(10)).await;
+        let task = tokio::spawn(async move {
+            worker
+                .execute(req("scene", "scene.reading", Operation::ActivateScene))
+                .await
+                .expect("receipt")
+        });
+        wait_for(|| posts.load(Ordering::SeqCst) == 2).await;
+        time::advance(Duration::from_millis(10)).await;
+        delta(
+            &mut ws,
+            "light.b",
+            entity("light.b", "on", json!({"brightness":128})),
+        )
+        .await;
+        wait_for(|| frame_has(&ha, "light.b", "on")).await;
+        // The matching value of light.a in the old snapshot does not count.
+        assert!(service.get_receipt("scene").is_none());
+        delta(
+            &mut ws,
+            "light.b",
+            entity("light.b", "on", json!({"brightness":64})),
+        )
+        .await;
+        delta(&mut ws, "light.a", entity("light.a", "off", json!({}))).await;
+        wait_for(|| frame_has(&ha, "light.a", "off")).await;
+        delta(&mut ws, "light.a", entity("light.a", "on", json!({}))).await;
+        wait_for(|| frame_has(&ha, "light.a", "on")).await;
+        assert!(service.get_receipt("scene").is_none());
+        delta(
+            &mut ws,
+            "light.b",
+            entity("light.b", "on", json!({"brightness":127})),
+        )
+        .await;
+        let receipt = task.await.expect("task");
+        assert_eq!(receipt.status, ActionStatus::Confirmed);
+        assert!(
+            receipt
+                .effects
+                .iter()
+                .all(|effect| effect.status == ActionStatus::Confirmed)
+        );
+        assert_eq!(
+            status(&service, "scene", "scene.reading", Operation::ActivateScene).await,
+            ActionStatus::Confirmed
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn accepted_but_unobserved_does_not_confirm_or_repeat_after_deadline() {
+    let server = MockServer::start().await;
+    authenticated("GET", "/api/states")
+        .respond_with(response(200).set_body_json([entity("light.main", "on", json!({}))]))
+        .mount(&server)
+        .await;
+    authenticated("POST", "/api/services/light/turn_on")
+        .respond_with(response(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ha = client(server.uri());
+    let _sync = StateSync::start(&ha);
+    time::timeout(
+        Duration::from_secs(2),
+        wait_for(|| frame_has(&ha, "light.main", "on")),
+    )
+    .await
+    .expect("snapshot");
+    let service = ControlService::with_confirmation(
+        ha,
+        ControlPolicy::new(grants(&[("light.main", &["turn_on"])])),
+        Duration::from_millis(50),
+    );
+    let started = Instant::now();
+    for _ in 0..2 {
+        assert_eq!(
+            status(&service, "same", "light.main", Operation::TurnOn).await,
+            ActionStatus::Accepted
+        );
+    }
+    assert!(started.elapsed() >= Duration::from_millis(50));
+}

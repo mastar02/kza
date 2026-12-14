@@ -6,7 +6,10 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header::HeaderV
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::Instant,
+};
 
 use crate::state::{EntityState, Observation, StateFrame, is_fresh};
 
@@ -43,6 +46,7 @@ pub(crate) struct ClientInner {
     pub unavailable_precheck: bool,
     pub frame: ArcSwap<StateFrame>,
     pub sync_slot: Semaphore,
+    pub published: watch::Sender<()>,
 }
 
 impl fmt::Debug for HaClient {
@@ -116,6 +120,7 @@ impl HaClient {
                     config.cache_max_staleness_s,
                 ))),
                 sync_slot: Semaphore::new(1),
+                published: watch::channel(()).0,
             }),
         })
     }

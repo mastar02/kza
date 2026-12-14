@@ -173,8 +173,9 @@ fn extended(domain: Domain, verb: Option<Verb>, tail: &str) -> CommandParts<'_> 
         (Domain::Scene, Verb::On | Verb::Set) if !tail.is_empty() => {
             (Operation::ActivateScene, tail)
         }
-        (Domain::Climate, Verb::Set) => {
-            if let Some(m) = TEMPERATURE_SETTING.captures(tail)
+        (Domain::Climate, Verb::Set | Verb::On) => {
+            if matches!(verb, Verb::Set)
+                && let Some(m) = TEMPERATURE_SETTING.captures(tail)
                 && let Some(value) = number(m[2].trim())
             {
                 if !(10.0..=35.0).contains(&value) {
@@ -194,7 +195,12 @@ fn extended(domain: Domain, verb: Option<Verb>, tail: &str) -> CommandParts<'_> 
                     "ventilacion" | "solo ventilador" => HvacMode::FanOnly,
                     _ => HvacMode::Auto,
                 });
+                if matches!(verb, Verb::On) && slots.hvac_mode == Some(HvacMode::Off) {
+                    return Err(GrammarBlock::Incomplete);
+                }
                 (Operation::SetHvacMode, m.get(1).map_or("", |m| m.as_str()))
+            } else if matches!(verb, Verb::On) {
+                (Operation::On, tail)
             } else {
                 return Err(GrammarBlock::Incomplete);
             }
@@ -203,7 +209,7 @@ fn extended(domain: Domain, verb: Option<Verb>, tail: &str) -> CommandParts<'_> 
             slots.hvac_mode = Some(HvacMode::Off);
             (Operation::SetHvacMode, tail)
         }
-        (Domain::Climate | Domain::Fan, Verb::On) => (Operation::On, tail),
+        (Domain::Fan, Verb::On) => (Operation::On, tail),
         (Domain::Fan, Verb::Off) => (Operation::Off, tail),
         (Domain::Cover, Verb::Set | Verb::Raise | Verb::Lower | Verb::Open | Verb::Close) => {
             if let Some(m) = COVER_POSITION.captures(tail) {
@@ -244,7 +250,8 @@ fn extended(domain: Domain, verb: Option<Verb>, tail: &str) -> CommandParts<'_> 
 
 regex_patterns! {
     TEMPERATURE_SETTING => r"^(?:(.*?) )?(?:a|en) (.+?)(?: *(?:grados?(?: celsius| centigrados)?|° *c|celsius))?$";
-    HVAC_MODE => r"^(?:(.*?) )?(?:en )?(?:modo )?(apagado|apagada|off|frio|fria|refrigeracion|calor|calefaccion|seco|deshumidificacion|deshumidificar|ventilacion|solo ventilador|automatico|automatica|auto)$";
+    // Try an unqualified mode first so "en" and "modo" don't become room names.
+    HVAC_MODE => r"^(?:(.*?) )??(?:en )?(?:modo )?(apagado|apagada|off|frio|fria|refrigeracion|calor|calefaccion|seco|deshumidificacion|deshumidificar|ventilacion|solo ventilador|automatico|automatica|auto)$";
     COVER_POSITION => r"^(?:(.*?) )?(?:al?|hasta el) (.+?) *(?:%|por ciento|porciento)$";
     MALFORMED_COVER_POSITION => r"\b(?:al?|hasta el) [0-9]|%|\bporciento\b|\bpor ciento\b";
 }

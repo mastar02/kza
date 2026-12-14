@@ -420,8 +420,27 @@ impl Brain {
                 latency_ms = started.elapsed().as_millis(), status = "unresolved", "Voice route executed");
             self.events
                 .update_turn(conversation, json!({"executed_status": "unresolved"}));
+            if command.domain == nexa_nlu::grammar::Domain::Scene {
+                return "No identifiqué la escena. Decime el nombre completo y la habitación."
+                    .into();
+            }
             return "¿A qué dispositivo te referís?".into();
         };
+        if command.domain == nexa_nlu::grammar::Domain::Climate
+            && command.operation == nexa_nlu::grammar::Operation::On
+        {
+            self.events
+                .update_turn(conversation, json!({"executed_status":"mode_required"}));
+            return if self
+                .config
+                .ha_controls
+                .allows(&action.entity_id, "set_hvac_mode")
+            {
+                "¿En qué modo? Podés decir «prendé el aire en frío».".into()
+            } else {
+                "No tengo un aire configurado para esa habitación.".into()
+            };
+        }
         let entity_id = action.entity_id.clone();
         let operation = action.operation.name();
         let result = self.execute_home(crate::id("voice"), action).await;
@@ -429,13 +448,14 @@ impl Brain {
         match &result {
             Ok(receipt) => {
                 tracing::info!(route = "ha", room_id = %room, utterance_id = %conversation,
-                entity_id = %entity_id, operation, latency_ms, status = %receipt.status, "Voice route executed");
+                entity_id = %entity_id, operation, latency_ms, status = %receipt.status, detail = %receipt.detail, "Voice route executed");
                 self.events.update_turn(
                     conversation,
                     json!({
                         "executed_entity": entity_id,
                         "executed_operation": operation,
                         "executed_status": receipt.status,
+                        "executed_detail": receipt.detail,
                     }),
                 );
             }
@@ -452,11 +472,7 @@ impl Brain {
                 );
             }
         }
-        match result.as_ref().map(|value| value.status.as_str()) {
-            Ok("accepted") => "Mandé la orden.".into(),
-            Ok("uncertain" | "partial") => "No pude confirmar la orden.".into(),
-            _ => "No pude enviar la orden.".into(),
-        }
+        crate::home::action_reply(&result)
     }
 
     async fn dispatch_household(

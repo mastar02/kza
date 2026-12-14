@@ -20,4 +20,4 @@ pub use policy::{
     ControlPolicy, ControlPolicyError, EffectIntent, MembershipSource, PlanError, ReviewedGroup,
     authorize_action,
 };
-pub use state::{EntityState, StateFrame, StateReadError};
+pub use state::{EntityState, RefreshFailure, StateFrame, StateReadError};

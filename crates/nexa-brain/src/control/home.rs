@@ -4,17 +4,25 @@ pub(super) async fn get_health(
     control: &Control,
     _: Request<v1::Empty>,
 ) -> Reply<v1::HealthResponse> {
+    let frame = control.0.home.deps.as_ref().map(|deps| deps.client.frame());
+    let issue = crate::home::sync_issue(frame.as_deref(), tokio::time::Instant::now());
+    let failures = frame.as_ref().map_or(0, |f| f.consecutive_failures());
     ok(v1::HealthResponse {
         service: "nexa-brain".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         state: if control.0.shutdown.is_cancelled() {
             v1::HealthState::Unavailable
+        } else if frame.is_some() && !issue.is_empty() {
+            v1::HealthState::Degraded
         } else {
             v1::HealthState::Ok
         }
         .into(),
         uptime_ms: u64::try_from(control.0.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        detail: String::new(),
+        detail: format!(
+            "ha={}; consecutive_failures={failures}",
+            if issue.is_empty() { "ok" } else { issue }
+        ),
     })
 }
 

@@ -173,7 +173,7 @@ impl Brain {
             .as_ref()
             .map(|receipt| receipt.status.as_str())
         {
-            Ok("accepted") => StepOutcome::Succeeded,
+            Ok("accepted" | "confirmed") => StepOutcome::Succeeded,
             Ok("uncertain" | "partial") => StepOutcome::Uncertain,
             _ => StepOutcome::Failed,
         }

@@ -76,12 +76,36 @@ pub(crate) fn is_fresh(as_of: Instant, now: Instant, max_staleness: Duration) ->
         .is_some_and(|age| age < max_staleness)
 }
 
+/// Last full refresh failure. Only bounded, non-sensitive codes reach the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshFailure {
+    Unauthorized,
+    Forbidden,
+    Transport,
+    InvalidResponse,
+    Http,
+}
+
+impl RefreshFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::Transport => "transport",
+            Self::InvalidResponse => "invalid_response",
+            Self::Http => "http_error",
+        }
+    }
+}
+
 /// A point-in-time view. Publishing a new frame never changes an earlier frame.
 #[derive(Clone)]
 pub struct StateFrame {
     pub(crate) entries: HashMap<String, Observation>,
     pub(crate) deletions: HashMap<String, Instant>,
     pub(crate) snapshot_at: Option<Instant>,
+    pub(crate) refresh_failure: Option<RefreshFailure>,
+    pub(crate) consecutive_failures: u64,
     pub(crate) max_staleness: Duration,
 }
 
@@ -101,6 +125,8 @@ impl StateFrame {
             entries: HashMap::new(),
             deletions: HashMap::new(),
             snapshot_at: None,
+            refresh_failure: None,
+            consecutive_failures: 0,
             max_staleness,
         }
     }
@@ -109,9 +135,30 @@ impl StateFrame {
         self.max_staleness
     }
 
+    pub fn refresh_failure(&self) -> Option<RefreshFailure> {
+        self.refresh_failure
+    }
+
+    pub fn consecutive_failures(&self) -> u64 {
+        self.consecutive_failures
+    }
+
+    pub fn access_denied(&self) -> bool {
+        matches!(
+            self.refresh_failure,
+            Some(RefreshFailure::Unauthorized | RefreshFailure::Forbidden)
+        )
+    }
+
+    pub fn snapshot_age(&self, now: Instant) -> Option<Duration> {
+        now.checked_duration_since(self.snapshot_at?)
+    }
+
     pub fn snapshot_is_fresh(&self, now: Instant) -> bool {
-        self.snapshot_at
-            .is_some_and(|at| is_fresh(at, now, self.max_staleness))
+        !self.access_denied()
+            && self
+                .snapshot_at
+                .is_some_and(|at| is_fresh(at, now, self.max_staleness))
     }
 
     #[doc(hidden)]
@@ -144,6 +191,9 @@ impl StateFrame {
         entity_id: &str,
         now: Instant,
     ) -> Result<&Observation, StateReadError> {
+        if self.access_denied() {
+            return Err(StateReadError::Stale);
+        }
         let observation = self.entries.get(entity_id).ok_or(StateReadError::Missing)?;
         if !is_fresh(observation.as_of, now, self.max_staleness) {
             return Err(StateReadError::Stale);

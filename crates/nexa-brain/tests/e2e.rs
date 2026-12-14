@@ -671,7 +671,7 @@ async fn local_llm_home_router_executes_allowlisted_action_and_denies_security_d
 
     h.utterance("natural-light", "Tengo poca luz acá", Kind::Command)
         .await?;
-    assert_eq!(receive(&mut h.spoken).await?, "Prendo la luz del living.");
+    assert_eq!(receive(&mut h.spoken).await?, "Mandé la orden.");
     let _ = h.playback().await?;
 
     h.utterance("sneaky-lock", "Dejame entrar por favor", Kind::Command)
@@ -713,7 +713,7 @@ async fn local_llm_home_router_executes_allowlisted_action_and_denies_security_d
     );
     assert_eq!(light_turn["routing"]["executed_operation"], "turn_on");
     assert_eq!(light_turn["routing"]["executed_status"], "accepted");
-    assert_eq!(light_turn["routing"]["reply"], "Prendo la luz del living.");
+    assert_eq!(light_turn["routing"]["reply"], "Mandé la orden.");
 
     h.stop().await
 }
@@ -772,5 +772,160 @@ async fn cross_room_light_without_mic_resolves_to_allowlisted_group_entity() -> 
         .await?;
     assert_eq!(receive(&mut h.spoken).await?, "Mandé la orden.");
     let _ = h.playback().await?;
+    h.stop().await
+}
+
+#[tokio::test]
+async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_guessing() -> Result {
+    let ha = MockServer::start().await;
+    for (id, state, attrs) in [
+        (
+            "light.grupo_living",
+            "on",
+            json!({"supported_color_modes":["brightness"]}),
+        ),
+        (
+            "climate.aire_living",
+            "off",
+            json!({
+                "hvac_modes":["off","cool","heat"],"min_temp":16,"max_temp":30,
+                "target_temp_step":0.5,"supported_features":1
+            }),
+        ),
+        (
+            "scene.living_lectura",
+            "unknown",
+            json!({"entity_id":["light.grupo_living"]}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/states/{id}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"entity_id":id,"state":state,"attributes":attrs})),
+            )
+            .mount(&ha)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/config"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"unit_system":{"temperature":"°C"}})),
+        )
+        .mount(&ha)
+        .await;
+    for (service, body) in [
+        (
+            "light/turn_on",
+            json!({"entity_id":"light.grupo_living","brightness_pct":40}),
+        ),
+        (
+            "climate/set_temperature",
+            json!({"entity_id":"climate.aire_living","temperature":22.5}),
+        ),
+        (
+            "climate/set_hvac_mode",
+            json!({"entity_id":"climate.aire_living","hvac_mode":"cool"}),
+        ),
+        (
+            "climate/set_hvac_mode",
+            json!({"entity_id":"climate.aire_living","hvac_mode":"off"}),
+        ),
+        (
+            "light/turn_on",
+            json!({"entity_id":"light.grupo_living","brightness_pct":80}),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/api/services/{service}")))
+            .and(body_json(body))
+            .and(header("authorization", "Bearer ha-test-token"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&ha)
+            .await;
+    }
+    let mut h = Harness::start(
+        |cfg| {
+            cfg.core.home_assistant.url = ha.uri();
+            cfg.rooms.rooms[0].default_climate = Some("climate.aire_living".into());
+            let controls = &mut cfg.ha_controls;
+            controls
+                .entities
+                .insert("light.grupo_living".into(), vec!["brightness".into()]);
+            controls.entities.insert(
+                "climate.aire_living".into(),
+                vec!["set_temperature".into(), "set_hvac_mode".into()],
+            );
+            controls
+                .entities
+                .insert("scene.living_lectura".into(), vec!["activate_scene".into()]);
+            controls.scenes.insert(
+                "scene.living_lectura".into(),
+                vec![nexa_config::SceneEffectConfig {
+                    entity_id: "light.grupo_living".into(),
+                    operation: "brightness".into(),
+                    brightness_pct: Some(80),
+                    brightness: None,
+                    color_temp_kelvin: None,
+                }],
+            );
+        },
+        true,
+    )
+    .await?;
+    let mut events = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[
+                    P::HomeRead,
+                    P::ConversationsRead,
+                    P::DiagnosticsRead,
+                    P::AdminManage,
+                ],
+            )),
+        })
+        .await?
+        .into_inner();
+    for (id, command, expected) in [
+        ("brightness", "Nexa, poné la luz al 40%", "Mandé la orden."),
+        (
+            "setpoint",
+            "Nexa, poné el aire a 22,5 grados",
+            "Mandé la orden.",
+        ),
+        ("ask-mode", "Nexa, prendé el aire", "¿En qué modo?"),
+        ("cool", "Nexa, prendé el aire en frío", "Mandé la orden."),
+        ("off", "Nexa, apagá el aire", "Mandé la orden."),
+        (
+            "reading",
+            "Nexa, activá la escena lectura",
+            "Mandé la orden.",
+        ),
+        (
+            "other",
+            "Nexa, activá la escena lectura de la cocina",
+            "No identifiqué la escena.",
+        ),
+    ] {
+        h.utterance(id, command, Kind::Command).await?;
+        let turn = event(&mut events, Event::Turn, id).await?;
+        let route: Value = serde_json::from_str(&turn.payload_json)?;
+        assert_eq!(route["path"], "PATH_TYPE_FAST_DOMOTICS", "{id}: {route}");
+        let reply = receive(&mut h.spoken).await?;
+        assert!(reply.starts_with(expected), "{command}: {reply}");
+        h.playback().await?;
+    }
+    assert_eq!(
+        ha.received_requests()
+            .await
+            .ok_or("mock log")?
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .count(),
+        5
+    );
     h.stop().await
 }

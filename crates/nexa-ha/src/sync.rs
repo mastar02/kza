@@ -16,7 +16,7 @@ use tokio_tungstenite::{
 
 use crate::{
     client::{HaClient, HaError, MAX_STATE_BYTES},
-    state::{Delta, EntityState, Observation, domain},
+    state::{Delta, EntityState, Observation, RefreshFailure, StateFrame, domain},
 };
 
 const SUBSCRIPTION_ID: u64 = 1;
@@ -114,12 +114,42 @@ impl HaClient {
                         delta.apply(&mut frame);
                     }
                     let entity_count = frame.entries.len();
-                    self.inner.frame.store(Arc::new(frame));
+                    self.publish_frame(frame);
                     tracing::info!(entity_count, "HA full state refresh published");
                 }
-                Err(error) => tracing::warn!(%error, "HA state snapshot failed"),
+                Err(error) => {
+                    // Deltas can keep individual entities fresh during a REST outage.
+                    // A denied access must survive both deltas and other transient failures.
+                    let mut frame = (*self.frame()).clone();
+                    let issue = match error {
+                        HaError::Http(reqwest::StatusCode::UNAUTHORIZED) => {
+                            RefreshFailure::Unauthorized
+                        }
+                        HaError::Http(reqwest::StatusCode::FORBIDDEN) => RefreshFailure::Forbidden,
+                        HaError::Http(_) => RefreshFailure::Http,
+                        HaError::Transport => RefreshFailure::Transport,
+                        _ => RefreshFailure::InvalidResponse,
+                    };
+                    if !frame.access_denied()
+                        || matches!(
+                            issue,
+                            RefreshFailure::Unauthorized | RefreshFailure::Forbidden
+                        )
+                    {
+                        frame.refresh_failure = Some(issue);
+                    }
+                    frame.consecutive_failures = frame.consecutive_failures.saturating_add(1);
+                    let failures = frame.consecutive_failures;
+                    self.publish_frame(frame);
+                    tracing::warn!(%error, failures, "HA state snapshot failed");
+                }
             }
         }
+    }
+
+    fn publish_frame(&self, frame: StateFrame) {
+        self.inner.frame.store(Arc::new(frame));
+        self.inner.published.send_replace(());
     }
 
     fn publish_delta(&self, delta: &Delta) -> bool {
@@ -127,13 +157,21 @@ impl HaClient {
         if !delta.apply(&mut frame) {
             return false;
         }
-        self.inner.frame.store(Arc::new(frame));
+        self.publish_frame(frame);
         true
     }
 
     async fn websocket_loop(&self, updates: mpsc::Sender<Update>) {
         let mut backoff = INITIAL_BACKOFF;
+        let mut snapshots = self.inner.published.subscribe();
         loop {
+            // Let the periodic REST refresh detect recovery. Do not spin up new
+            // authenticated sessions while the same origin denies our access.
+            while self.frame().access_denied() {
+                if snapshots.changed().await.is_err() {
+                    return;
+                }
+            }
             match time::timeout(self.inner.timeout, self.subscribe()).await {
                 Ok(Ok(mut socket)) => {
                     tracing::info!(event = "subscribed", "HA event stream connected");

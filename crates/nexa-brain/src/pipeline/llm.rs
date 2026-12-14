@@ -205,7 +205,7 @@ impl Brain {
             .collect())
     }
 
-    fn allowlisted_home_catalog(&self, source_room: &str) -> Vec<String> {
+    fn allowlisted_home_catalog(&self, source_room: &str) -> Vec<v1::HomeEntity> {
         let snapshot = self.catalog();
         let mut room_slugs = std::collections::BTreeSet::new();
         for room in &self.config.rooms.rooms {
@@ -259,9 +259,12 @@ impl Brain {
                     &b.entity_id,
                 ))
         });
-        entities
-            .into_iter()
-            .take(MAX_CATALOG_ENTITIES)
+        entities.into_iter().take(MAX_CATALOG_ENTITIES).collect()
+    }
+
+    fn catalog_prompt(catalog: &[v1::HomeEntity]) -> String {
+        catalog
+            .iter()
             .map(|entity| {
                 let room = if entity.room_id.is_empty() {
                     "-"
@@ -276,7 +279,8 @@ impl Brain {
                     entity.capabilities.join(",")
                 )
             })
-            .collect()
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     async fn try_local_home_router(
@@ -294,7 +298,10 @@ impl Brain {
             return Ok(None);
         }
         // Keep stable device list first so llama-server reuses its KV prefix cache across turns.
-        let mut user_prompt = format!("Dispositivos permitidos:\n{}\n", catalog.join("\n"));
+        let mut user_prompt = format!(
+            "Dispositivos permitidos:\n{}\n",
+            Self::catalog_prompt(&catalog)
+        );
         if !context.is_empty() {
             user_prompt.push_str("Memoria local: ");
             user_prompt.push_str(&json!(context).to_string());
@@ -376,15 +383,21 @@ impl Brain {
         let readonly_query = is_readonly_state_query(text);
         if let Some(action) = decision.action
             && !readonly_query
-            && decision.confidence.is_finite()
-            && decision.confidence >= min_conf
         {
-            let allowed = !is_disallowed_security_entity(&action.entity_id)
-                && self
-                    .config
-                    .ha_controls
-                    .entities
-                    .contains_key(&action.entity_id);
+            if !decision.confidence.is_finite() || decision.confidence < min_conf {
+                let reply = "No entendí bien la orden. ¿Podés repetirla?";
+                self.events.update_turn(
+                    conversation,
+                    json!({
+                        "executed_status": "low_confidence", "reply": reply
+                    }),
+                );
+                return Ok(Some(reply.into()));
+            }
+            let allowed = catalog.iter().any(|entity| {
+                entity.entity_id == action.entity_id
+                    && entity.capabilities.contains(&action.operation)
+            });
             let intent = if allowed {
                 flatten_params(&action.params)
                     .and_then(|params| {
@@ -414,6 +427,7 @@ impl Brain {
                             confidence = decision.confidence,
                             latency_ms = total_ms,
                             status = %receipt.status,
+                            detail = %receipt.detail,
                             "Voice route executed"
                         );
                         self.events.update_turn(
@@ -422,6 +436,7 @@ impl Brain {
                                 "executed_entity": entity_id,
                                 "executed_operation": operation,
                                 "executed_status": receipt.status,
+                                "executed_detail": receipt.detail,
                                 "llm_confidence": decision.confidence,
                             }),
                         );
@@ -450,14 +465,7 @@ impl Brain {
                         );
                     }
                 }
-                let spoken = match result.as_ref().map(|receipt| receipt.status.as_str()) {
-                    Ok("accepted") => decision
-                        .reply
-                        .filter(|reply| !reply.trim().is_empty() && reply.chars().count() <= 180)
-                        .unwrap_or_else(|| "Listo.".into()),
-                    Ok("uncertain" | "partial") => "No pude confirmar la orden.".into(),
-                    _ => "No pude enviar la orden.".into(),
-                };
+                let spoken = crate::home::action_reply(&result);
                 self.events
                     .update_turn(conversation, json!({"reply": spoken}));
                 return Ok(Some(spoken));

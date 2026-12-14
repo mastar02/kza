@@ -259,6 +259,50 @@ impl Operation {
         valid.then_some(()).ok_or(OperationError::Unsupported)
     }
 
+    /// Check HA's observed state, never infer a physical effect from HTTP success.
+    pub(crate) fn observed(&self, state: &EntityState) -> bool {
+        let current = state.state();
+        if matches!(current, "" | "unavailable" | "unknown") {
+            return false;
+        }
+        let attrs = state.attributes();
+        let brightness_matches = |value: Brightness| {
+            let Some(raw) = attribute::<u8>(attrs, "brightness") else {
+                return false;
+            };
+            match value {
+                Brightness::Raw(expected) => raw == expected,
+                Brightness::Percent(expected) => {
+                    (u32::from(raw) * 100 + 127) / 255 == u32::from(expected)
+                }
+            }
+        };
+        match self {
+            Self::TurnOn => current == "on",
+            Self::TurnOff => current == "off",
+            Self::Brightness { brightness } if brightness.value() == 0 => current == "off",
+            Self::Brightness { brightness } => current == "on" && brightness_matches(*brightness),
+            Self::ColorTempKelvin {
+                color_temp_kelvin,
+                brightness,
+            } => {
+                current == "on"
+                    && attribute::<u32>(attrs, "color_temp_kelvin") == Some(*color_temp_kelvin)
+                    && brightness.is_none_or(brightness_matches)
+            }
+            Self::SetTemperature { temperature } => attribute::<f64>(attrs, "temperature")
+                .is_some_and(|value| (value - temperature).abs() < 1e-6),
+            Self::SetHvacMode { hvac_mode } => json!(hvac_mode).as_str() == Some(current),
+            Self::OpenCover => current == "open",
+            Self::CloseCover => current == "closed",
+            Self::SetCoverPosition { position } => {
+                attribute::<u8>(attrs, "current_position") == Some(*position)
+            }
+            // Scenes expand to reviewed leaves. A stopped motor has no unique end state.
+            Self::ActivateScene | Self::StopCover => false,
+        }
+    }
+
     pub(crate) fn service(&self, entity_id: &str) -> (&'static str, Map<String, Value>) {
         let mut body = Map::from_iter([("entity_id".into(), json!(entity_id))]);
         let service = match self {
@@ -307,4 +351,52 @@ pub enum OperationError {
     Unsupported,
     #[error("group effects have not been reviewed")]
     UnreviewedGroup,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observation_uses_target_attributes_and_rejects_unknown_states()
+    -> Result<(), serde_json::Error> {
+        let state = |value: &str, attrs: Value| {
+            serde_json::from_value::<EntityState>(
+                json!({"entity_id":"climate.test", "state":value, "attributes":attrs}),
+            )
+        };
+        let climate = state(
+            "cool",
+            json!({"temperature":23.5,"current_temperature":25.0}),
+        )?;
+        assert!(Operation::SetTemperature { temperature: 23.5 }.observed(&climate));
+        assert!(!Operation::SetTemperature { temperature: 25.0 }.observed(&climate));
+        assert!(
+            Operation::SetHvacMode {
+                hvac_mode: HvacMode::Cool
+            }
+            .observed(&climate)
+        );
+        assert!(
+            !Operation::SetHvacMode {
+                hvac_mode: HvacMode::Off
+            }
+            .observed(&climate)
+        );
+        let color = Operation::ColorTempKelvin {
+            color_temp_kelvin: 2700,
+            brightness: Some(Brightness::Raw(128)),
+        };
+        let attrs = json!({"color_temp_kelvin":2700, "brightness":128});
+        assert!(color.observed(&state("on", attrs.clone())?));
+        for other in ["unknown", "unavailable", "off", ""] {
+            assert!(!color.observed(&state(other, attrs.clone())?));
+        }
+        assert!(!color.observed(&state("on", json!({"color_temp_kelvin":2700}))?));
+        assert!(!color.observed(&state(
+            "on",
+            json!({"brightness":128, "color_temp_kelvin":4000})
+        )?));
+        Ok(())
+    }
 }
