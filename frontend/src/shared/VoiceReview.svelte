@@ -90,6 +90,7 @@
       },
       cleared() {
         clearSample()
+        rooms.clear()
         room = ''
         analysis = null
         requested = false
@@ -102,8 +103,10 @@
     const expire = () => {
       client?.expire()
       if (!document.hidden) return
-      if (analyzing) chooseRoom('')
-      else client?.discard('voices:review')
+      if (analyzing) {
+        chooseRoom('')
+        rooms.clear()
+      } else client?.discard('voices:review')
     }
     document.addEventListener('visibilitychange', expire)
     window.addEventListener('focus', expire)
@@ -244,6 +247,8 @@
       {#if rooms.error}
         <p class="error" role="alert">{rooms.error}</p>
         <button onclick={() => rooms.load()}>Volver a buscar salas</button>
+      {:else if !rooms.data && !rooms.busy}
+        <button disabled={status !== 'ready'} onclick={() => rooms.load()}>Buscar salas</button>
       {:else if rooms.data?.length === 0}
         <p class="muted">Sin salas disponibles.</p>
       {/if}
