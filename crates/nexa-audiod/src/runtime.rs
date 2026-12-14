@@ -852,6 +852,7 @@ struct Recording {
     score: f32,
     time: u64,
     endpoint: Option<EndpointTelemetry>,
+    uncontested_wake: bool,
     doa_azimuth_rad: f32,
     has_doa: bool,
     doa_stability: f32,
@@ -869,6 +870,7 @@ impl Recording {
             score,
             time: unix_ms(),
             endpoint: None,
+            uncontested_wake: false,
             doa_azimuth_rad: 0.0,
             has_doa: false,
             doa_stability: 0.0,
@@ -910,6 +912,7 @@ impl Recording {
             doa_stability: self.doa_stability,
             speech_ratio: self.speech_ratio,
             continues_segment: self.continues_segment,
+            uncontested_wake: self.uncontested_wake,
         }
     }
 
@@ -1319,8 +1322,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else if decision.dispatches() {
                 recording.endpoint = Some(endpoint.telemetry());
                 let final_rms = recording.decision_rms();
-                let (decision, reserve) = if speaking {
-                    (claim.finish(final_rms, now), None)
+                let (decision, reserve, alone) = if speaking {
+                    (claim.finish(final_rms, now), None, false)
                 } else {
                     claim.finish_or_wait(final_rms, now)
                 };
@@ -1339,6 +1342,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         guard.record(now, CaptureOutcome::Rejected);
                     }
                     ArbitrationOutcome::Won => {
+                        recording.uncontested_wake = alone;
                         service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
                         follow_up_until = Some(now + *follow_up_window);
@@ -1764,7 +1768,7 @@ mod onset_tests {
         assert!(frame_rms(&capture.samples) > 0.08);
         let rms = capture.decision_rms();
         assert!((rms - 0.02).abs() < 0.0001);
-        let (_, hold) = quiet.finish_or_wait(rms, t);
+        let (_, hold, _) = quiet.finish_or_wait(rms, t);
         assert_eq!(steady.finish(0.08, t), ArbitrationOutcome::Won);
         assert!(matches!(
             hold.and_then(|h| h.poll(t, false)),

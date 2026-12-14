@@ -170,7 +170,7 @@ impl WakeArbiter {
         final_rms: f32,
         now: Instant,
         standby: bool,
-    ) -> (ArbitrationOutcome, Option<PendingWake>) {
+    ) -> (ArbitrationOutcome, Option<PendingWake>, bool) {
         let final_rms = sanitize(final_rms);
         let mut state = self
             .state
@@ -178,7 +178,7 @@ impl WakeArbiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune(&mut state.claims, now);
         let Some(index) = state.claims.iter().position(|claim| claim.id == id) else {
-            return (ArbitrationOutcome::Expired, None);
+            return (ArbitrationOutcome::Expired, None, false);
         };
         state.claims[index].peak_rms = state.claims[index].peak_rms.max(final_rms);
         state.claims[index].completed_at = Some(now);
@@ -224,7 +224,9 @@ impl WakeArbiter {
         } else {
             state.reserve = None;
             state.claims[index].won = true;
-            return (ArbitrationOutcome::Won, None);
+            // A weaker or withdrawn microphone still counts as a peer.
+            // Decide with the same lock as the winner, before pruning claims.
+            return (ArbitrationOutcome::Won, None, current.peers == 0);
         };
         // Never change a previous winner or release a third microphone.
         let can_wait = standby && eligible && current.peers == 1 && state.reserve.is_none();
@@ -246,6 +248,7 @@ impl WakeArbiter {
                 winner_room: preferred,
             },
             pending,
+            false,
         )
     }
 }
@@ -265,11 +268,12 @@ impl WakeClaim {
 
     /// A provisional yield can only be released for restricted admission
     /// after the competing room explicitly rejects its own capture.
+    /// The final field is positive evidence of an uncontested direct win.
     pub(crate) fn finish_or_wait(
         mut self,
         final_rms: f32,
         now: Instant,
-    ) -> (ArbitrationOutcome, Option<PendingWake>) {
+    ) -> (ArbitrationOutcome, Option<PendingWake>, bool) {
         self.settled = true;
         self.arbiter.finish(self.id, final_rms, now, true)
     }
@@ -401,6 +405,33 @@ mod tests {
     }
 
     #[test]
+    fn a_win_is_not_proof_that_only_one_room_woke() {
+        for peer in ["none", "cancelled", "rejected", "yielded", "listening"] {
+            let arb = WakeArbiter::default();
+            let t = Instant::now();
+            let primary = arb.begin("living", t, 0.70, 0.06);
+            let mut other = None;
+            if peer != "none" {
+                let secondary = arb.begin("hall", t, 0.60, 0.01);
+                match peer {
+                    "cancelled" => drop(secondary),
+                    "rejected" => secondary.reject_endpoint(),
+                    "yielded" => assert!(matches!(
+                        secondary.finish(0.01, t),
+                        ArbitrationOutcome::Yielded { .. }
+                    )),
+                    _ => other = Some(secondary),
+                }
+            }
+            let (outcome, pending, alone) = primary.finish_or_wait(0.06, t);
+            assert_eq!(outcome, ArbitrationOutcome::Won);
+            assert!(pending.is_none());
+            assert_eq!(alone, peer == "none", "{peer}");
+            drop(other);
+        }
+    }
+
+    #[test]
     fn cancelled_louder_room_does_not_block_valid_room() {
         let arbiter = WakeArbiter::default();
         let t0 = Instant::now();
@@ -421,7 +452,8 @@ mod tests {
             let rejected = arbiter.begin("hall", t, 0.81, 0.04);
             let complete = arbiter.begin("living", t, 0.72, rms);
             rejected.reject_endpoint();
-            let (decision, pending) = complete.finish_or_wait(rms, t);
+            let (decision, pending, alone) = complete.finish_or_wait(rms, t);
+            assert!(!alone);
             if rms > 0.04 {
                 assert_eq!(decision, ArbitrationOutcome::Won);
                 assert!(pending.is_none());
@@ -455,7 +487,7 @@ mod tests {
     fn competing_pair(arb: &WakeArbiter, t: Instant) -> (WakeClaim, PendingWake) {
         let louder = arb.begin("hall", t, 0.75, 0.13);
         let other = arb.begin("escritorio", t + Duration::from_millis(160), 0.8, 0.07);
-        let (decision, hold) = other.finish_or_wait(0.05, t + Duration::from_millis(1800));
+        let (decision, hold, _) = other.finish_or_wait(0.05, t + Duration::from_millis(1800));
         assert_eq!(
             decision,
             ArbitrationOutcome::Yielded {
@@ -583,7 +615,7 @@ mod tests {
                 arb.begin("cocina", t + Duration::from_millis(200), 0.8, 0.02)
                     .reject_endpoint()
             }
-            let (out, hold) = b.finish_or_wait(0.04, t + Duration::from_secs(3));
+            let (out, hold, _) = b.finish_or_wait(0.04, t + Duration::from_secs(3));
             assert!(matches!(out, ArbitrationOutcome::Yielded { .. }));
             assert!(hold.is_none());
             a.reject_endpoint();
@@ -612,8 +644,9 @@ mod tests {
                             let Some(claim) = active[i].take() else {
                                 panic!("invalid order")
                             };
-                            let (out, hold) =
+                            let (out, hold, alone) =
                                 claim.finish_or_wait(0.01, t + Duration::from_secs(1));
+                            assert!(!alone);
                             assert!(hold.is_none());
                             if out == ArbitrationOutcome::Won {
                                 winners.push(rooms[i]);

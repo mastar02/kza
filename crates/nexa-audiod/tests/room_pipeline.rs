@@ -407,6 +407,7 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
         frames(&sender, 9, 0.0).await;
         let command = stream.next().await.unwrap().unwrap();
         assert_eq!(command.kind(), UtteranceKind::Command);
+        assert!(command.uncontested_wake);
         assert_eq!(command.parakeet_shadow_text, "living");
         // Command includes bounded wake pre-roll + wake frame (0.8) + post-wake speech (0.2) + trailing silence.
         assert!(command.pcm_f32le.len() > (4 + 9) * 1280 * 4);
@@ -432,6 +433,7 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
         let follow_up = stream.next().await.unwrap().unwrap();
         assert_eq!(follow_up.kind(), UtteranceKind::FollowUp);
         assert_eq!(follow_up.capture_epoch, command.capture_epoch);
+        assert!(!follow_up.uncontested_wake);
         assert_eq!(follow_up.parakeet_shadow_text, "hall");
         assert_eq!(follow_up.pcm_f32le, 0.05_f32.to_le_bytes().repeat(3 * 1280));
 
@@ -1777,6 +1779,7 @@ async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_w
             }
             frames(&mine, 4, 0.).await;
             let capture = stream.next().await.unwrap().unwrap();
+            assert!(!capture.uncontested_wake);
             assert_eq!(capture.room_id, if recovered { "living" } else { "hall" });
             assert_eq!(
                 capture.kind(),
