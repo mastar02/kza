@@ -27,6 +27,8 @@ use tonic::Status;
 
 use crate::{Brain, HomeDependencies, unsigned};
 
+mod query;
+
 #[derive(Debug)]
 pub(crate) struct Home {
     pub(crate) deps: Option<HomeDependencies>,
@@ -345,21 +347,8 @@ impl Brain {
         } else {
             command.room.as_deref()?
         };
-        let entity = self
-            .config
-            .rooms
-            .rooms
-            .iter()
-            .find(|candidate| candidate.room_id == room || words(&candidate.name) == words(room))
-            .and_then(|candidate| match command.domain {
-                D::Light => candidate.default_light.as_ref(),
-                D::Climate => candidate.default_climate.as_ref(),
-                _ => None,
-            });
         let target = words(&command.target);
         let target_id = format!("{prefix}.{}", target.replace(' ', "_"));
-        let slug = words(room).replace(' ', "_");
-        let room_id = format!("{prefix}.{slug}");
         let room_target = target.is_empty()
             || [
                 "de la ", "de el ", "del ", "de ", "en la ", "en el ", "en ", "a la ", "al ",
@@ -372,29 +361,44 @@ impl Brain {
             scene_target(&self.config.ha_controls, &target, source_room)?
         } else if !room_target {
             target_id
-        } else if let Some(configured) = entity {
-            configured.clone()
-        } else if command.domain == D::Light {
-            let group_id = format!("light.grupo_{slug}");
-            if self.config.ha_controls.entities.contains_key(&group_id) {
-                group_id
-            } else {
-                room_id
-            }
-        } else if command.domain == D::Climate {
-            let climate_id = format!("climate.aire_{slug}");
-            if self.config.ha_controls.entities.contains_key(&climate_id) {
-                climate_id
-            } else {
-                room_id
-            }
         } else {
-            room_id
+            self.room_device(command.domain, room)?
         };
         Some(EffectIntent {
             entity_id,
             operation,
         })
+    }
+
+    /// Queries and actions must resolve the same room default, even without a microphone there.
+    fn room_device(&self, domain: grammar::Domain, room: &str) -> Option<String> {
+        use grammar::Domain;
+        let configured =
+            self.config.rooms.rooms.iter().find(|candidate| {
+                candidate.room_id == room || words(&candidate.name) == words(room)
+            });
+        let slug = words(room).replace(' ', "_");
+        let (explicit, preferred, fallback) = match domain {
+            Domain::Light => (
+                configured.and_then(|r| r.default_light.as_ref()),
+                format!("light.grupo_{slug}"),
+                format!("light.{slug}"),
+            ),
+            Domain::Climate => (
+                configured.and_then(|r| r.default_climate.as_ref()),
+                format!("climate.aire_{slug}"),
+                format!("climate.{slug}"),
+            ),
+            Domain::Cover => return Some(format!("cover.{slug}")),
+            _ => return None,
+        };
+        Some(explicit.cloned().unwrap_or_else(|| {
+            if self.config.ha_controls.entities.contains_key(&preferred) {
+                preferred
+            } else {
+                fallback
+            }
+        }))
     }
 
     pub(crate) async fn weather(&self, horizon: WeatherHorizon) -> String {

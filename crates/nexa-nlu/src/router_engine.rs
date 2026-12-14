@@ -112,6 +112,24 @@ impl RouterEngine {
         }
     }
 
+    /// Keep the admission checks of the original route, then resolve a status
+    /// request before any generative fallback gets a chance to propose an action.
+    pub fn home_state_query(
+        &self,
+        turn: &RoutedTurn,
+        source_room: &str,
+    ) -> Option<grammar::HomeStateQuery> {
+        if !matches!(turn.route, Route::SlowLlm | Route::Weather(_)) {
+            return None;
+        }
+        let core = strip_normalized_head(&turn.decision.normalized_text, &self.wakes);
+        grammar::parse_state_query(
+            &core,
+            source_room,
+            matches!(turn.route, Route::Weather(WeatherHorizon::Indoor)),
+        )
+    }
+
     /// Classify a full turn. Only the minimum evidence for the selected path is returned.
     pub fn route(&self, text: &str, context: RouteContext<'_>) -> RoutedTurn {
         if text.len() > MAX_UTTERANCE_BYTES {

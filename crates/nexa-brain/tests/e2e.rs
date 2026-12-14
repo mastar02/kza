@@ -677,7 +677,7 @@ async fn local_llm_home_router_executes_allowlisted_action_and_denies_security_d
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(query_sse),
         )
-        .expect(1)
+        .expect(0)
         .mount(&llm)
         .await;
 
@@ -703,11 +703,13 @@ async fn local_llm_home_router_executes_allowlisted_action_and_denies_security_d
     );
     let _ = h.playback().await?;
 
+    // A previous POST and a confident LLM answer do not establish device state.
+    // This harness has no running HA sync.
     h.utterance("state-query", "¿Está encendida la luz?", Kind::Command)
         .await?;
     assert_eq!(
         receive(&mut h.spoken).await?,
-        "La luz del living está apagada."
+        "No tengo un estado reciente de ese dispositivo."
     );
     let _ = h.playback().await?;
 
@@ -1028,5 +1030,117 @@ async fn disconnected_panel_can_recover_a_command_from_the_history_without_repea
         h.client.execute_home_action(action).await?.into_inner(),
         completed
     );
+    h.stop().await
+}
+
+#[tokio::test]
+async fn state_questions_use_fresh_authorized_observations_without_llm_or_service_calls() -> Result
+{
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    };
+
+    let ha = MockServer::start().await;
+    let code = Arc::new(AtomicU16::new(200));
+    let snapshot_code = code.clone();
+    Mock::given(method("GET"))
+        .and(path("/api/states"))
+        .and(header("authorization", "Bearer ha-test-token"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(snapshot_code.load(Ordering::SeqCst)).set_body_json(json!([
+                {"entity_id":"light.grupo_living","state":"on","attributes":{"brightness":128}},
+                {"entity_id":"climate.aire_living","state":"cool","attributes":{"temperature":22.5,"current_temperature":24.0}},
+                {"entity_id":"light.escritorio","state":"on","attributes":{}}
+            ]))
+        })
+        .mount(&ha)
+        .await;
+    let llm = MockServer::start().await;
+    for server in [&ha, &llm] {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+    let mut h = Harness::start_with_sync(|cfg| {
+        cfg.core.home_assistant.url = ha.uri();
+        cfg.core.home_assistant.full_refresh_interval_s = 1;
+        cfg.core.llm.fast_router_url = format!("{}/v1", llm.uri());
+        cfg.ha_controls.entities.insert(
+            "climate.aire_living".into(),
+            vec!["set_temperature".into(), "set_hvac_mode".into()],
+        );
+    })
+    .await?;
+
+    for denied in [false, true] {
+        if denied {
+            code.store(403, Ordering::SeqCst);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let view = h
+                    .client
+                    .get_home_catalog(v1::GetHomeCatalogRequest {
+                        actor: Some(actor(Role::Home, &[P::HomeRead])),
+                    })
+                    .await?
+                    .into_inner();
+                if (!denied && !view.stale) || (denied && view.sync_issue == "forbidden") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, tonic::Status>(())
+        })
+        .await??;
+        if denied {
+            for (id, text) in [
+                ("denied-read", "Nexa, ¿cómo está el aire?"),
+                ("denied-order", "Nexa, apagá la luz"),
+            ] {
+                h.utterance(id, text, Kind::Command).await?;
+                assert_eq!(
+                    receive(&mut h.spoken).await?,
+                    "Home Assistant me denegó el acceso."
+                );
+                h.playback().await?;
+            }
+        } else {
+            for (id, text, expected) in [
+                (
+                    "read-light",
+                    "Nexa, ¿está encendida la luz?",
+                    "La luz está encendida al 50 por ciento.",
+                ),
+                (
+                    "read-air",
+                    "Nexa, ¿cómo está el aire de la sala?",
+                    "El aire está en modo frío, a 22,5 grados. El ambiente está a 24 grados.",
+                ),
+                (
+                    "read-ambient",
+                    "¿Qué temperatura hay en el living?",
+                    "Hay 24 grados en ese ambiente.",
+                ),
+                (
+                    "unknown-source",
+                    "¿Está encendida la luz del patio?",
+                    "¿Qué dispositivo y qué habitación querés consultar?",
+                ),
+                (
+                    "unreviewed",
+                    "¿Está encendida la luz del escritorio?",
+                    "No tengo ese dispositivo configurado en esa habitación.",
+                ),
+            ] {
+                h.utterance(id, text, Kind::Command).await?;
+                assert_eq!(receive(&mut h.spoken).await?, expected, "{text}");
+                h.playback().await?;
+            }
+        }
+    }
     h.stop().await
 }

@@ -5,6 +5,8 @@ use crate::normalize::{strip_head, words};
 pub(crate) use guards::{has_deferral_time, non_immediate};
 pub(crate) use lexicon::{action, entity_at};
 pub(crate) use parse::parse_core;
+pub use query::HomeStateQuery;
+pub(crate) use query::parse_state_query;
 pub(crate) use rooms::ROOM_PREPS;
 
 use rooms::ROOMS;
@@ -13,6 +15,7 @@ mod guards;
 mod lexicon;
 mod light;
 mod parse;
+mod query;
 mod rooms;
 mod slots;
 
@@ -151,4 +154,5 @@ pub(crate) fn prepare_patterns() {
     slots::prepare_patterns();
     light::prepare_patterns();
     parse::prepare_patterns();
+    query::prepare_patterns();
 }

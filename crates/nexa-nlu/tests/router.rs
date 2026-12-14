@@ -889,3 +889,35 @@ fn parses_room_as_light_shorthand_and_trailing_wake_word() {
         assert_eq!(turn.route, Route::SlowLlm, "{text}: {turn:?}");
     }
 }
+
+#[test]
+fn status_questions_are_read_only_with_wakes_and_explicit_room_aliases() {
+    use nexa_nlu::grammar::HomeStateQuery::*;
+    let router = RouterEngine::default();
+    let query = |text| router.home_state_query(&router.route(text, clear_wake()), "escritorio");
+    for (phrase, expected) in [
+        ("Nexa, ¿está encendida la luz?", Light("escritorio".into())),
+        ("¿La luz del baño está apagada?", Light("bano".into())),
+        (
+            "Nexa, ¿cómo está el aire de la sala?",
+            Climate("living".into()),
+        ),
+        ("¿A cuánto está el aire?", Climate("escritorio".into())),
+        (
+            "¿Qué temperatura hay en la sala?",
+            RoomTemperature("living".into()),
+        ),
+        ("¿Está prendida la luz del patio?", Clarify),
+        ("¿Cómo están la luz y el aire?", Clarify),
+    ] {
+        assert_eq!(query(phrase), Some(expected), "{phrase}");
+    }
+    for text in [
+        "Nexa, apagá la luz",
+        "¿Podés prender la luz?",
+        "Tengo poca luz acá",
+        "¿Qué temperatura hay afuera?",
+    ] {
+        assert_eq!(query(text), None, "{text}");
+    }
+}

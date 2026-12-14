@@ -347,17 +347,22 @@ impl Brain {
             }
             Route::Media(_) => "Ese control no está disponible.".into(),
             Route::Time(query) => world::describe_clock(query, &self.local_now()),
-            Route::Weather(horizon) => self.weather(horizon).await,
-            Route::SlowLlm => {
-                let speaker_personality = self.identify_speaker_personality(utterance).await;
-                return self
-                    .slow_llm(
-                        turn,
-                        conversation,
-                        &routed.decision.normalized_text,
-                        speaker_personality.as_deref(),
-                    )
-                    .await;
+            Route::Weather(_) | Route::SlowLlm => {
+                if let Some(query) = self.router.home_state_query(&routed, room) {
+                    self.home_state_reply(query)
+                } else if let Route::Weather(horizon) = routed.route {
+                    self.weather(horizon).await
+                } else {
+                    let speaker_personality = self.identify_speaker_personality(utterance).await;
+                    return self
+                        .slow_llm(
+                            turn,
+                            conversation,
+                            &routed.decision.normalized_text,
+                            speaker_personality.as_deref(),
+                        )
+                        .await;
+                }
             }
         };
         self.events.update_turn(

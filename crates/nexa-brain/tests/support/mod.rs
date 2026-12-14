@@ -473,6 +473,19 @@ impl Harness {
         ha: bool,
         hits: Vec<MemorySearchHit>,
     ) -> Result<Self> {
+        Self::start_options(configure, ha, hits, false).await
+    }
+
+    pub async fn start_with_sync(configure: impl FnOnce(&mut LoadedBundle)) -> Result<Self> {
+        Self::start_options(configure, true, Vec::new(), true).await
+    }
+
+    async fn start_options(
+        configure: impl FnOnce(&mut LoadedBundle),
+        ha: bool,
+        hits: Vec<MemorySearchHit>,
+        sync: bool,
+    ) -> Result<Self> {
         // The short base keeps UDS paths within sun_path on both macOS and Linux.
         let dir = tempfile::tempdir_in("/tmp")?;
         let mut config = bundle(dir.path())?;
@@ -564,6 +577,17 @@ impl Harness {
             },
             clock: Arc::clone(&clock) as _,
         };
+        if sync && let Some(home) = &deps.home {
+            let ha = home.client.clone();
+            let stop = shutdown.clone();
+            jobs.spawn(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {},
+                    result = ha.run_state_sync() => result?,
+                }
+                Ok(())
+            });
+        }
         let brain = Brain::open(config.clone(), deps).await?;
         jobs.spawn(control.serve(Arc::clone(&brain)));
         let voice = Arc::clone(&brain);
