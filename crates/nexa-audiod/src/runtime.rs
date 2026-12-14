@@ -1488,11 +1488,22 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             bound,
         });
         let monitored = playback.as_ref().filter(|p| p.reference.is_some());
-        let wake = current.is_none()
-            && !echo
-            && score >= *wake_threshold
-            && interrupted.permits_wake(monitored.map(|view| &view.identity), score, speech)
-            && guard.allow_wake(now, score);
+        // Count frames before capture, not phrases. Retain short-circuit
+        // order: a playback veto must not update the ambient guard clock.
+        let candidate = current.is_none() && !echo && score >= *wake_threshold;
+        let wake = if !candidate {
+            false
+        } else if !interrupted.permits_wake(monitored.map(|view| &view.identity), score, speech) {
+            service.record_wake(&room.room_id, WakeEvent::PlaybackBlockedFrame);
+            false
+        } else if !guard.allow_wake(now, score) {
+            if (0.0..=1.0).contains(&score) {
+                service.record_wake(&room.room_id, WakeEvent::GuardBlockedFrame);
+            }
+            false
+        } else {
+            true
+        };
         let mut stopped = false;
         if let Some(view) = monitored {
             let evidence = Evidence {

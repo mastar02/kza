@@ -45,6 +45,10 @@ message WakeCounters {
   uint64 published = 6;
   uint64 dropped = 7;
   uint64 recovered = 8; // Subset of selected, never a second dispatch.
+  // Pre-trigger 80 ms frames at or over threshold, not distinct wake attempts.
+  // Neither counter is part of detected. Matching echo and busy capture are excluded.
+  uint64 guard_blocked_frames = 9;
+  uint64 playback_blocked_frames = 10;
 }
 
 message MicrophoneRoomStatus {

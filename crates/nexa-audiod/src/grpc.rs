@@ -167,6 +167,8 @@ struct AudioDiagnostics {
 }
 
 pub(crate) enum WakeEvent {
+    GuardBlockedFrame,
+    PlaybackBlockedFrame,
     Detected,
     NoSpeech,
     Incomplete,
@@ -412,6 +414,8 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         };
         let counts = mic.wake.get_or_insert_default();
         let count = match event {
+            WakeEvent::GuardBlockedFrame => &mut counts.guard_blocked_frames,
+            WakeEvent::PlaybackBlockedFrame => &mut counts.playback_blocked_frames,
             WakeEvent::Detected => &mut counts.detected,
             WakeEvent::NoSpeech => &mut counts.no_speech,
             WakeEvent::Incomplete => &mut counts.incomplete,

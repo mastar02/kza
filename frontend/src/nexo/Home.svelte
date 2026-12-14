@@ -371,7 +371,7 @@
               <div><dt>Reintentos de apertura</dt><dd>{mic.retries}</dd></div>
             {/if}
           </dl>
-          {#if mic.activity.length}
+          {#if mic.activity.length || mic.blockedFrames.length}
             <details>
               <summary>Actividad de voz</summary>
               <p class="muted">Desde el inicio del servicio de audio. Una activación puede no producir una orden.</p>
@@ -380,6 +380,14 @@
                   <div><dt>{item.label}</dt><dd class:error={item.lost}>{item.count}</dd></div>
                 {/each}
               </dl>
+              {#if mic.blockedFrames.length}
+                <p class="muted">Bloques de 80 ms que alcanzaron el umbral y se filtraron antes de activar Nexa. Una misma frase o un ruido pueden sumar varios bloques.</p>
+                <dl>
+                  {#each mic.blockedFrames as item}
+                    <div><dt>{item.label}</dt><dd>{item.count}</dd></div>
+                  {/each}
+                </dl>
+              {/if}
             </details>
           {/if}
         </article>

@@ -126,6 +126,16 @@ describe('typed home operations', () => {
     expect(audioStatus({ capture: { state: 'receiving', stale: true } })).toMatchObject({ inputFault: true, outputFault: false })
   })
 
+  it('keeps pre-trigger audio frames separate from lost commands and hides invalid readings', () => {
+    const row = { voice: { wake: { detected: 3, dropped: 1, guard_blocked_frames: 17, playback_blocked_frames: 0 } } }
+    const mic = audioStatus(row)
+    expect(mic.activity.map(item => [item.count, item.lost])).toEqual([[3, false], [1, true]])
+    expect(mic.blockedFrames.map(item => [item.count, item.lost])).toEqual([[17, false], [0, false]])
+    expect(audioStatus(row, true).blockedFrames).toEqual([])
+    expect(audioStatus({ voice: { wake: { guard_blocked_frames: -1, playback_blocked_frames: 0.5 } } }).blockedFrames).toEqual([])
+    expect(audioStatus({ voice: { wake: { detected: 2 } } }).blockedFrames).toEqual([])
+  })
+
   it('extracts HA attributes and room defaults from catalog', () => {
     const catalog = catalogFrom({
       rooms: [{

@@ -637,6 +637,79 @@ async fn each_new_winner_replaces_the_acoustic_parent_before_transcription() {
     .unwrap();
 }
 
+struct MarginalWake;
+
+impl WakeEngine for MarginalWake {
+    fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        if samples[0].to_bits() == 0.001_f32.to_bits() {
+            return Ok(0.42);
+        }
+        Detector.wake_score(samples)
+    }
+}
+
+#[tokio::test]
+async fn strict_guard_counts_only_filtered_frames_and_preserves_a_clear_wake() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_, service) = services();
+        let (stop, shutdown) = watch::channel(false);
+        let (sender, receiver) = mpsc::channel(32);
+        let mut stream = service
+            .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
+                include_ambient: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let worker = tokio::spawn(
+            RoomPipeline::new(
+                &room("living"),
+                FrameSource(receiver),
+                Detector,
+                MarginalWake,
+                0.4,
+            )
+            .run(
+                service.clone(),
+                Arc::new(SharedShadow::new(Shadow)),
+                shutdown,
+            ),
+        );
+        for _ in 0..3 {
+            frames(&sender, 1, 0.8).await;
+            frames(&sender, 36, 0.0).await;
+        }
+        frames(&sender, 5, 0.001).await;
+        frames(&sender, 1, 0.8).await;
+        // A score over threshold during a capture is not a blocked frame.
+        frames(&sender, 1, 0.001).await;
+        frames(&sender, 5, 0.2).await;
+        frames(&sender, 11, 0.0).await;
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().kind(),
+            UtteranceKind::Command
+        );
+        let snapshot = service
+            .get_microphones(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let counts = snapshot.microphones[0].wake.as_ref().unwrap();
+        assert_eq!(
+            (counts.detected, counts.no_speech, counts.published),
+            (4, 3, 1)
+        );
+        assert_eq!(
+            (counts.guard_blocked_frames, counts.playback_blocked_frames),
+            (5, 0)
+        );
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn wake_diagnostics_distinguish_silence_capped_speech_and_no_subscribers() {
     for (speech, quiet, expected) in [
@@ -2061,7 +2134,7 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                     &room("living"),
                     FrameSource(receiver),
                     Voiced(confidence),
-                    Detector,
+                    MarginalWake,
                     0.4,
                 )
                 .run(
@@ -2127,6 +2200,18 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 &0.017_f32.to_le_bytes().repeat(lead * FRAME_SAMPLES)
             );
             assert_eq!(&u.pcm_f32le[start..start + 4], &0.65_f32.to_le_bytes());
+            let snapshot = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            let counts = snapshot.microphones[0].wake.as_ref().unwrap();
+            // The quiet 0.001 frame was marginal while the same output was active.
+            assert_eq!(counts.detected, 1);
+            assert_eq!(
+                (counts.guard_blocked_frames, counts.playback_blocked_frames),
+                (0, 1)
+            );
             let voice = u.pcm_f32le[start..]
                 .as_chunks::<4>()
                 .0

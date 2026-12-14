@@ -313,11 +313,16 @@ const wakeLabels = {
   published: 'Enviadas al canal de voz', dropped: 'Sin entregar',
 }
 
+const frameLabels = {
+  guard_blocked_frames: 'Tras varios descartes de audio',
+  playback_blocked_frames: 'Sin voz suficiente durante una respuesta',
+}
+
 export function audioStatus(row: Record<string, unknown>, expired = false) {
   const capture = record(row.capture)
   const playback = record(row.playback)
   const wake = record(record(row.voice)?.wake)
-  const activity = Object.entries(wakeLabels).flatMap(([key, label]) => {
+  const counts = (labels: Record<string, string>) => Object.entries(labels).flatMap(([key, label]) => {
     const count = finiteNumber(wake?.[key])
     if (expired || count === null || !Number.isSafeInteger(count) || count < 0) return []
     return [{ label, count, lost: key === 'dropped' && count > 0 }]
@@ -332,7 +337,7 @@ export function audioStatus(row: Record<string, unknown>, expired = false) {
   const output = expired ? 'Lectura vencida' : playback?.state === 'degraded' ? 'Falló la última reproducción'
     : playback?.state === 'ok' ? 'Última reproducción correcta' : 'Sin verificar'
   return {
-    input, output, activity, muted,
+    input, output, activity: counts(wakeLabels), blockedFrames: counts(frameLabels), muted,
     inputFault: !expired && (stale || capture?.state === 'offline' || capture?.state === 'recovering'),
     outputFault: !expired && playback?.state === 'degraded',
     age: expired || muted || age === null ? null : elapsedLabel(age),

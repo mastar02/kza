@@ -186,7 +186,8 @@ pub(super) fn microphone(row: MicrophoneRoomStatus) -> Value {
             "last_success_at":seconds(row.last_playback_success_unix_ms)},
         "voice":{"state":"unknown","wake":row.wake.map(|w| json!({
             "detected":w.detected,"no_speech":w.no_speech,"incomplete":w.incomplete,"yielded":w.yielded,
-            "selected":w.selected,"recovered":w.recovered,"published":w.published,"dropped":w.dropped
+            "selected":w.selected,"recovered":w.recovered,"published":w.published,"dropped":w.dropped,
+            "guard_blocked_frames":w.guard_blocked_frames,"playback_blocked_frames":w.playback_blocked_frames
         }))},"direction":{"state":"unknown"},"physical_validation":{"state":"pending"}})
 }
 
@@ -526,6 +527,8 @@ mod reliability_tests {
                         detected: 7,
                         selected: 1,
                         recovered: 1,
+                        guard_blocked_frames: 17,
+                        playback_blocked_frames: 4,
                         published: 1,
                         ..Default::default()
                     }),
@@ -547,6 +550,8 @@ mod reliability_tests {
         assert_eq!(first["voice"]["wake"]["detected"], 7);
         assert_eq!(first["voice"]["wake"]["published"], 1);
         assert_eq!(first["voice"]["wake"]["recovered"], 1);
+        assert_eq!(first["voice"]["wake"]["guard_blocked_frames"], 17);
+        assert_eq!(first["voice"]["wake"]["playback_blocked_frames"], 4);
         assert_eq!(first["playback"]["state"], "degraded");
         assert_eq!(first["playback"]["failures"], 2);
         assert_eq!(first["playback"]["open_retries"], 1);
