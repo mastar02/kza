@@ -104,6 +104,16 @@ fn answer<'a>(request: &str, reply: &'a str) -> &'a str {
     }
 }
 
+/// Delay a possible complete echo only until the first divergent boundary.
+/// Always honor the original hard byte limit for streamed speech segments.
+fn possible_echo(request_without_name: &str, segment: &str) -> bool {
+    if segment.len() >= 1024 {
+        return false;
+    }
+    let spoken = words(segment);
+    !spoken.is_empty() && request_without_name.starts_with(without_name(&spoken))
+}
+
 fn parse_llm_home_decision(raw: &str) -> Option<LlmHomeDecision> {
     let clean = strip_json_fences(raw);
     if let Ok(parsed) = serde_json::from_str::<LlmHomeDecision>(clean) {
@@ -655,13 +665,7 @@ impl Brain {
                         || segment.len() >= 256 && character.is_whitespace()
                         || segment.len() >= 1024
                     {
-                        // Keep only a possible leading echo until completion.
-                        // Unrelated sentences still stream immediately. Preserve
-                        // the existing hard byte limit even for a long prefix.
-                        if !*started
-                            && segment.len() < 1024
-                            && request.starts_with(without_name(&words(segment)))
-                        {
+                        if !*started && possible_echo(request, segment) {
                             continue;
                         }
                         let value = std::mem::take(segment);
@@ -841,6 +845,19 @@ mod tests {
         }
         assert_eq!(answer("Nexa, buenos días", "Buenos días."), "Buenos días.");
         assert_eq!(answer("Nexa, hola", "Nexa, hola."), REPHRASE);
+    }
+
+    #[test]
+    fn unrelated_sentences_and_long_prefixes_are_not_delayed() {
+        let request = "contame algo sobre aves en primavera";
+        assert!(possible_echo(request, "Nexa, contame algo sobre aves."));
+        assert!(!possible_echo(
+            request,
+            "Nexa, contame algo sobre aves. Las aves migran."
+        ));
+        assert!(!possible_echo(request, "Las aves migran en primavera."));
+        assert!(!possible_echo(request, " ... "));
+        assert!(!possible_echo(&"a".repeat(1500), &"a".repeat(1024)));
     }
 
     #[test]

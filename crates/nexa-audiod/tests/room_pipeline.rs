@@ -637,6 +637,67 @@ async fn each_new_winner_replaces_the_acoustic_parent_before_transcription() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn a_rejected_detection_or_expired_window_never_links_a_later_winner() {
+    for reject in [true, false] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let (sender, receiver) = mpsc::channel(32);
+            let mut stream = service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
+                    include_ambient: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let window = if reject {
+                Duration::from_secs(30)
+            } else {
+                Duration::ZERO
+            };
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("living"),
+                    FrameSource(receiver),
+                    Detector,
+                    Detector,
+                    0.4,
+                )
+                .with_follow_up_window(window)
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(Shadow)),
+                    shutdown,
+                ),
+            );
+            for first in [true, false] {
+                frames(&sender, 1, 0.8).await;
+                frames(&sender, 4, 0.2).await;
+                frames(&sender, 11, 0.0).await;
+                let command = stream.next().await.unwrap().unwrap();
+                assert_eq!(command.kind(), UtteranceKind::Command);
+                assert!(command.follow_up_of.is_empty());
+                if first && reject {
+                    frames(&sender, 1, 0.8).await;
+                    frames(&sender, 36, 0.0).await;
+                }
+            }
+            let snapshot = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            let counts = snapshot.microphones[0].wake.as_ref().unwrap();
+            assert_eq!(counts.no_speech, u64::from(reject));
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
 struct MarginalWake;
 
 impl WakeEngine for MarginalWake {

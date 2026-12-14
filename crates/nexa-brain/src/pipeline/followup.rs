@@ -295,6 +295,20 @@ mod tests {
     }
 
     #[test]
+    fn recovery_cannot_use_or_extend_either_kind_of_context() {
+        let windows = FollowUps::default();
+        let now = Duration::from_secs(1);
+        let origin = capture("one");
+        let mut recovery = capture("other");
+        recovery.kind = UtteranceKind::RecoveredCommand.into();
+        for light in [false, true] {
+            windows.open(&origin, 0, Duration::from_secs(20), light);
+            assert!(matches!(windows.claim(&recovery, 0, now), Previous::None));
+            assert!(!windows.active(&capture("two"), now));
+        }
+    }
+
+    #[test]
     fn exact_local_switch_phrases_only() {
         for text in [
             "Prendé la luz.",

@@ -223,6 +223,15 @@ async fn startup_honors_persisted_cloud_withdrawal_in_either_layout() -> Result 
 
 #[tokio::test]
 async fn streaming_barge_in_and_irreversible_cloud_withdrawal() -> Result {
+    exercise_stream_interruption(true).await
+}
+
+#[tokio::test]
+async fn a_native_continuation_can_interrupt_the_current_stream_with_the_right_parent() -> Result {
+    exercise_stream_interruption(false).await
+}
+
+async fn exercise_stream_interruption(rejected_intervening_wake: bool) -> Result {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
     let cloud = MockServer::start().await;
@@ -283,63 +292,67 @@ async fn streaming_barge_in_and_irreversible_cloud_withdrawal() -> Result {
             .await?
             .contains("antes de que termine")
     );
-    // A false wake during a streaming reply must not steal the zone or leak text.
-    h.utterance_with_evidence("noise", "prendé la luz", Kind::Command, 0.55, "")
-        .await?;
-    let missed = event(&mut events, Event::Turn, "noise").await?;
-    let outcome: Value = serde_json::from_str(&missed.payload_json)?;
-    assert_eq!(outcome["admitted"], false);
-    assert_eq!(outcome["reason"], "unverified_wake");
-    assert!(outcome["transcript"].is_null() && outcome["normalized"].is_null());
-    assert!(h.cancelled.try_recv().is_err());
-    for (id, kind, text) in [
-        (
-            "busy-question",
-            Kind::Command,
-            "Cómo está la luz del escritorio",
-        ),
-        (
-            "busy-recovered",
-            Kind::RecoveredCommand,
-            "Nexa, prendé la luz del living",
-        ),
-    ] {
-        h.utterance_with_evidence(id, text, kind, 0.81, "").await?;
-        let payload: Value =
-            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
-        assert_eq!(payload["admitted"], false, "{id}");
-        assert_eq!(payload["reason"], "busy_recovery", "{id}");
-        assert!(payload["transcript"].is_null() && payload["normalized"].is_null());
+    if rejected_intervening_wake {
+        // A false wake during a streaming reply must not steal the zone or leak text.
+        h.utterance_with_evidence("noise", "prendé la luz", Kind::Command, 0.55, "")
+            .await?;
+        let missed = event(&mut events, Event::Turn, "noise").await?;
+        let outcome: Value = serde_json::from_str(&missed.payload_json)?;
+        assert_eq!(outcome["admitted"], false);
+        assert_eq!(outcome["reason"], "unverified_wake");
+        assert!(outcome["transcript"].is_null() && outcome["normalized"].is_null());
         assert!(h.cancelled.try_recv().is_err());
-    }
-    let conversations = h
-        .client
-        .list_conversations(v1::ListConversationsRequest {
-            actor: Some(operator.clone()),
-            ..Default::default()
-        })
-        .await?
-        .into_inner();
-    assert!(!conversations.payload_json.contains("noise"));
-    assert!(conversations.payload_json.contains("stream"));
-    let health = h.client.get_health(v1::Empty {}).await?.into_inner();
-    assert!(health.detail.contains("unverified_wake=1"));
-    // A continuation of a rejected detection cannot steal the still
-    // speaking turn. A fresh, verified wake can interrupt immediately.
-    h.utterance("stale", "Qué hora es", Kind::FollowUp).await?;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let view = h.client.get_health(v1::Empty {}).await?.into_inner();
-            if view.detail.contains("expired_followups=1") {
-                return Ok::<(), tonic::Status>(());
-            }
-            tokio::task::yield_now().await;
+        for (id, kind, text) in [
+            (
+                "busy-question",
+                Kind::Command,
+                "Cómo está la luz del escritorio",
+            ),
+            (
+                "busy-recovered",
+                Kind::RecoveredCommand,
+                "Nexa, prendé la luz del living",
+            ),
+        ] {
+            h.utterance_with_evidence(id, text, kind, 0.81, "").await?;
+            let payload: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+            assert_eq!(payload["admitted"], false, "{id}");
+            assert_eq!(payload["reason"], "busy_recovery", "{id}");
+            assert!(payload["transcript"].is_null() && payload["normalized"].is_null());
+            assert!(h.cancelled.try_recv().is_err());
         }
-    })
-    .await??;
-    assert!(h.cancelled.try_recv().is_err());
-    h.utterance("barge", "Nexa, qué hora es", Kind::Command)
-        .await?;
+        let conversations = h
+            .client
+            .list_conversations(v1::ListConversationsRequest {
+                actor: Some(operator.clone()),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert!(!conversations.payload_json.contains("noise"));
+        assert!(conversations.payload_json.contains("stream"));
+        let health = h.client.get_health(v1::Empty {}).await?.into_inner();
+        assert!(health.detail.contains("unverified_wake=1"));
+        // A continuation of a rejected detection cannot steal the still
+        // speaking turn. A fresh, verified wake can interrupt immediately.
+        h.utterance("stale", "Qué hora es", Kind::FollowUp).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let view = h.client.get_health(v1::Empty {}).await?.into_inner();
+                if view.detail.contains("expired_followups=1") {
+                    return Ok::<(), tonic::Status>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        assert!(h.cancelled.try_recv().is_err());
+        h.utterance("barge", "Nexa, qué hora es", Kind::Command)
+            .await?;
+    } else {
+        h.utterance("barge", "Qué hora es", Kind::FollowUp).await?;
+    }
     let cancelled = receive(&mut h.cancelled).await?;
     assert_eq!(cancelled.barge_in_token, first.barge_in_token);
     tokio::time::timeout(Duration::from_secs(5), closed).await??;
@@ -660,7 +673,8 @@ async fn local_llm_home_router_executes_allowlisted_action_and_denies_security_d
     let ok_payload = serde_json::to_string(&json!({
         "action": {"entity_id": "light.grupo_living", "operation": "turn_on", "params": {}},
         "confidence": 0.91,
-        "reply": "Prendo la luz del living."
+        // Real effect receipts must override even a verbatim model echo.
+        "reply": "Tengo poca luz acá"
     }))?;
     let ok_sse = format!(
         "data: {}\n\ndata: [DONE]\n\n",
