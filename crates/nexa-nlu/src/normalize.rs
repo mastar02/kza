@@ -8,11 +8,19 @@ pub const WAKE_WORDS: &[&str] = &[
 
 /// Lowercase NFC text with canonical whitespace. Voseo accents remain significant.
 pub fn normalize_utterance(raw: &str) -> String {
+    if raw.is_ascii() {
+        let mut normalized = collapse(raw);
+        normalized.make_ascii_lowercase();
+        return normalized;
+    }
     collapse(&raw.to_lowercase().nfc().collect::<String>())
 }
 
 /// Lowercase via NFD, removing combining marks (including the tilde in ñ).
 pub fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     text.to_lowercase()
         .nfd()
         .filter(|c| !is_combining_mark(*c))
@@ -21,21 +29,31 @@ pub fn fold(text: &str) -> String {
 
 /// Fold accents and turn punctuation into word boundaries.
 pub fn words(text: &str) -> String {
-    let plain: String = fold(text)
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '_' {
-                c
-            } else {
-                ' '
+    let mut plain = String::with_capacity(text.len());
+    let mut space = false;
+    for c in fold(text).chars() {
+        if c.is_alphanumeric() || c == '_' {
+            if space {
+                plain.push(' ');
+                space = false;
             }
-        })
-        .collect();
-    collapse(&plain)
+            plain.push(c);
+        } else {
+            space = !plain.is_empty();
+        }
+    }
+    plain
 }
 
 pub(crate) fn collapse(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut result = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(word);
+    }
+    result
 }
 
 pub(crate) fn has_phrase(text: &str, phrase: &str) -> bool {
@@ -54,7 +72,10 @@ pub(crate) fn prefix(text: &str, phrase: &str) -> bool {
 }
 
 pub(crate) fn strip_head(text: &str, wakes: &[String]) -> String {
-    let mut text = normalize_utterance(text);
+    strip_normalized_head(&normalize_utterance(text), wakes)
+}
+
+pub(crate) fn strip_normalized_head(mut text: &str, wakes: &[String]) -> String {
     for _ in 0..6 {
         let core = text.trim_start_matches(['¿', '¡', ' ']);
         let next = wakes
@@ -75,14 +96,14 @@ pub(crate) fn strip_head(text: &str, wakes: &[String]) -> String {
             .filter(|word| !word.is_empty())
             .find_map(|word| {
                 let tail = core.get(word.len()..)?;
-                (core
-                    .get(..word.len())
-                    .is_some_and(|head| fold(head) == word)
-                    && (tail.is_empty() || tail.starts_with([' ', ',', '.', ':', ';', '-'])))
+                ((tail.is_empty() || tail.starts_with([' ', ',', '.', ':', ';', '-']))
+                    && core.get(..word.len()).is_some_and(|head| {
+                        head == word || (!head.is_ascii() && fold(head) == word)
+                    }))
                 .then(|| tail.trim_start_matches([' ', ',', '.', ':', ';', '-']))
             });
         match next {
-            Some(tail) => text = tail.to_owned(),
+            Some(tail) => text = tail,
             None => break,
         }
     }
@@ -91,9 +112,9 @@ pub(crate) fn strip_head(text: &str, wakes: &[String]) -> String {
         .or_else(|| text.strip_suffix("porfa"))
         && tail.ends_with([' ', ','])
     {
-        text.truncate(tail.trim_end_matches([' ', ',']).len());
+        text = tail.trim_end_matches([' ', ',']);
     }
-    let folded_end = fold(&text);
+    let folded_end = fold(text);
     if let Some(wake) = wakes
         .iter()
         .map(String::as_str)
@@ -109,9 +130,9 @@ pub(crate) fn strip_head(text: &str, wakes: &[String]) -> String {
         if text.is_char_boundary(keep) {
             let trimmed = text[..keep].trim_end_matches([' ', ',', '.', ':', ';', '-']);
             if !trimmed.is_empty() {
-                text.truncate(trimmed.len());
+                text = trimmed;
             }
         }
     }
-    text
+    text.to_owned()
 }

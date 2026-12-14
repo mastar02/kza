@@ -11,7 +11,7 @@ use crate::household::{
     HouseholdFamily, HouseholdIntent, HouseholdIntentClassifier, HouseholdIntentSettings,
     HouseholdOperation,
 };
-use crate::normalize::{normalize_utterance, strip_head, words};
+use crate::normalize::{normalize_utterance, strip_normalized_head, words};
 use crate::world::{self, ClockQuery, WeatherHorizon};
 
 const MAX_UTTERANCE_BYTES: usize = 1024;
@@ -136,7 +136,7 @@ impl RouterEngine {
             };
         }
         let normalized_text = normalize_utterance(text);
-        let core = strip_head(&normalized_text, &self.wakes);
+        let core = strip_normalized_head(&normalized_text, &self.wakes);
         let claim = self.household.classify_in_room(text, context.source_room);
         let routine_read = (claim.is_none()
             || claim.as_ref().is_some_and(|i| {

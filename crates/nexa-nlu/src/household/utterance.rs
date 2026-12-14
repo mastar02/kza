@@ -46,7 +46,7 @@ impl<'a> Utterance<'a> {
         }
     }
 
-    pub(super) fn strip_fillers(&self, wakes: &[String]) -> Self {
+    pub(super) fn strip_fillers(self, wakes: &[String]) -> Self {
         let mut start = 0;
         let mut end = self.len();
         for _ in 0..6 {
@@ -108,7 +108,11 @@ impl<'a> Utterance<'a> {
                 break;
             }
         }
-        let core = self.slice(start, end);
+        let core = if start == 0 && end == self.len() {
+            self
+        } else {
+            self.slice(start, end)
+        };
         if core.at(1) == "ya" {
             let without = core.slice(0, 1).join(&core.slice(2, core.len()));
             if verb_at(&without, 0, false).is_some_and(|verb| verb.has(CANCEL)) {

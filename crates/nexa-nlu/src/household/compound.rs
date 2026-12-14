@@ -193,24 +193,30 @@ pub(super) fn compound(
     }
     let mut parts = Vec::with_capacity(segments.len());
     for (segment, intent) in segments.iter().zip(intents) {
-        let text = segment.grammar_text();
-        let security_refusal = intent.is_none() && grammar::security_order(&text);
         if intent.as_ref().is_some_and(|i| {
             i.family == DeferredAction || (i.family == Reminder && i.operation == Create)
-        }) || (intent.is_none()
-            && ((!security_refusal
-                && grammar::non_immediate(&text) == Some(GrammarBlock::Deferred))
-                || (security_refusal && grammar::has_deferral_time(&fold(&text)))))
-        {
+        }) {
             return Some(clarify("deferred_part"));
         }
-        let command = if intent.is_none() && !security_refusal {
+        // parse_core checks security first, then deferral. Preserve both outcomes
+        // without evaluating the full device grammar twice for each clause.
+        let (command, security_refusal) = if intent.is_none() {
+            let text = segment.grammar_text();
             match grammar::parse_core(&text, source_room) {
-                GrammarMatch::Command(command) => Some(command),
+                GrammarMatch::Command(command) => (Some(command), false),
+                GrammarMatch::Blocked(GrammarBlock::Security) => {
+                    if grammar::has_deferral_time(&fold(&text)) {
+                        return Some(clarify("deferred_part"));
+                    }
+                    (None, true)
+                }
+                GrammarMatch::Blocked(GrammarBlock::Deferred) => {
+                    return Some(clarify("deferred_part"));
+                }
                 _ => return Some(clarify("unparsed_part")),
             }
         } else {
-            None
+            (None, false)
         };
         if intent.as_ref().is_some_and(|i| i.operation == Clarify) {
             return Some(clarify("unparsed_part"));

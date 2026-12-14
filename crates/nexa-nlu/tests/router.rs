@@ -552,6 +552,10 @@ fn compound_preserves_order_and_clarifies_unsafe_or_excess_segments() {
         ("prendé la luz y apagá la luz", "conflicting_parts"),
         ("prendé la luz y abrí la persiana mañana", "deferred_part"),
         (
+            "prendé la luz y apagá el aire en cinco minutos",
+            "deferred_part",
+        ),
+        (
             "prendé la luz y ejecutá la rutina cine",
             "routine_control_part",
         ),
@@ -616,6 +620,21 @@ proptest! {
         failure_persistence: None,
         ..ProptestConfig::default()
     })]
+
+    #[test]
+    fn fast_text_views_match_unicode_normalization(text in any::<String>()) {
+        use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+        let lower = text.to_lowercase();
+        let normalized = lower.nfc().collect::<String>();
+        let folded: String = lower.nfd().filter(|c| !is_combining_mark(*c)).collect();
+        let plain: String = folded.chars().map(|c| {
+            if c.is_alphanumeric() || c == '_' { c } else { ' ' }
+        }).collect();
+        prop_assert_eq!(normalize_utterance(&text), normalized.split_whitespace().collect::<Vec<_>>().join(" "));
+        prop_assert_eq!(fold(&text), folded);
+        prop_assert_eq!(words(&text), plain.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
 
     #[test]
     fn arbitrary_unicode_routes_are_deterministic_and_never_panic(text in any::<String>(), room in any::<String>()) {
