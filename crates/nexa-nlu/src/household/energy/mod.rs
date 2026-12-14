@@ -63,6 +63,12 @@ mod scope_patterns;
 mod nominals;
 mod objects;
 
+// Both branches of other_residence require a marker from this set. Keep
+// the full context check for every candidate, including postposed adjectives.
+fn residence_marker() -> &'static regex::Regex {
+    re!(concat!(r"\b", residence_pre_alterity!(), r"\b"))
+}
+
 fn other_residence() -> &'static fancy_regex::Regex {
     scoped_re!(concat!(
         r"\b(?:",
@@ -159,7 +165,7 @@ pub(super) fn measurement(utt: &Utterance<'_>, text: &str) -> Option<&'static st
     if (!query().is_match(text) && !indirect_expense_question().is_match(text).ok()?)
         || light_or_cover().is_match(text)
         || non_household_target().is_match(text)
-        || other_residence().is_match(text).ok()?
+        || (residence_marker().is_match(text) && other_residence().is_match(text).ok()?)
     {
         return None;
     }
@@ -189,15 +195,18 @@ pub(super) fn measurement(utt: &Utterance<'_>, text: &str) -> Option<&'static st
     if !(energy || power || quantity().is_match(text)) && spend().is_match(text) {
         return Some("cost");
     }
-    let reading = meter_reading().is_match(text) || accumulated_reading().is_match(text).ok()?;
-    if energy || power || ((electricity || household) && reading) {
+    if energy || power {
         return Some(if power && !energy { "power" } else { "energy" });
     }
-    None
+    // Only electricity and household queries without an explicit unit need
+    // independent evidence of a meter reading.
+    let reading = meter_reading().is_match(text) || accumulated_reading().is_match(text).ok()?;
+    reading.then_some("energy")
 }
 
 pub(super) fn prepare_patterns() {
     nominals::prepare_patterns();
+    residence_marker();
     other_residence();
     objects::prepare_patterns();
     electricity_subject();

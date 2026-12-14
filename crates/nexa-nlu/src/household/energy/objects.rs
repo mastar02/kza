@@ -2,7 +2,7 @@
 
 fn object_context() -> &'static fancy_regex::Regex {
     scoped_re!(concat!(
-        r"(?:",
+        r"^(?:",
         adverb!(),
         r"|",
         period!(),

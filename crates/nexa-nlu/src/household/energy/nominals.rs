@@ -51,7 +51,7 @@ fn nominal_event() -> &'static fancy_regex::Regex {
 }
 
 fn of_tail() -> &'static fancy_regex::Regex {
-    scoped_re!(concat!(r" ", of_scope!(), r"(?: |$)",))
+    scoped_re!(concat!(r"^ ", of_scope!(), r"(?: |$)",))
 }
 
 fn excess_tail() -> &'static regex::Regex {
@@ -59,7 +59,7 @@ fn excess_tail() -> &'static regex::Regex {
 }
 
 fn in_tail() -> &'static fancy_regex::Regex {
-    scoped_re!(concat!(r" ", in_scope!(), r"(?: |$)",))
+    scoped_re!(concat!(r"^ ", in_scope!(), r"(?: |$)",))
 }
 
 fn in_determiner() -> &'static regex::Regex {
@@ -78,7 +78,7 @@ fn in_physical_target() -> &'static regex::Regex {
 
 fn expense_tail() -> &'static fancy_regex::Regex {
     scoped_re!(concat!(
-        r" (?:",
+        r"^ (?:",
         in_scope!(),
         r"|",
         tariff!(),
@@ -91,6 +91,10 @@ fn expense_tail() -> &'static fancy_regex::Regex {
 }
 
 pub(super) fn nominal_expenses(text: &str, utterance: &Utterance<'_>) -> Option<Vec<usize>> {
+    let mut matches = expense_word().find_iter(text).peekable();
+    if matches.peek().is_none() {
+        return Some(Vec::new());
+    }
     let question = indirect_expense_question().find(text).ok()?;
     let start = question.map_or(1, |m| m.end());
     let main_end = subordinate()
@@ -98,7 +102,7 @@ pub(super) fn nominal_expenses(text: &str, utterance: &Utterance<'_>) -> Option<
         .map_or(text.len(), |m| m.start());
     let finite = finite_utterance().is_match(&text[..main_end]);
     let mut positions = Vec::new();
-    for m in expense_word().find_iter(text) {
+    for m in matches {
         let index = text[..m.start()].bytes().filter(|&b| b == b' ').count();
         if utterance.spoken_at(index) == "gastó" {
             continue;
