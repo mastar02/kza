@@ -132,7 +132,7 @@ enum UtteranceKind {
   UTTERANCE_KIND_COMMAND = 1;
   UTTERANCE_KIND_AMBIENT = 2;
   UTTERANCE_KIND_FOLLOW_UP = 3;
-  // A distinct kind, not a bit on COMMAND. Older consumers must ignore it.
+  // Consumers must opt into restricted admission. Never coerce unknown kinds to COMMAND.
   UTTERANCE_KIND_RECOVERED_COMMAND = 4;
 }
 

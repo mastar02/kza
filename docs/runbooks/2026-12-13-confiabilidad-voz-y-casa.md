@@ -129,9 +129,12 @@ living». Si hay una pregunta de estado, solo se consultan datos recientes.
 Las activaciones deben empezar a no más de 1,5 s de distancia. La captura
 completa puede esperar en memoria hasta 2,5 s, con un límite de 8 s desde
 su activación. Una nueva activación, el cierre de su captura, la reproducción
-durante la espera o el vencimiento invalidan la reserva. Si el otro micrófono
-completa su captura, conserva la prioridad. Se exige evidencia acústica y de
-transcripción válida con menos de 10 s al admitir el turno. El contador de
+durante la espera, la cola llena o el vencimiento invalidan la reserva. Si
+el otro micrófono completa su captura, conserva la prioridad. Ni el silencio
+manual ni un fallo de ese micrófono liberan la reserva. No se rescata cuando
+compiten tres o más salas. El recorte posterior a la activación dura como
+máximo 5 s de audio. Se exige evidencia acústica y de transcripción válida
+con menos de 10 s desde la activación al admitir el turno. El contador de
 recuperadas mide selección en audio. Para conocer el resultado posterior,
 revisar la admisión y el recibo de la acción.
 
@@ -147,8 +150,16 @@ con habitación explícita, como «¿cómo está la luz del escritorio?». Exige
 activación de al menos 0,60, confianza suficiente y ausencia de una segunda
 transcripción. La excepción `acoustic_state_query` no habilita acciones,
 seguimiento ni envío al modelo generativo. Omite el texto de la consulta
-en los eventos y el historial de conversación. No se aplica al rescate entre
-salas. Los umbrales generales de activación y de control siguen vigentes.
+en los eventos. La pregunta y la respuesta quedan fuera del historial de
+conversación. No se aplica al rescate entre salas. Los umbrales generales
+de activación y de control siguen vigentes.
+
+Las formas admitidas llevan una sala al final, por ejemplo «del living» o
+«en la cocina».
+
+- «Cómo está la luz», «cómo están las luces» y «qué brillo tiene la luz».
+- «Cómo está el aire», «en qué modo está el aire» y «a qué temperatura está el aire».
+- «Qué temperatura hay».
 
 ## Cuando HA deniega el acceso
 

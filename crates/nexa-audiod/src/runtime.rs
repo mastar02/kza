@@ -1164,6 +1164,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
                 match decision {
                     ArbitrationOutcome::Expired => {
+                        tracing::warn!(
+                            room_id = %room.room_id,
+                            age_ms = unix_ms().saturating_sub(recording.time),
+                            "wake arbitration expired before completion"
+                        );
                         service.drop_command(&room.room_id);
                         guard.record(now, CaptureOutcome::Rejected);
                     }

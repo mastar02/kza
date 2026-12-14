@@ -1793,16 +1793,19 @@ async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_w
                 .await
                 .unwrap()
                 .into_inner();
+            let mut yielded = 0;
             let mut selected = 0;
             let mut released = 0;
             let mut published = 0;
             for row in &snapshot.microphones {
                 let wake = row.wake.as_ref().unwrap();
+                yielded += wake.yielded;
                 selected += wake.selected;
                 released += wake.recovered;
                 published += wake.published;
                 assert_eq!(wake.dropped, 0);
             }
+            assert_eq!(yielded, u64::from(!recovered));
             assert_eq!(
                 (selected, released, published),
                 (1, u64::from(recovered), 1)
@@ -1811,6 +1814,7 @@ async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_w
             stop.send_replace(true);
             hall.await.unwrap().unwrap();
             living.await.unwrap().unwrap();
+            assert_quiet(&mut stream).await;
         }
     })
     .await

@@ -9,6 +9,7 @@ use std::{
 use tokio::sync::broadcast;
 
 const CAPACITY: usize = 128;
+pub(crate) const ACOUSTIC_STATE_QUERY: &str = "acoustic_state_query";
 
 #[derive(Debug, Clone)]
 pub struct Events {
@@ -128,6 +129,11 @@ impl Events {
                 LiveEventKind::Turn if payload["status"] == "failed" => {
                     history.counts.failed = history.counts.failed.saturating_add(1);
                     history.patch(turn, &payload);
+                }
+                // A question without a verified name contributes a count,
+                // never a retained turn that could evict an action receipt.
+                LiveEventKind::Turn if payload["reason"] == ACOUSTIC_STATE_QUERY => {
+                    history.counts.admitted = history.counts.admitted.saturating_add(1);
                 }
                 LiveEventKind::Turn if !turn.is_empty() => {
                     if history
@@ -271,6 +277,42 @@ mod tests {
         observer.update_turn("one", patch);
         assert!(stream.try_recv().is_err());
         assert_eq!(events.conversations("", CAPACITY), json!([]));
+    }
+
+    #[test]
+    fn private_status_questions_do_not_evict_or_patch_prior_action_receipts() {
+        let events = Events::default();
+        events.publish(
+            LiveEventKind::Turn,
+            "living",
+            "request",
+            10,
+            json!({"admitted":true}),
+        );
+        events.update_turn(
+            "request",
+            json!({"executed_entity":"light.main","executed_status":"confirmed"}),
+        );
+        let original = events.conversations("", CAPACITY);
+        for i in 0..256 {
+            let id = format!("private-{i}");
+            events.publish(
+                LiveEventKind::Turn,
+                "living",
+                &id,
+                11,
+                json!({"reason":ACOUSTIC_STATE_QUERY,"admitted":true}),
+            );
+            events.publish(
+                LiveEventKind::Tts,
+                "living",
+                &id,
+                12,
+                json!({"status":"played"}),
+            );
+        }
+        assert_eq!(events.counts().admitted, 257);
+        assert_eq!(original, events.conversations("", CAPACITY));
     }
 
     #[test]

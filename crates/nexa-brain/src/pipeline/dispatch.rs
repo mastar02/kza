@@ -20,18 +20,26 @@ use super::Turn;
 /// Live captures showed real commands at [-0.69, -0.34] and non-speech hallucinations at <= -1.20.
 const MIN_UNCORROBORATED_LLM_LOGPROB: f32 = -1.10;
 const HIGH_CONFIDENCE_ACOUSTIC_WAKE: f32 = 0.92;
+// Extra evidence for bounded recovery only. Never lower the configured
+// wake floor or accept a late action after waiting for a peer and STT.
+const RECOVERY_MAX_AGE_MS: u64 = 10_000;
+const RECOVERY_MAX_SILENCE: f32 = 0.10;
+const RECOVERY_MIN_LOGPROB: f32 = -0.60;
+const RECOVERY_COMPRESSION: std::ops::RangeInclusive<f32> = 0.1..=2.0;
+// The name-free exception is limited to explicit local status questions.
+const LOCAL_STATE_WAKE_FLOOR: f32 = 0.60;
 
 fn recovery_evidence(utterance: &AudioUtterance, stt: &TranscribeResponse, now_ms: u64) -> bool {
     utterance.captured_at_unix_ms != 0
         && now_ms
             .checked_sub(utterance.captured_at_unix_ms)
-            .is_some_and(|age| age < 10_000)
+            .is_some_and(|age| age < RECOVERY_MAX_AGE_MS)
         && (0.0..=1.0).contains(&utterance.wake_score)
         && utterance.rms.is_finite()
         && utterance.rms > 0.0
-        && (0.0..=0.10).contains(&stt.no_speech_prob)
-        && (-0.60..=0.0).contains(&stt.avg_logprob)
-        && (0.1..=2.0).contains(&stt.compression_ratio)
+        && (0.0..=RECOVERY_MAX_SILENCE).contains(&stt.no_speech_prob)
+        && (RECOVERY_MIN_LOGPROB..=0.0).contains(&stt.avg_logprob)
+        && RECOVERY_COMPRESSION.contains(&stt.compression_ratio)
 }
 
 fn contains_wake_word(text: &str) -> bool {
@@ -240,12 +248,12 @@ impl Brain {
             && trusted
             && unverified_wake
             && shadow.is_empty()
-            && utterance.wake_score >= 0.60
+            && utterance.wake_score >= LOCAL_STATE_WAKE_FLOOR
             && let Some(query) = self.router.explicit_state_question(&routed)
         {
             routed.route = Route::HomeState(query);
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
-            routed.decision.reason = Some("acoustic_state_query".into());
+            routed.decision.reason = Some(crate::events::ACOUSTIC_STATE_QUERY.into());
             private_query = true;
         }
         let restricted = recovered || private_query;
@@ -415,13 +423,13 @@ impl Brain {
                 }
             }
         };
-        self.events.update_turn(
-            conversation,
-            json!({
-                "reply": reply.chars().take(320).collect::<String>(),
-            }),
-        );
         if !prepared.private_query {
+            self.events.update_turn(
+                conversation,
+                json!({
+                    "reply": reply.chars().take(320).collect::<String>(),
+                }),
+            );
             self.ambient.record_chat_turn(
                 room,
                 conversation,

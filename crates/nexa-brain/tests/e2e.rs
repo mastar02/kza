@@ -999,12 +999,13 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
             json!({"entity_id":"light.grupo_living","brightness_pct":60}),
         ),
     ] {
+        let calls = if body["brightness_pct"] == 60 { 2 } else { 1 };
         Mock::given(method("POST"))
             .and(path(format!("/api/services/{service}")))
             .and(body_json(body))
             .and(header("authorization", "Bearer ha-test-token"))
             .respond_with(ResponseTemplate::new(200))
-            .expect(1)
+            .expect(calls)
             .mount(&ha)
             .await;
     }
@@ -1089,6 +1090,7 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
     assert!(read_only.entities.iter().all(|e| e.voice_example.is_none()));
     for (id, command, expected) in [
         ("morning", example, "Mandé la orden."),
+        ("morning-recovered", example, "Mandé la orden."),
         ("brightness", "Nexa, poné la luz al 40%", "Mandé la orden."),
         (
             "setpoint",
@@ -1109,7 +1111,12 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
             "No identifiqué la escena.",
         ),
     ] {
-        h.utterance(id, command, Kind::Command).await?;
+        if id == "morning-recovered" {
+            h.capture_from("hall", id, command, Kind::RecoveredCommand, 0.71, "")
+                .await?;
+        } else {
+            h.utterance(id, command, Kind::Command).await?;
+        }
         let turn = event(&mut events, Event::Turn, id).await?;
         let route: Value = serde_json::from_str(&turn.payload_json)?;
         assert_eq!(route["path"], "PATH_TYPE_FAST_DOMOTICS", "{id}: {route}");
@@ -1124,7 +1131,7 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
             .iter()
             .filter(|r| r.method == wiremock::http::Method::POST)
             .count(),
-        6
+        7
     );
     h.stop().await
 }
@@ -1599,6 +1606,7 @@ async fn a_recovered_order_uses_its_explicit_room_and_never_arms_implicit_follow
         let out: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
         assert_eq!(out["admitted"], false, "{id}");
+        assert_eq!(out["reason"], "unverified_recovery", "{id}");
         assert!(out["transcript"].is_null() && out["normalized"].is_null());
     }
     assert!(h.spoken.try_recv().is_err());
@@ -1738,6 +1746,7 @@ async fn a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit
         let out: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
         assert_eq!(out["admitted"], false, "{id}");
+        assert_eq!(out["reason"], "unverified_wake", "{id}");
     }
     assert!(h.spoken.try_recv().is_err());
     h.utterance_with_evidence(
@@ -1755,6 +1764,19 @@ async fn a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit
     assert!(out["transcript"].is_null() && out["normalized"].is_null());
     assert_eq!(receive(&mut h.spoken).await?, "La luz está apagada.");
     h.playback().await?;
+    let conversations = h
+        .client
+        .list_conversations(v1::ListConversationsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+            )),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert!(!conversations.payload_json.contains("acoustic_state_query"));
+    assert!(!conversations.payload_json.contains("La luz está apagada"));
     h.utterance_with_evidence(
         "peer",
         "Nexa, ¿cómo está la luz del living?",
