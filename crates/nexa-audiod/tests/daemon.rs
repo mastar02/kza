@@ -20,6 +20,10 @@ use tower::service_fn;
 const CORE: &str = include_str!("../../../config/nexa/nexa.toml");
 const ROOMS: &str = include_str!("../../../config/nexa/rooms.example.toml");
 
+// fork can temporarily hold another test's listener/lock open until exec,
+// even with CLOEXEC. Only exclude that window from stale-socket assertions.
+static SOCKET_LIFETIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct TestProcess(Child);
 
 impl Drop for TestProcess {
@@ -90,6 +94,7 @@ async fn simulation_daemon_notifies_serves_private_uds_and_stops_on_sigterm() {
     let notify_path = root.path().join("notify");
     let notify = UnixDatagram::bind(&notify_path).unwrap();
     let socket = root.path().join("custom/audio.sock");
+    let spawning = SOCKET_LIFETIME.lock().await;
     let mut child = TestProcess(
         Command::new(env!("CARGO_BIN_EXE_nexa-audiod"))
             .arg("--simulation")
@@ -102,6 +107,7 @@ async fn simulation_daemon_notifies_serves_private_uds_and_stops_on_sigterm() {
             .spawn()
             .unwrap(),
     );
+    drop(spawning);
 
     assert_eq!(receive(&notify).await, "READY=1");
     let metadata = socket.symlink_metadata().unwrap();
@@ -154,6 +160,7 @@ async fn simulation_accepts_config_flag_and_stops_on_sigint() {
     let notify_path = root.path().join("notify");
     let notify = UnixDatagram::bind(&notify_path).unwrap();
     let socket = root.path().join("xdg/nexa/audio.sock");
+    let spawning = SOCKET_LIFETIME.lock().await;
     let mut child = TestProcess(
         Command::new(env!("CARGO_BIN_EXE_nexa-audiod"))
             .arg("--simulation")
@@ -167,6 +174,7 @@ async fn simulation_accepts_config_flag_and_stops_on_sigint() {
             .spawn()
             .unwrap(),
     );
+    drop(spawning);
     assert_eq!(receive(&notify).await, "READY=1");
     assert!(socket.symlink_metadata().unwrap().file_type().is_socket());
     stop_process(&mut child, &notify, Signal::INT).await;
@@ -175,6 +183,7 @@ async fn simulation_accepts_config_flag_and_stops_on_sigint() {
 
 #[tokio::test]
 async fn socket_binding_replaces_only_a_stale_socket() {
+    let _isolated = SOCKET_LIFETIME.lock().await;
     let root = tempfile::Builder::new()
         .prefix("nas-")
         .tempdir_in("/tmp")
