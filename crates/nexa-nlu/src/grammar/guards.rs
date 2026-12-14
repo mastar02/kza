@@ -30,6 +30,16 @@ pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
     if !has_device && !has_action {
         return None;
     }
+    if let Some(reason) = speech_context(core, &folded) {
+        return Some(reason);
+    }
+    if INFORMATION.is_match(&folded) {
+        return Some(GrammarBlock::Information);
+    }
+    (has_device && has_deferral_time(&folded)).then_some(GrammarBlock::Deferred)
+}
+
+fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
     let checks = [
         (GrammarBlock::Negation, &*NEGATION),
         (GrammarBlock::Conditional, &*CONDITIONAL),
@@ -39,25 +49,49 @@ pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
         if pattern.is_match(if reason == GrammarBlock::ReportedSpeech {
             core
         } else {
-            &folded
+            folded
         }) {
             return Some(reason);
         }
     }
     if PAST_ACTION.is_match(core)
-        || PERFECT_ACTION.is_match(&folded)
-        || PAST_CONTEXT.is_match(&folded)
+        || PERFECT_ACTION.is_match(folded)
+        || PAST_CONTEXT.is_match(folded)
     {
         return Some(GrammarBlock::Past);
     }
     let core_lower = core.to_lowercase();
-    if FUTURE_INFLECTED.is_match(&core_lower) || FUTURE_PERIPHRASTIC.is_match(&folded) {
+    if FUTURE_INFLECTED.is_match(&core_lower) || FUTURE_PERIPHRASTIC.is_match(folded) {
         return Some(GrammarBlock::Future);
     }
-    if INFORMATION.is_match(&folded) {
-        return Some(GrammarBlock::Information);
-    }
-    (has_device && has_deferral_time(&folded)).then_some(GrammarBlock::Deferred)
+    None
+}
+
+/// A model may propose a device even when the grammar saw no appliance
+/// (e.g. "no apagues el escritorio"). Inferred actions must still respect
+/// negation, timing, reported speech and questions about the house.
+pub fn blocks_inferred_action(text: &str) -> bool {
+    let core = crate::normalize::strip_head(text, &[]);
+    let folded = words(&core);
+    let mut tokens = folded.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return true;
+    };
+    let polite = matches!(first, "podes" | "puedes" | "podrias" | "podria" | "podre");
+    speech_context(&core, &folded).is_some()
+        || has_deferral_time(&folded)
+        || folded.split_whitespace().any(|w| {
+            matches!(
+                w,
+                "no" | "nunca" | "jamas" | "tampoco" | "ni" | "sin" | "evita" | "evites"
+            )
+        })
+        // "Tengo poca luz" remains a natural home request.
+        || (first != "tengo" && INFORMATION.is_match(&folded))
+        || matches!(first, "cuanto" | "cuantos" | "cuanta" | "cuantas" | "cual" | "cuales"
+            | "decime" | "dime" | "contame" | "cuentame" | "explicame" | "consulta")
+        || (polite && tokens.next().and_then(action).is_none())
+        || (!polite && text.contains(['?', '¿']))
 }
 
 regex_patterns! {

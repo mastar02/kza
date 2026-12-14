@@ -766,6 +766,72 @@ async fn local_llm_home_router_executes_allowlisted_action_and_denies_security_d
 }
 
 #[tokio::test]
+async fn a_model_cannot_turn_a_negative_room_request_into_a_light_command() -> Result {
+    let ha = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/states/light.grupo_living"))
+        .and(header("authorization", "Bearer ha-test-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entity_id": "light.grupo_living", "state": "off", "attributes": {}
+        })))
+        .mount(&ha)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&ha)
+        .await;
+    let llm = MockServer::start().await;
+    let action = json!({
+        "action": {"entity_id": "light.grupo_living", "operation": "turn_on", "params": {}},
+        "confidence": 0.99,
+        "reply": "Prendo la luz."
+    });
+    let chunk = json!({"choices": [{"delta": {"content": action.to_string()}}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_string_contains(
+            "no apagues el escritorio",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
+        )
+        .mount(&llm)
+        .await;
+    let mut h = Harness::start(
+        |cfg| {
+            cfg.core.home_assistant.url = ha.uri();
+            cfg.core.llm.fast_router_url = format!("{}/v1", llm.uri());
+        },
+        true,
+    )
+    .await?;
+    h.capture_from(
+        "living",
+        "veto",
+        "Nexa, no apagues el escritorio.",
+        Kind::Command,
+        0.78,
+        "",
+    )
+    .await?;
+    let response = receive(&mut h.spoken).await?;
+    h.playback().await?;
+    assert_eq!(llm.received_requests().await.unwrap().len(), 1);
+    let posts = ha
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .count();
+    assert_eq!(posts, 0, "a negative request authorized a model suggestion");
+    assert_eq!(response, "No hice cambios en la casa.");
+    h.stop().await
+}
+
+#[tokio::test]
 async fn cross_room_light_without_mic_resolves_to_allowlisted_group_entity() -> Result {
     let ha = MockServer::start().await;
     Mock::given(method("GET"))

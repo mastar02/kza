@@ -380,10 +380,18 @@ impl Brain {
         }
 
         let min_conf = self.config.core.nlu.min_llm_command_confidence;
-        let readonly_query = is_readonly_state_query(text);
-        if let Some(action) = decision.action
-            && !readonly_query
-        {
+        if let Some(action) = decision.action {
+            if is_readonly_state_query(text) || nexa_nlu::grammar::blocks_inferred_action(text) {
+                // An affirmative reply from the same model is not a receipt.
+                let reply = "No hice cambios en la casa.";
+                self.events.update_turn(
+                    conversation,
+                    json!({
+                        "executed_status": "denied_action", "reply": reply
+                    }),
+                );
+                return Ok(Some(reply.into()));
+            }
             if !decision.confidence.is_finite() || decision.confidence < min_conf {
                 let reply = "No entendí bien la orden. ¿Podés repetirla?";
                 self.events.update_turn(

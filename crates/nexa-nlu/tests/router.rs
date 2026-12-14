@@ -1319,3 +1319,37 @@ fn short_polar_questions_must_be_marked_and_cannot_be_an_order_or_a_statement() 
         assert!(check(text).is_none(), "{text}");
     }
 }
+
+#[test]
+fn an_inferred_action_cannot_override_plain_speech_with_or_without_a_device() {
+    use nexa_nlu::grammar::blocks_inferred_action;
+    for s in [
+        "Nexa, no apagues el escritorio.",
+        "Nexa, no aparece el escritorio.",
+        "Nexa, dejalo como está, no.",
+        "Apagalo mañana",
+        "Nexa, si llueve apagalo",
+        "Nexa, me dijo que encienda todo",
+        "Nexa, apagué el escritorio.",
+        "Nexa, voy a prender el escritorio",
+        "¿Prendé el escritorio?",
+        "Nexa, ¿cuándo se apaga la luz del escritorio?",
+        "Nexa, ¿podés no apagarlo?",
+        "Nexa, ¿podés contarme cómo se apaga el aire?",
+        "Nexa, la luz del escritorio está apagada",
+        "Nexa, sin encender el aire",
+        "Nexa, por qué se apagó",
+        "Nexa, decime si quedó encendida",
+        "",
+    ] {
+        assert!(blocks_inferred_action(s), "{s}");
+    }
+    for s in [
+        "Tengo poca luz acá",
+        "Nexa, ¿podés prender la luz?",
+        "Nexa, buenos días, prendé la luz",
+        "Nexa, prendelo ahora.",
+    ] {
+        assert!(!blocks_inferred_action(s), "{s}");
+    }
+}
