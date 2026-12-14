@@ -107,3 +107,21 @@ test('En vivo conserva 50 turnos y distingue la orden verificada de una respuest
   await expect(turn).toContainText('light.sala · Encender · Confirmado por Home Assistant')
   await expect(turn).toContainText('No se confirmó la reproducción')
 })
+
+test('Sistema separa conexión de voz, admisión, acceso a HA y fallos del parlante', async ({ page }) => {
+  await page.route('**/api/system/daemons', route => route.fulfill({ json: { daemons: {
+    brain: { service: 'nexa-brain', state: 'degraded', detail: 'ha=forbidden; voice_stream=connected; voice_admitted=6; unverified_wake=12; queue_full=0' },
+    audio: { service: 'nexa-audiod', state: 'degraded', detail: 'room playback unavailable; stale_rooms=0; playback_degraded_rooms=1' },
+  } } }))
+  await login(page, 'OPERATOR', '/obs')
+  await page.getByRole('button', { name: 'Sistema', exact: true }).click()
+  await page.getByRole('button', { name: 'Daemons y ML' }).click()
+  const brain = page.getByRole('article').filter({ hasText: 'nexa-brain' })
+  const audio = page.getByRole('article').filter({ hasText: 'nexa-audiod' })
+  await expect(brain.getByText('Acceso denegado (403)', { exact: true })).toBeVisible()
+  await expect(brain.getByText('Conectado', { exact: true })).toBeVisible()
+  await expect(brain.locator('dl > div').filter({ hasText: 'Turnos admitidos' }).locator('dd')).toHaveText('6')
+  await expect(brain.locator('dl > div').filter({ hasText: 'Activaciones sin verificar' }).locator('dd')).toHaveText('12')
+  await expect(audio.locator('dl > div').filter({ hasText: 'Salas sin tramas recientes' }).locator('dd')).toHaveText('0')
+  await expect(audio.locator('dl > div').filter({ hasText: 'Salas con fallos de salida' }).locator('dd')).toHaveText('1')
+})

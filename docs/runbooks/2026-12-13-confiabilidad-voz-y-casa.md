@@ -45,6 +45,10 @@ edad desde el último dato de cada sala, aun si todas se detienen juntas.
 - `selected` identifica una activación elegida. `published` y `dropped`
   indican entrega al canal o descarte. Estos contadores excluyen conversación
   ambiental y seguimientos. Una publicación aún puede fallar en etapas posteriores.
+- En **Sistema → Daemons y ML**, mirar el canal y los turnos en
+  `nexa-brain`, y las salas y segmentos en `nexa-audiod`. Los segmentos
+  publicados por el servicio de audio también incluyen audio ambiental y
+  seguimientos. No compararlos directamente con los turnos admitidos.
 - En brain, `unverified_wake` cuenta activaciones sin evidencia suficiente.
   `queue_full` indica saturación. Cada sala admite una transcripción y una
   espera, con 10 s desde la recepción para completar la admisión. Una

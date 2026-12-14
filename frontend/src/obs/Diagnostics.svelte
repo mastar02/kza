@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
   import { effectLabels, operationLabel, outcomeLabel } from '../lib/home'
+  import { daemonDetails } from '../lib/health'
   import { Mutation } from '../lib/mutation.svelte'
   import { Resource, rows, text } from '../lib/resource.svelte'
   import { record } from '../lib/session'
@@ -102,7 +103,7 @@
             { label: 'Estado', value: text(item.state, item.available === true ? 'ok' : 'unavailable') },
             { label: 'Versión', value: item.version },
             { label: 'Tiempo activo', value: uptime },
-            { label: 'Detalle', value: item.detail },
+            ...daemonDetails(key, item.detail),
           ].filter(field => typeof field.value === 'string' || typeof field.value === 'number')
           return {
             id: key,
@@ -212,6 +213,9 @@
   </nav>
   {#if list?.error}<p class="error" role="alert">{list.error}</p>{/if}
   {#if write.feedback}<p role="status">{write.feedback}</p>{/if}
+  {#if active?.isDaemons}
+    <p class="muted">Los contadores se acumulan desde el último inicio de cada servicio. Una activación sin verificar puede ser ruido.</p>
+  {/if}
   <div class="grid">
     {#each list?.data ?? [] as item}
       <article class="card">
