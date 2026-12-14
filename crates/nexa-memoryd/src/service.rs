@@ -658,8 +658,14 @@ impl MemoryService for MemoryRpc {
         req: Request<VoiceCaptureQueryRequest>,
     ) -> std::result::Result<Response<VoiceCaptureQueryResponse>, Status> {
         let req = req.into_inner();
-        review_actor(req.actor.as_ref()).map_err(status)?;
+        let actor = review_actor(req.actor.as_ref()).map_err(status)?;
         let query = json_object(&req.query_json).map_err(status)?;
+        if query.contains_key("view") {
+            actor.require(Permission::AdminManage).map_err(status)?;
+            if analysis_field_count(&req.query_json) != query.len() {
+                return Err(Status::invalid_argument("ambiguous analysis fields"));
+            }
+        }
         self.run(move |store| {
             let page = store.query_voice_captures(&query)?;
             Ok(VoiceCaptureQueryResponse {
@@ -690,10 +696,30 @@ impl MemoryService for MemoryRpc {
     }
 }
 
-fn review_actor(context: Option<&ActorContext>) -> Result<()> {
+fn review_actor(context: Option<&ActorContext>) -> Result<Actor<'_>> {
     let actor = Actor::validate(context)?;
     actor.operator(Permission::VoicesRead)?;
-    actor.require(Permission::VoicesReview)
+    actor.require(Permission::VoicesReview)?;
+    Ok(actor)
+}
+
+// The analysis contract is flat. After JSON validation, count the field
+// delimiters outside strings to detect keys overwritten by serde_json::Map.
+fn analysis_field_count(raw: &str) -> usize {
+    let mut bytes = raw.bytes();
+    let mut quoted = false;
+    let mut fields = 0;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            b':' if !quoted => fields += 1,
+            _ => {}
+        }
+    }
+    fields
 }
 
 fn mutation_owner(payload: &Map<String, Value>) -> Result<&str> {
@@ -788,5 +814,109 @@ impl Drop for BoundSocket {
         {
             tracing::warn!("could not clean up memory socket");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod capture_analysis_tests {
+    use super::*;
+    use Permission::{AdminManage, VoicesRead, VoicesReview};
+    use tonic::Code;
+
+    fn request(query: &str, permissions: &[Permission]) -> Request<VoiceCaptureQueryRequest> {
+        Request::new(VoiceCaptureQueryRequest {
+            query_json: query.into(),
+            actor: Some(ActorContext {
+                subject: "test".into(),
+                role: Role::Operator as i32,
+                permissions: permissions.iter().map(|p| *p as i32).collect(),
+                ..Default::default()
+            }),
+        })
+    }
+
+    #[tokio::test]
+    async fn analysis_requires_all_permissions_but_default_capture_review_does_not_change() {
+        let rpc = MemoryRpc::new(Store::in_memory().expect("store"), true);
+        let query = r#"{"view":"analysis","room_id":"room"}"#;
+        for permissions in [
+            [VoicesRead, VoicesReview],
+            [AdminManage, VoicesRead],
+            [AdminManage, VoicesReview],
+        ] {
+            let err = rpc
+                .query_voice_captures(request(query, &permissions))
+                .await
+                .expect_err("missing permission");
+            assert_eq!(err.code(), Code::PermissionDenied);
+        }
+        let all = [AdminManage, VoicesRead, VoicesReview];
+        let mut wrong_role = request(query, &all);
+        wrong_role.get_mut().actor.as_mut().expect("actor").role = Role::Home as i32;
+        assert_eq!(
+            rpc.query_voice_captures(wrong_role)
+                .await
+                .expect_err("operator only")
+                .code(),
+            Code::PermissionDenied
+        );
+        let legacy = rpc
+            .query_voice_captures(request(
+                r#"{"room":"room","limit":"5"}"#,
+                &[VoicesRead, VoicesReview],
+            ))
+            .await
+            .expect("unchanged legacy query");
+        assert_eq!(
+            json_object(&legacy.into_inner().payload_json).expect("response")["limit"],
+            5
+        );
+        let page = rpc
+            .query_voice_captures(request(query, &all))
+            .await
+            .expect("authorized");
+        assert_eq!(
+            json_object(&page.into_inner().payload_json).expect("response")["limit"],
+            50
+        );
+    }
+
+    #[tokio::test]
+    async fn analysis_requires_exact_flat_json_and_a_bounded_integer_limit() {
+        let rpc = MemoryRpc::new(Store::in_memory().expect("store"), true);
+        let permissions = [AdminManage, VoicesRead, VoicesReview];
+        for invalid in [
+            r#"{"view":null,"room_id":"room"}"#,
+            r#"{"view":"other","room_id":"room"}"#,
+            r#"{"view":"analysis"}"#,
+            r#"{"view":"analysis","room":"room"}"#,
+            r#"{"view":"analysis","room_id":""}"#,
+            r#"{"view":"analysis","room_id":" room"}"#,
+            r#"{"view":"analysis","room_id":{"kind":"room","id":"room"}}"#,
+            r#"{"view":"analysis","room_id":"room","cursor":null}"#,
+            r#"{"view":"analysis","room_id":"room","review_status":"pending"}"#,
+            r#"{"view":"analysis","room_id":"other","room_id":"room"}"#,
+            r#"{"view":"analysis","room_id":"room","limit":null}"#,
+            r#"{"view":"analysis","room_id":"room","limit":"1"}"#,
+            r#"{"view":"analysis","room_id":"room","limit":1.0}"#,
+            r#"{"view":"analysis","room_id":"room","limit":0}"#,
+            r#"{"view":"analysis","room_id":"room","limit":51}"#,
+        ] {
+            assert_eq!(
+                rpc.query_voice_captures(request(invalid, &permissions))
+                    .await
+                    .expect_err("invalid view")
+                    .code(),
+                Code::InvalidArgument,
+                "{invalid}"
+            );
+        }
+        rpc.query_voice_captures(request(
+            r#"{"limit":1, "room_id":"room:a,b", "view":"analysis"}"#,
+            &permissions,
+        ))
+        .await
+        .expect("valid id with punctuation");
     }
 }
