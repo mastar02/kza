@@ -1835,7 +1835,13 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
     use tower::service_fn;
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        for lead in [2, 3] {
+        struct Voiced(f32);
+        impl VadEngine for Voiced {
+            fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+                Detector.speech_probability(samples).map(|p| p * self.0)
+            }
+        }
+        for (lead, confidence, needs_wake) in [(2, 0.86, true), (3, 0.86, false), (2, 1.0, false)] {
             let (capture, _) = services();
             let service = Arc::new(
                 AudioService::new(
@@ -1880,7 +1886,7 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 RoomPipeline::new(
                     &room("living"),
                     FrameSource(receiver),
-                    Detector,
+                    Voiced(confidence),
                     Detector,
                     0.4,
                 )
@@ -1918,12 +1924,12 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            // The first frame is not speech. Two quiet frames need a wake.
-            // Three voiced frames should already stop TTS without a wake.
+            // Two moderate frames need a wake. Three moderate frames or
+            // two strong ones should stop TTS before the wake arrives.
             frames(&sender, 1, 0.001).await;
             frames(&sender, lead, 0.017).await;
             wait_for_frames(&service, (lead + 1) as u64).await;
-            if lead == 2 {
+            if needs_wake {
                 assert!(!response.is_finished());
                 frames(&sender, 1, 0.65).await;
             }
@@ -1933,7 +1939,7 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 .unwrap();
             assert!(receipt.interrupted_by_barge_in && !receipt.completed);
             assert_quiet(&mut stream).await;
-            if lead == 3 {
+            if !needs_wake {
                 frames(&sender, 1, 0.65).await;
             }
             frames(&sender, 5, 0.025).await;

@@ -14,6 +14,7 @@ test('La revisión pide consentimiento y el operador puede pausarla para visitas
   await expect(panel).toContainText('Revisión en pausa')
   page.once('dialog', async dialog => {
     expect(dialog.message()).toContain('24 horas')
+    expect(dialog.message()).toContain('consulta de estado')
     await dialog.accept()
   })
   await enable.click()

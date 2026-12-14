@@ -35,7 +35,7 @@
   function change(enabled: boolean) {
     if (write.busy || !owner.can('admin:manage')) return
     if (enabled && (!canEnable || !window.confirm(
-      '¿Todas las personas que usan estas salas aceptan guardar pedidos de casa cifrados en KZA hasta 24 horas? Se compararán de forma local, sin repetir las acciones.'
+      '¿Todas las personas que usan estas salas aceptan guardar pedidos de casa cifrados en KZA hasta 24 horas? Se compararán localmente. También se podrá volver a interpretar una consulta de estado dudosa, sin repetir acciones.'
     ))) return
     const body = enabled
       ? { enabled, expected_revision: info?.revision, consent_confirmed: true }
@@ -89,7 +89,7 @@
         Comparaciones incompletas · {count(info?.errors)}.
       </p>
     {/if}
-    <p class="muted">Se comparan transcripciones sin ejecutar otra vez la orden.
+    <p class="muted">Además de comparar transcripciones, Nexa puede volver a interpretar una consulta de estado dudosa sin ejecutar acciones.
       Si hay visitas, pausá la revisión. Los micrófonos y la memoria ambiental se controlan aparte.</p>
   {/if}
 </div>

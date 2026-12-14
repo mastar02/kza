@@ -775,6 +775,18 @@ impl InterruptedSpeech {
     const MAX_FRAMES: usize = 8;
     const LIFETIME: Duration = Duration::from_millis(960);
 
+    // While the speaker is active, a marginal wake can be residual output
+    // plus noise. A voiced current frame or the clean onset immediately
+    // before it is sufficient. Never borrow evidence from a previous stream.
+    fn permits_wake(&self, current: Option<&Arc<()>>, score: f32, speech: f32) -> bool {
+        current.is_none_or(|id| {
+            score >= 0.85
+                || (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech)
+                || (!self.frames.is_empty()
+                    && self.stream.as_ref().is_some_and(|s| Arc::ptr_eq(s, id)))
+        })
+    }
+
     fn track(&mut self, current: Option<&Arc<()>>, stopped: bool, now: Instant) {
         if let Some(stream) = current {
             if !self
@@ -1046,6 +1058,21 @@ impl NonWakeSegment {
     }
 }
 
+fn infer_frame(
+    engines: &mut (impl VadEngine, impl WakeEngine),
+    frame: &[f32; FRAME_SAMPLES],
+    echo: bool,
+) -> Result<(f32, f32), AudioError> {
+    // Both models are stateful. A matched speaker frame must not prime
+    // a later trigger on unrelated noise. Keep their sample clocks intact.
+    const SILENCE: [f32; FRAME_SAMPLES] = [0.0; FRAME_SAMPLES];
+    let frame = if echo { &SILENCE } else { frame };
+    Ok((
+        engines.0.speech_probability(frame)?,
+        engines.1.wake_score(frame)?,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     processor: &mut RoomProcessor<impl VadEngine + 'static, impl WakeEngine + 'static>,
@@ -1188,13 +1215,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 .map_err(|error| unavailable("lock room models for inference", error))?;
             let echo =
                 echo_tail.matches(playback.as_ref().and_then(|p| p.reference.as_ref()), &frame);
-            Ok::<_, AudioError>((
-                engines.0.speech_probability(&frame)?,
-                engines.1.wake_score(&frame)?,
-                playback,
-                echo,
-                echo_tail,
-            ))
+            let (speech, score) = infer_frame(&mut engines, &frame, echo)?;
+            Ok::<_, AudioError>((speech, score, playback, echo, echo_tail))
         });
         let (speech, score, playback, echo, tail) = tokio::select! {
             biased;
@@ -1217,9 +1239,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             (rms, speech)
         };
         let now = Instant::now();
-        let wake =
-            current.is_none() && !echo && score >= *wake_threshold && guard.allow_wake(now, score);
         let monitored = playback.as_ref().filter(|p| p.reference.is_some());
+        let wake = current.is_none()
+            && !echo
+            && score >= *wake_threshold
+            && interrupted.permits_wake(monitored.map(|view| &view.identity), score, speech)
+            && guard.allow_wake(now, score);
         let mut stopped = false;
         if let Some(view) = monitored {
             let evidence = Evidence {
@@ -1576,6 +1601,57 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
 #[cfg(test)]
 mod onset_tests {
     use super::*;
+
+    #[test]
+    fn matching_echo_advances_both_models_with_silence_before_the_next_frame() {
+        // Model outputs depend on the previous frame. Filtering the result
+        // after inference would still prime both detectors for a false hit.
+        #[derive(Default)]
+        struct Delayed(f32, usize);
+        impl Delayed {
+            fn score(&mut self, frame: &[f32]) -> f32 {
+                assert_eq!(frame.len(), FRAME_SAMPLES);
+                self.1 += 1;
+                std::mem::replace(&mut self.0, frame_rms(frame))
+            }
+        }
+        impl VadEngine for Delayed {
+            fn speech_probability(&mut self, frame: &[f32]) -> Result<f32, AudioError> {
+                Ok(self.score(frame))
+            }
+        }
+        impl WakeEngine for Delayed {
+            fn wake_score(&mut self, frame: &[f32]) -> Result<f32, AudioError> {
+                Ok(self.score(frame))
+            }
+        }
+        let mut engines = (Delayed::default(), Delayed::default());
+        let mut send =
+            |level, echo| infer_frame(&mut engines, &[level; FRAME_SAMPLES], echo).unwrap();
+        assert_eq!(send(1.0, true), (0.0, 0.0));
+        assert_eq!(send(0.5, false), (0.0, 0.0));
+        assert_eq!(send(0.0, false), (0.5, 0.5));
+        let (vad, wake) = engines;
+        assert_eq!((vad.1, wake.1), (3, 3));
+    }
+
+    #[test]
+    fn only_during_local_output_a_weak_activation_needs_voice_from_the_same_stream() {
+        let mut held = InterruptedSpeech::default();
+        let first = Arc::new(());
+        let other = Arc::new(());
+        let now = Instant::now();
+        assert!(held.permits_wake(None, 0.52, 0.10));
+        assert!(held.permits_wake(Some(&first), 0.85, 0.10));
+        assert!(held.permits_wake(Some(&first), 0.5747, 0.42));
+        assert!(!held.permits_wake(Some(&first), 0.52, 0.19));
+        held.track(Some(&first), false, now);
+        held.remember(&[0.012; FRAME_SAMPLES], true);
+        assert!(held.permits_wake(Some(&first), 0.5747, 0.11));
+        assert!(!held.permits_wake(Some(&other), 0.5747, 0.11));
+        held.remember(&[0.0; FRAME_SAMPLES], false);
+        assert!(!held.permits_wake(Some(&first), 0.5747, 0.11));
+    }
 
     #[test]
     fn interruption_audio_is_bounded_and_expires_on_no_stop_echo_age_or_replacement() {
