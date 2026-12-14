@@ -730,8 +730,9 @@ impl Recording {
             pcm_f32le: self
                 .samples
                 .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect(),
+                .map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+                .into_flattened(),
             wake_score: self.score,
             parakeet_shadow_text: text,
             parakeet_latency_ms: latency_ms,
