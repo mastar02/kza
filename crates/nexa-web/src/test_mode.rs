@@ -387,6 +387,7 @@ impl Brain for Fixtures {
                     domain: "scene".into(),
                     room_id: "test-room".into(),
                     friendly_name: "Fixture scene".into(),
+                    voice_example: Some("Nexa, activá la escena general fixture".into()),
                     state: "unknown".into(),
                     available: true,
                     capabilities: vec!["activate_scene".into()],

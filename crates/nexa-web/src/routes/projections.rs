@@ -55,6 +55,7 @@ pub(super) fn entity(row: HomeEntity) -> Value {
         "entity_id": row.entity_id,
         "domain": row.domain,
         "name": row.friendly_name,
+        "voice_example": row.voice_example,
         "state": row.state,
         "brightness_pct": row.brightness_pct,
         "room_id": nonempty(row.room_id),

@@ -27,6 +27,7 @@ use tonic::Status;
 
 use crate::{Brain, HomeDependencies, unsigned};
 
+mod hints;
 mod query;
 
 #[derive(Debug)]
@@ -523,7 +524,17 @@ impl ForecastRow {
     }
 }
 
-/// Only exact reviewed names and room-qualified variants are addressable by voice.
+fn spoken_scene_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key == "manana" {
+        return "matutina".into();
+    }
+    if let Some(prefix) = key.strip_suffix("_manana") {
+        return format!("{prefix}_matutina").into();
+    }
+    key.into()
+}
+
+/// Only unique reviewed names and room-qualified variants are addressable by voice.
 /// An explicit location cannot fall back to the room where the user spoke.
 fn scene_target(
     policy: &nexa_config::HaControlPolicyConfig,
@@ -537,10 +548,26 @@ fn scene_target(
         Some((name, alias)) => grammar::canonical_room(alias).map(|room| (room, name)),
         None => Some((grammar::canonical_room(source).unwrap_or(source), target)),
     };
-    let exact = format!("scene.{}", target.replace(' ', "_"));
-    let scoped = local.map(|(room, name)| format!("scene.{room}_{}", name.replace(' ', "_")));
+    let exact = target.replace(' ', "_");
+    let global = target
+        .strip_prefix("general ")
+        .map(|name| name.replace(' ', "_"));
+    let scoped = local.map(|(room, name)| (room, name.replace(' ', "_")));
     let mut matches = policy.scenes.keys().filter(|id| {
-        (*id == &exact || scoped.as_ref() == Some(*id)) && policy.allows(id, "activate_scene")
+        let Some(key) = id.strip_prefix("scene.") else {
+            return false;
+        };
+        // Keep "mañana" reserved for deferred requests in the router.
+        let spoken = spoken_scene_key(key);
+        let key = spoken.as_ref();
+        let local_match = global.is_none()
+            && scoped.as_ref().is_some_and(|(room, name)| {
+                key.split_once('_').is_some_and(|(prefix, suffix)| {
+                    grammar::canonical_room(prefix).unwrap_or(prefix) == *room && suffix == name
+                })
+            });
+        (key == exact || global.as_deref() == Some(key) || local_match)
+            && policy.allows(id, "activate_scene")
     });
     let unique = matches.next()?;
     matches.next().is_none().then(|| unique.clone())
@@ -815,13 +842,25 @@ pub(crate) fn build_catalog_from_frame(
         }
         let idx = builders.len();
         room_map.insert(room.room_id.clone(), idx);
+        let mut aliases = configured_room_aliases(&room.room_id, &room.name);
+        // The configured Hall group can use HA's "escalera" prefix. Only extend
+        // room membership when the explicit group and the voice aliases agree.
+        if let Some(name) = room
+            .default_light
+            .as_deref()
+            .and_then(|id| id.strip_prefix("light.grupo_"))
+            && grammar::canonical_room(name) == Some(room.room_id.as_str())
+            && !aliases.iter().any(|alias| alias == name)
+        {
+            aliases.push(name.to_owned());
+        }
         builders.push(RoomBuilder {
             room_id: room.room_id.clone(),
             name: room.name.clone(),
             entity_ids: ids,
             default_light: room.default_light.clone().unwrap_or_default(),
             default_climate: room.default_climate.clone().unwrap_or_default(),
-            aliases: configured_room_aliases(&room.room_id, &room.name),
+            aliases,
         });
     }
 
@@ -944,11 +983,11 @@ pub(crate) fn build_catalog_from_frame(
                 temperature_max: attrs.temperature_max,
                 temperature_step: attrs.temperature_step,
                 position: attrs.position,
+                voice_example: None,
             }
         })
         .collect();
 
-    // Prefer `light.grupo_*` as room default_light if a room only had a leaf default or empty default.
     let entity_index: HashMap<String, usize> = entities
         .iter()
         .enumerate()
@@ -957,7 +996,23 @@ pub(crate) fn build_catalog_from_frame(
 
     let rooms = builders
         .into_iter()
-        .map(|room| {
+        .map(|mut room| {
+            // Use the same preferred group as voice for inferred rooms. Never
+            // replace an explicit room default with a group or an individual bulb.
+            let explicit = rooms_cfg.rooms.iter().find(|r| r.room_id == room.room_id);
+            let canonical = grammar::canonical_room(&room.room_id).unwrap_or(&room.room_id);
+            let group = format!("light.grupo_{canonical}");
+            if explicit.is_none_or(|r| r.default_light.is_none())
+                && room.entity_ids.contains(&group)
+            {
+                room.default_light = group;
+            }
+            let climate = format!("climate.aire_{canonical}");
+            if explicit.is_none_or(|r| r.default_climate.is_none())
+                && room.entity_ids.contains(&climate)
+            {
+                room.default_climate = climate;
+            }
             let mut current_temperature = None;
             let mut current_humidity = None;
             let ordered_ids: Vec<&str> = (!room.default_climate.is_empty())
@@ -1023,6 +1078,9 @@ mod tests {
             "scene.living_lectura",
             "scene.cine",
             "scene.living_cine",
+            "scene.escalera_noche",
+            "scene.escalera_manana",
+            "scene.manana",
         ] {
             policy
                 .entities
@@ -1048,6 +1106,24 @@ mod tests {
             scene_target(&policy, "living cine", "living").as_deref(),
             Some("scene.living_cine")
         );
+        for (name, room, id) in [
+            ("noche", "hall", "scene.escalera_noche"),
+            ("noche del hall", "living", "scene.escalera_noche"),
+            ("noche de la escalera", "living", "scene.escalera_noche"),
+            ("general cine", "living", "scene.cine"),
+            ("matutina de la escalera", "living", "scene.escalera_manana"),
+            ("general matutina", "hall", "scene.manana"),
+        ] {
+            assert_eq!(scene_target(&policy, name, room).as_deref(), Some(id));
+        }
+        assert!(scene_target(&policy, "manana", "hall").is_none());
+        assert!(scene_target(&policy, "matutina", "hall").is_none());
+        assert!(scene_target(&policy, "noche en el living", "hall").is_none());
+        policy.scenes.insert("scene.hall_noche".into(), vec![]);
+        policy
+            .entities
+            .insert("scene.hall_noche".into(), vec!["activate_scene".into()]);
+        assert!(scene_target(&policy, "noche", "hall").is_none());
         policy.entities.remove("scene.cocina_lectura");
         assert!(scene_target(&policy, "lectura", "cocina").is_none());
     }
@@ -1102,6 +1178,38 @@ mod tests {
             default_climate: default_climate.map(str::to_owned),
             xvf_tuning: tuning(),
         }
+    }
+
+    #[test]
+    fn panel_matches_voice_groups_in_inferred_rooms_and_preserves_explicit_defaults() {
+        let config = RoomsConfig {
+            rooms: vec![
+                room("hall", "Hall", Some("light.grupo_escalera"), None),
+                room("living", "Living", Some("light.living"), None),
+            ],
+        };
+        let mut policy = HaControlPolicyConfig::default();
+        for id in [
+            "light.grupo_escalera",
+            "light.escalera",
+            "light.cuarto",
+            "light.grupo_cuarto",
+            "light.grupo_living",
+            "light.living",
+        ] {
+            policy.entities.insert(id.into(), vec!["turn_on".into()]);
+        }
+        policy
+            .entities
+            .insert("scene.escalera_noche".into(), vec!["activate_scene".into()]);
+        let snapshot = build_catalog_from_frame(&config, &policy, None, Instant::now(), 0);
+        let get = |id| snapshot.rooms.iter().find(|r| r.room_id == id);
+        assert!(get("escalera").is_none());
+        assert!(
+            get("hall").is_some_and(|r| r.entity_ids.iter().any(|id| id == "scene.escalera_noche"))
+        );
+        assert!(get("dormitorio").is_some_and(|r| r.default_light == "light.grupo_cuarto"));
+        assert!(get("living").is_some_and(|r| r.default_light == "light.living"));
     }
 
     #[test]

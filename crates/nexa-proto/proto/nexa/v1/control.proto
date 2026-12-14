@@ -86,6 +86,8 @@ message HomeEntity {
   optional double temperature_max = 19;
   optional double temperature_step = 20;
   optional uint32 position = 21;
+  // An example validated against the selected voice target and its operation.
+  optional string voice_example = 22;
 }
 
 message HomeRoom {

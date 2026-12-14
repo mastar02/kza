@@ -189,6 +189,9 @@
         {#if badges.length}
           <p class="muted telemetry">{badges.join(' · ')}</p>
         {/if}
+        {#if entity.voiceExample && session.can('home:control')}
+          <p class="muted">Por voz · «{entity.voiceExample}»</p>
+        {/if}
         {#each entity.capabilities as operation (operation)}
           {@const control = controlFor(entity, operation)}
           {@const disabled = !catalog.data || !canControl(session, catalog.data, entity, operation, now) ||

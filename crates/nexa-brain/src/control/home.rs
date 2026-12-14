@@ -47,8 +47,12 @@ pub(super) async fn get_home_catalog(
     control: &Control,
     request: Request<v1::GetHomeCatalogRequest>,
 ) -> Reply<v1::HomeCatalogSnapshot> {
-    authorize(request.get_ref().actor.as_ref(), &[P::HomeRead])?;
-    ok(control.0.catalog())
+    let actor = authorize(request.get_ref().actor.as_ref(), &[P::HomeRead])?;
+    ok(if has(actor, P::HomeControl) {
+        control.0.panel_catalog()
+    } else {
+        control.0.catalog()
+    })
 }
 
 pub(super) async fn execute_home_action(

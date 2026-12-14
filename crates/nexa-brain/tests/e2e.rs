@@ -820,6 +820,11 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
             "unknown",
             json!({"entity_id":["light.grupo_living"]}),
         ),
+        (
+            "scene.living_manana",
+            "unknown",
+            json!({"entity_id":["light.grupo_living"]}),
+        ),
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/api/states/{id}")))
@@ -858,6 +863,10 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
             "light/turn_on",
             json!({"entity_id":"light.grupo_living","brightness_pct":80}),
         ),
+        (
+            "light/turn_on",
+            json!({"entity_id":"light.grupo_living","brightness_pct":60}),
+        ),
     ] {
         Mock::given(method("POST"))
             .and(path(format!("/api/services/{service}")))
@@ -883,6 +892,19 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
             controls
                 .entities
                 .insert("scene.living_lectura".into(), vec!["activate_scene".into()]);
+            controls
+                .entities
+                .insert("scene.living_manana".into(), vec!["activate_scene".into()]);
+            controls.scenes.insert(
+                "scene.living_manana".into(),
+                vec![nexa_config::SceneEffectConfig {
+                    entity_id: "light.grupo_living".into(),
+                    operation: "brightness".into(),
+                    brightness_pct: Some(60),
+                    brightness: None,
+                    color_temp_kelvin: None,
+                }],
+            );
             controls.scenes.insert(
                 "scene.living_lectura".into(),
                 vec![nexa_config::SceneEffectConfig {
@@ -912,7 +934,30 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
         })
         .await?
         .into_inner();
+    let catalog = h
+        .client
+        .get_home_catalog(v1::GetHomeCatalogRequest {
+            actor: Some(actor(Role::Home, &[P::HomeRead, P::HomeControl])),
+        })
+        .await?
+        .into_inner();
+    let example = catalog
+        .entities
+        .iter()
+        .find(|e| e.entity_id == "scene.living_manana")
+        .and_then(|e| e.voice_example.as_deref())
+        .ok_or("missing scoped example")?;
+    assert_eq!(example, "Nexa, activá la escena matutina del living");
+    let read_only = h
+        .client
+        .get_home_catalog(v1::GetHomeCatalogRequest {
+            actor: Some(actor(Role::Home, &[P::HomeRead])),
+        })
+        .await?
+        .into_inner();
+    assert!(read_only.entities.iter().all(|e| e.voice_example.is_none()));
     for (id, command, expected) in [
+        ("morning", example, "Mandé la orden."),
         ("brightness", "Nexa, poné la luz al 40%", "Mandé la orden."),
         (
             "setpoint",
@@ -948,7 +993,7 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
             .iter()
             .filter(|r| r.method == wiremock::http::Method::POST)
             .count(),
-        5
+        6
     );
     h.stop().await
 }
@@ -1124,7 +1169,7 @@ async fn state_questions_use_fresh_authorized_observations_without_llm_or_servic
         .respond_with(move |_: &wiremock::Request| {
             ResponseTemplate::new(snapshot_code.load(Ordering::SeqCst)).set_body_json(json!([
                 {"entity_id":"light.grupo_living","state":"on","attributes":{"brightness":128}},
-                {"entity_id":"climate.aire_living","state":"cool","attributes":{"temperature":22.5,"current_temperature":24.0}},
+                {"entity_id":"climate.aire_living","state":"cool","attributes":{"temperature":22.5,"current_temperature":24.0,"hvac_modes":["off","cool","heat"]}},
                 {"entity_id":"light.escritorio","state":"on","attributes":{}}
             ]))
         })
@@ -1163,6 +1208,31 @@ async fn state_questions_use_fresh_authorized_observations_without_llm_or_servic
                     .await?
                     .into_inner();
                 if (!denied && !view.stale) || (denied && view.sync_issue == "forbidden") {
+                    if !denied {
+                        let controls = h
+                            .client
+                            .get_home_catalog(v1::GetHomeCatalogRequest {
+                                actor: Some(actor(Role::Home, &[P::HomeRead, P::HomeControl])),
+                            })
+                            .await?
+                            .into_inner();
+                        let hint = |id| {
+                            controls
+                                .entities
+                                .iter()
+                                .find(|e| e.entity_id == id)
+                                .and_then(|e| e.voice_example.as_deref())
+                        };
+                        assert_eq!(
+                            hint("light.grupo_living"),
+                            Some("Nexa, prendé la luz del living")
+                        );
+                        assert_eq!(
+                            hint("climate.aire_living"),
+                            Some("Nexa, prendé el aire del living en frío")
+                        );
+                        assert_eq!(hint("light.escritorio"), None);
+                    }
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;

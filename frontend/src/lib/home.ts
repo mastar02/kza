@@ -22,6 +22,7 @@ export type HomeCommand =
 export type Entity = {
   id: string; name: string; domain: string; state: string; available: boolean
   capabilities: Operation[]; limits: Record<string, unknown>; observation: unknown
+  voiceExample?: string | null
   brightnessPct: number | null; colorTempKelvin: number | null
   temperature: number | null; currentTemperature: number | null
   currentHumidity: number | null; hvacAction: string | null; position: number | null
@@ -69,6 +70,7 @@ export function catalogFrom(value: unknown): Catalog {
     const accepted = byDomain[row.domain] ?? []
     entityMap.set(row.entity_id, {
       id: row.entity_id, domain: row.domain,
+      voiceExample: typeof row.voice_example === 'string' && row.voice_example.length <= 160 ? row.voice_example : null,
       name: typeof row.name === 'string' && row.name ? row.name : row.entity_id,
       state: typeof row.state === 'string' ? row.state : '',
       available: row.available === true, observation: row.observation,

@@ -805,6 +805,25 @@ fn rejects_oversized_compound_input_before_parsing() {
 }
 
 #[test]
+fn a_scene_name_must_not_override_a_deferred_or_negative_instruction() {
+    let router = RouterEngine::default();
+    for phrase in [
+        "Nexa, activá la escena mañana",
+        "Nexa, activá la escena matutina mañana",
+        "Nexa, activá la escena matutina del living en cinco minutos",
+        "Nexa, no actives la escena matutina",
+    ] {
+        let turn = router.route(phrase, clear_wake());
+        assert!(
+            !matches!(turn.route, Route::Domotics(_) | Route::SlowLlm),
+            "{phrase}: {turn:?}"
+        );
+    }
+    let turn = router.route("Nexa, activá la escena matutina del living", clear_wake());
+    assert!(matches!(turn.route, Route::Domotics(command) if command.domain == Domain::Scene));
+}
+
+#[test]
 fn parses_room_as_light_shorthand_and_trailing_wake_word() {
     let router = RouterEngine::default();
     for (phrase, expected_op, expected_room) in [

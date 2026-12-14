@@ -94,6 +94,7 @@ test('Casa controla brillo, clima y escenas sin confundir aceptación con confir
   const light = card('Fixture light')
   const climate = card('Fixture climate')
   const scene = card('Fixture scene')
+  await expect(scene).toContainText('Nexa, activá la escena general fixture')
   for (const [parent, label, value, params] of [
     [light, 'Brillo (%)', '42', { entity_id: 'light.fixture', operation: 'brightness', brightness_pct: 42 }],
     [climate, 'Temperatura objetivo (°C)', '22.5', { entity_id: 'climate.fixture', operation: 'set_temperature', temperature: 22.5 }],
