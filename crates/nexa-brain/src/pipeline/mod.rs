@@ -10,6 +10,7 @@ mod followup;
 pub(crate) mod llm;
 mod reread;
 pub(crate) mod review;
+mod split_light;
 mod tts;
 mod turns;
 

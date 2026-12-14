@@ -176,6 +176,7 @@ pub(super) struct PreparedVoice {
     private_turn: bool,
     repeat: bool,
     light: Option<Arc<LightTurn>>,
+    review_after_confirmation: bool,
 }
 
 impl Brain {
@@ -336,14 +337,19 @@ impl Brain {
             && !routed.acceptance.ring_stop
             && !routed.requires_veto
             && !routed.acceptance.refusal_only;
-        let missing_room = independent
+        let implicit_split_request = independent
             && trusted
             && utterance.wake_score >= 0.50
             && super::reread::missing_room(&routed);
-        if missing_room {
-            routed.route = Route::RoomRequired;
+        if implicit_split_request {
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
-            routed.decision.reason = Some(crate::events::ASK_EXPLICIT_ROOM.into());
+            if let Some(command) = self.uncontested_light(utterance, &routed) {
+                routed.route = Route::Domotics(command);
+                routed.decision.reason = Some("uncontested_local_light".into());
+            } else {
+                routed.route = Route::RoomRequired;
+                routed.decision.reason = Some(crate::events::ASK_EXPLICIT_ROOM.into());
+            }
         } else if independent
             && trusted
             && addressed
@@ -363,7 +369,7 @@ impl Brain {
         if repeat {
             routed.decision.reason = Some(crate::events::WEAK_NAMED_FRAGMENT.into());
         }
-        let private_turn = private_query || light_followup || repeat || missing_room;
+        let private_turn = private_query || light_followup || repeat || implicit_split_request;
         let restricted = recovered || private_turn;
         let path = routed.decision.path.as_str_name();
         let followup_drop_reason = should_drop_unverified_followup(
@@ -418,6 +424,11 @@ impl Brain {
         {
             self.review.retain(utterance, &stt.text, now_ms);
         }
+        let review_after_confirmation = admitted_route
+            && independent
+            && trusted
+            && !restricted
+            && super::split_light::review_candidate(utterance, &routed);
         let effective_reason = silent_drop_reason.or(routed.decision.reason.as_deref());
         let reason = effective_reason.unwrap_or("none");
         tracing::info!(
@@ -509,6 +520,7 @@ impl Brain {
             private_turn,
             repeat,
             light,
+            review_after_confirmation,
         }))
     }
 
@@ -548,6 +560,12 @@ impl Brain {
             Route::Domotics(command) => {
                 let (text, confirmed) = self.voice_action(&command, room, conversation).await;
                 confirmed_light = confirmed;
+                if confirmed && prepared.review_after_confirmation {
+                    // Recheck consent, epoch of the review window and age
+                    // after the HA call. No receipt means no retention.
+                    self.review
+                        .retain(utterance, &prepared.transcript, self.now());
+                }
                 text
             }
             Route::HomeState(query) => self.home_state_reply(query),
@@ -746,7 +764,12 @@ impl Brain {
                 );
             }
         }
-        let confirmed_light = self.local_light_switch(&action, room)
+        // A follow-up token is created only for the local room. Review
+        // may also concern a different, explicitly named destination.
+        let confirmed_light = command
+            .room
+            .as_deref()
+            .is_some_and(|target| self.local_light_switch(&action, target))
             && result
                 .as_ref()
                 .is_ok_and(|receipt| crate::home::confirmed_effect(&action, receipt));

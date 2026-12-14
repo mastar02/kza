@@ -36,7 +36,7 @@
   function change(enabled: boolean) {
     if (write.busy || !owner.can('admin:manage')) return
     if (enabled && (!canEnable || !window.confirm(
-      '¿Todas las personas que usan estas salas aceptan guardar pedidos de casa cifrados en KZA hasta 24 horas? Nexa comparará los pedidos y podrá volver a interpretar una consulta de estado dudosa. Ambas tareas se hacen en KZA, sin repetir acciones.'
+      '¿Todas las personas que usan estas salas aceptan guardar pedidos de casa cifrados en KZA hasta 24 horas? Incluye órdenes de luz con sala explícita que se reconocen como «Next up» y que Home Assistant confirma. Nexa comparará los pedidos y podrá volver a interpretar una consulta de estado dudosa. Ambas tareas se hacen en KZA, sin repetir acciones.'
     ))) return
     const body = enabled
       ? { enabled, expected_revision: info?.revision, consent_confirmed: true }
@@ -77,7 +77,8 @@
       Los micrófonos y la memoria ambiental se controlan aparte.
     </p>
   {:else}
-    <p>Con la revisión activa, solo se comparan pedidos de casa reconocidos con «Nexa» en las {count(info?.rooms)} salas.
+    <p>En las {count(info?.rooms)} salas se comparan pedidos de casa reconocidos con «Nexa».
+      Si el nombre se reconoce como «Next up», solo se incluyen órdenes de encendido o apagado de luz con sala explícita y confirmación de Home Assistant.
       El audio se cifra en memoria de KZA. Se borra al pausar, reiniciar o cumplir {count(info?.max_hours)} horas.</p>
     {#if active}
       <div class="metrics">

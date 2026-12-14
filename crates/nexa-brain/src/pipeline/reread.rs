@@ -28,6 +28,12 @@ pub(super) fn missing_room(turn: &RoutedTurn) -> bool {
             "prende" | "encende" | "enciende" | "apaga",
             "la",
             "luz"
+        ] | [
+            "next",
+            "up",
+            "prende" | "encende" | "enciende" | "apaga",
+            "las",
+            "luces"
         ] | ["next", "up", "como", "esta", "la", "luz"]
             | ["next", "up", "como", "esta", "el", "aire"]
     )

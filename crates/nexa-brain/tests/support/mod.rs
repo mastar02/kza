@@ -207,6 +207,10 @@ impl MlService for Ml {
                 ("Nexa, ¿cómo ta la luz del escritorio?".to_owned(), -0.4)
             }
             "__weak_fragment__" => ("Nexa, ejemplo.".to_owned(), -1.12),
+            "__split_weak__" => ("Next up, prendé la luz.".to_owned(), -0.61),
+            "__split_weak_explicit__" => {
+                ("Next up, prendé la luz del escritorio.".to_owned(), -0.61)
+            }
             "__weak_light__" => ("Prendé la luz.".to_owned(), -0.61),
             _ => (text, -0.1),
         };
@@ -692,24 +696,29 @@ impl Harness {
         wake_score: f32,
         shadow: &str,
     ) -> Result {
-        let mut pcm = text.as_bytes().to_vec();
-        while !pcm.len().is_multiple_of(4) {
-            pcm.push(0);
-        }
-        self.capture
-            .send(Ok(AudioUtterance {
+        self.capture_clip(
+            text,
+            AudioUtterance {
                 utterance_id: id.into(),
                 room_id: room.into(),
                 kind: kind.into(),
-                sample_rate: 16000,
-                pcm_f32le: pcm,
                 wake_score,
-                rms: 0.3,
                 parakeet_shadow_text: shadow.into(),
-                captured_at_unix_ms: u64::try_from(self.clock.now())?,
                 ..AudioUtterance::default()
-            }))
-            .await?;
+            },
+        )
+        .await
+    }
+
+    pub async fn capture_clip(&self, text: &str, mut clip: AudioUtterance) -> Result {
+        clip.pcm_f32le = text.as_bytes().to_vec();
+        while !clip.pcm_f32le.len().is_multiple_of(4) {
+            clip.pcm_f32le.push(0);
+        }
+        clip.sample_rate = 16000;
+        clip.rms = 0.3;
+        clip.captured_at_unix_ms = u64::try_from(self.clock.now())?;
+        self.capture.send(Ok(clip)).await?;
         Ok(())
     }
 

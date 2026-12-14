@@ -917,3 +917,233 @@ async fn ambiguous_local_lights_prompt_once_without_llm_history_or_home_calls() 
     assert!(h.queries.try_recv().is_err());
     h.stop().await
 }
+
+async fn enable_comparison(h: &mut Harness) -> Result<v1::ActorRequest> {
+    let read = v1::ActorRequest {
+        actor: Some(actor(Role::Operator, &[P::AdminManage])),
+    };
+    let revision = h
+        .client
+        .get_command_review(read.clone())
+        .await?
+        .into_inner()
+        .revision;
+    h.client
+        .set_command_review(v1::SetCommandReviewRequest {
+            actor: read.actor.clone(),
+            enabled: Some(true),
+            consent_confirmed: true,
+            expected_revision: revision,
+        })
+        .await?;
+    h.clock.advance(3);
+    Ok(read)
+}
+
+fn solo(id: &str, score: f32) -> v1::AudioUtterance {
+    v1::AudioUtterance {
+        utterance_id: id.into(),
+        room_id: "escritorio".into(),
+        kind: Kind::Command.into(),
+        wake_score: score,
+        uncontested_wake: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn split_name_local_switch_requires_an_uncontested_direct_wake_and_never_opens_a_window()
+-> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let read = enable_comparison(&mut h).await?;
+    for (id, request, reply) in [
+        (
+            "solo-on",
+            "Next up, prendé la luz.",
+            "Luz encendida en el escritorio.",
+        ),
+        (
+            "solo-off",
+            "Next up, ¡apagá la luz!",
+            "Luz apagada en el escritorio.",
+        ),
+        (
+            "solo-plural",
+            "Next up, encendé las luces",
+            "Luz encendida en el escritorio.",
+        ),
+    ] {
+        h.clock.advance(1);
+        h.capture_clip(request, solo(id, 0.667)).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["reason"], "uncontested_local_light", "{turn:?}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        completed(&mut h, &mut events, id, reply).await?;
+        h.clock.advance(1);
+        let next = attempt(
+            &mut h,
+            &mut events,
+            &format!("{id}-chain"),
+            Kind::Command,
+            0.65,
+            "",
+        )
+        .await?;
+        assert_eq!(next["admitted"], false);
+    }
+    assert_eq!(
+        h.client
+            .get_command_review(read)
+            .await?
+            .into_inner()
+            .retained,
+        0
+    );
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert_eq!(
+        posts(&ha).await,
+        [
+            "/api/services/light/turn_on",
+            "/api/services/light/turn_off",
+            "/api/services/light/turn_on"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_name_is_not_general_permission_to_use_the_microphone_room() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for (id, request, score, shadow) in [
+        ("weak-wake", "Next up, prendé la luz.", 0.599, ""),
+        ("weak-speech", "__split_weak__", 0.89, ""),
+        ("statement", "Next up, ¿prendé la luz?", 0.90, ""),
+        ("negation", "Next up, no prendé la luz.", 0.91, ""),
+        ("extra", "Next up, prendé la luz y el aire.", 0.92, ""),
+        ("dispute", "Next up, prendé la luz.", 0.93, "apagá el aire"),
+        ("state", "Next up, ¿cómo está la luz?", 0.94, ""),
+        ("brightness", "Next up, prendé la luz al 50%.", 0.95, ""),
+        ("other-domain", "Next up, apagá el aire.", 0.96, ""),
+    ] {
+        let mut clip = solo(id, score);
+        clip.parakeet_shadow_text = shadow.into();
+        h.clock.advance(1);
+        h.capture_clip(request, clip).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        if turn["reason"] == "ask_explicit_room" {
+            completed(
+                &mut h,
+                &mut events,
+                id,
+                "Repetí mi nombre y el pedido con la habitación.",
+            )
+            .await?;
+        } else {
+            assert_eq!(turn["admitted"], false, "{id}: {turn:?}");
+        }
+    }
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_name_review_requires_the_light_and_its_room_and_an_observed_effect() -> Result {
+    for reflect in [true, false] {
+        let (mut h, ha, mut events) = setup_with(reflect, true).await?;
+        let read = enable_comparison(&mut h).await?;
+        let id = "explicit-alias";
+        h.capture_from(
+            "escritorio",
+            id,
+            "Next up, apagá la luz del escritorio.",
+            Kind::Command,
+            0.76,
+            "",
+        )
+        .await?;
+        completed(
+            &mut h,
+            &mut events,
+            id,
+            if reflect {
+                "Luz apagada en el escritorio."
+            } else {
+                "Mandé la orden."
+            },
+        )
+        .await?;
+        assert_eq!(
+            h.client
+                .get_command_review(read.clone())
+                .await?
+                .into_inner()
+                .retained,
+            u32::from(reflect)
+        );
+        if reflect {
+            h.clock.advance(1);
+            let follow =
+                attempt(&mut h, &mut events, "after-alias", Kind::Command, 0.65, "").await?;
+            assert_eq!(follow["admitted"], false);
+            h.clock.advance(1);
+            h.capture_from(
+                "escritorio",
+                "weak-explicit",
+                "__split_weak_explicit__",
+                Kind::Command,
+                0.89,
+                "",
+            )
+            .await?;
+            completed(
+                &mut h,
+                &mut events,
+                "weak-explicit",
+                "Luz encendida en el escritorio.",
+            )
+            .await?;
+            assert_eq!(
+                h.client
+                    .get_command_review(read.clone())
+                    .await?
+                    .into_inner()
+                    .retained,
+                1
+            );
+            h.clock.advance(1);
+            h.capture_from(
+                "escritorio",
+                "explicit-on",
+                "Next up, prendé la luz del escritorio.",
+                Kind::Command,
+                0.565,
+                "",
+            )
+            .await?;
+            completed(
+                &mut h,
+                &mut events,
+                "explicit-on",
+                "Luz encendida en el escritorio.",
+            )
+            .await?;
+            assert_eq!(
+                h.client
+                    .get_command_review(read.clone())
+                    .await?
+                    .into_inner()
+                    .retained,
+                2
+            );
+        }
+        assert!(h.queries.try_recv().is_err());
+        h.stop().await?;
+        assert_eq!(posts(&ha).await.len(), if reflect { 3 } else { 1 });
+    }
+    Ok(())
+}
