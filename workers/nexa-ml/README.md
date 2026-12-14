@@ -44,6 +44,7 @@ to blobs. The worker reuses these files across restarts with network access disa
 | `pb/` | Generated stubs — regenerate with `scripts/gen_pb.py`, never edit |
 
 ## Contracts
+- **Socket ownership:** the worker holds an exclusive lock on a private `0700` directory beside the public socket. gRPC binds to `.ml.sock/s` and the worker publishes a `0600` hard link as `ml.sock`. Shutdown withdraws only that link. The empty lock directory stays available for the next process. Reserve three additional bytes for the private Unix socket path.
 - **Slot ids** (`GetHealth.models[].slot_id`, `ReloadModel.slot_id`): `stt-command`, `stt-ambient-<i>`, `tts`, `speaker`, `embed`.
 - **TTS stream end:** after the last audio chunk the server sends one extra chunk with empty `pcm_f32le` and `is_final=true` (no lookahead, so chunk 0 is never delayed).
 - **Status codes:** `INVALID_ARGUMENT` input/voice/slot · `UNAVAILABLE` slot down/reloading · `RESOURCE_EXHAUSTED` queue full/OOM · `CANCELLED` client cancel · `INTERNAL` anything else. Details never echo audio or text.

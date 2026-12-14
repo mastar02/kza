@@ -1,6 +1,7 @@
 """``serve()`` lifecycle (bind -> load -> READY -> STOPPING) and pure helpers."""
 
 import asyncio
+import os
 import pathlib
 import socket
 
@@ -14,7 +15,7 @@ from nexa_ml.config import MlConfig
 from nexa_ml.notify import SdNotifier
 from nexa_ml.pb import common_pb2, ml_pb2, ml_pb2_grpc
 from nexa_ml.runtime import MlRuntime
-from nexa_ml.server import prepare_socket_path, remove_owned_socket, serve, socket_identity, start_server
+from nexa_ml.server import prepare_socket_path, remove_owned_socket, serve, start_server
 from nexa_ml.slot import InvalidInputError, is_out_of_memory
 from nexa_ml.whisper_slot import resolve_model_source
 
@@ -129,21 +130,99 @@ async def test_message_limit_covers_max_audio(short_dir: pathlib.Path) -> None:
 
 def test_remove_owned_socket_checks_identity(short_dir: pathlib.Path) -> None:
     path = short_dir / "own.sock"
+    binding = short_dir / "private.sock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s1:
-        s1.bind(str(path))
-        identity = socket_identity(path)
+        s1.bind(str(binding))
+        os.link(binding, path)
     path.unlink()
-    path.write_text("not ours")  # replaced while running
-    assert remove_owned_socket(path, identity) is False
+    path.write_text("not ours")
+    assert remove_owned_socket(path, binding) is False
     assert path.read_text() == "not ours"
     path.unlink()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s2:
-        s2.bind(str(path))  # another instance's socket at the same path
-        assert remove_owned_socket(path, identity) is False
-        assert path.exists()
-        assert remove_owned_socket(path, socket_identity(path)) is True
+        s2.bind(str(path))
+        assert remove_owned_socket(path, binding) is False
+        assert path.is_socket()
+    path.unlink()
+    os.link(binding, path)
+    assert remove_owned_socket(path, binding) is True
+    assert binding.is_socket()
     assert not path.exists()
-    assert remove_owned_socket(path, identity) is False  # already gone
+    assert remove_owned_socket(path, binding) is False
+
+
+async def test_real_grpc_shutdown_preserves_replacement_listener(short_dir: pathlib.Path) -> None:
+    cfg = MlConfig()
+    runtime = MlRuntime(cfg, Fakes().loaders(cfg.ambient_stt_workers))
+    path = short_dir / "ml.sock"
+    worker = await start_server(runtime, path)
+    try:
+        path.unlink()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as replacement:
+            replacement.bind(str(path))
+            replacement.listen(1)
+            identity = path.lstat()
+            await worker.stop(0)
+            assert os.path.samestat(identity, path.lstat())
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(1)
+                client.connect(str(path))
+    finally:
+        await worker.stop(0)
+        runtime.close()
+
+
+async def test_live_socket_cannot_be_taken_over_and_stale_one_recovers(short_dir: pathlib.Path) -> None:
+    cfg = MlConfig()
+    runtime = MlRuntime(cfg, Fakes().loaders(cfg.ambient_stt_workers))
+    path = short_dir / "ml.sock"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as other:
+            other.bind(str(path))
+            other.listen(1)
+            identity = path.lstat()
+            with pytest.raises(ValueError, match="in use"):
+                await start_server(runtime, path)
+            assert os.path.samestat(identity, path.lstat())
+        worker = await start_server(runtime, path)
+        try:
+            assert path.stat().st_mode & 0o777 == 0o600
+            with pytest.raises(ValueError, match="in use"):
+                await start_server(runtime, path)
+            async with grpc.aio.insecure_channel(f"unix:{path}") as channel:
+                await ml_pb2_grpc.MlServiceStub(channel).GetHealth(common_pb2.Empty(), timeout=2)
+        finally:
+            await worker.stop(0)
+        assert not path.exists()
+        successor = await start_server(runtime, path)
+        await successor.stop(0)
+    finally:
+        runtime.close()
+
+
+async def test_publication_race_keeps_other_file_and_releases_lock(
+    short_dir: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = MlConfig()
+    runtime = MlRuntime(cfg, Fakes().loaders(cfg.ambient_stt_workers))
+    path = short_dir / "ml.sock"
+    link = os.link
+
+    def publish(src: pathlib.Path, dst: pathlib.Path, *, follow_symlinks: bool) -> None:
+        dst.write_text("replacement")
+        link(src, dst, follow_symlinks=follow_symlinks)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "link", publish)
+            with pytest.raises(FileExistsError):
+                await start_server(runtime, path)
+        assert path.read_text() == "replacement"
+        path.unlink()
+        worker = await start_server(runtime, path)
+        await worker.stop(0)
+    finally:
+        runtime.close()
 
 
 async def test_serve_does_not_delete_a_replaced_socket_path(short_dir: pathlib.Path) -> None:

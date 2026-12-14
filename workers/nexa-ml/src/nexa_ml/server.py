@@ -8,10 +8,13 @@ cancels (Kokoro stops at the next Result) and ``INTERNAL`` for anything else.
 
 import asyncio
 import contextlib
+import errno
+import fcntl
 import logging
 import os
 import pathlib
 import signal
+import socket
 import stat
 import sys
 import time
@@ -326,35 +329,22 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
             )
 
 
-def socket_identity(path: pathlib.Path) -> tuple[int, int]:
-    """``(st_dev, st_ino)`` of the socket this process just bound."""
-    st = path.lstat()
-    return st.st_dev, st.st_ino
-
-
-def remove_owned_socket(path: pathlib.Path, identity: tuple[int, int] | None) -> bool:
-    """Unlink ``path`` only if it is still the very socket this process created.
-
-    Returns:
-        ``True`` if removed; ``False`` if missing, replaced or not a socket.
-    """
+def remove_owned_socket(path: pathlib.Path, binding: pathlib.Path) -> bool:
+    """Remove the published link only while the private gRPC binding pins its inode."""
     try:
-        st = path.lstat()
+        current = path.lstat()
+        original = binding.lstat()
+        if stat.S_ISSOCK(current.st_mode) and os.path.samestat(current, original):
+            path.unlink()
+            return True
     except FileNotFoundError:
         return False
-    if identity is None or not stat.S_ISSOCK(st.st_mode) or (st.st_dev, st.st_ino) != identity:
-        logger.warning("Socket path no longer holds this worker's socket; leaving it in place")
-        return False
-    path.unlink()
-    return True
+    logger.warning("Socket path no longer holds this worker's socket; leaving it in place")
+    return False
 
 
 def prepare_socket_path(path: pathlib.Path) -> None:
-    """Validate length, create the 0700 parent and unlink a stale socket.
-
-    Raises:
-        ValueError: Path too long for ``sun_path`` or an existing non-socket file.
-    """
+    """Reject foreign or live endpoints and remove only a refused, owned socket."""
     if len(os.fsencode(path)) > MAX_SOCKET_PATH:
         raise ValueError(f"socket path longer than {MAX_SOCKET_PATH} bytes")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -362,38 +352,84 @@ def prepare_socket_path(path: pathlib.Path) -> None:
         st = path.lstat()
     except FileNotFoundError:
         return
-    if not stat.S_ISSOCK(st.st_mode):
-        raise ValueError("socket path exists and is not a socket")
+    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.geteuid():
+        raise ValueError("socket path exists and is not an owned socket")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.setblocking(False)
+        if probe.connect_ex(os.fspath(path)) != errno.ECONNREFUSED:
+            raise ValueError("socket is in use")
+    if not os.path.samestat(path.lstat(), st):
+        raise ValueError("socket changed during stale check")
     path.unlink()
 
 
-async def start_server(runtime: MlRuntime, socket_path: pathlib.Path) -> grpc.aio.Server:
-    """Bind ``MlService`` on ``unix:<socket_path>`` with mode 0600 and start it.
+@dataclass
+class BoundServer:
+    """Keep the lock and private gRPC endpoint alive until shutdown completes."""
 
-    Raises:
-        ValueError: Invalid socket path.
-        RuntimeError: Bind failed.
-    """
-    prepare_socket_path(socket_path)
-    # Largest accepted PCM (max_audio_seconds of 16 kHz float32) plus protobuf overhead.
-    pcm_bytes = int(runtime.config.max_audio_seconds * WHISPER_SAMPLE_RATE * 4)
-    max_bytes = max(MIN_MESSAGE_BYTES, pcm_bytes + MESSAGE_OVERHEAD_BYTES)
-    server = grpc.aio.server(
-        options=[
-            ("grpc.max_receive_message_length", max_bytes),
-            ("grpc.max_send_message_length", max_bytes),
-        ]
-    )
-    ml_pb2_grpc.add_MlServiceServicer_to_server(MlServicer(runtime), server)
-    previous = os.umask(0o077)
+    server: grpc.aio.Server
+    path: pathlib.Path
+    binding: pathlib.Path
+    lock: int | None
+
+    async def stop(self, grace: float | None) -> None:
+        """Withdraw our link before gRPC unlinks its private endpoint on stop."""
+        if self.lock is None:
+            return
+        lock, self.lock = self.lock, None
+        try:
+            try:
+                remove_owned_socket(self.path, self.binding)
+            finally:
+                await self.server.stop(grace)
+        finally:
+            os.close(lock)
+
+
+async def start_server(runtime: MlRuntime, socket_path: pathlib.Path) -> BoundServer:
+    """Publish a mode-0600 MlService without giving gRPC the public path to unlink."""
+    # gRPC unlinks its bind address even if a successor has replaced that socket.
+    # A private hard link also prevents inode reuse during the ownership check.
+    private = socket_path.with_name(f".{socket_path.name}")
+    binding = private / "s"
+    if len(os.fsencode(binding)) > MAX_SOCKET_PATH:
+        raise ValueError("socket path too long for private binding")
+    socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private.mkdir(mode=0o700, exist_ok=True)
+    lock = os.open(private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    server = None
     try:
-        if server.add_insecure_port(f"unix:{socket_path}") == 0:
+        info = os.fstat(lock)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("worker socket directory must be private")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("socket is in use") from exc
+        prepare_socket_path(socket_path)
+        prepare_socket_path(binding)
+        pcm_bytes = int(runtime.config.max_audio_seconds * WHISPER_SAMPLE_RATE * 4)
+        max_bytes = max(MIN_MESSAGE_BYTES, pcm_bytes + MESSAGE_OVERHEAD_BYTES)
+        server = grpc.aio.server(
+            options=[
+                ("grpc.max_receive_message_length", max_bytes),
+                ("grpc.max_send_message_length", max_bytes),
+            ]
+        )
+        ml_pb2_grpc.add_MlServiceServicer_to_server(MlServicer(runtime), server)
+        if server.add_insecure_port(f"unix:{binding}") == 0:
             raise RuntimeError("failed to bind ml socket")
         await server.start()
-    finally:
-        os.umask(previous)
-    os.chmod(socket_path, 0o600)
-    return server
+        os.chmod(binding, 0o600)
+        os.link(binding, socket_path, follow_symlinks=False)
+        return BoundServer(server, socket_path, binding, lock)
+    except BaseException:
+        try:
+            if server is not None:
+                await server.stop(0)
+        finally:
+            os.close(lock)
+        raise
 
 
 async def serve(
@@ -416,7 +452,6 @@ async def serve(
         with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
             loop.add_signal_handler(sig, stop.set)
     server = await start_server(runtime, socket_path)
-    identity = socket_identity(socket_path)
     watchdog = asyncio.create_task(notifier.watchdog_loop())
     loading = asyncio.create_task(runtime.load_all())
     try:
@@ -438,7 +473,6 @@ async def serve(
                 await task
         await server.stop(STOP_GRACE_S)
         runtime.close()
-        remove_owned_socket(socket_path, identity)
         for sig in (signal.SIGTERM, signal.SIGINT):
             with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
                 loop.remove_signal_handler(sig)

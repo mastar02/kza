@@ -46,7 +46,9 @@ SCRIPT = textwrap.dedent(
             assert chunks[-1].is_final
         await server.stop(0)
         rt.close()
-        sock.unlink(missing_ok=True); sock.parent.rmdir()
+        assert not sock.exists()
+        server.binding.parent.rmdir()  # empty, reusable lock directory
+        sock.parent.rmdir()
 
     asyncio.run(main())
     loaded = sorted(m for m in sys.modules if m.split(".")[0] in {heavy!r})
