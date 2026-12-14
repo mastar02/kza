@@ -337,16 +337,7 @@ async fn exercise_stream_interruption(rejected_intervening_wake: bool) -> Result
         // A continuation of a rejected detection cannot steal the still
         // speaking turn. A fresh, verified wake can interrupt immediately.
         h.utterance("stale", "Qué hora es", Kind::FollowUp).await?;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let view = h.client.get_health(v1::Empty {}).await?.into_inner();
-                if view.detail.contains("expired_followups=1") {
-                    return Ok::<(), tonic::Status>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
+        wait_for_expired_followup(&mut h).await?;
         assert!(h.cancelled.try_recv().is_err());
         h.utterance("barge", "Nexa, qué hora es", Kind::Command)
             .await?;
@@ -2043,16 +2034,7 @@ async fn a_recovered_order_uses_its_explicit_room_and_never_arms_implicit_follow
     h.playback().await?;
     h.capture_from("hall", "follow", "Apagala", Kind::FollowUp, 0.0, "Apagala")
         .await?;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let view = h.client.get_health(v1::Empty {}).await?.into_inner();
-            if view.detail.contains("expired_followups=1") {
-                return Ok::<(), tonic::Status>(());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await??;
+    wait_for_expired_followup(&mut h).await?;
     assert!(h.spoken.try_recv().is_err());
     assert_eq!(
         ha.received_requests()
@@ -2064,6 +2046,24 @@ async fn a_recovered_order_uses_its_explicit_room_and_never_arms_implicit_follow
         1
     );
     h.stop().await
+}
+
+async fn wait_for_expired_followup(h: &mut Harness) -> Result {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let view = h.client.get_health(v1::Empty {}).await?.into_inner();
+            if view
+                .detail
+                .split("; ")
+                .any(|item| item == "expired_followups=1")
+            {
+                return Ok::<(), tonic::Status>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    Ok(())
 }
 
 #[tokio::test]
@@ -2081,6 +2081,8 @@ async fn a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit
         .and(path("/api/states"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
             {"entity_id":"light.grupo_living","state":"on","attributes":{"brightness":128}},
+            {"entity_id":"light.grupo_cocina","state":"off","attributes":{}},
+            {"entity_id":"light.grupo_hall","state":"off","attributes":{}},
             {"entity_id":"light.escritorio","state":"off","attributes":{}}
         ])))
         .mount(&ha)
@@ -2089,9 +2091,11 @@ async fn a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit
         cfg.core.home_assistant.url = ha.uri();
         cfg.core.llm.fast_router_url = llm.uri();
         cfg.core.audio.wake_threshold = 0.4;
-        cfg.ha_controls
-            .entities
-            .insert("light.escritorio".into(), vec!["turn_on".into()]);
+        for id in ["light.escritorio", "light.grupo_cocina", "light.grupo_hall"] {
+            cfg.ha_controls
+                .entities
+                .insert(id.into(), vec!["turn_on".into()]);
+        }
     })
     .await?;
     tokio::time::timeout(Duration::from_secs(4), async {
@@ -2159,12 +2163,74 @@ async fn a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit
         assert_eq!(out["reason"], "unverified_wake", "{id}");
     }
     assert!(h.spoken.try_recv().is_err());
+    // The lower floor is only for the exact question in the winning room.
+    let local = "¿Cómo está la luz del escritorio?";
+    for (id, text, kind, score, shadow) in [
+        ("low", local, Kind::Command, 0.549, ""),
+        ("lost", local, Kind::RecoveredCommand, 0.596, ""),
+        ("disagree", local, Kind::Command, 0.596, "otra frase"),
+        ("fragment", local, Kind::Command, 0.596, "..."),
+        (
+            "order",
+            "Prendé la luz del escritorio",
+            Kind::Command,
+            0.59,
+            "",
+        ),
+    ] {
+        h.capture_from("escritorio", id, text, kind, score, shadow)
+            .await?;
+        let out: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(out["admitted"], false, "{id}");
+        assert!(out["transcript"].is_null() && out["normalized"].is_null());
+    }
+    assert!(h.spoken.try_recv().is_err());
+    for (id, room, text, score) in [
+        (
+            "floor",
+            "escritorio",
+            "Como esta la luz del escritorio.",
+            0.55,
+        ),
+        ("hall", "hall", "Cómo está la luz en el hall", 0.56),
+        ("living", "living", "Cómo está la luz de el living", 0.57),
+        ("kitchen", "cocina", "¿Cómo está la luz de la cocina?", 0.58),
+        ("direct", "escritorio", local, 0.596),
+    ] {
+        h.capture_from(room, id, text, Kind::Command, score, "")
+            .await?;
+        let out: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(out["admitted"], true, "{id}");
+        assert_eq!(out["reason"], "acoustic_state_query");
+        assert!(out["transcript"].is_null() && out["normalized"].is_null());
+        let expected = if room == "living" {
+            "La luz está encendida al 50 por ciento."
+        } else {
+            "La luz está apagada."
+        };
+        assert_eq!(receive(&mut h.spoken).await?, expected, "{id}");
+        h.playback().await?;
+    }
+    // No continuation is authorized. This is dropped before STT or a turn event.
+    h.capture_from(
+        "escritorio",
+        "after-local",
+        "Prendé la luz",
+        Kind::FollowUp,
+        0.0,
+        "",
+    )
+    .await?;
+    wait_for_expired_followup(&mut h).await?;
+    assert!(h.spoken.try_recv().is_err());
     for (id, text) in [
         ("read", "¿Cómo está la luz del escritorio?"),
         ("polar", "¿Está prendida la luz del escritorio?"),
         ("reverse", "¿La luz del escritorio está encendida?"),
     ] {
-        h.utterance_with_evidence(id, text, Kind::Command, 0.61, "")
+        h.utterance_with_evidence(id, text, Kind::Command, 0.60, "")
             .await?;
         let out: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;

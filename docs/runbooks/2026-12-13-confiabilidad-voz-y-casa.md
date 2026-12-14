@@ -149,7 +149,10 @@ En `NLU route resolved`, el campo opcional `state_check` explica el filtro de
 consultas sin nombre verificado. Se muestra el primer impedimento en orden.
 `shadow_present` indica una segunda transcripción. `insufficient_evidence`
 agrupa los controles de vigencia, confianza y temporizadores.
-`below_state_floor` indica una activación menor a 0,60.
+`below_state_floor` indica que la activación no alcanza el mínimo de
+0,60 y que tampoco se cumplen los requisitos de la excepción local
+[desde 0,55](#pregunta-breve-con-activación-acústica). No confirma
+que el texto haya sido una pregunta.
 `outside_pattern` no cumple la forma exacta o la admisión de la ruta local.
 `eligible` aún puede descartarse si la sala está ocupada. Revisar también
 `admitted` y `reason`. Este campo no incluye texto, estado ni dispositivo.
@@ -390,15 +393,41 @@ Si hubo cambios posteriores, conciliarlos primero. Las pruebas de
 
 ### Pregunta breve con activación acústica
 
-En una captura ordinaria sin corroboración del nombre, la implementación
-permite una respuesta local para formas exactas de pregunta de estado
-con habitación explícita, como «¿cómo está la luz del escritorio?». Exige
-activación de al menos 0,60, confianza suficiente y ausencia de una segunda
-transcripción. La excepción `acoustic_state_query` no habilita acciones,
-seguimiento ni envío al modelo generativo. Omite el texto de la consulta
-en los eventos. La pregunta y la respuesta quedan fuera del historial de
-conversación. No se aplica al rescate entre salas. Los umbrales generales
-de activación y de control siguen vigentes.
+**Estado** `accepted` · 2026-12-14 · Nexa v2. Hasta la 2.5.15, si el
+reconocedor omitía el nombre, todas las consultas por esta vía requerían
+una puntuación de al menos 0,60. Una detección apenas inferior podía
+descartar incluso una pregunta clara antes de verificar sus palabras.
+
+Desde la 2.5.16 hay una excepción para puntuaciones de al menos 0,55
+e inferiores a 0,60. Si falta el nombre, solo se puede contestar «cómo
+está la luz» cuando se nombra la misma sala del micrófono que ganó.
+La frase completa y la gramática deben coincidir. Se admite «del», «de el»
+o «en el» para escritorio, living y hall, y «de la» o «en la» para cocina.
+Se toleran mayúsculas, las tildes de la pregunta y los signos de
+interrogación o un punto final. No se admite un prefijo, otra cláusula,
+un alias de sala ni una segunda transcripción. Por ejemplo, desde el
+escritorio se admite «¿Cómo está la luz del escritorio?». Para esta
+excepción quedan afuera «¿Cómo está la luz?», «¿Está prendida la luz del
+escritorio?» y «¿Cómo está la luz de la cocina?».
+
+Además de las protecciones comunes de vigencia, confianza y actividad
+de la sala, se exige probabilidad de silencio de 0 a 0,03 y
+`avg_logprob` entre −0,45 y 0. El umbral configurado del micrófono se
+sigue aplicando. Se eligió acotar la frase y el destino para recuperar
+una lectura local sin ampliar las órdenes. También se consideró esperar
+otro bloque acústico de 80 ms con puntuación de al menos 0,60. Se mantiene
+una sola decisión sobre la activación original. Persiste el riesgo de
+responder durante una charla que contenga la pregunta exacta.
+
+A partir de 0,60 se conservan las formas de consulta anteriores con sala
+explícita y confianza suficiente. En ambos rangos, la excepción
+`acoustic_state_query` solo lee el estado autorizado. No habilita acciones,
+seguimiento, revisión de audio ni envío al modelo generativo. Omite el
+texto de la consulta en los eventos. La pregunta y la respuesta quedan
+fuera del historial. No se aplica al rescate entre salas.
+Ver `lower_light_floor_requires_the_complete_local_question_and_clear_voice`
+y `a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit_state`
+en `nexa-brain`.
 
 Las siete formas originales llevan una sala al final, por ejemplo «del living» o
 «en la cocina». También se reconoce la escritura separada «de el escritorio».

@@ -31,6 +31,35 @@ const RECOVERY_MIN_LOGPROB: f32 = -0.60;
 const RECOVERY_COMPRESSION: std::ops::RangeInclusive<f32> = 0.1..=2.0;
 // Local state questions are independent of the one-use light continuation.
 const LOCAL_STATE_WAKE_FLOOR: f32 = 0.60;
+const SAME_ROOM_LIGHT_FLOOR: f32 = 0.55;
+
+// Additional requirements below the ordinary state floor. Check the whole
+// transcript before any name or prefix can be stripped by the router.
+fn clear_local_light_question(utterance: &AudioUtterance, stt: &TranscribeResponse) -> bool {
+    if !(SAME_ROOM_LIGHT_FLOOR..LOCAL_STATE_WAKE_FLOOR).contains(&utterance.wake_score)
+        || !(0.0..=0.03).contains(&stt.no_speech_prob)
+        || !(-0.45..=0.0).contains(&stt.avg_logprob)
+    {
+        return false;
+    }
+    let text = nexa_nlu::normalize::normalize_utterance(&stt.text);
+    let body = text.strip_prefix('¿').unwrap_or(&text);
+    let body = body.strip_suffix(['?', '.']).unwrap_or(body);
+    let Some((prefix, room)) = body.trim().rsplit_once(' ') else {
+        return false;
+    };
+    room == utterance.room_id
+        && matches!(
+            (nexa_nlu::normalize::fold(prefix).as_str(), room),
+            (
+                "como esta la luz del" | "como esta la luz de el" | "como esta la luz en el",
+                "escritorio" | "living" | "hall"
+            ) | (
+                "como esta la luz de la" | "como esta la luz en la",
+                "cocina"
+            )
+        )
+}
 
 pub(super) fn recovery_evidence(
     utterance: &AudioUtterance,
@@ -277,13 +306,18 @@ impl Brain {
         if !recovered && unverified_wake {
             // Record which gate stopped the fallback without keeping any words,
             // target, or device state from an unverified utterance.
-            state_check = Some(if !shadow.is_empty() {
+            let local_light_only = utterance.wake_score < LOCAL_STATE_WAKE_FLOOR;
+            let has_shadow = !shadow.is_empty()
+                || (local_light_only && !utterance.parakeet_shadow_text.trim().is_empty());
+            state_check = Some(if has_shadow {
                 "shadow_present"
             } else if !trusted {
                 "insufficient_evidence"
-            } else if utterance.wake_score < LOCAL_STATE_WAKE_FLOOR {
+            } else if local_light_only && !clear_local_light_question(utterance, &stt) {
                 "below_state_floor"
-            } else if let Some(query) = self.router.explicit_state_question(&routed) {
+            } else if let Some(query) = self.router.explicit_state_question(&routed).filter(|q| {
+                !local_light_only || matches!(q, nexa_nlu::grammar::HomeStateQuery::Light(target) if target == room)
+            }) {
                 routed.route = Route::HomeState(query);
                 routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
                 routed.decision.reason = Some(crate::events::ACOUSTIC_STATE_QUERY.into());
@@ -871,6 +905,63 @@ mod tests {
         assert!(recovery_evidence(&clip, &result, 11_100));
         clip.captured_at_unix_ms = 0;
         assert!(!recovery_evidence(&clip, &result, 1));
+    }
+
+    #[test]
+    fn lower_light_floor_requires_the_complete_local_question_and_clear_voice() {
+        let mut clip = AudioUtterance {
+            wake_score: 0.55,
+            ..Default::default()
+        };
+        let mut stt = TranscribeResponse {
+            no_speech_prob: 0.03,
+            avg_logprob: -0.45,
+            ..Default::default()
+        };
+        for (room, text) in [
+            ("living", "Como esta la luz del living"),
+            ("hall", "¿Cómo está la luz en el hall?"),
+            ("cocina", "Cómo está la luz de la cocina."),
+            ("escritorio", "¿CÓMO está la luz de el escritorio?"),
+        ] {
+            clip.room_id = room.into();
+            stt.text = text.into();
+            assert!(clear_local_light_question(&clip, &stt), "{text}");
+        }
+        for text in [
+            "casa cómo está la luz del escritorio",
+            "decime cómo está la luz del escritorio",
+            "cómo está la luz del escritorio y apagá la luz",
+            "cómo está la luz del estudio",
+            "cómo está la luz del living",
+            "cómo está la luz. Del escritorio",
+            "¿Cómo está la luz del escritorio??",
+            "qué brillo tiene la luz del escritorio",
+            "¿Está prendida la luz del escritorio?",
+            "«Cómo está la luz del escritorio»",
+            "cómo están las luces del escritorio",
+            "cómo está el aire del escritorio",
+            "cómo está la luz",
+        ] {
+            stt.text = text.into();
+            assert!(!clear_local_light_question(&clip, &stt), "{text}");
+        }
+        stt.text = "¿Cómo está la luz del escritorio?".into();
+        assert!(clear_local_light_question(&clip, &stt));
+        for (score, silence, lp) in [
+            (0.5499, 0.0, -0.1),
+            (0.60, 0.0, -0.1),
+            (0.599, 0.031, -0.1),
+            (0.599, 0.0, -0.451),
+            (f32::NAN, 0.0, -0.1),
+            (0.599, f32::NAN, -0.1),
+            (0.599, 0.0, f32::NAN),
+        ] {
+            clip.wake_score = score;
+            stt.no_speech_prob = silence;
+            stt.avg_logprob = lp;
+            assert!(!clear_local_light_question(&clip, &stt));
+        }
     }
 
     #[test]
