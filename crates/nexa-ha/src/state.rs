@@ -108,6 +108,8 @@ pub struct StateFrame {
     pub(crate) snapshot_at: Option<Instant>,
     pub(crate) refresh_failure: Option<RefreshFailure>,
     pub(crate) credential_rejected_at: Option<Instant>,
+    // A recovered frame must not make plans admitted before a denial eligible again.
+    pub(crate) access_epoch: u64,
     pub(crate) consecutive_failures: u64,
     pub(crate) max_staleness: Duration,
 }
@@ -130,6 +132,7 @@ impl StateFrame {
             snapshot_at: None,
             refresh_failure: None,
             credential_rejected_at: None,
+            access_epoch: 0,
             consecutive_failures: 0,
             max_staleness,
         }
@@ -156,6 +159,10 @@ impl StateFrame {
                     | RefreshFailure::Forbidden
             )
         )
+    }
+
+    pub(crate) fn permits_epoch(&self, epoch: u64) -> bool {
+        !self.access_denied() && self.access_epoch == epoch
     }
 
     pub fn snapshot_age(&self, now: Instant) -> Option<Duration> {

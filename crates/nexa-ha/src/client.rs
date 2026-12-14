@@ -150,9 +150,14 @@ impl HaClient {
             .frame_writer
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(next) = change(&self.frame()) else {
+        let current = self.frame();
+        let Some(mut next) = change(&current) else {
             return false;
         };
+        // Full snapshots are built from scratch. Carry the counter through recovery
+        // under the same lock as publication, including very short denials.
+        let lost_access = !current.access_denied() && next.access_denied();
+        next.access_epoch = current.access_epoch.wrapping_add(u64::from(lost_access));
         self.inner.frame.store(Arc::new(next));
         self.inner.published.send_replace(());
         true

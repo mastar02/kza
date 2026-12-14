@@ -286,8 +286,9 @@ impl ControlService {
                 (stored.receipt.clone(), None)
             } else {
                 let (sender, receiver) = watch::channel(None);
+                let admitted = self.inner.client.frame();
                 let worker = match self.inner.policy.plan(&request.action) {
-                    Ok(_) if self.inner.client.frame().access_denied() => {
+                    Ok(_) if admitted.access_denied() => {
                         sender.send_replace(Some(Arc::new(make_receipt(
                             &request,
                             ActionStatus::NotSent(NotSentReason::AccessDenied),
@@ -298,7 +299,7 @@ impl ControlService {
                     }
                     Ok(plan) => {
                         let reservation = ledger.reserve_lanes(&plan);
-                        Some((sender, plan, reservation))
+                        Some((sender, plan, reservation, admitted.access_epoch))
                     }
                     Err(reason) => {
                         let status = ActionStatus::NotSent(NotSentReason::Policy(reason));
@@ -324,13 +325,13 @@ impl ControlService {
                 (receiver, worker)
             }
         };
-        if let Some((sender, plan, reservation)) = worker {
+        if let Some((sender, plan, reservation, epoch)) = worker {
             let service = self.clone();
             tokio::spawn(async move {
                 for previous in reservation.predecessors {
                     let _ = previous.await;
                 }
-                let (status, effects) = service.inner.perform(&plan).await;
+                let (status, effects) = service.inner.perform(&plan, epoch).await;
                 let mut ledger = service
                     .inner
                     .ledger
@@ -402,8 +403,8 @@ impl ControlService {
 }
 
 impl ServiceInner {
-    async fn perform(&self, plan: &EffectPlan) -> (ActionStatus, Vec<EffectReceipt>) {
-        if self.client.frame().access_denied() {
+    async fn perform(&self, plan: &EffectPlan, epoch: u64) -> (ActionStatus, Vec<EffectReceipt>) {
+        if !self.client.frame().permits_epoch(epoch) {
             return (
                 ActionStatus::NotSent(NotSentReason::AccessDenied),
                 Vec::new(),
@@ -415,12 +416,16 @@ impl ServiceInner {
                 Vec::new(),
             );
         };
-        let (status, effects, health) = self.run_plan(plan).await;
+        let (status, effects, health) = self.run_plan(plan, epoch).await;
         permit.finish(health);
         (status, effects)
     }
 
-    async fn run_plan(&self, plan: &EffectPlan) -> (ActionStatus, Vec<EffectReceipt>, Health) {
+    async fn run_plan(
+        &self,
+        plan: &EffectPlan,
+        epoch: u64,
+    ) -> (ActionStatus, Vec<EffectReceipt>, Health) {
         let celsius = if plan
             .leaves
             .iter()
@@ -448,7 +453,7 @@ impl ServiceInner {
         let mut dispatched = Vec::with_capacity(plan.leaves.len());
         for intent in &plan.leaves {
             let (status, health) = match self.preflight_leaf(intent, celsius).await {
-                Ok(()) if self.client.frame().access_denied() => (
+                Ok(()) if !self.client.frame().permits_epoch(epoch) => (
                     ActionStatus::NotSent(NotSentReason::AccessDenied),
                     Health::Unobserved,
                 ),
@@ -495,14 +500,14 @@ impl ServiceInner {
                         }),
                 );
                 if self.confirmation.is_some() {
-                    self.refresh_effects(plan, &dispatched, &mut effects);
+                    self.refresh_effects(plan, &dispatched, &mut effects, epoch);
                 }
                 return (overall, effects, health);
             }
         }
         if let Some(timeout) = self.confirmation
             && self
-                .confirmed(plan, &dispatched, &mut effects, timeout)
+                .confirmed(plan, &dispatched, &mut effects, epoch, timeout)
                 .await
         {
             return (ActionStatus::Confirmed, effects, Health::Healthy);
@@ -517,10 +522,11 @@ impl ServiceInner {
         plan: &EffectPlan,
         dispatched: &[Instant],
         effects: &mut [EffectReceipt],
+        epoch: u64,
     ) -> bool {
         let frame = self.client.frame();
         let now = Instant::now();
-        let observable = !frame.access_denied() && frame.snapshot_age(now).is_some();
+        let observable = frame.permits_epoch(epoch) && frame.snapshot_age(now).is_some();
         for ((leaf, sent), effect) in plan.leaves.iter().zip(dispatched).zip(effects.iter_mut()) {
             if !matches!(
                 effect.status,
@@ -551,6 +557,7 @@ impl ServiceInner {
         plan: &EffectPlan,
         dispatched: &[Instant],
         effects: &mut [EffectReceipt],
+        epoch: u64,
         timeout: Duration,
     ) -> bool {
         if dispatched.is_empty()
@@ -568,12 +575,12 @@ impl ServiceInner {
         };
         let mut updates = self.client.inner.published.subscribe();
         loop {
-            if self.refresh_effects(plan, dispatched, effects) {
+            if self.refresh_effects(plan, dispatched, effects, epoch) {
                 return true;
             }
             let frame = self.client.frame();
             if Instant::now() >= deadline
-                || frame.access_denied()
+                || !frame.permits_epoch(epoch)
                 || frame.snapshot_age(Instant::now()).is_none()
                 || !matches!(
                     tokio::time::timeout_at(deadline, updates.changed()).await,

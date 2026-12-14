@@ -973,6 +973,104 @@ async fn access_denial_blocks_cached_commands_until_full_recovery_and_never_repl
 }
 
 #[tokio::test]
+async fn brief_denial_invalidates_pending_lanes_and_remaining_scene_effects() {
+    paused(async {
+        let mut origin = HaOrigin::start().await;
+        let mut settings = config(origin.url.clone());
+        settings.full_refresh_interval_s = 1;
+        settings.timeout_ms = 10_000;
+        let ha = HaClient::new(&settings, TOKEN).expect("client");
+        let denied = Arc::new(AtomicBool::new(false));
+        let blocked = denied.clone();
+        authenticated("GET", "/api/states")
+            .respond_with(move |_: &wiremock::Request| {
+                if blocked.load(Ordering::SeqCst) {
+                    return response(403);
+                }
+                response(200).set_body_json([
+                    entity(
+                        "scene.reading",
+                        "unknown",
+                        json!({"entity_id":["light.a","light.b"]}),
+                    ),
+                    entity("light.a", "on", json!({})),
+                    entity("light.b", "off", json!({})),
+                ])
+            })
+            .mount(&origin.http)
+            .await;
+        for (verb, id) in [("turn_on", "light.a"), ("turn_off", "light.a")] {
+            authenticated("POST", &format!("/api/services/light/{verb}"))
+                .and(body_json(json!({"entity_id": id})))
+                .respond_with(response(200))
+                .expect(1)
+                .mount(&origin.http)
+                .await;
+        }
+        let _sync = StateSync::start(&ha);
+        let _peer = origin.sessions.recv().await.expect("subscription");
+        wait_for(|| frame_has(&ha, "light.a", "on")).await;
+        let policy = ControlPolicy::new(grants(&[
+            ("scene.reading", &["activate_scene"]),
+            ("light.a", &["turn_on", "turn_off"]),
+            ("light.b", &["turn_on"]),
+        ]))
+        .with_effects(
+            HashMap::from([(
+                "scene.reading".into(),
+                vec![
+                    intent("light.a", Operation::TurnOn),
+                    intent("light.b", Operation::TurnOn),
+                ],
+            )]),
+            HashMap::new(),
+        );
+        let service = ControlService::with_confirmation(ha.clone(), policy, Duration::ZERO);
+        let (arrived, release) = origin.hold_next("/api/services/light/turn_on");
+        let scene = service
+            .submit_with_clock(
+                req("scene", "scene.reading", Operation::ActivateScene),
+                || 1,
+            )
+            .expect("scene");
+        arrived.await.expect("first effect in flight");
+        let queued = service
+            .submit_with_clock(req("queued", "light.a", Operation::TurnOff), || 2)
+            .expect("queued");
+        denied.store(true, Ordering::SeqCst);
+        time::advance(Duration::from_millis(1001)).await;
+        wait_for(|| ha.frame().access_denied()).await;
+        denied.store(false, Ordering::SeqCst);
+        time::advance(Duration::from_millis(1001)).await;
+        wait_for(|| frame_has(&ha, "light.a", "on")).await;
+        release.send(()).expect("restore first response");
+        let receipt = scene.wait().await.expect("scene result");
+        let stopped = ActionStatus::NotSent(NotSentReason::AccessDenied);
+        assert_eq!(queued.wait().await.expect("queued result").status, stopped);
+        assert_eq!(receipt.status, ActionStatus::Partial);
+        assert_eq!(receipt.effects[0].status, ActionStatus::Accepted);
+        assert_eq!(receipt.effects[1].status, stopped);
+        assert_eq!(
+            status(&service, "queued", "light.a", Operation::TurnOff).await,
+            stopped
+        );
+        assert_eq!(
+            status(&service, "new", "light.a", Operation::TurnOff).await,
+            ActionStatus::Accepted
+        );
+        let calls = origin.http.received_requests().await.expect("requests");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r.method == wiremock::http::Method::POST)
+                .count(),
+            2
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn repeated_unauthorized_snapshots_pause_the_immutable_token() {
     paused(async {
         let server = MockServer::start().await;
