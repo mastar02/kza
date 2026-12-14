@@ -341,7 +341,10 @@ y los demás equipos quedan fuera. El estado mixto indica que las partes
 no están todas encendidas ni todas apagadas.
 
 También podés decir «Nexa, encendé el escritorio» o «Nexa, enciende el
-escritorio». Si al pedir el conjunto aparece «aprende» en vez de «prendé»,
+escritorio». Si la transcripción marca la pausa con un punto después de
+«Nexa», se admite el mismo pedido. El punto solo se admite en ese lugar
+como separador del nombre exacto. No se unen dos órdenes.
+Si al pedir el conjunto aparece «aprende» en vez de «prendé»,
 Nexa puede sugerir «encendé» en **Observabilidad → En vivo**. El aviso
 no ejecuta ninguna acción ni abre una nueva ventana de seguimiento.
 

@@ -350,6 +350,30 @@ async fn room_lighting_rejects_weak_wakes_followups_and_compound_shortcuts() -> 
         ("no-name", "Prendé el escritorio", Kind::Command, 0.96),
         ("low", "Nexa, prendé el escritorio.", Kind::Command, 0.44),
         (
+            "pause-low",
+            "Nexa. Prendé el escritorio.",
+            Kind::Command,
+            0.499,
+        ),
+        (
+            "pause-other",
+            "Nexa. Prendé el escritorio.",
+            Kind::RecoveredCommand,
+            0.84,
+        ),
+        (
+            "pause-dots",
+            "Nexa... Prendé el escritorio.",
+            Kind::Command,
+            0.84,
+        ),
+        (
+            "pause-conflict",
+            "Nexa. Prendé el escritorio.",
+            Kind::Command,
+            0.84,
+        ),
+        (
             "elision",
             "Nexa, aprendé el escritorio.",
             Kind::Command,
@@ -369,7 +393,7 @@ async fn room_lighting_rejects_weak_wakes_followups_and_compound_shortcuts() -> 
         ),
     ] {
         h.clock.advance(10);
-        let shadow = if id == "conflict" {
+        let shadow = if id.ends_with("conflict") {
             "Nexa, apagá el escritorio."
         } else {
             ""
@@ -412,6 +436,15 @@ async fn room_lighting_rejects_weak_wakes_followups_and_compound_shortcuts() -> 
 
 #[tokio::test]
 async fn explicit_room_verbs_keep_the_order_of_both_effects() -> Result {
+    verify_room_verbs("Nexa,").await
+}
+
+#[tokio::test]
+async fn a_single_period_after_the_name_keeps_the_explicit_room_and_order_of_effects() -> Result {
+    verify_room_verbs("Nexa.").await
+}
+
+async fn verify_room_verbs(prefix: &str) -> Result {
     let (mut h, ha) = setup(Mode::Healthy).await?;
     for (i, verb) in ["prendé", "encendé", "enciende"].into_iter().enumerate() {
         for (command, expected) in [
@@ -425,7 +458,7 @@ async fn explicit_room_verbs_keep_the_order_of_both_effects() -> Result {
             h.capture_from(
                 "escritorio",
                 &format!("{i}-{command}"),
-                &format!("Nexa, {command} el escritorio."),
+                &format!("{prefix} {command} el escritorio."),
                 Kind::Command,
                 0.73,
                 "",

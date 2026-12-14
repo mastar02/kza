@@ -52,6 +52,9 @@ impl Brain {
         let Some(body) = text
             .strip_prefix("next up, ")
             .or_else(|| text.strip_prefix("nexa, "))
+            // A short pause after the name can be transcribed as a period.
+            // Match one separator, keeping the entire command body intact.
+            .or_else(|| text.strip_prefix("nexa. "))
             .or_else(|| text.strip_prefix("nexa "))
         else {
             return Some(false);
@@ -268,6 +271,32 @@ mod tests {
             },
         )
         .await?;
+        let mut turn = brain.router.route(
+            "Nexa. Prendé el living.",
+            nexa_nlu::router_engine::RouteContext {
+                source_room: Some("living"),
+                acoustic_wake: true,
+                wake_score: 0.91,
+                rms: 0.04,
+                ..Default::default()
+            },
+        );
+        assert_eq!(brain.room_lighting_utterance(&turn), Some(true));
+        // Even if an upstream parser supplies a valid typed command,
+        // a second sentence, a question or a near name cannot authorize it.
+        for text in [
+            "next up. prende el living.",
+            "nexa... prende el living.",
+            "nexa. ¿prende el living?",
+            "nexa. no. prende el living.",
+            "nexa. apaga el living.",
+            "nexa. prende el living. despues apaga el aire.",
+            "nexa. prende el escritorio.",
+            "nexa. aprende el living.",
+        ] {
+            turn.decision.normalized_text = text.into();
+            assert_eq!(brain.room_lighting_utterance(&turn), Some(false), "{text}");
+        }
         let action = EffectIntent {
             entity_id: "nexa_room.living".into(),
             operation: Operation::TurnOn,
