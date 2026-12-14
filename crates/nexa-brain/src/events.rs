@@ -1,4 +1,4 @@
-//! Bounded runtime events, with metadata-only conversation history.
+//! Bounded runtime events and in-memory history for admitted turns.
 
 use nexa_proto::v1::{LiveEventKind, LiveRuntimeEvent};
 use serde_json::{Value, json};
@@ -17,6 +17,64 @@ pub struct Events {
 struct History {
     recent_turns: VecDeque<LiveRuntimeEvent>,
     erased_turns: VecDeque<String>,
+    counts: VoiceCounts,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct VoiceCounts {
+    pub admitted: u64,
+    pub rejected: u64,
+    pub unverified_wake: u64,
+    pub failed: u64,
+    pub queue_full: u64,
+    pub expired_followups: u64,
+    pub invalid: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AdmissionSkip {
+    Invalid,
+    ExpiredFollowup,
+    QueueFull,
+}
+
+impl History {
+    /// Never create a row from a late outcome after erasure or eviction.
+    fn patch(&mut self, turn: &str, patch: &Value) {
+        let Some(fields) = patch.as_object() else {
+            return;
+        };
+        let Some(record) = self
+            .recent_turns
+            .iter_mut()
+            .rev()
+            .find(|e| e.conversation_id == turn)
+        else {
+            return;
+        };
+        let Ok(mut payload) = serde_json::from_str::<Value>(&record.payload_json) else {
+            return;
+        };
+        let Some(target) = payload.as_object_mut() else {
+            return;
+        };
+        if fields.contains_key("executed_status") {
+            // Preserve each part of a compound request, as well as the legacy last action.
+            let actions = target.entry("actions").or_insert_with(|| json!([]));
+            if let Some(actions) = actions.as_array_mut()
+                && actions.len() < 5
+            {
+                actions.push(json!({
+                    "entity_id": fields.get("executed_entity"),
+                    "operation": fields.get("executed_operation"),
+                    "status": fields.get("executed_status"),
+                    "detail": fields.get("executed_detail"),
+                }));
+            }
+        }
+        target.extend(fields.clone());
+        record.payload_json = payload.to_string();
+    }
 }
 
 impl Default for Events {
@@ -57,11 +115,37 @@ impl Events {
             if history.erased_turns.iter().any(|id| id == turn) {
                 return;
             }
-            if kind == LiveEventKind::Turn {
-                if history.recent_turns.len() == CAPACITY {
-                    history.recent_turns.pop_front();
+            match kind {
+                LiveEventKind::Turn if payload["admitted"] == false => {
+                    history.counts.rejected = history.counts.rejected.saturating_add(1);
+                    if payload["reason"] == "unverified_wake" {
+                        history.counts.unverified_wake =
+                            history.counts.unverified_wake.saturating_add(1);
+                    }
                 }
-                history.recent_turns.push_back(event.clone());
+                LiveEventKind::Turn if payload["status"] == "failed" => {
+                    history.counts.failed = history.counts.failed.saturating_add(1);
+                    history.patch(turn, &payload);
+                }
+                LiveEventKind::Turn if !turn.is_empty() => {
+                    if history
+                        .recent_turns
+                        .iter()
+                        .any(|e| e.conversation_id == turn)
+                    {
+                        history.patch(turn, &payload);
+                    } else {
+                        if history.recent_turns.len() == CAPACITY {
+                            history.recent_turns.pop_front();
+                        }
+                        history.counts.admitted = history.counts.admitted.saturating_add(1);
+                        history.recent_turns.push_back(event.clone());
+                    }
+                }
+                LiveEventKind::Tts if !turn.is_empty() => {
+                    history.patch(turn, &json!({"playback_status": payload["status"]}));
+                }
+                _ => {}
             }
         }
         let _ = self.sender.send(event);
@@ -74,32 +158,33 @@ impl Events {
     /// Merge outcome fields (executed HA action, spoken reply) into an existing in-memory turn,
     /// respecting any recorded erasure fence for that conversation ID.
     pub fn update_turn(&self, turn: &str, patch: Value) {
-        let Some(patch_obj) = patch.as_object() else {
-            return;
-        };
         let mut history = self
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if history.erased_turns.iter().any(|id| id == turn) {
-            return;
+        if !history.erased_turns.iter().any(|id| id == turn) {
+            history.patch(turn, &patch);
         }
-        let Some(record) = history
-            .recent_turns
-            .iter_mut()
-            .rev()
-            .find(|event| event.conversation_id == turn)
-        else {
-            return;
+    }
+
+    pub(crate) fn skipped(&self, reason: AdmissionSkip) {
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = match reason {
+            AdmissionSkip::Invalid => &mut history.counts.invalid,
+            AdmissionSkip::ExpiredFollowup => &mut history.counts.expired_followups,
+            AdmissionSkip::QueueFull => &mut history.counts.queue_full,
         };
-        let mut payload =
-            serde_json::from_str::<Value>(&record.payload_json).unwrap_or_else(|_| json!({}));
-        if let Some(target) = payload.as_object_mut() {
-            for (key, value) in patch_obj {
-                target.insert(key.clone(), value.clone());
-            }
-            record.payload_json = payload.to_string();
-        }
+        *count = count.saturating_add(1);
+    }
+
+    pub(crate) fn counts(&self) -> VoiceCounts {
+        self.history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .counts
     }
 
     pub(crate) fn conversations(&self, room: &str, limit: usize) -> Value {
@@ -117,5 +202,79 @@ impl Events {
                 "routing": serde_json::from_str::<Value>(&event.payload_json).unwrap_or_default(),
             }))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noise_and_failed_playback_do_not_evict_or_duplicate_an_admitted_action() {
+        let events = Events::default();
+        events.publish(
+            LiveEventKind::Turn,
+            "living",
+            "request",
+            10,
+            json!({"admitted":true,"transcript":"fixture"}),
+        );
+        for (entity, status) in [("light.main", "confirmed"), ("climate.main", "accepted")] {
+            events.update_turn(
+                "request",
+                json!({"executed_entity":entity,"executed_status":status}),
+            );
+        }
+        events.publish(
+            LiveEventKind::Tts,
+            "living",
+            "request",
+            11,
+            json!({"status":"unconfirmed"}),
+        );
+        events.publish(
+            LiveEventKind::Turn,
+            "living",
+            "request",
+            12,
+            json!({"status":"failed","code":"Unavailable"}),
+        );
+        for i in 0..(CAPACITY * 4) {
+            events.publish(
+                LiveEventKind::Turn,
+                "other",
+                &format!("noise-{i}"),
+                13,
+                json!({"admitted":false,"reason":"unverified_wake"}),
+            );
+        }
+        let list = events.conversations("", CAPACITY);
+        assert_eq!(list.as_array().map(Vec::len), Some(1));
+        assert_eq!(list[0]["observed_at_unix_ms"], 10);
+        let data = &list[0]["routing"];
+        assert_eq!(data["transcript"], "fixture");
+        assert_eq!(data["actions"][0]["status"], "confirmed");
+        assert_eq!(data["actions"][1]["status"], "accepted");
+        assert_eq!(data["playback_status"], "unconfirmed");
+        assert_eq!(data["status"], "failed");
+        assert_eq!(events.counts().admitted, 1);
+        assert_eq!(events.counts().unverified_wake, 512);
+        assert_eq!(events.counts().failed, 1);
+        events.publish(
+            LiveEventKind::ErasureFence,
+            "living",
+            "request",
+            14,
+            json!({}),
+        );
+        events.update_turn("request", json!({"reply":"late"}));
+        events.publish(
+            LiveEventKind::Turn,
+            "living",
+            "request",
+            15,
+            json!({"status":"failed"}),
+        );
+        assert_eq!(events.conversations("", CAPACITY), json!([]));
     }
 }

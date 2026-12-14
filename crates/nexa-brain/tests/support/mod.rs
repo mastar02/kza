@@ -590,6 +590,23 @@ impl Harness {
     }
 
     pub async fn utterance(&self, id: &str, text: &str, kind: UtteranceKind) -> Result {
+        let score = if kind == UtteranceKind::Command {
+            0.99
+        } else {
+            0.0
+        };
+        self.utterance_with_evidence(id, text, kind, score, text)
+            .await
+    }
+
+    pub async fn utterance_with_evidence(
+        &self,
+        id: &str,
+        text: &str,
+        kind: UtteranceKind,
+        wake_score: f32,
+        shadow: &str,
+    ) -> Result {
         let mut pcm = text.as_bytes().to_vec();
         while !pcm.len().is_multiple_of(4) {
             pcm.push(0);
@@ -601,13 +618,9 @@ impl Harness {
                 kind: kind.into(),
                 sample_rate: 16000,
                 pcm_f32le: pcm,
-                wake_score: if kind == UtteranceKind::Command {
-                    0.99
-                } else {
-                    0.0
-                },
+                wake_score,
                 rms: 0.3,
-                parakeet_shadow_text: text.into(),
+                parakeet_shadow_text: shadow.into(),
                 captured_at_unix_ms: u64::try_from(self.clock.now())?,
                 ..AudioUtterance::default()
             }))

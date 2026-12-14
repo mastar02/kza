@@ -5,7 +5,7 @@ use nexa_nlu::{
     gate::{GateContext, SttConfidence},
     household::HouseholdIntent,
     normalize::words,
-    router_engine::{Route, RouteContext},
+    router_engine::{Route, RouteContext, RoutedTurn},
     world,
 };
 use nexa_proto::v1::{AudioUtterance, LiveEventKind, SttMode, UtteranceKind};
@@ -126,12 +126,19 @@ pub(super) fn debug_voice_transcripts() -> bool {
     })
 }
 
+pub(super) struct PreparedVoice {
+    routed: RoutedTurn,
+    transcript: String,
+    admitted: bool,
+    pub(super) replace: bool,
+}
+
 impl Brain {
-    pub(super) async fn route_and_respond(
+    /// Decide whether an utterance deserves a turn before interrupting any current one.
+    pub(super) async fn prepare_voice(
         &self,
         utterance: &AudioUtterance,
-        turn: &Turn,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<PreparedVoice>, Status> {
         let room = &utterance.room_id;
         let conversation = &utterance.utterance_id;
         let wake = utterance.kind() == UtteranceKind::Command
@@ -237,14 +244,17 @@ impl Brain {
             corroborated,
             "NLU route resolved"
         );
-        let transcript_preview: String = stt.text.chars().take(320).collect();
-        if debug_voice_transcripts() {
+        let transcript_preview =
+            admitted_route.then(|| stt.text.chars().take(320).collect::<String>());
+        if let Some(preview) = &transcript_preview
+            && debug_voice_transcripts()
+        {
             tracing::info!(
                 debug_voice = true,
                 room_id = %room,
                 utterance_id = %conversation,
                 kind = utterance.kind().as_str_name(),
-                stt_text = %transcript_preview,
+                stt_text = %preview,
                 normalized = %routed.decision.normalized_text,
                 path,
                 admitted = admitted_route,
@@ -259,7 +269,7 @@ impl Brain {
             json!({
                 "kind": utterance.kind().as_str_name(),
                 "transcript": transcript_preview,
-                "normalized": routed.decision.normalized_text,
+                "normalized": admitted_route.then_some(&routed.decision.normalized_text),
                 "avg_logprob": stt.avg_logprob,
                 "compression_ratio": stt.compression_ratio,
                 "path": path,
@@ -267,19 +277,15 @@ impl Brain {
                 "admitted": admitted_route,
             }),
         );
-        if silent_drop_reason.is_some() {
-            return Ok(());
+        if silent_drop_reason.is_some()
+            || (!admitted && !wake && !follow_up)
+            || (matches!(routed.route, Route::Rejected)
+                && !routed.earcon_eligible
+                && reason != "security_order")
+        {
+            return Ok(None);
         }
-        if !admitted {
-            if !wake && !follow_up {
-                return Ok(());
-            }
-            return self
-                .say(turn, conversation, "No entendí con seguridad.")
-                .await
-                .map(|_| ());
-        }
-        if wake && !matches!(routed.route, Route::Rejected | Route::RefusalOnly) {
+        if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {
             let window =
                 Duration::from_secs(self.config.core.household.voice_choice_window_s.into());
             self.active.open_followup(
@@ -288,6 +294,29 @@ impl Brain {
                 monotonic.saturating_add(window),
             );
         }
+        Ok(Some(PreparedVoice {
+            routed,
+            transcript: stt.text,
+            admitted,
+            replace: admitted_route,
+        }))
+    }
+
+    pub(super) async fn respond(
+        &self,
+        utterance: &AudioUtterance,
+        turn: &Turn,
+        prepared: PreparedVoice,
+    ) -> Result<(), Status> {
+        let room = &utterance.room_id;
+        let conversation = &utterance.utterance_id;
+        if !prepared.admitted {
+            return self
+                .say(turn, conversation, "No entendí con seguridad.")
+                .await
+                .map(|_| ());
+        }
+        let routed = prepared.routed;
         let reply = match routed.route {
             Route::Rejected if routed.decision.reason.as_deref() == Some("security_order") => {
                 crate::tasks::SECURITY_REFUSAL.into()
@@ -313,7 +342,7 @@ impl Brain {
                 answers.join(" ")
             }
             Route::Household(intent) => {
-                self.dispatch_household(&intent, &stt.text, turn, conversation)
+                self.dispatch_household(&intent, &prepared.transcript, turn, conversation)
                     .await?
             }
             Route::Media(_) => "Ese control no está disponible.".into(),

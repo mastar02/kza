@@ -7,6 +7,7 @@ pub(super) async fn get_health(
     let frame = control.0.home.deps.as_ref().map(|deps| deps.client.frame());
     let issue = crate::home::sync_issue(frame.as_deref(), tokio::time::Instant::now());
     let failures = frame.as_ref().map_or(0, |f| f.consecutive_failures());
+    let calls = control.0.events.counts();
     ok(v1::HealthResponse {
         service: "nexa-brain".into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -20,8 +21,15 @@ pub(super) async fn get_health(
         .into(),
         uptime_ms: u64::try_from(control.0.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         detail: format!(
-            "ha={}; consecutive_failures={failures}",
-            if issue.is_empty() { "ok" } else { issue }
+            "ha={}; consecutive_failures={failures}; voice_admitted={}; voice_rejected={}; unverified_wake={}; voice_failed={}; queue_full={}; expired_followups={}; invalid_audio={}",
+            if issue.is_empty() { "ok" } else { issue },
+            calls.admitted,
+            calls.rejected,
+            calls.unverified_wake,
+            calls.failed,
+            calls.queue_full,
+            calls.expired_followups,
+            calls.invalid
         ),
     })
 }

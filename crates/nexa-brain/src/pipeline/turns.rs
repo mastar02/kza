@@ -12,7 +12,7 @@ use nexa_proto::v1::{
 };
 use serde_json::json;
 use tokio::{
-    sync::{OnceCell, mpsc},
+    sync::{OnceCell, mpsc, oneshot},
     task::JoinSet,
 };
 use tonic::Status;
@@ -20,6 +20,7 @@ use tonic::Status;
 use crate::{
     Brain,
     ambient::{AmbientTurn, ClosedSession, SourceKind},
+    events::AdmissionSkip,
 };
 
 const AMBIENT_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -65,6 +66,7 @@ async fn ambient_control(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ActiveTurns {
     zones: Arc<Mutex<HashMap<String, Lease>>>,
+    admission: Arc<Mutex<HashMap<String, oneshot::Receiver<()>>>>,
     followups: Arc<Mutex<HashMap<String, FollowUpWindow>>>,
 }
 
@@ -88,7 +90,27 @@ pub(crate) struct Turn {
     pub(super) lease: Lease,
 }
 
+struct Admission {
+    previous: Option<oneshot::Receiver<()>>,
+    // Dropping the guard releases the next admission, including on error and cancellation.
+    _release: oneshot::Sender<()>,
+}
+
 impl ActiveTurns {
+    /// Reserve in capture order, before spawning. Never wait for another room or for TTS.
+    fn reserve(&self, zone: &str) -> Admission {
+        let (release, next) = oneshot::channel();
+        let previous = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(zone.to_owned(), next);
+        Admission {
+            previous,
+            _release: release,
+        }
+    }
+
     pub(super) fn start(
         &self,
         zone: &str,
@@ -283,6 +305,7 @@ impl Brain {
             || !utterance.pcm_f32le.len().is_multiple_of(4)
             || utterance.pcm_f32le.len() > 4 * 1024 * 1024
         {
+            self.events.skipped(AdmissionSkip::Invalid);
             return;
         }
         let brain = Arc::clone(self);
@@ -323,18 +346,17 @@ impl Brain {
                     self.clock.monotonic(),
                 )
             {
+                self.events.skipped(AdmissionSkip::ExpiredFollowup);
                 return;
             }
             if jobs.len() >= self.config.rooms.rooms.len().saturating_mul(4) {
+                self.events.skipped(AdmissionSkip::QueueFull);
+                tracing::warn!(room_id = %utterance.room_id, reason = "voice_queue_full", "Voice admission skipped");
                 return;
             }
-            let Some((turn, previous)) =
-                self.active.start(&utterance.room_id, &self.shutdown, true)
-            else {
-                return;
-            };
+            let admission = self.active.reserve(&utterance.room_id);
             jobs.spawn(async move {
-                brain.command(utterance, turn, previous).await;
+                brain.command(utterance, admission).await;
             });
         }
     }
@@ -475,8 +497,31 @@ impl Brain {
         Ok("observed")
     }
 
-    async fn command(&self, utterance: AudioUtterance, turn: Turn, previous: Option<Lease>) {
+    async fn command(&self, utterance: AudioUtterance, mut admission: Admission) {
         let room = &utterance.room_id;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(75);
+        let prepare = async {
+            if let Some(previous) = admission.previous.take() {
+                let _ = previous.await;
+            }
+            self.prepare_voice(&utterance).await
+        };
+        let result = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => return,
+            result = tokio::time::timeout_at(deadline, prepare) => result,
+        };
+        let prepared = match result {
+            Ok(Ok(Some(prepared))) => prepared,
+            Ok(Ok(None)) => return,
+            Ok(Err(error)) => return self.voice_failed(&utterance, error.code()),
+            Err(_) => return self.voice_failed(&utterance, tonic::Code::DeadlineExceeded),
+        };
+        let Some((turn, previous)) = self.active.start(room, &self.shutdown, prepared.replace)
+        else {
+            return;
+        };
+        drop(admission);
         if let Some(previous) = previous {
             self.cancel_playback(room, &previous).await;
         }
@@ -490,21 +535,26 @@ impl Brain {
                 self.event(LiveEventKind::Tts, room, &utterance.utterance_id, json!({"status": "cancelled"}));
                 return;
             }
-            result = tokio::time::timeout(Duration::from_secs(75), self.route_and_respond(&utterance, &turn)) => result,
+            result = tokio::time::timeout_at(deadline, self.respond(&utterance, &turn, prepared)) => result,
         };
         let code = match result {
             Ok(Ok(())) => return,
             Ok(Err(error)) => error.code(),
             Err(_) => tonic::Code::DeadlineExceeded,
         };
-        tracing::warn!(room_id = %room, utterance_id = %utterance.utterance_id, ?code, "Voice turn failed");
         cancel.cancel();
         self.cancel_playback(room, &turn.lease).await;
+        self.voice_failed(&utterance, code);
+    }
+
+    fn voice_failed(&self, utterance: &AudioUtterance, code: tonic::Code) {
+        let room = &utterance.room_id;
+        tracing::warn!(room_id = %room, utterance_id = %utterance.utterance_id, ?code, "Voice turn failed");
         self.event(
             LiveEventKind::Turn,
             room,
             &utterance.utterance_id,
-            json!({"status": "failed"}),
+            json!({"status": "failed", "code": format!("{code:?}")}),
         );
     }
 }
@@ -575,13 +625,17 @@ mod tests {
             false,
         );
         assert_eq!(jobs.len(), capacity);
+        assert_eq!(brain.events.counts().queue_full, 1);
         assert!(!active.lease.cancel.is_cancelled());
         assert!(brain.active.busy(&utterance.room_id));
 
         jobs.shutdown().await;
         brain.accept(utterance, &mut jobs, &mut ambient_rooms, &distill_tx, false);
         assert_eq!(jobs.len(), 1);
-        assert!(active.lease.cancel.is_cancelled());
+        assert!(
+            !active.lease.cancel.is_cancelled(),
+            "pending speech is not yet an interruption"
+        );
         jobs.shutdown().await;
         Ok(())
     }

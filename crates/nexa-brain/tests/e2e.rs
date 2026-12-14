@@ -279,6 +279,27 @@ async fn streaming_barge_in_and_irreversible_cloud_withdrawal() -> Result {
             .await?
             .contains("antes de que termine")
     );
+    // A false wake during a streaming reply must not steal the zone or leak text.
+    h.utterance_with_evidence("noise", "prendé la luz", Kind::Command, 0.55, "")
+        .await?;
+    let missed = event(&mut events, Event::Turn, "noise").await?;
+    let outcome: Value = serde_json::from_str(&missed.payload_json)?;
+    assert_eq!(outcome["admitted"], false);
+    assert_eq!(outcome["reason"], "unverified_wake");
+    assert!(outcome["transcript"].is_null() && outcome["normalized"].is_null());
+    assert!(h.cancelled.try_recv().is_err());
+    let conversations = h
+        .client
+        .list_conversations(v1::ListConversationsRequest {
+            actor: Some(operator.clone()),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert!(!conversations.payload_json.contains("noise"));
+    assert!(conversations.payload_json.contains("stream"));
+    let health = h.client.get_health(v1::Empty {}).await?.into_inner();
+    assert!(health.detail.contains("unverified_wake=1"));
     h.utterance("barge", "Qué hora es", Kind::FollowUp).await?;
     let cancelled = receive(&mut h.cancelled).await?;
     assert_eq!(cancelled.barge_in_token, first.barge_in_token);
