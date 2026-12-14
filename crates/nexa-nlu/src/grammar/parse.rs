@@ -148,7 +148,15 @@ pub(crate) fn parse_core(core: &str, source_room: Option<&str>) -> GrammarMatch 
     } else {
         target.to_owned()
     };
+    let room_only = domain == Domain::Light
+        && matches!(operation, Operation::On | Operation::Off)
+        && entity_at(noun).is_none()
+        && !clitic_on_off
+        && !clitic_level
+        && super::canonical_room(noun).is_some()
+        && rest == noun;
     GrammarMatch::Command(HomeCommand {
+        room_only,
         domain,
         operation,
         target,

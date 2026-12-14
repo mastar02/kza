@@ -908,6 +908,27 @@ fn a_scene_name_must_not_override_a_deferred_or_negative_instruction() {
 }
 
 #[test]
+fn naming_a_room_alone_is_distinct_from_naming_its_light_or_a_setting() {
+    let router = RouterEngine::default();
+    for (text, whole) in [
+        ("Nexa, prendé el escritorio.", true),
+        ("Nexa, apagá el escritorio.", true),
+        ("Next up, encendé el escritorio.", true),
+        ("Nexa, prendé la luz.", false),
+        ("Nexa, apagá la luz del escritorio.", false),
+        ("Nexa, prendé las luces del escritorio.", false),
+        ("Nexa, prendé el escritorio al 50%", false),
+        ("Nexa, prendelo.", false),
+    ] {
+        let turn = router.route(text, clear_wake());
+        let Route::Domotics(cmd) = turn.route else {
+            panic!("{text}: {turn:?}");
+        };
+        assert_eq!(cmd.room_only, whole, "{text}");
+    }
+}
+
+#[test]
 fn parses_room_as_light_shorthand_and_trailing_wake_word() {
     let router = RouterEngine::default();
     for (phrase, expected_op, expected_room) in [

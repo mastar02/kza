@@ -12,6 +12,9 @@ impl Brain {
         action: &EffectIntent,
         result: &Result<HomeActionReceipt, Status>,
     ) -> String {
+        if action.entity_id.starts_with("nexa_room.") {
+            return self.room_lighting_reply(action, result);
+        }
         if let Ok(receipt) = result
             && receipt.status == "confirmed"
         {

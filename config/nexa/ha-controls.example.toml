@@ -20,3 +20,10 @@
 # "scene.lectura" = [
 #     { entity_id = "light.grupo_living", operation = "brightness", brightness_pct = 40 },
 # ]
+
+# Optional, local to Nexa. Enable only for a reviewed Cosmos lighting
+# effect paired with this room's default group in rooms.toml. Grant
+# turn_on and turn_off to that group, every lamp and the effect switch.
+# [room_lighting.living]
+# light_group = "light.grupo_living"
+# cosmos_switch = "switch.living_cosmos"

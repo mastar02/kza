@@ -90,7 +90,35 @@ impl ControlPolicy {
     pub(crate) fn plan(&self, root: &EffectIntent) -> Result<EffectPlan, PlanError> {
         let mut plan = EffectPlan::default();
         let mut visits = 0;
-        if root.operation == Operation::ActivateScene {
+        if let Some(room) = root.entity_id.strip_prefix("nexa_room.") {
+            // A synthetic root only. Never grant a "nexa_room" HA service.
+            // Both effects share one idempotency key, preflight and FIFO
+            // reservation with any concurrent light or switch operations.
+            let pair = self.grants.lighting_for(room).ok_or(PlanError::Denied)?;
+            let group = self
+                .groups
+                .get(&pair.light_group)
+                .ok_or(PlanError::Unreviewed)?;
+            if group.source != MembershipSource::HaState
+                || self.grants.groups.get(&pair.light_group) != Some(&group.members)
+                || group.members.iter().any(|id| self.groups.contains_key(id))
+                || self.groups.contains_key(&pair.cosmos_switch)
+            {
+                return Err(PlanError::InvalidExpansion);
+            }
+            let order = match root.operation {
+                Operation::TurnOn => [&pair.light_group, &pair.cosmos_switch],
+                Operation::TurnOff => [&pair.cosmos_switch, &pair.light_group],
+                _ => return Err(PlanError::Denied),
+            };
+            for id in order {
+                let effect = EffectIntent {
+                    entity_id: id.clone(),
+                    operation: root.operation.clone(),
+                };
+                self.expand(&effect, &mut plan, &mut Vec::new(), &mut visits)?;
+            }
+        } else if root.operation == Operation::ActivateScene {
             self.authorize(root)?;
             let scene = self
                 .scenes
@@ -259,6 +287,71 @@ impl Reference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_lighting_is_an_ordered_plan_with_one_live_group_and_no_virtual_leaf() {
+        let mut grants = HaControlPolicyConfig::default();
+        let group = "light.grupo_living";
+        let effect = "switch.living_cosmos";
+        let members: Vec<String> = vec!["light.a".into(), "light.b".into()];
+        for id in [group, effect, "light.a", "light.b"] {
+            grants
+                .entities
+                .insert(id.into(), vec!["turn_on".into(), "turn_off".into()]);
+        }
+        grants.groups.insert(group.into(), members.clone());
+        grants.room_lighting.insert(
+            "living".into(),
+            nexa_config::RoomLightingConfig {
+                light_group: group.into(),
+                cosmos_switch: effect.into(),
+            },
+        );
+        let mut policy = ControlPolicy::new(grants.clone()).with_effects(
+            HashMap::new(),
+            HashMap::from([(
+                group.into(),
+                ReviewedGroup {
+                    members: members.clone(),
+                    source: MembershipSource::HaState,
+                },
+            )]),
+        );
+        let request = |op| EffectIntent {
+            entity_id: "nexa_room.living".into(),
+            operation: op,
+        };
+        assert!(authorize_action(&grants, "nexa_room.living", "turn_on").is_err());
+        for (op, expected) in [
+            (Operation::TurnOn, ["light.a", "light.b", effect]),
+            (Operation::TurnOff, [effect, "light.a", "light.b"]),
+        ] {
+            let plan = policy.plan(&request(op.clone())).unwrap();
+            assert_eq!(plan.references.keys().collect::<Vec<_>>(), [group]);
+            assert_eq!(
+                plan.leaves
+                    .iter()
+                    .map(|e| e.entity_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(plan.leaves.iter().all(|e| e.operation == op));
+        }
+        assert!(policy.plan(&request(Operation::ActivateScene)).is_err());
+        let on = request(Operation::TurnOn);
+        assert!(ControlPolicy::new(grants).plan(&on).is_err());
+        let mut foreign = on.clone();
+        foreign.entity_id = "nexa_room.cocina".into();
+        assert!(policy.plan(&foreign).is_err());
+        policy.groups.get_mut(group).unwrap().source = MembershipSource::ReviewedCopy;
+        assert!(policy.plan(&on).is_err());
+        policy.groups.get_mut(group).unwrap().source = MembershipSource::HaState;
+        policy.groups.get_mut(group).unwrap().members.pop();
+        assert!(policy.plan(&on).is_err());
+        policy.groups.get_mut(group).unwrap().members = members;
+        policy.grants.entities.remove(effect);
+        assert!(policy.plan(&on).is_err());
+    }
 
     #[test]
     fn nested_groups_detect_cycles_and_conflicting_scene_effects() {

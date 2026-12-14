@@ -90,6 +90,7 @@ impl HomeDependencies {
     pub fn new(bundle: &LoadedBundle, token: &str) -> Result<Self, BrainError> {
         let grants = &bundle.ha_controls;
         grants.validate()?;
+        grants.validate_room_lighting(&bundle.rooms)?;
         let groups = grants
             .groups
             .iter()

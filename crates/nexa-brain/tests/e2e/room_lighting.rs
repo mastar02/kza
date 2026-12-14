@@ -1,0 +1,381 @@
+//! Both user interfaces use the same ordered, idempotent room plan.
+//! All state and service calls are intercepted by a private mock server.
+use super::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+const ROOM: &str = "nexa_room.escritorio";
+const LIGHT: &str = "light.grupo_escritorio";
+const LAMP: &str = "light.fixture";
+const EFFECT: &str = "switch.escritorio_cosmos";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Healthy,
+    ForeignMember,
+    OfflineEffect,
+    RefuseEffect,
+}
+
+async fn setup(mode: Mode) -> Result<(Harness, MockServer)> {
+    let ha = MockServer::start().await;
+    let lamp = Arc::new(AtomicBool::new(false));
+    let effect = Arc::new(AtomicBool::new(false));
+    for id in ["", LIGHT, LAMP, EFFECT] {
+        let lamp = lamp.clone();
+        let effect = effect.clone();
+        let endpoint = if id.is_empty() {
+            "/api/states".into()
+        } else {
+            format!("/api/states/{id}")
+        };
+        let response = move |_: &wiremock::Request| {
+            let state = |v: &AtomicBool| {
+                if v.load(Ordering::SeqCst) {
+                    "on"
+                } else {
+                    "off"
+                }
+            };
+            let member = if mode == Mode::ForeignMember {
+                "light.other"
+            } else {
+                LAMP
+            };
+            let status = if mode == Mode::OfflineEffect {
+                "unavailable"
+            } else {
+                state(&effect)
+            };
+            let rows = [
+                json!({"entity_id":LIGHT,"state":state(&lamp),"attributes":{"entity_id":[member]}}),
+                json!({"entity_id":LAMP,"state":state(&lamp),"attributes":{}}),
+                json!({"entity_id":EFFECT,"state":status,"attributes":{}}),
+            ];
+            let body = if id.is_empty() {
+                json!(rows)
+            } else if let Some(row) = rows.into_iter().find(|r| r["entity_id"] == id) {
+                row
+            } else {
+                return ResponseTemplate::new(404);
+            };
+            ResponseTemplate::new(200).set_body_json(body)
+        };
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(response)
+            .mount(&ha)
+            .await;
+    }
+    for (id, domain, active) in [(LAMP, "light", lamp), (EFFECT, "switch", effect)] {
+        for (op, desired) in [("turn_on", true), ("turn_off", false)] {
+            let active = active.clone();
+            Mock::given(method("POST"))
+                .and(path(format!("/api/services/{domain}/{op}")))
+                .and(body_json(json!({"entity_id":id})))
+                .respond_with(move |_: &wiremock::Request| {
+                    if id == EFFECT && mode == Mode::RefuseEffect {
+                        return ResponseTemplate::new(400);
+                    }
+                    active.store(desired, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(json!([]))
+                })
+                .mount(&ha)
+                .await;
+        }
+    }
+    let mut h = Harness::start_with_sync(|cfg| {
+        cfg.core.home_assistant.url = ha.uri();
+        cfg.core.home_assistant.full_refresh_interval_s = 1;
+        cfg.core.audio.wake_threshold = 0.4;
+        for room in &mut cfg.rooms.rooms {
+            if room.room_id == "escritorio" {
+                room.default_light = Some(LIGHT.into());
+            }
+        }
+        let grants = &mut cfg.ha_controls;
+        for id in [LIGHT, LAMP, EFFECT] {
+            grants
+                .entities
+                .insert(id.into(), vec!["turn_on".into(), "turn_off".into()]);
+        }
+        grants.groups.insert(LIGHT.into(), vec![LAMP.into()]);
+        grants.room_lighting.insert(
+            "escritorio".into(),
+            nexa_config::RoomLightingConfig {
+                light_group: LIGHT.into(),
+                cosmos_switch: EFFECT.into(),
+            },
+        );
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if !catalog(&mut h).await?.stale {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    Ok((h, ha))
+}
+
+async fn catalog(h: &mut Harness) -> Result<v1::HomeCatalogSnapshot> {
+    Ok(h.client
+        .get_home_catalog(v1::GetHomeCatalogRequest {
+            actor: Some(actor(Role::Home, &[P::HomeRead, P::HomeControl])),
+        })
+        .await?
+        .into_inner())
+}
+fn panel(id: &str, op: &str) -> v1::HomeActionRequest {
+    v1::HomeActionRequest {
+        actor: Some(actor(Role::Home, &[P::HomeControl])),
+        entity_id: ROOM.into(),
+        operation: op.into(),
+        request_id: id.into(),
+        ..Default::default()
+    }
+}
+async fn sent(ha: &MockServer) -> Vec<String> {
+    ha.received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .map(|r| r.url.path().trim_start_matches("/api/services/").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn whole_room_and_plain_light_are_distinct_and_a_retry_never_reissues_either_step() -> Result
+{
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    let read_only = h
+        .client
+        .get_home_catalog(v1::GetHomeCatalogRequest {
+            actor: Some(actor(Role::Home, &[P::HomeRead])),
+        })
+        .await?
+        .into_inner();
+    assert!(!read_only.entities.iter().any(|e| e.entity_id == ROOM));
+    let catalog_before = catalog(&mut h).await?;
+    let group = catalog_before
+        .entities
+        .iter()
+        .find(|e| e.entity_id == ROOM)
+        .ok_or("configured room control missing")?;
+    assert!(group.available);
+    assert_eq!(
+        group.voice_example.as_deref(),
+        Some("Nexa, prendé el escritorio")
+    );
+    assert_eq!(group.capabilities, ["turn_on", "turn_off"]);
+    assert!(
+        catalog_before
+            .rooms
+            .iter()
+            .any(|r| r.room_id == "escritorio"
+                && r.entity_ids.contains(&ROOM.to_owned())
+                && r.default_light == LIGHT)
+    );
+    for (id, text, reply) in [
+        (
+            "lamp-on",
+            "Nexa, prendé la luz.",
+            "Luz encendida en el escritorio.",
+        ),
+        (
+            "room-on",
+            "Nexa, prendé el escritorio.",
+            "Luces encendidas y Cosmos activado en el escritorio.",
+        ),
+        (
+            "room-off",
+            "Next up, apagá el escritorio.",
+            "Cosmos detenido y luces apagadas en el escritorio.",
+        ),
+    ] {
+        h.clock.advance(10);
+        h.capture_from("escritorio", id, text, Kind::Command, 0.72, "")
+            .await?;
+        assert_eq!(receive(&mut h.spoken).await?, reply, "{text}");
+        h.playback().await?;
+        let rows = catalog(&mut h).await?;
+        let state = rows
+            .entities
+            .iter()
+            .find(|e| e.entity_id == ROOM)
+            .ok_or("configured room control missing")?;
+        assert_eq!(
+            state.state,
+            match id {
+                "lamp-on" => "mixed",
+                "room-on" => "on",
+                _ => "off",
+            }
+        );
+    }
+    assert_eq!(
+        sent(&ha).await,
+        [
+            "light/turn_on",
+            "light/turn_on",
+            "switch/turn_on",
+            "switch/turn_off",
+            "light/turn_off"
+        ]
+    );
+    for op in ["turn_on", "turn_off"] {
+        let req = panel(&format!("panel-{op}"), op);
+        let done = h
+            .client
+            .execute_home_action(req.clone())
+            .await?
+            .into_inner();
+        assert_eq!(done.status, "confirmed");
+        assert_eq!(done.effects.len(), 2);
+        assert_eq!(
+            done.effects[0].entity_id,
+            if op == "turn_on" { LAMP } else { EFFECT }
+        );
+        assert_eq!(h.client.execute_home_action(req).await?.into_inner(), done);
+    }
+    assert_eq!(
+        &sent(&ha).await[5..],
+        [
+            "light/turn_on",
+            "switch/turn_on",
+            "switch/turn_off",
+            "light/turn_off"
+        ]
+    );
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await
+}
+
+#[tokio::test]
+async fn room_lighting_fails_closed_before_dispatch_and_reports_partial_receipts() -> Result {
+    for mode in [Mode::ForeignMember, Mode::OfflineEffect, Mode::RefuseEffect] {
+        let (mut h, ha) = setup(mode).await?;
+        let available = catalog(&mut h)
+            .await?
+            .entities
+            .iter()
+            .find(|e| e.entity_id == ROOM)
+            .ok_or("configured room control missing")?
+            .available;
+        assert_eq!(available, mode == Mode::RefuseEffect);
+        let mut denied = panel("no-grant", "turn_on");
+        denied.actor = Some(actor(Role::Home, &[P::HomeRead]));
+        assert_eq!(
+            h.client
+                .execute_home_action(denied)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        let mut foreign = panel("unconfigured", "turn_on");
+        foreign.entity_id = "nexa_room.living".into();
+        assert_eq!(
+            h.client
+                .execute_home_action(foreign)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        let mut invalid = panel("dimmer", "brightness");
+        invalid.params.insert("brightness_pct".into(), "42".into());
+        assert_eq!(
+            h.client
+                .execute_home_action(invalid)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        let receipt = h
+            .client
+            .execute_home_action(panel("go", "turn_on"))
+            .await?
+            .into_inner();
+        if mode == Mode::RefuseEffect {
+            assert_eq!(receipt.status, "partial");
+            assert_eq!(receipt.effects[1].status, "rejected");
+            let stop = h
+                .client
+                .execute_home_action(panel("stop", "turn_off"))
+                .await?
+                .into_inner();
+            assert_eq!(stop.effects[1].status, "not_sent");
+            assert_eq!(
+                sent(&ha).await,
+                ["light/turn_on", "switch/turn_on", "switch/turn_off"]
+            );
+        } else {
+            assert_eq!(receipt.status, "not_sent");
+            assert!(sent(&ha).await.is_empty());
+        }
+        h.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn room_lighting_rejects_weak_wakes_followups_and_compound_shortcuts() -> Result {
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    let mut events = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+            )),
+        })
+        .await?
+        .into_inner();
+    for (id, text, kind, score) in [
+        ("no-name", "Prendé el escritorio", Kind::Command, 0.96),
+        ("low", "Nexa, prendé el escritorio.", Kind::Command, 0.44),
+        (
+            "elision",
+            "Nexa, aprendé el escritorio.",
+            Kind::Command,
+            0.80,
+        ),
+        (
+            "two",
+            "Nexa, prendé el escritorio y apagá la luz del living",
+            Kind::Command,
+            0.87,
+        ),
+        (
+            "other-mic",
+            "Nexa, prendé el escritorio.",
+            Kind::RecoveredCommand,
+            0.84,
+        ),
+    ] {
+        h.clock.advance(10);
+        h.capture_from("escritorio", id, text, kind, score, "")
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        if turn["admitted"] == true {
+            assert_eq!(turn["reason"], "weak_named_fragment", "{id}: {turn:?}");
+            assert_eq!(
+                receive(&mut h.spoken).await?,
+                "No entendí bien. Repetí mi nombre y el pedido."
+            );
+            h.playback().await?;
+        }
+    }
+    assert!(sent(&ha).await.is_empty());
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await
+}

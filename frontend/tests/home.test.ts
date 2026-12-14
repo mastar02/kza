@@ -28,6 +28,26 @@ describe('typed home operations', () => {
     expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/admin/auth/whoami'])
   })
 
+  it('limits reviewed room lighting to binary controls with current observations of both effects', async () => {
+    const session = new Session(transport(() => identity(['home:read', 'home:control'])()))
+    sessions.push(session)
+    await session.start()
+    const data = devices()
+    Object.assign(data.entities[0]!, {
+      entity_id: 'nexa_room.laboratory', domain: 'nexa_room', state: 'mixed',
+      capabilities: ['turn_on', 'turn_off', 'brightness', 'activate_scene'],
+    })
+    const catalog = catalogFrom(data)
+    const room = catalog.entities[0]!
+    expect(room.capabilities).toEqual(['turn_on', 'turn_off'])
+    expect(canControl(session, catalog, room, 'turn_on')).toBe(true)
+    expect(commandFor(room, 'turn_off')).toEqual({ operation: 'turn_off' })
+    expect(commandFor(room, 'brightness', '80')).toBeNull()
+    for (const patch of [{ available: false }, { state: 'unknown' }, { state: 'unavailable' }]) {
+      expect(canControl(session, catalog, { ...room, ...patch }, 'turn_on')).toBe(false)
+    }
+  })
+
   it('admits only the declared parameters and confirms the original receipt', async () => {
     const home = identity(['home:read', 'home:control'])
     const receipt = { request_id: 'test-id', entity_id: 'light.fixture', status: 'confirmed' } as const

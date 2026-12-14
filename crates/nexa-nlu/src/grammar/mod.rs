@@ -72,6 +72,9 @@ pub struct HomeCommand {
     pub operation: Operation,
     pub target: String,
     pub room: Option<String>,
+    /// The user named the room itself, without a device noun or light setting.
+    /// Only a separately configured local control may expand this shorthand.
+    pub room_only: bool,
     pub slots: Slots,
 }
 

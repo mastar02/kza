@@ -360,17 +360,24 @@ impl Brain {
             routed.decision.reason = Some(crate::events::ACOUSTIC_STATE_QUERY.into());
             private_query = true;
         }
+        let room_lighting = self.room_lighting_utterance(&routed);
+        let room_denied = room_lighting.is_some()
+            && !(room_lighting == Some(true)
+                && independent
+                && trusted
+                && utterance.wake_score >= 0.50);
         let fragment = !recovered
             && admitted
             && !corroborated
-            && (weak_named_fragment(&routed.route, &stt)
+            && ((room_denied && independent && addressed)
+                || weak_named_fragment(&routed.route, &stt)
                 || (independent && addressed && super::reread::unclear_light(&routed, &stt)));
         let repeat = fragment && shadow_veto_ok && !ring_open;
         if repeat {
             routed.decision.reason = Some(crate::events::WEAK_NAMED_FRAGMENT.into());
         }
         let private_turn = private_query || light_followup || repeat || implicit_split_request;
-        let restricted = recovered || private_turn;
+        let restricted = recovered || private_turn || room_lighting.is_some();
         let path = routed.decision.path.as_str_name();
         let followup_drop_reason = should_drop_unverified_followup(
             follow_up,
@@ -383,13 +390,15 @@ impl Brain {
             should_drop_low_confidence_llm(&routed.route, stt.avg_logprob, &stt.text);
         // Never carry window permissions across a lost subscription. An
         // independently authorized command or a ringing timer keeps its path.
-        let stale_context = (follow_up || private_turn || recovered)
+        let stale_context = (follow_up || restricted)
             && !routed.acceptance.ring_stop
             && self.active.followups.generation() != generation;
         let silent_drop_reason = if stale_context {
             Some("stale_voice_stream")
         } else if fragment && !repeat {
             Some("fragment_vetoed")
+        } else if room_denied && !repeat {
+            Some("unverified_room_lighting")
         } else if recovery_denied {
             Some("unverified_recovery")
         } else if restricted && self.active.busy(room) {
@@ -905,6 +914,7 @@ mod tests {
             operation: Operation::On,
             target: String::new(),
             room: Some("escritorio".into()),
+            room_only: false,
             slots: Slots::default(),
         });
         assert!(!should_drop_low_confidence_llm(

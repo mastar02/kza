@@ -83,6 +83,14 @@
     userToggledView = false
   }
 
+  function deviceState(entity: Entity) {
+    if (!entity.available) return 'No disponible'
+    if (entity.domain !== 'nexa_room') return entity.state || 'Sin estado'
+    if (entity.state === 'on') return 'Todo encendido'
+    if (entity.state === 'off') return 'Todo apagado'
+    return entity.state === 'mixed' ? 'Estado mixto' : 'Sin verificar'
+  }
+
   function fallback() {
     modelFailed = true
     view = 'rooms'
@@ -206,8 +214,11 @@
       <article class="card">
         <div class="heading-row">
           <h3>{entity.name}</h3>
-          <span class="pill">{entity.available ? (entity.state || 'Sin estado') : 'No disponible'}</span>
+          <span class="pill">{deviceState(entity)}</span>
         </div>
+        {#if entity.domain === 'nexa_room'}
+          <p>Al encender, primero se prenden las luces y después se activa Cosmos. Al apagar, se detiene Cosmos antes de apagar las luces.</p>
+        {/if}
         {#if badges.length}
           <p class="muted telemetry">{badges.join(' · ')}</p>
         {/if}

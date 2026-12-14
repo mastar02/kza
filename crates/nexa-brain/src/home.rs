@@ -31,6 +31,7 @@ mod confirmation;
 pub(crate) use confirmation::confirmed as confirmed_effect;
 mod hints;
 mod query;
+mod room_lighting;
 
 #[derive(Debug)]
 pub(crate) struct Home {
@@ -99,6 +100,11 @@ pub(crate) fn typed_operation(
 }
 
 pub(crate) fn scheduled_action(action: &HomeAction) -> Result<EffectIntent, Status> {
+    if action.entity_id.starts_with("nexa_room.") {
+        return Err(Status::permission_denied(
+            "room lighting requires a direct request",
+        ));
+    }
     let service = if let Some((domain, operation)) = action.service.split_once('.') {
         if action
             .entity_id
@@ -220,7 +226,9 @@ impl Brain {
         request_id: String,
         action: EffectIntent,
     ) -> Result<nexa_ha::PendingReceipt, Status> {
-        self.allow_home(&action)?;
+        if !self.lighting_granted(&action) {
+            self.allow_home(&action)?;
+        }
         let deps = self
             .home
             .deps
@@ -256,6 +264,7 @@ impl Brain {
         confidence: Option<f32>,
     ) -> Result<HomeActionReceipt, Status> {
         let prefix = if confidence.is_some() {
+            self.allow_home(action)?;
             "llm-voice"
         } else {
             "voice"
@@ -396,6 +405,13 @@ impl Brain {
             O::ActivateScene => Operation::ActivateScene,
             O::MediaPlay | O::MediaPause | O::MediaNext => return None,
         };
+        if self.is_room_lighting(command) {
+            let action = EffectIntent {
+                entity_id: format!("nexa_room.{}", command.room.as_deref()?),
+                operation,
+            };
+            return self.lighting_granted(&action).then_some(action);
+        }
         let prefix = match command.domain {
             D::Light => "light",
             D::Climate => "climate",

@@ -40,12 +40,14 @@ export type Catalog = {
 const byDomain: Record<string, readonly Operation[]> = {
   light: ['turn_on', 'turn_off', 'brightness', 'color_temp_kelvin'],
   switch: ['turn_on', 'turn_off'],
+  nexa_room: ['turn_on', 'turn_off'],
   climate: ['turn_on', 'turn_off', 'set_temperature', 'set_hvac_mode'],
   cover: ['open_cover', 'close_cover', 'stop_cover', 'set_cover_position'],
   scene: ['activate_scene'],
 }
 
 const knownStates: Record<string, readonly string[]> = {
+  nexa_room: ['on', 'off', 'mixed'],
   light: ['on', 'off'], switch: ['on', 'off'], cover: ['open', 'closed', 'opening', 'closing'],
   climate: ['off', 'cool', 'heat', 'dry', 'fan_only', 'auto', 'heat_cool'],
 }
@@ -149,6 +151,10 @@ type Control = { operation: Operation; label: string } & (
 )
 
 export function controlFor(entity: Entity, operation: Operation): Control | null {
+  if (entity.domain === 'nexa_room') {
+    if (operation !== 'turn_on' && operation !== 'turn_off') return null
+    return { operation, label: operation === 'turn_on' ? 'Encender conjunto' : 'Apagar conjunto', kind: 'button' }
+  }
   const label = operations[operation]
   const limits = entity.limits
   const range = (min: unknown, max: unknown, step: unknown = 1): Control | null =>

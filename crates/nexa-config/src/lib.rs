@@ -209,6 +209,17 @@ pub struct HaControlPolicyConfig {
     pub groups: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub scenes: HashMap<String, Vec<SceneEffectConfig>>,
+    /// Explicit opt-in to an ordered light group + Cosmos effect. This is
+    /// a local control only, never a domain or service in Home Assistant.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub room_lighting: HashMap<String, RoomLightingConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RoomLightingConfig {
+    pub light_group: String,
+    pub cosmos_switch: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -593,6 +604,13 @@ impl HaControlPolicyConfig {
             }
         }
         validate_group_graph(&self.groups)?;
+        for room in self.room_lighting.keys() {
+            if self.lighting_for(room).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "invalid or incomplete room lighting policy for '{room}'"
+                )));
+            }
+        }
         for (entity_id, effects) in &self.scenes {
             if ha_entity_domain(entity_id) != Some("scene") || effects.is_empty() {
                 return Err(ConfigError::Validation(format!(
@@ -608,6 +626,43 @@ impl HaControlPolicyConfig {
                     )));
                 }
                 effect.scene_operation(entity_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The local action cannot synthesize a grant from an HA name or
+    /// absorb newly discovered appliances. Both directions are required.
+    #[must_use]
+    pub fn lighting_for(&self, room: &str) -> Option<&RoomLightingConfig> {
+        let pair = self.room_lighting.get(room)?;
+        let members = self.groups.get(&pair.light_group)?;
+        let binary = |id: &str| self.allows(id, "turn_on") && self.allows(id, "turn_off");
+        (!room.is_empty()
+            && room
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            && pair.light_group == format!("light.grupo_{room}")
+            && pair.cosmos_switch == format!("switch.{room}_cosmos")
+            && binary(&pair.light_group)
+            && binary(&pair.cosmos_switch)
+            && !members.is_empty()
+            && members.iter().all(|id| {
+                ha_entity_domain(id) == Some("light") && !self.groups.contains_key(id) && binary(id)
+            }))
+        .then_some(pair)
+    }
+
+    pub fn validate_room_lighting(&self, rooms: &RoomsConfig) -> Result<(), ConfigError> {
+        for (id, pair) in &self.room_lighting {
+            let mut targets = rooms
+                .rooms
+                .iter()
+                .filter(|r| r.default_light.as_deref() == Some(&pair.light_group));
+            if targets.next().is_none_or(|r| r.room_id != *id) || targets.next().is_some() {
+                return Err(ConfigError::Validation(format!(
+                    "room lighting requires a unique default light group for '{id}'"
+                )));
             }
         }
         Ok(())
@@ -632,6 +687,7 @@ impl LoadedBundle {
         } else {
             HaControlPolicyConfig::default()
         };
+        ha_controls.validate_room_lighting(&rooms)?;
         Ok(Self {
             core,
             rooms,
@@ -938,6 +994,44 @@ mod tests {
         let mut cfg2 = NexaConfig::from_toml_str(sample_nexa_toml()).expect("valid base");
         cfg2.web.bind_host = "0.0.0.0".into();
         assert!(cfg2.validate().is_err());
+    }
+
+    #[test]
+    fn room_lighting_requires_reviewed_binary_controls_and_one_default_group() {
+        let valid = r#"
+[entities]
+"light.grupo_living" = ["turn_on","turn_off"]
+"light.desk" = ["turn_on","turn_off"]
+"switch.living_cosmos" = ["turn_on","turn_off"]
+[groups]
+"light.grupo_living" = ["light.desk"]
+[room_lighting.living]
+light_group = "light.grupo_living"
+cosmos_switch = "switch.living_cosmos"
+"#;
+        let policy: HaControlPolicyConfig = toml::from_str(valid).unwrap();
+        policy.validate().unwrap();
+        let mut rooms: RoomsConfig = toml::from_str(sample_rooms_toml()).unwrap();
+        policy.validate_room_lighting(&rooms).unwrap();
+        assert!(!policy.allows("nexa_room.living", "turn_on"));
+        for role in &mut rooms.rooms {
+            if role.room_id == "living" {
+                role.default_light = None;
+            }
+        }
+        assert!(policy.validate_room_lighting(&rooms).is_err());
+        for invalid in [
+            valid.replace("living_cosmos", "living_outlet"),
+            valid.replace("living_cosmos", "cocina_cosmos"),
+            valid.replace("light.desk", "switch.desk"),
+            valid.replace("grupo_living", "grupo_cocina"),
+            valid.replace("room_lighting.living", "room_lighting.cocina"),
+            valid.replace("turn_off", "turn_on"),
+            valid.replace(r#""light.desk" = ["turn_on","turn_off"]"#, ""),
+        ] {
+            let p: HaControlPolicyConfig = toml::from_str(&invalid).unwrap();
+            assert!(p.validate().is_err(), "{invalid}");
+        }
     }
 
     #[test]

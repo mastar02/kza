@@ -46,7 +46,16 @@ fn scene_phrase(id: &str) -> Option<String> {
 
 impl Brain {
     pub(crate) fn panel_catalog(&self) -> HomeCatalogSnapshot {
-        let mut catalog = self.catalog();
+        let frame = self.home.deps.as_ref().map(|h| h.client.frame());
+        let instant = tokio::time::Instant::now();
+        let mut catalog = super::build_catalog_from_frame(
+            &self.config.rooms,
+            &self.config.ha_controls,
+            frame.as_deref(),
+            instant,
+            self.now(),
+        );
+        self.add_room_lighting(&mut catalog, frame.as_deref(), instant);
         for entity in &mut catalog.entities {
             entity.voice_example = self.voice_example(entity);
         }
@@ -55,6 +64,10 @@ impl Brain {
 
     fn voice_example(&self, entity: &HomeEntity) -> Option<String> {
         let phrase = match entity.domain.as_str() {
+            "nexa_room" => {
+                let (_, place) = LOCATIONS.iter().find(|(id, _)| *id == entity.room_id)?;
+                format!("Nexa, prendé {place}")
+            }
             "scene" => scene_phrase(&entity.entity_id)?,
             "light" if entity.capabilities.iter().any(|cap| cap == "turn_on") => {
                 format!("Nexa, prendé la luz {}", location(&entity.room_id)?)
@@ -82,6 +95,8 @@ impl Brain {
             return None;
         };
         let action = self.resolve_voice_action(&command, source)?;
-        (action.entity_id == entity.entity_id && self.allow_home(&action).is_ok()).then_some(phrase)
+        (action.entity_id == entity.entity_id
+            && (self.lighting_granted(&action) || self.allow_home(&action).is_ok()))
+        .then_some(phrase)
     }
 }

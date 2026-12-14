@@ -246,3 +246,39 @@ test('Una escena parcial permite revisar qué se verificó en cada dispositivo',
   await expect(scene.getByText('light.mesa · Apagar · El dispositivo no está disponible.')).toBeVisible()
   await expect(scene.getByText('light.techo · Apagar · No se envió por un fallo anterior.')).toBeVisible()
 })
+
+test('Casa controla luces y Cosmos en un solo pedido y detalla el resultado parcial', async ({ page }) => {
+  const orders: string[] = []
+  await page.route('**/api/home/catalog', async route => {
+    const response = await route.fetch()
+    const data = await response.json()
+    const id = 'nexa_room.fixture'
+    data.rooms[0].entity_ids.push(id)
+    data.entities.push({ ...data.entities[0], entity_id: id, domain: 'nexa_room',
+      name: 'Sala · Luces y Cosmos', capabilities: ['turn_on', 'turn_off'], state: 'mixed',
+      voice_example: 'Nexa, prendé el living' })
+    await route.fulfill({ response, json: data })
+  })
+  await page.route('**/api/home/actions', async route => {
+    const req = route.request().postDataJSON()
+    expect(req.entity_id).toBe('nexa_room.fixture')
+    orders.push(req.operation)
+    const on = req.operation === 'turn_on'
+    await route.fulfill({ json: { ...req, status: on ? 'confirmed' : 'partial', effects: [
+      { entity_id: on ? 'light.fixture' : 'switch.fixture', operation: req.operation, status: 'confirmed' },
+      { entity_id: on ? 'switch.fixture' : 'light.fixture', operation: req.operation, status: on ? 'confirmed' : 'not_sent',
+        reason: on ? '' : 'Unavailable' },
+    ] } })
+  })
+  await login(page, 'HOME')
+  const card = page.getByRole('article').filter({ hasText: 'Sala · Luces y Cosmos' })
+  await expect(card).toContainText('Estado mixto')
+  await expect(card).toContainText('Nexa, prendé el living')
+  await card.getByRole('button', { name: 'Encender conjunto' }).click()
+  await expect(card.getByRole('status')).toHaveText('Confirmado por Home Assistant')
+  await card.getByRole('button', { name: 'Apagar conjunto' }).click()
+  await expect(card.getByRole('status')).toContainText('Orden incompleta')
+  await card.getByText('Resultado por dispositivo').click()
+  await expect(card.getByText('light.fixture · Apagar · El dispositivo no está disponible.')).toBeVisible()
+  expect(orders).toEqual(['turn_on', 'turn_off'])
+})

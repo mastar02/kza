@@ -2,6 +2,8 @@
 mod light_followup;
 #[path = "e2e/pre_release.rs"]
 mod pre_release;
+#[path = "e2e/room_lighting.rs"]
+mod room_lighting;
 mod support;
 
 use std::{os::unix::fs::PermissionsExt, time::Duration};
