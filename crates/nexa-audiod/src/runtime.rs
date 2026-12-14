@@ -46,6 +46,17 @@ const FOLLOW_UP_MIN_VOICE_FRAMES: usize = 3;
 const FOLLOW_UP_MAX_FRAMES: usize = 62; // Just under the 5 s command cap.
 const FOLLOW_UP_PREROLL_FRAMES: usize = 4; // 320 ms onset pre-roll (parity with legacy follow_up_preroll_s).
 const AMBIENT_PREROLL_FRAMES: usize = 6; // 480 ms onset pre-roll (parity with legacy ambient preroll_ms).
+// Keep the writer's privacy boundary and idle sweep tied to the PCM geometry.
+const _: () = {
+    assert!(
+        AMBIENT_PREROLL_FRAMES as u64 * FRAME_SAMPLES as u64 * 1000
+            == nexa_proto::AMBIENT_PREROLL_MS * SAMPLE_RATE as u64
+    );
+    assert!(
+        AMBIENT_MAX_FRAMES as u64 * FRAME_SAMPLES as u64 * 1000
+            == nexa_proto::AMBIENT_MAX_SEGMENT_MS * SAMPLE_RATE as u64
+    );
+};
 const WAKE_PREROLL_FRAMES: usize = 15; // 1.2 s pre-roll so continuous commands finishing as wake fires are preserved.
 const WAKE_ONSET_FRAMES: usize = 5;
 const WAKE_HISTORY_FRAMES: usize = WAKE_PREROLL_FRAMES + WAKE_ONSET_FRAMES;
@@ -969,6 +980,33 @@ impl Recording {
     }
 }
 
+/// Tracks an eligible suffix of the shared wake history without copying more audio.
+#[derive(Default)]
+struct AmbientHistory {
+    eligible_frames: usize,
+    mixed_frame: bool,
+    cap: Option<(Instant, u64)>,
+}
+
+impl AmbientHistory {
+    fn after_generation_change(filled: usize) -> Self {
+        Self {
+            mixed_frame: filled != 0,
+            ..Self::default()
+        }
+    }
+
+    fn prefix_for_frame(&mut self, eligible: bool) -> Option<usize> {
+        if !eligible || self.mixed_frame {
+            *self = Self::default();
+            return None;
+        }
+        let prefix = self.eligible_frames;
+        self.eligible_frames = (prefix + 1).min(AMBIENT_PREROLL_FRAMES);
+        Some(prefix)
+    }
+}
+
 struct NonWakeSegment {
     recording: Recording,
     voiced: usize,
@@ -1123,7 +1161,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut ambient_demand = service.ambient_demand();
     let mut generation = ambient_demand.borrow_and_update().generation();
     let mut ambient_after = Instant::now();
-    let mut chain_next_ambient_until: Option<Instant> = None;
+    let mut ambient_history = AmbientHistory::default();
     let mut follow_up_until = None;
     let zone = zone_id(&room.room_id);
     let mut frame = [0.0; FRAME_SAMPLES];
@@ -1141,6 +1179,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 let next = ambient_demand.borrow_and_update().generation();
                 if next != generation {
                     non_wake.take_if(|segment| segment.recording.kind == UtteranceKind::Ambient);
+                    ambient_history = AmbientHistory::after_generation_change(filled);
                     generation = next;
                 }
                 continue;
@@ -1427,6 +1466,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             );
             non_wake = None;
             follow_up_until = None;
+            ambient_history = AmbientHistory::default();
             previous_quiet = false;
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
             for (prior, _) in preroll.drain(..).skip(start) {
@@ -1467,15 +1507,18 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
 
         let follow_up =
             follow_up_until.is_some_and(|expires| now < expires) && guard.allow_follow_up(now);
-        let ambient = generation.is_some()
-            && generation == ambient_demand.borrow().generation()
-            && now >= ambient_after;
         // Barge-in may stop playback, but the turn's own output must not become a new clip.
-        let kind = if speaking || standby.is_some() {
-            None
-        } else if follow_up {
+        let available = !speaking && standby.is_none();
+        // Cooldown delays opening a new segment, but preserves its eligible onset.
+        let ambient_prefix = ambient_history.prefix_for_frame(
+            available
+                && !follow_up
+                && generation.is_some()
+                && generation == ambient_demand.borrow().generation(),
+        );
+        let kind = if available && follow_up {
             Some(UtteranceKind::FollowUp)
-        } else if ambient {
+        } else if ambient_prefix.is_some() && now >= ambient_after {
             Some(UtteranceKind::Ambient)
         } else {
             None
@@ -1491,15 +1534,20 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let mut segment = non_wake.take().unwrap_or_else(|| {
             let want = match kind {
                 UtteranceKind::FollowUp => FOLLOW_UP_PREROLL_FRAMES,
-                _ => AMBIENT_PREROLL_FRAMES,
+                _ => ambient_prefix.unwrap_or_default(),
             };
             let available = preroll.len().saturating_sub(1);
             let start = available.saturating_sub(want);
             let prefix = preroll.range(start..available).map(|(samples, _)| samples);
             let continues = kind == UtteranceKind::Ambient
-                && chain_next_ambient_until
+                && ambient_history
+                    .cap
                     .take()
-                    .is_some_and(|until| now < until);
+                    .is_some_and(|(until, last_voiced)| {
+                        now < until
+                            && room.frames_captured.saturating_sub(last_voiced)
+                                <= (available - start) as u64
+                    });
             NonWakeSegment::with_preroll(kind, now, prefix, continues)
         });
         let auto_beam = load_azimuth(&latest_azimuth);
@@ -1508,6 +1556,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             continue;
         }
         let latency_ms = segment.started.elapsed().as_millis();
+        // finish() removes trailing quiet even at the cap. Only emitted samples overlap.
+        let last_voiced = room.frames_captured.saturating_sub(segment.quiet as u64);
         let Some((recording, capped)) = segment.finish() else {
             continue;
         };
@@ -1530,10 +1580,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 Ok(true) => {
                     if capped {
                         ambient_after = now + AMBIENT_CAP_COOLDOWN;
-                        chain_next_ambient_until = Some(now + Duration::from_secs(2));
+                        ambient_history.cap = Some((now + Duration::from_secs(2), last_voiced));
                     } else {
                         ambient_after = now + AMBIENT_SILENCE_COOLDOWN;
-                        chain_next_ambient_until = None;
+                        ambient_history.cap = None;
                     }
                     tracing::info!(room_id = %room.room_id, %utterance_id, duration_ms, latency_ms,
                         capped, status = "published", "Ambient segment");
@@ -1605,6 +1655,18 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
 #[cfg(test)]
 mod onset_tests {
     use super::*;
+
+    #[test]
+    fn a_frame_split_across_ambient_generations_is_never_reused_as_onset() {
+        let mut history = AmbientHistory::after_generation_change(FRAME_SAMPLES / 2);
+        assert_eq!(history.prefix_for_frame(true), None);
+        assert_eq!(history.prefix_for_frame(true), Some(0));
+        assert_eq!(history.prefix_for_frame(true), Some(1));
+        history.cap = Some((Instant::now(), 1));
+        assert_eq!(history.prefix_for_frame(false), None);
+        assert!(history.cap.is_none());
+        assert_eq!(history.prefix_for_frame(true), Some(0));
+    }
 
     #[test]
     fn matching_echo_advances_both_models_with_silence_before_the_next_frame() {

@@ -56,9 +56,12 @@ impl SourceClassifier {
         tv_tracker: &mut TvTracker,
     ) -> SourceKind {
         if stt.text.trim().is_empty()
-            || (stt.no_speech_prob.is_finite() && stt.no_speech_prob > MIN_NO_SPEECH_PROB)
-            || (stt.avg_logprob.is_finite() && stt.avg_logprob < MIN_AVG_LOGPROB)
-            || (stt.compression_ratio.is_finite() && stt.compression_ratio > MAX_COMPRESSION_RATIO)
+            || !stt.no_speech_prob.is_finite()
+            || !stt.avg_logprob.is_finite()
+            || !stt.compression_ratio.is_finite()
+            || stt.no_speech_prob > MIN_NO_SPEECH_PROB
+            || stt.avg_logprob < MIN_AVG_LOGPROB
+            || stt.compression_ratio > MAX_COMPRESSION_RATIO
         {
             tv_tracker.reset(&utterance.room_id);
             return SourceKind::Noise;
@@ -109,6 +112,45 @@ mod tests {
             compression_ratio: 1.2,
             latency_ms: 50,
             model_id: "whisper-v3-turbo".into(),
+        }
+    }
+
+    #[test]
+    fn rejects_non_finite_ambient_metrics_but_keeps_finite_boundaries() {
+        let mut tracker = TvTracker::default();
+        let utterance = AudioUtterance {
+            room_id: "living".into(),
+            ..Default::default()
+        };
+        let valid = TranscribeResponse {
+            no_speech_prob: MIN_NO_SPEECH_PROB,
+            avg_logprob: MIN_AVG_LOGPROB,
+            compression_ratio: MAX_COMPRESSION_RATIO,
+            ..stt("no, no, gracias por ver el video que te mandé")
+        };
+        assert_eq!(
+            SourceClassifier::classify(&utterance, &valid, false, &mut tracker),
+            SourceKind::Live
+        );
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for (silence, logprob, compression) in [
+                (invalid, -0.3, 1.0),
+                (0.1, invalid, 1.0),
+                (0.1, -0.3, invalid),
+            ] {
+                let response = TranscribeResponse {
+                    no_speech_prob: silence,
+                    avg_logprob: logprob,
+                    compression_ratio: compression,
+                    ..valid.clone()
+                };
+                tracker.observe_static_monologue(&utterance.room_id, 0.0);
+                assert_eq!(
+                    SourceClassifier::classify(&utterance, &response, false, &mut tracker),
+                    SourceKind::Noise
+                );
+                assert!(tracker.streaks.is_empty());
+            }
         }
     }
 

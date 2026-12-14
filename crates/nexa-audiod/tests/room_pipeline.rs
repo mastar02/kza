@@ -297,6 +297,75 @@ async fn ambient_requires_opt_in_and_never_runs_shadow_stt() {
 }
 
 #[tokio::test]
+async fn ambient_preroll_and_continuity_require_eligible_overlapping_audio() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Quiet frames at the cap are trimmed from the published segment.
+        for (tail, gap, resubscribe, continues) in [
+            (0, 5, false, true),
+            (0, 6, false, false),
+            (3, 3, false, false),
+            (0, 2, true, false),
+        ] {
+            let (_, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let (sender, receiver) = mpsc::channel(32);
+            let subscribe = || {
+                service.subscribe_utterances(Request::new(SubscribeUtterancesRequest {
+                    include_ambient: true,
+                }))
+            };
+            let mut stream = subscribe().await.unwrap().into_inner();
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("living"),
+                    FrameSource(receiver),
+                    Detector,
+                    Detector,
+                    0.4,
+                )
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(SilentShadowStub)),
+                    shutdown,
+                ),
+            );
+            frames(&sender, 150 - tail, 0.2).await;
+            frames(&sender, tail, 0.001).await;
+            let first = stream.next().await.unwrap().unwrap();
+            assert_eq!(first.pcm_f32le.len(), (150 - tail) * FRAME_SAMPLES * 4);
+            if resubscribe {
+                drop(stream);
+                stream = subscribe().await.unwrap().into_inner();
+            }
+            frames(&sender, gap, 0.002).await;
+            frames(&sender, 10, 0.3).await;
+            frames(&sender, 8, 0.0).await;
+            let next = stream.next().await.unwrap().unwrap();
+            assert_eq!(
+                next.continues_segment, continues,
+                "tail={tail} gap={gap} resubscribe={resubscribe}"
+            );
+            let mut expected = Vec::new();
+            if !resubscribe {
+                expected.extend(
+                    0.2_f32
+                        .to_le_bytes()
+                        .repeat((6 - gap - tail) * FRAME_SAMPLES),
+                );
+                expected.extend(0.001_f32.to_le_bytes().repeat(tail * FRAME_SAMPLES));
+            }
+            expected.extend(0.002_f32.to_le_bytes().repeat(gap * FRAME_SAMPLES));
+            expected.extend(0.3_f32.to_le_bytes().repeat(10 * FRAME_SAMPLES));
+            assert_eq!(next.pcm_f32le, expected);
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_late_wake_keeps_a_cut_onset_but_not_previous_or_continuous_speech() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for (previous, extra, first, retained) in [
@@ -439,9 +508,12 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
 
         frames(&sender, 10, 0.2).await;
         frames(&sender, 8, 0.0).await;
+        let ambient = stream.next().await.unwrap().unwrap();
+        assert_eq!(ambient.kind(), UtteranceKind::Ambient);
+        assert!(!ambient.continues_segment);
         assert_eq!(
-            stream.next().await.unwrap().unwrap().kind(),
-            UtteranceKind::Ambient
+            ambient.pcm_f32le,
+            0.2_f32.to_le_bytes().repeat(10 * FRAME_SAMPLES)
         );
         let snapshot = service
             .get_microphones(Request::new(Empty {}))
