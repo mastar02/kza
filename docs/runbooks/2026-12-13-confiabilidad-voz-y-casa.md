@@ -219,6 +219,19 @@ En `wake word detected`, `interruption_frames` cuenta el inicio recuperado.
 El tiempo `ttfa_ms` se calcula al completar la primera escritura, ahora en
 paquetes de hasta 40 ms. No mide cuándo se oye el sonido en la sala.
 
+En el procesador, un recibo de la misma reproducción con
+`interrupted_by_barge_in=true` y `completed=false` produce
+`TTS playback interrupted` y `Voice turn cancelled` con motivo `barge_in`.
+El historial conserva `playback_status=cancelled` y los recibos de acciones.
+El corte no suma `voice_failed` ni habilita la segunda orden breve de luz.
+Un error de transporte `Cancelled` no acredita una interrupción. Un recibo
+de otra reproducción o con ambos indicadores activos se trata como error.
+Si el canal de envío se cierra antes de la última trama, el procesador
+espera hasta 350 ms por el recibo dentro del plazo del turno. Si falta,
+registra un fallo de tiempo de espera. El límite corto no se aplica al
+vaciado normal del parlante después de enviar la última trama.
+Probar con `playback_stop` y `a_barge_in_preserves_the_action` en nexa-brain.
+
 Se descartó bajar el umbral general de energía porque también haría más
 probables los cortes por eco. La comparación no identifica personas y puede
 fallar con reverberación o voces que se superponen. Cubren el contrato los

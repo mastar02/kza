@@ -1,5 +1,7 @@
 #[path = "e2e/light_followup.rs"]
 mod light_followup;
+#[path = "e2e/playback_stop.rs"]
+mod playback_stop;
 #[path = "e2e/pre_release.rs"]
 mod pre_release;
 #[path = "e2e/room_lighting.rs"]

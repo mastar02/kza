@@ -140,6 +140,78 @@ async fn posts(ha: &MockServer) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_barge_in_preserves_the_action_but_never_opens_the_light_window() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    *h.next_stop.lock().await = Some(support::PlaybackStop::BargeIn);
+    h.capture_from(
+        "escritorio",
+        "cut",
+        "Nexa, apagá la luz",
+        Kind::Command,
+        0.81,
+        "",
+    )
+    .await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Luz apagada en el escritorio."
+    );
+    let first = receive(&mut h.played).await?;
+    let cancel = receive(&mut h.cancelled).await?;
+    assert_eq!(cancel.barge_in_token, first.barge_in_token);
+    assert_eq!(cancel.zone_id, "zone_escritorio");
+    for status in ["started", "cancelled"] {
+        let msg = event(&mut events, Event::Tts, "cut").await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&msg.payload_json)?["status"],
+            status
+        );
+    }
+
+    h.clock.advance(1);
+    let rejected = attempt(&mut h, &mut events, "silent", Kind::Command, 0.596, "").await?;
+    assert_eq!(rejected["admitted"], false);
+    h.capture_from(
+        "escritorio",
+        "independent",
+        "Nexa, ¿cómo está la luz del escritorio?",
+        Kind::Command,
+        0.99,
+        "",
+    )
+    .await?;
+    completed(&mut h, &mut events, "independent", "La luz está apagada.").await?;
+    let turns = h
+        .client
+        .list_conversations(v1::ListConversationsRequest {
+            actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let rows: Value = serde_json::from_str(&turns.payload_json)?;
+    let row = rows
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["conversation_id"] == "cut"))
+        .ok_or("missing action")?;
+    let routing = &row["routing"];
+    assert_eq!(routing["actions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(routing["executed_status"], "confirmed");
+    assert_eq!(routing["playback_status"], "cancelled");
+    assert_ne!(routing["status"], "failed");
+    let health = h.client.get_health(v1::Empty {}).await?.into_inner();
+    assert!(
+        health.detail.contains("voice_failed=0;"),
+        "{}",
+        health.detail
+    );
+    assert!(h.cancelled.try_recv().is_err());
+    h.stop().await?;
+    assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_short_switch_after_confirmation_on_either_capture_path() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     for (id, kind, score, text) in [

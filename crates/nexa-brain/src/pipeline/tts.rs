@@ -1,4 +1,9 @@
-use std::time::{Duration, Instant};
+use std::{
+    error::Error,
+    fmt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures_util::StreamExt;
 use nexa_proto::v1::{
@@ -12,6 +17,28 @@ use tonic::Status;
 use crate::{Brain, clients::StreamOf};
 
 use super::{Turn, turns::Lease};
+
+// Only for a request body closed before the final audio frame. A normal
+// drain can take much longer and is still bounded by the caller's deadline.
+const EARLY_CLOSE_TIMEOUT: Duration = Duration::from_millis(350);
+
+// This marker is local to the response future. A Cancelled gRPC status
+// (even with the same message) is not proof that audiod heard a barge-in.
+#[derive(Debug)]
+struct BargeIn;
+
+impl fmt::Display for BargeIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("playback interrupted by barge-in")
+    }
+}
+
+impl Error for BargeIn {}
+
+pub(super) fn is_barge_in(error: &Status) -> bool {
+    error.code() == tonic::Code::Cancelled
+        && error.source().is_some_and(|source| source.is::<BargeIn>())
+}
 
 impl Brain {
     pub(super) async fn cancel_playback(&self, zone: &str, lease: &Lease) {
@@ -73,6 +100,10 @@ impl Brain {
             Ok(_) => {
                 tracing::info!(%zone_id, utterance_id = %conversation, latency_ms, status, "TTS playback finished")
             }
+            Err(error) if is_barge_in(error) => {
+                tracing::info!(%zone_id, utterance_id = %conversation, latency_ms, status,
+                    reason = "barge_in", "TTS playback interrupted")
+            }
             Err(error) => {
                 tracing::warn!(%zone_id, utterance_id = %conversation, latency_ms, status,
                 code = ?error.code(), "TTS playback failed")
@@ -115,7 +146,9 @@ impl Brain {
             is_final,
         };
         let produce = async {
-            let mut texts = futures_util::stream::iter([first]).chain(texts);
+            // Keep the upstream model channel alive until the playback RPC
+            // resolves, even if its request body was closed first.
+            let mut texts = futures_util::stream::iter([first]).chain(&mut texts);
             let mut sent = false;
             while let Some(text) = texts.next().await {
                 if text.trim().is_empty() {
@@ -138,9 +171,11 @@ impl Brain {
                         return Err(Status::data_loss("invalid TTS audio format"));
                     }
                     if !frame.pcm_f32le.is_empty() {
-                        tx.send(chunk(frame.pcm_f32le, false))
-                            .await
-                            .map_err(|_| Status::cancelled("playback stopped"))?;
+                        if tx.send(chunk(frame.pcm_f32le, false)).await.is_err() {
+                            // A full queue can wake before the stop receipt.
+                            // Leave its cause to play, but never report success.
+                            return Ok(false);
+                        }
                         sent = true;
                     }
                     if frame.is_final {
@@ -155,24 +190,48 @@ impl Brain {
             if !sent {
                 return Err(Status::data_loss("TTS generated no audio"));
             }
-            tx.send(chunk(Vec::new(), true))
-                .await
-                .map_err(|_| Status::cancelled("playback stopped"))?;
-            Ok(())
+            Ok(tx.send(chunk(Vec::new(), true)).await.is_ok())
         };
         self.event(LiveEventKind::Tts, zone, conversation, payload("started"));
-        let play = async {
-            let receipt = self.audio.play(ReceiverStream::new(rx)).await?;
+        let result = async {
+            let play = self.audio.play(ReceiverStream::new(rx));
+            tokio::pin!(play);
+            // Sending the final marker and returning true happen in one poll.
+            // Only an early close gets a short grace period for the receipt.
+            let (final_sent, early) = tokio::select! {
+                biased;
+                sent = produce => (sent?, None),
+                receipt = &mut play => (false, Some(receipt?)),
+                _ = tx.closed() => (false, None),
+            };
+            let receipt = match early {
+                Some(receipt) => receipt,
+                None if final_sent => play.await?,
+                None => tokio::time::timeout(EARLY_CLOSE_TIMEOUT, play)
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("missing playback stop receipt"))??,
+            };
             if receipt.playback_id != turn.lease.id {
                 return Err(Status::data_loss("playback receipt ID mismatch"));
             }
             if receipt.interrupted_by_barge_in {
+                if receipt.completed {
+                    return Err(Status::data_loss("contradictory playback receipt"));
+                }
+                // The error also stops a still streaming model in slow_llm.
+                let mut stop = Status::cancelled(BargeIn.to_string());
+                stop.set_source(Arc::new(BargeIn));
                 turn.lease.cancel.cancel();
-                return Err(Status::cancelled("playback interrupted by barge-in"));
+                return Err(stop);
+            }
+            if !final_sent {
+                return Err(Status::data_loss(
+                    "playback stream closed before final chunk",
+                ));
             }
             Ok(receipt)
-        };
-        let result = tokio::try_join!(produce, play).map(|(_, receipt)| receipt);
+        }
+        .await;
         self.event(
             LiveEventKind::Tts,
             zone,

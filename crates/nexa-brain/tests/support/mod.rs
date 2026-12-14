@@ -11,7 +11,7 @@ use std::{
 
 use nexa_brain::{
     Brain, Dependencies, HomeDependencies,
-    clients::{StreamOf, UdsAudio, UdsMemory, UdsMl, audio_channel, channel},
+    clients::{AudioClient, StreamOf, UdsAudio, UdsMemory, UdsMl, audio_channel, channel},
     control::BoundControl,
 };
 use nexa_config::{LoadedBundle, NexaConfig};
@@ -61,8 +61,19 @@ impl Clock for TestClock {
     }
 }
 
+/// A one-shot response to the first nonempty chunk, including while
+/// the model is still generating the rest of the reply.
+#[derive(Debug)]
+pub enum PlaybackStop {
+    BargeIn,
+    WrongId,
+    Contradictory,
+    TransportCancelled,
+}
+
 #[derive(Debug)]
 pub struct Audio {
+    next_stop: Arc<Mutex<Option<PlaybackStop>>>,
     zones: HashSet<String>,
     capture: Arc<Mutex<mpsc::Receiver<std::result::Result<AudioUtterance, Status>>>>,
     hang_next_subscription: Arc<AtomicBool>,
@@ -116,6 +127,21 @@ impl AudioService for Audio {
             self.played
                 .send(chunk.clone())
                 .map_err(|_| Status::cancelled("test done"))?;
+            if sent && let Some(stop) = self.next_stop.lock().await.take() {
+                if matches!(stop, PlaybackStop::TransportCancelled) {
+                    return Err(Status::cancelled("playback interrupted by barge-in"));
+                }
+                return Ok(Response::new(PlayAudioReceipt {
+                    playback_id: if matches!(stop, PlaybackStop::WrongId) {
+                        "other-playback".into()
+                    } else {
+                        chunk.playback_id
+                    },
+                    completed: matches!(stop, PlaybackStop::Contradictory),
+                    interrupted_by_barge_in: true,
+                    ..PlayAudioReceipt::default()
+                }));
+            }
             if chunk.is_final && sent {
                 return Ok(Response::new(PlayAudioReceipt {
                     playback_id: chunk.playback_id,
@@ -164,6 +190,7 @@ impl AudioService for Audio {
 
 #[derive(Debug)]
 pub struct Ml {
+    frames: u32,
     pub synthesis: mpsc::UnboundedSender<String>,
     pub transcription: mpsc::UnboundedSender<SttMode>,
 }
@@ -231,12 +258,14 @@ impl MlService for Ml {
         self.synthesis
             .send(request.into_inner().text)
             .map_err(|_| Status::cancelled("test done"))?;
-        let stream = futures_util::stream::iter([Ok(TtsAudioChunk {
-            sequence: 0,
+        let frames = self.frames;
+        let chunks = (0..frames).map(move |sequence| TtsAudioChunk {
+            sequence,
             sample_rate: 24000,
             pcm_f32le: 0.25_f32.to_le_bytes().to_vec(),
-            is_final: true,
-        })]);
+            is_final: sequence + 1 == frames,
+        });
+        let stream = futures_util::stream::iter(chunks.map(Ok));
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -488,6 +517,7 @@ pub fn bundle(dir: &Path) -> Result<LoadedBundle> {
 }
 
 pub struct Harness {
+    pub next_stop: Arc<Mutex<Option<PlaybackStop>>>,
     pub dir: TempDir,
     pub config: LoadedBundle,
     pub brain: Arc<Brain>,
@@ -516,11 +546,21 @@ impl Harness {
         ha: bool,
         hits: Vec<MemorySearchHit>,
     ) -> Result<Self> {
-        Self::start_options(configure, ha, hits, false).await
+        Self::start_options(configure, ha, hits, false, 1, |audio| Arc::new(audio)).await
     }
 
     pub async fn start_with_sync(configure: impl FnOnce(&mut LoadedBundle)) -> Result<Self> {
-        Self::start_options(configure, true, Vec::new(), true).await
+        Self::start_options(configure, true, Vec::new(), true, 1, |audio| {
+            Arc::new(audio)
+        })
+        .await
+    }
+
+    pub async fn with_audio_client(
+        frames: u32,
+        client: impl FnOnce(UdsAudio) -> Arc<dyn AudioClient>,
+    ) -> Result<Self> {
+        Self::start_options(|_| {}, false, Vec::new(), false, frames, client).await
     }
 
     async fn start_options(
@@ -528,6 +568,8 @@ impl Harness {
         ha: bool,
         hits: Vec<MemorySearchHit>,
         sync: bool,
+        frames: u32,
+        client: impl FnOnce(UdsAudio) -> Arc<dyn AudioClient>,
     ) -> Result<Self> {
         // The short base keeps UDS paths within sun_path on both macOS and Linux.
         let dir = tempfile::tempdir_in("/tmp")?;
@@ -543,7 +585,9 @@ impl Harness {
         let (query, queries) = mpsc::unbounded_channel();
         let (observe, observations) = mpsc::unbounded_channel();
         let hang_next_subscription = Arc::new(AtomicBool::new(false));
+        let next_stop = Arc::default();
         let audio = Audio {
+            next_stop: Arc::clone(&next_stop),
             zones: config
                 .rooms
                 .rooms
@@ -556,6 +600,7 @@ impl Harness {
             cancelled: cancel,
         };
         let ml = Ml {
+            frames,
             synthesis,
             transcription,
         };
@@ -604,7 +649,7 @@ impl Harness {
         });
         let clock = Arc::new(TestClock(AtomicI64::new(1_800_000_000_000)));
         let deps = Dependencies {
-            audio: Arc::new(UdsAudio(v1::audio_service_client::AudioServiceClient::new(
+            audio: client(UdsAudio(v1::audio_service_client::AudioServiceClient::new(
                 audio_channel(&runtime.join("audio.sock")),
             ))),
             ml: Arc::new(UdsMl(v1::ml_service_client::MlServiceClient::new(channel(
@@ -647,6 +692,7 @@ impl Harness {
             dir,
             clock,
             spoken,
+            next_stop,
             played,
             cancelled,
             modes,

@@ -687,6 +687,14 @@ impl Brain {
         };
         let code = match result {
             Ok(Ok(())) => return,
+            // respond can cancel its own token and return in the same poll.
+            // play_speech already emitted the terminal TTS event in this case.
+            Ok(Err(error)) if super::tts::is_barge_in(&error) => {
+                self.cancel_playback(room, &turn.lease).await;
+                tracing::info!(room_id = %room, utterance_id = %utterance.utterance_id,
+                    code = ?error.code(), reason = "barge_in", "Voice turn cancelled");
+                return;
+            }
             Ok(Err(error)) => error.code(),
             Err(_) => tonic::Code::DeadlineExceeded,
         };
