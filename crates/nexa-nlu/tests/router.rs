@@ -388,6 +388,55 @@ fn ambiguous_or_non_immediate_device_requests_have_no_effect() {
 }
 
 #[test]
+fn vetoes_nonempty_transcripts_with_invalid_evidence_even_in_shadow_mode() {
+    let router = RouterEngine::default();
+    for gate in [
+        GateContext {
+            stt_vetoed: true,
+            ..Default::default()
+        },
+        GateContext {
+            confidence: SttConfidence {
+                no_speech_prob: Some(f32::NAN),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        GateContext {
+            confidence: SttConfidence {
+                avg_logprob: Some(f32::NEG_INFINITY),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        GateContext {
+            confidence: SttConfidence {
+                compression_ratio: Some(f32::INFINITY),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ] {
+        for phrase in [
+            "Nexa, prendé la luz del living",
+            "Nexa, poné un temporizador de cinco minutos",
+            "Nexa, ¿qué hora es?",
+        ] {
+            let turn = router.route(
+                phrase,
+                RouteContext {
+                    gate,
+                    ..clear_wake()
+                },
+            );
+            assert_eq!(turn.route, Route::Rejected);
+            assert_eq!(turn.acceptance.reason, GateReason::SttVeto);
+            assert!(!turn.acceptance.accept);
+        }
+    }
+}
+
+#[test]
 fn gate_orders_hard_rules_and_confidence_shadow_and_detects_prompt_windows() {
     let settings = GateSettings {
         initial_prompt: Some("Interfaz local de voz con muchos componentes. Esta oración menciona el living y luego el escritorio.".into()),
@@ -940,6 +989,82 @@ fn parses_room_as_light_shorthand_and_trailing_wake_word() {
 }
 
 #[test]
+fn next_up_requires_acoustic_evidence_and_an_explicit_home_target() {
+    let router = RouterEngine::default();
+    for body in [
+        "apaga el aire del living.",
+        "prende el aire del living en frío.",
+        "poné el aire del living a 22 grados.",
+        "encendé la luz del escritorio en 3000 kelvin.",
+        "activá la escena matutina de la escalera.",
+    ] {
+        let ordinary = router.route(&format!("Nexa, {body}"), clear_wake());
+        assert!(matches!(ordinary.route, Route::Domotics(_)), "{body}");
+        let text = format!("Next Up, {body}");
+        let recovered = router.route(&text, clear_wake());
+        assert_eq!(recovered.route, ordinary.route, "{text}");
+        assert!(recovered.decision.normalized_text.starts_with("next up, "));
+        for context in [
+            RouteContext {
+                acoustic_wake: false,
+                ..clear_wake()
+            },
+            RouteContext {
+                tv_signal: true,
+                ..clear_wake()
+            },
+            RouteContext {
+                gate: GateContext {
+                    stt_vetoed: true,
+                    ..GateContext::default()
+                },
+                ..clear_wake()
+            },
+        ] {
+            assert!(
+                matches!(router.route(&text, context).route, Route::Rejected),
+                "{text}"
+            );
+        }
+    }
+    for text in [
+        "Next up, prende la luz.",
+        "Next up, prendela.",
+        "Next up, prendé el aire en frío.",
+        "Next up, activá la escena lectura.",
+        "Next up, abrí la persiana del living.",
+        "Next up, no apagues el aire del living.",
+        "Next up, si hay sol apagá el aire del living.",
+        "Next up, mañana apagá el aire del living.",
+        "Next up, apaga la luz del patio.",
+        "Next up, ¿apagás la luz del living?",
+        "Next up, qué pasa si apagás la luz del living.",
+        "Next up, turn off the living room lights.",
+        "Next up, apagá la luz del living y encendé el aire de la cocina.",
+        "Next up, ¿podrías decirme si apagás la luz del living?",
+        "Next up, temporizador de dos minutos.",
+        "Next up prende la luz del living.",
+        "Dijo Next up, apaga la luz del living.",
+    ] {
+        let turn = router.route(text, clear_wake());
+        if text.starts_with("Next up, ") {
+            assert!(
+                matches!(turn.route, Route::Rejected | Route::RefusalOnly)
+                    || router.home_state_query(&turn, "living").is_some(),
+                "{text}: {turn:?}"
+            );
+        }
+        assert!(
+            !matches!(
+                router.route(text, clear_wake()).route,
+                Route::Domotics(_) | Route::Compound(_)
+            ),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn status_questions_are_read_only_with_wakes_and_explicit_room_aliases() {
     use nexa_nlu::grammar::HomeStateQuery::*;
     let router = RouterEngine::default();
@@ -947,6 +1072,14 @@ fn status_questions_are_read_only_with_wakes_and_explicit_room_aliases() {
     for (phrase, expected) in [
         ("Nexa, ¿está encendida la luz?", Light("escritorio".into())),
         ("¿La luz del baño está apagada?", Light("bano".into())),
+        (
+            "Next up, está prendida a la luz del living.",
+            Light("living".into()),
+        ),
+        (
+            "Next Up, ¿en qué modo está el aire del living?",
+            Climate("living".into()),
+        ),
         (
             "Nexa, ¿cómo está el aire de la sala?",
             Climate("living".into()),

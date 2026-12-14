@@ -87,6 +87,11 @@ No reiniciar el concentrador compartido, que también conecta otros equipos.
   `queue_full` indica saturación. Cada sala admite una transcripción y una
   espera, con 10 s desde la recepción para completar la admisión. Una
   activación descartada no reemplaza el turno en curso.
+- Si Whisper separa «Nexa» como «Next up,» al principio, se exige activación
+  acústica propia y destino explícito para luces, aire y escenas. Ante una
+  orden ambigua se descarta la interpretación (`ambiguous_wake`). Las
+  consultas de estado siguen siendo de solo lectura. Un veto del reconocedor
+  o una puntuación no finita bloquea el turno incluso si llegó texto.
 - La suscripción tiene 3 s para abrirse y reconecta con esperas de 250 ms a 2 s.
   Un corte invalida el contexto de seguimiento. Para volver a hablar, nombrar a Nexa.
 - Si la apertura del parlante falla por un error transitorio, audiod puede

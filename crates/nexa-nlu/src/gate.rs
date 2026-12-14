@@ -301,11 +301,23 @@ impl CommandAcceptanceGate {
         evidence: Evidence<'_>,
     ) -> (Option<GateReason>, bool) {
         use GateReason::*;
+        // A non-empty hypothesis may still have invalid model output. This
+        // veto is independent of the optional low-confidence thresholds.
+        let scores = context.confidence;
+        if context.stt_vetoed
+            || [
+                scores.no_speech_prob,
+                scores.avg_logprob,
+                scores.compression_ratio,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return (Some(SttVeto), false);
+        }
         if text.trim().is_empty() {
-            return (
-                Some(if context.stt_vetoed { SttVeto } else { Empty }),
-                false,
-            );
+            return (Some(Empty), false);
         }
         let normalized = words(text);
         if normalized.is_empty() {

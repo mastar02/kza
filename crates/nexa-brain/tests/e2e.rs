@@ -875,7 +875,7 @@ async fn voice_sends_spoken_kelvin_but_never_rounds_an_unverified_setpoint() -> 
         ),
         (
             "integer",
-            "Nexa pone el aire del living a 22 grados.",
+            "Next up, pone el aire del living a 22 grados.",
             "Mandé la orden.",
             1,
         ),
@@ -1368,6 +1368,11 @@ async fn state_questions_use_fresh_authorized_observations_without_llm_or_servic
                 (
                     "read-light",
                     "Nexa, ¿está encendida la luz?",
+                    "La luz está encendida al 50 por ciento.",
+                ),
+                (
+                    "read-split-wake",
+                    "Next up, está prendida a la luz del living.",
                     "La luz está encendida al 50 por ciento.",
                 ),
                 (

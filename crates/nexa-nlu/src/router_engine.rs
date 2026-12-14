@@ -82,6 +82,28 @@ impl Default for RouterEngine {
     }
 }
 
+// Whisper sometimes spells an acoustic "Nexa," as "Next up,". "next" is
+// already a wake spelling. Do not add this phrase to the global wake words.
+const SPLIT_WAKE: &str = "next up, ";
+
+fn explicitly_scoped_home(body: &str) -> Option<HomeCommand> {
+    // No microphone fallback for an ambiguous spelling.
+    let GrammarMatch::Command(cmd) = grammar::parse_core(body, None) else {
+        return None;
+    };
+    let scoped = match cmd.domain {
+        Domain::Light | Domain::Climate => cmd.room.is_some(),
+        Domain::Scene => cmd
+            .target
+            .split_whitespace()
+            .last()
+            .and_then(grammar::canonical_room)
+            .is_some(),
+        _ => false,
+    };
+    scoped.then_some(cmd)
+}
+
 impl RouterEngine {
     /// Prepare the rule tables before the first transcript arrives.
     pub fn new(mut settings: RouterSettings) -> Self {
@@ -122,7 +144,11 @@ impl RouterEngine {
         if !matches!(turn.route, Route::SlowLlm | Route::Weather(_)) {
             return None;
         }
-        let core = strip_normalized_head(&turn.decision.normalized_text, &self.wakes);
+        let text = &turn.decision.normalized_text;
+        if let Some(body) = text.strip_prefix(SPLIT_WAKE) {
+            return grammar::parse_state_query(body, source_room, false);
+        }
+        let core = strip_normalized_head(text, &self.wakes);
         grammar::parse_state_query(
             &core,
             source_room,
@@ -201,6 +227,42 @@ impl RouterEngine {
                 Some("non_immediate:deferred"),
                 false,
             )
+        } else if let Some(body) = normalized_text.strip_prefix(SPLIT_WAKE) {
+            // Keep the ordinary gate above. Never ask a generative model to
+            // guess a command, target or room from this English phrase.
+            let reject = (
+                PathType::Rejected,
+                Route::Rejected,
+                Some("ambiguous_wake"),
+                false,
+            );
+            if weak_wake
+                || !context.wake_score.is_finite()
+                || context.wake_score <= 0.0
+                || context.wake_score > 1.0
+                || claim.is_some()
+                || ring_stop.is_some()
+            {
+                reject
+            } else if grammar::parse_state_query(
+                body,
+                context.source_room.unwrap_or_default(),
+                false,
+            )
+            .is_some()
+            {
+                // Brain resolves this exact state query before any LLM call.
+                (PathType::SlowLlm, Route::SlowLlm, None, false)
+            } else if let Some(command) = explicitly_scoped_home(body) {
+                (
+                    PathType::FastDomotics,
+                    Route::Domotics(command),
+                    None,
+                    false,
+                )
+            } else {
+                reject
+            }
         } else if let Some(intent) = claim.or(ring_stop) {
             let veto = if known_routine_read || intent.integration_query() {
                 weak_wake
