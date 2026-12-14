@@ -2125,7 +2125,8 @@ async fn a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit
         .await?
         .into_inner();
     for (id, text, score, shadow) in [
-        ("below", "Cómo está la luz del escritorio", 0.599, ""),
+        // This microphone is in the living room.
+        ("other-room", "Cómo está la luz del escritorio", 0.599, ""),
         ("no-mark", "Está prendida la luz del escritorio.", 0.89, ""),
         (
             "polar-weak",

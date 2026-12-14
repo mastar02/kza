@@ -147,7 +147,9 @@ volumen y no se calculan para el canal ambiental o los seguimientos.
 
 En `NLU route resolved`, el campo opcional `state_check` explica el filtro de
 consultas sin nombre verificado. Se muestra el primer impedimento en orden.
-`shadow_present` indica una segunda transcripción. `insufficient_evidence`
+`shadow_present` indica una segunda transcripción. Por debajo de 0,60
+también cuenta una salida que solo contiene signos de puntuación.
+En el rango habitual se consideran las palabras. `insufficient_evidence`
 agrupa los controles de vigencia, confianza y temporizadores.
 `below_state_floor` indica que la activación no alcanza el mínimo de
 0,60 y que tampoco se cumplen los requisitos de la excepción local
@@ -424,7 +426,9 @@ explícita y confianza suficiente. En ambos rangos, la excepción
 `acoustic_state_query` solo lee el estado autorizado. No habilita acciones,
 seguimiento, revisión de audio ni envío al modelo generativo. Omite el
 texto de la consulta en los eventos. La pregunta y la respuesta quedan
-fuera del historial. No se aplica al rescate entre salas.
+fuera del historial. La respuesta cierra cualquier ventana de seguimiento
+de la sala, incluso los ocho segundos tras una orden de luz confirmada.
+No se aplica al rescate entre salas.
 Ver `lower_light_floor_requires_the_complete_local_question_and_clear_voice`
 y `a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit_state`
 en `nexa-brain`.

@@ -588,6 +588,15 @@ async fn a_brightness_slot_on_turn_on_preserves_the_general_followup() -> Result
 
 #[tokio::test]
 async fn a_state_followup_after_a_switch_is_read_locally_and_spends_the_opportunity() -> Result {
+    status_spends_the_light_window(Kind::FollowUp, 0.0).await
+}
+
+#[tokio::test]
+async fn a_local_light_question_below_the_general_floor_also_closes_a_confirmed_window() -> Result {
+    status_spends_the_light_window(Kind::Command, 0.596).await
+}
+
+async fn status_spends_the_light_window(kind: Kind, score: f32) -> Result {
     let (mut h, ha, mut events) = setup().await?;
     prime(&mut h, &mut events, "before-status").await?;
     h.clock.advance(1);
@@ -595,11 +604,20 @@ async fn a_state_followup_after_a_switch_is_read_locally_and_spends_the_opportun
         "escritorio",
         "status",
         "¿Cómo está la luz del escritorio?",
-        Kind::FollowUp,
-        0.0,
+        kind,
+        score,
         "",
     )
     .await?;
+    if kind == Kind::Command {
+        let turn: Value = serde_json::from_str(
+            &event(&mut events, Event::Turn, "status")
+                .await?
+                .payload_json,
+        )?;
+        assert_eq!(turn["reason"], "acoustic_state_query");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    }
     completed(&mut h, &mut events, "status", "La luz está apagada.").await?;
     h.clock.advance(1);
     let again = attempt(&mut h, &mut events, "after-status", Kind::Command, 0.61, "").await?;
