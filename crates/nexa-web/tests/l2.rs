@@ -1082,8 +1082,6 @@ async fn home_catalog_observation_receipt_mapping_control_fields_and_ws_expiry()
         .unwrap();
     let profiles_doc = document(profiles).await;
     let snapshot = &profiles_doc["snapshot"];
-    assert!(
-        snapshot["expires_at"].as_f64().unwrap() > snapshot["observed_at"].as_f64().unwrap()
-    );
+    assert!(snapshot["expires_at"].as_f64().unwrap() > snapshot["observed_at"].as_f64().unwrap());
     server.abort();
 }

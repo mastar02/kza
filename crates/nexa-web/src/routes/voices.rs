@@ -290,7 +290,8 @@ fn normalize_voice_captures(doc: &mut Value) {
                 {
                     row.insert("id".into(), capture_id);
                 }
-                row.entry("review_available").or_insert_with(|| json!(false));
+                row.entry("review_available")
+                    .or_insert_with(|| json!(false));
             }
             item
         })
