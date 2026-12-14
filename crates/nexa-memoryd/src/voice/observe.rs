@@ -69,15 +69,20 @@ impl Store {
             return Err(Error::Invalid("invalid observation preview or timestamp"));
         }
         // The single writer serializes admission and both commits with pause and erasure.
+        if !nexa_proto::ambient_observation_allowed(
+            &self.ambient_control()?,
+            observation.captured_at,
+        ) {
+            return Err(Error::Precondition(
+                "ambient capture paused or predates resumption",
+            ));
+        }
         let embedding = vector(
             self.read()?,
             VectorKind::Voice,
             observation.model,
             observation.embedding,
         )?;
-        if self.ambient_control()?.paused {
-            return Err(Error::Precondition("ambient capture paused"));
-        }
         let conversation = self.observation_conversation(&observation)?;
         let tx = self.write()?;
         let receipt = store_fingerprint(&tx, &observation, &conversation, &embedding)?;

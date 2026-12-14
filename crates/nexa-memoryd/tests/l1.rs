@@ -487,12 +487,29 @@ async fn ambient_pause_uses_compare_and_swap_and_seals_observations() {
         expected_revision: state.revision,
         actor: Some(actor),
     };
-    rpc.set_ambient_pause(Request::new(unpause))
+    let resumed = rpc
+        .set_ambient_pause(Request::new(unpause))
         .await
-        .expect("unpause");
-    rpc.record_voice_observation(observation("paused", 0))
+        .expect("unpause")
+        .into_inner();
+    let edge = resumed.updated_at_unix_ms + nexa_proto::AMBIENT_PREROLL_MS;
+    for start in [0, 123, resumed.updated_at_unix_ms, edge - 1, edge] {
+        let mut stale = observation("paused", 0);
+        stale.get_mut().captured_at_unix_ms = start;
+        assert_eq!(
+            rpc.record_voice_observation(stale)
+                .await
+                .expect_err("stale pre-roll admitted")
+                .code(),
+            Code::FailedPrecondition,
+            "capture start {start}"
+        );
+    }
+    let mut fresh = observation("paused", 0);
+    fresh.get_mut().captured_at_unix_ms = edge + 1;
+    rpc.record_voice_observation(fresh)
         .await
-        .expect("capture admitted again");
+        .expect("the first wholly fresh segment is admitted");
 }
 
 #[tokio::test]

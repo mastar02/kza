@@ -18,6 +18,23 @@ pub mod sockets {
     pub const BRAIN: &str = "brain.sock";
 }
 
+/// Bounds shared by the ambient segmenter, the idle sweep and the privacy
+/// checks. The capture timestamp refers to the trigger, after the pre-roll.
+pub const AMBIENT_PREROLL_MS: u64 = 480;
+pub const AMBIENT_MAX_SEGMENT_MS: u64 = 12_000;
+
+/// A segment queued during a pause must not outlive that pause. At the
+/// millisecond boundary we cannot establish which event happened first.
+#[must_use]
+pub fn ambient_observation_allowed(status: &v1::AmbientControlStatus, captured_at_ms: u64) -> bool {
+    !status.paused
+        && captured_at_ms != 0
+        && match status.updated_at_unix_ms {
+            0 => status.revision == 0,
+            resume => captured_at_ms.saturating_sub(AMBIENT_PREROLL_MS) > resume,
+        }
+}
+
 /// Pure helper enforcing KZA's honest mute confirmation invariant:
 /// silence never counts as a stop ACK.
 #[must_use]
@@ -35,6 +52,25 @@ pub fn is_total_mute_confirmed(status: &v1::CaptureControlStatus) -> bool {
 mod tests {
     use super::*;
     use prost::Message;
+
+    #[test]
+    fn ambient_segments_must_be_wholly_after_the_most_recent_resume() {
+        let mut status = v1::AmbientControlStatus::default();
+        assert!(!ambient_observation_allowed(&status, 0));
+        assert!(ambient_observation_allowed(&status, 1));
+        status.paused = true;
+        assert!(!ambient_observation_allowed(&status, 6000));
+        status.paused = false;
+        status.revision = 2;
+        assert!(!ambient_observation_allowed(&status, 6000));
+        status.updated_at_unix_ms = 5000;
+        for start in [0, 1, 480, 4999, 5000, 5479, 5480] {
+            assert!(!ambient_observation_allowed(&status, start), "{start}");
+        }
+        assert!(ambient_observation_allowed(&status, 5481));
+        status.updated_at_unix_ms = u64::MAX;
+        assert!(!ambient_observation_allowed(&status, u64::MAX));
+    }
 
     #[test]
     fn total_mute_confirmed_requires_all_barriers_and_zero_owners() {
