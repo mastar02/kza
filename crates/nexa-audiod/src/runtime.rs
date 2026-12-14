@@ -13,6 +13,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::ambient_guard::{AmbientGuard, CaptureOutcome};
 use crate::arbiter::{ArbitrationOutcome, PendingWake, WakeArbiter, WakeClaim};
+use crate::barge_in::Evidence;
 use crate::capture_seal::{
     CaptureError, CaptureTransition, SharedCapture, change_capture, running_epoch,
 };
@@ -761,6 +762,74 @@ fn preserve_wake_onset(
             .all(|(_, voiced)| *voiced)
 }
 
+/// Only the clean, voiced lead-in to a local interruption may join the next
+/// acoustic command. Never feed this buffer to ambient or non-wake segments.
+#[derive(Default)]
+struct InterruptedSpeech {
+    stream: Option<Arc<()>>,
+    stopped_at: Option<Instant>,
+    frames: VecDeque<[f32; FRAME_SAMPLES]>,
+}
+
+impl InterruptedSpeech {
+    const MAX_FRAMES: usize = 8;
+    const LIFETIME: Duration = Duration::from_millis(960);
+
+    fn track(&mut self, current: Option<&Arc<()>>, stopped: bool, now: Instant) {
+        if let Some(stream) = current {
+            if !self
+                .stream
+                .as_ref()
+                .is_some_and(|id| Arc::ptr_eq(stream, id))
+            {
+                self.frames.clear();
+                self.stream = Some(Arc::clone(stream));
+                self.stopped_at = None;
+            }
+            if stopped {
+                self.stopped_at = Some(now);
+            }
+        } else if self
+            .stopped_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Self::LIFETIME)
+        {
+            self.clear();
+        }
+    }
+
+    fn remember(&mut self, frame: &[f32; FRAME_SAMPLES], voiced: bool) {
+        if !voiced {
+            self.frames.clear();
+            return;
+        }
+        if self.frames.len() == Self::MAX_FRAMES {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(*frame);
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.stopped_at = None;
+        self.stream = None;
+    }
+
+    fn prepend(&mut self, recording: &mut Recording, ordinary: usize) -> usize {
+        let count = if self.stopped_at.is_some() {
+            self.frames
+                .len()
+                .min(WAKE_PREROLL_FRAMES.saturating_sub(ordinary))
+        } else {
+            0
+        };
+        for samples in self.frames.range(self.frames.len() - count..) {
+            recording.samples.extend_from_slice(samples);
+        }
+        self.clear();
+        count
+    }
+}
+
 #[derive(Debug)]
 struct Recording {
     id: uuid::Uuid,
@@ -1015,6 +1084,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut guard = AmbientGuard::default();
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_HISTORY_FRAMES);
     let mut previous_quiet = false;
+    let mut interrupted = InterruptedSpeech::default();
     let mut near_wake_logged_at: Option<Instant> = None;
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut standby: Option<(PendingWake, Recording)> = None;
@@ -1062,9 +1132,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if !rms.is_finite() {
             return Err(AudioError::Rejected);
         }
-        if let Err(error) = service.observe_capture_frame(&room.room_id, epoch, &frame) {
-            tracing::warn!(room_id = %room.room_id, %error, "barge-in observation failed");
-        }
         room.state = MicCaptureState::Receiving as i32;
         room.last_rms = rms;
         room.frames_captured = room.frames_captured.saturating_add(1);
@@ -1085,7 +1152,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             zero_streak = 0;
             *had_signal = true;
         }
-        let speaking = service.speaking(&zone).unwrap_or(true);
+        let playback = service
+            .playback_frame(&zone)
+            .map_err(|error| unavailable("inspect local playback", error))?;
+        let speaking = playback.is_some();
         let follow_up_window_open = follow_up_until.is_some_and(|expires| Instant::now() < expires);
         let follow_up_segment_active =
             matches!(&non_wake, Some(segment) if segment.recording.kind == UtteranceKind::FollowUp);
@@ -1115,12 +1185,18 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let mut engines = models
                 .lock()
                 .map_err(|error| unavailable("lock room models for inference", error))?;
+            let echo = playback
+                .as_ref()
+                .and_then(|p| p.reference.as_ref())
+                .is_some_and(|reference| reference.matches(&frame));
             Ok::<_, AudioError>((
                 engines.0.speech_probability(&frame)?,
                 engines.1.wake_score(&frame)?,
+                playback,
+                echo,
             ))
         });
-        let (speech, score) = tokio::select! {
+        let (speech, score, playback, echo) = tokio::select! {
             biased;
             _ = gate.closed(epoch) => {
                 drop((current, standby, non_wake));
@@ -1131,6 +1207,33 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         .map_err(|error| unavailable("join room inference worker", error))??;
         let now = Instant::now();
+        let wake =
+            current.is_none() && !echo && score >= *wake_threshold && guard.allow_wake(now, score);
+        let monitored = playback.as_ref().filter(|p| p.reference.is_some());
+        let mut stopped = false;
+        if let Some(view) = monitored {
+            let evidence = Evidence {
+                wake,
+                speech,
+                floor: noise.floor(),
+                echo,
+            };
+            match service.observe_playback(&room.room_id, epoch, &frame, Some((view, evidence))) {
+                Ok(count) => stopped = count != 0,
+                Err(error) => {
+                    tracing::warn!(room_id = %room.room_id, %error, "barge-in observation failed")
+                }
+            }
+        }
+        interrupted.track(monitored.map(|view| &view.identity), stopped, now);
+        if current.is_some() {
+            interrupted.clear();
+        } else if monitored.is_some() && !wake {
+            let clean_speech = !echo
+                && (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech)
+                && rms >= noise.floor() * 1.2;
+            interrupted.remember(&frame, clean_speech);
+        }
         let quiet = !capture_busy.load(Ordering::Acquire)
             && non_wake.is_none()
             && speech < PREROLL_VAD_THRESHOLD
@@ -1247,10 +1350,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             continue;
         }
 
-        if speech < 0.2 {
+        if !speaking && speech < 0.2 {
             noise.observe(rms);
         }
-        if score >= *wake_threshold && guard.allow_wake(now, score) {
+        if wake {
             service.record_wake(&room.room_id, WakeEvent::Detected);
             let floor = noise.floor();
             // Endpoint evidence always comes from the original 15-frame window.
@@ -1268,11 +1371,14 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 floor,
                 preroll_voiced_frames >= PREROLL_MIN_VOICED_FRAMES,
             );
+            let mut recording = Recording::new(UtteranceKind::Command, score);
+            let interruption_frames = interrupted.prepend(&mut recording, preroll.len() - start);
             tracing::info!(
                 room_id = %room.room_id,
                 score,
                 threshold = *wake_threshold,
                 rms,
+                interruption_frames,
                 floor,
                 level_threshold = endpoint.level_threshold(),
                 preroll_frames = preroll.len() - start,
@@ -1282,9 +1388,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             );
             non_wake = None;
             follow_up_until = None;
-            let mut recording = Recording::new(UtteranceKind::Command, score);
             previous_quiet = false;
-            recording.onset_samples = (boundary - start) * FRAME_SAMPLES;
+            recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
             for (prior, _) in preroll.drain(..).skip(start) {
                 recording.samples.extend_from_slice(&prior);
             }
@@ -1461,6 +1566,36 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
 #[cfg(test)]
 mod onset_tests {
     use super::*;
+
+    #[test]
+    fn interruption_audio_is_bounded_and_expires_on_no_stop_echo_age_or_replacement() {
+        let now = Instant::now();
+        let first = Arc::new(());
+        let other = Arc::new(());
+        for (mode, expected) in [(0, 8), (1, 0), (2, 0), (3, 0), (4, 0), (5, 1)] {
+            let mut held = InterruptedSpeech::default();
+            let mut recording = Recording::new(UtteranceKind::Command, 0.8);
+            held.track(Some(&first), false, now);
+            for _ in 0..30 {
+                held.remember(&[0.008; FRAME_SAMPLES], true);
+            }
+            assert_eq!(held.frames.len(), 8);
+            held.track(Some(&first), mode != 1, now);
+            match mode {
+                1 => held.track(None, false, now),
+                2 => held.remember(&[0.9; FRAME_SAMPLES], false),
+                3 => held.track(None, false, now + InterruptedSpeech::LIFETIME),
+                4 => held.track(Some(&other), true, now),
+                _ => held.track(None, false, now + Duration::from_millis(40)),
+            }
+            assert_eq!(
+                held.prepend(&mut recording, if mode == 5 { 14 } else { 0 }),
+                expected
+            );
+            assert_eq!(recording.samples.len(), expected * FRAME_SAMPLES);
+            assert_eq!(held.prepend(&mut recording, 0), 0);
+        }
+    }
 
     #[test]
     fn command_diagnostics_include_the_onset_and_never_change_the_sample_payload() {

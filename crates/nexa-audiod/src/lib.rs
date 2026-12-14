@@ -6,6 +6,7 @@ pub mod barge_in;
 pub mod capture_seal;
 pub mod capture_store;
 pub mod dsp;
+mod echo;
 pub mod endpoint;
 pub mod grpc;
 pub mod hw;

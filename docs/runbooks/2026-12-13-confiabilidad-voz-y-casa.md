@@ -139,6 +139,46 @@ perdieron. Para medirlo hace falta una serie conocida de intentos por sala. No
 guardar grabaciones, transcripciones, credenciales ni identificadores personales
 en reportes de diagnóstico.
 
+### Interrumpir la respuesta desde la misma sala
+
+**Estado** `accepted` · 2026-12-14 · Nexa v2 en la rama de confiabilidad.
+El pedido es poder hablar mientras Nexa responde, incluso antes de que
+termine la frase. La detección anterior solo interrumpía por energía
+sostenida. Una activación acústica podía llegar durante una locución, perder
+el inicio del pedido y dejar que la locución siguiera.
+
+Con `audio.barge_in_enabled`, se corta una sola reproducción de la sala
+que está capturando si se acepta una activación acústica o se reconoce voz
+local sostenida. Se mantiene también la vía original por energía. La vía de
+voz requiere tres de cuatro tramas de 80 ms con probabilidad de voz de al
+menos 0,75 y RMS de al menos 0,0024 y el doble del piso local. Si hay
+coincidencia con la salida reciente de esa reproducción se descarta la
+evidencia de interrupción. La comparación usa una referencia en memoria
+de hasta 640 ms, sin archivos. No se modifican el umbral de activación, los
+modelos, los permisos ni la selección de la sala.
+
+Solo si el corte se produjo, el próximo pedido con activación acústica
+puede recuperar hasta 640 ms de voz inicial de esa interrupción, dentro
+del límite de 1,2 s previo a la detección. La oportunidad vence a los
+960 ms, al cambiar de reproducción o al cerrar la captura. Esas muestras
+quedan fuera del cálculo de prioridad y del audio de ambiente y seguimiento.
+Cortar una frase por sí solo no autoriza a ejecutar otra orden. Si la orden
+anterior ya fue enviada, se conserva su recibo. No se la repite ni se la
+deshace.
+
+En el registro de audiod, revisar `barge-in triggered`, motivo `wake`,
+`voice` o `energy`, y `playback cancelled` con motivo `barge_in`.
+En `wake word detected`, `interruption_frames` cuenta el inicio recuperado.
+El tiempo `ttfa_ms` se calcula al completar la primera escritura, ahora en
+paquetes de hasta 40 ms. No mide cuándo se oye el sonido en la sala.
+
+Se descartó bajar el umbral general de energía porque también haría más
+probables los cortes por eco. La comparación no identifica personas y puede
+fallar con reverberación o voces que se superponen. Cubren el contrato los
+tests de `barge_in`, `echo`, `grpc` y `room_pipeline` de nexa-audiod.
+Validar en una sala interrumpiendo una respuesta con una consulta de
+estado, sin ejecutar acciones físicas.
+
 ### Recuperación entre salas
 
 **Estado** `accepted` · 2026-12-14 · decisión del responsable de KZA para

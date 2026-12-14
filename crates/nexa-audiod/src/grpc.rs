@@ -21,11 +21,12 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::barge_in::BargeIn;
+use crate::barge_in::{BargeIn, Evidence};
 use crate::capture_seal::{
     CaptureError, CapturePhase, SharedCapture, change_capture, running_epoch,
 };
 use crate::dsp::{frame_duration, frame_rms};
+use crate::echo::EchoReference;
 use crate::ma1260::{Command, CommandFrame, LAST_ZONE, percent_to_step, step_to_percent};
 use crate::output_watchdog::{OutputMonitor, OutputWatchdog};
 use crate::traits::{
@@ -92,7 +93,16 @@ enum StopReason {
     BargeIn,
 }
 
+/// Captured before inference. The opaque identity cannot be reused by the
+/// next stream, even if a client reuses the zone, token or public playback ID.
+#[derive(Clone, Default)]
+pub(crate) struct PlaybackFrame {
+    pub identity: Arc<()>,
+    pub reference: Option<EchoReference>,
+}
+
 struct ActivePlayback {
+    frame: PlaybackFrame,
     log_id: String,
     token: String,
     stop: watch::Sender<Option<StopReason>>,
@@ -600,6 +610,23 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         epoch: u64,
         frame: &[f32],
     ) -> Result<usize, Status> {
+        self.observe_playback(room_id, epoch, frame, None)
+    }
+
+    pub(crate) fn playback_frame(&self, zone_id: &str) -> Result<Option<PlaybackFrame>, Status> {
+        Ok(lock(&self.playbacks)?
+            .get(zone_id)
+            .filter(|playback| playback.speaking && playback.stop.borrow().is_none())
+            .map(|playback| playback.frame.clone()))
+    }
+
+    pub(crate) fn observe_playback(
+        &self,
+        room_id: &str,
+        epoch: u64,
+        frame: &[f32],
+        observed: Option<(&PlaybackFrame, Evidence)>,
+    ) -> Result<usize, Status> {
         if !self.barge_in_enabled {
             return Ok(0);
         }
@@ -618,6 +645,8 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                 .get(zone_id)
                 .is_some_and(|zone| zone.room_id == room_id)
                 || playback.stop.borrow().is_some()
+                || observed
+                    .is_some_and(|(view, _)| !Arc::ptr_eq(&view.identity, &playback.frame.identity))
             {
                 continue;
             }
@@ -625,11 +654,15 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                 playback.capture_epoch = Some(epoch);
                 playback.detector = BargeIn::default();
             }
-            if playback.detector.observe(playback.speaking, rms, duration)
+            let evidence = observed.map(|(_, e)| e).unwrap_or_default();
+            if let Some(reason) =
+                playback
+                    .detector
+                    .interrupt(playback.speaking, rms, duration, evidence)
                 && playback.stop(StopReason::BargeIn)
             {
                 interrupted += 1;
-                tracing::info!(%zone_id, playback_id = %playback.log_id, "barge-in triggered");
+                tracing::info!(%zone_id, playback_id = %playback.log_id, reason, "barge-in triggered");
             }
         }
         Ok(interrupted)
@@ -665,6 +698,10 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                 token: token.to_owned(),
                 stop,
                 speaking: false,
+                frame: PlaybackFrame {
+                    identity: Arc::new(()),
+                    reference: self.barge_in_enabled.then(EchoReference::default),
+                },
                 capture_epoch: None,
                 detector: BargeIn::default(),
             },
@@ -744,12 +781,17 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                     "playback PCM contains non-finite samples",
                 ));
             }
-            if !pcm.is_empty() {
+            // A TTS chunk can be several seconds long. Advance the echo
+            // reference with the actual writes, at most 40 ms ahead of ALSA.
+            for packet in pcm.chunks(PLAYBACK_SAMPLE_RATE as usize / 25) {
                 if let Some(playback) = lock(&self.playbacks)?.get_mut(&spec.zone_id) {
                     playback.speaking = true;
+                    if let Some(reference) = playback.frame.reference.as_mut() {
+                        reference.push(packet);
+                    }
                 }
                 session
-                    .write(&pcm)
+                    .write(packet)
                     .await
                     .map_err(|error| trace.adapter_error("write", error))?;
                 trace.first_audio.get_or_insert_with(Instant::now);
@@ -1143,6 +1185,73 @@ mod tests {
     use crate::capture_seal::{CaptureControl, CaptureState};
     use crate::hw::{amp::Ma1260, simulation::Simulation};
     use nexa_config::Ma1260Connection;
+
+    #[test]
+    fn stale_voice_evidence_cannot_interrupt_reused_stream_ids_other_rooms_or_muted_epochs() {
+        for enabled in [true, false] {
+            let mut capture = CaptureControl::restore(CaptureState::default(), true).unwrap();
+            capture.acknowledge_resumed(0).unwrap();
+            let service = AudioService::new(
+                Arc::new(Mutex::new(capture)),
+                Ma1260::new(Ma1260Connection::Simulation),
+                Simulation,
+                [ZoneState {
+                    zone_id: "zone_living".into(),
+                    room_id: "living".into(),
+                    ma1260_zone: 1,
+                    ..Default::default()
+                }],
+            )
+            .unwrap()
+            .with_barge_in(enabled);
+            let start = || {
+                let (slot, _rx) = service
+                    .reserve_playback("zone_living", "reused", "reused")
+                    .unwrap();
+                service
+                    .playbacks
+                    .lock()
+                    .unwrap()
+                    .get_mut("zone_living")
+                    .unwrap()
+                    .speaking = true;
+                let frame = service.playback_frame("zone_living").unwrap().unwrap();
+                assert_eq!(frame.reference.is_some(), enabled);
+                (slot, frame)
+            };
+            let (old, stale) = start();
+            drop(old);
+            let (slot, current) = start();
+            let check = |room: &str, epoch, view: &PlaybackFrame, echo| {
+                service
+                    .observe_playback(
+                        room,
+                        epoch,
+                        &[0.003; crate::dsp::FRAME_SAMPLES],
+                        Some((
+                            view,
+                            Evidence {
+                                wake: true,
+                                echo,
+                                ..Default::default()
+                            },
+                        )),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(check("hall", 0, &current, false), 0);
+            assert_eq!(check("living", 9, &current, false), 0);
+            assert_eq!(check("living", 0, &stale, false), 0);
+            assert_eq!(check("living", 0, &current, true), 0);
+            assert!(service.speaking("zone_living").unwrap());
+            assert_eq!(check("living", 0, &current, false), usize::from(enabled));
+            assert_eq!(check("living", 0, &current, false), 0);
+            assert_eq!(
+                slot.retire().unwrap(),
+                enabled.then_some(StopReason::BargeIn)
+            );
+        }
+    }
 
     #[test]
     fn playback_log_ids_keep_safe_uuids_and_replace_tokens_and_untrusted_strings() {

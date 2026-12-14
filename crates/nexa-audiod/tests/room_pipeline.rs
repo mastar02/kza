@@ -1820,3 +1820,146 @@ async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_w
     .await
     .unwrap();
 }
+
+/// Exercise a real UDS stream and the room worker together. A quiet user
+/// should not have to outshout the speaker or repeat a clipped wake.
+#[tokio::test]
+async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_command_prefix() {
+    use hyper_util::rt::TokioIo;
+    use nexa_proto::v1::audio_service_client::AudioServiceClient;
+    use nexa_proto::v1::audio_service_server::AudioServiceServer;
+    use nexa_proto::v1::{PlayAudioChunk, ZoneState};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio_stream::wrappers::UnixListenerStream;
+    use tonic::transport::{Endpoint, Server};
+    use tower::service_fn;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for lead in [2, 3] {
+            let (capture, _) = services();
+            let service = Arc::new(
+                AudioService::new(
+                    capture,
+                    Ma1260::new(Ma1260Connection::Simulation),
+                    Simulation,
+                    [ZoneState {
+                        zone_id: "zone_living".into(),
+                        room_id: "living".into(),
+                        ma1260_zone: 1,
+                        ..Default::default()
+                    }],
+                )
+                .unwrap(),
+            );
+            let directory = tempfile::tempdir_in("/tmp").unwrap();
+            let path = directory.path().join("play.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let server = tokio::spawn(
+                Server::builder()
+                    .add_service(AudioServiceServer::from_arc(service.clone()))
+                    .serve_with_incoming(UnixListenerStream::new(listener)),
+            );
+            let channel = Endpoint::from_static("http://[::]:50051")
+                .connect_with_connector(service_fn(move |_| {
+                    let path = path.clone();
+                    async { UnixStream::connect(path).await.map(TokioIo::new) }
+                }))
+                .await
+                .unwrap();
+            let mut client = AudioServiceClient::new(channel);
+            let mut stream = service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
+                    include_ambient: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let (stop, shutdown) = watch::channel(false);
+            let (sender, receiver) = mpsc::channel(64);
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("living"),
+                    FrameSource(receiver),
+                    Detector,
+                    Detector,
+                    0.4,
+                )
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(Shadow)),
+                    shutdown,
+                ),
+            );
+            let response = tokio::spawn(async move {
+                client
+                    .play_audio_stream(tokio_stream::iter([PlayAudioChunk {
+                        playback_id: "a".into(),
+                        zone_id: "zone_living".into(),
+                        sample_rate: 24_000,
+                        pcm_f32le: 0.05_f32.to_le_bytes().repeat(96_000),
+                        barge_in_token: "play".into(),
+                        is_final: true,
+                        priority: 1,
+                    }]))
+                    .await
+                    .unwrap()
+                    .into_inner()
+            });
+            loop {
+                if service
+                    .get_zones(Request::new(Empty {}))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .zones[0]
+                    .speaking
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // The first frame is not speech. Two quiet frames need a wake.
+            // Three voiced frames should already stop TTS without a wake.
+            frames(&sender, 1, 0.001).await;
+            frames(&sender, lead, 0.017).await;
+            wait_for_frames(&service, (lead + 1) as u64).await;
+            if lead == 2 {
+                assert!(!response.is_finished());
+                frames(&sender, 1, 0.65).await;
+            }
+            let receipt = tokio::time::timeout(Duration::from_secs(1), response)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(receipt.interrupted_by_barge_in && !receipt.completed);
+            assert_quiet(&mut stream).await;
+            if lead == 3 {
+                frames(&sender, 1, 0.65).await;
+            }
+            frames(&sender, 5, 0.025).await;
+            frames(&sender, 11, 0.).await;
+            let u = stream.next().await.unwrap().unwrap();
+            assert_eq!(u.kind(), UtteranceKind::Command);
+            let start = lead * FRAME_SAMPLES * 4;
+            assert_eq!(
+                &u.pcm_f32le[..start],
+                &0.017_f32.to_le_bytes().repeat(lead * FRAME_SAMPLES)
+            );
+            assert_eq!(&u.pcm_f32le[start..start + 4], &0.65_f32.to_le_bytes());
+            let voice = u.pcm_f32le[start..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect::<Vec<_>>();
+            assert!((u.rms - nexa_audiod::dsp::frame_rms(&voice)).abs() < 1.0e-5);
+            assert_quiet(&mut stream).await;
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+            server.abort();
+        }
+    })
+    .await
+    .unwrap();
+}
