@@ -665,6 +665,8 @@ mod tests {
         let mut core =
             NexaConfig::from_toml_str(include_str!("../../../../config/nexa/nexa.toml"))?;
         core.paths.data_dir = dir.path().join("data");
+        core.paths.runtime_dir = dir.path().join("run");
+        core.paths.secrets_dir = dir.path().join("secrets");
         let utterance = AudioUtterance {
             room_id: "living".into(),
             utterance_id: "incoming".into(),
@@ -749,6 +751,8 @@ mod tests {
         let mut core =
             NexaConfig::from_toml_str(include_str!("../../../../config/nexa/nexa.toml"))?;
         core.paths.data_dir = dir.path().join("data");
+        core.paths.runtime_dir = dir.path().join("run");
+        core.paths.secrets_dir = dir.path().join("secrets");
         let config = LoadedBundle {
             core,
             rooms: RoomsConfig::load_file(concat!(
