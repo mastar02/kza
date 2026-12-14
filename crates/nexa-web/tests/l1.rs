@@ -848,6 +848,9 @@ async fn command_review_is_operator_only_and_never_projects_samples() {
     assert_eq!(paused["retained"], 0);
     assert!(!write(valid).await.status().is_success());
     for row in [state, enabled, paused] {
+        assert_eq!(row["skipped_unverified"].as_u64(), Some(0));
+        assert_eq!(row["skipped_boundary"].as_u64(), Some(0));
+        assert_eq!(row.as_object().unwrap().len(), 14);
         assert!(row.as_object().unwrap().keys().all(|k| matches!(
             k.as_str(),
             "enabled"
@@ -862,6 +865,8 @@ async fn command_review_is_operator_only_and_never_projects_samples() {
                 | "errors"
                 | "preferred_padding_ms"
                 | "persistence_failed"
+                | "skipped_unverified"
+                | "skipped_boundary"
         )));
     }
 }

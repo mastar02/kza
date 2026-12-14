@@ -304,12 +304,12 @@ fn capture_loop(
 ) -> Result<(), AudioError> {
     // The requested buffer time is only a hint. Use the negotiated capacity
     // and round outwards. Failure must disable review, never stop capture.
-    let buffer_ms = pcm
+    let margin_ms = pcm
         .hw_params_current()
         .and_then(|params| params.get_buffer_time())
         .ok()
         .and_then(capture_margin_ms);
-    if buffer_ms.is_none() {
+    if margin_ms.is_none() {
         tracing::warn!(%room_id, "capture buffer duration unknown; command review disabled for this stream");
     }
     let io = pcm.io_i16().map_err(alsa_error)?;
@@ -322,7 +322,7 @@ fn capture_loop(
 
     while !stop.load(Ordering::Acquire) {
         producer.set_source_bound(
-            buffer_ms.map_or(0, |ms| crate::runtime::unix_ms().saturating_sub(ms)),
+            margin_ms.map_or(0, |ms| crate::runtime::unix_ms().saturating_sub(ms)),
         );
         match io.readi(&mut interleaved) {
             Ok(frames) if frames > 0 => {
