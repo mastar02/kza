@@ -2205,12 +2205,21 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 ),
             );
             let response = tokio::spawn(async move {
+                // The fake mic encodes detections as constant levels. A constant
+                // output correlates perfectly with every level once two 40 ms
+                // packets have played. Use a distinct 400 Hz tone at 24 kHz.
+                let period: Vec<_> = (0..60)
+                    .flat_map(|i| {
+                        let phase = std::f32::consts::TAU * i as f32 / 60.0;
+                        (0.05 * phase.sin()).to_le_bytes()
+                    })
+                    .collect();
                 client
                     .play_audio_stream(tokio_stream::iter([PlayAudioChunk {
                         playback_id: "a".into(),
                         zone_id: "zone_living".into(),
                         sample_rate: 24_000,
-                        pcm_f32le: 0.05_f32.to_le_bytes().repeat(96_000),
+                        pcm_f32le: period.repeat(1_600),
                         barge_in_token: "play".into(),
                         is_final: true,
                         priority: 1,
