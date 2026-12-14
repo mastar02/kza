@@ -142,6 +142,24 @@ struct Connection {
 }
 
 impl Connection {
+    // Acknowledgement means the browser has removed this view. Reclaim the
+    // oldest such slot under pressure. Pending views still require retirement,
+    // and a reset is always sent even if every receipt was acknowledged.
+    fn remember(&mut self, receipt: Receipt) -> Option<()> {
+        if self.retired {
+            return None;
+        }
+        if self.receipts.len() >= MAX_RECEIPTS {
+            let Some(index) = self.receipts.iter().position(|row| row.acknowledged) else {
+                self.retired = true;
+                return None;
+            };
+            self.receipts.remove(index);
+        }
+        self.receipts.push(receipt);
+        Some(())
+    }
+
     fn bound(&self, lease: &Lease) -> bool {
         let actor = lease.actor();
         self.lease_id == actor.lease_id && self.epoch == actor.lease_epoch
@@ -282,11 +300,7 @@ impl Connections {
                 let result = json!({"event_id":receipt.event.to_string(),"observed_at":observed_at,
                     "expires_at":expires_at,"receipt":receipt.public(),"channel":channel.name(),
                     "rows":rows,"next_cursor":next_cursor});
-                if state.receipts.len() >= MAX_RECEIPTS {
-                    state.retired = true;
-                    return None;
-                }
-                state.receipts.push(receipt);
+                state.remember(receipt)?;
                 result
             };
             Some(json!({"connection_id":id.to_string(),"snapshot":snapshot,"channel":channel.name(),"next_cursor":next_cursor}))
@@ -665,10 +679,6 @@ fn live_event(registration: &Registration, event: LiveRuntimeEvent) -> Option<Va
     .unwrap_or_default();
     let receipt = Receipt::new(Channel::Conversations, false);
     registration.states.with(registration.id, |state| {
-        if state.retired || state.receipts.len() >= MAX_RECEIPTS {
-            state.retired = true;
-            return None;
-        }
         let now = auth::now();
         let expires_at = (now + PROJECTION_TTL_SECS).min(state.expires_at);
         if expires_at <= now {
@@ -676,7 +686,7 @@ fn live_event(registration: &Registration, event: LiveRuntimeEvent) -> Option<Va
         }
         let result = json!({"type":kind,"event_id":receipt.event.to_string(),
             "expires_at":expires_at,"payload":payload,"receipt":receipt.public(),"ts":ts});
-        state.receipts.push(receipt);
+        state.remember(receipt)?;
         Some(result)
     })
 }
@@ -691,13 +701,23 @@ async fn send(socket: &mut WebSocket, frame: Value) -> bool {
 }
 
 async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
-    let _ = timeout(
-        SEND_DEADLINE,
-        socket.send(Message::Close(Some(CloseFrame {
-            code,
-            reason: reason.into(),
-        }))),
-    )
+    // An unread acknowledgement in the receive buffer can reset the TCP
+    // connection on drop, losing the final retire/reset frames. Complete the
+    // close handshake within the same budget and never process more commands.
+    let _ = timeout(SEND_DEADLINE, async {
+        socket
+            .send(Message::Close(Some(CloseFrame {
+                code,
+                reason: reason.into(),
+            })))
+            .await?;
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+        Ok::<(), axum::Error>(())
+    })
     .await;
 }
 

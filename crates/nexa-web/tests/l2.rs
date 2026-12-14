@@ -694,6 +694,112 @@ async fn close_policy(socket: &mut Socket, reason: &str) {
 }
 
 #[tokio::test]
+async fn a_long_lived_panel_reclaims_acked_rows_but_still_retires_outstanding_views() {
+    let fixture = TestMode::new().await.unwrap();
+    let app = fixture
+        .app(Origin::parse(ORIGIN).unwrap(), false, None)
+        .unwrap();
+    let (addr, server) = serve(app.clone()).await;
+    let mut live = connect(addr, "/ws/live", OPERATOR_TOKEN).await.unwrap();
+    let connection = v3(&mut live).await;
+    let mut outstanding = Vec::new();
+    for i in 0..140 {
+        let rest = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/api/conversations?limit=1")
+                    .header("authorization", format!("Bearer {OPERATOR_TOKEN}"))
+                    .header("x-kza-live-connection", &connection)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rest.status(), StatusCode::OK, "REST read {i}");
+        let snapshot = document(rest).await["snapshot"].clone();
+        fixture.emit(LiveRuntimeEvent {
+            kind: LiveEventKind::Turn as i32,
+            payload_json: json!({"admitted":true}).to_string(),
+            ..Default::default()
+        });
+        let event = next_json(&mut live).await;
+        assert_eq!(event["type"], "turn", "live read {i}");
+        if i == 0 {
+            outstanding.push(snapshot["event_id"].clone());
+            outstanding.push(event["event_id"].clone());
+        } else {
+            send(
+                &mut live,
+                json!({"type":"live_ack", "receipts":[snapshot["receipt"], event["receipt"]]}),
+            )
+            .await;
+        }
+    }
+    fixture.emit(LiveRuntimeEvent {
+        kind: LiveEventKind::ErasureFence as i32,
+        payload_json: "{}".into(),
+        ..Default::default()
+    });
+    let mut retired = Vec::new();
+    loop {
+        let frame = next_json(&mut live).await;
+        if frame["type"] == "live_reset" {
+            break;
+        }
+        assert!(matches!(
+            frame["type"].as_str(),
+            Some("rest_retire" | "retire")
+        ));
+        retired.extend(
+            frame["payload"]["event_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+    }
+    assert!(retired.len() <= 128);
+    for id in outstanding {
+        assert!(retired.contains(&id));
+    }
+    close_policy(&mut live, "erasure_fence").await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_panel_that_never_acknowledges_still_retires_at_the_original_limit() {
+    let fixture = TestMode::new().await.unwrap();
+    let app = fixture
+        .app(Origin::parse(ORIGIN).unwrap(), false, None)
+        .unwrap();
+    let (addr, server) = serve(app).await;
+    let mut live = connect(addr, "/ws/live", OPERATOR_TOKEN).await.unwrap();
+    v3(&mut live).await;
+    for i in 0..=128 {
+        fixture.emit(LiveRuntimeEvent {
+            kind: LiveEventKind::Turn as i32,
+            payload_json: "{}".into(),
+            ..Default::default()
+        });
+        if i < 128 {
+            assert_eq!(next_json(&mut live).await["type"], "turn");
+        }
+    }
+    let mut retired = 0;
+    loop {
+        let frame = next_json(&mut live).await;
+        if frame["type"] == "live_reset" {
+            break;
+        }
+        assert_eq!(frame["type"], "retire");
+        retired += frame["payload"]["receipts"].as_array().unwrap().len();
+    }
+    assert_eq!(retired, 128);
+    close_policy(&mut live, "lease_retired").await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn websocket_v3_receipts_erasure_and_logout() {
     let fixture = TestMode::new().await.unwrap();
     let app = fixture
