@@ -183,6 +183,9 @@ impl MlService for Ml {
         }
         let text = String::from_utf8(bytes)
             .map_err(|_| Status::invalid_argument("fixture text not UTF-8"))?;
+        if text == "__stall_transcription__" {
+            return std::future::pending().await;
+        }
         Ok(Response::new(TranscribeResponse {
             text,
             avg_logprob: -0.1,
@@ -652,6 +655,19 @@ impl Harness {
         wake_score: f32,
         shadow: &str,
     ) -> Result {
+        self.capture_from("living", id, text, kind, wake_score, shadow)
+            .await
+    }
+
+    pub async fn capture_from(
+        &self,
+        room: &str,
+        id: &str,
+        text: &str,
+        kind: UtteranceKind,
+        wake_score: f32,
+        shadow: &str,
+    ) -> Result {
         let mut pcm = text.as_bytes().to_vec();
         while !pcm.len().is_multiple_of(4) {
             pcm.push(0);
@@ -659,7 +675,7 @@ impl Harness {
         self.capture
             .send(Ok(AudioUtterance {
                 utterance_id: id.into(),
-                room_id: "living".into(),
+                room_id: room.into(),
                 kind: kind.into(),
                 sample_rate: 16000,
                 pcm_f32le: pcm,

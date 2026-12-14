@@ -1146,6 +1146,66 @@ async fn state_questions_use_fresh_authorized_observations_without_llm_or_servic
 }
 
 #[tokio::test]
+async fn stalled_speech_does_not_starve_another_room_or_run_a_backlog_after_recovery() -> Result {
+    let mut h = Harness::start(|_| {}, false).await?;
+    h.utterance("stalled", "__stall_transcription__", Kind::Command)
+        .await?;
+    assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    h.utterance("queued", "__stall_transcription__", Kind::Command)
+        .await?;
+    for i in 0..20 {
+        h.utterance(&format!("noise-{i}"), "Nexa, qué hora es", Kind::Command)
+            .await?;
+    }
+    h.capture_from(
+        "hall",
+        "unaffected",
+        "Nexa, qué hora es",
+        Kind::Command,
+        0.99,
+        "",
+    )
+    .await?;
+    assert!(receive(&mut h.spoken).await?.contains("Son las"));
+    assert!(
+        h.playback()
+            .await?
+            .iter()
+            .all(|chunk| chunk.zone_id == "zone_hall")
+    );
+    let health = h.client.get_health(v1::Empty {}).await?.into_inner();
+    assert!(
+        health.detail.contains("queue_full=20;"),
+        "{}",
+        health.detail
+    );
+
+    tokio::time::timeout(Duration::from_secs(13), async {
+        loop {
+            let health = h.client.get_health(v1::Empty {}).await?.into_inner();
+            if health.detail.contains("voice_failed=2;") {
+                return Ok::<_, tonic::Status>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    assert!(h.spoken.try_recv().is_err());
+    h.utterance("recovered", "Nexa, qué hora es", Kind::Command)
+        .await?;
+    assert!(receive(&mut h.spoken).await?.contains("Son las"));
+    assert!(
+        h.playback()
+            .await?
+            .iter()
+            .all(|chunk| chunk.zone_id == "zone_living")
+    );
+    let health = h.client.get_health(v1::Empty {}).await?.into_inner();
+    assert!(health.detail.contains("voice_admitted=2;"));
+    h.stop().await
+}
+
+#[tokio::test]
 async fn stalled_resubscription_degrades_health_then_recovers_without_replaying_audio() -> Result {
     let mut h = Harness::start(|_| {}, false).await?;
     h.utterance("before-cut", "Nexa, qué hora es", Kind::Command)
