@@ -18,6 +18,7 @@
   let feedback = $state('')
   let activeEntity = $state<string | null>(null)
   let receipts = $state<Record<string, ActionReceipt>>({})
+  const receiptTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const canReadMics = $derived(session.can('home:read', 'diagnostics:read'))
   const catalog = new Resource(ownerSession, async signal =>
     catalogFrom(await session.request('/api/home/catalog', { permissions: ['home:read'], signal })))
@@ -67,6 +68,8 @@
   })
 
   function clear() {
+    for (const timer of receiptTimers.values()) clearTimeout(timer)
+    receiptTimers.clear()
     receipts = {}
     feedback = ''
     activeEntity = null
@@ -113,6 +116,27 @@
     return badges
   }
 
+  // Reconcile by ID only. Never repeat the POST, including after a lost response.
+  function showReceipt(receipt: ActionReceipt, attempt = 0) {
+    const id = receipt.entity_id
+    clearTimeout(receiptTimers.get(id))
+    receiptTimers.delete(id)
+    receipts[id] = receipt
+    if (!waiting(receipt) || attempt >= 3) return
+    receiptTimers.set(id, setTimeout(async () => {
+      receiptTimers.delete(id)
+      if (!owned || !session.can('home:read') || receipts[id]?.request_id !== receipt.request_id) return
+      try {
+        const next = await readReceipt(session, receipt)
+        if (!owned || !session.can('home:read') || receipts[id]?.request_id !== receipt.request_id || !waiting(receipts[id])) return
+        showReceipt(next, attempt + 1)
+        if (!waiting(next)) void catalog.load(true)
+      } catch (error) {
+        if (owned && session.can('home:read')) feedback = messageFor(error)
+      }
+    }, 750 * 2 ** attempt))
+  }
+
   async function run(entity: Entity, operation: Operation, raw?: string) {
     if (!catalog.data || activeEntity || waiting(receipts[entity.id])) return
     const cmd = commandFor(entity, operation, raw)
@@ -122,7 +146,7 @@
     try {
       const result = await submitAction(session, catalog.data, entity, cmd)
       if (owned && session.can('home:read')) {
-        receipts[entity.id] = result
+        showReceipt(result)
         await catalog.load(true)
       }
     } catch (error) {
@@ -138,7 +162,8 @@
     try {
       const next = await readReceipt(session, receipt)
       if (owned && session.can('home:read')) {
-        receipts[receipt.entity_id] = next
+        if (receipts[receipt.entity_id]?.request_id !== receipt.request_id || !waiting(receipts[receipt.entity_id])) return
+        showReceipt(next)
         await catalog.load(true)
       }
     } catch (error) {
@@ -192,6 +217,12 @@
         {/each}
         {#if receipt}
           <p role="status">{receiptLabel(receipt)}</p>
+          {#if receipt.effects?.length && (receipt.status === 'partial' || entity.domain === 'scene' || receipt.effects.length > 1)}
+            <details>
+              <summary>Resultado por dispositivo</summary>
+              <ul>{#each receipt.effects as effect}<li>{effect}</li>{/each}</ul>
+            </details>
+          {/if}
           {#if waiting(receipt)}
             <button disabled={activeEntity !== null} onclick={() => reconcile(receipt)}>Consultar recibo</button>
           {/if}

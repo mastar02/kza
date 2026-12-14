@@ -62,3 +62,16 @@ test('Las rutas retiradas y la documentación OpenAPI devuelven 404', async ({ p
     await expectStatus(page, path, 404)
   }
 })
+
+test('Operación puede revisar en diagnóstico una orden enviada desde Casa', async ({ page }) => {
+  await login(page, 'OPERATOR')
+  await page.getByRole('button', { name: 'Encender' }).click()
+  await expect(page.getByText('Confirmado por Home Assistant')).toBeVisible()
+  await page.goto('/obs')
+  await page.getByRole('button', { name: 'Diagnóstico' }).click()
+  await page.getByRole('button', { name: 'Acciones recientes' }).click()
+  const last = page.getByRole('article').filter({ hasText: 'light.fixture' }).first()
+  await expect(last).toContainText('Encender')
+  await expect(last).toContainText('Confirmado por Home Assistant')
+  await expect(last).toContainText('Hora local')
+})

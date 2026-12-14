@@ -6,8 +6,8 @@
 )]
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
-    sync::Mutex,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
 };
 
 use nexa_ha::{
@@ -30,25 +30,21 @@ use crate::{Brain, HomeDependencies, unsigned};
 #[derive(Debug)]
 pub(crate) struct Home {
     pub(crate) deps: Option<HomeDependencies>,
-    receipts: Mutex<VecDeque<HomeActionReceipt>>,
 }
 
 impl Home {
     pub(crate) fn new(deps: Option<HomeDependencies>) -> Self {
-        Self {
-            deps,
-            receipts: Mutex::default(),
-        }
+        Self { deps }
     }
 
     pub(crate) fn history(&self, limit: usize) -> Vec<HomeActionReceipt> {
-        self.receipts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let Some(deps) = &self.deps else {
+            return Vec::new();
+        };
+        deps.control
+            .recent(limit.min(128))
             .iter()
-            .rev()
-            .take(limit)
-            .cloned()
+            .map(|r| receipt(r))
             .collect()
     }
 }
@@ -154,22 +150,40 @@ pub(crate) fn action_reply(result: &Result<HomeActionReceipt, Status>) -> String
     .into()
 }
 
-fn receipt(value: &nexa_ha::ActionReceipt, completed: u64) -> HomeActionReceipt {
-    let (status, detail) = match value.status {
+fn status_fields(status: ActionStatus) -> (&'static str, String) {
+    match status {
+        ActionStatus::InProgress => ("in_progress", String::new()),
         ActionStatus::NotSent(reason) => ("not_sent", format!("{reason:?}")),
         ActionStatus::Accepted => ("accepted", String::new()),
         ActionStatus::Confirmed => ("confirmed", String::new()),
         ActionStatus::Rejected(code) => ("rejected", code.to_string()),
         ActionStatus::Uncertain => ("uncertain", String::new()),
         ActionStatus::Partial => ("partial", String::new()),
-    };
+    }
+}
+
+fn receipt(value: &nexa_ha::ActionReceipt) -> HomeActionReceipt {
+    let (status, detail) = status_fields(value.status);
     HomeActionReceipt {
         request_id: value.request_id.clone(),
         entity_id: value.entity_id.clone(),
         operation: value.operation.into(),
         status: status.into(),
         detail,
-        completed_at_unix_ms: completed,
+        completed_at_unix_ms: value.completed_at_unix_ms,
+        effects: value
+            .effects
+            .iter()
+            .map(|effect| {
+                let (status, detail) = status_fields(effect.status);
+                nexa_proto::v1::HomeEffectReceipt {
+                    entity_id: effect.entity_id.clone(),
+                    operation: effect.operation.into(),
+                    status: status.into(),
+                    detail,
+                }
+            })
+            .collect(),
     }
 }
 
@@ -185,9 +199,12 @@ impl Brain {
             .deps
             .as_ref()
             .ok_or_else(|| Status::unavailable("Home Assistant unavailable"))?;
+        let clock = Arc::clone(&self.clock);
         let received = deps
             .control
-            .execute(ActionRequest { request_id, action })
+            .execute_with_clock(ActionRequest { request_id, action }, move || {
+                unsigned(clock.now())
+            })
             .await
             .map_err(|error| match error {
                 nexa_ha::ControlError::InvalidRequestId => {
@@ -200,23 +217,7 @@ impl Brain {
                     Status::unavailable("action outcome unavailable")
                 }
             })?;
-        let mut history = self
-            .home
-            .receipts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = history
-            .iter()
-            .find(|entry| entry.request_id == received.request_id)
-        {
-            return Ok(existing.clone());
-        }
-        let result = receipt(&received, self.now());
-        if history.len() == 128 {
-            history.pop_front();
-        }
-        history.push_back(result.clone());
-        Ok(result)
+        Ok(receipt(&received))
     }
 
     pub(crate) fn allow_home(&self, action: &EffectIntent) -> Result<(), Status> {
@@ -231,20 +232,12 @@ impl Brain {
     }
 
     pub(crate) fn home_receipt(&self, id: &str) -> Option<HomeActionReceipt> {
-        if let Some(value) = self
-            .home
-            .history(128)
-            .into_iter()
-            .find(|entry| entry.request_id == id)
-        {
-            return Some(value);
-        }
         self.home
             .deps
             .as_ref()?
             .control
-            .get_receipt(id)
-            .map(|value| receipt(&value, 0))
+            .lookup(id)
+            .map(|value| receipt(&value))
     }
 
     pub(crate) fn catalog(&self) -> HomeCatalogSnapshot {

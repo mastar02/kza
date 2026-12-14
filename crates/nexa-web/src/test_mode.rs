@@ -461,6 +461,7 @@ impl Brain for Fixtures {
             status: status.into(),
             detail: String::new(),
             completed_at_unix_ms: now_unix_ms(),
+            effects: Vec::new(),
         };
         receipts.insert(request.request_id.clone(), (request, receipt.clone()));
         Ok(receipt)
@@ -605,8 +606,17 @@ impl Brain for Fixtures {
         })
     }
 
-    async fn list_ha_actions(&self, _: ListHaActionsRequest) -> Result<HaActionsSnapshot, Status> {
-        Ok(HaActionsSnapshot::default())
+    async fn list_ha_actions(
+        &self,
+        request: ListHaActionsRequest,
+    ) -> Result<HaActionsSnapshot, Status> {
+        let mut receipts: Vec<_> = locked(&self.receipts)?
+            .values()
+            .map(|(_, receipt)| receipt.clone())
+            .collect();
+        receipts.sort_by_key(|r| std::cmp::Reverse(r.completed_at_unix_ms));
+        receipts.truncate(request.limit as usize);
+        Ok(HaActionsSnapshot { receipts })
     }
 
     async fn get_llm_endpoints(&self, _: ActorContext) -> Result<LlmEndpointsSnapshot, Status> {

@@ -73,7 +73,7 @@ test('Casa envía la acción tipada y muestra su recibo', async ({ page }) => {
 
 test('HOME queda fuera de administración y evaluación', async ({ page }) => {
   await login(page, 'HOME')
-  for (const path of ['/api/admin/users', '/api/evaluation/grants']) await expectStatus(page, path, 403)
+  for (const path of ['/api/admin/users', '/api/evaluation/grants', '/api/ha/actions']) await expectStatus(page, path, 403)
 })
 
 test('Cerrar sesión purga Casa y retira la cookie de sesión', async ({ page }) => {
@@ -152,4 +152,52 @@ test('Operación distingue micrófono congelado, salida de voz fallida y silenci
   await expect(card('Sala')).toContainText('Sin audio reciente')
   await expect(card('Sala')).toContainText('Última reproducción correcta')
   await expect(card('Cocina')).toContainText('Silenciado')
+})
+
+test('Una respuesta perdida se recupera por el mismo recibo sin repetir la orden', async ({ page }) => {
+  let posts = 0
+  let reads = 0
+  let id = ''
+  await page.route('**/api/home/actions*', async route => {
+    const request = route.request()
+    if (request.method() === 'POST') {
+      posts++
+      id = request.postDataJSON().request_id
+      const response = await route.fetch()
+      expect(response.ok()).toBe(true)
+      await route.abort('failed')
+    } else {
+      reads++
+      expect(new URL(request.url()).searchParams.get('request_id')).toBe(id)
+      if (reads === 1) {
+        await route.fulfill({ json: { request_id: id, entity_id: 'light.fixture', status: 'in_progress' } })
+      } else await route.continue()
+    }
+  })
+  await login(page, 'HOME')
+  const card = page.getByRole('article').filter({ hasText: 'Fixture light' })
+  const on = card.getByRole('button', { name: 'Encender' })
+  await on.click()
+  await expect(card.getByRole('button', { name: 'Consultar recibo' })).toBeVisible()
+  await expect(on).toBeDisabled()
+  await expect(card.getByRole('status')).toHaveText('Confirmado por Home Assistant')
+  await expect(on).toBeEnabled()
+  expect([posts, reads]).toEqual([1, 2])
+})
+
+test('Una escena parcial permite revisar qué se verificó en cada dispositivo', async ({ page }) => {
+  await page.route('**/api/home/actions', async route => {
+    const request = route.request().postDataJSON()
+    await route.fulfill({ json: { ...request, status: 'partial', effects: [
+      { entity_id: 'light.sala', operation: 'turn_on', status: 'confirmed' },
+      { entity_id: 'light.mesa', operation: 'turn_off', status: 'not_sent', reason: 'Unavailable' },
+    ] } })
+  })
+  await login(page, 'HOME')
+  const scene = page.getByRole('article').filter({ hasText: 'Fixture scene' })
+  await scene.getByRole('button', { name: 'Activar escena' }).click()
+  await expect(scene.getByRole('status')).toContainText('Orden incompleta')
+  await scene.getByText('Resultado por dispositivo').click()
+  await expect(scene.getByText('light.sala · Encender · Confirmado por Home Assistant')).toBeVisible()
+  await expect(scene.getByText('light.mesa · Apagar · El dispositivo no está disponible.')).toBeVisible()
 })

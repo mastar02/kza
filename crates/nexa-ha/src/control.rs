@@ -58,6 +58,8 @@ pub enum NotSentReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionStatus {
+    /// Read-only lookup of an already admitted request. Never returned by execute().
+    InProgress,
     NotSent(NotSentReason),
     /// HA accepted the service call. The device's physical effect is unverified.
     Accepted,
@@ -84,6 +86,7 @@ pub struct ActionReceipt {
     pub operation: &'static str,
     pub status: ActionStatus,
     pub effects: Vec<EffectReceipt>,
+    pub completed_at_unix_ms: u64,
 }
 
 /// The mutation entry point for trusted callers with established control authority.
@@ -215,6 +218,22 @@ impl ControlService {
         &self,
         request: ActionRequest,
     ) -> Result<Arc<ActionReceipt>, ControlError> {
+        self.execute_with_clock(request, || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| d.as_millis().try_into().ok())
+                .unwrap_or(0)
+        })
+        .await
+    }
+
+    /// Stamp completion in the worker, even if its original caller was interrupted.
+    pub async fn execute_with_clock(
+        &self,
+        request: ActionRequest,
+        now: impl Fn() -> u64 + Send + 'static,
+    ) -> Result<Arc<ActionReceipt>, ControlError> {
         if !valid_request_id(&request.request_id) {
             return Err(ControlError::InvalidRequestId);
         }
@@ -239,6 +258,7 @@ impl ControlService {
                             &request,
                             ActionStatus::NotSent(NotSentReason::AccessDenied),
                             Vec::new(),
+                            now(),
                         ))));
                         None
                     }
@@ -252,6 +272,7 @@ impl ControlService {
                             &request,
                             status,
                             Vec::new(),
+                            now(),
                         ))));
                         None
                     }
@@ -281,7 +302,12 @@ impl ControlService {
                     .ledger
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                sender.send_replace(Some(Arc::new(make_receipt(&request, status, effects))));
+                sender.send_replace(Some(Arc::new(make_receipt(
+                    &request,
+                    status,
+                    effects,
+                    now(),
+                ))));
                 ledger.release_lanes(reservation.completion);
                 ledger.record_completion(request.request_id);
             });
@@ -295,6 +321,47 @@ impl ControlService {
                 .await
                 .map_err(|_| ControlError::ExecutionInterrupted)?;
         }
+    }
+
+    /// Read progress without re-submitting a command or exposing its parameter values.
+    pub fn lookup(&self, id: &str) -> Option<Arc<ActionReceipt>> {
+        let ledger = self
+            .inner
+            .ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let stored = ledger.requests.get(id)?;
+        let received = stored.receipt.borrow().clone();
+        Some(received.unwrap_or_else(|| {
+            Arc::new(ActionReceipt {
+                request_id: id.into(),
+                entity_id: stored.body.entity_id.clone(),
+                operation: stored.body.operation.name(),
+                status: if stored.receipt.has_changed().is_err() {
+                    ActionStatus::Uncertain
+                } else {
+                    ActionStatus::InProgress
+                },
+                effects: Vec::new(),
+                completed_at_unix_ms: 0,
+            })
+        }))
+    }
+
+    /// The completed FIFO is authoritative even when the API or voice task disconnected.
+    pub fn recent(&self, limit: usize) -> Vec<Arc<ActionReceipt>> {
+        let ledger = self
+            .inner
+            .ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ledger
+            .completed
+            .iter()
+            .rev()
+            .take(limit)
+            .filter_map(|id| ledger.requests.get(id)?.receipt.borrow().clone())
+            .collect()
     }
 
     /// Retrieve a completed receipt for a caller whose authority has already been checked.
@@ -508,6 +575,7 @@ fn make_receipt(
     request: &ActionRequest,
     status: ActionStatus,
     effects: Vec<EffectReceipt>,
+    completed_at_unix_ms: u64,
 ) -> ActionReceipt {
     ActionReceipt {
         request_id: request.request_id.clone(),
@@ -515,6 +583,7 @@ fn make_receipt(
         operation: request.action.operation.name(),
         status,
         effects,
+        completed_at_unix_ms,
     }
 }
 

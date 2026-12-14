@@ -462,10 +462,14 @@ async fn receipts_survive_cancellation_and_fifo_is_per_entity() {
         }
         let (arrived, release) = origin.hold_next("/api/services/light/turn_on");
         let request = req("idempotent", "light.same", Operation::TurnOn);
-        let mut first = Box::pin(service.execute(request.clone()));
+        let mut first = Box::pin(service.execute_with_clock(request.clone(), || 1_800_000_000_123));
         assert!(poll!(&mut first).is_pending());
         arrived.await.expect("first POST");
         drop(first);
+        let pending = service.lookup("idempotent").expect("pending");
+        assert_eq!(pending.status, ActionStatus::InProgress);
+        assert_eq!(pending.completed_at_unix_ms, 0);
+        assert!(service.recent(128).is_empty());
         let conflict = service
             .execute(req("idempotent", "light.same", Operation::TurnOff))
             .await
@@ -526,6 +530,11 @@ async fn receipts_survive_cancellation_and_fifo_is_per_entity() {
             ActionStatus::Accepted
         );
         assert_eq!(original.status, ActionStatus::Accepted);
+        assert_eq!(original.completed_at_unix_ms, 1_800_000_000_123);
+        let recent = service.recent(2);
+        assert_eq!(recent[0].request_id, "next");
+        assert_eq!(recent[1].request_id, "idempotent");
+        assert!(Arc::ptr_eq(&original, &recent[1]));
         assert!(Arc::ptr_eq(
             &original,
             &service.get_receipt("idempotent").expect("stored receipt")

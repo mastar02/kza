@@ -950,3 +950,83 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
     );
     h.stop().await
 }
+
+#[tokio::test]
+async fn disconnected_panel_can_recover_a_command_from_the_history_without_repeating_it() -> Result
+{
+    let ha = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/states/light.grupo_living"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entity_id":"light.grupo_living","state":"off","attributes":{}
+        })))
+        .mount(&ha)
+        .await;
+    let dispatched = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notify = dispatched.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/services/light/turn_on"))
+        .respond_with(move |_: &wiremock::Request| {
+            notify.notify_one();
+            ResponseTemplate::new(200).set_delay(Duration::from_millis(400))
+        })
+        .expect(1)
+        .mount(&ha)
+        .await;
+    let mut h = Harness::start(|cfg| cfg.core.home_assistant.url = ha.uri(), true).await?;
+    let permissions = actor(
+        Role::Operator,
+        &[P::HomeControl, P::HomeRead, P::DiagnosticsRead],
+    );
+    let action = v1::HomeActionRequest {
+        request_id: "detached".into(),
+        entity_id: "light.grupo_living".into(),
+        operation: "turn_on".into(),
+        actor: Some(permissions.clone()),
+        ..Default::default()
+    };
+    let mut panel = h.client.clone();
+    let original = action.clone();
+    let task = tokio::spawn(async move { panel.execute_home_action(original).await });
+    tokio::time::timeout(Duration::from_secs(3), dispatched.notified()).await?;
+    task.abort();
+    let lookup = v1::GetHomeActionReceiptRequest {
+        request_id: "detached".into(),
+        actor: Some(permissions.clone()),
+    };
+    let pending = h
+        .client
+        .get_home_action_receipt(lookup.clone())
+        .await?
+        .into_inner();
+    assert_eq!(pending.status, "in_progress");
+    let history = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let history = h
+                .client
+                .list_ha_actions(v1::ListHaActionsRequest {
+                    limit: 10,
+                    actor: Some(permissions.clone()),
+                })
+                .await?
+                .into_inner();
+            if !history.receipts.is_empty() {
+                break Ok::<_, tonic::Status>(history);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(history.receipts.len(), 1);
+    let completed = h.client.get_home_action_receipt(lookup).await?.into_inner();
+    assert_eq!(completed.status, "accepted");
+    assert_eq!(completed, history.receipts[0]);
+    assert_eq!(completed.effects[0].entity_id, "light.grupo_living");
+    assert!(completed.completed_at_unix_ms > 0);
+    h.clock.advance(10);
+    assert_eq!(
+        h.client.execute_home_action(action).await?.into_inner(),
+        completed
+    );
+    h.stop().await
+}

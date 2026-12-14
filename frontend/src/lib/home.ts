@@ -187,7 +187,7 @@ export function commandFor(entity: Entity, operation: Operation, raw?: string): 
 }
 
 export type ActionStatus = 'in_progress' | 'accepted' | 'confirmed' | 'failed' | 'partial' | 'uncertain' | 'missing'
-export type ActionReceipt = { request_id: string; entity_id: string; status: ActionStatus; reason?: string }
+export type ActionReceipt = { request_id: string; entity_id: string; status: ActionStatus; reason?: string; effects?: string[] }
 export const actionLabel: Record<ActionStatus, string> = {
   in_progress: 'En curso', accepted: 'Orden enviada a Home Assistant. Cambio sin verificar.',
   partial: 'Orden incompleta. Revisá los dispositivos antes de volver a actuar.',
@@ -195,7 +195,32 @@ export const actionLabel: Record<ActionStatus, string> = {
   uncertain: 'Sin confirmar', missing: 'Recibo todavía no disponible',
 }
 
-export function receiptLabel(receipt: ActionReceipt): string {
+export function operationLabel(operation: unknown): string {
+  return typeof operation === 'string' && Object.hasOwn(operations, operation)
+    ? operations[operation as Operation] : 'Operación'
+}
+
+export function outcomeLabel(status: unknown, reason: unknown): string {
+  if (status === 'mode_required') return 'Falta indicar el modo del aire'
+  if (status === 'unresolved') return 'Dispositivo sin identificar'
+  if (status === 'denied_action' || status === 'PermissionDenied') return 'Acción no autorizada'
+  if (status === 'low_confidence') return 'Orden ambigua'
+  if (status === 'not_sent' || status === 'rejected') status = 'failed'
+  if (typeof status !== 'string' || !Object.hasOwn(actionLabel, status)) return 'Sin confirmar'
+  return receiptLabel({ status: status as ActionStatus,
+    ...(typeof reason === 'string' ? { reason } : {}) })
+}
+
+export function effectLabels(raw: unknown): string[] {
+  return entries(raw).flatMap(value => {
+    const row = record(value)
+    if (!row) return []
+    const name = typeof row.entity_id === 'string' ? row.entity_id : ''
+    return [[name, operationLabel(row.operation), outcomeLabel(row.status, row.reason ?? row.detail)].filter(Boolean).join(' · ')]
+  })
+}
+
+export function receiptLabel(receipt: Pick<ActionReceipt, 'status' | 'reason'>): string {
   if (receipt.status === 'failed') {
     switch (receipt.reason) {
       case '401': case '403': case 'AccessDenied': return 'Home Assistant denegó el acceso.'
@@ -225,7 +250,9 @@ function receiptFrom(value: unknown, expected: ActionReceipt): ActionReceipt {
        status !== 'failed' && status !== 'uncertain' && status !== 'partial')) {
     throw new Error('Invalid home action receipt')
   }
+  const effects = effectLabels(row.effects)
   return { entity_id: expected.entity_id, request_id: expected.request_id, status,
+    ...(effects.length ? { effects } : {}),
     ...(typeof row.reason === 'string' ? { reason: row.reason } : {}) }
 }
 

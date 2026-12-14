@@ -118,6 +118,13 @@ message HomeActionRequest {
   ActorContext actor = 5;
 }
 
+message HomeEffectReceipt {
+  string entity_id = 1;
+  string operation = 2;
+  string status = 3;
+  string detail = 4;
+}
+
 message HomeActionReceipt {
   string request_id = 1;
   string entity_id = 2;
@@ -125,6 +132,7 @@ message HomeActionReceipt {
   string status = 4;
   string detail = 5;
   uint64 completed_at_unix_ms = 6;
+  repeated HomeEffectReceipt effects = 7;
 }
 
 message GetHomeActionReceiptRequest {

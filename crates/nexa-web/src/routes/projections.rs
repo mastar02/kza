@@ -133,8 +133,12 @@ pub(super) fn home_receipt(row: HomeActionReceipt) -> Value {
         "rejected" | "not_sent" | "failed" => "failed",
         _ => "uncertain",
     };
+    let effects:Vec<_> = row.effects.into_iter().map(|effect| json!({
+        "entity_id": effect.entity_id, "operation": effect.operation, "status": effect.status,
+        "reason": nonempty(effect.detail)
+    })).collect();
     json!({"request_id":row.request_id,"entity_id":row.entity_id,"status":status,
-        "reason":nonempty(row.detail),"effects":[],
+        "reason":nonempty(row.detail),"effects":effects,
         "operation": row.operation, "completed_at": datetime(row.completed_at_unix_ms),
         "dispatch": match row.status.as_str() {
             "accepted" | "confirmed" => "accepted", "rejected" => "rejected",

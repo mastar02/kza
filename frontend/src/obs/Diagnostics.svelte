@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
+  import { effectLabels, operationLabel, outcomeLabel } from '../lib/home'
   import { Mutation } from '../lib/mutation.svelte'
   import { Resource, rows, text } from '../lib/resource.svelte'
   import { record } from '../lib/session'
@@ -15,6 +16,10 @@
     ] },
     { path: '/api/ha/entities', title: 'Home Assistant', group: 'diagnostics', fields: [
       { key: 'domain', label: 'Dominio' }, { key: 'state', label: 'Estado' }, { key: 'zone', label: 'Ambiente' },
+    ] },
+    { path: '/api/ha/actions', title: 'Acciones recientes', group: 'diagnostics', fields: [
+      { key: 'operation', label: 'Acción' }, { key: 'outcome', label: 'Resultado' },
+      { key: 'completed', label: 'Hora local' }, { key: 'effects', label: 'Dispositivos' },
     ] },
     { path: '/api/llm/endpoints', title: 'Endpoints LLM', group: 'diagnostics', fields: [
       { key: 'model', label: 'Endpoint' }, { key: 'kind', label: 'Tipo' }, { key: 'state', label: 'Estado' },
@@ -59,6 +64,14 @@
       temp: item.temp ?? item.temperature,
       util: item.util ?? item.utilization,
       power_w: typeof item.power_w === 'number' && Number.isFinite(item.power_w) ? Math.round(item.power_w) : item.power_w,
+    }
+    if (config.path === '/api/ha/actions') {
+      normalized.operation = operationLabel(item.operation)
+      normalized.outcome = outcomeLabel(item.status, item.reason)
+      const completed = typeof item.completed_at === 'string' ? Date.parse(item.completed_at) : NaN
+      if (Number.isFinite(completed)) normalized.completed = new Date(completed).toLocaleString('es-UY')
+      const effects = effectLabels(item.effects)
+      if (effects.length > 1 || item.status === 'partial') normalized.effects = effects.join(' / ')
     }
     const cooldownVal = config.path === '/api/llm/endpoints' ? (normalized.cooldown_until ?? null) : null
     return {
