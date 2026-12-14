@@ -138,9 +138,10 @@ test('El panel pausa los controles al perder acceso y se recupera sin reenviar a
 
 test('Operación distingue micrófono congelado, salida de voz fallida y silencio intencional', async ({ page }) => {
   await page.route('**/api/home/microphones', route => route.fulfill({ json: {
-    stale: true,
+    stale: true, command_subscribers: 0,
     microphones: [
-      { room_name: 'Estudio', capture: { state: 'receiving', frame_age_ms: 48 }, playback: { state: 'degraded', failures: 2 } },
+      { room_name: 'Estudio', capture: { state: 'receiving', frame_age_ms: 48 }, playback: { state: 'degraded', failures: 2 },
+        voice: { wake: { detected: 23, no_speech: 10, incomplete: 2, yielded: 1, selected: 10, published: 9, dropped: 1 } } },
       { room_name: 'Sala', capture: { state: 'waiting', stale: true }, playback: { state: 'ok' } },
       { room_name: 'Cocina', capture: { state: 'muted' } },
     ],
@@ -152,6 +153,11 @@ test('Operación distingue micrófono congelado, salida de voz fallida y silenci
   await expect(card('Sala')).toContainText('Sin audio reciente')
   await expect(card('Sala')).toContainText('Última reproducción correcta')
   await expect(card('Cocina')).toContainText('Silenciado')
+  await expect(page.getByRole('alert')).toContainText('El canal de voz no tiene receptores')
+  await card('Estudio').getByText('Actividad de voz').click()
+  await expect(card('Estudio').getByText('Sin habla').locator('..')).toContainText('10')
+  await expect(card('Estudio').getByText('Enviadas al canal de voz').locator('..')).toContainText('9')
+  await expect(card('Estudio').getByText('Sin entregar').locator('..')).toContainText('1')
 })
 
 test('Una respuesta perdida se recupera por el mismo recibo sin repetir la orden', async ({ page }) => {

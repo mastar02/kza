@@ -35,6 +35,17 @@ enum MicCaptureState {
   MIC_CAPTURE_STATE_OFFLINE = 5;
 }
 
+// Totals since audio service startup. No text, PCM or speaker identifiers.
+message WakeCounters {
+  uint64 detected = 1;
+  uint64 no_speech = 2;
+  uint64 incomplete = 3;
+  uint64 yielded = 4;
+  uint64 selected = 5;
+  uint64 published = 6;
+  uint64 dropped = 7;
+}
+
 message MicrophoneRoomStatus {
   string room_id = 1;
   string room_name = 2;
@@ -52,6 +63,7 @@ message MicrophoneRoomStatus {
   uint64 last_playback_success_unix_ms = 13;
   bool playback_degraded = 14;
   uint64 playback_open_retries = 15;
+  WakeCounters wake = 16;
 }
 
 message MicrophonesSnapshot {
@@ -59,6 +71,7 @@ message MicrophonesSnapshot {
   bool stale = 2;
   repeated MicrophoneRoomStatus microphones = 3;
   uint64 stale_after_ms = 4;
+  optional uint32 command_subscribers = 5;
 }
 
 message ZoneState {

@@ -18,7 +18,7 @@ use crate::capture_seal::{
 };
 use crate::dsp::{FRAME_SAMPLES, NoiseFloorTracker, SAMPLE_RATE, frame_duration, frame_rms};
 use crate::endpoint::{EndpointDecision, EndpointTelemetry, PostWakeEndpoint};
-use crate::grpc::{AmbientDemand, AudioService};
+use crate::grpc::{AmbientDemand, AudioService, WakeEvent};
 use crate::ring::{CaptureConsumer, capture_ring_with_frames};
 use crate::traits::{
     AmpTransport, AudioError, CaptureSource, DspProbe, PlaybackOutput, ShadowStt, VadEngine,
@@ -366,6 +366,7 @@ where
                     room_name: room.name.clone(),
                     usb_port: room.mic_usb_port.clone().unwrap_or_default(),
                     state: MicCaptureState::Waiting as i32,
+                    wake: Some(Default::default()),
                     ..Default::default()
                 },
                 inference: Arc::new(Mutex::new((vad, wake))),
@@ -1021,6 +1022,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 let final_rms = frame_rms(&recording.samples);
                 match claim.finish(final_rms, now) {
                     ArbitrationOutcome::Won => {
+                        service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
                         follow_up_until = Some(now + *follow_up_window);
                         tokio::select! {
@@ -1030,6 +1032,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         }
                     }
                     ArbitrationOutcome::Yielded { winner_room } => {
+                        service.record_wake(&room.room_id, WakeEvent::Yielded);
                         capture_busy.store(
                             speaking || follow_up_until.is_some_and(|expires| now < expires),
                             Ordering::Release,
@@ -1047,6 +1050,14 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else {
                 drop(claim);
                 recording.endpoint = Some(endpoint.telemetry());
+                service.record_wake(
+                    &room.room_id,
+                    if decision == EndpointDecision::NoSpeech {
+                        WakeEvent::NoSpeech
+                    } else {
+                        WakeEvent::Incomplete
+                    },
+                );
                 recording.log_endpoint(&room.room_id, decision, 0, false);
                 guard.record(now, CaptureOutcome::Rejected);
                 capture_busy.store(
@@ -1061,6 +1072,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             noise.observe(rms);
         }
         if score >= *wake_threshold && guard.allow_wake(now, score) {
+            service.record_wake(&room.room_id, WakeEvent::Detected);
             let floor = noise.floor();
             let preroll_voiced_frames = preroll.iter().filter(|(_, voiced)| *voiced).count();
             let endpoint = PostWakeEndpoint::with_preroll_speech(

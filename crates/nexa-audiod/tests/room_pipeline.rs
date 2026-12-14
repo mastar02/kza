@@ -317,7 +317,11 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
                 Detector,
                 0.4,
             )
-            .run(service, Arc::new(SharedShadow::new(Shadow)), shutdown),
+            .run(
+                service.clone(),
+                Arc::new(SharedShadow::new(Shadow)),
+                shutdown,
+            ),
         );
         frames(&sender, 11, 0.03).await;
         frames(&sender, 1, 0.8).await;
@@ -359,11 +363,90 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
             stream.next().await.unwrap().unwrap().kind(),
             UtteranceKind::Ambient
         );
+        let snapshot = service
+            .get_microphones(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(snapshot.command_subscribers, Some(1));
+        let wake = snapshot
+            .microphones
+            .iter()
+            .find(|m| m.room_id == "living")
+            .unwrap()
+            .wake
+            .as_ref()
+            .unwrap();
+        // Neither the follow-up nor ambient capture counts as another acoustic wake.
+        assert_eq!(
+            (wake.detected, wake.selected, wake.published, wake.dropped),
+            (1, 1, 1, 0)
+        );
         stop.send_replace(true);
         worker.await.unwrap().unwrap();
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn wake_diagnostics_distinguish_silence_capped_speech_and_no_subscribers() {
+    for (speech, quiet, expected) in [
+        (0, 36, (1, 0, 0, 0)),
+        (65, 0, (0, 1, 0, 0)),
+        (4, 11, (0, 0, 1, 1)),
+    ] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let (sender, receiver) = mpsc::channel(16);
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("living"),
+                    FrameSource(receiver),
+                    Detector,
+                    Detector,
+                    0.4,
+                )
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(Shadow)),
+                    shutdown,
+                ),
+            );
+            frames(&sender, 1, 0.8).await;
+            frames(&sender, speech, 0.2).await;
+            frames(&sender, quiet, 0.0).await;
+            wait_for_frames(&service, (1 + speech + quiet) as u64).await;
+            loop {
+                let snapshot = service
+                    .get_microphones(Request::new(Empty {}))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(snapshot.command_subscribers, Some(0));
+                let counts = snapshot.microphones[0].wake.as_ref().unwrap();
+                assert_eq!((counts.detected, counts.published), (1, 0));
+                if counts.dropped + counts.incomplete + counts.no_speech > 0 {
+                    assert_eq!(
+                        (
+                            counts.no_speech,
+                            counts.incomplete,
+                            counts.selected,
+                            counts.dropped
+                        ),
+                        expected
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]

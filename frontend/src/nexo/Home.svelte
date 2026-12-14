@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
   import { Resource, rows, text } from '../lib/resource.svelte'
-  import { messageFor } from '../lib/session'
+  import { messageFor, record } from '../lib/session'
   import type { Session } from '../lib/session'
   import { audioStatus, elapsedLabel, receiptLabel, canControl, catalogFrom, catalogNotice, commandFor, controlFor, loadHomeAssets, readReceipt, submitAction } from '../lib/home'
   import type { ActionReceipt, Entity, Operation } from '../lib/home'
@@ -37,6 +37,8 @@
     name: text(mic.room_name ?? mic.product ?? mic.room_id, 'Micrófono'),
     ...audioStatus(mic, audioExpired),
   })))
+  const voiceDisconnected = $derived(!audioExpired &&
+    record(microphones.data?.snapshot)?.command_subscribers === 0 && microphoneRows.some(room => !room.muted))
   let owned = true
 
   $effect(() => {
@@ -303,6 +305,9 @@
     <h2 id="mic-title">Micrófonos</h2>
     {#if microphones.error}<p class="error" role="alert">{microphones.error}</p>{/if}
     {#if audioExpired}<p class="error" role="status">No se actualiza el diagnóstico de audio.</p>{/if}
+    {#if voiceDisconnected}
+      <p class="error" role="alert">El canal de voz no tiene receptores. Nexa no está recibiendo pedidos de los micrófonos.</p>
+    {/if}
     <div class="grid">
       {#each microphoneRows as mic}
         <article class="card">
@@ -323,6 +328,17 @@
               <div><dt>Reintentos de apertura</dt><dd>{mic.retries}</dd></div>
             {/if}
           </dl>
+          {#if mic.activity.length}
+            <details>
+              <summary>Actividad de voz</summary>
+              <p class="muted">Desde el inicio del servicio de audio. Una activación puede no producir una orden.</p>
+              <dl>
+                {#each mic.activity as item}
+                  <div><dt>{item.label}</dt><dd class:error={item.lost}>{item.count}</dd></div>
+                {/each}
+              </dl>
+            </details>
+          {/if}
         </article>
       {:else}
         <p class="muted">{microphones.busy ? 'Consultando micrófonos…' : 'Sin micrófonos observados.'}</p>

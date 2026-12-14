@@ -183,7 +183,10 @@ pub(super) fn microphone(row: MicrophoneRoomStatus) -> Value {
             "failures":row.playback_failures,"open_retries":row.playback_open_retries,
             "last_failure_at":seconds(row.last_playback_failure_unix_ms),
             "last_success_at":seconds(row.last_playback_success_unix_ms)},
-        "voice":{"state":"unknown"},"direction":{"state":"unknown"},"physical_validation":{"state":"pending"}})
+        "voice":{"state":"unknown","wake":row.wake.map(|w| json!({
+            "detected":w.detected,"no_speech":w.no_speech,"incomplete":w.incomplete,"yielded":w.yielded,
+            "selected":w.selected,"published":w.published,"dropped":w.dropped
+        }))},"direction":{"state":"unknown"},"physical_validation":{"state":"pending"}})
 }
 
 pub(super) fn microphones(data: MicrophonesSnapshot) -> Result<Value> {
@@ -196,6 +199,7 @@ pub(super) fn microphones(data: MicrophonesSnapshot) -> Result<Value> {
     }
     Ok(
         json!({"observed_at":observed_at,"stale":data.stale,"microphones":data.microphones.into_iter().map(microphone).collect::<Vec<_>>(),
+        "command_subscribers":data.command_subscribers,
         "unconfigured_rooms":[],"schema_version":1,"stale_after_s":seconds(data.stale_after_ms)}),
     )
 }
@@ -509,6 +513,7 @@ mod reliability_tests {
             observed_at_unix_ms: 1_800_000_000_000,
             stale: true,
             stale_after_ms: 2000,
+            command_subscribers: Some(0),
             microphones: vec![
                 MicrophoneRoomStatus {
                     state: MicCaptureState::Receiving as i32,
@@ -516,6 +521,11 @@ mod reliability_tests {
                     playback_degraded: true,
                     playback_failures: 2,
                     playback_open_retries: 1,
+                    wake: Some(WakeCounters {
+                        detected: 7,
+                        published: 1,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 MicrophoneRoomStatus {
@@ -530,6 +540,9 @@ mod reliability_tests {
         let first = &data["microphones"][0];
         assert_eq!(first["capture"]["state"], "receiving");
         assert_eq!(first["capture"]["frame_age_ms"], 39);
+        assert_eq!(data["command_subscribers"], 0);
+        assert_eq!(first["voice"]["wake"]["detected"], 7);
+        assert_eq!(first["voice"]["wake"]["published"], 1);
         assert_eq!(first["playback"]["state"], "degraded");
         assert_eq!(first["playback"]["failures"], 2);
         assert_eq!(first["playback"]["open_retries"], 1);

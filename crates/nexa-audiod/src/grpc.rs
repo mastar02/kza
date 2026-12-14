@@ -154,6 +154,16 @@ struct AudioDiagnostics {
     capture: Arc<CaptureCounters>,
 }
 
+pub(crate) enum WakeEvent {
+    Detected,
+    NoSpeech,
+    Incomplete,
+    Yielded,
+    Selected,
+    Published,
+    Dropped,
+}
+
 struct PlaybackTrace<'a> {
     diagnostics: &'a AudioDiagnostics,
     output: &'a Mutex<OutputHealth>,
@@ -340,6 +350,30 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         self.diagnostics.watchdog_reboots.fetch_add(1, Relaxed);
     }
 
+    pub(crate) fn record_wake(&self, room_id: &str, event: WakeEvent) {
+        let Ok(mut snapshot) = lock(&self.microphones) else {
+            return;
+        };
+        let Some(mic) = snapshot
+            .microphones
+            .iter_mut()
+            .find(|mic| mic.room_id == room_id)
+        else {
+            return;
+        };
+        let counts = mic.wake.get_or_insert_default();
+        let count = match event {
+            WakeEvent::Detected => &mut counts.detected,
+            WakeEvent::NoSpeech => &mut counts.no_speech,
+            WakeEvent::Incomplete => &mut counts.incomplete,
+            WakeEvent::Yielded => &mut counts.yielded,
+            WakeEvent::Selected => &mut counts.selected,
+            WakeEvent::Published => &mut counts.published,
+            WakeEvent::Dropped => &mut counts.dropped,
+        };
+        *count = count.saturating_add(1);
+    }
+
     pub(crate) fn update_microphone_frame(
         &self,
         room_id: &str,
@@ -372,7 +406,11 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             .iter_mut()
             .find(|status| status.room_id == microphone.room_id)
         {
+            // The capture loop refreshes connection state on every recovery.
+            // Keep the independent wake totals across those updates.
+            let wake = current.wake.take();
             *current = microphone;
+            current.wake = wake.or(current.wake);
         } else {
             snapshot.microphones.push(microphone);
         }
@@ -387,6 +425,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             observed_at_unix_ms: u64::try_from(now.as_millis()).unwrap_or(u64::MAX),
             stale: false,
             stale_after_ms: 0,
+            command_subscribers: None,
             microphones,
         };
         Ok(())
@@ -399,6 +438,12 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
     ) -> Result<MicrophonesSnapshot, Status> {
         let mut snapshot = lock(&self.microphones)?.clone();
         let now = crate::runtime::unix_ms();
+        snapshot.command_subscribers = Some(
+            self.utterances
+                .receiver_count()
+                .try_into()
+                .unwrap_or(u32::MAX),
+        );
         snapshot.stale_after_ms =
             u64::try_from(crate::runtime::FRAME_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
         for zone in self.zones.values() {
@@ -460,10 +505,14 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
     pub fn publish_utterance(&self, utterance: AudioUtterance) -> Result<bool, Status> {
         let room_id = utterance.room_id.clone();
         let utterance_id = utterance.utterance_id.clone();
+        let is_command = utterance.kind() == UtteranceKind::Command;
         let kind = utterance.kind().as_str_name();
         let capture = self.capture_status.borrow();
         if running_epoch(&capture) != Some(utterance.capture_epoch) {
             drop(capture);
+            if is_command {
+                self.record_wake(&room_id, WakeEvent::Dropped);
+            }
             self.diagnostics.utterances_dropped.fetch_add(1, Relaxed);
             tracing::warn!(%room_id, %utterance_id, kind, reason = "capture_epoch_closed", "utterance publication skipped");
             return Ok(false);
@@ -475,6 +524,16 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         };
         let sent = channel.send(utterance);
         drop(capture);
+        if is_command {
+            self.record_wake(
+                &room_id,
+                if sent.is_ok() {
+                    WakeEvent::Published
+                } else {
+                    WakeEvent::Dropped
+                },
+            );
+        }
         match sent {
             Ok(subscribers) => {
                 self.diagnostics.utterances_published.fetch_add(1, Relaxed);

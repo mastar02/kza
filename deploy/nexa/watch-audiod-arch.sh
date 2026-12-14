@@ -176,6 +176,10 @@ def microphones():
         print(room, port, cards.get(port, "?"), state.get(row.get(4), "?"), f"{rms:.4f}",
               count, fps, row.get(7, 0), age if age is not None else "?", int(stale),
               playback, row.get(11, 0), row.get(15, 0))
+        if 16 in row:
+            wake = dict(fields(row[16]))
+            labels = ("detected", "no_speech", "incomplete", "yielded", "selected", "published", "dropped")
+            print(room, "wake", *(f"{label}={wake.get(i, 0)}" for i, label in enumerate(labels, 1)))
 
 def journal():
     # Emitir solo timestamp + categoría constante. WARN/ERROR pueden contener texto privado.
