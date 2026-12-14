@@ -111,6 +111,8 @@ pub(crate) fn router(state: AppState) -> Router {
         POST "/api/admin/alerts/{id}/ack" => Op::Household(household::Action::AlertAck), &[AdminManage];
         DELETE "/api/admin/alerts/{id}" => Op::Household(household::Action::AlertDelete), &[AdminManage];
         POST "/api/admin/services/{id}/restart" => Op::Obs(obs::Action::Restart), &[AdminManage];
+        GET "/api/admin/command-review" => Op::Obs(obs::Action::CommandReview), &[AdminManage];
+        POST "/api/admin/command-review" => Op::Obs(obs::Action::SetCommandReview), &[AdminManage];
         GET "/api/admin/cloud-consent" => Op::Obs(obs::Action::Cloud), &[AdminManage];
         POST "/api/admin/cloud-consent/withdraw" => Op::Obs(obs::Action::CloudWithdraw), &[AdminManage];
 

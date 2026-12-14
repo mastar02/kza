@@ -21,6 +21,10 @@ service BrainControlService {
   rpc GetCloudConsent(Empty) returns (CloudConsentStatus);
   rpc WithdrawCloudConsent(WithdrawCloudConsentRequest) returns (CloudConsentStatus);
 
+  // Local-only, opt-in replay of addressed home commands. No audio RPC.
+  rpc GetCommandReview(ActorRequest) returns (CommandReviewStatus);
+  rpc SetCommandReview(SetCommandReviewRequest) returns (CommandReviewStatus);
+
   // Bounded push stream feeding nexa-web WebSocket fan-out (/ws/live, /ws/voices, /ws/evaluation)
   rpc SubscribeLiveEvents(SubscribeLiveEventsRequest) returns (stream LiveRuntimeEvent);
 
@@ -168,6 +172,28 @@ message CloudConsentStatus {
 
 message WithdrawCloudConsentRequest {
   ActorContext actor = 1;
+}
+
+message SetCommandReviewRequest {
+  ActorContext actor = 1;
+  optional bool enabled = 2;
+  string expected_revision = 3;
+  bool consent_confirmed = 4;
+}
+
+message CommandReviewStatus {
+  bool enabled = 1;
+  string revision = 2;
+  uint32 retained = 3;
+  uint32 capacity = 4;
+  uint32 max_hours = 5;
+  uint32 compared = 6;
+  uint32 matches_160 = 7;
+  uint32 matches_320 = 8;
+  uint32 errors = 9;
+  uint32 preferred_padding_ms = 10;
+  uint32 rooms = 11;
+  bool persistence_failed = 12;
 }
 
 message SubscribeLiveEventsRequest {

@@ -363,6 +363,23 @@ impl Brain {
         };
         let admitted_route =
             admitted && !matches!(routed.route, Route::Rejected) && silent_drop_reason.is_none();
+        // Review is narrower than ordinary command admission. Only a direct,
+        // addressed home request is eligible. Never enqueue ambient, follow-up,
+        // fallback, LLM, negative, unverified or conflicting transcripts.
+        if admitted_route
+            && addressed
+            && trusted
+            && !private_turn
+            && !recovered
+            && !unverified_wake
+            && routed.acceptance.accept
+            && !routed.acceptance.refusal_only
+            && (matches!(&routed.route, Route::Domotics(cmd) if matches!(cmd.domain, nexa_nlu::grammar::Domain::Light | nexa_nlu::grammar::Domain::Climate | nexa_nlu::grammar::Domain::Scene))
+                || matches!(routed.route, Route::HomeState(_))
+                || self.router.explicit_state_question(&routed).is_some())
+        {
+            self.review.retain(utterance, &stt.text, now_ms);
+        }
         let effective_reason = silent_drop_reason.or(routed.decision.reason.as_deref());
         let reason = effective_reason.unwrap_or("none");
         tracing::info!(

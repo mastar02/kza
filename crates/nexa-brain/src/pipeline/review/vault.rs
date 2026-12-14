@@ -1,0 +1,263 @@
+//! Volatile authenticated storage for local recognition comparisons.
+//! Ciphertext and its session key disappear together. Neither has a file format.
+
+use std::{collections::VecDeque, time::Duration};
+
+use nexa_nlu::normalize::words;
+use nexa_proto::v1::{CommandReviewStatus, TranscribeRequest};
+use ring::{
+    aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey},
+    digest::{SHA256, digest},
+    rand::{SecureRandom, SystemRandom},
+};
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+pub(super) const LIMIT: usize = 64;
+pub(super) const MAX_HOURS: u32 = 24;
+// Leave a minute for pre-roll, recognition, expiry checks and clock granularity.
+const LIFETIME: Duration = Duration::from_secs(MAX_HOURS as u64 * 3600 - 60);
+const CONTEXT: &[u8] = b"nexa/local-command-review/v1";
+pub(super) const PADDING: [u32; 2] = [160, 320];
+
+struct Clip {
+    turn: ring::digest::Digest,
+    id: u64,
+    expires: Instant,
+    expires_unix_ms: u64,
+    sealed: Vec<u8>,
+    trials: [Option<Result<bool, ()>>; 2],
+}
+
+pub(super) struct Vault {
+    secret: Zeroizing<[u8; 32]>,
+    seq: u64,
+    pub since_ms: u64,
+    clips: VecDeque<Clip>,
+    erased: VecDeque<(Instant, ring::digest::Digest)>,
+}
+
+pub(super) struct Trial {
+    pub id: u64,
+    pub profile: usize,
+    pub input: TranscribeRequest,
+    pub expected: [u8; 32],
+}
+
+pub(super) fn fingerprint(text: &str) -> [u8; 32] {
+    let mut result = [0; 32];
+    result.copy_from_slice(digest(&SHA256, words(text).as_bytes()).as_ref());
+    result
+}
+
+fn nonce(id: u64) -> Nonce {
+    // The counter never wraps or resets under a given random key.
+    let mut value = [0; 12];
+    value[4..].copy_from_slice(&id.to_be_bytes());
+    Nonce::assume_unique_for_key(value)
+}
+
+impl Vault {
+    pub fn new(since_ms: u64) -> Option<Self> {
+        let mut secret = Zeroizing::new([0; 32]);
+        SystemRandom::new().fill(&mut *secret).ok()?;
+        Some(Self {
+            secret,
+            seq: 0,
+            since_ms,
+            clips: VecDeque::new(),
+            erased: VecDeque::new(),
+        })
+    }
+
+    fn key(&self) -> Option<LessSafeKey> {
+        UnboundKey::new(&CHACHA20_POLY1305, &*self.secret)
+            .ok()
+            .map(LessSafeKey::new)
+    }
+
+    pub fn purge(&mut self, unix_ms: u64) {
+        let now = Instant::now();
+        // New admissions already require an age below ten seconds.
+        self.erased
+            .retain(|(at, _)| now.duration_since(*at) < Duration::from_secs(10));
+        self.clips
+            .retain(|clip| clip.expires > now && clip.expires_unix_ms > unix_ms);
+    }
+
+    pub fn forget(&mut self, id: &str) {
+        let turn = digest(&SHA256, id.as_bytes());
+        self.clips
+            .retain(|clip| clip.turn.as_ref() != turn.as_ref());
+        if self.erased.len() == LIMIT {
+            self.erased.pop_front();
+        }
+        self.erased.push_back((Instant::now(), turn));
+    }
+
+    pub fn save(&mut self, id: &str, pcm: &[u8], expected: &str, unix_ms: u64) -> Option<()> {
+        let turn = digest(&SHA256, id.as_bytes());
+        if self.erased.iter().any(|(_, v)| v.as_ref() == turn.as_ref())
+            || self
+                .clips
+                .iter()
+                .any(|clip| clip.turn.as_ref() == turn.as_ref())
+        {
+            return Some(());
+        }
+
+        self.seq = self.seq.checked_add(1)?;
+        let mut sealed = Zeroizing::new(Vec::with_capacity(
+            32 + pcm.len() + CHACHA20_POLY1305.tag_len(),
+        ));
+        sealed.extend_from_slice(&fingerprint(expected));
+        sealed.extend_from_slice(pcm);
+        self.key()?
+            .seal_in_place_append_tag(nonce(self.seq), Aad::from(CONTEXT), &mut *sealed)
+            .ok()?;
+        if self.clips.len() == LIMIT {
+            self.clips.pop_front();
+        }
+        self.clips.push_back(Clip {
+            id: self.seq,
+            turn,
+            expires: Instant::now() + LIFETIME,
+            expires_unix_ms: unix_ms.saturating_add(LIFETIME.as_millis() as u64),
+            sealed: std::mem::take(&mut *sealed),
+            trials: [None; 2],
+        });
+        Some(())
+    }
+
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.clips.front().map(|clip| clip.expires)
+    }
+
+    /// Open one authenticated sample at a time. Mark it consumed before the
+    /// RPC so a cancelled comparison cannot create an unbounded retry loop.
+    pub fn next(&mut self, language: &str) -> Option<Trial> {
+        let key = self.key()?;
+        let clip = self
+            .clips
+            .iter_mut()
+            .find(|clip| clip.trials.contains(&None))?;
+        let profile = clip.trials.iter().position(Option::is_none)?;
+        clip.trials[profile] = Some(Err(()));
+        let mut body = Zeroizing::new(clip.sealed.clone());
+        let opened = key
+            .open_in_place(nonce(clip.id), Aad::from(CONTEXT), &mut body)
+            .ok()?;
+        let expected = opened.get(..32)?.try_into().ok()?;
+        let mut bytes = vec![0; PADDING[profile] as usize * 16 * 4];
+        bytes.extend_from_slice(&opened[32..]);
+        Some(Trial {
+            id: clip.id,
+            profile,
+            expected,
+            input: super::request(bytes, language),
+        })
+    }
+
+    pub fn score(&mut self, id: u64, profile: usize, matched: bool) {
+        if let Some(clip) = self.clips.iter_mut().find(|clip| clip.id == id) {
+            clip.trials[profile] = Some(Ok(matched));
+        }
+    }
+
+    pub fn summarize(&self, status: &mut CommandReviewStatus) {
+        status.retained = self.clips.len() as u32;
+        for clip in &self.clips {
+            status.errors += clip
+                .trials
+                .iter()
+                .filter(|v| matches!(v, Some(Err(()))))
+                .count() as u32;
+            if let [Some(Ok(first)), Some(Ok(second))] = clip.trials {
+                status.compared += 1;
+                status.matches_160 += u32::from(first);
+                status.matches_320 += u32::from(second);
+            }
+        }
+        // Agreement with the first pass is consistency, not ground truth.
+        // This preference never changes the primary model or action routing.
+        status.preferred_padding_ms = if status.compared >= 4
+            && status.matches_160 > status.matches_320
+            && status.matches_160 * 4 >= status.compared * 3
+        {
+            PADDING[0]
+        } else {
+            PADDING[1]
+        };
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ciphertext_is_randomized_authenticated_bounded_and_never_repairs_corruption() {
+        let mut v = Vault::new(0).unwrap();
+        let pcm = 0.03_f32.to_le_bytes().repeat(1280);
+        for i in 0..LIMIT + 5 {
+            v.save(&i.to_string(), &pcm, "Nexa, apagá la luz", 50_000)
+                .unwrap();
+        }
+        assert_eq!(v.clips.len(), LIMIT);
+        assert_eq!(v.clips[0].id, 6);
+        assert_ne!(v.clips[0].sealed, v.clips[1].sealed);
+        assert!(!v.clips[0].sealed.windows(32).any(|a| a == &pcm[..32]));
+        v.clips[0].sealed[99] ^= 0x1;
+        assert!(v.next("es").is_none());
+        assert!(v.next("es").is_none());
+        for padding in PADDING {
+            let trial = v.next("es").unwrap();
+            assert_eq!(trial.id, 7);
+            assert_eq!(trial.expected, fingerprint("Nexa, apagá la luz"));
+            let offset = padding as usize * 64;
+            assert_eq!(trial.input.pcm_f32le.len(), offset + pcm.len());
+            assert!(trial.input.pcm_f32le[..offset].iter().all(|x| *x == 0));
+            assert_eq!(&trial.input.pcm_f32le[offset..], &pcm);
+        }
+        v.clips[0].expires = Instant::now();
+        v.purge(50_000);
+        assert_eq!(v.clips.len(), LIMIT - 1);
+        v.purge(50_000 + 24 * 3600 * 1000);
+        assert!(v.clips.is_empty());
+    }
+
+    #[test]
+    fn forget_is_specific_and_covers_a_late_duplicate() {
+        let mut v = Vault::new(0).unwrap();
+        for id in ["first", "second", "first"] {
+            v.save(id, &[9; 40], "example", 10_000).unwrap();
+        }
+        assert_eq!(v.clips.len(), 2);
+        v.forget("first");
+        v.save("first", &[9; 40], "example", 10_000).unwrap();
+        assert_eq!(v.clips.len(), 1);
+        assert_eq!(v.clips[0].id, 2);
+    }
+
+    #[test]
+    fn preference_depends_on_paired_window_only_and_forgets_expired_trials() {
+        let mut v = Vault::new(0).unwrap();
+        for i in 0..4 {
+            v.save(&i.to_string(), &[0; 16], "example", 1000 + i)
+                .unwrap();
+            let a = v.next("es").unwrap();
+            let b = v.next("es").unwrap();
+            v.score(a.id, a.profile, true);
+            v.score(b.id, b.profile, i % 2 == 0);
+            let mut status = CommandReviewStatus::default();
+            v.summarize(&mut status);
+            assert_eq!(status.preferred_padding_ms, if i == 3 { 160 } else { 320 });
+        }
+        v.purge(1000 + LIFETIME.as_millis() as u64);
+        let mut status = CommandReviewStatus::default();
+        v.summarize(&mut status);
+        assert_eq!(status.preferred_padding_ms, 320);
+        assert_eq!((status.retained, status.compared), (3, 3));
+    }
+}

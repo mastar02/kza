@@ -619,3 +619,182 @@ async fn a_disputed_fragment_never_requests_a_repeat_or_reaches_a_model() -> Res
     assert!(posts(&ha).await.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn command_review_compares_only_on_device_never_reissues_a_home_order_and_pauses() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let admin = Some(actor(Role::Operator, &[P::AdminManage]));
+    let read = v1::ActorRequest {
+        actor: admin.clone(),
+    };
+    let initial = h
+        .client
+        .get_command_review(read.clone())
+        .await?
+        .into_inner();
+    assert!(!initial.enabled);
+    let enable = v1::SetCommandReviewRequest {
+        actor: admin.clone(),
+        enabled: Some(true),
+        consent_confirmed: true,
+        expected_revision: initial.revision,
+    };
+    for forbidden in [
+        Some(actor(Role::Home, &[P::HomeControl])),
+        Some(actor(Role::Operator, &[P::DiagnosticsRead])),
+        Some(actor(Role::Evaluator, &[P::AdminManage])),
+    ] {
+        assert!(
+            h.client
+                .get_command_review(v1::ActorRequest {
+                    actor: forbidden.clone()
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            h.client
+                .set_command_review(v1::SetCommandReviewRequest {
+                    actor: forbidden,
+                    ..enable.clone()
+                })
+                .await
+                .is_err()
+        );
+    }
+    prime(&mut h, &mut events, "before").await?;
+    assert_eq!(
+        h.client
+            .get_command_review(read.clone())
+            .await?
+            .into_inner()
+            .retained,
+        0
+    );
+    assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    let status = h
+        .client
+        .set_command_review(enable.clone())
+        .await?
+        .into_inner();
+    assert!(status.enabled && !status.persistence_failed);
+    h.clock.advance(3);
+    prime(&mut h, &mut events, "opted-in").await?;
+    assert_eq!(
+        h.client
+            .get_command_review(read.clone())
+            .await?
+            .into_inner()
+            .retained,
+        1
+    );
+    assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    let measured = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let status = h
+                .client
+                .get_command_review(read.clone())
+                .await?
+                .into_inner();
+            if status.compared == 1 {
+                break Ok::<_, tonic::Status>(status);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await??;
+    assert_eq!(
+        (measured.errors, measured.matches_160, measured.matches_320),
+        (0, 1, 1)
+    );
+    for _ in 0..2 {
+        assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    }
+    assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"; 2]);
+    assert!(h.spoken.try_recv().is_err() && h.played.try_recv().is_err());
+    assert!(h.queries.try_recv().is_err() && h.observations.try_recv().is_err());
+    h.clock.advance(1);
+    h.capture_from(
+        "escritorio",
+        "private",
+        "Prendé la luz",
+        Kind::FollowUp,
+        0.0,
+        "",
+    )
+    .await?;
+    completed(
+        &mut h,
+        &mut events,
+        "private",
+        "Luz encendida en el escritorio.",
+    )
+    .await?;
+    assert_eq!(
+        h.client
+            .get_command_review(read.clone())
+            .await?
+            .into_inner()
+            .retained,
+        1
+    );
+    h.client
+        .mutate_memory_item(v1::MemoryMutationRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::ConversationsRead, P::AdminManage],
+            )),
+            operation: "erase_conversation".into(),
+            target_id: "opted-in".into(),
+            payload_json: String::new(),
+        })
+        .await?;
+    let erased = h
+        .client
+        .get_command_review(read.clone())
+        .await?
+        .into_inner();
+    assert!(erased.enabled);
+    assert_eq!((erased.retained, erased.compared), (0, 0));
+    h.clock.advance(3);
+    prime(&mut h, &mut events, "new-after-erasure").await?;
+    assert_eq!(
+        h.client
+            .get_command_review(read.clone())
+            .await?
+            .into_inner()
+            .retained,
+        1
+    );
+    let paused = h
+        .client
+        .set_command_review(v1::SetCommandReviewRequest {
+            actor: admin,
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert!(!paused.enabled && !paused.persistence_failed);
+    assert_eq!(
+        (
+            paused.retained,
+            paused.compared,
+            paused.matches_160,
+            paused.matches_320
+        ),
+        (0, 0, 0, 0)
+    );
+    assert!(h.client.set_command_review(enable).await.is_err());
+    h.clock.advance(3);
+    prime(&mut h, &mut events, "visitors").await?;
+    assert_eq!(
+        h.client
+            .get_command_review(read)
+            .await?
+            .into_inner()
+            .retained,
+        0
+    );
+    h.stop().await
+}

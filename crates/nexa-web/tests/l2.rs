@@ -208,6 +208,8 @@ service! {
           get_home_action_receipt(GetHomeActionReceiptRequest) -> HomeActionReceipt,
           clear_llm_cooldown(ClearLlmCooldownRequest) -> Empty,
           withdraw_cloud_consent(WithdrawCloudConsentRequest) -> CloudConsentStatus,
+          get_command_review(ActorRequest) -> CommandReviewStatus,
+          set_command_review(SetCommandReviewRequest) -> CommandReviewStatus,
           subscribe_live_events(SubscribeLiveEventsRequest) -> Self::SubscribeLiveEventsStream,
           get_routine(GetRoutineRequest) -> RoutineRecord,
           preview_routine(PreviewRoutineRequest) -> RoutinePreviewResponse,

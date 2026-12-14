@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
+  import CommandReview from './CommandReview.svelte'
   import { Mutation } from '../lib/mutation.svelte'
   import { Resource, rows, text } from '../lib/resource.svelte'
   import { record } from '../lib/session'
@@ -56,6 +57,7 @@
   {#if write.feedback}<p role="status">{write.feedback}</p>{/if}
   <div class="grid">
     {#if admin}
+      <CommandReview {session} />
       <article class="card">
         <h2>Consentimiento cloud</h2>
         <p>{cloudClosed || cloud.data?.gate_withdrawn === true ? 'Compuerta cloud retirada' :

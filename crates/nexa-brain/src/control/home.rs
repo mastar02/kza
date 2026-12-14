@@ -139,6 +139,26 @@ pub(super) async fn clear_llm_cooldown(
     ok(v1::Empty {})
 }
 
+pub(super) async fn get_command_review(
+    control: &Control,
+    request: Request<v1::ActorRequest>,
+) -> Reply<v1::CommandReviewStatus> {
+    authorize(request.get_ref().actor.as_ref(), &[P::AdminManage])?;
+    ok(control.0.review.status(control.0.now()).await)
+}
+
+pub(super) async fn set_command_review(
+    control: &Control,
+    request: Request<v1::SetCommandReviewRequest>,
+) -> Reply<v1::CommandReviewStatus> {
+    authorize(request.get_ref().actor.as_ref(), &[P::AdminManage])?;
+    ok(control
+        .0
+        .review
+        .configure(request.into_inner(), control.0.clock.clone())
+        .await?)
+}
+
 pub(super) async fn get_cloud_consent(
     control: &Control,
     request: Request<v1::Empty>,

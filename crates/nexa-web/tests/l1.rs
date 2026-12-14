@@ -782,3 +782,86 @@ async fn system_daemons_ml_reload_and_zone_volume_enforce_permissions_and_bounds
     assert_eq!(vol.status(), StatusCode::OK);
     assert_eq!(document(vol).await["volume"], 65);
 }
+
+#[tokio::test]
+async fn command_review_is_operator_only_and_never_projects_samples() {
+    let fixture = TestMode::new().await.unwrap();
+    let app = fixture
+        .app(Origin::parse(ORIGIN).unwrap(), false, None)
+        .unwrap();
+    let path = "/api/admin/command-review";
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(HOME_TOKEN), StatusCode::FORBIDDEN),
+        (Some(EVALUATOR_TOKEN), StatusCode::FORBIDDEN),
+    ] {
+        for method in ["GET", "POST"] {
+            let response = call(
+                &app,
+                method,
+                path,
+                token,
+                Some(ORIGIN),
+                Body::from(r#"{"enabled":false}"#),
+            )
+            .await;
+            assert_eq!(response.status(), expected);
+        }
+    }
+    let op = Some(OPERATOR_TOKEN);
+    let state = document(call(&app, "GET", path, op, None, Body::empty()).await).await;
+    assert_eq!(state["enabled"], false);
+    let valid =
+        json!({"enabled":true,"expected_revision":state["revision"],"consent_confirmed":true});
+    let write = |body: serde_json::Value| {
+        call(
+            &app,
+            "POST",
+            path,
+            op,
+            Some(ORIGIN),
+            Body::from(body.to_string()),
+        )
+    };
+    for invalid in [
+        json!({"enabled":true}),
+        json!({"enabled":false,"audio":"x"}),
+        json!({"enabled":true,"expected_revision":state["revision"],"consent_confirmed":false}),
+        json!({"enabled":1}),
+    ] {
+        assert!(!write(invalid).await.status().is_success());
+    }
+    let result = call(
+        &app,
+        "POST",
+        path,
+        op,
+        Some("https://untrusted.invalid"),
+        Body::from(valid.to_string()),
+    )
+    .await;
+    assert!(!result.status().is_success());
+    let enabled = document(write(valid.clone()).await).await;
+    assert_eq!(enabled["enabled"], true);
+    let paused = document(write(json!({"enabled":false})).await).await;
+    assert_eq!(paused["enabled"], false);
+    assert_eq!(paused["retained"], 0);
+    assert!(!write(valid).await.status().is_success());
+    for row in [state, enabled, paused] {
+        assert!(row.as_object().unwrap().keys().all(|k| matches!(
+            k.as_str(),
+            "enabled"
+                | "rooms"
+                | "capacity"
+                | "max_hours"
+                | "revision"
+                | "retained"
+                | "compared"
+                | "matches_160"
+                | "matches_320"
+                | "errors"
+                | "preferred_padding_ms"
+                | "persistence_failed"
+        )));
+    }
+}

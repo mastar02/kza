@@ -145,6 +145,7 @@ pub struct Brain {
     llm: FailoverRouter,
     endpoints: [Endpoint; 2],
     consent_file: PathBuf,
+    review: Arc<pipeline::review::Review>,
     consent: tokio::sync::Mutex<u64>,
     router: RouterEngine,
     timezone: chrono_tz::Tz,
@@ -186,6 +187,17 @@ impl Brain {
             Ok::<_, io::Error>(lock)
         })
         .await??;
+        let review = pipeline::review::Review::open(
+            household_dir.join("local-command-review-v1"),
+            config
+                .rooms
+                .rooms
+                .iter()
+                .map(|r| r.room_id.clone())
+                .collect(),
+            unsigned(deps.clock.now()),
+        )
+        .await;
         let consent_file = household_dir.join("cloud-consent-withdrawn");
         let marker = match tokio::fs::read_to_string(&consent_file).await {
             // Honor withdrawals persisted before the household directory cutover.
@@ -286,6 +298,7 @@ impl Brain {
             household,
             llm,
             consent_file,
+            review,
             consent: tokio::sync::Mutex::new(withdrawal.unwrap_or_default()),
             router,
             timezone,

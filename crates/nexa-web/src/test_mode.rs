@@ -174,6 +174,7 @@ struct Fixtures {
     capture: Mutex<CaptureControlStatus>,
     ambient: Mutex<AmbientControlStatus>,
     consent: Mutex<CloudConsentStatus>,
+    review: Mutex<CommandReviewStatus>,
     voice_switch: Mutex<VoiceGlobalSwitchStatus>,
     voice_consent: Mutex<(bool, u64)>,
     reminder: Mutex<ReminderRecord>,
@@ -193,6 +194,13 @@ impl Default for Fixtures {
                 ..Default::default()
             }),
             ambient: Mutex::new(AmbientControlStatus::default()),
+            review: Mutex::new(CommandReviewStatus {
+                revision: "fixture".to_owned(),
+                capacity: 64,
+                max_hours: 24,
+                rooms: 4,
+                ..Default::default()
+            }),
             consent: Mutex::new(CloudConsentStatus {
                 consent_granted: true,
                 ..Default::default()
@@ -636,6 +644,27 @@ impl Brain for Fixtures {
 
     async fn get_llm_endpoints(&self, _: ActorContext) -> Result<LlmEndpointsSnapshot, Status> {
         Ok(LlmEndpointsSnapshot::default())
+    }
+
+    async fn get_command_review(&self, _: ActorRequest) -> Result<CommandReviewStatus, Status> {
+        Ok(locked(&self.review)?.clone())
+    }
+
+    async fn set_command_review(
+        &self,
+        request: SetCommandReviewRequest,
+    ) -> Result<CommandReviewStatus, Status> {
+        let mut v = locked(&self.review)?;
+        let enabled = request
+            .enabled
+            .ok_or_else(|| Status::invalid_argument("missing state"))?;
+        if enabled && (!request.consent_confirmed || request.expected_revision != v.revision) {
+            return Err(Status::aborted("consent changed"));
+        }
+        v.enabled = enabled;
+        v.preferred_padding_ms = if enabled { 320 } else { 0 };
+        v.revision = uuid::Uuid::new_v4().to_string();
+        Ok(v.clone())
     }
 
     async fn get_cloud_consent(&self, _: ActorContext) -> Result<CloudConsentStatus, Status> {

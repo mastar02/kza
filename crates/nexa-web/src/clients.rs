@@ -73,6 +73,8 @@ daemon! {
     get_home_action_receipt(GetHomeActionReceiptRequest) -> HomeActionReceipt;
     get_llm_endpoints(ActorContext => "x-nexa-actor-bin") -> LlmEndpointsSnapshot;
     clear_llm_cooldown(ClearLlmCooldownRequest) -> Empty;
+    get_command_review(ActorRequest) -> CommandReviewStatus;
+    set_command_review(SetCommandReviewRequest) -> CommandReviewStatus;
     get_cloud_consent(ActorContext => "x-nexa-actor-bin") -> CloudConsentStatus;
     withdraw_cloud_consent(WithdrawCloudConsentRequest) -> CloudConsentStatus;
     subscribe_live_events(SubscribeLiveEventsRequest) -> LiveEvents

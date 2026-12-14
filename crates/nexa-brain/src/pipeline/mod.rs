@@ -8,6 +8,7 @@
 mod dispatch;
 mod followup;
 pub(crate) mod llm;
+pub(crate) mod review;
 mod tts;
 mod turns;
 

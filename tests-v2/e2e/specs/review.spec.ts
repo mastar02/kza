@@ -1,0 +1,48 @@
+import { test, expect, login, expectStatus } from './fixtures'
+
+const path = '/api/admin/command-review'
+
+test('La revisión pide consentimiento y el operador puede pausarla para visitas desde Casa', async ({ page }) => {
+  await login(page, 'OPERATOR')
+  const panel = page.getByRole('group', { name: 'Revisión local de pedidos' })
+  await page.getByRole('button', { name: 'Acceso y sistema' }).click()
+  const enable = panel.getByRole('button', { name: 'Activar revisión' })
+  const pause = panel.getByRole('button', { name: 'Pausar y borrar audios' })
+  await expect(enable).toBeVisible()
+  page.once('dialog', dialog => dialog.dismiss())
+  await enable.click()
+  await expect(panel).toContainText('Revisión en pausa')
+  page.once('dialog', async dialog => {
+    expect(dialog.message()).toContain('24 horas')
+    await dialog.accept()
+  })
+  await enable.click()
+  await expect(panel).toContainText('Revisión local activa')
+  await expect(panel).toContainText('Pedidos guardados')
+  await page.getByRole('button', { name: 'Casa', exact: true }).click()
+  await expect(pause).toBeVisible()
+  await pause.click()
+  await expect(panel).toContainText('Se borraron los audios de revisión')
+  await expect(panel).toContainText('Revisión en pausa')
+  await page.reload()
+  await expect(panel).toContainText('Revisión en pausa')
+  await expect(enable).toHaveCount(0)
+})
+
+test('Las cuentas de casa no pueden activar la revisión ni consultar sus contadores', async ({ page }) => {
+  await login(page, 'HOME')
+  await expectStatus(page, path, 403)
+  await expect(page.getByRole('group', { name: 'Revisión local de pedidos' })).toHaveCount(0)
+})
+
+test('La pausa sigue disponible si falla la consulta y no anuncia un borrado sin confirmar', async ({ page }) => {
+  await page.route('**' + path, route => route.fulfill({ status: 503, json: { error: 'unavailable' } }))
+  await login(page, 'OPERATOR')
+  const panel = page.getByRole('group', { name: 'Revisión local de pedidos' })
+  await expect(panel).toContainText('Revisión sin verificar')
+  const sent = page.waitForRequest(r => r.url().endsWith(path) && r.method() === 'POST')
+  await panel.getByRole('button', { name: 'Pausar y borrar audios' }).click()
+  expect((await sent).postDataJSON()).toEqual({ enabled: false })
+  await expect(panel.getByRole('alert').first()).toBeVisible()
+  await expect(panel).not.toContainText('Se borraron')
+})

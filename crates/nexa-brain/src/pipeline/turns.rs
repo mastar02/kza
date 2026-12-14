@@ -189,6 +189,10 @@ impl Drop for Turn {
 impl Brain {
     /// Subscribe and reconnect until shutdown. Capture work remains bounded by room count.
     pub async fn run_voice(self: Arc<Self>) {
+        tokio::join!(Arc::clone(&self).listen(), self.run_command_review());
+    }
+
+    async fn listen(self: Arc<Self>) {
         let mut jobs = JoinSet::new();
         let mut ambient_rooms: HashMap<String, mpsc::Sender<AudioUtterance>> = HashMap::new();
         let (distill_tx, mut distill_rx) = mpsc::channel::<ClosedSession>(DISTILL_QUEUE_CAPACITY);
@@ -370,6 +374,7 @@ impl Brain {
                 self.events.skipped(AdmissionSkip::ExpiredFollowup);
                 return;
             }
+            self.review.activity();
             let has_capacity = jobs.len() < self.config.rooms.rooms.len().saturating_mul(4);
             let Some(admission) = has_capacity
                 .then(|| self.active.reserve(&utterance.room_id))

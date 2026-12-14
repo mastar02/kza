@@ -181,6 +181,11 @@ impl MlService for Ml {
         while bytes.last() == Some(&0) {
             bytes.pop();
         }
+        // Synthetic review RPCs prepend exactly 160 or 320 ms of silence.
+        let prefix = bytes.iter().take_while(|x| **x == 0).count();
+        if [160 * 64, 320 * 64].contains(&prefix) {
+            bytes.drain(..prefix);
+        }
         let text = String::from_utf8(bytes)
             .map_err(|_| Status::invalid_argument("fixture text not UTF-8"))?;
         if text == "__stall_transcription__" {

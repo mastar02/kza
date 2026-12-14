@@ -22,6 +22,7 @@ chrono-tz = "0.10"
 futures-util = "0.3"
 hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17.14"
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json = "1"
@@ -31,6 +32,7 @@ tonic.workspace = true
 tower = { version = "0.4", features = ["util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize = "1.9"
 
 [dev-dependencies]
 tempfile = "3"

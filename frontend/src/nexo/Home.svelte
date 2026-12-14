@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
+  import CommandReview from './CommandReview.svelte'
   import { Resource, rows, text } from '../lib/resource.svelte'
   import { messageFor, record } from '../lib/session'
   import type { Session } from '../lib/session'
@@ -277,6 +278,7 @@
       <button disabled={catalog.busy} onclick={() => catalog.load(true)}>Actualizar</button>
     </div>
   </div>
+  {#if session.can('admin:manage')}<CommandReview {session} compact />{/if}
   {#if catalog.error}<p class="error" role="alert">{catalog.error}</p>{/if}
   {#if catalog.data && notice}
     <div class="card sync-notice" role="status">

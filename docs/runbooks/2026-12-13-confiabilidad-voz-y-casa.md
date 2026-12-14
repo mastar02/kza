@@ -300,6 +300,57 @@ Nexa dice el estado observado para evitar ambigüedad en el sí o el no. Sin
 verificación del nombre, una afirmación como «Está prendida la luz del
 escritorio» no recibe respuesta por esta vía. No se habilitan órdenes.
 
+### Revisión local de pedidos y visitas
+
+**Estado** `accepted` · 2026-12-14 · Nexa v2. Se autorizó reutilizar
+pedidos de las cuatro salas con consentimiento de quienes las usan,
+cifrados en KZA durante un máximo de 24 horas. Las pruebas anteriores
+sin audio no se pueden repetir. La revisión nace desactivada en una
+instalación nueva. No requiere identificación de personas ni cambia la
+configuración ambiental.
+
+- En **Casa**, una cuenta de operación con `admin:manage` puede usar
+  **Pausar y borrar audios** antes de recibir visitas. También está en
+  **Acceso y sistema → Revisión de pedidos de voz**. Verificar el estado
+  de pausa y que no haya aviso de persistencia. Un fallo de comunicación
+  deja el resultado sin confirmar. Consultar o volver a pausar.
+- La pausa cancela la comparación en curso y retira de la revisión los
+  recortes, su clave y sus resultados. No borra los recibos de la casa
+  ni apaga los micrófonos. Para privacidad de ambiente o silencio total
+  usar los controles específicos de captura. Borrar una conversación
+  confirmada también retira su recorte de la revisión.
+- Para reanudar, **Acceso y sistema → Activar revisión** exige volver a
+  confirmar el consentimiento en todas las salas y una revisión vigente.
+  Una pestaña anterior a la pausa no puede reactivar la revisión con su
+  estado viejo. Al cambiar el conjunto de salas se debe confirmar otra vez.
+  Si falla el registro de la pausa, se descarta el audio en memoria pero
+  podría volver a habilitarse al reiniciar. Resolver el aviso primero.
+- Solo son elegibles pedidos de luz, clima, escenas o consultas de casa
+  con activación directa, nombre inicial «Nexa», evidencia suficiente y
+  ruta local admitida. Quedan fuera los seguimientos, los rescates de otra
+  sala, los textos en conflicto, la conversación, los rechazos y el canal
+  ambiental. Un pedido puede contener sonidos simultáneos de la sala.
+- En `nexa-brain` se conservan hasta 64 recortes en memoria, cifrados
+  con ChaCha20-Poly1305 y una clave aleatoria por sesión. Vencen antes de
+  las 24 horas y se pierden al reiniciar. Solo persiste la autorización
+  delimitada a las salas en `household/local-command-review-v1` bajo
+  el directorio de datos. No hay descarga o reproducción de esos audios
+  por API. No se incorporan a índices, al historial ni a entrenamiento.
+- Cada recorte se vuelve a transcribir en KZA en momentos sin pedidos
+  activos con 160 y 320 ms de silencio al inicio. Se compara con la primera
+  lectura normalizada. Si hay al menos cuatro pares completos y 160 ms
+  coincide más veces y al menos en el 75 % de los pares, se prefiere ese
+  margen. En los demás casos se prefiere 320 ms. El indicador mide
+  coincidencia, no exactitud. La preferencia se recalcula al vencer o
+  borrar recortes. Las comparaciones no pueden actuar en la casa ni
+  volver a hablar. No ajustan modelos, palabras de activación o permisos.
+
+Se eligió retención volátil para acotar la exposición. Se descartaron
+grabar ambiente, guardar órdenes en disco y entrenar con transcripciones
+sin verificar. Ver pruebas de `pipeline::review`, `command_review` y
+`tests-v2/e2e/specs/review.spec.ts`. La autorización de una instalación
+se verifica desde su control de operación, nunca a partir de este documento.
+
 ## Cuando HA deniega el acceso
 
 | Señal | Comportamiento y siguiente comprobación |

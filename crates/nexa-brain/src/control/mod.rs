@@ -112,6 +112,8 @@ control_service! {
     home::get_home_action_receipt(v1::GetHomeActionReceiptRequest) -> v1::HomeActionReceipt;
     home::get_llm_endpoints(v1::Empty) -> v1::LlmEndpointsSnapshot;
     home::clear_llm_cooldown(v1::ClearLlmCooldownRequest) -> v1::Empty;
+    home::get_command_review(v1::ActorRequest) -> v1::CommandReviewStatus;
+    home::set_command_review(v1::SetCommandReviewRequest) -> v1::CommandReviewStatus;
     home::get_cloud_consent(v1::Empty) -> v1::CloudConsentStatus;
     home::withdraw_cloud_consent(v1::WithdrawCloudConsentRequest) -> v1::CloudConsentStatus;
     home::subscribe_live_events(v1::SubscribeLiveEventsRequest) -> Self::SubscribeLiveEventsStream;

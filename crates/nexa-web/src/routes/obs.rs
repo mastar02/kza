@@ -16,6 +16,8 @@ pub(super) enum Action {
     Restart,
     Cloud,
     CloudWithdraw,
+    CommandReview,
+    SetCommandReview,
 }
 
 pub(super) async fn execute(
@@ -173,6 +175,41 @@ pub(super) async fn execute(
             state.system.restart(id).await?;
             json!({"ok":true,"service":id,"command_completed":true})
         }
+        CommandReview => review(
+            brain
+                .get_command_review(ActorRequest { actor: actor() })
+                .await?,
+        ),
+        SetCommandReview => {
+            let enabled = boolean(&fields.body, "enabled")?;
+            let (expected_revision, consent_confirmed) = if enabled {
+                exact_fields(
+                    &fields.body,
+                    &["enabled", "expected_revision", "consent_confirmed"],
+                )?;
+                let revision = string(&fields.body, "expected_revision")?;
+                if revision.is_empty()
+                    || revision.len() > 64
+                    || !boolean(&fields.body, "consent_confirmed")?
+                {
+                    return Err(INVALID);
+                }
+                (revision.to_owned(), true)
+            } else {
+                exact_fields(&fields.body, &["enabled"])?;
+                (String::new(), false)
+            };
+            review(
+                brain
+                    .set_command_review(SetCommandReviewRequest {
+                        actor: actor(),
+                        enabled: Some(enabled),
+                        expected_revision,
+                        consent_confirmed,
+                    })
+                    .await?,
+            )
+        }
         Cloud => cloud(brain.get_cloud_consent(lease.actor()).await?, false),
         CloudWithdraw => cloud(
             brain
@@ -182,6 +219,15 @@ pub(super) async fn execute(
         ),
     };
     Ok((status, Json(value)).into_response())
+}
+
+fn review(v: CommandReviewStatus) -> Value {
+    json!({
+        "enabled":v.enabled,"revision":v.revision,"retained":v.retained,"capacity":v.capacity,
+        "max_hours":v.max_hours,"compared":v.compared,"matches_160":v.matches_160,
+        "matches_320":v.matches_320,"errors":v.errors,"preferred_padding_ms":v.preferred_padding_ms,
+        "rooms":v.rooms,"persistence_failed":v.persistence_failed
+    })
 }
 
 fn normalize_conversations(doc: &mut Value) {
