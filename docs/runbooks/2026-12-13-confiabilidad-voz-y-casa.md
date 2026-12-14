@@ -413,6 +413,13 @@ configuración ambiental.
   estado viejo. Al cambiar el conjunto de salas se debe confirmar otra vez.
   Si falla el registro de la pausa, se descarta el audio en memoria pero
   podría volver a habilitarse al reiniciar. Resolver el aviso primero.
+- Al reanudar, se comprueba que el audio entero sea posterior al permiso.
+  La marca de la activación por sí sola no alcanza. El cálculo incluye
+  el búfer negociado con ALSA, la cola de captura, el inicio de la frase y
+  la voz recuperada al interrumpir. Si se pierde la continuidad o falta la
+  marca de inicio, se omiten la segunda lectura y la conservación del pedido.
+  El trámite ordinario de la orden se mantiene. Un emisor anterior sin
+  esta marca también queda fuera de la revisión.
 - Solo son elegibles pedidos de luz, clima, escenas o consultas de casa
   con activación directa, nombre inicial «Nexa», evidencia suficiente y
   ruta local admitida. La única excepción al nombre, aceptada el 2026-12-14,
@@ -432,8 +439,9 @@ configuración ambiental.
   el directorio de datos. No hay descarga o reproducción de esos audios
   por API. No se incorporan a índices, al historial ni a entrenamiento.
 - Cada recorte se vuelve a transcribir en KZA en momentos sin pedidos
-  activos con 160 y 320 ms de silencio al inicio. Se compara con la primera
-  lectura normalizada. Si hay al menos cuatro pares completos y 160 ms
+  activos ni pendientes de reconocimiento, con 160 y 320 ms de silencio al
+  inicio. Una puntuación inválida en cualquier segmento impide usar la
+  respuesta de Whisper. Se compara con la primera lectura normalizada. Si hay al menos cuatro pares completos y 160 ms
   coincide más veces y al menos en el 75 % de los pares, se prefiere ese
   margen. En los demás casos se prefiere 320 ms. El indicador mide
   coincidencia, no exactitud. La preferencia se recalcula al vencer o

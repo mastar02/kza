@@ -908,6 +908,10 @@ async fn a_model_needs_a_recent_clear_command_even_for_an_exact_light_match() ->
         .respond_with(move |req: &wiremock::Request| {
             if String::from_utf8_lossy(&req.body).contains("del living al 40%") {
                 clock.advance(10);
+            } else if String::from_utf8_lossy(&req.body)
+                .contains("utterance: nexa, ¿podés por favor poner la luz al 40%?")
+            {
+                clock.advance(9);
             }
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")

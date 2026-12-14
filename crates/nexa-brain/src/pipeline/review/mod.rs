@@ -270,13 +270,19 @@ impl Review {
         self.change.notify_one();
     }
 
-    fn in_scope(&self, u: &AudioUtterance, now: u64) -> bool {
+    fn in_scope(&self, u: &AudioUtterance, now: u64, since_ms: u64) -> bool {
         u.kind() == UtteranceKind::Command
             && u.sample_rate == 16_000
             && !u.pcm_f32le.is_empty()
             && u.pcm_f32le.len() <= MAX_PCM_BYTES
             && u.pcm_f32le.len().is_multiple_of(4)
             && self.scope.contains(&u.room_id)
+            // A wake timestamp excludes the prefix and upstream queues. Require
+            // positive evidence for every sample, including interrupted speech.
+            && since_ms != 0
+            && u.audio_start_bound_unix_ms > since_ms
+            && u.audio_start_bound_unix_ms <= u.captured_at_unix_ms
+            && matches!(now.checked_sub(u.audio_start_bound_unix_ms), Some(0..20_000))
             && matches!(now.checked_sub(u.captured_at_unix_ms), Some(0..10_000))
     }
 
@@ -288,12 +294,9 @@ impl Review {
         language: &str,
         now: u64,
     ) -> Option<(TranscribeRequest, nexa_llm::CancellationToken, u32)> {
-        if !self.in_scope(u, now) {
-            return None;
-        }
         let mut state = self.lock();
         let window = state.window.as_mut()?;
-        if u.captured_at_unix_ms < window.since_ms.saturating_add(1600) {
+        if !self.in_scope(u, now, window.since_ms) {
             return None;
         }
         window.purge(now);
@@ -306,15 +309,11 @@ impl Review {
     }
 
     pub(super) fn retain(&self, u: &AudioUtterance, text: &str, now: u64) {
-        if !self.in_scope(u, now) {
-            return;
-        }
         let mut state = self.lock();
         let Some(window) = state.window.as_mut() else {
             return;
         };
-        // A command is timestamped at wake, after up to 1.6 seconds of pre-roll.
-        if u.captured_at_unix_ms < window.since_ms.saturating_add(1600) {
+        if !self.in_scope(u, now, window.since_ms) {
             return;
         }
         window.purge(now);
@@ -395,7 +394,8 @@ impl Brain {
         let mut after = Instant::now();
         loop {
             let changed = self.review.change.notified();
-            let busy = self.review.scope.iter().any(|room| self.active.busy(room));
+            let busy = self.active.pending_admissions()
+                || self.review.scope.iter().any(|room| self.active.busy(room));
             let (wait, trial) =
                 self.review
                     .schedule(self.now(), &self.config.core.nlu.language, busy, after);
@@ -427,7 +427,7 @@ impl Brain {
                 result = tokio::time::timeout(ACTIVE_RPC,self.ml.transcribe(input))=>result,
             };
             if let Ok(Ok(response)) = result
-                && response.text.len() <= 4096
+                && valid_comparison(&response)
             {
                 let matched = vault::fingerprint(&response.text) == expected;
                 self.review
@@ -435,6 +435,13 @@ impl Brain {
             }
         }
     }
+}
+
+fn valid_comparison(response: &nexa_proto::v1::TranscribeResponse) -> bool {
+    response.text.len() <= 4096
+        && response.avg_logprob.is_finite()
+        && response.no_speech_prob.is_finite()
+        && response.compression_ratio.is_finite()
 }
 
 #[cfg(test)]
@@ -466,6 +473,7 @@ mod tests {
             room_id: "living".into(),
             kind: UtteranceKind::Command.into(),
             captured_at_unix_ms: 12_000,
+            audio_start_bound_unix_ms: 10_320,
             sample_rate: 16_000,
             pcm_f32le: 0.08_f32.to_le_bytes().repeat(1280),
             ..Default::default()
@@ -498,7 +506,19 @@ mod tests {
         let u = command();
         for invalid in [
             AudioUtterance {
-                captured_at_unix_ms: 11_599,
+                audio_start_bound_unix_ms: 0,
+                ..u.clone()
+            },
+            AudioUtterance {
+                audio_start_bound_unix_ms: 9_999,
+                ..u.clone()
+            },
+            AudioUtterance {
+                audio_start_bound_unix_ms: 10_000,
+                ..u.clone()
+            },
+            AudioUtterance {
+                audio_start_bound_unix_ms: 12_001,
                 ..u.clone()
             },
             AudioUtterance {
@@ -522,9 +542,11 @@ mod tests {
                 ..u.clone()
             },
         ] {
+            assert!(r.reread(&invalid, "es", 12_000).is_none());
             r.retain(&invalid, "ignored", 12_000);
         }
         assert_eq!(r.status(12_000).await.retained, 0);
+        assert!(r.reread(&u, "es", 12_000).is_some());
         r.retain(&u, "Nexa, apagá la luz", 12_000);
         assert_eq!(r.status(12_000).await.retained, 1);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -540,6 +562,7 @@ mod tests {
         r.retain(
             &AudioUtterance {
                 captured_at_unix_ms: 14_000,
+                audio_start_bound_unix_ms: 12_001,
                 ..u.clone()
             },
             "Nexa luz",
@@ -564,6 +587,33 @@ mod tests {
                 .await
                 .enabled
         );
+    }
+
+    #[test]
+    fn comparisons_ignore_nonfinite_recognition_scores() {
+        use nexa_proto::v1::TranscribeResponse;
+        let ok = TranscribeResponse {
+            text: "synthetic".into(),
+            avg_logprob: -0.1,
+            compression_ratio: 1.0,
+            no_speech_prob: 0.01,
+            ..Default::default()
+        };
+        assert!(valid_comparison(&ok));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!valid_comparison(&TranscribeResponse {
+                avg_logprob: bad,
+                ..ok.clone()
+            }));
+            assert!(!valid_comparison(&TranscribeResponse {
+                compression_ratio: bad,
+                ..ok.clone()
+            }));
+            assert!(!valid_comparison(&TranscribeResponse {
+                no_speech_prob: bad,
+                ..ok.clone()
+            }));
+        }
     }
 
     #[tokio::test]

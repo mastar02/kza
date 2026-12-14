@@ -451,6 +451,7 @@ async fn a_late_wake_keeps_a_cut_onset_but_not_previous_or_continuous_speech() {
             frames(&sender, 10, 0.0).await;
             let capture = stream.next().await.unwrap().unwrap();
             assert_eq!(capture.kind(), UtteranceKind::Command);
+            assert!((1..=capture.captured_at_unix_ms).contains(&capture.audio_start_bound_unix_ms));
             let levels = capture
                 .pcm_f32le
                 .as_chunks::<{ FRAME_SAMPLES * 4 }>()
@@ -538,6 +539,7 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
         frames(&sender, 8, 0.0).await;
         let follow_up = stream.next().await.unwrap().unwrap();
         assert_eq!(follow_up.kind(), UtteranceKind::FollowUp);
+        assert_eq!(follow_up.audio_start_bound_unix_ms, 0);
         assert_eq!(follow_up.capture_epoch, command.capture_epoch);
         assert!(!follow_up.uncontested_wake);
         assert_eq!(follow_up.parakeet_shadow_text, "hall");
@@ -547,6 +549,7 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
         frames(&sender, 8, 0.0).await;
         let ambient = stream.next().await.unwrap().unwrap();
         assert_eq!(ambient.kind(), UtteranceKind::Ambient);
+        assert_eq!(ambient.audio_start_bound_unix_ms, 0);
         assert!(!ambient.continues_segment);
         assert_eq!(
             ambient.pcm_f32le,
@@ -1889,6 +1892,9 @@ async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_w
             frames(&mine, 4, 0.).await;
             let capture = stream.next().await.unwrap().unwrap();
             assert!(!capture.uncontested_wake);
+            if recovered {
+                assert_eq!(capture.audio_start_bound_unix_ms, 0);
+            }
             assert_eq!(capture.room_id, if recovered { "living" } else { "hall" });
             assert_eq!(
                 capture.kind(),
@@ -2058,6 +2064,7 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
             frames(&sender, 11, 0.).await;
             let u = stream.next().await.unwrap().unwrap();
             assert_eq!(u.kind(), UtteranceKind::Command);
+            assert!((1..=u.captured_at_unix_ms).contains(&u.audio_start_bound_unix_ms));
             let start = lead * FRAME_SAMPLES * 4;
             assert_eq!(
                 &u.pcm_f32le[..start],

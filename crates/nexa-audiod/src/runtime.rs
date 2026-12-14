@@ -753,7 +753,13 @@ async fn poll_dsp(
     }
 }
 
-type PrerollFrame = ([f32; FRAME_SAMPLES], bool);
+#[derive(Debug, Clone, Copy)]
+struct FrameOrigin {
+    index: u64,
+    bound: AmbientStamp,
+}
+
+type PrerollFrame = ([f32; FRAME_SAMPLES], bool, Option<FrameOrigin>);
 
 // A late classifier hit can cut off the name at the start of the usual 1.2 s.
 // Only retain the extra 400 ms for a single onset after quiet with at least
@@ -766,14 +772,14 @@ fn preserve_wake_onset(
     if speaking || history.len() != WAKE_HISTORY_FRAMES {
         return false;
     }
-    let quiet = history.iter().take_while(|(_, voiced)| !*voiced).count();
+    let quiet = history.iter().take_while(|(_, voiced, _)| !*voiced).count();
     // At least 160 ms without voice. Only the VAD bit of a discarded
     // frame can count towards that gap, never its samples.
     (quiet >= 2 || (quiet == 1 && previous_quiet))
         && quiet + 2 <= WAKE_ONSET_FRAMES
         && history
             .range(quiet..WAKE_ONSET_FRAMES + 2)
-            .all(|(_, voiced)| *voiced)
+            .all(|(_, voiced, _)| *voiced)
 }
 
 /// Only the clean, voiced lead-in to a local interruption may join the next
@@ -782,7 +788,7 @@ fn preserve_wake_onset(
 struct InterruptedSpeech {
     stream: Option<Arc<()>>,
     stopped_at: Option<Instant>,
-    frames: VecDeque<[f32; FRAME_SAMPLES]>,
+    frames: VecDeque<([f32; FRAME_SAMPLES], Option<FrameOrigin>)>,
 }
 
 impl InterruptedSpeech {
@@ -823,7 +829,12 @@ impl InterruptedSpeech {
         }
     }
 
-    fn remember(&mut self, frame: &[f32; FRAME_SAMPLES], voiced: bool) {
+    fn remember(
+        &mut self,
+        frame: &[f32; FRAME_SAMPLES],
+        voiced: bool,
+        origin: Option<FrameOrigin>,
+    ) {
         if !voiced {
             self.frames.clear();
             return;
@@ -831,7 +842,7 @@ impl InterruptedSpeech {
         if self.frames.len() == Self::MAX_FRAMES {
             self.frames.pop_front();
         }
-        self.frames.push_back(*frame);
+        self.frames.push_back((*frame, origin));
     }
 
     fn clear(&mut self) {
@@ -848,8 +859,8 @@ impl InterruptedSpeech {
         } else {
             0
         };
-        for samples in self.frames.range(self.frames.len() - count..) {
-            recording.samples.extend_from_slice(samples);
+        for (samples, origin) in self.frames.range(self.frames.len() - count..) {
+            recording.append_command(samples, *origin);
         }
         self.clear();
         count
@@ -865,6 +876,7 @@ struct Recording {
     onset_samples: usize,
     score: f32,
     time: u64,
+    command_span: Option<(AmbientStamp, FrameOrigin)>,
     endpoint: Option<EndpointTelemetry>,
     uncontested_wake: bool,
     doa_azimuth_rad: f32,
@@ -883,6 +895,7 @@ impl Recording {
             onset_samples: 0,
             score,
             time: unix_ms(),
+            command_span: None,
             endpoint: None,
             uncontested_wake: false,
             doa_azimuth_rad: 0.0,
@@ -890,6 +903,40 @@ impl Recording {
             doa_stability: 0.0,
             speech_ratio: 0.0,
             continues_segment: false,
+        }
+    }
+
+    // Track exactly the samples retained, including the prefix excluded from RMS.
+    // A missing stamp anywhere invalidates review for the rest of this command.
+    fn append_command(&mut self, samples: &[f32], origin: Option<FrameOrigin>) {
+        self.command_span = origin.and_then(|next| match self.command_span {
+            None if self.samples.is_empty() => Some((next.bound, next)),
+            Some((first, last))
+                if last.index.checked_add(1) == Some(next.index)
+                    && next.bound.accepts(last.bound)
+                    && next.bound.same_clock(first) =>
+            {
+                let mut first = first;
+                first.command_bound_ms = first.command_bound_ms.min(next.bound.command_bound_ms);
+                Some((first, next))
+            }
+            _ => None,
+        });
+        self.samples.extend_from_slice(samples);
+    }
+
+    fn command_start_bound(&self, now: AmbientStamp) -> u64 {
+        match self.command_span {
+            Some((first, last))
+                if self.kind == UtteranceKind::Command
+                    && first.unix_ms <= self.time
+                    && self.time <= now.unix_ms
+                    && now.same_clock(last.bound)
+                    && now.same_clock(first) =>
+            {
+                first.command_bound_ms
+            }
+            _ => 0,
         }
     }
 
@@ -905,6 +952,11 @@ impl Recording {
         latency_ms: u32,
     ) -> AudioUtterance {
         AudioUtterance {
+            audio_start_bound_unix_ms: if self.kind == UtteranceKind::Command {
+                self.command_start_bound(AmbientStamp::now())
+            } else {
+                0
+            },
             utterance_id: self.id.to_string(),
             room_id: room_id.to_owned(),
             kind: self.kind as i32,
@@ -983,10 +1035,12 @@ impl Recording {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct AmbientStamp {
     at: Instant,
     unix_ms: u64,
+    // A separate lower bound for command consent, never a wake timestamp.
+    command_bound_ms: u64,
 }
 
 impl AmbientStamp {
@@ -1003,22 +1057,31 @@ impl AmbientStamp {
                 .checked_duration_since(at)
                 .is_some_and(|d| d < Duration::from_millis(1))
             {
-                return Self { at, unix_ms };
+                return Self {
+                    at,
+                    unix_ms,
+                    command_bound_ms: unix_ms,
+                };
             }
         }
         Self {
             at: Instant::now(),
             unix_ms: 0,
+            command_bound_ms: 0,
         }
     }
 
     fn accepts(self, earlier: Self) -> bool {
+        self.at.saturating_duration_since(earlier.at) <= FRAME_TIMEOUT && self.same_clock(earlier)
+    }
+
+    // The queue deadline applies per frame. A continuous command can span longer.
+    fn same_clock(self, earlier: Self) -> bool {
         let Some(elapsed) = self.at.checked_duration_since(earlier.at) else {
             return false;
         };
         self.unix_ms > 0
             && earlier.unix_ms > 0
-            && elapsed <= FRAME_TIMEOUT
             && self
                 .unix_ms
                 .checked_sub(earlier.unix_ms)
@@ -1054,10 +1117,14 @@ impl AmbientClock {
     fn reset(&mut self, consumer: &CaptureConsumer, filled: usize) {
         self.bounds.clear();
         let stamp = AmbientStamp::now();
-        self.mark(stamp, filled + consumer.pending_samples());
+        self.mark(stamp, consumer, filled);
     }
 
-    fn mark(&mut self, stamp: AmbientStamp, pending: usize) {
+    fn mark(&mut self, mut stamp: AmbientStamp, consumer: &CaptureConsumer, filled: usize) {
+        // Read the source bound *before* the ring tail. If a read completed
+        // concurrently, either the stamp includes it or the tail covers it.
+        stamp.command_bound_ms = stamp.command_bound_ms.min(consumer.source_bound());
+        let pending = filled + consumer.pending_samples();
         let through = self.frame + pending.div_ceil(FRAME_SAMPLES) as u64;
         if self.bounds.len() == CAPTURE_RING_FRAMES + 2 {
             self.bounds.pop_front();
@@ -1088,7 +1155,7 @@ impl AmbientClock {
             .filter(|stamp| now.accepts(*stamp));
         // Take the clock reading before checking occupancy. A concurrent push
         // can only make the boundary more conservative.
-        self.mark(now, consumer.pending_samples());
+        self.mark(now, consumer, 0);
         start
     }
 }
@@ -1406,6 +1473,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
+        let origin = frame_stamp.map(|bound| FrameOrigin {
+            index: ambient_clock.frame,
+            bound,
+        });
         let monitored = playback.as_ref().filter(|p| p.reference.is_some());
         let wake = current.is_none()
             && !echo
@@ -1434,7 +1505,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let clean_speech = !echo
                 && (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech)
                 && rms >= noise.floor() * 1.2;
-            interrupted.remember(&frame, clean_speech);
+            interrupted.remember(&frame, clean_speech, origin);
         }
         let quiet = !capture_busy.load(Ordering::Acquire)
             && non_wake.is_none()
@@ -1478,7 +1549,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if let Some((mut endpoint, mut recording, claim)) = current.take() {
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());
-            recording.samples.extend_from_slice(&frame[..used]);
+            recording.append_command(&frame[..used], origin);
             claim.observe_rms(rms);
             let decision = endpoint.observe(rms, Some(speech), frame_duration(used));
             if decision == EndpointDecision::Listening {
@@ -1568,7 +1639,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             };
             let preroll_voiced_frames = preroll
                 .range(boundary..)
-                .filter(|(_, voiced)| *voiced)
+                .filter(|(_, voiced, _)| *voiced)
                 .count();
             let endpoint = PostWakeEndpoint::with_preroll_speech(
                 floor,
@@ -1594,10 +1665,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             ambient_history = AmbientHistory::default();
             previous_quiet = false;
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
-            for (prior, _) in preroll.drain(..).skip(start) {
-                recording.samples.extend_from_slice(&prior);
+            for (prior, _, stamp) in preroll.drain(..).skip(start) {
+                recording.append_command(&prior, stamp);
             }
-            recording.samples.extend_from_slice(&frame);
+            recording.append_command(&frame, origin);
             let claim = arbiter.begin(&room.room_id, now, score, rms);
             current = Some((endpoint, recording, claim));
             capture_busy.store(true, Ordering::Release);
@@ -1622,12 +1693,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             previous_quiet = false;
         } else {
             if preroll.len() == WAKE_HISTORY_FRAMES {
-                previous_quiet = preroll.pop_front().is_some_and(|(_, voiced)| !voiced);
+                previous_quiet = preroll.pop_front().is_some_and(|(_, voiced, _)| !voiced);
             }
             // Require real Silero VAD speech for pre-roll voicing so non-speech clatter
             // (e.g. dishes/water in cocina) never sets preroll_voiced=true.
             let frame_voiced = (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech);
-            preroll.push_back((frame, frame_voiced));
+            preroll.push_back((frame, frame_voiced, origin));
         }
 
         let follow_up =
@@ -1666,7 +1737,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             };
             let available = preroll.len().saturating_sub(1);
             let start = available.saturating_sub(want);
-            let prefix = preroll.range(start..available).map(|(samples, _)| samples);
+            let prefix = preroll
+                .range(start..available)
+                .map(|(samples, _, _)| samples);
             let continues = kind == UtteranceKind::Ambient
                 && ambient_history
                     .cap
@@ -1792,7 +1865,141 @@ mod onset_tests {
         AmbientStamp {
             at: start.at + Duration::from_millis(ms),
             unix_ms: start.unix_ms + ms,
+            command_bound_ms: start.command_bound_ms + ms,
         }
+    }
+
+    #[test]
+    fn command_bound_starts_at_retained_interruption_or_extra_onset_and_survives_long_commands() {
+        let start = AmbientStamp::now();
+        let frame = [0.01; FRAME_SAMPLES];
+        let origin = |index| {
+            Some(FrameOrigin {
+                index,
+                bound: later(start, index * 80),
+            })
+        };
+        for interrupted in [false, true] {
+            let mut recording = Recording::new(UtteranceKind::Command, 0.9);
+            recording.time = later(start, 21 * 80).unix_ms;
+            let first = if interrupted {
+                let mut held = InterruptedSpeech::default();
+                let stream = Arc::new(());
+                held.track(Some(&stream), false, start.at);
+                // Only the last two frames fit alongside thirteen ordinary frames.
+                held.remember(&frame, true, None);
+                held.remember(&frame, true, origin(6));
+                held.remember(&frame, true, origin(7));
+                held.track(Some(&stream), true, later(start, 560).at);
+                assert_eq!(held.prepend(&mut recording, 13), 2);
+                6
+            } else {
+                1
+            };
+            let next = if interrupted { 8 } else { 1 };
+            for index in next..=80 {
+                recording.append_command(&frame, origin(index));
+            }
+            recording.append_command(&frame[..FRAME_SAMPLES / 2], origin(81));
+            let now = later(start, 82 * 80);
+            assert_eq!(
+                recording.command_start_bound(now),
+                later(start, first * 80).unix_ms
+            );
+            assert_eq!(recording.time, later(start, 21 * 80).unix_ms);
+            for kind in [
+                UtteranceKind::RecoveredCommand,
+                UtteranceKind::Ambient,
+                UtteranceKind::FollowUp,
+            ] {
+                recording.kind = kind;
+                assert_eq!(recording.command_start_bound(now), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_held_before_queue_ingress_remains_covered_even_after_wake() {
+        let (_, demand) = watch::channel(AmbientDemand::default());
+        let mut clock = AmbientClock::new(demand);
+        let start = clock.bounds[0].1;
+        let (mut producer, mut consumer) = capture_ring_with_frames(2);
+        let mut frame = [0.02; FRAME_SAMPLES];
+        let mut recording = Recording::new(UtteranceKind::Command, 0.9);
+        recording.time = later(start, 160).unix_ms;
+        for (index, bound) in [(1, start.unix_ms - 321), (2, 0), (3, start.unix_ms)] {
+            producer.set_source_bound(bound);
+            assert!(producer.try_push(&frame).is_ok());
+            assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+            let stamp = clock.finish_frame(&consumer, later(start, index * 80));
+            recording.append_command(&frame, stamp.map(|bound| FrameOrigin { index, bound }));
+            if index == 2 {
+                assert_eq!(
+                    recording.command_start_bound(later(start, 160)),
+                    start.unix_ms - 321
+                );
+            }
+        }
+        assert_eq!(recording.command_start_bound(later(start, 240)), 0);
+        assert_eq!(recording.samples.len(), 3 * FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn a_gap_anywhere_in_the_command_disables_review_without_dropping_pcm() {
+        for loss_at in [None, Some(1), Some(3), Some(4), Some(5)] {
+            let (_, demand) = watch::channel(AmbientDemand::default());
+            let mut clock = AmbientClock::new(demand);
+            let start = clock.bounds[0].1;
+            let (mut producer, mut consumer) = capture_ring_with_frames(1);
+            let mut recording = Recording::new(UtteranceKind::Command, 0.9);
+            recording.time = later(start, 3 * 80).unix_ms;
+            let mut frame = [0.02; FRAME_SAMPLES];
+            for index in 1..=5 {
+                if loss_at == Some(index) {
+                    producer.mark_discontinuity();
+                }
+                assert!(producer.try_push(&frame).is_ok());
+                assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+                let stamp = clock.finish_frame(&consumer, later(start, index * 80));
+                recording.append_command(&frame, stamp.map(|bound| FrameOrigin { index, bound }));
+            }
+            assert_eq!(recording.samples, vec![0.02; 5 * FRAME_SAMPLES]);
+            assert_eq!(
+                recording.command_start_bound(later(start, 400)),
+                if loss_at.is_none() { start.unix_ms } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn queued_frames_may_share_a_bound_but_gaps_and_clock_changes_fail_closed() {
+        let start = AmbientStamp::now();
+        let mut recording = Recording::new(UtteranceKind::Command, 0.9);
+        recording.time = later(start, 1_920).unix_ms;
+        let frame = [0.1; FRAME_SAMPLES];
+        for index in [1, 2] {
+            recording.append_command(
+                &frame,
+                Some(FrameOrigin {
+                    index,
+                    bound: start,
+                }),
+            );
+        }
+        let now = later(start, 1_920);
+        assert_eq!(recording.command_start_bound(now), start.unix_ms);
+        assert_eq!(recording.command_start_bound(later(now, 1)), start.unix_ms);
+        let mut jump = later(now, 80);
+        jump.unix_ms += 10;
+        assert_eq!(recording.command_start_bound(jump), 0);
+        recording.append_command(
+            &frame,
+            Some(FrameOrigin {
+                index: 4,
+                bound: now,
+            }),
+        );
+        assert_eq!(recording.command_start_bound(now), 0);
     }
 
     #[test]
@@ -1973,10 +2180,10 @@ mod onset_tests {
         assert!(held.permits_wake(Some(&first), 0.5747, 0.42));
         assert!(!held.permits_wake(Some(&first), 0.52, 0.19));
         held.track(Some(&first), false, now);
-        held.remember(&[0.012; FRAME_SAMPLES], true);
+        held.remember(&[0.012; FRAME_SAMPLES], true, None);
         assert!(held.permits_wake(Some(&first), 0.5747, 0.11));
         assert!(!held.permits_wake(Some(&other), 0.5747, 0.11));
-        held.remember(&[0.0; FRAME_SAMPLES], false);
+        held.remember(&[0.0; FRAME_SAMPLES], false, None);
         assert!(!held.permits_wake(Some(&first), 0.5747, 0.11));
     }
 
@@ -1990,13 +2197,13 @@ mod onset_tests {
             let mut recording = Recording::new(UtteranceKind::Command, 0.8);
             held.track(Some(&first), false, now);
             for _ in 0..30 {
-                held.remember(&[0.008; FRAME_SAMPLES], true);
+                held.remember(&[0.008; FRAME_SAMPLES], true, None);
             }
             assert_eq!(held.frames.len(), 8);
             held.track(Some(&first), mode != 1, now);
             match mode {
                 1 => held.track(None, false, now),
-                2 => held.remember(&[0.9; FRAME_SAMPLES], false),
+                2 => held.remember(&[0.9; FRAME_SAMPLES], false, None),
                 3 => held.track(None, false, now + InterruptedSpeech::LIFETIME),
                 4 => held.track(Some(&other), true, now),
                 _ => held.track(None, false, now + Duration::from_millis(40)),
@@ -2074,6 +2281,7 @@ mod onset_tests {
                         0.02
                     }; FRAME_SAMPLES],
                     i >= 2,
+                    None,
                 )
             })
             .collect();
@@ -2081,7 +2289,7 @@ mod onset_tests {
         assert!(!preserve_wake_onset(&history, true, true));
         let mut capture = Recording::new(UtteranceKind::Command, 0.83);
         capture.onset_samples = WAKE_ONSET_FRAMES * FRAME_SAMPLES;
-        for (frame, _) in &history {
+        for (frame, _, _) in &history {
             capture.samples.extend_from_slice(frame);
         }
         let t = Instant::now();

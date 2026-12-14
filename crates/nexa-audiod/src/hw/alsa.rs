@@ -119,6 +119,7 @@ impl CaptureSource for AlsaCapture {
                 if worker_stop.load(Ordering::Acquire) {
                     return;
                 }
+                producer.set_source_bound(0);
                 if let Err(error) = pcm.start().map_err(alsa_error) {
                     send_reply(done_tx, Err(error), "start capture");
                     return;
@@ -293,6 +294,17 @@ fn capture_loop(
     counters: &CaptureCounters,
     stop: &AtomicBool,
 ) -> Result<(), AudioError> {
+    // The requested buffer time is only a hint. Use the negotiated capacity
+    // and round outwards. Failure must disable review, never stop capture.
+    let buffer_ms = pcm
+        .hw_params_current()
+        .and_then(|params| params.get_buffer_time())
+        .ok()
+        .filter(|us| *us != 0)
+        .map(|us| u64::from(us).div_ceil(1000) + 1);
+    if buffer_ms.is_none() {
+        tracing::warn!(%room_id, "capture buffer duration unknown; command review disabled for this stream");
+    }
     let io = pcm.io_i16().map_err(alsa_error)?;
     let mut interleaved = vec![0_i16; FRAME_SAMPLES * channels];
     let mut mono = [0.0_f32; FRAME_SAMPLES];
@@ -302,6 +314,9 @@ fn capture_loop(
     let mut last_overrun_log: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
+        producer.set_source_bound(
+            buffer_ms.map_or(0, |ms| crate::runtime::unix_ms().saturating_sub(ms)),
+        );
         match io.readi(&mut interleaved) {
             Ok(frames) if frames > 0 => {
                 last_progress = Instant::now();

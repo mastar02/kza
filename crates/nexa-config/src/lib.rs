@@ -357,6 +357,11 @@ impl NexaConfig {
                 "audio.playback_sample_rate must be one of 16000, 22050, 24000, 48000".into(),
             ));
         }
+        if !(0.0..=1.0).contains(&self.nlu.min_llm_command_confidence) {
+            return Err(ConfigError::Validation(
+                "nlu.min_llm_command_confidence must be within [0, 1]".into(),
+            ));
+        }
         if !(0.05..=0.99).contains(&self.audio.wake_threshold) {
             return Err(ConfigError::Validation(
                 "audio.wake_threshold must be within [0.05, 0.99]".into(),
@@ -784,6 +789,19 @@ mod tests {
 
     fn sample_ha_controls_toml() -> &'static str {
         include_str!("../../../config/nexa/ha-controls.example.toml")
+    }
+
+    #[test]
+    fn a_model_suggestion_requires_a_valid_confidence_floor() {
+        let mut core = NexaConfig::from_toml_str(sample_nexa_toml()).unwrap();
+        for v in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
+            core.nlu.min_llm_command_confidence = v;
+            assert!(core.validate().is_err());
+        }
+        for v in [0.0, 1.0] {
+            core.nlu.min_llm_command_confidence = v;
+            assert!(core.validate().is_ok());
+        }
     }
 
     #[test]

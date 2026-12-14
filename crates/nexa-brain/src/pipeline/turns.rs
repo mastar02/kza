@@ -218,6 +218,16 @@ impl ActiveTurns {
         ))
     }
 
+    /// Admission can still be transcribing after the review idle delay.
+    /// Do not redefine busy() here: a recovery owns an admission itself.
+    pub(super) fn pending_admissions(&self) -> bool {
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|lane| lane.slots.available_permits() < ROOM_ADMISSIONS)
+    }
+
     pub(super) fn busy(&self, zone: &str) -> bool {
         self.zones
             .lock()
@@ -812,7 +822,10 @@ mod tests {
     #[tokio::test]
     async fn pending_admissions_are_ordered_and_bounded_by_room() -> Result<(), BrainError> {
         let active = ActiveTurns::default();
+        assert!(!active.pending_admissions());
         let first = active.reserve("living").ok_or("first")?;
+        assert!(active.pending_admissions());
+        assert!(!active.busy("living"));
         let mut second = active.reserve("living").ok_or("second")?;
         assert!(active.reserve("living").is_none());
         let other = active.reserve("hall").ok_or("other")?;
@@ -835,6 +848,10 @@ mod tests {
                 .await
                 .is_err()
         );
+        drop(third);
+        assert!(active.pending_admissions());
+        drop(other);
+        assert!(!active.pending_admissions());
         Ok(())
     }
 

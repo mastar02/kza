@@ -2,7 +2,7 @@
 
 use std::future::poll_fn;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use std::task::Poll;
 
@@ -19,6 +19,7 @@ struct Signal {
     consumer_closed: AtomicBool,
     producer_closed: AtomicBool,
     discontinuity: AtomicBool,
+    source_bound_ms: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -54,7 +55,12 @@ pub fn capture_ring_with_frames(frames: usize) -> (CaptureProducer, CaptureConsu
     assert!(frames >= 1, "capture ring requires at least 1 frame");
     let capacity = FRAME_SAMPLES * frames;
     let (producer, consumer) = RingBuffer::new(capacity);
-    let signal = Arc::new(Signal::default());
+    let signal = Arc::new(Signal {
+        // No upstream buffering for synthetic sources. Hardware publishes
+        // its own bound before starting capture and before each read.
+        source_bound_ms: AtomicU64::new(u64::MAX),
+        ..Default::default()
+    });
     (
         CaptureProducer {
             ring: producer,
@@ -69,6 +75,15 @@ pub fn capture_ring_with_frames(frames: usize) -> (CaptureProducer, CaptureConsu
 }
 
 impl CaptureProducer {
+    /// Earliest possible sample still upstream, even if this thread stalls
+    /// between the read and the push. Zero means unknown.
+    #[cfg(any(feature = "hardware", test))]
+    pub(crate) fn set_source_bound(&self, unix_ms: u64) {
+        self.signal
+            .source_bound_ms
+            .store(unix_ms, Ordering::Release);
+    }
+
     /// The source lost samples. A full queue alone is not a loss if the write is retried.
     pub fn mark_discontinuity(&self) {
         self.signal.discontinuity.store(true, Ordering::Release);
@@ -126,6 +141,10 @@ impl Drop for CaptureProducer {
 }
 
 impl CaptureConsumer {
+    pub(crate) fn source_bound(&self) -> u64 {
+        self.signal.source_bound_ms.load(Ordering::Acquire)
+    }
+
     pub(crate) fn pending_samples(&self) -> usize {
         self.ring.slots()
     }

@@ -719,6 +719,9 @@ impl Harness {
         clip.sample_rate = 16000;
         clip.rms = 0.3;
         clip.captured_at_unix_ms = u64::try_from(self.clock.now())?;
+        if clip.kind() == UtteranceKind::Command {
+            clip.audio_start_bound_unix_ms = clip.captured_at_unix_ms.saturating_sub(2_001);
+        }
         self.capture.send(Ok(clip)).await?;
         Ok(())
     }

@@ -156,6 +156,10 @@ message AudioUtterance {
   // Positive evidence from the audio arbiter only. Unknown, competing,
   // recovered and follow-up captures must never infer this from room_id.
   bool uncontested_wake = 17;
+  // COMMAND only. Conservative lower bound on the earliest sample, including
+  // ALSA buffering, interrupted speech, extra onset and pre-roll. Zero means
+  // unverified. Never substitute captured_at_unix_ms (the wake time) for review.
+  uint64 audio_start_bound_unix_ms = 18;
 }
 
 message PlayAudioChunk {
