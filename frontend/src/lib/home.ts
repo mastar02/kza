@@ -225,6 +225,7 @@ export function receiptLabel(receipt: Pick<ActionReceipt, 'status' | 'reason'>):
     switch (receipt.reason) {
       case '401': case '403': case 'AccessDenied': return 'Home Assistant denegó el acceso.'
       case 'Unavailable': return 'El dispositivo no está disponible.'
+      case 'PriorFailure': return 'No se envió por un fallo anterior.'
       case 'CircuitOpen': return 'Home Assistant no responde. La orden no se envió.'
       case 'StateUnverified': return 'No se pudo verificar el estado. La orden no se envió.'
     }

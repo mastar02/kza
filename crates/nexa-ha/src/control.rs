@@ -51,6 +51,7 @@ pub enum NotSentReason {
     Policy(PlanError),
     Unavailable,
     StateUnverified,
+    PriorFailure,
     AccessDenied,
     Capability(OperationError),
     CircuitOpen,
@@ -457,18 +458,65 @@ impl ServiceInner {
                 } else {
                     health
                 };
+                // Report the untouched remainder, without sending it or retrying the failure.
+                effects.extend(
+                    plan.leaves
+                        .iter()
+                        .skip(effects.len())
+                        .map(|leaf| EffectReceipt {
+                            entity_id: leaf.entity_id.clone(),
+                            operation: leaf.operation.name(),
+                            status: ActionStatus::NotSent(NotSentReason::PriorFailure),
+                        }),
+                );
+                if self.confirmation.is_some() {
+                    self.refresh_effects(plan, &dispatched, &mut effects);
+                }
                 return (overall, effects, health);
             }
         }
         if let Some(timeout) = self.confirmation
-            && self.confirmed(plan, &dispatched, timeout).await
+            && self
+                .confirmed(plan, &dispatched, &mut effects, timeout)
+                .await
         {
-            for effect in &mut effects {
-                effect.status = ActionStatus::Confirmed;
-            }
             return (ActionStatus::Confirmed, effects, Health::Healthy);
         }
         (ActionStatus::Accepted, effects, Health::Healthy)
+    }
+
+    // All checks use the same frame. A change away from a target while waiting
+    // for another device invalidates its earlier match.
+    fn refresh_effects(
+        &self,
+        plan: &EffectPlan,
+        dispatched: &[Instant],
+        effects: &mut [EffectReceipt],
+    ) -> bool {
+        let frame = self.client.frame();
+        let now = Instant::now();
+        let observable = !frame.access_denied() && frame.snapshot_age(now).is_some();
+        for ((leaf, sent), effect) in plan.leaves.iter().zip(dispatched).zip(effects.iter_mut()) {
+            if !matches!(
+                effect.status,
+                ActionStatus::Accepted | ActionStatus::Confirmed
+            ) {
+                continue;
+            }
+            let matched = observable
+                && frame.current(&leaf.entity_id, now).is_ok_and(|entry| {
+                    entry.as_of > *sent && leaf.operation.observed(&entry.state)
+                });
+            effect.status = if matched {
+                ActionStatus::Confirmed
+            } else {
+                ActionStatus::Accepted
+            };
+        }
+        !effects.is_empty()
+            && effects
+                .iter()
+                .all(|effect| effect.status == ActionStatus::Confirmed)
     }
 
     // Observe the existing stream while the FIFO lanes are reserved. One deadline covers
@@ -477,6 +525,7 @@ impl ServiceInner {
         &self,
         plan: &EffectPlan,
         dispatched: &[Instant],
+        effects: &mut [EffectReceipt],
         timeout: Duration,
     ) -> bool {
         if dispatched.is_empty()
@@ -485,7 +534,7 @@ impl ServiceInner {
             || plan
                 .leaves
                 .iter()
-                .any(|leaf| matches!(leaf.operation, Operation::StopCover))
+                .all(|leaf| matches!(leaf.operation, Operation::StopCover))
         {
             return false;
         }
@@ -493,28 +542,22 @@ impl ServiceInner {
             return false;
         };
         let mut updates = self.client.inner.published.subscribe();
-        let observe = async {
-            loop {
-                let frame = self.client.frame();
-                if frame.access_denied() || frame.snapshot_age(Instant::now()).is_none() {
-                    return false;
-                }
-                let now = Instant::now();
-                if plan.leaves.iter().zip(dispatched).all(|(leaf, sent)| {
-                    frame.current(&leaf.entity_id, now).is_ok_and(|entry| {
-                        entry.as_of > *sent && leaf.operation.observed(&entry.state)
-                    })
-                }) {
-                    return true;
-                }
-                if updates.changed().await.is_err() {
-                    return false;
-                }
+        loop {
+            if self.refresh_effects(plan, dispatched, effects) {
+                return true;
             }
-        };
-        tokio::time::timeout_at(deadline, observe)
-            .await
-            .unwrap_or(false)
+            let frame = self.client.frame();
+            if Instant::now() >= deadline
+                || frame.access_denied()
+                || frame.snapshot_age(Instant::now()).is_none()
+                || !matches!(
+                    tokio::time::timeout_at(deadline, updates.changed()).await,
+                    Ok(Ok(()))
+                )
+            {
+                return false;
+            }
+        }
     }
 
     async fn preflight_plan(

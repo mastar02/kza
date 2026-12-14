@@ -197,6 +197,7 @@ test('Una escena parcial permite revisar qué se verificó en cada dispositivo',
     await route.fulfill({ json: { ...request, status: 'partial', effects: [
       { entity_id: 'light.sala', operation: 'turn_on', status: 'confirmed' },
       { entity_id: 'light.mesa', operation: 'turn_off', status: 'not_sent', reason: 'Unavailable' },
+      { entity_id: 'light.techo', operation: 'turn_off', status: 'not_sent', reason: 'PriorFailure' },
     ] } })
   })
   await login(page, 'HOME')
@@ -206,4 +207,5 @@ test('Una escena parcial permite revisar qué se verificó en cada dispositivo',
   await scene.getByText('Resultado por dispositivo').click()
   await expect(scene.getByText('light.sala · Encender · Confirmado por Home Assistant')).toBeVisible()
   await expect(scene.getByText('light.mesa · Apagar · El dispositivo no está disponible.')).toBeVisible()
+  await expect(scene.getByText('light.techo · Apagar · No se envió por un fallo anterior.')).toBeVisible()
 })

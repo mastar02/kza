@@ -1113,3 +1113,85 @@ async fn accepted_but_unobserved_does_not_confirm_or_repeat_after_deadline() {
     }
     assert!(started.elapsed() >= Duration::from_millis(50));
 }
+
+#[tokio::test]
+async fn interrupted_scene_distinguishes_observed_rejected_and_untouched_members() {
+    paused(async {
+        let mut origin = HaOrigin::start().await;
+        authenticated("GET", "/api/states")
+            .respond_with(response(200).set_body_json([
+                entity(
+                    "scene.evening",
+                    "unknown",
+                    json!({"entity_id":["light.a","light.b","light.c"]}),
+                ),
+                entity("light.a", "off", json!({})),
+                entity("light.b", "on", json!({})),
+                entity("light.c", "off", json!({})),
+            ]))
+            .mount(&origin.http)
+            .await;
+        authenticated("POST", "/api/services/light/turn_on")
+            .respond_with(response(200))
+            .expect(1)
+            .mount(&origin.http)
+            .await;
+        authenticated("POST", "/api/services/light/turn_off")
+            .respond_with(response(400))
+            .expect(1)
+            .mount(&origin.http)
+            .await;
+        let ha = client(origin.url.clone());
+        let _sync = StateSync::start(&ha);
+        let mut ws = origin.sessions.recv().await.expect("subscription");
+        wait_for(|| frame_has(&ha, "light.a", "off")).await;
+        let policy = ControlPolicy::new(grants(&[
+            ("scene.evening", &["activate_scene"]),
+            ("light.a", &["turn_on"]),
+            ("light.b", &["turn_off"]),
+            ("light.c", &["turn_on"]),
+        ]))
+        .with_effects(
+            HashMap::from([(
+                "scene.evening".into(),
+                vec![
+                    intent("light.a", Operation::TurnOn),
+                    intent("light.b", Operation::TurnOff),
+                    intent("light.c", Operation::TurnOn),
+                ],
+            )]),
+            HashMap::new(),
+        );
+        let service = ControlService::with_confirmation(ha.clone(), policy, Duration::from_secs(2));
+        let (arrived, release) = origin.hold_next("/api/services/light/turn_off");
+        let worker = service.clone();
+        let request = req("evening", "scene.evening", Operation::ActivateScene);
+        let retry = request.clone();
+        let task = tokio::spawn(async move { worker.execute(request).await.expect("receipt") });
+        arrived.await.expect("second service call");
+        time::advance(Duration::from_millis(25)).await;
+        delta(&mut ws, "light.a", entity("light.a", "on", json!({}))).await;
+        wait_for(|| frame_has(&ha, "light.a", "on")).await;
+        release.send(()).expect("release failure");
+        let receipt = task.await.expect("worker");
+        assert_eq!(receipt.status, ActionStatus::Partial);
+        let effects: Vec<_> = receipt
+            .effects
+            .iter()
+            .map(|e| (e.entity_id.as_str(), e.status))
+            .collect();
+        assert_eq!(
+            effects,
+            [
+                ("light.a", ActionStatus::Confirmed),
+                ("light.b", ActionStatus::Rejected(400)),
+                (
+                    "light.c",
+                    ActionStatus::NotSent(NotSentReason::PriorFailure)
+                ),
+            ]
+        );
+        assert_eq!(service.execute(retry).await.expect("original"), receipt);
+    })
+    .await;
+}
