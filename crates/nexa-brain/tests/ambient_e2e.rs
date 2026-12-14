@@ -357,6 +357,44 @@ async fn live_memoryd_pause_prevents_inference_and_persistence() -> Result {
     assert_eq!(persisted[0]["utterance_id"], "ambient-active");
     assert_eq!(persisted[0]["encoder_model_key"], ENCODER);
 
+    let resumed = memory
+        .set_ambient_pause(v1::SetAmbientPauseRequest {
+            paused: false,
+            expected_revision: paused.revision,
+            actor: Some(actor(Role::Operator, &[Permission::AmbientControl])),
+        })
+        .await?
+        .into_inner();
+    assert!(!resumed.paused);
+    assert!(resumed.updated_at_unix_ms > 0);
+    for (id, onset) in [
+        ("queued", resumed.updated_at_unix_ms - 1),
+        ("overlap", resumed.updated_at_unix_ms + 479),
+        ("edge", resumed.updated_at_unix_ms + 480),
+    ] {
+        let mut stale = utterance(id);
+        stale.captured_at_unix_ms = onset;
+        capture.send(Ok(stale)).await?;
+        expect_status(&mut logs, id, "before_resume").await?;
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+    let mut fresh = utterance("resumed");
+    fresh.captured_at_unix_ms = resumed.updated_at_unix_ms + 481;
+    capture.send(Ok(fresh)).await?;
+    expect_status(&mut logs, "resumed", "observed").await?;
+    assert!(matches!(
+        (receive(&mut received).await?, receive(&mut received).await?),
+        (Call::Transcribe(_), Call::Embed(_)) | (Call::Embed(_), Call::Transcribe(_))
+    ));
+    let Call::Observe(fresh) = receive(&mut received).await? else {
+        return Err("expected a fresh observation after resuming".into());
+    };
+    assert_eq!(fresh.utterance_id, "resumed");
+    assert_ne!(fresh.conversation_id, observation.conversation_id);
+
     drop(daemon);
     capture.send(Ok(utterance("ambient-unavailable"))).await?;
     expect_status(&mut logs, "ambient-unavailable", "failed_closed").await?;

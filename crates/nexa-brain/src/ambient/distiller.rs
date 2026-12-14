@@ -1,10 +1,11 @@
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use nexa_proto::v1::{self, Permission};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::{info, warn};
 
+use super::session::stitch_transcript;
 use crate::{Brain, ambient::ClosedSession, pipeline::llm::strip_json_fences};
 
 const DISTILL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -64,26 +65,47 @@ fn operator_actor(permissions: &[Permission]) -> v1::ActorContext {
 }
 
 pub(crate) fn should_distill(session: &ClosedSession) -> bool {
-    let total_words: usize = session
-        .turns
-        .iter()
-        .map(|turn| turn.text.split_whitespace().count())
-        .sum();
-    session.turns.len() >= 2 || total_words >= 20
+    let Some((first, rest)) = session.turns.split_first() else {
+        return false;
+    };
+    // Splitting anonymous text at capture boundaries must not turn one short
+    // intervention into two, or count repeated pre-roll towards the word floor.
+    // This temporary count never replaces the original lines sent to the model.
+    let mut intervention = Cow::Borrowed(first.text.as_str());
+    for next in rest {
+        if !next.continues_segment
+            || matches!((&first.matched_profile_id, &next.matched_profile_id),
+                (Some(a), Some(b)) if a != b)
+            || intervention.split_whitespace().count() >= 20
+        {
+            return true;
+        }
+        intervention = Cow::Owned(stitch_transcript(&intervention, &next.text));
+    }
+    intervention.split_whitespace().count() >= 20
 }
 
 impl Brain {
+    // A closed window may have waited in the queue or crossed a pause/resume
+    // while local inference was running. Recheck before each derived write.
+    async fn ambient_window_allowed(&self, session: &ClosedSession) -> bool {
+        let Ok(control) = self.ambient_control().await else {
+            return false;
+        };
+        control.revision == session.control_revision
+            && session.turns.iter().all(|turn| {
+                nexa_proto::ambient_observation_allowed(&control, turn.captured_at_unix_ms)
+            })
+            && !self.ambient.is_erased(&session.conversation_id)
+    }
+
     pub(crate) async fn distill_closed_session(&self, session: ClosedSession) {
-        if !should_distill(&session) || self.ambient.is_erased(&session.conversation_id) {
+        if !should_distill(&session) || !self.ambient_window_allowed(&session).await {
             return;
         }
         let Some(memory) = self.memory.as_deref() else {
             return;
         };
-        match tokio::time::timeout(Duration::from_secs(1), memory.ambient_control()).await {
-            Ok(Ok(ctrl)) if !ctrl.paused => {}
-            _ => return,
-        }
 
         let mut lines = Vec::with_capacity(session.turns.len());
         let mut total_chars = 0_usize;
@@ -153,7 +175,7 @@ impl Brain {
                 return;
             }
         };
-        if self.ambient.is_erased(&session.conversation_id) {
+        if !self.ambient_window_allowed(&session).await {
             return;
         }
         let Some(payload) = parse_distilled_payload(&raw) else {
@@ -190,7 +212,7 @@ impl Brain {
             match self.ml.embed_text(v1::EmbedTextRequest { texts }).await {
                 Ok(batch) if batch.vectors.len() == facts.len() => {
                     for ((content, category), vector) in facts.into_iter().zip(batch.vectors) {
-                        if self.ambient.is_erased(&session.conversation_id) {
+                        if !self.ambient_window_allowed(&session).await {
                             return;
                         }
                         if vector.values.is_empty()
@@ -246,7 +268,7 @@ impl Brain {
             })
             .take(MAX_PERSONALITIES_PER_SESSION)
         {
-            if self.ambient.is_erased(&session.conversation_id) {
+            if !self.ambient_window_allowed(&session).await {
                 return;
             }
             let summary_json = item.summary.to_string();

@@ -21,7 +21,7 @@ use nexa_proto::v1::{
     brain_control_service_server::BrainControlService, memory_service_client::MemoryServiceClient,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Status};
 use wiremock::{
@@ -85,6 +85,7 @@ struct TestMl {
     transcribed_tx: mpsc::UnboundedSender<SttMode>,
     spoken_tx: mpsc::UnboundedSender<String>,
     empty_ambient: bool,
+    hold_embedding: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
 }
 
 impl TestMl {
@@ -102,6 +103,7 @@ impl TestMl {
                 transcribed_tx,
                 spoken_tx,
                 empty_ambient,
+                hold_embedding: None,
             },
             stt_rx,
             spoken_rx,
@@ -166,6 +168,12 @@ impl MlClient for TestMl {
         &self,
         request: v1::EmbedTextRequest,
     ) -> RpcResult<v1::BatchEmbeddingResponse> {
+        if let Some(hold) = &self.hold_embedding {
+            let (release, wait) = oneshot::channel();
+            if hold.send(release).is_ok() {
+                let _ = wait.await;
+            }
+        }
         let vectors = request
             .texts
             .iter()
@@ -583,6 +591,123 @@ async fn ambient_conversation_distills_proposed_facts_and_personality_and_erases
         Code::NotFound
     );
 
+    brain.shutdown();
+    worker.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pause_resume_discards_windows_in_flight_and_in_queue() -> Result {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Debug)]
+    struct Memory {
+        revision: AtomicU64,
+        observed: mpsc::UnboundedSender<String>,
+        stored: mpsc::UnboundedSender<String>,
+    }
+
+    #[tonic::async_trait]
+    impl MemoryClient for Memory {
+        async fn query(&self, _: v1::QueryMemoryRequest) -> RpcResult<v1::QueryMemoryResponse> {
+            panic!("ambient distillation must not query memory")
+        }
+
+        async fn ambient_control(&self) -> RpcResult<v1::AmbientControlStatus> {
+            let revision = self.revision.load(Ordering::SeqCst);
+            Ok(v1::AmbientControlStatus {
+                revision,
+                updated_at_unix_ms: if revision == 0 { 0 } else { 1_800_000_150_000 },
+                paused: false,
+            })
+        }
+
+        async fn observe_voice(
+            &self,
+            req: v1::RecordVoiceObservationRequest,
+        ) -> RpcResult<v1::VoiceObservationReceipt> {
+            self.observed
+                .send(req.conversation_id)
+                .expect("observation receiver");
+            Ok(Default::default())
+        }
+
+        async fn store_fact(&self, req: v1::StoreFactRequest) -> RpcResult<v1::MemoryFact> {
+            self.stored
+                .send(req.conversation_id)
+                .expect("fact receiver");
+            Ok(Default::default())
+        }
+    }
+
+    let local_llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_reply(
+            r#"{"facts":[{"content":"Propuesta sintética"}]}"#,
+        ))
+        .expect(2)
+        .mount(&local_llm)
+        .await;
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let mut config = bundle(dir.path())?;
+    config.core.llm.fast_router_url = format!("{}/v1", local_llm.uri());
+    config.core.memory.enabled = true;
+    config.core.memory.ambient_enabled = true;
+
+    let (capture_tx, capture_rx) = mpsc::channel(8);
+    let (play_tx, _play_rx) = mpsc::unbounded_channel();
+    let (observed, mut observations) = mpsc::unbounded_channel();
+    let (stored, mut writes) = mpsc::unbounded_channel();
+    let memory = Arc::new(Memory {
+        revision: AtomicU64::new(0),
+        observed,
+        stored,
+    });
+    let (hold, mut embedding) = mpsc::unbounded_channel();
+    let (mut ml, _, _) = TestMl::new(false);
+    ml.hold_embedding = Some(hold);
+    let brain = Brain::open(
+        config,
+        Dependencies {
+            audio: Arc::new(Audio(Mutex::new(Some(capture_rx)), play_tx)),
+            ml: Arc::new(ml),
+            memory: Some(memory.clone()),
+            home: None,
+            clock: Arc::new(SystemClock::default()),
+        },
+    )
+    .await?;
+    let worker = tokio::spawn(Arc::clone(&brain).run_voice());
+    let utterance = |idx: u64| v1::AudioUtterance {
+        utterance_id: format!("window-{idx}"),
+        room_id: "living".into(),
+        kind: UtteranceKind::Ambient.into(),
+        sample_rate: 16_000,
+        pcm_f32le: padded_text_pcm(&"palabra ".repeat(20)),
+        captured_at_unix_ms: 1_800_000_000_000 + idx * 60_000,
+        ..Default::default()
+    };
+
+    // Block the first window after local inference. Queue the second behind it.
+    for idx in 0..2 {
+        capture_tx.send(Ok(utterance(idx))).await?;
+        receive(&mut observations).await?;
+    }
+    let release = receive(&mut embedding).await?;
+    drop(embedding);
+    capture_tx.send(Ok(utterance(2))).await?;
+    receive(&mut observations).await?;
+    // Both control transitions occur before any worker can observe the pause.
+    memory.revision.store(2, Ordering::SeqCst);
+    capture_tx.send(Ok(utterance(3))).await?;
+    let fresh = receive(&mut observations).await?;
+    capture_tx.send(Ok(utterance(4))).await?;
+    receive(&mut observations).await?;
+    release.send(()).expect("embedding still in flight");
+    // The single distiller consumes windows in order. The first permitted
+    // write proves that both older windows were cleared without a write.
+    assert_eq!(receive(&mut writes).await?, fresh);
     brain.shutdown();
     worker.await?;
     Ok(())
@@ -1097,8 +1222,8 @@ async fn one_hour_continuous_conversation_preserves_full_transcripts_single_id_r
     let req0_body = String::from_utf8_lossy(&llm_reqs[0].body);
     assert!(req0_body.contains("Bloque 000"));
     assert!(
-        !req0_body.contains("para organizar para organizar"),
-        "boundary overlap was not deduplicated: {req0_body}"
+        req0_body.contains(r"para organizar\n[anon] para organizar mejor"),
+        "anonymous segments lost words or their boundary: {req0_body}"
     );
     let has_rolling_context = llm_reqs[1..].iter().any(|req| {
         String::from_utf8_lossy(&req.body).contains("Contexto previo de esta misma conversación")

@@ -62,14 +62,6 @@ fn enqueue_distillation(tx: &mpsc::Sender<ClosedSession>, session: ClosedSession
     }
 }
 
-async fn ambient_control(
-    memory: &dyn crate::clients::MemoryClient,
-) -> Result<v1::AmbientControlStatus, Status> {
-    tokio::time::timeout(AMBIENT_CONTROL_TIMEOUT, memory.ambient_control())
-        .await
-        .map_err(|_| Status::deadline_exceeded("ambient control lookup timed out"))?
-}
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ActiveTurns {
     zones: Arc<Mutex<HashMap<String, Lease>>>,
@@ -430,6 +422,22 @@ impl Brain {
         })
     }
 
+    pub(crate) async fn ambient_control(&self) -> Result<v1::AmbientControlStatus, Status> {
+        let memory = self
+            .memory
+            .as_deref()
+            .ok_or_else(|| Status::failed_precondition("memory disabled"))?;
+        let control = tokio::time::timeout(AMBIENT_CONTROL_TIMEOUT, memory.ambient_control())
+            .await
+            .map_err(|_| Status::deadline_exceeded("ambient control lookup timed out"))??;
+        if !self.ambient.apply_control(&control) {
+            return Err(Status::failed_precondition(
+                "stale ambient control revision",
+            ));
+        }
+        Ok(control)
+    }
+
     async fn ambient(
         &self,
         utterance: &AudioUtterance,
@@ -438,9 +446,15 @@ impl Brain {
         let Some(memory) = &self.memory else {
             return Ok("memory_disabled");
         };
-        let before = ambient_control(memory.as_ref()).await?;
-        if before.paused {
-            return Ok("paused");
+        let before = self.ambient_control().await?;
+        // A segment can span pause/resume, or wait in the room queue across it.
+        // Gate the earliest possible sample before either inference sees the PCM.
+        if !nexa_proto::ambient_observation_allowed(&before, utterance.captured_at_unix_ms) {
+            return Ok(if before.paused {
+                "paused"
+            } else {
+                "before_resume"
+            });
         }
         let transcript = self.transcribe(utterance, SttMode::Ambient);
         let embedding = self.ml.embed_speaker(v1::EmbedSpeakerRequest {
@@ -454,7 +468,7 @@ impl Brain {
         {
             return Err(Status::data_loss("invalid speaker embedding"));
         }
-        let after = ambient_control(memory.as_ref()).await?;
+        let after = self.ambient_control().await?;
         if after.paused || after.revision != before.revision {
             return Ok("control_changed");
         }
@@ -489,9 +503,13 @@ impl Brain {
             }
             SourceKind::Live => {}
         }
-        let (conversation_id, idle_closed) = self
-            .ambient
-            .prepare_ambient(&utterance.room_id, utterance.captured_at_unix_ms);
+        let Some((conversation_id, idle_closed)) = self.ambient.prepare_ambient(
+            &utterance.room_id,
+            utterance.captured_at_unix_ms,
+            after.revision,
+        ) else {
+            return Ok("control_changed");
+        };
         if let Some(closed) = idle_closed {
             enqueue_distillation(distill_tx, closed);
         }
