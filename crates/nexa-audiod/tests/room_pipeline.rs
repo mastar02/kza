@@ -255,9 +255,12 @@ async fn ambient_requires_opt_in_and_never_runs_shadow_stt() {
             .await
             .unwrap()
             .into_inner();
+        // Let capture observe the opt-in before sending the partial segment.
+        frames(&sender, 1, 0.0).await;
+        wait_for_frames(&service, 22).await;
         // Switching opt-in streams must discard the departing audience's partial segment.
         frames(&sender, 9, 0.2).await;
-        wait_for_frames(&service, 30).await;
+        wait_for_frames(&service, 31).await;
         drop(ambient);
         ambient = service
             .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
@@ -267,8 +270,9 @@ async fn ambient_requires_opt_in_and_never_runs_shadow_stt() {
             .unwrap()
             .into_inner();
         frames(&sender, 1, 0.2).await;
+        wait_for_frames(&service, 32).await;
         frames(&sender, 8, 0.0).await;
-        wait_for_frames(&service, 39).await;
+        wait_for_frames(&service, 40).await;
         assert_quiet(&mut ambient).await;
 
         frames(&sender, 10, 0.3).await;
@@ -285,7 +289,7 @@ async fn ambient_requires_opt_in_and_never_runs_shadow_stt() {
 
         frames(&sender, 12, 0.2).await;
         frames(&sender, 8, 0.0).await;
-        wait_for_frames(&service, 77).await;
+        wait_for_frames(&service, 78).await;
         assert_quiet(&mut ambient).await; // Cooldown suppresses a second segment.
         assert_quiet(&mut commands).await;
         stop.send_replace(true);
@@ -336,6 +340,10 @@ async fn ambient_preroll_and_continuity_require_eligible_overlapping_audio() {
             if resubscribe {
                 drop(stream);
                 stream = subscribe().await.unwrap().into_inner();
+                // This sentinel may already be queued when the reader sees the
+                // new subscription. Wait for that boundary before the new onset.
+                frames(&sender, 1, 0.003).await;
+                wait_for_frames(&service, 151).await;
             }
             frames(&sender, gap, 0.002).await;
             frames(&sender, 10, 0.3).await;
@@ -346,7 +354,12 @@ async fn ambient_preroll_and_continuity_require_eligible_overlapping_audio() {
                 "tail={tail} gap={gap} resubscribe={resubscribe}"
             );
             let mut expected = Vec::new();
-            if !resubscribe {
+            if resubscribe {
+                let sentinel = 0.003_f32.to_le_bytes().repeat(FRAME_SAMPLES);
+                if next.pcm_f32le.starts_with(&sentinel) {
+                    expected.extend(sentinel);
+                }
+            } else {
                 expected.extend(
                     0.2_f32
                         .to_le_bytes()

@@ -316,6 +316,7 @@ fn capture_loop(
                     Ok(()) => overrun_since = None,
                     Err(PushError::Closed) => return Ok(()),
                     Err(PushError::Full) => {
+                        producer.mark_discontinuity();
                         counters.ring_overruns.fetch_add(1, Ordering::Relaxed);
                         let now = Instant::now();
                         let started = *overrun_since.get_or_insert(now);
@@ -340,6 +341,7 @@ fn capture_loop(
                 }
             }
             Err(error) if error.errno() == rustix::io::Errno::PIPE.raw_os_error() => {
+                producer.mark_discontinuity();
                 counters.xruns.fetch_add(1, Ordering::Relaxed);
                 if xruns.record_exceeded(Instant::now()) {
                     tracing::warn!(%room_id, %error, "ALSA capture overrun burst exceeded limit");

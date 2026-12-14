@@ -526,6 +526,8 @@ where
                     Arc::clone(&latest_azimuth),
                 );
                 let mut capture_gate = room_gate.clone();
+                // The source may fill the ring before process_frames gets its first poll.
+                let ambient_clock = AmbientClock::new(service.ambient_demand());
                 let capture_run = async {
                     let result = tokio::select! {
                         biased;
@@ -541,6 +543,7 @@ where
                         &mut self.processor,
                         &service,
                         consumer,
+                        ambient_clock,
                         utterances,
                         room_gate.clone(),
                         epoch,
@@ -980,30 +983,134 @@ impl Recording {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AmbientStamp {
+    at: Instant,
+    unix_ms: u64,
+}
+
+impl AmbientStamp {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            unix_ms: unix_ms(),
+        }
+    }
+
+    fn accepts(self, earlier: Self) -> bool {
+        let Some(elapsed) = self.at.checked_duration_since(earlier.at) else {
+            return false;
+        };
+        earlier.unix_ms > 0
+            && elapsed <= FRAME_TIMEOUT
+            && self
+                .unix_ms
+                .checked_sub(earlier.unix_ms)
+                .is_some_and(|delta| {
+                    // Allow millisecond rounding between the two clocks.
+                    delta.abs_diff(elapsed.as_millis() as u64) <= 2
+                })
+    }
+}
+
+/// A sample beyond a snapshot of the SPSC tail entered the ring after the
+/// snapshot's timestamp. The frame index is local to this ring, even on reopen.
+struct AmbientClock {
+    demand: watch::Receiver<AmbientDemand>,
+    generation: Option<u64>,
+    frame: u64,
+    bounds: VecDeque<(u64, AmbientStamp)>,
+}
+
+impl AmbientClock {
+    fn new(mut demand: watch::Receiver<AmbientDemand>) -> Self {
+        let generation = demand.borrow_and_update().generation();
+        let mut bounds = VecDeque::with_capacity(CAPTURE_RING_FRAMES + 2);
+        bounds.push_back((0, AmbientStamp::now()));
+        Self {
+            demand,
+            generation,
+            frame: 0,
+            bounds,
+        }
+    }
+
+    fn reset(&mut self, consumer: &CaptureConsumer, filled: usize) {
+        self.bounds.clear();
+        let stamp = AmbientStamp::now();
+        self.mark(stamp, filled + consumer.pending_samples());
+    }
+
+    fn mark(&mut self, stamp: AmbientStamp, pending: usize) {
+        let through = self.frame + pending.div_ceil(FRAME_SAMPLES) as u64;
+        if self.bounds.len() == CAPTURE_RING_FRAMES + 2 {
+            self.bounds.pop_front();
+        }
+        self.bounds.push_back((through, stamp));
+    }
+
+    fn finish_frame(
+        &mut self,
+        consumer: &CaptureConsumer,
+        now: AmbientStamp,
+    ) -> Option<AmbientStamp> {
+        self.frame += 1;
+        if consumer.take_discontinuity()
+            || self
+                .bounds
+                .back()
+                .is_some_and(|(_, last)| !now.accepts(*last))
+        {
+            self.bounds.clear();
+        }
+        let start = self
+            .bounds
+            .iter()
+            .rev()
+            .find(|(through, _)| self.frame > *through)
+            .map(|(_, stamp)| *stamp)
+            .filter(|stamp| now.accepts(*stamp));
+        // Take the clock reading before checking occupancy. A concurrent push
+        // can only make the boundary more conservative.
+        self.mark(now, consumer.pending_samples());
+        start
+    }
+}
+
 /// Tracks an eligible suffix of the shared wake history without copying more audio.
 #[derive(Default)]
 struct AmbientHistory {
-    eligible_frames: usize,
-    mixed_frame: bool,
+    prior: [Option<AmbientStamp>; AMBIENT_PREROLL_FRAMES],
     cap: Option<(Instant, u64)>,
 }
 
 impl AmbientHistory {
-    fn after_generation_change(filled: usize) -> Self {
-        Self {
-            mixed_frame: filled != 0,
-            ..Self::default()
-        }
-    }
-
-    fn prefix_for_frame(&mut self, eligible: bool) -> Option<usize> {
-        if !eligible || self.mixed_frame {
+    fn prefix_for_frame(
+        &mut self,
+        stamp: Option<AmbientStamp>,
+        now: AmbientStamp,
+    ) -> Option<(usize, u64)> {
+        let Some(stamp) = stamp else {
             *self = Self::default();
             return None;
+        };
+        let mut onset = stamp.unix_ms;
+        let mut count = 0;
+        for previous in self
+            .prior
+            .iter()
+            .flatten()
+            .take_while(|stamp| now.accepts(**stamp))
+        {
+            count += 1;
+            // The wire timestamp denotes onset, excluding the prefix. Subtracting
+            // the prefix at the receiver must cover every sample in this clip.
+            let offset = frame_duration(count * FRAME_SAMPLES).as_millis() as u64;
+            onset = onset.min(previous.unix_ms.saturating_add(offset));
         }
-        let prefix = self.eligible_frames;
-        self.eligible_frames = (prefix + 1).min(AMBIENT_PREROLL_FRAMES);
-        Some(prefix)
+        self.prior.rotate_right(1);
+        self.prior[0] = Some(stamp);
+        Some((count, onset))
     }
 }
 
@@ -1119,6 +1226,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     processor: &mut RoomProcessor<impl VadEngine + 'static, impl WakeEngine + 'static>,
     service: &AudioService<A, P>,
     mut consumer: CaptureConsumer,
+    mut ambient_clock: AmbientClock,
     utterances: mpsc::Sender<Recording>,
     mut gate: CaptureGate,
     epoch: u64,
@@ -1158,8 +1266,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
-    let mut ambient_demand = service.ambient_demand();
-    let mut generation = ambient_demand.borrow_and_update().generation();
     let mut ambient_after = Instant::now();
     let mut ambient_history = AmbientHistory::default();
     let mut follow_up_until = None;
@@ -1175,12 +1281,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let count = tokio::select! {
             biased;
             _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
-            Ok(()) = ambient_demand.changed() => {
-                let next = ambient_demand.borrow_and_update().generation();
-                if next != generation {
+            Ok(()) = ambient_clock.demand.changed() => {
+                let next = ambient_clock.demand.borrow_and_update().generation();
+                if next != ambient_clock.generation {
                     non_wake.take_if(|segment| segment.recording.kind == UtteranceKind::Ambient);
-                    ambient_history = AmbientHistory::after_generation_change(filled);
-                    generation = next;
+                    ambient_history = AmbientHistory::default();
+                    ambient_clock.generation = next;
+                    ambient_clock.reset(&consumer, filled);
                 }
                 continue;
             }
@@ -1280,7 +1387,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         } else {
             (rms, speech)
         };
-        let now = Instant::now();
+        let observed = AmbientStamp::now();
+        let now = observed.at;
+        let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
         let monitored = playback.as_ref().filter(|p| p.reference.is_some());
         let wake = current.is_none()
             && !echo
@@ -1511,10 +1620,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let available = !speaking && standby.is_none();
         // Cooldown delays opening a new segment, but preserves its eligible onset.
         let ambient_prefix = ambient_history.prefix_for_frame(
-            available
-                && !follow_up
-                && generation.is_some()
-                && generation == ambient_demand.borrow().generation(),
+            frame_stamp.filter(|_| {
+                available
+                    && !follow_up
+                    && ambient_clock.generation.is_some()
+                    && ambient_clock.generation == ambient_clock.demand.borrow().generation()
+            }),
+            observed,
         );
         let kind = if available && follow_up {
             Some(UtteranceKind::FollowUp)
@@ -1534,7 +1646,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let mut segment = non_wake.take().unwrap_or_else(|| {
             let want = match kind {
                 UtteranceKind::FollowUp => FOLLOW_UP_PREROLL_FRAMES,
-                _ => ambient_prefix.unwrap_or_default(),
+                _ => ambient_prefix.map_or(0, |(count, _)| count),
             };
             let available = preroll.len().saturating_sub(1);
             let start = available.saturating_sub(want);
@@ -1545,10 +1657,14 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     .take()
                     .is_some_and(|(until, last_voiced)| {
                         now < until
-                            && room.frames_captured.saturating_sub(last_voiced)
+                            && ambient_clock.frame.saturating_sub(last_voiced)
                                 <= (available - start) as u64
                     });
-            NonWakeSegment::with_preroll(kind, now, prefix, continues)
+            let mut segment = NonWakeSegment::with_preroll(kind, now, prefix, continues);
+            if let Some((_, onset)) = ambient_prefix {
+                segment.recording.time = onset;
+            }
+            segment
         });
         let auto_beam = load_azimuth(&latest_azimuth);
         if !segment.observe(&frame, voiced, auto_beam) {
@@ -1557,7 +1673,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         let latency_ms = segment.started.elapsed().as_millis();
         // finish() removes trailing quiet even at the cap. Only emitted samples overlap.
-        let last_voiced = room.frames_captured.saturating_sub(segment.quiet as u64);
+        let last_voiced = ambient_clock.frame.saturating_sub(segment.quiet as u64);
         let Some((recording, capped)) = segment.finish() else {
             continue;
         };
@@ -1568,7 +1684,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
                 result = utterances.send(recording) => result.map_err(|error| unavailable("enqueue follow-up", error))?,
             }
-        } else if let Some(generation) = generation {
+        } else if let Some(generation) = ambient_clock.generation {
             let utterance_id = recording.id;
             let duration_ms = frame_duration(recording.samples.len()).as_millis();
             let utterance = recording.into_utterance(&room.room_id, epoch, String::new(), 0);
@@ -1656,16 +1772,116 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
 mod onset_tests {
     use super::*;
 
+    fn later(start: AmbientStamp, ms: u64) -> AmbientStamp {
+        AmbientStamp {
+            at: start.at + Duration::from_millis(ms),
+            unix_ms: start.unix_ms + ms,
+        }
+    }
+
     #[test]
-    fn a_frame_split_across_ambient_generations_is_never_reused_as_onset() {
-        let mut history = AmbientHistory::after_generation_change(FRAME_SAMPLES / 2);
-        assert_eq!(history.prefix_for_frame(true), None);
-        assert_eq!(history.prefix_for_frame(true), Some(0));
-        assert_eq!(history.prefix_for_frame(true), Some(1));
-        history.cap = Some((Instant::now(), 1));
-        assert_eq!(history.prefix_for_frame(false), None);
+    fn generation_boundary_excludes_queued_and_mixed_frames_without_draining_commands() {
+        let (_, demand) = watch::channel(AmbientDemand::default());
+        let mut clock = AmbientClock::new(demand);
+        let (mut producer, mut consumer) = capture_ring_with_frames(2);
+        assert!(producer.try_push(&[0.2; 2 * FRAME_SAMPLES]).is_ok());
+        clock.reset(&consumer, FRAME_SAMPLES / 2);
+        let start = clock.bounds[0].1;
+        let mut frame = [0.0; FRAME_SAMPLES];
+        assert_eq!(
+            consumer.try_read(&mut frame[FRAME_SAMPLES / 2..]),
+            FRAME_SAMPLES / 2
+        );
+        assert!(clock.finish_frame(&consumer, later(start, 20)).is_none());
+        assert!(producer.try_push(&[0.4; FRAME_SAMPLES / 2]).is_ok());
+        for ms in [100, 180] {
+            assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+            assert!(clock.finish_frame(&consumer, later(start, ms)).is_none());
+        }
+        assert_eq!(frame[..FRAME_SAMPLES / 2], [0.2; FRAME_SAMPLES / 2]);
+        assert_eq!(frame[FRAME_SAMPLES / 2..], [0.4; FRAME_SAMPLES / 2]);
+        assert!(producer.try_push(&[0.3; FRAME_SAMPLES]).is_ok());
+        assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+        assert!(clock.finish_frame(&consumer, later(start, 260)).is_some());
+    }
+
+    #[test]
+    fn initial_backlog_keeps_its_time_and_a_stalled_inference_invalidates_pending_samples() {
+        let (_, demand) = watch::channel(AmbientDemand::default());
+        let mut clock = AmbientClock::new(demand);
+        let start = clock.bounds[0].1;
+        let (mut producer, mut consumer) = capture_ring_with_frames(CAPTURE_RING_FRAMES);
+        let mut frame = [0.0; FRAME_SAMPLES];
+        for _ in 0..CAPTURE_RING_FRAMES {
+            assert!(producer.try_push(&frame).is_ok());
+        }
+        for i in 1..=CAPTURE_RING_FRAMES {
+            assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+            assert_eq!(
+                clock
+                    .finish_frame(&consumer, later(start, 80 * i as u64))
+                    .map(|stamp| stamp.unix_ms),
+                Some(start.unix_ms)
+            );
+        }
+        assert!(producer.try_push(&[0.4; 2 * FRAME_SAMPLES]).is_ok());
+        for ms in [4_000, 4_080] {
+            assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+            assert!(clock.finish_frame(&consumer, later(start, ms)).is_none());
+        }
+        assert!(producer.try_push(&frame).is_ok());
+        assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+        assert!(clock.finish_frame(&consumer, later(start, 4_160)).is_some());
+    }
+
+    #[test]
+    fn ambient_clock_jump_and_loss_break_the_chain_but_not_a_retried_write() {
+        let (_, demand) = watch::channel(AmbientDemand::default());
+        let mut clock = AmbientClock::new(demand);
+        let start = clock.bounds[0].1;
+        let (mut producer, mut consumer) = capture_ring_with_frames(1);
+        let mut frame = [0.1; FRAME_SAMPLES];
+        assert!(producer.try_push(&frame).is_ok());
+        assert_eq!(producer.try_push(&frame), Err(crate::ring::PushError::Full));
+        assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+        assert!(producer.try_push(&frame).is_ok());
+        assert!(clock.finish_frame(&consumer, later(start, 80)).is_some());
+        assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+        assert!(clock.finish_frame(&consumer, later(start, 160)).is_some());
+        producer.mark_discontinuity();
+        assert!(clock.finish_frame(&consumer, later(start, 240)).is_none());
+        assert!(clock.finish_frame(&consumer, later(start, 320)).is_some());
+        let mut jump = later(start, 400);
+        jump.unix_ms += 1_000;
+        assert!(clock.finish_frame(&consumer, jump).is_none());
+        assert!(clock.finish_frame(&consumer, later(start, 480)).is_none());
+    }
+
+    #[test]
+    fn a_delayed_prefix_bounds_the_onset_and_never_survives_an_interruption() {
+        let mut history = AmbientHistory::default();
+        let start = AmbientStamp::now();
+        let now = later(start, 900);
+        assert_eq!(
+            history.prefix_for_frame(Some(start), now),
+            Some((0, start.unix_ms))
+        );
+        assert_eq!(
+            history.prefix_for_frame(Some(now), now),
+            Some((1, start.unix_ms + 80))
+        );
+        history.cap = Some((start.at, 1));
+        assert_eq!(history.prefix_for_frame(None, now), None);
         assert!(history.cap.is_none());
-        assert_eq!(history.prefix_for_frame(true), Some(0));
+        assert_eq!(
+            history.prefix_for_frame(Some(now), now),
+            Some((0, now.unix_ms))
+        );
+        let stale = later(now, 2_001);
+        assert_eq!(
+            history.prefix_for_frame(Some(stale), stale),
+            Some((0, stale.unix_ms))
+        );
     }
 
     #[test]

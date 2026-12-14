@@ -18,6 +18,7 @@ struct Signal {
     writable: AtomicWaker,
     consumer_closed: AtomicBool,
     producer_closed: AtomicBool,
+    discontinuity: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -68,6 +69,11 @@ pub fn capture_ring_with_frames(frames: usize) -> (CaptureProducer, CaptureConsu
 }
 
 impl CaptureProducer {
+    /// The source lost samples. A full queue alone is not a loss if the write is retried.
+    pub fn mark_discontinuity(&self) {
+        self.signal.discontinuity.store(true, Ordering::Release);
+    }
+
     /// Total ring capacity in samples.
     #[must_use]
     pub fn capacity(&self) -> usize {
@@ -120,6 +126,15 @@ impl Drop for CaptureProducer {
 }
 
 impl CaptureConsumer {
+    pub(crate) fn pending_samples(&self) -> usize {
+        self.ring.slots()
+    }
+
+    pub(crate) fn take_discontinuity(&self) -> bool {
+        self.signal.discontinuity.load(Ordering::Acquire)
+            && self.signal.discontinuity.swap(false, Ordering::AcqRel)
+    }
+
     /// Drain whatever is immediately available into the supplied buffer.
     pub fn try_read(&mut self, samples: &mut [f32]) -> usize {
         let count = self.ring.pop_partial_slice(samples).0.len();
