@@ -385,6 +385,22 @@ También podés decir «Nexa, encendé el escritorio» o «Nexa, enciende el
 escritorio». Si la transcripción marca la pausa con un punto después de
 «Nexa», se admite el mismo pedido. El punto solo se admite en ese lugar
 como separador del nombre exacto. No se unen dos órdenes.
+
+Si el reconocimiento escribe «¡Nexa!» o «Nexa!» seguido de un espacio,
+el signo de cierre podía desviar una orden completa al modelo conversacional.
+La corrección se limita a un encendido o apagado directo en la sala del
+micrófono. Exige voz clara y reciente, activación sin competencia, sin
+segunda transcripción y coincidencia entre la frase completa y la gramática.
+Para la luz local exige al menos 0,60 y un destino único. Para el conjunto
+exige el nombre de la propia sala, su vinculación configurada y al menos
+0,50. Por ejemplo, desde el escritorio, «¡Nexa! ¡Prendé la luz!» solo
+enciende la luz y «¡Nexa! Apagá el escritorio» detiene Cosmos y apaga el
+grupo. Esta corrección no se aplica a continuaciones, recuperaciones,
+preguntas, otros nombres ni pedidos compuestos. Se conserva el texto
+original para los controles de privacidad y seguimiento de la orden directa.
+El motivo `exclaimed_light_switch` indica que se reconoció esta forma. Para
+comprobar el efecto, revisar el recibo de HA por separado.
+
 Si al pedir el conjunto aparece «aprende» en vez de «prendé»,
 Nexa puede sugerir «encendé» en **Observabilidad → En vivo**. El aviso
 no ejecuta ninguna acción ni abre una nueva ventana de seguimiento.

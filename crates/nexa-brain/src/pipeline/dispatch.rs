@@ -373,6 +373,15 @@ impl Brain {
             && !routed.requires_veto
             && !routed.acceptance.refusal_only;
         let independent = direct_command && shadow.is_empty();
+        if independent
+            && trusted
+            && addressed
+            && let Some(command) = self.exclaimed_light(utterance, &routed)
+        {
+            routed.route = Route::Domotics(command);
+            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+            routed.decision.reason = Some("exclaimed_light_switch".into());
+        }
         let implicit_split_request = independent
             && trusted
             && utterance.wake_score >= 0.50

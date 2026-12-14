@@ -1374,3 +1374,32 @@ async fn split_name_review_checks_the_target_and_the_current_consent_after_confi
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn exclaimed_name_does_not_turn_a_followup_into_a_new_direct_command() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    prime(&mut h, &mut events, "confirmed").await?;
+    h.clock.advance(1);
+    h.capture_clip(
+        "¡Nexa! ¡Prendé la luz!",
+        v1::AudioUtterance {
+            utterance_id: "continuation".into(),
+            room_id: "escritorio".into(),
+            kind: Kind::FollowUp.into(),
+            uncontested_wake: true,
+            wake_score: 0.85,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let turn: Value = serde_json::from_str(
+        &event(&mut events, Event::Turn, "continuation")
+            .await?
+            .payload_json,
+    )?;
+    assert!(turn["path"].is_string(), "{turn}");
+    assert_ne!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{turn}");
+    h.stop().await?;
+    assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
+    Ok(())
+}

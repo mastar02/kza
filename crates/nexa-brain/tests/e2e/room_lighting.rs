@@ -330,16 +330,7 @@ async fn room_lighting_fails_closed_before_dispatch_and_reports_partial_receipts
 #[tokio::test]
 async fn room_lighting_rejects_weak_wakes_followups_and_compound_shortcuts() -> Result {
     let (mut h, ha) = setup(Mode::Healthy).await?;
-    let mut events = h
-        .client
-        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
-            actor: Some(actor(
-                Role::Operator,
-                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
-            )),
-        })
-        .await?
-        .into_inner();
+    let mut events = room_events(&mut h).await?;
     for (id, text, kind, score) in [
         (
             "conflict",
@@ -479,5 +470,162 @@ async fn verify_room_verbs(prefix: &str) -> Result {
         ]
         .repeat(3)
     );
+    Ok(())
+}
+
+async fn room_events(h: &mut Harness) -> Result<tonic::Streaming<v1::LiveRuntimeEvent>> {
+    Ok(h.client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+            )),
+        })
+        .await?
+        .into_inner())
+}
+
+#[tokio::test]
+async fn exclaimed_name_keeps_local_light_separate_from_the_two_step_plan() -> Result {
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    let mut events = room_events(&mut h).await?;
+    for (i, (request, score, reply)) in [
+        (
+            "¡Nexa! ¡Prendé la luz!",
+            0.60,
+            "Luz encendida en el escritorio.",
+        ),
+        (
+            "Nexa! Apagá la luz del escritorio.",
+            0.60,
+            "Luz apagada en el escritorio.",
+        ),
+        (
+            "¡Nexa! Prendé el escritorio.",
+            0.50,
+            "Luces encendidas y Cosmos activado en el escritorio.",
+        ),
+        (
+            "Nexa! ¡Apagá el escritorio!",
+            0.50,
+            "Cosmos detenido y luces apagadas en el escritorio.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.clock.advance(60);
+        let id = format!("exclaimed-{i}");
+        h.capture_clip(
+            request,
+            v1::AudioUtterance {
+                utterance_id: id.clone(),
+                room_id: "escritorio".into(),
+                kind: Kind::Command.into(),
+                uncontested_wake: true,
+                wake_score: score,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{request}");
+        assert_eq!(turn["reason"], "exclaimed_light_switch", "{request}");
+        assert_eq!(turn["transcript"], request, "{request}");
+        assert_eq!(receive(&mut h.spoken).await?, reply, "{request}");
+        h.playback().await?;
+    }
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert_eq!(
+        sent(&ha).await,
+        [
+            "light/turn_on",
+            "light/turn_off",
+            "light/turn_on",
+            "switch/turn_on",
+            "switch/turn_off",
+            "light/turn_off",
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exclaimed_name_never_bypasses_admission_or_repairs_an_ambiguous_request() -> Result {
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    let mut events = room_events(&mut h).await?;
+    let light = "¡Nexa! Prendé la luz.";
+    let room = "¡Nexa! Prendé el escritorio.";
+    for (i, (text, kind, score, alone, secondary)) in [
+        (light, Kind::Command, 0.599, true, ""),
+        (room, Kind::Command, 0.499, true, ""),
+        (light, Kind::Command, 0.85, false, ""),
+        (room, Kind::Command, 0.85, false, ""),
+        (light, Kind::Command, 0.85, true, "Nexa, apagá la luz."),
+        (room, Kind::Command, 0.85, true, room),
+        (light, Kind::Command, 0.85, true, "…"),
+        (room, Kind::RecoveredCommand, 0.85, true, ""),
+        ("__weak_exclamation__", Kind::Command, 0.85, true, ""),
+        ("¡Nexa! ¿Prendé la luz?", Kind::Command, 0.85, true, ""),
+        ("¡Nexa! No prendé la luz.", Kind::Command, 0.85, true, ""),
+        (
+            "¡Nexa! Prendé la luz mañana.",
+            Kind::Command,
+            0.85,
+            true,
+            "",
+        ),
+        (
+            "¡Nexa! Prendé la luz del living.",
+            Kind::Command,
+            0.85,
+            true,
+            "",
+        ),
+        (
+            "¡Nexa! Prendé el escritorio y apagá la luz.",
+            Kind::Command,
+            0.85,
+            true,
+            "",
+        ),
+        (
+            "Nexa!! Prendé el escritorio.",
+            Kind::Command,
+            0.85,
+            true,
+            "",
+        ),
+        ("¡Dexa! Prendé la luz.", Kind::Command, 0.85, true, ""),
+        ("¡Alexa! Prendé la luz.", Kind::Command, 0.85, true, ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.clock.advance(60);
+        let id = format!("declined-{i}");
+        h.capture_clip(
+            text,
+            v1::AudioUtterance {
+                utterance_id: id.clone(),
+                room_id: "escritorio".into(),
+                kind: kind.into(),
+                uncontested_wake: alone,
+                wake_score: score,
+                parakeet_shadow_text: secondary.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert!(turn["path"].is_string(), "{text}: {turn}");
+        assert_ne!(turn["reason"], "exclaimed_light_switch", "{text}: {turn}");
+        assert_ne!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{text}: {turn}");
+    }
+    h.stop().await?;
+    assert!(sent(&ha).await.is_empty());
     Ok(())
 }

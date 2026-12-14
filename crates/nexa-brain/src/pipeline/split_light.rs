@@ -1,6 +1,8 @@
-//! A split name is never a global wake alias. Local control and retention
-//! require different, disjoint evidence. A local recovery never opens a
-//! continuation. Explicit alias review grants no extra follow-up rights.
+//! Two narrow light routes without new global wake aliases. A split name
+//! ("Next up,") gives disjoint permissions for local control and retention.
+//! Its local fallback never opens a continuation, and an explicit alias review
+//! grants no extra follow-up rights. A punctuated exact name is an ordinary
+//! direct request only after verification.
 use nexa_nlu::{
     grammar::{self, CommandGrammar, Domain, GrammarMatch, HomeCommand, Operation},
     normalize::fold,
@@ -46,6 +48,47 @@ fn switch(text: &str) -> Option<(Operation, Target)> {
 }
 
 impl Brain {
+    /// An exclamation after the exact name can hide an otherwise complete
+    /// switch from the ordinary grammar. Preserve the original transcript.
+    /// Never widen wake stripping for other intents or aliases.
+    pub(super) fn exclaimed_light(
+        &self,
+        u: &AudioUtterance,
+        turn: &RoutedTurn,
+    ) -> Option<HomeCommand> {
+        if !matches!(turn.route, Route::SlowLlm)
+            || !u.uncontested_wake
+            || !u.parakeet_shadow_text.trim().is_empty()
+            || !(EXPLICIT_FLOOR..=1.0).contains(&u.wake_score)
+        {
+            return None;
+        }
+        let text = &turn.decision.normalized_text;
+        let body = text
+            .strip_prefix("¡nexa! ")
+            .or_else(|| text.strip_prefix("nexa! "))?;
+        let room = u.room_id.as_str();
+        let expected = super::followup::short_switch(body, room)?;
+        let GrammarMatch::Command(command) = CommandGrammar::default().parse(body, Some(room))
+        else {
+            return None;
+        };
+        if command.domain != Domain::Light
+            || command.operation != expected
+            || command.room.as_deref() != Some(room)
+        {
+            return None;
+        }
+        if command.room_only {
+            return self.is_room_lighting(&command).then_some(command);
+        }
+        if u.wake_score < LOCAL_FLOOR {
+            return None;
+        }
+        let action = self.resolve_voice_action(&command, room)?;
+        self.local_light_switch(&action, room).then_some(command)
+    }
+
     /// The caller has admitted a direct, trusted wake and the existing
     /// grammar would otherwise ask for the room. Resolve one local switch
     /// through the ordinary grammar, unique default and downstream policy.

@@ -55,6 +55,8 @@ impl Brain {
             // A short pause after the name can be transcribed as a period.
             // Match one separator, keeping the entire command body intact.
             .or_else(|| text.strip_prefix("nexa. "))
+            .or_else(|| text.strip_prefix("¡nexa! "))
+            .or_else(|| text.strip_prefix("nexa! "))
             .or_else(|| text.strip_prefix("nexa "))
         else {
             return Some(false);

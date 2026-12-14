@@ -185,7 +185,7 @@ impl FollowUps {
 /// Require an exact imperative in the original transcript as well as the
 /// accepted typed route. Do not turn a question, quote, elision or fragment
 /// into an action by discarding punctuation or relying on a fuzzy match.
-fn short_switch(text: &str, room: &str) -> Option<Operation> {
+pub(super) fn short_switch(text: &str, room: &str) -> Option<Operation> {
     let folded = fold(text.trim());
     let raw = folded.strip_prefix('¡').unwrap_or(&folded);
     let plain = raw.strip_suffix(['.', '!']).unwrap_or(raw);

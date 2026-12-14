@@ -239,6 +239,7 @@ impl MlService for Ml {
             "__split_weak_explicit__" => {
                 ("Next up, prendé la luz del escritorio.".to_owned(), -0.61)
             }
+            "__weak_exclamation__" => ("¡Nexa! Prendé la luz.".to_owned(), -0.61),
             "__weak_light__" => ("Prendé la luz.".to_owned(), -0.61),
             _ => (text, -0.1),
         };
