@@ -78,6 +78,11 @@ No reiniciar el concentrador compartido, que también conecta otros equipos.
   `nexa-brain`, y las salas y segmentos en `nexa-audiod`. Los segmentos
   publicados por el servicio de audio también incluyen audio ambiental y
   seguimientos. No compararlos directamente con los turnos admitidos.
+- Si el inicio de la voz cruza el límite de los 1,2 s previos a la activación,
+  audiod puede conservar hasta 400 ms más en memoria para la transcripción del
+  comando. Requiere silencio previo y voz a ambos lados del límite. El campo
+  `onset_frames` muestra cuántas tramas se agregaron. No se amplía la ventana
+  de ambiente o seguimiento ni la usada para decidir qué sala responde.
 - En brain, `unverified_wake` cuenta activaciones sin evidencia suficiente.
   `queue_full` indica saturación. Cada sala admite una transcripción y una
   espera, con 10 s desde la recepción para completar la admisión. Una

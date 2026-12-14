@@ -46,6 +46,8 @@ const FOLLOW_UP_MAX_FRAMES: usize = 62; // Just under the 5 s command cap.
 const FOLLOW_UP_PREROLL_FRAMES: usize = 4; // 320 ms onset pre-roll (parity with legacy follow_up_preroll_s).
 const AMBIENT_PREROLL_FRAMES: usize = 6; // 480 ms onset pre-roll (parity with legacy ambient preroll_ms).
 const WAKE_PREROLL_FRAMES: usize = 15; // 1.2 s pre-roll so continuous commands finishing as wake fires are preserved.
+const WAKE_ONSET_FRAMES: usize = 5;
+const WAKE_HISTORY_FRAMES: usize = WAKE_PREROLL_FRAMES + WAKE_ONSET_FRAMES;
 const PREROLL_MIN_VOICED_FRAMES: usize = 3; // 240 ms of speech inside pre-roll.
 const PREROLL_VAD_THRESHOLD: f32 = 0.35;
 const NEAR_WAKE_LOG_MIN: f32 = 0.15;
@@ -736,11 +738,30 @@ async fn poll_dsp(
     }
 }
 
+type PrerollFrame = ([f32; FRAME_SAMPLES], bool);
+
+// A late classifier hit can cut off the name at the start of the usual 1.2 s.
+// Only retain the extra 400 ms for a single onset after quiet with at least
+// two voiced frames on each side of that boundary. Never use it during playback.
+fn preserve_wake_onset(history: &VecDeque<PrerollFrame>, speaking: bool) -> bool {
+    if speaking || history.len() != WAKE_HISTORY_FRAMES {
+        return false;
+    }
+    let quiet = history.iter().take_while(|(_, voiced)| !*voiced).count();
+    quiet > 0
+        && quiet + 2 <= WAKE_ONSET_FRAMES
+        && history
+            .range(quiet..WAKE_ONSET_FRAMES + 2)
+            .all(|(_, voiced)| *voiced)
+}
+
 #[derive(Debug)]
 struct Recording {
     id: uuid::Uuid,
     kind: UtteranceKind,
     samples: Vec<f32>,
+    // Transcription context is excluded from multi-room arbitration.
+    onset_samples: usize,
     score: f32,
     time: u64,
     endpoint: Option<EndpointTelemetry>,
@@ -757,6 +778,7 @@ impl Recording {
             id: uuid::Uuid::new_v4(),
             kind,
             samples: Vec::new(),
+            onset_samples: 0,
             score,
             time: unix_ms(),
             endpoint: None,
@@ -953,8 +975,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
 
     let mut noise = NoiseFloorTracker::default();
     let mut guard = AmbientGuard::default();
-    let mut preroll: VecDeque<([f32; FRAME_SAMPLES], bool)> =
-        VecDeque::with_capacity(WAKE_PREROLL_FRAMES);
+    let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_HISTORY_FRAMES);
     let mut near_wake_logged_at: Option<Instant> = None;
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut non_wake = None::<NonWakeSegment>;
@@ -1088,7 +1109,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 current = Some((endpoint, recording, claim));
             } else if decision.dispatches() {
                 recording.endpoint = Some(endpoint.telemetry());
-                let final_rms = frame_rms(&recording.samples);
+                let final_rms = frame_rms(&recording.samples[recording.onset_samples..]);
                 match claim.finish(final_rms, now) {
                     ArbitrationOutcome::Won => {
                         service.record_wake(&room.room_id, WakeEvent::Selected);
@@ -1143,7 +1164,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if score >= *wake_threshold && guard.allow_wake(now, score) {
             service.record_wake(&room.room_id, WakeEvent::Detected);
             let floor = noise.floor();
-            let preroll_voiced_frames = preroll.iter().filter(|(_, voiced)| *voiced).count();
+            // Endpoint evidence always comes from the original 15-frame window.
+            let boundary = preroll.len().saturating_sub(WAKE_PREROLL_FRAMES);
+            let start = if preserve_wake_onset(&preroll, speaking) {
+                0
+            } else {
+                boundary
+            };
+            let preroll_voiced_frames = preroll
+                .range(boundary..)
+                .filter(|(_, voiced)| *voiced)
+                .count();
             let endpoint = PostWakeEndpoint::with_preroll_speech(
                 floor,
                 preroll_voiced_frames >= PREROLL_MIN_VOICED_FRAMES,
@@ -1155,14 +1186,16 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 rms,
                 floor,
                 level_threshold = endpoint.level_threshold(),
-                preroll_frames = preroll.len(),
+                preroll_frames = preroll.len() - start,
+                onset_frames = boundary - start,
                 preroll_voiced_frames,
                 "wake word detected"
             );
             non_wake = None;
             follow_up_until = None;
             let mut recording = Recording::new(UtteranceKind::Command, score);
-            for (prior, _) in preroll.drain(..) {
+            recording.onset_samples = (boundary - start) * FRAME_SAMPLES;
+            for (prior, _) in preroll.drain(..).skip(start) {
                 recording.samples.extend_from_slice(&prior);
             }
             recording.samples.extend_from_slice(&frame);
@@ -1188,7 +1221,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if speaking {
             preroll.clear();
         } else {
-            if preroll.len() == WAKE_PREROLL_FRAMES {
+            if preroll.len() == WAKE_HISTORY_FRAMES {
                 preroll.pop_front();
             }
             // Require real Silero VAD speech for pre-roll voicing so non-speech clatter

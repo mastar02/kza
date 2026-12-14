@@ -297,6 +297,79 @@ async fn ambient_requires_opt_in_and_never_runs_shadow_stt() {
 }
 
 #[tokio::test]
+async fn a_late_wake_keeps_a_cut_onset_but_not_previous_or_continuous_speech() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (extra, first, retained) in [
+            ([0., 0., 0., 0.03, 0.03], 0.04, 20),
+            ([0., 0.03, 0.03, 0.03, 0.03], 0.04, 20),
+            ([0.03; 5], 0.04, 15),
+            ([0., 0., 0., 0., 0.03], 0.04, 15),
+            ([0., 0.03, 0., 0.03, 0.03], 0.04, 15),
+            ([0., 0., 0., 0.03, 0.03], 0.0, 15),
+            ([0.; 5], 0.04, 15),
+        ] {
+            let (_, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let (sender, receiver) = mpsc::channel(64);
+            let mut stream = service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
+                    include_ambient: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("living"),
+                    FrameSource(receiver),
+                    Detector,
+                    Detector,
+                    0.4,
+                )
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(Shadow)),
+                    shutdown,
+                ),
+            );
+            // A distinct earlier frame must never reach the recognizer.
+            frames(&sender, 1, 0.11).await;
+            for value in extra {
+                frames(&sender, 1, value).await;
+            }
+            frames(&sender, 1, first).await;
+            frames(&sender, 14, 0.04).await;
+            frames(&sender, 1, 0.8).await;
+            frames(&sender, 4, 0.2).await;
+            frames(&sender, 10, 0.0).await;
+            let capture = stream.next().await.unwrap().unwrap();
+            assert_eq!(capture.kind(), UtteranceKind::Command);
+            let levels = capture
+                .pcm_f32le
+                .as_chunks::<{ FRAME_SAMPLES * 4 }>()
+                .0
+                .iter()
+                .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                levels.iter().position(|v| *v == 0.8),
+                Some(retained),
+                "{extra:?} {first}"
+            );
+            assert!(!levels.contains(&0.11));
+            if retained == 20 {
+                assert_eq!(&levels[..5], &extra);
+            }
+            assert_eq!(levels[retained - 15], first);
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_, service) = services();
