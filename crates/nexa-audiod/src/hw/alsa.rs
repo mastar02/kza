@@ -285,6 +285,14 @@ fn open_pcm(card: &str, direction: Direction, channels: u32, rate: u32) -> Resul
     Ok(pcm)
 }
 
+// In addition to the negotiated ALSA buffer, leave a whole capture frame
+// for delivery and one millisecond for clock rounding. This is a margin,
+// not a measurement of latency inside a microphone.
+fn capture_margin_ms(buffer_us: u32) -> Option<u64> {
+    let frame_ms = (FRAME_SAMPLES as u64 * 1000).div_ceil(u64::from(SAMPLE_RATE));
+    (buffer_us > 0).then(|| u64::from(buffer_us).div_ceil(1000) + frame_ms + 1)
+}
+
 fn capture_loop(
     room_id: &str,
     pcm: &PCM,
@@ -300,8 +308,7 @@ fn capture_loop(
         .hw_params_current()
         .and_then(|params| params.get_buffer_time())
         .ok()
-        .filter(|us| *us != 0)
-        .map(|us| u64::from(us).div_ceil(1000) + 1);
+        .and_then(capture_margin_ms);
     if buffer_ms.is_none() {
         tracing::warn!(%room_id, "capture buffer duration unknown; command review disabled for this stream");
     }
@@ -612,6 +619,14 @@ fn alsa_error(error: alsa::Error) -> AudioError {
 mod tests {
     use super::*;
     use rustix::io::Errno;
+
+    #[test]
+    fn negotiated_capture_buffer_rounds_outwards_and_includes_delivery_margin() {
+        assert_eq!(capture_margin_ms(0), None);
+        assert_eq!(capture_margin_ms(320_000), Some(401));
+        assert_eq!(capture_margin_ms(320_001), Some(402));
+        assert_eq!(capture_margin_ms(160_000), Some(241));
+    }
 
     #[test]
     fn alsa_classifies_transient_open_errors_by_errno() {

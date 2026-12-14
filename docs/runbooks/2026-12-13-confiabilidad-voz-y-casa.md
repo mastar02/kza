@@ -419,7 +419,12 @@ configuración ambiental.
   la voz recuperada al interrumpir. Si se pierde la continuidad o falta la
   marca de inicio, se omiten la segunda lectura y la conservación del pedido.
   El trámite ordinario de la orden se mantiene. Un emisor anterior sin
-  esta marca también queda fuera de la revisión.
+  esta marca también queda fuera de la revisión. En **Acceso y sistema**,
+  el administrador ve cuántos intentos de guardar se omitieron por inicio
+  sin verificar y cuántos podrían incluir audio anterior al permiso. Ambos
+  contadores se reinician al pausar o reiniciar. No cuentan pedidos perdidos.
+  El búfer de ALSA se redondea hacia arriba y se añade una trama de 80 ms
+  de margen. La latencia interna del micrófono no se mide.
 - Solo son elegibles pedidos de luz, clima, escenas o consultas de casa
   con activación directa, nombre inicial «Nexa», evidencia suficiente y
   ruta local admitida. La única excepción al nombre, aceptada el 2026-12-14,
@@ -440,8 +445,9 @@ configuración ambiental.
   por API. No se incorporan a índices, al historial ni a entrenamiento.
 - Cada recorte se vuelve a transcribir en KZA en momentos sin pedidos
   activos ni pendientes de reconocimiento, con 160 y 320 ms de silencio al
-  inicio. Una puntuación inválida en cualquier segmento impide usar la
-  respuesta de Whisper. Se compara con la primera lectura normalizada. Si hay al menos cuatro pares completos y 160 ms
+  inicio. El servicio de voz verifica que las puntuaciones de cada segmento
+  sean finitas antes de combinarlas. Se compara el resultado con la primera
+  lectura normalizada. Si hay al menos cuatro pares completos y 160 ms
   coincide más veces y al menos en el 75 % de los pares, se prefiere ese
   margen. En los demás casos se prefiere 320 ms. El indicador mide
   coincidencia, no exactitud. La preferencia se recalcula al vencer o

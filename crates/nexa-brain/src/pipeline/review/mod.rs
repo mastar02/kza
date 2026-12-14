@@ -270,20 +270,24 @@ impl Review {
         self.change.notify_one();
     }
 
-    fn in_scope(&self, u: &AudioUtterance, now: u64, since_ms: u64) -> bool {
+    fn in_scope(&self, u: &AudioUtterance, now: u64) -> bool {
         u.kind() == UtteranceKind::Command
             && u.sample_rate == 16_000
             && !u.pcm_f32le.is_empty()
             && u.pcm_f32le.len() <= MAX_PCM_BYTES
             && u.pcm_f32le.len().is_multiple_of(4)
             && self.scope.contains(&u.room_id)
-            // A wake timestamp excludes the prefix and upstream queues. Require
-            // positive evidence for every sample, including interrupted speech.
-            && since_ms != 0
-            && u.audio_start_bound_unix_ms > since_ms
-            && u.audio_start_bound_unix_ms <= u.captured_at_unix_ms
-            && matches!(now.checked_sub(u.audio_start_bound_unix_ms), Some(0..20_000))
             && matches!(now.checked_sub(u.captured_at_unix_ms), Some(0..10_000))
+    }
+
+    // The wake can already be nearly 10 s old. Allow up to another 10 s
+    // for the prefix, delivery and queues, within the vault's 60 s reserve.
+    fn audio_start(u: &AudioUtterance, now: u64) -> Option<u64> {
+        let start = u.audio_start_bound_unix_ms;
+        (start > 0
+            && start <= u.captured_at_unix_ms
+            && matches!(now.checked_sub(start), Some(0..20_000)))
+        .then_some(start)
     }
 
     /// A live, unresolved status question is processed transiently. It is
@@ -296,7 +300,10 @@ impl Review {
     ) -> Option<(TranscribeRequest, nexa_llm::CancellationToken, u32)> {
         let mut state = self.lock();
         let window = state.window.as_mut()?;
-        if !self.in_scope(u, now, window.since_ms) {
+        if !self.in_scope(u, now)
+            || window.since_ms == 0
+            || Self::audio_start(u, now)? <= window.since_ms
+        {
             return None;
         }
         window.purge(now);
@@ -313,7 +320,15 @@ impl Review {
         let Some(window) = state.window.as_mut() else {
             return;
         };
-        if !self.in_scope(u, now, window.since_ms) {
+        if !self.in_scope(u, now) {
+            return;
+        }
+        let Some(start) = Self::audio_start(u, now).filter(|_| window.since_ms != 0) else {
+            window.skipped_unverified = window.skipped_unverified.saturating_add(1);
+            return;
+        };
+        if start <= window.since_ms {
+            window.skipped_boundary = window.skipped_boundary.saturating_add(1);
             return;
         }
         window.purge(now);
@@ -545,7 +560,12 @@ mod tests {
             assert!(r.reread(&invalid, "es", 12_000).is_none());
             r.retain(&invalid, "ignored", 12_000);
         }
-        assert_eq!(r.status(12_000).await.retained, 0);
+        let skipped = r.status(12_000).await;
+        assert_eq!(skipped.retained, 0);
+        assert_eq!(
+            (skipped.skipped_unverified, skipped.skipped_boundary),
+            (2, 2)
+        );
         assert!(r.reread(&u, "es", 12_000).is_some());
         r.retain(&u, "Nexa, apagá la luz", 12_000);
         assert_eq!(r.status(12_000).await.retained, 1);
@@ -558,6 +578,10 @@ mod tests {
         let reopened = r.status(12_000).await;
         assert!(reopened.enabled);
         assert_eq!(reopened.retained, 0);
+        assert_eq!(
+            (reopened.skipped_unverified, reopened.skipped_boundary),
+            (0, 0)
+        );
         assert_ne!(reopened.revision, active.revision);
         r.retain(
             &AudioUtterance {
@@ -569,11 +593,15 @@ mod tests {
             14_000,
         );
         assert_eq!(r.status(14_000).await.retained, 1);
+        // Replaying an old envelope across the new consent boundary is ineligible.
+        r.retain(&u, "ignored", 14_000);
+        assert_eq!(r.status(14_000).await.skipped_boundary, 1);
         let paused = r
             .configure(request_state(false, ""), clock.clone())
             .await
             .unwrap();
         assert!(!paused.enabled && !paused.persistence_failed && paused.retained == 0);
+        assert_eq!((paused.skipped_unverified, paused.skipped_boundary), (0, 0));
         assert!(!marker.exists());
         assert!(
             r.configure(request_state(true, &reopened.revision), clock)
@@ -587,6 +615,17 @@ mod tests {
                 .await
                 .enabled
         );
+    }
+
+    #[test]
+    fn the_oldest_sample_has_a_separate_deadline_from_the_wake() {
+        let u = AudioUtterance {
+            captured_at_unix_ms: 30_000,
+            audio_start_bound_unix_ms: 16_000,
+            ..command()
+        };
+        assert_eq!(Review::audio_start(&u, 35_999), Some(16_000));
+        assert_eq!(Review::audio_start(&u, 36_000), None);
     }
 
     #[test]

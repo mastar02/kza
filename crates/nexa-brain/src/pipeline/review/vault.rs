@@ -35,6 +35,8 @@ pub(super) struct Vault {
     secret: Zeroizing<[u8; 32]>,
     seq: u64,
     pub since_ms: u64,
+    pub skipped_unverified: u32,
+    pub skipped_boundary: u32,
     clips: VecDeque<Clip>,
     erased: VecDeque<(Instant, ring::digest::Digest)>,
 }
@@ -74,6 +76,8 @@ impl Vault {
             secret,
             seq: 0,
             since_ms,
+            skipped_unverified: 0,
+            skipped_boundary: 0,
             clips: VecDeque::new(),
             erased: VecDeque::new(),
         })
@@ -188,6 +192,8 @@ impl Vault {
 
     pub fn summarize(&self, status: &mut CommandReviewStatus) {
         status.retained = self.clips.len() as u32;
+        status.skipped_unverified = self.skipped_unverified;
+        status.skipped_boundary = self.skipped_boundary;
         for clip in &self.clips {
             status.errors += clip
                 .trials

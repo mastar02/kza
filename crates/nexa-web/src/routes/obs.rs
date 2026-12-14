@@ -226,7 +226,8 @@ fn review(v: CommandReviewStatus) -> Value {
         "enabled":v.enabled,"revision":v.revision,"retained":v.retained,"capacity":v.capacity,
         "max_hours":v.max_hours,"compared":v.compared,"matches_160":v.matches_160,
         "matches_320":v.matches_320,"errors":v.errors,"preferred_padding_ms":v.preferred_padding_ms,
-        "rooms":v.rooms,"persistence_failed":v.persistence_failed
+        "rooms":v.rooms,"persistence_failed":v.persistence_failed,
+        "skipped_unverified":v.skipped_unverified,"skipped_boundary":v.skipped_boundary
     })
 }
 

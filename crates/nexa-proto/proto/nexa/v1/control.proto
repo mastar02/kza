@@ -194,6 +194,10 @@ message CommandReviewStatus {
   uint32 preferred_padding_ms = 10;
   uint32 rooms = 11;
   bool persistence_failed = 12;
+  // Skipped retention attempts during this review window, reset on pause.
+  // No room, timestamp, text or speaker is associated with these totals.
+  uint32 skipped_unverified = 13;
+  uint32 skipped_boundary = 14;
 }
 
 message SubscribeLiveEventsRequest {

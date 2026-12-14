@@ -90,6 +90,12 @@
         Coincidencias con la lectura original · {count(info?.matches_160)} con 160 ms y {count(info?.matches_320)} con 320 ms.
         Comparaciones incompletas · {count(info?.errors)}.
       </p>
+      <p class="muted">
+        Desde que se activó la revisión quedaron fuera
+        {count(info?.skipped_unverified)} por inicio sin verificar y
+        {count(info?.skipped_boundary)} por posible audio anterior al permiso.
+        La orden se procesa por separado.
+      </p>
     {/if}
     <p class="muted">La revisión activa permite una segunda lectura local de consultas de estado dudosas. Al pausar se detienen tanto la comparación como la segunda lectura.
       Si hay visitas, pausá la revisión. Los micrófonos y la memoria ambiental se controlan aparte.</p>
