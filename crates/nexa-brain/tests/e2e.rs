@@ -1726,6 +1726,20 @@ async fn a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit
         .into_inner();
     for (id, text, score, shadow) in [
         ("below", "Cómo está la luz del escritorio", 0.599, ""),
+        ("no-mark", "Está prendida la luz del escritorio.", 0.89, ""),
+        (
+            "polar-weak",
+            "¿Está apagada la luz del escritorio?",
+            0.59,
+            "",
+        ),
+        ("polar-no-room", "¿Está encendida la luz?", 0.8, ""),
+        (
+            "polar-instruction",
+            "¿Está encendida la luz del escritorio? Apagala.",
+            0.8,
+            "",
+        ),
         ("missing", "Cómo está la luz", 0.71, ""),
         (
             "conflict",
@@ -1749,21 +1763,21 @@ async fn a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit
         assert_eq!(out["reason"], "unverified_wake", "{id}");
     }
     assert!(h.spoken.try_recv().is_err());
-    h.utterance_with_evidence(
-        "read",
-        "¿Cómo está la luz del escritorio?",
-        Kind::Command,
-        0.61,
-        "",
-    )
-    .await?;
-    let out: Value =
-        serde_json::from_str(&event(&mut events, Event::Turn, "read").await?.payload_json)?;
-    assert_eq!(out["admitted"], true, "{out:?}");
-    assert_eq!(out["reason"], "acoustic_state_query");
-    assert!(out["transcript"].is_null() && out["normalized"].is_null());
-    assert_eq!(receive(&mut h.spoken).await?, "La luz está apagada.");
-    h.playback().await?;
+    for (id, text) in [
+        ("read", "¿Cómo está la luz del escritorio?"),
+        ("polar", "¿Está prendida la luz del escritorio?"),
+        ("reverse", "¿La luz del escritorio está encendida?"),
+    ] {
+        h.utterance_with_evidence(id, text, Kind::Command, 0.61, "")
+            .await?;
+        let out: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(out["admitted"], true, "{out:?}");
+        assert_eq!(out["reason"], "acoustic_state_query");
+        assert!(out["transcript"].is_null() && out["normalized"].is_null());
+        assert_eq!(receive(&mut h.spoken).await?, "La luz está apagada.");
+        h.playback().await?;
+    }
     let conversations = h
         .client
         .list_conversations(v1::ListConversationsRequest {
@@ -1788,6 +1802,51 @@ async fn a_clear_question_missing_the_wake_spelling_can_only_read_fresh_explicit
     assert_eq!(
         receive(&mut h.spoken).await?,
         "La luz está encendida al 50 por ciento."
+    );
+    h.playback().await?;
+    h.stop().await
+}
+
+#[tokio::test]
+async fn a_confirmed_light_names_the_destination_even_when_another_room_heard_it() -> Result {
+    let ha = MockServer::start().await;
+    // A subsequent state observation can match an already satisfied order.
+    // Do not attribute the cause to Nexa or use the microphone's location.
+    let light = json!({"entity_id":"light.escritorio","state":"off","attributes":{}});
+    Mock::given(method("GET"))
+        .and(path("/api/states"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([light])))
+        .mount(&ha)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/states/light.escritorio"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(light))
+        .mount(&ha)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/services/light/turn_off"))
+        .and(body_json(json!({"entity_id":"light.escritorio"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&ha)
+        .await;
+    let mut h = Harness::start_with_sync(|cfg| {
+        cfg.core.home_assistant.url = ha.uri();
+        cfg.core.home_assistant.full_refresh_interval_s = 1;
+        cfg.ha_controls
+            .entities
+            .insert("light.escritorio".into(), vec!["turn_off".into()]);
+    })
+    .await?;
+    h.utterance(
+        "explicit-office",
+        "Nexa, apagá la luz del escritorio",
+        Kind::Command,
+    )
+    .await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Luz apagada en el escritorio."
     );
     h.playback().await?;
     h.stop().await

@@ -27,6 +27,7 @@ use tonic::Status;
 
 use crate::{Brain, HomeDependencies, unsigned};
 
+mod confirmation;
 mod hints;
 mod query;
 
@@ -250,7 +251,7 @@ impl Brain {
     pub(crate) async fn execute_voice_home(
         &self,
         conversation: &str,
-        action: EffectIntent,
+        action: &EffectIntent,
         confidence: Option<f32>,
     ) -> Result<HomeActionReceipt, Status> {
         let prefix = if confidence.is_some() {
@@ -258,7 +259,7 @@ impl Brain {
         } else {
             "voice"
         };
-        let pending = self.submit_home(crate::id(prefix), action)?;
+        let pending = self.submit_home(crate::id(prefix), action.clone())?;
         let events = self.events.clone();
         let conversation = conversation.to_owned();
         tokio::spawn(async move {

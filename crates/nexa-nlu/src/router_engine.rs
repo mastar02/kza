@@ -88,6 +88,63 @@ impl Default for RouterEngine {
 // already a wake spelling. Do not add this phrase to the global wake words.
 const SPLIT_WAKE: &str = "next up, ";
 
+fn scoped_device(plain: &str) -> Option<(&str, &'static str)> {
+    let (prefix, target) = plain.rsplit_once(' ')?;
+    let room = grammar::canonical_room(target)?;
+    let device = [" del", " de la", " de el", " en el", " en la", " de", " en"]
+        .iter()
+        .find_map(|prep| prefix.strip_suffix(prep))?;
+    Some((device, room))
+}
+
+// "Está prendida la luz..." can also be a statement. Without a verified name
+// require both Spanish question marks and exactly one complete local clause.
+fn marked_state_question(text: &str, query: &grammar::HomeStateQuery) -> bool {
+    let Some(body) = text.strip_prefix('¿').and_then(|s| s.strip_suffix('?')) else {
+        return false;
+    };
+    if !body.chars().all(|c| c.is_alphabetic() || c == ' ') {
+        return false;
+    }
+    let plain = words(body);
+    let Some((first, tail)) = plain.split_once(' ') else {
+        return false;
+    };
+    let (subject, verb, state) = if matches!(first, "esta" | "estan") {
+        let Some((state, subject)) = tail.split_once(' ') else {
+            return false;
+        };
+        (subject, first, state)
+    } else {
+        let Some((head, state)) = plain.rsplit_once(' ') else {
+            return false;
+        };
+        let Some((subject, verb)) = head.rsplit_once(' ') else {
+            return false;
+        };
+        (subject, verb, state)
+    };
+    let Some((device, room)) = scoped_device(subject) else {
+        return false;
+    };
+    match query {
+        grammar::HomeStateQuery::Light(r) if r == room => matches!(
+            (device, verb, state),
+            ("la luz", "esta", "prendida" | "encendida" | "apagada")
+                | (
+                    "las luces",
+                    "estan",
+                    "prendidas" | "encendidas" | "apagadas"
+                )
+        ),
+        grammar::HomeStateQuery::Climate(r) if r == room => matches!(
+            (device, verb, state),
+            ("el aire", "esta", "prendido" | "encendido" | "apagado")
+        ),
+        _ => false,
+    }
+}
+
 fn explicitly_scoped_home(body: &str) -> Option<HomeCommand> {
     // No microphone fallback for an ambiguous spelling.
     let GrammarMatch::Command(cmd) = grammar::parse_core(body, None) else {
@@ -256,13 +313,12 @@ impl RouterEngine {
         {
             return None;
         }
-        let plain = words(&turn.decision.normalized_text);
-        let (prefix, target) = plain.rsplit_once(' ')?;
-        let room = grammar::canonical_room(target)?;
         let question = self.home_state_query(turn, "")?;
-        let device = [" del", " de la", " en el", " en la", " de", " en"]
-            .iter()
-            .find_map(|prep| prefix.strip_suffix(prep))?;
+        if marked_state_question(&turn.decision.normalized_text, &question) {
+            return Some(question);
+        }
+        let plain = words(&turn.decision.normalized_text);
+        let (device, room) = scoped_device(&plain)?;
         let valid = match &question {
             grammar::HomeStateQuery::Light(r) => {
                 r == room

@@ -244,17 +244,25 @@ impl Brain {
         // Separately, if ONLY the name is missing, a narrow status question
         // can be answered locally. Never use that exception to send an order.
         let mut private_query = false;
-        if !recovered
-            && trusted
-            && unverified_wake
-            && shadow.is_empty()
-            && utterance.wake_score >= LOCAL_STATE_WAKE_FLOOR
-            && let Some(query) = self.router.explicit_state_question(&routed)
-        {
-            routed.route = Route::HomeState(query);
-            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
-            routed.decision.reason = Some(crate::events::ACOUSTIC_STATE_QUERY.into());
-            private_query = true;
+        let mut state_check = None;
+        if !recovered && unverified_wake {
+            // Record which gate stopped the fallback without keeping any words,
+            // target, or device state from an unverified utterance.
+            state_check = Some(if !shadow.is_empty() {
+                "shadow_present"
+            } else if !trusted {
+                "insufficient_evidence"
+            } else if utterance.wake_score < LOCAL_STATE_WAKE_FLOOR {
+                "below_state_floor"
+            } else if let Some(query) = self.router.explicit_state_question(&routed) {
+                routed.route = Route::HomeState(query);
+                routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+                routed.decision.reason = Some(crate::events::ACOUSTIC_STATE_QUERY.into());
+                private_query = true;
+                "eligible"
+            } else {
+                "outside_pattern"
+            });
         }
         let restricted = recovered || private_query;
         let path = routed.decision.path.as_str_name();
@@ -291,6 +299,7 @@ impl Brain {
             admitted = admitted_route,
             reason,
             corroborated,
+            state_check,
             "NLU route resolved"
         );
         let transcript_preview = (admitted_route && !private_query)
@@ -541,7 +550,7 @@ impl Brain {
         }
         let entity_id = action.entity_id.clone();
         let operation = action.operation.name();
-        let result = self.execute_voice_home(conversation, action, None).await;
+        let result = self.execute_voice_home(conversation, &action, None).await;
         let latency_ms = started.elapsed().as_millis();
         match &result {
             Ok(receipt) => {
@@ -561,7 +570,7 @@ impl Brain {
                 );
             }
         }
-        crate::home::action_reply(&result)
+        self.voice_action_reply(&action, &result)
     }
 
     async fn dispatch_household(

@@ -102,6 +102,25 @@ No reiniciar el concentrador compartido, que también conecta otros equipos.
   reintentar **una vez** tras 120 ms, antes de emitir muestras. Una escritura
   fallida o un cierre de audio fallido no se repiten.
 
+En `utterance endpoint`, los pedidos ordinarios y recuperados incluyen
+`quiet_start_ms` y `quiet_end_ms`. Son intervalos de 20 ms consecutivos
+con energía RMS por debajo de `level_threshold` en cada extremo del recorte.
+Incluyen el inicio extra si lo hay. Si todo quedó por debajo del umbral,
+ambos pueden abarcar la captura completa. No sumarlos. Un inicio en cero
+indica energía en la primera ventana, pero no demuestra que falte una palabra.
+`near_limit_samples` cuenta muestras con amplitud absoluta de al menos 0,99.
+Un valor alto sugiere revisar la ganancia. No prueba por sí solo saturación.
+Son métricas de diagnóstico. No modifican el recorte, el arbitraje ni el
+volumen y no se calculan para el canal ambiental o los seguimientos.
+
+En `NLU route resolved`, el campo opcional `state_check` explica el filtro de
+consultas sin nombre verificado. `insufficient_evidence` agrupa los controles
+de vigencia, confianza y temporizadores. `below_state_floor` indica una
+activación menor a 0,60. `shadow_present` indica una segunda transcripción.
+`outside_pattern` no cumple la forma exacta o la admisión de la ruta local.
+`eligible` aún puede descartarse si la sala está ocupada. Revisar también
+`admitted` y `reason`. Este campo no incluye texto, estado ni dispositivo.
+
 Un conteo alto de activaciones sin validar no mide cuántos pedidos humanos se
 perdieron. Para medirlo hace falta una serie conocida de intentos por sala. No
 guardar grabaciones, transcripciones, credenciales ni identificadores personales
@@ -145,7 +164,7 @@ y `crates/nexa-brain/tests/e2e.rs`.
 ### Pregunta breve con activación acústica
 
 En una captura ordinaria sin corroboración del nombre, la implementación
-permite una respuesta local para siete formas exactas de pregunta de estado
+permite una respuesta local para formas exactas de pregunta de estado
 con habitación explícita, como «¿cómo está la luz del escritorio?». Exige
 activación de al menos 0,60, confianza suficiente y ausencia de una segunda
 transcripción. La excepción `acoustic_state_query` no habilita acciones,
@@ -154,12 +173,20 @@ en los eventos. La pregunta y la respuesta quedan fuera del historial de
 conversación. No se aplica al rescate entre salas. Los umbrales generales
 de activación y de control siguen vigentes.
 
-Las formas admitidas llevan una sala al final, por ejemplo «del living» o
+Las siete formas originales llevan una sala al final, por ejemplo «del living» o
 «en la cocina».
 
 - «Cómo está la luz», «cómo están las luces» y «qué brillo tiene la luz».
 - «Cómo está el aire», «en qué modo está el aire» y «a qué temperatura está el aire».
 - «Qué temperatura hay».
+
+También puede contestar una pregunta de sí o no si la transcripción tiene
+los dos signos de interrogación, una única sala explícita y una estructura
+exacta. Por ejemplo, «¿Está prendida la luz del escritorio?» o «¿El aire
+del living está apagado?». Se admiten «prendida», «encendida» y «apagada»
+con la concordancia correspondiente a la luz, las luces o el aire. Sin
+verificación del nombre, una afirmación como «Está prendida la luz del
+escritorio» no recibe respuesta por esta vía. No se habilitan órdenes.
 
 ## Cuando HA deniega el acceso
 
@@ -190,7 +217,7 @@ no vuelve a emitir la orden.
 | Estado | Qué significa |
 | --- | --- |
 | En curso | La orden ya tiene identificador. Usar **Consultar recibo** y esperar. |
-| Confirmado por Home Assistant | HA informó un estado posterior al envío, compatible con el pedido en todos los dispositivos. No acredita una medición física independiente. Nexa responde «Listo». |
+| Confirmado por Home Assistant | HA informó un estado posterior al envío, compatible con el pedido en todos los dispositivos. No acredita una medición física independiente. Para la luz o el aire predeterminado, Nexa indica el resultado y la sala si el destino es único. |
 | Orden enviada | HA aceptó la solicitud. Venció la espera o faltó evidencia del efecto. Nexa responde «Mandé la orden». |
 | Incompleta | Abrir **Resultado por dispositivo**. Los pasos restantes se omiten tras el primer fallo. Comprobar qué cambió antes de actuar. |
 | Falló | Revisar el motivo para distinguir una orden que nunca salió de un rechazo de HA. |
@@ -198,6 +225,13 @@ no vuelve a emitir la orden.
 
 Si el dispositivo ya estaba en el estado pedido, una observación nueva puede
 confirmar que sigue así. El recibo no atribuye la causa de un cambio a Nexa.
+
+En la respuesta hablada, «Luz apagada en el escritorio» identifica el
+dispositivo confirmado aunque la orden haya entrado por otra sala. Se usa el
+destino autorizado, sin leer en voz alta nombres libres de dispositivos. Si
+la habitación es ambigua o no hay una descripción segura, se conserva «Listo».
+Al indicar grados se distingue el ajuste del aire de la lectura ambiente.
+«Escena confirmada» requiere confirmación de todos sus efectos.
 
 Si se pierde la respuesta al envío, Casa consulta por identificador y realiza
 hasta tres consultas automáticas adicionales. Las consultas no repiten la

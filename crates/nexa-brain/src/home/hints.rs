@@ -6,18 +6,31 @@ use nexa_nlu::{
 };
 use nexa_proto::v1::{HomeCatalogSnapshot, HomeEntity};
 
-fn location(room: &str) -> Option<&'static str> {
-    Some(match grammar::canonical_room(room)? {
-        "hall" if room == "escalera" => "de la escalera",
-        "hall" => "del hall",
-        "living" => "del living",
-        "cuarto" => "del cuarto",
-        "bano" => "del baño",
-        "balcon" => "del balcón",
-        "cocina" => "de la cocina",
-        "escritorio" => "del escritorio",
-        _ => return None,
-    })
+pub(super) const LOCATIONS: &[(&str, &str)] = &[
+    ("hall", "el hall"),
+    ("living", "el living"),
+    ("cuarto", "el cuarto"),
+    ("bano", "el baño"),
+    ("balcon", "el balcón"),
+    ("cocina", "la cocina"),
+    ("escritorio", "el escritorio"),
+];
+
+pub(super) fn of_room(noun: &str) -> String {
+    match noun.strip_prefix("el ") {
+        Some(room) => format!("del {room}"),
+        None => format!("de {noun}"),
+    }
+}
+
+fn location(room: &str) -> Option<String> {
+    if room == "escalera" {
+        return Some("de la escalera".into());
+    }
+    let room = grammar::canonical_room(room)?;
+    LOCATIONS
+        .iter()
+        .find_map(|&(id, label)| (room == id).then(|| of_room(label)))
 }
 
 fn scene_phrase(id: &str) -> Option<String> {

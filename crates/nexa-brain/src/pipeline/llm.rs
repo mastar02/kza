@@ -414,7 +414,7 @@ impl Brain {
                 let entity_id = intent.entity_id.clone();
                 let operation = intent.operation.name();
                 let result = self
-                    .execute_voice_home(conversation, intent, Some(decision.confidence))
+                    .execute_voice_home(conversation, &intent, Some(decision.confidence))
                     .await;
                 let total_ms = started.elapsed().as_millis();
                 match &result {
@@ -457,7 +457,7 @@ impl Brain {
                         );
                     }
                 }
-                let spoken = crate::home::action_reply(&result);
+                let spoken = self.voice_action_reply(&intent, &result);
                 self.events
                     .update_turn(conversation, json!({"reply": spoken}));
                 return Ok(Some(spoken));

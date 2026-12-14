@@ -832,6 +832,29 @@ impl Recording {
         }
     }
 
+    /// Count complete 20 ms windows below the original detection level.
+    /// These are signal diagnostics only. Quiet and speech are not opposites.
+    fn command_levels(&self) -> Option<(u64, u64, u64)> {
+        if !matches!(
+            self.kind,
+            UtteranceKind::Command | UtteranceKind::RecoveredCommand
+        ) {
+            return None;
+        }
+        const WINDOW: usize = SAMPLE_RATE as usize / 50;
+        let level = self.endpoint?.level_threshold;
+        if !level.is_finite() || level <= 0.0 || self.samples.len() < WINDOW {
+            return None;
+        }
+        let (from_start, _) = self.samples.as_chunks::<WINDOW>();
+        let (_, from_end) = self.samples.as_rchunks::<WINDOW>();
+        let quiet = |frame: &&[f32; WINDOW]| frame_rms(*frame) < level;
+        let head = from_start.iter().take_while(quiet).count();
+        let tail = from_end.iter().rev().take_while(quiet).count();
+        let near_limit = self.samples.iter().filter(|x| x.abs() >= 0.99).count();
+        Some((head as u64 * 20, tail as u64 * 20, near_limit as u64))
+    }
+
     fn log_endpoint(
         &self,
         room_id: &str,
@@ -840,6 +863,7 @@ impl Recording {
         parakeet_ok: bool,
     ) {
         let stats = self.endpoint.unwrap_or_default();
+        let levels = self.command_levels();
         tracing::info!(
             room_id, utterance_id = %self.id, kind = self.kind.as_str_name(),
             ?decision, duration_ms = frame_duration(self.samples.len()).as_millis() as u64,
@@ -851,6 +875,9 @@ impl Recording {
             tail_rms = stats.last_rms,
             voice_ms = stats.voice_ms,
             vad_voice_ms = stats.vad_voice_ms,
+            quiet_start_ms = levels.map(|x| x.0),
+            quiet_end_ms = levels.map(|x| x.1),
+            near_limit_samples = levels.map(|x| x.2),
             parakeet_ms, parakeet_ok,
             "utterance endpoint"
         );
@@ -1433,6 +1460,35 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
 #[cfg(test)]
 mod onset_tests {
     use super::*;
+
+    #[test]
+    fn command_diagnostics_include_the_onset_and_never_change_the_sample_payload() {
+        let mut r = Recording::new(UtteranceKind::Command, 0.82);
+        assert_eq!(r.command_levels(), None);
+        r.endpoint = Some(EndpointTelemetry {
+            level_threshold: 0.01,
+            ..Default::default()
+        });
+        r.onset_samples = FRAME_SAMPLES;
+        r.samples = vec![0.002; FRAME_SAMPLES * 4];
+        r.samples[FRAME_SAMPLES..FRAME_SAMPLES * 2].fill(0.05);
+        r.samples[FRAME_SAMPLES] = -0.99;
+        r.samples[FRAME_SAMPLES + 1] = 1.0;
+        let before = r.samples.clone();
+        assert_eq!(r.command_levels(), Some((80, 160, 2)));
+        r.kind = UtteranceKind::RecoveredCommand;
+        assert_eq!(r.command_levels(), Some((80, 160, 2)));
+        for kind in [UtteranceKind::Ambient, UtteranceKind::FollowUp] {
+            r.kind = kind;
+            assert_eq!(r.command_levels(), None);
+        }
+        assert_eq!(r.samples, before);
+        r.kind = UtteranceKind::Command;
+        r.samples.fill(0.03);
+        assert_eq!(r.command_levels(), Some((0, 0, 0)));
+        r.samples.fill(0.0);
+        assert_eq!(r.command_levels(), Some((320, 320, 0)));
+    }
 
     #[test]
     fn extra_onset_never_survives_playback_or_decides_which_room_wins() {

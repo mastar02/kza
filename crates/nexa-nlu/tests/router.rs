@@ -1251,3 +1251,41 @@ fn acoustic_only_questions_are_an_exact_read_only_subset() {
         );
     }
 }
+
+#[test]
+fn short_polar_questions_must_be_marked_and_cannot_be_an_order_or_a_statement() {
+    let router = RouterEngine::default();
+    let check = |text| router.explicit_state_question(&router.route(text, clear_wake()));
+    for text in [
+        "¿Está prendida la luz del escritorio?",
+        "¿Está apagada la luz de la oficina?",
+        "¿Está encendida la luz de el escritorio?",
+        "¿La luz del escritorio está prendida?",
+        "¿Están apagadas las luces de la cocina?",
+        "¿Las luces del living están encendidas?",
+        "¿Está prendido el aire en el living?",
+        "¿El aire de la sala está apagado?",
+    ] {
+        assert!(check(text).is_some(), "{text}");
+    }
+    for text in [
+        "Está prendida la luz del escritorio.",
+        "La luz del escritorio está prendida.",
+        "¿Está prendida la luz del escritorio",
+        "Está prendida la luz del escritorio?",
+        "¿Está prendida la luz?",
+        "¿Está prendida la luz del patio?",
+        "¿Está prendida la luz del escritorio y del living?",
+        "¿Está prendida la luz del escritorio? Apagala.",
+        "¿Está encendida la luz del escritorio o apagada?",
+        "¿Está prendida? ¿La luz del escritorio?",
+        "¿Está prendida, la luz del escritorio?",
+        "¿Apagá la luz del escritorio?",
+        "¿Está prendida la luz del escritorio mañana?",
+        "¿Está prendida el aire del living?",
+        "¿Está apagado el aire del living? ¿Y el tuyo?",
+        "¿Ella dijo que está apagada la luz del escritorio?",
+    ] {
+        assert!(check(text).is_none(), "{text}");
+    }
+}
