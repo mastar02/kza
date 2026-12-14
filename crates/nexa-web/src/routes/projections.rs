@@ -145,7 +145,10 @@ pub(super) fn home_receipt(row: HomeActionReceipt) -> Value {
 }
 
 pub(super) fn microphone(row: MicrophoneRoomStatus) -> Value {
-    let state = MicCaptureState::try_from(row.state).ok();
+    let state = match MicCaptureState::try_from(row.state).ok() {
+        Some(MicCaptureState::Receiving) if row.stale => Some(MicCaptureState::Waiting),
+        state => state,
+    };
     let capture = match state {
         Some(MicCaptureState::Waiting) => "waiting",
         Some(MicCaptureState::Receiving) => "receiving",
@@ -169,19 +172,27 @@ pub(super) fn microphone(row: MicrophoneRoomStatus) -> Value {
     json!({"mic_id":row.room_id,"room_id":row.room_id,"room_name":row.room_name,"configured_usb_port":port,
         "usb_port":port,"serial":null,"product":null,"alsa_card":null,"portaudio_index":null,
         "identity_observed_at":null,"connection":connection,"binding":binding,
-        "capture":{"state":capture,"last_rms":row.last_rms,"frames_captured":row.frames_captured,
+        "capture":{"state":capture,"stale":row.stale,"frame_age_ms":row.frame_age_ms,
+            "last_rms":row.last_rms,"frames_captured":row.frames_captured,
             "recoveries":row.recoveries,"last_frame_at":seconds(row.last_frame_unix_ms)},
+        "playback":{"state":if row.playback_degraded {"degraded"} else if row.last_playback_success_unix_ms > 0 {"ok"} else {"unknown"},
+            "failures":row.playback_failures,"open_retries":row.playback_open_retries,
+            "last_failure_at":seconds(row.last_playback_failure_unix_ms),
+            "last_success_at":seconds(row.last_playback_success_unix_ms)},
         "voice":{"state":"unknown"},"direction":{"state":"unknown"},"physical_validation":{"state":"pending"}})
 }
 
 pub(super) fn microphones(data: MicrophonesSnapshot) -> Result<Value> {
-    let observed_at = seconds(data.observed_at_unix_ms).ok_or(ApiError(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "microphone_snapshot_unavailable",
-    ))?;
+    let observed_at = seconds(data.observed_at_unix_ms);
+    if observed_at.is_none() && data.microphones.is_empty() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "microphone_snapshot_unavailable",
+        ));
+    }
     Ok(
         json!({"observed_at":observed_at,"stale":data.stale,"microphones":data.microphones.into_iter().map(microphone).collect::<Vec<_>>(),
-        "unconfigured_rooms":[],"schema_version":1,"stale_after_s":null}),
+        "unconfigured_rooms":[],"schema_version":1,"stale_after_s":seconds(data.stale_after_ms)}),
     )
 }
 
@@ -485,6 +496,44 @@ mod reliability_tests {
             ..Default::default()
         })?;
         assert_eq!(fresh["observation"]["expires_at"], 1_800_000_001.0);
+        Ok(())
+    }
+
+    #[test]
+    fn microphone_freshness_and_output_health_are_independent() -> Result<()> {
+        let data = microphones(MicrophonesSnapshot {
+            observed_at_unix_ms: 1_800_000_000_000,
+            stale: true,
+            stale_after_ms: 2000,
+            microphones: vec![
+                MicrophoneRoomStatus {
+                    state: MicCaptureState::Receiving as i32,
+                    frame_age_ms: Some(39),
+                    playback_degraded: true,
+                    playback_failures: 2,
+                    playback_open_retries: 1,
+                    ..Default::default()
+                },
+                MicrophoneRoomStatus {
+                    stale: true,
+                    state: MicCaptureState::Receiving as i32,
+                    frame_age_ms: Some(90000),
+                    last_playback_success_unix_ms: 1_800_000_000_000,
+                    ..Default::default()
+                },
+            ],
+        })?;
+        let first = &data["microphones"][0];
+        assert_eq!(first["capture"]["state"], "receiving");
+        assert_eq!(first["capture"]["frame_age_ms"], 39);
+        assert_eq!(first["playback"]["state"], "degraded");
+        assert_eq!(first["playback"]["failures"], 2);
+        assert_eq!(first["playback"]["open_retries"], 1);
+        let second = &data["microphones"][1];
+        assert_eq!(second["connection"], "reconnecting");
+        assert_eq!(second["capture"]["stale"], true);
+        assert_eq!(second["playback"]["state"], "ok");
+        assert_eq!(data["stale_after_s"], 2.0);
         Ok(())
     }
 

@@ -553,5 +553,34 @@ fn again(error: alsa::Error) -> bool {
 }
 
 fn alsa_error(error: alsa::Error) -> AudioError {
-    AudioError::Adapter(error.to_string())
+    use rustix::io::Errno;
+    if [Errno::PROTO, Errno::BUSY, Errno::AGAIN, Errno::INTR]
+        .iter()
+        .any(|code| code.raw_os_error() == error.errno())
+    {
+        AudioError::TransientAdapter(error.to_string())
+    } else {
+        AudioError::Adapter(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::io::Errno;
+
+    #[test]
+    fn alsa_classifies_transient_open_errors_by_errno() {
+        for code in [Errno::PROTO, Errno::BUSY, Errno::AGAIN, Errno::INTR] {
+            let native = alsa::Error::new("snd_pcm_hw_params", code.raw_os_error());
+            assert!(matches!(
+                alsa_error(native),
+                AudioError::TransientAdapter(_)
+            ));
+        }
+        for code in [Errno::INVAL, Errno::ACCESS, Errno::NODEV] {
+            let native = alsa::Error::new("snd_pcm_hw_params", code.raw_os_error());
+            assert!(matches!(alsa_error(native), AudioError::Adapter(_)));
+        }
+    }
 }

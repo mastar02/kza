@@ -19,6 +19,9 @@ pub enum AudioError {
     Rejected,
     #[error("audio adapter failed: {0}")]
     Adapter(String),
+    /// A transient device error. Only opening an output before any PCM is safe to repeat.
+    #[error("temporary audio adapter failure: {0}")]
+    TransientAdapter(String),
 }
 
 impl AudioError {

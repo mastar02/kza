@@ -254,6 +254,7 @@ impl Audio for Fixtures {
         Ok(MicrophonesSnapshot {
             observed_at_unix_ms: observed,
             stale: false,
+            stale_after_ms: 2_000,
             microphones: vec![MicrophoneRoomStatus {
                 room_id: "test-room".into(),
                 room_name: "Test Room".into(),

@@ -153,7 +153,8 @@ def microphones():
     t0, first = snapshot()
     time.sleep(1)
     t1, last = snapshot()
-    print("room_id usb_port ALSA state last_rms frames_captured fps_est recoveries frame_age_ms")
+    now_ms = time.time_ns() // 1_000_000
+    print("room_id usb_port ALSA state last_rms frames_captured fps_est recoveries frame_age_ms stale playback failures open_retries")
     for room in ("living", "hall", "cocina", "escritorio"):
         key = room.encode()
         if key not in last:
@@ -168,8 +169,13 @@ def microphones():
         fps = f"{1000*delta/(t1-t0):.1f}" if key in first and t1 > t0 and delta >= 0 else "?"
         rms, = struct.unpack("<f", row.get(5, bytes(4)))
         state = {1:"waiting", 2:"receiving", 3:"recovering", 4:"muted", 5:"offline"}
+        # Older daemons do not send field 10. Use wall time, not another room's frame.
+        age = row.get(10, now_ms - row[8] if row.get(8) else None)
+        stale = row.get(4) != 4 and (bool(row.get(9)) or age is None or age < 0 or age >= 2_000)
+        playback = "degraded" if row.get(14) else "ok" if row.get(13) else "unknown"
         print(room, port, cards.get(port, "?"), state.get(row.get(4), "?"), f"{rms:.4f}",
-              count, fps, row.get(7, 0), t1-row[8] if row.get(8) else "?")
+              count, fps, row.get(7, 0), age if age is not None else "?", int(stale),
+              playback, row.get(11, 0), row.get(15, 0))
 
 def journal():
     # Emitir solo timestamp + categoría constante. WARN/ERROR pueden contener texto privado.

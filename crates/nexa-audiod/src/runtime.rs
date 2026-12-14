@@ -28,7 +28,7 @@ use crate::traits::{
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 const STABLE_CAPTURE: Duration = Duration::from_secs(5);
-const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_RING_FRAMES: usize = 24;
 const DEAD_ISOCH_ZERO_FRAMES: usize = 75;
 const MAX_WATCHDOG_REBOOTS_PER_HOUR: usize = 4;
@@ -133,10 +133,10 @@ fn load_azimuth(slot: &AtomicU32) -> Option<f32> {
     value.is_finite().then_some(value)
 }
 
-#[derive(Debug, Default)]
-struct ProcessReport {
-    nonzero_frames: u64,
-    dead_isoch: bool,
+#[derive(Debug, PartialEq, Eq)]
+enum ProcessExit {
+    Stopped,
+    DeadIsochronous,
 }
 
 pub fn zone_id(room_id: &str) -> String {
@@ -341,6 +341,8 @@ pub struct RoomPipeline<C, V, W> {
 
 #[derive(Debug)]
 struct RoomProcessor<V, W> {
+    // Survives inference errors. A working mic must not be rebooted for a model fault.
+    had_signal: bool,
     room: MicrophoneRoomStatus,
     inference: Arc<Mutex<(V, W)>>,
     wake_threshold: f32,
@@ -358,6 +360,7 @@ where
         Self {
             source,
             processor: RoomProcessor {
+                had_signal: false,
                 room: MicrophoneRoomStatus {
                     room_id: room.room_id.clone(),
                     room_name: room.name.clone(),
@@ -432,6 +435,7 @@ where
             };
 
             let started = Instant::now();
+            self.processor.had_signal = false;
             let (producer, consumer) = capture_ring_with_frames(CAPTURE_RING_FRAMES);
             let (utterances, pending) = mpsc::channel(1);
             let capture_busy = Arc::new(AtomicBool::new(false));
@@ -532,7 +536,7 @@ where
             } else {
                 drop((producer, consumer, utterances, pending));
                 close_room.send_replace(true);
-                (start_result, Ok(ProcessReport::default()))
+                (start_result, Ok(ProcessExit::Stopped))
             };
 
             // Even a failed start can have performed partial hardware I/O. Always stop before
@@ -556,22 +560,19 @@ where
                 session_had_error = true;
                 tracing::warn!(%room_id, operation = "capture", error = %error.cause(), "room audio failed");
             }
-            let report = match &processing_result {
-                Ok(report) => ProcessReport {
-                    nonzero_frames: report.nonzero_frames,
-                    dead_isoch: report.dead_isoch,
-                },
+            let dead_isoch = match processing_result {
+                Ok(exit) => exit == ProcessExit::DeadIsochronous,
                 Err(error) => {
                     session_had_error = true;
                     tracing::warn!(%room_id, operation = "processing", error = %error.cause(), "room audio failed");
-                    ProcessReport::default()
+                    false
                 }
             };
             retired?;
 
-            if report.nonzero_frames > 0 || gate.epoch().is_none() {
+            if self.processor.had_signal || gate.epoch().is_none() {
                 consecutive_no_audio_failures = 0;
-            } else if !report.dead_isoch && session_had_error {
+            } else if !dead_isoch && session_had_error {
                 consecutive_no_audio_failures = consecutive_no_audio_failures.saturating_add(1);
             }
 
@@ -579,9 +580,9 @@ where
                 if check_dead_isoch {
                     let no_audio_reboot =
                         consecutive_no_audio_failures >= REBOOT_AFTER_NO_AUDIO_FAILURES;
-                    if report.dead_isoch || no_audio_reboot {
+                    if dead_isoch || no_audio_reboot {
                         if reboot_limiter.try_acquire(Instant::now()) {
-                            let reason = if report.dead_isoch {
+                            let reason = if dead_isoch {
                                 "dead_isoch_zeros"
                             } else {
                                 "consecutive_no_audio_failures"
@@ -871,8 +872,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     capture_busy: Arc<AtomicBool>,
     latest_azimuth: Arc<AtomicU32>,
     check_dead_isoch: bool,
-) -> Result<ProcessReport, AudioError> {
+) -> Result<ProcessExit, AudioError> {
     let RoomProcessor {
+        had_signal,
         room,
         inference,
         wake_threshold,
@@ -906,12 +908,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let zone = zone_id(&room.room_id);
     let mut frame = [0.0; FRAME_SAMPLES];
     let mut filled = 0;
+    // A trickle of incomplete USB reads must not keep the room "alive" forever.
+    let mut frame_deadline = None;
     let mut zero_streak = 0_usize;
-    let mut nonzero_frames = 0_u64;
     loop {
+        let deadline =
+            *frame_deadline.get_or_insert_with(|| tokio::time::Instant::now() + FRAME_TIMEOUT);
         let count = tokio::select! {
             biased;
-            _ = gate.closed(epoch) => return Ok(ProcessReport { nonzero_frames, dead_isoch: false }),
+            _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
             Ok(()) = ambient_demand.changed() => {
                 let next = ambient_demand.borrow_and_update().generation();
                 if next != generation {
@@ -920,21 +925,19 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
                 continue;
             }
-            read = tokio::time::timeout(FRAME_TIMEOUT, consumer.read(&mut frame[filled..])) => {
+            read = tokio::time::timeout_at(deadline, consumer.read(&mut frame[filled..])) => {
                 read.map_err(|error| unavailable("read capture frame", error))?
             }
         };
         if count == 0 {
-            return Ok(ProcessReport {
-                nonzero_frames,
-                dead_isoch: false,
-            });
+            return Ok(ProcessExit::Stopped);
         }
         filled += count;
         if filled < frame.len() {
             continue;
         }
         filled = 0;
+        frame_deadline = None;
 
         let rms = frame_rms(&frame);
         if !rms.is_finite() {
@@ -961,7 +964,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             zero_streak = zero_streak.saturating_add(1);
         } else {
             zero_streak = 0;
-            nonzero_frames = nonzero_frames.saturating_add(1);
+            *had_signal = true;
         }
         let speaking = service.speaking(&zone).unwrap_or(true);
         let follow_up_window_open = follow_up_until.is_some_and(|expires| Instant::now() < expires);
@@ -980,10 +983,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 zero_streak,
                 "XVF3800 dead isochronous stream detected"
             );
-            return Ok(ProcessReport {
-                nonzero_frames,
-                dead_isoch: true,
-            });
+            return Ok(ProcessExit::DeadIsochronous);
         }
 
         // Await an in-flight model call on seal before retiring the capture owner.
@@ -1002,10 +1002,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             _ = gate.closed(epoch) => {
                 drop((current, non_wake));
                 inference_job.await.map_err(|error| unavailable("join room inference worker", error))??;
-                return Ok(ProcessReport {
-                    nonzero_frames,
-                    dead_isoch: false,
-                });
+                return Ok(ProcessExit::Stopped);
             }
             result = &mut inference_job => result,
         }
@@ -1028,10 +1025,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         follow_up_until = Some(now + *follow_up_window);
                         tokio::select! {
                             biased;
-                            _ = gate.closed(epoch) => return Ok(ProcessReport {
-                                nonzero_frames,
-                                dead_isoch: false,
-                            }),
+                            _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
                             result = utterances.send(recording) => result.map_err(|error| unavailable("enqueue utterance", error))?,
                         }
                     }
@@ -1172,10 +1166,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             follow_up_until = None; // One candidate per completed wake command.
             tokio::select! {
                 biased;
-                _ = gate.closed(epoch) => return Ok(ProcessReport {
-                    nonzero_frames,
-                    dead_isoch: false,
-                }),
+                _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
                 result = utterances.send(recording) => result.map_err(|error| unavailable("enqueue follow-up", error))?,
             }
         } else if let Some(generation) = generation {
@@ -1184,10 +1175,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let utterance = recording.into_utterance(&room.room_id, epoch, String::new(), 0);
             let room_closed = gate.room_closed.borrow();
             if *room_closed || *gate.shutdown.borrow() {
-                return Ok(ProcessReport {
-                    nonzero_frames,
-                    dead_isoch: false,
-                });
+                return Ok(ProcessExit::Stopped);
             }
             match service.publish_ambient(generation, utterance) {
                 Ok(true) => {

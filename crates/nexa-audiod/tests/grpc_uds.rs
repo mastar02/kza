@@ -47,6 +47,8 @@ impl AmpTransport for FakeAmp {
 
 #[derive(Debug, Default)]
 struct OutputEvents {
+    opens: usize,
+    transient_opens: usize,
     samples: Vec<f32>,
     finished: usize,
     cancelled: usize,
@@ -56,6 +58,7 @@ struct OutputEvents {
 struct FakeOutput {
     events: Arc<Mutex<OutputEvents>>,
     wrote: Arc<Notify>,
+    opening: Arc<Notify>,
     fail: Arc<Mutex<Option<Failure>>>,
 }
 
@@ -89,6 +92,17 @@ impl PlaybackOutput for FakeOutput {
     async fn open(&self, spec: &PlaybackSpec) -> Result<Self::Session, AudioError> {
         assert_eq!(spec.zone_id, "living-speakers");
         assert_eq!(spec.sample_rate, 24_000);
+        {
+            let mut events = self.events.lock().unwrap();
+            events.opens += 1;
+            self.opening.notify_one();
+            if events.transient_opens > 0 {
+                events.transient_opens -= 1;
+                return Err(AudioError::TransientAdapter(
+                    "injected protocol failure".into(),
+                ));
+            }
+        }
         self.fail_at(Failure::Open)?;
         Ok(FakeSession {
             output: self.clone(),
@@ -594,6 +608,18 @@ async fn playback_adapter_errors_retire_the_zone_and_increment_health_over_uds()
                 .contains(&format!("playbacks_failed={}", index + 1))
         );
 
+        assert_eq!(health.state(), HealthState::Degraded);
+        let snapshot = harness
+            .client
+            .get_microphones(Empty {})
+            .await
+            .unwrap()
+            .into_inner();
+        let room = &snapshot.microphones[0];
+        assert_eq!(room.playback_failures, index as u64 + 1);
+        assert!(room.playback_degraded && room.last_playback_failure_unix_ms > 0);
+        assert_eq!(room.playback_open_retries, 0);
+        assert_eq!(harness.output.events.lock().unwrap().opens, index * 2 + 1);
         let retry = harness
             .client
             .play_audio_stream(tokio_stream::iter([chunk("retry-token", true)]))
@@ -601,6 +627,15 @@ async fn playback_adapter_errors_retire_the_zone_and_increment_health_over_uds()
             .unwrap()
             .into_inner();
         assert!(retry.completed);
+        let snapshot = harness
+            .client
+            .get_microphones(Empty {})
+            .await
+            .unwrap()
+            .into_inner();
+        let room = &snapshot.microphones[0];
+        assert_eq!(room.playback_failures, index as u64 + 1);
+        assert!(!room.playback_degraded && room.last_playback_success_unix_ms > 0);
     }
     {
         let events = harness.output.events.lock().unwrap();
@@ -718,4 +753,141 @@ async fn utterance_subscription_applies_kind_and_capture_epoch_over_uds() {
     drop(utterances);
     drop(ambient);
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_recent_frame_from_another_room_cannot_hide_frozen_or_future_capture() {
+    let mut h = Harness::start(running_capture()).await;
+    let now = || {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    let mic = |id: &str, time| MicrophoneRoomStatus {
+        room_id: id.into(),
+        state: MicCaptureState::Receiving as i32,
+        last_frame_unix_ms: time,
+        frames_captured: 100,
+        last_rms: 0.1,
+        ..Default::default()
+    };
+    for invalid in [now() - 90_000, now() + 90_000, 0] {
+        h.service
+            .update_microphones(vec![mic("living", now()), mic("office", invalid)])
+            .unwrap();
+        let snapshot = h
+            .client
+            .get_microphones(Empty {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(snapshot.stale);
+        assert_eq!(snapshot.stale_after_ms, 2000);
+        assert_eq!(snapshot.microphones[0].state(), MicCaptureState::Receiving);
+        assert!(!snapshot.microphones[0].stale);
+        let stale = &snapshot.microphones[1];
+        assert!(stale.stale);
+        assert_eq!(stale.state(), MicCaptureState::Waiting);
+        assert_eq!(stale.last_rms, 0.0);
+        assert_eq!(stale.frame_age_ms.is_some(), invalid > 0 && invalid < now());
+        let health = h.client.get_health(Empty {}).await.unwrap().into_inner();
+        assert_eq!(health.state(), HealthState::Degraded);
+        assert!(health.detail.contains("stale_rooms=1"));
+    }
+    h.service
+        .update_microphones(vec![mic("living", now()), mic("office", now())])
+        .unwrap();
+    assert!(
+        !h.client
+            .get_microphones(Empty {})
+            .await
+            .unwrap()
+            .into_inner()
+            .stale
+    );
+    assert_eq!(
+        h.client
+            .get_health(Empty {})
+            .await
+            .unwrap()
+            .into_inner()
+            .state(),
+        HealthState::Ok
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn transient_open_retries_once_and_never_replays_pcm() {
+    let mut h = Harness::start(running_capture()).await;
+    for failures in [1, 3] {
+        h.output.events.lock().unwrap().transient_opens = failures;
+        let receipt = h
+            .client
+            .play_audio_stream(tokio_stream::iter([chunk("voice", true)]))
+            .await;
+        let mic = h
+            .client
+            .get_microphones(Empty {})
+            .await
+            .unwrap()
+            .into_inner()
+            .microphones
+            .remove(0);
+        if failures == 1 {
+            assert!(receipt.unwrap().into_inner().completed);
+            assert_eq!(mic.playback_open_retries, 1);
+            assert_eq!(mic.playback_failures, 0);
+            assert!(!mic.playback_degraded);
+        } else {
+            assert_eq!(receipt.unwrap_err().code(), Code::Unavailable);
+            assert_eq!(mic.playback_open_retries, 2);
+            assert_eq!(mic.playback_failures, 1);
+            assert!(mic.playback_degraded);
+        }
+        let events = h.output.events.lock().unwrap();
+        assert_eq!(events.opens, if failures == 1 { 2 } else { 4 });
+        assert_eq!(events.samples, vec![-0.25, 0.5]);
+        assert_eq!(events.finished, 1);
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancellation_during_open_backoff_does_not_reopen_or_degrade_the_device() {
+    let mut h = Harness::start(running_capture()).await;
+    h.output.events.lock().unwrap().transient_opens = 1;
+    let mut player = h.client.clone();
+    let task = tokio::spawn(async move {
+        player
+            .play_audio_stream(tokio_stream::iter([chunk("cancel", true)]))
+            .await
+    });
+    tokio::time::timeout(TIMEOUT, h.output.opening.notified())
+        .await
+        .unwrap();
+    h.client
+        .cancel_playback(CancelPlaybackRequest {
+            zone_id: "living-speakers".into(),
+            barge_in_token: "cancel".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!task.await.unwrap().unwrap().into_inner().completed);
+    let mic = h
+        .client
+        .get_microphones(Empty {})
+        .await
+        .unwrap()
+        .into_inner()
+        .microphones
+        .remove(0);
+    assert_eq!((mic.playback_failures, mic.playback_open_retries), (0, 0));
+    assert!(!mic.playback_degraded);
+    assert_eq!(h.output.events.lock().unwrap().opens, 1);
+    h.shutdown().await;
 }

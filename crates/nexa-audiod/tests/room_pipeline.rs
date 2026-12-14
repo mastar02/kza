@@ -1357,3 +1357,108 @@ async fn capture_counters_are_reported_in_health_detail() {
     .await
     .unwrap();
 }
+
+struct IntermittentInput {
+    attempts: usize,
+    trickle_first: bool,
+    reboots: Arc<AtomicUsize>,
+}
+
+impl CaptureSource for IntermittentInput {
+    async fn start(&mut self) -> Result<(), AudioError> {
+        self.attempts += 1;
+        Ok(())
+    }
+
+    async fn run(
+        &mut self,
+        mut producer: CaptureProducer,
+        _: Arc<CaptureCounters>,
+    ) -> Result<(), AudioError> {
+        if self.trickle_first && self.attempts == 1 {
+            loop {
+                producer
+                    .push(&[0.01])
+                    .await
+                    .map_err(|_| AudioError::Unavailable)?;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        producer
+            .push(&[0.01; FRAME_SAMPLES])
+            .await
+            .map_err(|_| AudioError::Unavailable)?;
+        std::future::pending().await
+    }
+
+    async fn stop(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
+    fn supports_dead_isoch_watchdog(&self) -> bool {
+        true
+    }
+    async fn reboot(&mut self) -> Result<(), AudioError> {
+        self.reboots.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct IntermittentVad(usize);
+
+impl VadEngine for IntermittentVad {
+    fn speech_probability(&mut self, _: &[f32]) -> Result<f32, AudioError> {
+        if self.0 == 0 {
+            return Ok(0.0);
+        }
+        self.0 -= 1;
+        Err(AudioError::Unavailable)
+    }
+}
+
+#[tokio::test]
+async fn partial_reads_have_one_frame_deadline_and_model_errors_never_reboot_live_input() {
+    tokio::time::timeout(Duration::from_secs(7), async {
+        for (trickle_first, failures) in [(true, 0), (false, 3)] {
+            let (capture, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let reboots = Arc::new(AtomicUsize::new(0));
+            let source = IntermittentInput {
+                attempts: 0,
+                trickle_first,
+                reboots: reboots.clone(),
+            };
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("living"),
+                    source,
+                    IntermittentVad(failures),
+                    Detector,
+                    0.4,
+                )
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(SilentShadowStub)),
+                    shutdown.clone(),
+                ),
+            );
+            let coordinator = tokio::spawn(run_capture_control(capture, shutdown));
+            wait_for_frames(&service, failures as u64 + 1).await;
+            let status = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                status.microphones[0].recoveries,
+                if trickle_first { 1 } else { 3 }
+            );
+            assert!(!status.stale);
+            assert_eq!(reboots.load(Ordering::Relaxed), 0);
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+            coordinator.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}

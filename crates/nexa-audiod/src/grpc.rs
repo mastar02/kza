@@ -33,6 +33,7 @@ use crate::traits::{
 
 const PLAYBACK_SAMPLE_RATE: u32 = 24_000;
 const UTTERANCE_QUEUE: usize = 64;
+const PLAYBACK_OPEN_RETRY: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AmbientDemand {
@@ -59,6 +60,28 @@ struct Zone {
     room_id: String,
     amp_zone: u8,
     volume: AsyncMutex<ZoneState>,
+    output: Mutex<OutputHealth>,
+}
+
+#[derive(Debug, Default)]
+struct OutputHealth {
+    failures: u64,
+    open_retries: u64,
+    last_failure: u64,
+    last_success: u64,
+    degraded: bool,
+}
+
+impl OutputHealth {
+    fn record(&mut self, completed: bool) {
+        self.degraded = !completed;
+        if completed {
+            self.last_success = crate::runtime::unix_ms();
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            self.last_failure = crate::runtime::unix_ms();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +156,7 @@ struct AudioDiagnostics {
 
 struct PlaybackTrace<'a> {
     diagnostics: &'a AudioDiagnostics,
+    output: &'a Mutex<OutputHealth>,
     spec: &'a PlaybackSpec,
     id: String,
     card: String,
@@ -150,6 +174,10 @@ impl PlaybackTrace<'_> {
     }
 
     fn adapter_error(&mut self, operation: &str, error: AudioError) -> Status {
+        self.output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(false);
         self.error = Some(format!("{operation}: {}", error.cause()));
         audio_status(error)
     }
@@ -250,6 +278,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                     room_id: zone.room_id.clone(),
                     amp_zone,
                     volume: AsyncMutex::new(zone),
+                    output: Mutex::default(),
                 },
             );
         }
@@ -357,9 +386,74 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         *lock(&self.microphones)? = MicrophonesSnapshot {
             observed_at_unix_ms: u64::try_from(now.as_millis()).unwrap_or(u64::MAX),
             stale: false,
+            stale_after_ms: 0,
             microphones,
         };
         Ok(())
+    }
+
+    /// Compute age per room, so a healthy device cannot keep its neighbours fresh.
+    fn microphone_snapshot(
+        &self,
+        capture: &CaptureControlStatus,
+    ) -> Result<MicrophonesSnapshot, Status> {
+        let mut snapshot = lock(&self.microphones)?.clone();
+        let now = crate::runtime::unix_ms();
+        snapshot.stale_after_ms =
+            u64::try_from(crate::runtime::FRAME_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+        for zone in self.zones.values() {
+            if !snapshot
+                .microphones
+                .iter()
+                .any(|mic| mic.room_id == zone.room_id)
+            {
+                snapshot.microphones.push(MicrophoneRoomStatus {
+                    room_id: zone.room_id.clone(),
+                    room_name: zone.room_id.clone(),
+                    state: MicCaptureState::Waiting as i32,
+                    ..Default::default()
+                });
+            }
+        }
+        for mic in &mut snapshot.microphones {
+            mic.frame_age_ms = now
+                .checked_sub(mic.last_frame_unix_ms)
+                .filter(|_| mic.last_frame_unix_ms != 0);
+            mic.stale = !capture.ingress_sealed
+                && mic
+                    .frame_age_ms
+                    .is_none_or(|age| age >= snapshot.stale_after_ms);
+            if capture.ingress_sealed {
+                mic.state = match capture.phase() {
+                    CapturePhase::Muted if capture.total_mute_confirmed => MicCaptureState::Muted,
+                    CapturePhase::Unspecified => MicCaptureState::Offline,
+                    _ => MicCaptureState::Waiting,
+                } as i32;
+                mic.last_rms = 0.0;
+            } else if mic.stale && mic.state() == MicCaptureState::Receiving {
+                mic.state = MicCaptureState::Waiting as i32;
+                mic.last_rms = 0.0;
+            }
+            for zone in self
+                .zones
+                .values()
+                .filter(|zone| zone.room_id == mic.room_id)
+            {
+                let output = lock(&zone.output)?;
+                mic.playback_failures = mic.playback_failures.saturating_add(output.failures);
+                mic.playback_open_retries = mic
+                    .playback_open_retries
+                    .saturating_add(output.open_retries);
+                mic.last_playback_failure_unix_ms =
+                    mic.last_playback_failure_unix_ms.max(output.last_failure);
+                mic.last_playback_success_unix_ms =
+                    mic.last_playback_success_unix_ms.max(output.last_success);
+                mic.playback_degraded |= output.degraded;
+            }
+        }
+        snapshot.stale = !capture.ingress_sealed
+            && (snapshot.microphones.is_empty() || snapshot.microphones.iter().any(|m| m.stale));
+        Ok(snapshot)
     }
 
     /// Publish only while the capture's original ingress epoch remains open.
@@ -487,11 +581,21 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         mut chunks: impl Stream<Item = Result<PlayAudioChunk, Status>> + Unpin + Send,
         trace: &mut PlaybackTrace<'_>,
     ) -> Result<(), Status> {
-        let mut session = self
-            .output
-            .open(spec)
-            .await
-            .map_err(|error| trace.adapter_error("open", error))?;
+        // Only retry the open. Repeating write or drain could play the same words twice.
+        // The caller's stop branch can cancel the delay and the second open.
+        let mut session = match self.output.open(spec).await {
+            Err(AudioError::TransientAdapter(error)) => {
+                tracing::warn!(zone_id = %spec.zone_id, playback_id = %trace.id, %error,
+                    retry_ms = PLAYBACK_OPEN_RETRY.as_millis(), "retrying playback open before first sample");
+                tokio::time::sleep(PLAYBACK_OPEN_RETRY).await;
+                {
+                    let mut health = lock(trace.output)?;
+                    health.open_retries = health.open_retries.saturating_add(1);
+                }
+                self.output.open(spec).await
+            }
+            result => result,
+        }.map_err(|error| trace.adapter_error("open", error))?;
         trace.card = session.card().to_owned();
         tracing::info!(
             zone_id = %spec.zone_id, playback_id = %trace.id, card = %trace.card,
@@ -540,10 +644,13 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                 if trace.first_audio.is_none() {
                     return Err(Status::invalid_argument("playback stream has no samples"));
                 }
-                return session
+                session
                     .finish()
                     .await
-                    .map_err(|error| trace.adapter_error("drain", error));
+                    .map_err(|error| trace.adapter_error("drain", error))?;
+                // Record the result before releasing the zone to a subsequent stream.
+                lock(trace.output)?.record(true);
+                return Ok(());
             }
         }
         Err(Status::invalid_argument(
@@ -558,26 +665,48 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
 {
     async fn get_health(&self, _: Request<Empty>) -> Result<Response<HealthResponse>, Status> {
         let capture = *self.capture_status.borrow();
+        let snapshot = self.microphone_snapshot(&capture)?;
+        let stale = snapshot
+            .microphones
+            .iter()
+            .filter(|room| room.stale)
+            .count();
+        let playback_degraded = snapshot
+            .microphones
+            .iter()
+            .filter(|room| room.playback_degraded)
+            .count();
         let (state, detail) = if !capture.supported {
             (HealthState::Degraded, "capture control is unavailable")
         } else {
             match capture.phase() {
                 CapturePhase::Running => {
-                    let recovering = lock(&self.microphones)?.microphones.iter().any(|room| {
-                        room.recoveries > 0
-                            && matches!(
-                                room.state(),
-                                MicCaptureState::Waiting | MicCaptureState::Recovering
-                            )
+                    let starting = self.started.elapsed() < crate::runtime::FRAME_TIMEOUT;
+                    let unhealthy = snapshot.microphones.iter().any(|mic| {
+                        let awaiting_first = starting
+                            && mic.last_frame_unix_ms == 0
+                            && mic.frames_captured == 0
+                            && mic.recoveries == 0
+                            && mic.state() == MicCaptureState::Waiting;
+                        !awaiting_first && (mic.stale || mic.state() != MicCaptureState::Receiving)
                     });
-                    if recovering {
-                        (HealthState::Degraded, "room capture recovering")
+                    if unhealthy || (!starting && snapshot.microphones.is_empty()) {
+                        (HealthState::Degraded, "room capture stale or recovering")
+                    } else if playback_degraded > 0 {
+                        (HealthState::Degraded, "room playback unavailable")
                     } else {
                         (HealthState::Ok, "ready")
                     }
                 }
                 CapturePhase::Muted if capture.total_mute_confirmed => {
-                    (HealthState::Ok, "capture muted")
+                    if playback_degraded > 0 {
+                        (
+                            HealthState::Degraded,
+                            "capture muted, room playback unavailable",
+                        )
+                    } else {
+                        (HealthState::Ok, "capture muted")
+                    }
                 }
                 _ => (
                     HealthState::Degraded,
@@ -591,7 +720,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
             state: state as i32,
             uptime_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             detail: format!(
-                "{detail}; amp_mode={}; utterances_published={}; utterances_dropped={}; utterances_lagged={}; playbacks_failed={}; capture_xruns={}; ring_overruns={}; watchdog_reboots={}",
+                "{detail}; amp_mode={}; utterances_published={}; utterances_dropped={}; utterances_lagged={}; playbacks_failed={}; capture_xruns={}; ring_overruns={}; watchdog_reboots={}; stale_rooms={stale}; playback_degraded_rooms={playback_degraded}",
                 self.amp.mode(),
                 self.diagnostics.utterances_published.load(Relaxed),
                 self.diagnostics.utterances_dropped.load(Relaxed),
@@ -609,17 +738,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         _: Request<Empty>,
     ) -> Result<Response<MicrophonesSnapshot>, Status> {
         let capture = *self.capture_status.borrow();
-        let mut snapshot = lock(&self.microphones)?.clone();
-        if capture.ingress_sealed {
-            for microphone in &mut snapshot.microphones {
-                microphone.state = match capture.phase() {
-                    CapturePhase::Muted if capture.total_mute_confirmed => MicCaptureState::Muted,
-                    CapturePhase::Unspecified => MicCaptureState::Offline,
-                    _ => MicCaptureState::Waiting,
-                } as i32;
-            }
-        }
-        Ok(Response::new(snapshot))
+        Ok(Response::new(self.microphone_snapshot(&capture)?))
     }
 
     async fn get_zones(&self, _: Request<Empty>) -> Result<Response<ZonesSnapshot>, Status> {
@@ -781,10 +900,12 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         };
         let token = first.barge_in_token.clone();
         // Resolve the zone before attaching it to logs.
-        self.zone(&spec.zone_id)
+        let zone = self
+            .zone(&spec.zone_id)
             .inspect_err(|_| tracing::warn!(error = "unknown_zone", "playback rejected"))?;
         let mut trace = PlaybackTrace {
             diagnostics: &self.diagnostics,
+            output: &zone.output,
             spec: &spec,
             id: playback_log_id(&spec.playback_id, &token),
             card: "unopened".into(),
@@ -890,7 +1011,9 @@ fn audio_status(error: AudioError) -> Status {
     match error {
         AudioError::Rejected => Status::failed_precondition(error.to_string()),
         AudioError::Unavailable | AudioError::Io(_) => Status::unavailable(error.to_string()),
-        AudioError::Adapter(_) => Status::unavailable("audio adapter unavailable"),
+        AudioError::Adapter(_) | AudioError::TransientAdapter(_) => {
+            Status::unavailable("audio adapter unavailable")
+        }
     }
 }
 

@@ -44,12 +44,21 @@ message MicrophoneRoomStatus {
   uint64 frames_captured = 6;
   uint64 recoveries = 7;
   uint64 last_frame_unix_ms = 8;
+  // Evaluated at read time per room. A sealed capture is intentionally idle.
+  bool stale = 9;
+  optional uint64 frame_age_ms = 10;
+  uint64 playback_failures = 11;
+  uint64 last_playback_failure_unix_ms = 12;
+  uint64 last_playback_success_unix_ms = 13;
+  bool playback_degraded = 14;
+  uint64 playback_open_retries = 15;
 }
 
 message MicrophonesSnapshot {
   uint64 observed_at_unix_ms = 1;
   bool stale = 2;
   repeated MicrophoneRoomStatus microphones = 3;
+  uint64 stale_after_ms = 4;
 }
 
 message ZoneState {
