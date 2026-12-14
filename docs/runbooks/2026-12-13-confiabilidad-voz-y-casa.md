@@ -102,9 +102,11 @@ No reiniciar el concentrador compartido, que también conecta otros equipos.
   reintentar **una vez** tras 120 ms, antes de emitir muestras. Una escritura
   fallida o un cierre de audio fallido no se repiten.
 
-En `utterance endpoint`, los pedidos ordinarios y recuperados incluyen
-`quiet_start_ms` y `quiet_end_ms`. Son intervalos de 20 ms consecutivos
-con energía RMS por debajo de `level_threshold` en cada extremo del recorte.
+En `utterance endpoint`, los pedidos ordinarios y recuperados pueden incluir
+`quiet_start_ms` y `quiet_end_ms`. Se cuentan ventanas completas de 20 ms
+desde cada extremo del recorte, con energía RMS por debajo del umbral original
+`level_threshold`. Se omiten las medidas si faltan datos del detector, el
+umbral es inválido o la captura dura menos de 20 ms.
 Incluyen el inicio extra si lo hay. Si todo quedó por debajo del umbral,
 ambos pueden abarcar la captura completa. No sumarlos. Un inicio en cero
 indica energía en la primera ventana, pero no demuestra que falte una palabra.
@@ -114,9 +116,10 @@ Son métricas de diagnóstico. No modifican el recorte, el arbitraje ni el
 volumen y no se calculan para el canal ambiental o los seguimientos.
 
 En `NLU route resolved`, el campo opcional `state_check` explica el filtro de
-consultas sin nombre verificado. `insufficient_evidence` agrupa los controles
-de vigencia, confianza y temporizadores. `below_state_floor` indica una
-activación menor a 0,60. `shadow_present` indica una segunda transcripción.
+consultas sin nombre verificado. Se muestra el primer impedimento en orden.
+`shadow_present` indica una segunda transcripción. `insufficient_evidence`
+agrupa los controles de vigencia, confianza y temporizadores.
+`below_state_floor` indica una activación menor a 0,60.
 `outside_pattern` no cumple la forma exacta o la admisión de la ruta local.
 `eligible` aún puede descartarse si la sala está ocupada. Revisar también
 `admitted` y `reason`. Este campo no incluye texto, estado ni dispositivo.
@@ -174,7 +177,7 @@ conversación. No se aplica al rescate entre salas. Los umbrales generales
 de activación y de control siguen vigentes.
 
 Las siete formas originales llevan una sala al final, por ejemplo «del living» o
-«en la cocina».
+«en la cocina». También se reconoce la escritura separada «de el escritorio».
 
 - «Cómo está la luz», «cómo están las luces» y «qué brillo tiene la luz».
 - «Cómo está el aire», «en qué modo está el aire» y «a qué temperatura está el aire».
@@ -184,7 +187,9 @@ También puede contestar una pregunta de sí o no si la transcripción tiene
 los dos signos de interrogación, una única sala explícita y una estructura
 exacta. Por ejemplo, «¿Está prendida la luz del escritorio?» o «¿El aire
 del living está apagado?». Se admiten «prendida», «encendida» y «apagada»
-con la concordancia correspondiente a la luz, las luces o el aire. Sin
+para la luz, sus plurales para las luces y «prendido», «encendido» o «apagado»
+para el aire. El estado puede ir antes o después del dispositivo con su sala.
+Nexa dice el estado observado para evitar ambigüedad en el sí o el no. Sin
 verificación del nombre, una afirmación como «Está prendida la luz del
 escritorio» no recibe respuesta por esta vía. No se habilitan órdenes.
 
@@ -232,6 +237,9 @@ destino autorizado, sin leer en voz alta nombres libres de dispositivos. Si
 la habitación es ambigua o no hay una descripción segura, se conserva «Listo».
 Al indicar grados se distingue el ajuste del aire de la lectura ambiente.
 «Escena confirmada» requiere confirmación de todos sus efectos.
+Si un recibo figura como confirmado pero su entidad u operación difiere del
+pedido, está vacío de efectos o alguno no está confirmado, la voz responde
+«No pude confirmar la orden». Revisar el detalle antes de repetirla.
 
 Si se pierde la respuesta al envío, Casa consulta por identificador y realiza
 hasta tres consultas automáticas adicionales. Las consultas no repiten la

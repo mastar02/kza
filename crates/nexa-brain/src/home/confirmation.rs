@@ -28,14 +28,8 @@ impl Brain {
             };
             // Reuse the same default-device lookup as state questions. Never
             // speak a display name, a raw slug or an ambiguous room.
-            let mut matches = hints::LOCATIONS.iter().filter_map(|&(room, location)| {
-                (self.room_device(domain, room).as_deref() == Some(action.entity_id.as_str()))
-                    .then_some((room, location))
-            });
-            if let Some((room, location)) = matches.next()
-                && matches.next().is_none()
-            {
-                let configured = self.config.rooms.rooms.iter().find(|r| r.room_id == room);
+            if let Some((room, location)) = self.unique_destination(domain, &action.entity_id) {
+                let configured = self.configured_room(room);
                 let spoken = spoken_location(room, configured.map(|r| r.name.as_str()), location);
                 if let Some(reply) = describe(domain, spoken, &action.operation) {
                     return reply;
@@ -43,6 +37,19 @@ impl Brain {
             }
         }
         action_reply(result)
+    }
+
+    fn unique_destination(
+        &self,
+        domain: Domain,
+        entity: &str,
+    ) -> Option<(&'static str, &'static str)> {
+        let mut matches = hints::LOCATIONS
+            .iter()
+            .copied()
+            .filter(|&(room, _)| self.room_device(domain, room).as_deref() == Some(entity));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 }
 
@@ -139,6 +146,99 @@ fn describe(domain: Domain, location: &str, operation: &Operation) -> Option<Str
 mod tests {
     use super::*;
     use nexa_proto::v1::HomeEffectReceipt;
+
+    #[tokio::test]
+    async fn spoken_receipts_use_one_matching_destination_and_all_effects()
+    -> Result<(), crate::BrainError> {
+        use crate::{
+            Dependencies,
+            clients::{UdsAudio, UdsMl, channel},
+        };
+        use nexa_config::{LoadedBundle, NexaConfig, RoomsConfig};
+        use nexa_household::SystemClock;
+        use nexa_proto::v1::{
+            audio_service_client::AudioServiceClient, ml_service_client::MlServiceClient,
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let mut core =
+            NexaConfig::from_toml_str(include_str!("../../../../config/nexa/nexa.toml"))?;
+        core.paths.data_dir = dir.path().join("data");
+        core.paths.runtime_dir = dir.path().join("run");
+        core.paths.secrets_dir = dir.path().join("secrets");
+        let mut rooms = RoomsConfig::load_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/nexa/rooms.example.toml"
+        ))?;
+        for room in &mut rooms.rooms {
+            match room.room_id.as_str() {
+                "cocina" | "living" => room.default_light = Some("light.shared".into()),
+                "hall" => {
+                    room.name = "Escalera".into();
+                    room.default_light = Some("light.stairs".into());
+                }
+                "escritorio" => room.default_climate = Some("climate.office".into()),
+                _ => {}
+            }
+        }
+        let channel = channel(&dir.path().join("unused.sock"));
+        let brain = Brain::open(
+            LoadedBundle {
+                core,
+                rooms,
+                ha_controls: Default::default(),
+            },
+            Dependencies {
+                audio: Arc::new(UdsAudio(AudioServiceClient::new(channel.clone()))),
+                ml: Arc::new(UdsMl(MlServiceClient::new(channel))),
+                memory: None,
+                home: None,
+                clock: Arc::new(SystemClock::default()),
+            },
+        )
+        .await?;
+        for (entity, operation, expected) in [
+            ("light.shared", Operation::TurnOn, "Listo."),
+            (
+                "light.stairs",
+                Operation::TurnOff,
+                "Luz apagada en la escalera.",
+            ),
+            (
+                "climate.office",
+                Operation::TurnOff,
+                "El aire del escritorio está apagado.",
+            ),
+            ("scene.cine", Operation::ActivateScene, "Escena confirmada."),
+        ] {
+            let action = EffectIntent {
+                entity_id: entity.into(),
+                operation,
+            };
+            let mut receipt = HomeActionReceipt {
+                entity_id: action.entity_id.clone(),
+                operation: action.operation.name().into(),
+                status: "confirmed".into(),
+                effects: vec![HomeEffectReceipt {
+                    status: "confirmed".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                brain.voice_action_reply(&action, &Ok(receipt.clone())),
+                expected
+            );
+            receipt.entity_id = "light.other".into();
+            assert_eq!(
+                brain.voice_action_reply(&action, &Ok(receipt)),
+                "No pude confirmar la orden."
+            );
+        }
+        brain.shutdown();
+        Ok(())
+    }
 
     #[test]
     fn only_the_configured_stairway_alias_changes_the_spoken_location() {

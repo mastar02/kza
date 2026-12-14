@@ -438,13 +438,18 @@ impl Brain {
         })
     }
 
+    fn configured_room(&self, room: &str) -> Option<&nexa_config::RoomDefinition> {
+        self.config
+            .rooms
+            .rooms
+            .iter()
+            .find(|candidate| candidate.room_id == room || words(&candidate.name) == words(room))
+    }
+
     /// Queries and actions must resolve the same room default, even without a microphone there.
     fn room_device(&self, domain: grammar::Domain, room: &str) -> Option<String> {
         use grammar::Domain;
-        let configured =
-            self.config.rooms.rooms.iter().find(|candidate| {
-                candidate.room_id == room || words(&candidate.name) == words(room)
-            });
+        let configured = self.configured_room(room);
         let slug = words(room).replace(' ', "_");
         let (explicit, preferred, fallback) = match domain {
             Domain::Light => (

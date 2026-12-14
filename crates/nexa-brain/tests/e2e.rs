@@ -1838,10 +1838,13 @@ async fn a_confirmed_light_names_the_destination_even_when_another_room_heard_it
             .insert("light.escritorio".into(), vec!["turn_off".into()]);
     })
     .await?;
-    h.utterance(
+    h.capture_from(
+        "living",
         "explicit-office",
         "Nexa, apagá la luz del escritorio",
         Kind::Command,
+        0.83,
+        "",
     )
     .await?;
     assert_eq!(

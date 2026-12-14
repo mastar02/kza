@@ -832,7 +832,8 @@ impl Recording {
         }
     }
 
-    /// Count complete 20 ms windows below the original detection level.
+    /// Count complete 20 ms windows from each end, ignoring any partial
+    /// window at the opposite end. Use level_threshold before adaptation.
     /// These are signal diagnostics only. Quiet and speech are not opposites.
     fn command_levels(&self) -> Option<(u64, u64, u64)> {
         if !matches!(
@@ -1488,6 +1489,28 @@ mod onset_tests {
         assert_eq!(r.command_levels(), Some((0, 0, 0)));
         r.samples.fill(0.0);
         assert_eq!(r.command_levels(), Some((320, 320, 0)));
+    }
+
+    #[test]
+    fn command_diagnostics_require_valid_threshold_and_whole_windows() {
+        const WINDOW: usize = SAMPLE_RATE as usize / 50;
+        let mut r = Recording::new(UtteranceKind::Command, 0.82);
+        r.samples = vec![0.0; 2 * WINDOW + 1];
+        r.samples[WINDOW] = 0.99;
+        for level_threshold in [f32::NAN, f32::INFINITY, 0.0, -0.1] {
+            r.endpoint = Some(EndpointTelemetry {
+                level_threshold,
+                ..Default::default()
+            });
+            assert_eq!(r.command_levels(), None);
+        }
+        r.endpoint = Some(EndpointTelemetry {
+            level_threshold: 0.01,
+            ..Default::default()
+        });
+        assert_eq!(r.command_levels(), Some((20, 20, 1)));
+        r.samples.truncate(WINDOW - 1);
+        assert_eq!(r.command_levels(), None);
     }
 
     #[test]

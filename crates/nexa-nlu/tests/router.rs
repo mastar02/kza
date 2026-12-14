@@ -1214,6 +1214,7 @@ fn acoustic_only_questions_are_an_exact_read_only_subset() {
     for text in [
         "¿Cómo está la luz del escritorio?",
         "Como esta la luz de la oficina",
+        "Cómo está la luz de el escritorio",
         "Cómo están las luces de la cocina",
         "Qué brillo tiene la luz de la cocina",
         "¿Qué brillo tiene la luz de cocina?",
