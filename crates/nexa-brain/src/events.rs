@@ -10,6 +10,7 @@ use tokio::sync::broadcast;
 
 const CAPACITY: usize = 128;
 pub(crate) const ACOUSTIC_STATE_QUERY: &str = "acoustic_state_query";
+pub(crate) const ASK_EXPLICIT_ROOM: &str = "ask_explicit_room";
 pub(crate) const WEAK_NAMED_FRAGMENT: &str = "weak_named_fragment";
 
 #[derive(Debug, Clone)]
@@ -136,7 +137,7 @@ impl Events {
                 LiveEventKind::Turn
                     if matches!(
                         payload["reason"].as_str(),
-                        Some(ACOUSTIC_STATE_QUERY | WEAK_NAMED_FRAGMENT)
+                        Some(ACOUSTIC_STATE_QUERY | WEAK_NAMED_FRAGMENT | ASK_EXPLICIT_ROOM)
                     ) =>
                 {
                     history.counts.admitted = history.counts.admitted.saturating_add(1);

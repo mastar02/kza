@@ -82,7 +82,7 @@
       <div class="metrics">
         <div><strong>{count(info?.retained)} / {count(info?.capacity)}</strong><span>Pedidos guardados</span></div>
         <div><strong>{count(info?.compared)}</strong><span>Comparados dos veces</span></div>
-        <div><strong>{count(info?.preferred_padding_ms)} ms</strong><span>Margen preferido</span></div>
+        <div><strong>{count(info?.preferred_padding_ms)} ms</strong><span>{typeof info?.compared === 'number' && info.compared >= 4 ? 'Margen de segunda lectura' : 'Margen inicial'}</span></div>
       </div>
       <p class="muted">
         Coincidencias con la lectura original · {count(info?.matches_160)} con 160 ms y {count(info?.matches_320)} con 320 ms.

@@ -1,0 +1,168 @@
+//! Constrained local reread. The only possible positive result is a state
+//! query about the same device and room named on both passes.
+
+use std::time::Duration;
+
+use nexa_nlu::{
+    grammar::{HomeStateQuery, canonical_room},
+    normalize::words,
+    router_engine::{Route, RoutedTurn},
+};
+use nexa_proto::v1::{AudioUtterance, TranscribeResponse};
+
+use crate::Brain;
+
+pub(super) fn missing_room(turn: &RoutedTurn) -> bool {
+    if !matches!(turn.route, Route::Rejected)
+        || turn.decision.reason.as_deref() != Some("ambiguous_wake")
+        || !turn.decision.normalized_text.starts_with("next up, ")
+    {
+        return false;
+    }
+    let text = words(&turn.decision.normalized_text);
+    matches!(
+        text.split_whitespace().collect::<Vec<_>>().as_slice(),
+        [
+            "next",
+            "up",
+            "prende" | "encende" | "enciende" | "apaga",
+            "la",
+            "luz"
+        ] | ["next", "up", "como", "esta", "la", "luz"]
+            | ["next", "up", "como", "esta", "el", "aire"]
+    )
+}
+
+/// Never turn a near-match into an imperative. A local prompt is safer than
+/// sending a low-confidence light fragment to the conversational model.
+pub(super) fn unclear_light(turn: &RoutedTurn, stt: &TranscribeResponse) -> bool {
+    if !matches!(turn.route, Route::SlowLlm)
+        || !stt.avg_logprob.is_finite()
+        || stt.avg_logprob >= -0.70
+        || stt.text.contains(['¿', '?'])
+    {
+        return false;
+    }
+    let text = words(&stt.text);
+    match text.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["nexa", lost, "luz"] | ["nexa", lost, "la", "luz"] => !matches!(
+            *lost,
+            "no" | "sin"
+                | "mas"
+                | "menos"
+                | "que"
+                | "como"
+                | "hay"
+                | "tengo"
+                | "falta"
+                | "quiero"
+                | "necesito"
+                | "poca"
+                | "mucha"
+        ),
+        ["nexa", "aprendele" | "prendele" | "apaguele", "a", _] => true,
+        _ => false,
+    }
+}
+
+fn subject(text: &str, strict: bool) -> Option<HomeStateQuery> {
+    let normalized = words(text);
+    let tokens = normalized.split_whitespace().collect::<Vec<_>>();
+    let ["nexa", "como", verb, article, device, rest @ ..] = tokens.as_slice() else {
+        return None;
+    };
+    let target = match rest {
+        ["del" | "de", room] | ["de", "la", room] | ["en", "el" | "la", room] => {
+            canonical_room(room)?
+        }
+        _ => return None,
+    };
+    if !(*verb == "esta" || (!strict && matches!(*verb, "ta" | "esa" | "estar" | "va" | "anda"))) {
+        return None;
+    }
+    match (*article, *device) {
+        ("la", "luz") => Some(HomeStateQuery::Light(target.into())),
+        ("la", "lus") if !strict => Some(HomeStateQuery::Light(target.into())),
+        ("el", "aire") => Some(HomeStateQuery::Climate(target.into())),
+        _ => None,
+    }
+}
+
+impl Brain {
+    pub(super) async fn reread_state(
+        &self,
+        utterance: &AudioUtterance,
+        first: &TranscribeResponse,
+        routed: &RoutedTurn,
+    ) -> Option<HomeStateQuery> {
+        if utterance.wake_score < 0.60
+            || !matches!(routed.route, Route::SlowLlm)
+            || self
+                .router
+                .home_state_query(routed, &utterance.room_id)
+                .is_some_and(|q| q != HomeStateQuery::Clarify)
+        {
+            return None;
+        }
+        let target = subject(&first.text, false)?;
+        let (input, closed, padding) =
+            self.review
+                .reread(utterance, &self.config.core.nlu.language, self.now())?;
+        let result = tokio::select! {
+            biased;
+            _=closed.cancelled()=>return Some(HomeStateQuery::Clarify),
+            result=tokio::time::timeout(Duration::from_millis(650),self.ml.transcribe(input))=>result,
+        };
+        // After a second read, disagreement, pause or timeout can only
+        // request clarification. Never fall through to a generative route.
+        let Ok(Ok(second)) = result else {
+            return Some(HomeStateQuery::Clarify);
+        };
+        let now = self.now();
+        let accepted = !closed.is_cancelled()
+            && second.text.len() <= 512
+            && super::dispatch::recovery_evidence(utterance, &second, now)
+            && subject(&second.text, true).as_ref() == Some(&target);
+        tracing::info!(room_id=%utterance.room_id,padding_ms=padding,accepted,"local state reread");
+        Some(if accepted {
+            target
+        } else {
+            HomeStateQuery::Clarify
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_an_explicit_matching_status_pair_is_available_after_a_reread() {
+        let target = Some(HomeStateQuery::Light("escritorio".into()));
+        for s in [
+            "Nexa, ¿cómo ta la luz del escritorio?",
+            "Nexa, como esta la lus del escritorio",
+        ] {
+            assert_eq!(subject(s, false), target);
+            assert_eq!(subject(s, true), None);
+        }
+        assert_eq!(
+            subject("Nexa, ¿cómo está la luz del escritorio?", true),
+            target
+        );
+        for s in [
+            "¿Cómo está la luz del escritorio?",
+            "Nexa, cómo está la luz",
+            "Nexa apagá la luz del escritorio",
+            "Nexa, no apagues la luz del escritorio",
+            "Nexa cómo está el aire de la cocina y apagalo",
+            "Nexa, ¿cómo está la luz de la cocina?",
+            "Nexa, ¿cómo está el aire del escritorio?",
+            "Nexa, ¿cómo está la luz del escritorio o del living?",
+            "Nexa, ¿cómo está la luz del depósito?",
+        ] {
+            for strict in [true, false] {
+                assert_ne!(subject(s, strict), target);
+            }
+        }
+    }
+}

@@ -27,9 +27,11 @@ struct Clip {
     expires_unix_ms: u64,
     sealed: Vec<u8>,
     trials: [Option<Result<bool, ()>>; 2],
+    retried: [bool; 2],
 }
 
 pub(super) struct Vault {
+    pub closed: nexa_llm::CancellationToken,
     secret: Zeroizing<[u8; 32]>,
     seq: u64,
     pub since_ms: u64,
@@ -57,11 +59,18 @@ fn nonce(id: u64) -> Nonce {
     Nonce::assume_unique_for_key(value)
 }
 
+impl Drop for Vault {
+    fn drop(&mut self) {
+        self.closed.cancel();
+    }
+}
+
 impl Vault {
     pub fn new(since_ms: u64) -> Option<Self> {
         let mut secret = Zeroizing::new([0; 32]);
         SystemRandom::new().fill(&mut *secret).ok()?;
         Some(Self {
+            closed: nexa_llm::CancellationToken::new(),
             secret,
             seq: 0,
             since_ms,
@@ -125,6 +134,7 @@ impl Vault {
             expires_unix_ms: unix_ms.saturating_add(LIFETIME.as_millis() as u64),
             sealed: std::mem::take(&mut *sealed),
             trials: [None; 2],
+            retried: [false; 2],
         });
         Some(())
     }
@@ -156,6 +166,18 @@ impl Vault {
             expected,
             input: super::request(bytes, language),
         })
+    }
+
+    /// A live turn takes priority. Give its interrupted background comparison
+    /// one later chance. Invalid data and server errors are never retried.
+    pub fn interrupted(&mut self, id: u64, profile: usize) {
+        if let Some(clip) = self.clips.iter_mut().find(|clip| clip.id == id)
+            && !clip.retried[profile]
+            && matches!(clip.trials[profile], Some(Err(())))
+        {
+            clip.trials[profile] = None;
+            clip.retried[profile] = true;
+        }
     }
 
     pub fn score(&mut self, id: u64, profile: usize, matched: bool) {
@@ -225,6 +247,20 @@ mod tests {
         assert_eq!(v.clips.len(), LIMIT - 1);
         v.purge(50_000 + 24 * 3600 * 1000);
         assert!(v.clips.is_empty());
+    }
+
+    #[test]
+    fn interruption_only_requeues_one_trial_once() {
+        let mut v = Vault::new(0).unwrap();
+        v.save("a", &[2; 16], "example", 1000).unwrap();
+        for i in [0, 0, 1, 1] {
+            let job = v.next("es").unwrap();
+            assert_eq!(job.profile, i);
+            assert_eq!(job.input.initial_prompt, crate::COMMAND_STT_INITIAL_PROMPT);
+            assert_eq!(job.input.hotwords, crate::COMMAND_STT_HOTWORDS);
+            v.interrupted(job.id, i);
+        }
+        assert!(v.next("es").is_none());
     }
 
     #[test]

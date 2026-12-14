@@ -32,7 +32,11 @@ const RECOVERY_COMPRESSION: std::ops::RangeInclusive<f32> = 0.1..=2.0;
 // Local state questions are independent of the one-use light continuation.
 const LOCAL_STATE_WAKE_FLOOR: f32 = 0.60;
 
-fn recovery_evidence(utterance: &AudioUtterance, stt: &TranscribeResponse, now_ms: u64) -> bool {
+pub(super) fn recovery_evidence(
+    utterance: &AudioUtterance,
+    stt: &TranscribeResponse,
+    now_ms: u64,
+) -> bool {
     utterance.captured_at_unix_ms != 0
         && now_ms
             .checked_sub(utterance.captured_at_unix_ms)
@@ -319,13 +323,47 @@ impl Brain {
             routed.decision.reason = Some("confirmed_light_followup".into());
             state_check = None;
         }
-        let fragment =
-            !recovered && admitted && !corroborated && weak_named_fragment(&routed.route, &stt);
+        let independent = utterance.kind() == UtteranceKind::Command
+            && wake
+            && admitted
+            && !unverified_wake
+            && !private_query
+            && !light_attempt
+            && !ring_open
+            && shadow.is_empty()
+            && valid_confidence
+            && routed.acceptance.accept
+            && !routed.acceptance.ring_stop
+            && !routed.requires_veto
+            && !routed.acceptance.refusal_only;
+        let missing_room = independent
+            && trusted
+            && utterance.wake_score >= 0.50
+            && super::reread::missing_room(&routed);
+        if missing_room {
+            routed.route = Route::RoomRequired;
+            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+            routed.decision.reason = Some(crate::events::ASK_EXPLICIT_ROOM.into());
+        } else if independent
+            && trusted
+            && addressed
+            && let Some(query) = self.reread_state(utterance, &stt, &routed).await
+        {
+            routed.route = Route::HomeState(query);
+            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+            routed.decision.reason = Some(crate::events::ACOUSTIC_STATE_QUERY.into());
+            private_query = true;
+        }
+        let fragment = !recovered
+            && admitted
+            && !corroborated
+            && (weak_named_fragment(&routed.route, &stt)
+                || (independent && addressed && super::reread::unclear_light(&routed, &stt)));
         let repeat = fragment && shadow_veto_ok && !ring_open;
         if repeat {
             routed.decision.reason = Some(crate::events::WEAK_NAMED_FRAGMENT.into());
         }
-        let private_turn = private_query || light_followup || repeat;
+        let private_turn = private_query || light_followup || repeat || missing_room;
         let restricted = recovered || private_turn;
         let path = routed.decision.path.as_str_name();
         let followup_drop_reason = should_drop_unverified_followup(
@@ -339,7 +377,7 @@ impl Brain {
             should_drop_low_confidence_llm(&routed.route, stt.avg_logprob, &stt.text);
         // Never carry window permissions across a lost subscription. An
         // independently authorized command or a ringing timer keeps its path.
-        let stale_context = (follow_up || light_followup || recovered)
+        let stale_context = (follow_up || private_turn || recovered)
             && !routed.acceptance.ring_stop
             && self.active.followups.generation() != generation;
         let silent_drop_reason = if stale_context {
@@ -513,6 +551,9 @@ impl Brain {
                 text
             }
             Route::HomeState(query) => self.home_state_reply(query),
+            Route::RoomRequired if prepared.private_turn => {
+                "Repetí mi nombre y el pedido con la habitación.".into()
+            }
             Route::RoomRequired => {
                 "Repetí el pedido diciendo Nexa y el nombre de la habitación.".into()
             }

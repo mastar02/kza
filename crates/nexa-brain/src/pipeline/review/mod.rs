@@ -270,15 +270,43 @@ impl Review {
         self.change.notify_one();
     }
 
+    fn in_scope(&self, u: &AudioUtterance, now: u64) -> bool {
+        u.kind() == UtteranceKind::Command
+            && u.sample_rate == 16_000
+            && !u.pcm_f32le.is_empty()
+            && u.pcm_f32le.len() <= MAX_PCM_BYTES
+            && u.pcm_f32le.len().is_multiple_of(4)
+            && self.scope.contains(&u.room_id)
+            && matches!(now.checked_sub(u.captured_at_unix_ms), Some(0..10_000))
+    }
+
+    /// A live, unresolved status question is processed transiently. It is
+    /// never added to the comparison window or treated as training truth.
+    pub(super) fn reread(
+        &self,
+        u: &AudioUtterance,
+        language: &str,
+        now: u64,
+    ) -> Option<(TranscribeRequest, nexa_llm::CancellationToken, u32)> {
+        if !self.in_scope(u, now) {
+            return None;
+        }
+        let mut state = self.lock();
+        let window = state.window.as_mut()?;
+        if u.captured_at_unix_ms < window.since_ms.saturating_add(1600) {
+            return None;
+        }
+        window.purge(now);
+        let mut status = CommandReviewStatus::default();
+        window.summarize(&mut status);
+        let padding = status.preferred_padding_ms;
+        let mut bytes = vec![0; padding as usize * 64];
+        bytes.extend_from_slice(&u.pcm_f32le);
+        Some((request(bytes, language), window.closed.clone(), padding))
+    }
+
     pub(super) fn retain(&self, u: &AudioUtterance, text: &str, now: u64) {
-        if u.kind() != UtteranceKind::Command
-            || u.sample_rate != 16_000
-            || u.pcm_f32le.is_empty()
-            || u.pcm_f32le.len() > MAX_PCM_BYTES
-            || !u.pcm_f32le.len().is_multiple_of(4)
-            || !self.scope.contains(&u.room_id)
-            || !matches!(now.checked_sub(u.captured_at_unix_ms), Some(0..10_000))
-        {
+        if !self.in_scope(u, now) {
             return;
         }
         let mut state = self.lock();
@@ -307,7 +335,8 @@ fn request(pcm_f32le: Vec<u8>, language: &str) -> TranscribeRequest {
         language: language.to_owned(),
         mode: SttMode::Command.into(),
         beam_size: crate::COMMAND_STT_BEAM_SIZE,
-        ..Default::default()
+        initial_prompt: crate::COMMAND_STT_INITIAL_PROMPT.to_owned(),
+        hotwords: crate::COMMAND_STT_HOTWORDS.to_owned(),
     }
 }
 
@@ -388,7 +417,13 @@ impl Brain {
             let result = tokio::select! {
                 biased;
                 _ = self.shutdown.cancelled()=>break,
-                _ = changed => continue,
+                _ = changed => {
+                    let mut state=self.review.lock();
+                    if state.generation==generation && let Some(w)=state.window.as_mut() {
+                        w.interrupted(id,profile);
+                    }
+                    continue;
+                }
                 result = tokio::time::timeout(ACTIVE_RPC,self.ml.transcribe(input))=>result,
             };
             if let Ok(Ok(response)) = result

@@ -345,6 +345,22 @@ configuración ambiental.
   borrar recortes. Las comparaciones no pueden actuar en la casa ni
   volver a hablar. No ajustan modelos, palabras de activación o permisos.
 
+El margen se usa en un único segundo intento de lectura local durante
+un pedido nuevo. Requiere revisión activa, «Nexa» al comienzo, activación
+de al menos 0,60, transcripción clara y una pregunta de estado que la
+gramática no haya resuelto, con una variante breve de «cómo está», luz
+o aire y sala explícita. Solo se puede consultar el estado si el segundo
+texto identifica con claridad el mismo dispositivo en la misma sala.
+Si no coincide, se pausa o tarda más de 650 ms, pedir aclaración.
+Este intento transitorio no se conserva para medir coincidencias.
+
+Si una activación ambigua reconocida como «Next up,» precede a un pedido
+breve de luz o una consulta de luz o aire sin sala, con voz clara y
+activación de al menos 0,50, pedir que se repita con la habitación.
+Algunos fragmentos de luz con nombre pero con verbo dudoso y puntuación
+inferior a −0,70 también piden repetir. Ninguna de estas dos ramas cambia
+dispositivos ni depende del permiso de conservación.
+
 Se eligió retención volátil para acotar la exposición. Se descartaron
 grabar ambiente, guardar órdenes en disco y entrenar con transcripciones
 sin verificar. Ver pruebas de `pipeline::review`, `command_review` y

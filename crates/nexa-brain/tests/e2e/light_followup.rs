@@ -798,3 +798,122 @@ async fn command_review_compares_only_on_device_never_reissues_a_home_order_and_
     );
     h.stop().await
 }
+
+#[tokio::test]
+async fn command_review_only_rereads_status_for_the_same_target_and_never_repeats_an_action()
+-> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let actor = Some(actor(Role::Operator, &[P::AdminManage]));
+    let read = v1::ActorRequest {
+        actor: actor.clone(),
+    };
+    let initial = h
+        .client
+        .get_command_review(read.clone())
+        .await?
+        .into_inner();
+    h.client
+        .set_command_review(v1::SetCommandReviewRequest {
+            actor,
+            enabled: Some(true),
+            expected_revision: initial.revision,
+            consent_confirmed: true,
+        })
+        .await?;
+    h.clock.advance(3);
+    // Synchronize the simulated state before asking a status question.
+    prime(&mut h, &mut events, "seed-status").await?;
+    assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    for (id, reply) in [
+        ("__unclear_status__", "La luz está apagada."),
+        (
+            "__wrong_room__",
+            "¿Qué dispositivo y qué habitación querés consultar?",
+        ),
+        (
+            "__another_order__",
+            "¿Qué dispositivo y qué habitación querés consultar?",
+        ),
+    ] {
+        h.clock.advance(1);
+        h.capture_from("escritorio", id, id, Kind::Command, 0.83, "")
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["reason"], "acoustic_state_query", "{id}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        completed(&mut h, &mut events, id, reply).await?;
+        for _ in 0..2 {
+            assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+        }
+    }
+    assert_eq!(
+        h.client
+            .get_command_review(read)
+            .await?
+            .into_inner()
+            .retained,
+        1
+    );
+    assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await
+}
+
+#[tokio::test]
+async fn ambiguous_local_lights_prompt_once_without_llm_history_or_home_calls() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for (id, phrase, reason, reply) in [
+        (
+            "missing-place",
+            "Next up, prendé la luz.",
+            "ask_explicit_room",
+            "Repetí mi nombre y el pedido con la habitación.",
+        ),
+        (
+            "missing-status",
+            "Next up, ¿cómo está la luz?",
+            "ask_explicit_room",
+            "Repetí mi nombre y el pedido con la habitación.",
+        ),
+        (
+            "faint-verb",
+            "__unclear_light__",
+            "weak_named_fragment",
+            "No entendí bien. Repetí mi nombre y el pedido.",
+        ),
+        (
+            "faint-direction",
+            "__unclear_direction__",
+            "weak_named_fragment",
+            "No entendí bien. Repetí mi nombre y el pedido.",
+        ),
+    ] {
+        h.clock.advance(1);
+        h.capture_from("escritorio", id, phrase, Kind::Command, 0.63, "")
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["reason"], reason, "{id}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        completed(&mut h, &mut events, id, reply).await?;
+    }
+    let rows = h
+        .client
+        .list_conversations(v1::ListConversationsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::ConversationsRead, P::DiagnosticsRead],
+            )),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        serde_json::from_str::<Value>(&rows.payload_json)?,
+        json!([])
+    );
+    assert!(posts(&ha).await.is_empty());
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await
+}
