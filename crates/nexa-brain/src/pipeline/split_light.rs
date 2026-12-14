@@ -1,5 +1,6 @@
 //! A split name is never a global wake alias. Local control and retention
-//! require different, disjoint evidence. Neither grants a continuation.
+//! require different, disjoint evidence. A local recovery never opens a
+//! continuation. Explicit alias review grants no extra follow-up rights.
 use nexa_nlu::{
     grammar::{self, CommandGrammar, Domain, GrammarMatch, HomeCommand, Operation},
     normalize::fold,

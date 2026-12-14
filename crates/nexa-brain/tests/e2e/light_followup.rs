@@ -13,6 +13,14 @@ async fn setup() -> Result<(Harness, MockServer, Events)> {
 }
 
 async fn setup_with(reflect: bool, allow_on: bool) -> Result<(Harness, MockServer, Events)> {
+    setup_with_delay(reflect, allow_on, Duration::ZERO).await
+}
+
+async fn setup_with_delay(
+    reflect: bool,
+    allow_on: bool,
+    delay: Duration,
+) -> Result<(Harness, MockServer, Events)> {
     let ha = MockServer::start().await;
     let on = Arc::new(AtomicBool::new(!reflect));
     for (url, list) in [
@@ -45,7 +53,9 @@ async fn setup_with(reflect: bool, allow_on: bool) -> Result<(Harness, MockServe
                 if reflect {
                     on.store(next, Ordering::SeqCst);
                 }
-                ResponseTemplate::new(200).set_body_json(json!([]))
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([]))
+                    .set_delay(delay)
             })
             .mount(&ha)
             .await;
@@ -992,6 +1002,25 @@ async fn split_name_local_switch_requires_an_uncontested_direct_wake_and_never_o
         .await?;
         assert_eq!(next["admitted"], false);
     }
+    h.capture_from(
+        "escritorio",
+        "native-chain",
+        "Apagá la luz",
+        Kind::FollowUp,
+        0.0,
+        "",
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let view = h.client.get_health(v1::Empty {}).await?.into_inner();
+            if view.detail.contains("expired_followups=1") {
+                return Ok::<(), tonic::Status>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
     assert_eq!(
         h.client
             .get_command_review(read)
@@ -1017,6 +1046,8 @@ async fn split_name_local_switch_requires_an_uncontested_direct_wake_and_never_o
 async fn split_name_is_not_general_permission_to_use_the_microphone_room() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     for (id, request, score, shadow) in [
+        ("competition", "Next up, prendé la luz.", 0.91, ""),
+        ("competing-plural", "Next up, apagá las luces.", 0.95, ""),
         ("weak-wake", "Next up, prendé la luz.", 0.599, ""),
         ("weak-speech", "__split_weak__", 0.89, ""),
         ("statement", "Next up, ¿prendé la luz?", 0.90, ""),
@@ -1028,11 +1059,15 @@ async fn split_name_is_not_general_permission_to_use_the_microphone_room() -> Re
         ("other-domain", "Next up, apagá el aire.", 0.96, ""),
     ] {
         let mut clip = solo(id, score);
+        clip.uncontested_wake = !id.starts_with("compet");
         clip.parakeet_shadow_text = shadow.into();
         h.clock.advance(1);
         h.capture_clip(request, clip).await?;
         let turn: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        if id.starts_with("compet") {
+            assert_eq!(turn["reason"], "ask_explicit_room");
+        }
         if turn["reason"] == "ask_explicit_room" {
             completed(
                 &mut h,
@@ -1145,5 +1180,95 @@ async fn split_name_review_requires_the_light_and_its_room_and_an_observed_effec
         h.stop().await?;
         assert_eq!(posts(&ha).await.len(), if reflect { 3 } else { 1 });
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_name_review_checks_the_target_and_the_current_consent_after_confirmation() -> Result
+{
+    let (mut h, ha, mut events) = setup_with_delay(true, true, Duration::from_millis(520)).await?;
+    let read = enable_comparison(&mut h).await?;
+    h.capture_from(
+        "living",
+        "other-mic",
+        "Next up, prendé la luz del escritorio.",
+        Kind::Command,
+        0.79,
+        "",
+    )
+    .await?;
+    completed(
+        &mut h,
+        &mut events,
+        "other-mic",
+        "Luz encendida en el escritorio.",
+    )
+    .await?;
+    assert_eq!(
+        h.client
+            .get_command_review(read.clone())
+            .await?
+            .into_inner()
+            .retained,
+        1
+    );
+    h.clock.advance(1);
+    h.capture_from(
+        "escritorio",
+        "pause-mid-action",
+        "Next up, apagá la luz del escritorio.",
+        Kind::Command,
+        0.84,
+        "",
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while posts(&ha).await.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        h.client
+            .get_command_review(read.clone())
+            .await?
+            .into_inner()
+            .retained,
+        1
+    );
+    let paused = h
+        .client
+        .set_command_review(v1::SetCommandReviewRequest {
+            actor: read.actor.clone(),
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert_eq!(paused.retained, 0);
+    enable_comparison(&mut h).await?;
+    completed(
+        &mut h,
+        &mut events,
+        "pause-mid-action",
+        "Luz apagada en el escritorio.",
+    )
+    .await?;
+    assert_eq!(
+        h.client
+            .get_command_review(read)
+            .await?
+            .into_inner()
+            .retained,
+        0
+    );
+    h.stop().await?;
+    assert_eq!(
+        posts(&ha).await,
+        [
+            "/api/services/light/turn_on",
+            "/api/services/light/turn_off"
+        ]
+    );
     Ok(())
 }
