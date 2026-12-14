@@ -1,7 +1,7 @@
 use nexa_proto::v1::AmbientControlStatus;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::{Error, Result, Store, now_ms};
+use super::{Error, Result, Store, ensure_conversation_live, now_ms};
 
 impl Store {
     pub fn ambient_control(&self) -> Result<AmbientControlStatus> {
@@ -66,6 +66,29 @@ impl Store {
         }
         Ok(erased)
     }
+}
+
+/// Recheck the source in the same write transaction as the derived record.
+/// A pause can start and end while the producer is still processing a window.
+pub(crate) fn ensure_derivative_source(tx: &Transaction<'_>, conversation: &str) -> Result<()> {
+    // Erasure also removes capture provenance. Check it before allowing a
+    // conversation without an ambient source through the normal producer path.
+    ensure_conversation_live(tx, conversation)?;
+    let started_at: Option<u64> = tx
+        .query_row(
+            "SELECT started_at_unix_ms FROM ambient.capture_conversations WHERE conversation_id=?1",
+            [conversation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(started_at) = started_at
+        && !nexa_proto::ambient_observation_allowed(&ambient_control(tx)?, started_at)
+    {
+        return Err(Error::Precondition(
+            "ambient source paused or predates resume",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn ambient_control(conn: &Connection) -> Result<AmbientControlStatus> {

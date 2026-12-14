@@ -269,3 +269,115 @@ fn voice_observation_retries_after_only_provenance_is_committed() {
     store.erase_conversation("source").expect("erase capture");
     assert!(matches!(observe(&mut store), Err(Error::Precondition(_))));
 }
+
+#[test]
+fn ambient_fact_writes_recheck_pause_and_first_capture_without_blocking_other_sources() {
+    let mut store = Store::in_memory().expect("store");
+    insert_source(&mut store);
+    let mut embedding = vec![0.0; FACT_DIMENSIONS];
+    embedding[0] = 1.0;
+    let write = |store: &mut Store, conversation: &str, proposed| {
+        store.store_fact(conversation, "", "synthetic", "", &embedding, proposed)
+    };
+    let pause = store.set_ambient_pause(true, 0).expect("pause");
+    for proposed in [true, false] {
+        assert!(matches!(
+            write(&mut store, "source", proposed),
+            Err(Error::Precondition(_))
+        ));
+    }
+    let conn = store.read().expect("read");
+    for table in ["facts", "fact_sources", "fact_vec"] {
+        assert_eq!(count(conn, table), 1, "{table}");
+    }
+    write(&mut store, "non-ambient", true).expect("independent producer");
+    let resume = store
+        .set_ambient_pause(false, pause.revision)
+        .expect("resume");
+    let boundary = resume.updated_at_unix_ms + nexa_proto::AMBIENT_PREROLL_MS;
+    // Seed provenance directly to exercise the writer even if admission would
+    // have already rejected the segment at the inclusive pre-roll boundary.
+    let conn = store.read().expect("read");
+    conn.execute(
+        "INSERT INTO ambient.capture_conversations VALUES
+         ('edge', 'room', NULL, ?1), ('fresh', 'room', NULL, ?2)",
+        [boundary, boundary + 1],
+    )
+    .expect("seed start times");
+    for source in ["source", "edge"] {
+        assert!(matches!(
+            write(&mut store, source, true),
+            Err(Error::Precondition(_))
+        ));
+    }
+    write(&mut store, "fresh", true).expect("new ambient session");
+    let receipt = store.erase_conversation("fresh").expect("erase source");
+    assert_eq!(receipt.facts_deleted, 1);
+    assert!(matches!(
+        write(&mut store, "fresh", true),
+        Err(Error::Precondition(_))
+    ));
+}
+
+#[test]
+fn ambient_personality_writes_recheck_pause_and_keep_the_previous_summary_and_sources() {
+    let mut store = Store::in_memory().expect("store");
+    insert_source(&mut store);
+    let profile = store
+        .list_voice_profiles(false, "")
+        .expect("list")
+        .profiles
+        .pop()
+        .expect("profile");
+    let id = &profile.profile_id;
+    store
+        .link_profile(id, "synthetic", profile.profile_revision, 0)
+        .expect("link");
+    store.set_consent("synthetic", true).expect("consent");
+    let original = store
+        .upsert_voice_personality(id, r#"{"tone":"original"}"#, "source")
+        .expect("initial summary");
+    let write = |store: &mut Store, source: &str| {
+        store.upsert_voice_personality(id, r#"{"tone":"later"}"#, source)
+    };
+    let pause = store.set_ambient_pause(true, 0).expect("pause");
+    assert!(matches!(
+        write(&mut store, "source"),
+        Err(Error::Precondition(_))
+    ));
+    let resume = store
+        .set_ambient_pause(false, pause.revision)
+        .expect("resume");
+    assert!(matches!(
+        write(&mut store, "source"),
+        Err(Error::Precondition(_))
+    ));
+    assert_eq!(
+        store.get_voice_personality(id).expect("previous summary"),
+        original
+    );
+
+    store
+        .read()
+        .expect("read")
+        .execute(
+            "INSERT INTO ambient.capture_conversations VALUES ('fresh', 'room', NULL, ?1)",
+            [resume.updated_at_unix_ms + nexa_proto::AMBIENT_PREROLL_MS + 1],
+        )
+        .expect("fresh conversation");
+    assert_eq!(
+        write(&mut store, "fresh")
+            .expect("fresh update")
+            .source_count,
+        2
+    );
+    store.erase_conversation("fresh").expect("erase source");
+    assert!(matches!(
+        store.get_voice_personality(id),
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        write(&mut store, "fresh"),
+        Err(Error::Precondition(_))
+    ));
+}

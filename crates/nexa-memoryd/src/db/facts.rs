@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use crate::erasure::{Kind, ensure_not_erased, is_erased};
 
 use super::{
-    Error, FACT_MODEL, Result, Store, VectorKind, id, new_id, now_ms, optional_id, vector,
+    Error, FACT_MODEL, Result, Store, VectorKind, ensure_derivative_source, id, new_id, now_ms,
+    optional_id, vector,
 };
 
 #[derive(Clone, Copy)]
@@ -33,7 +34,7 @@ impl Store {
         }
         let tx = self.write()?;
         let embedding = vector(&tx, VectorKind::Fact, FACT_MODEL, embedding)?;
-        ensure_conversation_live(&tx, conversation)?;
+        ensure_derivative_source(&tx, conversation)?;
         if !owner.is_empty() {
             ensure_not_erased(&tx, Kind::RetiredUser, owner)?;
         }

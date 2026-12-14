@@ -1,7 +1,7 @@
 use nexa_proto::v1::VoicePersonality;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::db::{Error, Result, Store, ensure_conversation_live, id, json_object, now_ms};
+use crate::db::{Error, Result, Store, ensure_derivative_source, id, json_object, now_ms};
 
 const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 
@@ -19,7 +19,7 @@ impl Store {
         }
         json_object(summary_json)?;
         let tx = self.write()?;
-        ensure_conversation_live(&tx, source_conversation_id)?;
+        ensure_derivative_source(&tx, source_conversation_id)?;
         require_consented_profile(&tx, profile_id)?;
         let now = now_ms()?;
         tx.execute(

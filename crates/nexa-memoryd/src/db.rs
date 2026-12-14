@@ -15,6 +15,7 @@ mod vec;
 pub use util::ensure_private_dir;
 pub use vec::{FACT_DIMENSIONS, FACT_MODEL, VOICE_DIMENSIONS, VOICE_MODEL};
 
+pub(crate) use ambient::ensure_derivative_source;
 pub(crate) use facts::{FactView, conversation_is_live, ensure_conversation_live, person_is_live};
 pub(crate) use util::{
     check_revision, id, json_object, json_revision, lock_file, new_id, now_ms, optional_id,
