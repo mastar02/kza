@@ -909,3 +909,137 @@ async fn far_field_unlinked_clustering_merges_and_updates_centroid() {
     assert!(profiles.iter().any(|p| p.sample_count == 3));
     assert!(profiles.iter().any(|p| p.sample_count == 1));
 }
+
+async fn anonymous_capture(
+    rpc: &MemoryRpc,
+    conversation: &str,
+    utterance: &str,
+    embedding: Vec<f32>,
+) -> String {
+    let mut request = observation(utterance, 0);
+    request.get_mut().conversation_id = conversation.into();
+    request.get_mut().embedding = embedding;
+    let receipt = rpc
+        .record_voice_observation(request)
+        .await
+        .expect("anonymous observation")
+        .into_inner();
+    assert!(receipt.matched_profile_id.is_empty());
+    assert_eq!(receipt.similarity_score, 0.0);
+    receipt.capture_id
+}
+
+async fn confirm_captures(rpc: &MemoryRpc, target: &str, captures: &[String]) -> String {
+    let result = rpc
+        .mutate_memory_item(Request::new(MemoryMutationRequest {
+            operation: "confirm_voice_profile".into(),
+            target_id: target.into(),
+            payload_json: serde_json::json!({"fingerprint_ids": captures}).to_string(),
+            actor: Some(operator(&[Permission::VoicesReview])),
+        }))
+        .await
+        .expect("confirm selection")
+        .into_inner();
+    let payload: serde_json::Value = serde_json::from_str(&result.payload_json).expect("selection");
+    payload["profile_id"].as_str().expect("profile").into()
+}
+
+async fn anonymous_profiles(rpc: &MemoryRpc) -> Vec<VoiceProfile> {
+    let profiles = rpc
+        .list_voice_profiles(Request::new(list_profiles()))
+        .await
+        .expect("list profiles")
+        .into_inner()
+        .profiles;
+    assert!(profiles.iter().all(|p| p.linked_person_id.is_empty()));
+    profiles
+}
+
+#[tokio::test]
+async fn unlinked_clustering_ignores_moved_sources_and_confirmed_profiles_before_knn() {
+    for keep_pending_member in [false, true] {
+        let rpc = service(false);
+        let sample = tilted_voice_vector(1.0);
+        let first = anonymous_capture(&rpc, "session", "first", sample.clone()).await;
+        if keep_pending_member {
+            anonymous_capture(&rpc, "session", "other", sample.clone()).await;
+        }
+        let original = anonymous_profiles(&rpc).await.pop().expect("original");
+        let confirmed = confirm_captures(&rpc, "", &[first]).await;
+        assert_ne!(confirmed, original.profile_id);
+
+        // Both old centroids exactly match. If either competes it absorbs a new
+        // capture or creates a tie that fragments every subsequent observation.
+        anonymous_capture(&rpc, "session", "next", sample.clone()).await;
+        anonymous_capture(&rpc, "session", "last", sample).await;
+        let profiles = anonymous_profiles(&rpc).await;
+        assert_eq!(profiles.len(), 3);
+        assert!(profiles.iter().any(|p| p.profile_id == original.profile_id
+            && p.sample_count == u32::from(keep_pending_member)));
+        assert!(
+            profiles
+                .iter()
+                .any(|p| p.profile_id == confirmed && p.sample_count == 1)
+        );
+        assert!(profiles.iter().any(|p| p.sample_count == 2));
+    }
+}
+
+#[tokio::test]
+async fn unlinked_clustering_never_reopens_a_reconfirmed_profile_in_another_conversation() {
+    let rpc = service(false);
+    anonymous_capture(
+        &rpc,
+        "old",
+        "old-sample",
+        unit(nexa_memoryd::db::VOICE_DIMENSIONS, 2),
+    )
+    .await;
+    let target = anonymous_profiles(&rpc)
+        .await
+        .pop()
+        .expect("target")
+        .profile_id;
+    let left = anonymous_capture(&rpc, "new", "left", tilted_voice_vector(1.0)).await;
+    let right = anonymous_capture(&rpc, "new", "right", tilted_voice_vector(0.0)).await;
+    assert_eq!(
+        confirm_captures(&rpc, &target, &[left, right]).await,
+        target
+    );
+
+    // The replacement selection excludes the old sample, which remains
+    // assigned to the target. Its exact new midpoint must start a fresh group.
+    let midpoint = tilted_voice_vector(std::f32::consts::FRAC_1_SQRT_2);
+    anonymous_capture(&rpc, "new", "next", midpoint.clone()).await;
+    anonymous_capture(&rpc, "new", "last", midpoint).await;
+    let profiles = anonymous_profiles(&rpc).await;
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p.profile_id == target && p.sample_count == 3)
+    );
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p.profile_id != target && p.sample_count == 2)
+    );
+}
+
+#[tokio::test]
+async fn unlinked_clustering_keeps_conversations_and_ambiguous_candidates_separate() {
+    let rpc = service(false);
+    anonymous_capture(&rpc, "before", "before-left", tilted_voice_vector(1.0)).await;
+    anonymous_capture(&rpc, "now", "left", tilted_voice_vector(1.0)).await;
+    anonymous_capture(&rpc, "now", "right", tilted_voice_vector(0.0)).await;
+    let midpoint = tilted_voice_vector(std::f32::consts::FRAC_1_SQRT_2);
+    anonymous_capture(&rpc, "now", "middle", midpoint.clone()).await;
+    let profiles = anonymous_profiles(&rpc).await;
+    assert_eq!(profiles.len(), 4);
+    assert!(profiles.iter().all(|profile| profile.sample_count == 1));
+
+    // Repeating the midpoint has a unique eligible nearest candidate.
+    anonymous_capture(&rpc, "now", "middle-again", midpoint).await;
+    let profiles = anonymous_profiles(&rpc).await;
+    assert_eq!(profiles.len(), 4);
+    assert!(profiles.iter().any(|profile| profile.sample_count == 2));
+}

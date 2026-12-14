@@ -251,7 +251,7 @@ fn store_fingerprint(
             params![profile_id, capture_id],
         )?;
         if reused_unlinked {
-            refresh_unlinked_centroid(tx, &profile_id, observation.model)?;
+            refresh_unlinked_centroid(tx, &profile_id, conversation, observation.model)?;
         }
     } else {
         tx.execute(
@@ -266,12 +266,24 @@ fn store_fingerprint(
     })
 }
 
-fn refresh_unlinked_centroid(tx: &Transaction<'_>, profile_id: &str, model: &str) -> Result<()> {
+fn refresh_unlinked_centroid(
+    tx: &Transaction<'_>,
+    profile_id: &str,
+    conversation: &str,
+    model: &str,
+) -> Result<()> {
     let mut centroid = vec![0.0_f32; VOICE_DIMENSIONS];
     {
-        let mut stmt =
-            tx.prepare("SELECT embedding FROM voice_fingerprints WHERE profile_id=?1")?;
-        let mut rows = stmt.query([profile_id])?;
+        // The candidate was checked in this transaction. Include only its
+        // current pending sources, including the observation just inserted.
+        let mut stmt = tx.prepare(
+            "SELECT f.embedding FROM voice_fingerprints f
+             JOIN voice_profile_sources ps ON ps.profile_id=f.profile_id AND ps.capture_id=f.capture_id
+             JOIN voice_fingerprint_sources fs ON fs.capture_id=f.capture_id
+             LEFT JOIN voice_capture_reviews r ON r.capture_id=f.capture_id
+             WHERE f.profile_id=?1 AND fs.conversation_id=?2 AND r.capture_id IS NULL",
+        )?;
+        let mut rows = stmt.query(params![profile_id, conversation])?;
         let mut count = 0_usize;
         while let Some(row) = rows.next()? {
             let embedding: Vec<u8> = row.get(0)?;
@@ -332,23 +344,27 @@ fn nearest_unlinked_candidate(
     embedding: &[u8],
     conversation: &str,
 ) -> Result<Option<String>> {
+    // Start with the conversation index. Each qualifying capture occurs once
+    // and must be both a current member and a source. Equal counts in both
+    // directions exclude stale or partial selections before the k=2 cutoff.
     let mut stmt = conn.prepare(
         "SELECT profile_id, distance FROM voice_vec
          WHERE embedding MATCH ?1 AND k=2 AND profile_id IN (
-             SELECT p.profile_id FROM voice_profiles p
-             LEFT JOIN voice_profile_people l ON l.profile_id=p.profile_id
-             LEFT JOIN voice_attribution_suspensions s ON s.profile_id=p.profile_id
-             WHERE l.profile_id IS NULL AND s.profile_id IS NULL
-               AND EXISTS (
-                   SELECT 1 FROM voice_profile_sources vps
-                   JOIN voice_fingerprint_sources vfs ON vfs.capture_id=vps.capture_id
-                   WHERE vps.profile_id=p.profile_id AND vfs.conversation_id=?2
-               )
+             SELECT f.profile_id FROM voice_fingerprint_sources fs
+             JOIN voice_fingerprints f ON f.capture_id=fs.capture_id
+             JOIN voice_profile_sources ps ON ps.profile_id=f.profile_id AND ps.capture_id=f.capture_id
+             LEFT JOIN voice_profile_people l ON l.profile_id=f.profile_id
+             LEFT JOIN voice_attribution_suspensions s ON s.profile_id=f.profile_id
+             LEFT JOIN voice_capture_reviews r ON r.capture_id=f.capture_id
+             WHERE fs.conversation_id=?2 AND l.profile_id IS NULL
+               AND s.profile_id IS NULL AND r.capture_id IS NULL
                AND NOT EXISTS (
-                   SELECT 1 FROM voice_profile_sources vps
-                   JOIN voice_fingerprint_sources vfs ON vfs.capture_id=vps.capture_id
-                   WHERE vps.profile_id=p.profile_id AND vfs.conversation_id<>?2
+                   SELECT 1 FROM voice_fingerprint_sources other
+                   WHERE other.capture_id=f.capture_id AND other.conversation_id<>?2
                )
+             GROUP BY f.profile_id
+             HAVING count(*)=(SELECT count(*) FROM voice_profile_sources WHERE profile_id=f.profile_id)
+                AND count(*)=(SELECT count(*) FROM voice_fingerprints WHERE profile_id=f.profile_id)
          ) ORDER BY distance",
     )?;
     let mut rows = stmt.query(params![embedding, conversation])?;
