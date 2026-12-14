@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures_util::StreamExt;
@@ -14,6 +14,7 @@ use serde_json::json;
 use tokio::{
     sync::{OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinSet,
+    time::Instant,
 };
 use tonic::Status;
 
@@ -25,6 +26,7 @@ use crate::{
 
 const AMBIENT_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const AMBIENT_ROOM_QUEUE_CAPACITY: usize = 32;
+const AMBIENT_OBSERVATION_BUDGET: Duration = Duration::from_secs(15);
 const DISTILL_QUEUE_CAPACITY: usize = 32;
 const AMBIENT_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_OBSERVATION_PREVIEW_BYTES: usize = 4096;
@@ -50,6 +52,68 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
         end = next;
     }
     text[..end].to_owned()
+}
+
+struct QueuedAmbient {
+    utterance: AudioUtterance,
+    received: Instant,
+    interrupted: bool,
+}
+
+impl QueuedAmbient {
+    fn deadline(&self) -> Instant {
+        self.received + AMBIENT_OBSERVATION_BUDGET
+    }
+
+    async fn process(
+        &mut self,
+        previous_epoch: &mut Option<u64>,
+        observe: impl AsyncFnOnce(&Self) -> Result<&'static str, Status>,
+    ) -> Result<&'static str, Status> {
+        // Only a successful observation can bridge to the next segment.
+        self.interrupted |= previous_epoch.take() != Some(self.utterance.capture_epoch);
+        // timeout_at can poll an immediately ready future even at its deadline.
+        if Instant::now() >= self.deadline() {
+            return Ok("expired_in_queue");
+        }
+        let status = tokio::time::timeout_at(self.deadline(), observe(self))
+            .await
+            .unwrap_or(Ok("timed_out"))?;
+        if status == "observed" {
+            *previous_epoch = Some(self.utterance.capture_epoch);
+        }
+        Ok(status)
+    }
+}
+
+struct AmbientRoom {
+    tx: mpsc::Sender<QueuedAmbient>,
+    interrupted: bool,
+}
+
+impl AmbientRoom {
+    // A full queue loses the incoming segment. Mark only the next arrival so
+    // the segments already waiting in this room can still join in order.
+    fn enqueue(&mut self, utterance: AudioUtterance, received: Instant) -> Option<QueuedAmbient> {
+        let item = QueuedAmbient {
+            utterance,
+            received,
+            interrupted: std::mem::take(&mut self.interrupted),
+        };
+        match self.tx.try_send(item) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Closed(returned)) => return Some(returned),
+            Err(mpsc::error::TrySendError::Full(dropped)) => {
+                self.interrupted = true;
+                tracing::warn!(
+                    room_id = %dropped.utterance.room_id,
+                    utterance_id = %dropped.utterance.utterance_id,
+                    "Ambient room worker queue full; dropping utterance"
+                );
+            }
+        }
+        None
+    }
 }
 
 fn enqueue_distillation(tx: &mpsc::Sender<ClosedSession>, session: ClosedSession) {
@@ -186,7 +250,7 @@ impl Brain {
 
     async fn listen(self: Arc<Self>) {
         let mut jobs = JoinSet::new();
-        let mut ambient_rooms: HashMap<String, mpsc::Sender<AudioUtterance>> = HashMap::new();
+        let mut ambient_rooms: HashMap<String, AmbientRoom> = HashMap::new();
         let (distill_tx, mut distill_rx) = mpsc::channel::<ClosedSession>(DISTILL_QUEUE_CAPACITY);
         let distill_brain = Arc::clone(&self);
         jobs.spawn(async move {
@@ -236,6 +300,9 @@ impl Brain {
             }
             self.events.voice_connection(false);
             self.active.followups.disconnect();
+            for room in ambient_rooms.values_mut() {
+                room.interrupted = true;
+            }
             attempts = attempts.saturating_add(1);
             if attempts.is_power_of_two() {
                 tracing::warn!(
@@ -267,10 +334,11 @@ impl Brain {
         room_id: String,
         distill_tx: mpsc::Sender<ClosedSession>,
         jobs: &mut JoinSet<()>,
-    ) -> mpsc::Sender<AudioUtterance> {
-        let (tx, mut rx) = mpsc::channel::<AudioUtterance>(AMBIENT_ROOM_QUEUE_CAPACITY);
+    ) -> AmbientRoom {
+        let (tx, mut rx) = mpsc::channel::<QueuedAmbient>(AMBIENT_ROOM_QUEUE_CAPACITY);
         let brain = Arc::clone(self);
         jobs.spawn(async move {
+            let mut previous_epoch = None;
             let mut sweep = tokio::time::interval(AMBIENT_IDLE_SWEEP_INTERVAL);
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             sweep.tick().await;
@@ -279,21 +347,25 @@ impl Brain {
                     biased;
                     _ = brain.shutdown.cancelled() => break,
                     maybe = rx.recv() => {
-                        let Some(utterance) = maybe else { break };
+                        let Some(mut item) = maybe else { break };
                         let started = Instant::now();
+                        let queue_ms = started.saturating_duration_since(item.received).as_millis();
                         let result = tokio::select! {
                             biased;
-                            _ = brain.shutdown.cancelled() => Ok(Ok("cancelled")),
-                            result = tokio::time::timeout(Duration::from_secs(15), brain.ambient(&utterance, &distill_tx)) => result,
+                            _ = brain.shutdown.cancelled() => Ok("cancelled"),
+                            result = item.process(&mut previous_epoch, async |item| {
+                                brain.ambient(item, &distill_tx).await
+                            }) => result,
                         };
-                        let utterance_id = &utterance.utterance_id;
+                        let utterance_id = &item.utterance.utterance_id;
                         let latency_ms = started.elapsed().as_millis();
                         match result {
-                            Ok(Ok(status)) => tracing::info!(%room_id, %utterance_id, latency_ms, status, "Ambient observation"),
-                            Ok(Err(error)) => tracing::warn!(%room_id, %utterance_id, latency_ms,
+                            Ok(status @ ("expired_in_queue" | "timed_out")) => tracing::warn!(
+                                %room_id, %utterance_id, queue_ms, latency_ms, status,
+                                code = ?tonic::Code::DeadlineExceeded, "Ambient observation"),
+                            Ok(status) => tracing::info!(%room_id, %utterance_id, queue_ms, latency_ms, status, "Ambient observation"),
+                            Err(error) => tracing::warn!(%room_id, %utterance_id, queue_ms, latency_ms,
                                 status = "failed_closed", code = ?error.code(), "Ambient observation"),
-                            Err(_) => tracing::warn!(%room_id, %utterance_id, latency_ms,
-                                status = "timed_out", code = ?tonic::Code::DeadlineExceeded, "Ambient observation"),
                         }
                     }
                     _ = sweep.tick() => {
@@ -304,14 +376,17 @@ impl Brain {
                 }
             }
         });
-        tx
+        AmbientRoom {
+            tx,
+            interrupted: false,
+        }
     }
 
     fn accept(
         self: &Arc<Self>,
         utterance: AudioUtterance,
         jobs: &mut JoinSet<()>,
-        ambient_rooms: &mut HashMap<String, mpsc::Sender<AudioUtterance>>,
+        ambient_rooms: &mut HashMap<String, AmbientRoom>,
         distill_tx: &mpsc::Sender<ClosedSession>,
         ambient_enabled: bool,
     ) {
@@ -323,6 +398,11 @@ impl Brain {
             || !utterance.pcm_f32le.len().is_multiple_of(4)
             || utterance.pcm_f32le.len() > 4 * 1024 * 1024
         {
+            if utterance.kind() == UtteranceKind::Ambient
+                && let Some(room) = ambient_rooms.get_mut(&utterance.room_id)
+            {
+                room.interrupted = true;
+            }
             self.events.skipped(AdmissionSkip::Invalid);
             return;
         }
@@ -331,26 +411,15 @@ impl Brain {
             if !ambient_enabled {
                 return;
             }
+            let received = Instant::now();
             let room_id = utterance.room_id.clone();
-            let sender = ambient_rooms.entry(room_id.clone()).or_insert_with(|| {
+            let room = ambient_rooms.entry(room_id.clone()).or_insert_with(|| {
                 self.spawn_ambient_room_worker(room_id.clone(), distill_tx.clone(), jobs)
             });
-            match sender.try_send(utterance) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Closed(returned)) => {
-                    let fresh =
-                        self.spawn_ambient_room_worker(room_id.clone(), distill_tx.clone(), jobs);
-                    if fresh.try_send(returned).is_err() {
-                        tracing::warn!(%room_id, "ambient room worker queue unavailable");
-                    }
-                    ambient_rooms.insert(room_id, fresh);
-                }
-                Err(mpsc::error::TrySendError::Full(dropped)) => {
-                    tracing::warn!(
-                        room_id = %dropped.room_id,
-                        utterance_id = %dropped.utterance_id,
-                        "Ambient room worker queue full; dropping utterance"
-                    );
+            if let Some(returned) = room.enqueue(utterance, received) {
+                *room = self.spawn_ambient_room_worker(room_id.clone(), distill_tx.clone(), jobs);
+                if room.tx.try_send(returned).is_err() {
+                    tracing::warn!(%room_id, "ambient room worker queue unavailable");
                 }
             }
         } else if matches!(
@@ -440,9 +509,10 @@ impl Brain {
 
     async fn ambient(
         &self,
-        utterance: &AudioUtterance,
+        item: &QueuedAmbient,
         distill_tx: &mpsc::Sender<ClosedSession>,
     ) -> Result<&'static str, Status> {
+        let utterance = &item.utterance;
         let Some(memory) = &self.memory else {
             return Ok("memory_disabled");
         };
@@ -455,6 +525,10 @@ impl Brain {
             } else {
                 "before_resume"
             });
+        }
+        // Control lookup consumes the same budget as queueing and inference.
+        if Instant::now() >= item.deadline() {
+            return Ok("timed_out");
         }
         let transcript = self.transcribe(utterance, SttMode::Ambient);
         let embedding = self.ml.embed_speaker(v1::EmbedSpeakerRequest {
@@ -503,6 +577,9 @@ impl Brain {
             }
             SourceKind::Live => {}
         }
+        if Instant::now() >= item.deadline() {
+            return Ok("timed_out");
+        }
         let Some((conversation_id, idle_closed)) = self.ambient.prepare_ambient(
             &utterance.room_id,
             utterance.captured_at_unix_ms,
@@ -528,6 +605,9 @@ impl Brain {
                 conversation_id: conversation_id.clone(),
             })
             .await?;
+        if Instant::now() >= item.deadline() {
+            return Ok("timed_out");
+        }
         if let Some(window_closed) = self.ambient.finish_ambient(
             &utterance.room_id,
             &conversation_id,
@@ -537,6 +617,7 @@ impl Brain {
                     .then_some(receipt.matched_profile_id),
                 captured_at_unix_ms: utterance.captured_at_unix_ms,
                 continues_segment: utterance.continues_segment,
+                interrupted: item.interrupted,
             },
         ) {
             enqueue_distillation(distill_tx, window_closed);
@@ -622,6 +703,105 @@ mod tests {
     use nexa_proto::v1::{
         audio_service_client::AudioServiceClient, ml_service_client::MlServiceClient,
     };
+
+    #[tokio::test]
+    async fn ambient_budget_includes_queueing_and_expiry_breaks_the_chain() -> Result<(), BrainError>
+    {
+        let now = Instant::now();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut room = AmbientRoom {
+            tx,
+            interrupted: false,
+        };
+        for age in [15, 2, 1, 0] {
+            let queued = AudioUtterance {
+                capture_epoch: if age == 0 { 2 } else { 1 },
+                continues_segment: true,
+                ..Default::default()
+            };
+            assert!(
+                room.enqueue(queued, now - Duration::from_secs(age))
+                    .is_none()
+            );
+        }
+        let mut previous = Some(1);
+        let mut stale = rx.try_recv()?;
+        assert_eq!(stale.deadline(), now);
+        let result = stale
+            .process(&mut previous, async |_| {
+                panic!("expired item reached control lookup or inference");
+            })
+            .await?;
+        assert_eq!(result, "expired_in_queue");
+        assert!(previous.is_none());
+
+        let mut fresh = rx.try_recv()?;
+        assert_eq!(fresh.deadline(), now + Duration::from_secs(13));
+        fresh
+            .process(&mut previous, async |item| {
+                assert!(item.interrupted);
+                assert!(item.utterance.continues_segment);
+                Ok("observed")
+            })
+            .await?;
+        assert_eq!(previous, Some(1));
+        rx.try_recv()?
+            .process(&mut previous, async |item| {
+                assert!(!item.interrupted, "adjacent observations reconnect");
+                Ok("observed")
+            })
+            .await?;
+        rx.try_recv()?
+            .process(&mut previous, async |item| {
+                assert!(item.interrupted, "capture epoch changed");
+                Ok("observed")
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ambient_overflow_only_interrupts_the_first_segment_after_loss()
+    -> Result<(), BrainError> {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut room = AmbientRoom {
+            tx,
+            interrupted: false,
+        };
+        let utterance = || AudioUtterance {
+            continues_segment: true,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            room.enqueue(utterance(), Instant::now());
+        }
+        let mut previous = Some(0);
+        for _ in 0..2 {
+            rx.try_recv()?
+                .process(&mut previous, async |item| {
+                    assert!(!item.interrupted, "already queued before the loss");
+                    Ok("observed")
+                })
+                .await?;
+        }
+        for _ in 0..2 {
+            room.enqueue(utterance(), Instant::now());
+        }
+        rx.try_recv()?
+            .process(&mut previous, async |item| {
+                assert!(item.interrupted, "missing predecessor");
+                Ok("observed")
+            })
+            .await?;
+        rx.try_recv()?
+            .process(&mut previous, async |item| {
+                assert!(!item.interrupted, "normal delivery resumed");
+                Ok("filtered_noise")
+            })
+            .await?;
+        assert!(previous.is_none(), "filtered clips cannot bridge the chain");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn pending_admissions_are_ordered_and_bounded_by_room() -> Result<(), BrainError> {

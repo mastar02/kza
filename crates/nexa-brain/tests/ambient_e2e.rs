@@ -233,7 +233,9 @@ async fn expect_status(
     assert!(line.contains(&format!("utterance_id={id} ")), "{line}");
     assert!(line.contains(&format!("status=\"{status}\"")), "{line}");
     assert!(
-        line.contains("room_id=living") && line.contains("latency_ms="),
+        line.contains("room_id=living")
+            && line.contains("queue_ms=")
+            && line.contains("latency_ms="),
         "{line}"
     );
     assert!(!line.contains("synthetic ambient speech"), "{line}");

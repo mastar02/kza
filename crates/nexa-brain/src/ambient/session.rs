@@ -24,6 +24,8 @@ pub(crate) struct AmbientTurn {
     pub matched_profile_id: Option<String>,
     pub captured_at_unix_ms: u64,
     pub continues_segment: bool,
+    // Missing audio prevents stitching but never establishes a second speaker or turn.
+    pub interrupted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +181,7 @@ impl ConversationTracker {
         // A continuation only describes the recording boundary. Preserve both
         // anonymous transcripts verbatim, even if their boundary words coincide.
         if turn.continues_segment
+            && !turn.interrupted
             && let Some(profile) = turn.matched_profile_id.as_deref()
             && !profile.is_empty()
             && let Some(prev) = session.turns.last_mut()
@@ -538,6 +541,7 @@ mod tests {
             captured_at_unix_ms: at,
             matched_profile_id: None,
             continues_segment,
+            interrupted: false,
         }
     }
 
@@ -657,6 +661,24 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_chain_keeps_both_edges_without_creating_an_independent_turn() {
+        let mut tracker = ConversationTracker::default();
+        let (id, _) = tracker.prepare_conversation_id("living", 0, 0);
+        let mut first = anonymous(0, "vamos a organizar", false);
+        first.matched_profile_id = Some("one".into());
+        let mut after_loss = anonymous(24_000, "organizar esto", true);
+        after_loss.matched_profile_id = Some("one".into());
+        after_loss.interrupted = true;
+        tracker.push_turn("living", &id, first);
+        tracker.push_turn("living", &id, after_loss);
+        let window = tracker.take_idle("living", u64::MAX).expect("idle");
+        assert_eq!(window.turns.len(), 2);
+        assert_eq!(window.turns[0].text, "vamos a organizar");
+        assert_eq!(window.turns[1].text, "organizar esto");
+        assert!(!crate::ambient::distiller::should_distill(&window));
+    }
+
+    #[test]
     fn only_a_matching_known_profile_can_stitch_a_continuation() {
         for (profile, expected_len) in [(Some("one"), 1), (Some("two"), 2), (None, 2)] {
             let mut tracker = ConversationTracker::default();
@@ -697,6 +719,7 @@ mod tests {
                     matched_profile_id: Some("prof-1".into()),
                     captured_at_unix_ms: now_ms,
                     continues_segment: false,
+                    interrupted: false,
                 },
             ) {
                 tracker.record_window_summary(
