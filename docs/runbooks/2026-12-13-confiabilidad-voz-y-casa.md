@@ -68,6 +68,14 @@ No reiniciar el concentrador compartido, que también conecta otros equipos.
 
 ## Leer la actividad de voz
 
+En **Observabilidad → En vivo**, con permiso para leer conversaciones,
+mirá la tarjeta más reciente. Si Nexa pide repetir un fragmento privado
+o nombrar la habitación, solo se proyecta ese aviso fijo mientras está
+vigente. No se agrega la frase al historial. En **Conversaciones**,
+**Actualizar turnos** permite distinguir lo reconocido, lo que respondió
+Nexa y el recibo de cada acción. La salida de audio finalizada no acredita
+que el parlante esté conectado ni que se escuche en la sala.
+
 - `detected` cuenta activaciones acústicas. `no_speech` e `incomplete`
   describen recortes sin voz útil o sin final válido. `yielded` indica que
   una sala cedió la prioridad. La otra sala puede terminar sin voz útil.
@@ -91,8 +99,9 @@ No reiniciar el concentrador compartido, que también conecta otros equipos.
   espera, con 10 s desde la recepción para completar la admisión. Una
   activación descartada no reemplaza el turno en curso.
 - Si Whisper separa «Nexa» como «Next up,» al principio, se exige activación
-  acústica propia y destino explícito para luces, aire y escenas. Ante una
-  orden ambigua se descarta la interpretación (`ambiguous_wake`). Con esa
+  acústica propia y destino explícito para luces, aire y escenas, salvo el
+  [encendido o apagado local sin competencia](#luz-de-la-sala-y-conjunto-con-cosmos).
+  El resto de los pedidos ambiguos se descartan o piden aclaración. Con esa
   transcripción también se exige la sala al consultar estados. Las consultas
   son de solo lectura. Un veto del reconocedor
   o una puntuación no finita bloquea el turno incluso si llegó texto.
@@ -244,7 +253,8 @@ ocho segundos desde que finaliza la respuesta hablada.
    una escena, una orden compuesta o una recuperación entre salas no habilitan
    esta excepción.
 2. Para la siguiente captura de esa sala se acepta, por ejemplo, «prendé la
-   luz», «apagá el escritorio» o «encendé la luz del escritorio». El detector
+   luz», «apagá la luz» o «encendé la luz del escritorio». Un conjunto
+   configurado con Cosmos queda excluido de esta excepción. El detector
    puede clasificarla como una nueva activación o un seguimiento. Se exige
    una orden completa de encendido o apagado, con la misma luz, evidencia
    acústica y transcripción claras. No se aceptan preguntas, negaciones,
@@ -278,6 +288,51 @@ la petición de detener un aviso conservan su verificación habitual.
 Las reglas están en `crates/nexa-brain/src/pipeline/followup.rs` y
 `dispatch.rs`. Las pruebas en `crates/nexa-brain/tests/e2e/light_followup.rs`
 usan Home Assistant simulado y verifican los envíos por ambas vías.
+
+### Luz de la sala y conjunto con Cosmos
+
+**Estado** `accepted` · 2026-12-14 · Nexa v2. Decisión del responsable
+de KZA. Precisa el destino al nombrar solo el escritorio y complementa la
+regla de la segunda orden. Antes ambos pedidos podían apuntar a la misma
+luz, y el nombre de activación separado podía dejar una orden local sin
+destino. No se infiere el conjunto a partir de todo lo que haya en una sala.
+
+| Pedido con activación directa | Destino autorizado |
+| --- | --- |
+| «Nexa, prendé la luz» o «Nexa, apagá la luz» | Luz predeterminada de la sala que escuchó el pedido. |
+| «Nexa, prendé la luz del escritorio» | Grupo de luces del escritorio. Cosmos queda como estaba. |
+| «Nexa, prendé el escritorio» | Encender todo el grupo y después activar Cosmos. |
+| «Nexa, apagá el escritorio» | Detener Cosmos y después apagar todo el grupo. |
+
+Con el nombre reconocido como «Next up,» y un pedido completo de encender
+o apagar la luz sin sala, se exige activación directa de al menos 0,60,
+voz clara, una sola sala en la elección acústica, destino único y permiso
+para esa operación. Si no hay esa certeza, pedir la habitación cuando sea
+posible. Esta excepción no guarda audio ni habilita otra orden. Una
+recuperación por competencia entre salas sigue exigiendo destino explícito.
+
+El conjunto requiere una orden simple, directa y explícita con «Nexa»
+o la separación «Next up,» ya admitida, voz clara y activación de al
+menos 0,50. No se activa por recuperación, seguimiento, frase compuesta,
+rutina o propuesta del modelo conversacional. En **Casa**, elegir
+**Luces y Cosmos** y el botón para encender o apagar el conjunto. La TV
+y los demás equipos quedan fuera. El estado mixto indica que las partes
+no están todas encendidas ni todas apagadas.
+
+La vinculación es opcional en `ha-controls.toml`. Solo se configura con
+el grupo predeterminado y un interruptor ya autorizados para ambas
+operaciones. Los permisos individuales no se amplían. Sin vinculación se
+conserva el atajo anterior de luz. Se verifica el plan antes del envío,
+incluida la composición del grupo. Se ejecuta en orden con un único
+identificador. Si falla una parte puede quedar un cambio parcial. Mirar los
+recibos por dispositivo antes de repetir. No se reenvía ni deshace a ciegas.
+La confirmación de HA describe el estado informado por las entidades.
+
+Antes de volver a una versión que desconoce `room_lighting`, restaurar
+la copia verificada de la política anterior y comprobar sus permisos.
+Si hubo cambios posteriores, conciliarlos primero. Las pruebas de
+`tests/e2e/room_lighting.rs` y `tests/e2e/light_followup.rs` de
+`nexa-brain` aíslan estos casos de la casa real.
 
 ### Pregunta breve con activación acústica
 
@@ -335,7 +390,14 @@ configuración ambiental.
   podría volver a habilitarse al reiniciar. Resolver el aviso primero.
 - Solo son elegibles pedidos de luz, clima, escenas o consultas de casa
   con activación directa, nombre inicial «Nexa», evidencia suficiente y
-  ruta local admitida. Quedan fuera los seguimientos, los rescates de otra
+  ruta local admitida. La única excepción al nombre, aceptada el 2026-12-14,
+  es «Next up,» al comienzo de una orden directa y clara de encendido o
+  apagado de luz con sala explícita. Exige activación de al menos 0,50,
+  luz única, confirmación de todos los efectos por HA y consentimiento
+  todavía vigente al recibirla. Evita perder comparaciones cuando el
+  reconocedor separa el nombre. No alcanza a Cosmos, al conjunto de la sala
+  ni a pedidos sin sala con esa variante. Se mantienen el cifrado, la
+  caducidad y la pausa. Quedan fuera los seguimientos, los rescates de otra
   sala, los textos en conflicto, la conversación, los rechazos y el canal
   ambiental. Un pedido puede contener sonidos simultáneos de la sala.
 - En `nexa-brain` se conservan hasta 64 recortes en memoria, cifrados
@@ -362,12 +424,12 @@ texto identifica con claridad el mismo dispositivo en la misma sala.
 Si no coincide, se pausa o tarda más de 650 ms, pedir aclaración.
 Este intento transitorio no se conserva para medir coincidencias.
 
-Si una activación ambigua reconocida como «Next up,» precede a un pedido
-breve de luz o una consulta de luz o aire sin sala, con voz clara y
-activación de al menos 0,50, pedir que se repita con la habitación.
-Algunos fragmentos de luz con nombre pero con verbo dudoso y puntuación
-inferior a −0,70 también piden repetir. Ninguna de estas dos ramas cambia
-dispositivos ni depende del permiso de conservación.
+Si el pedido con «Next up,» no cumple la excepción local y la activación
+alcanza 0,50 con voz clara, se puede pedir la habitación para una orden
+breve de luz o una consulta de luz o aire. Algunos fragmentos de luz con
+nombre pero con verbo o destino dudoso y puntuación inferior a −0,70
+también piden repetir. Los avisos no cambian dispositivos ni dependen
+del permiso de conservación.
 
 Se eligió retención volátil para acotar la exposición. Se descartaron
 grabar ambiente, guardar órdenes en disco y entrenar con transcripciones
