@@ -378,16 +378,73 @@ async fn room_lighting_rejects_weak_wakes_followups_and_compound_shortcuts() -> 
             .await?;
         let turn: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        if id == "elision" {
+            assert_eq!(turn["admitted"], true, "{turn:?}");
+        }
         if turn["admitted"] == true {
             assert_eq!(turn["reason"], "weak_named_fragment", "{id}: {turn:?}");
-            assert_eq!(
-                receive(&mut h.spoken).await?,
+            assert!(turn["normalized"].is_null() && turn["transcript"].is_null());
+            let expected = if id == "elision" {
+                "No hice cambios. Repetí mi nombre, decí «encendé» y nombrá la habitación."
+            } else {
                 "No entendí bien. Repetí mi nombre y el pedido."
-            );
+            };
+            assert_eq!(receive(&mut h.spoken).await?, expected, "{id}");
             h.playback().await?;
+            let notice: Value =
+                serde_json::from_str(&event(&mut events, Event::Tts, id).await?.payload_json)?;
+            assert_eq!(notice["text"], expected, "{id}");
         }
     }
     assert!(sent(&ha).await.is_empty());
     assert!(h.queries.try_recv().is_err());
+    let recent = h
+        .client
+        .list_conversations(v1::ListConversationsRequest {
+            actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert!(!recent.payload_json.contains("elision"));
     h.stop().await
+}
+
+#[tokio::test]
+async fn explicit_room_verbs_keep_the_order_of_both_effects() -> Result {
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    for (i, verb) in ["prendé", "encendé", "enciende"].into_iter().enumerate() {
+        for (command, expected) in [
+            (verb, "Luces encendidas y Cosmos activado en el escritorio."),
+            (
+                "apagá",
+                "Cosmos detenido y luces apagadas en el escritorio.",
+            ),
+        ] {
+            h.clock.advance(10);
+            h.capture_from(
+                "escritorio",
+                &format!("{i}-{command}"),
+                &format!("Nexa, {command} el escritorio."),
+                Kind::Command,
+                0.73,
+                "",
+            )
+            .await?;
+            assert_eq!(receive(&mut h.spoken).await?, expected, "{command}");
+            h.playback().await?;
+        }
+    }
+    h.stop().await?;
+    assert_eq!(
+        sent(&ha).await,
+        [
+            "light/turn_on",
+            "switch/turn_on",
+            "switch/turn_off",
+            "light/turn_off"
+        ]
+        .repeat(3)
+    );
+    Ok(())
 }

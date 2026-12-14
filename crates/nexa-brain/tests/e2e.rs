@@ -353,6 +353,9 @@ async fn exercise_stream_interruption(rejected_intervening_wake: bool) -> Result
     } else {
         h.utterance("barge", "Qué hora es", Kind::FollowUp).await?;
     }
+    let barge: Value =
+        serde_json::from_str(&event(&mut events, Event::Turn, "barge").await?.payload_json)?;
+    assert_eq!(barge["admitted"], true);
     let cancelled = receive(&mut h.cancelled).await?;
     assert_eq!(cancelled.barge_in_token, first.barge_in_token);
     tokio::time::timeout(Duration::from_secs(5), closed).await??;

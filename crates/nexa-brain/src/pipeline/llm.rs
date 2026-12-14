@@ -849,7 +849,8 @@ mod tests {
 
     #[test]
     fn unrelated_sentences_and_long_prefixes_are_not_delayed() {
-        let request = "contame algo sobre aves en primavera";
+        let normalized = words("Nexa, contáme algo sobre aves en primavera.");
+        let request = without_name(&normalized);
         assert!(possible_echo(request, "Nexa, contame algo sobre aves."));
         assert!(!possible_echo(
             request,

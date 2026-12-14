@@ -14,6 +14,8 @@ pub(crate) const ASK_EXPLICIT_ROOM: &str = "ask_explicit_room";
 pub(crate) const WEAK_NAMED_FRAGMENT: &str = "weak_named_fragment";
 pub(crate) const ASK_ROOM_PROMPT: &str = "Repetí mi nombre y el pedido con la habitación.";
 pub(crate) const REPEAT_PROMPT: &str = "No entendí bien. Repetí mi nombre y el pedido.";
+pub(crate) const ROOM_VERB_PROMPT: &str =
+    "No hice cambios. Repetí mi nombre, decí «encendé» y nombrá la habitación.";
 
 #[derive(Debug, Clone)]
 pub struct Events {

@@ -76,6 +76,14 @@ vigente. No se agrega la frase al historial. En **Conversaciones**,
 Nexa y el recibo de cada acción. La salida de audio finalizada no acredita
 que el parlante esté conectado ni que se escuche en la sala.
 
+- En **Casa → Actividad de voz**, los bloques filtrados duran 80 ms.
+  `guard_blocked_frames` registra señales que llegaron al umbral pero
+  quedaron fuera tras varios descartes de audio en esa sala.
+  `playback_blocked_frames` registra señales sin evidencia suficiente
+  de interrupción durante la reproducción. Se excluyen el eco ya identificado
+  y los bloques de una captura de orden en curso. Una frase o un ruido
+  pueden sumar varios bloques. No sumarlos a las activaciones ni usarlos
+  para contar pedidos o personas.
 - `detected` cuenta activaciones acústicas. `no_speech` e `incomplete`
   describen recortes sin voz útil o sin final válido. `yielded` indica que
   una sala cedió la prioridad. La otra sala puede terminar sin voz útil.
@@ -98,6 +106,19 @@ que el parlante esté conectado ni que se escuche en la sala.
   `queue_full` indica saturación. Cada sala admite una transcripción y una
   espera, con 10 s desde la recepción para completar la admisión. Una
   activación descartada no reemplaza el turno en curso.
+- Cada seguimiento requiere la última activación admitida de esa sala y
+  de la misma sesión de captura. El audio envía su referencia efímera
+  (`follow_up_of`). Una nueva detección consume la oportunidad anterior,
+  incluso si pierde el arbitraje o falla el reconocimiento. Una referencia
+  ausente o distinta no habilita el seguimiento. Si se intercaló un ruido,
+  repetí «Nexa» antes del pedido. Para actualizar o revertir, mantener
+  juntos `nexa-audiod` y `nexa-brain` de la misma versión.
+- Si el modelo local devuelve la pregunta completa como respuesta, Nexa
+  puede pedir que la reformules. Compara palabras sin distinguir acentos
+  ni puntuación, admite que falte el nombre al inicio y conserva los saludos
+  breves. Los recibos de acciones tienen prioridad sobre el texto del
+  modelo. En respuestas por partes, la comparación solo retiene un posible
+  eco inicial dentro del límite de 1024 bytes por segmento.
 - Si Whisper separa «Nexa» como «Next up,» al principio, se exige activación
   acústica propia y destino explícito para luces, aire y escenas, salvo el
   [encendido o apagado local sin competencia](#luz-de-la-sala-y-conjunto-con-cosmos).
@@ -318,6 +339,11 @@ rutina o propuesta del modelo conversacional. En **Casa**, elegir
 **Luces y Cosmos** y el botón para encender o apagar el conjunto. La TV
 y los demás equipos quedan fuera. El estado mixto indica que las partes
 no están todas encendidas ni todas apagadas.
+
+También podés decir «Nexa, encendé el escritorio» o «Nexa, enciende el
+escritorio». Si al pedir el conjunto aparece «aprende» en vez de «prendé»,
+Nexa puede sugerir «encendé» en **Observabilidad → En vivo**. El aviso
+no ejecuta ninguna acción ni abre una nueva ventana de seguimiento.
 
 Si una frase queda para el modelo conversacional y este sugiere actuar,
 se comprueban también las negaciones, preguntas y referencias de tiempo

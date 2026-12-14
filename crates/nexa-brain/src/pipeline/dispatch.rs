@@ -559,10 +559,17 @@ impl Brain {
                 .map(|_| ());
         }
         if prepared.repeat {
-            return self
-                .say(turn, conversation, crate::events::REPEAT_PROMPT)
-                .await
-                .map(|_| ());
+            // Never turn "aprende" into a room operation. A different verb
+            // can help with this specific recognition error. Keep the notice
+            // literal, without a wake word, transcript or device name.
+            let prompt = if matches!(&prepared.routed.route, Route::Domotics(cmd) if self.is_room_lighting(cmd))
+                && words(&prepared.transcript).starts_with("nexa aprende ")
+            {
+                crate::events::ROOM_VERB_PROMPT
+            } else {
+                crate::events::REPEAT_PROMPT
+            };
+            return self.say(turn, conversation, prompt).await.map(|_| ());
         }
         let mut confirmed_light = false;
         let routed = prepared.routed;

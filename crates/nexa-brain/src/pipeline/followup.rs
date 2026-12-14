@@ -299,12 +299,26 @@ mod tests {
         let windows = FollowUps::default();
         let now = Duration::from_secs(1);
         let origin = capture("one");
-        let mut recovery = capture("other");
+        let mut native = capture("other");
+        native.follow_up_of.clone_from(&origin.utterance_id);
+        native.kind = UtteranceKind::FollowUp.into();
+        let mut recovery = native.clone();
         recovery.kind = UtteranceKind::RecoveredCommand.into();
         for light in [false, true] {
-            windows.open(&origin, 0, Duration::from_secs(20), light);
+            if let Some(handle) = windows.open(&origin, 0, Duration::from_secs(20), light) {
+                handle.complete(now, 1_000);
+            }
+            // Same valid parent, epoch, time and distinct candidate ID.
+            // Changing only the kind must remove all permission.
+            assert!(windows.active(&native, now));
+            assert!(!windows.active(&recovery, now));
             assert!(matches!(windows.claim(&recovery, 0, now), Previous::None));
-            assert!(!windows.active(&capture("two"), now));
+            let mut later = capture("later");
+            later.kind = UtteranceKind::FollowUp.into();
+            for parent in [&origin, &recovery] {
+                later.follow_up_of.clone_from(&parent.utterance_id);
+                assert!(!windows.active(&later, now));
+            }
         }
     }
 

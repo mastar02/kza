@@ -95,6 +95,7 @@ impl Brain {
         let notice = match first.as_str() {
             crate::events::ASK_ROOM_PROMPT => Some(crate::events::ASK_ROOM_PROMPT),
             crate::events::REPEAT_PROMPT => Some(crate::events::REPEAT_PROMPT),
+            crate::events::ROOM_VERB_PROMPT => Some(crate::events::ROOM_VERB_PROMPT),
             _ => None,
         };
         let payload = |status: &str| match notice {
