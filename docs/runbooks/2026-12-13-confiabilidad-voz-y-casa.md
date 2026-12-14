@@ -201,12 +201,22 @@ ocho segundos desde que finaliza la respuesta hablada.
    antes de los ocho segundos, también dentro de la ventana general. Si se
    pierde el canal de voz, cambia la época de captura, la sala está ocupada
    o hay un temporizador sonando, no se recupera la orden. La oportunidad
-   se consume incluso si la frase se rechaza. No hay encadenamiento ni
-   interrupción de otra respuesta.
+   se consume al iniciar el reconocimiento, incluso si este falla o la
+   frase se rechaza. No hay encadenamiento ni interrupción de otra respuesta.
 4. En los eventos, `confirmed_light_followup` indica admisión, no éxito del
    dispositivo. El recibo conserva el resultado. El texto recuperado no va a
    la conversación, al modelo generativo ni al registro de transcripciones.
    Ante `unverified_light_followup`, repetir el nombre y el pedido completo.
+
+Tras encender o apagar una luz por la ruta directa, el seguimiento nativo
+sin nombre queda limitado a este control y a consultas independientes de
+hora o estado con ruta local. Esto evita interpretar una orden abreviada
+en el micrófono equivocado si se actuó sobre otra sala. El control de brillo
+y de tono conserva su seguimiento general. Una nueva activación que ya
+cuenta con evidencia suficiente por sí misma sigue la admisión ordinaria.
+Una captura en la cola no hereda permisos vencidos. Si la suscripción se
+corta durante el reconocimiento, `stale_voice_stream` descarta el turno
+pendiente, incluso si era una petición de detener un aviso.
 
 Las reglas están en `crates/nexa-brain/src/pipeline/followup.rs` y
 `dispatch.rs`. Las pruebas en `crates/nexa-brain/tests/e2e/light_followup.rs`

@@ -53,15 +53,29 @@ pub(super) enum Previous {
     #[default]
     None,
     General,
-    // None means the previous turn was a light command but never qualified.
-    Light(Option<(Duration, u64)>),
+    // An active switch context. Absent permission means pending, unconfirmed,
+    // outside the shorter limit, replayed or predating the completed reply.
+    Light(Option<LightPermit>),
+}
+
+#[derive(Debug)]
+pub(super) struct LightPermit {
+    started: Duration,
+    expires: Duration,
+    started_ms: u64,
+    captured_ms: u64,
 }
 
 impl Previous {
     pub(super) fn permits_light(&self, now: Duration, unix_ms: u64) -> bool {
-        matches!(self, Self::Light(Some((expires, started_ms)))
-            if now < *expires && unix_ms.checked_sub(*started_ms)
-                .is_some_and(|age| Duration::from_millis(age) < LIGHT_WINDOW))
+        let Self::Light(Some(permit)) = self else {
+            return false;
+        };
+        (permit.started..permit.expires).contains(&now)
+            && unix_ms >= permit.captured_ms
+            && unix_ms
+                .checked_sub(permit.started_ms)
+                .is_some_and(|age| Duration::from_millis(age) < LIGHT_WINDOW)
     }
 }
 
@@ -131,22 +145,25 @@ impl FollowUps {
         let Some(window) = session.rooms.get(&u.room_id) else {
             return Previous::None;
         };
-        let valid = window.capture_epoch == u.capture_epoch && now < window.expires;
+        if window.capture_epoch != u.capture_epoch || now >= window.expires {
+            session.rooms.remove(&u.room_id);
+            return Previous::None;
+        }
         let Some(light) = &window.light else {
-            return if valid {
-                Previous::General
-            } else {
-                Previous::None
-            };
+            return Previous::General;
         };
         let permit = light.completed.get().copied().and_then(|(start, ms)| {
             let expires = window.expires.min(start.saturating_add(LIGHT_WINDOW));
-            (valid
-                && start <= now
+            (start <= now
                 && now < expires
                 && u.utterance_id != light.origin
                 && u.captured_at_unix_ms > ms)
-                .then_some((expires, ms))
+                .then_some(LightPermit {
+                    started: start,
+                    expires,
+                    started_ms: ms,
+                    captured_ms: u.captured_at_unix_ms,
+                })
         });
         session.rooms.remove(&u.room_id);
         Previous::Light(permit)
@@ -271,6 +288,8 @@ mod tests {
         assert!(!permit.permits_light(Duration::from_secs(9), 8999));
         assert!(!permit.permits_light(when, 9000));
         assert!(!permit.permits_light(when, 999));
+        assert!(!permit.permits_light(when, 1_499));
+        assert!(!permit.permits_light(Duration::ZERO, 1_500));
         assert!(matches!(windows.claim(&next, 0, when), Previous::None));
         for change in ["replay", "wrong-epoch", "early", "pending", "late"] {
             let light = open().unwrap();
@@ -290,6 +309,27 @@ mod tests {
             light.complete(when, 1_000);
             assert!(!rejected.permits_light(when, 1500), "{change}");
             assert!(matches!(windows.claim(&next, 0, when), Previous::None));
+        }
+    }
+
+    #[test]
+    fn queued_expired_or_restarted_captures_have_no_followup_context() {
+        let windows = FollowUps::default();
+        let origin = capture("one");
+        for switch in [false, true] {
+            for restarted in [false, true] {
+                let mut next = capture("two");
+                next.kind = UtteranceKind::FollowUp.into();
+                windows.open(&origin, 0, Duration::from_secs(2), switch);
+                assert!(windows.active(&next, Duration::from_secs(1)));
+                let mut now = Duration::from_secs(2);
+                if restarted {
+                    next.capture_epoch += 1;
+                    now = Duration::from_secs(1);
+                }
+                assert!(matches!(windows.claim(&next, 0, now), Previous::None));
+                assert!(!windows.active(&origin, Duration::from_secs(1)));
+            }
         }
     }
 

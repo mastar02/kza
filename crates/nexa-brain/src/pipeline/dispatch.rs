@@ -287,10 +287,11 @@ impl Brain {
                 "outside_pattern"
             });
         }
-        // A direct light turn never grants a general name-free control window.
-        // The next candidate may be tagged FollowUp or trigger a fresh wake.
-        // Preserve independently allowed time and local status questions.
+        // A fresh Command with enough independent evidence must still work.
+        // Only a native continuation or an otherwise unverified wake can
+        // need the extra permission. Preserve independent read-only routes.
         let after_light = matches!(previous, Previous::Light(_))
+            && (follow_up || unverified_wake)
             && !recovered
             && !contains_wake_word(&stt.text)
             && !routed.acceptance.ring_stop;
@@ -405,8 +406,9 @@ impl Brain {
         } else if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {
             let window =
                 Duration::from_secs(self.config.core.household.voice_choice_window_s.into());
+            use nexa_nlu::grammar::{Domain, Operation};
             let direct_light = matches!(&routed.route, Route::Domotics(cmd)
-                if cmd.domain == nexa_nlu::grammar::Domain::Light);
+                if cmd.domain == Domain::Light && matches!(cmd.operation, Operation::On | Operation::Off));
             let pending = self.active.followups.open(
                 utterance,
                 generation,

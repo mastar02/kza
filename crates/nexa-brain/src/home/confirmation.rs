@@ -181,7 +181,13 @@ mod tests {
         ))?;
         for room in &mut rooms.rooms {
             match room.room_id.as_str() {
-                "cocina" | "living" => room.default_light = Some("light.shared".into()),
+                "cocina" | "living" => {
+                    // A display alias must never hide an exact room ID.
+                    if room.room_id == "living" {
+                        room.name = "Escritorio".into();
+                    }
+                    room.default_light = Some("light.shared".into());
+                }
                 "hall" => {
                     room.name = "Escalera".into();
                     room.default_light = Some("light.stairs".into());
