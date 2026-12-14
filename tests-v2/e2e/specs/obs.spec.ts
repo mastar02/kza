@@ -77,28 +77,33 @@ test('Operación puede revisar en diagnóstico una orden enviada desde Casa', as
 })
 
 test('En vivo conserva 50 turnos y distingue la orden verificada de una respuesta sin audio', async ({ page }) => {
-  await page.route('**/api/conversations*', async route => {
-    const request = route.request()
-    const limit = new URL(request.url()).searchParams.get('limit')
-    const now = Math.floor(Date.now() / 1000)
-    const rows = Array.from({ length: Number(limit ?? 100) }, (_, index) => ({
-      id: 'turn-' + index, zone: 'Sala', stt: 'Pedido de prueba ' + index,
-      routing: index ? {} : {
-        playback_status: 'unconfirmed',
-        actions: [{ entity_id: 'light.sala', operation: 'turn_on', status: 'confirmed' }],
-      },
+  let deliver: (() => void) | undefined
+  let recorded = false
+  await page.routeWebSocket('**/ws/live', socket => {
+    socket.connectToServer()
+    deliver = () => socket.send(JSON.stringify({
+      type: 'turn', event_id: crypto.randomUUID(), expires_at: Math.floor(Date.now() / 1000) + 120,
+      payload: { status: 'action_recorded', zone: 'Sala' },
+      receipt: { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() },
     }))
-    await route.fulfill({ json: {
-      connection_id: request.headers()['x-kza-live-connection'], channel: 'conversations',
-      snapshot: {
-        event_id: crypto.randomUUID(), observed_at: now, expires_at: now + 120, rows,
-        receipt: { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() },
-      },
-    } })
+  })
+  await page.route('**/api/conversations*', async route => {
+    // Preserve the server's real connection and receipt across the two reads.
+    const response = await route.fetch()
+    const data = await response.json()
+    if (recorded) data.snapshot.rows[0].routing.actions = [
+      { entity_id: 'light.sala', operation: 'turn_on', status: 'confirmed' },
+    ]
+    await route.fulfill({ response, json: data })
   })
   await login(page, 'OPERATOR', '/obs')
   await expect(page.getByText(/^Pedido de prueba /)).toHaveCount(50)
   const turn = page.getByRole('article').filter({ hasText: 'Pedido de prueba 0' })
+  await expect(turn).toContainText('No se confirmó la reproducción')
+  await expect(turn).not.toContainText('light.sala')
+  recorded = true
+  if (!deliver) throw new Error('Falta la conexión en vivo')
+  deliver()
   await expect(turn).toContainText('light.sala · Encender · Confirmado por Home Assistant')
   await expect(turn).toContainText('No se confirmó la reproducción')
 })

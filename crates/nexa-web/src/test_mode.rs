@@ -600,10 +600,23 @@ impl Brain for Fixtures {
 
     async fn list_conversations(
         &self,
-        _: ListConversationsRequest,
+        request: ListConversationsRequest,
     ) -> Result<ConversationsSnapshot, Status> {
+        let turns = (0..request.limit.min(128))
+            .filter(|_| request.room_id.is_empty() || request.room_id == "fixture")
+            .map(|index| {
+                json!({
+                    "conversation_id": format!("turn-{index}"),
+                    "room_id": "fixture",
+                    "routing": {
+                        "transcript": format!("Pedido de prueba {index}"),
+                        "playback_status": "unconfirmed"
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
         Ok(ConversationsSnapshot {
-            payload_json: "[]".into(),
+            payload_json: Value::Array(turns).to_string(),
         })
     }
 

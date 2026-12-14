@@ -413,7 +413,9 @@ impl Brain {
             if let Some(intent) = intent {
                 let entity_id = intent.entity_id.clone();
                 let operation = intent.operation.name();
-                let result = self.execute_home(crate::id("llm-voice"), intent).await;
+                let result = self
+                    .execute_voice_home(conversation, intent, Some(decision.confidence))
+                    .await;
                 let total_ms = started.elapsed().as_millis();
                 match &result {
                     Ok(receipt) => {
@@ -429,16 +431,6 @@ impl Brain {
                             status = %receipt.status,
                             detail = %receipt.detail,
                             "Voice route executed"
-                        );
-                        self.events.update_turn(
-                            conversation,
-                            json!({
-                                "executed_entity": entity_id,
-                                "executed_operation": operation,
-                                "executed_status": receipt.status,
-                                "executed_detail": receipt.detail,
-                                "llm_confidence": decision.confidence,
-                            }),
                         );
                     }
                     Err(error) => {

@@ -747,7 +747,12 @@ async fn websocket_v3_receipts_erasure_and_logout() {
         .await
         .unwrap();
     assert_eq!(rest.status(), StatusCode::OK);
-    assert_eq!(document(rest).await["connection_id"], connection);
+    let projection = document(rest).await;
+    assert_eq!(projection["connection_id"], connection);
+    assert_eq!(
+        projection["snapshot"]["rows"].as_array().unwrap().len(),
+        100
+    );
     fixture.emit(LiveRuntimeEvent {
         kind: LiveEventKind::Turn as i32,
         payload_json: r#"{"text":"fixture"}"#.into(),
@@ -772,6 +777,12 @@ async fn websocket_v3_receipts_erasure_and_logout() {
     .await;
     assert_eq!(revoked.status(), StatusCode::OK);
     assert_eq!(next_json(&mut live).await["type"], "retire");
+    let retired = next_json(&mut live).await;
+    assert_eq!(retired["type"], "rest_retire");
+    assert_eq!(
+        retired["payload"]["event_ids"][0],
+        projection["snapshot"]["event_id"]
+    );
     assert_eq!(next_json(&mut live).await["type"], "live_reset");
     close_policy(&mut live, "lease_retired").await;
 

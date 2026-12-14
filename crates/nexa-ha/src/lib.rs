@@ -13,7 +13,7 @@ pub use breaker::CircuitBreakerConfig;
 pub use client::{HaClient, HaError};
 pub use control::{
     ActionReceipt, ActionRequest, ActionStatus, ControlError, ControlService, EffectReceipt,
-    NotSentReason,
+    NotSentReason, PendingReceipt,
 };
 pub use operations::{Brightness, HvacMode, Operation, OperationError};
 pub use policy::{

@@ -189,12 +189,26 @@ fn receipt(value: &nexa_ha::ActionReceipt) -> HomeActionReceipt {
     }
 }
 
+fn control_status(error: nexa_ha::ControlError) -> Status {
+    match error {
+        nexa_ha::ControlError::InvalidRequestId => {
+            Status::invalid_argument("invalid action request ID")
+        }
+        nexa_ha::ControlError::IdempotencyConflict => {
+            Status::already_exists("action request ID already used")
+        }
+        nexa_ha::ControlError::ExecutionInterrupted => {
+            Status::unavailable("action outcome unavailable")
+        }
+    }
+}
+
 impl Brain {
-    pub(crate) async fn execute_home(
+    fn submit_home(
         &self,
         request_id: String,
         action: EffectIntent,
-    ) -> Result<HomeActionReceipt, Status> {
+    ) -> Result<nexa_ha::PendingReceipt, Status> {
         self.allow_home(&action)?;
         let deps = self
             .home
@@ -202,24 +216,60 @@ impl Brain {
             .as_ref()
             .ok_or_else(|| Status::unavailable("Home Assistant unavailable"))?;
         let clock = Arc::clone(&self.clock);
-        let received = deps
-            .control
-            .execute_with_clock(ActionRequest { request_id, action }, move || {
+        deps.control
+            .submit_with_clock(ActionRequest { request_id, action }, move || {
                 unsigned(clock.now())
             })
+            .map_err(control_status)
+    }
+
+    pub(crate) async fn execute_home(
+        &self,
+        request_id: String,
+        action: EffectIntent,
+    ) -> Result<HomeActionReceipt, Status> {
+        let received = self
+            .submit_home(request_id, action)?
+            .wait()
             .await
-            .map_err(|error| match error {
-                nexa_ha::ControlError::InvalidRequestId => {
-                    Status::invalid_argument("invalid action request ID")
-                }
-                nexa_ha::ControlError::IdempotencyConflict => {
-                    Status::already_exists("action request ID already used")
-                }
-                nexa_ha::ControlError::ExecutionInterrupted => {
-                    Status::unavailable("action outcome unavailable")
-                }
-            })?;
+            .map_err(control_status)?;
         Ok(receipt(&received))
+    }
+
+    /// Only receipt observation survives a barge-in. The original turn must still
+    /// authorize and submit the action itself, and no detached task can speak.
+    pub(crate) async fn execute_voice_home(
+        &self,
+        conversation: &str,
+        action: EffectIntent,
+        confidence: Option<f32>,
+    ) -> Result<HomeActionReceipt, Status> {
+        let prefix = if confidence.is_some() {
+            "llm-voice"
+        } else {
+            "voice"
+        };
+        let pending = self.submit_home(crate::id(prefix), action)?;
+        let events = self.events.clone();
+        let conversation = conversation.to_owned();
+        tokio::spawn(async move {
+            let received = pending.wait().await.map_err(control_status)?;
+            let result = receipt(&received);
+            let mut patch = json!({
+                "executed_entity": result.entity_id,
+                "executed_operation": result.operation,
+                "executed_status": result.status,
+                "executed_detail": result.detail,
+                "executed_at_unix_ms": result.completed_at_unix_ms,
+            });
+            if let Some(value) = confidence {
+                patch["llm_confidence"] = json!(value);
+            }
+            events.update_turn(&conversation, patch);
+            Ok(result)
+        })
+        .await
+        .map_err(|_| Status::unavailable("action outcome unavailable"))?
     }
 
     pub(crate) fn allow_home(&self, action: &EffectIntent) -> Result<(), Status> {

@@ -954,6 +954,80 @@ async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_gue
 }
 
 #[tokio::test]
+async fn an_interruption_stops_the_reply_but_keeps_the_dispatched_action_in_its_turn() -> Result {
+    let ha = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/states/light.grupo_living"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entity_id":"light.grupo_living","state":"off","attributes":{}
+        })))
+        .mount(&ha)
+        .await;
+    let dispatched = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notify = dispatched.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/services/light/turn_on"))
+        .respond_with(move |_: &wiremock::Request| {
+            notify.notify_one();
+            ResponseTemplate::new(200).set_delay(Duration::from_millis(700))
+        })
+        .expect(1)
+        .mount(&ha)
+        .await;
+    let mut h = Harness::start(|cfg| cfg.core.home_assistant.url = ha.uri(), true).await?;
+    h.utterance("interrupted", "Nexa, prendé la luz", Kind::Command)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(3), dispatched.notified()).await?;
+    h.utterance("interrupt", "Nexa, qué hora es", Kind::Command)
+        .await?;
+    assert!(receive(&mut h.spoken).await?.contains("Son las"));
+    h.playback().await?;
+    let permissions = actor(Role::Operator, &[P::ConversationsRead, P::DiagnosticsRead]);
+    let history = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let history = h
+                .client
+                .list_ha_actions(v1::ListHaActionsRequest {
+                    limit: 10,
+                    actor: Some(permissions.clone()),
+                })
+                .await?
+                .into_inner();
+            if !history.receipts.is_empty() {
+                return Ok::<_, tonic::Status>(history);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await??;
+    assert_eq!(history.receipts.len(), 1);
+    assert_eq!(history.receipts[0].status, "accepted");
+    let conversations = h
+        .client
+        .list_conversations(v1::ListConversationsRequest {
+            actor: Some(permissions),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let turns: Value = serde_json::from_str(&conversations.payload_json)?;
+    let turn = turns
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|item| item["conversation_id"] == "interrupted")
+        })
+        .ok_or("turn missing")?;
+    let routing = &turn["routing"];
+    assert_eq!(routing["playback_status"], "cancelled");
+    assert_eq!(routing["executed_status"], "accepted");
+    assert_eq!(routing["actions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(routing["actions"][0]["entity_id"], "light.grupo_living");
+    assert!(h.spoken.try_recv().is_err());
+    h.stop().await
+}
+
+#[tokio::test]
 async fn disconnected_panel_can_recover_a_command_from_the_history_without_repeating_it() -> Result
 {
     let ha = MockServer::start().await;

@@ -2,15 +2,18 @@
 
 use nexa_proto::v1::{LiveEventKind, LiveRuntimeEvent};
 use serde_json::{Value, json};
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::broadcast;
 
 const CAPACITY: usize = 128;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Events {
     sender: broadcast::Sender<LiveRuntimeEvent>,
-    history: Mutex<History>,
+    history: Arc<Mutex<History>>,
 }
 
 #[derive(Debug, Default)]
@@ -43,24 +46,19 @@ pub(crate) enum AdmissionSkip {
 
 impl History {
     /// Never create a row from a late outcome after erasure or eviction.
-    fn patch(&mut self, turn: &str, patch: &Value) {
-        let Some(fields) = patch.as_object() else {
-            return;
-        };
-        let Some(record) = self
+    /// Return the room only for an action arriving after the turn's final UI event.
+    fn patch(&mut self, turn: &str, patch: &Value) -> Option<&str> {
+        let fields = patch.as_object()?;
+        let record = self
             .recent_turns
             .iter_mut()
             .rev()
-            .find(|e| e.conversation_id == turn)
-        else {
-            return;
-        };
-        let Ok(mut payload) = serde_json::from_str::<Value>(&record.payload_json) else {
-            return;
-        };
-        let Some(target) = payload.as_object_mut() else {
-            return;
-        };
+            .find(|e| e.conversation_id == turn)?;
+        let mut payload = serde_json::from_str::<Value>(&record.payload_json).ok()?;
+        let target = payload.as_object_mut()?;
+        let late = fields.contains_key("executed_status")
+            && (target.contains_key("playback_status")
+                || target.get("status").is_some_and(|s| s == "failed"));
         if fields.contains_key("executed_status") {
             // Preserve each part of a compound request, as well as the legacy last action.
             let actions = target.entry("actions").or_insert_with(|| json!([]));
@@ -77,6 +75,7 @@ impl History {
         }
         target.extend(fields.clone());
         record.payload_json = payload.to_string();
+        late.then_some(&record.room_id)
     }
 }
 
@@ -84,7 +83,7 @@ impl Default for Events {
     fn default() -> Self {
         Self {
             sender: broadcast::channel(CAPACITY).0,
-            history: Mutex::default(),
+            history: Arc::default(),
         }
     }
 }
@@ -165,8 +164,19 @@ impl Events {
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !history.erased_turns.iter().any(|id| id == turn) {
-            history.patch(turn, &patch);
+        if !history.erased_turns.iter().any(|id| id == turn)
+            && let Some(room) = history.patch(turn, &patch)
+            && let Some(now) = patch["executed_at_unix_ms"].as_u64()
+        {
+            // Invalidate the view without resending the transcript or admitting a new turn.
+            let _ = self.sender.send(LiveRuntimeEvent {
+                event_id: crate::id("evt"),
+                kind: LiveEventKind::Turn.into(),
+                room_id: room.to_owned(),
+                conversation_id: turn.into(),
+                payload_json: json!({"status":"action_recorded"}).to_string(),
+                emitted_at_unix_ms: now,
+            });
         }
     }
 
@@ -228,6 +238,40 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_receipt_refreshes_only_a_retained_turn_without_republishing_its_text() {
+        let events = Events::default();
+        let observer = events.clone();
+        events.publish(
+            LiveEventKind::Turn,
+            "living",
+            "one",
+            1,
+            json!({"admitted":true,"transcript":"fixture"}),
+        );
+        events.publish(
+            LiveEventKind::Tts,
+            "living",
+            "one",
+            2,
+            json!({"status":"cancelled"}),
+        );
+        let mut stream = events.subscribe();
+        let patch = json!({"executed_status":"accepted", "executed_at_unix_ms":3});
+        observer.update_turn("one", patch.clone());
+        let event = stream.try_recv().ok();
+        assert_eq!(
+            event.as_ref().map(|e| e.payload_json.as_str()),
+            Some(r#"{"status":"action_recorded"}"#)
+        );
+        assert_eq!(events.counts().admitted, 1);
+        events.publish(LiveEventKind::ErasureFence, "living", "one", 4, json!({}));
+        let _ = stream.try_recv();
+        observer.update_turn("one", patch);
+        assert!(stream.try_recv().is_err());
+        assert_eq!(events.conversations("", CAPACITY), json!([]));
+    }
 
     #[test]
     fn noise_and_failed_playback_do_not_evict_or_duplicate_an_admitted_action() {

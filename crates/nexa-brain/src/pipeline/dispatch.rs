@@ -477,21 +477,12 @@ impl Brain {
         }
         let entity_id = action.entity_id.clone();
         let operation = action.operation.name();
-        let result = self.execute_home(crate::id("voice"), action).await;
+        let result = self.execute_voice_home(conversation, action, None).await;
         let latency_ms = started.elapsed().as_millis();
         match &result {
             Ok(receipt) => {
                 tracing::info!(route = "ha", room_id = %room, utterance_id = %conversation,
                 entity_id = %entity_id, operation, latency_ms, status = %receipt.status, detail = %receipt.detail, "Voice route executed");
-                self.events.update_turn(
-                    conversation,
-                    json!({
-                        "executed_entity": entity_id,
-                        "executed_operation": operation,
-                        "executed_status": receipt.status,
-                        "executed_detail": receipt.detail,
-                    }),
-                );
             }
             Err(error) => {
                 tracing::warn!(route = "ha", room_id = %room, utterance_id = %conversation,

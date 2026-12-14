@@ -108,6 +108,30 @@ struct ServiceInner {
 
 type ReceiptReceiver = watch::Receiver<Option<Arc<ActionReceipt>>>;
 
+/// Read-only handle to an already submitted action. Dropping it neither cancels
+/// dispatch nor changes the recorded result. Waiting cannot issue any HA calls.
+pub struct PendingReceipt(ReceiptReceiver);
+
+impl std::fmt::Debug for PendingReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingReceipt").finish_non_exhaustive()
+    }
+}
+
+impl PendingReceipt {
+    pub async fn wait(mut self) -> Result<Arc<ActionReceipt>, ControlError> {
+        loop {
+            if let Some(receipt) = self.0.borrow_and_update().clone() {
+                return Ok(receipt);
+            }
+            self.0
+                .changed()
+                .await
+                .map_err(|_| ControlError::ExecutionInterrupted)?;
+        }
+    }
+}
+
 const COMPLETED_RECEIPT_LIMIT: usize = 1024;
 
 #[derive(Debug, Default)]
@@ -235,10 +259,19 @@ impl ControlService {
         request: ActionRequest,
         now: impl Fn() -> u64 + Send + 'static,
     ) -> Result<Arc<ActionReceipt>, ControlError> {
+        self.submit_with_clock(request, now)?.wait().await
+    }
+
+    /// Reserve FIFO lanes before passing the receipt handle to another task.
+    pub fn submit_with_clock(
+        &self,
+        request: ActionRequest,
+        now: impl Fn() -> u64 + Send + 'static,
+    ) -> Result<PendingReceipt, ControlError> {
         if !valid_request_id(&request.request_id) {
             return Err(ControlError::InvalidRequestId);
         }
-        let (mut receipt, worker) = {
+        let (receipt, worker) = {
             let mut ledger = self
                 .inner
                 .ledger
@@ -313,15 +346,7 @@ impl ControlService {
                 ledger.record_completion(request.request_id);
             });
         }
-        loop {
-            if let Some(receipt) = receipt.borrow_and_update().clone() {
-                return Ok(receipt);
-            }
-            receipt
-                .changed()
-                .await
-                .map_err(|_| ControlError::ExecutionInterrupted)?;
-        }
+        Ok(PendingReceipt(receipt))
     }
 
     /// Read progress without re-submitting a command or exposing its parameter values.

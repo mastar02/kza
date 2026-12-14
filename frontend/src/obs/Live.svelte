@@ -47,7 +47,7 @@
         if (channel === 'live') {
           live = data as LiveRow | null
           if ((live?.type === 'tts' && playbackLabel(live.status)) ||
-              (live?.type === 'turn' && live.status === 'failed')) update()
+              (live?.type === 'turn' && ['failed', 'action_recorded'].includes(live.status))) update()
         } else if (channel === 'conversations') turns = data as Turn[] ?? []
       },
       retired: cancel,
@@ -107,6 +107,7 @@
   <article class="card" aria-live="polite">
     {#if live}
       <h3>{labels[live.type]}</h3>
+      {#if live.type === 'turn' && live.status === 'action_recorded'}<p>Se actualizó el resultado de una acción.</p>{/if}
       {#if live.title}<p>{live.title}</p>{/if}
       {#if live.text}<p>{live.text}</p>{/if}
       {#if live.type === 'tts' && playbackLabel(live.status)}<p>{playbackLabel(live.status)}</p>{/if}
