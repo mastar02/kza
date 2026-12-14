@@ -47,3 +47,27 @@ test('La pausa sigue disponible si falla la consulta y no anuncia un borrado sin
   await expect(panel.getByRole('alert').first()).toBeVisible()
   await expect(panel).not.toContainText('Se borraron')
 })
+
+
+test('Un fallo al guardar la pausa permite repetirla sin ofrecer reactivación', async ({ page }) => {
+  let failed = true
+  await page.route('**' + path, route => {
+    if (route.request().method() === 'POST') {
+      expect(route.request().postDataJSON()).toEqual({ enabled: false })
+      failed = false
+    }
+    return route.fulfill({ json: {
+      enabled: false, revision: 'abc', retained: 0, rooms: 4, max_hours: 24, persistence_failed: failed,
+    } })
+  })
+  await login(page, 'OPERATOR')
+  await page.getByRole('button', { name: 'Acceso y sistema' }).click()
+  const panel = page.getByRole('group', { name: 'Revisión local de pedidos' })
+  const enable = panel.getByRole('button', { name: 'Activar revisión' })
+  await expect(panel.getByRole('alert')).toContainText('Volvé a pausar')
+  await expect(enable).toHaveCount(0)
+  await expect(panel).toContainText('Pausa sin guardar')
+  await panel.getByRole('button', { name: 'Pausar y borrar audios' }).click()
+  await expect(panel).toContainText('Revisión en pausa')
+  await expect(enable).toBeVisible()
+})

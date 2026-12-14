@@ -14,7 +14,8 @@
   const info = $derived(status.data)
   const known = $derived(!status.error && typeof info?.enabled === 'boolean')
   const active = $derived(known && info?.enabled === true)
-  const canEnable = $derived(known && !active && typeof info?.revision === 'string' && info.revision.length > 0)
+  const unsaved = $derived(info?.persistence_failed === true)
+  const canEnable = $derived(known && !active && !unsaved && typeof info?.revision === 'string' && info.revision.length > 0)
   const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : '–'
 
   onMount(() => {
@@ -35,7 +36,7 @@
   function change(enabled: boolean) {
     if (write.busy || !owner.can('admin:manage')) return
     if (enabled && (!canEnable || !window.confirm(
-      '¿Todas las personas que usan estas salas aceptan guardar pedidos de casa cifrados en KZA hasta 24 horas? Se compararán localmente. También se podrá volver a interpretar una consulta de estado dudosa, sin repetir acciones.'
+      '¿Todas las personas que usan estas salas aceptan guardar pedidos de casa cifrados en KZA hasta 24 horas? Nexa comparará los pedidos y podrá volver a interpretar una consulta de estado dudosa. Ambas tareas se hacen en KZA, sin repetir acciones.'
     ))) return
     const body = enabled
       ? { enabled, expected_revision: info?.revision, consent_confirmed: true }
@@ -54,8 +55,8 @@
 <div class:card={!compact} class:compact aria-label="Revisión local de pedidos" role="group">
   {#if !compact}<h2>Revisión de pedidos de voz</h2>{/if}
   <div class="button-row">
-    <span class="pill" class:active>{active ? 'Revisión local activa' : known ? 'Revisión en pausa' : 'Revisión sin verificar'}</span>
-    {#if active || !known || info?.persistence_failed === true}
+    <span class="pill" class:active>{unsaved ? 'Pausa sin guardar' : active ? 'Revisión local activa' : known ? 'Revisión en pausa' : 'Revisión sin verificar'}</span>
+    {#if active || !known || unsaved}
       <button disabled={write.busy} onclick={() => change(false)}>Pausar y borrar audios</button>
     {/if}
     {#if !compact}
@@ -67,8 +68,8 @@
   </div>
   {#if write.feedback}<p role="status">{write.feedback}</p>{/if}
   {#if status.error}<p role="alert" class="error">{status.error}</p>{/if}
-  {#if info?.persistence_failed === true}
-    <p class="error" role="alert">Revisión suspendida en esta ejecución. Volvé a pausar y verificá el resultado antes de reiniciar.</p>
+  {#if unsaved}
+    <p class="error" role="alert">La revisión está suspendida ahora. Podría reactivarse al reiniciar. Volvé a pausar y verificá el resultado.</p>
   {/if}
   {#if compact}
     <p class="muted">
@@ -76,7 +77,7 @@
       Los micrófonos y la memoria ambiental se controlan aparte.
     </p>
   {:else}
-    <p>Solo se comparan pedidos de casa reconocidos con «Nexa» en las {count(info?.rooms)} salas.
+    <p>Con la revisión activa, solo se comparan pedidos de casa reconocidos con «Nexa» en las {count(info?.rooms)} salas.
       El audio se cifra en memoria de KZA. Se borra al pausar, reiniciar o cumplir {count(info?.max_hours)} horas.</p>
     {#if active}
       <div class="metrics">
@@ -89,7 +90,7 @@
         Comparaciones incompletas · {count(info?.errors)}.
       </p>
     {/if}
-    <p class="muted">Además de comparar transcripciones, Nexa puede volver a interpretar una consulta de estado dudosa sin ejecutar acciones.
+    <p class="muted">La revisión activa permite una segunda lectura local de consultas de estado dudosas. Al pausar se detienen tanto la comparación como la segunda lectura.
       Si hay visitas, pausá la revisión. Los micrófonos y la memoria ambiental se controlan aparte.</p>
   {/if}
 </div>
