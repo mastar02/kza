@@ -451,6 +451,82 @@ sin verificar. Ver pruebas de `pipeline::review`, `command_review` y
 `tests-v2/e2e/specs/review.spec.ts`. La autorización de una instalación
 se verifica desde su control de operación, nunca a partir de este documento.
 
+### Análisis de conversaciones y patrones de voz
+
+**Estado** `accepted` · 2026-12-14 · Nexa v2. Se pidió integrar al
+análisis cómo se separan las conversaciones y cómo se distingue la voz.
+La revisión acordada es anónima y acotada. No amplía el consentimiento
+para grabar, identificar personas, crear perfiles ni cruzar conversaciones.
+Cada uso requiere el consentimiento correspondiente. Las decisiones sobre
+cuándo se admite una orden de casa y la revisión cifrada de pedidos se
+mantienen separadas.
+
+**Cómo revisar desde el panel**
+
+1. En **Observabilidad → Voces** o **Voces y consentimientos**, elegir
+   **Analizar conversaciones**, una sala y **Consultar grupos**. Se requieren
+   permisos de operación para revisar voces y administrar el sistema. La
+   lista de salas usa el catálogo de Casa.
+2. La vista toma hasta los 50 últimos registros vigentes agregados en esa
+   sala. Muestra la hora local del dispositivo. Un grupo puede estar
+   incompleto por el límite, un rechazo o un borrado. El orden de llegada
+   puede diferir del de captura. Dentro de cada grupo se ordena por inicio.
+3. **Leer** consulta una sola vista previa. Los avisos de repetición, cierre
+   o frase breve orientan una revisión humana. Sin audio de referencia ni
+   una transcripción verificada no se puede medir la tasa de errores de
+   palabras. No se corrigen palabras ni se entrena con esos avisos.
+4. Usar **Limpiar vista** para retirar la consulta. Al cambiar de sala,
+   ocultar la pestaña, perder el canal o vencer el recibo se retiran los
+   resultados. Limpiar la pantalla no borra los registros de origen. La
+   opción **Pausar y borrar audios** afecta a pedidos de voz. La captura
+   ambiental y el silencio total tienen controles propios.
+
+**Cómo interpretar los resultados**
+
+- El audio ambiental se segmenta con voz sostenida, silencios y un tope
+  de 12 s. El clasificador comprueba la calidad y las señales de medios,
+  incluida la reproducción declarada por la sala cuando está disponible.
+  Cuatro tramos seguidos con voz casi continua desde una dirección estable
+  pueden parecer un medio. La racha vence al cambiar de época de captura,
+  retroceder la hora o superar 45 s entre inicios. No se toma una frase
+  parecida al cierre de un video como prueba de su origen.
+- El cerebro agrupa por sala y hasta 45 s entre inicios. El barrido espera
+  otros 12 s de captura y 1 s de entrega para que llegue un tramo ya iniciado.
+  Esa espera no extiende el intervalo de agrupación. Una continuación puede
+  contener otra voz. Se preservan las dos líneas anónimas aunque compartan
+  palabras en el borde.
+- Un patrón repetido significa que la agrupación anónima existente figura
+  al menos dos veces en ese grupo visible. La consulta usa únicamente
+  metadatos de pertenencia vigente y pendiente, sin recuperar audios ni
+  comparar vectores. Se omite la marca si hay vínculo, suspensión o
+  procedencia dudosa. Los números empiezan de nuevo en cada grupo y
+  consulta. La vista no estima una cantidad de personas.
+- El agrupador de captura admite una distancia de coseno de hasta 0,38
+  y exige margen de al menos 0,05 si hay dos candidatos. Se preservan
+  los umbrales porque la fragmentación también puede ser efecto de
+  recortes breves, ruido y voces superpuestas. Aflojar el criterio sin
+  referencias verificadas arriesga mezclar voces. La identificación
+  individual depende de su propio interruptor, un vínculo y consentimiento
+  vigentes. Esta consulta no los modifica.
+
+**Diagnóstico técnico**
+
+`Ambient observation` separa `queue_ms` y `latency_ms`. Los trabajos
+ambientales tienen 15 s totales desde su admisión en el cerebro.
+`expired_in_queue` indica que se descartó antes de la inferencia.
+`before_resume` indica que el inicio con su margen de audio pudo preceder
+a la reanudación. Se protege el prefijo de 480 ms al inferir y escribir.
+El límite de antigüedad de 2 s en el búfer del proceso se cuenta desde
+la entrega del audio al programa. No mide el búfer físico del dispositivo.
+En una discontinuidad se puede perder audio ambiental reciente para excluir
+muestras pendientes. El detector de activación conserva su flujo.
+
+Comprobar con `room_pipeline`, `ambient_e2e`, `ambient_conversation_e2e`,
+las pruebas de `voice::captures`, `routes::voices::analysis`,
+`frontend/tests/voiceAnalysis.test.ts` y `tests-v2/e2e/specs/obs.spec.ts`.
+Usar datos sintéticos. No incluir muestras, vistas previas ni identificadores
+reales en reportes o fixtures.
+
 ## Cuando HA deniega el acceso
 
 | Señal | Comportamiento y siguiente comprobación |
