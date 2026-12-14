@@ -28,7 +28,9 @@ async fn setup_with(reflect: bool, allow_on: bool) -> Result<(Harness, MockServe
                 } else {
                     "off"
                 };
-                let light = json!({"entity_id":"light.escritorio","state":state,"attributes":{}});
+                let light = json!({"entity_id":"light.escritorio","state":state,"attributes":{
+                    "supported_color_modes":["brightness"],"brightness":128
+                }});
                 ResponseTemplate::new(200).set_body_json(if list { json!([light]) } else { light })
             })
             .mount(&ha)
@@ -48,11 +50,23 @@ async fn setup_with(reflect: bool, allow_on: bool) -> Result<(Harness, MockServe
             .mount(&ha)
             .await;
     }
+    let dimmer = on.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/services/light/turn_on"))
+        .and(body_json(
+            json!({"entity_id":"light.escritorio","brightness_pct":50}),
+        ))
+        .respond_with(move |_: &wiremock::Request| {
+            dimmer.store(true, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!([]))
+        })
+        .mount(&ha)
+        .await;
     let mut h = Harness::start_with_sync(|cfg| {
         cfg.core.home_assistant.url = ha.uri();
         cfg.core.home_assistant.full_refresh_interval_s = 1;
         cfg.core.audio.wake_threshold = 0.40;
-        let mut permitted = vec!["turn_off".into()];
+        let mut permitted = vec!["turn_off".into(), "brightness".into()];
         if allow_on {
             permitted.push("turn_on".into());
         }
@@ -182,6 +196,14 @@ async fn a_light_continuation_cannot_cross_rooms_or_route_ambiguous_speech() -> 
     let (mut h, ha, mut events) = setup().await?;
     let cases = [
         ("weak-stt", "__weak_light__", Kind::Command, 0.8, "", 1),
+        (
+            "alias",
+            "Next up, encendé la luz del escritorio",
+            Kind::FollowUp,
+            0.0,
+            "",
+            1,
+        ),
         (
             "foreign",
             "Prendé la luz del living",
@@ -491,5 +513,109 @@ async fn a_voice_disconnect_between_commands_clears_the_confirmation() -> Result
     assert_eq!(turn["reason"], "unverified_wake");
     h.stop().await?;
     assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_brightness_slot_on_turn_on_preserves_the_general_followup() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    h.capture_from(
+        "escritorio",
+        "brightness",
+        "Nexa, prendé la luz al 50%",
+        Kind::Command,
+        0.75,
+        "",
+    )
+    .await?;
+    completed(
+        &mut h,
+        &mut events,
+        "brightness",
+        "En el escritorio, la luz está al 50 por ciento.",
+    )
+    .await?;
+    h.clock.advance(1);
+    h.capture_from(
+        "escritorio",
+        "ordinary",
+        "Apagá la luz",
+        Kind::FollowUp,
+        0.0,
+        "",
+    )
+    .await?;
+    let turn: Value = serde_json::from_str(
+        &event(&mut events, Event::Turn, "ordinary")
+            .await?
+            .payload_json,
+    )?;
+    assert_eq!(turn["admitted"], true);
+    assert_ne!(turn["reason"], "confirmed_light_followup");
+    completed(
+        &mut h,
+        &mut events,
+        "ordinary",
+        "Luz apagada en el escritorio.",
+    )
+    .await?;
+    h.stop().await?;
+    assert_eq!(
+        posts(&ha).await,
+        [
+            "/api/services/light/turn_on",
+            "/api/services/light/turn_off"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_state_followup_after_a_switch_is_read_locally_and_spends_the_opportunity() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    prime(&mut h, &mut events, "before-status").await?;
+    h.clock.advance(1);
+    h.capture_from(
+        "escritorio",
+        "status",
+        "¿Cómo está la luz del escritorio?",
+        Kind::FollowUp,
+        0.0,
+        "",
+    )
+    .await?;
+    completed(&mut h, &mut events, "status", "La luz está apagada.").await?;
+    h.clock.advance(1);
+    let again = attempt(&mut h, &mut events, "after-status", Kind::Command, 0.61, "").await?;
+    assert_eq!(again["admitted"], false);
+    h.stop().await?;
+    assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disputed_fragment_never_requests_a_repeat_or_reaches_a_model() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    h.capture_from(
+        "escritorio",
+        "disputed",
+        "__weak_fragment__",
+        Kind::Command,
+        0.55,
+        "otra frase",
+    )
+    .await?;
+    let turn: Value = serde_json::from_str(
+        &event(&mut events, Event::Turn, "disputed")
+            .await?
+            .payload_json,
+    )?;
+    assert_eq!(turn["reason"], "fragment_vetoed");
+    assert_eq!(turn["admitted"], false);
+    assert!(turn["normalized"].is_null() && turn["transcript"].is_null());
+    assert!(h.spoken.try_recv().is_err());
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await.is_empty());
     Ok(())
 }

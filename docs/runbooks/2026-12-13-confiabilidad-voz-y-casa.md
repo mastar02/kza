@@ -129,7 +129,8 @@ una palabra, sin corroboración y con `avg_logprob` menor a −1,10, el motivo
 `weak_named_fragment` indica que Nexa pide repetir el nombre y la orden. Es
 una respuesta local. No se consulta al modelo generativo, no se ejecuta una
 acción y no se conserva la frase en el historial. Una transcripción en
-conflicto o un temporizador activo impiden esa respuesta. La ruta registrada
+conflicto o un temporizador activo impiden esa respuesta (`fragment_vetoed`).
+La ruta registrada
 por el clasificador describe la decisión inicial. Para saber qué ocurrió
 finalmente, mirar también el motivo, la admisión y el recibo.
 
@@ -210,13 +211,17 @@ ocho segundos desde que finaliza la respuesta hablada.
 
 Tras encender o apagar una luz por la ruta directa, el seguimiento nativo
 sin nombre queda limitado a este control y a consultas independientes de
-hora o estado con ruta local. Esto evita interpretar una orden abreviada
+hora o estado con ruta local. Esas consultas también consumen la oportunidad.
+Para iniciar otra orden sin esperar, comenzar con «Nexa». Una expresión
+rechazada en este seguimiento se descarta sin emitir sonido. Esto evita
+interpretar una orden abreviada
 en el micrófono equivocado si se actuó sobre otra sala. El control de brillo
 y de tono conserva su seguimiento general. Una nueva activación que ya
 cuenta con evidencia suficiente por sí misma sigue la admisión ordinaria.
 Una captura en la cola no hereda permisos vencidos. Si la suscripción se
-corta durante el reconocimiento, `stale_voice_stream` descarta el turno
-pendiente, incluso si era una petición de detener un aviso.
+corta durante el reconocimiento, `stale_voice_stream` descarta las
+recuperaciones y los seguimientos pendientes. Las órdenes independientes y
+la petición de detener un aviso conservan su verificación habitual.
 
 Las reglas están en `crates/nexa-brain/src/pipeline/followup.rs` y
 `dispatch.rs`. Las pruebas en `crates/nexa-brain/tests/e2e/light_followup.rs`

@@ -290,11 +290,23 @@ impl Brain {
         // A fresh Command with enough independent evidence must still work.
         // Only a native continuation or an otherwise unverified wake can
         // need the extra permission. Preserve independent read-only routes.
+        let addressed = words(&stt.text).split_whitespace().next() == Some("nexa");
         let after_light = matches!(previous, Previous::Light(_))
             && (follow_up || unverified_wake)
             && !recovered
-            && !contains_wake_word(&stt.text)
+            && !addressed
             && !routed.acceptance.ring_stop;
+        // State queries can initially look like conversation or weather to
+        // the router. Resolve them on the same local path used by respond().
+        if after_light
+            && follow_up
+            && admitted
+            && routed.acceptance.accept
+            && let Some(query) = self.router.home_state_query(&routed, room)
+        {
+            routed.route = Route::HomeState(query);
+            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+        }
         let light_attempt = after_light
             && !private_query
             && !matches!(routed.route, Route::Time(_) | Route::HomeState(_));
@@ -325,7 +337,12 @@ impl Brain {
         );
         let low_confidence_llm =
             should_drop_low_confidence_llm(&routed.route, stt.avg_logprob, &stt.text);
-        let silent_drop_reason = if self.active.followups.generation() != generation {
+        // Never carry window permissions across a lost subscription. An
+        // independently authorized command or a ringing timer keeps its path.
+        let stale_context = (follow_up || light_followup || recovered)
+            && !routed.acceptance.ring_stop
+            && self.active.followups.generation() != generation;
+        let silent_drop_reason = if stale_context {
             Some("stale_voice_stream")
         } else if fragment && !repeat {
             Some("fragment_vetoed")
@@ -406,9 +423,12 @@ impl Brain {
         } else if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {
             let window =
                 Duration::from_secs(self.config.core.household.voice_choice_window_s.into());
-            use nexa_nlu::grammar::{Domain, Operation};
+            // "On" can have brightness or color slots. Only a resolved,
+            // binary switch gets a narrower continuation than the general one.
             let direct_light = matches!(&routed.route, Route::Domotics(cmd)
-                if cmd.domain == Domain::Light && matches!(cmd.operation, Operation::On | Operation::Off));
+                if cmd.domain == nexa_nlu::grammar::Domain::Light
+                    && self.resolve_voice_action(cmd, room).is_some_and(|action|
+                        matches!(action.operation, nexa_ha::Operation::TurnOn | nexa_ha::Operation::TurnOff)));
             let pending = self.active.followups.open(
                 utterance,
                 generation,
@@ -421,7 +441,7 @@ impl Brain {
                 && matches!(&routed.route, Route::Domotics(cmd) if cmd.room.as_deref() == Some(room))
                 && !ring_open
                 && shadow_veto_ok
-                && words(&stt.text).split_whitespace().next() == Some("nexa")
+                && addressed
             {
                 light = pending;
             }
