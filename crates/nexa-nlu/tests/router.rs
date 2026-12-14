@@ -1322,7 +1322,11 @@ fn short_polar_questions_must_be_marked_and_cannot_be_an_order_or_a_statement() 
 
 #[test]
 fn an_inferred_action_cannot_override_plain_speech_with_or_without_a_device() {
-    use nexa_nlu::grammar::blocks_inferred_action;
+    use nexa_nlu::grammar::InferredActionLimit::{Block, LocalLightOn, Standard};
+    let router = RouterEngine::new(RouterSettings {
+        wake_words: vec!["luna".into()],
+        ..Default::default()
+    });
     for s in [
         "Nexa, no apagues el escritorio.",
         "Nexa, no aparece el escritorio.",
@@ -1335,6 +1339,16 @@ fn an_inferred_action_cannot_override_plain_speech_with_or_without_a_device() {
         "¿Prendé el escritorio?",
         "Nexa, ¿cuándo se apaga la luz del escritorio?",
         "Nexa, ¿podés no apagarlo?",
+        "Nexa, ¿está oscuro?",
+        "Tengo poca luz, ¿podés prender la luz del escritorio?",
+        "Nexa, no veo nada",
+        "Estoy sin luz",
+        "Tengo poca luz, no veo",
+        "Nexa, está oscuro pero no prendas nada",
+        "Luna, ¿cuándo se apaga el escritorio?",
+        "Olvidate de prenderlo",
+        "Cancelá el pedido",
+        "Dejá de apagarlo",
         "Nexa, ¿podés contarme cómo se apaga el aire?",
         "Nexa, la luz del escritorio está apagada",
         "Nexa, sin encender el aire",
@@ -1342,14 +1356,24 @@ fn an_inferred_action_cannot_override_plain_speech_with_or_without_a_device() {
         "Nexa, decime si quedó encendida",
         "",
     ] {
-        assert!(blocks_inferred_action(s), "{s}");
+        assert_eq!(router.inferred_action_limit(s), Block, "{s}");
     }
     for s in [
         "Tengo poca luz acá",
+        "Nexa, está oscuro",
+        "Luna, está muy oscuro acá",
+        "Tengo poca luz, ¿podés prender?",
+        "Nexa, hay poca luz",
+    ] {
+        assert_eq!(router.inferred_action_limit(s), LocalLightOn, "{s}");
+    }
+    for s in [
+        "Luna, ¿podés por favor prender la lámpara?",
+        "¿Podés encenderme la lámpara?",
         "Nexa, ¿podés prender la luz?",
         "Nexa, buenos días, prendé la luz",
         "Nexa, prendelo ahora.",
     ] {
-        assert!(!blocks_inferred_action(s), "{s}");
+        assert_eq!(router.inferred_action_limit(s), Standard, "{s}");
     }
 }

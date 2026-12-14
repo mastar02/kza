@@ -781,24 +781,28 @@ async fn a_model_cannot_turn_a_negative_room_request_into_a_light_command() -> R
         .mount(&ha)
         .await;
     let llm = MockServer::start().await;
-    let action = json!({
-        "action": {"entity_id": "light.grupo_living", "operation": "turn_on", "params": {}},
-        "confidence": 0.99,
-        "reply": "Prendo la luz."
-    });
-    let chunk = json!({"choices": [{"delta": {"content": action.to_string()}}]});
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .and(wiremock::matchers::body_string_contains(
-            "no apagues el escritorio",
-        ))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
-        )
-        .mount(&llm)
-        .await;
+    for (needle, op) in [
+        ("no apagues el escritorio", "turn_on"),
+        ("está oscuro", "turn_off"),
+        ("hay poca luz", "turn_on"),
+    ] {
+        let action = json!({
+            "action": {"entity_id": "light.grupo_living", "operation": op, "params": {}},
+            "confidence": 0.99,
+            "reply": "Listo."
+        });
+        let chunk = json!({"choices": [{"delta": {"content": action.to_string()}}]});
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(wiremock::matchers::body_string_contains(needle))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
+            )
+            .mount(&llm)
+            .await;
+    }
     let mut h = Harness::start(
         |cfg| {
             cfg.core.home_assistant.url = ha.uri();
@@ -828,6 +832,30 @@ async fn a_model_cannot_turn_a_negative_room_request_into_a_light_command() -> R
         .count();
     assert_eq!(posts, 0, "a negative request authorized a model suggestion");
     assert_eq!(response, "No hice cambios en la casa.");
+
+    for (id, phrase, reply) in [
+        (
+            "wrong-way",
+            "Nexa, está oscuro.",
+            "No puedo ejecutar esa acción por voz.",
+        ),
+        ("indirect", "Nexa, hay poca luz.", "Mandé la orden."),
+    ] {
+        h.clock.advance(1);
+        h.capture_from("living", id, phrase, Kind::Command, 0.78, "")
+            .await?;
+        assert_eq!(receive(&mut h.spoken).await?, reply, "{id}");
+        h.playback().await?;
+    }
+    let requests = ha.received_requests().await.unwrap();
+    let mut posts = requests.iter().filter(|r| r.method.as_str() == "POST");
+    let on = posts.next().unwrap();
+    assert_eq!(on.url.path(), "/api/services/light/turn_on");
+    assert_eq!(
+        on.body_json::<Value>()?,
+        json!({"entity_id": "light.grupo_living"})
+    );
+    assert!(posts.next().is_none());
     h.stop().await
 }
 

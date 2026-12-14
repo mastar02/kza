@@ -2,8 +2,8 @@
 
 use crate::normalize::{strip_head, words};
 
-pub use guards::blocks_inferred_action;
-pub(crate) use guards::{has_deferral_time, non_immediate};
+pub use guards::InferredActionLimit;
+pub(crate) use guards::{has_deferral_time, inferred_action_limit, non_immediate};
 pub(crate) use lexicon::{action, entity_at};
 pub(crate) use parse::parse_core;
 pub use query::HomeStateQuery;

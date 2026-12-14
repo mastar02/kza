@@ -322,9 +322,16 @@ no están todas encendidas ni todas apagadas.
 Si una frase queda para el modelo conversacional y este sugiere actuar,
 se comprueban también las negaciones, preguntas y referencias de tiempo
 antes del envío, incluso cuando la frase solo nombra la sala. Si se veta
-la sugerencia, Nexa informa que no hizo cambios. Esta protección depende
-del texto reconocido. Una negación perdida en la transcripción sigue
-siendo un riesgo.
+la sugerencia, Nexa informa que no hizo cambios. Las consultas de estado
+usan la lectura de HA. Si falta esa evidencia se evita afirmar un estado
+a partir de una acción sugerida por el modelo.
+
+«Tengo poca luz» y «está oscuro» pueden resultar en una propuesta de
+encendido de la luz propia. Se rechaza toda propuesta de apagarla o cambiar
+otro equipo ante esas frases. Por precaución, quejas con negación como
+«no veo nada» o «estoy sin luz» no permiten inferir una acción. Pedir
+«Nexa, prendé la luz» para encenderla. Esta protección depende del texto
+reconocido. Una negación perdida en la transcripción sigue siendo un riesgo.
 
 La vinculación es opcional en `ha-controls.toml`. Solo se configura con
 el grupo predeterminado y un interruptor ya autorizados para ambas

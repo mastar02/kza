@@ -67,31 +67,105 @@ fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
     None
 }
 
-/// A model may propose a device even when the grammar saw no appliance
-/// (e.g. "no apagues el escritorio"). Inferred actions must still respect
-/// negation, timing, reported speech and questions about the house.
-pub fn blocks_inferred_action(text: &str) -> bool {
-    let core = crate::normalize::strip_head(text, &[]);
-    let folded = words(&core);
-    let mut tokens = folded.split_whitespace();
-    let Some(first) = tokens.next() else {
-        return true;
+/// Additional restrictions only. No variant can authorize an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InferredActionLimit {
+    Block,
+    LocalLightOn,
+    Standard,
+}
+
+fn polite_switch(body: &str) -> bool {
+    let Some((lead, tail)) = body.split_once(' ') else {
+        return false;
     };
-    let polite = matches!(first, "podes" | "puedes" | "podrias" | "podria" | "podre");
-    speech_context(&core, &folded).is_some()
+    if !matches!(lead, "podes" | "puedes" | "podrias" | "podria" | "podre") {
+        return false;
+    }
+    let tail = tail.strip_prefix("por favor ").unwrap_or(tail);
+    tail.split_whitespace().next().is_some_and(|verb| {
+        action(verb).is_some() || matches!(verb, "encenderme" | "prenderme" | "apagarme")
+    })
+}
+
+/// A model can suggest an appliance where the grammar saw none, as
+/// in "no apagues el escritorio". Check the whole request first.
+pub(crate) fn inferred_action_limit(text: &str, wakes: &[String]) -> InferredActionLimit {
+    use InferredActionLimit::{Block, LocalLightOn, Standard};
+    let core = crate::normalize::strip_head(text, wakes);
+    let folded = words(&core);
+    let Some(first) = folded.split_whitespace().next() else {
+        return Block;
+    };
+    if speech_context(&core, &folded).is_some()
         || has_deferral_time(&folded)
         || folded.split_whitespace().any(|w| {
             matches!(
                 w,
-                "no" | "nunca" | "jamas" | "tampoco" | "ni" | "sin" | "evita" | "evites"
+                "no" | "nunca"
+                    | "jamas"
+                    | "tampoco"
+                    | "ni"
+                    | "sin"
+                    | "evita"
+                    | "evites"
+                    | "olvidate"
+                    | "cancela"
+                    | "cancelar"
+                    | "cancelalo"
             )
         })
-        // "Tengo poca luz" remains a natural home request.
-        || (first != "tengo" && INFORMATION.is_match(&folded))
-        || matches!(first, "cuanto" | "cuantos" | "cuanta" | "cuantas" | "cual" | "cuales"
-            | "decime" | "dime" | "contame" | "cuentame" | "explicame" | "consulta")
-        || (polite && tokens.next().and_then(action).is_none())
-        || (!polite && text.contains(['?', '¿']))
+        || folded.starts_with("deja de ")
+    {
+        return Block;
+    }
+
+    // Keep ordinary indirect requests, but a model may only propose
+    // switching on the unique default light of the requesting room.
+    let hint = folded.strip_suffix(" aca").unwrap_or(&folded);
+    if matches!(
+        hint,
+        "esta oscuro" | "esta muy oscuro" | "esta re oscuro" | "tengo poca luz" | "hay poca luz"
+    ) {
+        return if text.contains(['?', '¿']) {
+            Block
+        } else {
+            LocalLightOn
+        };
+    }
+    if matches!(
+        folded.as_str(),
+        "tengo poca luz podes prender"
+            | "tengo poca luz podes encender"
+            | "tengo poca luz podes prender la luz"
+            | "tengo poca luz podes encender la luz"
+    ) {
+        return LocalLightOn;
+    }
+    if (first != "tengo" && INFORMATION.is_match(&folded))
+        || matches!(
+            first,
+            "cuanto"
+                | "cuantos"
+                | "cuanta"
+                | "cuantas"
+                | "cual"
+                | "cuales"
+                | "decime"
+                | "dime"
+                | "contame"
+                | "cuentame"
+                | "explicame"
+                | "consulta"
+        )
+        || ((matches!(first, "podes" | "puedes" | "podrias" | "podria" | "podre")
+            || text.contains(['?', '¿']))
+            && !polite_switch(&folded))
+    {
+        Block
+    } else {
+        Standard
+    }
 }
 
 regex_patterns! {

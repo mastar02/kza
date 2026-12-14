@@ -298,6 +298,11 @@ impl RouterEngine {
         true
     }
 
+    /// Apply speech restrictions even if only the downstream model suggests a device.
+    pub fn inferred_action_limit(&self, text: &str) -> grammar::InferredActionLimit {
+        grammar::inferred_action_limit(text, &self.wakes)
+    }
+
     /// An acoustic hit can arrive after the recognizer has dropped the name.
     /// Only exact, single-room questions qualify. In particular, a statement
     /// about a device, an instruction or an unknown prefix must not qualify.

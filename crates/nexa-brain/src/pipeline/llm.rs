@@ -5,6 +5,7 @@ use std::{
 
 use nexa_ha::EffectIntent;
 use nexa_llm::{CancellationToken, ChatTurn, LlmError};
+use nexa_nlu::grammar::InferredActionLimit;
 use nexa_proto::v1::{self, LiveEventKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -381,9 +382,15 @@ impl Brain {
 
         let min_conf = self.config.core.nlu.min_llm_command_confidence;
         if let Some(action) = decision.action {
-            if is_readonly_state_query(text) || nexa_nlu::grammar::blocks_inferred_action(text) {
-                // An affirmative reply from the same model is not a receipt.
-                let reply = "No hice cambios en la casa.";
+            let limit = self.router.inferred_action_limit(text);
+            let readonly = is_readonly_state_query(text);
+            if readonly || limit == InferredActionLimit::Block {
+                // A generated claim of state or success is not a receipt.
+                let reply = if readonly {
+                    "No pude verificar el estado. No hice cambios."
+                } else {
+                    "No hice cambios en la casa."
+                };
                 self.events.update_turn(
                     conversation,
                     json!({
@@ -418,7 +425,11 @@ impl Brain {
             } else {
                 None
             };
-            if let Some(intent) = intent {
+            if let Some(intent) = intent.filter(|intent| {
+                limit != InferredActionLimit::LocalLightOn
+                    || (intent.operation == nexa_ha::Operation::TurnOn
+                        && self.local_light_switch(intent, &turn.zone))
+            }) {
                 let entity_id = intent.entity_id.clone();
                 let operation = intent.operation.name();
                 let result = self
