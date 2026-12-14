@@ -9,7 +9,7 @@ use std::{
 
 use nexa_brain::{
     Brain, BrainError, Dependencies, HomeDependencies,
-    clients::{UdsAudio, UdsMemory, UdsMl, channel},
+    clients::{UdsAudio, UdsMemory, UdsMl, audio_channel, channel},
     control::BoundControl,
     notify::Notifier,
 };
@@ -90,7 +90,7 @@ async fn run() -> Result<(), BrainError> {
         .map(|token| HomeDependencies::new(&config, token))
         .transpose()?;
     let audio = Arc::new(UdsAudio(
-        AudioServiceClient::new(channel(&runtime.join(sockets::AUDIO)))
+        AudioServiceClient::new(audio_channel(&runtime.join(sockets::AUDIO)))
             .max_decoding_message_size(5 * 1024 * 1024),
     ));
     let ml = Arc::new(UdsMl(MlServiceClient::new(channel(

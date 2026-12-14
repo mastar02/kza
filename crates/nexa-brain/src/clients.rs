@@ -173,8 +173,20 @@ pub trait MemoryClient: Debug + Send + Sync {
 
 /// Lazily connect so mutually dependent daemons can start in any order.
 pub fn channel(path: &Path) -> Channel {
+    uds_channel(path, Endpoint::from_static("http://[::]:50051"))
+}
+
+/// Detect a wedged transport without treating a quiet room as a lost subscription.
+pub fn audio_channel(path: &Path) -> Channel {
+    let endpoint = Endpoint::from_static("http://[::]:50051")
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .keep_alive_timeout(Duration::from_secs(5));
+    uds_channel(path, endpoint)
+}
+
+fn uds_channel(path: &Path, endpoint: Endpoint) -> Channel {
     let path = path.to_path_buf();
-    Endpoint::from_static("http://[::]:50051")
+    endpoint
         .connect_timeout(Duration::from_secs(2))
         .connect_with_connector_lazy(service_fn(move |_: tonic::transport::Uri| {
             let path = path.clone();

@@ -720,8 +720,9 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
             state: state as i32,
             uptime_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             detail: format!(
-                "{detail}; amp_mode={}; utterances_published={}; utterances_dropped={}; utterances_lagged={}; playbacks_failed={}; capture_xruns={}; ring_overruns={}; watchdog_reboots={}; stale_rooms={stale}; playback_degraded_rooms={playback_degraded}",
+                "{detail}; amp_mode={}; utterance_subscribers={}; utterances_published={}; utterances_dropped={}; utterances_lagged={}; playbacks_failed={}; capture_xruns={}; ring_overruns={}; watchdog_reboots={}; stale_rooms={stale}; playback_degraded_rooms={playback_degraded}",
                 self.amp.mode(),
+                self.utterances.receiver_count(),
                 self.diagnostics.utterances_published.load(Relaxed),
                 self.diagnostics.utterances_dropped.load(Relaxed),
                 self.diagnostics.utterances_lagged.load(Relaxed),
@@ -1076,5 +1077,23 @@ mod tests {
             (UTTERANCE_QUEUE + 2) as u64
         );
         assert_eq!(diagnostics.utterances_lagged.load(Relaxed), 2);
+        let health = || service.get_health(Request::new(Empty {}));
+        assert!(
+            health()
+                .await
+                .unwrap()
+                .into_inner()
+                .detail
+                .contains("utterance_subscribers=1;")
+        );
+        drop(stream);
+        assert!(
+            health()
+                .await
+                .unwrap()
+                .into_inner()
+                .detail
+                .contains("utterance_subscribers=0;")
+        );
     }
 }

@@ -29,6 +29,9 @@ const DISTILL_QUEUE_CAPACITY: usize = 32;
 const AMBIENT_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_OBSERVATION_PREVIEW_BYTES: usize = 4096;
 const VOICE_ID_TIMEOUT: Duration = Duration::from_millis(200);
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
+const RECONNECT_DELAY: Duration = Duration::from_millis(250);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -208,30 +211,58 @@ impl Brain {
             }
         });
         let ambient_enabled = self.config.core.memory.ambient_enabled && self.memory.is_some();
+        let mut delay = RECONNECT_DELAY;
+        let mut attempts = 0_u64;
         while !self.shutdown.is_cancelled() {
             let result = tokio::select! {
                 _ = self.shutdown.cancelled() => break,
-                result = self.audio.subscribe(ambient_enabled) => result,
+                result = tokio::time::timeout(SUBSCRIBE_TIMEOUT, self.audio.subscribe(ambient_enabled)) => result,
             };
-            if let Ok(mut stream) = result {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = self.shutdown.cancelled() => break,
-                        Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
-                        item = stream.next() => {
-                            match item {
+            let code = match result {
+                Ok(Ok(mut stream)) => {
+                    self.events.voice_connection(true);
+                    tracing::info!(attempts, "Voice subscription connected");
+                    attempts = 0;
+                    delay = RECONNECT_DELAY;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = self.shutdown.cancelled() => break tonic::Code::Cancelled,
+                            Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
+                            item = stream.next() => match item {
                                 Some(Ok(utterance)) => self.accept(utterance, &mut jobs, &mut ambient_rooms, &distill_tx, ambient_enabled),
-                                _ => break,
+                                Some(Err(error)) => break error.code(),
+                                None => break tonic::Code::Unavailable,
                             }
                         }
                     }
                 }
+                Ok(Err(error)) => error.code(),
+                Err(_) => tonic::Code::DeadlineExceeded,
+            };
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            self.events.voice_connection(false);
+            self.active
+                .followups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            attempts = attempts.saturating_add(1);
+            if attempts.is_power_of_two() {
+                tracing::warn!(
+                    ?code,
+                    attempts,
+                    delay_ms = delay.as_millis(),
+                    "Voice subscription unavailable"
+                );
             }
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = tokio::time::sleep(delay) => {}
             }
+            delay = (delay * 2).min(MAX_RECONNECT_DELAY);
         }
         ambient_rooms.clear();
         drop(distill_tx);

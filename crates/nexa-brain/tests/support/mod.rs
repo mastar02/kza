@@ -4,14 +4,14 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
 
 use nexa_brain::{
     Brain, Dependencies, HomeDependencies,
-    clients::{StreamOf, UdsAudio, UdsMemory, UdsMl, channel},
+    clients::{StreamOf, UdsAudio, UdsMemory, UdsMl, audio_channel, channel},
     control::BoundControl,
 };
 use nexa_config::{LoadedBundle, NexaConfig};
@@ -32,7 +32,7 @@ use tokio::{
     sync::{Mutex, mpsc},
     task::JoinSet,
 };
-use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
+use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{
     Request, Response, Status, Streaming,
     transport::{Channel, Server},
@@ -64,7 +64,8 @@ impl Clock for TestClock {
 #[derive(Debug)]
 pub struct Audio {
     zones: HashSet<String>,
-    capture: Mutex<Option<mpsc::Receiver<std::result::Result<AudioUtterance, Status>>>>,
+    capture: Arc<Mutex<mpsc::Receiver<std::result::Result<AudioUtterance, Status>>>>,
+    hang_next_subscription: Arc<AtomicBool>,
     played: mpsc::UnboundedSender<PlayAudioChunk>,
     cancelled: mpsc::UnboundedSender<CancelPlaybackRequest>,
 }
@@ -77,13 +78,21 @@ impl AudioService for Audio {
         &self,
         _: Request<SubscribeUtterancesRequest>,
     ) -> Reply<Self::SubscribeUtterancesStream> {
+        if self.hang_next_subscription.swap(false, Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
         let capture = self
             .capture
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| Status::failed_precondition("already subscribed"))?;
-        Ok(Response::new(Box::pin(ReceiverStream::new(capture))))
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Status::failed_precondition("already subscribed"))?;
+        Ok(Response::new(Box::pin(futures_util::stream::unfold(
+            capture,
+            |mut capture| async move {
+                let value = capture.recv().await?;
+                Some((value, capture))
+            },
+        ))))
     }
 
     async fn play_audio_stream(
@@ -459,6 +468,7 @@ pub struct Harness {
     pub queries: mpsc::UnboundedReceiver<QueryMemoryRequest>,
     pub observations: mpsc::UnboundedReceiver<(RecordVoiceObservationRequest, ActorContext)>,
     capture: mpsc::Sender<std::result::Result<AudioUtterance, Status>>,
+    hang_next_subscription: Arc<AtomicBool>,
     shutdown: CancellationToken,
     jobs: JoinSet<Result>,
 }
@@ -499,6 +509,7 @@ impl Harness {
         let (transcription, modes) = mpsc::unbounded_channel();
         let (query, queries) = mpsc::unbounded_channel();
         let (observe, observations) = mpsc::unbounded_channel();
+        let hang_next_subscription = Arc::new(AtomicBool::new(false));
         let audio = Audio {
             zones: config
                 .rooms
@@ -506,7 +517,8 @@ impl Harness {
                 .iter()
                 .map(|room| format!("zone_{}", room.room_id))
                 .collect(),
-            capture: Mutex::new(Some(from_capture)),
+            capture: Arc::new(Mutex::new(from_capture)),
+            hang_next_subscription: hang_next_subscription.clone(),
             played: play,
             cancelled: cancel,
         };
@@ -560,7 +572,7 @@ impl Harness {
         let clock = Arc::new(TestClock(AtomicI64::new(1_800_000_000_000)));
         let deps = Dependencies {
             audio: Arc::new(UdsAudio(v1::audio_service_client::AudioServiceClient::new(
-                channel(&runtime.join("audio.sock")),
+                audio_channel(&runtime.join("audio.sock")),
             ))),
             ml: Arc::new(UdsMl(v1::ml_service_client::MlServiceClient::new(channel(
                 &runtime.join("ml.sock"),
@@ -608,9 +620,18 @@ impl Harness {
             queries,
             observations,
             capture,
+            hang_next_subscription,
             shutdown,
             jobs,
         })
+    }
+
+    pub async fn interrupt_and_stall_audio(&self) -> Result {
+        self.hang_next_subscription.store(true, Ordering::SeqCst);
+        self.capture
+            .send(Err(Status::unavailable("simulated link failure")))
+            .await?;
+        Ok(())
     }
 
     pub async fn utterance(&self, id: &str, text: &str, kind: UtteranceKind) -> Result {

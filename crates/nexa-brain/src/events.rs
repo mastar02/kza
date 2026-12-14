@@ -22,6 +22,9 @@ struct History {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct VoiceCounts {
+    pub connected: bool,
+    pub stream_losses: u64,
+    pub subscribe_failures: u64,
     pub admitted: u64,
     pub rejected: u64,
     pub unverified_wake: u64,
@@ -165,6 +168,23 @@ impl Events {
         if !history.erased_turns.iter().any(|id| id == turn) {
             history.patch(turn, &patch);
         }
+    }
+
+    pub(crate) fn voice_connection(&self, connected: bool) {
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counts = &mut history.counts;
+        if !connected {
+            let count = if counts.connected {
+                &mut counts.stream_losses
+            } else {
+                &mut counts.subscribe_failures
+            };
+            *count = count.saturating_add(1);
+        }
+        counts.connected = connected;
     }
 
     pub(crate) fn skipped(&self, reason: AdmissionSkip) {

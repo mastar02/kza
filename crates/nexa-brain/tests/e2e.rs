@@ -1144,3 +1144,49 @@ async fn state_questions_use_fresh_authorized_observations_without_llm_or_servic
     }
     h.stop().await
 }
+
+#[tokio::test]
+async fn stalled_resubscription_degrades_health_then_recovers_without_replaying_audio() -> Result {
+    let mut h = Harness::start(|_| {}, false).await?;
+    h.utterance("before-cut", "Nexa, qué hora es", Kind::Command)
+        .await?;
+    assert!(receive(&mut h.spoken).await?.contains("Son las"));
+    h.playback().await?;
+    h.interrupt_and_stall_audio().await?;
+    let mut saw_offline = false;
+    tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            let health = h.client.get_health(v1::Empty {}).await?.into_inner();
+            if health.detail.contains("voice_stream=offline") {
+                assert_eq!(health.state(), v1::HealthState::Degraded);
+                saw_offline = true;
+            }
+            if health.detail.contains("voice_stream=connected")
+                && health.detail.contains("stream_losses=1")
+            {
+                assert_eq!(health.state(), v1::HealthState::Ok);
+                assert!(health.detail.contains("subscribe_failures=1"));
+                assert!(health.detail.contains("voice_admitted=1;"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        Ok::<_, tonic::Status>(())
+    })
+    .await??;
+    assert!(saw_offline);
+    assert!(h.spoken.try_recv().is_err());
+    h.utterance("after-cut", "Nexa, qué hora es", Kind::Command)
+        .await?;
+    assert!(receive(&mut h.spoken).await?.contains("Son las"));
+    h.playback().await?;
+    assert!(
+        h.client
+            .get_health(v1::Empty {})
+            .await?
+            .into_inner()
+            .detail
+            .contains("voice_admitted=2;")
+    );
+    h.stop().await
+}

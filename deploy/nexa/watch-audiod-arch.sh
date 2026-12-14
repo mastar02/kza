@@ -128,7 +128,7 @@ def health():
     print("GetHealth state", {1:"ok", 2:"degraded", 3:"unavailable"}.get(h.get(3), "?"),
           "uptime_ms", h.get(4, 0))
     counters = dict(re.findall(rb"(\w+)=(\d+)(?=;|\s|$)", h.get(5, b"")))
-    for key in ("capture_xruns", "ring_overruns", "watchdog_reboots", "utterances_published",
+    for key in ("utterance_subscribers", "capture_xruns", "ring_overruns", "watchdog_reboots", "utterances_published",
                 "utterances_dropped", "utterances_lagged", "playbacks_failed"):
         print(key, counters.get(key.encode(), b"?").decode())
 
