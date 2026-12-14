@@ -299,14 +299,15 @@ async fn ambient_requires_opt_in_and_never_runs_shadow_stt() {
 #[tokio::test]
 async fn a_late_wake_keeps_a_cut_onset_but_not_previous_or_continuous_speech() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        for (extra, first, retained) in [
-            ([0., 0., 0., 0.03, 0.03], 0.04, 20),
-            ([0., 0.03, 0.03, 0.03, 0.03], 0.04, 20),
-            ([0.03; 5], 0.04, 15),
-            ([0., 0., 0., 0., 0.03], 0.04, 15),
-            ([0., 0.03, 0., 0.03, 0.03], 0.04, 15),
-            ([0., 0., 0., 0.03, 0.03], 0.0, 15),
-            ([0.; 5], 0.04, 15),
+        for (previous, extra, first, retained) in [
+            (0.11, [0., 0., 0., 0.03, 0.03], 0.04, 20),
+            (0.001, [0., 0.03, 0.03, 0.03, 0.03], 0.04, 20),
+            (0.11, [0., 0.03, 0.03, 0.03, 0.03], 0.04, 15),
+            (0.11, [0.03; 5], 0.04, 15),
+            (0.11, [0., 0., 0., 0., 0.03], 0.04, 15),
+            (0.11, [0., 0.03, 0., 0.03, 0.03], 0.04, 15),
+            (0.11, [0., 0., 0., 0.03, 0.03], 0.0, 15),
+            (0.11, [0.; 5], 0.04, 15),
         ] {
             let (_, service) = services();
             let (stop, shutdown) = watch::channel(false);
@@ -333,7 +334,7 @@ async fn a_late_wake_keeps_a_cut_onset_but_not_previous_or_continuous_speech() {
                 ),
             );
             // A distinct earlier frame must never reach the recognizer.
-            frames(&sender, 1, 0.11).await;
+            frames(&sender, 1, previous).await;
             for value in extra {
                 frames(&sender, 1, value).await;
             }
@@ -356,7 +357,11 @@ async fn a_late_wake_keeps_a_cut_onset_but_not_previous_or_continuous_speech() {
                 Some(retained),
                 "{extra:?} {first}"
             );
-            assert!(!levels.contains(&0.11));
+            assert!(!levels.contains(&previous));
+            let base = &levels[retained - 15..];
+            let rms =
+                (base.iter().map(|level| level * level).sum::<f32>() / base.len() as f32).sqrt();
+            assert!((capture.rms - rms).abs() < 1e-5);
             if retained == 20 {
                 assert_eq!(&levels[..5], &extra);
             }

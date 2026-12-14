@@ -80,7 +80,8 @@ No reiniciar el concentrador compartido, que también conecta otros equipos.
   seguimientos. No compararlos directamente con los turnos admitidos.
 - Si el inicio de la voz cruza el límite de los 1,2 s previos a la activación,
   audiod puede conservar hasta 400 ms más en memoria para la transcripción del
-  comando. Requiere silencio previo y voz a ambos lados del límite. El campo
+  comando. Requiere al menos 160 ms sin voz antes del inicio y voz a ambos
+  lados del límite. El campo
   `onset_frames` muestra cuántas tramas se agregaron. No se amplía la ventana
   de ambiente o seguimiento ni la usada para decidir qué sala responde.
 - En brain, `unverified_wake` cuenta activaciones sin evidencia suficiente.
@@ -89,8 +90,9 @@ No reiniciar el concentrador compartido, que también conecta otros equipos.
   activación descartada no reemplaza el turno en curso.
 - Si Whisper separa «Nexa» como «Next up,» al principio, se exige activación
   acústica propia y destino explícito para luces, aire y escenas. Ante una
-  orden ambigua se descarta la interpretación (`ambiguous_wake`). Las
-  consultas de estado siguen siendo de solo lectura. Un veto del reconocedor
+  orden ambigua se descarta la interpretación (`ambiguous_wake`). Con esa
+  transcripción también se exige la sala al consultar estados. Las consultas
+  son de solo lectura. Un veto del reconocedor
   o una puntuación no finita bloquea el turno incluso si llegó texto.
 - La suscripción tiene 3 s para abrirse y reconecta con esperas de 250 ms a 2 s.
   Un corte invalida el contexto de seguimiento. Para volver a hablar, nombrar a Nexa.

@@ -1004,6 +1004,28 @@ fn next_up_requires_acoustic_evidence_and_an_explicit_home_target() {
         let recovered = router.route(&text, clear_wake());
         assert_eq!(recovered.route, ordinary.route, "{text}");
         assert!(recovered.decision.normalized_text.starts_with("next up, "));
+        assert_eq!(
+            router
+                .route(
+                    &text,
+                    RouteContext {
+                        source_room: None,
+                        ..clear_wake()
+                    }
+                )
+                .route,
+            ordinary.route
+        );
+        for score in [f32::NAN, f32::INFINITY, -0.2, 0.0, 1.1] {
+            let turn = router.route(
+                &text,
+                RouteContext {
+                    wake_score: score,
+                    ..clear_wake()
+                },
+            );
+            assert_eq!(turn.route, Route::Rejected, "{text}: {score}");
+        }
         for context in [
             RouteContext {
                 acoustic_wake: false,
@@ -1028,6 +1050,9 @@ fn next_up_requires_acoustic_evidence_and_an_explicit_home_target() {
         }
     }
     for text in [
+        "Next up, ¿está prendida la luz?",
+        "Next up, ¿cómo está el aire?",
+        "Next up, ¿está encendida la luz del patio?",
         "Next up, prende la luz.",
         "Next up, prendela.",
         "Next up, prendé el aire en frío.",
@@ -1043,17 +1068,17 @@ fn next_up_requires_acoustic_evidence_and_an_explicit_home_target() {
         "Next up, apagá la luz del living y encendé el aire de la cocina.",
         "Next up, ¿podrías decirme si apagás la luz del living?",
         "Next up, temporizador de dos minutos.",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert!(
+            matches!(turn.route, Route::Rejected | Route::RefusalOnly),
+            "{text}: {turn:?}"
+        );
+    }
+    for text in [
         "Next up prende la luz del living.",
         "Dijo Next up, apaga la luz del living.",
     ] {
-        let turn = router.route(text, clear_wake());
-        if text.starts_with("Next up, ") {
-            assert!(
-                matches!(turn.route, Route::Rejected | Route::RefusalOnly)
-                    || router.home_state_query(&turn, "living").is_some(),
-                "{text}: {turn:?}"
-            );
-        }
         assert!(
             !matches!(
                 router.route(text, clear_wake()).route,

@@ -51,6 +51,7 @@ pub enum Route {
     Household(HouseholdIntent),
     Compound(HouseholdIntent),
     Domotics(HomeCommand),
+    HomeState(grammar::HomeStateQuery),
     Media(HomeCommand),
     Time(ClockQuery),
     Weather(WeatherHorizon),
@@ -141,14 +142,13 @@ impl RouterEngine {
         turn: &RoutedTurn,
         source_room: &str,
     ) -> Option<grammar::HomeStateQuery> {
+        if let Route::HomeState(query) = &turn.route {
+            return Some(query.clone());
+        }
         if !matches!(turn.route, Route::SlowLlm | Route::Weather(_)) {
             return None;
         }
-        let text = &turn.decision.normalized_text;
-        if let Some(body) = text.strip_prefix(SPLIT_WAKE) {
-            return grammar::parse_state_query(body, source_room, false);
-        }
-        let core = strip_normalized_head(text, &self.wakes);
+        let core = strip_normalized_head(&turn.decision.normalized_text, &self.wakes);
         grammar::parse_state_query(
             &core,
             source_room,
@@ -244,15 +244,18 @@ impl RouterEngine {
                 || ring_stop.is_some()
             {
                 reject
-            } else if grammar::parse_state_query(
-                body,
-                context.source_room.unwrap_or_default(),
-                false,
-            )
-            .is_some()
-            {
-                // Brain resolves this exact state query before any LLM call.
-                (PathType::SlowLlm, Route::SlowLlm, None, false)
+            } else if let Some(query) = grammar::parse_state_query(body, "", false) {
+                // Carry a read-only route all the way to brain. A missing or
+                // ambiguous location must not disclose the microphone room.
+                match &query {
+                    grammar::HomeStateQuery::Light(room)
+                    | grammar::HomeStateQuery::Climate(room)
+                        if !room.is_empty() =>
+                    {
+                        (PathType::FastDomotics, Route::HomeState(query), None, false)
+                    }
+                    _ => reject,
+                }
             } else if let Some(command) = explicitly_scoped_home(body) {
                 (
                     PathType::FastDomotics,

@@ -325,6 +325,7 @@ impl Brain {
             Route::Rejected => return Ok(()),
             Route::RefusalOnly => "No puedo ejecutar esa acción por voz.".into(),
             Route::Domotics(command) => self.voice_action(&command, room, conversation).await,
+            Route::HomeState(query) => self.home_state_reply(query),
             Route::Compound(intent) => {
                 let mut answers = Vec::new();
                 for part in intent.parts {

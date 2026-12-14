@@ -743,12 +743,18 @@ type PrerollFrame = ([f32; FRAME_SAMPLES], bool);
 // A late classifier hit can cut off the name at the start of the usual 1.2 s.
 // Only retain the extra 400 ms for a single onset after quiet with at least
 // two voiced frames on each side of that boundary. Never use it during playback.
-fn preserve_wake_onset(history: &VecDeque<PrerollFrame>, speaking: bool) -> bool {
+fn preserve_wake_onset(
+    history: &VecDeque<PrerollFrame>,
+    previous_quiet: bool,
+    speaking: bool,
+) -> bool {
     if speaking || history.len() != WAKE_HISTORY_FRAMES {
         return false;
     }
     let quiet = history.iter().take_while(|(_, voiced)| !*voiced).count();
-    quiet > 0
+    // At least 160 ms without voice. Only the VAD bit of a discarded
+    // frame can count towards that gap, never its samples.
+    (quiet >= 2 || (quiet == 1 && previous_quiet))
         && quiet + 2 <= WAKE_ONSET_FRAMES
         && history
             .range(quiet..WAKE_ONSET_FRAMES + 2)
@@ -760,7 +766,7 @@ struct Recording {
     id: uuid::Uuid,
     kind: UtteranceKind,
     samples: Vec<f32>,
-    // Transcription context is excluded from multi-room arbitration.
+    // Keep transcription context out of arbitration and earcon eligibility.
     onset_samples: usize,
     score: f32,
     time: u64,
@@ -790,6 +796,10 @@ impl Recording {
         }
     }
 
+    fn decision_rms(&self) -> f32 {
+        frame_rms(&self.samples[self.onset_samples..])
+    }
+
     fn into_utterance(
         self,
         room_id: &str,
@@ -802,7 +812,7 @@ impl Recording {
             room_id: room_id.to_owned(),
             kind: self.kind as i32,
             sample_rate: SAMPLE_RATE,
-            rms: frame_rms(&self.samples),
+            rms: self.decision_rms(),
             pcm_f32le: self
                 .samples
                 .into_iter()
@@ -833,7 +843,7 @@ impl Recording {
         tracing::info!(
             room_id, utterance_id = %self.id, kind = self.kind.as_str_name(),
             ?decision, duration_ms = frame_duration(self.samples.len()).as_millis() as u64,
-            rms = frame_rms(&self.samples),
+            rms = self.decision_rms(),
             level_threshold = stats.level_threshold,
             effective_level_threshold = stats.effective_level_threshold,
             peak_voice_rms = stats.peak_voice_rms,
@@ -976,6 +986,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut noise = NoiseFloorTracker::default();
     let mut guard = AmbientGuard::default();
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_HISTORY_FRAMES);
+    let mut previous_quiet = false;
     let mut near_wake_logged_at: Option<Instant> = None;
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut non_wake = None::<NonWakeSegment>;
@@ -1109,7 +1120,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 current = Some((endpoint, recording, claim));
             } else if decision.dispatches() {
                 recording.endpoint = Some(endpoint.telemetry());
-                let final_rms = frame_rms(&recording.samples[recording.onset_samples..]);
+                let final_rms = recording.decision_rms();
                 match claim.finish(final_rms, now) {
                     ArbitrationOutcome::Won => {
                         service.record_wake(&room.room_id, WakeEvent::Selected);
@@ -1166,7 +1177,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let floor = noise.floor();
             // Endpoint evidence always comes from the original 15-frame window.
             let boundary = preroll.len().saturating_sub(WAKE_PREROLL_FRAMES);
-            let start = if preserve_wake_onset(&preroll, speaking) {
+            let start = if preserve_wake_onset(&preroll, previous_quiet, speaking) {
                 0
             } else {
                 boundary
@@ -1194,6 +1205,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             non_wake = None;
             follow_up_until = None;
             let mut recording = Recording::new(UtteranceKind::Command, score);
+            previous_quiet = false;
             recording.onset_samples = (boundary - start) * FRAME_SAMPLES;
             for (prior, _) in preroll.drain(..).skip(start) {
                 recording.samples.extend_from_slice(&prior);
@@ -1220,9 +1232,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         if speaking {
             preroll.clear();
+            previous_quiet = false;
         } else {
             if preroll.len() == WAKE_HISTORY_FRAMES {
-                preroll.pop_front();
+                previous_quiet = preroll.pop_front().is_some_and(|(_, voiced)| !voiced);
             }
             // Require real Silero VAD speech for pre-roll voicing so non-speech clatter
             // (e.g. dishes/water in cocina) never sets preroll_voiced=true.
