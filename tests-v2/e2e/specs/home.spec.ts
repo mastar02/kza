@@ -87,3 +87,51 @@ test('Cerrar sesión purga Casa y retira la cookie de sesión', async ({ page })
   await expectStatus(page, '/api/admin/auth/whoami', 401)
   expect((await page.context().cookies()).map(cookie => cookie.name)).not.toContain('kza_dashboard_token')
 })
+
+test('Casa controla brillo, clima y escenas sin confundir aceptación con confirmación', async ({ page }) => {
+  await login(page, 'HOME')
+  const card = (name: string) => page.getByRole('article').filter({ has: page.getByRole('heading', { name }) })
+  const light = card('Fixture light')
+  const climate = card('Fixture climate')
+  const scene = card('Fixture scene')
+  for (const [parent, label, value, params] of [
+    [light, 'Brillo (%)', '42', { entity_id: 'light.fixture', operation: 'brightness', brightness_pct: 42 }],
+    [climate, 'Temperatura objetivo (°C)', '22.5', { entity_id: 'climate.fixture', operation: 'set_temperature', temperature: 22.5 }],
+    [climate, 'Modo del aire', 'cool', { entity_id: 'climate.fixture', operation: 'set_hvac_mode', hvac_mode: 'cool' }],
+    [scene, 'Activar escena', '', { entity_id: 'scene.fixture', operation: 'activate_scene' }],
+  ] as const) {
+    const form = parent.locator('form').filter({ hasText: label })
+    if (params.operation === 'set_hvac_mode') await form.getByLabel(label).selectOption(value)
+    else if (value) await form.getByLabel(label).fill(value)
+    const button = value ? form.getByRole('button', { name: 'Aplicar' }) : parent.getByRole('button', { name: label })
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/api/home/actions') && r.request().method() === 'POST'),
+      button.click(),
+    ])
+    expect(response.request().postDataJSON()).toMatchObject(params)
+    expect(await response.json()).toMatchObject({ status: 'accepted', dispatch: 'accepted', effect: 'unknown' })
+    await expect(parent.getByRole('status')).toContainText('Cambio sin verificar')
+  }
+})
+
+test('El panel pausa los controles al perder acceso y se recupera sin reenviar acciones', async ({ page }) => {
+  let blocked = true
+  let posts = 0
+  page.on('request', req => { if (req.url().endsWith('/api/home/actions') && req.method() === 'POST') posts++ })
+  await page.route('**/api/home/catalog', async route => {
+    const response = await route.fetch()
+    const catalog = await response.json()
+    if (blocked) Object.assign(catalog, { reason: 'forbidden', stale: true, observed_at: null, consecutive_failures: 8 })
+    await route.fulfill({ response, json: catalog })
+  })
+  await login(page, 'HOME')
+  await expect(page.getByText(/denegó el acceso \(403\)/)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Encender' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Activar escena' })).toBeDisabled()
+  await expect(page.getByLabel('Modo del aire')).toBeDisabled()
+  blocked = false
+  await page.getByRole('button', { name: 'Actualizar', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Encender' })).toBeEnabled()
+  await expect(page.getByText(/denegó el acceso/)).toHaveCount(0)
+  expect(posts).toBe(0)
+})

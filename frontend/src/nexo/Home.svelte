@@ -3,7 +3,7 @@
   import { Resource, rows, text } from '../lib/resource.svelte'
   import { messageFor, record } from '../lib/session'
   import type { Session } from '../lib/session'
-  import { actionLabel, canControl, catalogFrom, commandFor, controlFor, loadHomeAssets, readReceipt, submitAction } from '../lib/home'
+  import { receiptLabel, canControl, catalogFrom, catalogNotice, commandFor, controlFor, loadHomeAssets, readReceipt, submitAction } from '../lib/home'
   import type { ActionReceipt, Entity, Operation } from '../lib/home'
   import { parseHousePlan } from './house-plan'
   import Model from './Model.svelte'
@@ -28,6 +28,7 @@
   const devices = $derived(catalog.data?.entities.filter(entity => room?.entityIds.includes(entity.id)) ?? [])
   const others = $derived(catalog.data?.entities.filter(entity =>
     !catalog.data?.rooms.some(item => item.entityIds.includes(entity.id))) ?? [])
+  const notice = $derived(catalog.data ? catalogNotice(catalog.data, now) : '')
   const microphoneRows = $derived(rows(microphones.data, 'microphones'))
   let owned = true
 
@@ -184,7 +185,7 @@
           {/if}
         {/each}
         {#if receipt}
-          <p role="status">{actionLabel[receipt.status]}</p>
+          <p role="status">{receiptLabel(receipt)}</p>
           {#if waiting(receipt)}
             <button disabled={activeEntity !== null} onclick={() => reconcile(receipt)}>Consultar recibo</button>
           {/if}
@@ -208,6 +209,19 @@
     </div>
   </div>
   {#if catalog.error}<p class="error" role="alert">{catalog.error}</p>{/if}
+  {#if catalog.data && notice}
+    <div class="card sync-notice" role="status">
+      <strong>{notice}</strong>
+      {#if catalog.data.consecutiveFailures > 0}
+        <p class="muted">
+          Intentos fallidos consecutivos · {catalog.data.consecutiveFailures}
+          {#if catalog.data.snapshotAgeMs !== null}
+            · Última lectura hace {Math.floor(catalog.data.snapshotAgeMs / 1000)} s
+          {/if}
+        </p>
+      {/if}
+    </div>
+  {/if}
   {#if feedback}<p class="error" role="alert">{feedback}</p>{/if}
   {#if view === 'model' && assets.data?.model}
     <Model
@@ -269,6 +283,8 @@
 {/if}
 
 <style>
+  .sync-notice { margin-block: 0 1rem; }
+  .sync-notice p { margin-bottom: 0; }
   .room-nav { margin-block: 0 1rem; }
   .telemetry { margin-block: 0 .6rem; font-size: .9rem; }
 </style>

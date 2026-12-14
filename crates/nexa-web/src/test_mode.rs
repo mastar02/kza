@@ -180,7 +180,7 @@ struct Fixtures {
     voice_profiles: Mutex<Vec<VoiceProfile>>,
     light_state: Mutex<String>,
     zone_volume: Mutex<u32>,
-    receipts: Mutex<HashMap<String, HomeActionReceipt>>,
+    receipts: Mutex<HashMap<String, (HomeActionRequest, HomeActionReceipt)>>,
 }
 
 impl Default for Fixtures {
@@ -342,21 +342,57 @@ impl Brain for Fixtures {
             rooms: vec![HomeRoom {
                 room_id: "test-room".into(),
                 name: "Test Room".into(),
-                entity_ids: vec!["light.fixture".into()],
+                entity_ids: vec![
+                    "light.fixture".into(),
+                    "climate.fixture".into(),
+                    "scene.fixture".into(),
+                ],
+                default_climate: "climate.fixture".into(),
                 default_light: "light.fixture".into(),
                 ..Default::default()
             }],
-            entities: vec![HomeEntity {
-                entity_id: "light.fixture".into(),
-                domain: "light".into(),
-                room_id: "test-room".into(),
-                friendly_name: "Fixture light".into(),
-                state,
-                available: true,
-                capabilities: vec!["turn_on".into(), "turn_off".into()],
-                observed_at_unix_ms: observed,
-                ..Default::default()
-            }],
+            entities: vec![
+                HomeEntity {
+                    entity_id: "light.fixture".into(),
+                    domain: "light".into(),
+                    room_id: "test-room".into(),
+                    friendly_name: "Fixture light".into(),
+                    state,
+                    available: true,
+                    capabilities: vec!["turn_on".into(), "turn_off".into(), "brightness".into()],
+                    observed_at_unix_ms: observed,
+                    ..Default::default()
+                },
+                HomeEntity {
+                    entity_id: "climate.fixture".into(),
+                    domain: "climate".into(),
+                    room_id: "test-room".into(),
+                    friendly_name: "Fixture climate".into(),
+                    state: "off".into(),
+                    available: true,
+                    capabilities: vec!["set_temperature".into(), "set_hvac_mode".into()],
+                    temperature: Some(21.0),
+                    current_temperature: Some(24.0),
+                    temperature_min: Some(16.0),
+                    temperature_max: Some(30.0),
+                    temperature_step: Some(0.5),
+                    hvac_modes: vec!["off".into(), "heat".into(), "cool".into()],
+                    observed_at_unix_ms: observed,
+                    ..Default::default()
+                },
+                HomeEntity {
+                    entity_id: "scene.fixture".into(),
+                    domain: "scene".into(),
+                    room_id: "test-room".into(),
+                    friendly_name: "Fixture scene".into(),
+                    state: "unknown".into(),
+                    available: true,
+                    capabilities: vec!["activate_scene".into()],
+                    observed_at_unix_ms: observed,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
         })
     }
 
@@ -364,32 +400,68 @@ impl Brain for Fixtures {
         &self,
         request: HomeActionRequest,
     ) -> Result<HomeActionReceipt, Status> {
-        if request.entity_id != "light.fixture"
-            || !matches!(request.operation.as_str(), "turn_on" | "turn_off")
-        {
+        let params = &request.params;
+        let entity_operation = (request.entity_id.as_str(), request.operation.as_str());
+        let permitted = match entity_operation {
+            ("light.fixture", "turn_on" | "turn_off") | ("scene.fixture", "activate_scene") => {
+                params.is_empty()
+            }
+            ("light.fixture", "brightness") => {
+                params.len() == 1
+                    && params
+                        .get("brightness_pct")
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .is_some_and(|v| v <= 100)
+            }
+            ("climate.fixture", "set_temperature") => {
+                params.len() == 1
+                    && params
+                        .get("temperature")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .is_some_and(|v| (16.0..=30.0).contains(&v) && (v * 2.0).fract() == 0.0)
+            }
+            ("climate.fixture", "set_hvac_mode") => {
+                params.len() == 1
+                    && matches!(
+                        params.get("hvac_mode").map(String::as_str),
+                        Some("off" | "cool" | "heat")
+                    )
+            }
+            _ => false,
+        };
+        if !permitted {
             return Err(Status::permission_denied("entity or operation denied"));
         }
         let mut receipts = locked(&self.receipts)?;
-        if let Some(existing) = receipts.get(&request.request_id) {
-            if existing.entity_id != request.entity_id || existing.operation != request.operation {
+        if let Some((original, existing)) = receipts.get(&request.request_id) {
+            if original.entity_id != request.entity_id
+                || original.operation != request.operation
+                || original.params != request.params
+            {
                 return Err(Status::already_exists("conflicting request_id"));
             }
             return Ok(existing.clone());
         }
-        *locked(&self.light_state)? = if request.operation == "turn_on" {
-            "on".into()
+        let status = if matches!(entity_operation, ("light.fixture", "turn_on" | "turn_off")) {
+            *locked(&self.light_state)? = if request.operation == "turn_on" {
+                "on"
+            } else {
+                "off"
+            }
+            .into();
+            "confirmed"
         } else {
-            "off".into()
+            "accepted"
         };
         let receipt = HomeActionReceipt {
             request_id: request.request_id.clone(),
-            entity_id: request.entity_id,
-            operation: request.operation,
-            status: "confirmed".into(),
+            entity_id: request.entity_id.clone(),
+            operation: request.operation.clone(),
+            status: status.into(),
             detail: String::new(),
             completed_at_unix_ms: now_unix_ms(),
         };
-        receipts.insert(request.request_id, receipt.clone());
+        receipts.insert(request.request_id.clone(), (request, receipt.clone()));
         Ok(receipt)
     }
 
@@ -399,7 +471,7 @@ impl Brain for Fixtures {
     ) -> Result<HomeActionReceipt, Status> {
         locked(&self.receipts)?
             .get(&request.request_id)
-            .cloned()
+            .map(|(_, receipt)| receipt.clone())
             .ok_or_else(|| Status::not_found("home action receipt not found"))
     }
 

@@ -31,7 +31,10 @@ export type Room = {
   temperature: number | null; humidity: number | null
   defaultLight: string | null; defaultClimate: string | null
 }
-export type Catalog = { rooms: Room[]; entities: Entity[]; observation: unknown; observed: unknown; stale: boolean }
+export type Catalog = {
+  rooms: Room[]; entities: Entity[]; observation: unknown; observed: unknown; stale: boolean
+  reason: string | null; snapshotAgeMs: number | null; consecutiveFailures: number
+}
 
 const byDomain: Record<string, readonly Operation[]> = {
   light: ['turn_on', 'turn_off', 'brightness', 'color_temp_kelvin'],
@@ -92,7 +95,10 @@ export function catalogFrom(value: unknown): Catalog {
     }]
   })
   return { rooms, entities: [...entityMap.values()], stale: doc.stale !== false,
-    observation: doc.observation, observed: doc.observed_at }
+    observation: doc.observation, observed: doc.observed_at,
+    reason: typeof doc.reason === 'string' ? doc.reason : null,
+    snapshotAgeMs: finiteNumber(doc.snapshot_age_ms),
+    consecutiveFailures: finiteNumber(doc.consecutive_failures) ?? 0 }
 }
 
 const CLOCK_SKEW_MS = 5000
@@ -107,12 +113,28 @@ function fresh(value: unknown, now: number): boolean {
     millis(observation.observed_at) <= now + CLOCK_SKEW_MS && now < millis(observation.expires_at)
 }
 
-export function canControl(session: Session, catalog: Catalog, entity: Entity, operation: Operation, now = Date.now()): boolean {
-  const catalogFresh = catalog.observation != null ? fresh(catalog.observation, now)
+export function catalogFresh(catalog: Catalog, now: number): boolean {
+  if (catalog.stale || ['unauthorized', 'forbidden', 'starting', 'disabled', 'stale'].includes(catalog.reason ?? '')) return false
+  return catalog.observation != null ? fresh(catalog.observation, now)
     : millis(catalog.observed) <= now + CLOCK_SKEW_MS && now - millis(catalog.observed) < 6000
+}
+
+export function catalogNotice(catalog: Catalog, now: number): string {
+  switch (catalog.reason) {
+    case 'forbidden': return 'Home Assistant denegó el acceso (403). Los controles están pausados hasta recuperar la conexión.'
+    case 'unauthorized': return 'Home Assistant rechazó la credencial (401). Los controles están pausados.'
+    case 'disabled': return 'Home Assistant no está configurado.'
+    case 'starting': return 'Esperando la primera lectura de Home Assistant.'
+  }
+  if (!catalogFresh(catalog, now)) return 'Sin datos recientes de Home Assistant. Los controles están pausados.'
+  if (catalog.reason) return 'Falló la última actualización de Home Assistant. Los datos anteriores aún son válidos.'
+  return ''
+}
+
+export function canControl(session: Session, catalog: Catalog, entity: Entity, operation: Operation, now = Date.now()): boolean {
   const stateKnown = entity.domain === 'scene' ? entity.state !== 'unavailable'
     : knownStates[entity.domain]?.includes(entity.state) === true
-  return session.can('home:read', 'home:control') && !catalog.stale && catalogFresh &&
+  return session.can('home:read', 'home:control') && catalogFresh(catalog, now) &&
     entity.available && stateKnown && (entity.observation == null || fresh(entity.observation, now)) &&
     byDomain[entity.domain]?.includes(operation) === true && entity.capabilities.includes(operation)
 }
@@ -164,11 +186,25 @@ export function commandFor(entity: Entity, operation: Operation, raw?: string): 
   }
 }
 
-export type ActionStatus = 'in_progress' | 'confirmed' | 'failed' | 'uncertain' | 'missing'
-export type ActionReceipt = { request_id: string; entity_id: string; status: ActionStatus }
+export type ActionStatus = 'in_progress' | 'accepted' | 'confirmed' | 'failed' | 'partial' | 'uncertain' | 'missing'
+export type ActionReceipt = { request_id: string; entity_id: string; status: ActionStatus; reason?: string }
 export const actionLabel: Record<ActionStatus, string> = {
-  in_progress: 'En curso', confirmed: 'Confirmado por Home Assistant', failed: 'Falló',
+  in_progress: 'En curso', accepted: 'Orden enviada a Home Assistant. Cambio sin verificar.',
+  partial: 'Orden incompleta. Revisá los dispositivos antes de volver a actuar.',
+  confirmed: 'Confirmado por Home Assistant', failed: 'Falló',
   uncertain: 'Sin confirmar', missing: 'Recibo todavía no disponible',
+}
+
+export function receiptLabel(receipt: ActionReceipt): string {
+  if (receipt.status === 'failed') {
+    switch (receipt.reason) {
+      case '401': case '403': case 'AccessDenied': return 'Home Assistant denegó el acceso.'
+      case 'Unavailable': return 'El dispositivo no está disponible.'
+      case 'CircuitOpen': return 'Home Assistant no responde. La orden no se envió.'
+      case 'StateUnverified': return 'No se pudo verificar el estado. La orden no se envió.'
+    }
+  }
+  return actionLabel[receipt.status]
 }
 
 export async function readReceipt(session: Session, expected: ActionReceipt): Promise<ActionReceipt> {
@@ -185,10 +221,12 @@ function receiptFrom(value: unknown, expected: ActionReceipt): ActionReceipt {
   const row = record(value)
   const status = row?.status
   if (row?.request_id !== expected.request_id || row.entity_id !== expected.entity_id ||
-      (status !== 'in_progress' && status !== 'confirmed' && status !== 'failed' && status !== 'uncertain')) {
+      (status !== 'in_progress' && status !== 'accepted' && status !== 'confirmed' &&
+       status !== 'failed' && status !== 'uncertain' && status !== 'partial')) {
     throw new Error('Invalid home action receipt')
   }
-  return { ...expected, status }
+  return { entity_id: expected.entity_id, request_id: expected.request_id, status,
+    ...(typeof row.reason === 'string' ? { reason: row.reason } : {}) }
 }
 
 function commandValue(command: HomeCommand): string | undefined {

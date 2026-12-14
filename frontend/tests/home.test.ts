@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { canControl, catalogFrom, commandFor, readReceipt, submitAction } from '../src/lib/home'
+import { canControl, catalogFrom, catalogNotice, commandFor, readReceipt, receiptLabel, submitAction } from '../src/lib/home'
 import { Session } from '../src/lib/session'
 import { devices, identity, json, transport } from './helpers'
 
@@ -48,6 +48,44 @@ describe('typed home operations', () => {
     const withExtraFields = { ...command!, role: 'operator', request_id: 'other' }
     expect(await submitAction(session, catalog, entity, withExtraFields, 'test-id')).toEqual(receipt)
     expect(await readReceipt(session, receipt)).toEqual(receipt)
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+  })
+
+  it('blocks denied, expired and missing snapshots even when cached entities still look valid', async () => {
+    const fetcher = transport(identity(['home:read', 'home:control']))
+    const session = new Session(fetcher)
+    sessions.push(session)
+    await session.start()
+    for (const reason of ['forbidden', 'unauthorized', 'starting', 'disabled']) {
+      const catalog = catalogFrom({ ...devices(), reason, consecutive_failures: 4, snapshot_age_ms: null })
+      expect(canControl(session, catalog, catalog.entities[0]!, 'turn_on')).toBe(false)
+      expect(catalogNotice(catalog, Date.now())).toContain('Home Assistant')
+      expect(catalog.consecutiveFailures).toBe(4)
+    }
+    const now = Date.now()
+    const catalog = catalogFrom({ ...devices(), reason: 'transport',
+      observation: { state: 'fresh', observed_at: now / 1000, expires_at: now / 1000 + 1 } })
+    expect(canControl(session, catalog, catalog.entities[0]!, 'turn_on', now)).toBe(true)
+    expect(canControl(session, catalog, catalog.entities[0]!, 'turn_on', now + 1000)).toBe(false)
+    expect(catalogNotice(catalog, now + 1000)).toContain('pausados')
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports acceptance, failure and partial completion without replay', async () => {
+    const expected = { request_id: 'test-id', entity_id: 'light.fixture' }
+    const statuses = ['accepted', 'partial', 'failed']
+    const fetcher = transport((path) => path === '/api/admin/auth/whoami'
+      ? identity(['home:read', 'home:control'])()
+      : json({ ...expected, status: statuses.shift(), reason: 'AccessDenied' }))
+    const session = new Session(fetcher)
+    sessions.push(session)
+    await session.start()
+    const catalog = catalogFrom(devices())
+    const receipt = await submitAction(session, catalog, catalog.entities[0]!, { operation: 'turn_on' }, 'test-id')
+    expect(receipt.status).toBe('accepted')
+    expect(receiptLabel(receipt)).toContain('sin verificar')
+    expect(receiptLabel(await readReceipt(session, receipt))).toContain('incompleta')
+    expect(receiptLabel(await readReceipt(session, receipt))).toContain('denegó')
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
   })
 

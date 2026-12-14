@@ -74,15 +74,19 @@ pub(super) fn entity(row: HomeEntity) -> Value {
 }
 
 pub(super) fn home_catalog(data: HomeCatalogSnapshot) -> Result<Value> {
-    let observed_at = datetime(data.observed_at_unix_ms).ok_or(ApiError(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "home_catalog_unavailable",
-    ))?;
-    let observed_s = data.observed_at_unix_ms as f64 / 1000.0;
-    let observation = if !data.stale {
-        json!({"state": "fresh", "observed_at": observed_s, "expires_at": observed_s + 30.0})
-    } else {
+    let observed_at = datetime(data.observed_at_unix_ms);
+    if !data.stale && observed_at.is_none() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "home_catalog_unavailable",
+        ));
+    }
+    let observed_s = seconds(data.observed_at_unix_ms);
+    let ttl = data.valid_for_ms.unwrap_or(30_000).min(30_000) as f64 / 1000.0;
+    let observation = if data.stale {
         json!({"state": "stale", "observed_at": observed_s, "expires_at": observed_s})
+    } else {
+        json!({"state": "fresh", "observed_at": observed_s, "expires_at": observed_s.map(|s| s + ttl)})
     };
     let rooms: Vec<_> = data
         .rooms
@@ -110,7 +114,9 @@ pub(super) fn home_catalog(data: HomeCatalogSnapshot) -> Result<Value> {
         "rooms": rooms,
         "entities": entities,
         "unassigned_entities": unassigned,
-        "reason": null,
+        "reason": nonempty(data.sync_issue),
+        "snapshot_age_ms": data.snapshot_age_ms,
+        "consecutive_failures": data.consecutive_failures,
         "source": "real",
         "observation": observation,
         "registry_observation": null,
@@ -120,13 +126,22 @@ pub(super) fn home_catalog(data: HomeCatalogSnapshot) -> Result<Value> {
 
 pub(super) fn home_receipt(row: HomeActionReceipt) -> Value {
     let status = match row.status.as_str() {
-        "accepted" | "confirmed" => "confirmed",
+        "accepted" => "accepted",
+        "confirmed" => "confirmed",
         "in_progress" => "in_progress",
+        "partial" => "partial",
         "rejected" | "not_sent" | "failed" => "failed",
         _ => "uncertain",
     };
     json!({"request_id":row.request_id,"entity_id":row.entity_id,"status":status,
-        "reason":nonempty(row.detail),"effects":[],"dispatch":"unknown","effect":"unknown","observation_scope":null})
+        "reason":nonempty(row.detail),"effects":[],
+        "operation": row.operation, "completed_at": datetime(row.completed_at_unix_ms),
+        "dispatch": match row.status.as_str() {
+            "accepted" | "confirmed" => "accepted", "rejected" => "rejected",
+            "not_sent" => "not_sent", "partial" => "partial", _ => "unknown"
+        },
+        "effect": if status == "confirmed" { "observed" } else { "unknown" },
+        "observation_scope": (status == "confirmed").then_some("ha_state")})
 }
 
 pub(super) fn microphone(row: MicrophoneRoomStatus) -> Value {
@@ -444,5 +459,54 @@ pub(super) fn ml_daemon_health(res: std::result::Result<MlHealthResponse, tonic:
             value
         }
         Err(err) => daemon_health("nexa-ml", Err(err)),
+    }
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+
+    #[test]
+    fn stale_catalog_without_any_success_still_explains_denied_access() -> Result<()> {
+        let value = home_catalog(HomeCatalogSnapshot {
+            stale: true,
+            sync_issue: "forbidden".into(),
+            consecutive_failures: 3,
+            ..Default::default()
+        })?;
+        assert_eq!(value["reason"], "forbidden");
+        assert_eq!(value["consecutive_failures"], 3);
+        assert_eq!(value["observation"]["state"], "stale");
+        assert!(value["observed_at"].is_null());
+        assert!(value["observation"]["expires_at"].is_null());
+        let fresh = home_catalog(HomeCatalogSnapshot {
+            observed_at_unix_ms: 1_800_000_000_000,
+            valid_for_ms: Some(1000),
+            ..Default::default()
+        })?;
+        assert_eq!(fresh["observation"]["expires_at"], 1_800_000_001.0);
+        Ok(())
+    }
+
+    #[test]
+    fn http_acceptance_does_not_claim_an_observed_effect() {
+        for (status, projected, dispatch, effect) in [
+            ("accepted", "accepted", "accepted", "unknown"),
+            ("confirmed", "confirmed", "accepted", "observed"),
+            ("not_sent", "failed", "not_sent", "unknown"),
+            ("rejected", "failed", "rejected", "unknown"),
+            ("partial", "partial", "partial", "unknown"),
+            ("uncertain", "uncertain", "unknown", "unknown"),
+            ("unrecognized", "uncertain", "unknown", "unknown"),
+        ] {
+            let value = home_receipt(HomeActionReceipt {
+                status: status.into(),
+                ..Default::default()
+            });
+            assert_eq!(value["status"], projected);
+            assert_eq!(value["dispatch"], dispatch);
+            assert_eq!(value["effect"], effect);
+            assert_eq!(value["observation_scope"].is_null(), status != "confirmed");
+        }
     }
 }
