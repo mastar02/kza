@@ -51,6 +51,14 @@ message WakeCounters {
   uint64 playback_blocked_frames = 10;
 }
 
+// Highest pre-trigger score seen in the last 15 s of this capture.
+// A score is neither a probability nor evidence of an intentional request.
+message WakePeak {
+  float score = 1;
+  float threshold = 2;
+  uint64 age_ms = 3; // Age of the peak at snapshot time.
+}
+
 message MicrophoneRoomStatus {
   string room_id = 1;
   string room_name = 2;
@@ -69,6 +77,7 @@ message MicrophoneRoomStatus {
   bool playback_degraded = 14;
   uint64 playback_open_retries = 15;
   WakeCounters wake = 16;
+  WakePeak wake_peak = 17; // Absent while muted, stale or not receiving.
 }
 
 message MicrophonesSnapshot {

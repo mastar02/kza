@@ -76,6 +76,29 @@ vigente. No se agrega la frase al historial. En **Conversaciones**,
 Nexa y el recibo de cada acción. La salida de audio finalizada no acredita
 que el parlante esté conectado ni que se escuche en la sala.
 
+En **Casa → Micrófonos → Actividad de voz**, el pico de activación permite
+comparar salas aunque no haya un turno en el historial. Esperá 15 s sin
+llamar a Nexa, decí el nombre y una sola pregunta de estado. Mirá el pico
+y los contadores después de la actualización del panel, que consulta cada
+5 s. Una señal por debajo del umbral no inició el reconocimiento. Una señal
+que lo alcanzó todavía puede pasar por filtros o no aportar voz útil.
+Si no hubo frase, contrastá también el estado de captura y los descartes.
+Los eventos `near-threshold wake score` están limitados a uno cada tres
+segundos por sala y pueden omitir el máximo.
+
+El pico toma hasta 188 puntuaciones de bloques de 80 ms procesados en los
+últimos 15 s de esa captura. Excluye el eco reconocido y los bloques durante
+el recorte de una orden. Incluye señales que luego pueden bloquearse.
+Se actualiza con la siguiente trama sin demorar el indicador de captura.
+Se mide el tiempo de procesamiento. Si se acumulan más de 188 bloques y
+se procesan de golpe, el pico puede omitir un máximo anterior de esos 15 s.
+La cifra se redondea para mostrarla. El umbral se compara antes de redondear.
+No representa volumen, probabilidad ni número de pedidos. Cada sala conserva
+en memoria solo puntuaciones y tiempos para esta medición. La ventana se
+reinicia con la captura y se oculta si los datos vencen, la sala deja de
+recibir audio o se silencia. El panel necesita lectura de casa y diagnóstico.
+Ver `recent_peak` y `a_subthreshold_peak` en las pruebas.
+
 - En **Casa → Actividad de voz**, los bloques filtrados duran 80 ms.
   `guard_blocked_frames` registra señales que llegaron al umbral pero
   quedaron fuera tras varios descartes de audio en esa sala.

@@ -318,10 +318,24 @@ const frameLabels = {
   playback_blocked_frames: 'Sin voz suficiente durante una respuesta',
 }
 
-export function audioStatus(row: Record<string, unknown>, expired = false) {
+// The score is a rolling maximum, not a probability or a count of requests.
+function wakePeak(value: unknown, elapsedMs: number) {
+  const peak = record(value)
+  const score = finiteNumber(peak?.score)
+  const threshold = finiteNumber(peak?.threshold)
+  const age = finiteNumber(peak?.age_ms)
+  if (score === null || score < 0 || score > 1 || threshold === null || threshold <= 0 || threshold > 1 ||
+    age === null || !Number.isSafeInteger(age) || age < 0 || !Number.isFinite(elapsedMs) ||
+    elapsedMs < 0 || age + elapsedMs >= 15_000) return null
+  const format = (n: number) => n.toFixed(3).replace('.', ',')
+  return { score, threshold, scoreText: format(score), thresholdText: format(threshold), reached: score >= threshold }
+}
+
+export function audioStatus(row: Record<string, unknown>, expired = false, elapsedMs = 0) {
   const capture = record(row.capture)
   const playback = record(row.playback)
-  const wake = record(record(row.voice)?.wake)
+  const voice = record(row.voice)
+  const wake = record(voice?.wake)
   const counts = (labels: Record<string, string>) => Object.entries(labels).flatMap(([key, label]) => {
     const count = finiteNumber(wake?.[key])
     if (expired || count === null || !Number.isSafeInteger(count) || count < 0) return []
@@ -338,6 +352,7 @@ export function audioStatus(row: Record<string, unknown>, expired = false) {
     : playback?.state === 'ok' ? 'Última reproducción correcta' : 'Sin verificar'
   return {
     input, output, activity: counts(wakeLabels), blockedFrames: counts(frameLabels), muted,
+    peak: !expired && !stale && capture?.state === 'receiving' ? wakePeak(voice?.peak, elapsedMs) : null,
     inputFault: !expired && (stale || capture?.state === 'offline' || capture?.state === 'recovering'),
     outputFault: !expired && playback?.state === 'degraded',
     age: expired || muted || age === null ? null : elapsedLabel(age),

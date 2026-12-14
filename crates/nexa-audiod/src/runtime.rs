@@ -1355,6 +1355,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut interrupted = InterruptedSpeech::default();
     let mut echo_tail = crate::echo::EchoTail::default();
     let mut near_wake_logged_at: Option<Instant> = None;
+    // A new capture epoch starts with an empty diagnostic window.
+    let mut recent_scores = crate::wake_peak::RecentScores::new();
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
@@ -1410,6 +1412,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             rms,
             room.frames_captured,
             room.last_frame_unix_ms,
+            // Publish the last completed inference with the next frame.
+            // Capture health must not wait on the model.
+            recent_scores.peak(Instant::now(), *wake_threshold),
         ) {
             tracing::warn!(room_id = %room.room_id, %error, "microphone diagnostics update failed");
         }
@@ -1490,6 +1495,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let monitored = playback.as_ref().filter(|p| p.reference.is_some());
         // Count frames before capture, not phrases. Retain short-circuit
         // order: a playback veto must not update the ambient guard clock.
+        if current.is_none() && !echo {
+            recent_scores.observe(now, score);
+        }
         let candidate = current.is_none() && !echo && score >= *wake_threshold;
         let wake = if !candidate {
             false

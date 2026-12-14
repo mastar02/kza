@@ -126,6 +126,32 @@ describe('typed home operations', () => {
     expect(audioStatus({ capture: { state: 'receiving', stale: true } })).toMatchObject({ inputFault: true, outputFault: false })
   })
 
+  it('separates wake score from trigger counts and compares before rounding', () => {
+    const capture = { state: 'receiving', stale: false }
+    const peak = { score: 0.257, threshold: 0.4, age_ms: 4000 }
+    const row = { capture, voice: { peak } }
+    expect(audioStatus(row, false, 10999).peak).toMatchObject({
+      scoreText: '0,257', thresholdText: '0,400', reached: false,
+    })
+    expect(audioStatus(row).activity).toHaveLength(0)
+    expect(audioStatus(row, false, 11000).peak).toBeNull()
+    expect(audioStatus(row, true).peak).toBeNull()
+    expect(audioStatus(row, false, -1).peak).toBeNull()
+    expect(audioStatus(row, false, Number.NaN).peak).toBeNull()
+    for (const state of ['waiting', 'recovering', 'offline', 'muted']) {
+      expect(audioStatus({ ...row, capture: { state } }).peak).toBeNull()
+    }
+    expect(audioStatus({ ...row, capture: { ...capture, stale: true } }).peak).toBeNull()
+    for (const score of [0, 0.39999, 0.4, 0.42, 1]) {
+      expect(audioStatus({ capture, voice: { peak: { ...peak, score } } }).peak?.reached).toBe(score >= 0.4)
+    }
+    for (const invalid of [{ score: -1 }, { score: 1.2 }, { score: '0.7' }, { threshold: 0 },
+      { threshold: 1.2 }, { threshold: NaN }, { age_ms: -1 }, { age_ms: 0.7 }, { age_ms: 15_000 }]) {
+      expect(audioStatus({ capture, voice: { peak: { ...peak, ...invalid } } }).peak).toBeNull()
+    }
+    expect(audioStatus({ capture }).peak).toBeNull()
+  })
+
   it('keeps pre-trigger audio frames separate from lost commands and hides invalid readings', () => {
     const row = { voice: { wake: { detected: 3, dropped: 1, guard_blocked_frames: 17, playback_blocked_frames: 0 } } }
     const mic = audioStatus(row)

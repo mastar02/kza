@@ -698,6 +698,62 @@ async fn a_rejected_detection_or_expired_window_never_links_a_later_winner() {
     }
 }
 
+#[tokio::test]
+async fn a_subthreshold_peak_is_visible_without_triggering_a_command() {
+    struct Score;
+    impl WakeEngine for Score {
+        fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+            Ok(samples[0])
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (_, service) = services();
+        let (stop, shutdown) = watch::channel(false);
+        let (sender, receiver) = mpsc::channel(32);
+        let worker = tokio::spawn(
+            RoomPipeline::new(&room("living"), FrameSource(receiver), Detector, Score, 0.4).run(
+                service.clone(),
+                Arc::new(SharedShadow::new(Shadow)),
+                shutdown,
+            ),
+        );
+        for score in [0.15, 0.257, 0.21, 0.07] {
+            frames(&sender, 1, score).await;
+        }
+        wait_for_frames(&service, 4).await;
+        let snapshot = service
+            .get_microphones(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let mic = &snapshot.microphones[0];
+        let peak = mic.wake_peak.as_ref().unwrap();
+        assert_eq!(peak.score.to_bits(), 0.257_f32.to_bits());
+        assert_eq!(peak.threshold.to_bits(), 0.4_f32.to_bits());
+        assert!(peak.age_ms < 15_000);
+        assert_eq!(mic.wake.as_ref().unwrap().detected, 0);
+        frames(&sender, 1, 0.5).await;
+        // A louder score while the command is open is not a new activation.
+        frames(&sender, 2, 0.9).await;
+        wait_for_frames(&service, 7).await;
+        let snapshot = service
+            .get_microphones(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let mic = &snapshot.microphones[0];
+        assert_eq!(
+            mic.wake_peak.as_ref().unwrap().score.to_bits(),
+            0.5_f32.to_bits()
+        );
+        assert_eq!(mic.wake.as_ref().unwrap().detected, 1);
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 struct MarginalWake;
 
 impl WakeEngine for MarginalWake {

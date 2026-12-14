@@ -434,6 +434,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         rms: f32,
         frames_captured: u64,
         last_frame_unix_ms: u64,
+        peak: Option<nexa_proto::v1::WakePeak>,
     ) -> Result<(), Status> {
         let mut snapshot = lock(&self.microphones)?;
         snapshot.observed_at_unix_ms = last_frame_unix_ms;
@@ -447,6 +448,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             current.last_rms = rms;
             current.frames_captured = frames_captured;
             current.last_frame_unix_ms = last_frame_unix_ms;
+            current.wake_peak = peak;
         }
         Ok(())
     }
@@ -533,6 +535,14 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                 mic.state = MicCaptureState::Waiting as i32;
                 mic.last_rms = 0.0;
             }
+            mic.wake_peak = mic.wake_peak.take().and_then(|mut peak| {
+                if capture.ingress_sealed || mic.stale || mic.state() != MicCaptureState::Receiving
+                {
+                    return None;
+                }
+                peak.age_ms = peak.age_ms.checked_add(mic.frame_age_ms?)?;
+                (peak.age_ms < crate::wake_peak::WINDOW_MS).then_some(peak)
+            });
             for zone in self
                 .zones
                 .values()

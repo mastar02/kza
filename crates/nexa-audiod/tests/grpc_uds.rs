@@ -286,6 +286,11 @@ async fn health_microphones_and_concurrent_revision_cas_over_uds() {
         .update_microphones(vec![MicrophoneRoomStatus {
             room_id: "living".into(),
             state: MicCaptureState::Receiving as i32,
+            wake_peak: Some(nexa_proto::v1::WakePeak {
+                score: 0.9,
+                threshold: 0.4,
+                age_ms: 2,
+            }),
             ..MicrophoneRoomStatus::default()
         }])
         .unwrap();
@@ -353,6 +358,7 @@ async fn health_microphones_and_concurrent_revision_cas_over_uds() {
     let mics = client.get_microphones(Empty {}).await.unwrap().into_inner();
     assert!(!mics.stale);
     assert_eq!(mics.microphones[0].state(), MicCaptureState::Muted);
+    assert!(mics.microphones[0].wake_peak.is_none());
     harness.shutdown().await;
 }
 
@@ -785,6 +791,11 @@ async fn a_recent_frame_from_another_room_cannot_hide_frozen_or_future_capture()
         last_frame_unix_ms: time,
         frames_captured: 100,
         last_rms: 0.1,
+        wake_peak: Some(nexa_proto::v1::WakePeak {
+            score: 0.257,
+            threshold: 0.4,
+            age_ms: 120,
+        }),
         ..Default::default()
     };
     for invalid in [now() - 90_000, now() + 90_000, 0] {
@@ -802,6 +813,12 @@ async fn a_recent_frame_from_another_room_cannot_hide_frozen_or_future_capture()
         assert_eq!(snapshot.microphones[0].state(), MicCaptureState::Receiving);
         assert!(!snapshot.microphones[0].stale);
         let stale = &snapshot.microphones[1];
+        let live = &snapshot.microphones[0];
+        assert_eq!(
+            live.wake_peak.as_ref().unwrap().age_ms,
+            live.frame_age_ms.unwrap() + 120
+        );
+        assert!(stale.wake_peak.is_none());
         assert!(stale.stale);
         assert_eq!(stale.state(), MicCaptureState::Waiting);
         assert_eq!(stale.last_rms, 0.0);
@@ -810,6 +827,19 @@ async fn a_recent_frame_from_another_room_cannot_hide_frozen_or_future_capture()
         assert_eq!(health.state(), HealthState::Degraded);
         assert!(health.detail.contains("stale_rooms=1"));
     }
+    let mut old = mic("office", now() - 1_000);
+    old.wake_peak.as_mut().unwrap().age_ms = 14_300;
+    h.service
+        .update_microphones(vec![mic("living", now()), old])
+        .unwrap();
+    let reading = h
+        .client
+        .get_microphones(Empty {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!reading.microphones[1].stale);
+    assert!(reading.microphones[1].wake_peak.is_none());
     h.service
         .update_microphones(vec![mic("living", now()), mic("office", now())])
         .unwrap();

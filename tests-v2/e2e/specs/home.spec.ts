@@ -142,7 +142,7 @@ test('Operación distingue micrófono congelado, salida de voz fallida y silenci
     stale: true, command_subscribers: 0,
     microphones: [
       { room_name: 'Estudio', capture: { state: 'receiving', frame_age_ms: 48 }, playback: { state: 'degraded', failures: 2 },
-        voice: { wake: { detected: 23, no_speech: 10, incomplete: 2, yielded: 1, selected: 10, recovered: 2, published: 9, dropped: 1 } } },
+        voice: { peak: { score: 0.257, threshold: 0.4, age_ms: 170 }, wake: { detected: 23, no_speech: 10, incomplete: 2, yielded: 1, selected: 10, recovered: 2, published: 9, dropped: 1 } } },
       { room_name: 'Sala', capture: { state: 'waiting', stale: true }, playback: { state: 'ok' } },
       { room_name: 'Cocina', capture: { state: 'muted' } },
     ],
@@ -156,6 +156,10 @@ test('Operación distingue micrófono congelado, salida de voz fallida y silenci
   await expect(card('Cocina')).toContainText('Silenciado')
   await expect(page.getByRole('alert')).toContainText('El canal de voz no tiene receptores')
   await card('Estudio').getByText('Actividad de voz').click()
+  await expect(card('Estudio')).toContainText('Pico ≈ 0,257')
+  await expect(card('Estudio')).toContainText('Umbral ≈ 0,400')
+  await expect(card('Estudio')).toContainText('Por debajo del umbral')
+  await expect(card('Cocina').getByText('Pico de activación', { exact: false })).toHaveCount(0)
   await expect(card('Estudio').getByText('Sin habla').locator('..')).toContainText('10')
   await expect(card('Estudio').getByText('Recuperadas tras descarte de otra sala').locator('..')).toContainText('2')
   await expect(card('Estudio').getByText('Enviadas al canal de voz').locator('..')).toContainText('9')

@@ -174,6 +174,17 @@ pub(super) fn microphone(row: MicrophoneRoomStatus) -> Value {
         (Some(_), _) => "configured",
         (None, _) => "unconfigured",
     };
+    let peak = row
+        .wake_peak
+        .filter(|p| {
+            state == Some(MicCaptureState::Receiving)
+                && !row.stale
+                && p.age_ms < 15_000
+                && (0.0..=1.0).contains(&p.score)
+                && p.threshold > 0.0
+                && p.threshold <= 1.0
+        })
+        .map(|p| json!({"score":p.score,"threshold":p.threshold,"age_ms":p.age_ms}));
     json!({"mic_id":row.room_id,"room_id":row.room_id,"room_name":row.room_name,"configured_usb_port":port,
         "usb_port":port,"serial":null,"product":null,"alsa_card":null,"portaudio_index":null,
         "identity_observed_at":null,"connection":connection,"binding":binding,
@@ -184,7 +195,7 @@ pub(super) fn microphone(row: MicrophoneRoomStatus) -> Value {
             "failures":row.playback_failures,"open_retries":row.playback_open_retries,
             "last_failure_at":seconds(row.last_playback_failure_unix_ms),
             "last_success_at":seconds(row.last_playback_success_unix_ms)},
-        "voice":{"state":"unknown","wake":row.wake.map(|w| json!({
+        "voice":{"state":"unknown","peak":peak,"wake":row.wake.map(|w| json!({
             "detected":w.detected,"no_speech":w.no_speech,"incomplete":w.incomplete,"yielded":w.yielded,
             "selected":w.selected,"recovered":w.recovered,"published":w.published,"dropped":w.dropped,
             "guard_blocked_frames":w.guard_blocked_frames,"playback_blocked_frames":w.playback_blocked_frames
@@ -507,6 +518,63 @@ mod reliability_tests {
         })?;
         assert_eq!(fresh["observation"]["expires_at"], 1_800_000_001.0);
         Ok(())
+    }
+
+    #[test]
+    fn recent_peak_only_projects_valid_fresh_capture_diagnostics() {
+        let peak = nexa_proto::v1::WakePeak {
+            score: 0.25,
+            threshold: 0.5,
+            age_ms: 14_999,
+        };
+        let row = MicrophoneRoomStatus {
+            state: MicCaptureState::Receiving as i32,
+            wake_peak: Some(peak),
+            ..Default::default()
+        };
+        assert_eq!(
+            microphone(row.clone())["voice"]["peak"],
+            json!({"score":0.25, "threshold":0.5, "age_ms":14_999})
+        );
+        for state in [
+            MicCaptureState::Muted,
+            MicCaptureState::Offline,
+            MicCaptureState::Waiting,
+            MicCaptureState::Recovering,
+        ] {
+            let other = MicrophoneRoomStatus {
+                state: state as i32,
+                ..row.clone()
+            };
+            assert!(microphone(other)["voice"]["peak"].is_null());
+        }
+        let old = MicrophoneRoomStatus {
+            stale: true,
+            ..row.clone()
+        };
+        assert!(microphone(old)["voice"]["peak"].is_null());
+        for value in [
+            None,
+            Some(nexa_proto::v1::WakePeak {
+                score: f32::NAN,
+                ..peak
+            }),
+            Some(nexa_proto::v1::WakePeak {
+                threshold: 0.0,
+                ..peak
+            }),
+            Some(nexa_proto::v1::WakePeak { score: 1.5, ..peak }),
+            Some(nexa_proto::v1::WakePeak {
+                age_ms: 15_000,
+                ..peak
+            }),
+        ] {
+            let invalid = MicrophoneRoomStatus {
+                wake_peak: value,
+                ..row.clone()
+            };
+            assert!(microphone(invalid)["voice"]["peak"].is_null());
+        }
     }
 
     #[test]

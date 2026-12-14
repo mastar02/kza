@@ -26,6 +26,7 @@
     catalogFrom(await session.request('/api/home/catalog', { permissions: ['home:read'], signal })))
   const assets = new Resource(ownerSession, signal => loadHomeAssets(session, signal))
   const microphones = new Resource(ownerSession, async signal => ({
+    requestedAt: Date.now(),
     snapshot: await session.request('/api/home/microphones', { permissions: ['home:read', 'diagnostics:read'], signal }),
     receivedAt: Date.now(),
   }))
@@ -37,7 +38,8 @@
   const audioExpired = $derived(microphones.data !== null && now - microphones.data.receivedAt >= 12_000)
   const microphoneRows = $derived(rows(microphones.data?.snapshot, 'microphones').map(mic => ({
     name: text(mic.room_name ?? mic.product ?? mic.room_id, 'Micrófono'),
-    ...audioStatus(mic, audioExpired),
+    ...audioStatus(mic, audioExpired, microphones.data
+      ? Math.max(now, microphones.data.receivedAt) - microphones.data.requestedAt : 0),
   })))
   const voiceDisconnected = $derived(!audioExpired &&
     record(microphones.data?.snapshot)?.command_subscribers === 0 && microphoneRows.some(room => !room.muted))
@@ -371,9 +373,21 @@
               <div><dt>Reintentos de apertura</dt><dd>{mic.retries}</dd></div>
             {/if}
           </dl>
-          {#if mic.activity.length || mic.blockedFrames.length}
+          {#if mic.activity.length || mic.blockedFrames.length || mic.peak}
             <details>
               <summary>Actividad de voz</summary>
+              {#if mic.peak}
+                <div class="wake-peak">
+                  <strong>Pico de activación · 15 s</strong>
+                  <div class="wake-track" aria-hidden="true">
+                    <span style:width={mic.peak.score * 100 + '%'}></span>
+                    <i style:left={mic.peak.threshold * 100 + '%'}></i>
+                  </div>
+                  <div class="wake-values"><span>Pico ≈ {mic.peak.scoreText}</span><span>Umbral ≈ {mic.peak.thresholdText}</span></div>
+                  <p>{mic.peak.reached ? 'Alcanzó el umbral' : 'Por debajo del umbral'}</p>
+                  <p class="muted">Una voz o un ruido pueden alcanzar el umbral. Mirá si aumentaron las activaciones.</p>
+                </div>
+              {/if}
               <p class="muted">Desde el inicio del servicio de audio. Una activación puede no producir una orden.</p>
               <dl>
                 {#each mic.activity as item}
@@ -399,6 +413,12 @@
 {/if}
 
 <style>
+  .wake-peak { background: var(--raised); border-radius: .6rem; margin-block: .7rem; padding: .8rem; }
+  .wake-track { position: relative; height: .5rem; background: var(--line); border-radius: 1rem; margin-block: .9rem .65rem; }
+  .wake-track span { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+  .wake-track i { position: absolute; top: -.3rem; bottom: -.3rem; width: 2px; transform: translateX(-50%); background: var(--text); box-shadow: 0 0 0 1px var(--panel); }
+  .wake-values { display: flex; flex-wrap: wrap; gap: .15rem .6rem; justify-content: space-between; font-variant-numeric: tabular-nums; font-size: .9rem; }
+  .wake-peak p { margin: .4rem 0 0; font-size: .9rem; }
   .sync-notice { margin-block: 0 1rem; }
   .sync-notice p { margin-bottom: 0; }
   .room-nav { margin-block: 0 1rem; }
