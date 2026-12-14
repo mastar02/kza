@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
+  import ConversationAnalysis from './ConversationAnalysis.svelte'
+  import { analysisFrom, type VoiceAnalysis } from '../lib/voiceAnalysis'
+  import { Resource, rows, text } from '../lib/resource.svelte'
   import { SampleMedia, fingerprint, mediaRetired, sampleFrom } from '../lib/media'
   import type { Sample } from '../lib/media'
   import { ReceiptSocket } from '../lib/ws'
@@ -9,6 +12,16 @@
 
   let { session }: { session: Session } = $props()
   const permissions = ['voices:read', 'voices:review']
+  const analysisPermissions = [...permissions, 'admin:manage']
+  const canAnalyze = $derived(session.can(...analysisPermissions, 'home:read'))
+  const rooms = new Resource(untrack(() => session), async signal =>
+    rows(await session.request('/api/home/catalog', { permissions: ['home:read'], signal }), 'rooms').flatMap(item =>
+      typeof item.room_id === 'string' && /^[\w.:-]{1,128}$/.test(item.room_id)
+        ? [{ id: item.room_id, name: text(item.name, item.room_id) }] : []))
+  let analyzing = $state(false)
+  let room = $state('')
+  let analysis = $state.raw<VoiceAnalysis | null>(null)
+  let requested = $state(false)
   type Profile = { id: string; name: string; revision: number }
   type Capture = { id: string; room: string | null; seconds: number | null; review: boolean }
   const profileId = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/
@@ -59,7 +72,7 @@
     client = new ReceiptSocket(session, '/ws/voices', {
       status(value) {
         status = value
-        if (value === 'ready') void refresh()
+        if (value === 'ready' && !analyzing) void refresh()
       },
       changed(channel, data) {
         if (channel === 'voices:review') {
@@ -68,7 +81,8 @@
         } else if (channel === 'voices:profiles') {
           profileRows = data as Profile[] ?? []
         } else if (channel === 'voices:captures') {
-          captureRows = data as Capture[] ?? []
+          analysis = analyzing ? data as VoiceAnalysis | null : null
+          captureRows = analyzing ? [] : data as Capture[] ?? []
           selected = []
           profileName = ''
           if (!data) client?.discard('voices:review')
@@ -76,16 +90,25 @@
       },
       cleared() {
         clearSample()
+        room = ''
+        analysis = null
+        requested = false
         selected = []
         profileName = ''
         error = ''
       },
       async committed() { await tick(); await mediaRetired() },
     })
-    const expire = () => { client?.expire(); if (document.hidden) client?.discard('voices:review') }
+    const expire = () => {
+      client?.expire()
+      if (!document.hidden) return
+      if (analyzing) chooseRoom('')
+      else client?.discard('voices:review')
+    }
     document.addEventListener('visibilitychange', expire)
     window.addEventListener('focus', expire)
     return () => {
+      rooms.destroy()
       client?.stop()
       client = undefined
       document.removeEventListener('visibilitychange', expire)
@@ -93,8 +116,40 @@
     }
   })
 
+  function chooseRoom(id: string) {
+    client?.discard('voices:captures')
+    room = id
+    requested = false
+    error = ''
+  }
+
+  function toggleAnalysis() {
+    if (!client?.ready || changing || busy || (!analyzing && !canAnalyze)) return
+    client.discard('voices:profiles')
+    chooseRoom('')
+    analyzing = !analyzing
+    if (analyzing) void rooms.load()
+    else { rooms.clear(); void refresh() }
+  }
+
+  async function analyze() {
+    const target = room
+    if (!client?.ready || document.hidden || busy || changing || !canAnalyze || !analyzing ||
+        !rooms.data?.some(item => item.id === target)) return
+    chooseRoom(target)
+    busy = true
+    try {
+      await client.read('voices:captures', '/api/voices/captures/query', {
+        permissions: analysisPermissions, method: 'POST', verifyIdentity: true,
+        body: { view: 'analysis', room_id: target, limit: 50 },
+      }, items => analysisFrom(items, target))
+      requested = room === target && client?.ready === true
+    } catch (failure) { if (client?.ready) error = messageFor(failure) }
+    finally { busy = false }
+  }
+
   async function refresh() {
-    if (!client?.ready || changing) return
+    if (!client?.ready || changing || analyzing) return
     error = ''
     busy = true
     try {
@@ -108,19 +163,25 @@
   }
 
   async function review(id: string, format: 'text' | 'audio') {
-    if (!client?.ready || busy || changing || !captureRows.some(row => row.id === id && (format === 'text' || row.review))) return
+    if (!client?.ready || busy || changing || document.hidden) return
+    if (analyzing) {
+      if (!canAnalyze || format !== 'text' || analysis?.room !== room ||
+          !analysis.groups.some(group => group.fragments.some(row => row.id === id))) return
+    } else if (!captureRows.some(row => row.id === id && (format === 'text' || row.review))) return
     client.discard('voices:review')
     busy = true
     error = ''
     try {
-      await client.read('voices:review', '/api/voices/captures/' + id + (format === 'audio' ? '/review' : '/transcript'),
-        { permissions }, items => sampleFrom(items, id, format))
+      const suffix = analyzing ? '?view=analysis&room_id=' + encodeURIComponent(room) : ''
+      await client.read('voices:review', '/api/voices/captures/' + id + (format === 'audio' ? '/review' : '/transcript') + suffix,
+        { permissions: analyzing ? analysisPermissions : permissions, verifyIdentity: analyzing },
+        items => sampleFrom(items, id, format))
     } catch (failure) { if (client?.ready) error = messageFor(failure) }
     finally { busy = false }
   }
 
   async function change(path: string, method: 'POST' | 'DELETE', body: unknown) {
-    if (!client?.ready || busy || changing) return
+    if (!client?.ready || busy || changing || analyzing) return
     changing = true
     for (const channel of ['voices:profiles', 'voices:captures', 'voices:review'] as const) client.discard(channel)
     await tick()
@@ -152,10 +213,48 @@
 <section>
   <div class="heading-row">
     <h2>Revisión de voces</h2>
-    <button disabled={status !== 'ready' || busy || changing} onclick={refresh}>Actualizar voces</button>
+    <div class="button-row">
+      {#if canAnalyze}
+        <button disabled={status !== 'ready' || busy || changing} onclick={toggleAnalysis}>
+          {analyzing ? 'Volver a perfiles' : 'Analizar conversaciones'}
+        </button>
+      {/if}
+      {#if !analyzing}
+        <button disabled={status !== 'ready' || busy || changing} onclick={refresh}>Actualizar voces</button>
+      {/if}
+    </div>
   </div>
   {#if status !== 'ready'}<p role="status">{status === 'connecting' ? 'Conectando revisión de voces…' : 'Canal de voces desconectado.'}</p>{/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {#if analyzing}
+    <article class="card">
+      <h3>Conversaciones por sala</h3>
+      <p>Consultá solo registros con consentimiento. Los patrones son anónimos y no identifican personas.
+        El texto se carga cuando elegís Leer.</p>
+      <div class="inline-form">
+        <label>Sala para analizar
+          <select value={room} disabled={rooms.busy || status !== 'ready'} onchange={event => chooseRoom(event.currentTarget.value)}>
+            <option value="">Elegí una sala</option>
+            {#each rooms.data ?? [] as item (item.id)}<option value={item.id}>{item.name}</option>{/each}
+          </select>
+        </label>
+        <button class="primary" disabled={!room || busy || status !== 'ready'} onclick={analyze}>Consultar grupos</button>
+        {#if room}<button onclick={() => chooseRoom('')}>Limpiar vista</button>{/if}
+      </div>
+      {#if rooms.error}
+        <p class="error" role="alert">{rooms.error}</p>
+        <button onclick={() => rooms.load()}>Volver a buscar salas</button>
+      {:else if rooms.data?.length === 0}
+        <p class="muted">Sin salas disponibles.</p>
+      {/if}
+      {#if analysis}
+        <ConversationAnalysis page={analysis} {sample} {busy} read={id => review(id, 'text')}
+          close={() => client?.discard('voices:review')} />
+      {:else if requested && !error && !busy}
+        <p role="status">Sin registros visibles. Podés consultar de nuevo si la vista venció.</p>
+      {/if}
+    </article>
+  {:else}
   <div class="grid">
     <article class="card">
       <h3>Perfiles de voz</h3>
@@ -200,6 +299,7 @@
         <button onclick={() => { if (player && sample?.audio && client?.ready) media.play(player, sample.audio) }}>Reproducir</button>
       {/if}
     </article>
+  {/if}
   {/if}
 </section>
 
