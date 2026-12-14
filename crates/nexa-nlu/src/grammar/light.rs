@@ -182,6 +182,9 @@ fn split_light_settings(text: &str) -> (&str, Option<&str>) {
         let values = suffix.trim_start_matches(' ');
         let word = word.trim_end_matches('%');
         if LIGHT_ADJUSTMENT.is_match(values)
+            || values.split_once(' ').is_some_and(|(n, rest)| {
+                rest.starts_with("mil ") && matches!(cardinal(n), Some(2..=9))
+            })
             || ["a ", "al ", "el ", "del "]
                 .iter()
                 .any(|p| values.strip_prefix(p).and_then(number).is_some())
@@ -208,6 +211,33 @@ fn split_light_settings(text: &str) -> (&str, Option<&str>) {
     (text, None)
 }
 
+// Whisper can return "tres mil" instead of "3000". Require the unit and the
+// complete setting so a room name or a second instruction cannot become a value.
+fn spoken_kelvin(setting: &str) -> Option<u16> {
+    let (amount, unit) = setting.rsplit_once(' ')?;
+    if !matches!(unit, "kelvin" | "k") {
+        return None;
+    }
+    let amount = amount.strip_suffix(" grados").unwrap_or(amount);
+    let (count, rest) = amount.split_once(" mil")?;
+    let thousands = cardinal(count).filter(|n| (2..=9).contains(n))?;
+    let hundreds = match rest {
+        "" => 0,
+        " cien" => 100,
+        " doscientos" => 200,
+        " trescientos" => 300,
+        " cuatrocientos" => 400,
+        " quinientos" => 500,
+        " seiscientos" => 600,
+        " setecientos" => 700,
+        " ochocientos" => 800,
+        " novecientos" => 900,
+        _ => return None,
+    };
+    let value = u16::from(thousands) * 1000 + hundreds;
+    (value <= 9000).then_some(value)
+}
+
 fn parse_light_settings(text: &str) -> Result<Slots, GrammarBlock> {
     let text = ["hasta el ", "al ", "a ", "en ", "con ", "el ", "del "]
         .iter()
@@ -217,7 +247,15 @@ fn parse_light_settings(text: &str) -> Result<Slots, GrammarBlock> {
         .captures(text)
         .and_then(|m| Some((m.get(1)?.as_str(), Some(m.get(2)?.as_str()))))
         .unwrap_or((text, None));
-    let slots = SlotExtractor.extract(setting)?;
+    let spoken = spoken_kelvin(setting);
+    let slots = if spoken.is_some() {
+        Slots {
+            color_temp_kelvin: spoken,
+            ..Slots::default()
+        }
+    } else {
+        SlotExtractor.extract(setting)?
+    };
     let percent = |value: &str| {
         let value = PERCENT_SUFFIX.replace(value, "");
         number(&value).and_then(bounded_percent)
@@ -235,7 +273,7 @@ fn parse_light_settings(text: &str) -> Result<Slots, GrammarBlock> {
         && (slots.brightness_pct.is_some()
             || slots.color_temp_kelvin.is_some()
             || slots.rgb_color.is_some());
-    let kelvin = KELVIN_SETTING.is_match(setting);
+    let kelvin = spoken.is_some() || KELVIN_SETTING.is_match(setting);
     if !single && !kelvin {
         return Err(GrammarBlock::Incomplete);
     }
@@ -255,11 +293,11 @@ regex_patterns! {
     EXPLICIT_PERCENT => r"(?:^|[^\w.,+\-−])([+\-−]?(?:[0-9]+(?:[.,][0-9]+)?|[.,][0-9]+)) *(?:%|por *ciento\b)(?:$|[^\w]|\b)";
     BARE_PERCENT => r"\bal ([+\-−]?(?:[0-9]+(?:[.,][0-9]+)?|[.,][0-9]+))($|[^\w.,])";
     SPOKEN_PERCENT => r"\b(\w+(?: y \w+)?) (?:por ciento|porciento)\b";
-    NUMERIC_KELVIN => r"\b([0-9]+) *(?:k|kelvin)\b";
+    NUMERIC_KELVIN => r"\b([0-9]+) *(?:grados )?(?:k|kelvin)\b";
     LIGHT_REASON => r", (?:hace (?:frio|calor)|llueve|esta lloviendo)\b";
     TOKEN => r"\S+";
     LIGHT_ADJUSTMENT => r"^(?:al?|con|hasta el) (?:[+\-−]?[0-9]|[.,][0-9]|[a-z]+ (?:y [a-z]+ )?(?:por *ciento|porciento)\b)";
     LIGHT_BRIGHTNESS_SETTING => r"^(.*?)(?: y)? (?:al|a|con) (.+)$";
     PERCENT_SUFFIX => r" *(?:%|por *ciento|porciento)$";
-    KELVIN_SETTING => r"^[0-9]+ *(?:k|kelvin)$";
+    KELVIN_SETTING => r"^[0-9]+ *(?:grados )?(?:k|kelvin)$";
 }

@@ -7,6 +7,15 @@ const sessions: Session[] = []
 afterEach(() => { for (const session of sessions.splice(0)) session.dispose() })
 
 describe('typed home operations', () => {
+  it('explains unsupported settings without suggesting a rounded or repeated command', () => {
+    expect(receiptLabel({ status: 'failed', reason: 'Capability(WholeDegreesRequired)' }))
+      .toBe('No se envió la orden. Usá grados enteros para este aire.')
+    expect(receiptLabel({ status: 'failed', reason: 'Capability(Unsupported)' }))
+      .toContain('admita ese ajuste')
+    expect(receiptLabel({ status: 'uncertain', reason: 'Capability(WholeDegreesRequired)' }))
+      .not.toContain('grados enteros')
+  })
+
   it('negates actions without a grant, capability, or current observation', async () => {
     const fetcher = transport(() => identity(['home:read'])())
     const session = new Session(fetcher)

@@ -799,6 +799,117 @@ async fn cross_room_light_without_mic_resolves_to_allowlisted_group_entity() -> 
 }
 
 #[tokio::test]
+async fn voice_sends_spoken_kelvin_but_never_rounds_an_unverified_setpoint() -> Result {
+    let ha = MockServer::start().await;
+    for (id, attrs) in [
+        (
+            "light.grupo_living",
+            json!({
+                "supported_color_modes":["color_temp"],
+                "min_color_temp_kelvin":2000, "max_color_temp_kelvin":6535
+            }),
+        ),
+        (
+            "climate.aire_living",
+            json!({
+                "hvac_modes":["off","cool","heat"], "min_temp":7, "max_temp":35,
+                "supported_features":1
+            }),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/states/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "entity_id":id, "state":"off", "attributes":attrs
+            })))
+            .mount(&ha)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/config"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"unit_system":{"temperature":"°C"}})),
+        )
+        .mount(&ha)
+        .await;
+    for (route, body) in [
+        (
+            "light/turn_on",
+            json!({"entity_id":"light.grupo_living","color_temp_kelvin":2700,"brightness_pct":40}),
+        ),
+        (
+            "climate/set_temperature",
+            json!({"entity_id":"climate.aire_living","temperature":22.0}),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/api/services/{route}")))
+            .and(body_json(body))
+            .and(header("authorization", "Bearer ha-test-token"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&ha)
+            .await;
+    }
+    let mut h = Harness::start(
+        |cfg| {
+            cfg.core.home_assistant.url = ha.uri();
+            cfg.rooms.rooms[0].default_climate = Some("climate.aire_living".into());
+            cfg.ha_controls
+                .entities
+                .insert("climate.aire_living".into(), vec!["set_temperature".into()]);
+            cfg.ha_controls.entities.insert(
+                "light.grupo_living".into(),
+                vec!["color_temp_kelvin".into(), "brightness".into()],
+            );
+        },
+        true,
+    )
+    .await?;
+    for (id, text, expected, posts) in [
+        (
+            "fraction",
+            "Nexa, poné el aire a veintidós coma cinco grados",
+            "No envié la orden. Para este aire, pedime grados enteros.",
+            0,
+        ),
+        (
+            "integer",
+            "Nexa pone el aire del living a 22 grados.",
+            "Mandé la orden.",
+            1,
+        ),
+        (
+            "kelvin",
+            "Nexa, encendé la luz del living en dos mil setecientos kelvin al 40%",
+            "Mandé la orden.",
+            2,
+        ),
+        (
+            "unsupported",
+            "Nexa, poné la luz del living en siete mil kelvin",
+            "No pude verificar que el dispositivo admita ese ajuste.",
+            2,
+        ),
+    ] {
+        h.utterance_with_evidence(id, text, Kind::Command, 0.65, "")
+            .await?;
+        assert_eq!(receive(&mut h.spoken).await?, expected, "{id}");
+        h.playback().await?;
+        let requests = ha.received_requests().await.ok_or("mock log")?;
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method == wiremock::http::Method::POST)
+                .count(),
+            posts,
+            "{id}"
+        );
+    }
+    h.stop().await
+}
+
+#[tokio::test]
 async fn voice_controls_brightness_climate_and_reviewed_local_scenes_without_guessing() -> Result {
     let ha = MockServer::start().await;
     for (id, state, attrs) in [

@@ -146,6 +146,14 @@ pub(crate) fn action_reply(result: &Result<HomeActionReceipt, Status>) -> String
             "Home Assistant me denegó el acceso."
         }
         Ok(("not_sent", "Unavailable")) => "Ese dispositivo no está disponible.",
+        Ok(("not_sent", "Capability(WholeDegreesRequired)")) => {
+            "No envié la orden. Para este aire, pedime grados enteros."
+        }
+        Ok(("not_sent", "Capability(Unsupported)")) => {
+            "No pude verificar que el dispositivo admita ese ajuste."
+        }
+        Ok(("not_sent", "CircuitOpen")) => "Home Assistant no responde. No envié la orden.",
+        Ok(("not_sent", "StateUnverified")) => "No pude verificar el estado. No envié la orden.",
         Ok(("partial", _)) => "La orden quedó incompleta. Revisá el estado antes de repetirla.",
         Ok(("uncertain", _)) => "No pude confirmar la orden.",
         _ => "No pude enviar la orden.",
@@ -1139,6 +1147,26 @@ mod tests {
                 "Home Assistant me denegó el acceso.",
             ),
             ("rejected", "403", "Home Assistant me denegó el acceso."),
+            (
+                "not_sent",
+                "Capability(WholeDegreesRequired)",
+                "No envié la orden. Para este aire, pedime grados enteros.",
+            ),
+            (
+                "not_sent",
+                "Capability(Unsupported)",
+                "No pude verificar que el dispositivo admita ese ajuste.",
+            ),
+            (
+                "not_sent",
+                "CircuitOpen",
+                "Home Assistant no responde. No envié la orden.",
+            ),
+            (
+                "not_sent",
+                "StateUnverified",
+                "No pude verificar el estado. No envié la orden.",
+            ),
             ("uncertain", "", "No pude confirmar la orden."),
         ] {
             assert_eq!(

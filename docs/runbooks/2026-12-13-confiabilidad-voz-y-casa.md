@@ -153,8 +153,14 @@ nombres y capacidades concretos dependen de la instalación.
 - «Nexa, ¿está encendida la luz del living?» y «Nexa, ¿qué temperatura hay en el
   living?» consultan datos recientes sin pedir una modificación.
 - «Nexa, poné la luz del living al 40%» requiere un grupo o una luz regulable.
+- «Nexa, encendé la luz del escritorio en tres mil kelvin» requiere soporte de
+  temperatura de color. Se puede combinar con brillo, por ejemplo «dos mil
+  setecientos kelvin al 40%». Verificar los límites de cada lámpara en Casa.
 - «Nexa, prendé el aire del living en frío» y «Nexa, poné el aire del living a
-  veintidós coma cinco grados» requieren modos y valores admitidos por el equipo.
+  veintidós grados» requieren modos y valores admitidos por el equipo.
+  Si Home Assistant omite `target_temp_step`, Nexa admite grados enteros.
+  Ante «veintidós coma cinco grados» explica el límite sin redondear ni
+  enviar la orden. Si el equipo informa un paso de 0,5 °C, puede usarlo.
 - Para una escena con nombre repetido, indicar la sala o usar la frase general
   ofrecida en Casa. Para escenas de mañana, usar «matutina». La palabra
   «mañana» conserva el significado de tiempo futuro.

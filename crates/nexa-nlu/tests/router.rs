@@ -167,6 +167,29 @@ fn outputs_parameters_and_exact_room_or_microphone_evidence() {
             },
         ),
         (
+            "Nexa, encendé la luz del escritorio en tres mil kelvin.",
+            Light,
+            On,
+            "del escritorio",
+            Some("escritorio"),
+            Slots {
+                color_temp_kelvin: Some(3000),
+                ..Slots::default()
+            },
+        ),
+        (
+            "Poné la luz de la cocina a dos mil setecientos grados kelvin al 40%",
+            Light,
+            SetLight,
+            "de la cocina",
+            Some("cocina"),
+            Slots {
+                color_temp_kelvin: Some(2700),
+                brightness_pct: Some(40),
+                ..Slots::default()
+            },
+        ),
+        (
             "Poné la luz en rojo",
             Light,
             SetLight,
@@ -332,6 +355,13 @@ fn ambiguous_or_non_immediate_device_requests_have_no_effect() {
         "Poné la luz cálida al dos tres por ciento",
         "Poné la luz cálida al 0%",
         "Poné la luz a 9999 kelvin",
+        "Poné la luz en tres mil",
+        "Poné la luz del living a menos tres mil kelvin",
+        "Poné la luz del living a tres mil dos grados kelvin",
+        "Poné la luz a nueve mil cien kelvin",
+        "Encendé la luz en tres mil kelvin y cuatro mil kelvin",
+        "Encendé la luz del living en tres mil kelvin al 120%",
+        "¿Está la luz de la cocina en tres mil kelvin?",
         "Poné la luz cálida y la persiana",
         "Poné la persiana al -10%",
         "Bajá la persiana al 101%",

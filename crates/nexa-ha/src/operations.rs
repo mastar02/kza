@@ -226,23 +226,28 @@ impl Operation {
                     && attrs
                         .get("temperature_unit")
                         .is_none_or(|unit| unit == "°C");
-                let within_bounds = match (parsed("min_temp"), parsed("max_temp")) {
-                    (Some(low), Some(high)) if (low..=high).contains(temperature) => {
-                        match attrs.get("target_temp_step") {
-                            Some(step) => step.as_f64().is_some_and(|step| {
-                                let steps = (temperature - low) / step;
-                                step > 0.0 && (steps - steps.round()).abs() <= 1e-7
-                            }),
-                            None => temperature.fract() == 0.0,
-                        }
-                    }
-                    _ => false,
+                let (Some(low), Some(high)) = (parsed("min_temp"), parsed("max_temp")) else {
+                    return Err(OperationError::Unsupported);
                 };
-                features & 1 != 0
-                    && verified_unit
-                    && within_bounds
-                    && attribute::<Vec<HvacMode>>(attrs, "hvac_modes")
-                        .is_some_and(|modes| !modes.is_empty())
+                if features & 1 == 0
+                    || !verified_unit
+                    || !(low..=high).contains(temperature)
+                    || attribute::<Vec<HvacMode>>(attrs, "hvac_modes")
+                        .is_none_or(|modes| modes.is_empty())
+                {
+                    return Err(OperationError::Unsupported);
+                }
+                match attrs.get("target_temp_step") {
+                    Some(step) => step.as_f64().is_some_and(|step| {
+                        let steps = (temperature - low) / step;
+                        step > 0.0 && (steps - steps.round()).abs() <= 1e-7
+                    }),
+                    // No advertised step: keep the whole-degree fallback, never round a request.
+                    None if temperature.fract() != 0.0 => {
+                        return Err(OperationError::WholeDegreesRequired);
+                    }
+                    None => true,
+                }
             }
             Self::OpenCover
             | Self::CloseCover
@@ -349,6 +354,8 @@ pub enum OperationError {
     InvalidParameters,
     #[error("operation exceeds observed Home Assistant capabilities")]
     Unsupported,
+    #[error("whole degrees required without a declared temperature step")]
+    WholeDegreesRequired,
     #[error("group effects have not been reviewed")]
     UnreviewedGroup,
 }
@@ -356,6 +363,49 @@ pub enum OperationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_temperature_step_only_accepts_whole_degrees() -> Result<(), serde_json::Error> {
+        let attrs = json!({
+            "supported_features": 1, "min_temp": 7, "max_temp": 35,
+            "hvac_modes": ["off", "cool", "heat"],
+        });
+        let state = |attrs: Value| {
+            serde_json::from_value::<EntityState>(
+                json!({"entity_id":"climate.test","state":"off","attributes":attrs}),
+            )
+        };
+        let observed = state(attrs.clone())?;
+        let half = Operation::SetTemperature { temperature: 22.5 };
+        let whole = Operation::SetTemperature { temperature: 22.0 };
+        assert_eq!(whole.validate_leaf(&observed, true), Ok(()));
+        assert_eq!(
+            half.validate_leaf(&observed, true),
+            Err(OperationError::WholeDegreesRequired)
+        );
+        let unsupported = Err(OperationError::Unsupported);
+        assert_eq!(half.validate_leaf(&observed, false), unsupported);
+        for (key, value) in [
+            ("max_temp", json!(20)),
+            ("hvac_modes", json!([])),
+            ("supported_features", json!(0)),
+            ("temperature_unit", json!("°F")),
+            ("target_temp_step", json!(null)),
+            ("target_temp_step", json!(0)),
+        ] {
+            let mut invalid = attrs.clone();
+            invalid[key] = value;
+            assert_eq!(
+                half.validate_leaf(&state(invalid)?, true),
+                unsupported,
+                "{key}"
+            );
+        }
+        let mut fractional = attrs;
+        fractional["target_temp_step"] = json!(0.5);
+        assert_eq!(half.validate_leaf(&state(fractional)?, true), Ok(()));
+        Ok(())
+    }
 
     #[test]
     fn observation_uses_target_attributes_and_rejects_unknown_states()
