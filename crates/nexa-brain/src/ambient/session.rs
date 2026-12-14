@@ -7,6 +7,14 @@ use nexa_proto::v1::{AmbientControlStatus, AudioUtterance, TranscribeResponse};
 use super::source::{SourceClassifier, SourceKind, TvTracker};
 
 const SESSION_IDLE_GAP_MS: u64 = 45_000;
+
+/// A clock rewind cannot prove continuity across two recorded events.
+pub(super) fn same_capture_window(previous: u64, current: u64) -> bool {
+    current
+        .checked_sub(previous)
+        .is_some_and(|gap| gap <= SESSION_IDLE_GAP_MS)
+}
+
 // audiod timestamps the onset but publishes a completed segment. Only the wall-clock
 // sweep waits for a full capture plus a bounded allowance for local delivery.
 const AMBIENT_DELIVERY_GRACE_MS: u64 = 1_000;
@@ -140,7 +148,7 @@ impl ConversationTracker {
     ) -> (String, Option<ClosedSession>) {
         if let Some(existing) = self.sessions.get(room_id)
             && existing.control_revision == control_revision
-            && captured_at_ms.saturating_sub(existing.last_at_unix_ms) <= SESSION_IDLE_GAP_MS
+            && same_capture_window(existing.last_at_unix_ms, captured_at_ms)
         {
             return (existing.conversation_id.clone(), None);
         }
@@ -370,12 +378,16 @@ impl AmbientState {
         utterance: &AudioUtterance,
         stt: &TranscribeResponse,
         room_media_playing: bool,
-    ) -> SourceKind {
+        control_revision: u64,
+    ) -> Option<SourceKind> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        SourceClassifier::classify(utterance, stt, room_media_playing, &mut guard.tv)
+        // A control reply in another room may have invalidated this request
+        // between revalidation and classification. Do not seed a newer streak.
+        (guard.control_revision == control_revision)
+            .then(|| SourceClassifier::classify(utterance, stt, room_media_playing, &mut guard.tv))
     }
 
     /// A pause affects every room. A delayed reply from another worker must
@@ -546,6 +558,15 @@ mod tests {
     }
 
     #[test]
+    fn a_rewound_capture_cannot_attach_to_a_later_conversation() {
+        let mut tracker = ConversationTracker::default();
+        let (first, _) = tracker.prepare_conversation_id("living", 90_000, 0);
+        tracker.push_turn("living", &first, anonymous(90_000, "primero", false));
+        let (second, _) = tracker.prepare_conversation_id("living", 89_999, 0);
+        assert_ne!(first, second);
+    }
+
+    #[test]
     fn sweep_allows_in_flight_capture_then_closes_once() {
         let mut tracker = ConversationTracker::default();
         let (id, _) = tracker.prepare_conversation_id("living", 0, 7);
@@ -593,6 +614,16 @@ mod tests {
         };
         assert!(state.apply_control(&resumed));
         assert!(state.prepare_ambient("living", 1, 0).is_none());
+        assert!(
+            state
+                .classify(
+                    &AudioUtterance::default(),
+                    &TranscribeResponse::default(),
+                    false,
+                    0
+                )
+                .is_none()
+        );
         let (fresh, closed) = state.prepare_ambient("living", 2, 2).expect("resumed");
         assert_ne!(id, fresh);
         assert!(closed.is_none());

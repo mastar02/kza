@@ -21,7 +21,15 @@ pub(crate) enum SourceKind {
 
 #[derive(Debug, Default)]
 pub(crate) struct TvTracker {
-    streaks: HashMap<String, (f32, u32)>,
+    streaks: HashMap<String, MediaStreak>,
+}
+
+#[derive(Debug)]
+struct MediaStreak {
+    azimuth: f32,
+    latest_ms: u64,
+    epoch: u64,
+    count: u32,
 }
 
 impl TvTracker {
@@ -29,20 +37,29 @@ impl TvTracker {
         self.streaks.remove(room_id);
     }
 
-    fn observe_static_monologue(&mut self, room_id: &str, azimuth_rad: f32) -> u32 {
-        match self.streaks.get_mut(room_id) {
-            Some((prev_az, count))
-                if circular_angle_diff(*prev_az, azimuth_rad) <= SAME_DIRECTION_MAX_RAD =>
-            {
-                *count = count.saturating_add(1);
-                *prev_az = azimuth_rad;
-                *count
-            }
-            _ => {
-                self.streaks.insert(room_id.to_owned(), (azimuth_rad, 1));
-                1
-            }
-        }
+    fn observe_static_monologue(&mut self, utterance: &AudioUtterance) -> u32 {
+        let current = self
+            .streaks
+            .entry(utterance.room_id.clone())
+            .or_insert(MediaStreak {
+                azimuth: utterance.doa_azimuth_rad,
+                latest_ms: utterance.captured_at_unix_ms,
+                epoch: utterance.capture_epoch,
+                count: 0,
+            });
+        current.count = if current.epoch == utterance.capture_epoch
+            && super::session::same_capture_window(current.latest_ms, utterance.captured_at_unix_ms)
+            && circular_angle_diff(current.azimuth, utterance.doa_azimuth_rad)
+                <= SAME_DIRECTION_MAX_RAD
+        {
+            current.count.saturating_add(1)
+        } else {
+            1
+        };
+        current.azimuth = utterance.doa_azimuth_rad;
+        current.latest_ms = utterance.captured_at_unix_ms;
+        current.epoch = utterance.capture_epoch;
+        current.count
     }
 }
 
@@ -56,6 +73,10 @@ impl SourceClassifier {
         tv_tracker: &mut TvTracker,
     ) -> SourceKind {
         if stt.text.trim().is_empty()
+            || !(0.0..=1.0).contains(&utterance.speech_ratio)
+            || (utterance.has_doa
+                && (!(0.0..=1.0).contains(&utterance.doa_stability)
+                    || !utterance.doa_azimuth_rad.is_finite()))
             || !stt.no_speech_prob.is_finite()
             || !stt.avg_logprob.is_finite()
             || !stt.compression_ratio.is_finite()
@@ -80,8 +101,7 @@ impl SourceClassifier {
             && utterance.doa_stability >= MEDIA_STREAK_DOA_STABILITY
             && utterance.speech_ratio >= MEDIA_STREAK_SPEECH_RATIO
         {
-            let streak =
-                tv_tracker.observe_static_monologue(&utterance.room_id, utterance.doa_azimuth_rad);
+            let streak = tv_tracker.observe_static_monologue(utterance);
             if streak >= MEDIA_STREAK_MIN_SEGMENTS {
                 return SourceKind::MediaTv {
                     confirmed_by_ha: false,
@@ -144,13 +164,85 @@ mod tests {
                     compression_ratio: compression,
                     ..valid.clone()
                 };
-                tracker.observe_static_monologue(&utterance.room_id, 0.0);
+                tracker.observe_static_monologue(&utterance);
                 assert_eq!(
                     SourceClassifier::classify(&utterance, &response, false, &mut tracker),
                     SourceKind::Noise
                 );
                 assert!(tracker.streaks.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn unrelated_turns_cannot_complete_a_static_media_streak() {
+        let sample = AudioUtterance {
+            room_id: "room".into(),
+            has_doa: true,
+            doa_azimuth_rad: 1.1,
+            doa_stability: 0.97,
+            speech_ratio: 0.93,
+            capture_epoch: 1,
+            ..Default::default()
+        };
+        for (at, epoch, expected) in [
+            (
+                48_000,
+                1,
+                SourceKind::MediaTv {
+                    confirmed_by_ha: false,
+                },
+            ),
+            (48_001, 1, SourceKind::Live),
+            (2_999, 1, SourceKind::Live),
+            (4_000, 2, SourceKind::Live),
+        ] {
+            let mut tracker = TvTracker::default();
+            let mut segment = sample.clone();
+            for start in [1000, 2000, 3000] {
+                segment.captured_at_unix_ms = start;
+                assert_eq!(
+                    SourceClassifier::classify(&segment, &stt("prueba"), false, &mut tracker),
+                    SourceKind::Live
+                );
+            }
+            segment.captured_at_unix_ms = at;
+            segment.capture_epoch = epoch;
+            assert_eq!(
+                SourceClassifier::classify(&segment, &stt("otra prueba"), false, &mut tracker),
+                expected,
+                "at={at}, epoch={epoch}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_direction_or_speech_ratio_cannot_pass_as_live_speech() {
+        for (speech, stability, direction) in [
+            (f32::NAN, 1.0, 0.0),
+            (-0.1, 0.2, 0.0),
+            (1.01, 0.2, 0.1),
+            (0.5, f32::NAN, 0.0),
+            (0.5, 1.1, 0.0),
+            (0.5, 0.7, f32::INFINITY),
+        ] {
+            let utterance = AudioUtterance {
+                room_id: "room".into(),
+                speech_ratio: speech,
+                has_doa: true,
+                doa_azimuth_rad: direction,
+                doa_stability: stability,
+                ..Default::default()
+            };
+            assert_eq!(
+                SourceClassifier::classify(
+                    &utterance,
+                    &stt("prueba"),
+                    false,
+                    &mut TvTracker::default()
+                ),
+                SourceKind::Noise
+            );
         }
     }
 

@@ -547,7 +547,13 @@ impl Brain {
             return Ok("control_changed");
         }
         let media_playing = self.room_media_playing(&utterance.room_id);
-        match self.ambient.classify(utterance, &transcript, media_playing) {
+        let Some(source) =
+            self.ambient
+                .classify(utterance, &transcript, media_playing, after.revision)
+        else {
+            return Ok("control_changed");
+        };
+        match source {
             SourceKind::Noise => return Ok("filtered_noise"),
             SourceKind::MediaTv {
                 confirmed_by_ha: true,
