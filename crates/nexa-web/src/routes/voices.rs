@@ -1,3 +1,5 @@
+mod analysis;
+
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -101,6 +103,15 @@ pub(super) async fn execute(
             json!({"ok":true,"profile_id":row.profile_id,"link_revision":row.link_revision})
         }
         VoiceReview(transcript) => {
+            let analysis_room = if fields.query.contains_key("view") {
+                lease.require(&[AdminManage])?;
+                if !transcript || fields.query("view") != "analysis" || fields.query.len() != 2 {
+                    return Err(INVALID);
+                }
+                Some(request_id(fields.query("room_id"))?)
+            } else {
+                None
+            };
             let connection =
                 state
                     .live
@@ -115,7 +126,10 @@ pub(super) async fn execute(
                     .await?
                     .payload_json,
             )?;
-            if let Some(obj) = doc.as_object_mut()
+            if let Some(room) = analysis_room {
+                validate_analysis_lease(state, proof, lease).await?;
+                doc = analysis::preview(&doc, id, room)?;
+            } else if let Some(obj) = doc.as_object_mut()
                 && !obj.contains_key("rows")
             {
                 if !obj.contains_key("id")
@@ -154,7 +168,20 @@ pub(super) async fn execute(
             } else {
                 return Err(INVALID);
             };
-            let query = filter_capture_query(&raw_query);
+            let analysis_page = if raw_query.get("view").is_some() {
+                lease.require(&[AdminManage])?;
+                if !fields.query.is_empty() {
+                    return Err(INVALID);
+                }
+                Some(analysis::query(&raw_query)?)
+            } else {
+                None
+            };
+            let query = if let Some((room, limit)) = analysis_page {
+                json!({"view":"analysis","room_id":room,"limit":limit})
+            } else {
+                filter_capture_query(&raw_query)
+            };
             let mut doc = projection(
                 brain
                     .query_voice_captures(VoiceCaptureQueryRequest {
@@ -164,7 +191,12 @@ pub(super) async fn execute(
                     .await?
                     .payload_json,
             )?;
-            normalize_voice_captures(&mut doc);
+            if let Some((room, limit)) = analysis_page {
+                validate_analysis_lease(state, proof, lease).await?;
+                doc = analysis::list(&doc, room, limit)?;
+            } else {
+                normalize_voice_captures(&mut doc);
+            }
             state
                 .live
                 .projection(connection, ws::Channel::VoiceCaptures, doc)?
@@ -246,6 +278,17 @@ pub(super) async fn execute(
         }
     };
     Ok((status, Json(value)).into_response())
+}
+
+async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Lease) -> Result<()> {
+    let current = state
+        .auth
+        .validate(proof, &[VoicesRead, VoicesReview, AdminManage])
+        .await?;
+    if current.actor() != lease.actor() {
+        return Err(AuthError::Forbidden.into());
+    }
+    Ok(())
 }
 
 fn filter_capture_query(raw: &Value) -> Value {

@@ -712,10 +712,45 @@ impl Brain for Fixtures {
 
     async fn query_voice_captures(
         &self,
-        _: VoiceCaptureQueryRequest,
+        request: VoiceCaptureQueryRequest,
     ) -> Result<VoiceCaptureQueryResponse, Status> {
+        let query: Value = serde_json::from_str(&request.query_json)
+            .map_err(|_| Status::invalid_argument("fixture query"))?;
+        if query["view"] == "analysis" {
+            let captures: Vec<_> = [(1, Some(1)), (1, Some(1)), (1, None), (2, Some(1))]
+                .into_iter()
+                .enumerate()
+                .filter(|_| query["room_id"] == "test-room")
+                .map(|(i, (conversation, pattern))| {
+                    json!({
+                        "capture_id":format!("{:032x}", i+1), "room_id":"test-room",
+                        "captured_at_unix_ms":1_798_000_000_000_u64 - i as u64 * 20_000,
+                        "conversation_index":conversation,"pattern_index":pattern,
+                    })
+                })
+                .collect();
+            return Ok(VoiceCaptureQueryResponse {
+                payload_json: json!({"captures":captures,"limit":50,"next":null}).to_string(),
+            });
+        }
         Ok(VoiceCaptureQueryResponse {
             payload_json: "[]".into(),
+        })
+    }
+
+    async fn get_voice_capture_review(
+        &self,
+        request: VoiceCaptureReviewRequest,
+    ) -> Result<VoiceCaptureReviewResponse, Status> {
+        if !request.include_transcript
+            || !(1..=4).any(|i| request.fingerprint_id == format!("{i:032x}"))
+        {
+            return Err(Status::not_found("fixture sample"));
+        }
+        Ok(VoiceCaptureReviewResponse {
+            payload_json: json!({"capture_id":request.fingerprint_id,"room_id":"test-room",
+                "review_status":"pending","transcript_preview":"Luz luz luz…"})
+            .to_string(),
         })
     }
 
