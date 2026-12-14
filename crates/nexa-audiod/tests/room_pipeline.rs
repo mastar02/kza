@@ -20,6 +20,9 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio_stream::StreamExt;
 use tonic::Request;
 
+#[path = "room_pipeline/recovery.rs"]
+mod recovery;
+
 #[derive(Debug)]
 struct Script {
     attempts: Arc<Mutex<Vec<Instant>>>,
