@@ -67,8 +67,19 @@ pub(super) fn unclear_light(turn: &RoutedTurn, stt: &TranscribeResponse) -> bool
                 | "mucha"
         ),
         ["nexa", "aprendele" | "prendele" | "apaguele", "a", _] => true,
+        // A fused verb and a clipped room name can survive ASR as two
+        // unrelated words. This is only a reason to ask for a repeat.
+        ["nexa", verb, room] => clipped_room_request(verb, room),
         _ => false,
     }
+}
+
+fn clipped_room_request(verb: &str, room: &str) -> bool {
+    (verb.starts_with("pre") || verb.starts_with("apre"))
+        && (6..=10).contains(&verb.len())
+        && verb.contains("del")
+        && (6..=11).contains(&room.len())
+        && room.ends_with("torio")
 }
 
 fn subject(text: &str, strict: bool) -> Option<HomeStateQuery> {
@@ -141,6 +152,16 @@ impl Brain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipped_room_needs_both_hints() {
+        assert!(clipped_room_request("predeles", "gritorio"));
+        assert!(clipped_room_request("aprendele", "critorio"));
+        assert!(!clipped_room_request("aprende", "escritorio"));
+        assert!(!clipped_room_request("prendele", "cocina"));
+        assert!(!clipped_room_request("modelo", "laboratorio"));
+        assert!(!clipped_room_request("prendelo", "torio"));
+    }
+
     #[test]
     fn only_an_explicit_matching_status_pair_is_available_after_a_reread() {
         let target = Some(HomeStateQuery::Light("escritorio".into()));

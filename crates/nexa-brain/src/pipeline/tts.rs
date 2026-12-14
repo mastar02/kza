@@ -90,6 +90,17 @@ impl Brain {
         let Some(first) = texts.next().await else {
             return Err(Status::failed_precondition("no speech generated"));
         };
+        // Private prompts have no conversation row. Only project these
+        // literal notices to live operators, never arbitrary synthesis input.
+        let notice = match first.as_str() {
+            crate::events::ASK_ROOM_PROMPT => Some(crate::events::ASK_ROOM_PROMPT),
+            crate::events::REPEAT_PROMPT => Some(crate::events::REPEAT_PROMPT),
+            _ => None,
+        };
+        let payload = |status: &str| match notice {
+            Some(text) => json!({"status": status, "text": text}),
+            None => json!({"status": status}),
+        };
         let (tx, rx) = mpsc::channel(8);
         let sample_rate = self.config.core.audio.playback_sample_rate;
         let zone = &turn.zone;
@@ -148,12 +159,7 @@ impl Brain {
                 .map_err(|_| Status::cancelled("playback stopped"))?;
             Ok(())
         };
-        self.event(
-            LiveEventKind::Tts,
-            zone,
-            conversation,
-            json!({"status": "started"}),
-        );
+        self.event(LiveEventKind::Tts, zone, conversation, payload("started"));
         let play = async {
             let receipt = self.audio.play(ReceiverStream::new(rx)).await?;
             if receipt.playback_id != turn.lease.id {
@@ -170,7 +176,7 @@ impl Brain {
             LiveEventKind::Tts,
             zone,
             conversation,
-            json!({"status": playback_status(&result)}),
+            payload(playback_status(&result)),
         );
         result
     }

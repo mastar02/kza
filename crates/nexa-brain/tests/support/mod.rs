@@ -192,6 +192,7 @@ impl MlService for Ml {
             return std::future::pending().await;
         }
         let (text, avg_logprob) = match text.as_str() {
+            "__clipped_room__" => ("Nexa, predeles gritorio.".to_owned(), -0.713),
             "__unclear_light__" => ("Nexa, ponele luz.".to_owned(), -0.84),
             "__unclear_direction__" => ("Nexa, prendele a algo.".to_owned(), -0.94),
             "__unclear_status__" if prefix == 320 * 64 => {

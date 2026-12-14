@@ -23,7 +23,7 @@
 
   function playbackLabel(status: unknown) {
     switch (status) {
-      case 'completed': return 'Respuesta reproducida'
+      case 'completed': return 'Salida de audio finalizada'
       case 'cancelled': return 'Respuesta interrumpida'
       case 'unconfirmed': return 'No se confirmó la reproducción de la respuesta'
       default: return ''
@@ -104,6 +104,7 @@
     <h2>En vivo</h2>
     <span class="pill" role="status">{status === 'ready' ? 'Conectado' : status === 'connecting' ? 'Conectando' : 'Desconectado'}</span>
   </div>
+  <p class="muted">Podés leer las respuestas sin parlantes. El estado del audio indica si terminó el envío, aunque no se haya escuchado en la sala.</p>
   <article class="card" aria-live="polite">
     {#if live}
       <h3>{labels[live.type]}</h3>
@@ -133,7 +134,7 @@
         {#if turn.actions.length}
           <ul>{#each turn.actions as action}<li>{action}</li>{/each}</ul>
         {/if}
-        {#if turn.response}<p class="muted">{turn.response}</p>{/if}
+        {#if turn.response}<p><strong>Nexa respondió</strong> · {turn.response}</p>{/if}
         {#if turn.playback}<p class="pill">{turn.playback}</p>{/if}
       </article>
     {:else}<p class="muted">Sin turnos vigentes.</p>{/each}

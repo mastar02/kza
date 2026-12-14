@@ -91,6 +91,7 @@ test('En vivo conserva 50 turnos y distingue la orden verificada de una respuest
     // Preserve the server's real connection and receipt across the two reads.
     const response = await route.fetch()
     const data = await response.json()
+    data.snapshot.rows[0].tts = 'Luz encendida en la sala.'
     if (recorded) data.snapshot.rows[0].routing.actions = [
       { entity_id: 'light.sala', operation: 'turn_on', status: 'confirmed' },
     ]
@@ -100,11 +101,37 @@ test('En vivo conserva 50 turnos y distingue la orden verificada de una respuest
   await expect(page.getByText(/^Pedido de prueba /)).toHaveCount(50)
   const turn = page.getByRole('article').filter({ hasText: 'Pedido de prueba 0' })
   await expect(turn).toContainText('No se confirmó la reproducción')
+  await expect(turn).toContainText('Nexa respondió · Luz encendida en la sala.')
+  await expect(page.getByText(/Podés leer las respuestas sin parlantes/)).toBeVisible()
   await expect(turn).not.toContainText('light.sala')
   recorded = true
   if (!deliver) throw new Error('Falta la conexión en vivo')
   deliver()
   await expect(turn).toContainText('light.sala · Encender · Confirmado por Home Assistant')
+  await expect(turn).toContainText('No se confirmó la reproducción')
+})
+
+test('En vivo muestra el pedido de aclaración sin agregarlo a conversaciones', async ({ page }) => {
+  const prompt = 'Repetí mi nombre y el pedido con la habitación.'
+  let deliver: (() => void) | undefined
+  await page.routeWebSocket('**/ws/live', socket => {
+    socket.connectToServer()
+    deliver = () => socket.send(JSON.stringify({
+      type: 'tts', event_id: crypto.randomUUID(), expires_at: Math.floor(Date.now() / 1000) + 120,
+      payload: { status: 'completed', zone: 'Sala', text: prompt },
+      receipt: { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() },
+    }))
+  })
+  await login(page, 'OPERATOR', '/obs')
+  await expect(page.getByText(/^Pedido de prueba /)).toHaveCount(50)
+  if (!deliver) throw new Error('Falta la conexión en vivo')
+  const turn = page.getByRole('article').filter({ hasText: 'Pedido de prueba 0' })
+  const refreshed = page.waitForResponse('**/api/conversations*')
+  deliver()
+  await refreshed
+  await expect(page.getByText(prompt)).toBeVisible()
+  await expect(page.getByText('Salida de audio finalizada')).toBeVisible()
+  await expect(turn).not.toContainText(prompt)
   await expect(turn).toContainText('No se confirmó la reproducción')
 })
 

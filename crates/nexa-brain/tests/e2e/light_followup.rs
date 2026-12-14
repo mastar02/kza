@@ -103,6 +103,12 @@ async fn completed(h: &mut Harness, events: &mut Events, id: &str, reply: &str) 
     h.playback().await?;
     loop {
         let out: Value = serde_json::from_str(&event(events, Event::Tts, id).await?.payload_json)?;
+        let notice = match reply {
+            "No entendí bien. Repetí mi nombre y el pedido."
+            | "Repetí mi nombre y el pedido con la habitación." => Some(reply),
+            _ => None,
+        };
+        assert_eq!(out["text"].as_str(), notice, "{id}");
         if out["status"] == "completed" {
             return Ok(());
         }
@@ -889,6 +895,12 @@ async fn ambiguous_local_lights_prompt_once_without_llm_history_or_home_calls() 
         (
             "faint-verb",
             "__unclear_light__",
+            "weak_named_fragment",
+            "No entendí bien. Repetí mi nombre y el pedido.",
+        ),
+        (
+            "clipped-room",
+            "__clipped_room__",
             "weak_named_fragment",
             "No entendí bien. Repetí mi nombre y el pedido.",
         ),

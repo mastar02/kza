@@ -550,11 +550,7 @@ impl Brain {
         }
         if prepared.repeat {
             return self
-                .say(
-                    turn,
-                    conversation,
-                    "No entendí bien. Repetí mi nombre y el pedido.",
-                )
+                .say(turn, conversation, crate::events::REPEAT_PROMPT)
                 .await
                 .map(|_| ());
         }
@@ -579,9 +575,7 @@ impl Brain {
                 text
             }
             Route::HomeState(query) => self.home_state_reply(query),
-            Route::RoomRequired if prepared.private_turn => {
-                "Repetí mi nombre y el pedido con la habitación.".into()
-            }
+            Route::RoomRequired if prepared.private_turn => crate::events::ASK_ROOM_PROMPT.into(),
             Route::RoomRequired => {
                 "Repetí el pedido diciendo Nexa y el nombre de la habitación.".into()
             }
