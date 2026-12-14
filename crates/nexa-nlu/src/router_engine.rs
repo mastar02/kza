@@ -303,6 +303,16 @@ impl RouterEngine {
         grammar::inferred_action_limit(text, &self.wakes)
     }
 
+    /// Independent evidence for a model proposal. The caller still needs to
+    /// resolve the exact device and compare the complete typed operation.
+    pub fn inferred_home_command(
+        &self,
+        text: &str,
+        source_room: &str,
+    ) -> Option<grammar::HomeCommand> {
+        grammar::inferred_home_command(text, &self.wakes, source_room)
+    }
+
     /// An acoustic hit can arrive after the recognizer has dropped the name.
     /// Only exact, single-room questions qualify. In particular, a statement
     /// about a device, an instruction or an unknown prefix must not qualify.

@@ -9,7 +9,7 @@ import threading
 import grpc
 import numpy as np
 import pytest
-from conftest import GATE_TIMEOUT_S, Harness, pcm
+from conftest import GATE_TIMEOUT_S, FakeSegment, Harness, pcm
 
 from nexa_ml.pb import common_pb2, ml_pb2
 from nexa_ml.slot import SlotState
@@ -72,6 +72,30 @@ async def test_command_routes_to_turbo_without_vad(harness: Harness) -> None:
     assert call["condition_on_previous_text"] is False
     assert "hotwords" not in call
     assert all(f.models[0].calls == [] for f in harness.fakes.ambient)
+
+
+async def test_bad_whisper_score_aborts_privately_and_valid_results_still_aggregate(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    model = harness.fakes.command.models[0]
+    segments = [FakeSegment("sensitive-marker"), FakeSegment("suffix", compression_ratio=float("nan"))]
+    monkeypatch.setattr(model, "transcribe", lambda *_args, **_kwargs: (iter(segments), None))
+    request = _tx(ml_pb2.STT_MODE_COMMAND, beam_size=5)
+    with pytest.raises(grpc.aio.AioRpcError) as err:
+        await harness.stub.Transcribe(request, timeout=10)
+    assert err.value.code() == grpc.StatusCode.INTERNAL
+    assert err.value.details() == "internal error"
+    assert "sensitive-marker" not in caplog.text
+
+    segments.clear()
+    empty = await harness.stub.Transcribe(request, timeout=10)
+    assert (empty.text, empty.compression_ratio, empty.avg_logprob, empty.no_speech_prob) == ("", 0, 0, 1)
+
+    segments.extend([FakeSegment(" uno ", 0.0, 0.0, 0.0), FakeSegment(" dos ", 1.5, -0.6, 0.1)])
+    valid = await harness.stub.Transcribe(request, timeout=10)
+    assert valid.text == "uno dos"
+    scores = valid.compression_ratio, valid.avg_logprob, valid.no_speech_prob
+    assert scores == pytest.approx((1.5, -0.3, 0.05))
 
 
 async def test_ambient_routes_to_pool_with_vad(harness: Harness) -> None:

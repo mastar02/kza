@@ -9,6 +9,7 @@ per mode (COMMAND off, AMBIENT on) because the proto carries no such field.
 import asyncio
 import contextlib
 import logging
+import math
 import pathlib
 import re
 import time
@@ -35,6 +36,7 @@ COMMAND_SLOT_ID = "stt-command"
 AMBIENT_SLOT_PREFIX = "stt-ambient-"
 MAX_BEAM_SIZE = 10
 MAX_PROMPT_CHARS = 1024
+_MAX_PROTO_FLOAT = float(np.finfo(np.float32).max)
 _LANG_RE = re.compile(r"^[a-z]{2,3}$")
 
 # Nexa config aliases -> faster-whisper model ids (faster_whisper.utils._MODELS).
@@ -94,6 +96,18 @@ def build_options(
     return TranscribeOptions(lang, beam, vad_filter, initial_prompt or None, hotwords or None)
 
 
+def _segment_scores(segment: Any) -> tuple[float, float, float]:
+    """Reject malformed model output before max/mean aggregation or float32 encoding."""
+    try:
+        scores = (float(segment.compression_ratio), float(segment.avg_logprob), float(segment.no_speech_prob))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        raise ValueError("invalid Whisper segment scores") from None
+    # max() may hide a NaN or negative infinity behind another segment.
+    if any(not math.isfinite(score) or abs(score) > _MAX_PROTO_FLOAT for score in scores):
+        raise ValueError("invalid Whisper segment scores")
+    return scores
+
+
 def transcribe_blocking(
     model: Any, audio: np.ndarray, opts: TranscribeOptions, model_id: str
 ) -> Transcription:
@@ -124,13 +138,14 @@ def transcribe_blocking(
         kwargs["hotwords"] = opts.hotwords
     segments, _info = model.transcribe(audio, **kwargs)
     seg_list = list(segments)
-    text = " ".join(s.text.strip() for s in seg_list).strip()
     if seg_list:
-        compression = max(float(s.compression_ratio) for s in seg_list)
-        logprob = sum(float(s.avg_logprob) for s in seg_list) / len(seg_list)
-        no_speech = sum(float(s.no_speech_prob) for s in seg_list) / len(seg_list)
+        ratios, logprobs, silence = zip(*(_segment_scores(s) for s in seg_list), strict=True)
+        compression = max(ratios)
+        logprob = sum(logprobs) / len(seg_list)
+        no_speech = sum(silence) / len(seg_list)
     else:
         compression, logprob, no_speech = 0.0, 0.0, 1.0
+    text = " ".join(s.text.strip() for s in seg_list).strip()
     latency = int((time.perf_counter() - start) * 1000)
     return Transcription(text, compression, logprob, no_speech, latency, model_id)
 

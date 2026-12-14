@@ -6,7 +6,9 @@ import sys
 import types
 from typing import Any
 
+import numpy as np
 import pytest
+from conftest import FakeSegment
 
 from nexa_ml.__main__ import apply_offline_env
 from nexa_ml.config import MlConfig
@@ -15,6 +17,19 @@ from nexa_ml.runtime import real_loaders
 from nexa_ml.slot import InvalidInputError
 from nexa_ml.speaker_slot import resolve_ecapa_source
 from nexa_ml.tts_slot import KokoroEngine, supported_kwargs
+from nexa_ml.whisper_slot import TranscribeOptions, transcribe_blocking
+
+
+@pytest.mark.parametrize("field", ["compression_ratio", "avg_logprob", "no_speech_prob"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), 1e39, -1e39, None, "synthetic"])
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_whisper_rejects_invalid_segment_before_aggregating(field: str, bad: object, index: int) -> None:
+    segments = [FakeSegment("synthetic") for _ in range(3)]
+    setattr(segments[index], field, bad)
+    model = types.SimpleNamespace(transcribe=lambda *_args, **_kwargs: (iter(segments), None))
+    opts = TranscribeOptions("es", 5, False, None, None)
+    with pytest.raises(ValueError, match="^invalid Whisper segment scores$"):
+        transcribe_blocking(model, np.zeros(160, dtype=np.float32), opts, "test")
 
 
 @pytest.fixture

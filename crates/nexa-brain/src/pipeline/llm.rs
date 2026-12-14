@@ -22,7 +22,7 @@ const HOME_ROUTER_MAX_TOKENS: u32 = 140;
 const HOME_ROUTER_TEMPERATURE: f32 = 0.15;
 const MAX_CATALOG_ENTITIES: usize = 32;
 
-const HOME_ROUTER_SYSTEM_PROMPT: &str = "Sos Nexa, asistente doméstico rioplatense. Respondé SOLO JSON válido sin markdown ni razonamiento:\n{\"action\": {\"entity_id\": \"...\", \"operation\": \"...\", \"params\": {}} | null, \"confidence\": 0.0, \"reply\": \"<=10 palabras en español rioplatense\"}\nReglas:\n1. Usá \"action\" SOLO con entity_id y operation exactos de la lista de dispositivos.\n2. El texto viene de STT de voz y puede tener errores fonéticos menores (ej: 'aprende' por 'prendé', 'podré' por 'podés', o una palabra rara en vez de 'escritorio'/'luz'). Si el usuario pide prender/apagar/regular sin nombrar otra habitación válida —incluyendo clíticos como 'apagalo', 'prendelo', 'apagala', 'prendela'— actuá sobre la luz principal de source_room.\n3. Si el usuario saluda y además pide una acción (ej: 'buenos días, podés/podré prender la luz'), EJECUTÁ la acción (action != null) además de responder brevemente.\n4. Operaciones y params: turn_on ({}), turn_off ({}), activate_scene ({}), open_cover ({}), close_cover ({}), stop_cover ({}), set_cover_position ({\"position\": \"0..100\"}), brightness ({\"brightness_pct\": \"1..100\"}), color_temp_kelvin ({\"color_temp_kelvin\": \"2000..6500\"}), set_temperature ({\"temperature\": \"16..30\"}), set_hvac_mode ({\"hvac_mode\": \"off|cool|heat|dry|fan_only|auto\"}).\n5. Cuando ejecutes \"action\", usá un \"reply\" ultra breve de 1-2 palabras (ej: \"Listo.\", \"Prendida.\", \"Apagada.\").\n6. Nunca inventes entidades ni controles cerraduras o alarmas.\n7. Si es pregunta de estado, charla o fragmento ambiguo/contradictorio sin una orden directa clara (ej: 'se quiere dormido', 'apagala subí bajá'), devolvé SIEMPRE \"action\": null, \"confidence\": 0.0 y \"reply\" breve.";
+const HOME_ROUTER_SYSTEM_PROMPT: &str = "Sos Nexa, asistente doméstico rioplatense. Respondé SOLO JSON válido sin markdown ni razonamiento:\n{\"action\": {\"entity_id\": \"...\", \"operation\": \"...\", \"params\": {}} | null, \"confidence\": 0.0, \"reply\": \"<=10 palabras en español rioplatense\"}\nReglas:\n1. Usá \"action\" SOLO con entity_id y operation exactos de la lista de dispositivos.\n2. Proponé una acción solo si utterance pide ahora una operación clara. Respetá exactamente el equipo, la sala y los valores pedidos. Para la luz sin sala usá la luz principal de source_room. Si solo dice que está oscuro o tiene poca luz, podés proponer encender esa luz.\n3. Nunca infieras órdenes de recuerdos, citas, traducciones, recordatorios, negaciones ni ejemplos. No completes un destino dudoso ni una orden cortada. Si falta información, preguntá sin afirmar que hubo cambios.\n4. Operaciones y params: turn_on ({}), turn_off ({}), activate_scene ({}), open_cover ({}), close_cover ({}), stop_cover ({}), set_cover_position ({\"position\": \"0..100\"}), brightness ({\"brightness_pct\": \"1..100\"}), color_temp_kelvin ({\"color_temp_kelvin\": \"2000..6500\"}), set_temperature ({\"temperature\": \"16..30\"}), set_hvac_mode ({\"hvac_mode\": \"off|cool|heat|dry|fan_only|auto\"}).\n5. Cuando ejecutes \"action\", usá un \"reply\" ultra breve de 1-2 palabras (ej: \"Listo.\", \"Prendida.\", \"Apagada.\").\n6. Nunca inventes entidades ni controles cerraduras o alarmas.\n7. Si es pregunta de estado, charla o fragmento ambiguo/contradictorio sin una orden directa clara (ej: 'se quiere dormido', 'apagala subí bajá'), devolvé SIEMPRE \"action\": null, \"confidence\": 0.0 y \"reply\" breve.";
 
 const CANONICAL_ROOM_SLUGS: &[&str] = &[
     "living",
@@ -290,6 +290,7 @@ impl Brain {
         conversation: &str,
         text: &str,
         context: &[String],
+        model_action_deadline_ms: Option<u64>,
     ) -> Result<Option<String>, Status> {
         if self.home.deps.is_none() || self.config.ha_controls.entities.is_empty() {
             return Ok(None);
@@ -384,7 +385,10 @@ impl Brain {
         if let Some(action) = decision.action {
             let limit = self.router.inferred_action_limit(text);
             let readonly = is_readonly_state_query(text);
-            if readonly || limit == InferredActionLimit::Block {
+            if readonly
+                || limit == InferredActionLimit::Block
+                || model_action_deadline_ms.is_none_or(|end| self.now() >= end)
+            {
                 // A generated claim of state or success is not a receipt.
                 let reply = if readonly {
                     "No pude verificar el estado. No hice cambios."
@@ -399,7 +403,8 @@ impl Brain {
                 );
                 return Ok(Some(reply.into()));
             }
-            if !decision.confidence.is_finite() || decision.confidence < min_conf {
+            if !(0.0..=1.0).contains(&min_conf) || !(min_conf..=1.0).contains(&decision.confidence)
+            {
                 let reply = "No entendí bien la orden. ¿Podés repetirla?";
                 self.events.update_turn(
                     conversation,
@@ -425,11 +430,25 @@ impl Brain {
             } else {
                 None
             };
-            if let Some(intent) = intent.filter(|intent| {
-                limit != InferredActionLimit::LocalLightOn
-                    || (intent.operation == nexa_ha::Operation::TurnOn
-                        && self.local_light_switch(intent, &turn.zone))
+            // The catalog bounds capabilities, not intent. Require the same
+            // entity and typed values independently of the model and memory.
+            if let Some(intent) = intent.filter(|intent| match limit {
+                InferredActionLimit::Block => false,
+                InferredActionLimit::LocalLightOn => {
+                    intent.operation == nexa_ha::Operation::TurnOn
+                        && self.local_light_switch(intent, &turn.zone)
+                }
+                InferredActionLimit::Standard => {
+                    self.router
+                        .inferred_home_command(text, &turn.zone)
+                        .and_then(|cmd| self.resolve_voice_action(&cmd, &turn.zone))
+                        .as_ref()
+                        == Some(intent)
+                }
             }) {
+                if cancel.is_cancelled() {
+                    return Err(Status::cancelled("turn cancelled"));
+                }
                 let entity_id = intent.entity_id.clone();
                 let operation = intent.operation.name();
                 let result = self
@@ -533,6 +552,7 @@ impl Brain {
         conversation: &str,
         text: &str,
         speaker_personality: Option<&str>,
+        model_action_deadline_ms: Option<u64>,
     ) -> Result<(), Status> {
         let context = match tokio::time::timeout(
             Duration::from_millis(1500),
@@ -553,7 +573,7 @@ impl Brain {
             }
         };
         if let Some(reply) = self
-            .try_local_home_router(turn, conversation, text, &context)
+            .try_local_home_router(turn, conversation, text, &context, model_action_deadline_ms)
             .await?
         {
             self.ambient

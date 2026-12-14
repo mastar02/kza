@@ -326,6 +326,17 @@ la sugerencia, Nexa informa que no hizo cambios. Las consultas de estado
 usan la lectura de HA. Si falta esa evidencia se evita afirmar un estado
 a partir de una acción sugerida por el modelo.
 
+Para aceptar una propuesta se necesita una activación directa con voz
+clara y sin discrepancias entre reconocedores. El plazo de diez segundos
+desde la detección incluye el reconocimiento y la espera del modelo.
+Nexa comprueba que la frase completa determine por sí sola el dispositivo,
+la operación y sus valores. Por ejemplo, ante «¿podés por favor poner la luz
+al 40%?» se rechaza una propuesta de aplicar el 50% o de cambiar otra sala.
+Una receta, una cita y un recordatorio no autorizan al modelo a actuar.
+Si Nexa rechaza el pedido, repetir con equipo y sala explícitos o usar
+**Casa**. Los atajos directos y el seguimiento de luz tienen sus propios
+controles. Esta validación se limita a las propuestas del modelo.
+
 «Tengo poca luz» y «está oscuro» pueden resultar en una propuesta de
 encendido de la luz propia. Se rechaza toda propuesta de apagarla o cambiar
 otro equipo ante esas frases. Por precaución, quejas con negación como

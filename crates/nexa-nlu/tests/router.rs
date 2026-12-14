@@ -1377,3 +1377,61 @@ fn an_inferred_action_cannot_override_plain_speech_with_or_without_a_device() {
         assert_eq!(router.inferred_action_limit(s), Standard, "{s}");
     }
 }
+
+#[test]
+fn model_proposals_require_whole_utterance_evidence_for_the_exact_command()
+-> Result<(), &'static str> {
+    let router = RouterEngine::new(RouterSettings {
+        wake_words: vec!["luna".into()],
+        ..Default::default()
+    });
+    let command = |text| router.inferred_home_command(text, "living");
+    for phrase in [
+        "Nexa, dame una receta de pan",
+        "Nexa, repetí la frase encendé la luz",
+        "Luna, ¿podés repetir prendé la luz?",
+        "Nexa, guardá un recordatorio para apagar la luz",
+        "Nexa, apagué la luz",
+        "Nexa, podés apagar la luz cuando lleguen",
+        "Nexa, ¿podés por favor no encender la luz?",
+        "Nexa, ¿podés por favor encender la luz de la terraza?",
+        "Nexa, ¿podés encenderme el escritorio?",
+        "Nexa, prendé el escritorio",
+        "Nexa, apagá el escritorio",
+        "Nexa, ¿podés encenderme la luz? Apagala",
+        "Nexa, ¿podés encenderme la luz, hace frío y apagá el aire?",
+        "Nexa, ¿podés encenderme la luz del living y de la cocina?",
+        "Nexa, ¿podés prenderme la luz mañana?",
+        "Nexa, ¿podés abrir la puerta?",
+        "Nexa, prender la luz es una expresión",
+        "Nexa, «prendé la luz»",
+        "Nexa, hay poca luz",
+        "Nexa, aprende la luz",
+        "Nexa, luz al 50%",
+        "Nexa, buenas noches",
+    ] {
+        assert!(command(phrase).is_none(), "{phrase}");
+    }
+    for phrase in [
+        "Nexa, ¿podés por favor encender la luz?",
+        "Luna, ¿podrías prenderme la luz?",
+        "Luna, ¿puedes encenderme la luz por favor?",
+    ] {
+        let cmd = command(phrase).ok_or(phrase)?;
+        assert_eq!((cmd.domain, cmd.operation), (Domain::Light, Operation::On));
+        assert_eq!(cmd.room.as_deref(), Some("living"));
+    }
+    let off = command("Luna, ¿podés apagarme la luz de la cocina?").ok_or("off")?;
+    assert_eq!(off.operation, Operation::Off);
+    assert_eq!(off.room.as_deref(), Some("cocina"));
+    let level = command("Nexa, ¿podés por favor poner la luz al 40%?").ok_or("level")?;
+    assert_eq!(level.slots.brightness_pct, Some(40));
+    let climate = command("¿Podés por favor poner el aire en 22,5 grados?").ok_or("climate")?;
+    assert_eq!(climate.slots.temperature, Some(22.5));
+    let mode = command("¿Podés por favor poner el aire del living en frío?").ok_or("mode")?;
+    assert_eq!(mode.slots.hvac_mode, Some(HvacMode::Cool));
+    let scene = command("¿Podés por favor activar la escena lectura?").ok_or("scene")?;
+    assert_eq!(scene.operation, Operation::ActivateScene);
+    assert_eq!(scene.target, "lectura");
+    Ok(())
+}

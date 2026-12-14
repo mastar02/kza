@@ -765,14 +765,15 @@ async fn local_llm_home_router_executes_allowlisted_action_and_denies_security_d
     h.stop().await
 }
 
-#[tokio::test]
-async fn a_model_cannot_turn_a_negative_room_request_into_a_light_command() -> Result {
+async fn suggested_living_actions(
+    suggestions: &[(&str, &str, f32)],
+) -> Result<(Harness, MockServer, MockServer)> {
     let ha = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/states/light.grupo_living"))
         .and(header("authorization", "Bearer ha-test-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "entity_id": "light.grupo_living", "state": "off", "attributes": {}
+            "entity_id": "light.grupo_living", "state": "off", "attributes": {"supported_color_modes": ["brightness"]}
         })))
         .mount(&ha)
         .await;
@@ -781,20 +782,23 @@ async fn a_model_cannot_turn_a_negative_room_request_into_a_light_command() -> R
         .mount(&ha)
         .await;
     let llm = MockServer::start().await;
-    for (needle, op) in [
-        ("no apagues el escritorio", "turn_on"),
-        ("está oscuro", "turn_off"),
-        ("hay poca luz", "turn_on"),
-    ] {
+    for &(needle, op, confidence) in suggestions {
+        let params = if op == "brightness" {
+            json!({"brightness_pct": 40})
+        } else {
+            json!({})
+        };
         let action = json!({
-            "action": {"entity_id": "light.grupo_living", "operation": op, "params": {}},
-            "confidence": 0.99,
+            "action": {"entity_id": "light.grupo_living", "operation": op, "params": params},
+            "confidence": confidence,
             "reply": "Listo."
         });
         let chunk = json!({"choices": [{"delta": {"content": action.to_string()}}]});
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .and(wiremock::matchers::body_string_contains(needle))
+            .and(wiremock::matchers::body_string_contains(format!(
+                "utterance: nexa, {needle}"
+            )))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
@@ -803,13 +807,154 @@ async fn a_model_cannot_turn_a_negative_room_request_into_a_light_command() -> R
             .mount(&llm)
             .await;
     }
-    let mut h = Harness::start(
+    let h = Harness::start(
         |cfg| {
             cfg.core.home_assistant.url = ha.uri();
+            cfg.ha_controls
+                .entities
+                .entry("light.grupo_living".into())
+                .or_default()
+                .push("brightness".into());
             cfg.core.llm.fast_router_url = format!("{}/v1", llm.uri());
         },
         true,
     )
+    .await?;
+    Ok((h, ha, llm))
+}
+
+#[tokio::test]
+async fn a_model_cannot_invent_or_reverse_an_authorized_action() -> Result {
+    let cases = [
+        ("dame una receta de pan", "turn_on", 0.99),
+        ("repetí la frase apagá el escritorio", "turn_off", 0.99),
+        (
+            "guardá un recordatorio para apagar el escritorio",
+            "turn_off",
+            0.99,
+        ),
+        (
+            "quiero que prendas el velador de la cocina",
+            "turn_on",
+            0.99,
+        ),
+        ("tengo calor", "turn_on", 0.99),
+        (
+            "¿podés por favor encender la luz de la cocina?",
+            "turn_on",
+            0.99,
+        ),
+        ("¿podés por favor poner la luz al 50%?", "brightness", 0.99),
+        ("¿podés por favor apagar el escritorio?", "turn_off", 0.99),
+        ("¿podés por favor apagar la luz?", "turn_on", 0.99),
+        (
+            "¿podés por favor encender la luz del living?",
+            "turn_on",
+            1.2,
+        ),
+        ("¿podés por favor encender la luz?", "turn_on", 0.99),
+    ];
+    let (mut h, ha, llm) = suggested_living_actions(&cases).await?;
+    for (n, (phrase, _, _)) in cases.iter().enumerate() {
+        h.clock.advance(10);
+        h.capture_from(
+            "living",
+            &format!("proposal-{n}"),
+            &format!("Nexa, {phrase}"),
+            Kind::Command,
+            0.78,
+            "",
+        )
+        .await?;
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        assert_eq!(
+            llm.received_requests().await.unwrap().len(),
+            n + 1,
+            "{phrase}"
+        );
+        let requests = ha.received_requests().await.unwrap();
+        let posts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .collect();
+        if n + 1 == cases.len() {
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].url.path(), "/api/services/light/turn_on");
+            assert_eq!(
+                posts[0].body_json::<Value>()?,
+                json!({"entity_id": "light.grupo_living"})
+            );
+            assert_eq!(reply, "Mandé la orden.");
+        } else {
+            assert!(posts.is_empty(), "{phrase}");
+            assert!(reply.starts_with("No "), "{phrase}: {reply}");
+        }
+    }
+    h.stop().await
+}
+
+#[tokio::test]
+async fn a_model_needs_a_recent_clear_command_even_for_an_exact_light_match() -> Result {
+    let (mut h, ha, llm) = suggested_living_actions(&[]).await?;
+    let clock = h.clock.clone();
+    let action = json!({
+        "action": {"entity_id":"light.grupo_living","operation":"brightness","params":{"brightness_pct":40}},
+        "confidence": 0.95, "reply": "Listo."
+    });
+    let chunk = json!({"choices": [{"delta": {"content": action.to_string()}}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |req: &wiremock::Request| {
+            if String::from_utf8_lossy(&req.body).contains("del living al 40%") {
+                clock.advance(10);
+            }
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        })
+        .expect(3)
+        .mount(&llm)
+        .await;
+    let exact = "Nexa, ¿podés por favor poner la luz al 40%?";
+    for (id, phrase, shadow) in [
+        ("disputed", exact, "Nexa, apagá el aire"),
+        (
+            "expired",
+            "Nexa, ¿podés por favor poner la luz del living al 40%?",
+            "",
+        ),
+        ("exact", exact, ""),
+    ] {
+        h.capture_from("living", id, phrase, Kind::Command, 0.78, shadow)
+            .await?;
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        let requests = ha.received_requests().await.unwrap();
+        let mut posts = requests.iter().filter(|r| r.method.as_str() == "POST");
+        if id == "exact" {
+            let request = posts.next().unwrap();
+            assert_eq!(request.url.path(), "/api/services/light/turn_on");
+            assert_eq!(
+                request.body_json::<Value>()?,
+                json!({"entity_id":"light.grupo_living","brightness_pct":40})
+            );
+            assert_eq!(reply, "Mandé la orden.");
+        } else {
+            assert_eq!(reply, "No hice cambios en la casa.", "{id}");
+        }
+        assert!(posts.next().is_none(), "{id}");
+    }
+    h.stop().await
+}
+
+#[tokio::test]
+async fn a_model_cannot_turn_a_negative_room_request_into_a_light_command() -> Result {
+    let (mut h, ha, llm) = suggested_living_actions(&[
+        ("no apagues el escritorio", "turn_on", 0.99),
+        ("está oscuro", "turn_off", 0.99),
+        ("hay poca luz", "turn_on", 0.99),
+    ])
     .await?;
     h.capture_from(
         "living",

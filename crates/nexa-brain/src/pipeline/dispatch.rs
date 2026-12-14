@@ -177,6 +177,7 @@ pub(super) struct PreparedVoice {
     repeat: bool,
     light: Option<Arc<LightTurn>>,
     review_after_confirmation: bool,
+    model_action_deadline_ms: Option<u64>,
 }
 
 impl Brain {
@@ -531,6 +532,15 @@ impl Brain {
             repeat,
             light,
             review_after_confirmation,
+            // A conversational follow-up or a weak recognition can receive a
+            // reply but cannot supply new authority to a generative model.
+            model_action_deadline_ms: (direct_command && trusted)
+                .then(|| {
+                    utterance
+                        .captured_at_unix_ms
+                        .checked_add(RECOVERY_MAX_AGE_MS)
+                })
+                .flatten(),
         }))
     }
 
@@ -614,6 +624,7 @@ impl Brain {
                             conversation,
                             &routed.decision.normalized_text,
                             speaker_personality.as_deref(),
+                            prepared.model_action_deadline_ms,
                         )
                         .await;
                 }

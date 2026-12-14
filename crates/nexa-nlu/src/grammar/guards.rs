@@ -97,7 +97,8 @@ pub(crate) fn inferred_action_limit(text: &str, wakes: &[String]) -> InferredAct
     let Some(first) = folded.split_whitespace().next() else {
         return Block;
     };
-    if speech_context(&core, &folded).is_some()
+    if text.contains(['"', '«', '»', '“', '”', '‘', '’', '\''])
+        || speech_context(&core, &folded).is_some()
         || has_deferral_time(&folded)
         || folded.split_whitespace().any(|w| {
             matches!(
@@ -165,6 +166,48 @@ pub(crate) fn inferred_action_limit(text: &str, wakes: &[String]) -> InferredAct
         Block
     } else {
         Standard
+    }
+}
+
+/// Recover only a complete command. Never search the middle of a sentence
+/// for a verb: a quote, a reminder or an explanation can contain one.
+pub(crate) fn inferred_home_command(
+    text: &str,
+    wakes: &[String],
+    source_room: &str,
+) -> Option<super::HomeCommand> {
+    if inferred_action_limit(text, wakes) != InferredActionLimit::Standard {
+        return None;
+    }
+    let core = crate::normalize::strip_head(text, wakes);
+    let folded = fold(
+        core.trim_start_matches(['¿', '¡'])
+            .trim_end_matches(['.', '?', '!']),
+    );
+    let body = ["podes ", "puedes ", "podrias "]
+        .iter()
+        .find_map(|lead| folded.strip_prefix(lead))
+        .unwrap_or(&folded);
+    let body = body.strip_prefix("por favor ").unwrap_or(body);
+    let body = body.strip_suffix(" por favor").unwrap_or(body);
+    // Keep a decimal separator in temperatures, never cross a clause boundary.
+    if body.contains(['?', '¿', '!', ':', ';']) || body.contains(", ") || body.contains(". ") {
+        return None;
+    }
+    let (verb, rest) = body.split_once(' ').unwrap_or((body, ""));
+    let verb = match verb {
+        "encenderme" => "encender",
+        "prenderme" => "prender",
+        "apagarme" => "apagar",
+        _ => {
+            action(verb)?;
+            verb
+        }
+    };
+    let command = format!("{verb} {rest}");
+    match super::parse_core(command.trim_end(), Some(source_room)) {
+        super::GrammarMatch::Command(cmd) if !cmd.room_only => Some(cmd),
+        _ => None,
     }
 }
 
