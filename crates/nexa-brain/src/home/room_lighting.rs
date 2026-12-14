@@ -201,3 +201,129 @@ impl Brain {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Dependencies,
+        clients::{UdsAudio, UdsMl, channel},
+        home::{HomeOrigin, scheduled_action},
+    };
+    use nexa_config::{
+        HaControlPolicyConfig, LoadedBundle, NexaConfig, RoomLightingConfig, RoomsConfig,
+    };
+    use nexa_proto::v1::{
+        HomeEffectReceipt, audio_service_client::AudioServiceClient,
+        ml_service_client::MlServiceClient,
+    };
+    use std::sync::Arc;
+    use tonic::Code;
+
+    #[tokio::test]
+    async fn only_control_panel_and_direct_speech_pass_the_final_room_gate()
+    -> Result<(), crate::BrainError> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let mut core =
+            NexaConfig::from_toml_str(include_str!("../../../../config/nexa/nexa.toml"))?;
+        core.paths.data_dir = dir.path().join("data");
+        core.paths.runtime_dir = dir.path().join("run");
+        core.paths.secrets_dir = dir.path().join("secrets");
+        let rooms = RoomsConfig::load_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/nexa/rooms.example.toml"
+        ))?;
+        let mut ha_controls = HaControlPolicyConfig::default();
+        let group = "light.grupo_living";
+        let effect = "switch.living_cosmos";
+        let leaf = "light.bulb";
+        for id in [leaf, effect, group] {
+            ha_controls
+                .entities
+                .insert(id.into(), vec!["turn_on".into(), "turn_off".into()]);
+        }
+        ha_controls.groups.insert(group.into(), vec![leaf.into()]);
+        ha_controls.room_lighting.insert(
+            "living".into(),
+            RoomLightingConfig {
+                light_group: group.into(),
+                cosmos_switch: effect.into(),
+            },
+        );
+        ha_controls.validate()?;
+        ha_controls.validate_room_lighting(&rooms)?;
+        let channel = channel(&dir.path().join("unused.sock"));
+        let brain = Brain::open(
+            LoadedBundle {
+                core,
+                rooms,
+                ha_controls,
+            },
+            Dependencies {
+                audio: Arc::new(UdsAudio(AudioServiceClient::new(channel.clone()))),
+                ml: Arc::new(UdsMl(MlServiceClient::new(channel))),
+                memory: None,
+                home: None,
+                clock: Arc::new(nexa_household::SystemClock::default()),
+            },
+        )
+        .await?;
+        let action = EffectIntent {
+            entity_id: "nexa_room.living".into(),
+            operation: Operation::TurnOn,
+        };
+        let job = nexa_household::HomeAction {
+            entity_id: action.entity_id.clone(),
+            service: "turn_on".into(),
+            data: Default::default(),
+        };
+        assert!(scheduled_action(&job).is_err());
+        assert!(brain.allow_home(&action).is_err());
+        // No HA dependency. Only authorized callers may reach that check.
+        for (origin, code) in [
+            (HomeOrigin::Scheduled, Code::PermissionDenied),
+            (HomeOrigin::LanguageModel, Code::PermissionDenied),
+            (HomeOrigin::Panel, Code::Unavailable),
+            (HomeOrigin::DirectVoice, Code::Unavailable),
+        ] {
+            assert_eq!(
+                brain
+                    .execute_home("panel-claim".into(), action.clone(), origin)
+                    .await
+                    .err()
+                    .map(|e| e.code()),
+                Some(code)
+            );
+        }
+        assert_eq!(
+            brain
+                .execute_voice_home("direct", &action, Some(1.0))
+                .await
+                .err()
+                .map(|e| e.code()),
+            Some(Code::PermissionDenied)
+        );
+        let mut result = HomeActionReceipt {
+            entity_id: action.entity_id.clone(),
+            operation: "turn_on".into(),
+            status: "confirmed".into(),
+            effects: vec![HomeEffectReceipt {
+                entity_id: leaf.into(),
+                operation: "turn_on".into(),
+                status: "confirmed".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            brain.voice_action_reply(&action, &Ok(result.clone())),
+            "No pude confirmar toda la iluminación."
+        );
+        result.status = "partial".into();
+        assert_eq!(
+            brain.voice_action_reply(&action, &Ok(result)),
+            "Confirmé el cambio de las luces. No pude confirmar Cosmos."
+        );
+        Ok(())
+    }
+}

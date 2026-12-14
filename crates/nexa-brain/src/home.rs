@@ -220,13 +220,33 @@ fn control_status(error: nexa_ha::ControlError) -> Status {
     }
 }
 
+/// The origin comes from the caller, never from user text or a request ID.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum HomeOrigin {
+    Panel,
+    DirectVoice,
+    LanguageModel,
+    Scheduled,
+}
+
 impl Brain {
     fn submit_home(
         &self,
         request_id: String,
         action: EffectIntent,
+        origin: HomeOrigin,
     ) -> Result<nexa_ha::PendingReceipt, Status> {
-        if !self.lighting_granted(&action) {
+        // Virtual roots are deliberately outside the raw HA allowlist.
+        // New call sites must state the origin at this single submission gate.
+        if action.entity_id.starts_with("nexa_room.") {
+            if !matches!(origin, HomeOrigin::Panel | HomeOrigin::DirectVoice)
+                || !self.lighting_granted(&action)
+            {
+                return Err(Status::permission_denied(
+                    "room lighting requires an authorized direct request",
+                ));
+            }
+        } else {
             self.allow_home(&action)?;
         }
         let deps = self
@@ -246,9 +266,10 @@ impl Brain {
         &self,
         request_id: String,
         action: EffectIntent,
+        origin: HomeOrigin,
     ) -> Result<HomeActionReceipt, Status> {
         let received = self
-            .submit_home(request_id, action)?
+            .submit_home(request_id, action, origin)?
             .wait()
             .await
             .map_err(control_status)?;
@@ -263,13 +284,12 @@ impl Brain {
         action: &EffectIntent,
         confidence: Option<f32>,
     ) -> Result<HomeActionReceipt, Status> {
-        let prefix = if confidence.is_some() {
-            self.allow_home(action)?;
-            "llm-voice"
+        let (prefix, origin) = if confidence.is_some() {
+            ("llm-voice", HomeOrigin::LanguageModel)
         } else {
-            "voice"
+            ("voice", HomeOrigin::DirectVoice)
         };
-        let pending = self.submit_home(crate::id(prefix), action.clone())?;
+        let pending = self.submit_home(crate::id(prefix), action.clone(), origin)?;
         let events = self.events.clone();
         let conversation = conversation.to_owned();
         tokio::spawn(async move {

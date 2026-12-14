@@ -806,6 +806,13 @@ mod tests {
             toml::from_str(sample_ha_controls_toml()).expect("ha-controls template parses");
         controls.validate().expect("ha-controls template validates");
         assert_eq!(controls, HaControlPolicyConfig::default());
+        // Previous binaries deny unknown fields. No opt-in, no new table.
+        let prior = r#"[entities]
+"light.sala"=["turn_on","turn_off"]"#;
+        let old: HaControlPolicyConfig = toml::from_str(prior).unwrap();
+        let serialized = toml::to_string(&old).unwrap();
+        assert!(!serialized.contains("room_lighting"));
+        assert_eq!(old, toml::from_str(&serialized).unwrap());
     }
 
     #[test]

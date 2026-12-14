@@ -324,19 +324,20 @@ impl Brain {
             routed.decision.reason = Some("confirmed_light_followup".into());
             state_check = None;
         }
-        let independent = utterance.kind() == UtteranceKind::Command
+        let direct_command = utterance.kind() == UtteranceKind::Command
             && wake
             && admitted
             && !unverified_wake
             && !private_query
             && !light_attempt
             && !ring_open
-            && shadow.is_empty()
+            && shadow_veto_ok
             && valid_confidence
             && routed.acceptance.accept
             && !routed.acceptance.ring_stop
             && !routed.requires_veto
             && !routed.acceptance.refusal_only;
+        let independent = direct_command && shadow.is_empty();
         let implicit_split_request = independent
             && trusted
             && utterance.wake_score >= 0.50
@@ -363,7 +364,7 @@ impl Brain {
         let room_lighting = self.room_lighting_utterance(&routed);
         let room_denied = room_lighting.is_some()
             && !(room_lighting == Some(true)
-                && independent
+                && direct_command
                 && trusted
                 && utterance.wake_score >= 0.50);
         let fragment = !recovered

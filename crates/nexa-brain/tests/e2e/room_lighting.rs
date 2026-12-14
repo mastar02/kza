@@ -200,7 +200,8 @@ async fn whole_room_and_plain_light_are_distinct_and_a_retry_never_reissues_eith
         ),
     ] {
         h.clock.advance(10);
-        h.capture_from("escritorio", id, text, Kind::Command, 0.72, "")
+        let secondary = if id == "room-on" { text } else { "" };
+        h.capture_from("escritorio", id, text, Kind::Command, 0.72, secondary)
             .await?;
         assert_eq!(receive(&mut h.spoken).await?, reply, "{text}");
         h.playback().await?;
@@ -340,6 +341,12 @@ async fn room_lighting_rejects_weak_wakes_followups_and_compound_shortcuts() -> 
         .await?
         .into_inner();
     for (id, text, kind, score) in [
+        (
+            "conflict",
+            "Nexa, prendé el escritorio.",
+            Kind::Command,
+            0.75,
+        ),
         ("no-name", "Prendé el escritorio", Kind::Command, 0.96),
         ("low", "Nexa, prendé el escritorio.", Kind::Command, 0.44),
         (
@@ -362,7 +369,12 @@ async fn room_lighting_rejects_weak_wakes_followups_and_compound_shortcuts() -> 
         ),
     ] {
         h.clock.advance(10);
-        h.capture_from("escritorio", id, text, kind, score, "")
+        let shadow = if id == "conflict" {
+            "Nexa, apagá el escritorio."
+        } else {
+            ""
+        };
+        h.capture_from("escritorio", id, text, kind, score, shadow)
             .await?;
         let turn: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;

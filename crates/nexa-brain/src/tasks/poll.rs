@@ -168,7 +168,7 @@ impl Brain {
             return StepOutcome::Failed;
         };
         match self
-            .execute_home(request_id, action)
+            .execute_home(request_id, action, crate::home::HomeOrigin::Scheduled)
             .await
             .as_ref()
             .map(|receipt| receipt.status.as_str())

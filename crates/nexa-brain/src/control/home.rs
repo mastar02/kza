@@ -66,7 +66,10 @@ pub(super) async fn execute_home_action(
         entity_id: request.entity_id,
         operation,
     };
-    ok(control.0.execute_home(request.request_id, action).await?)
+    ok(control
+        .0
+        .execute_home(request.request_id, action, crate::home::HomeOrigin::Panel)
+        .await?)
 }
 
 pub(super) async fn get_home_action_receipt(
