@@ -18,6 +18,7 @@
   let feedback = $state('')
   let activeEntity = $state<string | null>(null)
   let receipts = $state<Record<string, ActionReceipt>>({})
+  let reviews = $state<Record<string, { request: string; checked: boolean }>>({})
   const receiptTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const canReadMics = $derived(session.can('home:read', 'diagnostics:read'))
   const catalog = new Resource(ownerSession, async signal =>
@@ -73,6 +74,7 @@
     for (const timer of receiptTimers.values()) clearTimeout(timer)
     receiptTimers.clear()
     receipts = {}
+    reviews = {}
     feedback = ''
     activeEntity = null
     roomId = null
@@ -92,7 +94,21 @@
   }
 
   function waiting(receipt: ActionReceipt | undefined) {
-    return receipt?.status === 'in_progress' || receipt?.status === 'uncertain' || receipt?.status === 'missing'
+    if (!receipt) return false
+    if (receipt.status === 'in_progress') return true
+    if (receipt.status !== 'uncertain' && receipt.status !== 'missing') return false
+    const review = reviews[receipt.entity_id]
+    return review?.request !== receipt.request_id || !review.checked
+  }
+
+  // Only a person can resolve an unknown physical outcome. Keep the original
+  // receipt visible and never turn acknowledgement into a new command.
+  function checkedDevice(receipt: ActionReceipt) {
+    const id = receipt.entity_id
+    if (activeEntity || receipts[id]?.request_id !== receipt.request_id ||
+      reviews[id]?.request !== receipt.request_id || !['missing', 'uncertain'].includes(receipt.status)) return
+    reviews[id] = { request: receipt.request_id, checked: true }
+    void catalog.load(true)
   }
 
   function currentControlValue(entity: Entity, operation: Operation): string {
@@ -124,7 +140,12 @@
     clearTimeout(receiptTimers.get(id))
     receiptTimers.delete(id)
     receipts[id] = receipt
-    if (!waiting(receipt) || attempt >= 3) return
+    delete reviews[id]
+    if (!waiting(receipt)) return
+    if (attempt >= 3) {
+      if (receipt.status !== 'in_progress') reviews[id] = { request: receipt.request_id, checked: false }
+      return
+    }
     receiptTimers.set(id, setTimeout(async () => {
       receiptTimers.delete(id)
       if (!owned || !session.can('home:read') || receipts[id]?.request_id !== receipt.request_id) return
@@ -230,6 +251,12 @@
           {/if}
           {#if waiting(receipt)}
             <button disabled={activeEntity !== null} onclick={() => reconcile(receipt)}>Consultar recibo</button>
+            {#if reviews[entity.id]?.request === receipt.request_id}
+              <p>Se agotaron las consultas automáticas. Revisá el dispositivo antes de enviar otra orden.</p>
+              <button disabled={activeEntity !== null} onclick={() => checkedDevice(receipt)}>Ya revisé el dispositivo</button>
+            {/if}
+          {:else if reviews[entity.id]?.checked}
+            <p class="muted">Revisión manual registrada en esta vista. La orden anterior sigue sin confirmar.</p>
           {/if}
         {/if}
       </article>

@@ -192,6 +192,41 @@ test('Una respuesta perdida se recupera por el mismo recibo sin repetir la orden
   expect([posts, reads]).toEqual([1, 2])
 })
 
+test('Un recibo ausente permite volver a operar tras una revisión explícita sin repetir la orden', async ({ page }) => {
+  let reads = 0
+  const ids: string[] = []
+  await page.route('**/api/home/actions*', async route => {
+    const request = route.request()
+    if (request.method() === 'POST') {
+      ids.push(request.postDataJSON().request_id)
+      if (ids.length === 1) await route.abort('failed')
+      else await route.continue()
+    } else {
+      expect(new URL(request.url()).searchParams.get('request_id')).toBe(ids[0])
+      reads++
+      await route.fulfill({ status: 404, json: {} })
+    }
+  })
+  await login(page, 'HOME')
+  const card = page.getByRole('article').filter({ hasText: 'Fixture light' })
+  const on = card.getByRole('button', { name: 'Encender' })
+  const reviewed = card.getByRole('button', { name: 'Ya revisé el dispositivo' })
+  await on.click()
+  await expect(on).toBeDisabled()
+  await expect(reviewed).toHaveCount(0)
+  await expect(reviewed).toBeVisible({ timeout: 9000 })
+  expect(reads).toBe(4)
+  await expect(on).toBeDisabled()
+  await reviewed.click()
+  await expect(on).toBeEnabled()
+  await expect(card).toContainText('La orden anterior sigue sin confirmar')
+  expect(ids).toHaveLength(1)
+  await on.click()
+  await expect(card.getByRole('status')).toHaveText('Confirmado por Home Assistant')
+  expect(ids).toHaveLength(2)
+  expect(ids[1]).not.toBe(ids[0])
+})
+
 test('Una escena parcial permite revisar qué se verificó en cada dispositivo', async ({ page }) => {
   await page.route('**/api/home/actions', async route => {
     const request = route.request().postDataJSON()
