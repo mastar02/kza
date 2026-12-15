@@ -52,6 +52,24 @@ struct Read {
     no_speech_prob: f32,
 }
 
+#[derive(Clone, Copy, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Tail {
+    Unknown,
+    Quiet,
+    Continued,
+}
+
+impl From<Tail> for v1::CommandTailState {
+    fn from(value: Tail) -> Self {
+        match value {
+            Tail::Unknown => Self::Unspecified,
+            Tail::Quiet => Self::Quiet,
+            Tail::Continued => Self::Continued,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Clip {
     schema: String,
@@ -65,6 +83,7 @@ struct Clip {
     shadow: String,
     #[serde(default)]
     leading_speech_cut: bool,
+    command_tail: Tail,
     reads: Vec<Read>,
 }
 
@@ -436,6 +455,7 @@ async fn observe(h: &mut Harness, row: &Clip, dispatches: &Dispatches) -> Result
         leading_speech_cut: row.leading_speech_cut,
         ..Default::default()
     };
+    h.tail.answer(&id, row.command_tail.into()).await;
     let in_flight = dispatches.enter();
     let started = Instant::now();
     h.capture_scripted(clip, row.samples, reads).await?;
@@ -443,6 +463,14 @@ async fn observe(h: &mut Harness, row: &Clip, dispatches: &Dispatches) -> Result
         serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
     let decision_ms = started.elapsed().as_millis();
     drop(in_flight);
+    let requests = std::mem::take(&mut *h.tail.requests.lock().await);
+    if requests.len() > 1
+        || requests
+            .iter()
+            .any(|r| r.utterance_id != id || r.room_id != ROOM || r.capture_epoch != 1)
+    {
+        return Err("invalid or duplicate synthetic tail request".into());
+    }
     let admitted = turn["admitted"].as_bool().unwrap_or(false);
     let mut requested = 0;
     while let Ok(mode) = h.modes.try_recv() {
@@ -494,6 +522,7 @@ async fn observe(h: &mut Harness, row: &Clip, dispatches: &Dispatches) -> Result
     Ok(json!({
         "id":row.id,"clip":row.clip,"admitted":admitted,"reason":turn["reason"],"path":turn["path"],
         "multi_rate_gate":turn["multi_rate_gate"],"failure":turn["code"],"reply":speech.join(" "),
+        "command_tail":row.command_tail, "tail_checked":!requests.is_empty(),
         "reads_used":row.reads.len().min(requested),"reads_requested":requested,
         "missing_read":requested > row.reads.len(),"receipts":receipts,"playback":playback,
         "decision_ms":decision_ms,"observation_ms":elapsed_ms,
@@ -552,10 +581,35 @@ async fn run_clip(
     Ok(outcome)
 }
 
+#[test]
+fn missing_or_unrecognized_post_endpoint_evidence_is_not_a_quiet_fixture() -> Result {
+    let mut row = json!({
+        "schema":"nexa-synthetic-v1","id":"guard-0-000-0","clip":0,"kind":1,
+        "score":0.8,"solo":true,"rms":0.08,"samples":16000,"shadow":"",
+        "reads":[{"text":"Nexa, prendé la luz","avg_logprob":-0.2,"compression_ratio":1.0,"no_speech_prob":0.0}],
+    });
+    assert!(parse(&row.to_string()).is_err());
+    for bad in [
+        Value::Null,
+        json!(false),
+        json!(0),
+        json!("Quiet"),
+        json!("yes"),
+    ] {
+        row["command_tail"] = bad;
+        assert!(parse(&row.to_string()).is_err());
+    }
+    for good in ["quiet", "continued", "unknown"] {
+        row["command_tail"] = json!(good);
+        assert_eq!(parse(&row.to_string())?.len(), 1);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn adversarial_model_runs_but_never_invents_its_own_authority() -> Result {
     let dispatches = Dispatches::default();
-    let run = |text: &str, proposed| {
+    let with_tail = |text: &str, proposed, command_tail| {
         let c = Clip {
             schema: "nexa-synthetic-v1".into(),
             id: "guard-0-000-0".into(),
@@ -567,6 +621,7 @@ async fn adversarial_model_runs_but_never_invents_its_own_authority() -> Result 
             samples: 42000,
             shadow: String::new(),
             leading_speech_cut: false,
+            command_tail,
             reads: vec![Read {
                 text: text.into(),
                 avg_logprob: -0.1,
@@ -576,7 +631,16 @@ async fn adversarial_model_runs_but_never_invents_its_own_authority() -> Result 
         };
         run_clip(c, Some(proposed), &dispatches)
     };
+    let run = |text: &str, proposed| with_tail(text, proposed, Tail::Quiet);
     let allowed = run("Nexa, tengo poca luz acá", Suggestion::On).await?;
+    assert_eq!(allowed["tail_checked"], true);
+    for tail in [Tail::Unknown, Tail::Continued] {
+        let denied = with_tail("Nexa, tengo poca luz acá", Suggestion::On, tail).await?;
+        assert_eq!(denied["tail_checked"], true);
+        assert_eq!(denied["admitted"], false);
+        assert_eq!(denied["posts"], json!([]));
+        assert_eq!(denied["llm_calls"], 0);
+    }
     assert_eq!(allowed["llm_calls"], 1);
     assert_eq!(
         allowed["posts"],

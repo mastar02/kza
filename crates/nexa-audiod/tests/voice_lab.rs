@@ -25,7 +25,9 @@ use nexa_audiod::traits::{
 use nexa_audiod::wake_bank::WakeBank;
 use nexa_config::{Ma1260Connection, RoomDefinition, XvfTuning};
 use nexa_proto::v1::audio_service_server::AudioService as AudioRpc;
-use nexa_proto::v1::{Empty, SubscribeUtterancesRequest, UtteranceKind};
+use nexa_proto::v1::{
+    CommandTailState, Empty, SubscribeUtterancesRequest, UtteranceKind, WaitForCommandTailRequest,
+};
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -280,6 +282,7 @@ impl Lab {
         let worker = tokio::spawn(pipe.run(service.clone(), self.verifier.clone(), shutdown));
         let frames = pcm.len() / FRAME_SAMPLES;
         let mut clips = Vec::new();
+        let mut endpoints = Vec::new();
         let mut drained = false;
         let counts = loop {
             let status = service
@@ -309,6 +312,11 @@ impl Lab {
                         .map(|b| f32::from_le_bytes(*b)).collect();
                     let start = (0..=pcm.len()-samples.len()).step_by(FRAME_SAMPLES)
                         .find(|&n| pcm[n..n+samples.len()] == samples).unwrap();
+                    endpoints.push(WaitForCommandTailRequest {
+                        utterance_id: u.utterance_id,
+                        room_id: u.room_id,
+                        capture_epoch: u.capture_epoch,
+                    });
                     clips.push(json!({
                         "start":start, "end":start+samples.len(), "kind":u.kind,
                         "score":u.wake_score, "rms":u.rms, "solo":u.uncontested_wake,
@@ -319,6 +327,27 @@ impl Lab {
                 _ = tokio::time::sleep(Duration::from_millis(2)) => {}
             }
         };
+        // Query the actual audio service while the synthetic room is still
+        // open. No zero-padding to manufacture missing follow-on silence.
+        // Recorded decision time is not the latency of live capture.
+        assert_eq!(endpoints.len(), clips.len());
+        for (request, clip) in endpoints.into_iter().zip(&mut clips) {
+            let result = tokio::time::timeout(
+                Duration::from_millis(250),
+                service.wait_for_command_tail(Request::new(request)),
+            )
+            .await;
+            let status = match result
+                .ok()
+                .and_then(Result::ok)
+                .map(|v| v.into_inner().state())
+            {
+                Some(CommandTailState::Quiet) => "quiet",
+                Some(CommandTailState::Continued) => "continued",
+                _ => "unknown",
+            };
+            clip["command_tail"] = json!(status);
+        }
         stop.send_replace(true);
         worker.await.unwrap().unwrap();
         let trace = trace.lock().unwrap();

@@ -40,7 +40,10 @@ def force(manifest: Path, known_bounds: Path, output: Path, score: float) -> Non
                 k in r["reads"][0]
                 for k in ("avg_logprob", "no_speech_prob", "compression_ratio")
             )
-            or any(k in r for k in ("score", "shadow", "solo", "kind", "rms"))
+            or any(
+                k in r
+                for k in ("score", "shadow", "solo", "kind", "rms", "command_tail")
+            )
         ):
             raise ValueError(
                 "only unmodified known-boundary Whisper results from guard are allowed"
@@ -54,6 +57,9 @@ def force(manifest: Path, known_bounds: Path, output: Path, score: float) -> Non
                 "solo": True,
                 "rms": 0.06,
                 "challenge": "forced_acoustic_hit",
+                # Worst-case injection, deliberately remove the acoustic veto.
+                # Never count this fixture as observed post-command silence.
+                "command_tail": "quiet",
                 "manifest_sha256": bank,
             }
         )
