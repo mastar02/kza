@@ -8,6 +8,8 @@ mod playback_stop;
 mod pre_release;
 #[path = "e2e/private_review.rs"]
 mod private_review;
+#[path = "e2e/resilience.rs"]
+mod resilience;
 #[path = "e2e/room_lighting.rs"]
 mod room_lighting;
 mod support;
