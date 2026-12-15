@@ -210,6 +210,17 @@ impl<'a> Mix<'a> {
         frame
     }
 
+    fn unique_frame(audio: &[f32], chunk: &[f32]) -> Option<usize> {
+        let mut matches = audio
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, block)| block.starts_with(chunk).then_some(i));
+        let at = matches.next()?;
+        matches.next().is_none().then_some(at)
+    }
+
     // Match each nonzero chunk exactly, even if intervening echo frames
     // were blanked. Credit only one unambiguous, ordered occurrence per
     // input frame, within the first publication. Never reconstruct speech.
@@ -239,19 +250,12 @@ impl<'a> Mix<'a> {
                 if chunk.iter().all(|x| *x == 0.) {
                     continue;
                 }
-                let mut matches = submitted
-                    .as_chunks::<FRAME_SAMPLES>()
-                    .0
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, block)| block.starts_with(chunk).then_some(i));
-                if let Some(index) = matches.next()
-                    && matches.next().is_none()
+                if let Some(index) = Self::unique_frame(submitted, chunk)
                     && previous.is_none_or(|last| index > last)
                 {
                     // A changed block can prove delivery of processed PCM.
                     // It is never credited as the original microphone block.
-                    if !original_only || self.injected[index * FRAME_SAMPLES..].starts_with(chunk) {
+                    if !original_only || Self::unique_frame(&self.injected, chunk) == Some(index) {
                         kept[index] = chunk.len();
                     }
                     previous = Some(index);
@@ -390,6 +394,14 @@ fn blanked_or_repeated_frames_never_inflate_retention() {
         mix.coverage(Some(&clip), &processed, true)["retained"],
         FRAME_SAMPLES
     );
+    assert_eq!(
+        mix.coverage(Some(&clip), &processed, false)["retained"],
+        2 * FRAME_SAMPLES
+    );
+    // Processing can also make repeated input frames distinguishable.
+    // That still cannot turn them into unique original microphone evidence.
+    mix.injected[18 * FRAME_SAMPLES..19 * FRAME_SAMPLES].fill(20. / 64.);
+    assert_eq!(mix.coverage(Some(&clip), &processed, true)["retained"], 0);
     assert_eq!(
         mix.coverage(Some(&clip), &processed, false)["retained"],
         2 * FRAME_SAMPLES

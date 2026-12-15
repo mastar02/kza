@@ -164,3 +164,85 @@ parada o publicación, respectivamente. `detected`, `published` y
 `duplicate_trials` permiten ver repeticiones. Una parada por energía o VAD
 puede ocurrir sin activación. Las publicaciones aquí son errores de captura
 simulada. La prueba carece de una vía de ejecución doméstica.
+
+## Candidata experimental de cancelación de eco
+
+Usá `--cancel-echo` para comparar las dos arquitecturas en el mismo proceso.
+El ensayo conserva los índices, muestras, controles y denominadores de la
+grilla elegida. Para revisar también la autoactivación y el comportamiento sin
+parlante, incluí las otras dos opciones.
+
+```sh
+python3 tests-v2/voice_lab/barge_lab.py "$TUNE" "$MODELS" "$EVID/cancel.json" \
+  --ort "$ORT" --threshold 0.4 --contrast --named-playback --cancel-echo
+```
+
+La candidata se encuentra sólo en el test Rust. `cancel.rs` recibe el bloque
+actual de micrófono y las escrituras del parlante de 24 kHz que **ya terminaron
+en el bloque anterior**. Cada bloque dura 80 ms. El filtro conserva hasta
+640 ms de referencia a 16 kHz. Busca la mayor correlación a 4 kHz, afina el
+retardo a 16 kHz y estima por mínimos cuadrados un trayecto directo y, cuando
+hay evidencia suficiente, una reflexión posterior. Congela el ajuste al
+detectar energía residual compatible con otra voz. Los parámetros aprendidos
+en un bloque se aplican a partir del siguiente. Respeta los ceros del micrófono
+y libera el historial al expirar la referencia o terminar el ensayo.
+
+El filtro carece de acceso a las etiquetas, la voz de usuario original, los
+tiempos del pedido y los parámetros de mezcla. La tubería habitual recibe el
+resultado y mantiene el veto de eco, el VAD, el detector y las condiciones de
+interrupción. El ensayo cubre retardos de al menos un bloque y caminos
+acústicos sintéticos estables. La adecuación a habitaciones, sonidos con muy
+poco retardo, cambios de volumen y ecos no lineales sigue pendiente de medir.
+
+### Dos comparaciones sobre la misma grilla
+
+El informe `nexa-synthetic-barge-v3` mantiene los resultados originales en la
+raíz y agrupa el experimento bajo `cancel_echo`. El parlante simulado se detiene
+al recibir una interrupción. Si cambia la decisión, también puede cambiar el
+eco que llega a los bloques siguientes.
+
+- `closed_loop` usa las escrituras confirmadas del parlante de la candidata.
+  Cada parada modifica el eco futuro respetando lo ya emitido.
+- `same_input` usa los mismos bloques de micrófono y las mismas escrituras
+  anteriores que la referencia, comparados muestra a muestra. Cuando difieren,
+  se repite el caso en sombra a partir de la trayectoria original guardada
+  en memoria sólo para ese ensayo sintético. Puede llegar eco después de la
+  parada prevista. Este contraste aísla el cambio de tratamiento de la señal.
+- `shadow_replays` cuenta cuántos casos requirieron esa repetición. Cuando
+  coinciden todas las entradas se reutiliza la observación de `closed_loop`.
+  Ninguna repetición aumenta el número de pedidos medidos.
+
+### Métricas
+
+Cada comparación contiene los mismos grupos de resultados y una sección
+`paired` con pérdidas y recuperaciones frente a la referencia. Consultá
+`paired.user.all` para los pedidos y, por separado, `control`, `mention` e
+`invocation` para los negativos. Para las falsas activaciones, paradas,
+publicaciones y duplicados, `gained` indica una regresión.
+
+- `interval_retained`, `speech_retained` y `prefix_320ms_retained` sólo
+  acreditan bloques idénticos a la mezcla original, aun con cancelación.
+  Se descuenta el bloque completo ante cualquier modificación de la porción
+  publicada. Cada bloque debe coincidir de forma única y en la misma posición
+  tanto en la mezcla original como en la señal que recibió la tubería.
+- `processed_interval_delivered`, `processed_speech_delivered` y
+  `processed_prefix_delivered` cuentan la cobertura después del filtro.
+  `single_with_speech` exige una sola publicación y alguna muestra entregada
+  en una región marcada como voz por el VAD del original. Es una prueba de
+  transporte. No mide contenido lingüístico ni corrección de la orden.
+- `input_error_rms` y `output_error_rms` comparan la mezcla y el resultado del
+  filtro con el WAV previo al eco, **después** de terminar el ensayo. Usan el
+  intervalo del pedido para los positivos y toda la secuencia de ruido para
+  los controles. `error_reduction_db` compara las sumas de errores cuadrados.
+  Un valor positivo indica menor error. Si una suma es cero queda en `null`.
+- `cost` mide el tiempo local dentro del filtro en lazo cerrado, sin sumar
+  repeticiones en sombra. `total_ms` cubre todas las llamadas. Los percentiles
+  de `active_frame_ms`, el máximo y `over_80ms` consideran sólo los bloques
+  con referencia viva. El costo varía con la máquina y el perfil de compilación.
+  `burst_to_receipt_ms` comienza después del filtrado del primer bloque del
+  pedido y puede incluir el tratamiento de los siguientes.
+
+Descartá una mejora aparente si recupera publicaciones a costa de
+autoactivaciones, controles que interrumpen o nuevas publicaciones duplicadas.
+Los resultados describen el banco de ajuste sintético. No habilitan por sí
+solos cambios en producción.
