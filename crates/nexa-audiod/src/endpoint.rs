@@ -508,3 +508,146 @@ mod tests {
         assert_eq!(clatter_decision, EndpointDecision::NoSpeech);
     }
 }
+
+#[cfg(all(test, feature = "voice-lab"))]
+mod settling_tests {
+    use super::EndpointDecision::{Complete, IncompleteAtMax, Listening, NoSpeech};
+    use super::*;
+
+    const FRAME: Duration = Duration::from_millis(80);
+
+    fn blocks(endpoint: &mut PostWakeEndpoint, n: u64, rms: f32, vad: f32) -> EndpointDecision {
+        assert!(n > 0);
+        for i in 1..n {
+            assert_eq!(
+                endpoint.observe(rms, Some(vad), FRAME),
+                Listening,
+                "premature close at block {i} of {n}"
+            );
+        }
+        endpoint.observe(rms, Some(vad), FRAME)
+    }
+
+    #[test]
+    fn correction_after_a_720_ms_pause_distinguishes_the_four_trials() {
+        for wait in [0, 720, 800, 880] {
+            let mut e = PostWakeEndpoint::new(0.001).with_lab_settle_ms(wait);
+            assert_eq!(blocks(&mut e, 8, 0.03, 0.9), Listening);
+            if wait <= 720 {
+                assert_eq!(
+                    blocks(&mut e, if wait == 0 { 8 } else { 9 }, 0.001, 0.02),
+                    Complete
+                );
+                // A closed capture cannot include a correction that follows it.
+                assert_eq!(e.observe(0.012, Some(0.9), FRAME), Complete);
+                assert_eq!(e.telemetry().vad_voice_ms, 640);
+            } else {
+                assert_eq!(blocks(&mut e, 9, 0.001, 0.02), Listening);
+                // The quieter second phrase has VAD evidence but no strong peak.
+                assert_eq!(blocks(&mut e, 4, 0.012, 0.9), Listening);
+                assert_eq!(blocks(&mut e, wait / 80, 0.001, 0.02), Complete);
+                assert_eq!(e.telemetry().vad_voice_ms, 960);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_pause_keeps_the_word_after_the_gap_for_every_trial() {
+        for wait in [0, 720, 800, 880] {
+            let mut e = PostWakeEndpoint::new(0.001).with_lab_settle_ms(wait);
+            assert_eq!(blocks(&mut e, 4, 0.03, 0.9), Listening);
+            assert_eq!(blocks(&mut e, 7, 0.001, 0.02), Listening);
+            assert_eq!(blocks(&mut e, 6, 0.03, 0.9), Listening);
+            assert_eq!(blocks(&mut e, (wait / 80).max(8), 0.001, 0.02), Complete);
+            assert_eq!(e.telemetry().vad_voice_ms, 800);
+        }
+    }
+
+    #[test]
+    fn short_wake_tail_needs_preroll_and_does_not_arm_settling() {
+        for wait in [0, 720, 800, 880] {
+            let mut preroll =
+                PostWakeEndpoint::with_preroll_speech(0.001, true).with_lab_settle_ms(wait);
+            assert_eq!(blocks(&mut preroll, 2, 0.03, 0.95), Listening);
+            assert_eq!(blocks(&mut preroll, 2, 0.03, 0.25), Listening);
+            assert_eq!(blocks(&mut preroll, 9, 0.001, 0.02), Complete);
+            assert_eq!(preroll.telemetry().vad_voice_ms, 160);
+            let mut fast =
+                PostWakeEndpoint::with_preroll_speech(0.001, true).with_lab_settle_ms(wait);
+            assert_eq!(blocks(&mut fast, 15, 0.001, 0.02), Complete);
+            let mut short = PostWakeEndpoint::new(0.001).with_lab_settle_ms(wait);
+            assert_eq!(blocks(&mut short, 2, 0.03, 0.95), Listening);
+            assert_eq!(blocks(&mut short, 30, 0.001, 0.02), NoSpeech);
+        }
+    }
+
+    #[test]
+    fn agc_ramp_can_close_after_the_last_strong_block_despite_loud_room_tone() {
+        let mut e = PostWakeEndpoint::new(0.001).with_lab_settle_ms(800);
+        assert_eq!(blocks(&mut e, 8, 0.04, 0.9), Listening);
+        // Room tone keeps the RMS-only endpoint open. A strong block without
+        // VAD resets the extra hold but the following tone cannot extend it.
+        assert!(e.effective_level_threshold() < 0.008);
+        assert_eq!(blocks(&mut e, 7, 0.008, 0.01), Listening);
+        assert_eq!(blocks(&mut e, 1, 0.02, 0.01), Listening);
+        assert_eq!(blocks(&mut e, 10, 0.008, 0.01), Complete);
+        assert_eq!(e.telemetry().vad_voice_ms, 640);
+    }
+
+    #[test]
+    fn agc_downward_replay_rebuilds_the_hold_without_counting_vad_twice() {
+        let mut e = PostWakeEndpoint::new(0.01165).with_lab_settle_ms(800);
+        assert_eq!(blocks(&mut e, 3, 0.014, 0.9), Listening);
+        assert_eq!(blocks(&mut e, 4, 0.014, 0.25), Listening);
+        assert_eq!(blocks(&mut e, 10, 0.004, 0.02), Complete);
+        assert!(e.level_threshold() < 0.008);
+        assert_eq!(e.telemetry().vad_voice_ms, 240);
+        assert_eq!(e.telemetry().voice_ms, 560);
+    }
+
+    #[test]
+    fn intermittent_vad_extends_the_hold_from_the_newest_valid_block() {
+        let mut e = PostWakeEndpoint::new(0.001).with_lab_settle_ms(880);
+        for p in [0.9, 0.1, 0.9, 0.1, 0.9] {
+            assert_eq!(e.observe(0.03, Some(p), FRAME), Listening);
+        }
+        assert_eq!(e.telemetry().vad_voice_ms, 240);
+        assert_eq!(blocks(&mut e, 7, 0.001, 0.02), Listening);
+        // Exactly at the old RMS cutoff the vowel is still audible to VAD.
+        assert_eq!(e.observe(0.001, Some(0.5), FRAME), Listening);
+        for invalid in [None, Some(f32::NAN), Some(2.)] {
+            assert_eq!(e.observe(0.001, invalid, FRAME), Listening);
+        }
+        assert_eq!(blocks(&mut e, 8, 0.001, 0.02), Complete);
+        assert_eq!(e.telemetry().vad_voice_ms, 320);
+    }
+
+    #[test]
+    fn cap_trims_the_last_block_and_never_dispatches_an_unsettled_capture() {
+        let mut before_cap = PostWakeEndpoint::new(0.001).with_lab_settle_ms(800);
+        assert_eq!(blocks(&mut before_cap, 52, 0.03, 0.95), Listening);
+        assert_eq!(blocks(&mut before_cap, 10, 0.001, 0.02), Complete);
+        assert_eq!(before_cap.remaining(), Duration::from_millis(40));
+
+        for wait in [800, 880] {
+            let mut e = PostWakeEndpoint::new(0.001).with_lab_settle_ms(wait);
+            assert_eq!(blocks(&mut e, 53, 0.03, 0.95), Listening);
+            assert_eq!(blocks(&mut e, 9, 0.001, 0.02), Listening);
+            assert_eq!(e.remaining(), Duration::from_millis(40));
+            let decision = e.observe(0.001, Some(0.02), FRAME);
+            assert_eq!(decision, IncompleteAtMax);
+            assert!(!decision.dispatches());
+            assert!(e.remaining().is_zero());
+            assert_eq!(e.observe(0.001, Some(0.02), FRAME), decision);
+        }
+    }
+
+    #[test]
+    fn stalled_microphone_cannot_supply_silence_to_the_lab_veto() {
+        let mut e = PostWakeEndpoint::new(0.001).with_lab_settle_ms(800);
+        assert_eq!(blocks(&mut e, 8, 0.03, 0.9), Listening);
+        assert_eq!(blocks(&mut e, 9, 0.001, 0.02), Listening);
+        assert_eq!(e.check_stall(MAX_CAPTURE), Listening);
+        assert_eq!(e.check_stall(MAX_CAPTURE + STALL_MARGIN), IncompleteAtMax);
+    }
+}
