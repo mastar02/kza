@@ -15,7 +15,7 @@ use nexa_brain::{
     clients::{AudioClient, MemoryClient, MlClient, StreamOf, UdsMemory, channel},
     control::Control,
 };
-use nexa_household::SystemClock;
+use nexa_household::{Clock, SystemClock};
 use nexa_proto::v1::{
     self as v1, Permission, Role, SttMode, UtteranceKind,
     brain_control_service_server::BrainControlService, memory_service_client::MemoryServiceClient,
@@ -886,6 +886,7 @@ async fn command_turns_inject_short_term_history_and_personality_only_locally_ne
         utterance_id: id.into(),
         room_id: "living".into(),
         kind: UtteranceKind::Command as i32,
+        captured_at_unix_ms: SystemClock::default().now().try_into().expect("wall time"),
         sample_rate: 16_000,
         pcm_f32le: padded_text_pcm(text),
         wake_score: 0.99,
