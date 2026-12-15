@@ -192,3 +192,29 @@ primer máximo, error absoluto de hasta 0,00001 y coincidencia al cruzar
 registra versiones, huellas, errores y duración. Un desacuerdo devuelve 2.
 Los umbrales sirven para detectar diferencias numéricas. Esta prueba no
 autoriza acciones ni estima la sensibilidad del sistema de sala.
+
+## Reproducción de la referencia 2.5.20
+
+Desde un checkout con el historial de esta rama, elegí una ruta absoluta
+nueva para el worktree temporal. El script hace un commit local sin rama.
+No publica nada. El árbol debe ser exactamente
+`561842f41438c1abfe43582f497d36553eb9dd52`. El ID del commit dependerá
+del autor y la fecha. No empaquetes ni instales ese checkout.
+
+```sh
+bash tests-v2/voice_lab/reference-2.5.20.sh "$LAB/reference"
+(
+  cd "$LAB/reference" || exit 1
+  export CARGO_TARGET_DIR="$PWD/target"
+  python tests-v2/voice_lab/experiment.py "$LAB/tune" "$ASSETS" \
+    "$LAB/v520-native-tune" --engine turbo --device cuda --beam 5
+)
+```
+
+Usá un banco ya congelado y la misma biblioteca `ORT_DYLIB_PATH` que en el
+candidato. El adaptador de tests declara que no existe la señal de recorte en
+el protocolo histórico. El script verifica por Git que las fuentes de ejecución
+coincidan con `8b70abb78`. La referencia trae su propio CLI histórico, por eso
+es indispensable fijar el directorio de Cargo para evitar mezclar artefactos.
+Repetí con `guard` y `holdout` en carpetas separadas. Una referencia con salidas
+indebidas termina con código 3 y conserva la evidencia para `--compare`.
