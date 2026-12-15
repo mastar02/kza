@@ -69,6 +69,10 @@ struct Claim {
     peers: u8,
     // Only direct observations count as evidence for localization.
     voiced_yields: u8,
+    // Diagnostic counts only. Never inherited or used for ranking, veto
+    // or admission, even when a previously missing room returns.
+    unvoiced_yields: u8,
+    observed_rejections: u8,
     yielded_voices: RoomMaxima,
     rejected_peaks: RoomMaxima,
 }
@@ -79,13 +83,70 @@ pub(crate) struct SourceEvidence {
     pub ambiguous: bool,
 }
 
+// Only counts and voice/tie flags leave the election for diagnostics.
+// No microphone identifiers, acoustic scores or raw levels in this trace.
+struct SourceTrace {
+    peers: usize,
+    voiced: usize,
+    unvoiced: usize,
+    rejected: usize,
+    winner_voiced: bool,
+    tied: bool,
+}
+
+impl SourceTrace {
+    fn emit(self, source: SourceEvidence) {
+        let accounted = self.voiced + self.unvoiced + self.rejected;
+        let cause = if source.alone {
+            "solo"
+        } else if !source.ambiguous {
+            "clear_lead"
+        } else if !self.winner_voiced {
+            "winner_unvoiced"
+        } else if accounted != self.peers {
+            // Lost, cancelled and inherited peers need not be distinguishable.
+            "peer_unaccounted"
+        } else if self.rejected != 0 {
+            "peer_rejected"
+        } else if self.unvoiced != 0 {
+            "peer_unvoiced"
+        } else if self.tied {
+            "voice_tie"
+        } else {
+            "narrow_lead"
+        };
+        // A retrigger can raise the number of competing claims beyond
+        // three. Four is an overflow bucket, not a fourth peer location.
+        macro_rules! report {
+            ($level:expr) => {
+                tracing::event!(
+                    $level,
+                    cause,
+                    peers = self.peers.min(4),
+                    voiced_peers = self.voiced.min(4),
+                    unvoiced_peers = self.unvoiced.min(4),
+                    rejected_peers = self.rejected.min(4),
+                    unaccounted_peers = self.peers.saturating_sub(accounted).min(4),
+                    "wake source evidence"
+                )
+            };
+        }
+        if source.ambiguous {
+            report!(tracing::Level::INFO);
+        } else {
+            report!(tracing::Level::DEBUG);
+        }
+    }
+}
+
 impl Claim {
     /// Selecting one recording does not imply knowing which room to control.
     /// Compare every competing microphone, including those that yielded
     /// earlier. A dropout, unvoiced peak or missing evidence cannot make
     /// a close call appear unambiguous.
-    fn source<'a>(&self, active: impl Iterator<Item = &'a Self>) -> SourceEvidence {
+    fn source<'a>(&self, active: impl Iterator<Item = &'a Self>) -> (SourceEvidence, SourceTrace) {
         let mut voices = usize::from(self.voiced_yields);
+        let mut unvoiced = usize::from(self.unvoiced_yields);
         let mut strongest = self
             .yielded_voices
             .strongest_except(&self.room_id)
@@ -94,13 +155,23 @@ impl Claim {
             if other.sustained_voice > 0. {
                 voices += 1;
                 strongest = strongest.max(other.sustained_voice);
+            } else {
+                unvoiced += 1;
             }
         }
         let alone = self.peers == 0;
         let ambiguous = !alone
             && (voices != usize::from(self.peers)
                 || !Group::clear_lead(self.sustained_voice, strongest));
-        SourceEvidence { alone, ambiguous }
+        let trace = SourceTrace {
+            peers: usize::from(self.peers),
+            voiced: voices,
+            unvoiced,
+            rejected: usize::from(self.observed_rejections),
+            winner_voiced: self.sustained_voice > 0.,
+            tied: self.sustained_voice == strongest,
+        };
+        (SourceEvidence { alone, ambiguous }, trace)
     }
 
     /// Peak energy is a fallback for missing speech evidence. It must not
@@ -400,6 +471,8 @@ impl WakeArbiter {
         state.claims.push(Claim {
             peers,
             voiced_yields: 0,
+            unvoiced_yields: 0,
+            observed_rejections: 0,
             yielded_voices,
             rejected_peaks,
             id,
@@ -462,6 +535,7 @@ impl WakeArbiter {
                     && candidate.room_id != withdrawn.room_id
                     && close_starts(candidate, &withdrawn)
                 {
+                    candidate.observed_rejections = candidate.observed_rejections.saturating_add(1);
                     candidate.note_blocker(&withdrawn);
                 }
             }
@@ -564,12 +638,14 @@ impl WakeArbiter {
         {
             (room.clone(), None, true)
         } else {
-            let source = current.source(contenders);
+            let (source, trace) = current.source(contenders);
             state.reserve = None;
             state.group = None;
             state.claims[index].won = true;
             // A weaker or withdrawn microphone still counts as a peer.
             // Decide with the same lock as the winner, before pruning claims.
+            drop(state);
+            trace.emit(source);
             return (ArbitrationOutcome::Won, None, source);
         };
         // The two-room rule is unchanged. A larger group can reserve just
@@ -599,10 +675,13 @@ impl WakeArbiter {
                 peer.voiced_yields = peer.voiced_yields.saturating_add(1);
                 peer.yielded_voices
                     .record(&current.room_id, current.sustained_voice);
-            } else if current.peers > 1 && peer.peers > 1 {
-                // Keep the same peak veto when the unmeasured endpoint
-                // completed first. This is never proof of NoSpeech.
-                peer.note_blocker(&current);
+            } else {
+                peer.unvoiced_yields = peer.unvoiced_yields.saturating_add(1);
+                if current.peers > 1 && peer.peers > 1 {
+                    // Keep the same peak veto when the unmeasured endpoint
+                    // completed first. This is never proof of NoSpeech.
+                    peer.note_blocker(&current);
+                }
             }
         }
         let pending = can_wait.then(|| {
@@ -726,7 +805,10 @@ impl PendingWake {
         winner.won = true;
         state.reserve = None;
         state.group = None;
+        let peers = winner.peers.min(4);
         state.claims.push(winner);
+        drop(state);
+        tracing::debug!(cause = "restricted_recovery", peers, "wake source evidence");
         Some(ArbitrationOutcome::Won)
     }
 }
