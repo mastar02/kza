@@ -284,3 +284,25 @@ async fn replacement_publishes_only_the_primary_and_never_relabels_capture_closu
         }));
     }
 }
+
+#[test]
+fn secondary_queue_distinguishes_full_from_closed_and_keeps_the_first_clip() {
+    for closed in [false, true] {
+        let log = Log::default();
+        let _guard = log.listen();
+        let (tx, mut rx) = mpsc::channel(1);
+        let first = recording();
+        let id = first.id;
+        assert!(enqueue_secondary(&tx, first, ROOM));
+        if closed {
+            rx.close();
+        }
+        assert!(!enqueue_secondary(&tx, recording(), ROOM));
+        assert_eq!(rx.try_recv().unwrap().id, id);
+        assert!(rx.try_recv().is_err());
+        let cause = if closed { "queue_closed" } else { "queue_full" };
+        log.check(
+            json!({"room_id": ROOM, "message": "additional wake enqueue failed", "cause": cause}),
+        );
+    }
+}

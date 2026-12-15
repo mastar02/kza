@@ -376,9 +376,54 @@ pub struct SharedShadow<S> {
     additional_only: bool,
 }
 
+// Only closed causes may cross the worker boundary. An adapter error or
+// a failed JoinHandle can carry data unsuitable for the service journal.
+#[derive(Clone, Copy)]
+enum ShadowFailure {
+    Disabled,
+    Empty,
+    Model,
+    MissingProof,
+    PermitClosed,
+    PermitTimeout,
+    WorkerTimeout,
+    WorkerJoin,
+    ModelLock,
+}
+
+impl ShadowFailure {
+    fn cause(self) -> &'static str {
+        match self {
+            Self::Disabled => "verifier_disabled",
+            Self::Empty => "empty_text",
+            Self::Model => "model_error",
+            Self::MissingProof => "missing_quiet_proof",
+            Self::PermitClosed => "permit_closed",
+            Self::PermitTimeout => "permit_timeout",
+            Self::WorkerTimeout => "worker_timeout",
+            Self::WorkerJoin => "worker_join_error",
+            Self::ModelLock => "model_lock_error",
+        }
+    }
+
+    fn log_rejection(self, room_id: &str) {
+        // Keep the original broad classification for existing log readers.
+        let reason = match self {
+            Self::Disabled | Self::Empty | Self::Model | Self::MissingProof => "no_verified_text",
+            _ => "unavailable_or_timeout",
+        };
+        tracing::warn!(
+            room_id,
+            reason,
+            cause = self.cause(),
+            "additional wake verification failed"
+        );
+    }
+}
+
 struct ShadowResult {
     recording: Recording,
-    text: Result<String, AudioError>,
+    text: Result<String, ShadowFailure>,
     latency_ms: u32,
 }
 
@@ -399,11 +444,15 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
         mut gate: CaptureGate,
         epoch: u64,
         recording: Recording,
-    ) -> Result<Option<ShadowResult>, AudioError> {
+        submitted: &mut bool,
+    ) -> Result<Option<ShadowResult>, ShadowFailure> {
         let verify = recording.kind == UtteranceKind::MultiRateWake;
         if !self.enabled || (self.additional_only && !verify) {
             if gate.epoch() != Some(epoch) {
                 return Ok(None);
+            }
+            if verify {
+                return Err(ShadowFailure::Disabled);
             }
             return Ok(Some(ShadowResult {
                 recording,
@@ -415,14 +464,15 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
             biased;
             _ = gate.closed(epoch) => return Ok(None),
             permit = Arc::clone(&self.permit).acquire_owned() =>
-                permit.map_err(|error| unavailable("acquire Parakeet permit", error))?,
+                permit.map_err(|_| ShadowFailure::PermitClosed)?,
         };
+        // The worker budget includes dispatch, lock acquisition and inference.
+        // Once spawned it keeps the permit even if the waiter is cancelled.
+        *submitted = true;
         let model = Arc::clone(&self.model);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut model = model
-                .lock()
-                .map_err(|error| unavailable("lock Parakeet model", error))?;
+            let mut model = model.lock().map_err(|_| ShadowFailure::ModelLock)?;
             if gate.epoch() != Some(epoch) {
                 return Ok(None);
             }
@@ -440,12 +490,49 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
             let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u32::MAX);
             Ok(Some(ShadowResult {
                 recording,
-                text,
+                text: text.map_err(|_| ShadowFailure::Model),
                 latency_ms,
             }))
         })
         .await
-        .map_err(|error| unavailable("join Parakeet worker", error))?
+        .map_err(|_| ShadowFailure::WorkerJoin)?
+    }
+
+    async fn resolve(
+        &self,
+        gate: CaptureGate,
+        epoch: u64,
+        recording: Recording,
+    ) -> Result<Option<ShadowResult>, ShadowFailure> {
+        let verify = recording.kind == UtteranceKind::MultiRateWake;
+        let mut submitted = false;
+        let job = self.transcribe(gate, epoch, recording, &mut submitted);
+        if !verify {
+            return job.await;
+        }
+        // A single budget covers both phases. Waiting for the quiet proof
+        // remains outside the timeout and inside the priority select.
+        let outcome = tokio::time::timeout(Duration::from_millis(1800), job).await;
+        let Some(result) = outcome.map_err(|_| {
+            if submitted {
+                ShadowFailure::WorkerTimeout
+            } else {
+                ShadowFailure::PermitTimeout
+            }
+        })??
+        else {
+            return Ok(None);
+        };
+        if result.text.as_ref().map_err(|e| *e)?.trim().is_empty() {
+            return Err(ShadowFailure::Empty);
+        }
+        let proof = result
+            .recording
+            .quiet_proof
+            .as_ref()
+            .ok_or(ShadowFailure::MissingProof)?;
+        tokio::time::sleep_until(proof.through().into()).await;
+        Ok(Some(result))
     }
 }
 
@@ -2167,7 +2254,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }) {
             service.record_wake(&room.room_id, WakeEvent::Detected);
             service.record_wake(&room.room_id, WakeEvent::Selected);
-            if utterances.try_send(recording).is_err() {
+            if !enqueue_secondary(&utterances, recording, &room.room_id) {
                 service.drop_command(&room.room_id);
             }
         }
@@ -2494,10 +2581,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     debug_assert_eq!(last.index, ambient_clock.frame);
                     tails.begin(recording.id);
                     service.record_wake(&room.room_id, WakeEvent::Selected);
-                    if utterances.try_send(recording).is_err() {
-                        service.drop_command(&room.room_id);
-                    } else {
+                    if enqueue_secondary(&utterances, recording, &room.room_id) {
                         secondary.submitted_through = Some(last.index);
+                    } else {
+                        service.drop_command(&room.room_id);
                     }
                 } else {
                     recording.log_endpoint(&room.room_id, decision, 0, false);
@@ -2704,6 +2791,20 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     }
 }
 
+fn enqueue_secondary(
+    pending: &mpsc::Sender<Recording>,
+    recording: Recording,
+    room_id: &str,
+) -> bool {
+    let cause = match pending.try_send(recording) {
+        Ok(()) => return true,
+        Err(mpsc::error::TrySendError::Full(_)) => "queue_full",
+        Err(mpsc::error::TrySendError::Closed(_)) => "queue_closed",
+    };
+    tracing::warn!(room_id, cause, "additional wake enqueue failed");
+    false
+}
+
 async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + 'static>(
     service: &AudioService<A, P>,
     shadow: &SharedShadow<S>,
@@ -2724,41 +2825,21 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 next = pending.recv() => match next {Some(r)=>r,None=>return},
             }
         };
-        let utterance_id = recording.id;
         let verify = recording.kind == UtteranceKind::MultiRateWake;
-        let verify_gate = gate.clone();
-        let inference = async {
-            let job = shadow.transcribe(verify_gate, epoch, recording);
-            if !verify {
-                return job.await;
-            }
-            // A cancelled blocking inference retains its semaphore permit.
-            // The ordinary path doesn't acquire this verifier's permit.
-            let Some(result) = tokio::time::timeout(Duration::from_millis(1800), job)
-                .await
-                .map_err(|_| AudioError::Unavailable)??
-            else {
-                return Ok(None);
-            };
-            if !result.text.as_ref().is_ok_and(|s| !s.trim().is_empty()) {
-                return Err(AudioError::Rejected);
-            }
-            let proof = result
-                .recording
-                .quiet_proof
-                .as_ref()
-                .ok_or(AudioError::Rejected)?;
-            tokio::time::sleep_until(proof.through().into()).await;
-            Ok(Some(result))
-        };
+        let inference = shadow.resolve(gate.clone(), epoch, recording);
         let result = if verify {
             tokio::select! {
                 biased;
-                _ = gate.closed(epoch) => return,
+                _ = gate.closed(epoch) => {
+                    tracing::info!(room_id, cause = "capture_closed", "additional wake verification cancelled");
+                    return;
+                }
                 next = pending.recv() => {
                     service.drop_command(room_id);
-                    let Some(next)=next else {return};
-                    priority=Some(next);
+                    let cause = if next.is_some() { "next_turn" } else { "queue_closed" };
+                    tracing::info!(room_id, cause, "additional wake verification cancelled");
+                    let Some(next) = next else {return};
+                    priority = Some(next);
                     continue;
                 }
                 result = inference => result,
@@ -2772,19 +2853,27 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             latency_ms,
         } = match result {
             Ok(Some(result)) => result,
-            Ok(None) => return,
+            Ok(None) => {
+                if verify {
+                    tracing::info!(
+                        room_id,
+                        cause = "capture_closed",
+                        "additional wake verification cancelled"
+                    );
+                }
+                return;
+            }
             Err(error) if verify => {
                 service.drop_command(room_id);
-                let reason = if matches!(error, AudioError::Rejected) {
-                    "no_verified_text"
-                } else {
-                    "unavailable_or_timeout"
-                };
-                tracing::warn!(room_id,%utterance_id,reason,"additional wake verification failed");
+                error.log_rejection(room_id);
                 continue;
             }
             Err(error) => {
-                tracing::warn!(room_id, %utterance_id, error = %error.cause(), "Parakeet worker unavailable");
+                tracing::warn!(
+                    room_id,
+                    cause = error.cause(),
+                    "Parakeet worker unavailable"
+                );
                 continue;
             }
         };
@@ -2798,8 +2887,10 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             Ok(text) => text,
             Err(error) => {
                 tracing::warn!(
-                    room_id, %utterance_id, parakeet_ms = latency_ms,
-                    error = %error.cause(), "Parakeet inference failed"
+                    room_id,
+                    parakeet_ms = latency_ms,
+                    cause = error.cause(),
+                    "Parakeet inference failed"
                 );
                 String::new()
             }
@@ -2816,13 +2907,27 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             }
             let Some(proof) = recording.quiet_proof.take() else {
                 service.drop_command(room_id);
+                ShadowFailure::MissingProof.log_rejection(room_id);
                 continue;
             };
             // A primary in ANY room wins through the entire 1.5 s overlap
             // and verification, even if it has already released its claim.
-            if !proof.current() || !matches!(service.playback_frame(&zone_id(room_id)), Ok(None)) {
+            let veto = if !proof.current() {
+                Some("quiet_proof_invalid")
+            } else {
+                match service.playback_frame(&zone_id(room_id)) {
+                    Ok(None) => None,
+                    Ok(Some(_)) => Some("playback_active"),
+                    Err(_) => Some("playback_state_error"),
+                }
+            };
+            if let Some(cause) = veto {
                 service.drop_command(room_id);
-                tracing::info!(room_id,%utterance_id,"verified clip superseded before publication");
+                tracing::info!(
+                    room_id,
+                    cause,
+                    "verified clip superseded before publication"
+                );
                 continue;
             }
             recording.uncontested_wake = true;
@@ -2847,7 +2952,7 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 }
                 Ok(false) => (),
                 Err(error) => {
-                    tracing::warn!(room_id, %utterance_id, %error, "utterance publication failed")
+                    tracing::warn!(room_id, code = ?error.code(), "utterance publication failed")
                 }
             }
         }
