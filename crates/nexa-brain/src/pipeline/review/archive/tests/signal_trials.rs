@@ -22,7 +22,7 @@ fn paired(id: u64, kind: K) -> AudioUtterance {
     u
 }
 
-fn insert(a: &mut Archive, u: &AudioUtterance) {
+pub(super) fn insert(a: &mut Archive, u: &AudioUtterance) {
     assert!(a.insert(
         0,
         1_000,
@@ -40,7 +40,7 @@ fn insert(a: &mut Archive, u: &AudioUtterance) {
     a.finish_comparison(id, Err(Failure::Operation));
 }
 
-fn take(a: &mut Archive) -> (u64, SignalTicket, TranscribeRequest) {
+pub(super) fn take(a: &mut Archive) -> (u64, SignalTicket, TranscribeRequest) {
     let expiry = a.rows.front().unwrap().deadline;
     let Work { id, purpose, input } = a.next_work("es", 14_000, expiry).unwrap();
     let Purpose::Signal(t) = purpose else {
@@ -50,14 +50,14 @@ fn take(a: &mut Archive) -> (u64, SignalTicket, TranscribeRequest) {
     (id, t, input)
 }
 
-fn result(text: &str) -> TranscribeResponse {
+pub(super) fn result(text: &str) -> TranscribeResponse {
     TranscribeResponse {
         model_id: "whisper-v3-turbo".into(),
         ..response(text)
     }
 }
 
-fn page(a: &mut Archive) -> Value {
+pub(super) fn page(a: &mut Archive) -> Value {
     let mut p = a.page(0, "living", 0, 14_000).unwrap();
     Archive::preview(&mut p, "living").unwrap();
     p

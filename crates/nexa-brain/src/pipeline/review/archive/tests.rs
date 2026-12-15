@@ -1,4 +1,5 @@
 mod channel_cards;
+mod other_channel;
 mod signal_trials;
 
 use super::*;

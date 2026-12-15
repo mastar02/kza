@@ -63,6 +63,19 @@ impl Attachment {
     }
 }
 
+#[test]
+fn other_channel_monotonic_delivery_deadline_expires_even_with_a_frozen_clock() {
+    let mut series = Series {
+        other: Attachment::Waiting {
+            sent: 100,
+            deadline: Instant::now(),
+        },
+        views: std::array::from_fn(|_| None),
+    };
+    assert!(series.consume_request(100).is_none());
+    assert!(matches!(series.other, Attachment::Disabled));
+}
+
 pub(super) struct Series {
     views: [Option<View>; 4],
     other: Attachment,
