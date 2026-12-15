@@ -66,6 +66,16 @@ fn color_request(turn: &RoutedTurn, source: Option<&str>) -> Option<HomeCommand>
         return None;
     }
     let (verb, rest) = folded.split_once(' ')?;
+    let noun_first = [
+        "la luz ",
+        "las luces ",
+        "luz ",
+        "luces ",
+        "la lampara ",
+        "las lamparas ",
+    ]
+    .iter()
+    .any(|noun| rest.starts_with(noun));
     if !matches!(
         verb,
         "pone"
@@ -77,16 +87,7 @@ fn color_request(turn: &RoutedTurn, source: Option<&str>) -> Option<HomeCommand>
             | "enciende"
             | "cambia"
             | "cambiame"
-    ) || ![
-        "la luz ",
-        "las luces ",
-        "luz ",
-        "luces ",
-        "la lampara ",
-        "las lamparas ",
-    ]
-    .iter()
-    .any(|noun| rest.starts_with(noun))
+    ) || !(noun_first || grammar::has_preposed_light_color(&folded))
     {
         return None;
     }
