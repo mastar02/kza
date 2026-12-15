@@ -1034,7 +1034,12 @@ impl SecondaryWake {
     /// The full 24-frame history must still prove an independent onset.
     /// A previous verifier's trailing quiet may establish that gap, but
     /// no submitted speech counts again and no earlier PCM is copied.
-    fn fresh_prefix_start(&self, history: &VecDeque<PrerollFrame>) -> Option<usize> {
+    fn fresh_prefix_start(&self, history: &VecDeque<PrerollFrame>, floor: f32) -> Option<usize> {
+        // Validate the entire history before consulting optional stamps.
+        // A missing one must never look like the first unspent frame.
+        if !independent_onset(history, floor) {
+            return None;
+        }
         let Some(end) = self.submitted_through else {
             return Some(0);
         };
@@ -1728,6 +1733,7 @@ async fn reset_room_models(
 /// A provisional wake keeps its original PCM available to a priority
 /// detector. Only a successful delivery spends that history. The frame
 /// index belongs to this session; it does not depend on review timestamps.
+/// finish_frame increments before assigning an index, leaving zero unused.
 #[derive(Default)]
 struct SecondaryDelivery(AtomicU64);
 
@@ -2045,8 +2051,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 *wake_threshold,
                 &preroll,
             )
-            .filter(|_| independent_onset(&preroll, noise.floor()))
             .and_then(|score| {
+                let start = secondary.fresh_prefix_start(&preroll, noise.floor())?;
                 // Include the trigger and any ALSA or queue backlog, even
                 // when inference consumed the last frames in a burst.
                 let nominal = frame_duration((preroll.len() + 1) * FRAME_SAMPLES);
@@ -2057,7 +2063,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 let buffered = Duration::from_millis(observed.unix_ms.checked_sub(earliest)?);
                 arbiter
                     .quiet_proof(now, nominal.max(buffered))
-                    .map(|proof| (score, proof))
+                    .map(|proof| (score, proof, start))
             });
         let candidate = current.is_none() && !echo && score >= *wake_threshold;
         let wake = if !candidate {
@@ -2301,12 +2307,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else {
                 recording.endpoint = Some(endpoint.telemetry());
                 capture_busy.store(false, Ordering::Release);
-                if decision.dispatches() && recording.sample_span.is_some() {
+                if decision.dispatches()
+                    && let Some((_, last)) = recording.sample_span
+                {
+                    debug_assert_eq!(last.index, ambient_clock.frame);
                     service.record_wake(&room.room_id, WakeEvent::Selected);
                     if utterances.try_send(recording).is_err() {
                         service.drop_command(&room.room_id);
                     } else {
-                        secondary.submitted_through = Some(ambient_clock.frame);
+                        secondary.submitted_through = Some(last.index);
                     }
                 } else {
                     recording.log_endpoint(&room.room_id, decision, 0, false);
@@ -2320,8 +2329,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     );
                 }
             }
-        } else if let Some((score, proof)) = alternate
-            && let Some(start) = secondary.fresh_prefix_start(&preroll)
+        } else if let Some((score, proof, start)) = alternate
             && guard.permits_secondary(now, score)
         {
             let mut rec = Recording::new(UtteranceKind::MultiRateWake, score);
@@ -2994,6 +3002,7 @@ mod onset_tests {
                     now.unix_ms += 1000;
                 }
                 let stamp = clock.finish_frame(&consumer, now);
+                assert_eq!(clock.frame, index);
                 recording.append_stamped(
                     &frame,
                     stamp.map(|bound| FrameOrigin {
@@ -3482,14 +3491,67 @@ mod onset_tests {
     }
 
     #[test]
+    fn missing_stamps_cannot_let_spent_pcm_enter_a_secondary() {
+        let mut history = onset_fixture(AmbientStamp::now(), 6);
+        let secondary = SecondaryWake {
+            submitted_through: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(secondary.fresh_prefix_start(&history, 0.002), Some(6));
+        for i in 0..history.len() {
+            let saved = history[i].2.take();
+            assert_eq!(
+                secondary.fresh_prefix_start(&history, 0.002),
+                None,
+                "missing {i}"
+            );
+            history[i].2 = saved;
+        }
+        for (_, _, stamp) in history.range_mut(..6) {
+            *stamp = None;
+        }
+        assert_eq!(secondary.fresh_prefix_start(&history, 0.002), None);
+    }
+
+    #[test]
+    fn delivery_cut_keeps_every_new_frame_even_without_review_stamps() {
+        let delivered = SecondaryDelivery::default();
+        // Frame 100 is under inference. The history ends at 99, so an
+        // acknowledgement through 99 removes all of it and through 98
+        // leaves exactly the first frame of the new utterance.
+        for newer in 0..=WAKE_LOOKBACK_FRAMES + 1 {
+            let mut history = onset_fixture(AmbientStamp::now(), 0);
+            let mut guard = PrefixGuard::default();
+            for (i, (pcm, _, stamp)) in history.iter_mut().enumerate() {
+                pcm.fill((i + 1) as f32 / 32.);
+                *stamp = None;
+                guard.push(true, pcm[0]);
+            }
+            let markers: Vec<_> = history.iter().map(|(pcm, _, _)| pcm[0]).collect();
+            delivered.0.store(99 - newer as u64, Ordering::Release);
+            delivered.consume_before(100, &mut history, &mut guard);
+            let start = markers.len().saturating_sub(newer);
+            assert_eq!(history.len(), markers.len() - start);
+            assert!(
+                history
+                    .iter()
+                    .map(|(pcm, _, _)| pcm[0])
+                    .eq(markers[start..].iter().copied())
+            );
+            // A consumed acknowledgement cannot affect a later primary.
+            assert_eq!(delivered.0.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
     fn a_previous_verifier_can_supply_quiet_context_but_no_speech_or_priority() {
         let mut history = onset_fixture(AmbientStamp::now(), 6);
         let mut secondary = SecondaryWake::default();
-        assert_eq!(secondary.fresh_prefix_start(&history), Some(0));
+        assert_eq!(secondary.fresh_prefix_start(&history, 0.002), Some(0));
         secondary.submitted_through = Some(5);
-        assert_eq!(secondary.fresh_prefix_start(&history), Some(6));
+        assert_eq!(secondary.fresh_prefix_start(&history, 0.002), Some(6));
         secondary.submitted_through = Some(6);
-        assert_eq!(secondary.fresh_prefix_start(&history), None);
+        assert_eq!(secondary.fresh_prefix_start(&history, 0.002), None);
         secondary.submitted_through = Some(23);
         assert_eq!(secondary.update(true, Some(0.9), 0.4, &history), None);
         assert!(secondary.pending.is_none());
