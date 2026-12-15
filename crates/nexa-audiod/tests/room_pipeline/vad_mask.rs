@@ -518,3 +518,155 @@ async fn a_renewed_peak_cannot_win_a_tie_or_promote_an_overlapping_room_to_solo(
         }
     }
 }
+
+// Start a simulated local response after one or two jointly voiced blocks,
+// then interrupt it with voice. The test speaker is a paced sink over UDS.
+async fn interrupt_during_confirmation(
+    service: &Arc<AudioService<Ma1260, Simulation>>,
+    tx: &mpsc::Sender<Result<f32, AudioError>>,
+) {
+    use nexa_proto::v1::PlayAudioChunk;
+
+    let (mut client, server, _socket) = playback::connect(service.clone()).await;
+    let response = tokio::spawn(async move {
+        client
+            .play_audio_stream(tokio_stream::iter([PlayAudioChunk {
+                playback_id: "boundary".into(),
+                zone_id: "zone_living".into(),
+                sample_rate: 24_000,
+                // Digital quiet avoids conflating the speaker's busy flag
+                // with an echo veto on the synthetic microphone markers.
+                pcm_f32le: vec![0; 3 * 24_000 * 4],
+                barge_in_token: "boundary-token".into(),
+                is_final: true,
+                priority: 1,
+            }]))
+            .await
+            .unwrap()
+            .into_inner()
+    });
+    while !service
+        .get_zones(Request::new(Empty {}))
+        .await
+        .unwrap()
+        .into_inner()
+        .zones[0]
+        .speaking
+    {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    frames(tx, 2, 0.041).await;
+    let receipt = response.await.unwrap();
+    assert!(receipt.interrupted_by_barge_in && !receipt.completed);
+    server.abort();
+}
+
+async fn successive_captures(gap: usize, play_after: Option<usize>) {
+    use nexa_proto::v1::ZoneState;
+
+    let (capture, _) = services();
+    let service = Arc::new(
+        AudioService::new(
+            capture,
+            Ma1260::new(Ma1260Connection::Simulation),
+            Simulation,
+            [ZoneState {
+                zone_id: "zone_living".into(),
+                room_id: "living".into(),
+                ma1260_zone: 1,
+                ..Default::default()
+            }],
+        )
+        .unwrap(),
+    );
+    let mut stream = service
+        .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    let (stop, shutdown) = watch::channel(false);
+    let (tx, rx) = mpsc::channel(64);
+    let worker = tokio::spawn(
+        RoomPipeline::new(
+            &room("living"),
+            FrameSource(rx),
+            Detector,
+            MarginalWake,
+            0.4,
+        )
+        .run(
+            service.clone(),
+            Arc::new(SharedShadow::new(SilentShadowStub)),
+            shutdown,
+        ),
+    );
+    frames(&tx, FIRST, 0.).await;
+    frames(&tx, 1, 0.001).await; // score 0.42, VAD 0
+    frames(&tx, gap - 1, 0.).await;
+    frames(&tx, 1, 0.75).await; // score 0.90, VAD 1
+    if let Some(n) = play_after {
+        frames(&tx, n - 1, 0.028).await;
+        // Current-thread runtime: playback is observed synchronously with
+        // the frame counter, before the inference worker is awaited.
+        wait_for_frames(&service, (FIRST + gap + n) as u64).await;
+        interrupt_during_confirmation(&service, &tx).await;
+        frames(&tx, 1, 0.65).await; // fresh wake after interruption
+    }
+    frames(&tx, 6, 0.055).await;
+    frames(&tx, 11, 0.).await;
+    let first = stream.next().await.unwrap().unwrap();
+    let pcm = markers(&first);
+    assert_eq!(first.kind(), UtteranceKind::Command);
+    assert!(first.follow_up_of.is_empty());
+    if play_after.is_some() {
+        assert_eq!(first.wake_score, 0.9);
+        assert!(pcm.contains(&0.65));
+        assert!(!pcm.iter().any(|x| [0.001, 0.75, 0.028].contains(x)));
+    } else {
+        assert_eq!(first.wake_score, 0.42);
+        assert_eq!(pcm[15], 0.001);
+        assert_eq!(pcm[15 + gap], 0.75);
+    }
+
+    // A long contiguous lead-in to a new name is clipped. The next
+    // activation must still carry that veto, without reusing the old PCM.
+    frames(&tx, FIRST, 0.031).await;
+    frames(&tx, 1, 0.88).await;
+    frames(&tx, 5, 0.026).await;
+    frames(&tx, 12, 0.).await;
+    let next = stream.next().await.unwrap().unwrap();
+    assert_eq!(next.kind(), UtteranceKind::Command);
+    assert_ne!(next.utterance_id, first.utterance_id);
+    assert!(next.leading_speech_cut);
+    let pcm = markers(&next);
+    assert_eq!(&pcm[..15], &[0.031; 15]);
+    assert_eq!(pcm[15], 0.88);
+    assert!(!pcm.iter().any(|x| [0.001, 0.75, 0.65, 0.055].contains(x)));
+
+    let snapshot = service
+        .get_microphones(Request::new(Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    let counts = snapshot.microphones[0].wake.as_ref().unwrap();
+    assert_eq!(counts.detected, 2 + u64::from(play_after.is_some()));
+    assert_eq!(counts.no_speech, u64::from(play_after.is_some()));
+    assert_eq!(
+        (counts.selected, counts.published, counts.dropped),
+        (2, 2, 0)
+    );
+    stop.send_replace(true);
+    worker.await.unwrap().unwrap();
+    assert!(stream.next().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn an_interruption_aborts_the_pending_onset_once_and_preserves_the_next_prefix_veto() {
+    for gap in [31, 32] {
+        for play_after in [None, Some(1), Some(2)] {
+            tokio::time::timeout(Duration::from_secs(6), successive_captures(gap, play_after))
+                .await
+                .unwrap();
+        }
+    }
+}
