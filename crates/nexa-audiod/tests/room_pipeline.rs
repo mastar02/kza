@@ -22,6 +22,8 @@ use tonic::Request;
 
 #[path = "room_pipeline/recovery.rs"]
 mod recovery;
+#[path = "room_pipeline/selection.rs"]
+mod selection;
 
 #[derive(Debug)]
 struct Script {
@@ -189,6 +191,10 @@ async fn frames(sender: &mpsc::Sender<Result<f32, AudioError>>, count: usize, le
 }
 
 async fn wait_for_frames(service: &AudioService<Ma1260, Simulation>, count: u64) {
+    wait_for_input(service, None, count).await;
+}
+
+async fn wait_for_input(service: &AudioService<Ma1260, Simulation>, id: Option<&str>, count: u64) {
     loop {
         let snapshot = service
             .get_microphones(Request::new(Empty {}))
@@ -198,7 +204,7 @@ async fn wait_for_frames(service: &AudioService<Ma1260, Simulation>, count: u64)
         if snapshot
             .microphones
             .iter()
-            .any(|room| room.frames_captured >= count)
+            .any(|room| id.is_none_or(|id| room.room_id == id) && room.frames_captured >= count)
         {
             return;
         }
@@ -2562,26 +2568,8 @@ async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_w
             };
             let (peer, hall) = start("hall");
             let (mine, living) = start("living");
-            let wait_room = |id: &'static str, count: u64| {
-                let service = service.clone();
-                async move {
-                    loop {
-                        let snap = service
-                            .get_microphones(Request::new(Empty {}))
-                            .await
-                            .unwrap()
-                            .into_inner();
-                        if snap
-                            .microphones
-                            .iter()
-                            .any(|r| r.room_id == id && r.frames_captured >= count)
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                }
-            };
+            let wait_room =
+                |id: &'static str, count: u64| wait_for_input(&service, Some(id), count);
             frames(&peer, 1, 0.95).await;
             frames(&peer, 1, 0.0).await;
             wait_room("hall", 2).await;

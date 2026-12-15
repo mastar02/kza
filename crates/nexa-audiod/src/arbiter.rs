@@ -2,9 +2,9 @@
 //!
 //! Every microphone remains bound 1:1 to its configured room. When multiple rooms
 //! detect the same spoken wake word, each room starts capturing immediately with
-//! zero added latency and tracks its running peak voice RMS. When an endpoint
-//! completes, the loudest overlapping room has priority. Its explicit rejection
-//! can release one complete capture for restricted, room-qualified admission.
+//! zero added latency. Compare sustained speech above each room's noise floor
+//! when all contenders have it. Keep peak RMS for incomplete evidence and
+//! restricted recovery after an explicit endpoint rejection.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +22,8 @@ struct Claim {
     started_at: Instant,
     completed_at: Option<Instant>,
     peak_rms: f32,
+    last_voice: [f32; 2],
+    sustained_voice: f32,
     wake_score: f32,
     won: bool,
     peers: u8,
@@ -158,6 +160,8 @@ impl WakeArbiter {
             started_at: now,
             completed_at: None,
             peak_rms: sanitize(initial_rms),
+            last_voice: [0.; 2],
+            sustained_voice: 0.,
             wake_score: sanitize(wake_score),
             won: false,
         });
@@ -168,7 +172,7 @@ impl WakeArbiter {
         }
     }
 
-    fn update_peak(&self, id: u64, rms: f32) {
+    fn update_peak(&self, id: u64, rms: f32, voice: f32) {
         let rms = sanitize(rms);
         let mut state = self
             .state
@@ -176,6 +180,11 @@ impl WakeArbiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(claim) = state.claims.iter_mut().find(|claim| claim.id == id) {
             claim.peak_rms = claim.peak_rms.max(rms);
+            // A knock can span two adjacent 80 ms frames. Require 240 ms
+            // of speech and count only the level held across all three.
+            let [a, b] = claim.last_voice;
+            claim.sustained_voice = claim.sustained_voice.max(a.min(b).min(voice));
+            claim.last_voice = [b, voice];
         }
     }
 
@@ -237,16 +246,28 @@ impl WakeArbiter {
         state.claims[index].completed_at = Some(now);
         let current = state.claims[index].clone();
 
-        let better = state
+        let mut contenders = state
             .claims
             .iter()
             .filter(|other| other.id != current.id && other.room_id != current.room_id)
-            .filter(|other| overlaps(&current, other))
+            .filter(|other| overlaps(&current, other));
+        // One scale for the entire election. A peer with no evidence yet
+        // must still be able to hold a weaker capture for restricted rescue.
+        let sustained = current.sustained_voice > 0.
+            && contenders.clone().all(|other| other.sustained_voice > 0.);
+        let level = |claim: &Claim| {
+            if sustained {
+                claim.sustained_voice
+            } else {
+                claim.peak_rms
+            }
+        };
+        let better = contenders
             .find(|other| {
                 if other.won {
                     return true;
                 }
-                match other.peak_rms.total_cmp(&current.peak_rms) {
+                match level(other).total_cmp(&level(&current)) {
                     std::cmp::Ordering::Greater => true,
                     std::cmp::Ordering::Less => false,
                     std::cmp::Ordering::Equal => {
@@ -309,7 +330,18 @@ impl WakeArbiter {
 impl WakeClaim {
     /// Track running voice energy while this room's endpoint is still listening.
     pub fn observe_rms(&self, rms: f32) {
-        self.arbiter.update_peak(self.id, rms);
+        self.arbiter.update_peak(self.id, rms, 0.);
+    }
+
+    /// Use the same VAD and noise threshold as the room endpoint. Never
+    /// scale the microphone samples or the wake score sent to the caller.
+    pub(crate) fn observe_frame(&self, rms: f32, vad: f32, threshold: f32) {
+        let voice = if (0.5..=1.).contains(&vad) && threshold > 0. && rms >= threshold {
+            sanitize(rms / threshold)
+        } else {
+            0.
+        };
+        self.arbiter.update_peak(self.id, rms, voice);
     }
 
     /// Resolve whether this room won the multi-room wake arbitration.
@@ -804,39 +836,85 @@ mod tests {
     }
 
     #[test]
-    fn all_orders_of_four_completed_rooms_publish_only_one() {
+    fn four_room_voice_ranking_ignores_gain_and_a_two_frame_impact() {
         let rooms = ["escritorio", "hall", "living", "cocina"];
+        // Different envelopes from the two-room integration fixture. Try
+        // each source, including the quietest microphone, in all orders.
+        for source in 0..4 {
+            for order in completion_orders() {
+                let t = Instant::now();
+                let arb = WakeArbiter::default();
+                let claims: [_; 4] = std::array::from_fn(|i| {
+                    let level = [0.003, 0.009, 0.0018, 0.005][i];
+                    let voice = if i == source { 11. } else { 4. };
+                    let claim = arb.begin(rooms[i], t, 0.55 + i as f32 * 0.1, level * voice);
+                    for (idx, envelope) in [0.43, 0.67, 0.97, 0.88, 0.72, 0.31, 0.52]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let rms = if i != source && (2..4).contains(&idx) {
+                            0.33
+                        } else {
+                            envelope * voice * level
+                        };
+                        claim.observe_frame(rms, 0.9, level);
+                    }
+                    Some(claim)
+                });
+                assert_only_winner(claims, order, source, t);
+            }
+        }
+    }
+
+    fn assert_only_winner(
+        mut claims: [Option<WakeClaim>; 4],
+        order: [usize; 4],
+        source: usize,
+        t: Instant,
+    ) {
+        for (n, i) in order.into_iter().enumerate() {
+            let Some(claim) = claims[i].take() else {
+                panic!("invalid order")
+            };
+            let (out, hold, alone) =
+                claim.finish_or_wait(0.01, t + Duration::from_millis(1_040 + 240 * n as u64));
+            assert!(!alone && hold.is_none());
+            assert_eq!(
+                out == ArbitrationOutcome::Won,
+                i == source,
+                "{order:?} source={source}"
+            );
+        }
+    }
+
+    fn completion_orders() -> Vec<[usize; 4]> {
+        let mut orders = Vec::new();
         for a in 0..4 {
             for b in 0..4 {
                 for c in 0..4 {
                     for d in 0..4 {
                         let mut order = [a, b, c, d];
                         order.sort();
-                        if order != [0, 1, 2, 3] {
-                            continue;
+                        if order == [0, 1, 2, 3] {
+                            orders.push([a, b, c, d]);
                         }
-                        let t = Instant::now();
-                        let arb = WakeArbiter::default();
-                        let mut active = rooms.map(|s| {
-                            Some(arb.begin(s, t, 0.88, if s == "living" { 0.4 } else { 0.02 }))
-                        });
-                        let mut winners = Vec::new();
-                        for i in [a, b, c, d] {
-                            let Some(claim) = active[i].take() else {
-                                panic!("invalid order")
-                            };
-                            let (out, hold, alone) =
-                                claim.finish_or_wait(0.01, t + Duration::from_secs(1));
-                            assert!(!alone);
-                            assert!(hold.is_none());
-                            if out == ArbitrationOutcome::Won {
-                                winners.push(rooms[i]);
-                            }
-                        }
-                        assert_eq!(winners, ["living"]);
                     }
                 }
             }
+        }
+        assert_eq!(orders.len(), 24);
+        orders
+    }
+
+    #[test]
+    fn all_orders_of_four_completed_rooms_publish_only_one() {
+        let rooms = ["escritorio", "hall", "living", "cocina"];
+        for order in completion_orders() {
+            let t = Instant::now();
+            let arb = WakeArbiter::default();
+            let claims =
+                rooms.map(|s| Some(arb.begin(s, t, 0.88, if s == "living" { 0.4 } else { 0.02 })));
+            assert_only_winner(claims, order, 2, t);
         }
     }
 }

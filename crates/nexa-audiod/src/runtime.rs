@@ -1815,7 +1815,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
                 Some(ArbitrationOutcome::Yielded { winner_room }) => {
                     service.record_wake(&room.room_id, WakeEvent::Yielded);
-                    tracing::info!(room_id = %room.room_id, winner_room, "utterance yielded to louder room");
+                    tracing::info!(room_id = %room.room_id, winner_room, "utterance yielded to another room");
                 }
                 Some(ArbitrationOutcome::Expired) => service.drop_command(&room.room_id),
             }
@@ -1824,7 +1824,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());
             recording.append_stamped(&frame[..used], origin);
-            claim.observe_rms(rms);
+            claim.observe_frame(rms, speech, endpoint.level_threshold());
             let decision = endpoint.observe(rms, Some(speech), frame_duration(used));
             if decision == EndpointDecision::Listening {
                 current = Some((endpoint, recording, claim));
@@ -1873,7 +1873,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                             winner_room,
                             rms = final_rms,
                             peak_voice_rms = endpoint.telemetry().peak_voice_rms,
-                            "utterance yielded to louder room"
+                            "utterance yielded to another room"
                         );
                     }
                 }
@@ -1956,6 +1956,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             }
             recording.append_stamped(&frame, origin);
             let claim = arbiter.begin(&room.room_id, now, score, rms.max(voiced_level));
+            claim.observe_frame(rms, speech, endpoint.level_threshold());
             current = Some((endpoint, recording, claim));
             capture_busy.store(true, Ordering::Release);
             continue;
