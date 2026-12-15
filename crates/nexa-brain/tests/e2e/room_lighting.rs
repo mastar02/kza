@@ -9,11 +9,13 @@ use std::sync::{
 const ROOM: &str = "nexa_room.escritorio";
 const LIGHT: &str = "light.grupo_escritorio";
 const LAMP: &str = "light.fixture";
+const STEADY: &str = "light.already_off";
 const EFFECT: &str = "switch.escritorio_cosmos";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Healthy,
+    PartiallyOff,
     ForeignMember,
     OfflineEffect,
     RefuseEffect,
@@ -33,9 +35,10 @@ async fn setup_with_refresh(
     refresh_s: u64,
 ) -> Result<(Harness, MockServer)> {
     let ha = MockServer::start().await;
-    let lamp = Arc::new(AtomicBool::new(false));
+    let second = (mode == Mode::PartiallyOff).then_some(STEADY);
+    let lamp = Arc::new(AtomicBool::new(second.is_some()));
     let effect = Arc::new(AtomicBool::new(false));
-    for id in ["", LIGHT, LAMP, EFFECT] {
+    for id in ["", LIGHT, LAMP, EFFECT].into_iter().chain(second) {
         let lamp = lamp.clone();
         let effect = effect.clone();
         let endpoint = if id.is_empty() {
@@ -61,11 +64,15 @@ async fn setup_with_refresh(
             } else {
                 state(&effect)
             };
-            let rows = [
-                json!({"entity_id":LIGHT,"state":state(&lamp),"attributes":{"entity_id":[member]}}),
+            let members = [member].into_iter().chain(second).collect::<Vec<_>>();
+            let mut rows = vec![
+                json!({"entity_id":LIGHT,"state":state(&lamp),"attributes":{"entity_id":members}}),
                 json!({"entity_id":LAMP,"state":state(&lamp),"attributes":{}}),
                 json!({"entity_id":EFFECT,"state":status,"attributes":{}}),
             ];
+            if let Some(id) = second {
+                rows.push(json!({"entity_id":id,"state":"off","attributes":{}}));
+            }
             let body = if id.is_empty() {
                 json!(rows)
             } else if let Some(row) = rows.into_iter().find(|r| r["entity_id"] == id) {
@@ -98,6 +105,15 @@ async fn setup_with_refresh(
                 .await;
         }
     }
+    if let Some(id) = second {
+        Mock::given(method("POST"))
+            .and(path("/api/services/light/turn_off"))
+            .and(body_json(json!({"entity_id":id})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&ha)
+            .await;
+    }
     let mut h = Harness::start_with_sync(|cfg| {
         cfg.core.home_assistant.url = ha.uri();
         cfg.core.home_assistant.full_refresh_interval_s = refresh_s;
@@ -114,12 +130,19 @@ async fn setup_with_refresh(
             }
         }
         let grants = &mut cfg.ha_controls;
-        for id in [LIGHT, LAMP, EFFECT] {
+        for id in [LIGHT, LAMP, EFFECT].into_iter().chain(second) {
             grants
                 .entities
                 .insert(id.into(), vec!["turn_on".into(), "turn_off".into()]);
         }
-        grants.groups.insert(LIGHT.into(), vec![LAMP.into()]);
+        grants.groups.insert(
+            LIGHT.into(),
+            [LAMP]
+                .into_iter()
+                .chain(second)
+                .map(str::to_owned)
+                .collect(),
+        );
         grants.room_lighting.insert(
             "escritorio".into(),
             nexa_config::RoomLightingConfig {
@@ -805,6 +828,65 @@ fn multi_rate_clip(h: &Harness, id: &str, second: &str) -> v1::AudioUtterance {
         capture_epoch: 7,
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn turning_off_a_partially_lit_group_rereads_the_unchanged_leaf_before_answering() -> Result {
+    // No WS and no periodic refresh. The first member changes and the
+    // second was already off, so it cannot supply a transition.
+    let (mut h, ha) = setup_with_refresh(Mode::PartiallyOff, false, 60).await?;
+    let before = catalog(&mut h).await?;
+    for (id, expected) in [(LIGHT, "on"), (LAMP, "on"), (STEADY, "off")] {
+        assert!(
+            before
+                .entities
+                .iter()
+                .any(|e| e.entity_id == id && e.state == expected)
+        );
+    }
+    for (id, request, reply) in [
+        ("off", "Nexa, apagá la luz", "Luz apagada en el escritorio."),
+        (
+            "query",
+            "Nexa, ¿cómo está la luz del escritorio?",
+            "La luz está apagada.",
+        ),
+    ] {
+        h.clock.advance(1);
+        h.capture_from("escritorio", id, request, Kind::Command, 0.86, "")
+            .await?;
+        assert_eq!(receive(&mut h.spoken).await?, reply);
+        h.playback().await?;
+    }
+    let after = catalog(&mut h).await?;
+    for id in [LIGHT, LAMP, STEADY] {
+        assert!(
+            after
+                .entities
+                .iter()
+                .any(|e| e.entity_id == id && e.state == "off")
+        );
+    }
+    assert_eq!(sent(&ha).await, ["light/turn_off", "light/turn_off"]);
+    let requests = ha.received_requests().await.ok_or("trace")?;
+    let last = requests
+        .iter()
+        .rposition(|r| r.method.as_str() == "POST")
+        .ok_or("POST")?;
+    let mut reads = requests[last + 1..]
+        .iter()
+        .map(|r| r.url.path())
+        .collect::<Vec<_>>();
+    reads.sort();
+    assert_eq!(
+        reads,
+        [
+            format!("/api/states/{STEADY}"),
+            format!("/api/states/{LAMP}")
+        ]
+    );
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await
 }
 
 #[tokio::test]

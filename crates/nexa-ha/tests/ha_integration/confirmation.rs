@@ -220,6 +220,29 @@ async fn only_unobserved_scene_leaves_get_a_single_confirmation_read() {
 }
 
 #[tokio::test]
+async fn a_point_read_cannot_overwrite_another_existing_leaf_with_a_crossed_id() {
+    let house = House::start(&[A, B], 60, 600, |id| {
+        if id == A {
+            on(A)
+        } else {
+            // The B endpoint returns a valid, different state for A.
+            response(200).set_body_json(entity(A, "off", json!({"crossed": true})))
+        }
+    })
+    .await;
+    let receipt = house.finish(SCENE, house.submit(SCENE)).await;
+    assert_eq!(receipt.status, ActionStatus::Accepted);
+    assert_eq!(receipt.effects[0].status, ActionStatus::Confirmed);
+    assert_eq!(receipt.effects[1].status, ActionStatus::Accepted);
+    assert!(frame_has(&house.ha, A, "on"));
+    assert!(frame_has(&house.ha, B, "off"));
+    let mut reads = house.reads_after_last_post().await;
+    reads.sort();
+    assert_eq!(reads, ["/api/states/light.a", "/api/states/light.b"]);
+    assert_eq!(house.posts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn point_failures_cannot_confirm_or_extend_the_deadline_or_refresh_unrelated_entities() {
     let mut older = entity(B, "on", json!({}));
     older["last_updated"] = json!("2025-01-01T00:00:00Z");
@@ -367,6 +390,81 @@ async fn a_late_stream_update_cannot_regress_the_point_preflight_either() {
     assert_eq!(receipt.status, ActionStatus::Accepted);
     assert_eq!(receipt.effects[0].status, ActionStatus::Accepted);
     assert!(house.reads_after_last_post().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_delayed_ws_version_cannot_rewind_a_newer_read_after_confirmation() {
+    // No last_updated. last_reported is the only available version.
+    let row = |state: &str, version: &str| {
+        json!({
+            "entity_id": B, "state": state, "attributes": {}, "last_reported":version
+        })
+    };
+    let mut house = House::start(&[B], 60, 600, |_| {
+        response(200).set_body_json(row("on", "2026-11-25T00:02:00Z"))
+    })
+    .await;
+    let receipt = house.finish(B, house.submit(B)).await;
+    assert_eq!(receipt.status, ActionStatus::Confirmed);
+    assert!(frame_has(&house.ha, B, "on"));
+    delta(&mut house.ws, B, row("off", "2026-11-25T00:01:00Z")).await;
+    // An unrelated marker on the same WS proves the delayed update was processed.
+    delta(
+        &mut house.ws,
+        SCENE,
+        entity(SCENE, "seen", json!({"entity_id":[B]})),
+    )
+    .await;
+    time::timeout(LIMIT, wait_for(|| frame_has(&house.ha, SCENE, "seen")))
+        .await
+        .expect("WS barrier");
+    assert!(
+        frame_has(&house.ha, B, "on"),
+        "regressed to an older version"
+    );
+    delta(&mut house.ws, B, row("off", "2026-11-25T00:03:00Z")).await;
+    time::timeout(LIMIT, wait_for(|| frame_has(&house.ha, B, "off")))
+        .await
+        .expect("genuinely newer state");
+    assert_eq!(house.control.get_receipt(B).expect("sealed"), receipt);
+    assert_eq!(house.posts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_later_snapshot_with_an_older_entity_version_cannot_rewind_a_confirmed_leaf() {
+    let house = House::with_refresh(
+        &[B],
+        60,
+        1_000,
+        |id| {
+            let mut current = entity(id, "on", json!({}));
+            current["last_updated"] = json!("2026-11-25T00:02:00Z");
+            response(200).set_body_json(current)
+        },
+        1,
+        None,
+    )
+    .await;
+    let receipt = house.finish(B, house.submit(B)).await;
+    assert_eq!(receipt.status, ActionStatus::Confirmed);
+    assert!(frame_has(&house.ha, B, "on"));
+    time::timeout(
+        LIMIT,
+        wait_for(|| {
+            house
+                .ha
+                .frame()
+                .entity(SCENE, Instant::now())
+                .is_ok_and(|s| s.attributes()["revision"] == 3)
+        }),
+    )
+    .await
+    .expect("later refresh");
+    assert!(
+        frame_has(&house.ha, B, "on"),
+        "snapshot regressed the entity"
+    );
+    assert_eq!(house.posts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

@@ -128,11 +128,16 @@ impl HaClient {
                         // queue while this snapshot is in flight. Preserve
                         // those newer observations without restoring deleted
                         // entries, replacing deltas or masking a newer HA version.
+                        // A later fetch can also return an older version of
+                        // a light. Preserve its original age, never renew it.
                         for (id, latest) in &current.entries {
-                            if latest.as_of > as_of
+                            if (latest.as_of > as_of || id.starts_with("light."))
                                 && let Some(row) = frame.entries.get_mut(id)
                                 && row.as_of == as_of
-                                && row.state.reported_at() <= latest.state.reported_at()
+                                && ((latest.as_of > as_of
+                                    && row.state.reported_at() <= latest.state.reported_at())
+                                    || (!current.access_denied()
+                                        && row.state.older_light_report(&latest.state)))
                             {
                                 *row = latest.clone();
                             }

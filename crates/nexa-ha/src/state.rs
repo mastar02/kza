@@ -40,6 +40,19 @@ impl EntityState {
         self.last_reported.or(self.last_updated)
     }
 
+    /// Ignore an older report of the same binary light only when both
+    /// versions are known. Never carry over permissions, membership or
+    /// capability metadata across a change, an outage or a deletion.
+    pub(crate) fn older_light_report(&self, prior: &Self) -> bool {
+        self.reported_at()
+            .zip(prior.reported_at())
+            .is_some_and(|(new, old)| new < old)
+            && self.entity_id.starts_with("light.")
+            && self.entity_id == prior.entity_id
+            && matches!(self.state(), "on" | "off")
+            && self.attributes == prior.attributes
+    }
+
     pub(crate) fn valid(&self) -> bool {
         // Home Assistant text/sensor entities (e.g. sensor.kza_focus_name) legitimately report "".
         domain(&self.entity_id).is_some()
@@ -231,15 +244,16 @@ impl Delta {
             Some(observation) => observation.state.last_updated,
             None => self.fired_at,
         };
-        let current_version = frame
-            .entries
-            .get(&self.entity_id)
-            .and_then(|current| current.state.last_updated);
+        let prior = frame.entries.get(&self.entity_id);
+        let current_version = prior.and_then(|current| current.state.last_updated);
         if matches!((version, current_version), (Some(incoming), Some(current)) if incoming < current)
         {
             return false;
         }
         if let Some(observation) = &self.state {
+            if prior.is_some_and(|current| observation.state.older_light_report(&current.state)) {
+                return false;
+            }
             frame.deletions.remove(&self.entity_id);
             frame
                 .entries
@@ -272,6 +286,45 @@ mod tests {
             fired_at: None,
             as_of,
         }
+    }
+
+    #[test]
+    fn retaining_a_known_newer_light_never_extends_age_or_masks_changes_to_access() {
+        let at = Instant::now();
+        let mut frame = StateFrame::empty(Duration::from_secs(5));
+        let mut initial = observation("light.one", at);
+        let mut old = observation("light.one", at + Duration::from_secs(4));
+        let old_time = "2026-11-25T00:01:00Z".parse().unwrap();
+        let new_time = "2026-11-25T00:02:00Z".parse().unwrap();
+        Arc::make_mut(&mut initial.state.as_mut().unwrap().state).last_reported = Some(new_time);
+        let incoming = Arc::make_mut(&mut old.state.as_mut().unwrap().state);
+        incoming.last_reported = Some(old_time);
+        incoming.state = "on".into();
+        assert!(initial.apply(&mut frame));
+        assert!(!old.apply(&mut frame));
+        assert!(matches!(
+            frame.entity("light.one", at + Duration::from_secs(5)),
+            Err(StateReadError::Stale)
+        ));
+        for status in ["unavailable", "unknown"] {
+            let mut invalid = old.clone();
+            Arc::make_mut(&mut invalid.state.as_mut().unwrap().state).state = status.into();
+            assert!(invalid.apply(&mut frame.clone()));
+        }
+        let mut changed = old.clone();
+        Arc::make_mut(&mut changed.state.as_mut().unwrap().state)
+            .attributes
+            .insert("entity_id".into(), serde_json::json!(["light.other"]));
+        assert!(changed.apply(&mut frame.clone()));
+        let mut unversioned = old.clone();
+        Arc::make_mut(&mut unversioned.state.as_mut().unwrap().state).last_reported = None;
+        assert!(unversioned.apply(&mut frame.clone()));
+        old.state = None;
+        assert!(old.apply(&mut frame));
+        assert!(matches!(
+            frame.entity("light.one", at),
+            Err(StateReadError::Missing)
+        ));
     }
 
     #[test]
