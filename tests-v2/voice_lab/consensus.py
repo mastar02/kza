@@ -26,6 +26,13 @@ import recognize
 from experiment import Invalid, require
 
 SUITE = "consensus-v1"
+# This exact published pair predates the room-tone reader. Keep the original
+# generator signature only for these bytes. New freezes sign the actual files.
+FROZEN_V1 = (
+    "28ca950307500086359e9c414d99386a2adfb85e19acb378a7eebc402abe7085",
+    "64d892235759e789b937e0d105213969c4e96cf4a1e1b0184da6e36c3d39f80e",
+)
+FROZEN_GENERATOR = "29de08bc98d6e095b623afc8b6dac7c069b92f67b56076c4de982fcf9bc436d0"
 VOICES = tuple(corpus.VOICES["tune"])
 COMPETITORS = tuple(n for n in name_controls.NAMES if n != "Nexa") + (
     "Nesa",
@@ -308,6 +315,26 @@ def read_bytes(path, limit):
     return path.read_bytes()
 
 
+def check_v1(meta, pin, stamp):
+    sources = generator_source()
+    if (pin, stamp) == FROZEN_V1:
+        sources["consensus.py"] = FROZEN_GENERATOR
+    runtime = meta["runtime"]
+    require(
+        meta["suite"] == SUITE
+        and meta["sources"] == sources
+        and meta["voices"] == name_controls.voice_hashes()
+        and re.fullmatch("[a-f0-9]{40}", meta["git"])
+        and meta["synthetic_only"] is True
+        and re.fullmatch("[a-f0-9]{64}", runtime["piper_module_sha256"])
+        and all(
+            isinstance(runtime[k], str) and runtime[k]
+            for k in ("python", "machine", "numpy", "scipy", "onnxruntime")
+        ),
+        "invalid_provenance",
+    )
+
+
 def validate(root, pin):
     """Only an externally pinned, complete bank can enter the native runner."""
     require(
@@ -324,20 +351,14 @@ def validate(root, pin):
     require(sha(raw) == pin, "consensus_sha256")
     provenance = read_bytes(root / "provenance.json", 32_000)
     meta = json.loads(provenance)
-    runtime = meta["runtime"]
-    require(
-        meta["suite"] == SUITE
-        and meta["sources"] == generator_source()
-        and meta["voices"] == name_controls.voice_hashes()
-        and re.fullmatch("[a-f0-9]{40}", meta["git"])
-        and meta["synthetic_only"] is True
-        and re.fullmatch("[a-f0-9]{64}", runtime["piper_module_sha256"])
-        and all(
-            isinstance(runtime[k], str) and runtime[k]
-            for k in ("python", "machine", "numpy", "scipy", "onnxruntime")
-        ),
-        "invalid_provenance",
-    )
+    stamp = sha(provenance)
+    recipe = None
+    if "variant" in meta:
+        import consensus_room
+
+        recipe = consensus_room.Recipe(meta, provenance)
+    else:
+        check_v1(meta, pin, stamp)
     cases = recognize.indexed(manifest)
     require(list(cases) == [s.id for s in rows], "incomplete_or_reordered_grid")
     seen = {}
@@ -369,13 +390,16 @@ def validate(root, pin):
                 seen[k] = value
             require(seen[k] == value, "changed_shared_piece")
             chunks.append(piece)
-        descriptor, rebuilt = assemble(s, chunks, sha(provenance))
+        descriptor, rebuilt = assemble(
+            s, chunks, recipe.parent_stamp if recipe else stamp
+        )
+        if recipe:
+            descriptor, rebuilt = recipe.apply(descriptor, rebuilt)
         require(
             encoded(descriptor) == encoded(row) and wav == rebuilt, "invalid_recipe"
         )
     require(
-        exp.digest(manifest) == pin
-        and exp.digest(root / "provenance.json") == sha(provenance),
+        exp.digest(manifest) == pin and exp.digest(root / "provenance.json") == stamp,
         "changed_inputs",
     )
     return cases, {
@@ -383,7 +407,8 @@ def validate(root, pin):
         "suite": SUITE,
         "cases": len(cases),
         "manifest_sha256": pin,
-        "provenance_sha256": sha(provenance),
+        "provenance_sha256": stamp,
+        **(recipe.finish(pin) if recipe else {}),
     }
 
 
