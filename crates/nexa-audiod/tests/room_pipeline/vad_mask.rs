@@ -185,7 +185,12 @@ async fn run(tracks: &[Track], reverse: bool) -> Trial {
 // unique second marker and every subsequent user block in the actual bytes.
 fn markers(clip: &AudioUtterance) -> Vec<f32> {
     let (blocks, tail) = clip.pcm_f32le.as_chunks::<BYTES>();
-    assert!(tail.is_empty());
+    // A complete endpoint at the exact 5 s cap can have 40 ms of
+    // trailing quiet. Never ignore missing word data or a partial sample.
+    if !tail.is_empty() {
+        assert_eq!(tail.len(), BYTES / 2);
+        assert!(tail.iter().all(|&b| b == 0));
+    }
     blocks
         .iter()
         .map(|block| {
@@ -209,7 +214,7 @@ fn report(name: &str, tracks: &[Track], reverse: bool, trial: &Trial) {
             json!({
                 "room": clip.room_id, "kind": clip.kind().as_str_name(), "score": clip.wake_score,
                 "bytes": clip.pcm_f32le.len(), "before_second_bytes": offset.map(|n| n * BYTES),
-                "tail_ms": offset.map(|n| (pcm.len() - n - witness.len()) * 80),
+                "tail_ms": offset.map(|n| (clip.pcm_f32le.len() - (n + witness.len()) * BYTES) / 64),
                 "solo": clip.uncontested_wake, "ambiguous": clip.ambiguous_source,
                 "cut": clip.leading_speech_cut, "parent": !clip.follow_up_of.is_empty()
             })
@@ -407,7 +412,7 @@ async fn a_long_body_and_its_final_correction_are_never_dispatched_truncated() {
         if trial.clips.is_empty() {
             // A late start consumes the original time budget. Dropping the
             // entire request is safer than losing the final correction.
-            assert!((23..=32).contains(&gap), "gap {gap}");
+            assert!((24..=32).contains(&gap), "gap {gap}");
             let counts = &trial.counts[0];
             assert_eq!(counts.incomplete + counts.no_speech, 1);
         } else {
@@ -432,6 +437,23 @@ async fn a_weak_score_or_an_unvoiced_pulse_does_not_extend_the_expiring_claim() 
                 track.samples[FIRST + gap] *= -1.;
             }
             let trial = measure("weak_or_unvoiced", &[track], false).await;
+            assert!(trial.clips.is_empty());
+            assert_eq!(trial.counts[0].no_speech, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn short_earlier_voice_is_not_a_silent_opening() {
+    for gap in [31, 32] {
+        for prior in 0..=2 {
+            let mut track = Track::new(gap, 0.41, 0., 0, 0.052);
+            if prior == 0 {
+                track.samples[FIRST] = 0.035;
+            } else {
+                track.samples[FIRST - prior..FIRST].fill(0.035);
+            }
+            let trial = measure("earlier_voice", &[track], false).await;
             assert!(trial.clips.is_empty());
             assert_eq!(trial.counts[0].no_speech, 1);
         }
