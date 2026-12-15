@@ -1,7 +1,7 @@
 //! Wording may change the order of the adjective, never the typed intent.
 use nexa_nlu::{
     RouterEngine,
-    grammar::{CommandGrammar, Domain, GrammarMatch, Operation},
+    grammar::{CommandGrammar, Domain, GrammarMatch, Operation, has_preposed_light_color},
     router_engine::{Route, RouteContext},
 };
 
@@ -12,6 +12,44 @@ fn direct() -> RouteContext<'static> {
         wake_score: 0.82,
         rms: 0.04,
         ..Default::default()
+    }
+}
+
+#[test]
+fn preposed_color_verifier_consumes_only_a_complete_folded_body() {
+    for body in [
+        "pone amarilla la luz",
+        "poneme amarillas las luces de la cocina",
+        "pon azules las luces del hall",
+        "pone verdes las luces en el escritorio",
+        "pone violetas las luces del living",
+    ] {
+        assert!(has_preposed_light_color(body), "{body}");
+        let GrammarMatch::Command(cmd) = CommandGrammar::default().parse(body, None) else {
+            panic!("{body}")
+        };
+        assert!(cmd.slots.rgb_color.is_some());
+        assert_eq!(cmd.operation, Operation::SetLight);
+    }
+    for body in [
+        "nexa pone amarilla la luz",
+        "alexa pone amarilla la luz",
+        "next up, pone amarilla la luz",
+        "pone amarilla la luz alexa",
+        "pone amarilla la luz del escritorio y del living",
+        "pone amarillo la luz",
+        "pone azuls las luces",
+        "pone amarillas la luz",
+        "pone amarilla las luces",
+        "pone negras las luces",
+        "pone amarilla la luz roja",
+        "pone amarilla la luz al 50%",
+        "pone calida la luz",
+        "pone amarilla la luz de la oficina azul",
+        "apaga amarilla la luz",
+        "si llueve pone amarilla la luz",
+    ] {
+        assert!(!has_preposed_light_color(body), "{body}");
     }
 }
 

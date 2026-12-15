@@ -71,7 +71,10 @@ pub(crate) fn parse_core(core: &str, source_room: Option<&str>) -> GrammarMatch 
             return GrammarMatch::Blocked(GrammarBlock::Clarify(HomeClarification::SceneName));
         }
     }
-    let rest = trim_article(if verb.is_some() { rest } else { core });
+    let light_first = super::light::light_first(core);
+    let rest = light_first
+        .as_deref()
+        .unwrap_or_else(|| trim_article(if verb.is_some() { rest } else { core }));
     let (noun, tail) = rest.split_once(' ').unwrap_or((rest, ""));
     let clitic_on_off = matches!(
         head,

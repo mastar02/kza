@@ -94,6 +94,65 @@ pub fn spoken_light_color(rgb: [u8; 3]) -> Option<&'static str> {
         .find_map(|&(word, channels)| (channels == rgb && rgb != [0; 3]).then_some(word))
 }
 
+/// Check the entire folded body after the caller has verified the address.
+/// Recognition here grants no wake, room default, capability or permission.
+pub fn has_preposed_light_color(folded: &str) -> bool {
+    preposed(folded).is_some()
+}
+
+// Use the ordinary light parser for the action, slots and target. Only
+// reorder a complete phrase with a single compatible adjective and noun.
+pub(super) fn light_first(folded: &str) -> Option<String> {
+    let (noun, target, color) = preposed(folded)?;
+    Some(if target.is_empty() {
+        format!("{noun} {color}")
+    } else {
+        format!("{noun} {target} {color}")
+    })
+}
+
+fn preposed(folded: &str) -> Option<(&str, &str, &str)> {
+    let ("pone" | "poneme" | "pon", rest) = folded.split_once(' ')? else {
+        return None;
+    };
+    let (color, rest) = rest.split_once(' ')?;
+    let (article, rest) = rest.split_once(' ')?;
+    let (noun, target) = rest.split_once(' ').unwrap_or((rest, ""));
+    let color = match (article, noun) {
+        ("la", "luz") => color,
+        ("las", "luces") => color
+            .strip_suffix("es")
+            .filter(|stem| stem.ends_with(['l', 'n']))
+            .or_else(|| {
+                color
+                    .strip_suffix('s')
+                    .filter(|stem| !stem.ends_with(['l', 'n']))
+            })?,
+        _ => return None,
+    };
+    // Only feminine or invariant singular forms already in the RGB table.
+    if color.ends_with(['o', 's'])
+        || !COLORS
+            .iter()
+            .any(|&(name, rgb)| name == color && rgb != [0; 3])
+    {
+        return None;
+    }
+    if !target.is_empty()
+        && !["de la ", "de el ", "del ", "de ", "en la ", "en el ", "en "]
+            .iter()
+            .any(|lead| {
+                target
+                    .strip_prefix(lead)
+                    .and_then(super::canonical_room)
+                    .is_some()
+            })
+    {
+        return None;
+    }
+    Some((noun, target, color))
+}
+
 const TEMPS: &[(&str, u16)] = &[
     ("calida", 2700),
     ("calido", 2700),
