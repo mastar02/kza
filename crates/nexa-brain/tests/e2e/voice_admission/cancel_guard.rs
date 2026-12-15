@@ -50,7 +50,7 @@ async fn weather_courtesy_and_compounds_keep_complete_requests_only() -> Result 
     assert_eq!(receive(&mut h.spoken).await?, "Mandé la orden.");
     h.playback().await?;
     let off = json!(["/api/services/light/turn_off", {"entity_id": LIVING}]);
-    assert_eq!(posts(&ha).await?, [off.clone()]);
+    assert_eq!(posts(&ha).await?, std::slice::from_ref(&off));
 
     for (id, text) in [
         (
@@ -74,7 +74,7 @@ async fn weather_courtesy_and_compounds_keep_complete_requests_only() -> Result 
             receive(&mut h.spoken).await?;
             h.playback().await?;
         }
-        assert_eq!(posts(&ha).await?, [off.clone()], "{id} {turn}");
+        assert_eq!(posts(&ha).await?, std::slice::from_ref(&off), "{id} {turn}");
     }
     h.clock.advance(12);
     h.utterance(
