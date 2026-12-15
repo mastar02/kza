@@ -319,6 +319,46 @@ fn synthetic_activity() {
 }
 
 #[test]
+#[ignore = "numerical reference for the private review pair, synthetic inputs only"]
+fn synthetic_replay_reference() {
+    let root = PathBuf::from(env::var_os("NEXA_LAB_BANK").unwrap());
+    let models = PathBuf::from(env::var_os("NEXA_LAB_MODELS").unwrap());
+    let out = PathBuf::from(env::var_os("NEXA_LAB_REFERENCE").unwrap());
+    init_cpu().unwrap();
+    let mut primary = OpenWakeWord::open(&models.join("wakeword/nexa.onnx")).unwrap();
+    let mut probe = OpenWakeWord::open(&models.join("wakeword/probe-12.onnx")).unwrap();
+    let mut output = File::create_new(out).unwrap();
+    let silence = [0.0; FRAME_SAMPLES];
+    for (row, mut pcm) in cases(root) {
+        // Exactly the oww-p12-v1 contract. The review worker caps clips at
+        // 12 s. No detector state is carried between examples.
+        pcm.truncate(12 * 16_000);
+        let mut peaks = Vec::new();
+        for model in [&mut primary, &mut probe] {
+            model.reset();
+            for _ in 0..30 {
+                model.wake_score(&silence).unwrap();
+            }
+            let mut best = (-1.0_f32, 0);
+            for (i, frame) in pcm
+                .chunks_exact(FRAME_SAMPLES)
+                .chain(std::iter::repeat_n(silence.as_slice(), 10))
+                .enumerate()
+            {
+                let score = model.wake_score(frame).unwrap();
+                if score > best.0 {
+                    best = (score, i + 1);
+                }
+            }
+            peaks.push(best);
+        }
+        let result =
+            json!({"id":row["id"],"sha256":row["sha256"],"samples":pcm.len(),"peaks":peaks});
+        writeln!(output, "{result}").unwrap();
+    }
+}
+
+#[test]
 #[ignore = "ASR only with known speech boundaries, no detection or device access"]
 fn synthetic_parakeet() {
     let root = PathBuf::from(env::var_os("NEXA_LAB_BANK").unwrap());
