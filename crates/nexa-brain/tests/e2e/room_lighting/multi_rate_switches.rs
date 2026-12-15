@@ -285,3 +285,63 @@ async fn polite_requests_never_override_locality_integrity_or_wake_floors() -> R
     h.stop().await?;
     verify_posts(&ha, &[]).await
 }
+
+#[tokio::test]
+async fn paired_switch_requires_the_requested_grant_and_a_unique_destination() -> Result {
+    // A unique default with the opposite grant, then a fully granted light
+    // shared with the living room. Both must fail before home dispatch.
+    for default in [LIGHT, "light.grupo_living"] {
+        let ha = MockServer::start().await;
+        let mut h = Harness::start(
+            |cfg| {
+                cfg.core.home_assistant.url = ha.uri();
+                cfg.core.llm.fast_router_url = format!("{}/fast/v1", ha.uri());
+                cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", ha.uri());
+                cfg.core.audio.multi_rate_wake = Some(nexa_config::MultiRateWake {
+                    room_id: "escritorio".into(),
+                    verifier_model: "stt/verifier".into(),
+                });
+                for room in &mut cfg.rooms.rooms {
+                    if room.room_id == "escritorio" {
+                        room.default_light = Some(default.into());
+                    }
+                }
+                cfg.ha_controls
+                    .entities
+                    .insert(LIGHT.into(), vec!["turn_off".into()]);
+            },
+            true,
+        )
+        .await?;
+        let mut events = room_events(&mut h).await?;
+        let mut clip = multi_rate_clip(&h, "restricted-light", OTHER);
+        clip.wake_score = 0.995;
+        h.capture_clip(ON, clip).await?;
+        verify_turn(&mut events, "restricted-light", false).await?;
+        assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+        h.stop().await?;
+        assert!(
+            ha.received_requests()
+                .await
+                .ok_or("recording disabled")?
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paired_switch_cannot_bypass_changed_group_membership_at_preflight() -> Result {
+    let (mut h, ha) = setup_fixture(Mode::ForeignMember, true, 1, true).await?;
+    let mut events = room_events(&mut h).await?;
+    h.capture_clip(ON, multi_rate_clip(&h, "changed-group", OTHER))
+        .await?;
+    // The syntax and local grants are valid. The live group has drifted,
+    // so execution must stop at its membership check with no success claim.
+    verify_turn(&mut events, "changed-group", true).await?;
+    assert_eq!(receive(&mut h.spoken).await?, "No pude enviar la orden.");
+    h.playback().await?;
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    verify_posts(&ha, &[]).await
+}
