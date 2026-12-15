@@ -128,6 +128,80 @@ async fn clipped_intro_vetoes_exact_agreement_before_any_admission() -> Result {
 }
 
 #[tokio::test]
+async fn household_mutations_need_consistent_values_and_cannot_be_authorized_by_a_shadow() -> Result
+{
+    let (mut h, ha, mut events) = setup().await?;
+    private_review::private_mode(&mut h, true).await?;
+    for (id, primary, other) in [
+        (
+            "duration",
+            "Nexa, poné timer de dos minutos",
+            "Nexa, poné timer de tres minutos",
+        ),
+        (
+            "object",
+            "Nexa, agregá leche a la lista",
+            "Nexa, agregá pan a la lista",
+        ),
+        (
+            "negative",
+            "Nexa, poné timer de dos minutos",
+            "Nexa, no pongas timer de dos minutos",
+        ),
+        (
+            "compound",
+            "Nexa, poné un temporizador de 5 minutos y apagá la luz del living",
+            "Nexa, poné un temporizador de 9 minutos y apagá la luz del living",
+        ),
+        (
+            "two-tasks",
+            "Nexa, poné un temporizador de 5 minutos y agregá leche a la lista",
+            "Nexa, poné un temporizador de 5 minutos y agregá arroz a la lista",
+        ),
+        (
+            "message",
+            "Nexa, anunciá en la sala: «Está listo»",
+            "Nexa, anunciá en la sala: «Está lejos»",
+        ),
+        (
+            "destination",
+            "Nexa, anunciá en la sala: «Está listo»",
+            "Nexa, anunciá en el hall: «Está listo»",
+        ),
+    ] {
+        h.clock.advance(1);
+        h.capture_from("living", id, primary, Kind::Command, 0.98, other)
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        if turn["admitted"] == true {
+            let reply = receive(&mut h.spoken).await?;
+            h.playback().await?;
+            panic!("{id} admitted {turn} and answered {reply}");
+        }
+        assert_eq!(turn["reason"], "conflicting_action_evidence", "{id} {turn}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+    }
+    h.capture_from(
+        "living",
+        "timer-ok",
+        "Nexa, poné un timer de dos minutos.",
+        Kind::Command,
+        0.98,
+        "Nexa pone un timer de dos minutos",
+    )
+    .await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Temporizador de 120 segundos iniciado."
+    );
+    h.playback().await?;
+    assert!(posts(&ha).await?.is_empty());
+    h.stop().await
+}
+
+#[tokio::test]
 async fn unavailable_home_and_a_security_refusal_survive_a_compound_admission_failure() -> Result {
     let mut offline = Harness::start(|_| {}, false).await?;
     offline

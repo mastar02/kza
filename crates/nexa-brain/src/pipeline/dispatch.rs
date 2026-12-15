@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use nexa_nlu::{
     gate::{GateContext, SttConfidence},
     grammar::HomeCommand,
-    household::HouseholdIntent,
+    household::{HouseholdFamily, HouseholdIntent, HouseholdOperation},
     normalize::{normalize_utterance, words},
     router_engine::{Route, RouteContext, RoutedTurn},
     world,
@@ -275,6 +275,52 @@ enum ConfirmedLight {
     Adjustment,
 }
 
+fn changes_household(intent: &HouseholdIntent) -> bool {
+    !matches!(
+        intent.operation,
+        HouseholdOperation::Query | HouseholdOperation::Clarify
+    )
+}
+
+fn requests_effect(route: &Route) -> bool {
+    match route {
+        Route::Domotics(_) => true,
+        Route::Household(intent) => changes_household(intent),
+        Route::Compound(intent) => intent.parts.iter().any(|part| {
+            part.command.is_some() || part.intent.as_ref().is_some_and(changes_household)
+        }),
+        _ => false,
+    }
+}
+
+fn same_household_action(
+    a: &HouseholdIntent,
+    left: &str,
+    b: &HouseholdIntent,
+    right: &str,
+) -> bool {
+    if a.family != b.family || a.operation != b.operation || a.reason != b.reason {
+        return false;
+    }
+    if a.family == HouseholdFamily::Intercom {
+        // Intercom reads its destination and message from the original
+        // transcript. Matching byte offsets alone cannot establish either.
+        let Some(((a_start, a_end), (b_start, b_end))) = a.literal_span.zip(b.literal_span) else {
+            return false;
+        };
+        return left
+            .get(..a_start)
+            .zip(right.get(..b_start))
+            .is_some_and(|(a, b)| words(a) == words(b))
+            && left
+                .get(a_start..a_end)
+                .zip(right.get(b_start..b_end))
+                .is_some_and(|(a, b)| normalize_utterance(a) == normalize_utterance(b));
+    }
+    // This is the exact value submitted to tasks::voice_household.
+    words(&a.complement) == words(&b.complement)
+}
+
 pub(super) struct PreparedVoice {
     routed: RoutedTurn,
     transcript: String,
@@ -289,7 +335,7 @@ pub(super) struct PreparedVoice {
 }
 
 impl Brain {
-    /// A second recognizer can veto a device request, never grant it.
+    /// A second recognizer can veto an action, never grant it.
     /// Compare complete parsed effects rather than token sets: punctuation
     /// can turn a command into a question, and voseo can vary by engine.
     fn conflicting_action_evidence(
@@ -297,17 +343,19 @@ impl Brain {
         utterance: &AudioUtterance,
         primary: &str,
         route: &Route,
-        context: RouteContext<'_>,
+        mut context: RouteContext<'_>,
     ) -> bool {
         let shadow = utterance.parakeet_shadow_text.as_str();
         if shadow.trim().is_empty()
             || shadow == primary
             || utterance.kind() == UtteranceKind::MultiRateWake
-            || !(matches!(route, Route::Domotics(_))
-                || matches!(route, Route::Compound(intent) if intent.parts.iter().any(|part| part.command.is_some())))
+            || !requests_effect(route)
         {
             return false;
         }
+        // Secondary text has no associated scores in this protocol. Do
+        // not assign it the primary engine's transcription confidence.
+        context.gate.confidence = SttConfidence::default();
         let mut other = self.router.route(shadow, context);
         if utterance.kind() == UtteranceKind::RecoveredCommand
             && !self.router.restrict_recovered_home(&mut other)
@@ -332,11 +380,20 @@ impl Brain {
         };
         match (route, &other.route) {
             (Route::Domotics(a), Route::Domotics(b)) => !same(a, b),
+            (Route::Household(a), Route::Household(b)) => {
+                !same_household_action(a, primary, b, shadow)
+            }
             (Route::Compound(a), Route::Compound(b)) => {
                 a.parts.len() != b.parts.len()
                     || a.parts.iter().zip(&b.parts).any(|(a, b)| {
                         a.security_refusal != b.security_refusal
-                            || a.intent != b.intent
+                            || match (&a.intent, &b.intent) {
+                                (Some(left), Some(right)) => {
+                                    !same_household_action(left, &a.segment, right, &b.segment)
+                                }
+                                (None, None) => false,
+                                _ => true,
+                            }
                             || match (&a.command, &b.command) {
                                 (Some(a), Some(b)) => !same(a, b),
                                 (None, None) => false,
@@ -713,7 +770,9 @@ impl Brain {
             Some(drop_reason)
         } else if low_confidence_llm {
             Some("low_confidence_llm")
-        } else if self.conflicting_action_evidence(utterance, &stt.text, &routed.route, context) {
+        } else if !routed.acceptance.ring_stop
+            && self.conflicting_action_evidence(utterance, &stt.text, &routed.route, context)
+        {
             Some("conflicting_action_evidence")
         } else {
             None
