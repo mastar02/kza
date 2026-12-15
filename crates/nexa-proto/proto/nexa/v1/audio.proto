@@ -169,9 +169,10 @@ message AudioUtterance {
   // Positive evidence from the audio arbiter only. Unknown, competing,
   // recovered and follow-up captures must never infer this from room_id.
   bool uncontested_wake = 17;
-  // COMMAND only. Conservative lower bound on the earliest sample, including
+  // COMMAND, RECOVERED_COMMAND, FOLLOW_UP and AMBIENT only.
+  // Conservative lower bound on the earliest sample, including
   // ALSA buffering, interrupted speech, extra onset and pre-roll. Zero means
-  // unverified. Never substitute captured_at_unix_ms (the wake time) for review.
+  // unverified. Never substitute captured_at_unix_ms (wake or onset) for review.
   uint64 audio_start_bound_unix_ms = 18;
   // Ephemeral acoustic parent, not permission. Set on the first FOLLOW_UP
   // or new COMMAND within a winner's window. Empty for ambient and recovery.

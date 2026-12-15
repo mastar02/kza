@@ -138,6 +138,14 @@ fn services() -> (
 
 struct FrameSource(mpsc::Receiver<Result<f32, AudioError>>);
 
+// FrameSource pushes bursts, without a hardware buffer or an 80 ms sleep.
+fn test_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
 struct CountShadow(Arc<AtomicUsize>);
 
 impl ShadowStt for CountShadow {
@@ -362,7 +370,19 @@ async fn ambient_preroll_and_continuity_require_eligible_overlapping_audio() {
             frames(&sender, tail, 0.001).await;
             let first = stream.next().await.unwrap().unwrap();
             assert_eq!(first.pcm_f32le.len(), (150 - tail) * FRAME_SAMPLES * 4);
-            if resubscribe {
+            let delayed_prefix = !resubscribe && gap == 6;
+            let mut prefix_seen_by = 0;
+            if delayed_prefix {
+                // Hold the very first eligible prefix frame in the detector.
+                // Later frames cannot reuse that frame's original timestamp.
+                frames(&sender, 1, 0.004).await;
+                arrived_rx.await.unwrap();
+                prefix_seen_by = test_clock_ms();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                resume.send(()).unwrap();
+                frames(&sender, 1, 0.002).await;
+                wait_for_frames(&service, 152).await;
+            } else if resubscribe {
                 frames(&sender, 1, 0.004).await;
                 arrived_rx.await.unwrap();
                 frames(&sender, 1, 0.003).await;
@@ -377,7 +397,7 @@ async fn ambient_preroll_and_continuity_require_eligible_overlapping_audio() {
                 resume.send(()).unwrap();
                 wait_for_frames(&service, 153).await;
             }
-            frames(&sender, gap, 0.002).await;
+            frames(&sender, if delayed_prefix { gap - 2 } else { gap }, 0.002).await;
             frames(&sender, 10, 0.3).await;
             frames(&sender, 8, 0.0).await;
             let next = stream.next().await.unwrap().unwrap();
@@ -394,7 +414,16 @@ async fn ambient_preroll_and_continuity_require_eligible_overlapping_audio() {
                 );
                 expected.extend(0.001_f32.to_le_bytes().repeat(tail * FRAME_SAMPLES));
             }
-            expected.extend(0.002_f32.to_le_bytes().repeat(gap * FRAME_SAMPLES));
+            if delayed_prefix {
+                assert!((1..=prefix_seen_by).contains(&next.audio_start_bound_unix_ms));
+                assert!(next.captured_at_unix_ms >= prefix_seen_by + 20);
+                expected.extend(0.004_f32.to_le_bytes().repeat(FRAME_SAMPLES));
+            }
+            expected.extend(
+                0.002_f32
+                    .to_le_bytes()
+                    .repeat((gap - usize::from(delayed_prefix)) * FRAME_SAMPLES),
+            );
             expected.extend(0.3_f32.to_le_bytes().repeat(10 * FRAME_SAMPLES));
             assert_eq!(next.pcm_f32le, expected);
             stop.send_replace(true);
@@ -486,6 +515,7 @@ async fn a_late_wake_keeps_a_cut_onset_but_not_previous_or_continuous_speech() {
 
 #[tokio::test]
 async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
+    let started = test_clock_ms();
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_, service) = services();
         let (stop, shutdown) = watch::channel(false);
@@ -545,7 +575,10 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
         assert!(command.follow_up_of.is_empty());
         assert_eq!(follow_up.follow_up_of, command.utterance_id);
         assert_ne!(follow_up.utterance_id, command.utterance_id);
-        assert_eq!(follow_up.audio_start_bound_unix_ms, 0);
+        assert!(
+            (started..=follow_up.captured_at_unix_ms)
+                .contains(&follow_up.audio_start_bound_unix_ms)
+        );
         assert_eq!(follow_up.capture_epoch, command.capture_epoch);
         assert!(!follow_up.uncontested_wake);
         assert_eq!(follow_up.parakeet_shadow_text, "hall");
@@ -556,7 +589,9 @@ async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
         let ambient = stream.next().await.unwrap().unwrap();
         assert_eq!(ambient.kind(), UtteranceKind::Ambient);
         assert!(ambient.follow_up_of.is_empty());
-        assert_eq!(ambient.audio_start_bound_unix_ms, 0);
+        assert!(
+            (started..=ambient.captured_at_unix_ms).contains(&ambient.audio_start_bound_unix_ms)
+        );
         assert!(!ambient.continues_segment);
         assert_eq!(
             ambient.pcm_f32le,
@@ -2067,6 +2102,7 @@ async fn partial_reads_have_one_frame_deadline_and_model_errors_never_reboot_liv
 
 #[tokio::test]
 async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_wake() {
+    let started = test_clock_ms();
     use nexa_audiod::arbiter::WakeArbiter;
     tokio::time::timeout(Duration::from_secs(8), async {
         for (speech, quiet, recovered, peer_first) in [
@@ -2141,9 +2177,10 @@ async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_w
             frames(&mine, 4, 0.).await;
             let capture = stream.next().await.unwrap().unwrap();
             assert!(!capture.uncontested_wake);
-            if recovered {
-                assert_eq!(capture.audio_start_bound_unix_ms, 0);
-            }
+            assert!(
+                (started..=capture.captured_at_unix_ms)
+                    .contains(&capture.audio_start_bound_unix_ms)
+            );
             assert_eq!(capture.room_id, if recovered { "living" } else { "hall" });
             assert_eq!(
                 capture.kind(),
