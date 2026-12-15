@@ -15,7 +15,14 @@ const WEATHER: &str = "weather.fixture";
 const HOME: &str = "PATH_TYPE_FAST_DOMOTICS";
 const REJECTED: &str = "PATH_TYPE_REJECTED";
 
-async fn office() -> Result<(Harness, MockServer)> {
+#[derive(Clone, Copy, PartialEq)]
+enum Feedback {
+    Requested,
+    StillCooling,
+    SceneAtHalf,
+}
+
+async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
     let ha = MockServer::start().await;
     let level = Arc::new(AtomicU8::new(0));
     let cooling = Arc::new(AtomicBool::new(false));
@@ -62,11 +69,16 @@ async fn office() -> Result<(Harness, MockServer)> {
         .await;
     for (pct, raw) in [(40, 102), (80, 204)] {
         let level = level.clone();
+        let observed = if pct == 80 && feedback == Feedback::SceneAtHalf {
+            128
+        } else {
+            raw
+        };
         Mock::given(method("POST"))
             .and(path("/api/services/light/turn_on"))
             .and(body_json(json!({"entity_id":LAMP,"brightness_pct":pct})))
             .respond_with(move |_: &wiremock::Request| {
-                level.store(raw, Ordering::SeqCst);
+                level.store(observed, Ordering::SeqCst);
                 ResponseTemplate::new(200).set_body_json(json!([]))
             })
             .mount(&ha)
@@ -78,7 +90,9 @@ async fn office() -> Result<(Harness, MockServer)> {
             .and(path("/api/services/climate/set_hvac_mode"))
             .and(body_json(json!({"entity_id":AIR,"hvac_mode":mode})))
             .respond_with(move |_: &wiremock::Request| {
-                cooling.store(active, Ordering::SeqCst);
+                if active || feedback != Feedback::StillCooling {
+                    cooling.store(active, Ordering::SeqCst);
+                }
                 ResponseTemplate::new(200).set_body_json(json!([]))
             })
             .mount(&ha)
@@ -175,7 +189,7 @@ impl Change {
             }
         }
     }
-    fn verify(self, r: &v1::HomeActionReceipt) {
+    fn verify(self, r: &v1::HomeActionReceipt, status: &str) {
         let (root, operation, leaf, effect) = match self {
             Self::Forty => (LIGHT, "brightness", LAMP, "brightness"),
             Self::Reading => (READING, "activate_scene", LAMP, "brightness"),
@@ -183,20 +197,41 @@ impl Change {
         };
         assert_eq!(r.entity_id, root);
         assert_eq!(r.operation, operation);
-        assert_eq!(r.status, "confirmed");
+        assert_eq!(r.status, status);
         assert_eq!(r.effects.len(), 1);
         assert_eq!(r.effects[0].entity_id, leaf);
         assert_eq!(r.effects[0].operation, effect);
-        assert_eq!(r.effects[0].status, "confirmed");
+        assert_eq!(r.effects[0].status, status);
     }
 }
 
 type Step<'a> = (&'a str, &'a str, &'a str, &'a str, Option<Change>);
 
+async fn run(steps: &[Step<'_>]) -> Result {
+    run_with(Feedback::Requested, steps).await
+}
+
+// Require an actual post-dispatch observation. A stale copy of the initial
+// state and a missing HA connection could otherwise produce the same reply.
+async fn verify_reread(ha: &MockServer, entity: &str) -> Result {
+    let requests = ha.received_requests().await.ok_or("missing request log")?;
+    let last = requests
+        .iter()
+        .rposition(|r| r.method == "POST")
+        .ok_or("no dispatch")?;
+    let target = format!("/api/states/{entity}");
+    assert!(
+        requests[last + 1..]
+            .iter()
+            .any(|r| r.method == "GET" && r.url.path() == target)
+    );
+    Ok(())
+}
+
 /// Every sequence starts with the lights and climate off. Each mutation
 /// must add its own receipt. Subsequent queries must preserve that history.
-async fn run(steps: &[Step<'_>]) -> Result {
-    let (mut h, ha) = office().await?;
+async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
+    let (mut h, ha) = office(feedback).await?;
     let mut events = h
         .client
         .subscribe_live_events(v1::SubscribeLiveEventsRequest {
@@ -246,6 +281,7 @@ async fn run(steps: &[Step<'_>]) -> Result {
                     break;
                 }
             }
+            assert!(h.spoken.is_empty(), "extra reply for {text}");
         }
         let receipts = h
             .client
@@ -265,7 +301,16 @@ async fn run(steps: &[Step<'_>]) -> Result {
                     !r.request_id.is_empty()
                         && history.iter().all(|old| old.request_id != r.request_id)
                 );
-                action.verify(r);
+                if matches!(
+                    (feedback, action),
+                    (Feedback::StillCooling, Change::ClimateOff)
+                        | (Feedback::SceneAtHalf, Change::Reading)
+                ) {
+                    action.verify(r, "accepted");
+                    verify_reread(&ha, &r.effects[0].entity_id).await?;
+                } else {
+                    action.verify(r, "confirmed");
+                }
                 sent.push(action.post());
             }
             (None, []) => {}
@@ -425,5 +470,62 @@ async fn negation_and_an_unconfigured_destination_never_default_to_the_office() 
             None,
         ),
     ])
+    .await
+}
+
+#[tokio::test]
+async fn accepted_off_does_not_claim_or_retry_a_shutdown_while_cooling_continues() -> Result {
+    let observed = "El aire está en modo frío, a 22,5 grados. El ambiente está a 24 grados.";
+    run_with(
+        Feedback::StillCooling,
+        &[
+            (
+                DESK,
+                "Nexa, prendé el aire en frío.",
+                HOME,
+                "El aire del escritorio está en modo frío.",
+                Some(Change::Cool),
+            ),
+            (
+                DESK,
+                "Nexa, apagá el aire.",
+                HOME,
+                "Mandé la orden.",
+                Some(Change::ClimateOff),
+            ),
+            (DESK, "Nexa, ¿cómo está el aire?", HOME, observed, None),
+            (
+                "hall",
+                "Nexa, ¿cómo está el aire del escritorio?",
+                HOME,
+                observed,
+                None,
+            ),
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_lit_lamp_at_the_wrong_level_cannot_confirm_a_scene() -> Result {
+    run_with(
+        Feedback::SceneAtHalf,
+        &[
+            (
+                "hall",
+                "Nexa, activá la escena lectura del escritorio.",
+                HOME,
+                "Mandé la orden.",
+                Some(Change::Reading),
+            ),
+            (
+                DESK,
+                "Nexa, ¿cómo está la luz?",
+                HOME,
+                "La luz está encendida al 50 por ciento.",
+                None,
+            ),
+        ],
+    )
     .await
 }
