@@ -348,15 +348,28 @@ impl WakeArbiter {
         state.next_id = state.next_id.wrapping_add(1).max(1);
         state.note_activity(now);
         let id = state.next_id;
+        // A late trigger may see only one live peer of a larger election:
+        // another endpoint could already have yielded or been withdrawn.
+        // Inherit the size and voice veto, never evidence *for* localization.
+        // Keep the count of actual live peers separate for the lab group.
+        let mut live = 0u8;
         let mut peers = 0u8;
+        let mut prior: Option<&(f32, String)> = None;
         for claim in state.claims.iter_mut().filter(|claim| !claim.won) {
             claim.peers = claim.peers.saturating_add(1);
-            peers = peers.saturating_add(1);
+            live = live.saturating_add(1);
+            peers = peers.max(claim.peers);
+            if let Some(voice) = claim.strongest_yield.as_ref()
+                && prior.is_none_or(|p| voice.0 > p.0)
+            {
+                prior = Some(voice);
+            }
         }
+        let strongest_yield = prior.cloned();
         state.claims.push(Claim {
             peers,
             voiced_yields: 0,
-            strongest_yield: None,
+            strongest_yield,
             rejected_peer: None,
             id,
             room_id: room_id.to_owned(),
@@ -369,7 +382,7 @@ impl WakeArbiter {
             won: false,
         });
         if self.simulate_group {
-            state.group = Group::start(&state.claims, peers);
+            state.group = Group::start(&state.claims, live);
         }
         WakeClaim {
             arbiter: self.clone(),
