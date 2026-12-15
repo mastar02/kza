@@ -496,6 +496,58 @@ mod tests {
     }
 
     #[test]
+    fn rehearsal_primary_status_is_private_closed_and_consistent_with_the_read() {
+        let project = |r: &Value| page(json!({"rows":[r]}), "fixture", 0, 80);
+        let mut row = json!({"room_id":"fixture","index":2,"kind":"command","at_ms":50_000,
+            "duration_ms":1200,"session":null,"voice":null,"continues":false,"interrupted":false,"admitted":false,
+            "text":null,"alternative":null,"check":"pending","changed":false,"expires_at":100,"older":false,
+            "evaluation":{"origin":"direct","status":"pending","text":null,"changed":false,"possible_miss":false,
+                "first":null,"second":null,"third":null}});
+        assert_eq!(project(&row).ok(), Some(json!({"rows":[row]})));
+        for value in [
+            "pending",
+            "timeout",
+            "failed",
+            "empty",
+            "cancelled",
+            "skipped",
+        ] {
+            row["evaluation"]["primary_status"] = json!(value);
+            assert_eq!(project(&row).ok(), Some(json!({"rows":[row]})));
+            for admitted in [Value::Null, json!(true)] {
+                let mut wrong = row.clone();
+                wrong["admitted"] = admitted;
+                assert!(project(&wrong).is_err());
+            }
+        }
+        for value in [
+            Value::Null,
+            json!(false),
+            json!("ok"),
+            json!("message"),
+            json!({"error":"raw"}),
+        ] {
+            row["evaluation"]["primary_status"] = value;
+            assert!(project(&row).is_err());
+        }
+        row["text"] = json!("prueba");
+        row["evaluation"]["first"] =
+            json!({"named":false,"intent":"unknown","target":null,"percent":null});
+        row["evaluation"]["primary_status"] = json!("timeout");
+        assert!(project(&row).is_err());
+        row["evaluation"]["primary_status"] = json!("ok");
+        assert_eq!(project(&row).ok(), Some(json!({"rows":[row]})));
+        let mut raw = row.clone();
+        raw["evaluation"]["error"] = json!("raw");
+        assert!(project(&raw).is_err());
+        row["kind"] = json!("conversation");
+        row["admitted"] = Value::Null;
+        row["session"] = json!(1);
+        row["evaluation"]["origin"] = json!("ambient");
+        assert!(project(&row).is_err());
+    }
+
+    #[test]
     fn strict_single_room_review_has_no_identifier_vector_audio_or_expired_text() {
         let req = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
         assert!(query(&req).is_ok());

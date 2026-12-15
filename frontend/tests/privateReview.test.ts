@@ -230,6 +230,46 @@ describe('private comparison', () => {
   const read = (row: unknown) => privatePage([row], 'test-office', 'rev', 0)
   const compare = (e: unknown) => read({ ...compared, evaluation: e })
 
+  const rehearsal = (primary_status: unknown) => ({
+    ...direct, text: null, changed: false,
+    evaluation: { ...direct.evaluation, first: null, changed: false, primary_status },
+  })
+
+  it('rejects malformed or contradictory primary statuses while leaving older rows alone', () => {
+    expect(read(direct).rows[0]?.evaluation).not.toHaveProperty('primary_status')
+    for (const value of ['ok', 'bad', 'constructor', '__proto__', 0, undefined, null, {}, ['failed']]) {
+      expect(() => read(rehearsal(value))).toThrow()
+    }
+    for (const admitted of [null, true]) expect(() => read({ ...rehearsal('failed'), admitted })).toThrow()
+    expect(() => read({ ...direct, evaluation: { ...direct.evaluation, primary_status: 'empty' } })).toThrow()
+    expect(() => read({ ...item, evaluation: { ...evaluation, primary_status: 'ok' } })).toThrow()
+    expect(() => read({ ...direct, evaluation: { ...direct.evaluation, primary_status: 'ok', error: 'raw' } })).toThrow()
+  })
+
+  it.each([
+    ['pending', 'Lectura inicial pendiente.'],
+    ['empty', 'La lectura inicial terminó sin texto.'],
+    ['failed', 'Falló la lectura inicial.'],
+    ['timeout', 'Se agotó el tiempo de la lectura inicial.'],
+    ['cancelled', 'Se canceló la lectura inicial.'],
+    ['skipped', 'Se omitió la lectura inicial por falta de capacidad.'],
+    ['ok', direct.text],
+  ])('renders the private rehearsal status %s without disturbing the other readings', async (status, label) => {
+    const row = status === 'ok' ? { ...direct, evaluation: { ...direct.evaluation, primary_status: status } } : rehearsal(status)
+    const page = read(row)
+    const target = document.createElement('div')
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
+    try {
+      expect(target.querySelector('article header')?.textContent).toContain('Ensayo')
+      expect(target.querySelector('.reading')?.textContent).toContain(label)
+      expect(target.textContent).toContain(direct.alternative)
+      expect(target.textContent).toContain(direct.evaluation.text)
+      expect(target.querySelector('article button, article a, article form, audio')).toBeNull()
+    } finally {
+      await unmount(view)
+    }
+  })
+
   it('renders three isolated hypothetical outcomes without actions, requests or storage', async () => {
     const page = read({ ...direct, alternative: 'Nexa, poné la luz amarilla en la cocina',
       evaluation: { ...direct.evaluation, second: { ...second, intent: 'yellow', target: 'cocina' } } })

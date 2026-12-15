@@ -254,6 +254,7 @@ async fn valid_attempts_reach_only_private_transcription_and_pure_preview() -> R
         })
         .await??;
         assert_eq!(row["admitted"], false);
+        assert_eq!(row["evaluation"]["primary_status"], "ok");
         if i < 4 {
             assert_eq!(row["evaluation"]["origin"], id);
         }
@@ -302,6 +303,7 @@ async fn private_conversations_and_secondary_reads_stay_in_the_archive() -> Resu
     }
     let page = rows(&mut h, &view.revision).await?;
     assert_eq!(page[0]["kind"], "conversation");
+    assert!(page[0]["evaluation"].get("primary_status").is_none());
     assert_eq!(page[0]["text"], "un tramo de prueba");
     assert_eq!(page[1]["admitted"], false);
     let evaluation = &page[1]["evaluation"];
@@ -331,6 +333,12 @@ async fn pausing_cancels_pending_reads_and_reconnect_cannot_redeliver() -> Resul
     }
     let detail = h.client.get_health(v1::Empty {}).await?.into_inner().detail;
     assert!(detail.split("; ").any(|f| f == "queue_full=1"), "{detail}");
+    let page = rows(&mut h, &revision).await?;
+    assert_eq!(page[0]["evaluation"]["primary_status"], "skipped");
+    for index in [1, 2] {
+        assert_eq!(page[index]["evaluation"]["primary_status"], "pending");
+        assert_eq!(page[index]["admitted"], false);
+    }
     assert!(h.modes.try_recv().is_err());
     private_review::private_mode(&mut h, false).await?;
     assert!(rows(&mut h, &revision).await.is_err());
@@ -374,7 +382,13 @@ async fn transcription_timeout_can_never_produce_a_public_failure_receipt() -> R
         .await?;
     rejected(&mut events, "timeout").await?;
     assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    let revision = status(&mut h).await?.revision;
+    let reading = rows(&mut h, &revision).await?;
+    assert_eq!(reading[0]["evaluation"]["primary_status"], "pending");
     tokio::time::sleep(Duration::from_secs(11)).await;
+    let reading = rows(&mut h, &revision).await?;
+    assert_eq!(reading[0]["evaluation"]["primary_status"], "timeout");
+    assert!(reading[0]["text"].is_null() && reading[0]["evaluation"]["first"].is_null());
     // A secondary read may already be scheduled. Revoke it before checking
     // that a new primary can use the lane vacated by the timed-out first pass.
     private_review::private_mode(&mut h, false).await?;
@@ -387,5 +401,101 @@ async fn transcription_timeout_can_never_produce_a_public_failure_receipt() -> R
         .await?;
     rejected(&mut events, "recovered").await?;
     assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    quiet(h, ha, llm, events).await
+}
+
+#[tokio::test]
+async fn private_first_read_distinguishes_blank_success_from_rpc_failure() -> Result {
+    let (mut h, ha, llm, mut events) = setup().await?;
+    private_review::private_mode(&mut h, true).await?;
+    h.clock.advance(3);
+    let revision = status(&mut h).await?.revision;
+    h.capture_scripted(
+        v1::AudioUtterance {
+            room_id: "living".into(),
+            utterance_id: "blank".into(),
+            kind: Kind::Command.into(),
+            wake_score: 0.99,
+            ..Default::default()
+        },
+        1280,
+        vec![v1::TranscribeResponse {
+            text: "  ".into(),
+            ..Default::default()
+        }],
+    )
+    .await?;
+    rejected(&mut events, "blank").await?;
+    assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    // An exhausted synthetic script returns a gRPC unavailable status.
+    h.utterance("error", "Nexa, apagá la luz", Kind::Command)
+        .await?;
+    rejected(&mut events, "error").await?;
+    assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    let page = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let page = rows(&mut h, &revision).await?;
+            if page[0]["evaluation"]["primary_status"] != "pending" {
+                break Result::<Value>::Ok(page);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(page[0]["evaluation"]["primary_status"], "failed");
+    assert_eq!(page[1]["evaluation"]["primary_status"], "empty");
+    for i in [0, 1] {
+        assert!(page[i]["text"].is_null() && page[i]["evaluation"]["first"].is_null());
+        assert_eq!(page[i]["admitted"], false);
+    }
+    assert!(!page.to_string().contains("synthetic command inference"));
+    quiet(h, ha, llm, events).await
+}
+
+#[tokio::test]
+async fn rehearsal_erasure_removes_the_target_and_cancels_pending_primary_reads() -> Result {
+    let (mut h, ha, llm, mut events) = setup().await?;
+    private_review::private_mode(&mut h, true).await?;
+    h.clock.advance(3);
+    let revision = status(&mut h).await?.revision;
+    h.utterance("erase", "__stall_transcription__", Kind::Command)
+        .await?;
+    rejected(&mut events, "erase").await?;
+    assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    h.utterance("waiting", "Nexa, apagá la luz", Kind::Command)
+        .await?;
+    rejected(&mut events, "waiting").await?;
+    h.client
+        .mutate_memory_item(v1::MemoryMutationRequest {
+            actor: Some(reviewer()),
+            operation: "erase_conversation".into(),
+            target_id: "erase".into(),
+            payload_json: String::new(),
+        })
+        .await?;
+    let fence = tokio::time::timeout(Duration::from_secs(3), events.message())
+        .await??
+        .ok_or("event stream closed")?;
+    assert_eq!(fence.kind(), Event::ErasureFence);
+    assert_eq!(fence.conversation_id, "erase");
+    assert_eq!(
+        serde_json::from_str::<Value>(&fence.payload_json)?,
+        json!({"erasure_id":"erased"})
+    );
+    let page = rows(&mut h, &revision).await?;
+    assert_eq!(page.as_array().map(Vec::len), Some(1));
+    assert_eq!(page[0]["evaluation"]["primary_status"], "cancelled");
+    assert!(page[0]["text"].is_null());
+    assert!(h.modes.try_recv().is_err());
+    h.utterance("erase", "Nexa, prendé la luz", Kind::Command)
+        .await?;
+    h.utterance("barrier", "Nexa, ¿qué hora es?", Kind::Command)
+        .await?;
+    rejected(&mut events, "barrier").await?;
+    assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    let page = rows(&mut h, &revision).await?;
+    assert_eq!(page.as_array().map(Vec::len), Some(2));
+    assert_eq!(page[1]["evaluation"]["primary_status"], "cancelled");
+    assert!(page[1]["text"].is_null());
     quiet(h, ha, llm, events).await
 }

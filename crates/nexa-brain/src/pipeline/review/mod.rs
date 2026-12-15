@@ -995,6 +995,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rehearsal_pause_and_resume_alone_replace_the_active_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let review = Review::open(dir.path().join("policy"), vec!["living".into()], 10_000).await;
+        let clock: Arc<dyn BrainClock> = Arc::new(TestClock);
+        let initial = review.status(10_000).await;
+        assert!(review.evaluation_window().is_none());
+        let active = review
+            .configure(all_present(&initial.revision), clock.clone())
+            .await
+            .unwrap();
+        let first = review.evaluation_window().unwrap();
+        assert!(!first.is_cancelled());
+        let paused = review
+            .configure(request_state(false, ""), clock.clone())
+            .await
+            .unwrap();
+        assert!(first.is_cancelled());
+        assert!(review.evaluation_window().is_none());
+        let fresh = review
+            .configure(all_present(&paused.revision), clock)
+            .await
+            .unwrap();
+        assert_ne!(fresh.revision, active.revision);
+        let current = review.evaluation_window().unwrap();
+        assert!(first.is_cancelled() && !current.is_cancelled());
+        let u = AudioUtterance {
+            utterance_id: "retry".into(),
+            ..command()
+        };
+        let ticket = review.evaluation_attempt(&u, 12_000).unwrap();
+        review.finish_evaluation(&first, &u, "tardía", 12_000);
+        review.finish_evaluation(&ticket, &u, "actual", 12_000);
+        let request = serde_json::json!({"view":"private_review","room_id":"living","revision":fresh.revision,"before":0});
+        let page = review
+            .transcript_page(&request.to_string(), 12_000)
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(page["rows"][0]["text"], "actual");
+    }
+
+    #[tokio::test]
     async fn rehearsal_revokes_under_lock_before_a_queued_pause_changes_generation() {
         let dir = tempfile::tempdir().unwrap();
         let review = Review::open(dir.path().join("policy"), vec!["living".into()], 10_000).await;
