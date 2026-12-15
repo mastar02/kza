@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -31,6 +32,8 @@ RUNNERS = [
     RUST / "barge_lab.rs",
     RUST / "barge_lab/signal.rs",
     RUST / "barge_lab/playback.rs",
+    RUST / "barge_lab/cancel.rs",
+    RUST / "barge_lab/comparison.rs",
 ]
 CARGO = [
     "cargo",
@@ -344,7 +347,7 @@ STAGES = {
 }
 
 
-def transitions(sequences):
+def transitions(sequences, stages=STAGES):
     """Keep improvements and losses separate, even for identical totals."""
     length = len(sequences[0])
     labels = (
@@ -353,7 +356,7 @@ def transitions(sequences):
         else [f"{x:03b}" for x in range(8)]
     )
     counts = {}
-    for stage, success in STAGES.items():
+    for stage, success in stages.items():
         hist = dict.fromkeys(labels, 0)
         for sequence in sequences:
             index = 0
@@ -522,6 +525,207 @@ def score(plan, native):
     return result
 
 
+def cancellation_record(plan, trial, native):
+    """Separate immutable microphone identity from delivery of filtered audio."""
+    require(isinstance(native, dict) and "cancel" in native, "missing_cancellation")
+    info = native["cancel"]
+    result = {k: v for k, v in native.items() if k != "cancel"}
+    sample = plan["samples"][trial["source"]]
+    reply = plan["samples"][trial["reply"]]
+    verify(sample, trial, reply, result)
+    require(
+        set(info)
+        == {
+            "total_ns",
+            "active_ns",
+            "modified_frames",
+            "deviation",
+            "same_input",
+            "processed",
+        }
+        and type(info["same_input"]) is bool
+        and nat(info["total_ns"])
+        and nat(info["modified_frames"])
+        and isinstance(info["active_ns"], list)
+        and all(nat(n) for n in info["active_ns"])
+        and info["modified_frames"]
+        <= len(info["active_ns"])
+        <= sample["samples"] // FRAME
+        and sum(info["active_ns"]) <= info["total_ns"],
+        "invalid_cancellation_cost",
+    )
+    if trial.get("mode") == "reference":
+        require(not info["active_ns"] and info["same_input"], "active_reference_filter")
+    d = info["deviation"]
+    expected = sample["end"] - sample["onset"] if trial["user"] else sample["samples"]
+    require(
+        set(d) == {"samples", "input_error", "output_error"}
+        and nat(d["samples"])
+        and d["samples"] == expected
+        and all(type(x) in (float, int) and 0 <= x <= 4 * expected for x in d.values())
+        and (trial["gain"] or d["input_error"] == 0),
+        "invalid_deviation",
+    )
+    raw = result["coverage"]
+    processed = info["processed"]
+    verify(sample, trial, reply, {**result, "coverage": processed})
+    if trial["user"]:
+        require(
+            all(
+                raw[k] == processed[k]
+                for k in ("samples", "speech", "masked", "masked_prefix")
+            )
+            and all(
+                raw[k] <= processed[k]
+                for k in ("retained", "speech_kept", "prefix_kept")
+            )
+            and raw["leading_lost"] >= processed["leading_lost"],
+            "inflated_unmodified_coverage",
+        )
+    if not info["modified_frames"]:
+        require(
+            raw == processed and d["input_error"] == d["output_error"],
+            "changed_without_filter",
+        )
+    return result, info
+
+
+def cancellation_group(rows, user):
+    """Keep voice, ordinary noise and self-naming controls strictly separate."""
+    sequences = []
+    deviation = [info["deviation"] for _, _, info, _ in rows]
+    support = [info["processed"] for _, _, info, _ in rows]
+    size = sum(d["samples"] for d in deviation)
+    before = sum(d["input_error"] for d in deviation)
+    after = sum(d["output_error"] for d in deviation)
+    results = {
+        "trials": len(rows),
+        "samples": size,
+        "input_error_rms": math.sqrt(before / size),
+        "output_error_rms": math.sqrt(after / size),
+        "error_reduction_db": 10 * math.log10(before / after)
+        if before and after
+        else None,
+    }
+    if user:
+        for old, new, info, sample in rows:
+            sequences.append(
+                (
+                    describe(sample, old),
+                    describe(sample, {**new, "coverage": info["processed"]}),
+                )
+            )
+        outcomes = {
+            **STAGES,
+            "stop_during": lambda r: r["state"] == "during",
+            "single_with_speech": lambda r: r["published"] == 1
+            and r["coverage"]["speech_kept"] > 0,
+        }
+        results.update(
+            processed_interval_delivered=rate(
+                sum(c["retained"] for c in support), size
+            ),
+            processed_prefix_delivered=rate(
+                sum(c["prefix_kept"] for c in support),
+                sum(min(4 * FRAME, c["samples"]) for c in support),
+            ),
+            processed_speech_delivered=rate(
+                sum(c["speech_kept"] for c in support),
+                sum(c["speech"] for c in support),
+            ),
+        )
+    else:
+        sequences = [(old, new) for old, new, _, _ in rows]
+        outcomes = {
+            "false_stop": lambda r: r["stop_sample"] is not None,
+            "false_detection": lambda r: r["detected"] > 0,
+            "false_publication": lambda r: r["published"] > 0,
+        }
+    outcomes["duplicate"] = lambda r: r["published"] > 1
+    return {**results, **transitions(sequences, outcomes)}
+
+
+def cancellation_variant(plan, baseline, records):
+    grouped = defaultdict(lambda: defaultdict(list))
+    native = []
+    for t, row, (new, info) in zip(plan["trials"], baseline, records, strict=True):
+        old = row["observed"]
+        sample = plan["samples"][t["source"]]
+        if t["user"]:
+            require(
+                old["coverage"]["speech"] == new["coverage"]["speech"],
+                "changed_vad_denominator",
+            )
+        native.append({"index": row["index"], "observed": new})
+        kind = "user" if t["user"] else "control"
+        mode = t.get("mode")
+        if mode == "reference":
+            kind = "reference_" + kind
+        elif mode in NAMED:
+            kind = mode
+        for key in ("all", f"g{t['gain']}_d{t['delay_ms']}"):
+            grouped[kind][key].append((old, new, info, sample))
+    return {
+        **score(plan, native),
+        "paired": {
+            kind: {
+                key: cancellation_group(items, kind in ("user", "reference_user"))
+                for key, items in groups.items()
+            }
+            for kind, groups in grouped.items()
+        },
+    }
+
+
+def score_cancellation(plan, native):
+    """Compare the same trials twice. Only feedback differences require a third replay."""
+    baseline = []
+    live = []
+    fixed = []
+    elapsed = []
+    total = 0
+    modified = 0
+    reruns = 0
+    for i, (t, row) in enumerate(zip(plan["trials"], native, strict=True)):
+        require(
+            set(row) == {"index", "observed", "candidate", "shadow"}
+            and nat(row["index"])
+            and row["index"] == i,
+            "invalid_comparison",
+        )
+        baseline.append({"index": i, "observed": row["observed"]})
+        record = cancellation_record(plan, t, row["candidate"])
+        info = record[1]
+        elapsed.extend(info["active_ns"])
+        total += info["total_ns"]
+        modified += info["modified_frames"]
+        live.append(record)
+        if info["same_input"]:
+            require(row["shadow"] is None, "spurious_shadow")
+            fixed.append(record)
+        else:
+            shadow = cancellation_record(plan, t, row["shadow"])
+            require(shadow[1]["same_input"], "invalid_shadow_source")
+            fixed.append(shadow)
+            reruns += 1
+    summary = score(plan, baseline)
+    summary["cancel_echo"] = {
+        "filter": "causal_sparse_two_path_v1",
+        "trials": len(baseline),
+        "shadow_replays": reruns,
+        "cost": {
+            "total_ms": total / 1e6,
+            "active_frame_ms": measure.percentiles([t / 1e6 for t in elapsed]),
+            "max_active_ms": max(elapsed) / 1e6 if elapsed else None,
+            "over_80ms": sum(t > 80_000_000 for t in elapsed),
+            "modified_frames": modified,
+        },
+        "closed_loop": cancellation_variant(plan, baseline, live),
+        "same_input": cancellation_variant(plan, baseline, fixed),
+    }
+    return summary
+
+
 def run(a):
     require(not a.report.is_symlink() and not a.report.exists(), "existing_output")
     require(0.01 <= a.threshold <= 1.0, "invalid_threshold")
@@ -557,6 +761,7 @@ def run(a):
             NEXA_BARGE_PLAN=str(config),
             NEXA_BARGE_RESULTS=str(native),
             NEXA_BARGE_THRESHOLD=str(a.threshold),
+            NEXA_BARGE_CANCEL="1" if a.cancel_echo else "0",
             NEXA_BARGE_VAD=str(files["vad"]),
             NEXA_BARGE_WAKE=str(wake),
             ORT_DYLIB_PATH=str(files["ort"]),
@@ -569,7 +774,8 @@ def run(a):
             "invalid_run",
         )
         with native.open(encoding="utf8") as f:
-            metrics = score(plan, (json.loads(line) for line in f))
+            scorer = score_cancellation if a.cancel_echo else score
+            metrics = scorer(plan, (json.loads(line) for line in f))
     require(
         exp.stamps(files) == stamps
         and exp.validate_bank(bank)[1] == identity
@@ -577,7 +783,9 @@ def run(a):
         "changed_inputs",
     )
     report = {
-        "schema": "nexa-synthetic-barge-v2"
+        "schema": "nexa-synthetic-barge-v3"
+        if a.cancel_echo
+        else "nexa-synthetic-barge-v2"
         if a.contrast or a.named_playback
         else "nexa-synthetic-barge-v1",
         "production_authorized_by_report": False,
@@ -608,6 +816,11 @@ def main(argv=None):
     parser.add_argument("--wake", type=Path)
     parser.add_argument("--threshold", type=float, default=0.4)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument(
+        "--cancel-echo",
+        action="store_true",
+        help="Comparar la cancelación causal en lazo cerrado y con la entrada fija de referencia.",
+    )
     parser.add_argument(
         "--contrast",
         action="store_true",

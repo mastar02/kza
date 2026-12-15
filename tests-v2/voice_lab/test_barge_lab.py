@@ -2,6 +2,7 @@
 
 import json
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 
 import barge_lab as lab
@@ -65,6 +66,112 @@ def native(plan):
                 "coverage": coverage if yes else None,
             },
         }
+
+
+def native_cancel(plan):
+    for t, row in zip(plan["trials"], native(plan), strict=True):
+        sample = plan["samples"][t["source"]]
+        live = deepcopy(row["observed"])
+        live["cancel"] = {
+            "same_input": True,
+            "modified_frames": 0,
+            "active_ns": [200000, 400000] if t.get("mode") != "reference" else [],
+            "total_ns": 620000,
+            "processed": deepcopy(live["coverage"]),
+            "deviation": {
+                "samples": sample["end"] - sample["onset"]
+                if t["user"]
+                else sample["samples"],
+                "input_error": 1.0 if t["gain"] else 0.0,
+                "output_error": 1.0 if t["gain"] else 0.0,
+            },
+        }
+        yield {**row, "candidate": live, "shadow": None}
+
+
+def test_cancel_compares_on_the_same_grid_and_never_credits_filtered_audio_as_original():
+    plan = lab.make_plan(cases(), False, contrast=True, named_playback=True)
+    rows = list(native_cancel(plan))
+    live = rows[2]["candidate"]
+    info = live["cancel"]
+    info["modified_frames"] = 1
+    info["deviation"]["output_error"] = 0.25
+    live["coverage"].update(
+        retained=0,
+        speech_kept=0,
+        prefix_kept=0,
+        leading_lost=live["coverage"]["samples"],
+    )
+    i = next(
+        i
+        for i, t in enumerate(plan["trials"])
+        if t.get("mode") == "mention" and t["gain"] == 700
+    )
+    rows[i]["shadow"] = deepcopy(rows[i]["candidate"])
+    rows[i]["candidate"]["cancel"]["same_input"] = False
+    rows[i]["candidate"].update(
+        stop_sample=32 * lab.FRAME,
+        burst_us=1234,
+        onnx_us=789,
+        published=1,
+        detected=1,
+        threshold_frames=2,
+    )
+    data = lab.score_cancellation(plan, rows)
+    assert data["groups"] == lab.score(plan, native(plan))["groups"]
+    result = data["cancel_echo"]
+    assert result["trials"] == 264 and result["shadow_replays"] == 1
+    assert result["cost"]["active_frame_ms"] == {
+        "n": 480,
+        "p50": 0.2,
+        "p95": 0.4,
+        "p99": 0.4,
+    }
+    closed = result["closed_loop"]
+    fixed = result["same_input"]
+    assert closed["paired"]["mention"]["all"]["false_stop"]["gained"] == 1
+    assert fixed["paired"]["mention"]["all"]["false_publication"]["gained"] == 0
+    assert closed["paired"]["control"]["all"]["false_stop"]["gained"] == 0
+    assert closed["paired"]["user"]["all"]["processed_interval_delivered"]["pct"] == 100
+    assert closed["groups"]["all"]["interval_retained"]["pct"] < 100
+    assert (
+        fixed["paired"]["user"]["all"]["output_error_rms"]
+        < fixed["paired"]["user"]["all"]["input_error_rms"]
+    )
+    assert fixed["paired"]["user"]["all"]["trials"] == 60
+    assert fixed["contrast"]["no_playback"]["user"]["trials"] == 12
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["missing", "shadow", "mismatch", "identity", "oracle", "cost", "untrusted", "vad"],
+)
+def test_cancel_rejects_mismatched_inputs_cost_and_inflated_coverage(bad):
+    plan = lab.make_plan(cases(), False)
+    rows = list(native_cancel(plan))
+    r = rows[2]
+    info = r["candidate"]["cancel"]
+    if bad == "missing":
+        info["same_input"] = False
+    if bad == "shadow":
+        r["shadow"] = deepcopy(r["candidate"])
+    if bad == "mismatch":
+        info["same_input"] = False
+        r["shadow"] = deepcopy(r["candidate"])
+    if bad == "identity":
+        info["modified_frames"] = 1
+        info["processed"]["speech_kept"] -= 1
+    if bad == "oracle":
+        info["deviation"]["output_error"] = float("nan")
+    if bad == "cost":
+        info["total_ns"] = 100
+    if bad == "untrusted":
+        info["raw"] = []
+    if bad == "vad":
+        for c in [r["candidate"]["coverage"], info["processed"]]:
+            c["speech"] += 1
+    with pytest.raises(exp.Invalid):
+        lab.score_cancellation(plan, rows)
 
 
 def test_paired_grid_uses_other_voices_and_no_call_replies():
@@ -287,7 +394,14 @@ def test_malformed_results_never_reach_the_summary(change):
         lab.score(plan, rows)
 
 
-@pytest.mark.parametrize("options", [[], ["--contrast", "--named-playback"]])
+@pytest.mark.parametrize(
+    "options",
+    [
+        [],
+        ["--contrast", "--named-playback"],
+        ["--contrast", "--named-playback", "--cancel-echo"],
+    ],
+)
 def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
     monkeypatch,
     options,
@@ -318,9 +432,12 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
             assert "--ignored" in cmd and "--offline" in cmd and "hardware" in cmd
             assert env["ORT_DYLIB_PATH"] == str(root / "ort.so")
             assert env["NEXA_BARGE_THRESHOLD"] == "0.37"
+            cancel = "--cancel-echo" in options
+            assert env["NEXA_BARGE_CANCEL"] == str(int(cancel))
             plan = json.loads(Path(env["NEXA_BARGE_PLAN"]).read_text())
             with Path(env["NEXA_BARGE_RESULTS"]).open("x") as handle:
-                handle.writelines(json.dumps(row) + "\n" for row in native(plan))
+                result = native_cancel(plan) if cancel else native(plan)
+                handle.writelines(json.dumps(row) + "\n" for row in result)
             if changed:
                 (root / "vad/silero_vad.onnx").write_bytes(b"changed")
             return 0
@@ -334,7 +451,11 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
         assert report["assets"]["wake"]["files"] == 3
         assert not report["production_authorized_by_report"]
         assert report["groups"]["all"]["user"]["trials"] == 60
-        if options:
+        if "--cancel-echo" in options:
+            assert report["schema"] == "nexa-synthetic-barge-v3"
+            assert report["cancel_echo"]["trials"] == 264
+            assert "active_ns" not in raw
+        elif options:
             assert report["schema"] == "nexa-synthetic-barge-v2"
             assert report["contrast"]["no_playback"]["user"]["trials"] == 12
             assert report["named_playback"]["invocation"]["all"]["trials"] == 60
