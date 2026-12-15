@@ -66,3 +66,80 @@ autorización, vigencia, ni ejecución.
    en controles, efectos indebidos, duplicados o salidas a un modelo. La grilla
    solo negativa debe permanecer sin exposiciones nuevas. Sin recibos no se
    puede concluir mejora de ejecución. Ningún informe promueve una versión.
+
+## Reproducción local
+
+El análisis requiere un checkout limpio y el entorno del laboratorio con
+las versiones de NumPy, SoundFile, psutil, Faster Whisper, CTranslate2 y
+sherpa-onnx de los ensayos. No ejecuta ninguno de los modelos. Usar carpetas
+privadas externas a Git. Repetir por conjunto, sin mezclar artefactos.
+
+La siguiente etapa de inferencia es independiente del análisis. Usar el
+checkout Qwen congelado en `f94715d457ceda82611567fec80089810b77b026`.
+`$BANK` es la carpeta del banco, `$N` la corrida H90, `$Q` una carpeta
+nueva, `$ASSETS` la raíz de modelos y `$MODEL_LIST` el inventario de
+`sha256sum` de los tres ONNX y el árbol `tokenizer`, con rutas relativas
+al modelo ordenadas bajo `LC_ALL=C`.
+
+```bash
+set -eu
+umask 077
+MODEL="$ASSETS/candidates/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
+MODEL_SHA=d09690ea73f57ad10a67a6f6c3c168a0006223e1a64398a1d68fc1c6cb16ebf9
+printf '%s  %s\n' "$MODEL_SHA" "$MODEL_LIST" | sha256sum -c -
+(cd "$MODEL" && sha256sum -c "$MODEL_LIST")
+CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 \
+  python tests-v2/voice_lab/recognize.py "$BANK" "$ASSETS" "$Q/third.jsonl" \
+  --capture "$N/capture.jsonl" --engine qwen3 --cpu-threads 2 --frozen
+(cd "$MODEL" && sha256sum -c "$MODEL_LIST")
+sha256sum "$Q/third.jsonl" "$Q/third.meta.json"
+```
+
+Ejecutar el análisis desde el checkout que contiene `third_vote.py`. Pasar
+las huellas originales conservadas por separado. `$R` contiene el enlace de
+`a1c68d389b4ca88cd550414863d20b4e7083493b`, `$CAP` apunta al nuevo
+`capture.jsonl` junto a su `.cache.json`. El enlace fija las huellas del
+archivo auxiliar, las lecturas y la captura. Se verifica el inventario de
+los 21 programas de esa revisión y se exige reconstruir el mismo vínculo
+con el código del análisis. Es válido omitir `--rebind` para estudiar
+únicamente el acuerdo textual. En ese caso `strict_available=false`.
+
+```bash
+COMMON=(--bank "$BANK" --assets "$ASSETS" --model "$MODEL_LIST" "$MODEL_SHA"
+  --native "$N/run.json" "$N_SHA"
+  --third "$Q/third.jsonl" "$Q_SHA" "$Q/third.meta.json" "$META_SHA"
+  --rebind "$R/rebind.json" "$R_SHA" "$CAP")
+python tests-v2/voice_lab/third_vote.py "$OUT" "${COMMON[@]}"
+```
+
+Solo si `run.json` tiene `state=complete`, las tres entradas del simulador
+sintético `synthetic_voice_decisions` son, en orden, `$R/reads.jsonl`,
+`$OUT/optimistic.synthetic.jsonl` y `$OUT/strict.synthetic.jsonl`. Cada una
+requiere un archivo de recibos nuevo. Usar el mismo binario de laboratorio,
+`NEXA_LAB_CONCURRENCY=1` y `NEXA_LAB_SUGGESTION` sin definir. No simular
+con las filas de `votes.jsonl`, que solo contienen diagnósticos. La columna
+`shadow_ms` de las tres entradas sigue midiendo Parakeet.
+
+```bash
+python tests-v2/voice_lab/third_vote.py "$OUT_COMPARE" "${COMMON[@]}" \
+  --receipts "$CONTROL" "$CONTROL_SHA" "$OPT" "$OPT_SHA" "$STRICT" "$STRICT_SHA"
+```
+
+El comparador reconstruye cada entrada y valida el SHA-256 completo en
+cada recibo. Los hashes verifican el vínculo con la entrada, sin probar
+qué binario produjo los recibos.
+
+## Interpretación del informe
+
+- `lexical.secondary` compara por recorte y `lexical.groups.requests.wavs`
+  por pedido. `verifier_agreement` compara Parakeet contra Turbo antes y
+  Qwen contra Turbo después. Incluye pérdidas que una sustitución total
+  causaría. `lexical.disagreements` excluye la ausencia de Parakeet. La
+  demora condicional de Qwen se observa allí en `qwen_ms`, sin costes de
+  carga o cola. El campo `literal_equal` exige la misma cadena original.
+- `simulation.strict` exige más aciertos comprobados por pedido, sin
+  compensar pérdidas entre ejemplos ni atribuirse cambios de resultado
+  sin modificar la entrada. Cualquier sustitución en un control cuenta
+  como exposición, incluso si el simulador lo rechaza después.
+  `eligible_for_more_lab_tests` se refiere solo a ese conjunto y solo a
+  investigación posterior. Revisar los tres resultados por separado.
