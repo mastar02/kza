@@ -90,3 +90,60 @@ Los conjuntos y voces sintéticas ya se usaron. Este ensayo no estima
 efectos por usuario, no separa mecanismos internos de la red ni equivale
 a repeticiones entre máquinas o procesos independientes. No usa Brain
 ni servicios, no ejecuta acciones y no acredita promoción ni permisos.
+
+## Ejecutar con GPU 0
+
+El commit `fa7b66f80009f77e5140f363a9563b9126cae36c` fijó el protocolo.
+Ejecutar en un checkout limpio del lector y con las mismas dependencias
+locales que las referencias, incluidas Faster Whisper 1.2.1 y CTranslate2
+4.9.1. El directorio `L` contiene los bancos, `assets` y las referencias.
+Elegir una carpeta `OUT` nueva fuera de Git y de los insumos. Si las rutas
+locales son distintas, conservar los pines y los nombres de los bancos
+H90. No usar cuatro procesos separados.
+
+```sh
+umask 077
+TUNE_SHA=01929f9cedbfa9c95574c4aeed6dd0ab7cd1fa4e1a3a3533911997ef3df9d84c
+GUARD_SHA=6b5e44be361a52c330707f33fcb55324a970bd8f8eec889715f8d4626a537bf7
+HOLDOUT_SHA=f513f5973a49a53df23c7b532a327d426ce553ed8db82ef7074dd68b43a519dc
+PLAIN_SHA=86322556d02f3aa3192a16180c94d884c42e3c66dd51be52ad6f528c837c3a62
+CUDA_VISIBLE_DEVICES=0 python tests-v2/voice_lab/phase_repeat.py "$OUT" \
+  --assets "$L/assets" \
+  --tune "$L/tune" "$L/h90-native-tune/run.json" "$TUNE_SHA" \
+  --guard "$L/guard" "$L/h90-native-guard/run.json" "$GUARD_SHA" \
+  --holdout "$L/holdout" "$L/h90-native-holdout/run.json" "$HOLDOUT_SHA" \
+  --controls "$L/ctc-controls" "$L/rc24cn-plain/run.json" "$PLAIN_SHA"
+```
+
+Son 977 recortes y 3908 lecturas, más los dos calentamientos. El progreso
+indica el conjunto y los recortes procesados. El precontrol verifica los
+cuatro inventarios antes de la primera inferencia. Una vez reservado
+el destino, un fallo de lectura o validación sólo publica el estado de
+error y la etapa, sin resultados parciales ni detalles de excepciones.
+
+## Inspeccionar los resultados
+
+Conservar el SHA-256 de `OUT/run.json` junto a la evidencia local.
+Cada `splits.<conjunto>` lista la huella de su JSONL. Las filas registran
+el orden real, los hashes F32LE, la primera lectura histórica, las cuatro
+nuevas y los motivos de veto de cada terna. No se guarda PCM.
+
+- `drift.A_to_B`, `drift.archive_to_A` y `drift.archive_to_B` separan
+  diferencias de caracteres, palabras y puntuaciones. Estas últimas son
+  comparaciones numéricas exactas, sin incluir latencia. Consultar
+  `requests_off` para los apagados. Un cambio en un indicador de riesgo
+  tiene signo descriptivo, por ejemplo ganar una inversión es perjudicial.
+- `against.A`, `against.B` y `against.archive` repiten por separado el
+  análisis de TIME_ORIGIN. En cada bloque `neutral` identifica sólo a esa
+  referencia. En los bancos H90, `request_direction.off` desglosa los
+  apagados. En `controls` se distinguen `intact_positive`,
+  `intact_noninitial` y `damaged`. Ver también `criterion` para los
+  recuentos y vetos por alternativa.
+- `joint.pad5.gained_both` mide cuántos primeros pedidos ganan texto exacto
+  frente a A y B en la misma fila. `lost_either` y `veto_either` cuentan
+  cada fila una vez si ocurre la pérdida o el veto con cualquier neutro.
+  Las dos mayorías pueden diferir entre sí incluso cuando el prefijo coincide.
+- `eligibility` conserva el resultado de cada contraste. Un resultado
+  favorable sólo justifica investigar más. `timing` separa las cuatro
+  decodificaciones actuales. La memoria GPU es un máximo muestreado cada
+  diez recortes y puede omitir picos breves.
