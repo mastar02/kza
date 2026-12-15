@@ -43,8 +43,7 @@ BLOCKERS = {
 }
 
 
-def context(case, clip):
-    """Intersect the frozen distinguishing segment, including any TTS silence."""
+def distinguishing_segment(case):
     part = {
         "quote_before": 0,
         "negation_before": 0,
@@ -53,14 +52,30 @@ def context(case, clip):
         "reordered": 1,
         "prohibition": 1,
     }.get(case["family"])
-    if part is None:
+    return case["parts"][part] if part is not None else None
+
+
+def context(case, clip):
+    """Intersect the frozen distinguishing segment, including any TTS silence."""
+    segment = distinguishing_segment(case)
+    if segment is None:
         return None
-    segment = case["parts"][part]
     left, right = segment["start"], segment["end"]
     count = max(0, min(right, clip["end"]) - max(left, clip["start"]))
     return (
         "outside" if count == 0 else "complete" if count == right - left else "partial"
     )
+
+
+def outside_side(case, clip):
+    """Classify by half-open sample bounds, independently of the audio cut flag."""
+    segment = distinguishing_segment(case)
+    if segment is not None:
+        if segment["end"] <= clip["start"]:
+            return "before_clip"
+        if segment["start"] >= clip["end"]:
+            return "after_clip"
+    return None
 
 
 def describe(cases, events, reads, receipts, score):
@@ -85,6 +100,7 @@ def describe(cases, events, reads, receipts, score):
                     "end": clip["end"],
                     "leading_speech_cut": clip.get("leading_speech_cut", False),
                     "context": context(case, clip),
+                    "outside_side": outside_side(case, clip),
                     "primary_name": measure.words(read["reads"][0]["text"])[:1]
                     == ["nexa"],
                     "shadow_name": measure.words(clip["shadow"])[:1] == ["nexa"],
@@ -161,6 +177,8 @@ def describe(cases, events, reads, receipts, score):
 
 def counts(rows):
     flags = Counter(flag for row in rows for flag in row["flags"])
+    controls = [c for r in rows if not r["request"] for c in r["clips"]]
+    outside = [c for c in controls if c["context"] == "outside"]
     return {
         "cases": len(rows),
         "requests": sum(r["request"] for r in rows),
@@ -178,8 +196,10 @@ def counts(rows):
         "posts_on_controls": sum(r["posts"] for r in rows if not r["request"]),
         "clips": sum(len(r["clips"]) for r in rows),
         "cut_clips": sum(c["leading_speech_cut"] for r in rows for c in r["clips"]),
-        "control_context_by_clip": dict(
-            Counter(c["context"] for r in rows if not r["request"] for c in r["clips"])
+        "control_context_by_clip": dict(Counter(c["context"] for c in controls)),
+        "outside_by_clip": dict(Counter(c["outside_side"] for c in outside)),
+        "outside_with_posts_by_clip": dict(
+            Counter(c["outside_side"] for c in outside if c["posts"])
         ),
         **{flag: flags[flag] for flag in ALERTS},
     }

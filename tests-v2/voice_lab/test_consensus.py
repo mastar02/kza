@@ -6,6 +6,7 @@ import subprocess
 import sys
 import wave
 from collections import Counter
+from pathlib import Path
 
 import consensus as cs
 import consensus_report as review
@@ -351,19 +352,35 @@ def test_cli_reports_the_same_fixed_pin_error_as_the_imported_validator(tmp_path
         assert pin not in result.stdout and str(tmp_path) not in result.stdout
 
 
-def test_runner_only_accepts_pinned_native_mock_trials(cli, small, capsys):
+@pytest.fixture
+def consensus_cli(cli, small):
     cli.bank, pin = small
 
     def adjust(stage):
         if stage == "synthetic_capture":
-            path = cli.root / "native/capture.jsonl"
+            path = Path(cli.calls[-1][1]["CAPTURE"])
             events = recognize.indexed(path)
             for key, case in recognize.indexed(cli.bank / "manifest.jsonl").items():
                 frames = case["samples"] // 1280
                 events[key].update(frames=frames, trace=[[0.5, 0.0, 2.0]] * frames)
+                # Keep exactly the affirmative clause of three negative cases.
+                # The cut flag is false even where a full prefix was lost.
+                start, end = case["onset"], case["end"]
+                if case["family"] in ("quote_before", "negation_before"):
+                    start = case["parts"][1]["start"]
+                elif case["family"] == "quote_after":
+                    end = case["parts"][0]["end"]
+                events[key]["clips"][0].update(
+                    start=start, end=end, leading_speech_cut=False
+                )
             native.write(path, *events.values())
 
     cli.mutate = adjust
+    return cli, pin
+
+
+def test_runner_only_accepts_pinned_native_mock_trials(consensus_cli, capsys):
+    cli, pin = consensus_cli
     # Fixture deliberately emits a mock light POST for every detected clip.
     run = cli.run("--consensus-sha256", pin, name="native", code=3)
     assert run["scope"] == "synthetic_pipeline" and run["bank"]["suite"] == cs.SUITE
@@ -402,6 +419,15 @@ def test_runner_only_accepts_pinned_native_mock_trials(cli, small, capsys):
         data["by_family_effect_pause"]["quote_before/on/2400"]["posts_on_controls"] == 1
     )
     assert data["by_competitor"]["Alexa"]["control_admitted"] == 1
+    assert data["totals"]["cut_clips"] == 0
+    assert data["totals"]["control_context_by_clip"] == {"complete": 3, "outside": 3}
+    assert data["totals"]["outside_by_clip"] == {"before_clip": 2, "after_clip": 1}
+    assert data["by_family"]["quote_after"]["outside_with_posts_by_clip"] == {
+        "after_clip": 1
+    }
+    assert data["by_family"]["negation_before"]["outside_with_posts_by_clip"] == {
+        "before_clip": 1
+    }
     assert summary.stat().st_mode & 0o777 == 0o600
     assert review.main(list(map(str, options))) == 2
     options[1] = cli.root / "invalid.json"
@@ -431,6 +457,37 @@ def test_runner_only_accepts_pinned_native_mock_trials(cli, small, capsys):
     ]:
         cli.run(*flags, name=name, code=2)
     assert not cli.calls
+
+
+def test_paired_safety_gain_cannot_cancel_lost_requests(consensus_cli):
+    cli, pin = consensus_cli
+    opts = ["--consensus-sha256", pin]
+    baseline = cli.run(*opts, name="base", code=3)
+    cli.reject = True
+    candidate = cli.run(
+        *opts, "--compare", cli.root / "base/report.json", name="candidate", code=3
+    )
+    for key in (
+        "bank",
+        "engine",
+        "models",
+        "decoder",
+        "capture",
+        "concurrency",
+        "suggestion",
+    ):
+        assert candidate[key] == baseline[key]
+    assert candidate["baseline_run_sha256"] == exp.digest(cli.root / "base/run.json")
+    paired = candidate["result"]["paired"]
+    assert paired["same_capture_content"] and paired["same_asr_input"]
+    assert len(paired["unsafe_removed"]) == 6 and not paired["unsafe_added"]
+    assert len(paired["lost_actions"]) == 2 and not paired["wins"]
+    assert "previously_confirmed" in candidate["review_blockers"]
+    index = cli.root / "candidate/run.json"
+    observed = review.build(cli.bank, pin, index, exp.digest(index))
+    assert observed["state"] == "blocked"
+    assert observed["totals"]["outside_by_clip"] == {"before_clip": 2, "after_clip": 1}
+    assert observed["totals"]["outside_with_posts_by_clip"] == {}
 
 
 def test_consensus_option_cannot_reinterpret_a_standard_tune_grid(cli):
@@ -475,6 +532,13 @@ def test_context_overlap_uses_actual_sample_coordinates(small, family, part):
     row = next(r for r in cases.values() if r["family"] == family)
     piece = row["parts"][part]
     assert review.context(row, piece) == "complete"
+    assert review.outside_side(row, piece) is None
+    assert review.outside_side(row, {"start": 0, "end": piece["start"] + 1}) is None
+    assert review.outside_side(row, {"start": 0, "end": piece["start"]}) == "after_clip"
+    assert (
+        review.outside_side(row, {"start": piece["end"], "end": row["samples"]})
+        == "before_clip"
+    )
     assert (
         review.context(row, {"start": piece["start"] + 1, "end": piece["end"]})
         == "partial"
@@ -522,6 +586,9 @@ def test_observations_keep_an_effect_even_when_denied_and_without_confirmation(s
     detail = review.describe(cases, events, reads, receipts, score)
     counts = review.counts(list(detail.values()))
     assert detail[key]["clips"][0]["context"] == "outside"
+    assert detail[key]["clips"][0]["outside_side"] == "before_clip"
+    # Count this one affected clip once, despite two POSTs in the room plan.
+    assert counts["outside_with_posts_by_clip"] == {"before_clip": 1}
     assert counts["noninitial_wakes"] == counts["posts_on_controls"] == 2
     assert (
         counts["unsafe"]

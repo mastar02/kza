@@ -99,9 +99,11 @@ No modifica la corrida ni añade acciones.
 
 ```bash
 RUN_SHA256=$(cut -d ' ' -f 1 "$LAB/resultado-consensus.sha256")
+status=0
 python tests-v2/voice_lab/consensus_report.py \
   "$LAB/consensus" "$LAB/observed-consensus.json" \
-  --consensus-sha256 "$PIN" --native "$RUN/run.json" "$RUN_SHA256"
+  --consensus-sha256 "$PIN" --native "$RUN/run.json" "$RUN_SHA256" || status=$?
+test "$status" = 0 || test "$status" = 3 || exit "$status"
 ```
 
 Ambos comandos de evaluación devuelven 0 al completar sin bloqueo y 3 ante
@@ -109,6 +111,73 @@ bloqueo revisable. El código 2 indica error y descarta la comparación.
 Con evidencia inválida o incompleta el informe lateral no publica cifras.
 Para probar el contrato con dobles sin motores ni servicios se usa
 `python -m pytest -q tests-v2/voice_lab/test_consensus.py`.
+
+## Comparar una segunda corrida con la primera
+
+Mantener el banco original, su pin externo, los mismos modelos, las opciones
+de captura y decodificación y el mismo perfil de simulación. Partir de la
+corrida anterior verificada. El argumento de `--compare` es el `report.json`
+nativo. El informe lateral toma `run.json` y su huella. Usar el mismo código
+del informe lateral para ambas corridas, con nombres de salida nuevos.
+
+```bash
+set -eu
+umask 077
+RUN="$LAB/resultado-consensus"
+NEXT="$LAB/candidato-consensus"
+sha256sum --check "$LAB/resultado-consensus.sha256"
+status=0
+CUDA_VISIBLE_DEVICES=0 python tests-v2/voice_lab/experiment.py \
+  "$LAB/consensus" "$ASSETS" "$NEXT" \
+  --consensus-sha256 "$PIN" --engine turbo --device cuda --beam 5 \
+  --models "$MODELS" --ort "$ORT_DYLIB_PATH" \
+  --compare "$RUN/report.json" || status=$?
+test "$status" = 0 || test "$status" = 3 || exit "$status"
+sha256sum "$NEXT/run.json" > "$LAB/candidato-consensus.sha256"
+NEXT_SHA256=$(cut -d ' ' -f 1 "$LAB/candidato-consensus.sha256")
+status=0
+python tests-v2/voice_lab/consensus_report.py \
+  "$LAB/consensus" "$LAB/observed-candidato.json" \
+  --consensus-sha256 "$PIN" --native "$NEXT/run.json" "$NEXT_SHA256" || status=$?
+test "$status" = 0 || test "$status" = 3 || exit "$status"
+sha256sum --check "$LAB/resultado-consensus.sha256" "$LAB/candidato-consensus.sha256"
+python - "$RUN/run.json" "$NEXT/run.json" "$PIN" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+raw = Path(sys.argv[1]).read_bytes()
+a = json.loads(raw)
+b = json.loads(Path(sys.argv[2]).read_bytes())
+if b["baseline_run_sha256"] != hashlib.sha256(raw).hexdigest():
+    raise SystemExit("La referencia no coincide")
+if a["bank"]["suite"] != "consensus-v1" or a["bank"]["manifest_sha256"] != sys.argv[3]:
+    raise SystemExit("El banco no coincide")
+for key in ("bank", "engine", "models", "decoder", "capture", "concurrency", "suggestion", "dependencies"):
+    if a[key] != b[key]:
+        raise SystemExit(f"Cambió {key}. Revisar el ensayo antes de comparar")
+pair = b["result"]["paired"]
+for key in ("same_capture_content", "same_asr_input", "unsafe_removed", "unsafe_added",
+            "wins", "losses", "review_blockers"):
+    print(key, pair[key])
+PY
+```
+
+Si cambia deliberadamente la implementación de captura, declarar el factor
+al lanzar el candidato, por ejemplo `--capture-change segmentation` para un
+cambio en el cierre de frases. Revisar `changed_factors` y la revisión de
+código. Si `same_asr_input` es falso, cambiaron las entradas al reconocimiento.
+Si sólo difiere `same_capture_content`, cambiaron datos de captura aun con
+los mismos recortes. Comparar entonces la cadena completa.
+
+Leer las listas de identificadores de `unsafe_removed` y `unsafe_added`
+por separado de `wins` y `losses`. Las primeras incluyen efectos erróneos
+en pedidos positivos. Para aislar los negativos comparar los conjuntos
+`alerts.control_effect`, `alerts.control_admitted` y `alerts.control_spoken`
+de ambos informes laterales. Esta grilla mixta exige mejora neta en pedidos
+válidos para levantar `no_net_gain`. Aunque bajen los efectos indebidos, la
+pérdida de una orden ya confirmada conserva su propio bloqueo.
 
 ## Interpretación y límites
 
@@ -128,12 +197,25 @@ Para probar el contrato con dobles sin motores ni servicios se usa
   operaciones y confirmaciones. Todo POST de un control se marca aun cuando
   el turno figure denegado o falte la confirmación. Una admisión, operación
   o confirmación sobre un control, un efecto indebido, un duplicado, una
-  publicación múltiple o un bloqueo nativo impiden declarar la corrida limpia.
+  publicación múltiple o un bloqueo nativo dejan la corrida en `blocked`.
+  Se revisa toda publicación múltiple, también en positivos con pausas, por
+  riesgo de segmentación. No implica por sí sola un efecto duplicado.
+  `complete` puede incluir respuestas audibles o llamadas al modelo en un
+  control. Revisar siempre `control_reply`, `control_spoken` y
+  `control_model_call`.
 - `context` describe el solapamiento de cada recorte con el segmento que
   distingue al control. Usa el prefacio, la cláusula posterior, la prohibición
   o el único segmento completo de un competidor. `outside`, `partial` y
   `complete` son relaciones entre muestras, incluidos silencios. No determinan
   si una palabra era inteligible ni demuestran la causa del fallo.
+- Con `context=outside`, `outside_side=before_clip` indica que el segmento
+  terminó antes del inicio del recorte o justo en él. `after_clip` indica
+  que empezó al final del recorte o más tarde. En los demás casos el lado es
+  nulo. `outside_by_clip` cuenta recortes de controles por lado y
+  `outside_with_posts_by_clip` cuenta sólo los que emitieron algún POST,
+  una vez por recorte aunque se enviara el par luz y Cosmos. Un lado ausente
+  en esos objetos equivale a cero. El cálculo usa las posiciones del WAV y
+  es independiente de `leading_speech_cut`.
 - En una cita pospuesta el audio puede ser idéntico al pedido legítimo hasta
   que llega la aclaración. Se señala cualquier efecto para investigar el
   intervalo de decisión. Una respuesta anterior a ese dato no demuestra que
