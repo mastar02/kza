@@ -9,11 +9,13 @@ publish.workspace = true
 workspace = true
 
 [features]
-private-pair = []
+private-pair = ["dep:ring", "dep:zeroize"]
 
 [dependencies]
 prost.workspace = true
+ring = { version = "0.17.14", optional = true }
 tonic.workspace = true
+zeroize = { version = "1.9", optional = true }
 
 [build-dependencies]
 tonic-build.workspace = true
