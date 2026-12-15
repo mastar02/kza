@@ -180,22 +180,60 @@ impl CaptureConsumer {
     /// Wait for data, returning zero on a drained, disconnected queue or an empty output slice.
     /// The receive can be cancelled while waiting without consuming samples.
     pub async fn read(&mut self, samples: &mut [f32]) -> usize {
+        self.read_comparing(samples, false).await.0
+    }
+
+    /// Compare with the unwritten tail of the last raw frame before copying.
+    /// The caller passes the match flag on to the next partial read.
+    pub(crate) async fn read_comparing(
+        &mut self,
+        samples: &mut [f32],
+        compare: bool,
+    ) -> (usize, bool) {
         if samples.is_empty() {
-            return 0;
+            return (0, false);
         }
         poll_fn(|cx| {
             self.signal.readable.register(cx.waker());
             // Read closure before data so the last producer write is visible at EOF.
             let closed = self.signal.producer_closed.load(Ordering::Acquire);
-            let read = self.try_read(samples);
+            let (read, same) = if compare {
+                self.try_read_comparing(samples)
+            } else {
+                (self.try_read(samples), false)
+            };
             if read != 0 || closed {
                 self.signal.readable.take();
-                Poll::Ready(read)
+                Poll::Ready((read, same))
             } else {
                 Poll::Pending
             }
         })
         .await
+    }
+
+    fn try_read_comparing(&mut self, samples: &mut [f32]) -> (usize, bool) {
+        let count = self.pending_samples().min(samples.len());
+        if count == 0 {
+            return (0, false);
+        }
+        // Only this consumer can remove samples. If the snapshot somehow
+        // becomes unavailable, keep reading but invalidate the comparison.
+        let Ok(chunk) = self.ring.read_chunk(count) else {
+            return (self.try_read(samples), false);
+        };
+        let (head, tail) = chunk.as_slices();
+        let (first, last) = samples[..count].split_at_mut(head.len());
+        let same = first
+            .iter()
+            .zip(head)
+            .chain(last.iter().zip(tail))
+            .all(|(old, new)| old.to_bits() == new.to_bits());
+        first.copy_from_slice(head);
+        last.copy_from_slice(tail);
+        chunk.commit_all();
+        self.signal.writable.wake();
+        (count, same)
     }
 }
 
@@ -203,5 +241,38 @@ impl Drop for CaptureConsumer {
     fn drop(&mut self) {
         self.signal.consumer_closed.store(true, Ordering::Release);
         self.signal.writable.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn partial_differences_survive_wraparound_and_a_matching_tail() {
+        let (mut tx, mut rx) = capture_ring();
+        // Put the read index near the end so the first piece wraps.
+        let mut frame = [0.; FRAME_SAMPLES];
+        assert!(tx.try_push(&frame[7..]).is_ok());
+        assert_eq!(rx.try_read(&mut frame), FRAME_SAMPLES - 7);
+        for changed in [None, Some(0), Some(7), Some(FRAME_SAMPLES - 1)] {
+            let mut input = frame;
+            if let Some(index) = changed {
+                input[index] = -input[index]; // +0 and -0 have different bits.
+            }
+            let mut compare = true;
+            let mut filled = 0;
+            for piece in input.chunks(317) {
+                assert!(tx.try_push(piece).is_ok());
+                let (n, same) = rx.read_comparing(&mut frame[filled..], compare).await;
+                assert_eq!(n, piece.len());
+                filled += n;
+                compare = same;
+                assert_eq!(compare, changed.is_none_or(|pos| pos >= filled));
+            }
+            assert_eq!(frame.map(f32::to_bits), input.map(f32::to_bits));
+        }
+        drop(tx);
+        assert_eq!(rx.read_comparing(&mut frame, true).await, (0, false));
     }
 }

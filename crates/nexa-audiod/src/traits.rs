@@ -76,7 +76,7 @@ pub trait CaptureSource: Send {
     /// Resolve successfully only after the source has stopped producing capture I/O.
     fn stop(&mut self) -> impl Future<Output = Result<(), AudioError>> + Send;
 
-    /// Whether this source can suffer dead USB isochronous frames (consecutive exact zeros).
+    /// Whether this source can suffer a frozen USB isochronous stream.
     fn supports_dead_isoch_watchdog(&self) -> bool {
         false
     }

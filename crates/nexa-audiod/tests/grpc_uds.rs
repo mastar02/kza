@@ -966,9 +966,14 @@ async fn repeated_protocol_errors_recover_only_after_quiet_and_control_failure_o
             mut producer: CaptureProducer,
             _: Arc<CaptureCounters>,
         ) -> Result<(), AudioError> {
+            // Model a quiet but live mic while output and control fail.
+            // Completely identical input would also trigger capture repair.
+            let mut quiet = [0.001; FRAME_SAMPLES];
+            quiet[FRAME_SAMPLES - 1] = 1. / 32768.;
             loop {
                 tokio::time::sleep(Duration::from_millis(15)).await;
-                if producer.push(&[0.001; FRAME_SAMPLES]).await.is_err() {
+                quiet[FRAME_SAMPLES - 1] *= -1.;
+                if producer.push(&quiet).await.is_err() {
                     return Ok(());
                 }
             }

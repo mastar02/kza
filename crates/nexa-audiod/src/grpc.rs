@@ -29,6 +29,7 @@ use crate::dsp::{frame_duration, frame_rms};
 use crate::echo::EchoReference;
 use crate::ma1260::{Command, CommandFrame, LAST_ZONE, percent_to_step, step_to_percent};
 use crate::output_watchdog::{OutputMonitor, OutputWatchdog};
+use crate::signal_watchdog::FrozenSignal;
 use crate::traits::{
     AmpTransport, AudioError, CaptureCounters, PlaybackOutput, PlaybackSession, PlaybackSpec,
 };
@@ -163,6 +164,10 @@ struct AudioDiagnostics {
     utterances_lagged: AtomicU64,
     playbacks_failed: AtomicU64,
     watchdog_reboots: AtomicU64,
+    capture_zero_runs: AtomicU64,
+    capture_dc_runs: AtomicU64,
+    capture_repeated_runs: AtomicU64,
+    capture_clipping_runs: AtomicU64,
     capture: Arc<CaptureCounters>,
 }
 
@@ -364,6 +369,19 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
 
     pub(crate) fn record_watchdog_reboot(&self) {
         self.diagnostics.watchdog_reboots.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn record_frozen_signal(&self, signal: FrozenSignal) {
+        let count = match signal {
+            FrozenSignal::Zeros => &self.diagnostics.capture_zero_runs,
+            FrozenSignal::Dc => &self.diagnostics.capture_dc_runs,
+            FrozenSignal::Repeated => &self.diagnostics.capture_repeated_runs,
+        };
+        count.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn record_clipping_run(&self) {
+        self.diagnostics.capture_clipping_runs.fetch_add(1, Relaxed);
     }
 
     // A capture-only room has no playback path to lock.
@@ -901,7 +919,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
             state: state as i32,
             uptime_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             detail: format!(
-                "{detail}; amp_mode={}; utterance_subscribers={}; utterances_published={}; utterances_dropped={}; utterances_lagged={}; playbacks_failed={}; capture_xruns={}; ring_overruns={}; watchdog_reboots={}; stale_rooms={stale}; playback_degraded_rooms={playback_degraded}",
+                "{detail}; amp_mode={}; utterance_subscribers={}; utterances_published={}; utterances_dropped={}; utterances_lagged={}; playbacks_failed={}; capture_xruns={}; ring_overruns={}; watchdog_reboots={}; stale_rooms={stale}; playback_degraded_rooms={playback_degraded}; capture_zero_runs={}; capture_dc_runs={}; capture_repeated_runs={}; capture_clipping_runs={}",
                 self.amp.mode(),
                 self.utterances.receiver_count(),
                 self.diagnostics.utterances_published.load(Relaxed),
@@ -911,6 +929,10 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
                 self.diagnostics.capture.xruns.load(Relaxed),
                 self.diagnostics.capture.ring_overruns.load(Relaxed),
                 self.diagnostics.watchdog_reboots.load(Relaxed),
+                self.diagnostics.capture_zero_runs.load(Relaxed),
+                self.diagnostics.capture_dc_runs.load(Relaxed),
+                self.diagnostics.capture_repeated_runs.load(Relaxed),
+                self.diagnostics.capture_clipping_runs.load(Relaxed),
             ),
         }))
     }

@@ -26,6 +26,8 @@ mod discontinuity;
 mod recovery;
 #[path = "room_pipeline/selection.rs"]
 mod selection;
+#[path = "room_pipeline/watchdog.rs"]
+mod watchdog;
 
 #[derive(Debug)]
 struct Script {
@@ -2718,10 +2720,11 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 .into_inner();
             let (stop, shutdown) = watch::channel(false);
             let (sender, receiver) = mpsc::channel(64);
+            let events = Arc::new(watchdog::Events::default());
             let worker = tokio::spawn(
                 RoomPipeline::new(
                     &room("living"),
-                    FrameSource(receiver),
+                    watchdog::Mic(FrameSource(receiver), events.clone()),
                     Voiced(confidence),
                     DualPlayback::default(),
                     0.4,
@@ -2779,11 +2782,29 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            // Report a frozen raw input, but do not stop capture or reset
+            // the USB interface under active playback.
+            let frozen = if provisional { 80 } else { 0 };
+            if frozen > 0 {
+                frames(&sender, frozen, 0.0008).await;
+                wait_for_frames(&service, (prior + frozen) as u64).await;
+                let health = service
+                    .get_health(Request::new(Empty {}))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(
+                    health.detail.contains("capture_dc_runs=1"),
+                    "{}",
+                    health.detail
+                );
+                assert_eq!(events.reboots.load(Ordering::Relaxed), 0);
+            }
             // Two moderate frames need a wake. Three moderate frames or
             // two strong ones should stop TTS before the wake arrives.
             frames(&sender, 1, 0.001).await;
             frames(&sender, lead, 0.017).await;
-            wait_for_frames(&service, (prior + lead + 1) as u64).await;
+            wait_for_frames(&service, (prior + frozen + lead + 1) as u64).await;
             if needs_wake {
                 assert!(!response.is_finished());
                 frames(&sender, 1, 0.65).await;

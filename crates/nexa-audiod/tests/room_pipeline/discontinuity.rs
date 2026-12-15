@@ -160,6 +160,57 @@ async fn lost_samples_revoke_a_partial_follow_up_and_its_parent() {
 }
 
 #[tokio::test]
+async fn a_gap_during_a_partial_read_clears_the_hardware_watchdog() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_, service) = services();
+        let (tx, rx) = mpsc::channel(4);
+        let (stop, shutdown) = watch::channel(false);
+        let events = Arc::new(watchdog::Events::default());
+        let resets = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::spawn(
+            RoomPipeline::new(
+                &room("living"),
+                watchdog::Mic(Chunks(rx), events.clone()),
+                Simulation,
+                CountReset(resets.clone()),
+                0.4,
+            )
+            .run(
+                service.clone(),
+                Arc::new(SharedShadow::new(SilentShadowStub)),
+                shutdown,
+            ),
+        );
+        for turn in 1..=2 {
+            for n in [24, 24, 24, 2] {
+                tx.send((false, vec![0.001; FRAME_SAMPLES * n]))
+                    .await
+                    .unwrap();
+            }
+            wait_for_frames(&service, turn * 74).await;
+            assert_eq!(events.reboots.load(Ordering::Relaxed), 0);
+            if turn == 1 {
+                tx.send((false, vec![0.001; FRAME_SAMPLES - 1]))
+                    .await
+                    .unwrap();
+                tx.send((true, vec![0.001])).await.unwrap();
+                while resets.load(Ordering::Relaxed) < 2 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+        tx.send((false, vec![0.001; FRAME_SAMPLES])).await.unwrap();
+        while events.reboots.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_gap_in_the_preferred_room_cancels_instead_of_releasing_the_reserve() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_, service) = services();

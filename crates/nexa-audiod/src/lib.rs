@@ -14,6 +14,7 @@ pub mod ma1260;
 mod output_watchdog;
 pub mod ring;
 pub mod runtime;
+mod signal_watchdog;
 pub mod socket;
 pub mod traits;
 pub mod wake_bank;

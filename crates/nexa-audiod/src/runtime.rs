@@ -21,6 +21,7 @@ use crate::dsp::{FRAME_SAMPLES, NoiseFloorTracker, SAMPLE_RATE, frame_duration, 
 use crate::endpoint::{EndpointDecision, EndpointTelemetry, PostWakeEndpoint};
 use crate::grpc::{AmbientDemand, AudioService, WakeEvent};
 use crate::ring::{CaptureConsumer, capture_ring_with_frames};
+use crate::signal_watchdog::{FrozenSignal, RUN_FRAMES, SignalWatchdog};
 use crate::traits::{
     AmpTransport, AudioError, CaptureSource, DspProbe, PlaybackOutput, ShadowStt, VadEngine,
     WakeEngine,
@@ -31,7 +32,6 @@ const MAX_RETRY: Duration = Duration::from_secs(5);
 const STABLE_CAPTURE: Duration = Duration::from_secs(5);
 pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_RING_FRAMES: usize = 24;
-const DEAD_ISOCH_ZERO_FRAMES: usize = 75;
 const MAX_WATCHDOG_REBOOTS_PER_HOUR: usize = 4;
 const WATCHDOG_WINDOW: Duration = Duration::from_secs(3600);
 const REBOOT_AFTER_NO_AUDIO_FAILURES: u32 = 3;
@@ -173,7 +173,7 @@ fn load_azimuth(slot: &AtomicU32) -> Option<f32> {
 #[derive(Debug)]
 enum ProcessExit {
     Stopped,
-    DeadIsochronous,
+    Frozen(FrozenSignal),
     StalledOutput(tokio::sync::OwnedRwLockWriteGuard<()>),
 }
 
@@ -624,24 +624,24 @@ where
                 session_had_error = true;
                 tracing::warn!(%room_id, operation = "capture", error = %error.cause(), "room audio failed");
             }
-            let dead_isoch = match processing_result {
-                Ok(ProcessExit::DeadIsochronous) => true,
-                Ok(ProcessExit::Stopped) => false,
+            let frozen = match processing_result {
+                Ok(ProcessExit::Frozen(signal)) => Some(signal),
+                Ok(ProcessExit::Stopped) => None,
                 Ok(ProcessExit::StalledOutput(guard)) => {
                     output_guard = Some(guard);
-                    false
+                    None
                 }
                 Err(error) => {
                     session_had_error = true;
                     tracing::warn!(%room_id, operation = "processing", error = %error.cause(), "room audio failed");
-                    false
+                    None
                 }
             };
             retired?;
 
             if self.processor.had_signal || gate.epoch().is_none() {
                 consecutive_no_audio_failures = 0;
-            } else if !dead_isoch && session_had_error {
+            } else if frozen.is_none() && session_had_error {
                 consecutive_no_audio_failures = consecutive_no_audio_failures.saturating_add(1);
             }
 
@@ -649,16 +649,13 @@ where
                 if output_guard.is_none() && check_dead_isoch {
                     let no_audio_reboot =
                         consecutive_no_audio_failures >= REBOOT_AFTER_NO_AUDIO_FAILURES;
-                    if dead_isoch || no_audio_reboot {
+                    if frozen.is_some() || no_audio_reboot {
                         let slot = service.firmware_slot(&zone_id(&room_id));
                         if slot.is_err() {
                             tracing::info!(%room_id, "XVF3800 firmware reboot deferred during playback");
                         } else if reboot_limiter.try_acquire(Instant::now()) {
-                            let reason = if dead_isoch {
-                                "dead_isoch_zeros"
-                            } else {
-                                "consecutive_no_audio_failures"
-                            };
+                            let reason = frozen
+                                .map_or("consecutive_no_audio_failures", FrozenSignal::reason);
                             tracing::warn!(
                                 %room_id,
                                 reason,
@@ -1492,6 +1489,11 @@ impl NonWakeSegment {
     }
 }
 
+fn without_echo(frame: &[f32; FRAME_SAMPLES], echo: bool) -> &[f32; FRAME_SAMPLES] {
+    const SILENCE: [f32; FRAME_SAMPLES] = [0.0; FRAME_SAMPLES];
+    if echo { &SILENCE } else { frame }
+}
+
 fn infer_frame(
     engines: &mut (impl VadEngine, impl WakeEngine),
     frame: &[f32; FRAME_SAMPLES],
@@ -1499,8 +1501,7 @@ fn infer_frame(
 ) -> Result<(f32, f32), AudioError> {
     // Both models are stateful. A matched speaker frame must not prime
     // a later trigger on unrelated noise. Keep their sample clocks intact.
-    const SILENCE: [f32; FRAME_SAMPLES] = [0.0; FRAME_SAMPLES];
-    let frame = if echo { &SILENCE } else { frame };
+    let frame = without_echo(frame, echo);
     Ok((
         engines.0.speech_probability(frame)?,
         engines.1.wake_score(frame)?,
@@ -1569,11 +1570,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut filled = 0;
     // A trickle of incomplete USB reads must not keep the room "alive" forever.
     let mut frame_deadline = None;
-    let mut zero_streak = 0_usize;
+    let mut watchdog = SignalWatchdog::default();
+    let mut compare = false;
     loop {
         let deadline =
             *frame_deadline.get_or_insert_with(|| tokio::time::Instant::now() + FRAME_TIMEOUT);
-        let count = tokio::select! {
+        let (count, same) = tokio::select! {
             biased;
             _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
             Ok(()) = ambient_clock.demand.changed() => {
@@ -1586,13 +1588,14 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
                 continue;
             }
-            read = tokio::time::timeout_at(deadline, consumer.read(&mut frame[filled..])) => {
+            read = tokio::time::timeout_at(deadline, consumer.read_comparing(&mut frame[filled..], compare)) => {
                 read.map_err(|error| unavailable("read capture frame", error))?
             }
         };
         if count == 0 {
             return Ok(ProcessExit::Stopped);
         }
+        compare = same;
         filled += count;
         if let Some(backlog) = consumer
             .discard_if_discontinuous()
@@ -1620,7 +1623,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             }
             ambient_history = AmbientHistory::default();
             ambient_clock.reset(&consumer, 0);
-            zero_streak = 0;
+            watchdog = SignalWatchdog::default();
+            compare = false;
             filled = 0;
             // Preserve the original frame deadline even if the source
             // repeatedly reports loss instead of making useful progress.
@@ -1656,11 +1660,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             tracing::warn!(room_id = %room.room_id, %error, "microphone diagnostics update failed");
         }
 
-        #[allow(clippy::float_cmp)]
-        if frame.iter().all(|&sample| sample == 0.0) {
-            zero_streak = zero_streak.saturating_add(1);
-        } else {
-            zero_streak = 0;
+        if rms > 0.0 {
             *had_signal = true;
         }
         // A registry failure must continue to suppress ambient capture.
@@ -1680,16 +1680,25 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 || follow_up_segment_active,
             Ordering::Release,
         );
-        if check_dead_isoch
-            && zero_streak >= DEAD_ISOCH_ZERO_FRAMES
-            && !capture_busy.load(Ordering::Acquire)
-        {
-            tracing::warn!(
-                room_id = %room.room_id,
-                zero_streak,
-                "XVF3800 dead isochronous stream detected"
-            );
-            return Ok(ProcessExit::DeadIsochronous);
+        if check_dead_isoch {
+            compare = true;
+            let frozen = watchdog.observe(&frame, same);
+            if watchdog.clipping_started() {
+                service.record_clipping_run();
+                tracing::warn!(room_id = %room.room_id, frames = RUN_FRAMES,
+                    "XVF3800 sustained near-clipping detected");
+            }
+            if let Some(signal) = frozen {
+                let busy = capture_busy.load(Ordering::Acquire);
+                if watchdog.freeze_started() {
+                    service.record_frozen_signal(signal);
+                    tracing::warn!(room_id = %room.room_id, reason = signal.reason(),
+                        frames = RUN_FRAMES, busy, "XVF3800 frozen input detected");
+                }
+                if !busy {
+                    return Ok(ProcessExit::Frozen(signal));
+                }
+            }
         }
 
         // Await an in-flight model call on seal before retiring the capture owner.
@@ -1716,14 +1725,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         .map_err(|error| unavailable("join room inference worker", error))??;
         echo_tail = tail;
         // Discard matching output even on an already-open capture, preserving
-        // elapsed time. Do not let an echo enter a wake or non-wake segment.
+        // elapsed time. Keep the raw buffer intact for in-place comparison
+        // with the next read, but never pass an echo on to a segment.
         let speaking = speaking || echo;
-        let (rms, speech) = if echo {
-            frame.fill(0.0);
-            (0.0, 0.0)
-        } else {
-            (rms, speech)
-        };
+        let frame = without_echo(&frame, echo);
+        let (rms, speech) = if echo { (0.0, 0.0) } else { (rms, speech) };
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
@@ -1808,7 +1814,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 floor: noise.floor(),
                 echo,
             };
-            match service.observe_playback(&room.room_id, epoch, &frame, Some((view, evidence))) {
+            match service.observe_playback(&room.room_id, epoch, frame, Some((view, evidence))) {
                 Ok(count) => stopped = count != 0,
                 Err(error) => {
                     tracing::warn!(room_id = %room.room_id, %error, "barge-in observation failed")
@@ -1822,7 +1828,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let clean_speech = !echo
                 && (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech)
                 && rms >= noise.floor() * 1.2;
-            interrupted.remember(&frame, clean_speech, origin);
+            interrupted.remember(frame, clean_speech, origin);
         }
         let quiet = !capture_busy.load(Ordering::Acquire)
             && non_wake.is_none()
@@ -1997,7 +2003,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             for (prior, _, stamp) in preroll.drain(..).skip(start) {
                 recording.append_stamped(&prior, stamp);
             }
-            recording.append_stamped(&frame, origin);
+            recording.append_stamped(frame, origin);
             let claim = arbiter.begin(&room.room_id, now, score, rms.max(voiced_level));
             claim.observe_frame(rms, speech, endpoint.level_threshold());
             current = Some((endpoint, recording, claim));
@@ -2045,7 +2051,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             for (prior, _, stamp) in &preroll {
                 rec.append_stamped(prior, *stamp);
             }
-            rec.append_stamped(&frame, origin);
+            rec.append_stamped(frame, origin);
             let floor = noise.floor();
             let voiced = preroll
                 .iter()
@@ -2091,7 +2097,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // Require real Silero VAD speech for pre-roll voicing so non-speech clatter
             // (e.g. dishes/water in cocina) never sets preroll_voiced=true.
             let frame_voiced = (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech);
-            preroll.push_back((frame, frame_voiced, origin));
+            preroll.push_back((*frame, frame_voiced, origin));
         }
         if secondary_frame {
             continue;
@@ -2150,7 +2156,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             segment
         });
         let auto_beam = load_azimuth(&latest_azimuth);
-        if !segment.observe(&frame, voiced, auto_beam, origin) {
+        if !segment.observe(frame, voiced, auto_beam, origin) {
             non_wake = Some(segment);
             continue;
         }
@@ -2713,6 +2719,31 @@ mod onset_tests {
         assert_eq!(send(0.0, false), (0.5, 0.5));
         let (vad, wake) = engines;
         assert_eq!((vad.1, wake.1), (3, 3));
+    }
+
+    #[tokio::test]
+    async fn masked_echo_never_counts_as_raw_silence_or_corrupts_the_next_comparison() {
+        let (mut tx, mut rx) = capture_ring_with_frames(1);
+        let mut raw = [0.; FRAME_SAMPLES];
+        let mut watchdog = SignalWatchdog::default();
+        for i in 0..RUN_FRAMES * 2 {
+            let echo = i < RUN_FRAMES;
+            let level = if echo { 0.035 } else { 0. };
+            assert!(tx.try_push(&[level; FRAME_SAMPLES]).is_ok());
+            let (n, same) = rx.read_comparing(&mut raw, i > 0).await;
+            assert_eq!(n, FRAME_SAMPLES);
+            assert_eq!(same, i % RUN_FRAMES != 0);
+            let result = watchdog.observe(&raw, same);
+            assert_eq!(
+                result,
+                match i + 1 {
+                    RUN_FRAMES => Some(FrozenSignal::Dc),
+                    n if n == 2 * RUN_FRAMES => Some(FrozenSignal::Zeros),
+                    _ => None,
+                }
+            );
+            assert!(without_echo(&raw, echo).iter().all(|&s| s == 0.));
+        }
     }
 
     #[test]
