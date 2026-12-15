@@ -9,6 +9,12 @@ const HALL: &str = "light.pasillo";
 const READING: &str = "scene.living_lectura";
 
 async fn setup() -> Result<(Harness, MockServer, tonic::Streaming<v1::LiveRuntimeEvent>)> {
+    setup_with_scene(READING).await
+}
+
+async fn setup_with_scene(
+    reviewed: &str,
+) -> Result<(Harness, MockServer, tonic::Streaming<v1::LiveRuntimeEvent>)> {
     let ha = MockServer::start().await;
     for id in [LIVING, HALL] {
         Mock::given(method("GET"))
@@ -28,9 +34,9 @@ async fn setup() -> Result<(Harness, MockServer, tonic::Streaming<v1::LiveRuntim
             .await;
     }
     Mock::given(method("GET"))
-        .and(path(format!("/api/states/{READING}")))
+        .and(path(format!("/api/states/{reviewed}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "entity_id": READING, "state": "unknown", "attributes": {"entity_id": [LIVING]}
+            "entity_id": reviewed, "state": "unknown", "attributes": {"entity_id": [LIVING]}
         })))
         .mount(&ha)
         .await;
@@ -39,9 +45,9 @@ async fn setup() -> Result<(Harness, MockServer, tonic::Streaming<v1::LiveRuntim
             cfg.core.home_assistant.url = ha.uri();
             cfg.ha_controls
                 .entities
-                .insert(READING.into(), vec!["activate_scene".into()]);
+                .insert(reviewed.into(), vec!["activate_scene".into()]);
             cfg.ha_controls.scenes.insert(
-                READING.into(),
+                reviewed.into(),
                 vec![nexa_config::SceneEffectConfig {
                     entity_id: LIVING.into(),
                     operation: "brightness".into(),
