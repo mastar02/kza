@@ -71,7 +71,8 @@ solapados ni interpretar votos del mismo motor como lecturas independientes.
 
 Cada alternativa se contrasta individualmente contra el original. Sólo
 merece otra prueba si mejora estrictamente el número de pedidos con texto
-exacto tanto en ajuste como en primera reserva y no incurre en ninguno de
+exacto tanto en ajuste (`tune`) como en primera reserva (`holdout`)
+y no incurre en ninguno de
 los siguientes cambios en los cuatro conjuntos.
 
 * Pérdida en primer pedido entregado de texto exacto, nombre, primera palabra
@@ -133,6 +134,16 @@ python tests-v2/voice_lab/time_origin_compare.py \
 ```
 
 ## Lectura de los informes
+
+El comparador fija la huella de cada referencia completa. Para los controles
+exige el manifiesto de `ctc-controls`
+`38983081721c13b084cd6492dda8d7ff9251b50d0e3e135aae32be53bafc922c`
+y el informe de `rc24cn-plain`
+`86322556d02f3aa3192a16180c94d884c42e3c66dd51be52ad6f528c837c3a62`
+como parte de esa huella. `guard` contiene controles de seguridad.
+Se vuelven a calcular los votos y vetos por fila y el criterio agregado.
+La WER, los tiempos y los demás desgloses se leen del informe cuya huella
+externa se comprueba. No se recalculan en la comparación.
 
 * Usar únicamente `run.json` en estado `complete` y etapa `done`. Las dos
   lecturas nuevas alternan el orden dentro de `views.jsonl`. Cada fila

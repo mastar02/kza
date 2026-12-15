@@ -13,6 +13,14 @@ import time_origin_score as score
 from experiment import require
 
 COUNTS = {"tune": 112, "guard": 185, "holdout": 152, "controls": 528}
+# Freeze the complete reference, including the original run, manifest,
+# read inventory and the ordered neutral inputs, independent of the caller.
+REFERENCES = {
+    "tune": "8d86eb09c5dbb8c8a72875d242645d3cbb4addcd0b40e51812683e2f09e767d5",
+    "guard": "6722f92fc3672b87409a052c76c7389ac0bc59642530dcbd2fb5a00e262c7645",
+    "holdout": "741c83fb887542e4a59fbdc0ff5a73a03e1be209a6f1fcee424638424d6ad34d",
+    "controls": "6ba00c90d92c21336daa8be580c93ca1b30bee7e170a1dc5285fd7f2b4340039",
+}
 
 
 def check_report(split, path, pin):
@@ -49,6 +57,7 @@ def check_report(split, path, pin):
             and baseline["capture"] == rate.H90,
             "wrong_split",
         )
+    require(nbest.fingerprint(baseline) == REFERENCES[split], "different_baseline")
     rows = origin.load_rows(path.with_name("views.jsonl"), run)
     require(
         all(r["input"]["id"].startswith(split + "-") for r in rows), "wrong_inventory"

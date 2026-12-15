@@ -381,6 +381,9 @@ def test_external_pin_and_result_recalculation(h90, monkeypatch):
     report = invoke(h90)
     path = h90.out / "run.json"
     monkeypatch.setitem(audit.COUNTS, "tune", 1)
+    monkeypatch.setitem(
+        audit.REFERENCES, "tune", nbest.fingerprint(report["protocol"]["reference"])
+    )
     shared, stats = audit.check_report("tune", path, exp.digest(path))
     assert len(shared) == 64 and stats == report["result"]["criterion"]
     with pytest.raises(exp.Invalid):
@@ -402,10 +405,23 @@ def test_controls_report_identity_and_split(plain_controls, monkeypatch):
     path = plain_controls.out / "run.json"
     monkeypatch.setitem(audit.COUNTS, "controls", 44)
     monkeypatch.setitem(audit.COUNTS, "guard", 44)
+    monkeypatch.setitem(
+        audit.REFERENCES, "controls", nbest.fingerprint(report["protocol"]["reference"])
+    )
     _, stats = audit.check_report("controls", path, exp.digest(path))
     assert stats == report["result"]["criterion"]
     with pytest.raises(exp.Invalid, match="wrong_split"):
         audit.check_report("guard", path, exp.digest(path))
+    for field in ("manifest_sha256", "run_sha256", "reads_sha256", "git"):
+        swapped = copy.deepcopy(report)
+        ref = swapped["protocol"]["reference"]
+        ref[field] = (
+            "a" * len(ref[field]) if ref[field][0] != "a" else "b" * len(ref[field])
+        )
+        swapped["protocol_sha256"] = nbest.fingerprint(swapped["protocol"])
+        path.write_text(json.dumps(swapped))
+        with pytest.raises(exp.Invalid, match="different_baseline"):
+            audit.check_report("controls", path, exp.digest(path))
 
 
 def test_no_net_gain_can_cancel_a_regression_or_change_method_between_splits(
