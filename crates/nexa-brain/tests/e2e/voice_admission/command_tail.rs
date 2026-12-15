@@ -107,6 +107,165 @@ async fn a_continuing_domestic_fragment_cannot_enter_a_dialogue_or_request_a_roo
 }
 
 #[tokio::test]
+async fn ordinary_chat_mentions_do_not_wait_for_the_tail_or_authorize_model_actions() -> Result {
+    let cases = [
+        "qué es la luz",
+        "dame una receta de cocina",
+        "explicame cómo encender el aire",
+        "quién prendió el escritorio",
+        "¿cómo funciona una lámpara?",
+        "contame algo sobre la música del salón",
+    ]
+    .map(|phrase| (phrase, "turn_on", 0.99));
+    // The model proposes the same real-looking effect to every question.
+    let (mut h, ha, llm) = suggested_living_actions(&cases).await?;
+    for (n, (phrase, _, _)) in cases.iter().enumerate() {
+        h.clock.advance(10);
+        let id = format!("chat-{n}");
+        h.capture_from(
+            "living",
+            &id,
+            &format!("Nexa, {phrase}"),
+            Kind::Command,
+            0.98,
+            "",
+        )
+        .await?;
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        assert!(h.tail.requests.lock().await.is_empty(), "{phrase}");
+        assert!(reply.starts_with("No "), "{phrase} {reply}");
+        assert_eq!(
+            llm.received_requests()
+                .await
+                .ok_or("missing model requests")?
+                .len(),
+            n + 1,
+            "{phrase}"
+        );
+        assert!(posts(&ha).await?.is_empty(), "{phrase}");
+    }
+    h.stop().await
+}
+
+#[tokio::test]
+async fn a_quiet_reply_check_is_never_an_action_permit() -> Result {
+    let broken = "a para el escritorio";
+    let request = "¿podés por favor encender la luz?";
+    let cases = [(broken, "turn_on", 0.99), (request, "turn_on", 0.99)];
+    let (mut h, ha, llm) = suggested_living_actions(&cases).await?;
+    for (n, (id, phrase)) in [("fragment", broken), ("action", request)]
+        .into_iter()
+        .enumerate()
+    {
+        h.clock.advance(10);
+        h.capture_from(
+            "living",
+            id,
+            &format!("Nexa, {phrase}"),
+            Kind::Command,
+            0.98,
+            "",
+        )
+        .await?;
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        let calls = std::mem::take(&mut *h.tail.requests.lock().await);
+        assert_eq!(calls.len(), 1, "{id}");
+        assert_eq!(calls[0].utterance_id, id);
+        assert_eq!(
+            llm.received_requests()
+                .await
+                .ok_or("missing model requests")?
+                .len(),
+            n + 1
+        );
+        if id == "fragment" {
+            assert!(reply.starts_with("No "), "{reply}");
+            assert!(posts(&ha).await?.is_empty());
+        } else {
+            assert_eq!(reply, "Mandé la orden.");
+            assert_eq!(
+                posts(&ha).await?,
+                [json!(["/api/services/light/turn_on", {"entity_id": LIVING}])]
+            );
+        }
+    }
+    h.stop().await
+}
+
+#[tokio::test]
+async fn room_prompt_checks_once_while_status_and_refusals_never_depend_on_the_tail() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for (id, text, expected) in [
+        ("state", "Nexa, ¿cómo está la luz?", None),
+        (
+            "negative",
+            "Nexa, no prendas la luz",
+            Some("No hice cambios en la casa."),
+        ),
+        (
+            "security",
+            "Nexa, cerrá la puerta con llave",
+            Some("No controlo cerraduras ni alarmas de seguridad por voz."),
+        ),
+    ] {
+        h.clock.advance(10);
+        h.tail.answer(id, Tail::Unspecified).await;
+        h.utterance(id, text, Kind::Command).await?;
+        let turn = verdict(&mut events, id).await?;
+        assert!(h.tail.requests.lock().await.is_empty(), "{id} {turn}");
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        if let Some(expected) = expected {
+            assert_eq!(reply, expected, "{id}");
+        } else {
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
+        }
+    }
+    h.clock.advance(10);
+    let reply = h.tail.hold("room").await;
+    h.capture_clip(
+        "Nexa, apagá la luz",
+        v1::AudioUtterance {
+            utterance_id: "room".into(),
+            room_id: "living".into(),
+            kind: Kind::Command.into(),
+            wake_score: 0.98,
+            ambiguous_source: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while h.tail.requests.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(h.spoken.try_recv().is_err());
+    reply
+        .send(Ok(v1::CommandTailResult {
+            state: Tail::Quiet.into(),
+        }))
+        .map_err(|_| "room prompt ended before clearance")?;
+    assert_eq!(
+        verdict(&mut events, "room").await?["reason"],
+        "ask_explicit_room"
+    );
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Repetí mi nombre y el pedido con la habitación."
+    );
+    h.playback().await?;
+    assert_eq!(h.tail.requests.lock().await.len(), 1);
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_disconnected_or_future_versions_do_not_certify_quiet() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     for (id, reply) in [
