@@ -599,6 +599,135 @@ con voz negativa y un recuerdo de climatización se comprueban por
 separado. Un acierto en estas pruebas no garantiza que el transcriptor
 conserve las palabras de una cancelación real.
 
+## Medidas por recorte y verificación secundaria
+
+**Estado** `proposed` · 2026-12-15 · 2.5.27. Las comparaciones que siguen
+son sintéticas. Las simulaciones usan dobles de la casa. Se mantiene la
+captura habitual en producción. El programa de pruebas con las opciones
+`hardware,voice-lab` admite un detector subordinado experimental. La
+activación del laboratorio requiere una opción explícita y las identidades
+de los modelos esperados. No se incluye en el ejecutable de producción.
+
+### Revisión privada
+
+Con dos canales separados por 12 dB de ganancia, una señal de prueba dio
+la misma relación voz/fondo de 6 dB en ambos. Los niveles de voz fueron
+−18,1 y −30,1 dBFS. Se calcula diez veces el logaritmo decimal de la
+energía S16 media dividida por 32 768 al cuadrado, sin redondear antes
+de la división. Un grupo vacío o de energía nula carece de nivel.
+La página mantiene los ceros digitales separados de la escala máxima.
+Los agregados no reciben campos por tramo. El verificador del panel
+acepta la forma anterior y contrasta la nueva con los límites físicos
+de energía, ceros y muestras cercanas al máximo.
+
+Con 17 comparaciones de conversación en espera y un pedido ya revisado,
+los tres ajustes del pedido pasaron de los puestos 18, 19 y 20 a los
+puestos 1, 4 y 7. Se conservaron las 17 revisiones. Es orden de trabajo,
+sin equivalencia fija en milisegundos. Una nueva orden conserva prioridad.
+Las pruebas de fallos del verificador separan texto vacío, indisponibilidad,
+cola, vencimiento y reemplazo sin publicar la captura rechazada. Ver la
+[interpretación operativa](../runbooks/2026-12-13-confiabilidad-voz-y-casa.md#medición-de-niveles-y-pérdidas-previas-a-la-entrega).
+
+### Separar el nombre y el verbo
+
+El [ensayo de verbos](../../tests-v2/voice_lab/VERB_CTC.md) con CTC
+fonético en CPU seleccionó 0,001 en ajuste. Las columnas de encendido y
+apagado solo incluyen los verbos objetivo del ensayo. Fuera del conjunto
+de esos verbos puede haber otras órdenes. La detección representa una
+hipótesis acústica. No se probó ninguna acción con esa hipótesis.
+
+| Entrada | Apagado | Encendido | Detecciones fuera del objetivo |
+| --- | ---: | ---: | ---: |
+| Completa de ajuste | 9/24 | 10/30 | 0/294 |
+| Completa de primera reserva | 6/24 | 4/32 | 7/224 |
+| Entregada por H90 en ajuste | 11/24 | 9/30 | 0/58 |
+| Entregada por H90 en primera reserva | 7/18 | 3/24 | 8/110 |
+
+El verificador marcó 4 de 576 controles completos de `guard` y 14 de
+185 recortes entregados. Nueve de esos 14 pertenecen a los 15 recortes
+con inicio marcado como dudoso. El ensayo se bloqueó. El SHA-256 del
+informe es `7fcb923006d49feb87a2c1bc92f0c384a88317bf54ee3b921fecf57a9d610692`.
+
+El [contraste de apagado](../../tests-v2/voice_lab/OFF_CONTRAST.md)
+fijó otro experimento en `99306b10` e implementó la prueba en `6b71c275`.
+Se conservó su referencia previa de 0,025. Las dos lecturas recibieron
+960 entradas de cinco voces conocidas con el mismo SHA-256 de secuencia
+S16, `8d48ff0fcb4f195aa1604f848878959a2e0cb15ef6c7728a59a0515f205f8487`.
+Las cifras siguientes cuentan pares donde se detectó el inicio de apagado
+solo del lado objetivo. No miden la frase entera.
+
+| Subconjunto principal | Referencia CTC | CTC amplio | Dos vocales separadas | Turbo neutral |
+| --- | ---: | ---: | ---: | ---: |
+| Ajuste | 26/204 | 11/204 | 12/204 | 78/204 |
+| Validación | 14/136 | 15/136 | 10/136 | 49/136 |
+
+En validación exigir dos vocales quitó dos cruces en los contrastes,
+ganó dos objetivos y perdió siete. Turbo produjo el inicio de apagado en
+tres de ocho contrastes de «pagá la luz». La corrección al final conserva
+un comienzo similar al objetivo y no se resuelve con el prefijo. Los
+infinitivos, incluido «a pagar», y los gemelos de contexto eliminado
+están desglosados aparte. Los tiempos p50/p95/p99 fueron 444/571/635 ms
+para CTC en dos hilos y 196/204/378 ms para Turbo FP16. Se conservan los
+criterios previos. Falló la condición de mejora sin pérdidas. Ningún
+verificador de este ensayo autoriza a completar un verbo omitido.
+
+### Aporte de P12 sin sustituir la captura habitual
+
+El [contraste de capturas](../../tests-v2/voice_lab/BRIDGE_PROOF.md)
+superpone una única oportunidad por WAV. La referencia habitual conserva
+su prioridad, su historia y las puntuaciones de sus detectores. Se exige
+el mismo primer recorte de H90, sin competencia desde el arranque y con
+24 cuadros posteriores al cierre comprobados. Se verificaron 1204 trazas
+y se releyeron con Turbo las 429 publicaciones resultantes. Se mantuvieron
+texto y puntuaciones. Los tiempos de inferencia pueden cambiar.
+
+| Banco | Recortes habituales conservados | Nuevos de órdenes | Nuevos de consultas | Nuevos de controles |
+| --- | ---: | ---: | ---: | ---: |
+| Ajuste | 73/73 | 21 | 15 | 3 |
+| Controles | 120/120 | 0 | 0 | 45 |
+| Primera reserva | 119/119 | 14 | 7 | 12 |
+
+En el simulador de `f4785ddf`, con concurrencia cuatro y las propuestas
+de silencio, encendido y apagado, el resultado de los pedidos pasó de
+39 a 48/102 en ajuste y de 22 a 30/120 en primera reserva. Los aciertos
+finales se repartieron en 30/66 y 20/80 acciones confirmadas y 18/36 y
+10/40 respuestas. En los tres bancos se observaron cero efectos indebidos
+y cero duplicados. Hubo 24 admisiones en 576 controles de `guard` y 12 en
+los controles de primera reserva, sin aumento frente a la referencia.
+El incremento de recortes de control exige medir también su exposición.
+
+Sobre las lecturas históricas de ajuste, `readcheck` comprobó si dos
+transcripciones distintas reconocían de forma independiente la misma
+pregunta cerrada. De las 36 consultas se habían entregado 18 y 33 en
+la referencia y H90. Hubo 3 y 7 vetos por desacuerdo. En ninguno de
+esos pares las dos lecturas produjeron la misma consulta válida. Este
+límite se refiere a ese repertorio y esas lecturas. El test de texto
+no reproduce los tiempos ni prueba admisión en vivo.
+
+### De recortes aislados a secuencias
+
+El [ensayo de continuidad](../../tests-v2/voice_lab/CARRYOVER.md)
+intercaló entradas de ajuste y control en dos órdenes deterministas de
+1152 ocurrencias, con seis perfiles de separación. Los márgenes enteros
+produjeron 335 y 329 rearmados anticipados. Al pedir 24 cuadros entre
+cuerpos hubo 43 y 35 reservas solapadas. La segmentación ya había
+consumido parte del silencio antes del cierre. El SHA-256 del informe
+es `18c4f2fbc768d2e9ef728370f2729943bea57a15eba23be82371aa4a260ffb50`.
+
+Con [aviso simulado de ocupación](../../tests-v2/voice_lab/LATCH.md),
+el ensayo reaplicó la referencia y comprobó el detalle byte por byte.
+El aviso toma como dato los cierres de la prueba aislada, algo que el
+detector continuo ignora. Con 0, 640 y 1800 ms simulados se eliminaron
+los solapamientos observables. Algunos recorridos quedaron incompletos
+por falta de cierre. A 1800 ms y margen solicitado de 40 cuadros hubo
+13 nuevas exposiciones de controles frente a la política previa con
+igual demora. Un bloqueo fijo de 120 cuadros perdió 29 aportes de
+pedidos en los dos recorridos con márgenes íntegros. SHA-256 del informe
+`b848eba95bce4b8c3799dc807d2d71d20d17734b7a3a6a17f53d61d450d7656d`.
+Estas son trazas concatenadas. Queda pendiente verificar inferencia y
+publicación sobre una señal continua, incluida la intervención de otras
+salas. Se descarta promover cualquiera de las dos reglas con estos datos.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

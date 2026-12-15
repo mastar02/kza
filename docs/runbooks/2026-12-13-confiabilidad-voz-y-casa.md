@@ -967,7 +967,7 @@ vista privada de la sala. Rigen los permisos, la pausa y la caducidad de
 2. Abrir **Comparar canales de este tramo**. Los bloques de 80 ms proceden
    del mismo intervalo y de la misma generación de captura. El canal activo
    clasifica los bloques para ambos lados. Se muestran la relación de
-   potencias medias de voz y fondo, las muestras saturadas y los bloques
+   potencias medias de voz y fondo, las muestras cerca del límite y los bloques
    íntegramente en cero. Si falta voz o fondo medible aparece un guion.
    Una relación mayor puede coexistir con saturación, eco o peor dicción.
    Los contadores de 2.5.24 eran globales. Es imposible reconstruir el
@@ -1001,6 +1001,50 @@ la política de la casa ni la autorización de un turno.
 Se descartó aplicar el filtro en vivo por su efecto en controles negativos.
 Ver [resultados sintéticos](../research/2026-12-15-nexa-laboratorio-de-voz.md#comparación-de-señal)
 y [receta reproducible](../../tests-v2/voice_lab/SIGNAL_VIEWS.md).
+
+### Medición de niveles y pérdidas previas a la entrega
+
+**Estado** `proposed` · 2026-12-15 · Nexa 2.5.27. Una relación de
+potencias idéntica puede corresponder a señales con ganancias muy distintas.
+En la ficha privada de cada tramo se agregan el nivel RMS de la voz y del
+fondo de cada canal en dBFS y el porcentaje de muestras cuyo valor absoluto
+alcanza 32 441 en S16. Una décima de dB es la resolución de presentación.
+El máximo de escala es 0 dBFS. Un cero digital no tiene nivel finito.
+Las tramas intermedias solo entran en los contadores de todo el tramo.
+
+Comparar primero si suben ambos niveles por igual. Con más voz y más
+fondo en la misma proporción, subir la ganancia no separa mejor las
+palabras. Un valor cerca del límite por sí solo tampoco demuestra recorte.
+La referencia de voz sigue siendo el VAD del canal activo. Las lecturas
+de los tres ajustes se hacen sobre el mismo canal activo. Ninguna ficha
+permite reconstruir el sonido del otro ni modifica la captura.
+
+Desde esta versión, tras dos trabajos de revisión en reposo se ofrece
+un turno a un ajuste listo, si no hay pedidos que necesiten su primera
+lectura o comparación prioritaria. La comparación larga requiere 18 s
+disponibles y un ajuste requiere 2 s. Se mantiene el intervalo mínimo de
+cinco segundos tras el último pedido. La pausa, la caducidad, el cambio
+de ventana y el borrado tienen prioridad en todo momento.
+
+Si un intento secundario se seleccionó y no se publicó, filtrar en
+`nexa-audiod` los campos de sala, `reason` y `cause`. En versiones
+anteriores `no_verified_text` era ambiguo. Distinguir los siguientes casos.
+
+| Causa | Alcance y comprobación |
+| --- | --- |
+| `queue_full`, `queue_closed`, `next_turn`, `capture_closed` | Saturación, cierre o relevo. Revisar continuidad y contadores por sala. |
+| `empty_text`, `model_error`, `verifier_disabled` | El verificador devolvió vacío, falló o estaba deshabilitado. Si falló la carga al arrancar, puede faltar todo el detector adicional. |
+| `permit_timeout`, `worker_timeout` | Se agotó el mismo presupuesto de 1,8 s esperando el turno o después de obtenerlo. El segundo incluye despacho, bloqueo y cálculo. |
+| `permit_closed`, `worker_join_error`, `model_lock_error` | Verificar el estado del servicio y la recuperación del trabajador. |
+| `missing_quiet_proof`, `quiet_proof_invalid`, `playback_active`, `playback_state_error` | Falta evidencia de silencio o hay reproducción o incertidumbre. No atribuirlo automáticamente a una sala rival. |
+
+Un intento descartado antes de publicar queda fuera del archivo. No
+reprocesarlo como ambiente ni autorizar una acción a partir del diagnóstico.
+Ver [experimentos y límites](../research/2026-12-15-nexa-laboratorio-de-voz.md#medidas-por-recorte-y-verificación-secundaria).
+Para revertir, comprobar la finalización de las lecturas útiles y el
+respaldo, y usar `deploy/install-release.sh --user rollback v2.5.26`
+desde `/opt/nexa`. La vuelta conserva la protección de cancelaciones y
+pierde el desglose nuevo.
 
 ### Cuando el pedido termina antes de la frase
 
