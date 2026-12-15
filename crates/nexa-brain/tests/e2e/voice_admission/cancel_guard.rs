@@ -39,6 +39,66 @@ async fn a_weather_explanation_must_not_hide_a_subsequent_cancellation() -> Resu
 }
 
 #[tokio::test]
+async fn weather_courtesy_and_compounds_keep_complete_requests_only() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    h.utterance(
+        "courtesy",
+        "Nexa, apagá la luz del living, llueve, por favor.",
+        Kind::Command,
+    )
+    .await?;
+    assert_eq!(receive(&mut h.spoken).await?, "Mandé la orden.");
+    h.playback().await?;
+    let off = json!(["/api/services/light/turn_off", {"entity_id": LIVING}]);
+    assert_eq!(posts(&ha).await?, [off.clone()]);
+
+    for (id, text) in [
+        (
+            "withdrawn",
+            "Nexa, prendé la luz del living, llueve, cancelá, por favor.",
+        ),
+        (
+            "elliptical",
+            "Nexa, prendé la luz del living, hace frío y apagá la del escritorio.",
+        ),
+        (
+            "not-permitted",
+            "Nexa, prendé la luz del living, hace frío y apagá la luz de la cocina.",
+        ),
+    ] {
+        h.clock.advance(12);
+        h.utterance(id, text, Kind::Command).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        if turn["admitted"] == true {
+            receive(&mut h.spoken).await?;
+            h.playback().await?;
+        }
+        assert_eq!(posts(&ha).await?, [off.clone()], "{id} {turn}");
+    }
+    h.clock.advance(12);
+    h.utterance(
+        "complete",
+        "Nexa, prendé la luz del living, hace frío y apagá la luz del hall.",
+        Kind::Command,
+    )
+    .await?;
+    receive(&mut h.spoken).await?;
+    h.playback().await?;
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert_eq!(
+        posts(&ha).await?,
+        [
+            off,
+            json!(["/api/services/light/turn_on", {"entity_id": LIVING}]),
+            json!(["/api/services/light/turn_off", {"entity_id": HALL}]),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggestions() -> Result {
     let cases = [
         ("si escuchás esto, no hagas nada", "turn_on", 0.99),

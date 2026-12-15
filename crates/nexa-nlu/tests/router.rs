@@ -36,12 +36,21 @@ fn an_optional_light_explanation_never_consumes_the_next_clause() {
                 expected,
                 "{terminal}"
             );
+            for suffix in [", por favor", " porfa."] {
+                let polite = format!("{prefix}{suffix}");
+                assert_eq!(
+                    router.route(&polite, clear_wake()).route,
+                    expected,
+                    "{polite}"
+                );
+            }
             for ending in [
                 ", perdón, cancelá",
                 ", no",
                 " cancelalo",
                 ". Olvidate",
                 ", entre comillas",
+                ", cancelá, por favor",
             ] {
                 let text = format!("{prefix}{ending}.");
                 let routed = router.route(&text, clear_wake());
