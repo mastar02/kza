@@ -106,6 +106,21 @@ fn other_assistant(word: &str) -> bool {
     (word != "nexa" && is_wake_variant(word)) || matches!(word, "siri" | "google" | "nexus")
 }
 
+fn foreign_recipient(mut text: &str) -> bool {
+    // The household parser accepts repeated courtesy endings. Check the
+    // recipient underneath them in the primary and any secondary reading.
+    loop {
+        let shorter = nexa_nlu::normalize::without_terminal_courtesy(text);
+        if shorter.len() == text.len() {
+            return text
+                .split_whitespace()
+                .next_back()
+                .is_some_and(other_assistant);
+        }
+        text = shorter;
+    }
+}
+
 // Read-only household intents can disclose lists, reminders, calendar
 // entries or integration details. Only these narrow local queries can
 // stand alone without an initial name.
@@ -763,19 +778,21 @@ impl Brain {
         // A trailing wake spelling can also be dropped by the parser. It
         // may identify a different recipient even with no comma. A name
         // inside a reminder or message is not by itself an addressee.
-        let foreign_tail = protected
-            && [&primary, &shadow].iter().any(|text| {
-                text.split_whitespace()
-                    .next_back()
-                    .is_some_and(other_assistant)
-            });
+        let foreign_tail = protected && (foreign_recipient(&primary) || foreign_recipient(&shadow));
         let conflicting_address = (protected
             && !utterance.parakeet_shadow_text.trim().is_empty()
             && address(&normalize_utterance(&utterance.parakeet_shadow_text)) == Address::Other)
             || (foreign_tail
                 && matches!(
                     routed.route,
-                    Route::Domotics(_) | Route::Compound(_) | Route::HomeState(_)
+                    Route::Domotics(_)
+                        | Route::Compound(_)
+                        | Route::HomeState(_)
+                        | Route::Household(HouseholdIntent {
+                            family: HouseholdFamily::Timer,
+                            operation: HouseholdOperation::Create,
+                            ..
+                        })
                 ));
         let ordinary_followup_denied = protected
             && follow_up

@@ -398,6 +398,92 @@ async fn protected_wake_diagnostics_distinguish_a_veto_a_split_and_an_unverified
 }
 
 #[tokio::test]
+async fn courtesy_cannot_hide_a_different_addressee_for_a_light() -> Result {
+    check_courtesy_tail(
+        "Nexa, prendé la luz",
+        &[" Alexa, por favor", ", Alexa, por favor", " Google porfa."],
+        "Luz encendida en el escritorio.",
+        true,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn courtesy_cannot_hide_a_different_addressee_for_a_timer() -> Result {
+    check_courtesy_tail(
+        "Nexa, poné un temporizador de cinco minutos",
+        &[
+            " Alexa",
+            " Alexa, por favor",
+            ", Alexa, por favor",
+            " Google, por favor, porfa",
+            " Siri porfa.",
+        ],
+        "Temporizador de 300 segundos iniciado.",
+        false,
+    )
+    .await
+}
+
+async fn check_courtesy_tail(command: &str, endings: &[&str], reply: &str, light: bool) -> Result {
+    // A timer named "temporizador" remains active after the positive
+    // control. Each mode needs its own household and its own active names.
+    for guest in [false, true] {
+        let (mut h, ha, mut events) = setup().await?;
+        private_review::private_mode(&mut h, true).await?;
+        if guest {
+            private_review::private_mode(&mut h, false).await?;
+        }
+        for (i, ending) in endings.iter().enumerate() {
+            let foreign = format!("{command}{ending}");
+            for (j, (primary, other)) in [
+                (foreign.as_str(), ""),
+                (&foreign, &foreign),
+                (command, &foreign),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                h.clock.advance(10);
+                let id = format!("tail-{guest}-{i}-{j}");
+                h.capture_from("escritorio", &id, primary, Kind::Command, 0.98, other)
+                    .await?;
+                let turn: Value = serde_json::from_str(
+                    &event(&mut events, Event::Turn, &id).await?.payload_json,
+                )?;
+                if turn["admitted"] == true {
+                    let spoken = receive(&mut h.spoken).await?;
+                    h.playback().await?;
+                    panic!(
+                        "{id} {primary:?} {other:?} answered {spoken:?}, sent {:?}",
+                        posts(&ha).await
+                    );
+                }
+                assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+                assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+                assert!(posts(&ha).await.is_empty(), "{id}");
+            }
+        }
+        let id = format!("courtesy-{guest}");
+        let text = format!("{command}, por favor.");
+        h.clock.advance(10);
+        h.capture_from("escritorio", &id, &text, Kind::Command, 0.98, &text)
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{id} {turn}");
+        completed(&mut h, &mut events, &id, reply).await?;
+        h.stop().await?;
+        if light {
+            assert_eq!(posts(&ha).await, ["/api/services/light/turn_on"]);
+        } else {
+            assert!(posts(&ha).await.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn aliases_cannot_direct_a_private_switch_or_get_authority_from_a_shadow() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     for private in [true, false] {
