@@ -780,6 +780,8 @@ fn prune(claims: &mut Vec<Claim>, now: Instant) {
 mod tests {
     use super::*;
 
+    mod retrigger;
+
     #[test]
     fn secondary_proof_never_blocks_or_outlives_a_primary_or_its_reserve() {
         let t = Instant::now();
