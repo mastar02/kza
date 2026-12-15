@@ -100,6 +100,10 @@ async fn control_socket_refuses_unrelated_paths_and_ambiguous_ownership()
     // Even a recoverable stale socket must stay put if its lock is suspect.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let lock = dir.join("brain.sock.lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o700))?;
+    assert!(BoundControl::bind(&path).await.is_err());
+    assert!(fs::symlink_metadata(&path)?.file_type().is_socket());
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600))?;
     let unrelated = dir.join("unrelated");
     fs::rename(&lock, &unrelated)?;
     symlink(&unrelated, &lock)?;
@@ -113,25 +117,50 @@ async fn control_socket_refuses_unrelated_paths_and_ambiguous_ownership()
     Ok(())
 }
 
+const SOCKET_HOLDER: &str = "NEXA_TEST_SOCKET_HOLDER";
+
+#[tokio::test]
+async fn control_socket_recovers_after_sigkill_before_chmod() -> Result<(), Box<dyn Error>> {
+    recover_after_sigkill("before-chmod", 0o700).await
+}
+
 #[tokio::test]
 async fn control_socket_recovers_after_sigkill() -> Result<(), Box<dyn Error>> {
-    use std::os::unix::{fs::FileTypeExt, process::ExitStatusExt};
-    const CHILD: &str = "NEXA_TEST_SOCKET_HOLDER";
-    if matches!(std::env::var(CHILD).as_deref(), Ok("1")) {
+    if let Ok(stage) = std::env::var(SOCKET_HOLDER) {
         // Run only the socket owner in a child test process. No daemon,
         // configuration, production runtime path or service is involved.
         let dir = tempfile::tempdir_in(".")?;
-        let _owner = BoundControl::bind(&dir.path().join("r").join(sockets::BRAIN)).await?;
+        let runtime = dir.path().join("r");
+        let path = runtime.join(sockets::BRAIN);
+        let _owner;
+        let _listener;
+        match stage.as_str() {
+            "ready" => _owner = BoundControl::bind(&path).await?,
+            "before-chmod" => {
+                // Pause exactly after bind, with the mode assigned by the OS.
+                fs::create_dir(runtime)?;
+                _listener = tokio::net::UnixListener::bind(&path)?;
+            }
+            _ => return Err("unexpected test stage".into()),
+        }
         fs::write(dir.path().join("ready"), [])?;
         tokio::time::sleep(Duration::from_secs(45)).await;
         return Err("test owner was not stopped".into());
     }
+    recover_after_sigkill("ready", 0o600).await
+}
+
+async fn recover_after_sigkill(stage: &str, expected_mode: u32) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::{fs::FileTypeExt, process::ExitStatusExt};
     let root = tempfile::tempdir_in("/tmp")?;
     let mut child = Daemon(
-        Command::new(std::env::current_exe()?)
+        // Apply systemd's UMask=0077 only inside the disposable child.
+        Command::new("/bin/sh")
+            .args(["-c", "umask 0077 && exec \"$@\"", "socket-owner"])
+            .arg(std::env::current_exe()?)
             .current_dir(root.path())
             .args(["--exact", "control_socket_recovers_after_sigkill"])
-            .env(CHILD, "1")
+            .env(SOCKET_HOLDER, stage)
             .spawn()?,
     );
     let path = tokio::time::timeout(Duration::from_secs(20), async {
@@ -152,14 +181,27 @@ async fn control_socket_recovers_after_sigkill() -> Result<(), Box<dyn Error>> {
     })
     .await??;
     // The second process cannot start while the owner is alive.
+    assert_eq!(
+        fs::symlink_metadata(&path)?.permissions().mode() & 0o7777,
+        expected_mode
+    );
     assert!(BoundControl::bind(&path).await.is_err());
     tokio::net::UnixStream::connect(&path).await?;
     child.0.kill()?;
     assert_eq!(child.0.wait()?.signal(), Some(9));
     assert!(fs::symlink_metadata(&path)?.file_type().is_socket());
+    assert_eq!(
+        fs::symlink_metadata(&path)?.permissions().mode() & 0o7777,
+        expected_mode
+    );
     let restarted = BoundControl::bind(&path).await?;
     assert_eq!(
         fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let lock = path.with_file_name("brain.sock.lock");
+    assert_eq!(
+        fs::symlink_metadata(lock)?.permissions().mode() & 0o7777,
         0o600
     );
     tokio::net::UnixStream::connect(&path).await?;
