@@ -19,18 +19,28 @@ pub(crate) fn security_order(text: &str) -> bool {
 /// the action lexicon. A bare room names no device in ordinary conversation.
 pub(crate) fn negative_light_switch(core: &str) -> bool {
     let core = core.strip_prefix('¡').unwrap_or(core);
-    let Some(body) = core.strip_prefix("no ") else {
+    let folded = fold(core.strip_suffix(['.', '!']).unwrap_or(core));
+    let Some(("no" | "nunca" | "jamas" | "tampoco", body)) = folded.split_once(' ') else {
         return false;
     };
-    let folded = fold(body.strip_suffix(['.', '!']).unwrap_or(body));
-    let body = folded.strip_prefix("me ").unwrap_or(&folded);
-    let Some((
-        "prendas" | "enciendas" | "encendas" | "apagues" | "prenda" | "encienda" | "apague",
-        target,
-    )) = body.split_once(' ')
-    else {
-        return false;
+    let body = body.strip_prefix("me ").unwrap_or(body);
+    let prohibition = |word: &str| {
+        matches!(
+            word,
+            "prendas" | "enciendas" | "encendas" | "apagues" | "prenda" | "encienda" | "apague"
+        )
     };
+    // An omitted object or clitic is enough to decline an action. Do not
+    // resolve the pronoun or import a target from the preceding turn.
+    let Some((head, target)) = body.split_once(' ') else {
+        return prohibition(body);
+    };
+    if matches!(head, "la" | "lo" | "las" | "los") {
+        return prohibition(target);
+    }
+    if !prohibition(head) {
+        return false;
+    }
     let target = ["el ", "la ", "las ", "los "]
         .iter()
         .find_map(|article| target.strip_prefix(article))

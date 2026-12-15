@@ -3,6 +3,8 @@
 use super::*;
 #[path = "light_followup/authority.rs"]
 mod authority;
+#[path = "light_followup/prohibitions.rs"]
+mod prohibitions;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
