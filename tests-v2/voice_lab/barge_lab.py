@@ -26,6 +26,7 @@ NAMED = {
     "mention": "La palabra Nexa aparece en la pantalla",
     "invocation": "Nexa, no prendas la luz",
 }
+FILTERS = {"sparse": "causal_sparse_two_path_v1", "robust": "causal_multipath_v2"}
 RUST = exp.ROOT / "crates/nexa-audiod/tests"
 RUNNERS = [
     Path(__file__),
@@ -33,6 +34,7 @@ RUNNERS = [
     RUST / "barge_lab/signal.rs",
     RUST / "barge_lab/playback.rs",
     RUST / "barge_lab/cancel.rs",
+    RUST / "barge_lab/robust.rs",
     RUST / "barge_lab/comparison.rs",
 ]
 CARGO = [
@@ -681,8 +683,14 @@ def cancellation_variant(plan, baseline, records):
     }
 
 
-def score_cancellation(plan, native):
+def score_cancellation(plan, native, *, echo_filter="sparse"):
     """Compare the same trials twice. Only feedback differences require a third replay."""
+    require(echo_filter in FILTERS, "unknown_echo_filter")
+    fields = {"index", "observed", "candidate", "shadow"}
+    # Unmarked rows are the original v1 contract. Never infer the filter
+    # from a filename or credit the wrong algorithm in mixed output.
+    if echo_filter != "sparse":
+        fields.add("echo_filter")
     baseline = []
     live = []
     fixed = []
@@ -692,7 +700,8 @@ def score_cancellation(plan, native):
     reruns = 0
     for i, (t, row) in enumerate(zip(plan["trials"], native, strict=True)):
         require(
-            set(row) == {"index", "observed", "candidate", "shadow"}
+            set(row) == fields
+            and row.get("echo_filter", FILTERS["sparse"]) == FILTERS[echo_filter]
             and nat(row["index"])
             and row["index"] == i,
             "invalid_comparison",
@@ -714,7 +723,7 @@ def score_cancellation(plan, native):
             reruns += 1
     summary = score(plan, baseline)
     summary["cancel_echo"] = {
-        "filter": "causal_sparse_two_path_v1",
+        "filter": FILTERS[echo_filter],
         "trials": len(baseline),
         "shadow_replays": reruns,
         "cost": {
@@ -731,6 +740,8 @@ def score_cancellation(plan, native):
 
 
 def run(a):
+    require(a.cancel_echo or a.echo_filter is None, "echo_filter_requires_cancel_echo")
+    echo_filter = a.echo_filter or "sparse"
     require(not a.report.is_symlink() and not a.report.exists(), "existing_output")
     require(0.01 <= a.threshold <= 1.0, "invalid_threshold")
     bank, output = exp.outside(a.bank), exp.outside(a.report)
@@ -770,6 +781,7 @@ def run(a):
             NEXA_BARGE_RESULTS=str(native),
             NEXA_BARGE_THRESHOLD=str(a.threshold),
             NEXA_BARGE_CANCEL="1" if a.cancel_echo else "0",
+            NEXA_BARGE_FILTER=echo_filter,
             NEXA_BARGE_VAD=str(files["vad"]),
             NEXA_BARGE_WAKE=str(wake),
             ORT_DYLIB_PATH=str(files["ort"]),
@@ -782,8 +794,12 @@ def run(a):
             "invalid_run",
         )
         with native.open(encoding="utf8") as f:
-            scorer = score_cancellation if a.cancel_echo else score
-            metrics = scorer(plan, (json.loads(line) for line in f))
+            rows = (json.loads(line) for line in f)
+            metrics = (
+                score_cancellation(plan, rows, echo_filter=echo_filter)
+                if a.cancel_echo
+                else score(plan, rows)
+            )
     require(
         exp.stamps(files) == stamps
         and exp.validate_bank(bank)[1] == identity
@@ -835,6 +851,11 @@ def main(argv=None):
         "--cancel-echo",
         action="store_true",
         help="Comparar la cancelación causal en lazo cerrado y con la entrada fija de referencia.",
+    )
+    parser.add_argument(
+        "--echo-filter",
+        choices=tuple(FILTERS),
+        help="Con --cancel-echo, usar sparse (dos trayectos por defecto) o robust (varios trayectos).",
     )
     parser.add_argument(
         "--contrast",

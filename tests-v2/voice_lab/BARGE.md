@@ -242,6 +242,51 @@ objetivos de laboratorio. No autorizan cambios en la casa.
 - Si se itera tras abrir los resultados de un escenario, ese escenario pasa
   a ser de ajuste. La generalización requiere configuraciones independientes.
 
+### Contrastar los dos filtros causales
+
+Con `--cancel-echo`, omitir `--echo-filter` o indicar `sparse` mantiene la
+candidata original. El valor `robust` ensaya la segunda candidata en
+`robust.rs`. Ambos filtros reciben la misma información de entrada y
+comparten la conversión de las escrituras a 16 kHz. Ninguno recibe el
+perfil acústico, la respuesta futura, el plan ni la voz seca.
+
+```sh
+for perfil in pair diffuse moving
+do
+  for filtro in sparse robust
+  do
+    python3 tests-v2/voice_lab/barge_lab.py "$TUNE" "$MODELS" \
+      "$EVID/barge-${filtro}-${perfil}.json" --ort "$ORT" --wake "$P12" \
+      --threshold 0.90 --contrast --named-playback --cancel-echo \
+      --acoustics "$perfil" --echo-filter "$filtro" || exit 1
+  done
+done
+```
+
+Para cada perfil comprobá la igualdad de `plan_sha256`, `assets`, `bank` y
+`threshold`. Compará en primer lugar los resultados con entrada fija y
+después los de lazo cerrado. Cada informe contrasta una candidata con la
+misma tubería sin filtro. `cancel_echo.filter` identifica
+`causal_sparse_two_path_v1` o `causal_multipath_v2`. El análisis rechaza una
+fila de la otra candidata, incluso si los identificadores de ensayo coinciden.
+
+La segunda candidata busca en los últimos 640 ms de salida y estima hasta
+diez trayectos por correlación y mínimos cuadrados. Puede corregir fracciones
+de muestra y desplazamientos graduales. Si la estimación falla, exige que un
+trayecto nuevo explique al menos el 55 % de la energía de entrada para
+reemplazarla. Agrega como máximo dos reflexiones por bloque y acota su
+búsqueda a los 240 ms posteriores al trayecto principal. El ajuste aprendido
+se usa recién en el bloque siguiente. Un supresor causal compara en cada
+muestra la energía residual con el error estimado y atenúa los restos de
+eco. Si la corrección inyectaría energía excesiva, deja pasar el original
+al veto de la tubería. Conserva los ceros del micrófono y descarta estado
+al caducar las escrituras del parlante.
+
+Una voz débil puede parecerse al residuo y perderse. Un cambio brusco de
+trayecto puede dejar eco sin cancelar hasta el siguiente ajuste. Revisá
+los errores de señal, la cobertura procesada y cada control, incluso si
+aumenta el número de publicaciones con usuario.
+
 ### Dos comparaciones sobre la misma grilla
 
 El informe `nexa-synthetic-barge-v3` mantiene los resultados originales en la

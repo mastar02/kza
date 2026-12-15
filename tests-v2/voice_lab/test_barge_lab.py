@@ -68,7 +68,7 @@ def native(plan):
         }
 
 
-def native_cancel(plan):
+def native_cancel(plan, *, robust=False):
     for t, row in zip(plan["trials"], native(plan), strict=True):
         sample = plan["samples"][t["source"]]
         live = deepcopy(row["observed"])
@@ -86,7 +86,38 @@ def native_cancel(plan):
                 "output_error": 1.0 if t["gain"] else 0.0,
             },
         }
+        if robust:
+            row["echo_filter"] = "causal_multipath_v2"
         yield {**row, "candidate": live, "shadow": None}
+
+
+def test_filter_identity_changes_neither_grid_nor_scoring():
+    plan = lab.make_plan(cases(), False, contrast=True, named_playback=True)
+    original = deepcopy(plan)
+    first = lab.score_cancellation(plan, native_cancel(plan))
+    rows = list(native_cancel(plan, robust=True))
+    second = lab.score_cancellation(plan, rows, echo_filter="robust")
+    assert first["cancel_echo"].pop("filter") == "causal_sparse_two_path_v1"
+    assert second["cancel_echo"].pop("filter") == "causal_multipath_v2"
+    assert first == second
+    assert original == plan
+    with pytest.raises(exp.Invalid, match="invalid_comparison"):
+        lab.score_cancellation(plan, rows)
+    with pytest.raises(exp.Invalid, match="unknown_echo_filter"):
+        lab.score_cancellation(plan, rows, echo_filter="other")
+    rows[-1]["echo_filter"] = "causal_sparse_two_path_v1"
+    with pytest.raises(exp.Invalid, match="invalid_comparison"):
+        lab.score_cancellation(plan, rows, echo_filter="robust")
+    del rows[-1]["echo_filter"]
+    with pytest.raises(exp.Invalid, match="invalid_comparison"):
+        lab.score_cancellation(plan, rows, echo_filter="robust")
+
+
+def test_filter_choice_requires_cancellation(capsys):
+    for choice in ("sparse", "robust"):
+        args = ["bank", "models", "report", "--ort", "ort", "--echo-filter", choice]
+        assert lab.main(args) == 2
+        assert "echo_filter_requires_cancel_echo" in capsys.readouterr().err
 
 
 def test_cancel_compares_on_the_same_grid_and_never_credits_filtered_audio_as_original():
@@ -413,6 +444,7 @@ def test_malformed_results_never_reach_the_summary(change):
         [],
         ["--contrast", "--named-playback"],
         ["--contrast", "--named-playback", "--cancel-echo"],
+        ["--contrast", "--named-playback", "--cancel-echo", "--echo-filter", "robust"],
     ],
 )
 def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
@@ -447,9 +479,11 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
             assert env["NEXA_BARGE_THRESHOLD"] == "0.37"
             cancel = "--cancel-echo" in options
             assert env["NEXA_BARGE_CANCEL"] == str(int(cancel))
+            robust = "robust" in options
+            assert env["NEXA_BARGE_FILTER"] == ("robust" if robust else "sparse")
             plan = json.loads(Path(env["NEXA_BARGE_PLAN"]).read_text())
             with Path(env["NEXA_BARGE_RESULTS"]).open("x") as handle:
-                result = native_cancel(plan) if cancel else native(plan)
+                result = native_cancel(plan, robust=robust) if cancel else native(plan)
                 handle.writelines(json.dumps(row) + "\n" for row in result)
             if changed:
                 (root / "vad/silero_vad.onnx").write_bytes(b"changed")
@@ -467,6 +501,15 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
         if "--cancel-echo" in options:
             assert report["schema"] == "nexa-synthetic-barge-v3"
             assert report["cancel_echo"]["trials"] == 264
+            assert report["cancel_echo"]["filter"] == (
+                "causal_multipath_v2"
+                if "robust" in options
+                else "causal_sparse_two_path_v1"
+            )
+            assert len(report["runner_sha256"]["robust.rs"]) == 64
+            assert report["plan"] == lab.make_plan(
+                cases(), False, contrast=True, named_playback=True
+            )
             assert "active_ns" not in raw
         elif options:
             assert report["schema"] == "nexa-synthetic-barge-v2"
