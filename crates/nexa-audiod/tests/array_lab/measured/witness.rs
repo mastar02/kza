@@ -5,19 +5,26 @@ use serde_json::{Value, json};
 use super::{Feed, Input};
 use crate::ROOMS;
 
-pub(crate) struct Streams([Feed; 4]);
+pub(crate) struct Streams([Feed; 4], bool);
 
 impl Streams {
     pub(crate) fn optional(inputs: &[Input; 4], rotation: usize) -> Option<Self> {
         if std::env::var_os("NEXA_ARRAY_WITNESS")? != "sustained-v1" {
             panic!("unsupported synthetic witness protocol");
         }
+        let mode = std::env::var_os("KZA_LAB_ARRAY_PERSISTENCE");
+        if let Some(value) = &mode {
+            assert_eq!(value, "strength-v1");
+        }
         assert!(rotation < 4);
-        Some(Self(std::array::from_fn(|room| {
-            let feed = inputs[(room + 4 - rotation) % 4].feed.as_ref().unwrap();
-            assert!(!feed.trace.probe.is_empty());
-            feed.clone()
-        })))
+        Some(Self(
+            std::array::from_fn(|room| {
+                let feed = inputs[(room + 4 - rotation) % 4].feed.as_ref().unwrap();
+                assert!(!feed.trace.probe.is_empty());
+                feed.clone()
+            }),
+            mode.is_some(),
+        ))
     }
 
     pub(crate) fn observe(&self, winner: &str, clip: &[u8]) -> Value {
@@ -38,8 +45,33 @@ impl Streams {
             };
             Some((offset + start, score.to_bits()))
         });
-        json!({"start":start,"limit":limit,"present":rooms,"peaks":peaks})
+        let mut row = json!({"start":start,"limit":limit,"present":rooms,"peaks":peaks});
+        if self.1 {
+            // Reuse the exact retained measurements. Never expose PCM or future VAD.
+            let series: [Option<Value>; 4] = std::array::from_fn(|i| {
+                let levels = evidence[i].as_ref()?;
+                let bits: Vec<u32> = levels.iter().map(|v| v.to_bits()).collect();
+                Some(json!({"usable":usable(&self.0[i].pcm, limit), "strength":bits}))
+            });
+            row["series"] = json!(series);
+        }
+        row
     }
+}
+
+// The floor uses earlier frames too. A silent VAD decision is evidence only
+// on a present feed with intact synthetic history through the retained limit.
+fn usable(pcm: &[f32], limit: usize) -> bool {
+    let Some(history) = pcm.as_chunks::<FRAME_SAMPLES>().0.get(..limit) else {
+        return false;
+    };
+    !history.is_empty()
+        && history.iter().enumerate().all(|(i, frame)| {
+            frame.iter().all(|x| x.abs() <= 1.)
+                && frame.iter().any(|x| x.abs() < 1.)
+                && frame.iter().any(|&x| x != frame[0])
+                && !history[..i].contains(frame)
+        })
 }
 
 // Align using only bits. The index search is an offline identity check,
@@ -176,5 +208,70 @@ mod tests {
         assert_eq!(peak(&v, Some(4)), Some((6, 18.)));
         assert_eq!(peak(&v, Some(10)), None);
         assert_eq!(peak(&[0., 8., 9., 0.], None), None);
+    }
+
+    #[test]
+    fn extended_series_does_not_change_the_previous_observation() {
+        use super::super::{Arm, Trace};
+        use std::sync::Arc;
+
+        let pcm = frames(&[0.100, 0.101, 0.102, 0.103, 0.104, 0.105]);
+        let mut input = pcm.clone();
+        for frame in input.as_chunks_mut::<FRAME_SAMPLES>().0 {
+            frame[0] = -frame[0];
+        }
+        let mut streams = Streams(
+            std::array::from_fn(|_| Feed {
+                arm: Arm::Primary,
+                trace: Arc::new(Trace {
+                    hash: String::new(),
+                    vad: vec![0.9; 6],
+                    primary: vec![0.; 6],
+                    probe: vec![0.; 6],
+                }),
+                pcm: Arc::from(input.clone()),
+            }),
+            false,
+        );
+        let clip = bytes(&input[FRAME_SAMPLES..]);
+        let original = streams.observe(ROOMS[0], &clip);
+        let values = levels(&pcm, &[0.9; 6], 1, 5).unwrap();
+        let peaks = [(2, values[1].to_bits()); 4];
+        assert_eq!(
+            original,
+            json!({"start":1, "limit":5, "present":[true,true,true,true], "peaks":peaks})
+        );
+        streams.1 = true;
+        let mut extended = streams.observe(ROOMS[0], &clip);
+        let series = extended.as_object_mut().unwrap().remove("series").unwrap();
+        assert_eq!(extended, original);
+        let bits: Vec<_> = values.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(
+            series,
+            json!(vec![json!({"usable":true,"strength":bits}); 4])
+        );
+    }
+
+    #[test]
+    fn missing_frozen_and_railed_history_cannot_testify_to_silence() {
+        let mut signal = frames(&[0.001, 0.002, 0.003]);
+        for block in signal.as_chunks_mut::<FRAME_SAMPLES>().0 {
+            block[0] = -block[0];
+        }
+        assert!(usable(&signal, 3));
+        assert!(!usable(&signal, 0));
+        assert!(!usable(&signal, 4));
+        let mut repeated = signal.clone();
+        repeated.extend_from_slice(&signal[..FRAME_SAMPLES]);
+        assert!(!usable(&repeated, 4));
+        for value in [0., 0.1, 1., 1.1, f32::NAN] {
+            let mut bad = signal.clone();
+            bad.extend(std::iter::repeat_n(value, FRAME_SAMPLES));
+            if value >= 1. {
+                bad[FRAME_SAMPLES * 3] = -value;
+            }
+            assert!(usable(&bad, 3));
+            assert!(!usable(&bad, 4));
+        }
     }
 }
