@@ -183,3 +183,22 @@ abra la siguiente base temporal. Este contraste conserva la validación
 de concurrencia observada del laboratorio anterior. Un lote con varios WAV
 activos y pico de uno se invalida. La matriz de 360 WAV usa exclusivamente
 los recortes congelados.
+
+## Precisiones de la revisión posterior
+
+- `max_in_flight` es el máximo global acumulado de decisiones simultáneas de
+  esa pasada hasta escribir la fila del WAV. Se toma entre la entrega y el
+  veredicto o descarte, excluyendo la reproducción. Todas las entregas de
+  la fila comparten el mismo valor. Compararlo entre ellas detecta cambios
+  del archivo. No indica cuántos pedidos coincidieron dentro de una casa.
+- Dos publicaciones que tocan una misma posición ya producen el estado
+  `duplicate` y anulan el crédito. Para `multiple_effect_clips` se cuentan
+  publicaciones distintas con efecto después de incorporar la evidencia de
+  sus reentregas. Dos POST de un mismo ID no constituyen dos publicaciones.
+- Un `completed` del simulador requiere los eventos de comienzo y fin, texto
+  no vacío, una trama por parte sintetizada y la trama final. Esta relación
+  pertenece al doble de prueba con una trama por parte.
+- La grilla fijada termina en `tune-90-071-4`. Un vector común en las pruebas
+  Rust y Python vincula ese límite y la codificación de prueba de
+  `AudioUtterance`. Un cambio de grilla o de formato exige volver a verificar
+  ambas fronteras.

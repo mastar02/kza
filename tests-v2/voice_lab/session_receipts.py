@@ -7,7 +7,7 @@ from itertools import groupby
 
 import measure
 import paired_brain_io as proof
-from experiment import require
+from experiment import Invalid, require
 from rebind_reads import same
 
 BASE = 1_800_000_090_000
@@ -81,24 +81,30 @@ def valid_house(h):
 
 def delivery(record, row, replay, clock, before, ids, sha):
     require(
-        record.keys() == proof.RECEIPT | {"session"}
+        type(record) is dict
+        and record.keys() == proof.RECEIPT | {"session"}
         and record["id"] == row["id"]
         and record["clip"] == row["clip"],
         "session_key",
     )
-    proof.validated({k: record[k] for k in proof.RECEIPT}, row, sha)
+    try:
+        proof.validated({k: record[k] for k in proof.RECEIPT}, row, sha)
+    except (KeyError, TypeError, ValueError):
+        # Invalid nested POST / history shapes must not escape as Python errors.
+        raise Invalid("invalid_session_receipt") from None
     s = record["session"]
     start = BASE + row["start"] // 16
     wake = min(BASE + (row["end"] + 15) // 16, start + 2000)
     require(
-        s.keys() == FIELDS
+        type(s) is dict
+        and s.keys() == FIELDS
         and s["utterance_id"] == f'{row["id"]}-{row["clip"]}'
         and s["replay"] is replay
         and same(s["start_ms"], start)
         and same(s["wake_ms"], wake)
         and same(s["now_ms"], clock)
         and same(s["wire_sha256"], wire_sha256(row, start, wake))
-        and (s["skip"] is None or s["skip"] in SKIPS)
+        and (s["skip"] is None or type(s["skip"]) is str and s["skip"] in SKIPS)
         and s["turn"] is (s["skip"] is None)
         and (
             s["turn"]
@@ -121,6 +127,22 @@ def delivery(record, row, replay, clock, before, ids, sha):
         and valid_house(s["after"]),
         "bad_session_evidence",
     )
+    # The fixture sends one nonempty audio frame per spoken part, plus the
+    # final empty frame. Completed playback also requires start and end events.
+    status = record["playback"]
+    require(
+        status in {"silent", "timeout", "cancelled", "unconfirmed", "completed"}
+        and (
+            status != "completed"
+            or (
+                s["tts_events"] == 2
+                and s["speech_parts"] > 0
+                and s["playback_frames"] == s["speech_parts"] + 1
+                and record["reply"].strip()
+            )
+        ),
+        "invalid_session_playback",
+    )
     ids.update(s["request_ids"])
     return s["after"]
 
@@ -133,7 +155,9 @@ def load(path, decisions, digest, profile, method, treatment):
     batches = groupby(decisions.items(), lambda item: item[0][0])
     for (key, group), wave in zip(batches, proof.lines(path), strict=True):
         require(
-            wave.keys() == WAVE
+            type(wave) is dict
+            and wave.keys() == WAVE
+            and key not in peaks
             and wave["id"] == key
             and wave["policy"] == method
             and wave["treatment"] == treatment
@@ -146,13 +170,16 @@ def load(path, decisions, digest, profile, method, treatment):
             for slot, row in group
             for replay in ([False, True] if treatment == "repeat" else [False])
         ]
+        require(len(wave["deliveries"]) == len(expected), "wrong_delivery_count")
         ids, clock, house = set(), BASE, HOUSE
         skips = Counter(dict.fromkeys(SKIPS, 0))
         total = dict(posts=0, llm_calls=0, receipts=0)
         for (slot, row, replay), record in zip(
             expected, wave["deliveries"], strict=True
         ):
+            require(same(slot, (row["id"], row["clip"])), "wrong_decision_key")
             clock = max(clock, BASE + (row["end"] + 15) // 16)
+            house = delivery(record, row, replay, clock, house, ids, sha)
             first = peaks.setdefault(key, record)
             require(
                 same(record["concurrency"], proof.CONCURRENCY)
@@ -160,7 +187,6 @@ def load(path, decisions, digest, profile, method, treatment):
                 and record["suggestion"] == profile,
                 "wrong_session_profile",
             )
-            house = delivery(record, row, replay, clock, house, ids, sha)
             skip = record["session"]["skip"]
             if skip:
                 skips[skip] += 1

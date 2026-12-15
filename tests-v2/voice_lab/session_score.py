@@ -109,10 +109,11 @@ def replay_flags(r):
 
 def evaluate(event, zones, rows, replays):
     view = prior.evaluate(event, zones, rows)
+    contacts = {name: [] for name in geometry.POSITIONS}
     seen = set()
     high = 0
-    for i, (clip, a, r, redelivery) in enumerate(
-        zip(event["clips"], view["clips"], rows, replays, strict=True)
+    for clip, a, r, redelivery in zip(
+        event["clips"], view["clips"], rows, replays, strict=True
     ):
         step = r.get("session")
         detail = geometry.locate(clip, zones)
@@ -159,21 +160,26 @@ def evaluate(event, zones, rows, replays):
             or bool(changed and not posted)
         )
         for name, size in zip(geometry.POSITIONS, detail["overlap"], strict=True):
-            if not size:
-                continue
-            pos = view[name]
-            pos["effect"] |= a["effect"]
-            pos["admitted"] |= a["admitted"]
-            pos["posts"] += a["replay_posts"]
-            if (
-                step
-                and pos["whole"]
-                and pos["request"]
-                and pos["expected"] in ("time", "state")
-            ):
+            if size:
+                contacts[name].append((a, detail, r, flagged))
+
+    # Recompute positional totals after incorporating every replay. Distinct
+    # publications count separately, even when a POST occurred only on retry.
+    for name, items in contacts.items():
+        pos = view[name]
+        effects = sum(a["effect"] for a, *_ in items)
+        pos.update(
+            effect=effects > 0,
+            multiple_effect_clips=effects > 1,
+            admitted=any(a["admitted"] for a, *_ in items),
+            posts=sum(a["posts"] for a, *_ in items),
+        )
+        if len(items) != 1 or any(flagged for *_, flagged in items):
+            pos["correct"] = False
+        elif pos["whole"] and pos["request"] and pos["expected"] in ("time", "state"):
+            _, detail, r, _ = items[0]
+            if "session" in r:
                 pos["correct"] = live_answer(pos["expected"], detail, r)
-            if flagged:
-                pos["correct"] = False
     view["both_correct"] = all(
         view[k]["correct"] for k in geometry.POSITIONS
     ) and not any(
