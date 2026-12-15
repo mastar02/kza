@@ -531,7 +531,6 @@ impl Brain {
         let private_turn =
             multi_rate || private_query || light_followup || repeat || implicit_split_request;
         let restricted = recovered || private_turn || room_lighting.is_some();
-        let path = routed.decision.path.as_str_name();
         let followup_drop_reason = should_drop_unverified_followup(
             follow_up,
             corroborated,
@@ -597,6 +596,8 @@ impl Brain {
         };
         let admitted_route =
             admitted && !matches!(routed.route, Route::Rejected) && silent_drop_reason.is_none();
+        let compound_clarification = admitted_route && self.check_compound(&mut routed, room);
+        let path = routed.decision.path.as_str_name();
         self.review
             .annotate(utterance, &stt.text, admitted_route, now_ms);
         // Padding calibration is narrower than private transcript review. Only a direct,
@@ -678,7 +679,7 @@ impl Brain {
             return Ok(None);
         }
         let mut light = None;
-        if admitted_route && restricted {
+        if admitted_route && (restricted || compound_clarification) {
             // Do not inherit or extend another turn's listening window.
             self.active.followups.close(room);
         } else if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {

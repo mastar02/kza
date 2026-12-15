@@ -1229,6 +1229,79 @@ async fn configured_forecast_uses_shared_denial_and_a_service_403_is_scoped() {
 }
 
 #[tokio::test]
+async fn preview_expands_reviewed_leaves_without_issuing_or_granting_actions() {
+    let server = MockServer::start().await;
+    let mut policy = grants(&[
+        ("light.group", &["turn_on", "turn_off"]),
+        ("light.a", &["turn_on", "turn_off"]),
+        ("light.b", &["turn_on"]),
+        ("scene.reading", &["activate_scene"]),
+    ]);
+    policy.groups.insert(
+        "light.group".into(),
+        vec!["light.a".into(), "light.b".into()],
+    );
+    let groups = ControlPolicy::reviewed_groups(&policy);
+    let scenes = HashMap::from([(
+        "scene.reading".into(),
+        vec![intent("light.group", Operation::TurnOn)],
+    )]);
+    let service = ControlService::new(
+        client(server.uri()),
+        ControlPolicy::new(policy).with_effects(scenes, groups),
+    );
+    let scene = intent("scene.reading", Operation::ActivateScene);
+    let expected = vec![
+        intent("light.a", Operation::TurnOn),
+        intent("light.b", Operation::TurnOn),
+    ];
+    assert_eq!(service.preview_effects(&scene), Ok(expected));
+    let denied = intent("light.group", Operation::TurnOff);
+    assert_eq!(service.preview_effects(&denied), Err(PlanError::Denied));
+    assert!(service.recent(10).is_empty());
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recording")
+            .is_empty()
+    );
+    assert_eq!(
+        status(&service, "denied", "light.group", Operation::TurnOff).await,
+        ActionStatus::NotSent(NotSentReason::Policy(PlanError::Denied)),
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recording")
+            .is_empty()
+    );
+
+    // A successful preview cannot substitute for the later live membership check.
+    mount_state(
+        &server,
+        "scene.reading",
+        "unknown",
+        json!({"entity_id": ["light.forbidden"]}),
+    )
+    .await;
+    mount_state(
+        &server,
+        "light.group",
+        "off",
+        json!({"entity_id": ["light.a", "light.b"]}),
+    )
+    .await;
+    assert_eq!(
+        status(&service, "live", "scene.reading", Operation::ActivateScene).await,
+        ActionStatus::NotSent(NotSentReason::Policy(PlanError::MembershipChanged)),
+    );
+    let requests = server.received_requests().await.expect("recording");
+    assert!(!requests.is_empty() && requests.iter().all(|r| r.method.as_str() == "GET"));
+}
+
+#[tokio::test]
 async fn confirmed_scene_requires_new_matching_state_for_every_reviewed_leaf() {
     paused(async {
         let mut origin = HaOrigin::start().await;

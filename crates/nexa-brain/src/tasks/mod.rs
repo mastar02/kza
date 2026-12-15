@@ -33,6 +33,8 @@ use voice_ops::{list_voice, reminder, routine, timer};
 
 pub(crate) const SECURITY_REFUSAL: &str = "No controlo cerraduras ni alarmas de seguridad por voz.";
 const CLARIFY: &str = "Me falta un dato. ¿Podés repetirlo?";
+pub(crate) const OVERLAPPING_EFFECTS: &str = "overlapping_device_effects";
+pub(crate) const UNVERIFIED_EFFECTS: &str = "unverified_device_effects";
 
 pub(crate) fn household_status(error: Error) -> Status {
     match error {
@@ -81,7 +83,16 @@ impl Brain {
     ) -> Result<String, Status> {
         use Family::*;
         if intent.operation == Op::Clarify {
-            return Ok(CLARIFY.into());
+            return Ok(match intent.reason {
+                Some(OVERLAPPING_EFFECTS) => {
+                    "Hay dos pedidos para el mismo dispositivo. ¿Qué querés que haga?"
+                }
+                Some(UNVERIFIED_EFFECTS) => {
+                    "No pude verificar todos los dispositivos. Repetí los pedidos por separado."
+                }
+                _ => CLARIFY,
+            }
+            .into());
         }
         if intent.family == Intercom {
             return self.voice_intercom(intent, input, turn, conversation).await;

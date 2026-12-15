@@ -4,6 +4,7 @@ use super::*;
 
 const LIVING: &str = "light.grupo_living";
 const HALL: &str = "light.pasillo";
+const READING: &str = "scene.living_lectura";
 
 async fn setup() -> Result<(Harness, MockServer, tonic::Streaming<v1::LiveRuntimeEvent>)> {
     let ha = MockServer::start().await;
@@ -24,9 +25,29 @@ async fn setup() -> Result<(Harness, MockServer, tonic::Streaming<v1::LiveRuntim
             .mount(&ha)
             .await;
     }
+    Mock::given(method("GET"))
+        .and(path(format!("/api/states/{READING}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entity_id": READING, "state": "unknown", "attributes": {"entity_id": [LIVING]}
+        })))
+        .mount(&ha)
+        .await;
     let mut h = Harness::start(
         |cfg| {
             cfg.core.home_assistant.url = ha.uri();
+            cfg.ha_controls
+                .entities
+                .insert(READING.into(), vec!["activate_scene".into()]);
+            cfg.ha_controls.scenes.insert(
+                READING.into(),
+                vec![nexa_config::SceneEffectConfig {
+                    entity_id: LIVING.into(),
+                    operation: "brightness".into(),
+                    brightness_pct: Some(70),
+                    brightness: None,
+                    color_temp_kelvin: None,
+                }],
+            );
             for (room, id) in [("living", LIVING), ("hall", HALL)] {
                 if let Some(r) = cfg.rooms.rooms.iter_mut().find(|r| r.room_id == room) {
                     r.default_light = Some(id.into());
@@ -194,6 +215,109 @@ async fn equivalent_light_transcripts_preserve_authorized_direct_actions() -> Re
     assert_eq!(
         posts(&ha).await?,
         vec![json!(["/api/services/light/turn_on", {"entity_id": LIVING}]); 3]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_targets_collapse_without_reordering_distinct_operations() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    h.utterance(
+        "same",
+        "Nexa, prendé la luz y encendé la luz del living",
+        Kind::Command,
+    )
+    .await?;
+    let spoken = receive(&mut h.spoken).await?;
+    h.playback().await?;
+    let first = json!(["/api/services/light/turn_on", {"entity_id": LIVING}]);
+    assert_eq!(posts(&ha).await?, std::slice::from_ref(&first));
+    assert_eq!(spoken, "Mandé la orden.");
+    let turn: Value =
+        serde_json::from_str(&event(&mut events, Event::Turn, "same").await?.payload_json)?;
+    assert_eq!(turn["reason"], "duplicate_effect_collapsed");
+    h.utterance(
+        "distinct",
+        "Nexa, apagá la luz del hall y prendé la luz del living",
+        Kind::Command,
+    )
+    .await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Mandé la orden. Mandé la orden."
+    );
+    h.playback().await?;
+    h.stop().await?;
+    assert_eq!(
+        posts(&ha).await?,
+        [
+            first.clone(),
+            json!(["/api/services/light/turn_off", {"entity_id": HALL}]),
+            first,
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflicting_effects_need_clarification_before_any_part_is_sent() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for (i, text) in [
+        "Nexa, poné la luz al 40% y poné la luz al 70%",
+        "Nexa, activá la escena lectura y apagá la luz del living",
+        "Nexa, prendé la luz y activá la escena lectura",
+        "Nexa, apagá la luz y poné la luz del living al 50%",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("overlap-{i}");
+        h.utterance(&id, text, Kind::Command).await?;
+        let spoken = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        assert!(posts(&ha).await?.is_empty(), "{text}: {spoken}");
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(
+            turn["reason"], "overlapping_device_effects",
+            "{text}: {turn}"
+        );
+        assert!(spoken.contains("mismo dispositivo"), "{text}: {spoken}");
+    }
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await
+}
+
+#[tokio::test]
+async fn a_denied_compound_target_cannot_leave_an_earlier_effect_or_followup() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    h.utterance(
+        "outside",
+        "Nexa, prendé la luz y apagá la luz de la cocina",
+        Kind::Command,
+    )
+    .await?;
+    let turn: Value = serde_json::from_str(
+        &event(&mut events, Event::Turn, "outside")
+            .await?
+            .payload_json,
+    )?;
+    assert_eq!(turn["reason"], "unverified_device_effects");
+    assert!(
+        receive(&mut h.spoken)
+            .await?
+            .starts_with("No pude verificar")
+    );
+    h.playback().await?;
+    h.utterance("later", "Apagá la luz", Kind::FollowUp).await?;
+    wait_for_expired_followup(&mut h).await?;
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert!(
+        ha.received_requests()
+            .await
+            .ok_or("recording disabled")?
+            .is_empty()
     );
     Ok(())
 }

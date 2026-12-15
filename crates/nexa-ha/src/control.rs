@@ -238,6 +238,13 @@ impl ControlService {
         }
     }
 
+    /// Expand the reviewed static policy for overlap checks. This makes no
+    /// requests or reservations. Submission always plans again and checks
+    /// live membership, availability and capabilities before dispatch.
+    pub fn preview_effects(&self, action: &EffectIntent) -> Result<Vec<EffectIntent>, PlanError> {
+        self.inner.policy.plan(action).map(|plan| plan.leaves)
+    }
+
     /// A matching retry waits for or reuses the original receipt, even if its caller was cancelled.
     pub async fn execute(
         &self,
