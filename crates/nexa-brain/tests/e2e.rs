@@ -15,6 +15,8 @@ mod room_lighting;
 mod support;
 #[path = "e2e/voice_admission.rs"]
 mod voice_admission;
+#[path = "e2e/voice_evaluation.rs"]
+mod voice_evaluation;
 
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 
