@@ -7,7 +7,7 @@ use nexa_proto::{pair::incomplete, v1::ReviewIncomplete};
 struct Batch {
     issued: u64,
     until: Instant,
-    keys: Option<incomplete::Keys>,
+    keys: incomplete::Keys,
 }
 
 impl Batch {
@@ -22,27 +22,35 @@ impl Batch {
 pub(super) struct Renewals {
     newest: Option<Batch>,
     previous: Option<Batch>,
+    disabled: bool,
 }
 
 impl Renewals {
-    pub(super) fn issue(&mut self, mut grant: ReviewGrant) -> Option<ReviewGrant> {
+    pub(super) fn issue(&mut self, grant: &mut ReviewGrant) {
+        if !self.disabled && self.rotate(grant).is_none() {
+            // Expire only this extension until the next authenticated
+            // connection. Do not cancel paired reads on a delayed renewal.
+            self.newest = None;
+            self.previous = None;
+            self.disabled = true;
+            grant.incomplete_keys.clear();
+        }
+    }
+
+    fn rotate(&mut self, grant: &mut ReviewGrant) -> Option<()> {
         let issued = grant.issued_at_unix_ms;
         if let Some(latest) = &self.newest
             && (issued <= latest.issued || !latest.current(issued))
         {
-            // A discontinuity ends the stream. A reconnect creates a new
-            // session and a fresh lower bound for the entire clip.
             return None;
         }
         let batch = Batch {
             issued,
             until: Instant::now() + TRANSIT,
-            // Failure disables this optional reading. The grant still
-            // carries the separate authorization for a paired channel.
-            keys: incomplete::issue(&mut grant),
+            keys: incomplete::issue(grant)?,
         };
         self.previous = self.newest.replace(batch);
-        Some(grant)
+        Some(())
     }
 
     fn find(&mut self, issued: u64, now: u64) -> Option<&mut Batch> {
@@ -75,8 +83,7 @@ impl Session {
         // temporary buffers are wiped regardless of the outcome.
         let Some(pcm) = batch
             .keys
-            .as_mut()
-            .and_then(|keys| keys.open(&mut msg))
+            .open(&mut msg)
             .and_then(|bytes| super::archive::expand_s16(&bytes))
         else {
             return false;

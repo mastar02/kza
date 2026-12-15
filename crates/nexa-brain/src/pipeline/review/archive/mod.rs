@@ -928,6 +928,9 @@ impl Archive {
             });
             if let Some(replay) = &row.comparison.replay {
                 item["evaluation"]["replay"] = json!(replay);
+            } else if !row.incomplete() {
+                // Preserve the optional field of existing private pages.
+                item["evaluation"]["replay"] = Value::Null;
             }
             if let Source::Incomplete { vad_voice_ms } = row.kind {
                 item["evaluation"]["vad_voice_ms"] = json!(vad_voice_ms);

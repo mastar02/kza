@@ -117,11 +117,11 @@ async fn expiry_checks_both_clocks_after_authentication_and_requires_reconnect_a
             0 => {
                 tokio::time::advance(Duration::from_secs(2)).await;
                 assert!(!s.accept_incomplete(msg, &clear, || LAST + 1));
-                assert!(s.renew(&clear, LAST + 1).is_none());
+                assert!(!enabled(&s.renew(&clear, LAST + 1).unwrap()));
             }
             1 => {
                 assert!(!s.accept_incomplete(msg, &clear, || LAST + 2000));
-                assert!(s.renew(&clear, LAST + 2000).is_none());
+                assert!(!enabled(&s.renew(&clear, LAST + 2000).unwrap()));
             }
             2 | 3 => {
                 let clock = Cell::new(LAST + 1);
@@ -130,11 +130,31 @@ async fn expiry_checks_both_clocks_after_authentication_and_requires_reconnect_a
             }
             _ => {
                 assert!(!s.accept_incomplete(msg, &clear, || LAST - 1));
-                assert!(s.renew(&clear, LAST).is_none());
+                assert!(!enabled(&s.renew(&clear, LAST).unwrap()));
             }
         }
         assert_eq!(r.status(LAST + 2000).await.saved_requests, 0);
     }
+}
+
+#[tokio::test]
+async fn a_late_renewal_disables_only_rejected_endpoints_until_reconnect() {
+    let clear = AmbientControlStatus::default();
+    let (_dir, r) = opened(true).await;
+    let mut s = r.pair_session(0, 10_001, clear).unwrap();
+    assert!(enabled(&s.renew(&clear, 10_001).unwrap()));
+    let grant = s.renew(&clear, 12_001).unwrap();
+    assert!(!enabled(&grant));
+    let fetch = offered(&r, &mut s).await;
+    assert_eq!(grant.session, fetch.session);
+    let sealed = pair::seal(&fetch, payload()).unwrap();
+    assert!(s.accept(sealed, &clear, 12_101));
+    assert!(!enabled(&s.renew(&clear, 13_001).unwrap()));
+    drop(s);
+    let mut next = r.pair_session(0, 14_001, clear).unwrap();
+    let fresh = next.renew(&clear, 14_001).unwrap();
+    assert_ne!(fresh.session, grant.session);
+    assert!(enabled(&fresh));
 }
 
 #[tokio::test]

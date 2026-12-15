@@ -99,6 +99,7 @@ impl ReviewIngress for Ingress {
             let _permit=permit;
             let mut renewal=tokio::time::interval(Duration::from_secs(1));
             renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut remaining = 0_usize;
             loop {
                 let directive=tokio::select!{
                     biased;
@@ -107,6 +108,10 @@ impl ReviewIngress for Ingress {
                     _=renewal.tick()=>{
                         let Ok(current)=brain.ambient_control().await else {break};
                         let Some(grant)=session.renew(&current,brain.now()) else {break};
+                        // One observation per room from this or the previous
+                        // grant. Never spend an ambient-control lookup on
+                        // excess frames or interfere with a paired response.
+                        remaining = 2 * grant.incomplete_keys.len();
                         Directive::Grant(grant)
                     },
                     request=session.next()=>{
@@ -115,6 +120,10 @@ impl ReviewIngress for Ingress {
                     },
                     frame=input.message()=>{
                         let Ok(Some(ReviewFrame {body:Some(body)}))=frame else {break};
+                        if matches!(&body, Frame::Incomplete(_)) {
+                            if remaining == 0 {continue}
+                            remaining -= 1;
+                        }
                         let Ok(current)=brain.ambient_control().await else {break};
                         match body {
                             Frame::Sealed(sealed) => {

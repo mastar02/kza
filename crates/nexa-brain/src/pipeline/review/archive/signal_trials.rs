@@ -257,7 +257,7 @@ impl Archive {
                     let view = v.as_ref()?;
                     (view.check == Check::Ready).then_some((slot, view))
                 })?;
-                let key = (!r.request(), view.attempts, r.index);
+                let key = (r.incomplete(), view.attempts, r.index);
                 Some((key, r, slot))
             })
             .min_by_key(|x| x.0)

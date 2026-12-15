@@ -207,7 +207,9 @@ impl Session {
         }
         self.pending.retain(|p| p.until > Instant::now());
         self.grant.issued_at_unix_ms = now;
-        self.capped.issue(self.grant.clone())
+        let mut outbound = self.grant.clone();
+        self.capped.issue(&mut outbound);
+        Some(outbound)
     }
 
     pub(crate) async fn next(&mut self) -> Option<ReviewFetch> {
