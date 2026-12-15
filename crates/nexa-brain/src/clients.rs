@@ -21,6 +21,13 @@ pub type StreamOf<T> = Pin<Box<dyn Stream<Item = T> + Send + 'static>>;
 
 #[tonic::async_trait]
 pub trait AudioClient: Debug + Send + Sync {
+    async fn wait_for_command_tail(
+        &self,
+        _request: v1::WaitForCommandTailRequest,
+    ) -> Result<v1::CommandTailResult, Status> {
+        Err(Status::unimplemented("no command tail evidence"))
+    }
+
     async fn subscribe(
         &self,
         ambient: bool,
@@ -199,6 +206,17 @@ pub struct UdsAudio(pub AudioServiceClient<Channel>);
 
 #[tonic::async_trait]
 impl AudioClient for UdsAudio {
+    async fn wait_for_command_tail(
+        &self,
+        request: v1::WaitForCommandTailRequest,
+    ) -> Result<v1::CommandTailResult, Status> {
+        self.0
+            .clone()
+            .wait_for_command_tail(request)
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
     async fn subscribe(
         &self,
         ambient: bool,

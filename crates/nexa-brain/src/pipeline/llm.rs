@@ -192,6 +192,19 @@ fn is_readonly_state_query(text: &str) -> bool {
 }
 
 impl Brain {
+    /// Upper bound for routes that can reach execute_voice_home. This is
+    /// only a veto. Keep the exact entity, operation and expiry checks.
+    pub(super) fn may_propose_effect(&self, text: &str, room: &str) -> bool {
+        !is_readonly_state_query(text)
+            && match self.router.inferred_action_limit(text) {
+                InferredActionLimit::Block => false,
+                InferredActionLimit::LocalLightOn => true,
+                InferredActionLimit::Standard => {
+                    self.router.inferred_home_command(text, room).is_some()
+                }
+            }
+    }
+
     async fn memory_context(&self, text: &str) -> Result<Vec<String>, Status> {
         let Some(memory) = &self.memory else {
             return Ok(Vec::new());
@@ -474,19 +487,22 @@ impl Brain {
             };
             // The catalog bounds capabilities, not intent. Require the same
             // entity and typed values independently of the model and memory.
-            if let Some(intent) = intent.filter(|intent| match limit {
-                InferredActionLimit::Block => false,
-                InferredActionLimit::LocalLightOn => {
-                    intent.operation == nexa_ha::Operation::TurnOn
-                        && self.local_light_switch(intent, &turn.zone)
-                }
-                InferredActionLimit::Standard => {
-                    self.router
-                        .inferred_home_command(text, &turn.zone)
-                        .and_then(|cmd| self.resolve_voice_action(&cmd, &turn.zone))
-                        .as_ref()
-                        == Some(intent)
-                }
+            if let Some(intent) = intent.filter(|intent| {
+                self.may_propose_effect(text, &turn.zone)
+                    && match limit {
+                        InferredActionLimit::Block => false,
+                        InferredActionLimit::LocalLightOn => {
+                            intent.operation == nexa_ha::Operation::TurnOn
+                                && self.local_light_switch(intent, &turn.zone)
+                        }
+                        InferredActionLimit::Standard => {
+                            self.router
+                                .inferred_home_command(text, &turn.zone)
+                                .and_then(|cmd| self.resolve_voice_action(&cmd, &turn.zone))
+                                .as_ref()
+                                == Some(intent)
+                        }
+                    }
             }) {
                 if cancel.is_cancelled() {
                     return Err(Status::cancelled("turn cancelled"));

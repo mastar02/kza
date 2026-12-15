@@ -25,6 +25,13 @@ struct GatedAudio {
 
 #[tonic::async_trait]
 impl AudioClient for GatedAudio {
+    async fn wait_for_command_tail(
+        &self,
+        request: v1::WaitForCommandTailRequest,
+    ) -> Rpc<v1::CommandTailResult> {
+        self.inner.wait_for_command_tail(request).await
+    }
+
     async fn subscribe(&self, ambient: bool) -> Rpc<StreamOf<Rpc<v1::AudioUtterance>>> {
         self.inner.subscribe(ambient).await
     }

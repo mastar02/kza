@@ -81,7 +81,9 @@ impl LightTurn {
 pub(super) enum Previous {
     #[default]
     None,
-    General,
+    General {
+        expires: Duration,
+    },
     // An active switch context. Absent permission means pending, unconfirmed,
     // outside the shorter limit, replayed or predating the completed reply.
     Light(Option<LightPermit>),
@@ -183,7 +185,11 @@ impl FollowUps {
         let light = match &window.kind {
             WindowKind::Switch(light) => light,
             _ if u.kind() != UtteranceKind::FollowUp => return Previous::None,
-            WindowKind::General => return Previous::General,
+            WindowKind::General => {
+                return Previous::General {
+                    expires: window.expires,
+                };
+            }
             // Adjustments can authorize only a native continuation, never
             // a fresh unaddressed acoustic wake. Both require completion.
             WindowKind::AdjustedLight(light) => light,
@@ -313,7 +319,10 @@ mod tests {
         next.kind = UtteranceKind::FollowUp.into();
         open(false);
         assert!(windows.active(&next, now));
-        assert!(matches!(windows.claim(&next, 0, now), Previous::General));
+        assert!(matches!(
+            windows.claim(&next, 0, now),
+            Previous::General { .. }
+        ));
         assert!(matches!(windows.claim(&next, 0, now), Previous::None));
         open(false);
         assert!(windows.active(&next, now));

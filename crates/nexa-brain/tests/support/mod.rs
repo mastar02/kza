@@ -95,12 +95,14 @@ impl TailScript {
     }
 
     pub async fn answer(&self, id: &str, state: CommandTailState) {
-        self.hold(id)
-            .await
-            .send(Ok(CommandTailResult {
-                state: state.into(),
-            }))
-            .unwrap();
+        assert!(
+            self.hold(id)
+                .await
+                .send(Ok(CommandTailResult {
+                    state: state.into(),
+                }))
+                .is_ok()
+        );
     }
 }
 

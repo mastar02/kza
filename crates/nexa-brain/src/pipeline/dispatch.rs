@@ -26,7 +26,7 @@ const MIN_UNCORROBORATED_LLM_LOGPROB: f32 = -1.10;
 const HIGH_CONFIDENCE_ACOUSTIC_WAKE: f32 = 0.92;
 // Extra evidence for bounded recovery only. Never lower the configured
 // wake floor or accept a late action after waiting for a peer and STT.
-const RECOVERY_MAX_AGE_MS: u64 = 10_000;
+pub(super) const RECOVERY_MAX_AGE_MS: u64 = 10_000;
 const RECOVERY_MAX_SILENCE: f32 = 0.10;
 const RECOVERY_MIN_LOGPROB: f32 = -0.60;
 const RECOVERY_COMPRESSION: std::ops::RangeInclusive<f32> = 0.1..=2.0;
@@ -851,7 +851,7 @@ impl Brain {
         // A cropped quotation can match a command in both engines. No
         // transcript, confidence, timer, or pending follow-up can restore
         // the missing context. Keep only the existing private evaluation.
-        let silent_drop_reason = if utterance.leading_speech_cut {
+        let mut silent_drop_reason = if utterance.leading_speech_cut {
             Some("preceding_speech_cut")
         } else if stale_context {
             Some("stale_voice_stream")
@@ -896,9 +896,48 @@ impl Brain {
                 routed.decision.reason = Some(crate::events::ASK_EXPLICIT_ROOM.into());
             }
         }
-        let admitted_route =
+        let mut admitted_route =
             admitted && !matches!(routed.route, Route::Rejected) && silent_drop_reason.is_none();
         let compound_clarification = admitted_route && self.check_compound(&mut routed, room);
+        // This deadline only restricts a future model proposal. Display-only
+        // paths, explicit state questions and refusals need no quiet period.
+        let model_action_deadline_ms = (admitted_route
+            && matches!(routed.route, Route::SlowLlm)
+            && !multi_rate
+            && !private_unnamed
+            && !split
+            && !foreign_tail
+            && !private_turn
+            && direct_command
+            && trusted
+            && (!ambiguous_source || self.independent_model_target(&routed, room))
+            && self
+                .router
+                .home_state_query(&routed, query_source)
+                .is_none())
+        .then(|| {
+            utterance
+                .captured_at_unix_ms
+                .checked_add(RECOVERY_MAX_AGE_MS)
+        })
+        .flatten();
+        // The model may still have to refuse an unsupported request. Keep
+        // that response distinct from a timeout or a low-confidence denial.
+        let potential_model_effect = model_action_deadline_ms.is_some()
+            && self.may_propose_effect(&routed.decision.normalized_text, room);
+        // Require a fresh acoustic result once per actionable utterance,
+        // before annotation, any follow-up grant, playback or effect.
+        if admitted_route
+            && notice.is_none()
+            && (requests_effect(&routed.route) || potential_model_effect)
+            && let Some(reason) = self
+                .tail_veto(utterance, generation, &previous, light_followup)
+                .await
+        {
+            silent_drop_reason = Some(reason);
+            admitted_route = false;
+        }
+        let now_ms = self.now();
         self.review
             .annotate(utterance, &stt.text, admitted_route, now_ms);
         // Padding calibration is narrower than private transcript review. Only a direct,
@@ -1047,7 +1086,6 @@ impl Brain {
                 light = pending;
             }
         }
-        let independent_target = !ambiguous_source || self.independent_model_target(&routed, room);
         Ok(Some(PreparedVoice {
             routed,
             transcript: stt.text,
@@ -1058,22 +1096,7 @@ impl Brain {
             light,
             review_after_confirmation,
             origin,
-            // A conversational follow-up or a weak recognition can receive a
-            // reply but cannot supply new authority to a generative model.
-            model_action_deadline_ms: (!multi_rate
-                && independent_target
-                && !private_unnamed
-                && !split
-                && !foreign_tail
-                && !private_turn
-                && direct_command
-                && trusted)
-                .then(|| {
-                    utterance
-                        .captured_at_unix_ms
-                        .checked_add(RECOVERY_MAX_AGE_MS)
-                })
-                .flatten(),
+            model_action_deadline_ms,
         }))
     }
 

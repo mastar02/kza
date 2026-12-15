@@ -5,6 +5,7 @@
     reason = "Tonic status carries gRPC metadata and codes across this boundary"
 )]
 
+mod command_tail;
 mod compound;
 mod dispatch;
 mod followup;

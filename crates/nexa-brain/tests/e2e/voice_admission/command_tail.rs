@@ -84,7 +84,7 @@ async fn unknown_disconnected_or_future_versions_do_not_certify_quiet() -> Resul
         ("transport", Err(tonic::Status::unavailable("test"))),
         ("old", Err(tonic::Status::unimplemented("test"))),
     ] {
-        h.tail.hold(id).await.send(reply).unwrap();
+        assert!(h.tail.hold(id).await.send(reply).is_ok());
         h.utterance(id, "Nexa, apagá la luz", Kind::Command).await?;
         vetoed(&mut events, id, "speech_tail_unavailable").await?;
     }
@@ -145,7 +145,7 @@ async fn a_compound_waits_once_and_cannot_act_while_pending() -> Result {
         .send(Ok(v1::CommandTailResult {
             state: Tail::Quiet.into(),
         }))
-        .unwrap();
+        .map_err(|_| "tail request ended before the answer")?;
     assert_eq!(verdict(&mut events, "held").await?["admitted"], true);
     receive(&mut h.spoken).await?;
     h.playback().await?;
