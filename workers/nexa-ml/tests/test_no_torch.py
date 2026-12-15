@@ -15,6 +15,7 @@ HEAVY = (
     "speechbrain",
     "sentence_transformers",
     "transformers",
+    "onnxruntime",
 )
 
 SCRIPT = textwrap.dedent(

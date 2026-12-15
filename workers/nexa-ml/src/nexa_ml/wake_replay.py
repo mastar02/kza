@@ -1,0 +1,217 @@
+"""Offline openWakeWord replay for one private REVIEW clip. No persistent feature history."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import stat
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+RECIPE = "oww-p12-v1"
+_FRAME = 1280
+_LEAD = 30
+_TAIL = 10
+_PINS = {
+    "melspectrogram.onnx": "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
+    "embedding_model.onnx": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
+    "nexa.onnx": "9d72210e285f2b6b940b7ebd686154552fa02d70d8084b72289674d5421fac11",
+    "probe-12.onnx": "9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184",
+}
+Stop = Callable[[], bool]
+
+
+@dataclass(frozen=True, slots=True)
+class Peaks:
+    primary_peak: float
+    probe_peak: float
+    primary_frame: int
+    probe_frame: int
+    recipe: str = RECIPE
+
+
+class _Stopped(Exception):
+    """Cancellation is not a loader failure."""
+
+
+def _check(stop: Stop) -> None:
+    if stop():
+        raise _Stopped
+
+
+def _verified(path: Path) -> bytes:
+    """Reject links in every component. ORT receives the bytes that passed the pin."""
+    if path.anchor != "/" or ".." in path.parts:
+        raise ValueError
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    parent = os.open("/", flags | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(path.name, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 128 * 1024 * 1024:
+            raise ValueError
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(info.st_size + 1)
+    finally:
+        os.close(fd)
+    if len(data) != info.st_size or hashlib.sha256(data).hexdigest() != _PINS[path.name]:
+        raise ValueError
+    return data
+
+
+@dataclass(frozen=True)
+class _Head:
+    session: Any
+    name: str
+    window: int
+
+    @classmethod
+    def open(cls, session: Any) -> _Head:
+        (node,) = session.get_inputs()
+        batch, window, width = node.shape
+        if (batch not in (1, -1, None) and not isinstance(batch, str)) or width != 96:
+            raise ValueError
+        if type(window) is not int or not 1 <= window <= 120:
+            raise ValueError
+        return cls(session, node.name, window)
+
+    def peak(self, vectors: np.ndarray, stop: Stop) -> tuple[float, int]:
+        best, frame = -1.0, 0
+        for end in range(_LEAD + 1, len(vectors) + 1):
+            _check(stop)
+            score = 0.0
+            if end >= self.window:
+                x = vectors[None, end - self.window : end]
+                (value,) = self.session.run(None, {self.name: x})
+                if value.dtype != np.float32 or value.size != 1:
+                    raise ValueError
+                score = float(value.item())
+                if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+                    raise ValueError
+            if score > best:
+                best, frame = score, end - _LEAD
+        return best, frame
+
+
+@dataclass(frozen=True)
+class _Models:
+    mel: Any
+    embedding: Any
+    primary: _Head
+    probe: _Head
+
+    @classmethod
+    def open(cls, root: Path, stop: Stop) -> _Models:
+        blobs = {}
+        for name in _PINS:
+            _check(stop)
+            base = root.parent / "review-models" if name == "probe-12.onnx" else root / "wakeword"
+            blobs[name] = _verified(base / name)
+        _check(stop)
+        import onnxruntime as ort  # noqa: PLC0415 - optional, private model lane only
+
+        ort.disable_telemetry_events()
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+        opts.enable_profiling = opts.enable_cpu_mem_arena = opts.enable_mem_pattern = False
+        opts.log_severity_level = 4
+
+        def load(name: str) -> Any:
+            _check(stop)
+            session = ort.InferenceSession(blobs.pop(name), opts, providers=["CPUExecutionProvider"])
+            if session.get_providers() != ["CPUExecutionProvider"]:
+                raise ValueError
+            return session
+
+        return cls(
+            load("melspectrogram.onnx"),
+            load("embedding_model.onnx"),
+            _Head.open(load("nexa.onnx")),
+            _Head.open(load("probe-12.onnx")),
+        )
+
+    def evaluate(self, pcm: np.ndarray, stop: Stop) -> Peaks:
+        """Vectorized equivalent of 480-sample overlap and eight mel rows per 80 ms step."""
+        _check(stop)
+        count = _LEAD + (pcm.size + _FRAME - 1) // _FRAME + _TAIL
+        with ExitStack() as cleanup:
+
+            def scratch(x: np.ndarray) -> np.ndarray:
+                if x.flags.writeable:
+                    cleanup.callback(x.fill, 0)
+                return x
+
+            # A fresh history per clip, exactly as the native detector's reset.
+            x = scratch(np.zeros(480 + count * _FRAME, dtype=np.float32))
+            start = 480 + _LEAD * _FRAME
+            signal = x[start : start + pcm.size]
+            np.clip(pcm, -1, 1, out=signal)
+            signal *= 32767
+            np.trunc(signal, out=signal)
+            _check(stop)
+            (output,) = self.mel.run(None, {"input": x[None]})
+            mel = scratch(output)
+            if mel.dtype != np.float32 or mel.shape[-1] != 32 or mel.size != 8 * 32 * count:
+                raise ValueError
+            if not np.isfinite(mel).all():
+                raise ValueError
+            _check(stop)
+            history = scratch(np.ones((76 + 8 * count, 32), np.float32))
+            np.divide(mel.reshape(-1, 32), 10, out=history[76:])
+            history[76:] += 2
+            windows = scratch(np.stack([history[i : i + 76] for i in range(8, 8 * count + 1, 8)]))
+            _check(stop)
+            (output,) = self.embedding.run(None, {"input_1": windows[..., None]})
+            vectors = scratch(output)
+            if vectors.dtype != np.float32 or vectors.size != count * 96 or not np.isfinite(vectors).all():
+                raise ValueError
+            vectors = vectors.reshape(count, 96)
+            primary, pi = self.primary.peak(vectors, stop)
+            probe, qi = self.probe.peak(vectors, stop)
+            _check(stop)
+            return Peaks(primary, probe, pi, qi)
+
+
+class WakeReplay:
+    """Lazy, lane-owned sessions. Missing or incompatible assets disable only this diagnostic."""
+
+    def __init__(self, paths_models_dir: str | Path) -> None:
+        self._root = Path(paths_models_dir)
+        self._models: _Models | None = None
+        self._unavailable = False
+
+    def evaluate(self, pcm: np.ndarray, *, stop: Stop = lambda: False) -> Peaks | None:
+        """Return only the first maximum of each head. No transcript, VAD or action path."""
+        if (
+            self._unavailable
+            or not isinstance(pcm, np.ndarray)
+            or pcm.ndim != 1
+            or pcm.dtype != np.float32
+            or not 0 < pcm.size <= 12 * 16000
+        ):
+            return None
+        try:
+            _check(stop)
+            if not np.isfinite(pcm).all():
+                return None
+            if self._models is None:
+                self._models = _Models.open(self._root, stop)
+            return self._models.evaluate(pcm, stop)
+        except _Stopped:
+            return None
+        except Exception:  # noqa: BLE001 - optional, never propagate native errors or input details
+            self._unavailable = self._models is None
+            return None

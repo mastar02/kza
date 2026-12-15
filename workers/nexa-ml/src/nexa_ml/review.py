@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -16,6 +17,7 @@ import numpy as np
 from nexa_ml.observability import InferenceTiming
 from nexa_ml.offline import OfflineViolationError, assert_offline_effective, reject_remote_source
 from nexa_ml.slot import InvalidInputError, ResourceExhaustedError, SlotUnavailableError
+from nexa_ml.wake_replay import Peaks, WakeReplay
 from nexa_ml.whisper_slot import TranscribeOptions, Transcription, transcribe_blocking
 
 logger = logging.getLogger(__name__)
@@ -26,7 +28,17 @@ REVIEW_MAX_SECONDS = 12
 # Measured from close(), including the overlapping gRPC grace period.
 # systemd allows 10 seconds for the entire process to stop.
 _DRAIN_WARN_S = 7.0
+_REPLAY_MAX_S = 2.0
+_REPLY_MARGIN_S = 0.1
 _OPTIONS = TranscribeOptions(language="es", beam_size=1, vad_filter=False, initial_prompt=None, hotwords=None)
+
+
+@dataclass
+class ReplayRequest:
+    """Only the event-loop thread may consult the gRPC deadline and cancellation state."""
+
+    remaining: Callable[[], float | None]
+    result: Peaks | None = None
 
 
 class _MissingBundle(SlotUnavailableError):
@@ -69,8 +81,9 @@ def review_loader(models_dir: str | None, *, offline: bool) -> Callable[[], Any]
 class ReviewWhisper:
     """Load once on first use, outside live slot health, reload and admission."""
 
-    def __init__(self, loader: Callable[[], Any]) -> None:
+    def __init__(self, loader: Callable[[], Any], wake: WakeReplay | None = None) -> None:
         self._loader = loader
+        self._wake = wake
         self._executor: ThreadPoolExecutor | None = None
         self._model: Any = None
         self._permit = threading.Lock()
@@ -108,7 +121,12 @@ class ReviewWhisper:
         logger.warning("Private review unavailable until restart reason=%s", reason)
 
     async def transcribe(
-        self, audio: np.ndarray, opts: TranscribeOptions, *, timing: InferenceTiming
+        self,
+        audio: np.ndarray,
+        opts: TranscribeOptions,
+        *,
+        timing: InferenceTiming,
+        replay: ReplayRequest | None = None,
     ) -> Transcription:
         if self._closed:
             raise SlotUnavailableError("review closed")
@@ -129,13 +147,40 @@ class ReviewWhisper:
             )
             native = self._executor.submit(infer, self._model)
             try:
-                return await asyncio.wrap_future(native)
+                result = await asyncio.wrap_future(native)
             except InvalidInputError:
                 raise InvalidInputError("invalid review input") from None
             except ResourceExhaustedError:
                 raise ResourceExhaustedError("review resources exhausted") from None
             except Exception:
                 raise SlotUnavailableError("review inference failed") from None
+            if replay is not None and self._wake is not None and not self._closed:
+                # Never queue a replay behind Whisper. Let a pending RPC cancellation
+                # run first and keep the same native permit throughout both stages.
+                await asyncio.sleep(0)
+                stopped = threading.Event()
+                try:
+                    remaining = replay.remaining()
+                    budget = _REPLAY_MAX_S
+                    if remaining is not None:
+                        budget = min(budget, remaining - _REPLY_MARGIN_S)
+                    if budget > 0 and not self._closed:
+                        deadline = time.monotonic() + budget
+
+                        def stop() -> bool:
+                            return stopped.is_set() or self._closed or time.monotonic() >= deadline
+
+                        native = self._executor.submit(self._wake.evaluate, audio, stop=stop)
+                        async with asyncio.timeout(budget):
+                            peaks = await asyncio.wrap_future(native)
+                        remaining = replay.remaining()
+                        if not stop() and (remaining is None or remaining > 0):
+                            replay.result = peaks
+                except Exception:  # noqa: BLE001 - optional; preserve the completed transcription
+                    pass
+                finally:
+                    stopped.set()
+            return result
         finally:
             # Cancelling an asyncio Future does not stop an executing native call.
             if native is None:
@@ -144,6 +189,7 @@ class ReviewWhisper:
                 native.add_done_callback(lambda _: self._permit.release())
 
     def _unload(self) -> float:
+        self._wake = None
         model, self._model = self._model, None
         if model is not None:
             try:

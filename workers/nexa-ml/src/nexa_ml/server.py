@@ -20,7 +20,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import grpc
 
@@ -29,7 +29,7 @@ from nexa_ml.embed_slot import EMBED_SLOT_ID
 from nexa_ml.notify import SdNotifier
 from nexa_ml.observability import InferenceTiming
 from nexa_ml.pb import common_pb2, ml_pb2, ml_pb2_grpc
-from nexa_ml.review import REVIEW_MAX_SECONDS, REVIEW_SLOT_ID
+from nexa_ml.review import REVIEW_MAX_SECONDS, REVIEW_SLOT_ID, ReplayRequest
 from nexa_ml.runtime import HealthLevel, MlRuntime
 from nexa_ml.slot import (
     InvalidInputError,
@@ -222,8 +222,19 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 initial_prompt=request.initial_prompt,
                 hotwords=request.hotwords,
             )
-            result = await target.transcribe(audio, opts, timing=obs.timing)
-            return ml_pb2.TranscribeResponse(
+            replay = None
+            if request.mode == ml_pb2.STT_MODE_REVIEW:
+
+                def remaining() -> float | None:
+                    if context.done() or context.cancelled():
+                        return 0.0
+                    return context.time_remaining()
+
+                replay = ReplayRequest(remaining)
+                result = await self._rt.review.transcribe(audio, opts, timing=obs.timing, replay=replay)
+            else:
+                result = await target.transcribe(audio, opts, timing=obs.timing)
+            response = ml_pb2.TranscribeResponse(
                 text=result.text,
                 compression_ratio=result.compression_ratio,
                 avg_logprob=result.avg_logprob,
@@ -231,6 +242,9 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 latency_ms=result.latency_ms,
                 model_id=result.model_id,
             )
+            if replay is not None and replay.result is not None:
+                response.wake_replay.CopyFrom(ml_pb2.WakeReplay(**asdict(replay.result)))
+            return response
 
     async def SynthesizeStream(
         self, request: ml_pb2.SynthesizeRequest, context: grpc.aio.ServicerContext

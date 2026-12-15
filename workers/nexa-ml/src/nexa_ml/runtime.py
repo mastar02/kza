@@ -15,6 +15,7 @@ from nexa_ml.review import ReviewWhisper, review_loader
 from nexa_ml.slot import ExecutorKind, InvalidInputError, ModelSlot, SlotSnapshot, SlotState
 from nexa_ml.speaker_slot import SPEAKER_SLOT_ID, SpeakerSlot, ecapa_loader
 from nexa_ml.tts_slot import TTS_SLOT_ID, TtsSlot, kokoro_loader
+from nexa_ml.wake_replay import WakeReplay
 from nexa_ml.whisper_slot import (
     AMBIENT_SLOT_PREFIX,
     COMMAND_SLOT_ID,
@@ -106,7 +107,8 @@ class MlRuntime:
         self, config: MlConfig, loaders: ModelLoaders, clock: Callable[[], float] = time.monotonic
     ) -> None:
         self.config = config
-        self.review = ReviewWhisper(loaders.review_stt)
+        wake = WakeReplay(config.paths_models_dir) if config.offline and config.paths_models_dir else None
+        self.review = ReviewWhisper(loaders.review_stt, wake)
         self._clock = clock
         self._started = clock()
         mp = config.max_pending
