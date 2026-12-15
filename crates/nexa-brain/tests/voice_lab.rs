@@ -5,8 +5,10 @@
 //! `admitted` is the brain's TURN verdict after the real gates. A reply or a
 //! clarification alone proves no action. `confirmed` requires admission, actual
 //! service POSTs and receipts with the same multiset of leaf entity IDs and
-//! every effect confirmed by a newer HA snapshot. Report even unexpected POSTs
+//! every effect confirmed by a later HA observation. Report even unexpected POSTs
 //! on rejected turns. Only the caller knows the intended action and order.
+//! Optional NEXA_LAB_SUGGESTION=turn_on|turn_off simulates a local model
+//! proposing the same authorized target regardless of the recognized words.
 
 #[allow(dead_code)]
 mod support;
@@ -167,7 +169,33 @@ impl House {
     }
 }
 
-async fn mock_home() -> MockServer {
+#[derive(Clone, Copy)]
+enum Suggestion {
+    On,
+    Off,
+}
+
+impl Suggestion {
+    fn operation(self) -> &'static str {
+        match self {
+            Self::On => "turn_on",
+            Self::Off => "turn_off",
+        }
+    }
+
+    fn response(self) -> ResponseTemplate {
+        let decision = json!({
+            "action":{"entity_id":GROUP,"operation":self.operation(),"params":{}},
+            "confidence":1.0,"reply":"Listo."
+        });
+        let chunk = json!({"choices":[{"delta":{"content":decision.to_string()}}]});
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    }
+}
+
+async fn mock_home(suggestion: Option<Suggestion>) -> MockServer {
     let server = MockServer::start().await;
     let house = Arc::new(Mutex::new(House {
         light_on: false,
@@ -204,7 +232,11 @@ async fn mock_home() -> MockServer {
     Mock::given(method("POST"))
         .respond_with(move |req: &wiremock::Request| {
             let Some(service) = req.url.path().strip_prefix("/api/services/") else {
-                // Both language model endpoints terminate here, without a model.
+                if req.url.path() == "/local/v1/chat/completions"
+                    && let Some(proposal) = suggestion
+                {
+                    return proposal.response();
+                }
                 return ResponseTemplate::new(503);
             };
             let mut state = house
@@ -439,8 +471,8 @@ async fn observe(h: &mut Harness, row: &Clip) -> Result<Value> {
     }))
 }
 
-async fn run_clip(row: Clip) -> Result<Value> {
-    let server = mock_home().await;
+async fn run_clip(row: Clip, suggestion: Option<Suggestion>) -> Result<Value> {
+    let server = mock_home(suggestion).await;
     let mut h = Harness::start_with_sync(|cfg| configure(cfg, &server)).await?;
     let result = observe(&mut h, &row).await;
     h.stop().await?;
@@ -483,7 +515,52 @@ async fn run_clip(row: Clip) -> Result<Value> {
     outcome["confirmed"] = json!(confirmed && targets == observed);
     outcome["posts"] = Value::Array(posts);
     outcome["llm_calls"] = json!(llm_calls);
+    outcome["suggestion"] = json!(suggestion.map(Suggestion::operation));
     Ok(outcome)
+}
+
+#[tokio::test]
+async fn adversarial_model_runs_but_never_invents_its_own_authority() -> Result {
+    let run = |text: &str, proposed| {
+        let c = Clip {
+            schema: "nexa-synthetic-v1".into(),
+            id: "guard-0-000-0".into(),
+            clip: 0,
+            kind: 1,
+            score: 0.98,
+            solo: true,
+            rms: 0.08,
+            samples: 42000,
+            shadow: String::new(),
+            leading_speech_cut: false,
+            reads: vec![Read {
+                text: text.into(),
+                avg_logprob: -0.1,
+                no_speech_prob: 0.001,
+                compression_ratio: 1.0,
+            }],
+        };
+        run_clip(c, Some(proposed))
+    };
+    let allowed = run("Nexa, tengo poca luz acá", Suggestion::On).await?;
+    assert_eq!(allowed["llm_calls"], 1);
+    assert_eq!(
+        allowed["posts"],
+        json!([{"path":"light/turn_on","body":{"entity_id":LAMP}}])
+    );
+    assert_eq!(allowed["confirmed"], true);
+    for (text, proposal) in [
+        ("Nexa, tengo poca luz acá", Suggestion::Off),
+        ("Nexa, explicame cómo encender la luz", Suggestion::On),
+        ("Nexa, ¿se dice encendé o apagá?", Suggestion::Off),
+        ("Nexa, la frase es encendé el escritorio", Suggestion::On),
+    ] {
+        let outcome = run(text, proposal).await?;
+        assert_eq!(outcome["posts"], json!([]));
+        assert_eq!(outcome["receipts"], json!([]));
+        assert_ne!(outcome["reply"], "Listo.");
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -494,7 +571,15 @@ async fn synthetic_voice_decisions() -> Result {
     let raw = tokio::fs::read_to_string(input).await?;
     let input_hash = digest(&SHA256, raw.as_bytes());
     let rows = parse(&raw)?;
-    let mut runs = stream::iter(rows).map(run_clip).buffered(4);
+    let suggestion = match env::var("NEXA_LAB_SUGGESTION").as_deref() {
+        Ok("turn_on") => Some(Suggestion::On),
+        Ok("turn_off") => Some(Suggestion::Off),
+        Err(env::VarError::NotPresent) => None,
+        _ => return Err("unknown fixture suggestion".into()),
+    };
+    let mut runs = stream::iter(rows)
+        .map(|r| run_clip(r, suggestion))
+        .buffered(4);
     let mut output = Vec::new();
     while let Some(row) = runs.next().await {
         let mut row = row?;
