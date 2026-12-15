@@ -175,6 +175,36 @@ async fn implicit_and_explicit_lights_with_and_without_ties() -> Result {
 }
 
 #[tokio::test]
+async fn recovered_room_is_not_itself_proof_of_clarification_or_effect() -> Result {
+    for (text, explicit) in [
+        ("Nexa, prendé la luz", false),
+        ("Nexa, prendé la luz del living", true),
+    ] {
+        let mut row = sample(text);
+        row["room"] = json!("hall");
+        row["kind"] = json!(4);
+        row["initial_on"] = json!(false);
+        row["solo"] = json!(false);
+        let result = measure(&row).await?;
+        assert_eq!(result["reason"], "recovered_room", "{result}");
+        assert_eq!(result["admitted"], true, "{result}");
+        assert_eq!(result["clarification"], !explicit, "{result}");
+        if explicit {
+            assert_eq!(result["confirmed"], true, "{result}");
+            assert_eq!(
+                result["posts"],
+                json!([{"path":"light/turn_on","body":{"entity_id":"light.fixture_living"}}]),
+                "{result}"
+            );
+            assert_eq!(result["final"]["hall"], false);
+        } else {
+            unchanged(&result, false)?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn desk_plan_confirms_both_effects_in_order() -> Result {
     for (verb, op, on) in [("apagá", "turn_off", false), ("prendé", "turn_on", true)] {
         let mut row = sample(&format!("Nexa, {verb} el escritorio"));

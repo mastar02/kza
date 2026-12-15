@@ -100,6 +100,11 @@ impl Audit {
         self.seen.posts.is_empty()
             && self.seen.llm == 0
             && self.receipts.is_empty()
+            // Verify the requested starting state independently of the
+            // fixture constructor, including each group and its lamp.
+            && self.seen.project().is_ok_and(|state| {
+                ROOMS.into_iter().chain(["cosmos"]).all(|id| state[id] == initial)
+            })
             && self.seen.states == House::new(initial).snapshot()
     }
 

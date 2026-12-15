@@ -72,8 +72,11 @@ cobertura de filas antes de reutilizar un informe.
   indica si se agotó el guion. `tail_checked` confirma una única consulta
   de continuidad para la misma sala, captura y generación.
 - `playback` vale `completed`, `silent`, `cancelled`, `unconfirmed` o
-  `timeout`. `clarification` exige `ask_explicit_room` y la respuesta
-  de aclaración emitida. `llm_calls` cuenta consultas al modelo simulado.
+  `timeout`. `clarification` exige admisión, la frase exacta que pide la
+  habitación y reproducción completa en el simulador. Se distingue
+  `ask_explicit_room` de una orden principal de `recovered_room` de una
+  recuperada. Esta última razón también aparece al ejecutar un pedido con
+  destino explícito. `llm_calls` cuenta consultas al modelo simulado.
 - `posts` registra los envíos en orden, por ejemplo
   `[{"path":"light/turn_off","body":{"entity_id":"light.fixture_escritorio"}}]`.
   `receipts` conserva `entity_id`, `operation`, `status` y `effects`

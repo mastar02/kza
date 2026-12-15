@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 type Events = tonic::Streaming<v1::LiveRuntimeEvent>;
 const ROOM_PROMPT: &str = "Repetí mi nombre y el pedido con la habitación.";
+const RECOVERY_PROMPT: &str = "Repetí el pedido diciendo Nexa y el nombre de la habitación.";
 
 async fn prepare(h: &mut Harness) -> Result<Events> {
     h.ambient_ready.store(true, Ordering::SeqCst);
@@ -205,9 +206,15 @@ pub(super) async fn observe(h: &mut Harness, f: &Fixture, clip: &Clip) -> Result
         played |= chunk.is_final;
     }
     while h.cancelled.try_recv().is_ok() {}
+    // A recovered command with an explicit room has the same reason as a
+    // recovered request for clarification. Require the actual prompt.
+    let prompt = match (packet.kind(), turn["reason"].as_str()) {
+        (v1::UtteranceKind::Command, Some("ask_explicit_room")) => Some(ROOM_PROMPT),
+        (v1::UtteranceKind::RecoveredCommand, Some("recovered_room")) => Some(RECOVERY_PROMPT),
+        _ => None,
+    };
     let clarification = admitted
-        && turn["reason"] == "ask_explicit_room"
-        && speech.join(" ") == ROOM_PROMPT
+        && prompt.is_some_and(|text| speech.join(" ") == text)
         && playback == "completed"
         && played;
 

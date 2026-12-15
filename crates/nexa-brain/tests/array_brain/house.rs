@@ -102,7 +102,6 @@ impl House {
 pub(super) struct Fixture {
     server: MockServer,
     client: reqwest::Client,
-    initial_on: bool,
 }
 
 impl Fixture {
@@ -158,11 +157,7 @@ impl Fixture {
             })
             .mount(&server)
             .await;
-        Ok(Self {
-            server,
-            client,
-            initial_on,
-        })
+        Ok(Self { server, client })
     }
 
     pub(super) fn configure(&self, cfg: &mut LoadedBundle) {
