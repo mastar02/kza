@@ -65,3 +65,94 @@ continua ni concurrencia real bajo presión de CPU.
   una sustitución directa en este ensayo. Las pérdidas y ganancias se
   contabilizan por separado en ambos cambios. Superar estos controles no
   prueba fiabilidad física ni autorización para ninguna acción.
+
+## Reproducción
+
+El protocolo se fijó en `ffd8da7c`. La ruta anterior de [ARRAY.md](ARRAY.md)
+sigue disponible al omitir `--onnx`. En Linux, como `yo`, usar un checkout
+limpio, Cargo offline, `TUNE` congelado y salidas nuevas fuera de Git.
+`MODELS` contiene `wakeword/nexa.onnx`, `wakeword/melspectrogram.onnx`,
+`wakeword/embedding_model.onnx` y `vad/silero_vad.onnx`. `ORT` apunta al
+archivo local de la biblioteca CPU compatible. Obtener `VAD_SHA` y `ORT_SHA`
+de las huellas externas verificadas de esos dos archivos.
+
+```sh
+umask 077
+python tests-v2/voice_lab/array_lab.py "$TUNE" "$REPORT" \
+  --onnx "$MODELS" "$ORT" "$VAD_SHA" "$ORT_SHA"
+
+python tests-v2/voice_lab/array_lab.py "$TUNE" "$FULL_REPORT" \
+  --onnx "$MODELS" "$ORT" "$VAD_SHA" "$ORT_SHA" --full
+```
+
+Para explorar la recuperación grupal en los tres brazos agregar
+`--group-recovery` y elegir otro archivo de salida. Se mantiene el mismo
+`plan_sha256` a igual tamaño de matriz. Una medición completa devuelve 0
+aunque existan pérdidas. Entradas inválidas o errores de ejecución devuelven
+2. El lanzador selecciona `synthetic_array_onnx` en `array_lab.rs` con la
+característica `hardware` para acceder a los adaptadores CPU en Linux.
+Las entradas siguen siendo fuentes de prueba en memoria. No se abren
+dispositivos físicos ni conexiones a servicios.
+
+### Controles de integridad
+
+* Se comprueba el banco íntegro con `experiment.validate_bank` y se coteja el
+  manifiesto de `tune` con `rebind_reads.BANKS`. Las huellas del checkout,
+  modelo, frontal, VAD, biblioteca y banco se verifican antes y después de la
+  ejecución. La ruta modelo se resuelve localmente. El informe conserva
+  huellas y rutas relativas de código, sin rutas de insumos.
+* El ejecutor Rust verifica los SHA y formatos de los WAV, calcula el SHA-256
+  de los bytes mono f32le de cada mezcla y reutiliza sólo trazas del mismo
+  contenido en ese proceso. Los puntajes se trasladan sin redondeo, con
+  enteros que codifican los bits f32. En la barrera de cada micrófono se
+  compara cada muestra recibida con los bits originales de su mezcla.
+  El analizador valida longitudes, rango, procedencia por perfil, rotación,
+  orden y que todas las trazas estén utilizadas. No se generan WAV nuevos.
+* Para que el último cuadro decida antes de retirar un micrófono en el
+  ensayo nuevo, se registra una notificación de escritura pendiente con una
+  única muestra adicional en la cola. Sólo confirma que el consumidor ya
+  solicitó la siguiente lectura. Esa fracción jamás se completa ni alcanza
+  VAD, detector o árbitro. Se exige exactamente el número de cuadros de
+  entrada. Los marcadores de prueba cubren el disparo en el último cuadro
+  antes de la desconexión y antes del cierre normal.
+* La sincronización se apoya en la cola actual y en que el productor y
+  consumidor se sondean en la misma tarea de sala. Si cambia este contrato
+  se deben repetir las pruebas de último cuadro. Una espera excesiva aborta
+  el ensayo. El control antiguo conserva su regla de liberación anterior.
+
+### Lectura del JSON
+
+`by_kind.source` agrupa únicamente las salas con objetivo inequívoco.
+`fallback`, `tie` y `quiet` tienen sus propios denominadores. `by_profile` y
+`by_source` conservan los perfiles y rotaciones. `overall` incluye también
+relevos en `selection` y no debe leerse como exactitud de localización.
+
+* En cada grupo, `arms.forced`, `arms.silero` y `arms.primary` comparten
+  las mismas posiciones. `selection` incluye todos los casos con destino.
+  `outcomes` desglosa publicaciones únicas y pérdidas. `no_mic_crossed`
+  cuenta ensayos sin ningún cuadro sobre umbral. `no_mic_detected` cuenta
+  ensayos sin detecciones de la tubería. `rooms_detected` es el histograma
+  del número de micrófonos que efectivamente detectaron. `source_not_first`
+  y `distant_only` separan el adelanto estricto del caso en que el origen
+  nunca cruzó. `yielded_trials` cuenta ensayos con alguna cesión y
+  `endpoints.yielded` las cesiones individuales.
+* `crossing_ms` usa rango más próximo. `first_ms` es el primer cruce entre
+  canales y `source_ms` el del canal de origen, ambos relativos al inicio
+  general. `winner_local_ms` se calcula sólo para una publicación única,
+  descontando el desfase del canal correspondiente. No se atribuye un inicio
+  de voz a `quiet`. Cada distribución conserva su propio `n`. En los dos
+  brazos forzados son tiempos programados.
+* `changes` separa ganancias y pérdidas por comparación pareada.
+  `order_changed_including_flags` cuenta también cambios de ambigüedad,
+  recuperación o elección en solitario. `counterexamples` reúne las
+  refutaciones de la sustitución directa. `substitution_refuted=false` no
+  certifica calidad en la instalación.
+* `results[i]` corresponde a `plan.trials[i]`. `pcm_sha256` sigue el orden
+  relativo de roles, sin rotación. `reference_levels` conserva sólo las
+  etiquetas del generador con el disparo programado y energía de la fuente.
+  Las observaciones reales están en `trace_summary.observations` por SHA de
+  mezcla. `primary_frames` cuenta cuadros desde umbral inclusive y `crossings`
+  las entradas a ese estado. `first_frame` empieza en cero. `vad_frames` usa
+  0,5 como diagnóstico. El endpoint recibió las probabilidades completas.
+  `scores_sha256` concatena pares little-endian de bits f32 de VAD y detector.
+  Se descartan las trazas completas y el plan temporal al terminar.
