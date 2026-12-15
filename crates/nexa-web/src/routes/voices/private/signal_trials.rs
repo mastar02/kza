@@ -50,7 +50,7 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
 
 impl Trials {
     pub(super) fn valid(&self, row: &Row) -> bool {
-        row.kind == "command"
+        matches!(row.kind.as_str(), "command" | "incomplete")
             && (1..=7000).contains(&row.duration_ms)
             && self.other_neutral.as_ref().is_none_or(|other| {
                 // The winning microphone can supply both channels even when

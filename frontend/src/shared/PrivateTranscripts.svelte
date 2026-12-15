@@ -139,9 +139,11 @@
       <header>
         <strong>{voiceLabel(row)}</strong>
         <time datetime={new Date(row.at).toISOString()}>{time.format(row.at)}</time>
-        <span>{(row.duration / 1000).toLocaleString('es-UY', { maximumFractionDigits: 1 })} s</span>
+        <span>{(row.duration / 1000).toLocaleString('es-UY', { maximumFractionDigits: row.kind === 'incomplete' ? 2 : 1 })} s</span>
         <span class="muted">{describeOrigin(row)}</span>
-        {#if evaluation.primary_status}
+        {#if row.kind === 'incomplete'}
+          <span class="pill">Solo revisión privada</span>
+        {:else if evaluation.primary_status}
           <span class="pill">Ensayo · Sin ejecución</span>
         {:else if row.kind !== 'conversation'}
           <span class="pill">{row.admitted === null ? 'Sin decisión' : row.admitted ? 'Admitido' : 'Descartado'}</span>
@@ -151,7 +153,10 @@
           <span>Continuación</span>
         {/if}
       </header>
-      {#if evaluation.possible_miss}
+      {#if row.kind === 'incomplete'}
+        <p class="notice"><strong>No se envió a ejecución.</strong>
+          El detector de actividad de voz (VAD) registró {evaluation.vad_voice_ms} ms de voz en este tramo.</p>
+      {:else if evaluation.possible_miss}
         <p class="notice"><strong>Posible activación perdida.</strong> Se leyó «Nexa» al inicio sin un intento simultáneo
           en ninguna sala. Puede ser una mención durante la charla.</p>
       {/if}
@@ -213,6 +218,8 @@
               Los canales no representan salas distintas ni indican la ubicación de quien habló.
               Las dos lecturas sin ajustes usan la misma preparación neutra.
               El pico y el filtro se prueban solo en el canal activo.
+            {:else if row.kind === 'incomplete'}
+              Turbo local analiza en privado el tramo hasta el límite, en español y sin pistas.
             {:else}
               Turbo local vuelve a transcribir las mismas muestras del canal activo en español, sin pistas.
             {/if}
@@ -228,7 +235,7 @@
               {@render signal('Canal ' + (1 - active) + ' alternativo · Sin ajustes', trials.other_neutral,
                 sameText(row, trials.other_neutral.text))}
             {:else}
-              {@render signal('Original · lectura de control', trials.neutral)}
+              {@render signal(row.kind === 'incomplete' ? 'Sin ajustes · lectura de control' : 'Original · lectura de control', trials.neutral)}
             {/if}
             {#each adjustments as [key, label]}
               {@render signal(label, trials[key])}

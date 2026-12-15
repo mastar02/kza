@@ -1,10 +1,12 @@
 import { record } from './session'
 
 const labels = {
+  incomplete: 'Audio incompleto',
   conversation: 'Charla', command: 'Pedido', follow_up: 'Seguimiento', recovered: 'Pedido recuperado',
 }
 
 const origins = {
+  incomplete: { kind: 'incomplete', label: 'Límite de duración' },
   direct: { kind: 'command', label: 'Captura directa' },
   ambiguous: { kind: 'command', label: 'Captura ambigua · Sala incierta' },
   cut: { kind: 'command', label: 'Inicio recortado' },
@@ -71,6 +73,7 @@ type Evaluation = {
   second_failure?: keyof typeof failures
   third_failure?: keyof typeof failures
   origin?: Origin
+  vad_voice_ms?: number
   replay?: Replay
   status: Check; text: string | null; changed: boolean; possible_miss: boolean
   first: Guess | null; second: Guess | null; third: Guess | null
@@ -163,7 +166,7 @@ function signalTrials(value: unknown, kind: PrivateRow['kind'], duration: number
     }
     keys.push('other_neutral')
   }
-  if (kind !== 'command' || duration > 7000 || !trials || !exact(trials, keys)) {
+  if ((kind !== 'command' && kind !== 'incomplete') || duration > 7000 || !trials || !exact(trials, keys)) {
     throw new Error('Invalid private signal comparison')
   }
   return {
@@ -204,8 +207,17 @@ function evaluation(value: unknown, original: string | null, alternative: string
     reasons[key] = checkedFailure(status, e[key])
   }
   if (e && Object.hasOwn(e, 'origin')) keys.push('origin')
+  const cap: Pick<Evaluation, 'vad_voice_ms'> = {}
+  if (kind === 'incomplete') {
+    if (!keys.includes('origin') || e?.origin !== 'incomplete' || !positive(e.vad_voice_ms) ||
+        e.vad_voice_ms < 240 || e.vad_voice_ms > 5000 || e.vad_voice_ms % 40 !== 0) {
+      throw new Error('Invalid private voice duration')
+    }
+    keys.push('vad_voice_ms')
+    cap.vad_voice_ms = e.vad_voice_ms
+  }
   if (e && Object.hasOwn(e, 'primary_status')) {
-    if (!keys.includes('origin') || kind === 'conversation' || admitted !== false ||
+    if (!keys.includes('origin') || kind === 'conversation' || kind === 'incomplete' || admitted !== false ||
         typeof e.primary_status !== 'string' || !Object.hasOwn(primaryReadings, e.primary_status) ||
         (e.primary_status === 'ok') !== (original !== null)) throw new Error('Invalid private rehearsal status')
     keys.push('primary_status')
@@ -227,10 +239,11 @@ function evaluation(value: unknown, original: string | null, alternative: string
   const source = keys.includes('origin') ? { origin: checkedOrigin(e.origin, kind) } : {}
   const primary = keys.includes('primary_status') ? { primary_status: e.primary_status as keyof typeof primaryReadings } : {}
   return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss,
-    first, second, third, ...diagnostic, ...source, ...primary, ...reasons }
+    first, second, third, ...diagnostic, ...source, ...primary, ...reasons, ...cap }
 }
 
 export function describePrimary(row: PrivateRow): string {
+  if (row.kind === 'incomplete') return 'Sin transcripción en vivo. Se descartó al alcanzar el límite de duración.'
   const status = row.evaluation.primary_status
   return status ? primaryReadings[status] : 'Sin transcripción inicial.'
 }
@@ -412,6 +425,13 @@ export function channelTotals(value: unknown) {
   return { segments, frames, voice, background, ratios, clipped, zeros }
 }
 
+// A capped interval has no live transcript or admission. Only its private
+// comparisons may contain text, even if a later reading names a command.
+const incompleteFields = [
+  'room_id', 'index', 'kind', 'at_ms', 'duration_ms', 'expires_at', 'session', 'voice', 'continues',
+  'interrupted', 'admitted', 'text', 'alternative', 'check', 'changed', 'older', 'evaluation', 'signal_trials',
+]
+
 export function privatePage(items: readonly unknown[], room: string, revision: string, before: number): PrivatePage {
   if (!room || !revision || items.length > 24 || !Number.isSafeInteger(before) || before < 0) throw new Error('Invalid page')
   let cursor = before || Number.MAX_SAFE_INTEGER
@@ -419,7 +439,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
   const rows = items.map((item, i): PrivateRow => {
     const row = record(item)
     if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'other_neutral') ||
-        row.room_id !== room || !positive(row.index) || row.index >= cursor ||
+        Object.hasOwn(row, 'vad_voice_ms') || row.room_id !== room || !positive(row.index) || row.index >= cursor ||
         !positive(row.at_ms) || !positive(row.duration_ms) || row.duration_ms > 12000 ||
         !positive(row.expires_at) || row.expires_at > Math.floor(row.at_ms / 1000) + 86400 ||
         typeof row.kind !== 'string' || !Object.hasOwn(labels, row.kind) ||
@@ -432,6 +452,8 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
         typeof row.changed !== 'boolean' || (row.changed && (!row.text || !row.alternative)) ||
         typeof row.continues !== 'boolean' || typeof row.interrupted !== 'boolean' ||
         (row.admitted !== null && typeof row.admitted !== 'boolean') ||
+        (row.kind === 'incomplete' && (!exact(row, incompleteFields) || row.admitted !== false ||
+          row.text !== null || row.duration_ms < 5080 || row.duration_ms > 7000 || row.duration_ms % 80 !== 40)) ||
         (row.kind === 'conversation'
           ? !row.session || !row.text || row.admitted !== null
           : row.session !== null || row.voice !== null || row.continues || row.interrupted)) {
