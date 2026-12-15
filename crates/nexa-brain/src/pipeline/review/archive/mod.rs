@@ -1,5 +1,6 @@
 //! Voice review for an explicitly consenting household. All retained speech
 //! is sealed in a bounded volatile store. Never send a clip to an action API.
+mod channels;
 mod comparison;
 mod preview;
 mod seal;
@@ -48,6 +49,7 @@ struct Segment {
     interruptions: u8,
     changed: bool,
     comparison: comparison::Comparison,
+    channels: Option<channels::Paired>,
     session: Option<u64>,
     voice: Option<u8>,
     continuation: bool,
@@ -352,6 +354,7 @@ impl Archive {
             interruptions: 0,
             changed: false,
             comparison: comparison::Comparison::new(),
+            channels: channels::Paired::validated(u),
             session: None,
             voice: None,
             continuation: false,
@@ -504,9 +507,13 @@ impl Archive {
     }
 
     pub(super) fn summarize(&self, out: &mut CommandReviewStatus) {
+        out.channel_totals = None;
         let mut sessions = HashSet::new();
         let mut duration = 0_u64;
         for row in &self.rows {
+            if let Some(pair) = &row.channels {
+                pair.add(out);
+            }
             if let Some(session) = row.session {
                 sessions.insert(session);
                 out.saved_segments += 1;

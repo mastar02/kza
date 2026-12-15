@@ -449,3 +449,68 @@ fn comparison_rejects_bad_quality_wrong_engine_swapped_fields_and_stale_results(
         }
     }
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn paired_stats_purge_with_the_private_row_and_never_replace_mono_authority() {
+    let mut a = Archive::new().unwrap();
+    let mut u = clip(1, 10_000, K::Command);
+    u.channels = Some(nexa_proto::v1::ChannelComparison {
+        live_channel: Some(0),
+        voice_frames: 12,
+        background_frames: 13,
+        energy: vec![24_100, 0],
+        voice_energy: vec![24_000, 0],
+        background_energy: vec![100, 0],
+        clipped_samples: vec![0, 0],
+        zero_frames: vec![0, 25],
+    });
+    assert!(!a.insert(0, 9_000, &u, 12_000, None));
+    let totals = |a: &Archive| {
+        let mut s = CommandReviewStatus::default();
+        a.summarize(&mut s);
+        s.channel_totals
+    };
+    assert!(totals(&a).is_none());
+    assert!(a.insert(0, 2_000, &u, 12_000, None));
+    let mut second = u.clone();
+    second.utterance_id = "second".into();
+    second.channels.as_mut().unwrap().live_channel = Some(1);
+    assert!(a.insert(1, 2_000, &second, 12_000, None));
+    let t = totals(&a).unwrap();
+    assert_eq!(
+        (t.segments, t.frames, t.voice_frames, t.background_frames),
+        (2, 50, 24, 26)
+    );
+    assert_eq!(t.voice_energy, [48_000, 0]);
+    assert_eq!(t.background_energy, [200, 0]);
+    assert_eq!(t.zero_frames, [0, 50]);
+    for i in 0..11 {
+        let mut bad = u.clone();
+        bad.utterance_id = format!("malformed-{i}");
+        let pair = bad.channels.as_mut().unwrap();
+        match i {
+            0 => pair.live_channel = None,
+            1 => pair.live_channel = Some(2),
+            2 => pair.voice_frames = u32::MAX,
+            3 => pair.background_frames += 1,
+            4 => pair.clipped_samples[0] = u32::MAX,
+            5 => pair.zero_frames[1] = 26,
+            6 => pair.energy[0] = u64::MAX,
+            7 => pair.voice_energy[1] = u64::MAX,
+            8 => pair.zero_frames.clear(),
+            9 => pair.background_energy.push(1),
+            _ => {
+                bad.pcm_f32le.truncate(1280 * 4 - 4);
+            }
+        }
+        assert!(a.insert(0, 2_000, &bad, 12_000, None));
+        assert_eq!(totals(&a).unwrap(), t);
+    }
+    let page = a.page(0, "living", 0, 12_000).unwrap();
+    assert!(!page.to_string().contains("energy"));
+    a.forget(&u.utterance_id);
+    assert_eq!(totals(&a).unwrap().segments, 1);
+    a.purge(100_000_000);
+    assert!(totals(&a).is_none());
+}
