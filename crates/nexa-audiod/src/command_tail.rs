@@ -235,3 +235,269 @@ impl Drop for Monitor<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexa_proto::v1::CapturePhase;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Waker};
+    use tokio::time::advance;
+
+    const ROOM: &str = "living";
+    const EPOCH: u64 = 71;
+
+    struct Lab {
+        tails: CommandTails,
+        status: watch::Sender<CaptureControlStatus>,
+        room: watch::Sender<bool>,
+        shutdown: watch::Sender<bool>,
+    }
+
+    impl Lab {
+        fn new() -> Self {
+            Self {
+                tails: CommandTails::default(),
+                status: watch::channel(CaptureControlStatus {
+                    phase: CapturePhase::Running as i32,
+                    revision: EPOCH,
+                    ..Default::default()
+                })
+                .0,
+                room: watch::Sender::default(),
+                shutdown: watch::Sender::default(),
+            }
+        }
+
+        fn open(&self) -> Monitor<'_> {
+            self.tails.open(
+                ROOM,
+                EPOCH,
+                self.room.subscribe(),
+                self.shutdown.subscribe(),
+            )
+        }
+
+        async fn wait(&self, request: &WaitForCommandTailRequest) -> State {
+            self.tails.wait(request, self.status.subscribe()).await
+        }
+    }
+
+    fn begin(monitor: &Monitor<'_>) -> WaitForCommandTailRequest {
+        let id = Uuid::new_v4();
+        monitor.begin(id);
+        WaitForCommandTailRequest {
+            utterance_id: id.to_string(),
+            room_id: ROOM.into(),
+            capture_epoch: EPOCH,
+        }
+    }
+
+    fn quiet(monitor: &Monitor<'_>, frames: usize) {
+        for _ in 0..frames {
+            monitor.frame(0.0, 0.001, false);
+        }
+    }
+
+    fn assert_pending(wait: Pin<&mut impl Future<Output = State>>) {
+        assert!(
+            wait.poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exactly_twenty_four_contiguous_frames_without_wall_time_or_double_counting() {
+        let lab = Lab::new();
+        let capture = lab.open();
+        let request = begin(&capture);
+        let start = Instant::now();
+        quiet(&capture, 23);
+        let mut first = pin!(lab.wait(&request));
+        assert_pending(first.as_mut());
+        {
+            let mut cancelled = pin!(lab.wait(&request));
+            assert_pending(cancelled.as_mut());
+        }
+        // A second endpoint does not reuse the first recording's progress.
+        let next = begin(&capture);
+        quiet(&capture, 1);
+        assert_eq!(first.await, State::Quiet);
+        let mut later = pin!(lab.wait(&next));
+        assert_pending(later.as_mut());
+        for _ in 0..2 {
+            capture.frame(0.35, 0.002, false);
+        }
+        assert_eq!(later.await, State::Continued);
+        assert_eq!(lab.wait(&request).await, State::Quiet);
+        assert_eq!(lab.wait(&next).await, State::Continued);
+        assert_eq!(Instant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_thresholds_two_consecutive_frames_and_an_uncertain_trailing_edge() {
+        let lab = Lab::new();
+        let capture = lab.open();
+        for (vad, rms, expected) in [
+            (0.35, 0.002, State::Continued),
+            (0.3499, 0.08, State::Quiet),
+            (0.9, 0.00199, State::Quiet),
+            (1.0, 0.1, State::Continued),
+            (0.0, 0.0, State::Quiet),
+        ] {
+            let request = begin(&capture);
+            quiet(&capture, 22);
+            capture.frame(vad, rms, false);
+            capture.frame(vad, rms, false);
+            assert_eq!(lab.wait(&request).await, expected);
+        }
+        let isolated = begin(&capture);
+        for _ in 0..12 {
+            capture.frame(0.8, 0.01, false);
+            quiet(&capture, 1);
+        }
+        assert_eq!(lab.wait(&isolated).await, State::Quiet);
+        let last = begin(&capture);
+        quiet(&capture, 23);
+        capture.frame(0.8, 0.01, false);
+        quiet(&capture, 24);
+        assert_eq!(lab.wait(&last).await, State::Unspecified);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn masked_or_invalid_input_cannot_be_repaired_by_more_quiet_frames() {
+        let lab = Lab::new();
+        let capture = lab.open();
+        for (vad, rms, masked) in [
+            (0.0, 0.0, true),
+            (f32::NAN, 0.0, false),
+            (0.0, f32::INFINITY, false),
+            (-0.001, 0.1, false),
+            (1.01, 0.1, false),
+            (0.0, -0.1, false),
+        ] {
+            let request = begin(&capture);
+            quiet(&capture, 22);
+            capture.frame(vad, rms, masked);
+            quiet(&capture, 24);
+            assert_eq!(lab.wait(&request).await, State::Unspecified);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_and_completed_expire_without_extending_on_read() {
+        let lab = Lab::new();
+        let capture = lab.open();
+        let request = begin(&capture);
+        quiet(&capture, 23);
+        let start = Instant::now();
+        advance(Duration::from_millis(2000)).await;
+        assert_eq!(lab.wait(&request).await, State::Unspecified);
+        assert_eq!(start.elapsed(), Duration::from_millis(2500));
+        quiet(&capture, 24);
+        assert_eq!(lab.wait(&request).await, State::Unspecified);
+
+        let on_time = begin(&capture);
+        advance(Duration::from_millis(2400)).await;
+        quiet(&capture, 24);
+        advance(Duration::from_millis(7999)).await;
+        assert_eq!(lab.wait(&on_time).await, State::Quiet);
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(lab.wait(&on_time).await, State::Unspecified);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mute_shutdown_and_room_loss_cancel_now_and_beat_an_unobserved_completion() {
+        for cause in 0..3 {
+            for already_ready in [false, true] {
+                let lab = Lab::new();
+                let capture = lab.open();
+                let req = begin(&capture);
+                let mut reader = pin!(lab.wait(&req));
+                assert_pending(reader.as_mut());
+                let start = Instant::now();
+                if already_ready {
+                    quiet(&capture, 24);
+                }
+                match cause {
+                    0 => lab
+                        .status
+                        .send_modify(|s| s.phase = CapturePhase::Muting as i32),
+                    1 => {
+                        lab.shutdown.send_replace(true);
+                    }
+                    _ => {
+                        lab.room.send_replace(true);
+                    }
+                }
+                assert_eq!(reader.await, State::Unspecified);
+                assert_eq!(lab.wait(&req).await, State::Unspecified);
+                assert_eq!(Instant::now(), start);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gap_or_reopen_even_in_same_epoch_revokes_all_old_observations() {
+        let lab = Lab::new();
+        let old = lab.open();
+        let first = begin(&old);
+        quiet(&old, 24);
+        let interrupted = begin(&old);
+        let mut pending = pin!(lab.wait(&interrupted));
+        assert_pending(pending.as_mut());
+        let start = Instant::now();
+        old.gap();
+        assert_eq!(pending.await, State::Unspecified);
+        assert_eq!(lab.wait(&first).await, State::Unspecified);
+        let replaced = begin(&old);
+        let mut stale = pin!(lab.wait(&replaced));
+        assert_pending(stale.as_mut());
+        quiet(&old, 24);
+        let new = lab.open();
+        assert_eq!(stale.await, State::Unspecified);
+        let active = begin(&new);
+        quiet(&old, 24);
+        old.gap();
+        drop(old);
+        let mut waiting = pin!(lab.wait(&active));
+        assert_pending(waiting.as_mut());
+        quiet(&new, 24);
+        assert_eq!(waiting.await, State::Quiet);
+        let stopped = begin(&new);
+        let mut waiting = pin!(lab.wait(&stopped));
+        assert_pending(waiting.as_mut());
+        drop(new);
+        assert_eq!(waiting.await, State::Unspecified);
+        assert_eq!(Instant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_capacity_and_exact_capture_identity_never_borrow_a_result() {
+        let lab = Lab::new();
+        let capture = lab.open();
+        let mut request = begin(&capture);
+        let mut wrong_room = request.clone();
+        wrong_room.room_id = "hall".into();
+        let mut wrong_epoch = request.clone();
+        wrong_epoch.capture_epoch += 1;
+        let mut wrong_id = request.clone();
+        wrong_id.utterance_id = wrong_id.utterance_id.replace('-', "");
+        let empty = WaitForCommandTailRequest::default();
+        for _ in 1..PER_ROOM {
+            begin(&capture);
+        }
+        let overflow = begin(&capture);
+        quiet(&capture, 24);
+        let start = Instant::now();
+        for invalid in [wrong_room, wrong_epoch, wrong_id, empty, overflow] {
+            assert_eq!(lab.wait(&invalid).await, State::Unspecified);
+        }
+        assert_eq!(lab.wait(&request).await, State::Quiet);
+        lab.status.send_modify(|s| s.revision += 1);
+        assert_eq!(lab.wait(&request).await, State::Unspecified);
+        request.capture_epoch += 1;
+        assert_eq!(lab.wait(&request).await, State::Unspecified);
+        assert_eq!(Instant::now(), start);
+    }
+}
