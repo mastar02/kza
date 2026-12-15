@@ -241,7 +241,7 @@ impl WakeArbiter {
             .claims
             .iter()
             .filter(|other| other.id != current.id && other.room_id != current.room_id)
-            .filter(|other| overlaps(&current, other, now))
+            .filter(|other| overlaps(&current, other))
             .find(|other| {
                 if other.won {
                     return true;
@@ -267,7 +267,7 @@ impl WakeArbiter {
                 && other.peers == 1
                 && close_starts(&current, &other)
                 && state.claims.iter().all(|claim| {
-                    claim.id == id || claim.id == other.id || !overlaps(&current, claim, now)
+                    claim.id == id || claim.id == other.id || !overlaps(&current, claim)
                 });
             (other.room_id, Some(other.id), eligible)
         } else if let Some((peak, room)) = &current.rejected_peer
@@ -412,15 +412,17 @@ fn close_starts(current: &Claim, other: &Claim) -> bool {
     start_diff <= OVERLAP_WINDOW
 }
 
-fn overlaps(current: &Claim, other: &Claim, now: Instant) -> bool {
-    if close_starts(current, other) {
-        return true;
-    }
-    // Also consider another room that is still actively recording right now, or finished very recently.
-    match other.completed_at {
-        None => true,
-        Some(done) => now.saturating_duration_since(done) <= OVERLAP_WINDOW,
-    }
+fn overlaps(current: &Claim, other: &Claim) -> bool {
+    // A delayed wake and a long endpoint can put both ends outside the
+    // trigger window. Compare the recording intervals, not the distance
+    // between their ends. Completion order must not change the result.
+    close_starts(current, other)
+        || (other
+            .completed_at
+            .is_none_or(|end| current.started_at <= end)
+            && current
+                .completed_at
+                .is_none_or(|end| other.started_at <= end))
 }
 
 fn prune(claims: &mut Vec<Claim>, now: Instant) {
@@ -576,6 +578,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn overlapping_endpoints_choose_one_room_even_when_both_edges_are_far_apart() {
+        // A delayed trigger can be >1.5 s behind the first trigger, and
+        // the two endpoints can also finish >1.5 s apart. The recordings
+        // still intersect. Neither endpoint nor gain order should matter.
+        for offset_ms in [0, 1_499, 1_500, 1_501, 1_600] {
+            for first_louder in [true, false] {
+                for first_done in [true, false] {
+                    let arb = WakeArbiter::default();
+                    let t = Instant::now();
+                    let levels = if first_louder {
+                        [0.4, 0.04]
+                    } else {
+                        [0.04, 0.4]
+                    };
+                    let a = arb.begin("hall", t, 0.71, levels[0]);
+                    let b = arb.begin(
+                        "living",
+                        t + Duration::from_millis(offset_ms),
+                        0.72,
+                        levels[1],
+                    );
+                    let (early, late) = if first_done { (a, b) } else { (b, a) };
+                    let (early_out, reserve, alone) =
+                        early.finish_or_wait(0.03, t + Duration::from_millis(2_800));
+                    assert!(!alone);
+                    let end = t + Duration::from_millis(4_640);
+                    let (late_out, next, alone) = late.finish_or_wait(0.03, end);
+                    assert!(next.is_none() && !alone);
+                    let winner = if first_louder { "hall" } else { "living" };
+                    let lost = ArbitrationOutcome::Yielded {
+                        winner_room: winner.into(),
+                    };
+                    if let Some(hold) = reserve {
+                        assert_eq!(hold.poll(end, false), Some(lost.clone()));
+                    }
+                    let won = ArbitrationOutcome::Won;
+                    let expected = if first_done == first_louder {
+                        (won, lost)
+                    } else {
+                        (lost, won)
+                    };
+                    assert_eq!(
+                        (early_out, late_out),
+                        expected,
+                        "offset={offset_ms} ms, first_louder={first_louder}, first_done={first_done}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_command_is_not_suppressed_just_because_it_finishes_quickly() {
+        let t = Instant::now();
+        let arb = WakeArbiter::default();
+        let first = arb.begin("living", t, 0.79, 0.20);
+        let done = t + Duration::from_millis(2_800);
+        assert_eq!(first.finish(0.08, done), ArbitrationOutcome::Won);
+        // There is a gap between the captures and their starts are outside
+        // the common-trigger window. A short second command is independent.
+        let second = arb.begin("hall", done + Duration::from_millis(400), 0.71, 0.04);
+        let (outcome, reserve, alone) =
+            second.finish_or_wait(0.02, done + Duration::from_millis(1_440));
+        assert_eq!(outcome, ArbitrationOutcome::Won);
+        assert!(alone && reserve.is_none());
     }
 
     #[test]
