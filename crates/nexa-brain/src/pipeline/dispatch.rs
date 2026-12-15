@@ -181,6 +181,22 @@ fn address(text: &str) -> Address {
     }
 }
 
+// During an active ring the household parser also recognizes anonymous
+// "listo". Only the literal request is safe in private or guest mode.
+// Keep quotes, negation and question marks significant in both readings.
+fn named_ring_stop(text: &str) -> bool {
+    let Some(body) = ["nexa, ", "nexa ", "nexa. ", "nexa! ", "¡nexa! "]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    matches!(
+        nexa_nlu::normalize::without_terminal_courtesy(body),
+        "listo" | "listo." | "listo!" | "¡listo!"
+    )
+}
+
 fn is_bare_clitic_command(text: &str) -> bool {
     let normalized = words(text);
     let mut tokens = normalized.split_whitespace();
@@ -531,7 +547,23 @@ impl Brain {
                 "outside_pattern"
             });
         }
-        let protected = !self.review.permits_legacy() && !routed.acceptance.ring_stop;
+        let private_mode = !self.review.permits_legacy();
+        let protected = private_mode && !routed.acceptance.ring_stop;
+        let private_ring = private_mode && routed.acceptance.ring_stop;
+        let unverified_stop = private_ring
+            && !(wake
+                && utterance.kind() == UtteranceKind::Command
+                && recovery_evidence(utterance, &stt, now_ms)
+                && self.active.followups.generation() == generation
+                && shadow_veto_ok
+                && named_ring_stop(&routed.decision.normalized_text)
+                && (utterance.parakeet_shadow_text.trim().is_empty()
+                    || named_ring_stop(&normalize_utterance(&utterance.parakeet_shadow_text)))
+                && matches!(&routed.route, Route::Household(intent)
+                    if intent.family == HouseholdFamily::Timer
+                        && intent.operation == HouseholdOperation::Stop
+                        && intent.reason == Some("ring_stop")
+                        && intent.complement.is_empty()));
         let name = address(&routed.decision.normalized_text);
         let addressed = if protected {
             name == Address::Nexa
@@ -752,7 +784,9 @@ impl Brain {
                 &routed.route,
                 Route::Domotics(_) | Route::Compound(_) | Route::Household(_)
             );
-        let wake_gate = if split && !verified_split {
+        let wake_gate = if unverified_stop {
+            Some("unverified_ring_stop")
+        } else if split && !verified_split {
             Some("unverified_split_name")
         } else if ordinary_followup_denied {
             Some("unverified_followup")
@@ -899,7 +933,9 @@ impl Brain {
             return Ok(None);
         }
         let mut light = None;
-        if admitted_route && (restricted || compound_clarification || private_unnamed || split) {
+        if admitted_route
+            && (restricted || compound_clarification || private_unnamed || split || private_ring)
+        {
             // Do not inherit or extend another turn's listening window.
             self.active.followups.close(room);
         } else if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {

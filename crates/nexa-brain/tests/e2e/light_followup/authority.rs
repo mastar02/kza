@@ -28,6 +28,122 @@ async fn refused(
     Ok(())
 }
 
+async fn ring_timer(h: &mut Harness, events: &mut Events, id: &str) -> Result {
+    h.capture_from(
+        "escritorio",
+        id,
+        "Nexa, poné un timer de dos segundos",
+        Kind::Command,
+        0.86,
+        "",
+    )
+    .await?;
+    completed(h, events, id, "Temporizador de 2 segundos iniciado.").await?;
+    h.clock.advance(3);
+    h.brain.poll_household().await?;
+    assert!(
+        receive(&mut h.spoken)
+            .await?
+            .contains("Terminó el temporizador")
+    );
+    h.playback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_ring_stop_requires_a_direct_uncut_command_and_does_not_reopen_listening()
+-> Result {
+    for guest in [false, true] {
+        let (mut h, ha, mut events) = setup().await?;
+        private_review::private_mode(&mut h, true).await?;
+        if guest {
+            private_review::private_mode(&mut h, false).await?;
+        }
+        ring_timer(&mut h, &mut events, "start").await?;
+        refused(
+            &mut h,
+            &mut events,
+            "continuation",
+            "Nexa, listo",
+            "Nexa, listo",
+            Kind::FollowUp,
+        )
+        .await?;
+        for (i, (text, shadow)) in [
+            ("Listo", ""),
+            ("Listo", "Nexa, listo"),
+            ("Alexa, listo", "Alexa, listo"),
+            ("Nexa, ¿listo?", ""),
+            ("Nexa, «listo»", ""),
+            ("Nexa, listo", "Alexa, listo"),
+            ("Nexa, listo", "Nexa, no, listo"),
+            ("Nexa, listo", "Nexa, ¿listo?"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            refused(
+                &mut h,
+                &mut events,
+                &format!("unverified-{i}"),
+                text,
+                shadow,
+                Kind::Command,
+            )
+            .await?;
+        }
+        let text = "Nexa, listo.";
+        h.capture_clip(
+            text,
+            v1::AudioUtterance {
+                utterance_id: "cut".into(),
+                room_id: "escritorio".into(),
+                kind: Kind::Command.into(),
+                wake_score: 0.98,
+                leading_speech_cut: true,
+                parakeet_shadow_text: text.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, "cut").await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{turn}");
+        assert_eq!(turn["reason"], "preceding_speech_cut");
+        let shadow = if guest { "Nexa listo" } else { "" };
+        h.capture_from("escritorio", "direct", text, Kind::Command, 0.86, shadow)
+            .await?;
+        completed(&mut h, &mut events, "direct", "Detuve el timbre.").await?;
+        h.clock.advance(1);
+        h.capture_from(
+            "escritorio",
+            "after",
+            "Apagá la luz",
+            Kind::FollowUp,
+            0.0,
+            "",
+        )
+        .await?;
+        wait_for_expired_followup(&mut h).await?;
+        assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+        h.stop().await?;
+        assert!(posts(&ha).await.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_ring_stop_still_accepts_listo_without_a_name() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    ring_timer(&mut h, &mut events, "start").await?;
+    h.capture_from("escritorio", "legacy", "Listo", Kind::Command, 0.86, "")
+        .await?;
+    completed(&mut h, &mut events, "legacy", "Detuve el timbre.").await?;
+    h.stop().await?;
+    assert!(posts(&ha).await.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_failed_or_unobserved_dimmer_never_arms_an_unnamed_switch() -> Result {
     let (mut h, ha, mut events) = setup().await?;
