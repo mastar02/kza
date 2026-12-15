@@ -460,6 +460,7 @@ impl Cursor {
 }
 
 pub(super) struct Cache {
+    cadence: Vec<Value>,
     path: PathBuf,
     report: PathBuf,
     assets: Assets,
@@ -574,6 +575,7 @@ impl Cache {
             loaded,
             count,
             processed: 0,
+            cadence: Vec::new(),
             capture: Vec::new(),
             wall_ms: 0.,
             lookup_ms: 0.,
@@ -616,6 +618,12 @@ impl Cache {
         writeln!(self.capture, "{result}").unwrap();
     }
 
+    pub(super) fn cadence(&mut self, row: Value) {
+        assert!(self.loaded.is_some());
+        self.cadence.push(row);
+        assert_eq!(self.cadence.len(), self.processed);
+    }
+
     pub(super) fn finish(
         self,
         mut out: File,
@@ -641,7 +649,7 @@ impl Cache {
             publish(&self.path, &bytes);
             ("write", "native_ms", sha(&bytes))
         };
-        let report = json!({
+        let mut report = json!({
             "schema":FORMAT,"mode":mode,"cases":self.count,"frames":self.frames,
             "capture_sha256":sha(&self.capture),"cache_sha256":cache_sha,
             "requested":self.request,"stored":stored_key,
@@ -650,6 +658,10 @@ impl Cache {
             "replay_lookup_sum_ms":replay_lookup,
             "pipeline_wall_sum_ms":self.wall_ms,"parakeet":"live",
         });
+        if !self.cadence.is_empty() {
+            assert_eq!(self.cadence.len(), self.count);
+            report["source_clock"] = json!({"period_us":80_000,"cases":self.cadence});
+        }
         out.write_all(&self.capture).unwrap();
         out.sync_all().unwrap();
         publish(&self.report, &serde_json::to_vec_pretty(&report).unwrap());

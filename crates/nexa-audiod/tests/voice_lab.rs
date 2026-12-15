@@ -46,7 +46,10 @@ mod delayed_probe;
 #[path = "voice_lab/probe_input.rs"]
 mod probe_input;
 
-struct Pcm(Arc<[f32]>);
+#[path = "voice_lab/cadence.rs"]
+mod cadence;
+
+struct Pcm(Arc<[f32]>, Option<cadence::Cadence>);
 
 impl CaptureSource for Pcm {
     async fn start(&mut self) -> Result<(), AudioError> {
@@ -58,11 +61,20 @@ impl CaptureSource for Pcm {
         mut producer: CaptureProducer,
         _: Arc<CaptureCounters>,
     ) -> Result<(), AudioError> {
-        for frame in self.0.as_chunks::<FRAME_SAMPLES>().0 {
+        let start = tokio::time::Instant::now();
+        for (i, frame) in self.0.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
+            let due = if self.1.is_some() {
+                Some(cadence::Cadence::wait(start, i).await)
+            } else {
+                None
+            };
             producer
                 .push(frame)
                 .await
                 .map_err(|_| AudioError::Unavailable)?;
+            if let (Some(clock), Some(due)) = (&self.1, due) {
+                clock.published(due);
+            }
         }
         // Closing the device aborts an in-flight endpoint, so await the test shutdown.
         std::future::pending().await
@@ -264,6 +276,7 @@ impl Lab {
     async fn replay(
         &self,
         pcm: Arc<[f32]>,
+        clock: Option<cadence::Cadence>,
         #[cfg(feature = "voice-lab")] cursor: Option<inference_cache::Cursor>,
     ) -> Value {
         let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
@@ -284,9 +297,10 @@ impl Lab {
             .into_inner();
         let (stop, shutdown) = watch::channel(false);
         let trace = Arc::new(Mutex::new(Vec::new()));
+        let paced = clock.is_some();
         let pipe = RoomPipeline::new(
             &room(),
-            Pcm(pcm.clone()),
+            Pcm(pcm.clone(), clock),
             Engine {
                 model: self.vad.clone(),
                 #[cfg(feature = "voice-lab")]
@@ -313,6 +327,7 @@ impl Lab {
         let mut clips = Vec::new();
         let mut endpoints = Vec::new();
         let mut drained = false;
+        let mut drain_since = None;
         let counts = loop {
             let status = service
                 .get_microphones(Request::new(Empty {}))
@@ -326,7 +341,17 @@ impl Lab {
                     && r.frames_captured as usize == frames
                     && w.selected <= w.published + w.dropped
                     && w.published as usize == clips.len();
-                if complete && drained {
+                // Some drops can precede selection. In the paced trial only,
+                // a disputed balance must outlive a final verifier (1.8 s)
+                // and the quiet proof, while still consuming publications.
+                let settled = if paced && complete && w.selected > w.published {
+                    drain_since.get_or_insert_with(Instant::now).elapsed()
+                        >= Duration::from_millis(2100)
+                } else {
+                    drain_since = None;
+                    true
+                };
+                if complete && drained && settled {
                     break *w;
                 }
                 drained = complete;
@@ -681,6 +706,10 @@ async fn synthetic_capture() {
             && env::var_os("NEXA_LAB_CACHE_READ").is_none(),
         "inference cache requires voice-lab"
     );
+    let paced = cadence::enabled(
+        env::var_os("NEXA_LAB_PACED").as_deref(),
+        cfg!(feature = "voice-lab") && env::var_os("NEXA_LAB_CACHE_READ").is_some(),
+    );
     init_cpu().unwrap();
     let open = || OpenWakeWord::open(&model_path).unwrap();
     let extra = with_bank.then(|| [open(), open()]);
@@ -715,14 +744,22 @@ async fn synthetic_capture() {
     let mut n = 0;
     for (row, pcm) in cases(root) {
         let id = row["id"].as_str().unwrap();
+        let frames = pcm.len() / FRAME_SAMPLES;
+        let limit = Duration::from_secs(12)
+            + if paced {
+                cadence::PERIOD * u32::try_from(frames).unwrap()
+            } else {
+                Duration::ZERO
+            };
+        let clock = paced.then(cadence::Cadence::default);
         let pcm = Arc::from(pcm);
         #[cfg(feature = "voice-lab")]
         let cursor = cache.as_mut().map(|c| c.start(&row, Arc::clone(&pcm)));
         #[cfg(feature = "voice-lab")]
-        let replay = lab.replay(pcm, cursor.clone());
+        let replay = lab.replay(pcm, clock.clone(), cursor.clone());
         #[cfg(not(feature = "voice-lab"))]
-        let replay = lab.replay(pcm);
-        let mut result = tokio::time::timeout(Duration::from_secs(12), replay)
+        let replay = lab.replay(pcm, clock);
+        let mut result = tokio::time::timeout(limit, replay)
             .await
             .unwrap_or_else(|_| panic!("capture timeout at {id}"));
         result["id"] = row["id"].clone();
@@ -735,6 +772,12 @@ async fn synthetic_capture() {
         #[cfg(feature = "voice-lab")]
         if let Some(cache) = &mut cache {
             cache.complete(cursor.unwrap(), &result);
+            if let Some(clock) = clock {
+                cache.cadence(clock.report(id, frames));
+                if n % 12 == 0 {
+                    eprintln!("paced synthetic cases {n}");
+                }
+            }
             continue;
         }
         writeln!(output, "{result}").unwrap();
