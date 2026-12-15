@@ -27,6 +27,13 @@ LAB = Path(__file__).resolve().parent
 ROOT = LAB.parents[1]
 WHISPER = {"turbo": "whisper-v3-turbo", "large": "whisper-large-v3"}
 PARAKEET = "nemo-parakeet-tdt-0.6b-v3"
+# Fixed competing names and everyday words. Never accept arbitrary private
+# vocabulary through this diagnostic or pass a contextualized name to Brain.
+LEXICONS = {
+    "name": "Nexa",
+    "contrast": "Alexa, Nexo, Lexa, Nexa, Nexus, mesa, Anexa, esa, no, nunca",
+    "rooms": "luz, luces, escritorio, living, cocina, hall, aire, hora, temperatura",
+}
 RUNNERS = [
     *(
         LAB / name
@@ -102,7 +109,9 @@ def args_for(argv):
     p.add_argument("--cpu-threads", type=int, choices=[1, 2, 4])
     p.add_argument("--beam", type=int, choices=[1, 3, 5])
     p.add_argument("--chunk", type=int, choices=[80, 160, 560, 1120])
-    p.add_argument("--hints", action="store_true")
+    context = p.add_mutually_exclusive_group()
+    context.add_argument("--hints", action="store_true")
+    context.add_argument("--lexicon", choices=LEXICONS)
     return p.parse_args(argv)
 
 
@@ -112,6 +121,7 @@ def settings(a):
     frozen = a.mode == "frozen"
     whisper = a.engine in WHISPER
     brain = whisper and a.mode in ("native", "challenge")
+    require(not a.lexicon or (frozen and whisper), "lexicon_requires_frozen_whisper")
     if not native:
         require(
             not a.primary_only
@@ -169,6 +179,8 @@ def settings(a):
         )
         if native:
             opts["reread"] = 320
+        if a.lexicon:
+            opts["vocabulary"] = LEXICONS[a.lexicon]
     else:
         require(
             not (a.precision or a.beam or a.hints or a.device == "cuda"),

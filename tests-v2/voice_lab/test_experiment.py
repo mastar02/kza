@@ -873,6 +873,26 @@ def frozen(cli, *flags, **kw):
     )
 
 
+@pytest.mark.parametrize("label", exp.LEXICONS)
+def test_competing_lexicons_bind_effective_options_without_dispatch(cli, label):
+    cli.run(name="base")
+    cli.calls.clear()
+    result = frozen(cli, "--lexicon", label)
+    assert result["decoder"]["vocabulary"] == exp.LEXICONS[label]
+    assert not result["decoder"]["hints"]
+    assert [name for name, *_ in cli.calls] == ["recognize.py"]
+    assert not result["production_authorized_by_report"]
+
+
+@pytest.mark.parametrize(
+    "engine,mode", [("turbo", "native"), ("turbo", "challenge"), ("vosk", "frozen")]
+)
+def test_competing_lexicons_rejected_outside_frozen_whisper(cli, engine, mode):
+    trial = cli.run("--mode", mode, "--lexicon", "contrast", engine=engine, code=2)
+    assert trial["error"] == "lexicon_requires_frozen_whisper"
+    assert not cli.calls
+
+
 @pytest.mark.parametrize("engine", [*recognize.ENGINES, "parakeet"])
 def test_frozen_uses_exact_pcm_for_one_read_and_never_calls_capture_or_brain(
     cli, engine, monkeypatch
