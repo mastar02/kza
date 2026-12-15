@@ -1,7 +1,7 @@
 //! Room supervision and capture ownership across device and inference I/O.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -157,17 +157,41 @@ impl RebootRateLimiter {
     }
 }
 
-fn store_azimuth(slot: &AtomicU32, value: Option<f32>) {
-    let bits = value
-        .filter(|angle| angle.is_finite())
-        .unwrap_or(f32::NAN)
-        .to_bits();
-    slot.store(bits, Ordering::Relaxed);
+#[derive(Clone, Copy)]
+struct BeamReading {
+    started: Instant,
+    generation: u64,
+    radians: f32,
 }
 
-fn load_azimuth(slot: &AtomicU32) -> Option<f32> {
-    let value = f32::from_bits(slot.load(Ordering::Relaxed));
-    value.is_finite().then_some(value)
+impl BeamReading {
+    // Consume even on silence or a vetoed frame. Each physical poll may
+    // contribute at most once, regardless of repeated numerical values.
+    fn take(latest: &mut watch::Receiver<Option<Self>>) -> Option<Self> {
+        if latest.has_changed().ok()? {
+            *latest.borrow_and_update()
+        } else {
+            None
+        }
+    }
+
+    fn for_frame(
+        self,
+        generation: Option<u64>,
+        start: Option<AmbientStamp>,
+        now: Instant,
+    ) -> Option<f32> {
+        // Reject delayed USB responses, data from before a discontinuity
+        // and a live reading attached to old audio in the capture backlog.
+        let start = start?.at;
+        (self.generation == generation?
+            && self.started >= start
+            && now.checked_duration_since(self.started)? <= DSP_PROBE_INTERVAL
+            && now.checked_duration_since(start)?
+                <= DSP_PROBE_INTERVAL + frame_duration(FRAME_SAMPLES)
+            && self.radians.is_finite())
+        .then_some(self.radians)
+    }
 }
 
 #[derive(Debug)]
@@ -493,7 +517,7 @@ where
             let (producer, consumer) = capture_ring_with_frames(CAPTURE_RING_FRAMES);
             let (utterances, pending) = mpsc::channel(1);
             let capture_busy = Arc::new(AtomicBool::new(false));
-            let latest_azimuth = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
+            let (beam_tx, beam_rx) = watch::channel(None);
             self.processor.room.state = MicCaptureState::Waiting as i32;
             update_microphone(&service, &self.processor.room);
 
@@ -551,7 +575,7 @@ where
                     room_gate.clone(),
                     epoch,
                     Arc::clone(&capture_busy),
-                    Arc::clone(&latest_azimuth),
+                    beam_tx,
                 );
                 let mut capture_gate = room_gate.clone();
                 // The source may fill the ring before process_frames gets its first poll.
@@ -576,7 +600,7 @@ where
                         room_gate.clone(),
                         epoch,
                         Arc::clone(&capture_busy),
-                        Arc::clone(&latest_azimuth),
+                        beam_rx,
                         check_dead_isoch,
                         output_monitor,
                         &reboot_limiter,
@@ -736,14 +760,14 @@ async fn poll_dsp(
     mut gate: CaptureGate,
     epoch: u64,
     capture_busy: Arc<AtomicBool>,
-    latest_azimuth: Arc<AtomicU32>,
+    latest_azimuth: watch::Sender<Option<BeamReading>>,
 ) {
     let Some(probe) = probe else {
         return;
     };
     loop {
-        if ambient_demand.borrow_and_update().generation().is_none() {
-            store_azimuth(&latest_azimuth, None);
+        let Some(generation) = ambient_demand.borrow_and_update().generation() else {
+            latest_azimuth.send_replace(None);
             tokio::select! {
                 biased;
                 _ = gate.closed(epoch) => return,
@@ -754,17 +778,23 @@ async fn poll_dsp(
                 }
             }
             continue;
-        }
-        if !capture_busy.load(Ordering::Acquire) {
-            let azimuth = tokio::select! {
+        };
+        let reading = if capture_busy.load(Ordering::Acquire) {
+            None
+        } else {
+            let started = Instant::now();
+            let angle = tokio::select! {
                 biased;
                 _ = gate.closed(epoch) => return,
                 azimuth = probe.read_azimuth() => azimuth,
             };
-            if let Some(angle) = azimuth {
-                store_azimuth(&latest_azimuth, Some(angle));
-            }
-        }
+            angle.map(|radians| BeamReading {
+                started,
+                generation,
+                radians,
+            })
+        };
+        latest_azimuth.send_replace(reading);
         tokio::select! {
             biased;
             _ = gate.closed(epoch) => return,
@@ -1405,6 +1435,7 @@ struct NonWakeSegment {
     doa_sin_sum: f32,
     doa_cos_sum: f32,
     doa_samples: u32,
+    last_doa_frame: usize,
     continues_segment: bool,
 }
 
@@ -1428,6 +1459,7 @@ impl NonWakeSegment {
             doa_sin_sum: 0.0,
             doa_cos_sum: 0.0,
             doa_samples: 0,
+            last_doa_frame: 0,
             continues_segment,
         }
     }
@@ -1444,12 +1476,14 @@ impl NonWakeSegment {
         if speaking {
             self.voiced += 1;
             self.quiet = 0;
-            if let Some(angle) = auto_beam_rad
+            if self.recording.kind == UtteranceKind::Ambient
+                && let Some(angle) = auto_beam_rad
                 && angle.is_finite()
             {
                 self.doa_sin_sum += angle.sin();
                 self.doa_cos_sum += angle.cos();
                 self.doa_samples = self.doa_samples.saturating_add(1);
+                self.last_doa_frame = self.total_frames;
             }
         } else {
             self.quiet += 1;
@@ -1478,7 +1512,14 @@ impl NonWakeSegment {
         self.recording.speech_ratio =
             (self.voiced as f32 / self.total_frames.max(1) as f32).clamp(0.0, 1.0);
         self.recording.continues_segment = self.continues_segment;
-        if self.doa_samples > 0 {
+        // One poll always has a circular concentration of 1.0. It says
+        // nothing about stability. Do not extrapolate an early pair over
+        // missing telemetry either. Ignore trimmed endpoint silence.
+        let unobserved = self.total_frames - self.quiet - self.last_doa_frame;
+        if self.doa_samples >= 2
+            && frame_duration(unobserved * FRAME_SAMPLES)
+                <= DSP_PROBE_INTERVAL + frame_duration(FRAME_SAMPLES)
+        {
             self.recording.doa_azimuth_rad = self.doa_sin_sum.atan2(self.doa_cos_sum);
             self.recording.doa_stability = (self.doa_sin_sum.hypot(self.doa_cos_sum)
                 / self.doa_samples as f32)
@@ -1534,7 +1575,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     mut gate: CaptureGate,
     epoch: u64,
     capture_busy: Arc<AtomicBool>,
-    latest_azimuth: Arc<AtomicU32>,
+    mut latest_azimuth: watch::Receiver<Option<BeamReading>>,
     check_dead_isoch: bool,
     mut output_monitor: Option<crate::output_watchdog::OutputMonitor>,
     reboot_limiter: &RebootRateLimiter,
@@ -1701,6 +1742,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             }
         }
 
+        let beam = BeamReading::take(&mut latest_azimuth);
         // Await an in-flight model call on seal before retiring the capture owner.
         let models = Arc::clone(inference);
         let mut inference_job = tokio::task::spawn_blocking(move || {
@@ -2155,7 +2197,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             }
             segment
         });
-        let auto_beam = load_azimuth(&latest_azimuth);
+        let auto_beam = beam.and_then(|b| b.for_frame(ambient_clock.generation, frame_stamp, now));
         if !segment.observe(frame, voiced, auto_beam, origin) {
             non_wake = Some(segment);
             continue;
@@ -2340,6 +2382,76 @@ mod onset_tests {
             unix_ms: start.unix_ms + ms,
             source_bound_ms: start.source_bound_ms + ms,
         }
+    }
+
+    #[test]
+    fn beam_readings_are_single_use_and_expire_on_delay_loss_or_changed_demand() {
+        let start = AmbientStamp::now();
+        let beam = BeamReading {
+            started: later(start, 1).at,
+            generation: 5,
+            radians: 0.7,
+        };
+        let (tx, mut rx) = watch::channel(None);
+        let at = later(start, 80).at;
+        for _ in 0..2 {
+            tx.send_replace(Some(beam));
+            let Some(next) = BeamReading::take(&mut rx) else {
+                panic!("lost new poll")
+            };
+            assert_eq!(next.for_frame(Some(5), Some(start), at), Some(0.7));
+            assert!(BeamReading::take(&mut rx).is_none());
+        }
+        let invalid = BeamReading {
+            radians: f32::NAN,
+            ..beam
+        };
+        let live = BeamReading {
+            started: later(start, 700).at,
+            ..beam
+        };
+        for (probe, generation, bound, now) in [
+            (beam, None, Some(start), at),
+            (beam, Some(6), Some(start), at),
+            (beam, Some(5), None, at),
+            (beam, Some(5), Some(later(start, 2)), at),
+            (beam, Some(5), Some(start), later(start, 502).at),
+            (beam, Some(5), Some(start), start.at),
+            (live, Some(5), Some(start), later(start, 720).at),
+            (invalid, Some(5), Some(start), at),
+        ] {
+            assert!(probe.for_frame(generation, bound, now).is_none());
+        }
+        tx.send_replace(Some(beam));
+        tx.send_replace(None);
+        assert!(BeamReading::take(&mut rx).is_none());
+    }
+
+    #[test]
+    fn beam_stability_uses_fresh_voiced_polls_and_never_labels_followups() {
+        let record = |kind, length, include_first| {
+            let mut segment = NonWakeSegment::with_preroll(kind, Instant::now(), &[], false);
+            for i in 0..length + NON_WAKE_END_SILENCE_FRAMES {
+                let angle = match i {
+                    0 if include_first => Some(0.),
+                    6 => Some(std::f32::consts::FRAC_PI_2),
+                    _ if i >= length => Some(std::f32::consts::PI),
+                    _ => None,
+                };
+                segment.observe(&[0.03; FRAME_SAMPLES], i < length, angle, None);
+            }
+            let Some((recording, _)) = segment.finish() else {
+                panic!("lost complete clip")
+            };
+            recording
+        };
+        let current = record(UtteranceKind::Ambient, 12, true);
+        assert!(current.has_doa);
+        assert!((current.doa_azimuth_rad - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
+        assert!((current.doa_stability - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!(!record(UtteranceKind::Ambient, 12, false).has_doa);
+        assert!(!record(UtteranceKind::Ambient, 24, true).has_doa);
+        assert!(!record(UtteranceKind::FollowUp, 12, true).has_doa);
     }
 
     #[test]

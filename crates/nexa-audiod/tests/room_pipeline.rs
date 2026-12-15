@@ -1775,17 +1775,19 @@ async fn dead_isochronous_watchdog_reboots_and_enforces_hourly_rate_limit() {
     .unwrap();
 }
 
-struct FixedAzimuthProbe(f32);
+struct FixedAzimuthProbe(Arc<Notify>);
 
 #[tonic::async_trait]
 impl DspProbe for FixedAzimuthProbe {
     async fn read_azimuth(&self) -> Option<f32> {
-        Some(self.0)
+        self.0.notify_one();
+        Some(1.0)
     }
 }
 
 struct ContinuousDoaSource {
     frames: usize,
+    polled: Arc<Notify>,
 }
 
 impl CaptureSource for ContinuousDoaSource {
@@ -1800,6 +1802,12 @@ impl CaptureSource for ContinuousDoaSource {
     ) -> Result<(), AudioError> {
         let mut buf = [0.0_f32; FRAME_SAMPLES];
         loop {
+            // Accelerate the 24 seconds of audio, but still require genuine
+            // polls during the initial silence and twice per capped segment.
+            // The second segment includes six frames of overlap.
+            if matches!(self.frames, 0 | 12 | 146 | 164 | 290) {
+                self.polled.notified().await;
+            }
             let val = if self.frames < 5 {
                 0.001
             } else if self.frames < 310 {
@@ -1822,7 +1830,7 @@ impl CaptureSource for ContinuousDoaSource {
     }
 
     fn dsp_probe(&self) -> Option<Arc<dyn DspProbe>> {
-        Some(Arc::new(FixedAzimuthProbe(1.0)))
+        Some(Arc::new(FixedAzimuthProbe(self.polled.clone())))
     }
 }
 
@@ -1841,7 +1849,10 @@ async fn continuous_ambient_speech_chains_without_blind_spot_and_tracks_doa() {
         let worker = tokio::spawn(
             RoomPipeline::new(
                 &room("living"),
-                ContinuousDoaSource { frames: 0 },
+                ContinuousDoaSource {
+                    frames: 0,
+                    polled: Arc::new(Notify::new()),
+                },
                 Detector,
                 Detector,
                 0.4,
@@ -1992,19 +2003,20 @@ async fn one_hour_continuous_ambient_speech_streams_without_drops_or_unbounded_b
     .unwrap();
 }
 
-struct CountingDspProbe(Arc<AtomicUsize>);
+struct CountingDspProbe(Arc<AtomicUsize>, bool);
 
 #[tonic::async_trait]
 impl DspProbe for CountingDspProbe {
     async fn read_azimuth(&self) -> Option<f32> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Some(0.75)
+        let previous = self.0.fetch_add(1, Ordering::Relaxed);
+        (!self.1 || previous == 0).then_some(0.75)
     }
 }
 
 struct ProbedFrameSource {
     rx: mpsc::Receiver<Result<f32, AudioError>>,
     probe_calls: Arc<AtomicUsize>,
+    fail_after_first: bool,
 }
 
 impl CaptureSource for ProbedFrameSource {
@@ -2034,8 +2046,72 @@ impl CaptureSource for ProbedFrameSource {
     }
 
     fn dsp_probe(&self) -> Option<Arc<dyn DspProbe>> {
-        Some(Arc::new(CountingDspProbe(Arc::clone(&self.probe_calls))))
+        Some(Arc::new(CountingDspProbe(
+            Arc::clone(&self.probe_calls),
+            self.fail_after_first,
+        )))
     }
+}
+
+async fn single_probe_clip(wait_for_failed_probe: bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_, service) = services();
+        let mut ambient = service
+            .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
+                include_ambient: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let (stop, shutdown) = watch::channel(false);
+        let (sender, receiver) = mpsc::channel(32);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::spawn(
+            RoomPipeline::new(
+                &room("living"),
+                ProbedFrameSource {
+                    rx: receiver,
+                    probe_calls: Arc::clone(&calls),
+                    fail_after_first: true,
+                },
+                Detector,
+                Detector,
+                0.4,
+            )
+            .run(
+                service,
+                Arc::new(SharedShadow::new(SilentShadowStub)),
+                shutdown,
+            ),
+        );
+        while calls.load(Ordering::Relaxed) < 1 + usize::from(wait_for_failed_probe) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        frames(&sender, 12, 0.1).await;
+        frames(&sender, 8, 0.).await;
+        let segment = ambient.next().await.unwrap().unwrap();
+        assert_eq!(segment.kind(), UtteranceKind::Ambient);
+        assert!(
+            !segment.has_doa,
+            "one reading was assigned stability {}",
+            segment.doa_stability
+        );
+        assert_eq!(segment.doa_stability, 0.);
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn one_dsp_read_is_not_independent_evidence_on_every_voiced_frame() {
+    single_probe_clip(false).await;
+}
+
+#[tokio::test]
+async fn a_dsp_read_failure_never_leaves_a_stable_direction_behind() {
+    single_probe_clip(true).await;
 }
 
 #[tokio::test]
@@ -2051,6 +2127,7 @@ async fn dsp_probe_runs_only_with_ambient_demand_and_pauses_during_active_wake_c
                 ProbedFrameSource {
                     rx: receiver,
                     probe_calls: Arc::clone(&probe_calls),
+                    fail_after_first: false,
                 },
                 Detector,
                 Detector,
