@@ -896,12 +896,29 @@ fn a_scene_name_must_not_override_a_deferred_or_negative_instruction() {
         "Nexa, activá la escena matutina mañana",
         "Nexa, activá la escena matutina del living en cinco minutos",
         "Nexa, no actives la escena matutina",
+        "Nexa, no actives una escena",
+        "Nexa, activá una escena mañana",
     ] {
         let turn = router.route(phrase, clear_wake());
         assert!(
             !matches!(turn.route, Route::Domotics(_) | Route::SlowLlm),
             "{phrase}: {turn:?}"
         );
+    }
+    for phrase in [
+        "Nexa, activá una escena",
+        "Nexa, activá la escena",
+        "Nexa, poné una escena del living",
+        "Nexa, ¿podés activar una escena?",
+    ] {
+        let mut turn = router.route(phrase, clear_wake());
+        assert_eq!(
+            turn.route,
+            Route::HomeClarification(nexa_nlu::grammar::HomeClarification::SceneName),
+            "{phrase}"
+        );
+        assert!(!router.restrict_recovered_home(&mut turn));
+        assert!(router.inferred_home_command(phrase, "escritorio").is_none());
     }
     let turn = router.route("Nexa, activá la escena matutina del living", clear_wake());
     assert!(matches!(turn.route, Route::Domotics(command) if command.domain == Domain::Scene));

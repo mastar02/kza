@@ -88,6 +88,16 @@ pub struct HomeCommand {
 pub enum HomeClarification {
     RoomVerb,
     LightVerb,
+    SceneName,
+}
+
+impl HomeClarification {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::RoomVerb | Self::LightVerb => "weak_named_fragment",
+            Self::SceneName => "missing_scene_name",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +121,7 @@ pub enum GrammarBlock {
 impl GrammarBlock {
     pub fn code(self) -> &'static str {
         match self {
-            Self::Clarify(_) => "unclear_light_verb",
+            Self::Clarify(prompt) => prompt.code(),
             Self::InvalidBrightness => "invalid_brightness_percentage",
             Self::InvalidTemperature => "invalid_temperature",
             Self::Negation => "non_immediate:negation",

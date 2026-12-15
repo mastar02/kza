@@ -560,7 +560,7 @@ impl Brain {
                 || weak_named_fragment(&routed.route, &stt)
                 || (independent && addressed && super::reread::unclear_light(&routed, &stt)));
         let repeat = fragment && shadow_veto_ok && !ring_open;
-        if repeat || clarify {
+        if repeat {
             routed.decision.reason = Some(crate::events::WEAK_NAMED_FRAGMENT.into());
         }
         let private_turn = multi_rate
@@ -802,6 +802,7 @@ impl Brain {
             Route::HomeClarification(prompt) => match prompt {
                 nexa_nlu::grammar::HomeClarification::RoomVerb => crate::events::ROOM_VERB_PROMPT,
                 nexa_nlu::grammar::HomeClarification::LightVerb => crate::events::REPEAT_PROMPT,
+                nexa_nlu::grammar::HomeClarification::SceneName => crate::events::SCENE_NAME_PROMPT,
             }
             .into(),
             Route::RoomRequired if prepared.private_turn => crate::events::ASK_ROOM_PROMPT.into(),

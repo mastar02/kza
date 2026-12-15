@@ -1,5 +1,6 @@
 //! Bounded runtime events and in-memory history for admitted turns.
 
+use nexa_nlu::grammar::HomeClarification;
 use nexa_proto::v1::{LiveEventKind, LiveRuntimeEvent};
 use serde_json::{Value, json};
 use std::{
@@ -13,11 +14,14 @@ pub(crate) const ACOUSTIC_STATE_QUERY: &str = "acoustic_state_query";
 pub(crate) const VERIFIED_MULTI_RATE: &str = "verified_multi_rate_wake";
 pub(crate) const MULTI_RATE_QUERY: &str = "verified_multi_rate_query";
 pub(crate) const ASK_EXPLICIT_ROOM: &str = "ask_explicit_room";
-pub(crate) const WEAK_NAMED_FRAGMENT: &str = "weak_named_fragment";
+pub(crate) const WEAK_NAMED_FRAGMENT: &str = HomeClarification::LightVerb.code();
+pub(crate) const MISSING_SCENE_NAME: &str = HomeClarification::SceneName.code();
 pub(crate) const ASK_ROOM_PROMPT: &str = "Repetí mi nombre y el pedido con la habitación.";
 pub(crate) const REPEAT_PROMPT: &str = "No entendí bien. Repetí mi nombre y el pedido.";
 pub(crate) const ROOM_VERB_PROMPT: &str =
     "No hice cambios. Repetí mi nombre, decí «encendé» y nombrá la habitación.";
+pub(crate) const SCENE_NAME_PROMPT: &str =
+    "¿Qué escena querés activar? Repetí mi nombre y decime la escena y la habitación.";
 
 #[derive(Debug, Clone)]
 pub struct Events {
@@ -168,6 +172,7 @@ impl Events {
                         Some(
                             ACOUSTIC_STATE_QUERY
                                 | WEAK_NAMED_FRAGMENT
+                                | MISSING_SCENE_NAME
                                 | ASK_EXPLICIT_ROOM
                                 | MULTI_RATE_QUERY
                         )
@@ -338,7 +343,13 @@ mod tests {
         let original = events.conversations("", CAPACITY);
         for i in 0..256 {
             let id = format!("private-{i}");
-            let reason = [ACOUSTIC_STATE_QUERY, WEAK_NAMED_FRAGMENT, MULTI_RATE_QUERY][i % 3];
+            let reasons = [
+                ACOUSTIC_STATE_QUERY,
+                WEAK_NAMED_FRAGMENT,
+                MULTI_RATE_QUERY,
+                MISSING_SCENE_NAME,
+            ];
+            let reason = reasons[i % reasons.len()];
             events.publish(
                 LiveEventKind::Turn,
                 "living",

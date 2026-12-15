@@ -321,3 +321,56 @@ async fn a_denied_compound_target_cannot_leave_an_earlier_effect_or_followup() -
     );
     Ok(())
 }
+#[tokio::test]
+async fn an_unnamed_scene_gets_a_local_prompt_but_never_the_only_reviewed_scene() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let prompt = "¿Qué escena querés activar? Repetí mi nombre y decime la escena y la habitación.";
+    for (i, text) in [
+        "Nexa, activá una escena.",
+        "Nexa, activá la escena.",
+        "Nexa, poné una escena del living.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("which-scene-{i}");
+        h.capture_from("living", &id, text, Kind::Command, 0.87, "")
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{text} {turn}");
+        assert_eq!(turn["reason"], "missing_scene_name", "{text} {turn}");
+        assert!(turn["normalized"].is_null() && turn["transcript"].is_null());
+        assert_eq!(receive(&mut h.spoken).await?, prompt);
+        h.playback().await?;
+        let tts: Value =
+            serde_json::from_str(&event(&mut events, Event::Tts, &id).await?.payload_json)?;
+        assert_eq!(tts["text"], prompt);
+    }
+    h.capture_from(
+        "living",
+        "no-scene-window",
+        "activá la escena lectura",
+        Kind::FollowUp,
+        0.0,
+        "",
+    )
+    .await?;
+    wait_for_expired_followup(&mut h).await?;
+    assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+    assert!(posts(&ha).await?.is_empty());
+    h.utterance(
+        "named-scene",
+        "Nexa, activá la escena lectura",
+        Kind::Command,
+    )
+    .await?;
+    assert_eq!(receive(&mut h.spoken).await?, "Mandé la orden.");
+    h.playback().await?;
+    h.stop().await?;
+    assert_eq!(
+        posts(&ha).await?,
+        [json!(["/api/services/light/turn_on", {"entity_id": LIVING, "brightness_pct":70}])]
+    );
+    Ok(())
+}

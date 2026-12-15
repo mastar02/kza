@@ -59,6 +59,18 @@ pub(crate) fn parse_core(core: &str, source_room: Option<&str>) -> GrammarMatch 
     let (raw_head, rest) = core.split_once(' ').unwrap_or((core, ""));
     let head = raw_head.trim_end_matches(',');
     let verb = action(head);
+    if matches!(verb, Some(Verb::On | Verb::Set)) {
+        let scene = rest
+            .strip_prefix("una ")
+            .unwrap_or_else(|| trim_article(rest));
+        if scene == "escena"
+            || super::split_scene_qualifier(scene).is_some_and(|(name, room)| {
+                name == "escena" && super::canonical_room(room).is_some()
+            })
+        {
+            return GrammarMatch::Blocked(GrammarBlock::Clarify(HomeClarification::SceneName));
+        }
+    }
     let rest = trim_article(if verb.is_some() { rest } else { core });
     let (noun, tail) = rest.split_once(' ').unwrap_or((rest, ""));
     let clitic_on_off = matches!(
