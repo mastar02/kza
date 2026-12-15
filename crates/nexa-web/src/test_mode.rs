@@ -686,6 +686,10 @@ impl Brain for Fixtures {
         v.archive_sessions = v.saved_requests;
         v.rechecked = v.saved_requests;
         v.recheck_changed = v.saved_requests;
+        v.comparison_completed = v.saved_requests * 2;
+        v.comparison_failed = v.saved_requests;
+        v.comparison_changed = v.saved_requests;
+        v.possible_wake_misses = v.saved_requests;
         v.preferred_padding_ms = if enabled { 320 } else { 0 };
         v.revision = uuid::Uuid::new_v4().to_string();
         Ok(v.clone())
@@ -754,11 +758,24 @@ impl Brain for Fixtures {
                     (1, Some(1), "Primera frase de prueba"),
                 ] {
                     let command = voice.is_none();
+                    let guess = json!({"named":command,"intent":if command {"yellow"}else{"unknown"},
+                        "target":null,"percent":null});
+                    let (third_text, third) = match index {
+                        3 => (Some(text), guess.clone()),
+                        2 => (
+                            Some("Nexa, poné la luz del escritorio al 40 por ciento"),
+                            json!({"named":true,"intent":"brightness","target":"escritorio","percent":40}),
+                        ),
+                        _ => (None, Value::Null),
+                    };
                     rows.push(json!({"room_id":"test-room","index":index,"kind":if command {"command"}else{"conversation"},
                         "at_ms":now-(4-index)*1500,"duration_ms":1300,"session":voice.map(|_|1),"voice":voice,
                         "continues":false,"interrupted":false,"admitted":command.then_some(false),
                         "text":text,"alternative":command.then_some("Nexa, poné las luces amarillas"),
                         "check":if command {"done"}else{"pending"},"changed":command,
+                        "evaluation":{"status":if third_text.is_some() {"done"}else{"unavailable"},
+                            "text":third_text,"changed":index==2,"possible_miss":index==2,
+                            "first":guess,"second":command.then_some(&guess),"third":third},
                         "expires_at":now/1000+300,"older":false}));
                 }
             }

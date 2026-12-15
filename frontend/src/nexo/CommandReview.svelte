@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
   import { Mutation } from '../lib/mutation.svelte'
+  import { comparisonTotals } from '../lib/privateReview'
   import { Resource } from '../lib/resource.svelte'
   import { record, type Session } from '../lib/session'
 
@@ -17,6 +18,7 @@
   const active = $derived(known && info?.enabled === true)
   const unsaved = $derived(info?.persistence_failed === true)
   const privateMode = $derived(info?.private_mode === true)
+  const comparison = $derived(comparisonTotals(info))
   const hasRevision = $derived(known && !unsaved && typeof info?.revision === 'string' && info.revision.length > 0)
   const canEnable = $derived(hasRevision && !active && !privateMode)
   const canExpand = $derived(hasRevision && (!active || !privateMode) && owner.can(...broadPermissions))
@@ -103,16 +105,35 @@
         Se borran al pausar, al reiniciar o antes de {count(info?.max_hours)} horas. Si el servicio se cierra de forma inesperada, la revisión queda en pausa hasta que vuelvas a activarla. Con el límite de {count(info?.archive_limit_mib)} MiB se eliminan primero los más antiguos.</p>
       <p>En Voces → Analizar conversaciones elegí una sala y pulsá Leer transcripciones privadas.
         Los números de voz se reinician en cada charla. La revisión no ejecuta pedidos, no crea perfiles personales ni agrega resúmenes permanentes a la memoria ambiental.</p>
-      {#if active}
+      {#if active && !unsaved}
         <div class="metrics">
           <div><strong>{count(info?.saved_requests)}</strong><span>Intentos guardados</span></div>
           <div><strong>{count(info?.archive_sessions)}</strong><span>Charlas</span></div>
           <div><strong>{count(info?.saved_segments)}</strong><span>Tramos de charla</span></div>
           <div><strong>{count(info?.voice_uncertain)}</strong><span>Sin voz asignada</span></div>
-          <div><strong>{count(info?.rechecked)}</strong><span>Segundas lecturas</span></div>
-          <div><strong>{count(info?.recheck_changed)}</strong><span>Lecturas diferentes</span></div>
         </div>
-        <p class="muted">Lecturas sin resultado · {count(info?.recheck_failed)}. Tramos descartados · {count(info?.archive_skipped)}.
+        <div class="comparisons">
+          <div>
+            <h3>Segunda lectura · ajuste local</h3>
+            <dl>
+              <div><dt>Completadas</dt><dd>{count(info?.rechecked)}</dd></div>
+              <div><dt>Difieren de la original</dt><dd>{count(info?.recheck_changed)}</dd></div>
+              <div><dt>Sin resultado</dt><dd>{count(info?.recheck_failed)}</dd></div>
+            </dl>
+          </div>
+          <div>
+            <h3>Tercera lectura · Whisper large-v3 en CPU</h3>
+            <dl>
+              <div><dt>Completadas</dt><dd>{comparison?.completed ?? '–'}</dd></div>
+              <div><dt>Difieren de la original</dt><dd>{comparison?.changed ?? '–'}</dd></div>
+              <div><dt>Sin resultado</dt><dd>{comparison?.failed ?? '–'}</dd></div>
+            </dl>
+          </div>
+        </div>
+        <p><strong>Posibles activaciones perdidas · {comparison?.possible ?? '–'}</strong></p>
+        <p class="muted">Se cuenta un tramo de charla cuando la lectura original o la tercera empieza con «Nexa» y
+          no hay ningún intento de pedido simultáneo en la casa. Son indicios que requieren revisión.</p>
+        <p class="muted">Tramos descartados · {count(info?.archive_skipped)}.
           De esos, {count(info?.archive_unverified)} por inicio sin verificar y {count(info?.archive_boundary)} por posible audio anterior al permiso.
           Errores al leer textos o etiquetas · {count(info?.archive_unreadable)}.
           Eliminados por espacio · {count(info?.archive_evicted)}. Las diferencias entre lecturas no indican por sí solas cuál fue correcta.</p>
@@ -156,4 +177,7 @@
   .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr)); gap: .9rem; margin: 1rem 0 }
   .metrics strong { display: block; font-size: 1.15rem; font-variant-numeric: tabular-nums }
   .metrics span { font-size: .84rem; color: var(--muted) }
+  .comparisons { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; margin-block: 1rem }
+  .comparisons h3 { font-size: .94rem; line-height: 1.4 }
+  .comparisons dl { font-size: .9rem; font-variant-numeric: tabular-nums }
 </style>

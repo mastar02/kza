@@ -179,7 +179,7 @@ pub(super) async fn execute(
             brain
                 .get_command_review(ActorRequest { actor: actor() })
                 .await?,
-        ),
+        )?,
         SetCommandReview => {
             let enabled = boolean(&fields.body, "enabled")?;
             let conversation_consent_confirmed =
@@ -233,7 +233,7 @@ pub(super) async fn execute(
                         conversation_consent_confirmed,
                     })
                     .await?,
-            )
+            )?
         }
         Cloud => cloud(brain.get_cloud_consent(lease.actor()).await?, false),
         CloudWithdraw => cloud(
@@ -246,7 +246,7 @@ pub(super) async fn execute(
     Ok((status, Json(value)).into_response())
 }
 
-fn review(v: CommandReviewStatus) -> Value {
+fn review(v: CommandReviewStatus) -> Result<Value> {
     let mut result = json!({
         "enabled":v.enabled,"revision":v.revision,"retained":v.retained,"capacity":v.capacity,
         "max_hours":v.max_hours,"compared":v.compared,"matches_160":v.matches_160,
@@ -255,19 +255,54 @@ fn review(v: CommandReviewStatus) -> Value {
         "skipped_unverified":v.skipped_unverified,"skipped_boundary":v.skipped_boundary
     });
     if !v.private_mode {
-        return result;
+        return Ok(result);
+    }
+    if v.comparison_changed > v.comparison_completed {
+        return Err(BAD_UPSTREAM);
     }
     let private = json!({
         "private_mode":v.private_mode,"saved_requests":v.saved_requests,"saved_segments":v.saved_segments,
         "rechecked":v.rechecked,"archive_skipped":v.archive_skipped,"archive_evicted":v.archive_evicted,
         "recheck_failed":v.recheck_failed,"archive_seconds":v.archive_seconds,"archive_limit_mib":v.archive_limit_mib,
         "voice_uncertain":v.voice_uncertain,"archive_sessions":v.archive_sessions,"recheck_changed":v.recheck_changed,
-        "archive_unverified":v.archive_unverified,"archive_boundary":v.archive_boundary,"archive_unreadable":v.archive_unreadable
+        "archive_unverified":v.archive_unverified,"archive_boundary":v.archive_boundary,"archive_unreadable":v.archive_unreadable,
+        "comparison_completed":v.comparison_completed,"comparison_failed":v.comparison_failed,
+        "comparison_changed":v.comparison_changed,"possible_wake_misses":v.possible_wake_misses
     });
     if let (Some(target), Value::Object(extra)) = (result.as_object_mut(), private) {
         target.extend(extra);
     }
-    result
+    Ok(result)
+}
+
+#[test]
+fn comparison_counts_are_private_aggregate_only() {
+    let mut state = CommandReviewStatus {
+        enabled: true,
+        comparison_completed: 7,
+        comparison_changed: 4,
+        comparison_failed: 1,
+        saved_segments: 9,
+        possible_wake_misses: 2,
+        ..Default::default()
+    };
+    let public = review(state.clone()).ok().unwrap_or_default();
+    state.private_mode = true;
+    let private = review(state.clone()).ok().unwrap_or_default();
+    for (key, expected) in [
+        ("comparison_completed", 7),
+        ("comparison_changed", 4),
+        ("comparison_failed", 1),
+        ("possible_wake_misses", 2),
+    ] {
+        assert!(public.get(key).is_none());
+        assert_eq!(private[key], expected);
+    }
+    for key in ["evaluation", "rows", "text", "voice", "room_id"] {
+        assert!(private.get(key).is_none());
+    }
+    state.comparison_changed = 8;
+    assert!(review(state).is_err());
 }
 
 fn normalize_conversations(doc: &mut Value) {

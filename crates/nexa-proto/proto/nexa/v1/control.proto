@@ -219,6 +219,13 @@ message CommandReviewStatus {
   uint32 archive_boundary = 28;
   // An unreadable text or set of anonymous labels was retired.
   uint32 archive_unreadable = 29;
+  // Aggregate counts only. Changes compare the third reading with the first.
+  uint32 comparison_completed = 30;
+  uint32 comparison_failed = 31;
+  uint32 comparison_changed = 32;
+  // Ambient segments starting with Nexa without an overlapping command attempt.
+  // These are candidates for review, never confirmed false negatives.
+  uint32 possible_wake_misses = 33;
 }
 
 message SubscribeLiveEventsRequest {

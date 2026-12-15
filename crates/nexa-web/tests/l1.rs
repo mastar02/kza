@@ -847,6 +847,30 @@ async fn command_review_is_operator_only_and_never_projects_samples() {
     assert_eq!(paused["enabled"], false);
     assert_eq!(paused["retained"], 0);
     assert!(!write(valid).await.status().is_success());
+    let private = document(
+        write(
+            json!({"enabled":true,"expected_revision":paused["revision"],
+            "consent_confirmed":true,"conversation_consent_confirmed":true}),
+        )
+        .await,
+    )
+    .await;
+    let snapshot = document(call(&app, "GET", path, op, None, Body::empty()).await).await;
+    assert_eq!(private, snapshot);
+    assert_eq!(private["private_mode"], true);
+    let cleared = document(write(json!({"enabled":false})).await).await;
+    for (key, expected) in [
+        ("comparison_completed", 2),
+        ("comparison_changed", 1),
+        ("comparison_failed", 1),
+        ("possible_wake_misses", 1),
+    ] {
+        assert_eq!(private[key], expected);
+        assert_eq!(cleared[key], 0);
+    }
+    for key in ["text", "room_id", "rows", "evaluation", "voice", "target"] {
+        assert!(private.get(key).is_none());
+    }
     for row in [state, enabled, paused] {
         assert_eq!(row["skipped_unverified"].as_u64(), Some(0));
         assert_eq!(row["skipped_boundary"].as_u64(), Some(0));

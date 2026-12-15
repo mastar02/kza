@@ -4,9 +4,30 @@ const labels = {
   conversation: 'Charla', command: 'Pedido', follow_up: 'Seguimiento', recovered: 'Pedido recuperado',
 }
 
+const intents = {
+  unknown: 'Sin intención clara', blocked: 'Pedido bloqueado', clarify: 'Pedir aclaración',
+  time: 'Consultar hora', temperature: 'Consultar temperatura', light_state: 'Consultar luz',
+  climate_state: 'Consultar aire', light_on: 'Prender luz', light_off: 'Apagar luz',
+  room_on: 'Encender sala', room_off: 'Apagar sala', yellow: 'Poner la luz amarilla',
+  brightness: 'Ajustar brillo', light_setting: 'Ajustar luz', climate: 'Controlar aire',
+  scene: 'Activar escena', compound: 'Pedido compuesto',
+}
+const targets = {
+  escritorio: 'Escritorio', hall: 'Hall', living: 'Living', cocina: 'Cocina', other: 'Otra sala',
+}
+
+type Check = 'pending' | 'done' | 'unavailable'
+export type Guess = {
+  named: boolean; intent: keyof typeof intents; target: keyof typeof targets | null; percent: number | null
+}
+type Evaluation = {
+  status: Check; text: string | null; changed: boolean; possible_miss: boolean
+  first: Guess | null; second: Guess | null; third: Guess | null
+}
+
 export type PrivateRow = {
   index: number; at: number; kind: keyof typeof labels; session: number | null; voice: number | null
-  text: string | null; alternative: string | null; changed: boolean; check: 'pending' | 'done' | 'unavailable'
+  text: string | null; alternative: string | null; changed: boolean; check: Check; evaluation: Evaluation
   admitted: boolean | null; continues: boolean; interrupted: boolean; duration: number
 }
 
@@ -15,8 +36,58 @@ export type PrivatePage = {
 }
 
 const positive = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0
+const encoder = new TextEncoder()
 const content = (s: unknown): s is string | null =>
-  s === null || (typeof s === 'string' && s.trim().length > 0 && s.length <= 4096)
+  s === null || (typeof s === 'string' && s.trim().length > 0 && s.length <= 4096 && encoder.encode(s).length <= 4096)
+const exact = (value: Record<string, unknown>, keys: string[]) =>
+  Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k))
+
+function guess(value: unknown, text: string | null): Guess | null {
+  if (text === null && value === null) return null
+  const g = record(value)
+  if (text === null || !g || !exact(g, ['named', 'intent', 'target', 'percent']) ||
+      typeof g.named !== 'boolean' || typeof g.intent !== 'string' || !Object.hasOwn(intents, g.intent) ||
+      (g.target !== null && (typeof g.target !== 'string' || !Object.hasOwn(targets, g.target))) ||
+      (g.intent === 'brightness'
+        ? typeof g.percent !== 'number' || !Number.isInteger(g.percent) || g.percent < 0 || g.percent > 100
+        : g.percent !== null)) throw new Error('Invalid private interpretation')
+  return { named: g.named, intent: g.intent as Guess['intent'], target: g.target as Guess['target'],
+    percent: g.percent as number | null }
+}
+
+function evaluation(value: unknown, original: string | null, alternative: string | null, ambient: boolean): Evaluation {
+  const e = record(value)
+  if (!e || !exact(e, ['status', 'text', 'changed', 'possible_miss', 'first', 'second', 'third']) ||
+      !content(e.text) || (e.status !== 'done' && e.status !== 'pending' && e.status !== 'unavailable') ||
+      (e.status === 'done') !== (e.text !== null) || typeof e.changed !== 'boolean' ||
+      (e.changed && (!original || !e.text || original === e.text)) ||
+      typeof e.possible_miss !== 'boolean') throw new Error('Invalid private comparison')
+  const first = guess(e.first, original)
+  const second = guess(e.second, alternative)
+  const third = guess(e.third, e.text)
+  if (e.possible_miss && (!ambient || !(first?.named || third?.named))) {
+    throw new Error('Invalid wake indicator')
+  }
+  return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss, first, second, third }
+}
+
+export function describeGuess(g: Guess): string {
+  const action = g.percent === null ? intents[g.intent] : `Ajustar brillo al ${g.percent} %`
+  const place = g.target === null ? '' : ' · ' + targets[g.target]
+  return action + place + (g.named ? ' · «Nexa» al inicio' : ' · Sin «Nexa» al inicio')
+}
+
+const count = (n: unknown): n is number =>
+  typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 0xffff_ffff
+
+export function comparisonTotals(value: unknown) {
+  const info = record(value)
+  if (info?.private_mode !== true || info.enabled !== true || info.persistence_failed !== false) return null
+  const { comparison_completed: completed, comparison_changed: changed, comparison_failed: failed,
+    possible_wake_misses: possible } = info
+  if (!count(completed) || !count(changed) || !count(failed) || !count(possible) || changed > completed) return null
+  return { completed, changed, failed, possible }
+}
 
 export function privatePage(items: readonly unknown[], room: string, revision: string, before: number): PrivatePage {
   if (!room || !revision || items.length > 24 || !Number.isSafeInteger(before) || before < 0) throw new Error('Invalid page')
@@ -48,6 +119,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
       index: cursor, at: row.at_ms, duration: row.duration_ms, kind: row.kind as keyof typeof labels,
       session: row.session, voice: row.voice, text: row.text, alternative: row.alternative,
       check: row.check, changed: row.changed, admitted: row.admitted,
+      evaluation: evaluation(row.evaluation, row.text, row.alternative, row.kind === 'conversation'),
       continues: row.continues, interrupted: row.interrupted,
     }
   })

@@ -62,6 +62,72 @@ fn query(body: &Value) -> Result<(&str, &str, u64)> {
     Ok((request_id(string(body, "room_id")?)?, revision, before))
 }
 
+// All nullable fields in a comparison are required on the wire. Treating an
+// omitted key as null could hide a partial or incompatible result from brain.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Guess {
+    named: bool,
+    intent: String,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    target: Option<String>,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    percent: Option<u8>,
+}
+
+impl Guess {
+    fn valid(&self) -> bool {
+        matches!(
+            self.target.as_deref(),
+            None | Some("escritorio" | "hall" | "living" | "cocina" | "other")
+        ) && match self.intent.as_str() {
+            "brightness" => self.percent.is_some_and(|p| p <= 100),
+            "unknown" | "blocked" | "clarify" | "time" | "temperature" | "light_state"
+            | "climate_state" | "light_on" | "light_off" | "room_on" | "room_off" | "yellow"
+            | "light_setting" | "climate" | "scene" | "compound" => self.percent.is_none(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Evaluation {
+    status: String,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    text: Option<String>,
+    changed: bool,
+    possible_miss: bool,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    first: Option<Guess>,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    second: Option<Guess>,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    third: Option<Guess>,
+}
+
+impl Evaluation {
+    fn valid(&self, row: &Row) -> bool {
+        let named = [&self.first, &self.third]
+            .into_iter()
+            .any(|guess| guess.as_ref().is_some_and(|g| g.named));
+        matches!(self.status.as_str(), "pending" | "unavailable" | "done")
+            && (self.status == "done") == self.text.is_some()
+            && (!self.changed
+                || (row.text.is_some() && self.text.is_some() && self.text != row.text))
+            && (!self.possible_miss || (row.kind == "conversation" && named))
+            && [
+                (&self.first, &row.text),
+                (&self.second, &row.alternative),
+                (&self.third, &self.text),
+            ]
+            .into_iter()
+            .all(|(guess, text)| {
+                guess.is_some() == text.is_some() && guess.as_ref().is_none_or(Guess::valid)
+            })
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
@@ -79,6 +145,7 @@ struct Row {
     alternative: Option<String>,
     check: String,
     changed: bool,
+    evaluation: Evaluation,
     expires_at: u64,
     older: bool,
 }
@@ -113,11 +180,13 @@ pub(super) fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Valu
             || !matches!(row.check.as_str(), "pending" | "unavailable" | "done")
             || (row.check == "done") != row.alternative.is_some()
             || (row.changed && (row.text.is_none() || row.alternative.is_none()))
+            || !row.evaluation.valid(row)
             || (row.older && i + 1 != PAGE)
             || row
                 .text
                 .iter()
                 .chain(row.alternative.iter())
+                .chain(row.evaluation.text.iter())
                 .any(|s| s.len() > 4096 || s.chars().all(|c| c.is_whitespace() || c == '\u{feff}'))
         {
             return Err(BAD_UPSTREAM);
@@ -211,6 +280,101 @@ mod tests {
     }
 
     #[test]
+    fn comparison_requires_one_closed_guess_per_available_text() {
+        let first = json!({"named":false,"intent":"unknown","target":null,"percent":null});
+        let second = json!({"named":true,"intent":"light_on","target":"hall","percent":null});
+        let third = json!({"named":true,"intent":"brightness","target":"escritorio","percent":40});
+        let row = json!({"room_id":"fixture","index":2,"kind":"conversation","at_ms":50_000,
+            "duration_ms":1200,"session":1,"voice":null,"continues":false,"interrupted":false,"admitted":null,
+            "text":"Prueba","alternative":"Nexa, prendé la luz del hall","check":"done","changed":true,
+            "expires_at":100,"older":false,"evaluation":{"status":"done",
+                "text":"Nexa, poné la luz del escritorio al 40 por ciento","changed":true,
+                "possible_miss":true,"first":first,"second":second,"third":third}});
+        let project = |r: &Value| page(json!({"rows":[r]}), "fixture", 0, 80);
+        assert_eq!(project(&row).ok(), Some(json!({"rows":[row]})));
+        for target in [
+            None,
+            Some("hall"),
+            Some("living"),
+            Some("escritorio"),
+            Some("cocina"),
+            Some("other"),
+        ] {
+            for pct in [0, 40, 100] {
+                let mut valid = row.clone();
+                valid["evaluation"]["third"]["target"] = json!(target);
+                valid["evaluation"]["third"]["percent"] = json!(pct);
+                assert!(project(&valid).is_ok());
+            }
+        }
+        for (key, value) in [
+            ("first", Value::Null),
+            ("second", Value::Null),
+            ("third", Value::Null),
+            ("text", json!("  ")),
+            ("text", json!("á".repeat(2049))),
+            ("text", Value::Null),
+            ("text", json!("Prueba")),
+            ("status", json!("pending")),
+            ("status", json!("partial")),
+            ("recording", json!("forbidden")),
+            ("possible_miss", json!(1)),
+        ] {
+            let mut invalid = row.clone();
+            invalid["evaluation"][key] = value;
+            assert!(project(&invalid).is_err(), "{key}");
+        }
+        for (key, value) in [
+            ("named", json!(false)), // The second reading alone cannot establish a possible miss.
+            ("intent", json!("on")),
+            ("intent", json!("room_on")),
+            ("target", json!("light.fixture")),
+            ("percent", json!(-1)),
+            ("percent", json!(101)),
+            ("percent", json!(0.5)),
+            ("percent", Value::Null),
+            ("text", json!("forbidden")),
+            ("id", json!("fixture")),
+        ] {
+            let mut invalid = row.clone();
+            invalid["evaluation"]["third"][key] = value;
+            assert!(project(&invalid).is_err(), "{key}");
+        }
+        // Even null keys must be present. No hidden profile, audio or identifier fields.
+        for (pointer, key) in [
+            ("", "evaluation"),
+            ("/evaluation", "text"),
+            ("/evaluation", "first"),
+            ("/evaluation", "second"),
+            ("/evaluation", "third"),
+            ("/evaluation/first", "target"),
+            ("/evaluation/first", "percent"),
+        ] {
+            let mut invalid = row.clone();
+            assert!(
+                invalid
+                    .pointer_mut(pointer)
+                    .and_then(Value::as_object_mut)
+                    .and_then(|map| map.remove(key))
+                    .is_some()
+            );
+            assert!(project(&invalid).is_err(), "{key}");
+        }
+        let mut command = row;
+        command["kind"] = json!("command");
+        command["session"] = Value::Null;
+        assert!(project(&command).is_err());
+        command["evaluation"]["possible_miss"] = json!(false);
+        assert!(project(&command).is_ok());
+        command["text"] = Value::Null;
+        command["changed"] = json!(false);
+        command["evaluation"]["first"] = Value::Null;
+        assert!(project(&command).is_err());
+        command["evaluation"]["changed"] = json!(false);
+        assert!(project(&command).is_ok());
+    }
+
+    #[test]
     fn strict_single_room_review_has_no_identifier_vector_audio_or_expired_text() {
         let req = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
         assert!(query(&req).is_ok());
@@ -227,7 +391,10 @@ mod tests {
         assert!(query(&extra).is_err());
         let row = json!({"room_id":"fixture","index":2,"kind":"conversation","at_ms":50_000,
             "duration_ms":1200,"session":1,"voice":1,"continues":false,"interrupted":false,"admitted":null,
-            "text":"fixture","alternative":null,"check":"pending","changed":false,"expires_at":100,"older":false});
+            "text":"fixture","alternative":null,"check":"pending","changed":false,"expires_at":100,"older":false,
+            "evaluation":{"status":"pending","text":null,"changed":false,"possible_miss":false,
+                "first":{"named":false,"intent":"unknown","target":null,"percent":null},
+                "second":null,"third":null}});
         let doc = json!({"rows":[row]});
         assert!(page(doc.clone(), "fixture", 0, 80).is_ok());
         assert!(page(doc.clone(), "fixture", 0, 86_450).is_err());

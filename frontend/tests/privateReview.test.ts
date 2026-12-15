@@ -1,17 +1,28 @@
+import { mount, unmount } from 'svelte'
 import { describe, expect, it } from 'vitest'
-import { privatePage, voiceLabel } from '../src/lib/privateReview'
+import { comparisonTotals, describeGuess, privatePage, voiceLabel } from '../src/lib/privateReview'
+import PrivateTranscripts from '../src/shared/PrivateTranscripts.svelte'
 
+const first = { named: false, intent: 'unknown', target: null, percent: null }
+const second = { named: true, intent: 'light_on', target: 'hall', percent: null }
+const third = { named: true, intent: 'brightness', target: 'escritorio', percent: 40 }
+const evaluation = { status: 'pending', text: null, changed: false, possible_miss: false, first, second: null, third: null }
 const item = {
   room_id: 'test-office', index: 4, session: 2, kind: 'conversation', voice: 1, admitted: null,
   at_ms: 50000, duration_ms: 1900, expires_at: 4000, continues: false, interrupted: false,
-  text: 'Tramo de prueba', alternative: null, check: 'pending', changed: false, older: false,
+  text: 'Tramo de prueba', alternative: null, check: 'pending', changed: false, older: false, evaluation,
+}
+const compared = {
+  ...item, alternative: 'Nexa, prendé la luz del hall', check: 'done', changed: true,
+  evaluation: { status: 'done', text: 'Nexa, poné la luz del escritorio al 40 por ciento',
+    changed: true, possible_miss: true, first, second, third },
 }
 
 describe('single-room private transcript', () => {
   it('keeps the original and alternative separate and leaves unknown speakers unnamed', () => {
     const page = privatePage([
       { ...item, kind: 'command', session: null, voice: null, admitted: false, changed: true, check: 'done',
-        text: 'Una lectura', alternative: 'Otra lectura' },
+        text: 'Una lectura', alternative: 'Otra lectura', evaluation: { ...evaluation, second: first } },
       { ...item, index: 3, voice: null, at_ms: 48000 },
       { ...item, index: 2, at_ms: 47000 },
       { ...item, index: 1, session: 1, at_ms: 1000 },
@@ -43,5 +54,83 @@ describe('single-room private transcript', () => {
     expect(() => privatePage([item], 'test-office', 'rev', 4)).toThrow()
     const page = privatePage([{ ...item, profile_id: 'forbidden', raw_audio: 'forbidden' }], 'test-office', 'rev', 0)
     expect(JSON.stringify(page)).not.toContain('forbidden')
+  })
+})
+
+describe('private comparison', () => {
+  const read = (row: unknown) => privatePage([row], 'test-office', 'rev', 0)
+  const compare = (e: unknown) => read({ ...compared, evaluation: e })
+
+  it('accepts only the public vocabulary and shows all room targets and brightness bounds', () => {
+    for (const intent of [
+      'unknown', 'blocked', 'clarify', 'time', 'temperature', 'light_state', 'climate_state',
+      'light_on', 'light_off', 'room_on', 'room_off', 'yellow', 'light_setting', 'climate', 'scene', 'compound',
+    ]) {
+      const page = compare({ ...compared.evaluation, second: { ...second, intent } })
+      expect(page.rows[0]?.evaluation.second?.intent).toBe(intent)
+    }
+    for (const target of [null, 'escritorio', 'living', 'cocina', 'hall', 'other']) {
+      for (const percent of [0, 40, 100]) {
+        const page = compare({ ...compared.evaluation, third: { ...third, target, percent } })
+        const result = page.rows[0]?.evaluation.third
+        expect(result?.target).toBe(target)
+        expect(result && describeGuess(result)).toContain(percent + ' %')
+      }
+    }
+    const pending = { ...evaluation, first: { ...first, named: true }, possible_miss: true }
+    expect(read({ ...item, text: 'Nexa, una prueba', evaluation: pending }).rows[0]?.evaluation.possible_miss).toBe(true)
+    expect(read({ ...item, evaluation: { ...evaluation, status: 'unavailable' } }).rows[0]?.evaluation.text).toBeNull()
+  })
+
+  it('rejects mismatched reads, implicit nulls, unknown keys and invalid percentages', () => {
+    const done = compared.evaluation
+    for (const bad of [undefined, null, 'done', { ...done, audio: 'forbidden' }, ...Object.keys(done).map(key =>
+      Object.fromEntries(Object.entries(done).filter(([name]) => name !== key)))]) {
+      expect(() => compare(bad)).toThrow()
+    }
+    for (const patch of [
+      { first: null }, { second: null }, { third: null }, { status: 'wrong' }, { status: 'pending' }, { status: 'unavailable' },
+      { changed: 1 }, { text: item.text }, { text: null }, { text: ' ' }, { text: 'á'.repeat(2049) },
+      { possible_miss: 1 }, { third: { ...third, named: false } }, { first: { named: false, intent: 'unknown' } },
+    ]) expect(() => compare({ ...done, ...patch })).toThrow()
+    for (const patch of [
+      { named: 1 }, { intent: '__proto__' }, { intent: 'toggle' }, { target: 'light.fixture' }, { target: 'constructor' },
+      { intent: 'room_on' }, { percent: null }, { percent: -1 }, { percent: 101 }, { percent: 4.5 },
+      { percent: NaN }, { profile_id: 'forbidden' }, { text: 'forbidden' }, { target: undefined },
+    ]) expect(() => compare({ ...done, third: { ...third, ...patch } })).toThrow()
+    expect(() => read({ ...item, evaluation: { ...evaluation, second } })).toThrow()
+    const command = { ...compared, kind: 'command', session: null, voice: null, admitted: false }
+    expect(() => read(command)).toThrow()
+    const noOriginal = { ...command, text: null, changed: false, evaluation: { ...done, possible_miss: false, first: null } }
+    expect(() => read(noOriginal)).toThrow()
+    expect(read({ ...noOriginal, evaluation: { ...noOriginal.evaluation, changed: false } }).rows[0]?.text).toBeNull()
+  })
+
+  it('renders inert comparisons, distinguishes possible misses and clears the text on unmount', async () => {
+    const page = read({ ...compared, text: '<b>Prueba</b>' })
+    const target = document.createElement('div')
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
+    try {
+      for (const label of ['Posible activación perdida', '<b>Prueba</b>', 'Segunda lectura', compared.alternative,
+        'Tercera lectura', 'Whisper large-v3 en CPU', compared.evaluation.text, 'Prender luz · Hall',
+        'Ajustar brillo al 40 % · Escritorio', 'no verifica permisos', 'no ejecuta pedidos']) {
+        expect(target.textContent).toContain(label)
+      }
+      expect(target.querySelector('b, article button, article a, audio, video')).toBeNull()
+    } finally {
+      await unmount(view)
+    }
+    expect(target.textContent).toBe('')
+  })
+
+  it('shows only consistent aggregate counts in an active private window', () => {
+    const info = { private_mode: true, enabled: true, persistence_failed: false,
+      comparison_completed: 7, comparison_changed: 3, comparison_failed: 2, possible_wake_misses: 1 }
+    expect(comparisonTotals({ ...info, text: 'forbidden' })).toEqual({ completed: 7, changed: 3, failed: 2, possible: 1 })
+    for (const patch of [
+      { private_mode: false }, { enabled: false }, { persistence_failed: true }, { comparison_completed: 2 },
+      { comparison_failed: -1 }, { comparison_changed: 0.5 }, { possible_wake_misses: 2 ** 32 },
+      { comparison_completed: '8' }, { comparison_changed: undefined },
+    ]) expect(comparisonTotals({ ...info, ...patch })).toBeNull()
   })
 })
