@@ -751,11 +751,6 @@ impl Brain {
                 && direct_command
                 && trusted
                 && utterance.wake_score >= 0.50);
-        // A near-match such as "aprende" may ask the speaker to repeat a
-        // directly addressed request. Never accept it as a device operation,
-        // conversational turn, recovery or continuation.
-        let clarify = matches!(routed.route, Route::HomeClarification(_));
-        let clarify_denied = clarify && !(direct_command && addressed && trusted && !multi_rate);
         let fragment = !multi_rate
             && !recovered
             && admitted
@@ -764,6 +759,32 @@ impl Brain {
                 || weak_named_fragment(&routed.route, &stt)
                 || (independent && addressed && super::reread::unclear_light(&routed, &stt)));
         let repeat = fragment && shadow_veto_ok && !ring_open;
+        // Keep the existing weak-fragment decision. A bare noun that would
+        // otherwise go to chat can only ask for a complete new command.
+        let bare_light = !fragment
+            && utterance.kind() == UtteranceKind::Command
+            && admitted
+            && matches!(routed.route, Route::SlowLlm)
+            && name == Address::Nexa
+            && super::reread::bare_light(&routed.decision.normalized_text);
+        if bare_light {
+            let prompt = nexa_nlu::grammar::HomeClarification::LightVerb;
+            routed.route = Route::HomeClarification(prompt);
+            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+            routed.decision.reason = Some(prompt.code().into());
+        }
+        // A near-match such as "aprende" may ask the speaker to repeat a
+        // directly addressed request. Never accept it as a device operation,
+        // conversational turn, recovery or continuation.
+        let clarify = matches!(routed.route, Route::HomeClarification(_));
+        // Token agreement alone would erase a secondary question or quote.
+        let secondary = &utterance.parakeet_shadow_text;
+        let invalid_noun = bare_light
+            && (utterance.continues_segment
+                || (!secondary.is_empty()
+                    && !super::reread::bare_light(&normalize_utterance(secondary))));
+        let clarify_denied =
+            invalid_noun || (clarify && !(direct_command && addressed && trusted && !multi_rate));
         // The negation was rejected by the gate. A fresh independently
         // addressed capture may receive a literal notice only. Do not
         // weaken direct_command or count this as an admitted route.
