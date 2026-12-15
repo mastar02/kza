@@ -1,6 +1,8 @@
 //! Optional comparison for an already delivered direct turn. Only opaque
 //! spans and tiny, short-lived bindings are kept here. No audio subscriber
 //! can request the other channel over the public AudioService.
+#[cfg(test)]
+mod tests;
 mod transport;
 
 use std::collections::BTreeMap;

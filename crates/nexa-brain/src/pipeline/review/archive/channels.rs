@@ -112,7 +112,7 @@ impl Paired {
             return false;
         }
         let (mut energy, mut near, mut zero) = (0_u64, 0_u32, 0_u32);
-        for frame in pcm.chunks_exact(FRAME as usize * 2) {
+        for frame in pcm.as_chunks::<{ FRAME as usize * 2 }>().0 {
             let before = energy;
             for &bytes in frame.as_chunks::<2>().0 {
                 let magnitude = u64::from(i16::from_le_bytes(bytes).unsigned_abs());
