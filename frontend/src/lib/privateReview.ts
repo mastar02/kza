@@ -26,6 +26,16 @@ const targets = {
   escritorio: 'Escritorio', hall: 'Hall', living: 'Living', cocina: 'Cocina', other: 'Otra sala',
 }
 
+const primaryReadings = {
+  pending: 'Lectura inicial pendiente.',
+  ok: 'Lectura inicial disponible.',
+  empty: 'La lectura inicial terminó sin texto.',
+  failed: 'Falló la lectura inicial.',
+  timeout: 'Se agotó el tiempo de la lectura inicial.',
+  cancelled: 'Se canceló la lectura inicial.',
+  skipped: 'Se omitió la lectura inicial por falta de capacidad.',
+}
+
 type Check = 'pending' | 'done' | 'unavailable'
 type Origin = keyof typeof origins
 export type Guess = {
@@ -33,6 +43,7 @@ export type Guess = {
 }
 type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
 type Evaluation = {
+  primary_status?: keyof typeof primaryReadings
   origin?: Origin
   replay?: Replay
   status: Check; text: string | null; changed: boolean; possible_miss: boolean
@@ -87,10 +98,17 @@ function checkedOrigin(value: unknown, kind: PrivateRow['kind']): Origin {
   return value as Origin
 }
 
-function evaluation(value: unknown, original: string | null, alternative: string | null, kind: PrivateRow['kind'], duration: number): Evaluation {
+function evaluation(value: unknown, original: string | null, alternative: string | null, kind: PrivateRow['kind'],
+  duration: number, admitted: boolean | null): Evaluation {
   const e = record(value)
   const keys = ['status', 'text', 'changed', 'possible_miss', 'first', 'second', 'third']
   if (e && Object.hasOwn(e, 'origin')) keys.push('origin')
+  if (e && Object.hasOwn(e, 'primary_status')) {
+    if (!keys.includes('origin') || kind === 'conversation' || admitted !== false ||
+        typeof e.primary_status !== 'string' || !Object.hasOwn(primaryReadings, e.primary_status) ||
+        (e.primary_status === 'ok') !== (original !== null)) throw new Error('Invalid private rehearsal status')
+    keys.push('primary_status')
+  }
   if (e && Object.hasOwn(e, 'replay') && e.status !== 'pending') keys.push('replay')
   if (!e || !exact(e, keys) ||
       !content(e.text) || (e.status !== 'done' && e.status !== 'pending' && e.status !== 'unavailable') ||
@@ -105,7 +123,14 @@ function evaluation(value: unknown, original: string | null, alternative: string
   }
   const diagnostic = keys.includes('replay') ? { replay: replay(e.replay, duration) } : {}
   const source = keys.includes('origin') ? { origin: checkedOrigin(e.origin, kind) } : {}
-  return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss, first, second, third, ...diagnostic, ...source }
+  const primary = keys.includes('primary_status') ? { primary_status: e.primary_status as keyof typeof primaryReadings } : {}
+  return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss,
+    first, second, third, ...diagnostic, ...source, ...primary }
+}
+
+export function describePrimary(row: PrivateRow): string {
+  const status = row.evaluation.primary_status
+  return status ? primaryReadings[status] : 'Sin transcripción inicial.'
 }
 
 export function describeGuess(g: Guess): string {
@@ -221,7 +246,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
       index: cursor, at: row.at_ms, duration: row.duration_ms, kind,
       session: row.session, voice: row.voice, text: row.text, alternative: row.alternative,
       check: row.check, changed: row.changed, admitted: row.admitted,
-      evaluation: evaluation(row.evaluation, row.text, row.alternative, kind, row.duration_ms),
+      evaluation: evaluation(row.evaluation, row.text, row.alternative, kind, row.duration_ms, row.admitted),
       continues: row.continues, interrupted: row.interrupted,
     }
   })

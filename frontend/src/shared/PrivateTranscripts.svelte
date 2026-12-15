@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { describeGuess, describeOrigin, simulatedOutcome, voiceLabel, type PrivatePage, type PrivateRow } from '../lib/privateReview'
+  import { describeGuess, describeOrigin, describePrimary, simulatedOutcome, voiceLabel, type PrivatePage, type PrivateRow } from '../lib/privateReview'
 
   let { page, busy, load, close }: {
     page: PrivatePage; busy: boolean; load: (before: number) => void; close: () => void
@@ -80,7 +80,9 @@
         <time datetime={new Date(row.at).toISOString()}>{time.format(row.at)}</time>
         <span>{(row.duration / 1000).toLocaleString('es-UY', { maximumFractionDigits: 1 })} s</span>
         <span class="muted">{describeOrigin(row)}</span>
-        {#if row.kind !== 'conversation'}
+        {#if evaluation.primary_status}
+          <span class="pill">Ensayo · Sin ejecución</span>
+        {:else if row.kind !== 'conversation'}
           <span class="pill">{row.admitted === null ? 'Sin decisión' : row.admitted ? 'Admitido' : 'Descartado'}</span>
         {:else if row.interrupted}
           <span>Sin continuidad verificada</span>
@@ -108,7 +110,7 @@
         </details>
       {/if}
       <div class="comparison">
-        {@render reading(row, 'first', 'Lectura original', row.text, false, 'Sin transcripción inicial.')}
+        {@render reading(row, 'first', 'Lectura original', row.text, false, describePrimary(row))}
         {@render reading(row, 'second', 'Segunda lectura · ajuste local', row.alternative, row.changed,
           row.check === 'pending' ? 'Segunda lectura pendiente.' : 'Sin segunda lectura fiable.')}
         {@render reading(row, 'third', 'Tercera lectura · Whisper large-v3 en CPU', evaluation.text, evaluation.changed,
