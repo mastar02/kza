@@ -88,7 +88,7 @@ fn parse(input: &str) -> Result<Vec<Clip>> {
             || !row
                 .id
                 .split_once('-')
-                .is_some_and(|(s, _)| matches!(s, "tune" | "guard" | "holdout"))
+                .is_some_and(|(s, _)| matches!(s, "tune" | "guard" | "holdout" | "blind"))
             || row.id.len() > 96
             || !row
                 .id

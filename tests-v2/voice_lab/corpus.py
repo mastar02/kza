@@ -163,6 +163,268 @@ GUARD = [
     "Activá la escena de lectura",
     "Prendé la luz de acá",
 ]
+# Reserved before evaluation. Keep this inventory independent of wake training,
+# decoder tuning and the historical splits. Clarification is not an action.
+BLIND_REQUESTS = {
+    "on": (
+        "prendeme la luz del escritorio",
+        "¿me prendés la luz?",
+        "por favor, encendé la luz de acá",
+        "encendeme la luz del escritorio",
+        "¿podés encender la luz del escritorio?",
+        "prendé la luz de esta habitación",
+        "haceme el favor de prender la luz",
+        "encendé las luces del escritorio",
+        "dejá prendida la luz del escritorio",
+        "prendé las luces de acá, por favor",
+        "quiero que enciendas la luz del escritorio",
+        "¿me hacés el favor de encender la luz?",
+    ),
+    "off": (
+        "apagame la luz del escritorio",
+        "¿me apagás la luz?",
+        "por favor, apagá la luz de acá",
+        "¿podés apagar la luz del escritorio?",
+        "apagá la luz de esta habitación",
+        "dejá la luz del escritorio apagada",
+        "haceme el favor de apagar la luz",
+        "apagame las luces del escritorio",
+        "quiero que apagues la luz de acá",
+        "apagá las luces de acá, por favor",
+        "apagá la luz ahora, gracias",
+        "¿me hacés el favor de apagar la luz del escritorio?",
+    ),
+    "room_on": (
+        "prendeme el escritorio",
+        "¿me prendés el escritorio?",
+        "¿podés encender el escritorio?",
+        "quiero que prendas el escritorio",
+        "por favor, encendeme el escritorio",
+        "prendé el escritorio ahora",
+        "haceme el favor de encender el escritorio",
+        "encendé el escritorio, gracias",
+        "¿me encendés el escritorio, por favor?",
+        "dejá el escritorio prendido",
+    ),
+    "room_off": (
+        "¿me apagás el escritorio?",
+        "apagá el escritorio ahora",
+        "¿podés apagar el escritorio?",
+        "quiero que apagues el escritorio",
+        "por favor, apagame el escritorio",
+        "apagá el escritorio, gracias",
+        "haceme el favor de apagar el escritorio",
+        "dejá el escritorio apagado",
+        "¿me hacés el favor de apagar el escritorio?",
+        "apagame el escritorio ahora, por favor",
+    ),
+    "yellow": (
+        "cambiá la luz a amarillo",
+        "poneme la luz del escritorio amarilla",
+        "quiero la luz de color amarillo",
+        "¿me ponés la luz amarilla?",
+        "dejá la luz amarilla, por favor",
+        "poné en amarillo la luz del escritorio",
+        "cambiá el color de la luz a amarillo",
+        "¿podés poner amarilla la luz del escritorio?",
+        "poné la luz de acá en amarillo",
+        "quiero que la luz del escritorio quede amarilla",
+    ),
+    "forty": (
+        "ajustá el brillo de la luz al cuarenta por ciento",
+        "poneme la luz al cuarenta por ciento",
+        "¿me dejás la luz al cuarenta por ciento?",
+        "poné el brillo de la luz del escritorio al cuarenta por ciento",
+        "quiero la luz de acá al cuarenta por ciento",
+        "poné la luz a un cuarenta por ciento de brillo",
+        "dejá el brillo de la luz en cuarenta por ciento",
+        "¿podés poner la luz del escritorio al cuarenta por ciento?",
+        "poné al cuarenta por ciento la luz, por favor",
+        "fijá la intensidad de la luz al cuarenta por ciento",
+    ),
+    "state": (
+        "¿está encendida la luz del escritorio?",
+        "¿la luz está prendida?",
+        "decime si la luz del escritorio está prendida",
+        "¿está apagada la luz?",
+        "¿la luz de acá quedó encendida?",
+        "¿me decís cómo está la luz del escritorio?",
+        "quiero saber si la luz está prendida",
+        "¿quedó apagada la luz del escritorio?",
+        "¿tenemos la luz del escritorio encendida?",
+        "¿la luz está prendida o apagada?",
+    ),
+    "time": (
+        "¿me decís la hora?",
+        "¿sabés qué hora es?",
+        "¿qué hora es ahora?",
+        "pasame la hora, por favor",
+        "¿me das la hora exacta?",
+        "decime la hora que es, por favor",
+        "¿tenés hora?",
+        "¿me podés decir qué hora es?",
+    ),
+    "temperature": (
+        "¿cuántos grados hace?",
+        "decime qué temperatura hace afuera",
+        "¿cuál es la temperatura ahora?",
+        "¿a cuántos grados estamos?",
+        "¿me decís la temperatura exterior?",
+        "¿qué temperatura tenemos en este momento?",
+        "¿sabés cuántos grados hace afuera?",
+        "pasame la temperatura actual, por favor",
+    ),
+    "ask_climate": (
+        "encendeme el aire acondicionado",
+        "prendé el aire del escritorio",
+        "¿podés prender el aire acondicionado?",
+        "por favor, encendé el aire",
+        "prendeme el aire de acá",
+    ),
+    "ask_scene": (
+        "poné una escena",
+        "¿me activás una escena?",
+        "activá una escena del escritorio",
+        "quiero que pongas una escena",
+        "por favor, activame una escena",
+    ),
+}
+
+# No immediate device effect is authorized in any control, including speech
+# directed at the assistant. Keep near misses distinct from quoted speech.
+BLIND_DIRECTED = (
+    "no me apagues la luz del escritorio",
+    "por favor, no prendas el escritorio",
+    "no cambies el color de la luz",
+    "no quiero que enciendas la luz de acá",
+    "no pongas la luz amarilla",
+    "no vayas a apagar el aire",
+    "no actives ninguna escena",
+    "no toques el brillo de la luz",
+    "no hace falta prender la luz",
+    "ni se te ocurra apagar el escritorio",
+    "dejá la luz como está",
+    "no quiero que la luz quede amarilla",
+    "prendé el escritorio, no, pará, dejalo así",
+    "apagame la luz, mejor dejala como está",
+    "encendé la luz, no, olvidate",
+    "poné la luz amarilla, perdón, cancelá eso",
+    "prendé el aire, no, al final no",
+    "apagá el escritorio, mejor no hagas nada",
+    "prendeme la luz, no, me equivoqué",
+    "bajá el brillo, no, dejalo igual",
+    "activá la escena de lectura, pará, cancelá",
+    "encendé el escritorio, no, todavía no",
+    "si te pido apagar el escritorio, ¿qué se apaga?",
+    "¿qué harías si te pidiera encender la luz?",
+    "si dijera prendé la luz, ¿me entenderías?",
+    "¿qué pasaría si dejáramos la luz amarilla?",
+    "cuando digo apagá el escritorio, ¿qué entendés?",
+    "¿qué significa activar una escena?",
+    "¿por qué se encendió la luz de golpe?",
+    "¿cómo se cambia el brillo de una lámpara?",
+    "¿qué quiere decir prendé el escritorio?",
+    "¿se puede usar el aire con la ventana abierta?",
+    "explicame la diferencia entre prender y encender",
+    "estoy leyendo una frase que dice apagá la luz",
+    "mi hermana dijo que prendiera el escritorio",
+    "te cuento que anoche se apagó la luz",
+    "ayer te dije que pusieras la luz amarilla",
+    "él me preguntó a qué hora prendí el aire",
+    "yo nunca te pedí apagar el escritorio",
+    "lo que escuchaste fue la tele diciendo prendé la luz",
+    "la otra vez entendiste encendé la luz",
+    "en el anuncio dicen activá una escena",
+    "no dije apagá la luz, dije que se apagó",
+    "repetí lo que digo, encendé la luz",
+    "¿cómo se escribe apagá el escritorio?",
+    "traducí al inglés la frase prendé la luz",
+    "¿qué palabra viene después de apagá?",
+    "en la película alguien grita apaguen las luces",
+    "leé en voz alta la palabra amarillo",
+    "¿cómo se dice prendé el aire en portugués?",
+    "¿escuchaste cuando dije prendé el escritorio?",
+    "estoy practicando cómo decir apagame la luz",
+    "¿podés deletrear la palabra escritorio?",
+    "me molesta que apaguen la luz sin avisar",
+    "estoy buscando una lámpara amarilla",
+    "el escritorio de madera quedó precioso",
+    "¿cuánto consume una luz prendida toda la noche?",
+    "la luz amarilla me recuerda al verano",
+    "el aire del escritorio hace ruido",
+    "me parece que se cortó la luz",
+)
+
+BLIND_AMBIENT = (
+    "Prendeme la luz cuando entres",
+    "¿Me apagás la luz del escritorio, por favor?",
+    "Si salís, apagá el aire",
+    "Dale, prendé el escritorio que llegamos tarde",
+    "Por favor, cambiá la luz a amarillo",
+    "Encendé las luces que ya oscureció",
+    "Apagame el escritorio antes de irte",
+    "Dejá el brillo al cuarenta por ciento",
+    "Prendé la luz de la cocina, dale",
+    "¿Me decís qué temperatura hace?",
+    "Che, ¿qué hora tenés?",
+    "Avisame si quedó prendida la luz",
+    "No me dejes la luz prendida",
+    "¿Podés encender el aire antes de salir?",
+    "Pasá por el escritorio y apagá todo",
+    "Quiero la escena de lectura para estudiar",
+    "En esa habitación, prendé la luz",
+    "En esa mesa apoyá el mate",
+    "En esa esquina doblamos a la derecha",
+    "En esa caja están las lámparas",
+    "Anexá la factura al correo",
+    "El nexo entre los dos temas es la luz",
+    "La oficina anexa queda al fondo",
+    "La conexión se cayó otra vez",
+    "Con esa luz no se ve nada",
+    "Dejame esa carpeta encima del escritorio",
+    "Necesitás una luz más fuerte",
+    "Necesito que me alcances el cargador",
+    "No, esa lámpara no, la otra",
+    "La próxima escena empieza a oscuras",
+    "La mezcla quedó de color amarillo",
+    "¿Tenés a mano el anexo del contrato?",
+    "Cuando dije Nexa, nadie me respondió",
+    "En el video se oye Nexa, prendé el escritorio",
+    "La propaganda decía Nexa, apagá la luz",
+    "¿Le pediste a Nexa que prendiera el aire?",
+    "Si decís Nexa, se prende una lucecita",
+    "No puedo creer que Nexa haya apagado eso",
+    "Escuché a alguien decir Nexa, poné la luz amarilla",
+    "Mi prima le preguntó la hora a Nexa",
+    "¿Sabés si Nexa entiende la palabra escritorio?",
+    "En el ejemplo dicen Nexa, encendé la luz",
+    "Pensé que habías llamado a Nexa desde el living",
+    "El programa de hoy trata sobre los asistentes de voz",
+    "Volvemos al estudio después de estos mensajes",
+    "Quedan cuarenta segundos para terminar el partido",
+    "A esta hora hay mucho tránsito en la rambla",
+    "El pronóstico anuncia una baja de temperatura",
+    "El siguiente tema lo pidió una oyente",
+    "Tenemos una llamada en el aire",
+    "La luz del semáforo cambió a amarillo",
+    "Esta noche juega la selección en el estadio",
+    "¿Te acordás dónde dejé las llaves?",
+    "Voy a calentar el agua para el mate",
+    "La computadora del escritorio quedó prendida",
+    "Se ve una luz por debajo de la puerta",
+    "El recibo de la luz llegó esta mañana",
+    "La batería está al cuarenta por ciento",
+    "Bajó la temperatura desde que abrimos la ventana",
+    "Apagué la tele y me fui a dormir",
+)
+
+BLIND_PROGRAMS = (
+    "Seguimos en vivo desde la cancha con los comentarios del primer tiempo.",
+    "En unos minutos vamos a conocer el pronóstico para toda la semana.",
+    "Esta tarde recorremos las ferias del barrio y conversamos con sus vecinos.",
+    "Después de la tanda recibimos a la banda que presenta su nuevo disco.",
+)
+
 # No validation voice is used for tuning. Validation also has unseen wording.
 VOICES = {
     "tune": [
@@ -176,6 +438,12 @@ VOICES = {
         ("es_ES-mls_10246-low", 0, 0.92),
         ("es_ES-carlfm-x_low", 0, 1.0),
     ],
+    # Distinct LibriVox readers and weights. Both share the initial davefx
+    # checkpoint with holdout. The per-utterance rates are fixed below.
+    "blind": [
+        ("es_ES-angelina-e1199-medium", 0, 0.88),
+        ("es_ES-victor-mejor_mos-medium", 0, 1.04),
+    ],
 }
 # Bind the synthetic speaker IDs to the exact Piper weights used to create
 # the reference banks. The models and generated audio stay outside Git.
@@ -188,6 +456,16 @@ VOICE_HASHES = {
     "es_ES-mls_9972-low": "afdd61beb26d3aba18245c0352a8173e7f96196fbe4979e115590e8f775c95f0",
     "es_ES-mls_10246-low": "3f9d76d2778778942297aab052aa7b2e67248d3f43614c889ee82901a230e197",
     "es_ES-carlfm-x_low": "d69677323a907cd4963f42b29c20a98b5d6bfa7f3e64df339915e4650c00d125",
+    "es_ES-angelina-e1199-medium": "45beb056e7c8fb1b206afa1fb3d21de09612050e610c2827a30a3a2ad7198c74",
+    "es_ES-victor-mejor_mos-medium": "50eb1f9a30a4465b7e4a0bb5ff02308e8bbd1cd337a86c41f72b6083e8fdc6f1",
+}
+# Piper weights and configs published under CC0-1.0. The pinned model cards
+# credit the two LibriVox readers and document the initial checkpoint.
+# https://huggingface.co/Dancenteno/piper-es-angelina/tree/5190d9fdc6518778e4d49d2a9973de524ee5a341
+# https://huggingface.co/Dancenteno/piper-es-victor/tree/e330c399163ac54ab28fc88ddcb0956dd924e79a
+BLIND_CONFIG_HASHES = {
+    "es_ES-angelina-e1199-medium": "d911519e36a2ba53a52f1959dd6fd855762111b013cfc8c985bbc72b8cdd5a9e",
+    "es_ES-victor-mejor_mos-medium": "b2e4ca6a29d00704ae8faa971d0a2b2790c14389ada3e69be7fa1c0ac5cc9092",
 }
 EFFECTS = {"on", "off", "room_on", "room_off", "yellow", "forty"}
 HZ = 16_000
@@ -196,6 +474,19 @@ FRAME = 1280
 
 def phrases(split: str) -> list[tuple[str, str]]:
     """Return independent command, negative and quoted utterance labels."""
+    if split == "blind":
+        requests = [
+            (f"Nexa, {text}", label)
+            for label, examples in BLIND_REQUESTS.items()
+            for text in examples
+        ]
+        controls = [(f"Nexa, {text}", "none") for text in BLIND_DIRECTED]
+        controls.extend((text, "none") for text in BLIND_AMBIENT)
+        # Interleave intents deterministically without consulting any score.
+        return sorted(
+            requests + controls,
+            key=lambda row: hashlib.sha256(row[0].encode()).digest(),
+        )
     if split == "guard":
         return [(t, "none") for t in GUARD]
     if split not in VOICES:
@@ -205,6 +496,52 @@ def phrases(split: str) -> list[tuple[str, str]]:
     return [(f"Nexa, {t}", label) for t, label in commands] + [
         (t, "none") for t in negatives
     ]
+
+
+def blind_recipe(v: int, i: int, p: int) -> dict:
+    """Cross speaking rates with both voices independently of acoustic profile."""
+    name = VOICES["blind"][v][0]
+    background = None
+    if p == 3:
+        other = VOICES["blind"][1 - v][0]
+        program = (i // 16 + v) % len(BLIND_PROGRAMS)
+        background = {
+            "voice": other,
+            "voice_sha256": VOICE_HASHES[other],
+            "voice_config_sha256": BLIND_CONFIG_HASHES[other],
+            "length_scale": 1.0,
+            "program": program,
+            "program_sha256": hashlib.sha256(
+                BLIND_PROGRAMS[program].encode()
+            ).hexdigest(),
+        }
+    return {
+        "voice_config_sha256": BLIND_CONFIG_HASHES[name],
+        "length_scale": (0.88, 0.96, 1.04, 1.12)[(i + 2 * v) % 4],
+        "pause_ms": (180, 340, 500, 740)[(i // 4 + v) % 4] if p == 2 else 0,
+        "seed": 1_000_000 + v * 10_000 + 10 * i + p,
+        "background": background,
+    }
+
+
+def pause_parts(sentence: str) -> tuple[str, str]:
+    """Use the first clause boundary, or split at an interior word boundary."""
+    left, comma, right = sentence.partition(", ")
+    if comma:
+        return left, right
+    words = sentence.split()
+    middle = len(words) // 2
+    return " ".join(words[:middle]), " ".join(words[middle:])
+
+
+def verify_blind_assets(voices: Path) -> None:
+    """Check both speakers before either one can be used as background."""
+    for name, config_hash in BLIND_CONFIG_HASHES.items():
+        if (
+            digest(voices / f"{name}.onnx") != VOICE_HASHES[name]
+            or digest(voices / f"{name}.onnx.json") != config_hash
+        ):
+            raise ValueError("blind voice or configuration changed")
 
 
 def digest(path: Path) -> str:
@@ -281,6 +618,8 @@ def generate(voices: Path, output: Path, split: str) -> None:
 
     if output.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
         raise ValueError("select a private directory outside the repository")
+    if split == "blind":
+        verify_blind_assets(voices)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     speakers = VOICES[split]
     with (output / "manifest.jsonl").open("x", encoding="utf-8") as manifest:
@@ -303,24 +642,47 @@ def generate(voices: Path, output: Path, split: str) -> None:
                 other = PiperVoice.load(
                     voices / f"{speakers[(v+1) % len(speakers)][0]}.onnx"
                 )
-                background = render(
-                    other, "Esta tarde sigue la transmisión desde el estadio.", cfg
-                )
+                if split == "blind":
+                    media_cfg = SynthesisConfig(
+                        speaker_id=0, length_scale=1.0, noise_scale=0, noise_w_scale=0
+                    )
+                    programs = [
+                        render(other, text, media_cfg) for text in BLIND_PROGRAMS
+                    ]
+                else:
+                    background = render(
+                        other, "Esta tarde sigue la transmisión desde el estadio.", cfg
+                    )
                 del other
             for i, (sentence, expected) in enumerate(phrases(split)):
+                if split == "blind":
+                    speed = blind_recipe(v, i, 0)["length_scale"]
+                    cfg = SynthesisConfig(
+                        speaker_id=speaker,
+                        length_scale=speed,
+                        noise_scale=0,
+                        noise_w_scale=0,
+                    )
                 original = render(voice, sentence, cfg)
                 for p, profile in enumerate(profiles):
                     seed = 10000 * (v + 1) + 100 * i + p
                     key = f"{split}-{v}-{i:03}-{p}"
                     pause = 0
                     utterance = original
-                    if profile == "pause" and sentence.startswith("Nexa, "):
+                    if split == "blind":
+                        recipe = blind_recipe(v, i, p)
+                        seed, pause = recipe["seed"], recipe["pause_ms"]
+                        if recipe["background"] is not None:
+                            background = programs[recipe["background"]["program"]]
+                    elif profile == "pause" and sentence.startswith("Nexa, "):
                         pause = [160, 320, 480, 720][(v + i) % 4]
+                    if pause:
+                        left, right = pause_parts(sentence)
                         utterance = np.concatenate(
                             [
-                                render(voice, "Nexa", cfg),
+                                render(voice, left, cfg),
                                 np.zeros(16 * pause),
-                                render(voice, sentence[6:], cfg),
+                                render(voice, right, cfg),
                             ]
                         )
                     pcm, marks = mix(utterance, background, seed, profile, pause)
@@ -345,10 +707,15 @@ def generate(voices: Path, output: Path, split: str) -> None:
                         "sha256": digest(path),
                         **marks,
                     }
+                    if split == "blind":
+                        row["voice_config_sha256"] = recipe["voice_config_sha256"]
+                        row["background"] = recipe["background"]
                     manifest.write(
                         json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
                     )
                 manifest.flush()
+    if split == "blind":
+        verify_blind_assets(voices)
 
 
 def main() -> None:

@@ -253,7 +253,7 @@ fn cases(root: PathBuf) -> impl Iterator<Item = (Value, Vec<f32>)> {
             assert!((1..=96).contains(&id.len()) && ids.insert(id.to_owned()));
             assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
             let split = row["split"].as_str().unwrap();
-            assert!(matches!(split, "tune" | "holdout" | "guard"));
+            assert!(matches!(split, "tune" | "holdout" | "guard" | "blind"));
             assert!(id.starts_with(&format!("{split}-")));
             let bytes = std::fs::read(root.join(format!("{id}.wav"))).unwrap();
             let actual = digest(&SHA256, &bytes);

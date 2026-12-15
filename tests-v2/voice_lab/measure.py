@@ -273,7 +273,7 @@ def check_case(key: str, case: dict) -> None:
     if (
         case["schema"] != "nexa-synthetic-v1"
         or not key.startswith(case["split"] + "-")
-        or case["split"] not in ("tune", "holdout", "guard")
+        or case["split"] not in ("tune", "holdout", "guard", "blind")
         or case["room"] != "escritorio"
         or type(case["request"]) is not bool
         or type(case["action"]) is not bool

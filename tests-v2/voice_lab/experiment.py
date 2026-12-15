@@ -211,6 +211,13 @@ def validate_bank(bank):
         measure.check_case(key, row)
         _, v, i, p = key.split("-")
         name, speaker, speed = corpus.VOICES[split][int(v)]
+        if split == "blind":
+            recipe = corpus.blind_recipe(int(v), int(i), int(p))
+            speed = recipe["length_scale"]
+            require(
+                all(k in row and row[k] == value for k, value in recipe.items()),
+                "blind_recipe_changed",
+            )
         require(
             key == f"{split}-{int(v)}-{int(i):03}-{int(p)}"
             and row["split"] == split

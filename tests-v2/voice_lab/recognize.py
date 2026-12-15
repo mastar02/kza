@@ -23,7 +23,9 @@ from corpus import HZ, digest
 
 HINTS = "Nexa, luz, luces, amarilla, amarillo, cálida, prendé, apagá, poné, escritorio, living, cocina, hall"
 ENGINES = ["turbo", "large", "nemotron", "qwen3", "whisper.cpp", "vosk", "vosk-grammar"]
-ID = re.compile(r"(tune|holdout|guard)-[0-9]+-[0-9]{3}-[0-9]+")
+ID = re.compile(
+    r"(?:tune|holdout|guard)-[0-9]+-[0-9]{3}-[0-9]+|blind-[01]-[0-9]{3}-[0-3]"
+)
 
 
 def indexed(path: Path) -> dict[str, dict]:
