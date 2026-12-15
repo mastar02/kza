@@ -180,7 +180,7 @@ fn local_rechecks_have_no_authority_and_never_lose_the_first_rendering() {
     a.interrupted(id);
     let (again, _) = a.next("es").unwrap();
     assert_eq!(id, again);
-    a.finish(id, Some(&response("segunda lectura")));
+    a.finish(id, Ok(&response("segunda lectura")));
     let page = a.page(0, "fixture", 0, 15_001).unwrap();
     let row = &page["rows"][0];
     assert_eq!(row["admitted"], false);
@@ -192,13 +192,14 @@ fn local_rechecks_have_no_authority_and_never_lose_the_first_rendering() {
     assert_eq!(req.mode(), SttMode::Ambient);
     a.finish(
         ambient_id,
-        Some(&TranscribeResponse {
+        Ok(&TranscribeResponse {
             no_speech_prob: f32::NAN,
             ..response("texto incierto")
         }),
     );
     let page = a.page(0, "fixture", 2, 15_001).unwrap();
     assert_eq!(page["rows"][0]["check"], "unavailable");
+    assert_eq!(page["rows"][0]["evaluation"]["second_failure"], "quality");
     assert!(!page.to_string().contains("texto incierto"));
     a.forget(&u.utterance_id);
     assert!(!a.insert(0, 2000, &u, 15_100, None));
@@ -234,11 +235,11 @@ fn only_a_bounded_page_and_an_encrypted_sliding_window_are_available() {
     a.interrupted(id);
     let (again, _) = a.next("es").unwrap();
     assert_ne!(id, again);
-    a.finish(again, Some(&response("otra frase")));
+    a.finish(again, Ok(&response("otra frase")));
     assert_eq!(a.next("es").unwrap().0, id);
     a.interrupted(id);
     assert_eq!(a.next("es").unwrap().0, id);
-    a.finish(id, Some(&response("listo")));
+    a.finish(id, Ok(&response("listo")));
     assert!(a.next("es").is_none());
 }
 
@@ -250,7 +251,7 @@ fn late_first_pass_is_compared_and_a_bad_tag_only_retires_its_own_row() {
         let u = clip(n, 10_000 + n * 1000, K::Command);
         assert!(a.insert(0, 2_000, &u, 15_000, None));
         let (id, _) = a.next("es").unwrap();
-        a.finish(id, Some(&response("segunda")));
+        a.finish(id, Ok(&response("segunda")));
         a.annotate(0, &u, "primera", false);
     }
     let mut status = CommandReviewStatus::default();
@@ -320,7 +321,7 @@ fn a_bad_request_cannot_consume_an_entire_idle_interval() {
     let request = clip(1, 12_000, K::Command);
     assert!(a.insert(0, 1_000, &request, 14_000, None));
     let (id, _) = a.next("es").unwrap();
-    a.finish(id, None);
+    a.finish(id, Err(Failure::Operation));
     for n in 2..=9 {
         let u = clip(n, 13_000, K::Ambient);
         assert!(a.insert(0, 1_000, &u, 14_000, Some(speech(&[]))));
@@ -333,7 +334,7 @@ fn a_bad_request_cannot_consume_an_entire_idle_interval() {
     assert_eq!(next.input.mode(), SttMode::Ambient);
     assert_ne!(next.id, id);
     assert!(next.input.hotwords.is_empty());
-    assert!(a.rows[0].comparison.check == Check::Failed);
+    assert!(a.rows[0].comparison.check == Check::Failed(Failure::Storage));
 }
 
 #[test]
@@ -343,7 +344,7 @@ fn private_decoder_requires_both_budgets_and_retires_repeated_interruptions() {
     let u = clip(1, 12_000, K::Command);
     assert!(a.insert(0, 1_000, &u, 14_000, None));
     let (id, _) = a.next("es").unwrap();
-    a.finish(id, None);
+    a.finish(id, Err(Failure::Operation));
     let until = a.rows[0].until;
     let clock = Instant::now();
     assert_eq!(
@@ -360,6 +361,8 @@ fn private_decoder_requires_both_budgets_and_retires_repeated_interruptions() {
         a.defer_comparison(id, false);
     }
     assert!(a.comparison(20_000).is_none());
+    let doc = a.page(0, "living", 0, 15_000).unwrap();
+    assert_eq!(doc["rows"][0]["evaluation"]["third_failure"], "interrupted");
 }
 
 #[test]
@@ -422,7 +425,7 @@ fn same_clip_wake_diagnostics_are_bounded_and_never_confer_intent_or_admission()
         let u = clip(1, 12_000, K::Command);
         assert!(a.insert(0, 1_000, &u, 14_000, None));
         let (id, _) = a.next("es").unwrap();
-        a.finish(id, None);
+        a.finish(id, Err(Failure::Operation));
         let (id, _) = a.comparison(20_000).unwrap();
         let result = TranscribeResponse {
             model_id: comparison::MODEL.to_owned(),
@@ -430,7 +433,7 @@ fn same_clip_wake_diagnostics_are_bounded_and_never_confer_intent_or_admission()
             no_speech_prob: if valid { 0.99 } else { 0.01 },
             ..response("una prueba")
         };
-        a.finish_comparison(id, Some(&result));
+        a.finish_comparison(id, Ok(&result));
         let mut page = a.page(0, "living", 0, 15_000).unwrap();
         Archive::preview(&mut page, "living").unwrap();
         let row = &page["rows"][0];
@@ -438,6 +441,7 @@ fn same_clip_wake_diagnostics_are_bounded_and_never_confer_intent_or_admission()
         let e = &row["evaluation"];
         assert_eq!(e["possible_miss"], false);
         if valid {
+            assert_eq!(e["third_failure"], "quality");
             assert_eq!(
                 e["replay"],
                 json!({"primary_peak":0.125,"probe_peak":1.0,
@@ -445,6 +449,7 @@ fn same_clip_wake_diagnostics_are_bounded_and_never_confer_intent_or_admission()
             );
             assert!(e["text"].is_null() && e["third"].is_null());
         } else {
+            assert!(e.get("third_failure").is_none());
             assert!(e["replay"].is_null());
             assert_eq!(e["text"], "una prueba");
         }
@@ -474,7 +479,7 @@ fn private_preview_keeps_origin_and_never_invents_an_ambiguous_room() {
             a.annotate(0, &u, "Nexa, prendé la luz", false);
         }
         let (id, _) = a.next("es").unwrap();
-        a.finish(id, Some(&response("Nexa, apagá la luz del escritorio")));
+        a.finish(id, Ok(&response("Nexa, apagá la luz del escritorio")));
         let mut page = a.page(0, "living", 0, 15_000).unwrap();
         Archive::preview(&mut page, "living").unwrap();
         let evaluation = &page["rows"][0]["evaluation"];
@@ -499,7 +504,7 @@ fn independent_decoder_uses_unmodified_pcm_and_cannot_admit_a_turn() {
     assert!(a.insert(0, 1_000, &u, 14_000, None));
     assert!(a.comparison(20_000).is_none());
     let (id, _) = a.next("es").unwrap();
-    a.finish(id, None);
+    a.finish(id, Err(Failure::Operation));
     let (other, request) = a.comparison(20_000).unwrap();
     assert_eq!(other, id);
     assert_eq!(request.mode(), SttMode::Review);
@@ -512,7 +517,7 @@ fn independent_decoder_uses_unmodified_pcm_and_cannot_admit_a_turn() {
     assert_eq!(a.comparison(20_000).unwrap().0, id);
     let mut answer = response("Nexa, poné la luz al 40 por ciento");
     answer.model_id = comparison::MODEL.to_owned();
-    a.finish_comparison(id, Some(&answer));
+    a.finish_comparison(id, Ok(&answer));
     assert!(a.comparison(20_000).is_none());
     // The live text can arrive last. It must not be replaced by the comparison.
     a.annotate(0, &u, "Nexa, apagá la luz", false);
@@ -537,7 +542,7 @@ fn independent_decoder_uses_unmodified_pcm_and_cannot_admit_a_turn() {
     assert!(a.visible(&page));
     a.forget(&u.utterance_id);
     assert!(!a.visible(&page));
-    a.finish_comparison(id, Some(&answer));
+    a.finish_comparison(id, Ok(&answer));
     assert_eq!(a.used, 0);
 }
 
@@ -558,7 +563,7 @@ fn only_unpaired_ambient_initial_names_are_possible_misses() {
                 assert!(a.insert(room, 1_000, u, 30_000, speech));
             }
             while let Some((id, _)) = a.next("es") {
-                a.finish(id, Some(&response("Nexa, prendé la luz")));
+                a.finish(id, Ok(&response("Nexa, prendé la luz")));
             }
             let mut status = CommandReviewStatus::default();
             a.summarize(&mut status);
@@ -569,7 +574,7 @@ fn only_unpaired_ambient_initial_names_are_possible_misses() {
             let mut answer = response("Nexa, prendé la luz");
             answer.model_id = comparison::MODEL.to_owned();
             while let Some((id, _)) = a.comparison(20_000) {
-                a.finish_comparison(id, Some(&answer));
+                a.finish_comparison(id, Ok(&answer));
             }
             let mut status = CommandReviewStatus::default();
             a.summarize(&mut status);
@@ -593,7 +598,7 @@ fn comparison_rejects_bad_quality_wrong_engine_swapped_fields_and_stale_results(
         let u = clip(1, 10_000, K::Command);
         assert!(a.insert(0, 2_000, &u, 12_000, None));
         let (id, _) = a.next("es").unwrap();
-        a.finish(id, Some(&response("segunda")));
+        a.finish(id, Ok(&response("segunda")));
         assert_eq!(a.comparison(20_000).unwrap().0, id);
         let mut answer = response("Nexa, encendé la luz");
         answer.model_id = comparison::MODEL.to_owned();
@@ -611,7 +616,7 @@ fn comparison_rejects_bad_quality_wrong_engine_swapped_fields_and_stale_results(
             }
             _ => {}
         }
-        a.finish_comparison(id, Some(&answer));
+        a.finish_comparison(id, Ok(&answer));
         if case == 4 {
             a.rows[0].comparison.result = a.rows[0].alternative.take();
         }
@@ -624,7 +629,79 @@ fn comparison_rejects_bad_quality_wrong_engine_swapped_fields_and_stale_results(
             assert_eq!(a.used, 0);
         } else {
             assert_eq!(doc["rows"][0]["evaluation"]["status"], "unavailable");
+            let reason = ["quality", "operation", "", "busy"][case];
+            assert_eq!(doc["rows"][0]["evaluation"]["third_failure"], reason);
         }
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn empty_readings_and_retryable_interruptions_remain_distinct() {
+    let mut a = Archive::new().unwrap();
+    let u = clip(1, 12_000, K::Command);
+    assert!(a.insert(0, 1_000, &u, 14_000, None));
+    let reserved = a.used;
+    let (id, _) = a.next("es").unwrap();
+    a.interrupted(id);
+    let pending = a.page(0, "fixture", 0, 15_000).unwrap();
+    let row = &pending["rows"][0];
+    assert_eq!(row["check"], "pending");
+    assert!(row["evaluation"].get("second_failure").is_none());
+    assert_eq!(a.next("es").unwrap().0, id);
+    a.finish(id, Ok(&response(" \u{feff} ")));
+    assert_eq!(a.comparison(20_000).unwrap().0, id);
+    a.defer_comparison(id, true);
+    let pending = a.page(0, "fixture", 0, 15_000).unwrap();
+    let e = &pending["rows"][0]["evaluation"];
+    assert_eq!(e["status"], "pending");
+    assert!(e.get("third_failure").is_none());
+    assert_eq!(a.comparison(20_000).unwrap().0, id);
+    let answer = TranscribeResponse {
+        model_id: comparison::MODEL.to_owned(),
+        compression_ratio: 0.0,
+        ..response("")
+    };
+    a.finish_comparison(id, Ok(&answer));
+    let doc = a.page(0, "fixture", 0, 15_000).unwrap();
+    let e = &doc["rows"][0]["evaluation"];
+    assert_eq!(e["second_failure"], "empty");
+    assert_eq!(e["third_failure"], "empty");
+    assert_eq!(a.used, reserved);
+    let mut totals = CommandReviewStatus::default();
+    a.summarize(&mut totals);
+    assert_eq!((totals.recheck_failed, totals.comparison_failed), (1, 1));
+    a.purge(100_000_000);
+    assert_eq!(a.used, 0);
+    assert!(!a.visible(&doc));
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn private_rpc_failures_are_classified_without_retaining_messages() {
+    use tonic::Code;
+    let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending()).await;
+    assert!(matches!(classify(&elapsed), Err(Failure::Timeout)));
+    for (code, expected) in [
+        (Code::DeadlineExceeded, "timeout"),
+        (Code::Cancelled, "interrupted"),
+        (Code::ResourceExhausted, "busy"),
+        (Code::Unavailable, "operation"),
+        (Code::Internal, "operation"),
+    ] {
+        let mut a = Archive::new().unwrap();
+        let u = clip(1, 12_000, K::Command);
+        assert!(a.insert(0, 1_000, &u, 14_000, None));
+        let (id, _) = a.next("es").unwrap();
+        let rpc = Ok(Err(tonic::Status::new(code, "synthetic-private-detail")));
+        a.finish(id, classify(&rpc));
+        assert_eq!(a.comparison(20_000).unwrap().0, id);
+        a.finish_comparison(id, classify(&elapsed));
+        let doc = a.page(0, "fixture", 0, 15_000).unwrap();
+        let e = &doc["rows"][0]["evaluation"];
+        assert_eq!(e["second_failure"], expected);
+        assert_eq!(e["third_failure"], "timeout");
+        assert!(!doc.to_string().contains("synthetic-private-detail"));
     }
 }
 

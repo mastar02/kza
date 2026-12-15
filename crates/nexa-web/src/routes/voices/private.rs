@@ -580,6 +580,67 @@ mod tests {
     }
 
     #[test]
+    fn private_failures_are_closed_strings_bound_to_the_failed_reading() {
+        let project = |r: &Value| page(json!({"rows":[r]}), "fixture", 0, 80);
+        let row = json!({"room_id":"fixture","index":2,"kind":"conversation","at_ms":50_000,
+            "duration_ms":1200,"session":1,"voice":null,"continues":false,"interrupted":false,
+            "admitted":null,"text":"Prueba","alternative":null,"check":"unavailable","changed":false,
+            "expires_at":100,"older":false,"evaluation":{"origin":"ambient","status":"unavailable",
+                "text":null,"changed":false,"possible_miss":false,
+                "first":{"named":false,"intent":"unknown","target":null,"percent":null},
+                "second":null,"third":null}});
+        assert_eq!(project(&row).ok(), Some(json!({"rows":[row]})));
+        for key in ["second_failure", "third_failure"] {
+            let mut bad = row.clone();
+            for invalid in [
+                Value::Null,
+                json!(false),
+                json!(1),
+                json!("missing"),
+                json!("unknown"),
+                json!("RPC detail"),
+                json!(["timeout"]),
+                json!({"busy":null}),
+            ] {
+                bad["evaluation"][key] = invalid;
+                assert!(project(&bad).is_err());
+            }
+            for reason in [
+                "empty",
+                "quality",
+                "busy",
+                "timeout",
+                "interrupted",
+                "operation",
+                "storage",
+            ] {
+                let mut valid = row.clone();
+                valid["evaluation"][key] = json!(reason);
+                assert_eq!(project(&valid).ok(), Some(json!({"rows":[valid]})));
+                for status in ["pending", "done"] {
+                    let mut invalid = valid.clone();
+                    let second = key == "second_failure";
+                    if second {
+                        invalid["check"] = json!(status);
+                    } else {
+                        invalid["evaluation"]["status"] = json!(status);
+                    }
+                    if status == "done" {
+                        if second {
+                            invalid["alternative"] = json!("Texto");
+                            invalid["evaluation"]["second"] = row["evaluation"]["first"].clone();
+                        } else {
+                            invalid["evaluation"]["text"] = json!("Texto");
+                            invalid["evaluation"]["third"] = row["evaluation"]["first"].clone();
+                        }
+                    }
+                    assert!(project(&invalid).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn strict_single_room_review_has_no_identifier_vector_audio_or_expired_text() {
         let req = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
         assert!(query(&req).is_ok());
