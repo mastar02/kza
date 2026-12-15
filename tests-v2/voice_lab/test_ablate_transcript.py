@@ -344,6 +344,20 @@ def test_reindexed_but_false_receipt_summary_is_recomputed(trial):
     assert not trial.calls
 
 
+@pytest.mark.parametrize("fault", ["threshold", "totals"])
+def test_no_hit_run_still_checks_threshold_and_indexed_totals(trial, fault):
+    trial.silent = True
+    trial.run(name="native")
+    index = exp.read_json(trial.native)
+    if fault == "threshold":
+        index["capture"]["threshold"] = 0.79
+    else:
+        index["result"]["complete_first_attempt"] = measure.rate(1, 1)
+    native.write(trial.native, index)
+    trial.ablate(2)
+    assert not trial.calls
+
+
 @pytest.mark.parametrize("location", ["bank", "native"])
 def test_never_creates_output_inside_the_reference(trial, location):
     trial.run(name="native")

@@ -83,7 +83,33 @@ def reference(bank, path, sha):
     events = recognize.indexed(path.with_name("capture.jsonl"))
     reads = measure.rows_by_clip(path.with_name("reads.jsonl"))
     receipts = measure.rows_by_clip(path.with_name("receipts.jsonl"))
-    require(not exp.read_json(report)["missing_read"], "incomplete_native_reads")
+    scored = exp.read_json(report)
+    require(not scored["missing_read"], "incomplete_native_reads")
+    require(
+        all(
+            prior["result"][field] == scored[field]
+            for field in (
+                "asr",
+                "requests_detected",
+                "requests_delivered",
+                "complete_first_attempt",
+                "confirmed_first_attempt",
+                "nonaddressed_wakes",
+            )
+            if field in prior["result"]
+        ),
+        "native_totals",
+    )
+    # Every wake trace counts, even when a split published no clips.
+    require(
+        all(
+            math.isclose(
+                event["threshold"], prior["capture"]["threshold"], abs_tol=1e-6
+            )
+            for event in events.values()
+        ),
+        "threshold_mismatch",
+    )
     profile = (prior["concurrency"], prior["suggestion"])
     measure.mock_load(receipts, profile)
     require(
@@ -112,9 +138,6 @@ def reference(bank, path, sha):
             and all(
                 type(row[k]) in (float, int) and 0 <= row[k] <= 1
                 for k in ("score", "rms")
-            )
-            and math.isclose(
-                event["threshold"], prior["capture"]["threshold"], abs_tol=1e-6
             )
             and len(row["reads"]) == (2 if "reread" in prior["decoder"] else 1)
             and row.get("reread_padding_ms") == prior["decoder"].get("reread"),
