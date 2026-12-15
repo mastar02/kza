@@ -23,7 +23,9 @@ use crate::endpoint::{EndpointDecision, EndpointTelemetry, PostWakeEndpoint};
 use crate::grpc::{AmbientDemand, AudioService, WakeEvent};
 use crate::prefix_guard::PrefixGuard;
 use crate::ring::{CaptureConsumer, capture_ring_with_frames};
-use crate::signal_watchdog::{FreezeCheck, FrozenSignal, RUN_FRAMES, SignalWatchdog};
+use crate::signal_watchdog::{
+    FreezeCheck, FrozenSignal, RUN_FRAMES, RecoveryBackoff, SignalWatchdog,
+};
 use crate::traits::{
     AmpTransport, AudioError, CaptureSource, DspProbe, PlaybackOutput, RecoveryPermit, ShadowStt,
     VadEngine, WakeEngine,
@@ -121,6 +123,7 @@ pub struct RebootRateLimiter {
     limit: usize,
     window: Duration,
     history: VecDeque<Instant>,
+    veto: RecoveryBackoff,
 }
 
 impl RebootRateLimiter {
@@ -130,19 +133,24 @@ impl RebootRateLimiter {
             limit,
             window,
             history: VecDeque::with_capacity(limit),
+            veto: RecoveryBackoff::default(),
         }
     }
 
     fn available(&self, now: Instant) -> bool {
-        self.history.len() < self.limit
-            || self
-                .history
-                .front()
-                .is_some_and(|at| now.saturating_duration_since(*at) >= self.window)
+        self.veto.ready()
+            && (self.history.len() < self.limit
+                || self
+                    .history
+                    .front()
+                    .is_some_and(|at| now.saturating_duration_since(*at) >= self.window))
     }
 
     /// Attempt to reserve one reboot slot at `now`.
     pub fn try_acquire(&mut self, now: Instant) -> bool {
+        if !self.veto.ready() {
+            return false;
+        }
         while self
             .history
             .front()
@@ -155,6 +163,20 @@ impl RebootRateLimiter {
             true
         } else {
             false
+        }
+    }
+
+    /// The room supervisor serializes reset attempts. Release only its
+    /// latest reservation on a confirmed veto before any hardware action.
+    /// An I/O error could follow an actual write and must still count.
+    fn settle(&mut self, result: &Result<bool, AudioError>) -> bool {
+        if matches!(result, Ok(false)) {
+            self.history.pop_back();
+            self.veto.defer();
+            false
+        } else {
+            self.veto = RecoveryBackoff::default();
+            true
         }
     }
 }
@@ -679,7 +701,7 @@ where
             }
 
             if gate.epoch() == Some(epoch) {
-                if output_guard.is_none() && check_dead_isoch {
+                if output_guard.is_none() && check_dead_isoch && reboot_limiter.veto.ready() {
                     let no_audio_reboot =
                         consecutive_no_audio_failures >= REBOOT_AFTER_NO_AUDIO_FAILURES;
                     if frozen.is_some() || no_audio_reboot {
@@ -697,6 +719,9 @@ where
                             );
                             let reboot = self.source.reboot(gate.recovery_permit(epoch)).await;
                             drop(slot);
+                            if reboot_limiter.settle(&reboot) {
+                                consecutive_no_audio_failures = 0;
+                            }
                             if let Err(error) = reboot {
                                 tracing::warn!(
                                     %room_id,
@@ -721,20 +746,18 @@ where
                                 "XVF3800 watchdog reboot rate limit reached"
                             );
                         }
-                        if no_audio_reboot {
-                            consecutive_no_audio_failures = 0;
-                        }
                     }
                 }
                 if output_guard.is_some() && gate.epoch() == Some(epoch) {
                     // No live PCM handle remains. Output repair shares the room's
                     // hardware budget and additionally permits just one attempt/hour.
                     if reboot_limiter.try_acquire(Instant::now()) {
-                        match self
+                        let reset = self
                             .source
                             .reset_stalled_usb(gate.recovery_permit(epoch))
-                            .await
-                        {
+                            .await;
+                        reboot_limiter.settle(&reset);
+                        match reset {
                             Ok(true) => {
                                 service.record_watchdog_reboot();
                                 tracing::warn!(%room_id, "XVF3800 watchdog reset stalled USB device");
@@ -2524,6 +2547,22 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
 #[cfg(test)]
 mod onset_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_write_counts_but_a_last_moment_veto_does_not() {
+        let mut limiter = RebootRateLimiter::new(2, WATCHDOG_WINDOW);
+        let start = Instant::now();
+        assert!(limiter.try_acquire(start));
+        assert!(limiter.settle(&Err(AudioError::Unavailable)));
+        assert!(limiter.try_acquire(start));
+        assert!(!limiter.settle(&Ok(false)));
+        assert!(!limiter.try_acquire(start));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(limiter.try_acquire(start + Duration::from_secs(5)));
+        assert!(limiter.settle(&Ok(true)));
+        assert!(!limiter.available(start + Duration::from_secs(3599)));
+        assert!(limiter.available(start + WATCHDOG_WINDOW));
+    }
 
     fn later(start: AmbientStamp, ms: u64) -> AmbientStamp {
         AmbientStamp {

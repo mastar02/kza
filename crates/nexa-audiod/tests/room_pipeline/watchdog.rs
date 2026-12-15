@@ -10,6 +10,8 @@ pub(super) struct Events {
     pub(super) reboots: AtomicUsize,
     allow_recovery: AtomicBool,
     pub(super) checks: AtomicUsize,
+    veto_first: AtomicUsize,
+    attempts: Mutex<Vec<tokio::time::Instant>>,
 }
 
 impl Events {
@@ -69,6 +71,11 @@ impl<S: CaptureSource> CaptureSource for Mic<S> {
             self.1.starts.load(Ordering::Relaxed),
             self.1.stops.load(Ordering::Relaxed)
         );
+        let mut attempts = self.1.attempts.lock().unwrap();
+        attempts.push(tokio::time::Instant::now());
+        if attempts.len() <= self.1.veto_first.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         self.1.reboots.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
@@ -277,6 +284,70 @@ async fn receiving_complete_silent_frames_is_not_a_failed_start() {
             }
         }
         assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 0);
+        // An input which disconnects immediately after a silent burst
+        // still reopens. It can recover without a hardware operation.
+        rig.send(Wave::Quiet, 12).await;
+        wait_for_frames(&rig.service, 18).await;
+        assert_eq!(rig.events.starts.load(Ordering::Relaxed), 4);
+        assert_eq!(rig.events.checks.load(Ordering::Relaxed), 0);
+        assert!(rig.events.attempts.lock().unwrap().is_empty());
+        rig.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_loss_after_silent_frames_counts_only_disconnected_sessions() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let rig = Rig::start(Simulation, Simulation);
+        rig.send(Wave::Dc(0.), 2).await;
+        wait_for_frames(&rig.service, 2).await;
+        for i in 1..=4 {
+            // End the first silent stream, then tear down three streams
+            // without a single completed frame.
+            rig.tx.send(None).await.unwrap();
+            while rig.events.starts.load(Ordering::Relaxed) <= i {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                rig.events.reboots.load(Ordering::Relaxed),
+                usize::from(i == 4)
+            );
+        }
+        rig.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn vetoed_reboots_back_off_without_spending_the_hardware_budget() {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let rig = Rig::start(Simulation, Simulation);
+        rig.events.veto_first.store(4, Ordering::Relaxed);
+        // Generate absent transports, not zero PCM. The first four positive
+        // diagnoses fail their last pin check, then the interlock clears.
+        for _ in 0..40 {
+            rig.tx.send(None).await.unwrap();
+        }
+        while rig.events.starts.load(Ordering::Relaxed) < 41 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let attempts = rig.events.attempts.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 8, "{attempts:?}");
+        eprintln!(
+            "probe_offsets_ms={:?}",
+            attempts
+                .iter()
+                .map(|at| (*at - attempts[0]).as_millis())
+                .collect::<Vec<_>>()
+        );
+        for (window, minimum) in attempts.windows(2).zip([5, 10, 20, 40]) {
+            assert!(window[1] - window[0] >= Duration::from_secs(minimum));
+        }
+        assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 4);
+        assert!(rig.health().await.contains("watchdog_reboots=4"));
         rig.stop().await;
     })
     .await

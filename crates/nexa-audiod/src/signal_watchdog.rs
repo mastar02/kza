@@ -31,29 +31,51 @@ pub(crate) struct SignalWatchdog {
     clipped: usize,
 }
 
+/// Space unavailable hardware checks even when the input produces a
+/// burst of frames or the PCM stream repeatedly fails to open.
+#[derive(Default, Debug)]
+pub(crate) struct RecoveryBackoff {
+    next: Option<(Instant, Duration)>,
+}
+
+impl RecoveryBackoff {
+    const FIRST: Duration = Duration::from_secs(5);
+    const MAX: Duration = Duration::from_secs(60);
+
+    pub(crate) fn ready(&self) -> bool {
+        self.next.is_none_or(|(due, _)| Instant::now() >= due)
+    }
+
+    pub(crate) fn defer(&mut self) -> Instant {
+        let now = Instant::now();
+        let delay = self
+            .next
+            .map_or(Self::FIRST, |(_, delay)| (delay * 2).min(Self::MAX));
+        self.next = Some((now + delay, delay));
+        now
+    }
+}
+
 /// Never retire an otherwise live stream for digital silence or a stuck
 /// block without checking physical mute first. A failed or stale read leaves
 /// the PCM owner in place and retries with backoff only while still frozen.
 pub(crate) struct FreezeCheck {
     probe: Option<Arc<dyn DspProbe>>,
-    retry: Option<(Instant, Duration)>,
+    retry: RecoveryBackoff,
     task: JoinSet<Option<Instant>>,
 }
 
 impl FreezeCheck {
-    const FIRST: Duration = Duration::from_secs(5);
-    const MAX: Duration = Duration::from_secs(60);
-
     pub(crate) fn new(probe: Option<Arc<dyn DspProbe>>) -> Self {
         Self {
             probe,
-            retry: None,
+            retry: RecoveryBackoff::default(),
             task: JoinSet::new(),
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.retry = None;
+        self.retry = RecoveryBackoff::default();
         if !self.task.is_empty() {
             self.task = JoinSet::new();
         }
@@ -71,15 +93,11 @@ impl FreezeCheck {
         if let Some(result) = self.task.try_join_next() {
             return matches!(result, Ok(Some(at)) if at.elapsed() < Duration::from_millis(250));
         }
-        let now = Instant::now();
         if self.task.is_empty()
-            && self.retry.is_none_or(|(due, _)| now >= due)
+            && self.retry.ready()
             && let Some(probe) = &self.probe
         {
-            let delay = self
-                .retry
-                .map_or(Self::FIRST, |(_, delay)| (delay * 2).min(Self::MAX));
-            self.retry = Some((now + delay, delay));
+            let now = self.retry.defer();
             let probe = Arc::clone(probe);
             self.task.spawn(async move {
                 // Bound the entire read including dispatch and both pin arrays.
