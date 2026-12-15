@@ -1,5 +1,8 @@
 //! Private text needs all four permissions and a live receipt. The inventory
 //! registers a POST with no query parameters. No profile IDs are exposed.
+#[cfg(test)]
+mod channel_cards;
+
 use super::{
     BAD_UPSTREAM, INVALID, Result, Value, exact_fields, json, request_id, string, unsigned,
 };

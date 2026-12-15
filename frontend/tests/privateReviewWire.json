@@ -1,0 +1,12 @@
+{
+  "failures": ["empty", "quality", "timeout", "interrupted", "busy", "operation", "storage"],
+  "channels": {
+    "live_channel": 1,
+    "frames": 25,
+    "voice_frames": 12,
+    "background_frames": 8,
+    "power_ratio_db": [23.8, -2.2],
+    "clipped_samples": [2, 1],
+    "zero_frames": [0, 1]
+  }
+}
