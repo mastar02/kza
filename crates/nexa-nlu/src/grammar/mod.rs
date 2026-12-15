@@ -162,12 +162,33 @@ pub fn canonical_room(alias: &str) -> Option<&'static str> {
         .find_map(|&(key, room)| (key == alias).then_some(room))
 }
 
-/// Broad lexical hint for waiting on a possibly incomplete utterance.
-/// A noun alone never supplies an intent, a room or an action.
-pub fn mentions_home_target(text: &str) -> bool {
-    words(text)
-        .split_whitespace()
-        .any(|w| entity_at(w).is_some() || canonical_room(w).is_some())
+/// A short unclaimed fragment may be the start of a quotation. This is
+/// only a reason to delay a reply. Never repair a verb or infer an action.
+pub fn short_home_fragment(text: &str) -> bool {
+    let body = strip_head(text, &[]);
+    let plain = words(&body);
+    // At most two verb pieces, an article, a device and a room qualifier.
+    let tokens: Vec<_> = plain.split_whitespace().take(8).collect();
+    let Some(i) = tokens
+        .iter()
+        .position(|w| entity_at(w).is_some() || canonical_room(w).is_some())
+    else {
+        return false;
+    };
+    let (lead, target) = tokens.split_at(i);
+    let short = match lead {
+        [] | [_] | [_, "la" | "el" | "las" | "los"] => true,
+        [a, b, "la" | "el" | "las" | "los"] => a.len().min(b.len()) <= 2,
+        _ => false,
+    };
+    let nominal = match target {
+        [_] | ["aire", "acondicionado"] | ["sala", "de", "estar"] => true,
+        [_, "del" | "de" | "en", room] | [_, "de" | "en", "la" | "el", room] => {
+            canonical_room(room).is_some()
+        }
+        _ => false,
+    };
+    short && nominal && inferred_action_limit(&body, &[]) != InferredActionLimit::Block
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -199,4 +220,45 @@ pub(crate) fn prepare_patterns() {
     light::prepare_patterns();
     parse::prepare_patterns();
     query::prepare_patterns();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_short_nominal_fragments_delay_chat_without_correcting_the_verb() {
+        for text in [
+            "Nexa, a para el escritorio.",
+            "Nexa, a para la cocina.",
+            "Nexa, a paga el aire acondicionado",
+            "Nexa, pren de las lámparas del salón",
+            "Nexa, a para la luz de la cocina",
+            "Nexa, apa ga la sala de estar",
+            "Nexa, la oficina",
+        ] {
+            assert!(short_home_fragment(text), "{text}");
+            assert!(
+                !matches!(
+                    CommandGrammar::default().parse(text, Some("living")),
+                    GrammarMatch::Command(_)
+                ),
+                "{text}"
+            );
+        }
+        for text in [
+            "Nexa, ¿qué es la luz?",
+            "Nexa, decime qué es el aire",
+            "Nexa, quién prendió el escritorio",
+            "Nexa, explicame cómo encender el aire",
+            "Nexa, dame una receta de cocina",
+            "Nexa, una receta de cocina",
+            "Nexa, luz y sombra",
+            "Nexa, la luz del día",
+            "Nexa, a para el escritorio que tengo en casa",
+            "Nexa, a para",
+        ] {
+            assert!(!short_home_fragment(text), "{text}");
+        }
+    }
 }

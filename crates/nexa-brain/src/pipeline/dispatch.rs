@@ -946,8 +946,8 @@ impl Brain {
         let potential_model_effect = model_window.is_some()
             && self.may_propose_effect(&routed.decision.normalized_text, room);
         // A cropped quote can ask for a room or reach chat before its
-        // qualifying words arrive. Wait before those replies too. Keep
-        // local state queries on their existing fast path.
+        // qualifying words arrive. A conversational mention of a room or
+        // device alone must not add an acoustic dependency to a question.
         let wait_for_reply = repeat
             || matches!(
                 routed.route,
@@ -955,7 +955,7 @@ impl Brain {
             )
             || (wake
                 && matches!(routed.route, Route::SlowLlm)
-                && nexa_nlu::grammar::mentions_home_target(&stt.text)
+                && nexa_nlu::grammar::short_home_fragment(&routed.decision.normalized_text)
                 && self
                     .router
                     .home_state_query(&routed, query_source)
