@@ -80,7 +80,7 @@ async fn capture_loss_and_expiry_are_per_room_and_yield_is_not_a_drop() {
     service.record_wake(other, WakeEvent::GuardBlockedFrame);
     service.drop_command(MARKER, WakeDrop::NextTurn);
     let global_only = json!({"message":"wake counter unavailable","wake_drop_unattributed":true});
-    assert_eq!(log.fields(), [global_only.clone()]);
+    assert_eq!(log.fields(), std::slice::from_ref(&global_only));
     service.drop_command(
         ROOM,
         WakeDrop::CaptureGap {
