@@ -6,6 +6,8 @@ mod light_followup;
 mod playback_stop;
 #[path = "e2e/pre_release.rs"]
 mod pre_release;
+#[path = "e2e/private_review.rs"]
+mod private_review;
 #[path = "e2e/room_lighting.rs"]
 mod room_lighting;
 mod support;

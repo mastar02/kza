@@ -21,6 +21,9 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ReadWritePaths=/var/lib/nexa/household
 LockPersonality=yes
 RestrictSUIDSGID=yes
+# Never page a volatile review key or a decoded segment to swap.
+MemorySwapMax=0
+LimitCORE=0
 MemoryMax=4G
 CPUQuota=400%
 Restart=on-failure

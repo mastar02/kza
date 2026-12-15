@@ -155,6 +155,18 @@ pub(super) async fn set_command_review(
     request: Request<v1::SetCommandReviewRequest>,
 ) -> Reply<v1::CommandReviewStatus> {
     authorize(request.get_ref().actor.as_ref(), &[P::AdminManage])?;
+    if request.get_ref().conversation_consent_confirmed {
+        authorize(
+            request.get_ref().actor.as_ref(),
+            &[
+                P::AdminManage,
+                P::ConversationsRead,
+                P::VoicesRead,
+                P::VoicesReview,
+                P::AmbientControl,
+            ],
+        )?;
+    }
     ok(control
         .0
         .review

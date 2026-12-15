@@ -1,0 +1,606 @@
+//! Voice review for an explicitly consenting household. All retained speech
+//! is sealed in a bounded volatile store. Never send a clip to an action API.
+mod seal;
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
+
+use nexa_proto::v1::{
+    AudioUtterance, CommandReviewStatus, SttMode, TranscribeRequest, TranscribeResponse,
+    UtteranceKind,
+};
+use ring::digest::{SHA256, digest};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+use super::{speakers::Speakers, vault::MAX_HOURS};
+use seal::{Cipher, Part, Sealed};
+
+pub(super) const LIMIT_MIB: u32 = 768;
+const MAX_ROWS: usize = 8192;
+const MAX_TEXT: usize = 4096;
+const MINUTE: Duration = Duration::from_secs(60);
+const LIFETIME: Duration = Duration::from_secs(MAX_HOURS as u64 * 3600 - 60);
+const NEWEST_UNIX_MS: u64 = 45_000;
+const MAX_PCM_BYTES: usize = 12 * 16_000 * 4;
+const MAX_PAGE: usize = 24;
+
+struct Segment {
+    index: u64,
+    turn: [u8; 32],
+    room: usize,
+    at: u64,
+    until: u64,
+    deadline: Instant,
+    kind: UtteranceKind,
+    duration_ms: u32,
+    bytes: usize,
+    audio: Sealed,
+    heard: Option<Sealed>,
+    admitted: Option<bool>,
+    alternative: Option<Sealed>,
+    check: Check,
+    interruptions: u8,
+    changed: bool,
+    session: Option<u64>,
+    voice: Option<u8>,
+    continuation: bool,
+    interrupted: bool,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Check {
+    Ready,
+    Running,
+    Failed,
+    Done,
+}
+
+// Encryption covers the short-lived centers between segments. They expire
+// on loss of continuity, even when older encrypted transcripts remain.
+struct Talk {
+    index: u64,
+    last_at: u64,
+    fresh_until: Instant,
+    epoch: u64,
+    control: u64,
+    model: Option<[u8; 32]>,
+    centers: Sealed,
+}
+
+pub(in crate::pipeline) struct Speech<'a> {
+    pub text: &'a str,
+    pub vector: &'a [f32],
+    pub model: &'a str,
+    pub control: u64,
+    pub interrupted: bool,
+    pub reliable: bool,
+}
+
+pub(super) struct Archive {
+    cipher: Cipher,
+    count: u64,
+    max_bytes: usize,
+    used: usize,
+    rows: VecDeque<Segment>,
+    talks: HashMap<usize, Talk>,
+    skipped: u32,
+    unverified: u32,
+    boundary: u32,
+    unreadable: u32,
+    evicted: u32,
+    erased: VecDeque<(Instant, [u8; 32])>,
+}
+
+fn readable(text: &str) -> bool {
+    // Match browser trimming as well as Rust whitespace.
+    text.len() <= MAX_TEXT && text.chars().any(|c| !c.is_whitespace() && c != '\u{feff}')
+}
+
+fn fingerprint(id: &str) -> [u8; 32] {
+    let mut hash = [0; 32];
+    hash.copy_from_slice(digest(&SHA256, id.as_bytes()).as_ref());
+    hash
+}
+
+impl Archive {
+    pub(super) fn new() -> Option<Self> {
+        Some(Self {
+            cipher: Cipher::new()?,
+            count: 0,
+            max_bytes: LIMIT_MIB as usize * 1024 * 1024,
+            used: 0,
+            rows: VecDeque::new(),
+            talks: HashMap::new(),
+            skipped: 0,
+            unverified: 0,
+            boundary: 0,
+            unreadable: 0,
+            evicted: 0,
+            erased: VecDeque::new(),
+        })
+    }
+
+    pub(super) fn purge(&mut self, now: u64) {
+        let clock = Instant::now();
+        self.talks
+            .retain(|_, t| t.fresh_until > clock && now.saturating_sub(t.last_at) < 60_000);
+        self.erased.retain(|(until, _)| *until > clock);
+        self.rows.retain(|row| {
+            let keep = row.deadline > clock && row.until > now;
+            if !keep {
+                self.used = self.used.saturating_sub(row.bytes);
+            }
+            keep
+        });
+    }
+
+    pub(super) fn forget(&mut self, id: &str) {
+        let key = fingerprint(id);
+        if self.erased.len() >= MAX_ROWS {
+            self.erased.pop_front();
+        }
+        self.erased.push_back((Instant::now() + MINUTE, key));
+        self.rows.retain(|row| {
+            if row.turn != key {
+                return true;
+            }
+            self.used = self.used.saturating_sub(row.bytes);
+            if let Some(group) = row.session {
+                self.talks.retain(|_, t| t.index != group);
+            }
+            false
+        });
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.rows
+            .iter()
+            .map(|r| r.deadline)
+            .chain(self.talks.values().map(|t| t.fresh_until))
+            .min()
+    }
+
+    fn label(&mut self, row: &mut Segment, u: &AudioUtterance, s: Speech<'_>) -> Option<()> {
+        let model = (!s.model.is_empty()).then(|| fingerprint(s.model));
+        let now = Instant::now();
+        let previous = self.talks.remove(&row.room).filter(|last| {
+            !s.interrupted
+                && last.epoch == u.capture_epoch
+                && last.control == s.control
+                && (model.is_none() || last.model.is_none() || last.model == model)
+                && last.fresh_until > now
+                && crate::ambient::session::same_capture_window(last.last_at, row.at)
+        });
+        // A missing encoder can leave a gap in labels, never reassign or
+        // compare vectors from two different encoders.
+        let model = model.or_else(|| previous.as_ref().and_then(|t| t.model));
+        let (group, mut speakers) = match previous {
+            Some(talk) => {
+                let Some(speakers) = self
+                    .cipher
+                    .open(talk.index, row.room, Part::Centers, &talk.centers)
+                    .and_then(|plain| serde_json::from_slice::<Speakers>(&plain).ok())
+                else {
+                    // Do not reuse a broken label mapping. The independently
+                    // sealed recording and its words remain usable.
+                    self.unreadable = self.unreadable.saturating_add(1);
+                    tracing::warn!("retired an unreadable conversation label set");
+                    row.session = Some(row.index);
+                    row.interrupted = true;
+                    row.voice = None;
+                    return Some(());
+                };
+                (talk.index, speakers)
+            }
+            None => (row.index, Speakers::default()),
+        };
+        let voiced = ((row.duration_ms as f32) * u.speech_ratio) as u32;
+        row.voice = speakers.label(s.vector, voiced, s.reliable);
+        row.session = Some(group);
+        row.continuation = u.continues_segment && group != row.index;
+        row.interrupted = s.interrupted || (u.continues_segment && !row.continuation);
+        let serialized = Zeroizing::new(serde_json::to_vec(&speakers).ok()?);
+        let centers = self
+            .cipher
+            .seal(group, row.room, Part::Centers, &serialized)?;
+        self.talks.insert(
+            row.room,
+            Talk {
+                index: group,
+                last_at: row.at,
+                fresh_until: now + MINUTE,
+                epoch: u.capture_epoch,
+                control: s.control,
+                model,
+                centers,
+            },
+        );
+        Some(())
+    }
+
+    // Apply pre-roll and the earlier ALSA bound before doing any private
+    // inference. Insertion checks the consent boundary again after both
+    // models. The caller separately rechecks the ambient control revision.
+    pub(super) fn verified(
+        &mut self,
+        room: usize,
+        since: u64,
+        u: &AudioUtterance,
+        now: u64,
+    ) -> bool {
+        let start = u.audio_start_bound_unix_ms;
+        if start != 0
+            && since > 0
+            && start > since
+            && start <= u.captured_at_unix_ms
+            && u.captured_at_unix_ms <= now
+            && now - start < NEWEST_UNIX_MS
+        {
+            return true;
+        }
+        self.record_skip(room, since, u, now);
+        false
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        room: usize,
+        since: u64,
+        u: &AudioUtterance,
+        now: u64,
+        speech: Option<Speech<'_>>,
+    ) -> bool {
+        self.purge(now);
+        let key = fingerprint(&u.utterance_id);
+        if self.erased.iter().any(|(_, hash)| *hash == key)
+            || self.rows.iter().any(|row| row.turn == key)
+        {
+            return false;
+        }
+        if !self.verified(room, since, u, now) {
+            return false;
+        }
+        if self.try_insert(room, u, now, speech).is_some() {
+            return true;
+        }
+        self.record_skip(room, since, u, now);
+        false
+    }
+
+    fn record_skip(&mut self, room: usize, since: u64, u: &AudioUtterance, now: u64) {
+        if u.kind() == UtteranceKind::Ambient {
+            self.talks.remove(&room);
+        }
+        self.skipped = self.skipped.saturating_add(1);
+        let bound = u.audio_start_bound_unix_ms;
+        if bound == 0 || bound > u.captured_at_unix_ms || now < u.captured_at_unix_ms {
+            self.unverified = self.unverified.saturating_add(1);
+        } else if since == 0 || bound <= since {
+            self.boundary = self.boundary.saturating_add(1);
+        }
+    }
+
+    fn try_insert(
+        &mut self,
+        room: usize,
+        u: &AudioUtterance,
+        now: u64,
+        speech: Option<Speech<'_>>,
+    ) -> Option<()> {
+        let start = u.audio_start_bound_unix_ms;
+        let ambient = u.kind() == UtteranceKind::Ambient;
+        if (ambient != speech.is_some())
+            || (!ambient
+                && !matches!(
+                    u.kind(),
+                    UtteranceKind::Command
+                        | UtteranceKind::FollowUp
+                        | UtteranceKind::RecoveredCommand
+                ))
+            || u.sample_rate != 16000
+            || u.pcm_f32le.is_empty()
+            || u.pcm_f32le.len() > MAX_PCM_BYTES
+            || !u.pcm_f32le.len().is_multiple_of(4)
+            || u.utterance_id.is_empty()
+        {
+            return None;
+        }
+        let bytes = u.pcm_f32le.len() + 2 * MAX_TEXT + 1024;
+        if bytes > self.max_bytes {
+            return None;
+        }
+        self.count = self.count.checked_add(1)?;
+        let index = self.count;
+        let audio = self.cipher.seal(index, room, Part::Audio, &u.pcm_f32le)?;
+        let until = start.checked_add(LIFETIME.as_millis() as u64)?;
+        let deadline =
+            Instant::now().checked_add(Duration::from_millis(until.checked_sub(now)?))?;
+        let mut row = Segment {
+            index,
+            turn: fingerprint(&u.utterance_id),
+            room,
+            at: u.captured_at_unix_ms,
+            until,
+            deadline,
+            kind: u.kind(),
+            duration_ms: u.pcm_f32le.len().div_ceil(64) as u32,
+            bytes,
+            audio,
+            heard: None,
+            admitted: None,
+            alternative: None,
+            check: Check::Ready,
+            interruptions: 0,
+            changed: false,
+            session: None,
+            voice: None,
+            continuation: false,
+            interrupted: false,
+        };
+        if let Some(s) = speech {
+            if !readable(s.text)
+                || (s.model.is_empty() && !s.vector.is_empty())
+                || !(0.0..=1.0).contains(&u.speech_ratio)
+            {
+                return None;
+            }
+            row.heard = Some(
+                self.cipher
+                    .seal(index, room, Part::Heard, s.text.as_bytes())?,
+            );
+            self.label(&mut row, u, s)?;
+        }
+        while self.used + bytes > self.max_bytes || self.rows.len() >= MAX_ROWS {
+            let removed = self.rows.pop_front()?;
+            self.used = self.used.saturating_sub(removed.bytes);
+            self.evicted = self.evicted.saturating_add(1);
+        }
+        self.used += bytes;
+        self.rows.push_back(row);
+        Some(())
+    }
+
+    /// Fill in the first recognition when it becomes available. A missed
+    /// admission never acquires authority just because it is reviewed here.
+    pub(super) fn annotate(&mut self, room: usize, u: &AudioUtterance, text: &str, admitted: bool) {
+        let key = fingerprint(&u.utterance_id);
+        let Some(row) = self.rows.iter_mut().rev().find(|r| {
+            r.turn == key
+                && r.at == u.captured_at_unix_ms
+                && r.session.is_none()
+                && r.room == room
+                && r.kind == u.kind()
+                && r.admitted.is_none()
+        }) else {
+            return;
+        };
+        row.admitted = Some(admitted);
+        if readable(text) {
+            row.heard = self
+                .cipher
+                .seal(row.index, row.room, Part::Heard, text.as_bytes());
+            // A queued first pass may finish after the idle comparison.
+            if row.heard.is_some()
+                && let Some(alternate) = &row.alternative
+            {
+                row.changed = self
+                    .cipher
+                    .open(row.index, room, Part::Alternative, alternate)
+                    .as_deref()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .is_some_and(|other| {
+                        super::vault::fingerprint(text) != super::vault::fingerprint(other)
+                    });
+            }
+        }
+    }
+
+    /// Drain pending attempts before long conversations. The ML worker
+    /// handles all of these as low-priority ambient tasks, including requests.
+    pub(super) fn next(&mut self, language: &str) -> Option<(u64, TranscribeRequest)> {
+        let row = self
+            .rows
+            .iter_mut()
+            .filter(|r| r.check == Check::Ready)
+            .min_by_key(|r| (r.session.is_some(), r.interruptions, r.index))?;
+        row.check = Check::Failed;
+        let pcm = self
+            .cipher
+            .open(row.index, row.room, Part::Audio, &row.audio)?;
+        row.check = Check::Running;
+        let mut audio = Vec::with_capacity(pcm.len() + 2 * 16_000);
+        audio.resize(16_000, 0);
+        audio.extend_from_slice(&pcm);
+        audio.resize(audio.len() + 16_000, 0);
+        let command = row.session.is_none();
+        Some((
+            row.index,
+            TranscribeRequest {
+                pcm_f32le: audio,
+                sample_rate: 16_000,
+                language: language.to_owned(),
+                mode: SttMode::Ambient.into(),
+                beam_size: 5,
+                // Local comparison only. A vocabulary hint can also hallucinate
+                // words, so the alternative is neither ground truth nor an action.
+                hotwords: if command {
+                    "Nexa, luz, luces, amarilla, amarillo, cálida, prendé, apagá, poné, escritorio, living, cocina, hall".into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            },
+        ))
+    }
+
+    pub(super) fn interrupted(&mut self, index: u64) {
+        if let Some(r) = self.rows.iter_mut().find(|row| row.index == index)
+            && r.check == Check::Running
+        {
+            // Barge-in and fresh speech are priority changes, not failed
+            // transcriptions. Yield to uninterrupted clips until it is quiet.
+            r.interruptions = r.interruptions.saturating_add(1);
+            r.check = Check::Ready;
+        }
+    }
+
+    pub(super) fn finish(&mut self, index: u64, result: Option<&TranscribeResponse>) {
+        let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|r| r.index == index && r.check == Check::Running)
+        else {
+            return;
+        };
+        row.check = Check::Failed;
+        let Some(result) = result else { return };
+        if !super::valid_comparison(result)
+            || !readable(&result.text)
+            || !(0.0..=0.7).contains(&result.no_speech_prob)
+            || !(-1.1..=0.0).contains(&result.avg_logprob)
+            || !(0.1..=2.4).contains(&result.compression_ratio)
+        {
+            return;
+        }
+        let Some(alternative) =
+            self.cipher
+                .seal(index, row.room, Part::Alternative, result.text.as_bytes())
+        else {
+            return;
+        };
+        let original = row
+            .heard
+            .as_ref()
+            .and_then(|s| self.cipher.open(index, row.room, Part::Heard, s));
+        row.changed = original
+            .as_ref()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .is_some_and(|text| {
+                super::vault::fingerprint(text) != super::vault::fingerprint(&result.text)
+            });
+        row.alternative = Some(alternative);
+        row.check = Check::Done;
+    }
+
+    pub(super) fn summarize(&self, out: &mut CommandReviewStatus) {
+        let mut sessions = HashSet::new();
+        let mut duration = 0_u64;
+        for row in &self.rows {
+            if let Some(session) = row.session {
+                sessions.insert(session);
+                out.saved_segments += 1;
+                out.voice_uncertain += u32::from(row.voice.is_none());
+            } else {
+                out.saved_requests += 1;
+            }
+            duration += u64::from(row.duration_ms);
+            out.rechecked += u32::from(row.check == Check::Done);
+            out.recheck_changed += u32::from(row.changed);
+            out.recheck_failed += u32::from(row.check == Check::Failed);
+        }
+        out.archive_evicted = self.evicted;
+        out.archive_skipped = self.skipped;
+        out.archive_unverified = self.unverified;
+        out.archive_boundary = self.boundary;
+        out.archive_unreadable = self.unreadable;
+        out.archive_sessions = sessions.len() as u32;
+        out.archive_seconds = (duration / 1000) as u32;
+    }
+
+    /// Page by immutable, window-relative sequence. Never serve keys,
+    /// voice vectors, raw IDs, confidence fingerprints or audio.
+    pub(super) fn page(
+        &mut self,
+        room: usize,
+        room_id: &str,
+        before: u64,
+        now: u64,
+    ) -> Option<Value> {
+        let mut rows = Vec::new();
+        let mut unreadable = HashSet::new();
+        let mut candidates = self
+            .rows
+            .iter()
+            .rev()
+            .filter(|row| {
+                row.room == room
+                    && now >= row.at
+                    && (before == 0 || row.index < before)
+                    && row.until > now.saturating_add(5_000)
+                    && row.deadline.saturating_duration_since(Instant::now())
+                        > Duration::from_secs(5)
+            })
+            .peekable();
+        while let Some(row) = candidates.next() {
+            let read = |field: &Option<Sealed>, part| -> Option<Option<String>> {
+                if let Some(blob) = field {
+                    let bytes = self.cipher.open(row.index, row.room, part, blob)?;
+                    Some(Some(std::str::from_utf8(&bytes).ok()?.to_owned()))
+                } else {
+                    Some(None)
+                }
+            };
+            let (Some(text), Some(alternative)) = (
+                read(&row.heard, Part::Heard),
+                read(&row.alternative, Part::Alternative),
+            ) else {
+                // A single invalid tag must not expose unverified text or
+                // prevent reading other, independently authenticated rows.
+                unreadable.insert(row.index);
+                continue;
+            };
+            let kind = match row.kind {
+                UtteranceKind::Ambient => "conversation",
+                UtteranceKind::Command => "command",
+                UtteranceKind::FollowUp => "follow_up",
+                UtteranceKind::RecoveredCommand => "recovered",
+                _ => return None,
+            };
+            let check = match row.check {
+                Check::Ready | Check::Running => "pending",
+                Check::Done => "done",
+                Check::Failed => "unavailable",
+            };
+            let expires_at = row.until.min(
+                now.saturating_add(
+                    row.deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64,
+                ),
+            ) / 1000;
+            let last = rows.len() + 1 == MAX_PAGE;
+            rows.push(json!({
+                "room_id":room_id,"index":row.index,"kind":kind,"at_ms":row.at,
+                "duration_ms":row.duration_ms,"session":row.session,"voice":row.voice,
+                "continues":row.continuation,"interrupted":row.interrupted,"admitted":row.admitted,
+                "text":text,"alternative":alternative,
+                "check":check,"changed":row.changed,"expires_at":expires_at,
+                "older":last && candidates.peek().is_some(),
+            }));
+            if last {
+                break;
+            }
+        }
+        if !unreadable.is_empty() {
+            self.rows.retain(|r| {
+                if !unreadable.contains(&r.index) {
+                    return true;
+                }
+                self.used = self.used.saturating_sub(r.bytes);
+                self.unreadable = self.unreadable.saturating_add(1);
+                if let Some(session) = r.session {
+                    self.talks.retain(|_, t| t.index != session);
+                }
+                false
+            });
+        }
+        Some(json!({"rows":rows}))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,308 @@
+use super::*;
+use nexa_proto::v1::UtteranceKind as K;
+
+fn clip(id: u64, at: u64, kind: K) -> AudioUtterance {
+    AudioUtterance {
+        utterance_id: format!("clip-{id}"),
+        room_id: "fixture".into(),
+        kind: kind.into(),
+        captured_at_unix_ms: at,
+        sample_rate: 16_000,
+        audio_start_bound_unix_ms: at - 1000,
+        pcm_f32le: 0.01_f32.to_le_bytes().repeat(32_000),
+        speech_ratio: 0.85,
+        capture_epoch: 1,
+        ..Default::default()
+    }
+}
+
+fn speech(vector: &[f32]) -> Speech<'_> {
+    Speech {
+        text: "frase de prueba",
+        model: "fixture",
+        vector,
+        reliable: true,
+        interrupted: false,
+        control: 3,
+    }
+}
+
+fn response(text: &str) -> TranscribeResponse {
+    TranscribeResponse {
+        text: text.to_owned(),
+        avg_logprob: -0.3,
+        compression_ratio: 0.8,
+        no_speech_prob: 0.01,
+        ..Default::default()
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn grouping_is_per_room_epoch_model_control_and_conversation() {
+    let mut a = Archive::new().unwrap();
+    let mut first = [0.; 192];
+    first[0] = 1.;
+    let mut second = [0.; 192];
+    second[1] = 1.;
+    for (i, (room, at, person, epoch, revision, interrupted, model, voice, session)) in [
+        (0, 10_000, &first, 1, 3, false, "a", 1, 1),
+        (0, 12_000, &second, 1, 3, false, "a", 2, 1),
+        (1, 13_000, &second, 1, 3, false, "a", 1, 3),
+        (0, 15_000, &first, 1, 3, false, "a", 1, 1),
+        (0, 15_500, &second, 1, 3, true, "a", 1, 5),
+        (0, 18_000, &first, 2, 3, false, "a", 1, 6),
+        (0, 20_000, &second, 2, 5, false, "a", 1, 7),
+        (0, 21_000, &first, 2, 5, false, "b", 1, 8),
+        (0, 66_001, &second, 2, 5, false, "b", 1, 9),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut u = clip(i as u64, at, K::Ambient);
+        u.capture_epoch = epoch;
+        u.continues_segment = i == 3 || i == 4;
+        assert!(a.insert(
+            room,
+            1000,
+            &u,
+            at + 1500,
+            Some(Speech {
+                control: revision,
+                interrupted,
+                model,
+                ..speech(person)
+            })
+        ));
+        let row = a.rows.back().unwrap();
+        assert_eq!(
+            (row.voice, row.session),
+            (Some(voice), Some(session)),
+            "{i}"
+        );
+        assert_eq!(row.continuation, i == 3);
+        assert_eq!(row.interrupted, i == 4);
+    }
+    let mut status = CommandReviewStatus::default();
+    a.summarize(&mut status);
+    assert_eq!(
+        (
+            status.saved_segments,
+            status.archive_sessions,
+            status.voice_uncertain
+        ),
+        (9, 7, 0)
+    );
+    let page = a.page(1, "fixture", 0, 66_500).unwrap();
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["rows"][0]["index"], 3);
+    assert_eq!(page["rows"][0]["text"], "frase de prueba");
+    for secret in [
+        "embedding",
+        "vector",
+        "pcm",
+        "fingerprint",
+        "profile",
+        "clip-",
+        "centers",
+        "audio",
+    ] {
+        assert!(!page.to_string().contains(secret), "{secret}");
+    }
+    a.purge(127_000);
+    assert!(a.talks.is_empty());
+    assert_eq!(a.rows.len(), 9);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn first_sample_and_both_deadlines_bound_every_kind_even_with_a_clock_rewind() {
+    for k in [K::Command, K::RecoveredCommand, K::FollowUp, K::Ambient] {
+        let mut a = Archive::new().unwrap();
+        let mut u = clip(1, 50_000, k);
+        let speech_if_ambient = || (k == K::Ambient).then(|| speech(&[0.1; 192]));
+        for stamp in [0, 39_999, 40_000, 50_001] {
+            u.audio_start_bound_unix_ms = stamp;
+            assert!(!a.insert(0, 40_000, &u, 51_000, speech_if_ambient()));
+        }
+        u.audio_start_bound_unix_ms = 40_001;
+        assert!(!a.insert(0, 40_000, &u, 49_000, speech_if_ambient()));
+        assert!(!a.insert(0, 40_000, &u, 85_001, speech_if_ambient()));
+        assert!(a.insert(0, 40_000, &u, 51_000, speech_if_ambient()));
+        assert_eq!((a.skipped, a.unverified, a.boundary), (6, 3, 2));
+        let end = 40_001 + LIFETIME.as_millis() as u64;
+        assert!(a.rows[0].until < 40_001 + 86_400_000);
+        a.purge(end - 1);
+        assert!(
+            a.page(0, "fixture", 0, end - 1).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(a.rows.len(), 1);
+        a.purge(end);
+        assert!(a.rows.is_empty() && a.talks.is_empty());
+        assert_eq!(a.used, 0);
+        assert!(a.insert(0, 40_000, &u, 51_000, speech_if_ambient()));
+        a.rows[0].deadline = Instant::now();
+        a.purge(49_000);
+        assert!(a.rows.is_empty());
+        assert_eq!(a.used, 0);
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn local_rechecks_have_no_authority_and_never_lose_the_first_rendering() {
+    let mut a = Archive::new().unwrap();
+    let ambient = clip(1, 10_000, K::Ambient);
+    assert!(a.insert(0, 2_000, &ambient, 12_000, Some(speech(&[0.1; 192]))));
+    let u = clip(2, 14_000, K::FollowUp);
+    assert!(a.insert(0, 2_000, &u, 15_000, None));
+    assert!(!a.insert(1, 2_000, &u, 15_000, None));
+    a.annotate(1, &u, "otra sala", true);
+    a.annotate(0, &u, "primera lectura", false);
+    a.annotate(0, &u, "reemplazo indebido", true);
+    let (id, req) = a.next("es").unwrap();
+    assert_eq!(id, 2);
+    assert_eq!(req.mode(), SttMode::Ambient);
+    assert!(!req.hotwords.is_empty());
+    assert_eq!(
+        &req.pcm_f32le[16000..req.pcm_f32le.len() - 16000],
+        u.pcm_f32le.as_slice()
+    );
+    a.interrupted(id);
+    let (again, _) = a.next("es").unwrap();
+    assert_eq!(id, again);
+    a.finish(id, Some(&response("segunda lectura")));
+    let page = a.page(0, "fixture", 0, 15_001).unwrap();
+    let row = &page["rows"][0];
+    assert_eq!(row["admitted"], false);
+    assert_eq!(row["text"], "primera lectura");
+    assert_eq!(row["alternative"], "segunda lectura");
+    assert_eq!(row["changed"], true);
+    let (ambient_id, req) = a.next("es").unwrap();
+    assert!(req.hotwords.is_empty() && req.initial_prompt.is_empty());
+    assert_eq!(req.mode(), SttMode::Ambient);
+    a.finish(
+        ambient_id,
+        Some(&TranscribeResponse {
+            no_speech_prob: f32::NAN,
+            ..response("texto incierto")
+        }),
+    );
+    let page = a.page(0, "fixture", 2, 15_001).unwrap();
+    assert_eq!(page["rows"][0]["check"], "unavailable");
+    assert!(!page.to_string().contains("texto incierto"));
+    a.forget(&u.utterance_id);
+    assert!(!a.insert(0, 2000, &u, 15_100, None));
+    assert_eq!(a.rows.len(), 1);
+    assert!(a.next("es").is_none());
+    a.forget(&ambient.utterance_id);
+    assert!(a.rows.is_empty() && a.talks.is_empty());
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn only_a_bounded_page_and_an_encrypted_sliding_window_are_available() {
+    let mut a = Archive::new().unwrap();
+    for i in 1..=30 {
+        let u = clip(i, 10_000 + i, K::Command);
+        assert!(a.insert(0, 2_000, &u, 12_000, None));
+    }
+    let page = a.page(0, "fixture", 0, 13_000).unwrap();
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 24);
+    assert_eq!(rows[23]["index"], 7);
+    assert_eq!(rows[23]["older"], true);
+    let page = a.page(0, "fixture", 7, 13_000).unwrap();
+    assert_eq!(page["rows"].as_array().unwrap().len(), 6);
+    assert_eq!(page["rows"][5]["index"], 1);
+    assert_eq!(page["rows"][5]["older"], false);
+    a.max_bytes = a.rows[0].bytes * 2;
+    let u = clip(31, 20_000, K::Command);
+    assert!(a.insert(0, 2_000, &u, 22_000, None));
+    assert_eq!((a.rows.len(), a.evicted), (2, 29));
+    assert_eq!(a.used, a.max_bytes);
+    let (id, _) = a.next("es").unwrap();
+    a.interrupted(id);
+    let (again, _) = a.next("es").unwrap();
+    assert_ne!(id, again);
+    a.finish(again, Some(&response("otra frase")));
+    assert_eq!(a.next("es").unwrap().0, id);
+    a.interrupted(id);
+    assert_eq!(a.next("es").unwrap().0, id);
+    a.finish(id, Some(&response("listo")));
+    assert!(a.next("es").is_none());
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn late_first_pass_is_compared_and_a_bad_tag_only_retires_its_own_row() {
+    let mut a = Archive::new().unwrap();
+    for n in 1..=3 {
+        let u = clip(n, 10_000 + n * 1000, K::Command);
+        assert!(a.insert(0, 2_000, &u, 15_000, None));
+        let (id, _) = a.next("es").unwrap();
+        a.finish(id, Some(&response("segunda")));
+        a.annotate(0, &u, "primera", false);
+    }
+    let mut status = CommandReviewStatus::default();
+    a.summarize(&mut status);
+    assert_eq!(status.recheck_changed, 3);
+    a.rows[1].heard = a.rows[1].alternative.take();
+    let used = a.used;
+    let page = a.page(0, "fixture", 0, 15_000).unwrap();
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0]["index"].as_u64(), rows[1]["index"].as_u64()),
+        (Some(3), Some(1))
+    );
+    assert!(a.used < used);
+    assert_eq!((a.unreadable, a.rows.len()), (1, 2));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn damaged_centers_preserve_the_new_segment_without_attribution() {
+    for wrong_part in [false, true] {
+        let mut a = Archive::new().unwrap();
+        let person = [0.1; 192];
+        let first = clip(1, 10_000, K::Ambient);
+        assert!(a.insert(0, 2_000, &first, 12_000, Some(speech(&person))));
+        let part = if wrong_part {
+            Part::Audio
+        } else {
+            Part::Centers
+        };
+        let bad = a.cipher.seal(1, 0, part, b"invalid").unwrap();
+        a.talks.get_mut(&0).unwrap().centers = bad;
+        let second = clip(2, 13_000, K::Ambient);
+        assert!(a.insert(0, 2_000, &second, 14_000, Some(speech(&person))));
+        let page = a.page(0, "fixture", 0, 14_000).unwrap();
+        assert_eq!(page["rows"][0]["text"], "frase de prueba");
+        assert_ne!(page["rows"][0]["session"], page["rows"][1]["session"]);
+        assert!(page["rows"][0]["voice"].is_null());
+        assert_eq!(page["rows"][0]["interrupted"], true);
+        assert_eq!((a.rows.len(), a.unreadable, a.skipped), (2, 1, 0));
+        assert!(a.talks.is_empty());
+        let row = &a.rows[1];
+        assert_eq!(
+            a.cipher
+                .open(row.index, 0, Part::Audio, &row.audio)
+                .unwrap()
+                .as_slice(),
+            second.pcm_f32le
+        );
+    }
+}
+
+#[test]
+fn blank_or_unrenderable_output_is_never_a_completed_review() {
+    for invalid in ["", " \n\t", "\u{feff}\u{feff} ", "\u{2009}\u{feff}"] {
+        assert!(!readable(invalid));
+    }
+    assert!(readable("\u{feff}palabra"));
+    assert!(!readable(&"á".repeat(MAX_TEXT)));
+}

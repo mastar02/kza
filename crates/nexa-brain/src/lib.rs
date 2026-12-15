@@ -310,6 +310,13 @@ impl Brain {
         self.shutdown.cancel();
     }
 
+    /// Only after the control socket has drained and jobs have stopped.
+    pub async fn finish_clean_shutdown(&self) {
+        if self.shutdown.is_cancelled() && self.review.handoff_after_drain().await.is_err() {
+            tracing::warn!("could not confirm private review handoff on shutdown");
+        }
+    }
+
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
     }

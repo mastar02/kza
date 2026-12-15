@@ -119,25 +119,47 @@ async fn run() -> Result<(), BrainError> {
     notify.send("READY=1")?;
     tracing::info!("nexa-brain listening");
     let server_outcome = tokio::select! {
+        // A simultaneous failure takes precedence over a shutdown signal.
+        biased;
         result = &mut serve => Some(result),
         _ = &mut jobs => Some(Err(io::Error::other("brain background jobs stopped").into())),
-        _ = term.recv() => None,
-        _ = interrupt.recv() => None,
-        _ = notify.watchdog() => None,
+        // The watchdog normally runs forever. Any return is unexpected.
+        _ = notify.watchdog() => Some(Err(io::Error::other("brain watchdog stopped").into())),
+        Some(()) = term.recv() => None,
+        Some(()) = interrupt.recv() => None,
     };
     if notify.send("STOPPING=1").is_err() {
         tracing::warn!("systemd stop notification failed");
     }
     brain.shutdown();
-    if let Some(result) = server_outcome {
+    drain(
+        server_outcome,
+        serve,
+        jobs,
+        brain.finish_clean_shutdown(),
+        Duration::from_secs(2),
+    )
+    .await
+}
+
+async fn drain(
+    stopped: Option<Result<(), BrainError>>,
+    serve: impl Future<Output = Result<(), BrainError>>,
+    jobs: impl Future<Output = ()>,
+    handoff: impl Future<Output = ()>,
+    budget: Duration,
+) -> Result<(), BrainError> {
+    // Only a signal followed by both futures completing is a clean drain.
+    // An early server return, worker failure or timeout leaves review paused.
+    if let Some(result) = stopped {
         return result;
     }
-    match tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(serve, jobs).0
-    })
-    .await
-    {
-        Ok(result) => result,
+    match tokio::time::timeout(budget, async { tokio::join!(serve, jobs) }).await {
+        Ok((result, ())) => {
+            result?;
+            handoff.await;
+            Ok(())
+        }
         Err(_) => {
             tracing::warn!("brain shutdown grace period elapsed");
             Ok(())
@@ -160,4 +182,97 @@ fn main() -> Result<(), BrainError> {
     let result = runtime.block_on(run());
     runtime.shutdown_timeout(Duration::from_millis(400));
     result
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::future::{pending, ready};
+
+    #[tokio::test]
+    async fn only_a_signal_and_both_drained_futures_allow_review_to_continue() {
+        let mut resumed = 0;
+        let handoff = async {
+            resumed += 1;
+        };
+        let err = || -> BrainError { io::Error::other("job stopped").into() };
+        assert!(
+            drain(
+                Some(Err(err())),
+                pending(),
+                pending(),
+                handoff,
+                Duration::ZERO
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            drain(
+                Some(Ok(())),
+                pending(),
+                pending(),
+                async {
+                    resumed += 1;
+                },
+                Duration::ZERO
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            drain(
+                None,
+                ready(Err(err())),
+                ready(()),
+                async {
+                    resumed += 1;
+                },
+                Duration::from_secs(1)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            drain(
+                None,
+                pending(),
+                ready(()),
+                async {
+                    resumed += 1;
+                },
+                Duration::ZERO
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            drain(
+                None,
+                ready(Ok(())),
+                pending(),
+                async {
+                    resumed += 1;
+                },
+                Duration::ZERO
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(resumed, 0);
+        assert!(
+            drain(
+                None,
+                ready(Ok(())),
+                ready(()),
+                async {
+                    resumed += 1;
+                },
+                Duration::from_secs(1)
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(resumed, 1);
+    }
 }

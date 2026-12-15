@@ -4,7 +4,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -208,9 +208,9 @@ impl MlService for Ml {
         while bytes.last() == Some(&0) {
             bytes.pop();
         }
-        // Synthetic review RPCs prepend exactly 160 or 320 ms of silence.
+        // Synthetic comparisons use the calibration or private review padding.
         let prefix = bytes.iter().take_while(|x| **x == 0).count();
-        if [160 * 64, 320 * 64].contains(&prefix) {
+        if [160 * 64, 250 * 64, 320 * 64].contains(&prefix) {
             bytes.drain(..prefix);
         }
         let text = String::from_utf8(bytes)
@@ -219,6 +219,8 @@ impl MlService for Ml {
             return std::future::pending().await;
         }
         let (text, avg_logprob) = match text.as_str() {
+            "__private__" if prefix == 250 * 64 => ("Nexa, poné la luz amarilla".to_owned(), -0.20),
+            "__private__" => ("Una frase sin nombre".to_owned(), -0.90),
             "__clipped_room__" => ("Nexa, predeles gritorio.".to_owned(), -0.713),
             "__unclear_light__" => ("Nexa, ponele luz.".to_owned(), -0.84),
             "__unclear_direction__" => ("Nexa, prendele a algo.".to_owned(), -0.94),
@@ -277,6 +279,9 @@ impl MlService for Ml {
         if request.get_ref().sample_rate != 16000 {
             return Err(Status::invalid_argument("unexpected sample rate"));
         }
+        if request.get_ref().pcm_f32le.starts_with(b"sin etiqueta") {
+            return Err(Status::unavailable("fixture encoder unavailable"));
+        }
         Ok(Response::new(SpeakerEmbeddingResponse {
             vector: vec![0.01; 192],
             encoder_model_key: "test-encoder".into(),
@@ -305,6 +310,8 @@ impl MlService for Ml {
 
 #[derive(Debug)]
 pub struct Memory {
+    ambient_ready: Arc<AtomicBool>,
+    identity_queries: Arc<AtomicUsize>,
     queries: mpsc::UnboundedSender<QueryMemoryRequest>,
     observations: mpsc::UnboundedSender<(RecordVoiceObservationRequest, ActorContext)>,
     hits: Vec<MemorySearchHit>,
@@ -372,6 +379,7 @@ impl MemoryService for Memory {
         &self,
         _: Request<IdentifyVoiceRequest>,
     ) -> Reply<IdentifyVoiceResponse> {
+        self.identity_queries.fetch_add(1, Ordering::SeqCst);
         Err(Status::unimplemented("identify_voice"))
     }
     async fn upsert_voice_personality(
@@ -411,7 +419,11 @@ impl MemoryService for Memory {
         Err(Status::unimplemented("purge_retired_user"))
     }
     async fn get_ambient_control(&self, _: Request<Empty>) -> Reply<AmbientControlStatus> {
-        Err(Status::unimplemented("get_ambient_control"))
+        if self.ambient_ready.load(Ordering::SeqCst) {
+            Ok(Response::new(AmbientControlStatus::default()))
+        } else {
+            Err(Status::unimplemented("get_ambient_control"))
+        }
     }
     async fn set_ambient_pause(
         &self,
@@ -530,6 +542,8 @@ pub struct Harness {
     pub modes: mpsc::UnboundedReceiver<SttMode>,
     pub queries: mpsc::UnboundedReceiver<QueryMemoryRequest>,
     acoustic_parents: Mutex<HashMap<String, String>>,
+    pub ambient_ready: Arc<AtomicBool>,
+    pub identity_queries: Arc<AtomicUsize>,
     pub observations: mpsc::UnboundedReceiver<(RecordVoiceObservationRequest, ActorContext)>,
     capture: mpsc::Sender<std::result::Result<AudioUtterance, Status>>,
     hang_next_subscription: Arc<AtomicBool>,
@@ -605,7 +619,11 @@ impl Harness {
             synthesis,
             transcription,
         };
+        let ambient_ready = Arc::new(AtomicBool::new(false));
+        let identity_queries = Arc::new(AtomicUsize::new(0));
         let memory = Memory {
+            ambient_ready: ambient_ready.clone(),
+            identity_queries: identity_queries.clone(),
             queries: query,
             observations: observe,
             hits,
@@ -699,6 +717,8 @@ impl Harness {
             modes,
             queries,
             observations,
+            ambient_ready,
+            identity_queries,
             acoustic_parents: Mutex::new(HashMap::new()),
             capture,
             hang_next_subscription,
@@ -782,7 +802,10 @@ impl Harness {
                 parents.insert(clip.room_id.clone(), clip.utterance_id.clone());
             }
         }
-        if clip.kind() == UtteranceKind::Command {
+        if self.ambient_ready.load(Ordering::SeqCst) && clip.kind() == UtteranceKind::Ambient {
+            clip.pcm_f32le.resize(96_000, 0);
+        }
+        if clip.kind() == UtteranceKind::Command || self.ambient_ready.load(Ordering::SeqCst) {
             clip.audio_start_bound_unix_ms = clip.captured_at_unix_ms.saturating_sub(2_001);
         }
         self.capture.send(Ok(clip)).await?;

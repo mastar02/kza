@@ -89,6 +89,9 @@ impl Brain {
     // A closed window may have waited in the queue or crossed a pause/resume
     // while local inference was running. Recheck before each derived write.
     async fn ambient_window_allowed(&self, session: &ClosedSession) -> bool {
+        if !self.review.permits_legacy() {
+            return false;
+        }
         let Ok(control) = self.ambient_control().await else {
             return false;
         };
@@ -230,6 +233,9 @@ impl Brain {
                             actor: Some(operator_actor(&[Permission::MemoryReview])),
                             proposed: true,
                         };
+                        let Some(_legacy) = self.review.legacy_observation().await else {
+                            return;
+                        };
                         match memory.store_fact(req).await {
                             Ok(_) => stored_fact_contents.push(content),
                             Err(error) => warn!(
@@ -283,6 +289,9 @@ impl Brain {
                     Permission::MemoryReview,
                     Permission::VoicesReview,
                 ])),
+            };
+            let Some(_legacy) = self.review.legacy_observation().await else {
+                return;
             };
             match memory.upsert_voice_personality(req).await {
                 Ok(_) => stored_personalities = stored_personalities.saturating_add(1),

@@ -179,6 +179,9 @@ message SetCommandReviewRequest {
   optional bool enabled = 2;
   string expected_revision = 3;
   bool consent_confirmed = 4;
+  // A separate, explicit opt-in for private in-memory conversations and
+  // attempted requests. A legacy client must never widen the original scope.
+  bool conversation_consent_confirmed = 5;
 }
 
 message CommandReviewStatus {
@@ -198,6 +201,24 @@ message CommandReviewStatus {
   // No room, timestamp, text or speaker is associated with these totals.
   uint32 skipped_unverified = 13;
   uint32 skipped_boundary = 14;
+  // True also in guest mode, so pausing never falls back to legacy capture.
+  bool private_mode = 15;
+  uint32 saved_requests = 16;
+  uint32 saved_segments = 17;
+  uint32 rechecked = 18;
+  uint32 archive_skipped = 19;
+  uint32 archive_evicted = 20;
+  uint32 recheck_failed = 21;
+  uint32 archive_seconds = 22;
+  uint32 archive_limit_mib = 23;
+  uint32 voice_uncertain = 24;
+  uint32 archive_sessions = 25;
+  uint32 recheck_changed = 26;
+  // Subsets of archive_skipped. Never identify a speaker, room or turn.
+  uint32 archive_unverified = 27;
+  uint32 archive_boundary = 28;
+  // An unreadable text or set of anonymous labels was retired.
+  uint32 archive_unreadable = 29;
 }
 
 message SubscribeLiveEventsRequest {

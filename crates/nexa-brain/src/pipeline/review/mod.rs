@@ -1,10 +1,13 @@
-//! Opt-in comparison of commands on KZA. No replay reaches the turn router,
+//! Local, opt-in command and conversation review. No replay reaches the turn router,
 //! household worker, LLM, audio player, event stream or Home Assistant.
+mod archive;
+mod consent;
+mod speakers;
 mod vault;
 
 use std::{
     fmt, io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -13,17 +16,17 @@ use nexa_proto::v1::{
     AudioUtterance, CommandReviewStatus, SetCommandReviewRequest, SttMode, TranscribeRequest,
     UtteranceKind,
 };
-use ring::{
-    digest::{SHA256, digest},
-    rand::{SecureRandom, SystemRandom},
-};
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio::{
-    sync::{Mutex as AsyncMutex, Notify},
+    sync::{Notify, RwLock, RwLockReadGuard},
     time::Instant,
 };
 use tonic::Status;
 
-use self::vault::{Trial, Vault};
+use self::{
+    consent::Mode,
+    vault::{Trial, Vault},
+};
 use crate::{Brain, BrainClock, unsigned};
 
 const IDLE: Duration = Duration::from_secs(5);
@@ -33,17 +36,34 @@ const ACTIVE_RPC: Duration = Duration::from_secs(2);
 
 struct State {
     generation: String,
+    // An explicitly private household never falls back to durable profiles
+    // after a pause, including a pause requested by a legacy dashboard.
+    private: bool,
     window: Option<Vault>,
     persistence_failed: bool,
     last_live: Instant,
+    pending_changes: usize,
+    closing: bool,
+    failed_job: bool,
 }
 
 pub(crate) struct Review {
     marker: PathBuf,
     scope: Vec<String>,
     state: Mutex<State>,
-    transition: AsyncMutex<()>,
+    transition: RwLock<()>,
     change: Notify,
+}
+
+// Register synchronously before spawning so a disconnected client cannot
+// lose a queued pause to an orderly service restart.
+struct Change(Arc<Review>);
+
+impl Drop for Change {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.pending_changes = state.pending_changes.saturating_sub(1);
+    }
 }
 
 // Never derive Debug on anything containing a key, ciphertext or speech.
@@ -59,86 +79,36 @@ fn revision() -> Option<String> {
     Some(u128::from_le_bytes(bytes).to_string())
 }
 
-// The only persistent value is a consent marker scoped to the configured
-// rooms. Adding or removing a room requires a new explicit confirmation.
-fn consent(scope: &[String]) -> String {
-    let mut key = Vec::new();
-    for id in scope {
-        key.extend_from_slice(&(id.len() as u64).to_be_bytes());
-        key.extend_from_slice(id.as_bytes());
+fn start(now: u64, private: bool) -> Option<Vault> {
+    let mut window = Vault::new(now)?;
+    if private {
+        window.archive = Some(archive::Archive::new()?);
     }
-    format!("nexa.command-review.v1.{:?}", digest(&SHA256, &key))
-}
-
-fn persisted(path: &Path, scope: &[String]) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        result => result?,
-    };
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if !meta.is_file()
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != std::fs::metadata(parent)?.uid()
-        || meta.len() > 256
-        || std::fs::read_to_string(path)? != consent(scope)
-    {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(true)
-}
-
-fn persist(path: &Path, content: Option<&str>, generation: &str) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let parent = std::fs::File::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    if let Some(text) = content {
-        let tmp = path.with_extension(generation);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        if let Err(error) = file
-            .write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&tmp, path))
-        {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(error);
-        }
-        if let Err(error) = parent.sync_all() {
-            let _ = std::fs::remove_file(path);
-            return Err(error);
-        }
-    } else {
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            result => result?,
-        }
-        parent.sync_all()?;
-    }
-    Ok(())
+    Some(window)
 }
 
 impl Review {
     pub(crate) async fn open(marker: PathBuf, mut scope: Vec<String>, now: u64) -> Arc<Self> {
         scope.sort_unstable();
+        let generation = revision().unwrap_or_default();
         let saved = tokio::task::spawn_blocking({
             let marker = marker.clone();
             let scope = scope.clone();
-            move || persisted(&marker, &scope)
+            let generation = generation.clone();
+            move || consent::load(&marker, &scope, &generation)
         })
         .await
         .ok()
         .and_then(Result::ok);
-        let generation = revision().unwrap_or_default();
-        let window = if saved == Some(true) && !generation.is_empty() && !scope.is_empty() {
-            Vault::new(now)
+        // Unknown/corrupt consent is never an invitation to resume legacy storage.
+        let private = matches!(saved, None | Some(Mode::Private | Mode::Guests));
+        let active = matches!(saved, Some(Mode::Private | Mode::Commands));
+        let window = if active && !generation.is_empty() && !scope.is_empty() {
+            start(now, private)
         } else {
             None
         };
-        let persistence_failed = saved.is_none() || saved == Some(true) && window.is_none();
+        let persistence_failed = saved.is_none() || active && window.is_none();
         if persistence_failed {
             tracing::warn!(
                 "command review paused: cannot verify consent or start encrypted session"
@@ -149,11 +119,15 @@ impl Review {
             scope,
             state: Mutex::new(State {
                 generation,
+                private,
                 window,
                 persistence_failed,
                 last_live: Instant::now(),
+                pending_changes: 0,
+                closing: false,
+                failed_job: false,
             }),
-            transition: AsyncMutex::new(()),
+            transition: RwLock::new(()),
             change: Notify::new(),
         })
     }
@@ -163,6 +137,8 @@ impl Review {
             let mut state = poison.into_inner();
             state.window = None;
             state.persistence_failed = true;
+            state.private = true;
+            self.state.clear_poison();
             state
         })
     }
@@ -171,6 +147,8 @@ impl Review {
         let mut state = self.lock();
         let mut result = CommandReviewStatus {
             enabled: state.window.is_some(),
+            private_mode: state.private,
+            archive_limit_mib: archive::LIMIT_MIB,
             revision: state.generation.clone(),
             capacity: vault::LIMIT as u32,
             max_hours: vault::MAX_HOURS,
@@ -186,8 +164,49 @@ impl Review {
     }
 
     pub(crate) async fn status(&self, now: u64) -> CommandReviewStatus {
-        let _gate = self.transition.lock().await;
+        let _gate = self.transition.read().await;
         self.snapshot(now)
+    }
+
+    // Serialize the final legacy observation with a switch to private mode.
+    // Parallel rooms remain independent while legacy storage is enabled.
+    pub(crate) async fn legacy_observation(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let guard = self.transition.read().await;
+        (self.ambient_path() == AmbientPath::Legacy).then_some(guard)
+    }
+
+    pub(super) fn job_failed(&self) {
+        self.lock().failed_job = true;
+    }
+
+    fn register_change(self: &Arc<Self>) -> Result<Change, Status> {
+        let mut state = self.lock();
+        if state.closing {
+            return Err(Status::unavailable("review shutting down"));
+        }
+        state.pending_changes += 1;
+        Ok(Change(Arc::clone(self)))
+    }
+
+    // A pending transition vetoes handoff even before its task is polled.
+    // Once closing is set, no later request can falsely acknowledge a pause.
+    pub(crate) async fn handoff_after_drain(&self) -> io::Result<()> {
+        let generation = {
+            let mut state = self.lock();
+            state.closing = true;
+            if !state.private || state.persistence_failed || state.window.is_none() {
+                return Ok(());
+            }
+            state.window = None;
+            if state.pending_changes != 0 || state.failed_job {
+                tracing::warn!("review left paused after incomplete drain");
+                return Ok(());
+            }
+            state.generation.clone()
+        };
+        let path = self.marker.clone();
+        let scope = self.scope.clone();
+        tokio::task::spawn_blocking(move || consent::handoff(&path, &scope, &generation)).await?
     }
 
     pub(crate) async fn configure(
@@ -198,41 +217,64 @@ impl Review {
         let enabled = req
             .enabled
             .ok_or_else(|| Status::invalid_argument("missing review state"))?;
+        if !enabled && req.conversation_consent_confirmed {
+            return Err(Status::invalid_argument("unexpected guest confirmation"));
+        }
         if enabled && (!req.consent_confirmed || self.scope.is_empty()) {
             return Err(Status::failed_precondition("all occupants must consent"));
         }
         // Finish the transition even on a disconnected dashboard. Pausing is
         // unconditional. Resuming requires the exact current revision.
-        let this = Arc::clone(self);
+        let change = self.register_change()?;
         tokio::spawn(async move {
-            let _gate = this.transition.lock().await;
+            let this = &change.0;
+            let _gate = this.transition.write().await;
+            if this.lock().closing {
+                return Err(Status::unavailable("review shutting down"));
+            }
             let current = this.snapshot(unsigned(clock.now()));
             if enabled && (current.revision.is_empty() || req.expected_revision != current.revision)
             {
                 return Err(Status::aborted("review control changed"));
             }
-            if enabled && current.enabled {
+            if enabled && current.private_mode && !req.conversation_consent_confirmed {
+                return Err(Status::failed_precondition(
+                    "new conversation consent required",
+                ));
+            }
+            let private = current.private_mode || req.conversation_consent_confirmed;
+            if enabled && current.enabled && current.private_mode == private {
                 return Ok(current);
             }
+            let mode = match (enabled, private) {
+                (true, true) => Mode::Private,
+                (false, true) => Mode::Guests,
+                (true, false) => Mode::Commands,
+                (false, false) => Mode::Off,
+            };
             let generation = revision().unwrap_or_default();
             let mut pending = if enabled {
                 if generation.is_empty() {
                     return Err(Status::unavailable("session nonce unavailable"));
                 }
-                Some(Vault::new(0).ok_or_else(|| Status::unavailable("encryption unavailable"))?)
+                Some(
+                    start(0, private)
+                        .ok_or_else(|| Status::unavailable("encryption unavailable"))?,
+                )
             } else {
                 None
             };
             {
                 let mut state = this.lock();
                 state.generation = generation.clone();
+                state.private = private;
                 state.window = None;
             }
             this.change.notify_one();
             let path = this.marker.clone();
-            let content = enabled.then(|| consent(&this.scope));
+            let scope = this.scope.clone();
             let written = tokio::task::spawn_blocking(move || {
-                persist(&path, content.as_deref(), &generation)
+                consent::save(&path, &scope, mode, &generation)
             })
             .await;
             let now = unsigned(clock.now());
@@ -244,7 +286,7 @@ impl Review {
                         enabled,
                         "command review paused: cannot persist consent change"
                     );
-                } else {
+                } else if !state.closing {
                     if let Some(w) = pending.as_mut() {
                         w.since_ms = now;
                     }
@@ -354,6 +396,175 @@ fn request(pcm_f32le: Vec<u8>, language: &str) -> TranscribeRequest {
     }
 }
 
+/// Private capture never falls back to legacy persistent observation when
+/// consent is missing or an in-flight turn crosses a generation boundary.
+#[derive(PartialEq, Eq)]
+pub(super) enum AmbientPath {
+    Legacy,
+    Private(String),
+    Paused,
+}
+
+pub(super) use archive::Speech;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageRequest {
+    view: String,
+    room_id: String,
+    revision: String,
+    before: u64,
+}
+
+impl Review {
+    pub(crate) fn permits_legacy(&self) -> bool {
+        self.ambient_path() == AmbientPath::Legacy
+    }
+
+    pub(super) fn ambient_path(&self) -> AmbientPath {
+        let state = self.lock();
+        if state.persistence_failed {
+            return AmbientPath::Paused;
+        }
+        if !state.private {
+            return AmbientPath::Legacy;
+        }
+        if state.window.as_ref().is_some_and(|w| w.archive.is_some()) {
+            AmbientPath::Private(state.generation.clone())
+        } else {
+            AmbientPath::Paused
+        }
+    }
+
+    fn store(&self, u: &AudioUtterance, now: u64, ambient: Option<(&str, Speech<'_>)>) -> bool {
+        let mut state = self.lock();
+        if !state.private
+            || state.persistence_failed
+            || ambient
+                .as_ref()
+                .is_some_and(|(generation, _)| *generation != state.generation)
+        {
+            return false;
+        }
+        let Some(room) = self.scope.iter().position(|id| id == &u.room_id) else {
+            return false;
+        };
+        let Some(window) = state.window.as_mut() else {
+            return false;
+        };
+        let Some(archive) = window.archive.as_mut() else {
+            return false;
+        };
+        let saved = archive.insert(room, window.since_ms, u, now, ambient.map(|(_, s)| s));
+        if saved {
+            state.last_live = Instant::now();
+            self.change.notify_one();
+        }
+        saved
+    }
+
+    pub(super) fn attempt(&self, u: &AudioUtterance, now: u64) {
+        self.store(u, now, None);
+    }
+
+    pub(super) fn private_source_allowed(
+        &self,
+        u: &AudioUtterance,
+        now: u64,
+        generation: &str,
+        resumed: u64,
+    ) -> bool {
+        let mut state = self.lock();
+        if state.persistence_failed || generation != state.generation {
+            return false;
+        }
+        let Some(room) = self.scope.iter().position(|id| id == &u.room_id) else {
+            return false;
+        };
+        let Some(window) = state.window.as_mut() else {
+            return false;
+        };
+        let since = window.since_ms.max(resumed);
+        window
+            .archive
+            .as_mut()
+            .is_some_and(|a| a.verified(room, since, u, now))
+    }
+
+    pub(super) fn speech(
+        &self,
+        u: &AudioUtterance,
+        now: u64,
+        generation: &str,
+        speech: Speech<'_>,
+    ) -> bool {
+        self.store(u, now, Some((generation, speech)))
+    }
+
+    pub(super) fn annotate(&self, u: &AudioUtterance, text: &str, admitted: bool, now: u64) {
+        let mut state = self.lock();
+        if let Some(window) = state.window.as_mut()
+            && let Some(archive) = window.archive.as_mut()
+        {
+            archive.purge(now);
+            if let Some(room) = self.scope.iter().position(|id| id == &u.room_id) {
+                archive.annotate(room, u, text, admitted);
+            }
+        }
+    }
+
+    pub(crate) fn transcript_page(&self, body: &str, now: u64) -> Result<String, Status> {
+        let invalid = || Status::invalid_argument("invalid private transcript request");
+        let q: PageRequest = serde_json::from_str(body).map_err(|_| invalid())?;
+        if q.view != "private_review" || q.revision.is_empty() {
+            return Err(invalid());
+        }
+        let room = self
+            .scope
+            .iter()
+            .position(|id| id == &q.room_id)
+            .ok_or_else(invalid)?;
+        let mut state = self.lock();
+        if !state.private || state.persistence_failed || state.generation != q.revision {
+            return Err(Status::failed_precondition("private review changed"));
+        }
+        let archive = state
+            .window
+            .as_mut()
+            .and_then(|w| w.archive.as_mut())
+            .ok_or_else(|| Status::failed_precondition("private review paused"))?;
+        archive.purge(now);
+        let page = archive
+            .page(room, &q.room_id, q.before, now)
+            .ok_or_else(|| Status::data_loss("private review unavailable"))?;
+        Ok(page.to_string())
+    }
+}
+
+enum Purpose {
+    Padding { profile: usize, expected: [u8; 32] },
+    Transcript,
+}
+
+struct Work {
+    id: u64,
+    purpose: Purpose,
+    input: TranscribeRequest,
+}
+
+impl From<Trial> for Work {
+    fn from(t: Trial) -> Self {
+        Self {
+            id: t.id,
+            input: t.input,
+            purpose: Purpose::Padding {
+                profile: t.profile,
+                expected: t.expected,
+            },
+        }
+    }
+}
+
 impl Review {
     fn schedule(
         &self,
@@ -361,7 +572,7 @@ impl Review {
         language: &str,
         occupied: bool,
         after: Instant,
-    ) -> (Duration, Option<(String, Trial)>) {
+    ) -> (Duration, Option<(String, Work)>) {
         let mut state = self.lock();
         let generation = state.generation.clone();
         let ready = (state.last_live + IDLE).max(after);
@@ -388,7 +599,15 @@ impl Review {
         if wait <= ACTIVE_RPC {
             return (wait, None);
         }
-        (wait, window.next(language).map(|job| (generation, job)))
+        let job = window.next(language).map(Work::from).or_else(|| {
+            let (id, input) = window.archive.as_mut()?.next(language)?;
+            Some(Work {
+                id,
+                input,
+                purpose: Purpose::Transcript,
+            })
+        });
+        (wait, job.map(|job| (generation, job)))
     }
 
     fn score(&self, generation: &str, id: u64, profile: usize, matched: bool, now: u64) {
@@ -422,12 +641,7 @@ impl Brain {
                     _ = tokio::time::sleep(wait) => continue,
                 }
             };
-            let Trial {
-                id,
-                profile,
-                expected,
-                input,
-            } = job;
+            let Work { id, purpose, input } = job;
             after = Instant::now() + MIN_GAP;
             let result = tokio::select! {
                 biased;
@@ -435,18 +649,34 @@ impl Brain {
                 _ = changed => {
                     let mut state=self.review.lock();
                     if state.generation==generation && let Some(w)=state.window.as_mut() {
-                        w.interrupted(id,profile);
+                        match purpose {
+                            Purpose::Padding{profile,..}=>w.interrupted(id,profile),
+                            Purpose::Transcript=>if let Some(archive)=w.archive.as_mut(){archive.interrupted(id)},
+                        }
                     }
                     continue;
                 }
                 result = tokio::time::timeout(ACTIVE_RPC,self.ml.transcribe(input))=>result,
             };
-            if let Ok(Ok(response)) = result
-                && valid_comparison(&response)
-            {
-                let matched = vault::fingerprint(&response.text) == expected;
-                self.review
-                    .score(&generation, id, profile, matched, self.now());
+            let response = result.ok().and_then(Result::ok).filter(valid_comparison);
+            match purpose {
+                Purpose::Padding { profile, expected } => {
+                    if let Some(response) = response {
+                        let matched = vault::fingerprint(&response.text) == expected;
+                        self.review
+                            .score(&generation, id, profile, matched, self.now());
+                    }
+                }
+                Purpose::Transcript => {
+                    let mut state = self.review.lock();
+                    if state.generation == generation
+                        && let Some(archive) =
+                            state.window.as_mut().and_then(|w| w.archive.as_mut())
+                    {
+                        archive.purge(self.now());
+                        archive.finish(id, response.as_ref());
+                    }
+                }
             }
         }
     }
@@ -617,6 +847,188 @@ mod tests {
         );
     }
 
+    fn all_present(revision: &str) -> SetCommandReviewRequest {
+        SetCommandReviewRequest {
+            conversation_consent_confirmed: true,
+            ..request_state(true, revision)
+        }
+    }
+
+    #[tokio::test]
+    async fn private_consent_survives_only_a_clean_handoff_and_guests_survive_any_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy");
+        let rooms = vec!["living".to_owned()];
+        let open = || Review::open(path.clone(), rooms.clone(), 10_000);
+        let clock: Arc<dyn BrainClock> = Arc::new(TestClock);
+        let r = open().await;
+        let first = r.status(10_000).await;
+        let commands = r
+            .configure(request_state(true, &first.revision), clock.clone())
+            .await
+            .unwrap();
+        assert!(
+            commands.enabled && !commands.private_mode && r.ambient_path() == AmbientPath::Legacy
+        );
+        let mut no = all_present(&commands.revision);
+        no.consent_confirmed = false;
+        assert!(r.configure(no, clock.clone()).await.is_err());
+        assert!(!r.status(10_000).await.private_mode);
+        let lease = r.legacy_observation().await.unwrap();
+        assert!(r.transition.try_write().is_err());
+        let writer = tokio::spawn({
+            let r = r.clone();
+            let clock = clock.clone();
+            async move { r.configure(all_present(&commands.revision), clock).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while r.lock().pending_changes == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!writer.is_finished());
+        drop(lease);
+        let active = writer.await.unwrap().unwrap();
+        assert!(active.enabled && active.private_mode && !active.persistence_failed);
+        assert!(r.legacy_observation().await.is_none());
+        let u = AudioUtterance {
+            utterance_id: "fixture".into(),
+            ..command()
+        };
+        r.attempt(&u, 12_000);
+        assert_eq!(r.status(12_000).await.saved_requests, 1);
+        let paused_marker = std::fs::read(&path).unwrap();
+        r.handoff_after_drain().await.unwrap();
+        assert!(!r.status(12_000).await.enabled);
+        drop(r);
+        let r = open().await;
+        let fresh = r.status(12_000).await;
+        assert!(fresh.enabled && fresh.private_mode && !fresh.persistence_failed);
+        assert_eq!(fresh.saved_requests, 0);
+        assert_ne!(active.revision, fresh.revision);
+        assert_eq!(std::fs::read(&path).unwrap(), paused_marker);
+        // An unclean exit cannot leave the review armed.
+        drop(r);
+        let r = open().await;
+        let blocked = r.status(12_000).await;
+        assert!(blocked.private_mode && !blocked.enabled && !blocked.persistence_failed);
+        r.attempt(&u, 12_000);
+        assert_eq!(r.status(12_000).await.saved_requests, 0);
+        assert!(r.ambient_path() == AmbientPath::Paused);
+        assert!(
+            r.configure(request_state(true, &blocked.revision), clock.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            r.configure(all_present(&fresh.revision), clock.clone())
+                .await
+                .is_err()
+        );
+        let active = r
+            .configure(all_present(&blocked.revision), clock.clone())
+            .await
+            .unwrap();
+        assert!(active.enabled);
+        let part = AudioUtterance {
+            utterance_id: "delayed".into(),
+            kind: UtteranceKind::Ambient.into(),
+            speech_ratio: 0.8,
+            ..command()
+        };
+        let speech = || Speech {
+            text: "prueba",
+            vector: &[],
+            model: "",
+            control: 1,
+            interrupted: false,
+            reliable: false,
+        };
+        assert!(!r.private_source_allowed(&part, 12_000, &fresh.revision, 0));
+        assert!(!r.speech(&part, 12_000, &fresh.revision, speech()));
+        assert!(!r.private_source_allowed(&part, 12_000, &active.revision, 10_340));
+        assert_eq!(r.status(12_000).await.archive_boundary, 1);
+        assert!(r.private_source_allowed(&part, 12_000, &active.revision, 10_010));
+        assert!(r.speech(&part, 12_000, &active.revision, speech()));
+        let saved = r.status(12_000).await;
+        assert_eq!((saved.saved_segments, saved.voice_uncertain), (1, 1));
+        let guests = r
+            .configure(request_state(false, ""), clock.clone())
+            .await
+            .unwrap();
+        assert!(guests.private_mode && !guests.enabled && !guests.persistence_failed);
+        r.handoff_after_drain().await.unwrap();
+        drop(r);
+        let r = open().await;
+        assert!(r.ambient_path() == AmbientPath::Paused);
+        assert!(r.legacy_observation().await.is_none());
+        assert!(!r.status(12_000).await.enabled);
+        drop(r);
+        let moved = Review::open(path, vec!["hall".to_owned()], 12_000).await;
+        let unavailable = moved.status(12_000).await;
+        assert!(!unavailable.enabled && unavailable.private_mode && unavailable.persistence_failed);
+        assert!(moved.ambient_path() == AmbientPath::Paused);
+        assert!(moved.legacy_observation().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_pause_or_failed_worker_prevents_handoff() {
+        let clock: Arc<dyn BrainClock> = Arc::new(TestClock);
+        for disconnect in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("policy");
+            let rooms = vec!["living".to_owned()];
+            let r = Review::open(path.clone(), rooms.clone(), 10_000).await;
+            let revision = r.status(10_000).await.revision;
+            let active = r
+                .configure(all_present(&revision), clock.clone())
+                .await
+                .unwrap();
+            assert!(active.enabled);
+            if disconnect {
+                // Force the pause to queue before it gets its write lock.
+                let guard = r.transition.read().await;
+                let request = tokio::spawn({
+                    let r = r.clone();
+                    let clock = clock.clone();
+                    async move { r.configure(request_state(false, ""), clock).await }
+                });
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while r.lock().pending_changes == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                request.abort();
+                assert!(request.await.is_err());
+                r.handoff_after_drain().await.unwrap();
+                drop(guard);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while r.lock().pending_changes != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                r.job_failed();
+                r.handoff_after_drain().await.unwrap();
+            }
+            assert!(
+                r.configure(all_present(&active.revision), clock.clone())
+                    .await
+                    .is_err()
+            );
+            drop(r);
+            let reopened = Review::open(path, rooms, 11_000).await;
+            assert!(reopened.ambient_path() == AmbientPath::Paused);
+            assert!(!reopened.status(11_000).await.enabled);
+        }
+    }
+
     #[test]
     fn the_oldest_sample_has_a_separate_deadline_from_the_wake() {
         let u = AudioUtterance {
@@ -668,7 +1080,13 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let result = r
-            .configure(request_state(true, &status.revision), Arc::new(TestClock))
+            .configure(
+                SetCommandReviewRequest {
+                    conversation_consent_confirmed: true,
+                    ..request_state(true, &status.revision)
+                },
+                Arc::new(TestClock),
+            )
             .await
             .unwrap();
         assert!(result.persistence_failed && !result.enabled);

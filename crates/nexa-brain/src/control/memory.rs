@@ -138,6 +138,24 @@ pub(super) async fn query_voice_captures(
         request.actor.as_ref(),
         &[P::VoicesRead, P::VoicesReview, P::AdminManage],
     )?;
+    if serde_json::from_str::<serde_json::Value>(&request.query_json)
+        .is_ok_and(|v| v.get("view").and_then(|s| s.as_str()) == Some("private_review"))
+    {
+        authorize(
+            request.actor.as_ref(),
+            &[
+                P::ConversationsRead,
+                P::VoicesRead,
+                P::VoicesReview,
+                P::AdminManage,
+            ],
+        )?;
+        let payload_json = control
+            .0
+            .review
+            .transcript_page(&request.query_json, control.0.now())?;
+        return ok(v1::VoiceCaptureQueryResponse { payload_json });
+    }
     ok(control.memory()?.query_captures(request).await?)
 }
 

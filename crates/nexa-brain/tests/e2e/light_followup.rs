@@ -743,6 +743,7 @@ async fn command_review_compares_only_on_device_never_reissues_a_home_order_and_
         actor: admin.clone(),
         enabled: Some(true),
         consent_confirmed: true,
+        conversation_consent_confirmed: false,
         expected_revision: initial.revision,
     };
     for forbidden in [
@@ -924,6 +925,7 @@ async fn command_review_only_rereads_status_for_the_same_target_and_never_repeat
             enabled: Some(true),
             expected_revision: initial.revision,
             consent_confirmed: true,
+            conversation_consent_confirmed: false,
         })
         .await?;
     h.clock.advance(3);
@@ -1045,6 +1047,7 @@ async fn enable_comparison(h: &mut Harness) -> Result<v1::ActorRequest> {
             actor: read.actor.clone(),
             enabled: Some(true),
             consent_confirmed: true,
+            conversation_consent_confirmed: false,
             expected_revision: revision,
         })
         .await?;

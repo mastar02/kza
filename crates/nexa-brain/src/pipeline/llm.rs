@@ -385,7 +385,9 @@ impl Brain {
                 status = "non_json_fallback",
                 "Local HA LLM router returned non-JSON"
             );
-            if super::dispatch::debug_voice_transcripts() {
+            if super::dispatch::debug_voice_transcripts()
+                && let Some(_legacy) = self.review.legacy_observation().await
+            {
                 tracing::info!(
                     debug_voice = true,
                     room_id = %turn.zone,
@@ -405,7 +407,9 @@ impl Brain {
             return Ok(reply);
         };
 
-        if super::dispatch::debug_voice_transcripts() {
+        if super::dispatch::debug_voice_transcripts()
+            && let Some(_legacy) = self.review.legacy_observation().await
+        {
             tracing::info!(
                 debug_voice = true,
                 room_id = %turn.zone,

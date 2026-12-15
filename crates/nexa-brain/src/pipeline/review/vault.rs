@@ -1,5 +1,6 @@
 //! Volatile authenticated storage for local recognition comparisons.
-//! Ciphertext and its session key disappear together. Neither has a file format.
+//! The optional conversation archive has a separate ephemeral key. Both
+//! stores and both keys disappear with the window. Neither has a file format.
 
 use std::{collections::VecDeque, time::Duration};
 
@@ -31,6 +32,7 @@ struct Clip {
 }
 
 pub(super) struct Vault {
+    pub archive: Option<super::archive::Archive>,
     pub closed: nexa_llm::CancellationToken,
     secret: Zeroizing<[u8; 32]>,
     seq: u64,
@@ -72,6 +74,7 @@ impl Vault {
         let mut secret = Zeroizing::new([0; 32]);
         SystemRandom::new().fill(&mut *secret).ok()?;
         Some(Self {
+            archive: None,
             closed: nexa_llm::CancellationToken::new(),
             secret,
             seq: 0,
@@ -90,6 +93,9 @@ impl Vault {
     }
 
     pub fn purge(&mut self, unix_ms: u64) {
+        if let Some(archive) = &mut self.archive {
+            archive.purge(unix_ms);
+        }
         let now = Instant::now();
         // New admissions already require an age below ten seconds.
         self.erased
@@ -99,6 +105,9 @@ impl Vault {
     }
 
     pub fn forget(&mut self, id: &str) {
+        if let Some(archive) = &mut self.archive {
+            archive.forget(id);
+        }
         let turn = digest(&SHA256, id.as_bytes());
         self.clips
             .retain(|clip| clip.turn.as_ref() != turn.as_ref());
@@ -144,7 +153,16 @@ impl Vault {
     }
 
     pub fn next_expiry(&self) -> Option<Instant> {
-        self.clips.front().map(|clip| clip.expires)
+        self.clips
+            .front()
+            .map(|clip| clip.expires)
+            .into_iter()
+            .chain(
+                self.archive
+                    .as_ref()
+                    .and_then(|archive| archive.next_deadline()),
+            )
+            .min()
     }
 
     /// Open one authenticated sample at a time. Mark it consumed before the
@@ -191,6 +209,9 @@ impl Vault {
     }
 
     pub fn summarize(&self, status: &mut CommandReviewStatus) {
+        if let Some(archive) = &self.archive {
+            archive.summarize(status);
+        }
         status.retained = self.clips.len() as u32;
         status.skipped_unverified = self.skipped_unverified;
         status.skipped_boundary = self.skipped_boundary;

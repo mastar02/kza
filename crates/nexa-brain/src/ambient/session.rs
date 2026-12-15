@@ -9,7 +9,7 @@ use super::source::{SourceClassifier, SourceKind, TvTracker};
 const SESSION_IDLE_GAP_MS: u64 = 45_000;
 
 /// A clock rewind cannot prove continuity across two recorded events.
-pub(super) fn same_capture_window(previous: u64, current: u64) -> bool {
+pub(crate) fn same_capture_window(previous: u64, current: u64) -> bool {
     current
         .checked_sub(previous)
         .is_some_and(|gap| gap <= SESSION_IDLE_GAP_MS)

@@ -80,23 +80,25 @@ pub(super) fn recovery_evidence(
 
 fn contains_wake_word(text: &str) -> bool {
     // Match explicit Nexa wake variants; intentionally exclude common nouns like "casa".
-    words(text).split_whitespace().any(|word| {
-        matches!(
-            word,
-            "nexa"
-                | "nexia"
-                | "neza"
-                | "nexta"
-                | "nesa"
-                | "neska"
-                | "nexca"
-                | "nexo"
-                | "kaza"
-                | "alexa"
-                | "next"
-                | "necks"
-        )
-    })
+    words(text).split_whitespace().any(is_wake_variant)
+}
+
+fn is_wake_variant(word: &str) -> bool {
+    matches!(
+        word,
+        "nexa"
+            | "nexia"
+            | "neza"
+            | "nexta"
+            | "nesa"
+            | "neska"
+            | "nexca"
+            | "nexo"
+            | "kaza"
+            | "alexa"
+            | "next"
+            | "necks"
+    )
 }
 
 fn is_bare_clitic_command(text: &str) -> bool {
@@ -455,6 +457,28 @@ impl Brain {
         let stale_context = (follow_up || restricted)
             && !routed.acceptance.ring_stop
             && self.active.followups.generation() != generation;
+        // A nearby conversation can trip even a strong wake. In anonymous
+        // review and guest mode, never open a free-form chat on that alone.
+        // Keep independently parsed home requests and active follow-ups.
+        let unnamed_chat = wake
+            && !follow_up
+            && !restricted
+            && !routed.acceptance.ring_stop
+            && matches!(routed.route, Route::SlowLlm)
+            && !self.review.permits_legacy()
+            && !words(&stt.text)
+                .split_whitespace()
+                .next()
+                .is_some_and(is_wake_variant)
+            && self.router.home_state_query(&routed, room).is_none()
+            && self
+                .router
+                .inferred_home_command(&routed.decision.normalized_text, room)
+                .is_none()
+            && self
+                .router
+                .inferred_action_limit(&routed.decision.normalized_text)
+                != nexa_nlu::grammar::InferredActionLimit::LocalLightOn;
         let silent_drop_reason = if stale_context {
             Some("stale_voice_stream")
         } else if color_denied {
@@ -469,7 +493,7 @@ impl Brain {
             Some("busy_recovery")
         } else if light_attempt && !light_followup {
             Some("unverified_light_followup")
-        } else if unverified_wake && !private_turn {
+        } else if (unverified_wake && !private_turn) || unnamed_chat {
             Some("unverified_wake")
         } else if let Some(drop_reason) = followup_drop_reason {
             Some(drop_reason)
@@ -480,7 +504,9 @@ impl Brain {
         };
         let admitted_route =
             admitted && !matches!(routed.route, Route::Rejected) && silent_drop_reason.is_none();
-        // Review is narrower than ordinary command admission. Only a direct,
+        self.review
+            .annotate(utterance, &stt.text, admitted_route, now_ms);
+        // Padding calibration is narrower than private transcript review. Only a direct,
         // addressed home request is eligible. Never enqueue ambient, follow-up,
         // fallback, LLM, negative, unverified or conflicting transcripts.
         if admitted_route
@@ -518,6 +544,7 @@ impl Brain {
             .then(|| stt.text.chars().take(320).collect::<String>());
         if let Some(preview) = &transcript_preview
             && debug_voice_transcripts()
+            && let Some(_legacy) = self.review.legacy_observation().await
         {
             tracing::info!(
                 debug_voice = true,
@@ -738,6 +765,8 @@ impl Brain {
         if !self.config.core.memory.enabled {
             return None;
         }
+        // A pending transition waits for any legacy profile lookup in flight.
+        let _legacy = self.review.legacy_observation().await?;
         let lookup = async {
             let emb = self
                 .ml

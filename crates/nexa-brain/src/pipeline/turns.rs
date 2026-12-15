@@ -31,6 +31,7 @@ const DISTILL_QUEUE_CAPACITY: usize = 32;
 const AMBIENT_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_OBSERVATION_PREVIEW_BYTES: usize = 4096;
 const VOICE_ID_TIMEOUT: Duration = Duration::from_millis(200);
+const PRIVATE_LABEL_TIMEOUT: Duration = Duration::from_secs(2);
 // One transcription plus one queued interruption per room. A stuck model must
 // not monopolize every room's slots or execute an old instruction after recovery.
 const ROOM_ADMISSIONS: usize = 2;
@@ -293,7 +294,12 @@ impl Brain {
                         tokio::select! {
                             biased;
                             _ = self.shutdown.cancelled() => break tonic::Code::Cancelled,
-                            Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
+                            Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                                if result.is_err() {
+                                    self.review.job_failed();
+                                    tracing::warn!("voice worker exited unexpectedly");
+                                }
+                            }
                             item = stream.next() => match item {
                                 Some(Ok(utterance)) => self.accept(utterance, &mut jobs, &mut ambient_rooms, &distill_tx, ambient_enabled),
                                 Some(Err(error)) => break error.code(),
@@ -330,11 +336,18 @@ impl Brain {
         }
         ambient_rooms.clear();
         drop(distill_tx);
-        let grace = async { while jobs.join_next().await.is_some() {} };
+        let grace = async {
+            while let Some(result) = jobs.join_next().await {
+                if result.is_err() {
+                    self.review.job_failed();
+                }
+            }
+        };
         if tokio::time::timeout(Duration::from_millis(600), grace)
             .await
             .is_err()
         {
+            self.review.job_failed();
             jobs.shutdown().await;
         }
     }
@@ -418,7 +431,8 @@ impl Brain {
         }
         let brain = Arc::clone(self);
         if utterance.kind() == UtteranceKind::Ambient {
-            if !ambient_enabled {
+            if !ambient_enabled || self.review.ambient_path() == super::review::AmbientPath::Paused
+            {
                 return;
             }
             let received = Instant::now();
@@ -436,6 +450,9 @@ impl Brain {
             utterance.kind(),
             UtteranceKind::Command | UtteranceKind::RecoveredCommand | UtteranceKind::FollowUp
         ) {
+            // Keep only in the separately authorized volatile review. This
+            // includes clips that admission must discard without running STT.
+            self.review.attempt(&utterance, self.now());
             if utterance.kind() == UtteranceKind::FollowUp
                 && !self
                     .active
@@ -522,7 +539,12 @@ impl Brain {
         item: &QueuedAmbient,
         distill_tx: &mpsc::Sender<ClosedSession>,
     ) -> Result<&'static str, Status> {
+        use super::review::{AmbientPath, Speech};
         let utterance = &item.utterance;
+        let path = self.review.ambient_path();
+        if path == AmbientPath::Paused {
+            return Ok("private_paused");
+        }
         let Some(memory) = &self.memory else {
             return Ok("memory_disabled");
         };
@@ -540,18 +562,47 @@ impl Brain {
         if Instant::now() >= item.deadline() {
             return Ok("timed_out");
         }
+        if let AmbientPath::Private(generation) = &path
+            && !self.review.private_source_allowed(
+                utterance,
+                self.now(),
+                generation,
+                before.updated_at_unix_ms,
+            )
+        {
+            return Ok("review_skipped");
+        }
         let transcript = self.transcribe(utterance, SttMode::Ambient);
         let embedding = self.ml.embed_speaker(v1::EmbedSpeakerRequest {
             pcm_f32le: utterance.pcm_f32le.clone(),
             sample_rate: utterance.sample_rate,
         });
-        let (transcript, embedding) = tokio::try_join!(transcript, embedding)?;
-        if embedding.vector.len() != 192
-            || !embedding.vector.iter().all(|value| value.is_finite())
-            || embedding.encoder_model_key.trim().is_empty()
-        {
-            return Err(Status::data_loss("invalid speaker embedding"));
-        }
+        let usable = |embedding: &v1::SpeakerEmbeddingResponse| {
+            embedding.vector.len() == 192
+                && embedding.vector.iter().all(|value| value.is_finite())
+                && !embedding.encoder_model_key.trim().is_empty()
+        };
+        let (transcript, embedding) = if matches!(path, AmbientPath::Private(_)) {
+            // A failed or slow encoder must not cost a good transcript.
+            // Absence of a vector results in an unassigned voice.
+            let (transcript, label) = tokio::try_join!(transcript, async {
+                Ok::<_, Status>(
+                    tokio::time::timeout(PRIVATE_LABEL_TIMEOUT, embedding)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .filter(usable)
+                        .unwrap_or_default(),
+                )
+            })?;
+            (transcript, label)
+        } else {
+            let (transcript, embedding) = tokio::try_join!(transcript, embedding)?;
+            if !usable(&embedding) {
+                return Err(Status::data_loss("invalid speaker embedding"));
+            }
+            (transcript, embedding)
+        };
         let after = self.ambient_control().await?;
         if after.paused || after.revision != before.revision {
             return Ok("control_changed");
@@ -561,6 +612,38 @@ impl Brain {
             self.ambient
                 .classify(utterance, &transcript, media_playing, after.revision)
         else {
+            return Ok("control_changed");
+        };
+        if path != self.review.ambient_path() {
+            return Ok("control_changed");
+        }
+        if let AmbientPath::Private(generation) = &path {
+            // Do not identify a person, create a fingerprint, send ambient
+            // text to distillation or let a media stream pass via identity.
+            match source {
+                SourceKind::Noise => return Ok("filtered_noise"),
+                SourceKind::MediaTv { .. } => return Ok("filtered_media_tv"),
+                SourceKind::Live => {}
+            }
+            let saved = self.review.speech(
+                utterance,
+                self.now(),
+                generation,
+                Speech {
+                    text: transcript.text.trim(),
+                    vector: &embedding.vector,
+                    model: &embedding.encoder_model_key,
+                    control: after.revision,
+                    interrupted: item.interrupted,
+                    reliable: !embedding.vector.is_empty()
+                        && transcript.no_speech_prob <= 0.20
+                        && transcript.avg_logprob >= -0.85
+                        && utterance.speech_ratio >= 0.35,
+                },
+            );
+            return Ok(if saved { "observed" } else { "review_skipped" });
+        }
+        let Some(_legacy) = self.review.legacy_observation().await else {
             return Ok("control_changed");
         };
         match source {
