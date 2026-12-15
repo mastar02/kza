@@ -75,3 +75,63 @@ obliga a abstenerse. No se renormaliza entre candidatos.
    nombre, verbo, omisiones, forma de pago, polaridad y «no» en los
    mismos bytes. No equiparar acuerdo con acierto. Los tiempos p50/p95/p99
    son de inferencia del WAV ya leído, sin captura ni despacho.
+
+## Ejecución
+
+Usar un checkout limpio y un directorio privado `$D` externo a Git. Cada
+etapa crea una carpeta nueva. `$ASSETS/voices` contiene los cinco ONNX y sus
+JSON fijados en `off_contrast_bank.pins()`. Para sintetizar se usa Piper,
+SciPy, NumPy y ONNX Runtime CPU. La segunda etapa requiere NumPy y el
+modelo IPA local de [CTC_CROPS](CTC_CROPS.md) con las mismas huellas en
+`$ASSETS/ipa/{model_quantized.onnx,vocab.json}`.
+
+```bash
+set -eu
+LAB=tests-v2/voice_lab/off_contrast.py
+python "$LAB" freeze "$ASSETS" "$D/off-bank"
+BANK_SHA=$(sha256sum "$D/off-bank/manifest.json" | cut -d' ' -f1)
+python "$LAB" score "$ASSETS" "$D/off-bank" "$D/off-score" \
+  --sha256 "$BANK_SHA" --threads 2
+```
+
+La etapa opcional debe usar el mismo código y la misma grilla. Requiere
+el entorno local del worker con Faster Whisper y CTranslate2, GPU 0 y
+`$ASSETS/models/whisper-v3-turbo`. La huella del directorio del modelo
+queda en el informe. Al reutilizar resultados, conservar los SHA-256
+originales fuera de las carpetas de resultados y cotejarlos antes de leer.
+
+```bash
+IPA_SHA=$(sha256sum "$D/off-score/run.json" | cut -d' ' -f1)
+CUDA_VISIBLE_DEVICES=0 python "$LAB" turbo "$ASSETS" "$D/off-bank" \
+  "$D/off-turbo" --sha256 "$BANK_SHA" --ipa "$D/off-score/run.json" "$IPA_SHA"
+```
+
+Las etapas registran avance cada 80 casos. Leer solo `run.json` con
+`status=complete`. `scores.jsonl` contiene las masas IPA por caso y
+`comparison.jsonl` agrega indicadores léxicos de Turbo. La comparación
+exige exactamente la misma secuencia de PCM, incluidos los controles.
+Las huellas fijan la procedencia del ensayo, sin autenticar a terceros.
+
+## Interpretación
+
+- En `reports.fit.primary` y `reports.validation.primary` hay 204 y 136
+  pares. `methods` contrasta `previous`, `broad`, `separated` y, si se
+  ejecutó, `turbo`. `changes` compara `separated` con `previous` por
+  ejemplo. Una ganancia no compensa perder un objetivo o añadir un cruce
+  en otro contraste. `supported` solo evalúa esa hipótesis acústica.
+- `reports.validation["contrast/paga_voseo"]` aísla «Nexa, apagá la luz»
+  frente a «Nexa, pagá la luz». Son ocho pares con dos voces. En ajuste
+  hay doce con tres voces. Las cuatro variantes de una misma voz están
+  correlacionadas. Conviene mirar `target_only`, `both`, `control_only`
+  y `neither` junto con `target` y `contrast`. Una clave ausente en los
+  conteos de un método ejecutado representa cero observaciones.
+- `split`, `shared`, `rhotic` y demás categorías de masa cuentan cuántas
+  veces se alcanzó 0,025, aun si el verificador se abstuvo. La continuidad
+  de la señal no demuestra separación entre palabras. Examinar también
+  `contrast/correction`, `contrast/intonation` y `contrast/removed_quote`.
+  Un prefijo idéntico no resuelve qué quiso decir la persona.
+- Turbo normaliza tildes y puntuación. `turbo` cuenta el prefijo literal
+  de nombre y verbo. `turbo_missing_off_form` indica ausencia de una forma
+  del léxico de apagado en todo el texto. En los contrastes esa ausencia
+  puede ser correcta. Ni esta prueba ni el acuerdo de ambos motores miden
+  permisos, confirmación de acciones o confiabilidad doméstica.
