@@ -1,7 +1,8 @@
 use super::*;
 use nexa_proto::sockets;
 use rustix::fs::{FlockOperation, OFlags, flock};
-use std::{ffi::OsStr, os::unix::fs::OpenOptionsExt};
+use std::{ffi::OsStr, future::Future, os::unix::fs::OpenOptionsExt};
+use tokio::{net::UnixStream, sync::oneshot};
 
 fn recoverable_socket(metadata: &fs::Metadata, uid: u32) -> bool {
     // UMask=0077 creates the socket as 0700. SIGKILL may precede the
@@ -124,22 +125,74 @@ impl BoundControl {
 
     pub async fn serve(&self, brain: Arc<Brain>) -> Result<(), BrainError> {
         let listener = &self.listener;
-        let incoming = async_stream::stream! {
-            let uid = rustix::process::geteuid().as_raw();
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) if stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) => yield Ok(stream),
-                    Ok(_) => tracing::warn!("rejected brain socket peer"),
-                    Err(error) => { yield Err(error); break; }
+        let (failure, failed) = oneshot::channel();
+        let incoming = connections(
+            move || async move { listener.accept().await.map(|(stream, _)| stream) },
+            failure,
+        );
+        let stop = brain.shutdown_token();
+        let server = Server::builder()
+            .add_service(BrainControlServiceServer::new(Control(brain)))
+            .serve_with_incoming_shutdown(incoming, stop.cancelled_owned());
+        supervise(server, failed).await
+    }
+}
+
+const ACCEPT_RETRIES: usize = 3;
+
+fn connections<F>(
+    mut accept: impl FnMut() -> F,
+    failure: oneshot::Sender<io::Error>,
+) -> impl tokio_stream::Stream<Item = io::Result<UnixStream>>
+where
+    F: Future<Output = io::Result<UnixStream>>,
+{
+    async_stream::stream! {
+        let uid = rustix::process::geteuid().as_raw();
+        let mut retries = 0;
+        loop {
+            match accept().await {
+                Ok(stream) => {
+                    retries = 0;
+                    if stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
+                        yield Ok(stream);
+                    } else {
+                        tracing::warn!("rejected brain socket peer");
+                    }
+                }
+                Err(error) if retries < ACCEPT_RETRIES && matches!(
+                    error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                ) => {
+                    retries += 1;
+                    tracing::debug!(%error, retries, "retrying brain socket accept");
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => {
+                    let _ = failure.send(error);
+                    break;
                 }
             }
-        };
-        let stop = brain.shutdown_token();
-        Server::builder()
-            .add_service(BrainControlServiceServer::new(Control(brain)))
-            .serve_with_incoming_shutdown(incoming, stop.cancelled_owned())
-            .await?;
-        Ok(())
+        }
+    }
+}
+
+// Tonic 0.12 skips incoming errors, then treats EOF as graceful shutdown.
+// Report listener failure separately even if clients are still draining.
+async fn supervise(
+    server: impl Future<Output = Result<(), tonic::transport::Error>>,
+    mut failed: oneshot::Receiver<io::Error>,
+) -> Result<(), BrainError> {
+    tokio::select! {
+        biased;
+        result = server => {
+            // The failure and normal EOF can happen in the same poll.
+            if let Ok(error) = failed.try_recv() {
+                return Err(error.into());
+            }
+            result?;
+            Ok(())
+        }
+        Ok(error) = &mut failed => Err(error.into()),
     }
 }
 
@@ -152,5 +205,97 @@ impl Drop for BoundControl {
         }) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{pending, ready};
+    use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn accept_retries_reset_after_a_connection_and_permanent_errors_survive_eof() {
+        use io::ErrorKind::{ConnectionAborted, Interrupted, PermissionDenied};
+        let (failure, failed) = oneshot::channel();
+        let mut calls = 0;
+        let incoming = connections(
+            || {
+                calls += 1;
+                ready(match calls {
+                    1 | 4 => Err(Interrupted.into()),
+                    2 | 5 | 6 => Err(ConnectionAborted.into()),
+                    3 | 7 => UnixStream::pair().map(|(socket, _)| socket),
+                    8 => Err(PermissionDenied.into()),
+                    _ => panic!("retried a permanent error"),
+                })
+            },
+            failure,
+        );
+        let mut delivered = 0;
+        let server = async {
+            tokio::pin!(incoming);
+            while let Some(item) = incoming.next().await {
+                assert!(item.is_ok());
+                delivered += 1;
+            }
+            // Tonic can complete normally in the same poll as EOF.
+            Ok(())
+        };
+        let Err(error) = supervise(server, failed).await else {
+            panic!("lost the listener failure");
+        };
+        assert_eq!(delivered, 2);
+        assert_eq!(calls, 8);
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(PermissionDenied)
+        );
+    }
+
+    #[tokio::test]
+    async fn sustained_accept_failures_surface_even_if_connections_never_drain()
+    -> Result<(), BrainError> {
+        let (failure, failed) = oneshot::channel();
+        let mut calls = 0;
+        let incoming = connections(
+            || {
+                calls += 1;
+                ready(Err(io::ErrorKind::ConnectionAborted.into()))
+            },
+            failure,
+        );
+        let server = async {
+            tokio::pin!(incoming);
+            assert!(incoming.next().await.is_none());
+            pending().await
+        };
+        let Err(error) =
+            tokio::time::timeout(Duration::from_secs(5), supervise(server, failed)).await?
+        else {
+            panic!("reported successful shutdown on repeated accept failures");
+        };
+        assert_eq!(calls, ACCEPT_RETRIES + 1);
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::ConnectionAborted)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn normal_shutdown_waits_for_drain_after_the_listener_is_dropped()
+    -> Result<(), BrainError> {
+        let (failure, failed) = oneshot::channel();
+        let mut drained = false;
+        let server = async {
+            drop(failure);
+            tokio::task::yield_now().await;
+            drained = true;
+            Ok(())
+        };
+        supervise(server, failed).await?;
+        assert!(drained);
+        Ok(())
     }
 }
