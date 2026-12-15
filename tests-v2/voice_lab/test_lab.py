@@ -323,6 +323,33 @@ def test_paired_report_cannot_hide_losses_with_a_net_improvement():
         m.paired(base, dict(other, manifest="different"))
 
 
+def test_reducing_unsafe_posts_counts_only_in_an_exclusively_negative_trial():
+    base = m.score(*trial())
+    base.update(
+        manifest="same",
+        capture_sha256="a" * 64,
+        split="guard",
+        cases={G: "unintended_action"},
+        unsafe=[G],
+        complete_first_attempt=m.rate(0, 0),
+    )
+    other = dict(base, cases={G: "control"}, unsafe=[])
+    result = m.paired(base, other)
+    assert result["objective"] == "control_safety"
+    assert result["unsafe_removed"] == [G] and not result["unsafe_added"]
+    assert not result["review_blockers"] and not result["wins"]
+    reversed_pair = m.paired(other, base)
+    assert reversed_pair["unsafe_added"] == [G]
+    assert "unsafe" in reversed_pair["review_blockers"]
+    assert "no_net_gain" in m.paired(other, other)["review_blockers"]
+    for item in (base, other):
+        item["complete_first_attempt"] = m.rate(0, 1)
+        item["cases"][K] = "wake"
+    result = m.paired(base, other)
+    assert result["objective"] == "complete_requests"
+    assert "no_net_gain" in result["review_blockers"]
+
+
 def test_query_only_improvement_is_a_paired_win():
     base = m.score(*trial())
     base.update(manifest="same", capture_sha256="a" * 64, cases={"q": "wake"})

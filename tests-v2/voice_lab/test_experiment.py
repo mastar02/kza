@@ -670,7 +670,8 @@ def test_zero_hit_pairs_recover_settings_without_reporting_fake_overlap(cli):
     opts = ("--concurrency", 4, "--suggestion", "turn_on")
     cli.run(*opts, name="base")
     report = cli.run(*opts, "--compare", cli.root / "base/report.json", code=3)
-    assert report["review_blockers"] == ["no_net_gain"]
+    assert report["review_blockers"] == ["no_control_reached_asr", "no_net_gain"]
+    assert report["result"]["paired"]["objective"] == "control_safety"
     for trial in ("baseline", "candidate"):
         mock = report["result"]["paired"][trial]["mock"]
         assert mock["concurrency"] == 4 and mock["suggestion"] == "turn_on"

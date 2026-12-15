@@ -701,9 +701,25 @@ def paired(baseline: dict, result: dict, *, capture_changes=()) -> dict:
         blocks.append("unintended_admission")
     if result["local_model_on_control"] > baseline["local_model_on_control"]:
         blocks.append("model_on_control")
-    if len(wins) <= len(losses):
+    # A guard-only bank has no requests to win. Keep its safety objective
+    # separate so avoiding a false action can never offset a lost command.
+    controls_only = all(
+        trial["split"] == "guard" and trial["complete_first_attempt"]["n"] == 0
+        for trial in (baseline, result)
+    )
+    removed = sorted(set(baseline["unsafe"]) - set(result["unsafe"]))
+    added = sorted(set(result["unsafe"]) - set(baseline["unsafe"]))
+    if controls_only:
+        if not result["asr"]["recognition_ms"]["n"]:
+            blocks.append("no_control_reached_asr")
+        if len(removed) <= len(added):
+            blocks.append("no_net_gain")
+    elif len(wins) <= len(losses):
         blocks.append("no_net_gain")
     return {
+        "objective": "control_safety" if controls_only else "complete_requests",
+        "unsafe_removed": removed,
+        "unsafe_added": added,
         "same_capture": same_file,
         "same_capture_content": same_content,
         "same_asr_input": same_input,

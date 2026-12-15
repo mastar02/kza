@@ -163,7 +163,11 @@ diagnóstico.
 Una referencia con bloqueos sigue siendo útil para comparar regresiones.
 Se señalan efectos inesperados, duplicados, doble publicación y lecturas
 faltantes. La comparación pareada incluye pérdidas de órdenes o respuestas
-antes correctas y exige ganancia neta. Los intervalos y la prueba pareada son
+antes correctas y exige ganancia neta. Solo en `guard`, que tiene cero
+pedidos, se compara la cantidad de casos con efectos indebidos. Eliminar
+esos efectos no suma pedidos acertados. Si ningún control llega a
+transcripción, tampoco se admite una mejora. La prueba pareada de pedidos
+no estima significancia para los controles. Los intervalos y la prueba pareada son
 descriptivos e incluyen respuestas y acciones. Las voces sintéticas compartidas
 limitan su independencia. La tasa `wer_pct` usa sólo pedidos transcritos.
 `wer_including_misses_pct` cuenta cada palabra de un pedido sin lectura como
