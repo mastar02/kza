@@ -93,3 +93,49 @@ límites temporales del ejecutor nativo. Cualquier aborto deja los archivos
 parciales sin dictamen. Verificar hashes del banco, modelos, planes, observaciones
 y trazas. La relectura exige SHA256 externo del informe. No descartar silencios,
 empates, duplicados, pérdidas ni resultados que contradigan las hipótesis.
+
+## Reproducción en Linux
+
+Usar la cuenta de desarrollo y el checkout limpio de implementación posterior
+a `4adc8844`, con ese commit de prerregistro disponible en Git. Las fuentes
+congeladas deben coincidir con la base. El entorno CPU local y los tres activos
+`MODELS`, `ORT` y `P12` son los de [validación](ARRAY_VALIDATION.md#reproducción-en-linux).
+`HOLDOUT` es el directorio `holdout` completo. Los dos destinos deben ser
+directorios nuevos fuera de Git, del banco y de los modelos.
+
+```sh
+S=tests-v2/voice_lab/array_delay.py
+python -B "$S" "$HOLDOUT" "$RUN" --onnx "$MODELS" "$ORT" "$P12"
+python -B "$S" "$HOLDOUT" "$CHECK" --reuse "$RUN" "$RUN_SHA"
+```
+
+Tomar `RUN_SHA` del campo externo `report_sha256` del primer comando. La
+relectura vuelve a calcular los resultados a partir de `primary` y `paired`,
+sin Cargo ni modelos. Las dos carpetas guardan plan, trazas y publicaciones,
+ligadas por SHA256 a `run.json`. Las copias WAV temporales se retiran incluso
+si falla la evaluación. Un código 2 indica evidencia incompleta o incompatible.
+El código 0 indica medición completa con cualquier resultado.
+
+### Cómo leer el informe
+
+En `summary.<brazo>.levels.<perfil>`, cada grupo informa `all` y `by_origin`.
+`measured` resume las publicaciones y los cruces. `vs_original` contrasta
+las filas con 0121, cuya propia diferencia es cero en el balance de doce.
+`stable_vs_original` retiene ambos órdenes solo si en cada extremo coinciden
+sala, ambigüedad, recuperación, indicador solitario y multiplicidad. Cada
+conteo y porcentaje usa su propio `n` de filas. El grupo vacío tiene `n=0`
+y mapas vacíos. Los indicadores se superponen.
+
+- `minimum_delay_first` y `minimum_delay_won` indican si el rol de menor
+  retardo cruzó primero en solitario o ganó la publicación única. En sincronía
+  no hay mínimo único. `first_overruled` exige primer cruce único y otra
+  sala publicada en solitario. `winner_changed` y `clarity_changed` exigen
+  una publicación en cada extremo. `publication_changed` cubre la firma completa.
+- `role_shift_residual` cuenta filas con algún rol que cruzó en ambos extremos
+  y cuyo desplazamiento de cruce difiere de la variación de retardo impuesta.
+  `role_crossing_added` y `role_crossing_lost` separan cruces que aparecen o
+  desaparecen. Estos diagnósticos incluyen interacción con ruido y detector.
+- En `summary.<brazo>.controls` leer `published` en silencio, `clear_unrecovered`
+  en empate y `fallback_selected` en desconexión. Ninguno acredita localización.
+  Los brazos P12 son simulaciones de competencia local de detectores. No miden
+  el comportamiento del servicio secundario en producción.
