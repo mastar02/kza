@@ -1,5 +1,5 @@
 //! Replay a registered synthetic utterance through four real RoomPipeline instances.
-//! Only array_lab.py constructs the plan. No hardware, sockets, models or actions.
+//! Only array_lab.py constructs the plan. Optional offline CPU models, no devices or actions.
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
@@ -29,6 +29,9 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::StreamExt;
 use tonic::Request;
+
+#[path = "array_lab/measured.rs"]
+mod measured;
 
 const ROOMS: [&str; 4] = ["escritorio", "living", "cocina", "hall"];
 
@@ -125,8 +128,10 @@ struct Trial {
     seed: u32,
 }
 
+#[derive(Clone)]
 struct Input {
-    pcm: Vec<f32>,
+    pcm: Arc<[f32]>,
+    feed: Option<measured::Feed>,
     voiced: Vec<bool>,
     trigger: usize,
     score: f32,
@@ -206,7 +211,8 @@ fn synthesize(sample: &Sample, source: &[f32], p: &Profile, role: usize, seed: u
     }
     assert!(trigger + 1 < count);
     Input {
-        pcm,
+        pcm: pcm.into(),
+        feed: None,
         voiced,
         trigger,
         score: f32::from(p.score[role]) / 1000.,
@@ -214,7 +220,8 @@ fn synthesize(sample: &Sample, source: &[f32], p: &Profile, role: usize, seed: u
 }
 
 struct Source {
-    pcm: Vec<f32>,
+    pcm: Arc<[f32]>,
+    drain: Option<oneshot::Receiver<measured::Fence>>,
     disconnect: oneshot::Receiver<()>,
     stopped: Option<oneshot::Sender<()>>,
 }
@@ -235,6 +242,9 @@ impl CaptureSource for Source {
                 .await
                 .map_err(|_| AudioError::Unavailable)?;
         }
+        if let Some(request) = self.drain.take() {
+            measured::arm_fence(&mut producer, &self.pcm, request).await?;
+        }
         // Remain live until the test explicitly pulls a transport or shuts down.
         let _ = (&mut self.disconnect).await;
         Err(AudioError::Unavailable)
@@ -252,6 +262,7 @@ impl CaptureSource for Source {
 // arbitration. A notification from the end of inference on n would race that
 // decision. Only blocking workers wait here; the Tokio driver stays runnable.
 struct BarrierVad {
+    feed: Option<measured::Feed>,
     voiced: Vec<bool>,
     index: usize,
     ready: mpsc::UnboundedSender<usize>,
@@ -259,20 +270,25 @@ struct BarrierVad {
 }
 
 impl VadEngine for BarrierVad {
-    fn speech_probability(&mut self, _: &[f32]) -> Result<f32, AudioError> {
+    fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
         let n = self.index;
         self.index += 1;
         self.ready.send(n).map_err(|_| AudioError::Unavailable)?;
-        if self.index < self.voiced.len() {
+        if self.feed.is_some() || self.index < self.voiced.len() {
             self.step
                 .recv_timeout(Duration::from_secs(5))
                 .map_err(|_| AudioError::Unavailable)?;
         }
-        Ok(if self.voiced[n] { 1. } else { 0. })
+        let proxy = if self.voiced[n] { 1. } else { 0. };
+        Ok(self
+            .feed
+            .as_ref()
+            .map_or(proxy, |f| f.vad(n, samples, proxy)))
     }
 }
 
 struct TimedWake {
+    feed: Option<measured::Feed>,
     index: usize,
     trigger: usize,
     score: f32,
@@ -282,11 +298,16 @@ impl WakeEngine for TimedWake {
     fn wake_score(&mut self, _: &[f32]) -> Result<f32, AudioError> {
         let hit = self.index == self.trigger;
         self.index += 1;
-        Ok(if hit { self.score } else { 0. })
+        let forced = if hit { self.score } else { 0. };
+        Ok(self
+            .feed
+            .as_ref()
+            .map_or(forced, |f| f.wake(self.index - 1, forced)))
     }
 }
 
 struct Driver {
+    drain: Option<oneshot::Sender<measured::Fence>>,
     last: usize,
     step: sync::Sender<()>,
     ready: mpsc::UnboundedReceiver<usize>,
@@ -321,20 +342,29 @@ impl Driver {
         let (stopped, retired) = oneshot::channel();
         let (shutdown, stop) = watch::channel(false);
         let last = input.voiced.len() - 1;
+        let (drain, request) = if input.feed.is_some() {
+            let (a, b) = oneshot::channel();
+            (Some(a), Some(b))
+        } else {
+            (None, None)
+        };
         let pipe = RoomPipeline::new(
             &room,
             Source {
                 pcm: input.pcm,
+                drain: request,
                 disconnect,
                 stopped: Some(stopped),
             },
             BarrierVad {
                 voiced: input.voiced,
+                feed: input.feed.clone(),
                 index: 0,
                 ready: arrive,
                 step: wait,
             },
             TimedWake {
+                feed: input.feed,
                 index: 0,
                 trigger: input.trigger,
                 score: input.score,
@@ -349,6 +379,7 @@ impl Driver {
                 .unwrap();
         });
         Self {
+            drain,
             last,
             step,
             ready,
@@ -359,12 +390,21 @@ impl Driver {
     }
 
     async fn advance(&mut self, n: usize, lose: bool) {
-        if n >= self.last {
+        let finished = if n < self.last {
+            self.step.send(()).unwrap();
+            assert_eq!(self.ready.recv().await, Some(n + 1));
+            self.drain.is_none() && n + 1 == self.last
+        } else if let Some(drain) = self.drain.take() {
+            let (notify, armed) = oneshot::channel();
+            assert!(drain.send(notify).is_ok());
+            let marker = armed.await.unwrap();
+            self.step.send(()).unwrap();
+            marker.0.notified().await;
+            true
+        } else {
             return;
-        }
-        self.step.send(()).unwrap();
-        assert_eq!(self.ready.recv().await, Some(n + 1));
-        if lose && n + 1 == self.last {
+        };
+        if lose && finished {
             let (disconnect, retired) = self.fault.take().unwrap();
             disconnect.send(()).unwrap();
             // Stop is reached only once the processing future and its claim
@@ -375,7 +415,7 @@ impl Driver {
     }
 }
 
-async fn replay(t: &Trial, profile: &Profile, sample: &Sample, pcm: &[f32]) -> Value {
+async fn replay(t: &Trial, profile: &Profile, inputs: [Input; 4]) -> Value {
     let mut order = t.order;
     order.sort_unstable();
     assert_eq!(order, [0, 1, 2, 3]);
@@ -402,8 +442,11 @@ async fn replay(t: &Trial, profile: &Profile, sample: &Sample, pcm: &[f32]) -> V
         _ => panic!("unsupported synthetic recovery policy"),
     };
     let mut signals = BTreeMap::new();
-    let mut drivers = [0, 1, 2, 3].map(|role| {
-        let input = synthesize(sample, pcm, profile, role, t.seed);
+    let measured = inputs[0].feed.is_some();
+    let frames = inputs.iter().map(|v| v.voiced.len()).max().unwrap();
+    let mut iter = inputs.into_iter().enumerate();
+    let mut drivers: [Driver; 4] = std::array::from_fn(|_| {
+        let (role, input) = iter.next().unwrap();
         let id = (t.rotation + role) % 4;
         signals.insert(ROOMS[id], input.levels());
         Driver::spawn(id, input, service.clone(), arbiter.clone())
@@ -412,7 +455,7 @@ async fn replay(t: &Trial, profile: &Profile, sample: &Sample, pcm: &[f32]) -> V
         assert_eq!(d.ready.recv().await, Some(0));
     }
     let start = Instant::now();
-    for n in 0..pcm.len() / FRAME_SAMPLES - 1 {
+    for n in 0..frames - usize::from(!measured) {
         for role in t.order {
             drivers[role].advance(n, profile.loss == Some(role)).await;
         }
@@ -495,8 +538,15 @@ async fn synthetic_array_election() {
             replay(
                 t,
                 &plan.profiles[&t.profile],
-                &plan.samples[t.sample],
-                &signals[t.sample],
+                [0, 1, 2, 3].map(|role| {
+                    synthesize(
+                        &plan.samples[t.sample],
+                        &signals[t.sample],
+                        &plan.profiles[&t.profile],
+                        role,
+                        t.seed,
+                    )
+                }),
             ),
         )
         .await
@@ -504,4 +554,22 @@ async fn synthetic_array_election() {
         writeln!(file, "{}", json!({"index":index,"observed":observed})).unwrap();
     }
     file.flush().unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware"))]
+#[tokio::test]
+#[ignore = "Offline only. Run tests-v2/voice_lab/array_lab.py with --onnx"]
+async fn synthetic_array_onnx() {
+    use nexa_audiod::hw::onnx::{OpenWakeWord, Silero, init_cpu};
+
+    let plan: Plan = serde_json::from_reader(File::open(path("NEXA_ARRAY_PLAN")).unwrap()).unwrap();
+    let bank = path("NEXA_ARRAY_BANK");
+    let pcm: Vec<_> = plan.samples.iter().map(|s| s.load(&bank)).collect();
+    let models = path("NEXA_ARRAY_MODELS");
+    init_cpu().unwrap();
+    let vad = Silero::open(&models.join("vad/silero_vad.onnx")).unwrap();
+    let wake = OpenWakeWord::open(&models.join("wakeword/nexa.onnx")).unwrap();
+    let traces = BufWriter::new(File::create_new(path("NEXA_ARRAY_TRACES")).unwrap());
+    let observed = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
+    measured::run(&plan, &pcm, vad, wake, traces, observed).await;
 }
