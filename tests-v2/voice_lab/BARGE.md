@@ -242,6 +242,33 @@ objetivos de laboratorio. No autorizan cambios en la casa.
 - Si se itera tras abrir los resultados de un escenario, ese escenario pasa
   a ser de ajuste. La generalización requiere configuraciones independientes.
 
+### Criterios previos a la tercera candidata
+
+La segunda candidata, congelada en `7a134244`, redujo las interrupciones
+indebidas en `diffuse` pero perdió entregas en `pair`. En `moving` también
+hubo falsas interrupciones. Las tres acústicas pasan a ser escenarios de
+ajuste. En pruebas numéricas aparte, una señal independiente débil puede
+inflar la estimación del error de eco. La tercera candidata intentará
+conservar un ajuste fiable cuando aparece otra voz y proteger la entrada
+del VAD cuando las reflexiones o el ajuste cambian mucho.
+
+Antes de ejecutar esta candidata con P12 a 0,90 se exige, en entrada fija
+y lazo cerrado respectivamente, superar la referencia sin filtro y alcanzar
+al menos estas publicaciones únicas con usuario sobre 60 intentos.
+
+| Acústica | Entrada fija | Lazo cerrado |
+| --- | ---: | ---: |
+| `pair` | 48 | 49 |
+| `diffuse` | 31 | 30 |
+| `moving` | 35 | 36 |
+
+En cada combinación se exigen cero detecciones, interrupciones y
+publicaciones sin usuario, y cero duplicados en toda la grilla. Rige el
+mismo presupuesto de p95 ≤ 8 ms, p99 ≤ 20 ms y máximo ≤ 80 ms por bloque
+activo. Se deben revisar también las latencias, los prefijos recibidos y
+el error de señal. Cumplir estos objetivos en datos de ajuste no bastaría
+para recomendar el uso en casa.
+
 ### Contrastar los dos filtros causales
 
 Con `--cancel-echo`, omitir `--echo-filter` o indicar `sparse` mantiene la
