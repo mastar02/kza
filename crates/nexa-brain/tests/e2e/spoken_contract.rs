@@ -13,6 +13,7 @@ const AIR: &str = "climate.aire_escritorio";
 const READING: &str = "scene.escritorio_lectura";
 const WEATHER: &str = "weather.fixture";
 const HOME: &str = "PATH_TYPE_FAST_DOMOTICS";
+const REJECTED: &str = "PATH_TYPE_REJECTED";
 
 async fn office() -> Result<(Harness, MockServer)> {
     let ha = MockServer::start().await;
@@ -20,33 +21,45 @@ async fn office() -> Result<(Harness, MockServer)> {
     let cooling = Arc::new(AtomicBool::new(false));
     let brightness = level.clone();
     let mode = cooling.clone();
-    Mock::given(method("GET")).respond_with(move |r:&wiremock::Request| {
-        let value=brightness.load(Ordering::SeqCst);
-        let power=if value==0 {"off"} else {"on"};
-        let attrs=json!({"supported_color_modes":["brightness"],"brightness":value});
-        let mut group=attrs.clone();
-        group["entity_id"]=json!([LAMP]);
-        let air=if mode.load(Ordering::SeqCst) {"cool"} else {"off"};
-        let states=[
-            json!({"entity_id":LIGHT,"state":power,"attributes":group}),
-            json!({"entity_id":LAMP,"state":power,"attributes":attrs}),
-            json!({"entity_id":READING,"state":"unknown","attributes":{"entity_id":[LAMP]}}),
-            json!({"entity_id":WEATHER,"state":"sunny","attributes":{"temperature":21,"humidity":55}}),
-            json!({"entity_id":AIR,"state":air,"attributes":{
-                "hvac_modes":["off","cool","heat"],"temperature":22.5,"current_temperature":24,
-                "min_temp":16,"max_temp":30,"target_temp_step":0.5,"supported_features":1
-            }}),
-        ];
-        let row=match r.url.path() {
-            "/api/states"=>json!(states),
-            "/api/config"=>json!({"unit_system":{"temperature":"°C"}}),
-            path=>{
-                let Some(row)=states.into_iter().find(|v|path.strip_prefix("/api/states/")==v["entity_id"].as_str()) else {return ResponseTemplate::new(404)};
-                row
-            }
-        };
-        ResponseTemplate::new(200).set_body_json(row)
-    }).mount(&ha).await;
+    Mock::given(method("GET"))
+        .respond_with(move |r: &wiremock::Request| {
+            let value = brightness.load(Ordering::SeqCst);
+            let power = if value == 0 { "off" } else { "on" };
+            let attrs = json!({"supported_color_modes":["brightness"],"brightness":value});
+            let mut group = attrs.clone();
+            group["entity_id"] = json!([LAMP]);
+            let air = if mode.load(Ordering::SeqCst) {
+                "cool"
+            } else {
+                "off"
+            };
+            let states = [
+                json!({"entity_id":LIGHT,"state":power,"attributes":group}),
+                json!({"entity_id":LAMP,"state":power,"attributes":attrs}),
+                json!({"entity_id":READING,"state":"unknown","attributes":{"entity_id":[LAMP]}}),
+                json!({"entity_id":WEATHER,"state":"sunny",
+                    "attributes":{"temperature":21,"humidity":55}}),
+                json!({"entity_id":AIR,"state":air,"attributes":{
+                    "hvac_modes":["off","cool","heat"],"temperature":22.5,"current_temperature":24,
+                    "min_temp":16,"max_temp":30,"target_temp_step":0.5,"supported_features":1
+                }}),
+            ];
+            let row = match r.url.path() {
+                "/api/states" => json!(states),
+                "/api/config" => json!({"unit_system":{"temperature":"°C"}}),
+                endpoint => {
+                    let id = endpoint.strip_prefix("/api/states/");
+                    let Some(row) = states.into_iter().find(|v| id == v["entity_id"].as_str())
+                    else {
+                        return ResponseTemplate::new(404);
+                    };
+                    row
+                }
+            };
+            ResponseTemplate::new(200).set_body_json(row)
+        })
+        .mount(&ha)
+        .await;
     for (pct, raw) in [(40, 102), (80, 204)] {
         let level = level.clone();
         Mock::given(method("POST"))
@@ -59,15 +72,18 @@ async fn office() -> Result<(Harness, MockServer)> {
             .mount(&ha)
             .await;
     }
-    Mock::given(method("POST"))
-        .and(path("/api/services/climate/set_hvac_mode"))
-        .and(body_json(json!({"entity_id":AIR,"hvac_mode":"cool"})))
-        .respond_with(move |_: &wiremock::Request| {
-            cooling.store(true, Ordering::SeqCst);
-            ResponseTemplate::new(200).set_body_json(json!([]))
-        })
-        .mount(&ha)
-        .await;
+    for (mode, active) in [("cool", true), ("off", false)] {
+        let cooling = cooling.clone();
+        Mock::given(method("POST"))
+            .and(path("/api/services/climate/set_hvac_mode"))
+            .and(body_json(json!({"entity_id":AIR,"hvac_mode":mode})))
+            .respond_with(move |_: &wiremock::Request| {
+                cooling.store(active, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!([]))
+            })
+            .mount(&ha)
+            .await;
+    }
     let mut h = Harness::start_with_sync(|cfg| {
         cfg.core.home_assistant.url = ha.uri();
         cfg.core.home_assistant.weather_entity = WEATHER.into();
@@ -139,6 +155,7 @@ enum Change {
     Forty,
     Reading,
     Cool,
+    ClimateOff,
 }
 
 impl Change {
@@ -146,6 +163,9 @@ impl Change {
         match self {
             Self::Cool => {
                 json!(["/api/services/climate/set_hvac_mode",{"entity_id":AIR,"hvac_mode":"cool"}])
+            }
+            Self::ClimateOff => {
+                json!(["/api/services/climate/set_hvac_mode",{"entity_id":AIR,"hvac_mode":"off"}])
             }
             Self::Forty => {
                 json!(["/api/services/light/turn_on",{"entity_id":LAMP,"brightness_pct":40}])
@@ -159,7 +179,7 @@ impl Change {
         let (root, operation, leaf, effect) = match self {
             Self::Forty => (LIGHT, "brightness", LAMP, "brightness"),
             Self::Reading => (READING, "activate_scene", LAMP, "brightness"),
-            Self::Cool => (AIR, "set_hvac_mode", AIR, "set_hvac_mode"),
+            Self::Cool | Self::ClimateOff => (AIR, "set_hvac_mode", AIR, "set_hvac_mode"),
         };
         assert_eq!(r.entity_id, root);
         assert_eq!(r.operation, operation);
@@ -173,8 +193,8 @@ impl Change {
 
 type Step<'a> = (&'a str, &'a str, &'a str, &'a str, Option<Change>);
 
-/// Every sequence starts with the lights and climate off. At most one
-/// mutation per sequence; later queries must reuse its confirmed state.
+/// Every sequence starts with the lights and climate off. Each mutation
+/// must add its own receipt. Subsequent queries must preserve that history.
 async fn run(steps: &[Step<'_>]) -> Result {
     let (mut h, ha) = office().await?;
     let mut events = h
@@ -187,9 +207,9 @@ async fn run(steps: &[Step<'_>]) -> Result {
         })
         .await?
         .into_inner();
-    let mut expected = None;
+    let mut history: Vec<v1::HomeActionReceipt> = Vec::new();
     let mut sent = vec![];
-    for (i, &(source, text, path, reply, change)) in steps.iter().enumerate() {
+    for (i, &(source, text, path, answer_or_reason, change)) in steps.iter().enumerate() {
         h.clock.advance(60);
         let id = format!("spoken-{i}");
         h.capture_clip(
@@ -206,13 +226,17 @@ async fn run(steps: &[Step<'_>]) -> Result {
         .await?;
         let turn: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
-        if path.is_empty() {
+        assert_eq!(turn["path"], path, "{text} {turn}");
+        if path == REJECTED {
             assert_eq!(turn["admitted"], false, "{text} {turn}");
-            assert_eq!(turn["reason"], "non_immediate:negation", "{text} {turn}");
+            assert_eq!(turn["reason"], answer_or_reason, "{text} {turn}");
         } else {
             assert_eq!(turn["admitted"], true, "{text} {turn}");
-            assert_eq!(turn["path"], path, "{text} {turn}");
-            assert_eq!(receive(&mut h.spoken).await?, reply, "{text} {turn}");
+            assert_eq!(
+                receive(&mut h.spoken).await?,
+                answer_or_reason,
+                "{text} {turn}"
+            );
             h.playback().await?;
             loop {
                 let playback: Value =
@@ -223,10 +247,6 @@ async fn run(steps: &[Step<'_>]) -> Result {
                 }
             }
         }
-        if let Some(action) = change {
-            assert!(expected.replace(action).is_none());
-            sent.push(action.post());
-        }
         let receipts = h
             .client
             .list_ha_actions(v1::ListHaActionsRequest {
@@ -236,10 +256,22 @@ async fn run(steps: &[Step<'_>]) -> Result {
             .await?
             .into_inner()
             .receipts;
-        assert_eq!(receipts.len(), sent.len(), "{text}");
-        if let Some(action) = expected {
-            action.verify(&receipts[0]);
+        let added = receipts
+            .strip_suffix(history.as_slice())
+            .ok_or("prior receipt changed")?;
+        match (change, added) {
+            (Some(action), [r]) => {
+                assert!(
+                    !r.request_id.is_empty()
+                        && history.iter().all(|old| old.request_id != r.request_id)
+                );
+                action.verify(r);
+                sent.push(action.post());
+            }
+            (None, []) => {}
+            _ => return Err(format!("unexpected receipt count for {text}").into()),
         }
+        history = receipts;
         assert_eq!(posts(&ha).await?, sent, "{text}");
         assert!(h.queries.try_recv().is_err(), "{text}");
     }
@@ -323,10 +355,31 @@ async fn climate_asks_for_a_mode_then_confirms_only_an_explicit_setting() -> Res
             Some(Change::Cool),
         ),
         (
+            DESK,
+            "Nexa, no apagues el aire.",
+            REJECTED,
+            "non_immediate:negation",
+            None,
+        ),
+        (
             "hall",
             "Nexa, ¿cómo está el aire del escritorio?",
             HOME,
             "El aire está en modo frío, a 22,5 grados. El ambiente está a 24 grados.",
+            None,
+        ),
+        (
+            DESK,
+            "Nexa, apagá el aire.",
+            HOME,
+            "El aire del escritorio está apagado.",
+            Some(Change::ClimateOff),
+        ),
+        (
+            DESK,
+            "Nexa, ¿cómo está el aire?",
+            HOME,
+            "El aire está apagado.",
             None,
         ),
     ])
@@ -367,8 +420,8 @@ async fn negation_and_an_unconfigured_destination_never_default_to_the_office() 
         (
             DESK,
             "Nexa, no pongas la luz al 40 por ciento.",
-            "",
-            "",
+            REJECTED,
+            "non_immediate:negation",
             None,
         ),
     ])
