@@ -73,6 +73,28 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         .into_inner();
     let mut expected = Vec::new();
     for (id, text, single, score, send) in [
+        (
+            "chat",
+            "El mantel amarillo queda en el escritorio.",
+            true,
+            0.8,
+            false,
+        ),
+        (
+            "chat-high",
+            "El mantel amarillo queda en el escritorio.",
+            true,
+            0.95,
+            false,
+        ),
+        ("unnamed", "Pone la luz amarilla.", true, 0.95, false),
+        (
+            "negated",
+            "Nexa, no pongas la luz amarilla.",
+            true,
+            0.95,
+            false,
+        ),
         ("disputed", "Nexa, poné la luz amarilla", false, 0.9, false),
         ("black", "Nexa, poné la luz negra", true, 0.9, false),
         ("alias", "Alexa, poné la luz amarilla", true, 0.9, false),
@@ -93,6 +115,23 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         ),
         ("no-change", "Nexa, poné la luz amarilla", true, 0.78, true),
         ("bare", "Nexa, poné la luz amarilla", true, 0.60, true),
+        // Local synthetic STT also returns these unpunctuated wake prefixes.
+        ("plain", "Nexa pone la luz amarilla.", true, 0.65, true),
+        ("plural", "Nexa pone las luces amarillas.", true, 0.65, true),
+        (
+            "explicit",
+            "Nexa pone la luz del escritorio de color amarillo.",
+            false,
+            0.61,
+            true,
+        ),
+        (
+            "percent",
+            "Nexa encendé la luz en amarillo al 40%.",
+            true,
+            0.65,
+            true,
+        ),
         (
             "named",
             "Nexa, poné la luz del escritorio de color amarillo",
@@ -138,11 +177,28 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         .await?;
         let turn: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
-        assert_eq!(turn["admitted"], send, "{id} {turn}");
+        // With no private consent this legacy high acoustic score still
+        // permits a conversational response, but it is never a light intent.
+        let legacy_chat = id == "chat-high";
+        assert_eq!(turn["admitted"], send || legacy_chat, "{id} {turn}");
+        if legacy_chat {
+            assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
+            assert_eq!(turn["reason"], Value::Null);
+            let _ = receive(&mut h.spoken).await?;
+            h.playback().await?;
+            h.clock.advance(10);
+        } else if !send {
+            let rejection = match id {
+                "chat" => "unverified_wake",
+                "negated" => "non_immediate:negation",
+                _ => "unverified_light_color",
+            };
+            assert_eq!(turn["reason"], rejection, "{id} {turn}");
+        }
         if send {
             assert_eq!(turn["reason"], "direct_light_color", "{id}");
             let mut body = json!({"entity_id":"light.escritorio", "rgb_color":[255,255,0]});
-            let level = if id == "level" {
+            let level = if matches!(id, "level" | "percent") {
                 body["brightness_pct"] = json!(40);
                 " y al 40 por ciento"
             } else {
@@ -180,4 +236,39 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         h.clock.advance(1);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn a_model_cannot_select_a_color_even_when_the_lamp_has_permission() -> Result {
+    let (mut h, ha, llm) = suggested_living_actions(&[("hay poca luz", "rgb_color", 0.99)]).await?;
+    h.capture_from(
+        "living",
+        "model-color",
+        "Nexa, hay poca luz.",
+        Kind::Command,
+        0.8,
+        "",
+    )
+    .await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "No puedo ejecutar esa acción por voz."
+    );
+    h.playback().await?;
+    let requests = llm
+        .received_requests()
+        .await
+        .ok_or("missing model request")?;
+    assert_eq!(requests.len(), 1);
+    let prompt = requests[0].body_json::<Value>()?.to_string();
+    assert!(prompt.contains("light.grupo_living"));
+    assert!(!prompt.contains("rgb_color"));
+    assert!(
+        ha.received_requests()
+            .await
+            .ok_or("missing HA requests")?
+            .iter()
+            .all(|r| r.method.as_str() != "POST")
+    );
+    h.stop().await
 }

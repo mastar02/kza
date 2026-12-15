@@ -96,13 +96,27 @@ test('Casa controla brillo, clima y escenas sin confundir aceptación con confir
   const scene = card('Fixture scene')
   await expect(scene).toContainText('Nexa, activá la escena general fixture')
   for (const [parent, label, value, params] of [
+    [light, 'Color de la luz', 'Amarillo', { entity_id: 'light.fixture', operation: 'rgb_color', rgb_color: [255, 255, 0] }],
     [light, 'Brillo (%)', '42', { entity_id: 'light.fixture', operation: 'brightness', brightness_pct: 42 }],
     [climate, 'Temperatura objetivo (°C)', '22.5', { entity_id: 'climate.fixture', operation: 'set_temperature', temperature: 22.5 }],
     [climate, 'Modo del aire', 'cool', { entity_id: 'climate.fixture', operation: 'set_hvac_mode', hvac_mode: 'cool' }],
     [scene, 'Activar escena', '', { entity_id: 'scene.fixture', operation: 'activate_scene' }],
   ] as const) {
     const form = parent.locator('form').filter({ hasText: label })
-    if (params.operation === 'set_hvac_mode') await form.getByLabel(label).selectOption(value)
+    if (params.operation === 'rgb_color') {
+      await expect(form.getByLabel(label)).toHaveValue('')
+      await expect(form.locator('select:invalid')).toHaveCount(1)
+      let sent = false
+      const observe = (event: import('@playwright/test').Request) => {
+        if (event.url().endsWith('/api/home/actions') && event.method() === 'POST') sent = true
+      }
+      page.on('request', observe)
+      await form.getByRole('button', { name: 'Aplicar' }).click()
+      await expect(form.locator('select:invalid')).toHaveCount(1)
+      page.off('request', observe)
+      expect(sent).toBe(false)
+      await form.getByLabel(label).selectOption(value)
+    } else if (params.operation === 'set_hvac_mode') await form.getByLabel(label).selectOption(value)
     else if (value) await form.getByLabel(label).fill(value)
     const button = value ? form.getByRole('button', { name: 'Aplicar' }) : parent.getByRole('button', { name: label })
     const [response] = await Promise.all([

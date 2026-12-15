@@ -812,6 +812,8 @@ async fn suggested_living_actions(
     for &(needle, op, confidence) in suggestions {
         let params = if op == "brightness" {
             json!({"brightness_pct": 40})
+        } else if op == "rgb_color" {
+            json!({"rgb_color":[255,255,0]})
         } else {
             json!({})
         };
@@ -842,6 +844,13 @@ async fn suggested_living_actions(
                 .entry("light.grupo_living".into())
                 .or_default()
                 .push("brightness".into());
+            if suggestions.iter().any(|(_, op, _)| *op == "rgb_color") {
+                cfg.ha_controls
+                    .entities
+                    .entry("light.grupo_living".into())
+                    .or_default()
+                    .push("rgb_color".into());
+            }
             cfg.core.llm.fast_router_url = format!("{}/v1", llm.uri());
         },
         true,

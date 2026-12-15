@@ -411,6 +411,38 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewed_scene_cannot_inherit_an_explicit_lamp_color_grant() {
+        let mut grants = HaControlPolicyConfig::default();
+        grants.entities.insert(
+            "light.test".into(),
+            vec!["turn_on".into(), "rgb_color".into()],
+        );
+        grants
+            .entities
+            .insert("scene.test".into(), vec!["activate_scene".into()]);
+        let lamp = EffectIntent {
+            entity_id: "light.test".into(),
+            operation: Operation::RgbColor {
+                rgb_color: [255, 255, 0],
+                brightness: None,
+            },
+        };
+        let scene = EffectIntent {
+            entity_id: "scene.test".into(),
+            operation: Operation::ActivateScene,
+        };
+        let policy = ControlPolicy::new(grants).with_effects(
+            HashMap::from([("scene.test".into(), vec![lamp.clone()])]),
+            HashMap::new(),
+        );
+        assert!(policy.plan(&lamp).is_ok());
+        assert!(matches!(
+            policy.plan(&scene),
+            Err(PlanError::InvalidExpansion)
+        ));
+    }
+
+    #[test]
     fn nested_groups_detect_cycles_and_conflicting_scene_effects() {
         let mut grants = HaControlPolicyConfig::default();
         for light in ["light.a", "light.b"] {

@@ -247,6 +247,13 @@ mod tests {
                 .entities
                 .insert(id.into(), vec!["turn_on".into(), "turn_off".into()]);
         }
+        for id in [group, leaf] {
+            ha_controls
+                .entities
+                .entry(id.into())
+                .or_default()
+                .push("rgb_color".into());
+        }
         ha_controls.groups.insert(group.into(), vec![leaf.into()]);
         ha_controls.room_lighting.insert(
             "living".into(),
@@ -335,6 +342,41 @@ mod tests {
                 .map(|e| e.code()),
             Some(Code::PermissionDenied)
         );
+        // A real color grant is still restricted to verified voice or panel.
+        let color = EffectIntent {
+            entity_id: leaf.into(),
+            operation: Operation::RgbColor {
+                rgb_color: [255, 255, 0],
+                brightness: None,
+            },
+        };
+        for service in ["rgb_color", "light.rgb_color"] {
+            let job = nexa_household::HomeAction {
+                entity_id: leaf.into(),
+                service: service.into(),
+                data: Default::default(),
+            };
+            assert_eq!(
+                scheduled_action(&job).err().map(|e| e.code()),
+                Some(Code::PermissionDenied)
+            );
+        }
+        for (origin, code) in [
+            (HomeOrigin::DirectVoice, Code::PermissionDenied),
+            (HomeOrigin::Scheduled, Code::PermissionDenied),
+            (HomeOrigin::LanguageModel, Code::PermissionDenied),
+            (HomeOrigin::Panel, Code::Unavailable),
+            (HomeOrigin::DirectColor, Code::Unavailable),
+        ] {
+            assert_eq!(
+                brain
+                    .execute_home("color".into(), color.clone(), origin)
+                    .await
+                    .err()
+                    .map(|e| e.code()),
+                Some(code)
+            );
+        }
         let mut result = HomeActionReceipt {
             entity_id: action.entity_id.clone(),
             operation: "turn_on".into(),
