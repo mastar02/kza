@@ -123,7 +123,24 @@ enum Address {
 // Inspect punctuation before words() erases quotation marks. Aliases
 // useful to a recognizer must not become household permissions.
 fn address(text: &str) -> Address {
-    let other = |body: &str| {
+    const PAUSE: &[char] = &[' ', ',', '.', '!', ':', ';', '-', '—', '–', '…', '?'];
+    let other = |mut body: &str| {
+        // The grammar removes these fillers, so check the addressee and
+        // quotation marks underneath them before trusting a parsed command.
+        for _ in 0..6 {
+            let Some(next) = nexa_nlu::normalize::ADDRESS_FILLERS
+                .iter()
+                .find_map(|&word| {
+                    body.strip_prefix(word)
+                        .filter(|tail| tail.starts_with(PAUSE))
+                })
+            else {
+                break;
+            };
+            body = next
+                .trim_start_matches(PAUSE)
+                .trim_start_matches(['¡', '¿']);
+        }
         body.starts_with(['«', '»', '“', '”', '‘', '’', '"', '\'', '`'])
             || words(body).split_whitespace().next().is_some_and(|word| {
                 (word != "nexa" && is_wake_variant(word))
@@ -135,13 +152,17 @@ fn address(text: &str) -> Address {
     }
     let text = text.strip_prefix(['¡', '¿']).unwrap_or(text);
     if let Some(body) = text.strip_prefix("nexa")
-        && body.starts_with([' ', ',', '.', '!', ':'])
+        && body.starts_with(PAUSE)
     {
-        let body = body.trim_start_matches([' ', ',', '.', '!', ':', '¡', '¿']);
-        return if !body.is_empty() && !other(body) {
-            Address::Nexa
-        } else {
+        let body = body
+            .trim_start_matches(PAUSE)
+            .trim_start_matches(['¡', '¿']);
+        return if !body.chars().any(char::is_alphanumeric) {
+            Address::Absent
+        } else if other(body) {
             Address::Other
+        } else {
+            Address::Nexa
         };
     }
     if other(text) {
@@ -650,12 +671,19 @@ impl Brain {
                 &routed.route,
                 Route::Domotics(_) | Route::Compound(_) | Route::Household(_)
             );
-        let missing_initial_name =
-            (private_unnamed && !light_followup && !read_only_route(&routed.route))
-                || (protected && (name == Address::Other || (recovered && !addressed)))
-                || (split && !verified_split)
-                || ordinary_followup_denied
-                || conflicting_address;
+        let wake_gate = if split && !verified_split {
+            Some("unverified_split_name")
+        } else if ordinary_followup_denied {
+            Some("unverified_followup")
+        } else if (private_unnamed && !light_followup && !read_only_route(&routed.route))
+            || (protected && (name == Address::Other || (recovered && !addressed)))
+        {
+            Some("missing_initial_name")
+        } else if conflicting_address {
+            Some("conflicting_address")
+        } else {
+            None
+        };
         // A cropped quotation can match a command in both engines. No
         // transcript, confidence, timer, or pending follow-up can restore
         // the missing context. Keep only the existing private evaluation.
@@ -679,7 +707,7 @@ impl Brain {
             Some("busy_recovery")
         } else if light_attempt && !light_followup {
             Some("unverified_light_followup")
-        } else if (unverified_wake && !private_turn) || missing_initial_name {
+        } else if (unverified_wake && !private_turn) || wake_gate.is_some() {
             Some("unverified_wake")
         } else if let Some(drop_reason) = followup_drop_reason {
             Some(drop_reason)
@@ -720,6 +748,7 @@ impl Brain {
         // Classify the local read before reporting the path. Keep the
         // original route for admission and retention checks above.
         if admitted_route
+            && notice.is_none()
             && matches!(routed.route, Route::SlowLlm | Route::Weather(_))
             && let Some(query) = self.router.home_state_query(&routed, room)
         {
@@ -772,7 +801,7 @@ impl Brain {
                 "compression_ratio": stt.compression_ratio,
                 "path": path,
                 "reason": effective_reason,
-                "wake_gate": missing_initial_name.then_some("missing_initial_name"),
+                "wake_gate": wake_gate,
                 "multi_rate_gate": multi_rate_gate,
                 "admitted": admitted_route,
             }),
@@ -1154,6 +1183,36 @@ impl Brain {
 mod tests {
     use super::*;
     use nexa_nlu::grammar::{Domain, HomeCommand, Operation, Slots};
+
+    #[test]
+    fn exact_address_retains_the_body_boundary_and_empty_name_is_not_a_conflict() {
+        use Address::*;
+        for (text, expected) in [
+            ("Nexa", Absent),
+            ("Nexa.", Absent),
+            ("¡Nexa!", Absent),
+            ("Nexa, ...", Absent),
+            ("Nexa…  prendé la luz", Nexa),
+            ("NEXA; prendé la luz", Nexa),
+            ("Nexa - prendé la luz", Nexa),
+            ("Nexa— prendé la luz", Nexa),
+            ("Nexa? prendé la luz", Nexa),
+            ("Nexa, ¿qué hora es?", Nexa),
+            ("«Nexa, prendé la luz»", Other),
+            ("Nexa— «prendé la luz»", Other),
+            ("Nexa ... “prendé la luz”", Other),
+            ("Nexa; Alexa, prendé la luz", Other),
+            ("Nexa? Siri, prendé la luz", Other),
+            ("Next up, prendé la luz", Split),
+            ("Next up… prendé la luz", Other),
+            ("Casa, prendé la luz", Other),
+            ("Nesa, prendé la luz", Other),
+            ("Nexas, prendé la luz", Absent),
+            ("Ayer Nexa, prendé la luz", Absent),
+        ] {
+            assert!(address(&normalize_utterance(text)) == expected, "{text}");
+        }
+    }
 
     #[test]
     fn fallback_requires_recent_finite_and_consistent_evidence() {

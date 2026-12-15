@@ -6,6 +6,20 @@ pub const WAKE_WORDS: &[&str] = &[
     "nexa", "kaza", "alexa", "nexia", "neza", "nexta", "nesa", "next", "necks", "casa",
 ];
 
+/// Spoken fillers which the parser can skip after a direct address. Name
+/// verification must still inspect the first words that follow these.
+pub const ADDRESS_FILLERS: &[&str] = &[
+    "por favor",
+    "porfa",
+    "che",
+    "hola",
+    "ey",
+    "oye",
+    "bueno",
+    "bue",
+    "dale",
+];
+
 /// Lowercase NFC text with canonical whitespace. Voseo accents remain significant.
 pub fn normalize_utterance(raw: &str) -> String {
     if raw.is_ascii() {
@@ -93,23 +107,23 @@ pub fn without_terminal_courtesy(text: &str) -> &str {
 }
 
 pub(crate) fn strip_normalized_head(mut text: &str, wakes: &[String]) -> String {
+    // A pause after the exact initial name can be transcribed as a dash,
+    // ellipsis or a question addressed to Nexa. Require a separate body.
+    // Do not change alias matching, exclamations or punctuation in the body.
+    if let Some(tail) = text
+        .strip_prefix("nexa")
+        .and_then(|tail| tail.trim_start().strip_prefix(['…', '—', '–', '?']))
+        .and_then(|tail| tail.strip_prefix(' '))
+    {
+        text = tail;
+    }
     for _ in 0..6 {
         let core = text.trim_start_matches(['¿', '¡', ' ']);
         let next = wakes
             .iter()
             .map(String::as_str)
             .chain(WAKE_WORDS.iter().copied())
-            .chain([
-                "por favor",
-                "porfa",
-                "che",
-                "hola",
-                "ey",
-                "oye",
-                "bueno",
-                "bue",
-                "dale",
-            ])
+            .chain(ADDRESS_FILLERS.iter().copied())
             .filter(|word| !word.is_empty())
             .find_map(|word| {
                 let tail = core.get(word.len()..)?;

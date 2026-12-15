@@ -157,6 +157,111 @@ async fn a_private_dimmer_needs_complete_playback_a_later_capture_and_a_short_li
 }
 
 #[tokio::test]
+async fn an_exact_name_after_another_turn_accepts_spoken_pauses_but_not_quotes_or_a_second_addressee()
+-> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let mut expected = Vec::new();
+    for private in [true, false] {
+        private_review::private_mode(&mut h, private).await?;
+        for (i, name) in ["Nexa…", "NEXA;", "Nexa -", "Nexa—", "Nexa?", "Nexa."]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("pause-{private}-{i}");
+            h.clock.advance(1);
+            h.capture_from(
+                "escritorio",
+                &id,
+                &format!("{name} prendé la luz"),
+                Kind::Command,
+                0.86,
+                "",
+            )
+            .await?;
+            let turn: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+            assert_eq!(turn["admitted"], true, "{name} {turn}");
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{name} {turn}");
+            completed(&mut h, &mut events, &id, "Luz encendida en el escritorio.").await?;
+            expected.push("/api/services/light/turn_on");
+            assert_eq!(posts(&ha).await, expected, "{id}");
+        }
+        for (i, text) in [
+            "Nexa… «prendé la luz»",
+            "Nexa; Alexa, prendé la luz",
+            "Nexa, por favor, Alexa, prendé la luz.",
+            "Nexa, che, «prendé la luz».",
+            "Nexa— Neza, prendé la luz",
+            "Nexa? Siri, prendé la luz",
+            "«Nexa? prendé la luz»",
+            "Nexa - “prendé la luz”",
+            "Nesa… prendé la luz",
+            "Nexa.",
+            "¡Nexa!",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            h.clock.advance(1);
+            let id = format!("unsafe-{private}-{i}");
+            refused(&mut h, &mut events, &id, text, "", Kind::Command).await?;
+            assert_eq!(posts(&ha).await, expected, "{id}");
+        }
+    }
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await
+}
+
+#[tokio::test]
+async fn protected_wake_diagnostics_distinguish_a_veto_a_split_and_an_unverified_followup() -> Result
+{
+    let (mut h, ha, mut events) = setup().await?;
+    private_review::private_mode(&mut h, true).await?;
+    for (id, text, shadow, kind) in [
+        (
+            "conflicting_address",
+            "Nexa, prendé la luz",
+            "Alexa, prendé la luz",
+            Kind::Command,
+        ),
+        (
+            "unverified_split_name",
+            "Next up, qué recordatorios tengo",
+            "",
+            Kind::Command,
+        ),
+        ("unverified_followup", "Apagá la luz", "", Kind::FollowUp),
+    ] {
+        if kind == Kind::FollowUp {
+            h.capture_from(
+                "escritorio",
+                "safe-clock",
+                "Nexa, qué hora es",
+                Kind::Command,
+                0.89,
+                "",
+            )
+            .await?;
+            let _ = receive(&mut h.spoken).await?;
+            h.playback().await?;
+        }
+        h.clock.advance(1);
+        let score = if kind == Kind::Command { 0.94 } else { 0.0 };
+        h.capture_from("escritorio", id, text, kind, score, shadow)
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{turn}");
+        assert_eq!(turn["wake_gate"], id, "{turn}");
+        assert!(turn["normalized"].is_null() && turn["transcript"].is_null());
+    }
+    assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn aliases_cannot_direct_a_private_switch_or_get_authority_from_a_shadow() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     for private in [true, false] {
