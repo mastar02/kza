@@ -1,6 +1,7 @@
 """Counterfactual acoustic policy, with synthetic rebind and mock receipt fixtures."""
 
 import json
+import struct
 import wave
 from pathlib import Path
 
@@ -401,3 +402,75 @@ def test_report_pins_all_six_files_in_both_methods_and_will_not_overwrite_them(p
             assert meta[key + "_sha256"] == exp.digest(path)
     assert lab.main(s.args) == 2
     assert exp.read_json(Path(s.args[1]) / "run.json") == report
+
+
+def test_first_available_sample_cannot_anchor_the_prefix_independently():
+    # With a peak at 18, fixing the opening at 24 from the crop alone gives
+    # a plausible six-frame delay even without any evidence before the crop.
+    h90 = event(True, TRIGGER - 18)
+    h90["clips"][0]["start"] = 0
+    assert choose(event(), h90) == "unanchored_probe"
+    # One full preceding frame suffices to move off this boundary.
+    h90["clips"][0]["start"] = FRAME
+    assert choose(event(), h90) == "added"
+
+
+@pytest.mark.parametrize(
+    "lane,literal,reason",
+    [
+        (0, 0.4, "primary_crossing"),
+        (1, 0.55, "bank_crossing"),
+    ],
+)
+def test_short_decimal_and_native_f32_preserve_the_same_habitual_crossing(
+    lane, literal, reason
+):
+    bits = struct.unpack("<I", struct.pack("<f", literal))[0]
+    rounded = struct.unpack("<f", struct.pack("<I", bits))[0]
+    below = struct.unpack("<f", struct.pack("<I", bits - 1))[0]
+    assert rounded == (binder.THRESHOLD, lab.BANK_MIN)[lane]
+    for score, expected in ((below, "added"), (literal, reason), (rounded, reason)):
+        cur, h90 = event(), event(True)
+        cur["trace"][5][lane] = h90["trace"][5][lane] = score
+        assert choose(cur, h90) == expected
+
+
+@pytest.mark.parametrize(
+    "score", [False, True, -0.1, 1.01, float("nan"), float("inf"), -float("inf")]
+)
+@pytest.mark.parametrize("lane", [0, 1])
+def test_invalid_or_boolean_probabilities_are_not_numbers(lane, score):
+    cur, h90 = event(), event(True)
+    cur["trace"][4][lane] = h90["trace"][4][lane] = score
+    with pytest.raises(exp.Invalid, match="invalid_capture"):
+        choose(cur, h90)
+
+
+def test_f32_rounding_for_a_veto_does_not_repair_different_traces():
+    cur, h90 = event(), event(True)
+    cur["trace"][5][0] = 0.4
+    h90["trace"][5][0] = binder.THRESHOLD
+    with pytest.raises(exp.Invalid, match="incompatible_trace"):
+        choose(cur, h90)
+
+
+def test_invalid_control_cannot_remove_a_query_from_the_denominator(tmp_path):
+    bank = fake.bank(tmp_path / "guard", "guard")
+    row = exp.read_json(bank / "manifest.jsonl")
+    measure.check_case(row["id"], row)
+    assert row["request"] is row["action"] is False
+    with pytest.raises(ValueError, match="invalid synthetic manifest"):
+        measure.check_case(row["id"], row | {"action": True})
+
+
+def test_the_selector_is_covered_by_the_clean_checkout_requirement(pair, monkeypatch):
+    s = pair()
+
+    def git(cmd):
+        if "rev-parse" in cmd:
+            return fake.HEAD
+        assert cmd == ["git", "status", "--porcelain", "--untracked-files=all"]
+        return " M tests-v2/voice_lab/name_cover.py"
+
+    monkeypatch.setattr(exp, "version", git)
+    assert invoke(s, 2)["error"] == "dirty_checkout"

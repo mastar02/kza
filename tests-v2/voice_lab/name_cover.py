@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import sys
 import tempfile
 from collections import Counter
@@ -20,6 +21,7 @@ from experiment import Invalid, require
 
 SCHEMA = "nexa-synthetic-name-cover-v1"
 BANK_MIN = 0.550000011920929  # 0.55_f32 in SecondaryWake::update.
+F32 = struct.Struct("<f")
 FRAME = 1280
 PREROLL = 24
 PROFILE = (1, None)
@@ -69,6 +71,12 @@ class Acoustic:
         )
 
 
+def native_score(value):
+    # Compare vetoes in the native precision even for a short decimal JSON
+    # encoding. Never use rounding to repair trace mismatches or promote P12.
+    return F32.unpack(F32.pack(value))[0]
+
+
 def choose(current: Acoustic, h90: Acoustic) -> str:
     """Only 'added' selects H90. The full-WAV veto intentionally uses hindsight."""
     hits = []
@@ -82,9 +90,9 @@ def choose(current: Acoustic, h90: Acoustic) -> str:
         )
         if merged > bank:
             hits.append(i)
-    if any(p >= binder.THRESHOLD for p, _ in current.trace):
+    if any(native_score(p) >= binder.THRESHOLD for p, _ in current.trace):
         return "primary_crossing"
-    if any(b >= BANK_MIN for _, b in current.trace):
+    if any(native_score(b) >= BANK_MIN for _, b in current.trace):
         return "bank_crossing"
     if current.detected or current.selected or current.veto or current.clips:
         return "current_activity"
@@ -102,12 +110,13 @@ def choose(current: Acoustic, h90: Acoustic) -> str:
     if clip["command_tail"] != "quiet":
         return "tail_not_quiet"
     # The only eligible secondary is the first one with no spent prefix.
-    # start points at the first of 24 prior frames. The trigger follows them.
+    # The runtime requires 24 prior frames. With no explicit trigger stamp,
+    # abstain at the left WAV edge even if the native opening could be valid.
     start, end = clip["start"], clip["end"]
     trigger = start // FRAME + PREROLL
     first = hits[0]
     if not (
-        0 <= start < end <= len(h90.trace) * FRAME
+        0 < start < end <= len(h90.trace) * FRAME
         and start % FRAME == 0
         and (trigger + 1) * FRAME < end
         and 3 <= trigger - first <= 10

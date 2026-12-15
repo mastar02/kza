@@ -87,3 +87,17 @@ Consultar `run.json` sólo con `state=complete`. `protocol.current` y
 cambios pareados contra la vía habitual. `cases.jsonl` conserva por ID
 sintético el origen elegido, los desenlaces y las huellas de los eventos y
 recibos completos. No exporta audio, transcripciones ni tiempos.
+
+## Revisión posterior a la primera medición
+
+El selector revisado tras `be1b9094` conserva la entrada habitual cuando
+`start == 0`. El servicio exige los 24 cuadros completos y una espera mínima
+de tres. El disparo en el cuadro 20 tras un cruce en el 18 sería imposible
+en esa ruta. Aun así, la traza resumida carece de un sello explícito del
+disparo. Excluir el borde izquierdo en `unanchored_probe` puede omitir
+un caso legítimo que abrió exactamente en el cuadro 24. Comparar esta cota
+por separado de la primera medición.
+
+Los vetos habituales se comprueban en `f32` incluso si una traza expresa
+`0.40` o `0.55` con un decimal corto. Se mantiene la igualdad exacta de
+las trazas, de los umbrales y de la puntuación de la publicación.
