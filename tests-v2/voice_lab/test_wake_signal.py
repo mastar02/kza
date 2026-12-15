@@ -180,10 +180,24 @@ def test_no_tradeoff_between_misses_gains_and_extra_controls():
 
 def test_invalid_output_never_overwritten(tmp_path, monkeypatch):
     monkeypatch.setattr(w, "source", lambda: {})
+    paths = {label: tmp_path / label for label in (*w.BANKS, "assets")}
+    for path in paths.values():
+        path.mkdir()
     destination = tmp_path / "result"
     destination.mkdir()
     marker = destination / "keep"
     marker.write_text("original")
+    alias = tmp_path / "symlink"
+    alias.symlink_to(tmp_path / "absent", target_is_directory=True)
+    for output in (
+        destination,
+        alias,
+        paths["guard"] / "inside",
+        paths["assets"] / "inside",
+    ):
+        with pytest.raises(exp.Invalid, match="^invalid_output$"):
+            w.run(SimpleNamespace(output=output, jobs=1, **paths))
+    assert not alias.exists() and alias.is_symlink()
     assert (
         w.main(
             [

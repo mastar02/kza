@@ -69,3 +69,30 @@ Leer `banks.<banco>.groups.<grupo>.views.<vista>.<cabeza>` y `criterion`.
 Los archivos JSONL por banco conservan huellas, posiciones, grupo y
 puntuaciones. La ausencia de `run.json` indica que no hay evidencia válida.
 Una prueba fallida puede dejar una reserva vacía. No sustituir el directorio.
+
+## Primera ejecución en CPU
+
+El protocolo designa a `tune` como ajuste y a `holdout` como primera
+reserva. `guard` aporta solo controles. Con el programa de `70330638` y
+tres procesos se midieron 1204 entradas. No hubo picos sobre umbral en
+el margen posterior de ningún pedido. En los controles sin destinatario
+de `guard` hubo tres de esos picos del primario en cada preparación.
+El máximo posterior no informa dónde fue el primer cruce. El margen se
+incluye en el criterio original. La columna de recortes cuyo fin de voz
+queda fuera del intervalo de entrada cuenta 96 de 288 controles dirigidos
+y 92 de 288 sin invocación de `guard`. En los otros dos bancos son cero.
+
+| Cabeza | Señal | Ajuste sobre 102 | Primera reserva sobre 120 | Ganados / perdidos | Nuevos sin nombre / dirigidos |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Primaria | Original | 34 | 63 | 0 / 0 | 0 / 0 |
+| Primaria | Pico | 30 | 62 | 1 / 6 | 2 / 5 |
+| Primaria | Pasaaltos y pico | 31 | 61 | 0 / 5 | 1 / 4 |
+| P12 | Original | 98 | 90 | 0 / 0 | 0 / 0 |
+| P12 | Pico | 99 | 90 | 1 / 0 | 4 / 3 |
+| P12 | Pasaaltos y pico | 99 | 90 | 1 / 0 | 5 / 2 |
+
+Los dos últimos pares de columnas comparan contra la señal original en
+los tres bancos. No hubo ninguna combinación elegible. Puntuar un prefijo
+con un reinicio de historia en cada entrada no reproduce la escucha continua
+ni el arbitraje entre salas. El informe `run.json` tiene SHA-256
+`f17e4fbf7d64dcdb67744705af8dd2389e6175569c6763227efa8d5ee18bcccb`.
