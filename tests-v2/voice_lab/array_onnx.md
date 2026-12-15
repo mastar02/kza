@@ -156,3 +156,53 @@ relevos en `selection` y no debe leerse como exactitud de localización.
   0,5 como diagnóstico. El endpoint recibió las probabilidades completas.
   `scores_sha256` concatena pares little-endian de bits f32 de VAD y detector.
   Se descartan las trazas completas y el plan temporal al terminar.
+
+## Protocolo previo de competencia hipotética con P12
+
+Extensión exploratoria posterior al primer ensayo de la cabeza primaria.
+Se fija antes de medir este contraste. El caso de comparación queda anclado
+a una salida completa de `3e69c93c919e014b6b3c7dc72d7d06999c0a7abd`,
+fijada por SHA externo. Mismos tres casos rápidos o los 51 completos, sin
+elegir por acierto, con idénticas muestras, perfiles y árbitro que esa salida.
+
+**Es una simulación de competencia con prioridad local simultánea.**
+En servicio, `SecondaryWake` no reclama la sala y su recorrido pasa por
+verificación y controles propios. Aquí se estudia el riesgo de que una
+segunda cabeza pudiera competir directamente en el árbitro. No corresponde
+a la política del servicio, no estima órdenes ejecutadas y no se utiliza para
+promover, desplegar ni autorizar ningún cambio.
+
+Se ejecutan tres brazos sobre idénticas trazas de Silero, primaria y P12.
+En `primary` sólo se ofrece la primaria. `desk_p12` equipa exclusivamente
+la sala escritorio por identidad después de rotar los roles. `all_p12`
+equipa las cuatro salas por igual. En cada cuadro local de una sala
+equipada, si la primaria alcanza 0,40 se conserva exactamente su puntaje,
+incluido cuando P12 lo supera. Sólo si la primaria queda por debajo y P12
+alcanza 0,90 se usa en su lugar el puntaje de P12. En los demás cuadros se
+mantiene la primaria. Se usan comparaciones f32 en ambos casos. Un aporte
+anterior puede adelantar una captura. Uno posterior puede intervenir en
+otra decisión. No se usa información futura para evitar estas colisiones.
+
+No se modifica el conjunto de modelos de la primera medición. La sonda
+independiente y sus dos archivos de frontal se verifican por
+`rebind_reads.PROBE`. Se recalculan los puntajes porque el informe de
+referencia sólo conserva huellas y resúmenes. Se reutilizan entre rotaciones,
+órdenes y brazos. Se exige que vuelvan a coincidir huellas de señales y
+puntajes previos, contadores y publicaciones de `primary`, sin depender del
+orden de llegada de los mensajes al informar una elección. Si no coinciden,
+se rechaza la comparación.
+
+Separar siempre la cobertura acústica por sala de las elecciones resultantes.
+Por cada sala equipada distinguir si sólo cruzó una cabeza, si cruzaron en el
+mismo primer cuadro o si una se adelantó a la otra. Contar los cuadros de
+coincidencia y aportes de P12 posteriores a un cruce primario. Sobre el total
+de casos con destino inequívoco informar también los desenlaces de todas
+las omisiones iniciales, ganancias o pérdidas de aciertos claros, nuevas
+atribuciones equivocadas claras o ambiguas, y las desviaciones a escritorio
+cuando el origen es otro. Mantener ruido, relevo, empates, orden inverso y
+duplicados como pruebas separadas. Los dos perfiles con PCM idéntico deben
+seguir coincidiendo. Cualquier pérdida de acierto claro, error claro,
+duplicado, publicación en ruido, empate sin veto o discrepancia a señal
+idéntica impide proponer sustitución incluso con ganancia neta. No se
+estiman falsos positivos por hora, conversación, visitas ni cobertura en la
+casa real.
