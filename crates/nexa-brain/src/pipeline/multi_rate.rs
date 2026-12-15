@@ -3,8 +3,9 @@
 use crate::Brain;
 use nexa_nlu::{
     grammar::{Domain, HomeStateQuery, Slots},
-    normalize::{normalize_utterance, words},
+    normalize::{normalize_utterance, without_terminal_courtesy, words},
     router_engine::{Route, RoutedTurn},
+    world::ClockQuery,
 };
 use nexa_proto::v1::{AudioUtterance, PathType, TranscribeResponse};
 
@@ -20,6 +21,54 @@ fn imperative(input: &str) -> bool {
     let s = input.strip_prefix('¡').unwrap_or(input);
     let s = s.strip_suffix(['.', '!']).unwrap_or(s);
     !s.is_empty() && s.chars().all(|c| c.is_alphabetic() || c == ' ')
+}
+
+// Word agreement alone erases quotes and sentence boundaries. Check each
+// surface before classifying the question, including the verifier's text.
+fn question(input: &str) -> Option<&str> {
+    let s = input.strip_prefix(['¿', '¡']).unwrap_or(input);
+    let s = s.strip_suffix(['?', '.', '!']).unwrap_or(s);
+    let core = without_terminal_courtesy(s);
+    (!core.is_empty() && core.chars().all(|c| c.is_alphabetic() || c == ' ')).then_some(core)
+}
+
+// The general clock grammar also understands indirect speech, repeated
+// names and fillers. Only a direct request qualifies on this acoustic path.
+fn direct_time(input: &str) -> bool {
+    let request = [
+        "decime ",
+        "dime ",
+        "me decis ",
+        "me dices ",
+        "me podes decir ",
+        "me podrias decir ",
+        "me puedes decir ",
+        "podes decirme ",
+        "podrias decirme ",
+        "puedes decirme ",
+    ]
+    .into_iter()
+    .find_map(|prefix| input.strip_prefix(prefix));
+    let time = request.unwrap_or(input);
+    let time = time.strip_suffix(" ahora").unwrap_or(time);
+    matches!(
+        time,
+        "que hora es" | "que hora tenes" | "que hora tenemos" | "que horas son"
+    ) || (request.is_some() && time == "la hora")
+}
+
+fn direct_light_status(input: &str) -> bool {
+    let status = ["decime ", "dime ", "me decis "]
+        .into_iter()
+        .find_map(|prefix| input.strip_prefix(prefix))
+        .unwrap_or(input);
+    matches!(
+        status,
+        "como esta la luz"
+            | "como estan las luces"
+            | "que brillo tiene la luz"
+            | "cual es el estado de la luz"
+    )
 }
 
 impl Brain {
@@ -61,23 +110,32 @@ impl Brain {
         if input != words(second) {
             return false;
         }
-        if input == "que hora es" {
-            return u.uncontested_wake && matches!(turn.route, Route::Time(_));
-        }
-        if matches!(
-            input.strip_suffix(room),
-            Some(
-                "como esta la luz del "
-                    | "como esta la luz de la "
-                    | "como esta la luz en el "
-                    | "como esta la luz en la "
-            )
-        ) && let Some(HomeStateQuery::Light(target)) = self.router.home_state_query(turn, room)
-            && target == room
-        {
-            turn.route = Route::HomeState(HomeStateQuery::Light(target));
-            turn.decision.path = PathType::FastDomotics;
-            return true;
+        if let (Some(first), Some(_)) = (question(primary), question(second)) {
+            // Preserve the original thresholds for the two established forms.
+            let unique = u.uncontested_wake && !u.ambiguous_source && u.wake_score >= 0.60;
+            let core = words(first);
+            if matches!(turn.route, Route::Time(ClockQuery::Time)) {
+                return (input == "que hora es" && u.uncontested_wake)
+                    || (unique && direct_time(&core));
+            }
+            let named = matches!(
+                input.strip_suffix(room),
+                Some(
+                    "como esta la luz del "
+                        | "como esta la luz de la "
+                        | "como esta la luz en el "
+                        | "como esta la luz en la "
+                )
+            );
+            if (named || (unique && direct_light_status(&core)))
+                && let Some(HomeStateQuery::Light(target)) =
+                    self.router.home_state_query(turn, room)
+                && target == room
+            {
+                turn.route = Route::HomeState(HomeStateQuery::Light(target));
+                turn.decision.path = PathType::FastDomotics;
+                return true;
+            }
         }
         if !imperative(primary) || !imperative(second) {
             return false;
