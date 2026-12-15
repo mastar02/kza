@@ -152,6 +152,8 @@ def cargo(test, data, state):
                     **identity,
                     detected=n,
                     selected=n,
+                    no_speech=0,
+                    incomplete=0,
                     frames=10,
                     threshold=float(data["THRESHOLD"]),
                     trace=[[0.5, 0.0, 2.0]] * 10,
@@ -171,6 +173,8 @@ def cargo(test, data, state):
                     * n,
                 )
             )
+            if "SETTLE_MS" in data:
+                result[-1]["settle_ms"] = int(data["SETTLE_MS"])
         else:
             assert test == "synthetic_parakeet"
             if "CAPTURE" in data:
@@ -289,6 +293,7 @@ def cli(tmp_path, monkeypatch):
         "MODELS",
         "DECISIONS",
         "PRIMARY_ONLY",
+        "SETTLE_MS",
         "SUGGESTION",
         "UNEXPECTED",
     ):
@@ -467,6 +472,91 @@ def test_native_replay_isolated_provenance_and_reread(cli):
     assert "--offline" in cli.calls[2][2] and "--locked" in cli.calls[2][2]
     assert str(cli.root) not in json.dumps(result)
     assert "secret-input" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("ms", measure.SETTLE_MS)
+def test_lab_wait_only_reaches_synthetic_capture_and_binds_metadata(cli, ms):
+    run = cli.run("--settle-ms", ms)
+    assert run["capture"]["settle_ms"] == ms
+    assert run["result"]["endpoint"]["settle_ms"] == ms
+    _, env, cmd, _ = cli.calls[0]
+    assert cmd[cmd.index("--features") + 1] == (
+        "hardware,voice-lab" if ms else "hardware"
+    )
+    assert env.get("SETTLE_MS") == (str(ms) if ms else None)
+    assert all("SETTLE_MS" not in e for _, e, *_ in cli.calls[1:])
+    row = exp.read_json(cli.root / "trial/capture.jsonl")
+    assert row.get("settle_ms", 0) == ms
+    if not ms:
+        assert "settle_ms" not in row
+
+
+def test_wait_compares_against_legacy_capture_without_weakening_drift_check(cli):
+    cli.reject = True
+    cli.run(name="old")
+    folder = cli.root / "old"
+    old = exp.read_json(folder / "run.json")
+    report = exp.read_json(folder / "report.json")
+    del old["capture"]["settle_ms"], old["result"]["endpoint"], report["endpoint"]
+    write(folder / "report.json", report)
+    old["artifacts"]["report.json"] = corpus.digest(folder / "report.json")
+    write(folder / "run.json", old)
+    cli.reject = False
+    base = ("--compare", folder / "report.json")
+    zero = cli.run(*base, "--settle-ms", 0, name="zero")
+    assert zero["same_capture"] and not zero["capture_changes"]
+    changed = cli.run(*base, "--settle-ms", 800, name="changed")
+    assert changed["capture_changes"] == ["segmentation"]
+    assert changed["changed_factors"] == ["capture"]
+    pair = changed["result"]["paired"]
+    assert pair["same_asr_input"] and not pair["same_capture_content"]
+    assert pair["endpoint"]["baseline_settle_ms"] == 0
+    assert pair["endpoint"]["candidate_settle_ms"] == 800
+    assert pair["endpoint"]["first_end_shift_ms"] == dict(n=1, p50=0, p95=0, p99=0)
+    other = cli.run(*base, "--settle-ms", 720, "--threshold", 0.3, name="other")
+    assert other["capture_changes"] == ["capture", "segmentation"]
+
+
+def test_wait_mismatch_fails_before_mock_brain(cli):
+    def mutate(stage):
+        if stage == "synthetic_capture":
+            path = cli.root / "trial/capture.jsonl"
+            row = exp.read_json(path)
+            row["settle_ms"] = 720
+            write(path, row)
+
+    cli.mutate = mutate
+    report = cli.run("--settle-ms", 880, code=2)
+    assert report["error"] == "settle_mismatch"
+    assert "synthetic_voice_decisions" not in [c[0] for c in cli.calls]
+
+
+def test_wait_measures_early_and_missing_clips_separately_from_paired_time():
+    manifest = {k: dict(request=k != "c", end=16000) for k in "abc"}
+
+    def event(end):
+        return dict(
+            settle_ms=800,
+            incomplete=int(not end),
+            no_speech=0,
+            clips=[dict(end=end)] if end else [],
+        )
+
+    capture = {"a": event(14720), "b": event(None), "c": event(19840)}
+    baseline = measure.endpoint_stats(manifest, capture)
+    assert baseline["requests"]["first_end_ms"] == dict(n=1, p50=-80, p95=-80, p99=-80)
+    assert baseline["requests"]["early"] == baseline["requests"]["incomplete"] == 1
+    assert baseline["all"]["not_published"] == 1
+    changed = measure.endpoint_stats(
+        manifest, {"a": event(17280), "b": event(18400), "c": event(None)}
+    )
+    pair = measure.endpoint_shift(baseline, changed)
+    assert pair["new_publications"] == pair["lost_publications"] == 1
+    assert pair["first_end_shift_ms"] == dict(n=1, p50=160, p95=160, p99=160)
+    for value in (True, "800", 720, 801):
+        capture["a"]["settle_ms"] = value
+        with pytest.raises(ValueError):
+            measure.endpoint_stats(manifest, capture)
 
 
 def test_same_corpus_blocks_lost_confirmations_and_rejects_modified_baseline(cli):
@@ -1038,6 +1128,9 @@ def test_scoreless_engine_rejects_suggestion(cli):
     [
         ("--mode", "challenge", "--force", "0.99"),
         ("--mode", "oracle", "--primary-only"),
+        ("--mode", "oracle", "--settle-ms", "0"),
+        ("--mode", "challenge", "--force", "0.95", "--settle-ms", "800"),
+        ("--mode", "frozen", "--settle-ms", "880"),
         ("--probe-min", "0.7"),
         ("--capture-change", "segmentation"),
         ("--probe", "absent"),

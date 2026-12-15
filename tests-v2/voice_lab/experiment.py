@@ -86,6 +86,12 @@ def args_for(argv):
     p.add_argument("--bridge", type=Path)
     p.add_argument("--wake", type=Path)
     p.add_argument("--threshold", type=float)
+    p.add_argument(
+        "--settle-ms",
+        type=int,
+        choices=measure.SETTLE_MS,
+        help="Ensayo post-wake sólo en captura nativa. 0 mantiene el cierre original.",
+    )
     p.add_argument("--primary-only", action="store_true")
     p.add_argument("--probe", type=Path)
     p.add_argument("--probe-min", type=float)
@@ -111,6 +117,7 @@ def settings(a):
             not a.primary_only
             and a.wake is None
             and a.threshold is None
+            and a.settle_ms is None
             and a.probe is None
             and a.probe_min is None,
             "capture_options_require_native",
@@ -482,6 +489,8 @@ def baseline(path, cases, fingerprint, run):
     # name which experimental factors changed. The mock world stays fixed.
     run["baseline_run_sha256"] = digest(index)
     run["baseline_git"] = prior["source"]["git"]
+    # Older native experiments had only the original endpoint.
+    prior["capture"].setdefault("settle_ms", 0)
     run["changed_factors"] = [
         field
         for field in ("source", "engine", "decoder", "capture", "models")
@@ -494,7 +503,9 @@ def baseline(path, cases, fingerprint, run):
     ):
         run["changed_factors"].append("dependencies")
     changes = set(run["declared_capture_changes"])
-    if prior["capture"] != run["capture"]:
+    if prior["capture"]["settle_ms"] != run["capture"]["settle_ms"]:
+        changes.add("segmentation")
+    if {**prior["capture"], "settle_ms": run["capture"]["settle_ms"]} != run["capture"]:
         changes.add("capture")
     for role in ("wake", "probe", "vad", PARAKEET):
         if prior["models"].get(role) != run["models"].get(role):
@@ -634,6 +645,13 @@ def validate_reads(a, cases, capture, reads, opts, run):
                 ),
                 "threshold_mismatch",
             )
+            require(
+                all(
+                    c.get("settle_ms", 0) == run["capture"]["settle_ms"]
+                    for c in events.values()
+                ),
+                "settle_mismatch",
+            )
     if a.engine != "parakeet":
         meta = read_json(reads.with_suffix(".meta.json"))
         require(
@@ -722,6 +740,7 @@ def preflight(a, run):
         a.threshold = 0.4 if a.threshold is None else a.threshold
         run["capture"] = {
             "threshold": a.threshold,
+            "settle_ms": a.settle_ms or 0,
             "primary_only": a.primary_only,
             "probe_min": a.probe_min,
             "custom_wake": bool(a.wake),
@@ -781,7 +800,12 @@ def rust(run, test, output, variables, ort=None):
     cmd = ["cargo", "test", "--locked", "--offline", "-p", crate]
     env = {"NEXA_LAB_" + k: str(v) for k, v in variables.items()}
     if not brain:
-        cmd.extend(["--features", "hardware"])
+        features = (
+            "hardware,voice-lab"
+            if test == "synthetic_capture" and "SETTLE_MS" in variables
+            else "hardware"
+        )
+        cmd.extend(["--features", features])
         if ort:
             env["ORT_DYLIB_PATH"] = str(ort.absolute())
     cmd.extend(["--test", "voice_lab", "--", "--ignored", "--exact", test])
@@ -796,6 +820,8 @@ def recognize_bank(a, run, cases):
     if a.mode == "native":
         capture = a.output / "capture.jsonl"
         variables = dict(inputs, CAPTURE=capture, THRESHOLD=a.threshold)
+        if a.settle_ms:
+            variables["SETTLE_MS"] = a.settle_ms
         if a.primary_only:
             variables["PRIMARY_ONLY"] = 1
         if a.wake:
@@ -1016,6 +1042,10 @@ def conclude(run, report):
         )
         if k in report
     }
+    if "endpoint" in report:
+        run["result"]["endpoint"] = {
+            k: v for k, v in report["endpoint"].items() if k != "first_end_offset_ms"
+        }
     run["state"] = "blocked" if blocks else "complete"
     if run["mode"] == "challenge":
         run["scope"] = "forced_acoustic_hit"

@@ -14,6 +14,7 @@ from pathlib import Path
 from corpus import HZ, digest
 from recognize import indexed
 
+SETTLE_MS = (0, 720, 800, 880)
 CAPTURE_CHANGES = (
     "capture",
     "wake",
@@ -66,10 +67,10 @@ def rate(hits: int, total: int) -> dict:
     return result
 
 
-def percentiles(xs: list[float]) -> dict:
+def percentiles(xs: list[float], *, signed=False) -> dict:
     """Nearest-rank milliseconds, null when there was no observation."""
     values = sorted(xs)
-    if any(not math.isfinite(n) or n < 0 for n in values):
+    if any(not math.isfinite(n) or (not signed and n < 0) for n in values):
         raise ValueError("invalid timing")
     return {
         "n": len(values),
@@ -410,6 +411,61 @@ def diagnostics(capture, reads, receipts, profile):
     }
 
 
+def endpoint_stats(manifest, capture):
+    """Time the first published crop relative to the frozen speech interval."""
+    settle = next(iter(capture.values())).get("settle_ms", 0)
+    for event in capture.values():
+        value = event.get("settle_ms", 0)
+        if type(value) is not int or value not in SETTLE_MS or value != settle:
+            raise ValueError("inconsistent post-wake experiment")
+        for name in ("incomplete", "no_speech"):
+            if name in event and (type(event[name]) is not int or event[name] < 0):
+                raise ValueError("invalid endpoint count")
+    offsets = {
+        k: (event["clips"][0]["end"] - manifest[k]["end"]) * 1000 / HZ
+        for k, event in capture.items()
+        if event["clips"]
+    }
+
+    def group(keys):
+        values = [offsets[k] for k in keys if k in offsets]
+        return {
+            "cases": len(keys),
+            "not_published": len(keys) - len(values),
+            "early": sum(v < 0 for v in values),
+            "first_end_ms": percentiles(values, signed=True),
+            **{
+                name: sum(capture[k][name] for k in keys)
+                if all(name in capture[k] for k in keys)
+                else None
+                for name in ("incomplete", "no_speech")
+            },
+        }
+
+    return {
+        "settle_ms": settle,
+        "all": group(list(manifest)),
+        "requests": group([k for k, c in manifest.items() if c["request"]]),
+        "controls": group([k for k, c in manifest.items() if not c["request"]]),
+        "first_end_offset_ms": offsets,
+    }
+
+
+def endpoint_shift(before, after):
+    a, b = before["first_end_offset_ms"], after["first_end_offset_ms"]
+    return {
+        "baseline_settle_ms": before["settle_ms"],
+        "candidate_settle_ms": after["settle_ms"],
+        "first_end_shift_ms": percentiles(
+            [b[k] - a[k] for k in a.keys() & b.keys()], signed=True
+        ),
+        "lost_publications": len(a.keys() - b.keys()),
+        "new_publications": len(b.keys() - a.keys()),
+        "baseline": before["all"],
+        "candidate": after["all"],
+    }
+
+
 def score(
     manifest: dict,
     capture: dict | None,
@@ -466,6 +522,7 @@ def score(
     hours = sum(manifest[k]["samples"] for k in other) / HZ / 3600
     false_hits = sum(capture[k]["detected"] for k in other)
     output = {
+        "endpoint": endpoint_stats(manifest, capture),
         "requests_detected": rate(
             sum(capture[k]["detected"] > 0 for k in requests), len(requests)
         ),
@@ -681,6 +738,13 @@ def reference(path, manifest, manifest_hash):
     elif not files[2].stat().st_size:
         raise ValueError("unknown empty simulation")
     current = evidence(manifest, manifest_hash, *files, profile=profile, comparing=True)
+    settle = current["endpoint"]["settle_ms"]
+    if index.is_file():
+        expected = prior.get("capture", {}).get("settle_ms", 0)
+        if type(expected) is not int or expected != settle:
+            raise ValueError("post-wake metadata differs from capture")
+    if "endpoint" not in report and settle == 0:
+        report["endpoint"] = current["endpoint"]
     if (
         "diagnostics" not in report
         and current["diagnostics"]["mock"]["max_in_flight"] is None
@@ -788,6 +852,7 @@ def paired(baseline: dict, result: dict, *, capture_changes=()) -> dict:
         "same_capture_content": same_content,
         "same_asr_input": same_input,
         "capture_changes": sorted(set(capture_changes)),
+        "endpoint": endpoint_shift(baseline["endpoint"], result["endpoint"]),
         "baseline": before,
         "candidate": after,
         "wins": wins,
