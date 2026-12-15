@@ -79,3 +79,61 @@ impide tratarlo como una solución ejecutable o una cota matemática estricta.
 Las inferencias se reiniciaron entre WAV. No se midieron tiempos reales,
 prioridades de CPU, continuidad de la red, épocas, reproducción, emisiones,
 reconocimiento de palabras, admisión ni acciones.
+
+## Ejecución
+
+Desde un checkout limpio con los mismos archivos de ejecución de cada
+prueba nativa. Usar las huellas externas del inventario de esas corridas y
+los archivos adyacentes indicados en [CARRYOVER.md](CARRYOVER.md). El
+destino debe ser nuevo, fuera de Git.
+
+```sh
+python tests-v2/voice_lab/latch.py "$OUT_NEW" \
+  --tune "$TUNE" "$PROOF_TUNE/run.json" "$PROOF_TUNE_SHA" \
+    "$CUR_TUNE" "$H90_TUNE" "$SUB_TUNE" "$CACHE_TUNE" \
+  --guard "$GUARD" "$PROOF_GUARD/run.json" "$PROOF_GUARD_SHA" \
+    "$CUR_GUARD" "$H90_GUARD" "$SUB_GUARD" "$CACHE_GUARD" \
+  --reference "$CARRYOVER/run.json" "$CARRYOVER_RUN_SHA"
+```
+
+Usar `--reference` para cotejar el informe de `rc27carry1`, incluida la
+huella del `cases.jsonl` adyacente frente a las filas regeneradas, los
+parámetros, los insumos y los resultados de cada perfil. Al omitir la opción
+también se reconstruye la referencia, sin certificar una ejecución anterior.
+Salida 2 ante insumos incompatibles o destino no disponible. Salida 0 si se
+completó la medición, incluso cuando se encontraron contraejemplos.
+Las pruebas locales se ejecutan con
+`python -m pytest -q tests-v2/voice_lab/test_latch*.py`.
+
+## Lectura de los resultados
+
+En `run.json`, `profiles` identifica el banco inicial y el margen objetivo.
+`baseline` conserva el resultado de la puerta acústica. Cada entrada de
+`trials` separa la política y los milisegundos simulados. Los cuadros duran
+80 ms y sus índices comienzan en cero.
+
+- `checks` cuenta adelantos, solapamientos, rearmados o reservas con cierre
+  previo desconocido, repeticiones, reservas tras prioridad habitual en
+  una misma entrada, nuevas exposiciones de controles y pérdidas de pedidos
+  con margen completo. `assessment` distingue `refuted`, `partial` y
+  `no_counterexample`. `partial` desglosa cierres recortados, colas cortas y
+  verificaciones que exceden el recorrido. `censored_frames` cuenta una vez
+  cada cuadro posterior a la primera ventana que perdió el cierre, también
+  cuando el temporizador llegó a expirar. No se acreditan aportes en ese
+  tramo. Una sesión sin reservas por censura no demuestra seguridad.
+- `requests` y `controls` parten de las ocurrencias de aportes aislados.
+  `baseline` usa el plazo acústico original. `same_horizon_baseline` aplica
+  a las decisiones originales los mismos vetos y duración de verificación
+  que a la candidata. `eligible` es la cantidad compatible con la evidencia
+  conservada. `lost_vs_baseline`, `lost_vs_equal`, `new_vs_baseline` y
+  `new_vs_equal` son diferencias pareadas. Los motivos `flags` pueden
+  coincidir. Un cero digital durante la verificación impide acreditarla.
+- `arm_wait_frames` sólo incluye bloqueos que terminan. `release_frames`
+  cubre desde el primer cruce hasta la última observación protegida de los
+  aportes compatibles, incluyendo la verificación simulada. `late_ordinary`
+  y `incomplete_late_horizon` describen los 24 cuadros posteriores.
+- `cases.jsonl` conserva índices, reservas, ventanas y motivos por entrada.
+  `equal_flags` es el contraste a igual horizonte. El aviso no crea
+  reservas, pero suprimir una reserva rival puede retirar un veto al
+  primer control. La prueba `test_removing_a_second_reservation_can_expose_an_old_control`
+  reproduce esa diferencia y exige marcar el contraejemplo.
