@@ -880,6 +880,7 @@ mod tests {
     use super::*;
 
     mod localization;
+    mod range_matrix;
     mod retrigger;
 
     #[test]
