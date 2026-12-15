@@ -349,6 +349,111 @@ en 120 controles con nombre. Al simular movimiento y deriva se obtuvieron
 28 y 26 entregas. Se descarta desplegar el filtro sobre la base del primer
 resultado. Las mezclas permanecen como regresión para los siguientes ensayos.
 
+## Resultados de la candidata 2.5.24
+
+**Estado** `proposed` · 2026-12-15. Se comparó el decisor de `3ce9741f`
+con las capturas y lecturas sintéticas congeladas de las recetas anteriores.
+`4a16d740` solo ajusta pruebas y comentarios. Se verificaron las huellas de
+los bancos, las capturas y las lecturas. Las confirmaciones salen de una
+casa simulada. La primera reserva ya se había examinado y ahora se usa para
+regresión. No se abrió la segunda reserva para elegir umbrales.
+
+| Receta | Entregados de 102 | Acciones de 66 | Consultas de 36 | Total de 102 | Total de 120 | Admisiones de 576 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2.5.21, captura habitual | 62 | 26 | 8 | 34 | 22 | 24 |
+| 2.5.24, misma captura | 62 | 26 | 13 | 39 | 22 | 24 |
+| 2.5.24, P12 adicional a 0,90 | 98 | 30 | 18 | 48 | 30 | 24 |
+| 2.5.24, P12 adicional a 0,90 diferido 640 ms | 96 | 32 | 17 | 49 | 30 | 24 |
+| 2.5.24, solo P12 a 0,90 y espera de 800 ms | 98 | 43 | 20 | 63 | 41 | 44 |
+
+La segunda fila ganó cinco consultas en ajuste y ninguna acción. No perdió
+aciertos previos. Se detectaron 71 de 114 invocaciones iniciales en ajuste y
+118 de 200 en la primera reserva. Hubo 2, 1 y 22 activaciones en entradas
+sin invocación inicial de ajuste, primera reserva y `guard` respectivamente,
+equivalentes a 3,36, 4,73 y 24,72 por hora sintética. Sobre los 73 recortes
+entregados de ajuste, la primera lectura y el despacho simulado sumaron
+193 / 203 / 356 ms en p50, p95 y p99. Los tiempos de reconocimiento
+proceden de la corrida original. No hubo efectos indebidos ni duplicados en
+estas corridas. Entre las 24 admisiones de `guard` hubo 20 derivaciones al
+modelo conversacional simulado y cuatro pedidos de repetición.
+
+Contra la segunda fila, P12 adicional inmediato ganó once aciertos y perdió
+dos. Al diferirlo 480 o 640 ms se ganaron diez sin pérdidas en ajuste. Con
+640 ms la primera reserva ganó ocho sin regresiones, con 91 entregas, 20
+acciones y diez respuestas correctas. Se ensayaron también los umbrales
+0,60, 0,75 y 0,85 sin demora y con 480 o 640 ms en `4e176581`. El mejor
+resultado siguió en 49 de 102, aunque a 0,60 sin demora se entregaron 101
+pedidos. No se cambió la puntuación mínima, el modelo ni la demora de la
+instalación. P12 como detector único aumenta las admisiones en negativos.
+
+### Distinguir activación, palabras y decisión
+
+La [sustitución controlada](../../tests-v2/voice_lab/ABLATE_TRANSCRIPT.md)
+en `7f1b56d5` y `aebae62d` usó una revisión previa a la ampliación de
+consultas y fórmulas de cortesía. Cada lectura conservó sus puntuaciones y
+su recorte. Se sustituyó el texto por la referencia solo en los pedidos, sin
+fabricar entregas. El ejercicio con texto perfecto cuantifica una oportunidad
+teórica. Las reglas de confianza pueden seguir rechazando el pedido.
+
+| Captura y conjunto | Control correcto | Mejoraría con texto ideal | Aún incorrecto con texto ideal | Sin activación |
+| --- | ---: | ---: | ---: | ---: |
+| Habitual, ajuste | 39 | 18 | 5 | 40 |
+| Habitual, primera reserva | 22 | 37 | 11 | 50 |
+| P12 adicional, ajuste | 48 | 37 | 13 | 4 |
+| P12 adicional, primera reserva | 26 | 38 | 27 | 29 |
+
+De los 13 casos de ajuste con P12, cinco conservaron una activación
+insuficiente, seis la baja confianza del reconocedor y dos una pregunta
+sobre la luz no cubierta. Se probó la corrección de la pregunta con lecturas
+conocidas y controles de sala, sin rebajar los umbrales. El ensayo opcional
+que acerca la primera palabra al nombre por distancia ortográfica recuperó
+7 y 29 pedidos con P12 en ajuste y primera reserva. El método sabe de
+antemano cuáles eran los pedidos. No justifica crear alias.
+
+### Verificar el nombre sin inducirlo
+
+Con P12 adicional y Turbo se compararon las mismas entradas de
+`a332f34e`. El vocabulario doméstico elevó los textos exactos de 61 a 74
+sobre 98 entregas en ajuste y de 39 a 79 sobre 91 en la primera reserva.
+La WER de esas entregas bajó de 14,54 % a 9,56 % y de 11,87 % a 2,92 %.
+En [controles de nombres y contexto](../../tests-v2/voice_lab/contrast_names.py)
+se midió también el costo de sugerir el nombre. Son recortes, sin decisión
+ni envío de acciones.
+
+| Vocabulario | Nombre inducido en 252 negativos intactos | Nombre y frase de acción aparente en 126 negativos |
+| --- | ---: | ---: |
+| Ninguno | 3 | 1 |
+| Doméstico | 56 | 23 |
+| Nombres competidores | 24 | 13 |
+| Solo salas | 2 | 1 |
+| Solo el nombre | 56 | 24 |
+
+La [lista de cinco lecturas](../../tests-v2/voice_lab/NBEST.md) mantuvo
+la primera hipótesis en 449 de 449 casos. Incluso seleccionando la correcta
+con conocimiento de la referencia, los textos exactos alcanzarían 72/98
+y 45/91. No se habilitó selección automática por proximidad a una orden.
+
+En los [recortes de fonemas](../../tests-v2/voice_lab/CTC_CROPS.md) la
+verificación calibrada redujo de 15 a uno los errores en los 252 negativos
+intactos. Detectó el nombre en 97/98 y 51/91 pedidos entregados. Marcó 13
+de 21 controles de `guard` sin invocación inicial, todos con una mención
+posterior. Persistieron 8/36 positivos en negaciones cortadas parcialmente.
+Con dos hilos, los 152 recortes de primera reserva llevaron 350 / 440 /
+487 ms en p50, p95 y p99. Con un hilo fueron 667 / 833 / 973 ms. Las
+decisiones coincidieron. Se conserva el verificador como experimento.
+
+### Dos clasificadores entrenados con síntesis
+
+Con 1548 pistas de entrenamiento, sin reentrenar con pedidos de la casa,
+se compararon dos cabezas con P12 sobre la misma representación acústica.
+La [primera](../../tests-v2/voice_lab/WAKE_CONTRAST.md) pasó de 98 a
+102 detecciones de pedidos de ajuste, pero activó 53/234 entradas sin
+nombre inicial frente a cero. La [segunda](../../tests-v2/voice_lab/WAKE_CONTRAST_V2.md)
+mantuvo cero en esas 234 y cayó a 93/102. En los 252 controles intactos de
+confusión marcó 68 casos y P12 marcó 151. Un disparo del clasificador no
+equivale a una admisión. Ambos entrenamientos quedaron bloqueados antes de
+abrir la reserva. Los modelos de estas pruebas no se instalan.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

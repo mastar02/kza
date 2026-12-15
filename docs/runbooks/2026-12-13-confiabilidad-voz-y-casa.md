@@ -241,18 +241,24 @@ multi_rate_wake = { room_id = "escritorio", verifier_model = "stt/nemo-parakeet-
 - Para actuar solo pasan el encendido o apagado de la luz, el color con
   permiso RGB y el conjunto explícito de la propia habitación. Para leer
   se admiten «¿cómo está la luz del escritorio?» y «¿qué hora es?».
-  En la candidata 2.5.24 también se ensayan «decime la hora», «¿qué hora
-  tenés?», «¿cómo está la luz?» y «¿qué brillo tiene la luz?». Estas formas
-  nuevas exigen al menos 0,60, una activación sin competencia y un origen
-  inequívoco. Solo se consulta el estado de la luz local. Los dos motores
-  deben conservar la pregunta directa, sin citas ni otra cláusula. El
-  desencadenante acústico solo no permite usar estas variantes. Ver
-  `pipeline/multi_rate.rs` y las pruebas de consultas en `nexa-brain`.
-  Sin sala explícita se exige al menos 0,60
-  y activación única para cambiar una luz. Un pedido de encendido o apagado
-  local que no cumpla ese requisito pide la sala. El color ambiguo se descarta.
-  La vía adicional no permite clima, escenas, programaciones, modelo
-  conversacional, un segundo pedido ni interrupción de otro turno.
+  En 2.5.24 también se ensayan «decime la hora», «¿qué hora tenés?»,
+  «¿cómo está la luz?», «¿qué brillo tiene la luz?» y «¿qué temperatura
+  hace?». Estas formas nuevas exigen al menos 0,60, una activación sin
+  competencia y un origen inequívoco. Los dos motores deben conservar la
+  pregunta directa, sin citas ni otra cláusula. Para preguntas de sí o no
+  sobre la luz de la propia sala se exigen signos de pregunta en la primera
+  lectura. La temperatura exterior actual usa el estado meteorológico local
+  configurado. No se consulta el pronóstico ni se ajusta el aire.
+- Para «por favor, prendeme la luz» y variantes locales se requieren las dos
+  interpretaciones directas, idéntica operación, grupo o luz inequívocos
+  con permiso, origen único y al menos 0,60. Solo se admite una fórmula de
+  cortesía. Se descartan las capturas con habla inicial cortada. Esta regla
+  no enciende Cosmos. Las formas breves existentes sin sala necesitan 0,60
+  y activación única para cambiar una luz. Si no lo cumplen pueden pedir
+  sala. El color ambiguo se descarta. La vía adicional no permite control de
+  climatización, escenas, programaciones, modelo conversacional, un segundo
+  pedido ni interrupción de otro turno. Ver `pipeline/multi_rate.rs` y las
+  pruebas `room_lighting::multi_rate_queries` y `multi_rate_switches`.
 - En **Sistema → Daemons y ML**, `multi_rate_admitted` y
   `multi_rate_rejected` cuentan las decisiones de admisión del detector
   adicional. `multi_rate_disagreement` cuenta el subconjunto de descartes por
