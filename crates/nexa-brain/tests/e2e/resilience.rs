@@ -31,6 +31,14 @@ struct Counts {
 }
 
 async fn until(h: &mut Harness, ready: impl Fn(&Counts) -> bool) -> Result<Counts> {
+    wait_for_stream(h, "voice_stream=connected", ready).await
+}
+
+async fn wait_for_stream(
+    h: &mut Harness,
+    stream: &str,
+    ready: impl Fn(&Counts) -> bool,
+) -> Result<Counts> {
     let start = Instant::now();
     loop {
         let detail = h.client.get_health(v1::Empty {}).await?.into_inner().detail;
@@ -54,7 +62,7 @@ async fn until(h: &mut Harness, ready: impl Fn(&Counts) -> bool) -> Result<Count
             disconnects: count("stream_losses"),
             subscribe_failures: count("subscribe_failures"),
         };
-        if ready(&counts) && detail.contains("voice_stream=connected") {
+        if ready(&counts) && detail.contains(stream) {
             return Ok(counts);
         }
         assert!(
@@ -476,6 +484,63 @@ async fn a_followup_from_a_previous_instance_expires_even_with_the_same_state_an
         },
         0,
         json!({"post_order":order, "restart_ms":restart_ms, "fresh_ms":recovery_ms}),
+    );
+    assert_eq!(order, ["turn_on"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "waits for the real audio subscription deadline"]
+async fn primary_captures_that_age_out_in_the_audio_backlog_are_dropped_before_stt() -> Result {
+    const TTL_SECONDS: i64 = 75;
+    let ha = house().await;
+    let state = tempfile::tempdir_in("/tmp")?;
+    let mut h = boot(&ha, state.path()).await?;
+    let mut events = subscribe(&mut h).await?;
+    let mut trial = Trial::default();
+    until(&mut h, |_| true).await?;
+
+    let cut = Instant::now();
+    h.interrupt_and_stall_audio().await?;
+    wait_for_stream(&mut h, "voice_stream=offline", |c| c.disconnects >= 1).await?;
+    // Queue two clear, named primary commands in the disconnected audio
+    // source. Advance only the synthetic clock, to the exact freshness
+    // boundary. There is no prior turn, duplicate ID or missing wake.
+    trial.send(&h, "hall", "oldest", ON, Kind::Command).await?;
+    h.clock.advance(1);
+    trial
+        .send(&h, "living", "boundary", OFF, Kind::Command)
+        .await?;
+    h.clock.advance(TTL_SECONDS);
+    until(&mut h, |c| c.stale >= 2).await?;
+    let backlog_ms = cut.elapsed().as_millis();
+    assert!(h.modes.try_recv().is_err());
+    assert!(h.spoken.try_recv().is_err());
+    assert!(posts(&ha).await?.is_empty());
+    receipts(&mut h, 0).await?;
+
+    let recovered = trial.send(&h, "living", "fresh", ON, Kind::Command).await?;
+    action(&mut h, &mut events, "fresh", "zone_living").await?;
+    let recovery_ms = recovered.elapsed().as_millis();
+    let counts = until(&mut h, |_| true).await?;
+    receipts(&mut h, 1).await?;
+    finish(h, events).await?;
+    let order = posts(&ha).await?;
+    trial.report(
+        "expired_backlog",
+        counts,
+        Counts {
+            admitted: 1,
+            stale: 2,
+            disconnects: 1,
+            subscribe_failures: 1,
+            ..Default::default()
+        },
+        0,
+        json!({
+            "post_order":order, "simulated_capture_ages_s":[TTL_SECONDS + 1, TTL_SECONDS],
+            "cut_to_drop_ms":backlog_ms, "fresh_ms":recovery_ms
+        }),
     );
     assert_eq!(order, ["turn_on"]);
     Ok(())
