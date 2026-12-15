@@ -2855,6 +2855,9 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
 }
 
 #[cfg(test)]
+mod verification_tests;
+
+#[cfg(test)]
 mod onset_tests {
     use super::*;
 
