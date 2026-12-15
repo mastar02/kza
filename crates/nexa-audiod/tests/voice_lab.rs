@@ -278,6 +278,7 @@ impl Lab {
         pcm: Arc<[f32]>,
         clock: Option<cadence::Cadence>,
         #[cfg(feature = "voice-lab")] cursor: Option<inference_cache::Cursor>,
+        #[cfg(feature = "voice-lab")] mut follows: Option<&mut inference_cache::Follows>,
     ) -> Value {
         let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
         control.acknowledge_resumed(0).unwrap();
@@ -359,6 +360,10 @@ impl Lab {
             tokio::select! {
                 event = events.next() => {
                     let u = event.unwrap().unwrap();
+                    #[cfg(feature = "voice-lab")]
+                    if let Some(log) = follows.as_deref_mut() {
+                        log.observe(&u, &pcm, false);
+                    }
                     if u.kind() == UtteranceKind::FollowUp { continue; }
                     assert!(matches!(u.kind(), UtteranceKind::Command | UtteranceKind::MultiRateWake));
                     assert!(u.pcm_f32le.len().is_multiple_of(4));
@@ -404,6 +409,15 @@ impl Lab {
         }
         stop.send_replace(true);
         worker.await.unwrap().unwrap();
+        // Observe anything already published after the normal snapshot.
+        // Neither extend the live window nor change the ordinary counters.
+        #[cfg(feature = "voice-lab")]
+        if let Some(log) = follows {
+            drop(service);
+            while let Some(event) = events.next().await {
+                log.observe(&event.unwrap(), &pcm, true);
+            }
+        }
         let trace = trace.lock().unwrap();
         assert_eq!(trace.len(), frames);
         let peak = |i: usize| trace.iter().map(|row| row[i]).fold(0_f32, f32::max);
@@ -703,8 +717,9 @@ async fn synthetic_capture() {
     #[cfg(not(feature = "voice-lab"))]
     assert!(
         env::var_os("NEXA_LAB_CACHE_WRITE").is_none()
-            && env::var_os("NEXA_LAB_CACHE_READ").is_none(),
-        "inference cache requires voice-lab"
+            && env::var_os("NEXA_LAB_CACHE_READ").is_none()
+            && env::var_os("NEXA_LAB_FOLLOW_REPORT").is_none(),
+        "inference cache and follow report require voice-lab"
     );
     let paced = cadence::enabled(
         env::var_os("NEXA_LAB_PACED").as_deref(),
@@ -756,7 +771,9 @@ async fn synthetic_capture() {
         #[cfg(feature = "voice-lab")]
         let cursor = cache.as_mut().map(|c| c.start(&row, Arc::clone(&pcm)));
         #[cfg(feature = "voice-lab")]
-        let replay = lab.replay(pcm, clock.clone(), cursor.clone());
+        let mut follows = cache.as_ref().and_then(inference_cache::Cache::follows);
+        #[cfg(feature = "voice-lab")]
+        let replay = lab.replay(pcm, clock.clone(), cursor.clone(), follows.as_mut());
         #[cfg(not(feature = "voice-lab"))]
         let replay = lab.replay(pcm, clock);
         let mut result = tokio::time::timeout(limit, replay)
@@ -771,7 +788,7 @@ async fn synthetic_capture() {
         n += 1;
         #[cfg(feature = "voice-lab")]
         if let Some(cache) = &mut cache {
-            cache.complete(cursor.unwrap(), &result);
+            cache.complete(cursor.unwrap(), &result, follows);
             if let Some(clock) = clock {
                 cache.cadence(clock.report(id, frames));
                 if n % 12 == 0 {

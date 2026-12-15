@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use nexa_audiod::dsp::{FRAME_SAMPLES, SAMPLE_RATE};
 use nexa_audiod::traits::AudioError;
+use nexa_proto::v1::{AudioUtterance, UtteranceKind};
 use ring::digest::{Context, SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +24,10 @@ const FORMAT: &str = "nexa-synthetic-inference-v1";
 // binds their identities as well as checking the recorded inference key.
 const PRIMARY_HEAD: &str = "9d72210e285f2b6b940b7ebd686154552fa02d70d8084b72289674d5421fac11";
 const P12_HEAD: &str = "9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184";
+const PAIRS: (&str, usize) = (
+    "5930dbdbfdc5f50a59f46c4714118ee02ec8456f81a00785e71203ab90fa0dfb",
+    360,
+);
 const BANKS: [(&str, usize); 4] = [
     (
         "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
@@ -37,10 +42,7 @@ const BANKS: [(&str, usize); 4] = [
         280,
     ),
     // 72 deterministic two-utterance sequences at five fixed gaps.
-    (
-        "5930dbdbfdc5f50a59f46c4714118ee02ec8456f81a00785e71203ab90fa0dfb",
-        360,
-    ),
+    PAIRS,
 ];
 
 fn hex(bytes: &[u8]) -> String {
@@ -459,8 +461,97 @@ impl Cursor {
     }
 }
 
+// A diagnostic of what this synthetic subscriber actually received. No
+// UUID, transcription or PCM leaves the in-memory join for a single WAV.
+#[derive(Default)]
+pub(super) struct Follows {
+    parents: Vec<Option<String>>,
+    late_normal: usize,
+    rows: Vec<Value>,
+    missing_parent: usize,
+    ambiguous: usize,
+    unmatched: usize,
+}
+
+impl Follows {
+    pub(super) fn observe(&mut self, u: &AudioUtterance, pcm: &[f32], late: bool) {
+        // This test constructs one room and the initial epoch on every wave.
+        assert_eq!(u.room_id, super::room().room_id);
+        assert_eq!(u.capture_epoch, 0);
+        if u.kind() != UtteranceKind::FollowUp {
+            assert!(matches!(
+                u.kind(),
+                UtteranceKind::Command | UtteranceKind::MultiRateWake
+            ));
+            if late {
+                self.late_normal += 1;
+            } else {
+                assert!(!u.utterance_id.is_empty());
+                self.parents
+                    .push((u.kind() == UtteranceKind::Command).then(|| u.utterance_id.clone()));
+            }
+            return;
+        }
+        let mut parents = self
+            .parents
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| (id.as_ref() == Some(&u.follow_up_of)).then_some(i));
+        let parent = parents.next();
+        assert!(parents.next().is_none(), "ambiguous synthetic parent");
+        self.missing_parent += usize::from(parent.is_none());
+        let (clip, rest) = u.pcm_f32le.as_chunks::<4>();
+        let samples = clip.len();
+        assert_eq!(u.sample_rate, SAMPLE_RATE);
+        assert!(rest.is_empty() && samples > 0 && samples.is_multiple_of(FRAME_SAMPLES));
+        let mut matches = 0_usize;
+        let mut start = None;
+        for i in (0..pcm.len()).step_by(FRAME_SAMPLES) {
+            if i + samples <= pcm.len()
+                && pcm[i..i + samples]
+                    .iter()
+                    .map(|v| v.to_le_bytes())
+                    .eq(clip.iter().copied())
+            {
+                matches += 1;
+                start = (matches == 1).then_some(i);
+            }
+        }
+        self.ambiguous += usize::from(matches > 1);
+        self.unmatched += usize::from(matches == 0);
+        let before = self.parents.len() + self.late_normal;
+        self.rows.push(json!({
+            "ordinal": before + self.rows.len(), "normal_before":before, "parent":parent,
+            "after_snapshot":late, "leading_speech_cut":u.leading_speech_cut,
+            "samples":samples, "duration_ms":samples * 1000 / SAMPLE_RATE as usize,
+            "pcm_sha256":sha(&u.pcm_f32le), "matches":matches, "start":start,
+            "end":start.map(|offset| offset + samples),
+        }));
+    }
+
+    fn finish(self, event: &Value) -> Value {
+        assert_eq!(self.parents.len(), event["clips"].as_array().unwrap().len());
+        json!({
+            "id":event["id"], "sha256":event["sha256"],
+            "normal":self.parents.len(), "late_normal":self.late_normal,
+            "missing_parent":self.missing_parent, "ambiguous":self.ambiguous,
+            "unmatched":self.unmatched, "followups":self.rows,
+        })
+    }
+}
+
+fn follow_report(value: Option<&std::ffi::OsStr>, replay: bool, bank: (&str, usize)) -> bool {
+    let Some(flag) = value else { return false };
+    assert!(
+        flag == "1" && replay && bank == PAIRS,
+        "follow report requires 1 and frozen read cache of the 360 pairs"
+    );
+    true
+}
+
 pub(super) struct Cache {
     cadence: Vec<Value>,
+    follows: Option<Vec<Value>>,
     path: PathBuf,
     report: PathBuf,
     assets: Assets,
@@ -509,11 +600,15 @@ impl Cache {
         probe: Option<&Path>,
         capture: &Path,
     ) -> Option<Self> {
+        let requested = env::var_os("NEXA_LAB_FOLLOW_REPORT");
         let (path, replay) = match (
             env::var_os("NEXA_LAB_CACHE_WRITE"),
             env::var_os("NEXA_LAB_CACHE_READ"),
         ) {
-            (None, None) => return None,
+            (None, None) => {
+                assert!(requested.is_none(), "follow report requires a read cache");
+                return None;
+            }
             (Some(write), None) => (PathBuf::from(write), false),
             (None, Some(read)) => (PathBuf::from(read), true),
             _ => panic!("choose exactly one cache mode"),
@@ -554,6 +649,8 @@ impl Cache {
             .iter()
             .find(|(hash, _)| *hash == request.manifest)
             .unwrap_or_else(|| panic!("unknown synthetic bank"));
+        let follows =
+            follow_report(requested.as_deref(), replay, (&request.manifest, count)).then(Vec::new);
         let (data, loaded) = if replay {
             let bytes = read_cache(&path);
             (Archive::decode(&bytes, &request, count), Some(sha(&bytes)))
@@ -576,6 +673,7 @@ impl Cache {
             count,
             processed: 0,
             cadence: Vec::new(),
+            follows,
             capture: Vec::new(),
             wall_ms: 0.,
             lookup_ms: 0.,
@@ -598,7 +696,11 @@ impl Cache {
         Cursor::begin(signal, pcm, cached, &self.request)
     }
 
-    pub(super) fn complete(&mut self, cursor: Cursor, result: &Value) {
+    pub(super) fn follows(&self) -> Option<Follows> {
+        self.follows.as_ref().map(|_| Follows::default())
+    }
+
+    pub(super) fn complete(&mut self, cursor: Cursor, result: &Value, follows: Option<Follows>) {
         let (wave, ms, lookup_ms) = cursor.finish();
         assert_eq!(result["id"], wave.signal.id);
         assert_eq!(result["sha256"], wave.signal.wav);
@@ -612,6 +714,10 @@ impl Cache {
             .sum::<f64>();
         self.frames += wave.scores.len();
         self.processed += 1;
+        assert_eq!(self.follows.is_some(), follows.is_some());
+        if let (Some(reports), Some(log)) = (&mut self.follows, follows) {
+            reports.push(log.finish(result));
+        }
         if self.loaded.is_none() {
             self.data.waves.push_back(wave);
         }
@@ -662,6 +768,12 @@ impl Cache {
             assert_eq!(self.cadence.len(), self.count);
             report["source_clock"] = json!({"period_us":80_000,"cases":self.cadence});
         }
+        if let Some(cases) = self.follows {
+            assert_eq!(cases.len(), self.count);
+            report["follow_report"] = json!({
+                "schema":"nexa-synthetic-flow-follows-v1","cases":cases
+            });
+        }
         out.write_all(&self.capture).unwrap();
         out.sync_all().unwrap();
         publish(&self.report, &serde_json::to_vec_pretty(&report).unwrap());
@@ -671,3 +783,82 @@ impl Cache {
 #[cfg(test)]
 #[path = "inference_cache_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn only_the_opted_in_paired_cache_can_add_a_follow_report() {
+        assert!(!follow_report(None, true, PAIRS));
+        assert!(follow_report(Some(OsStr::new("1")), true, PAIRS));
+        for (value, replay, bank) in [
+            ("1", false, PAIRS),
+            ("0", true, PAIRS),
+            ("", true, PAIRS),
+            ("1", true, BANKS[1]),
+            ("1", true, (PAIRS.0, 359)),
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| follow_report(Some(OsStr::new(value)), replay, bank))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn follow_report_counts_only_unique_spans_and_prior_primary_parents() {
+        let mut report = Follows::default();
+        let pcm = [0.125_f32, 0.5, 0.125]
+            .into_iter()
+            .flat_map(|x| [x; FRAME_SAMPLES])
+            .collect::<Vec<_>>();
+        let mut event = AudioUtterance {
+            room_id: crate::room().room_id,
+            utterance_id: "test-parent".into(),
+            kind: UtteranceKind::Command.into(),
+            sample_rate: SAMPLE_RATE,
+            ..Default::default()
+        };
+        report.observe(&event, &pcm, false);
+        event.utterance_id = "test-secondary".into();
+        event.kind = UtteranceKind::MultiRateWake.into();
+        report.observe(&event, &pcm, false);
+        event.kind = UtteranceKind::FollowUp.into();
+        event.follow_up_of = "test-parent".into();
+        event.leading_speech_cut = true;
+        event.pcm_f32le = 0.5_f32.to_le_bytes().repeat(FRAME_SAMPLES);
+        report.observe(&event, &pcm, false);
+        event.follow_up_of = "test-secondary".into();
+        event.pcm_f32le = 0.125_f32.to_le_bytes().repeat(FRAME_SAMPLES);
+        report.observe(&event, &pcm, true);
+        event.follow_up_of.clear();
+        event.pcm_f32le = 0.75_f32.to_le_bytes().repeat(FRAME_SAMPLES);
+        report.observe(&event, &pcm, true);
+        event.kind = UtteranceKind::Command.into();
+        report.observe(&event, &pcm, true);
+        let value = report.finish(&json!({"id":"pair","sha256":"pin","clips":[{},{}]}));
+        assert_eq!(value["normal"], 2);
+        assert_eq!(value["late_normal"], 1);
+        assert_eq!(value["missing_parent"], 2);
+        assert_eq!(value["ambiguous"], 1);
+        assert_eq!(value["unmatched"], 1);
+        let list = &value["followups"];
+        assert_eq!(list[0]["parent"], 0);
+        assert_eq!(list[0]["start"], FRAME_SAMPLES);
+        assert_eq!(list[0]["end"], FRAME_SAMPLES * 2);
+        assert_eq!(list[0]["duration_ms"], 80);
+        assert_eq!(list[0]["leading_speech_cut"], true);
+        assert_eq!(list[1]["matches"], 2);
+        assert_eq!(list[2]["matches"], 0);
+        assert_eq!(list[2]["ordinal"], 4);
+        for index in [1, 2] {
+            assert_eq!(list[index]["after_snapshot"], true);
+            for field in ["parent", "start", "end"] {
+                assert!(list[index][field].is_null());
+            }
+        }
+        assert!(!value.to_string().contains("test-"));
+    }
+}
