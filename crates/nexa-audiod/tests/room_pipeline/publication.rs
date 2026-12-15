@@ -2,6 +2,10 @@
 use super::*;
 use nexa_proto::v1::AudioUtterance;
 
+#[cfg(feature = "voice-lab")]
+#[path = "publication/probe.rs"]
+mod probe;
+
 struct Wake {
     view: SecondView,
     pause: Option<(Arc<Notify>, std::sync::mpsc::Receiver<()>)>,
