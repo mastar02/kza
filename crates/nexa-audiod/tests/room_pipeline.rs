@@ -33,6 +33,8 @@ mod publication;
 mod recovery;
 #[path = "room_pipeline/selection.rs"]
 mod selection;
+#[path = "room_pipeline/vad_mask.rs"]
+mod vad_mask;
 #[path = "room_pipeline/watchdog.rs"]
 mod watchdog;
 
