@@ -77,6 +77,13 @@ impl CaptureSource for Source {
     ) -> Result<(), AudioError> {
         while let Some(input) = self.0.recv().await {
             let samples = input.ok_or(AudioError::Unavailable)?;
+            // Empty input represents an XRUN plus one invalid frame.
+            let samples = if samples.is_empty() {
+                producer.mark_discontinuity();
+                vec![0.99; FRAME_SAMPLES]
+            } else {
+                samples
+            };
             producer
                 .push(&samples)
                 .await
@@ -137,6 +144,7 @@ struct Lab {
     stop: watch::Sender<bool>,
     workers: Vec<JoinHandle<Result<(), CaptureError>>>,
     arbiter: WakeArbiter,
+    resets: Arc<AtomicUsize>,
     commands: <AudioService<Ma1260, Speaker> as AudioRpc>::SubscribeUtterancesStream,
 }
 
@@ -175,6 +183,7 @@ impl Lab {
             stop: watch::channel(false).0,
             workers: vec![],
             arbiter: WakeArbiter::default(),
+            resets: Arc::default(),
             commands,
         }
     }
@@ -182,13 +191,19 @@ impl Lab {
     fn mic(&mut self, id: &str) -> Mic {
         let (tx, rx) = mpsc::channel(8);
         self.workers.push(tokio::spawn(
-            RoomPipeline::new(&room(id), Source(rx), TaggedVad, Detector, 0.4)
-                .with_arbiter(self.arbiter.clone())
-                .run(
-                    self.service.clone(),
-                    Arc::new(SharedShadow::new(Shadow)),
-                    self.stop.subscribe(),
-                ),
+            RoomPipeline::new(
+                &room(id),
+                Source(rx),
+                TaggedVad,
+                discontinuity::CountReset(self.resets.clone()),
+                0.4,
+            )
+            .with_arbiter(self.arbiter.clone())
+            .run(
+                self.service.clone(),
+                Arc::new(SharedShadow::new(Shadow)),
+                self.stop.subscribe(),
+            ),
         ));
         tx
     }
@@ -232,6 +247,14 @@ impl Lab {
             zones.iter().any(|z| z.room_id == room && z.speaking),
             "unexpected interruption in {room} by frame {frames}"
         );
+    }
+
+    async fn xrun(&self, mic: &Mic) {
+        let before = self.resets.load(Ordering::Relaxed);
+        mic.send(Some(vec![])).await.unwrap();
+        while self.resets.load(Ordering::Relaxed) == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     async fn close(self) {
@@ -362,6 +385,40 @@ async fn local_echo_and_short_impacts_spare_both_zones_before_one_shared_wake() 
         assert_eq!(command.room_id, "hall");
         assert!(!command.uncontested_wake);
         wait_for_input(&lab.service, Some("living"), 30).await;
+        assert_quiet(&mut lab.commands).await;
+        lab.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn xrun_drops_incomplete_speech_but_keeps_the_speaker_veto_and_echo_tail() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut lab = Lab::new().await;
+        let mic = lab.mic("living");
+        let receipt = lab.play("living", 244).await;
+        mic.send(Some(blocks(&[0.015, 0.015]))).await.unwrap();
+        lab.assert_playing("living", 2).await;
+        lab.xrun(&mic).await;
+        let mut negative = blocks(&[0.016, 0.016]);
+        for d in [771, 451, 131] {
+            negative.extend(echo(244, d, -0.4));
+        }
+        negative.extend(blocks(&[0.]));
+        mic.send(Some(negative)).await.unwrap();
+        lab.assert_playing("living", 8).await;
+        mic.send(Some(blocks(&[0.023, 0.024]))).await.unwrap();
+        interrupted(receipt).await;
+        lab.xrun(&mic).await;
+        let mut tail = echo(244, 422, 0.8);
+        tail.extend(echo(244, 102, 0.8));
+        tail.extend(discontinuity::clean_command());
+        mic.send(Some(tail)).await.unwrap();
+        let clip = lab.commands.next().await.unwrap().unwrap();
+        assert_eq!(clip.kind(), UtteranceKind::Command);
+        assert_eq!(&clip.pcm_f32le[..4], &0.8_f32.to_le_bytes());
+        assert!(clip.audio_start_bound_unix_ms > 0 && clip.follow_up_of.is_empty());
         assert_quiet(&mut lab.commands).await;
         lab.close().await;
     })

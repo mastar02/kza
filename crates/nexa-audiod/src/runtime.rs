@@ -1194,7 +1194,8 @@ impl Recording {
     // Track the whole capture, including the prefix excluded from RMS. A
     // missing stamp, even on a later trimmed tail, rules out review.
     fn append_stamped(&mut self, samples: &[f32], mut origin: Option<FrameOrigin>) {
-        // Keep only segment totals once the frame leaves rolling history.
+        // The stamp is a copy. Keep only timing in sample_span while
+        // rolling history owns its original until it is consumed or purged.
         let frame = origin.as_mut().and_then(|stamp| stamp.channels.take());
         self.channels = self
             .channels

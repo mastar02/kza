@@ -665,6 +665,28 @@ mod tests {
     }
 
     #[test]
+    fn separate_speakers_with_partial_overlap_are_indistinguishable_from_a_late_second_mic() {
+        // There is no speaker identity or transcript at this stage. Even
+        // with dissimilar levels, scores and onsets a 100 ms intersection
+        // deliberately publishes at most one command and offers no rescue.
+        for later_is_louder in [true, false] {
+            let t = Instant::now();
+            let arb = WakeArbiter::default();
+            let first = arb.begin("living", t, 0.93, 0.25);
+            let later = arb.begin("hall", t + Duration::from_secs(5), 0.56, 0.08);
+            for _ in 0..4 {
+                first.observe_frame(0.06, 0.9, 0.003);
+                later.observe_frame(if later_is_louder { 0.11 } else { 0.02 }, 0.95, 0.003);
+            }
+            let (a, hold_a, alone_a) = first.finish_or_wait(0.04, t + Duration::from_millis(5100));
+            let (b, hold_b, alone_b) = later.finish_or_wait(0.03, t + Duration::from_secs(8));
+            assert!(hold_a.is_none() && hold_b.is_none() && !alone_a && !alone_b);
+            assert_eq!(a == ArbitrationOutcome::Won, !later_is_louder);
+            assert_eq!(b == ArbitrationOutcome::Won, later_is_louder);
+        }
+    }
+
+    #[test]
     fn a_new_command_is_not_suppressed_just_because_it_finishes_quickly() {
         let t = Instant::now();
         let arb = WakeArbiter::default();

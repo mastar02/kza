@@ -31,7 +31,7 @@ impl CaptureSource for Chunks {
     }
 }
 
-struct CountReset(Arc<AtomicUsize>);
+pub(super) struct CountReset(pub(super) Arc<AtomicUsize>);
 
 impl WakeEngine for CountReset {
     fn reset(&mut self) {
@@ -53,11 +53,93 @@ impl VadEngine for CountReset {
     }
 }
 
-fn clean_command() -> Vec<f32> {
+pub(super) fn clean_command() -> Vec<f32> {
     let mut samples = vec![0.8; FRAME_SAMPLES];
     samples.resize(5 * FRAME_SAMPLES, 0.2);
     samples.resize(15 * FRAME_SAMPLES, 0.);
     samples
+}
+
+#[tokio::test]
+async fn continuous_xruns_cannot_extend_the_frame_deadline_or_prime_the_reopened_mic() {
+    struct Xruns {
+        starts: Arc<AtomicUsize>,
+        losses: Arc<AtomicUsize>,
+    }
+    impl CaptureSource for Xruns {
+        async fn start(&mut self) -> Result<(), AudioError> {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        async fn run(
+            &mut self,
+            mut producer: CaptureProducer,
+            _: Arc<CaptureCounters>,
+        ) -> Result<(), AudioError> {
+            if self.starts.load(Ordering::Relaxed) == 1 {
+                loop {
+                    producer.mark_discontinuity();
+                    producer
+                        .push(&[0.99; FRAME_SAMPLES])
+                        .await
+                        .map_err(|_| AudioError::Unavailable)?;
+                    self.losses.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+            }
+            producer
+                .push(&clean_command())
+                .await
+                .map_err(|_| AudioError::Unavailable)?;
+            std::future::pending().await
+        }
+        async fn stop(&mut self) -> Result<(), AudioError> {
+            Ok(())
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let (_, service) = services();
+        let (stop, shutdown) = watch::channel(false);
+        let mut stream = service
+            .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let losses = Arc::new(AtomicUsize::new(0));
+        let source = Xruns {
+            starts: starts.clone(),
+            losses: losses.clone(),
+        };
+        let t = Instant::now();
+        let worker = tokio::spawn(
+            RoomPipeline::new(&room("living"), source, Detector, Detector, 0.4).run(
+                service.clone(),
+                Arc::new(SharedShadow::new(Shadow)),
+                shutdown,
+            ),
+        );
+        let fresh = stream.next().await.unwrap().unwrap();
+        assert!(t.elapsed() >= Duration::from_secs(2));
+        assert_eq!(starts.load(Ordering::Relaxed), 2);
+        assert!(losses.load(Ordering::Relaxed) > 1);
+        assert_eq!(&fresh.pcm_f32le[..4], &0.8_f32.to_le_bytes());
+        assert_eq!(fresh.kind(), UtteranceKind::Command);
+        assert!(fresh.audio_start_bound_unix_ms > 0 && fresh.follow_up_of.is_empty());
+        let mic = service
+            .get_microphones(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner()
+            .microphones
+            .remove(0);
+        assert_eq!((mic.recoveries, mic.wake.unwrap().detected), (1, 1));
+        assert_quiet(&mut stream).await;
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 async fn cut_and_recover(follow_up: bool) {

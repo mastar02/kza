@@ -317,6 +317,75 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_stereo_and_mono_stay_aligned_across_in_flight_demand_changes() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let (mut tx, mut rx) = capture_ring_with_frames(2);
+        let (sampled, boundary) = mpsc::channel();
+        let (resume, changed) = mpsc::channel();
+        let mut generation = Some(1);
+        rx.compare_during(generation);
+        let limit = Duration::from_secs(8);
+        let deadline = Instant::now() + limit;
+        let writer = thread::spawn(move || {
+            for index in 1..=320_i16 {
+                let mono = [f32::from(index) / 32768.; FRAME_SAMPLES];
+                let pairs = [index, -3 * index].repeat(FRAME_SAMPLES);
+                for range in [0..319, 319..FRAME_SAMPLES] {
+                    let before = tx.comparison_generation();
+                    if index % 8 == 0 && range.start == 319 {
+                        assert!(sampled.send((index, before)).is_ok());
+                        assert_eq!(changed.recv_timeout(limit), Ok(index));
+                    }
+                    let raw = &pairs[2 * range.start..2 * range.end];
+                    loop {
+                        match tx.try_push_stereo(&mono[range.clone()], raw, 0, before) {
+                            Ok(()) => break,
+                            Err(PushError::Closed) => return,
+                            Err(PushError::Full) => {
+                                assert!(Instant::now() < deadline);
+                                thread::yield_now();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mut pcm = [0.; FRAME_SAMPLES];
+        for index in 1..=320_i16 {
+            let crossed = index % 8 == 0;
+            if crossed {
+                assert_eq!(boundary.recv_timeout(limit), Ok((index, generation)));
+                generation = (index % 24 != 0).then_some(index as u64);
+                rx.compare_during(generation);
+                assert!(resume.send(index).is_ok());
+            }
+            let mut n = 0;
+            while n < FRAME_SAMPLES {
+                let read = rx.try_read(&mut pcm[n..]);
+                if read == 0 {
+                    assert!(Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                n += read;
+            }
+            assert_eq!(pcm, [f32::from(index) / 32768.; FRAME_SAMPLES]);
+            let got = rx.take_channels(generation);
+            if crossed || generation.is_none() {
+                assert!(got.is_none());
+            } else {
+                let Some(frame) = got else {
+                    panic!("missing stable frame {index}")
+                };
+                let energy = (index as u64).pow(2) * FRAME_SAMPLES as u64;
+                assert_eq!(Some(frame.generation), generation);
+                assert_eq!(frame.energy, [energy, 9 * energy]);
+            }
+        }
+        assert!(writer.join().is_ok());
+    }
+
+    #[test]
     fn stereo_xrun_with_partial_queue_reanchors_the_next_frame() {
         let (mut tx, mut rx) = capture_ring_with_frames(2);
         rx.compare_during(Some(1));

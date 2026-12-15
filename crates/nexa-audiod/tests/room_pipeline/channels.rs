@@ -215,6 +215,74 @@ async fn stereo_command_preserves_pcm_but_requires_stable_ambient_demand_for_tot
 }
 
 #[tokio::test]
+async fn a_review_restart_mid_command_or_follow_up_drops_only_the_totals() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for follow_up in [true, false] {
+            let (_, service) = services();
+            let mut review = subscribe(&service, true).await;
+            let (stop, shutdown) = watch::channel(false);
+            let (tx, blocks) = mpsc::channel(4);
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("hall"),
+                    StereoSource { active: 1, blocks },
+                    Detector,
+                    Detector,
+                    0.4,
+                )
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(Shadow)),
+                    shutdown,
+                ),
+            );
+            tx.send(([24576, 0], 1)).await.unwrap();
+            let (parent, prior) = if follow_up {
+                tx.send(([4096, 0], 4)).await.unwrap();
+                tx.send(([0, 0], 12)).await.unwrap();
+                let command = review.next().await.unwrap().unwrap();
+                assert_eq!(command.kind(), UtteranceKind::Command);
+                assert!(command.channels.is_some());
+                (command.utterance_id, 17)
+            } else {
+                (String::new(), 1)
+            };
+            tx.send(([4096, i16::MAX], 18)).await.unwrap();
+            wait_for_frames(&service, prior + 18).await;
+            drop(review);
+            let mut fresh = subscribe(&service, true).await;
+            tx.send(([2048, 0], 18)).await.unwrap();
+            tx.send(([0, 0], 12)).await.unwrap();
+            let clip = fresh.next().await.unwrap().unwrap();
+            assert_eq!(
+                clip.kind(),
+                if follow_up {
+                    UtteranceKind::FollowUp
+                } else {
+                    UtteranceKind::Command
+                }
+            );
+            assert_eq!(clip.follow_up_of, parent);
+            assert!(clip.channels.is_none());
+            for value in [0.125_f32, 0.0625] {
+                let count = clip
+                    .pcm_f32le
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|word| **word == value.to_le_bytes())
+                    .count();
+                assert_eq!(count, 18 * FRAME_SAMPLES);
+            }
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn stereo_mute_or_reopen_cannot_transfer_totals_into_the_next_segment() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for mute in [true, false] {
