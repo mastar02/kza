@@ -100,6 +100,8 @@ class RpcObservation:
     ttfa_ms: int | None = None
     chunks: int | None = None
     error_kind: str | None = None
+    replay_status: str | None = None
+    replay_ms: int | None = None
 
     def elapsed_ms(self) -> int:
         return (time.perf_counter_ns() - self.started_ns) // 1_000_000
@@ -121,6 +123,8 @@ class RpcObservation:
             "status": self.status.name,
             "error_kind": self.error_kind,
         }
+        if self.mode == "review":
+            fields.update(replay_status=self.replay_status, replay_ms=self.replay_ms)
         if self.status not in (grpc.StatusCode.OK, grpc.StatusCode.CANCELLED):
             level = logging.WARNING
         else:
@@ -231,7 +235,10 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                     return context.time_remaining()
 
                 replay = ReplayRequest(remaining)
-                result = await self._rt.review.transcribe(audio, opts, timing=obs.timing, replay=replay)
+                try:
+                    result = await self._rt.review.transcribe(audio, opts, timing=obs.timing, replay=replay)
+                finally:
+                    obs.replay_status, obs.replay_ms = replay.status, replay.elapsed_ms
             else:
                 result = await target.transcribe(audio, opts, timing=obs.timing)
             response = ml_pb2.TranscribeResponse(
@@ -243,7 +250,12 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 model_id=result.model_id,
             )
             if replay is not None and replay.result is not None:
-                response.wake_replay.CopyFrom(ml_pb2.WakeReplay(**asdict(replay.result)))
+                try:
+                    scores = ml_pb2.WakeReplay(**asdict(replay.result))
+                    response.wake_replay.CopyFrom(scores)
+                except (AttributeError, OverflowError, TypeError, ValueError):
+                    # Keep the text even during a mixed-version rollout.
+                    obs.replay_status = "invalid_output"
             return response
 
     async def SynthesizeStream(

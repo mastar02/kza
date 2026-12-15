@@ -78,13 +78,19 @@ class FakeOrt:
             self.before_run(name)
         if name == "melspectrogram.onnx":
             assert list(values) == ["input"]
-            self.input = x[0].copy()
-            self.frames = (len(self.input) - 480) // 1280
-            out = np.arange(8 * self.frames * 32, dtype=np.float32).reshape(1, 1, -1, 32)
+            assert x.shape == (1, 480 + 1280)
+            if self.names[-2:-1] != ["embedding_model.onnx"]:
+                self.inputs = []
+                self.histories = []
+            self.inputs.append(x[0].copy())
+            self.frames = len(self.inputs)
+            start = (self.frames - 1) * 8 * 32
+            out = np.arange(start, start + 8 * 32, dtype=np.float32).reshape(1, 1, 8, 32)
         elif name == "embedding_model.onnx":
             assert list(values) == ["input_1"]
-            self.history = x.copy()
-            out = np.repeat(np.arange(1, self.frames + 1, dtype=np.float32), 96).reshape(-1, 1, 1, 96)
+            assert x.shape == (1, 76, 32, 1)
+            self.histories.append(x[0].copy())
+            out = np.full((1, 1, 1, 96), self.frames, dtype=np.float32)
         else:
             assert list(values) == [name]
             window = self.windows[name]
@@ -138,18 +144,20 @@ def test_exact_frontend_per_head_window_and_first_maximum(ort, samples):
     expected = np.pad(
         np.trunc(np.clip(original, -1, 1) * 32767), (480 + 30 * 1280, 10 * 1280 + (-samples) % 1280)
     )
-    np.testing.assert_array_equal(ort.input, expected)
+    assert len(ort.inputs) == frames
+    for i, frame in enumerate(ort.inputs):
+        np.testing.assert_array_equal(frame, expected[i * 1280 : i * 1280 + 1760])
     np.testing.assert_array_equal(signal, original)
     mel = np.arange(frames * 8 * 32, dtype=np.float32).reshape(-1, 32) / 10 + 2
     history = np.pad(mel, ((76, 0), (0, 0)), constant_values=1)
     slices = np.stack([history[i : i + 76] for i in range(8, len(mel) + 1, 8)])
-    np.testing.assert_array_equal(ort.history, slices[..., None])
+    np.testing.assert_array_equal(np.stack(ort.histories), slices[..., None])
     for indices in ort.indices.values():
         assert indices == list(range(31, frames + 1))
     assert all(not array.any() for array in ort.buffers)
     ort.zero = True
     assert model.evaluate(np.zeros(1280, np.float32)) == wr.Peaks(0.0, 0.0, 1, 1)
-    assert not ort.input.any()
+    assert not any(frame.any() for frame in ort.inputs)
     assert len(ort.loaded) == 4
 
 
@@ -252,11 +260,15 @@ async def live(harness):
 
 
 async def test_only_private_success_runs_replay_on_whisper_thread(harness: Harness, ort, caplog):
+    caplog.set_level("INFO", logger="nexa_ml.server")
     await live(harness)
     assert not ort.loaded
     harness.fakes.review.hook = lambda: ort.names.append("whisper")
     result = await harness.stub.Transcribe(request(), timeout=2)
     assert result.text == "review hola mundo" and result.HasField("wake_replay")
+    observed = [r for r in caplog.records if getattr(r, "mode", None) == "review"]
+    assert len(observed) == 1 and observed[0].replay_status == "ok"
+    assert 0 <= observed[0].replay_ms <= observed[0].rpc_ms
     assert result.wake_replay == ml_pb2.WakeReplay(
         recipe="oww-p12-v1", primary_peak=0.75, probe_peak=0.75, primary_frame=2, probe_frame=12
     )
@@ -264,8 +276,8 @@ async def test_only_private_success_runs_replay_on_whisper_thread(harness: Harne
     assert set(ort.threads) == set(harness.fakes.review.models[0].thread_names)
     assert threading.current_thread().name not in ort.threads
     original = np.frombuffer(request().pcm_f32le, dtype="<f4")
-    start = 480 + 30 * 1280
-    np.testing.assert_array_equal(ort.input[start : start + len(original)], np.trunc(original * 32767))
+    audio = np.concatenate([frame[480:] for frame in ort.inputs[30:]])
+    np.testing.assert_array_equal(audio[: len(original)], np.trunc(original * 32767))
     ort.zero = True
     result = await harness.stub.Transcribe(request())
     assert result.wake_replay.HasField("primary_peak") and result.wake_replay.HasField("probe_peak")
@@ -293,6 +305,15 @@ async def test_optional_errors_preserve_stt_and_never_log_payloads(harness, ort,
     assert "private failure marker" not in caplog.text
     assert all(not array.any() for array in ort.buffers)
     await live(harness)
+
+
+async def test_optional_output_errors_do_not_lose_transcript(harness: Harness, ort, caplog, monkeypatch):
+    caplog.set_level("INFO", logger="nexa_ml.server")
+    monkeypatch.delattr(ml_pb2, "WakeReplay")
+    result = await harness.stub.Transcribe(request(), timeout=2)
+    assert result.text == "review hola mundo" and not result.HasField("wake_replay")
+    assert "replay_status=invalid_output" in caplog.text
+    assert "review hola" not in caplog.text
 
 
 async def test_failed_whisper_or_expired_request_never_loads_replay(harness, ort):

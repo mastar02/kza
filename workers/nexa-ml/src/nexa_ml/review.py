@@ -39,6 +39,8 @@ class ReplayRequest:
 
     remaining: Callable[[], float | None]
     result: Peaks | None = None
+    status: str = "not_run"
+    elapsed_ms: int | None = None
 
 
 class _MissingBundle(SlotUnavailableError):
@@ -159,6 +161,8 @@ class ReviewWhisper:
                 # run first and keep the same native permit throughout both stages.
                 await asyncio.sleep(0)
                 stopped = threading.Event()
+                started = time.monotonic()
+                replay.status = "deadline"
                 try:
                     remaining = replay.remaining()
                     budget = _REPLAY_MAX_S
@@ -176,10 +180,19 @@ class ReviewWhisper:
                         remaining = replay.remaining()
                         if not stop() and (remaining is None or remaining > 0):
                             replay.result = peaks
+                            replay.status = "ok" if peaks is not None else "unavailable"
+                        elif self._closed:
+                            replay.status = "closing"
+                except asyncio.CancelledError:
+                    replay.status = "cancelled"
+                    raise
+                except TimeoutError:
+                    replay.status = "deadline"
                 except Exception:  # noqa: BLE001 - optional; preserve the completed transcription
-                    pass
+                    replay.status = "unavailable"
                 finally:
                     stopped.set()
+                    replay.elapsed_ms = int((time.monotonic() - started) * 1000)
             return result
         finally:
             # Cancelling an asyncio Future does not stop an executing native call.

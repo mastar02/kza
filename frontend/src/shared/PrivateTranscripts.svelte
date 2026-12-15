@@ -5,6 +5,8 @@
     page: PrivatePage; busy: boolean; load: (before: number) => void; close: () => void
   } = $props()
   const score = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 3, maximumFractionDigits: 3 })
+  const peak = (value: number, end: number) =>
+    value === 0 ? 'Sin pico' : (value < 0.001 ? 'Menos de 0,001' : score.format(value)) + ' a los ' + end + ' ms'
   const time = new Intl.DateTimeFormat('es-UY', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
   const groups = $derived.by(() => {
     const seen = new Set<number>()
@@ -68,9 +70,10 @@
         {@const r = evaluation.replay}
         <details>
           <summary>Detección de «Nexa» en el mismo recorte</summary>
-          <p>Máximo del detector principal · {score.format(r.primary_peak)} a los {r.primary_ms} ms</p>
-          <p>Máximo del candidato P12 · {score.format(r.probe_peak)} a los {r.probe_ms} ms</p>
+          <p>Máximo del detector principal · {peak(r.primary_peak, r.primary_ms)}</p>
+          <p>Máximo del candidato P12 · {peak(r.probe_peak, r.probe_ms)}</p>
           <p>Ambos vuelven a empezar en silencio y reciben 800 ms de silencio al final.
+            El tiempo indica el fin del primer bloque de 80 ms que alcanzó el máximo.
             Los puntajes tienen escalas distintas. Esta prueba local no activa pedidos.</p>
         </details>
       {/if}

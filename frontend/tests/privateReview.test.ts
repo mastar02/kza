@@ -163,7 +163,8 @@ describe('private comparison', () => {
   })
 
   it('renders inert comparisons, distinguishes possible misses and clears the text on unmount', async () => {
-    const page = read({ ...compared, text: '<b>Prueba</b>' })
+    const replay = { primary_peak: 0, probe_peak: 0.912, primary_ms: 80, probe_ms: 560 }
+    const page = read({ ...compared, text: '<b>Prueba</b>', evaluation: { ...compared.evaluation, replay } })
     const target = document.createElement('div')
     const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
     try {
@@ -173,6 +174,9 @@ describe('private comparison', () => {
         expect(target.textContent).toContain(label)
       }
       expect(target.querySelector('b, article button, article a, audio, video')).toBeNull()
+      expect(target.textContent).toContain('Sin pico')
+      expect(target.textContent).not.toContain('a los 80 ms')
+      expect(target.textContent).toContain('0,912 a los 560 ms')
     } finally {
       await unmount(view)
     }

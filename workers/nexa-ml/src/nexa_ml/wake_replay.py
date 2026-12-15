@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from nexa_ml.offline import reject_remote_source
+
 RECIPE = "oww-p12-v1"
 _FRAME = 1280
 _LEAD = 30
@@ -47,6 +49,7 @@ def _check(stop: Stop) -> None:
 
 def _verified(path: Path) -> bytes:
     """Reject links in every component. ORT receives the bytes that passed the pin."""
+    reject_remote_source(str(path))
     if path.anchor != "/" or ".." in path.parts:
         raise ValueError
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -82,7 +85,7 @@ class _Head:
     def open(cls, session: Any) -> _Head:
         (node,) = session.get_inputs()
         batch, window, width = node.shape
-        if (batch not in (1, -1, None) and not isinstance(batch, str)) or width != 96:
+        if batch not in (1, -1) or width != 96:
             raise ValueError
         if type(window) is not int or not 1 <= window <= 120:
             raise ValueError
@@ -144,7 +147,7 @@ class _Models:
         )
 
     def evaluate(self, pcm: np.ndarray, stop: Stop) -> Peaks:
-        """Vectorized equivalent of 480-sample overlap and eight mel rows per 80 ms step."""
+        """Use the exact streaming windows and step boundaries of audiod."""
         _check(stop)
         count = _LEAD + (pcm.size + _FRAME - 1) // _FRAME + _TAIL
         with ExitStack() as cleanup:
@@ -161,24 +164,35 @@ class _Models:
             np.clip(pcm, -1, 1, out=signal)
             signal *= 32767
             np.trunc(signal, out=signal)
-            _check(stop)
-            (output,) = self.mel.run(None, {"input": x[None]})
-            mel = scratch(output)
-            if mel.dtype != np.float32 or mel.shape[-1] != 32 or mel.size != 8 * 32 * count:
-                raise ValueError
-            if not np.isfinite(mel).all():
-                raise ValueError
-            _check(stop)
-            history = scratch(np.ones((76 + 8 * count, 32), np.float32))
-            np.divide(mel.reshape(-1, 32), 10, out=history[76:])
-            history[76:] += 2
-            windows = scratch(np.stack([history[i : i + 76] for i in range(8, 8 * count + 1, 8)]))
-            _check(stop)
-            (output,) = self.embedding.run(None, {"input_1": windows[..., None]})
-            vectors = scratch(output)
-            if vectors.dtype != np.float32 or vectors.size != count * 96 or not np.isfinite(vectors).all():
-                raise ValueError
-            vectors = vectors.reshape(count, 96)
+            # A single spectrogram for the full clip changes low-level peaks.
+            # Match the native calls, including the initial all-ones history.
+            history = scratch(np.ones((76, 32), np.float32))
+            vectors = scratch(np.empty((count, 96), np.float32))
+            for i in range(count):
+                _check(stop)
+                offset = i * _FRAME
+                frame = x[None, offset : offset + 480 + _FRAME]
+                (mel,) = self.mel.run(None, {"input": frame})
+                try:
+                    if mel.dtype != np.float32 or mel.shape[-1] != 32 or mel.size != 8 * 32:
+                        raise ValueError
+                    if not np.isfinite(mel).all():
+                        raise ValueError
+                    history[:-8] = history[8:]
+                    np.divide(mel.reshape(8, 32), 10, out=history[-8:])
+                    history[-8:] += 2
+                finally:
+                    if mel.flags.writeable:
+                        mel.fill(0)
+                _check(stop)
+                (vector,) = self.embedding.run(None, {"input_1": history[None, ..., None]})
+                try:
+                    if vector.dtype != np.float32 or vector.size != 96 or not np.isfinite(vector).all():
+                        raise ValueError
+                    vectors[i] = vector.reshape(96)
+                finally:
+                    if vector.flags.writeable:
+                        vector.fill(0)
             primary, pi = self.primary.peak(vectors, stop)
             probe, qi = self.probe.peak(vectors, stop)
             _check(stop)
