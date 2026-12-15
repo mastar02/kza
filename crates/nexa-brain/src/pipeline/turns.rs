@@ -910,6 +910,9 @@ impl Brain {
 }
 
 #[cfg(test)]
+mod secondary_lab;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
