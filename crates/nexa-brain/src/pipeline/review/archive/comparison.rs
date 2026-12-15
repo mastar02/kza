@@ -293,7 +293,7 @@ impl Archive {
         row.comparison.check = Check::Done;
     }
 
-    /// The operator can ask for up to 72 interpretations. Do this work
+    /// The operator can ask for up to 144 interpretations. Do this work
     /// outside the audio/consent mutex and recheck visibility before return.
     pub(in crate::pipeline::review) fn preview(page: &mut Value, room: &str) -> Option<()> {
         for row in page["rows"].as_array_mut()? {
@@ -308,6 +308,11 @@ impl Archive {
             row["evaluation"]["first"] = first;
             row["evaluation"]["second"] = second;
             row["evaluation"]["third"] = third;
+            if let Some(views) = row.get_mut("signal_trials") {
+                for view in views.as_object_mut()?.values_mut() {
+                    view["guess"] = preview::guess(view["text"].as_str(), source);
+                }
+            }
         }
         Some(())
     }

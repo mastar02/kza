@@ -4,6 +4,8 @@ mod channels;
 mod comparison;
 mod preview;
 mod seal;
+mod signal_dsp;
+mod signal_trials;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -22,6 +24,7 @@ use zeroize::Zeroizing;
 use super::{speakers::Speakers, vault::MAX_HOURS};
 pub(super) use comparison::{Failure, classify};
 use seal::{Cipher, Part, Sealed};
+pub(super) use signal_trials::Ticket as SignalTicket;
 
 pub(super) const LIMIT_MIB: u32 = 768;
 const MAX_ROWS: usize = 8192;
@@ -55,6 +58,7 @@ struct Segment {
     changed: bool,
     comparison: comparison::Comparison,
     channels: Option<channels::Paired>,
+    signals: Option<Box<signal_trials::Series>>,
     session: Option<u64>,
     voice: Option<u8>,
     continuation: bool,
@@ -386,8 +390,14 @@ impl Archive {
         {
             return None;
         }
-        // Reserve all three maximum-size transcripts before retaining PCM.
-        let bytes = u.pcm_f32le.len() + 3 * MAX_TEXT + 1024;
+        // Charge all possible ciphertexts and bookkeeping at insert time.
+        // The signal views only reuse the original audio in this window.
+        let channels = channels::Paired::validated(u);
+        let signals = signal_trials::Series::for_request(u, channels.as_ref());
+        let bytes = u.pcm_f32le.len()
+            + 3 * MAX_TEXT
+            + 1024
+            + signals.as_ref().map_or(0, |_| signal_trials::RESERVATION);
         if bytes > self.max_bytes {
             return None;
         }
@@ -426,7 +436,8 @@ impl Archive {
             interruptions: 0,
             changed: false,
             comparison: comparison::Comparison::new(),
-            channels: channels::Paired::validated(u),
+            channels,
+            signals,
             session: None,
             voice: None,
             continuation: false,
@@ -563,6 +574,7 @@ impl Archive {
         } else {
             read(self).or_else(|| compare(self))
         }
+        .or_else(|| self.next_signal(now, expiry))
     }
 
     /// Drain pending attempts before long conversations. The ML worker
@@ -765,6 +777,9 @@ impl Archive {
             }
             if let Some(pair) = &row.channels {
                 item["channels"] = pair.card();
+            }
+            if let Some(series) = &row.signals {
+                item["signal_trials"] = series.card(&self.cipher, row);
             }
             rows.push(item);
             if last {

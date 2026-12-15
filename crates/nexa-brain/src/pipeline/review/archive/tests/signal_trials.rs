@@ -1,0 +1,223 @@
+//! The only inputs to this module are synthetic. Check admission order,
+//! immutable originals, domain separation, expiry, retry and page shape.
+#![allow(clippy::unwrap_used)]
+use super::*;
+use crate::pipeline::review::{ACTIVE_RPC, Purpose, Work};
+use nexa_proto::v1::ChannelComparison;
+
+fn paired(id: u64, kind: K) -> AudioUtterance {
+    let mut u = clip(id, 12_000, kind);
+    u.pcm_f32le = 0.0625_f32.to_le_bytes().repeat(32_000);
+    let energy = 2048_u64.pow(2) * 1280;
+    u.channels = Some(ChannelComparison {
+        live_channel: Some(0),
+        voice_frames: 15,
+        background_frames: 10,
+        energy: vec![energy * 25; 2],
+        voice_energy: vec![energy * 15; 2],
+        background_energy: vec![energy * 10; 2],
+        clipped_samples: vec![0; 2],
+        zero_frames: vec![0; 2],
+    });
+    u
+}
+
+fn insert(a: &mut Archive, u: &AudioUtterance) {
+    assert!(a.insert(
+        0,
+        1_000,
+        u,
+        14_000,
+        (u.kind() == K::Ambient).then_some(speech(&[]))
+    ));
+    let expiry = a.rows.back().unwrap().deadline;
+    let Work { purpose, id, .. } = a.next_work("es", 14_000, expiry).unwrap();
+    assert!(matches!(purpose, Purpose::Transcript));
+    a.finish(id, Err(Failure::Operation));
+    let next = a.next_work("es", 14_000, expiry).unwrap();
+    assert_eq!(next.id, id);
+    assert!(matches!(next.purpose, Purpose::Comparison));
+    a.finish_comparison(id, Err(Failure::Operation));
+}
+
+fn take(a: &mut Archive) -> (u64, SignalTicket, TranscribeRequest) {
+    let expiry = a.rows.front().unwrap().deadline;
+    let Work { id, purpose, input } = a.next_work("es", 14_000, expiry).unwrap();
+    let Purpose::Signal(t) = purpose else {
+        panic!("signal trial expected");
+    };
+    assert!(a.signal_current(id, t, 14_000));
+    (id, t, input)
+}
+
+fn result(text: &str) -> TranscribeResponse {
+    TranscribeResponse {
+        model_id: "whisper-v3-turbo".into(),
+        ..response(text)
+    }
+}
+
+fn page(a: &mut Archive) -> Value {
+    let mut p = a.page(0, "living", 0, 14_000).unwrap();
+    Archive::preview(&mut p, "living").unwrap();
+    p
+}
+
+#[test]
+fn views_are_of_one_original_and_cannot_change_the_live_record() {
+    let mut a = Archive::new().unwrap();
+    let u = paired(1, K::Command);
+    insert(&mut a, &u);
+    let size = a.used;
+    assert!(size >= u.pcm_f32le.len() + 3 * MAX_TEXT + super::super::signal_trials::RESERVATION);
+    let p = page(&mut a);
+    let mut reference = p["rows"][0].clone();
+    reference.as_object_mut().unwrap().remove("signal_trials");
+    let items = [
+        (
+            "neutral",
+            signal_dsp::Profile::Neutral,
+            "Nexa, apagá la luz",
+            "light_off",
+        ),
+        (
+            "peak",
+            signal_dsp::Profile::Peak,
+            "Nexa, prendé la luz",
+            "light_on",
+        ),
+        (
+            "hp100",
+            signal_dsp::Profile::Hp100,
+            "Nexa, ¿qué hora es?",
+            "time",
+        ),
+    ];
+    for (name, profile, text, intent) in items {
+        let (id, token, mut input) = take(&mut a);
+        assert!(a.next_signal(14_000, a.rows[0].deadline).is_none());
+        assert_eq!(input.pcm_f32le, u.pcm_f32le);
+        assert!(token.prepare(&mut input));
+        assert_eq!(
+            input,
+            TranscribeRequest {
+                pcm_f32le: signal_dsp::render(&u.pcm_f32le, profile).unwrap(),
+                mode: SttMode::SignalTrial.into(),
+                sample_rate: 16_000,
+                beam_size: 5,
+                language: "es".into(),
+                ..Default::default()
+            }
+        );
+        let views = page(&mut a)["rows"][0]["signal_trials"].clone();
+        assert_eq!(
+            views[name],
+            json!({"text":null,"guess":null,"status":"pending"})
+        );
+        a.finish_signal(id, token, Ok(&result(text)));
+        let p = page(&mut a);
+        let view = &p["rows"][0]["signal_trials"][name];
+        assert_eq!(view["status"], "done");
+        assert_eq!(view["text"], text);
+        assert_eq!(view["guess"]["intent"], intent);
+        if name != "hp100" {
+            assert_eq!(view["guess"]["target"], "living");
+        }
+        let mut row = p["rows"][0].clone();
+        row.as_object_mut().unwrap().remove("signal_trials");
+        assert_eq!(row, reference);
+        assert_eq!(a.used, size);
+    }
+    assert!(a.next_work("es", 14_000, a.rows[0].deadline).is_none());
+    let p = page(&mut a);
+    a.forget(&u.utterance_id);
+    assert!(a.rows.is_empty() && a.used == 0 && !a.visible(&p));
+}
+
+#[test]
+fn both_expiries_apply_and_a_retry_cannot_complete_an_older_slot() {
+    let mut a = Archive::new().unwrap();
+    insert(&mut a, &paired(1, K::MultiRateWake));
+    let deadline = a.rows[0].deadline;
+    let end = a.rows[0].until;
+    assert!(a.next_signal(end - 2_000, deadline).is_none());
+    assert!(a.next_signal(14_000, Instant::now() + ACTIVE_RPC).is_none());
+    let (id, old, _) = take(&mut a);
+    assert!(!a.signal_current(id, old, end - 2_000));
+    a.finish_signal(id, old, Err(Failure::Interrupted));
+    let (_, current, _) = take(&mut a);
+    assert!(!a.signal_current(id, old, 14_000));
+    a.finish_signal(id, old, Ok(&result("stale")));
+    assert!(a.signal_current(id, current, 14_000));
+    a.finish_signal(id, current, Err(Failure::Busy));
+    let (_, last, _) = take(&mut a);
+    a.finish_signal(id, last, Err(Failure::Interrupted));
+    let p = page(&mut a);
+    assert_eq!(
+        p["rows"][0]["signal_trials"]["neutral"],
+        json!({"text":null,"guess":null,"status":"unavailable"})
+    );
+    let (_, next, _) = take(&mut a);
+    a.purge(end);
+    a.finish_signal(id, next, Ok(&result("late")));
+    assert!(!a.visible(&p) && a.used == 0 && a.rows.is_empty());
+}
+
+#[test]
+fn reject_non_command_missing_pairs_malformed_views_and_unexpected_models() {
+    let mut a = Archive::new().unwrap();
+    for (i, kind) in [K::Ambient, K::FollowUp, K::RecoveredCommand, K::Command]
+        .into_iter()
+        .enumerate()
+    {
+        let mut u = paired(i as u64, kind);
+        if kind == K::Command {
+            u.channels = None;
+        }
+        insert(&mut a, &u);
+    }
+    assert!(
+        page(&mut a)["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row.get("signal_trials").is_none())
+    );
+    assert!(a.next_work("es", 14_000, a.rows[0].deadline).is_none());
+    for (index, reply) in [
+        result(" \u{feff}"),
+        result("\u{feff}palabra"),
+        result("fin\ninicio"),
+        result(&"á".repeat(257)),
+        response("wrong model"),
+        TranscribeResponse {
+            avg_logprob: f32::NAN,
+            ..result("test")
+        },
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut a = Archive::new().unwrap();
+        let mut u = paired(index as u64, K::Command);
+        u.ambiguous_source = true;
+        insert(&mut a, &u);
+        let (id, token, mut input) = take(&mut a);
+        input.pcm_f32le[0] = 1;
+        assert!(!token.prepare(&mut input) && input.pcm_f32le.is_empty());
+        a.finish_signal(id, token, Err(Failure::Quality));
+        let (_, token, _) = take(&mut a);
+        a.finish_signal(id, token, Ok(reply));
+        let (_, token, _) = take(&mut a);
+        a.finish_signal(id, token, Ok(&result("Nexa, apagá la luz")));
+        let views = page(&mut a)["rows"][0]["signal_trials"].clone();
+        for key in ["neutral", "peak"] {
+            assert_eq!(
+                views[key],
+                json!({"text":null,"guess":null,"status":"unavailable"})
+            );
+        }
+        assert_eq!(views["hp100"]["status"], "done");
+        assert!(views["hp100"]["guess"]["target"].is_null());
+    }
+}

@@ -167,8 +167,15 @@ fn running_reads_never_publish_the_temporary_storage_failure() {
 
 #[test]
 fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
+    use crate::pipeline::review::Purpose;
+
     let mut a = Archive::new().unwrap();
     let text = "\u{1}".repeat(MAX_TEXT);
+    // Trial output forbids control characters. Quotes require two bytes.
+    let trial = TranscribeResponse {
+        model_id: "whisper-v3-turbo".into(),
+        ..response(&"\"".repeat(512))
+    };
     let third = TranscribeResponse {
         model_id: comparison::MODEL.into(),
         ..response(&text)
@@ -181,6 +188,14 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
         a.finish(id, Ok(&response(&text)));
         assert_eq!(a.comparison(22_000).unwrap().0, id);
         a.finish_comparison(id, Ok(&third));
+        for _ in 0..3 {
+            let work = a.next_signal(13_000, a.rows[0].deadline).unwrap();
+            let Purpose::Signal(ticket) = work.purpose else {
+                panic!("missing signal trial");
+            };
+            assert_eq!(id, work.id);
+            a.finish_signal(id, ticket, Ok(&trial));
+        }
     }
     let room = "x".repeat(128);
     let mut page = a.page(0, &room, 0, 13_000).unwrap();
@@ -188,6 +203,11 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
     let rows = page["rows"].as_array().unwrap();
     assert_eq!(rows.len(), MAX_PAGE);
     assert!(rows.iter().all(|r| r["channels"] == wire()["channels"]));
+    assert!(rows.iter().all(|r| {
+        ["neutral", "peak", "hp100"]
+            .iter()
+            .all(|key| r["signal_trials"][key]["text"] == trial.text)
+    }));
     assert_eq!(rows[MAX_PAGE - 1]["older"], true);
     let size = page.to_string().len();
     assert!((MAX_PAGE * 3 * MAX_TEXT * 6..2 * 1024 * 1024).contains(&size));

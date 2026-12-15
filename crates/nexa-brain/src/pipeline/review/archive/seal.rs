@@ -14,6 +14,9 @@ pub(super) enum Part {
     Alternative,
     Centers,
     Comparison,
+    SignalNeutral,
+    SignalPeak,
+    SignalHp100,
 }
 
 pub(super) struct Cipher {
@@ -93,6 +96,32 @@ impl Cipher {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_trials_cannot_be_substituted_for_each_other_or_the_real_turn() {
+        let mut key = Cipher::new().unwrap();
+        let parts = [
+            Part::SignalNeutral,
+            Part::SignalPeak,
+            Part::SignalHp100,
+            Part::Audio,
+            Part::Heard,
+            Part::Comparison,
+            Part::Alternative,
+            Part::Centers,
+        ];
+        for (i, part) in parts[..3].iter().copied().enumerate() {
+            let mut blob = key.seal(9, 2, part, b"synthetic").unwrap();
+            for (j, other) in parts.iter().copied().enumerate() {
+                assert_eq!(key.open(9, 2, other, &blob).is_some(), i == j);
+            }
+            assert!(key.open(10, 2, part, &blob).is_none());
+            assert!(key.open(9, 1, part, &blob).is_none());
+            blob.data[0] ^= 1;
+            assert!(key.open(9, 2, part, &blob).is_none());
+        }
+    }
+
     #[test]
     fn a_blob_cannot_be_moved_between_speakers_clips_rooms_or_windows() {
         let mut key = Cipher::new().unwrap();

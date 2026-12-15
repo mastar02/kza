@@ -1,4 +1,5 @@
 mod channel_cards;
+mod signal_trials;
 
 use super::*;
 use nexa_proto::v1::UtteranceKind as K;

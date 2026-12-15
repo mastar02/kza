@@ -23,6 +23,7 @@ use tokio::{
     time::Instant,
 };
 use tonic::Status;
+use zeroize::Zeroize;
 
 use self::{
     consent::Mode,
@@ -55,8 +56,16 @@ struct State {
 }
 
 impl State {
+    fn stable(&self) -> bool {
+        self.pending_changes == 0 && !self.closing && !self.persistence_failed
+    }
+
+    fn private_ready(&self) -> bool {
+        self.private && self.stable()
+    }
+
     fn evaluation_window(&mut self) -> Option<CancellationToken> {
-        if !self.private || self.pending_changes != 0 || self.closing || self.persistence_failed {
+        if !self.private_ready() {
             return None;
         }
         let window = self.window.as_ref()?;
@@ -222,6 +231,9 @@ impl Review {
         }
         state.revoke_evaluation();
         state.pending_changes += 1;
+        // Cancel background reads before a queued privacy change can wait
+        // behind another transition or a legacy observer.
+        self.change.notify_waiters();
         Ok(Change(Arc::clone(self)))
     }
 
@@ -380,6 +392,9 @@ impl Review {
         now: u64,
     ) -> Option<(TranscribeRequest, nexa_llm::CancellationToken, u32)> {
         let mut state = self.lock();
+        if !state.stable() {
+            return None;
+        }
         let window = state.window.as_mut()?;
         if !self.in_scope(u, now)
             || window.since_ms == 0
@@ -398,6 +413,9 @@ impl Review {
 
     pub(super) fn retain(&self, u: &AudioUtterance, text: &str, now: u64) {
         let mut state = self.lock();
+        if !state.stable() {
+            return;
+        }
         let Some(window) = state.window.as_mut() else {
             return;
         };
@@ -468,7 +486,7 @@ impl Review {
 
     pub(super) fn ambient_path(&self) -> AmbientPath {
         let state = self.lock();
-        if state.persistence_failed {
+        if !state.stable() {
             return AmbientPath::Paused;
         }
         if !state.private {
@@ -482,7 +500,7 @@ impl Review {
     }
 
     fn store(&self, state: &mut State, u: &AudioUtterance, now: u64, capture: Capture<'_>) -> bool {
-        if !state.private || state.persistence_failed {
+        if !state.private_ready() {
             return false;
         }
         let Some(room) = self.scope.iter().position(|id| id == &u.room_id) else {
@@ -544,7 +562,7 @@ impl Review {
         let mut state = self.lock();
         // A pending pause may have revoked this work before it can replace
         // the generation. A biased select alone cannot interrupt a poll.
-        if state.persistence_failed
+        if !state.private_ready()
             || generation != state.generation
             || evaluation.is_some_and(CancellationToken::is_cancelled)
         {
@@ -612,7 +630,8 @@ impl Review {
         now: u64,
         write: impl FnOnce(&mut archive::Archive, usize),
     ) {
-        if let Some(window) = state.window.as_mut()
+        if state.private_ready()
+            && let Some(window) = state.window.as_mut()
             && let Some(archive) = window.archive.as_mut()
         {
             archive.purge(now);
@@ -635,7 +654,7 @@ impl Review {
             .position(|id| id == &q.room_id)
             .ok_or_else(invalid)?;
         let mut state = self.lock();
-        if !state.private || state.persistence_failed || state.generation != q.revision {
+        if !state.private_ready() || state.generation != q.revision {
             return Err(Status::failed_precondition("private review changed"));
         }
         let archive = state
@@ -652,7 +671,7 @@ impl Review {
             .ok_or_else(|| Status::data_loss("private review unavailable"))?;
         let encoded = page.to_string();
         let mut state = self.lock();
-        if !state.private || state.persistence_failed || state.generation != q.revision {
+        if !state.private_ready() || state.generation != q.revision {
             return Err(Status::failed_precondition("private review changed"));
         }
         let archive = state
@@ -674,6 +693,7 @@ enum Purpose {
     Padding { profile: usize, expected: [u8; 32] },
     Transcript,
     Comparison,
+    Signal(archive::SignalTicket),
 }
 
 struct Work {
@@ -704,7 +724,7 @@ impl Review {
         after: Instant,
     ) -> (Duration, Option<(String, Work)>) {
         let mut state = self.lock();
-        if state.closing || state.persistence_failed || state.pending_changes != 0 {
+        if !state.stable() {
             return (MIN_GAP, None);
         }
         let generation = state.generation.clone();
@@ -739,6 +759,47 @@ impl Review {
         (wait, job.map(|job| (generation, job)))
     }
 
+    fn signal_current(
+        &self,
+        generation: &str,
+        id: u64,
+        ticket: archive::SignalTicket,
+        now: u64,
+    ) -> bool {
+        let state = self.lock();
+        state.generation == generation
+            && state.private_ready()
+            && state.last_live + IDLE <= Instant::now()
+            && state
+                .window
+                .as_ref()
+                .and_then(|w| w.archive.as_ref())
+                .is_some_and(|a| a.signal_current(id, ticket, now))
+    }
+
+    fn finish_signal(
+        &self,
+        generation: &str,
+        id: u64,
+        ticket: archive::SignalTicket,
+        result: Result<&nexa_proto::v1::TranscribeResponse, archive::Failure>,
+        now: u64,
+    ) {
+        let mut state = self.lock();
+        let allowed = state.private_ready();
+        if state.generation == generation
+            && let Some(a) = state.window.as_mut().and_then(|w| w.archive.as_mut())
+        {
+            a.purge(now);
+            let result = if allowed {
+                result
+            } else {
+                Err(archive::Failure::Interrupted)
+            };
+            a.finish_signal(id, ticket, result);
+        }
+    }
+
     fn score(&self, generation: &str, id: u64, profile: usize, matched: bool, now: u64) {
         let mut state = self.lock();
         if generation == state.generation
@@ -770,14 +831,36 @@ impl Brain {
                     _ = tokio::time::sleep(wait) => continue,
                 }
             };
-            let Work { id, purpose, input } = job;
+            let Work {
+                id,
+                purpose,
+                mut input,
+            } = job;
             after = Instant::now() + MIN_GAP;
+            if let Purpose::Signal(ticket) = purpose {
+                let failure = if !ticket.prepare(&mut input) {
+                    Some(archive::Failure::Quality)
+                } else if !self
+                    .review
+                    .signal_current(&generation, id, ticket, self.now())
+                {
+                    input.pcm_f32le.zeroize();
+                    Some(archive::Failure::Interrupted)
+                } else {
+                    None
+                };
+                if let Some(reason) = failure {
+                    self.review
+                        .finish_signal(&generation, id, ticket, Err(reason), self.now());
+                    continue;
+                }
+            }
             let timeout = if matches!(purpose, Purpose::Comparison) {
                 COMPARISON_RPC
             } else {
                 ACTIVE_RPC
             };
-            let result = tokio::select! {
+            let mut result = tokio::select! {
                 biased;
                 _ = self.shutdown.cancelled()=>break,
                 _ = changed => {
@@ -787,6 +870,9 @@ impl Brain {
                             Purpose::Padding{profile,..}=>w.interrupted(id,profile),
                             Purpose::Transcript=>if let Some(archive)=w.archive.as_mut(){archive.interrupted(id)},
                             Purpose::Comparison=>if let Some(archive)=w.archive.as_mut(){archive.defer_comparison(id,false)},
+                            Purpose::Signal(ticket)=>if let Some(archive)=w.archive.as_mut(){
+                                archive.finish_signal(id,ticket,Err(archive::Failure::Interrupted))
+                            },
                         }
                     }
                     continue;
@@ -795,6 +881,13 @@ impl Brain {
             };
             let response = archive::classify(&result);
             match purpose {
+                Purpose::Signal(ticket) => {
+                    self.review
+                        .finish_signal(&generation, id, ticket, response, self.now());
+                    if let Ok(Ok(output)) = &mut result {
+                        output.text.zeroize();
+                    }
+                }
                 Purpose::Padding { profile, expected } => {
                     if let Ok(response) = response {
                         let matched = vault::fingerprint(&response.text) == expected;
@@ -1072,9 +1165,17 @@ mod tests {
         let ambient = review.evaluation_window().unwrap();
         assert!(review.private_source_allowed(&part, 12_000, &active.revision, 0, Some(&ambient)));
         // Force the discontinuity that an already-polled future can straddle.
-        // The archive and its revision are still valid when revocation begins.
+        // The archive and its revision still exist, but even a caller
+        // without a rehearsal token must already see the queued pause.
         let pending = review.register_change().unwrap();
-        assert!(review.ambient_path() == AmbientPath::Private(active.revision.clone()));
+        {
+            let state = review.lock();
+            assert_eq!(state.generation, active.revision);
+            assert!(state.private && state.window.is_some());
+        }
+        assert!(matches!(review.ambient_path(), AmbientPath::Paused));
+        assert!(!review.private_source_allowed(&part, 12_000, &active.revision, 0, None));
+        assert!(!review.speech(&part, 12_000, &active.revision, speech(), None));
         assert!(first.is_cancelled() && ambient.is_cancelled());
         assert!(review.evaluation_window().is_none());
         assert!(!review.private_source_allowed(&part, 12_000, &active.revision, 0, Some(&ambient)));
@@ -1201,6 +1302,125 @@ mod tests {
         assert!(background.input.hotwords.is_empty());
         review.activity();
         assert!(review.schedule(12_000, "es", false, after).1.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_pending_pause_revokes_signal_trials_and_all_private_reads_before_disk_io() {
+        use nexa_proto::v1::{ChannelComparison, TranscribeResponse};
+        let dir = tempfile::tempdir().unwrap();
+        let review = Review::open(dir.path().join("policy"), vec!["living".into()], 10_000).await;
+        let clock: Arc<dyn BrainClock> = Arc::new(TestClock);
+        let prior = review.status(10_000).await;
+        let active = review
+            .configure(all_present(&prior.revision), clock.clone())
+            .await
+            .unwrap();
+        let u = AudioUtterance {
+            utterance_id: "fixture-signal".into(),
+            channels: Some(ChannelComparison {
+                live_channel: Some(0),
+                voice_frames: 1,
+                background_frames: 0,
+                energy: vec![1280; 2],
+                voice_energy: vec![1280; 2],
+                background_energy: vec![0; 2],
+                clipped_samples: vec![0; 2],
+                zero_frames: vec![0; 2],
+            }),
+            pcm_f32le: (1_f32 / 32768.).to_le_bytes().repeat(1280),
+            ..command()
+        };
+        let request=serde_json::json!({"view":"private_review","room_id":"living","revision":active.revision,"before":0}).to_string();
+        let stage = || {
+            review.attempt(&u, 12_000);
+            let after = Instant::now() - IDLE;
+            review.lock().last_live = after;
+            let take = || review.schedule(12_000, "es", false, after).1.unwrap();
+            let (_, first) = take();
+            assert!(matches!(first.purpose, Purpose::Transcript));
+            review
+                .lock()
+                .window
+                .as_mut()
+                .unwrap()
+                .archive
+                .as_mut()
+                .unwrap()
+                .finish(first.id, Err(archive::Failure::Quality));
+            let (_, second) = take();
+            assert!(matches!(second.purpose, Purpose::Comparison));
+            review
+                .lock()
+                .window
+                .as_mut()
+                .unwrap()
+                .archive
+                .as_mut()
+                .unwrap()
+                .finish_comparison(second.id, Err(archive::Failure::Quality));
+            let (rev, job) = take();
+            let Purpose::Signal(ticket) = job.purpose else {
+                panic!("expected signal");
+            };
+            assert!(review.signal_current(&rev, job.id, ticket, 12_000));
+            (rev, job.id, ticket)
+        };
+        let (rev, id, ticket) = stage();
+        assert!(review.transcript_page(&request, 12_000).is_ok());
+        let pending = review.register_change().unwrap();
+        assert!(!review.signal_current(&rev, id, ticket, 12_000));
+        assert!(review.transcript_page(&request, 12_000).is_err());
+        let late = TranscribeResponse {
+            text: "synthetic stale reply".into(),
+            model_id: "whisper-v3-turbo".into(),
+            avg_logprob: -0.1,
+            compression_ratio: 0.8,
+            no_speech_prob: 0.01,
+            ..Default::default()
+        };
+        review.finish_signal(&rev, id, ticket, Ok(&late), 12_000);
+        let other = AudioUtterance {
+            utterance_id: "different".into(),
+            ..u.clone()
+        };
+        review.attempt(&other, 12_000);
+        review.retain(&other, "fixture", 12_000);
+        assert!(review.reread(&other, "es", 12_000).is_none());
+        assert_eq!(review.status(12_000).await.retained, 0);
+        assert!(matches!(review.ambient_path(), AmbientPath::Paused));
+        assert_eq!(review.status(12_000).await.saved_requests, 1);
+        assert!(!review.private_source_allowed(&other, 12_000, &rev, 0, None));
+        drop(pending);
+        assert!(
+            !review
+                .transcript_page(&request, 12_000)
+                .unwrap()
+                .contains(&late.text)
+        );
+        let paused = review
+            .configure(request_state(false, ""), clock.clone())
+            .await
+            .unwrap();
+        assert!(review.transcript_page(&request, 12_000).is_err());
+        let resumed = review
+            .configure(all_present(&paused.revision), clock)
+            .await
+            .unwrap();
+        let (new_rev, new_id, new_ticket) = stage();
+        assert_ne!(rev, new_rev);
+        assert_eq!(id, new_id);
+        review.finish_signal(&rev, id, ticket, Ok(&late), 12_000);
+        let new_request = request.replace(&rev, &resumed.revision);
+        assert!(
+            !review
+                .transcript_page(&new_request, 12_000)
+                .unwrap()
+                .contains(&late.text)
+        );
+        assert!(review.signal_current(&new_rev, new_id, new_ticket, 12_000));
+        review.forget(&u.utterance_id);
+        review.finish_signal(&new_rev, new_id, new_ticket, Ok(&late), 12_000);
+        assert_eq!(review.status(12_000).await.saved_requests, 0);
     }
 
     #[tokio::test]
