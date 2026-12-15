@@ -83,7 +83,9 @@ async fn run() -> Result<(), BrainError> {
         .map(PathBuf::from)
         .or_else(|| env::var_os("XDG_RUNTIME_DIR").map(|dir| Path::new(&dir).join("nexa")))
         .unwrap_or_else(|| config.core.paths.runtime_dir.clone());
-    let bound = BoundControl::bind(&runtime.join(sockets::BRAIN))?;
+    // Keep exclusive ownership until both control and voice have drained,
+    // even when the control server finishes first.
+    let bound = BoundControl::bind(&runtime.join(sockets::BRAIN)).await?;
     let token = home_token(&config.core.paths.secrets_dir, options.standalone).await?;
     let home = token
         .as_deref()

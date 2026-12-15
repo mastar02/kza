@@ -23,14 +23,93 @@ async fn control_socket_excludes_another_live_brain() -> Result<(), Box<dyn Erro
     use std::os::unix::fs::MetadataExt;
     let tmp = tempfile::tempdir_in("/tmp")?;
     let path = tmp.path().join("runtime").join(sockets::BRAIN);
-    let first = BoundControl::bind(&path)?;
+    let first = BoundControl::bind(&path).await?;
     let before = fs::symlink_metadata(&path)?;
-    assert!(BoundControl::bind(&path).is_err());
+    assert!(BoundControl::bind(&path).await.is_err());
     let after = fs::symlink_metadata(&path)?;
     assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
     tokio::net::UnixStream::connect(&path).await?;
     drop(first);
     assert!(!path.try_exists()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_socket_preserves_a_live_legacy_listener_and_a_replacement()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::{fs::MetadataExt, net::UnixListener};
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let runtime = tmp.path().join("r");
+    let path = runtime.join(sockets::BRAIN);
+    let first = BoundControl::bind(&path).await?;
+    fs::rename(&path, runtime.join("moved.sock"))?;
+    // Losing the name does not release a living owner's runtime lock.
+    assert!(BoundControl::bind(&path).await.is_err());
+    assert!(!path.try_exists()?);
+    let replacement = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let inode = fs::symlink_metadata(&path)?.ino();
+    drop(first);
+    assert_eq!(fs::symlink_metadata(&path)?.ino(), inode);
+
+    // This listener does not use the new lock. A successful probe still
+    // excludes takeover even if the file metadata looks exactly right.
+    assert!(BoundControl::bind(&path).await.is_err());
+    assert_eq!(fs::symlink_metadata(&path)?.ino(), inode);
+    tokio::net::UnixStream::connect(&path).await?;
+    drop(replacement);
+    let owner = BoundControl::bind(&path).await?;
+    tokio::net::UnixStream::connect(&path).await?;
+    drop(owner);
+    assert!(!path.try_exists()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_socket_refuses_unrelated_paths_and_ambiguous_ownership()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::{
+        fs::{FileTypeExt, symlink},
+        net::UnixListener,
+    };
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let dir = tmp.path().join("r");
+    let path = dir.join(sockets::BRAIN);
+    drop(BoundControl::bind(&path).await?);
+    let other = dir.join("other.sock");
+    drop(UnixListener::bind(&other)?);
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600))?;
+    assert!(BoundControl::bind(&other).await.is_err());
+    symlink(&other, &path)?;
+    assert!(BoundControl::bind(&path).await.is_err());
+    assert_eq!(fs::read_link(&path)?, other);
+    assert!(fs::symlink_metadata(&other)?.file_type().is_socket());
+    fs::remove_file(&path)?;
+    fs::write(&path, b"other owner")?;
+    assert!(BoundControl::bind(&path).await.is_err());
+    assert_eq!(fs::read(&path)?, b"other owner");
+    fs::remove_file(&path)?;
+    fs::rename(&other, &path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+    assert!(BoundControl::bind(&path).await.is_err());
+    assert_eq!(
+        fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
+        0o660
+    );
+
+    // Even a recoverable stale socket must stay put if its lock is suspect.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let lock = dir.join("brain.sock.lock");
+    let unrelated = dir.join("unrelated");
+    fs::rename(&lock, &unrelated)?;
+    symlink(&unrelated, &lock)?;
+    assert!(BoundControl::bind(&path).await.is_err());
+    assert_eq!(fs::read_link(&lock)?, unrelated);
+    fs::remove_file(&lock)?;
+    fs::hard_link(&unrelated, &lock)?;
+    assert!(BoundControl::bind(&path).await.is_err());
+    assert!(fs::symlink_metadata(&path)?.file_type().is_socket());
+    assert_eq!(fs::metadata(unrelated)?.len(), 0);
     Ok(())
 }
 
@@ -42,7 +121,7 @@ async fn control_socket_recovers_after_sigkill() -> Result<(), Box<dyn Error>> {
         // Run only the socket owner in a child test process. No daemon,
         // configuration, production runtime path or service is involved.
         let dir = tempfile::tempdir_in(".")?;
-        let _owner = BoundControl::bind(&dir.path().join("r").join(sockets::BRAIN))?;
+        let _owner = BoundControl::bind(&dir.path().join("r").join(sockets::BRAIN)).await?;
         fs::write(dir.path().join("ready"), [])?;
         tokio::time::sleep(Duration::from_secs(45)).await;
         return Err("test owner was not stopped".into());
@@ -73,12 +152,12 @@ async fn control_socket_recovers_after_sigkill() -> Result<(), Box<dyn Error>> {
     })
     .await??;
     // The second process cannot start while the owner is alive.
-    assert!(BoundControl::bind(&path).is_err());
+    assert!(BoundControl::bind(&path).await.is_err());
     tokio::net::UnixStream::connect(&path).await?;
     child.0.kill()?;
     assert_eq!(child.0.wait()?.signal(), Some(9));
     assert!(fs::symlink_metadata(&path)?.file_type().is_socket());
-    let restarted = BoundControl::bind(&path)?;
+    let restarted = BoundControl::bind(&path).await?;
     assert_eq!(
         fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
         0o600

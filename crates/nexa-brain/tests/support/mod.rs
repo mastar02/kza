@@ -623,7 +623,7 @@ impl Harness {
         let mut config = bundle(dir.path())?;
         configure(&mut config);
         let runtime = &config.core.paths.runtime_dir;
-        let control = BoundControl::bind(&runtime.join("brain.sock"))?;
+        let control = BoundControl::bind(&runtime.join("brain.sock")).await?;
         let (capture, from_capture) = mpsc::channel(12);
         let (play, played) = mpsc::unbounded_channel();
         let (cancel, cancelled) = mpsc::unbounded_channel();
@@ -732,7 +732,8 @@ impl Harness {
             });
         }
         let brain = Brain::open(config.clone(), deps).await?;
-        jobs.spawn(control.serve(Arc::clone(&brain)));
+        let rpc = Arc::clone(&brain);
+        jobs.spawn(async move { control.serve(rpc).await });
         let voice = Arc::clone(&brain);
         jobs.spawn(async move {
             voice.run_voice().await;

@@ -1,4 +1,66 @@
 use super::*;
+use nexa_proto::sockets;
+use rustix::fs::{FlockOperation, OFlags, flock};
+use std::{ffi::OsStr, os::unix::fs::OpenOptionsExt};
+
+fn private_node(metadata: &fs::Metadata, uid: u32) -> bool {
+    metadata.uid() == uid && metadata.nlink() == 1 && metadata.mode() & 0o7777 == 0o600
+}
+
+/// Serialize inspection, cleanup and binding, including during startup and
+/// shutdown. Leave the empty lock inode in place so waiters cannot split.
+fn lock_owner(dir: &Path, uid: u32) -> io::Result<fs::File> {
+    let path = dir.join("brain.sock.lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(&path)?;
+    let file = lock.metadata()?;
+    if !file.is_file() || !private_node(&file, uid) || file.len() != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+    let current = fs::symlink_metadata(path)?;
+    if current.dev() != file.dev() || current.ino() != file.ino() {
+        return Err(io::ErrorKind::AddrInUse.into());
+    }
+    Ok(lock)
+}
+
+/// A dead daemon cannot unlink its own socket after SIGKILL. Only an
+/// explicit refusal and an unchanged private socket identify a stale path.
+async fn recover_socket(path: &Path, uid: u32) -> io::Result<()> {
+    let old = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() && private_node(&metadata, uid) => {
+            metadata
+        }
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    match tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::net::UnixStream::connect(path),
+    )
+    .await
+    {
+        Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => (),
+        _ => return Err(io::ErrorKind::AddrInUse.into()),
+    }
+    let current = fs::symlink_metadata(path)?;
+    if !current.file_type().is_socket()
+        || !private_node(&current, uid)
+        || current.dev() != old.dev()
+        || current.ino() != old.ino()
+    {
+        return Err(io::ErrorKind::AddrInUse.into());
+    }
+    fs::remove_file(path)
+}
 
 /// A bound socket whose inode is removed when this owner exits.
 #[derive(Debug)]
@@ -7,10 +69,14 @@ pub struct BoundControl {
     path: PathBuf,
     inode: u64,
     device: u64,
+    _owner: fs::File,
 }
 
 impl BoundControl {
-    pub fn bind(path: &Path) -> io::Result<Self> {
+    pub async fn bind(path: &Path) -> io::Result<Self> {
+        if path.file_name() != Some(OsStr::new(sockets::BRAIN)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let dir = path
             .parent()
             .ok_or_else(|| io::Error::other("brain socket requires a parent directory"))?;
@@ -30,25 +96,25 @@ impl BoundControl {
                 "runtime directory mode must be 0700",
             ));
         }
+        let owner = lock_owner(dir, uid)?;
+        recover_socket(path, uid).await?;
         let listener = UnixListener::bind(path)?;
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                let _ = fs::remove_file(path);
-                return Err(error);
-            }
-        };
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_socket() || metadata.uid() != uid || metadata.nlink() != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let bound = Self {
             listener,
             path: path.to_owned(),
             inode: metadata.ino(),
             device: metadata.dev(),
+            _owner: owner,
         };
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         Ok(bound)
     }
 
-    pub async fn serve(self, brain: Arc<Brain>) -> Result<(), BrainError> {
+    pub async fn serve(&self, brain: Arc<Brain>) -> Result<(), BrainError> {
         let listener = &self.listener;
         let incoming = async_stream::stream! {
             let uid = rustix::process::geteuid().as_raw();
