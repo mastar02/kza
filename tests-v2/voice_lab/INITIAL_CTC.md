@@ -57,3 +57,49 @@ El tiempo por WAV incluye normalización, inferencia y decodificación, excluye
 lectura de disco y carga inicial y conserva la primera inferencia. `rtf` es
 tiempo de cálculo dividido por duración del audio. La red ve todo el WAV.
 Estas cifras no miden latencia en streaming ni disponibilidad en producción.
+
+## Control opcional de nombres y contexto
+
+`name_controls.py` crea una grilla suplementaria, separada del ajuste y de
+`guard`. Reutiliza tres voces de `tune` y sus JSON oficiales en `$VOICES`.
+Congelar una sola vez con el entorno de generación de `corpus.py`. Guardar el
+SHA-256 de `manifest.json` que imprime el generador y los de cada `run.json`
+de ajuste antes de evaluar candidatos.
+
+```sh
+python tests-v2/voice_lab/name_controls.py freeze "$VOICES" "$LAB/ctc-controls"
+sha256sum "$LAB"/ctc-{char,ipa}/run.json
+```
+
+Puntuar con el mismo entorno del ensayo CTC. En este ejemplo
+`$CONTROLS_SHA` identifica el manifiesto congelado y `$CHAR_SHA` el informe de
+ajuste por letras. Para fonemas cambiar las carpetas de entrada y salida y usar
+el SHA-256 correspondiente. La CLI verifica que el umbral surja del barrido
+original y que coincidan los archivos, la versión del motor y los hilos.
+
+```sh
+python tests-v2/voice_lab/name_controls.py score "$LAB/ctc-controls" \
+  "$ASSETS" "$LAB/ctc-char" "$LAB/controls-char" \
+  --manifest-sha256 "$CONTROLS_SHA" --fit-sha256 "$CHAR_SHA"
+```
+
+Las tres voces, cuatro terminaciones y 44 variantes producen **528 WAV**. En
+`names` se cuentan detecciones de cada nombre íntegro y tras quitar los
+primeros 120 ms de señal sintetizada. En `context` se distinguen seis
+negaciones y citas antes de «Nexa» en cuatro versiones.
+
+- `whole` usa una sola emisión de Piper.
+- `pause` conserva la frase previa y separa ambos fragmentos con una pausa
+  de 640, 1120, 1760 o 2400 ms.
+- `partial` conserva como máximo los últimos 160 ms de la frase previa y
+  la pausa. Se retira al menos la mitad del fragmento anterior.
+- `removed` conserva exactamente los mismos bytes que la llamada sin frase
+  previa. Se comprueba que ambas evaluaciones den el mismo veredicto.
+
+`intact_false_initial_name` tiene 252 controles con contexto íntegro. Los
+recortes se informan aparte. `newly_detected_after_cut` cuenta cuántos casos
+sin detección en `pause` pasan a dar positivo después de cada recorte.
+Los 72 sufijos sin contexto replican 12 controles positivos. Son pares para
+medir información perdida. Una vez eliminado todo el prefijo, el audio por sí
+solo no permite distinguir una llamada de una cita. Ningún resultado concede
+autorización para actuar.
