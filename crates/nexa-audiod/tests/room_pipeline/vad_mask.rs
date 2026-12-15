@@ -17,6 +17,7 @@ const ROOMS: [&str; 2] = ["living", "hall"];
 #[derive(Clone)]
 struct Track {
     samples: Vec<f32>,
+    gap: usize,
     first: f32,
     second: f32,
 }
@@ -31,13 +32,14 @@ impl Track {
         samples[second + 1..].fill(user * 0.9);
         Self {
             samples,
+            gap,
             first,
             second: CLEAR,
         }
     }
 
     fn second_at(&self) -> usize {
-        self.samples.len() - POST - 1
+        FIRST + self.gap
     }
 }
 
@@ -277,6 +279,7 @@ async fn identical_pcm_with_and_without_an_unvoiced_primary_before_the_clear_wak
             let before = intact(clean, &track);
             let trial = measure(name, std::slice::from_ref(&track), false).await;
             if trial.clips.is_empty() {
+                assert!(lead == 0 && matches!(gap, 31 | 32), "{name}, gap {gap}");
                 missing += 1;
                 assert_eq!(trial.counts[0].no_speech, 1);
                 continue;
@@ -300,8 +303,13 @@ async fn no_loss_when_speech_begins_on_the_last_two_frames() {
     for gap in [31, 32] {
         let track = Track::new(gap, 0.41, 0., 0, 0.07);
         let trial = measure("deadline", std::slice::from_ref(&track), false).await;
-        // Do not prescribe a score, a cropped prefix or a localization.
-        intact(trial.one(), &track);
+        // No change to the original claim, score or pre-roll.
+        let clip = trial.one();
+        assert_eq!(clip.wake_score, track.first);
+        assert_eq!(clip.kind(), UtteranceKind::Command);
+        assert!(clip.follow_up_of.is_empty());
+        assert_eq!(trial.counts[0].detected, 1);
+        assert_eq!(intact(clip, &track), 15 + gap);
     }
 }
 
@@ -378,6 +386,54 @@ async fn a_silent_claim_or_impact_in_another_room_never_proves_locality() {
                     }
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_long_body_and_its_final_correction_are_never_dispatched_truncated() {
+    // The 33-frame body includes a 320 ms pause before an eight-frame
+    // correction. It fits the 5 s cap measured from the clear wake alone.
+    for gap in [8, 20, 22, 23, 24, 28, 30, 31, 32, 33] {
+        let mut track = Track::new(gap, 0.41, 0., 0, 0.064);
+        track.samples.extend([0.036; 14]);
+        track.samples.extend([0.; 4]);
+        track.samples.extend([0.028; 8]);
+        let mut reference = track.clone();
+        reference.first = 0.;
+        let baseline = measure("late_correction", &[reference], false).await;
+        intact(baseline.one(), &track);
+        let trial = measure("late_correction", std::slice::from_ref(&track), false).await;
+        if trial.clips.is_empty() {
+            // A late start consumes the original time budget. Dropping the
+            // entire request is safer than losing the final correction.
+            assert!((23..=32).contains(&gap), "gap {gap}");
+            let counts = &trial.counts[0];
+            assert_eq!(counts.incomplete + counts.no_speech, 1);
+        } else {
+            let clip = trial.one();
+            intact(clip, &track);
+            if gap <= 32 {
+                assert_eq!(clip.wake_score, track.first);
+                assert!(clip.pcm_f32le.len() <= 16 * BYTES + 5 * 16_000 * 4);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_weak_score_or_an_unvoiced_pulse_does_not_extend_the_expiring_claim() {
+    for gap in [31, 32] {
+        for second in [0., 0.44, 0.8499, CLEAR] {
+            let mut track = Track::new(gap, 0.41, 0., 0, 0.052);
+            track.second = second;
+            if second == CLEAR {
+                // Enough energy but no VAD at the renewed peak.
+                track.samples[FIRST + gap] *= -1.;
+            }
+            let trial = measure("weak_or_unvoiced", &[track], false).await;
+            assert!(trial.clips.is_empty());
+            assert_eq!(trial.counts[0].no_speech, 1);
         }
     }
 }
