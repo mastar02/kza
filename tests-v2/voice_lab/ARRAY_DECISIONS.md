@@ -92,3 +92,62 @@ ponderaciones contrafactuales, no ejecuciones ni hablantes independientes.
   sin ajustar el veto ni el guion en función de la medición.
 - Los POST y recibos corresponden a servicios simulados. La evaluación
   es descriptiva. Ningún desenlace habilita producción o autoriza acciones.
+
+## Ejecución local en Linux
+
+Usar un checkout limpio integrado con el piloto `array_brain` descrito
+en `tests-v2/voice_lab/ARRAY_BRAIN_NATIVE.md`. Mantener en la historia
+las revisiones originales de adquisición y prerregistro. El origen del
+informe de validación difiere del checkout de decisiones. Se leen los
+78 archivos originales directamente de sus objetos Git y se exige
+coincidencia de sus huellas SHA-256. También se contrastan contra esa
+revisión los lectores Python en uso. Se registran por separado las
+huellas de los árboles Git de medición y decisión y las de Brain actual.
+No se hace checkout de otra rama ni se vuelve a inferir.
+
+Como cuenta de desarrollo, con Cargo offline, indicar el directorio
+`holdout`, el archivo `rc30wi2.json`, el directorio original de
+validación con sus ocho recorridos y la huella externa `report_sha256`
+de esa validación. Los directorios `RUN` y `CHECK` deben ser nuevos y
+estar fuera de Git, de los bancos y de los recibos originales.
+
+```sh
+S=tests-v2/voice_lab/array_decisions.py
+python -B "$S" "$HOLDOUT" "$TUNING" "$VALIDATION" "$VALIDATION_SHA" "$RUN"
+python -B "$S" "$HOLDOUT" "$TUNING" "$VALIDATION" "$VALIDATION_SHA" "$CHECK" \
+  --reuse "$RUN" "$RUN_SHA"
+```
+
+El primer comando genera `inputs.jsonl`, `occurrences.jsonl`,
+`receipts.jsonl` y `run.json`. Usar su huella externa `report_sha256`
+para `RUN_SHA`. El segundo comando reconstruye la prueba, coteja archivos
+y vuelve a puntuar sin Cargo. El código 2 indica evidencia incompleta o
+inválida. El código 0 indica una medición íntegra, incluso si contiene
+órdenes equivocadas. No reutilizar carpetas de intentos incompletos.
+
+### Lectura del informe
+
+En `run.json`, `summary.sessions` cuenta las ejecuciones distintas del
+piloto y sus reentregas. El tiempo de decisión se mide solo sobre esas
+ejecuciones. `summary.matrices.<variante>.<política>.<caso>.<clase>`
+contiene los recuentos ponderados con `original`, `persistence`,
+`paired` y `transitions`. La clase es `source`, `fallback`, `tie` o
+`quiet`. Las categorías de transición son excluyentes. Los diagnósticos
+pueden coincidir en una misma fila.
+
+- `target_post` exige la hoja y la operación esperadas. `confirmed`
+  indica lo que informó el piloto. `correct_confirmed` además exige que
+  el control se pueda acreditar en la sala conocida. Una discrepancia
+  de efectos, destino, estado o confirmación permanece en el resultado.
+- `clarified` exige que se haya emitido la pregunta. Un motivo
+  `ask_explicit_room` o `recovered_room` sin reproducción comprobada no
+  basta. `clarified_when_expected` también exige que no haya efecto.
+- `wrong_avoided` solo acredita la desaparición de un POST erróneo si
+  la decisión alternativa carece de efectos. `lost_correct` identifica
+  la pérdida de un acierto confirmado. Revisar juntos ambos contadores.
+  `forbidden_effect` incluye intentos incluso sin confirmación.
+- En `occurrences.jsonl` las referencias de cada lectura y versión
+  indican los identificadores a buscar en `inputs.jsonl` y
+  `receipts.jsonl`. Una lista vacía conserva la ausencia de elección.
+  Un mismo identificador puede aparecer miles de veces. `duplicate_skips`
+  en esos grupos cuenta referencias ponderadas al mismo descarte.
