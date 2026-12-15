@@ -14,6 +14,7 @@ pub mod grpc;
 pub mod hw;
 pub mod ma1260;
 mod output_watchdog;
+mod paired;
 mod prefix_guard;
 pub mod ring;
 pub mod runtime;

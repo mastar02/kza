@@ -1,0 +1,125 @@
+//! Private audiod -> Brain stream, never mounted on the panel or its API.
+//! UDS ownership alone is insufficient: the peer also has to be the current
+//! process listening on the configured audio socket.
+use super::*;
+use nexa_proto::v1::{
+    ReviewDirective, ReviewFrame,
+    review_directive::Body as Directive,
+    review_frame::Body as Frame,
+    review_ingress_server::{ReviewIngress, ReviewIngressServer},
+};
+use tokio::{
+    net::UnixStream,
+    sync::Semaphore,
+    time::{MissedTickBehavior, timeout},
+};
+use tonic::{Streaming, transport::server::UdsConnectInfo};
+
+pub(super) struct Ingress {
+    brain: Arc<Brain>,
+    audio: PathBuf,
+    capacity: Arc<Semaphore>,
+}
+
+pub(super) fn server(brain: Arc<Brain>, audio: PathBuf) -> ReviewIngressServer<Ingress> {
+    ReviewIngressServer::new(Ingress {
+        brain,
+        audio,
+        capacity: Arc::new(Semaphore::new(1)),
+    })
+    .max_decoding_message_size(224 * 1024)
+    .max_encoding_message_size(2048)
+}
+
+fn unavailable() -> Status {
+    Status::unavailable("private channel unavailable")
+}
+
+async fn check_peer<T>(request: &Request<T>, socket: &Path) -> Result<(), Status> {
+    let peer = request
+        .extensions()
+        .get::<UdsConnectInfo>()
+        .and_then(|info| info.peer_cred.as_ref())
+        .ok_or_else(unavailable)?;
+    let pid = peer.pid().filter(|&pid| pid > 0).ok_or_else(unavailable)?;
+    let uid = rustix::process::geteuid().as_raw();
+    if peer.uid() != uid {
+        return Err(unavailable());
+    }
+    let target = timeout(Duration::from_millis(400), UnixStream::connect(socket))
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+    let target = target.peer_cred().map_err(|_| unavailable())?;
+    if target.uid() != uid || target.pid() != Some(pid) {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+#[tonic::async_trait]
+impl ReviewIngress for Ingress {
+    type ExchangeStream = StreamOf<Result<ReviewDirective, Status>>;
+
+    async fn exchange(
+        &self,
+        request: Request<Streaming<ReviewFrame>>,
+    ) -> Result<Response<Self::ExchangeStream>, Status> {
+        let brain = Arc::clone(&self.brain);
+        if !brain.config.core.memory.ambient_enabled || !brain.review.pair_available() {
+            return Err(unavailable());
+        }
+        check_peer(&request, &self.audio).await?;
+        let permit = Arc::clone(&self.capacity)
+            .try_acquire_owned()
+            .map_err(|_| unavailable())?;
+        let mut input = request.into_inner();
+        let Some(Frame::Hello(hello)) = timeout(Duration::from_secs(1), input.message())
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?
+            .and_then(|f| f.body)
+        else {
+            return Err(unavailable());
+        };
+        let epoch = hello.capture_epoch.ok_or_else(unavailable)?;
+        let ambient = brain.ambient_control().await.map_err(|_| unavailable())?;
+        let mut session = brain
+            .review
+            .pair_session(epoch, brain.now(), ambient)
+            .ok_or_else(unavailable)?;
+        let revoked = session.cancelled.clone();
+        let stop = brain.shutdown_token();
+        let output = async_stream::stream! {
+            let _permit=permit;
+            let mut renewal=tokio::time::interval(Duration::from_secs(1));
+            renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                let directive=tokio::select!{
+                    biased;
+                    _=stop.cancelled()=>break,
+                    _=revoked.cancelled()=>break,
+                    _=renewal.tick()=>{
+                        let Ok(current)=brain.ambient_control().await else {break};
+                        let Some(grant)=session.renew(&current,brain.now()) else {break};
+                        Directive::Grant(grant)
+                    },
+                    request=session.next()=>{
+                        let Some(fetch)=request else {break};
+                        Directive::Fetch(fetch)
+                    },
+                    frame=input.message()=>{
+                        let Ok(Some(ReviewFrame {body:Some(Frame::Sealed(sealed))}))=frame else {break};
+                        let Ok(current)=brain.ambient_control().await else {break};
+                        if !session.accept(sealed,&current,brain.now()) { break }
+                        tracing::debug!("private paired reading attached");
+                        continue
+                    }
+                };
+                if stop.is_cancelled() || revoked.is_cancelled() {break}
+                yield Ok(ReviewDirective{body:Some(directive)});
+            }
+        };
+        Ok(Response::new(Box::pin(output)))
+    }
+}

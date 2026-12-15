@@ -1,0 +1,336 @@
+//! Optional comparison for an already delivered direct turn. Only opaque
+//! spans and tiny, short-lived bindings are kept here. No audio subscriber
+//! can request the other channel over the public AudioService.
+mod transport;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nexa_proto::{
+    pair,
+    v1::{AudioUtterance, ReviewFetch, ReviewGrant, ReviewSealed, UtteranceKind},
+};
+use ring::digest::{SHA256, digest};
+use tokio::sync::watch;
+use tonic::{Request, transport::server::UdsConnectInfo};
+
+use crate::{
+    channel_comparison::{OtherRing, Totals},
+    dsp::FRAME_SAMPLES,
+    ring::CaptureProducer,
+};
+
+const ROOMS: [&str; 4] = ["escritorio", "living", "cocina", "hall"];
+const MAX_MS: u64 = 2_000;
+
+#[derive(Default, Clone)]
+pub(crate) struct Hub {
+    // Only a current ambient subscription from the same process which owns
+    // brain.sock can witness a session. Ordinary subscribers prove nothing.
+    listeners: Arc<watch::Sender<BTreeMap<i32, u64>>>,
+    sources: Arc<Mutex<BTreeMap<String, Source>>>,
+}
+
+pub(crate) struct Subscription {
+    hub: Hub,
+    pid: i32,
+    instance: u64,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.hub.listeners.send_if_modified(|map| {
+            if map.get(&self.pid) == Some(&self.instance) {
+                map.remove(&self.pid);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+impl Hub {
+    pub(crate) fn subscriber<T>(&self, request: &Request<T>) -> Option<Subscription> {
+        let cred = request
+            .extensions()
+            .get::<UdsConnectInfo>()?
+            .peer_cred
+            .as_ref()?;
+        if cred.uid() != rustix::process::geteuid().as_raw() {
+            return None;
+        }
+        self.add(cred.pid().filter(|pid| *pid > 0)?)
+    }
+
+    fn add(&self, pid: i32) -> Option<Subscription> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let instance = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let added = self.listeners.send_if_modified(|map| {
+            if map.len() >= 8 && !map.contains_key(&pid) {
+                return false;
+            }
+            map.insert(pid, instance);
+            true
+        });
+        added.then(|| Subscription {
+            hub: self.clone(),
+            pid,
+            instance,
+        })
+    }
+}
+
+struct Source {
+    epoch: u64,
+    identity: Arc<()>,
+    ring: OtherRing,
+    lease: Option<Lease>,
+    slot: Option<Slot>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Lease {
+    nonce: [u8; 16],
+    epoch: u64,
+    since: u64,
+    number: u64,
+}
+
+struct Slot {
+    expires: Instant,
+    utterance: String,
+    captured: u64,
+    start: u64,
+    totals: Totals,
+    samples: u32,
+    live: u32,
+    hash: [u8; 32],
+}
+
+pub(crate) struct Registration {
+    hub: Hub,
+    room: String,
+    identity: Arc<()>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Ok(mut rooms) = self.hub.sources.lock()
+            && rooms
+                .get(&self.room)
+                .is_some_and(|s| Arc::ptr_eq(&s.identity, &self.identity))
+            && let Some(old) = rooms.remove(&self.room)
+        {
+            old.ring.clear();
+        }
+    }
+}
+
+impl Hub {
+    pub(crate) fn register(
+        &self,
+        producer: &mut CaptureProducer,
+        room: &str,
+        epoch: u64,
+    ) -> Option<Registration> {
+        if !ROOMS.contains(&room) {
+            return None;
+        }
+        let ring = OtherRing::default();
+        let identity = Arc::new(());
+        let mut rooms = self.sources.lock().ok()?;
+        if let Some(old) = rooms.insert(
+            room.to_owned(),
+            Source {
+                epoch,
+                identity: identity.clone(),
+                ring: ring.clone(),
+                lease: None,
+                slot: None,
+            },
+        ) {
+            old.ring.clear();
+        }
+        producer.set_other(ring);
+        Some(Registration {
+            hub: self.clone(),
+            room: room.to_owned(),
+            identity,
+        })
+    }
+
+    /// Called just before broadcast. Never contend with comparison work.
+    pub(crate) fn note(&self, u: &AudioUtterance, totals: Totals) {
+        if u.kind() != UtteranceKind::Command
+            || u.ambiguous_source
+            || u.leading_speech_cut
+            || u.continues_segment
+            || !u.follow_up_of.is_empty()
+            || u.sample_rate != 16000
+            || u.pcm_f32le.is_empty()
+            || !u.pcm_f32le.len().is_multiple_of(FRAME_SAMPLES * 4)
+            || u.pcm_f32le.len() > 87 * FRAME_SAMPLES * 4
+            || u.utterance_id.len() != 36
+        {
+            return;
+        }
+        let Some(live) = u.channels.as_ref().and_then(|r| r.live_channel) else {
+            return;
+        };
+        let Ok(mut rooms) = self.sources.try_lock() else {
+            return;
+        };
+        let Some(source) = rooms.get_mut(&u.room_id) else {
+            return;
+        };
+        let Some(lease) = source.lease else { return };
+        let samples = u.pcm_f32le.len() / 4;
+        if u.capture_epoch != lease.epoch
+            || source.epoch != lease.epoch
+            || u.audio_start_bound_unix_ms <= lease.since
+            || u.audio_start_bound_unix_ms > u.captured_at_unix_ms
+            || totals.report(samples).as_ref() != u.channels.as_ref()
+        {
+            return;
+        }
+        let mut hash = [0; 32];
+        hash.copy_from_slice(digest(&SHA256, &u.pcm_f32le).as_ref());
+        source.slot = Some(Slot {
+            expires: Instant::now() + Duration::from_millis(MAX_MS),
+            utterance: u.utterance_id.clone(),
+            captured: u.captured_at_unix_ms,
+            start: u.audio_start_bound_unix_ms,
+            totals,
+            samples: samples as u32,
+            live,
+            hash,
+        });
+    }
+}
+
+struct Window {
+    hub: Hub,
+    epoch: u64,
+    grant: Option<ReviewGrant>,
+    lease: Option<Lease>,
+    renewed: Instant,
+}
+
+impl Window {
+    fn new(hub: Hub, epoch: u64) -> Self {
+        Self {
+            hub,
+            epoch,
+            grant: None,
+            lease: None,
+            renewed: Instant::now(),
+        }
+    }
+
+    fn refresh(&mut self, grant: ReviewGrant, now: u64) -> Option<()> {
+        if grant.capture_epoch != Some(self.epoch)
+            || grant.since_unix_ms == 0
+            || grant.since_unix_ms > grant.issued_at_unix_ms
+            || now.checked_sub(grant.issued_at_unix_ms)? >= MAX_MS
+            || grant.room_ids.is_empty()
+            || grant.room_ids.len() > ROOMS.len()
+            || grant
+                .room_ids
+                .iter()
+                .enumerate()
+                .any(|(i, r)| !ROOMS.contains(&r.as_str()) || grant.room_ids[..i].contains(r))
+        {
+            return None;
+        }
+        let nonce: [u8; 16] = grant.session.as_slice().try_into().ok()?;
+        let lease = Lease {
+            nonce,
+            epoch: self.epoch,
+            since: grant.since_unix_ms,
+            number: u64::from_le_bytes(nonce[..8].try_into().ok()?),
+        };
+        if lease.number == 0
+            || self.lease.is_some_and(|x| x != lease)
+            || self.grant.as_ref().is_some_and(|g| {
+                grant.room_ids != g.room_ids || grant.issued_at_unix_ms <= g.issued_at_unix_ms
+            })
+        {
+            return None;
+        }
+        self.lease = Some(lease);
+        let mut rooms = self.hub.sources.lock().ok()?;
+        for (id, source) in rooms.iter_mut() {
+            if source.epoch == self.epoch && grant.room_ids.contains(id) {
+                if !source.ring.grant(lease.number) {
+                    return None;
+                }
+                source.lease = Some(lease);
+                if source
+                    .slot
+                    .as_ref()
+                    .is_some_and(|s| s.expires <= Instant::now())
+                {
+                    source.slot = None
+                }
+            }
+        }
+        self.grant = Some(grant);
+        self.renewed = Instant::now();
+        Some(())
+    }
+
+    fn reply(&self, request: &ReviewFetch, now: u64) -> Option<ReviewSealed> {
+        let lease = self.lease?;
+        let grant = self.grant.as_ref()?;
+        if self.renewed.elapsed() >= Duration::from_millis(MAX_MS)
+            || request.capture_epoch != Some(self.epoch)
+            || request.session != grant.session
+            || !grant.room_ids.contains(&request.room_id)
+            || now.checked_sub(grant.issued_at_unix_ms)? >= MAX_MS
+            || request.audio_start_bound_unix_ms <= lease.since
+            || now.checked_sub(request.captured_at_unix_ms)? >= 10_000
+            || now.checked_sub(request.audio_start_bound_unix_ms)? >= 20_000
+        {
+            return None;
+        }
+        let (ring, slot) = {
+            let mut sources = self.hub.sources.lock().ok()?;
+            let source = sources.get_mut(&request.room_id)?;
+            if source.lease != Some(lease) || source.epoch != self.epoch {
+                return None;
+            }
+            if source.slot.as_ref()?.utterance != request.utterance_id {
+                return None;
+            }
+            (source.ring.clone(), source.slot.take()?)
+        };
+        if slot.expires <= Instant::now()
+            || request.captured_at_unix_ms != slot.captured
+            || request.audio_start_bound_unix_ms != slot.start
+            || request.live_channel != slot.live
+            || request.samples != slot.samples
+            || request.active_sha256 != slot.hash
+        {
+            return None;
+        }
+        let pcm = ring.read(slot.totals, lease.number)?;
+        let sealed = pair::seal(request, pcm)?;
+        (slot.expires > Instant::now()).then_some(sealed)
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease
+            && let Ok(mut rooms) = self.hub.sources.lock()
+        {
+            for source in rooms.values_mut().filter(|s| s.lease == Some(lease)) {
+                source.slot = None;
+                source.lease = None;
+                source.ring.clear();
+            }
+        }
+    }
+}

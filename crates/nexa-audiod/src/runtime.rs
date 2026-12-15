@@ -655,7 +655,7 @@ where
 
             let started = Instant::now();
             self.processor.received_frame = false;
-            let (producer, mut consumer) = capture_ring_with_frames(CAPTURE_RING_FRAMES);
+            let (mut producer, mut consumer) = capture_ring_with_frames(CAPTURE_RING_FRAMES);
             let (utterances, pending) = mpsc::channel(1);
             let capture_busy = Arc::new(AtomicBool::new(false));
             let (beam_tx, beam_rx) = watch::channel(None);
@@ -723,6 +723,7 @@ where
                 // The source may fill the ring before process_frames gets its first poll.
                 let ambient_clock = AmbientClock::new(service.ambient_demand());
                 consumer.compare_during(ambient_clock.generation);
+                let _registration = service.paired.register(&mut producer, &room_id, epoch);
                 let capture_run = async {
                     let result = tokio::select! {
                         biased;
@@ -2771,7 +2772,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             if *room_closed || *gate.shutdown.borrow() {
                 return Ok(ProcessExit::Stopped);
             }
-            match service.publish_for_demand(Some(generation), utterance) {
+            match service.publish_for_demand(Some(generation), utterance, None) {
                 Ok(true) => {
                     if capped {
                         ambient_after = now + AMBIENT_CAP_COOLDOWN;
@@ -2939,12 +2940,13 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             .sample_span
             .filter(|_| verify)
             .map(|(_, last)| last.index);
-        let generation = recording.channels.map(|total| total.generation);
+        let totals = recording.channels;
+        let generation = totals.map(|total| total.generation);
         let utterance = recording.into_utterance(room_id, epoch, text, latency_ms, generation);
         let room_closed = gate.room_closed.borrow();
         // The service checks the epoch and sends under the committed ingress gate.
         if !*room_closed && !*gate.shutdown.borrow() {
-            match service.publish_for_demand(generation, utterance) {
+            match service.publish_for_demand(generation, utterance, totals) {
                 Ok(true) => {
                     if let Some(end) = secondary_end {
                         delivered.0.store(end, Ordering::Release);

@@ -2,6 +2,7 @@
 //! household worker, LLM, audio player, event stream or Home Assistant.
 mod archive;
 mod consent;
+pub(crate) mod pair;
 mod speakers;
 mod vault;
 
@@ -50,6 +51,8 @@ struct State {
     pending_changes: usize,
     closing: bool,
     failed_job: bool,
+    // A private, connection-scoped address. No PCM or transport keys here.
+    pair: Option<pair::Sink>,
     // Only boot-time rehearsal uses this child of the encrypted window.
     // Revoke queued and running reads together, also on erasure within a window.
     evaluation: Option<CancellationToken>,
@@ -78,6 +81,7 @@ impl State {
     }
 
     fn revoke_evaluation(&mut self) {
+        self.pair = None;
         if let Some(token) = self.evaluation.take() {
             token.cancel();
             if let Some(archive) = self
@@ -170,6 +174,7 @@ impl Review {
                 pending_changes: 0,
                 closing: false,
                 failed_job: false,
+                pair: None,
                 evaluation: None,
             }),
             transition: RwLock::new(()),
@@ -180,6 +185,7 @@ impl Review {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poison| {
             let mut state = poison.into_inner();
+            state.pair = None;
             state.window = None;
             state.persistence_failed = true;
             state.private = true;
@@ -243,6 +249,7 @@ impl Review {
         let generation = {
             let mut state = self.lock();
             state.closing = true;
+            state.pair = None;
             if !state.private || state.persistence_failed || state.window.is_none() {
                 return Ok(());
             }
@@ -524,6 +531,11 @@ impl Review {
         };
         if saved {
             state.last_live = Instant::now();
+            if let Some(link) = &state.pair
+                && self.in_scope(u, now)
+            {
+                link.offer(archive, room, u, now);
+            }
             self.change.notify_one();
         }
         saved

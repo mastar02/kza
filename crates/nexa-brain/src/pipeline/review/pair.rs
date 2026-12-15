@@ -1,0 +1,275 @@
+//! A grant can exist only inside the current private window. Keep exactly
+//! one bounded path from a successful direct insertion to a sealed reply.
+//! No access to routing, wake admission, text, playback or household calls.
+use super::{
+    AudioUtterance, CancellationToken, Instant, Review, SecureRandom, SystemRandom, archive,
+};
+use nexa_proto::{
+    pair::{self, Opener},
+    v1::{AmbientControlStatus, ReviewFetch, ReviewGrant, ReviewSealed},
+};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+
+const MAX_ROOMS: usize = 4;
+const ROOMS: [&str; MAX_ROOMS] = ["escritorio", "living", "cocina", "hall"];
+const TRANSIT: Duration = Duration::from_secs(2);
+
+struct Offer {
+    room: usize,
+    until: Instant,
+    request: ReviewFetch,
+}
+
+pub(super) struct Sink {
+    id: [u8; 16],
+    since: u64,
+    epoch: u64,
+    cancelled: CancellationToken,
+    out: mpsc::Sender<Offer>,
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.cancelled.cancel();
+    }
+}
+
+impl Sink {
+    pub(super) fn offer(
+        &self,
+        archive: &mut archive::Archive,
+        room: usize,
+        u: &AudioUtterance,
+        now: u64,
+    ) {
+        if self.cancelled.is_cancelled()
+            || self.epoch != u.capture_epoch
+            || !ROOMS.contains(&u.room_id.as_str())
+            || u.audio_start_bound_unix_ms <= self.since
+        {
+            return;
+        }
+        // Never wait on a client or open the original if its queue is full.
+        let Ok(slot) = self.out.try_reserve() else {
+            return;
+        };
+        let until = Instant::now() + TRANSIT;
+        let Some(parent) = archive.other_request(room, u, now) else {
+            return;
+        };
+        slot.send(Offer {
+            room,
+            until,
+            request: ReviewFetch {
+                session: self.id.to_vec(),
+                utterance_id: u.utterance_id.clone(),
+                room_id: u.room_id.clone(),
+                capture_epoch: Some(self.epoch),
+                captured_at_unix_ms: u.captured_at_unix_ms,
+                audio_start_bound_unix_ms: u.audio_start_bound_unix_ms,
+                live_channel: parent.live,
+                samples: parent.samples,
+                active_sha256: parent.sha256.to_vec(),
+                exchange_key: Vec::new(),
+                ticket: parent.index,
+            },
+        });
+    }
+}
+
+struct Pending {
+    room: usize,
+    ticket: u64,
+    until: Instant,
+    key: Opener,
+}
+
+pub(crate) struct Session {
+    owner: Arc<Review>,
+    grant: ReviewGrant,
+    control: AmbientControlStatus,
+    offers: mpsc::Receiver<Offer>,
+    pub(crate) cancelled: CancellationToken,
+    pending: Vec<Pending>,
+}
+
+impl Review {
+    pub(crate) fn pair_available(&self) -> bool {
+        let state = self.lock();
+        state.private_ready()
+            && state.pair.is_none()
+            && state.window.as_ref().is_some_and(|w| w.archive.is_some())
+    }
+
+    pub(crate) fn pair_session(
+        self: &Arc<Self>,
+        epoch: u64,
+        now: u64,
+        control: AmbientControlStatus,
+    ) -> Option<Session> {
+        if now == 0
+            || control.paused
+            || control.updated_at_unix_ms > now
+            || (control.updated_at_unix_ms == 0 && control.revision != 0)
+        {
+            return None;
+        }
+        let mut id = [0; 16];
+        SystemRandom::new().fill(&mut id).ok()?;
+        let room_ids: Vec<_> = self
+            .scope
+            .iter()
+            .filter(|r| ROOMS.contains(&r.as_str()))
+            .cloned()
+            .collect();
+        if id == [0; 16] || room_ids.is_empty() || room_ids.len() > MAX_ROOMS {
+            return None;
+        }
+        let (out, offers) = mpsc::channel(MAX_ROOMS);
+        let mut state = self.lock();
+        if !state.private_ready() || state.pair.is_some() {
+            return None;
+        }
+        let window = state.window.as_ref()?;
+        window.archive.as_ref()?;
+        if now < window.since_ms {
+            return None;
+        }
+        let cancelled = window.closed.child_token();
+        if cancelled.is_cancelled() {
+            return None;
+        }
+        state.pair = Some(Sink {
+            id,
+            since: now,
+            epoch,
+            cancelled: cancelled.clone(),
+            out,
+        });
+        Some(Session {
+            owner: Arc::clone(self),
+            control,
+            offers,
+            cancelled,
+            pending: Vec::with_capacity(MAX_ROOMS),
+            grant: ReviewGrant {
+                session: id.to_vec(),
+                capture_epoch: Some(epoch),
+                issued_at_unix_ms: now,
+                since_unix_ms: now,
+                room_ids,
+            },
+        })
+    }
+}
+
+impl Session {
+    fn current(&self, state: &super::State) -> bool {
+        !self.cancelled.is_cancelled()
+            && state.private_ready()
+            && state
+                .pair
+                .as_ref()
+                .is_some_and(|p| p.id.as_slice() == self.grant.session)
+            && state.window.as_ref().is_some_and(|w| {
+                w.since_ms <= self.grant.since_unix_ms
+                    && !w.closed.is_cancelled()
+                    && w.archive.is_some()
+            })
+    }
+
+    pub(crate) fn renew(
+        &mut self,
+        current: &AmbientControlStatus,
+        now: u64,
+    ) -> Option<ReviewGrant> {
+        if now < self.grant.issued_at_unix_ms
+            || current != &self.control
+            || !self.current(&self.owner.lock())
+        {
+            return None;
+        }
+        self.pending.retain(|p| p.until > Instant::now());
+        self.grant.issued_at_unix_ms = now;
+        Some(self.grant.clone())
+    }
+
+    pub(crate) async fn next(&mut self) -> Option<ReviewFetch> {
+        while let Some(mut offer) = self.offers.recv().await {
+            if !self.current(&self.owner.lock()) {
+                return None;
+            }
+            if offer.until <= Instant::now() {
+                continue;
+            }
+            self.pending
+                .retain(|p| p.until > Instant::now() && p.room != offer.room);
+            if self.pending.len() >= MAX_ROOMS {
+                continue;
+            }
+            let Some(key) = pair::request(&mut offer.request) else {
+                continue;
+            };
+            self.pending.push(Pending {
+                room: offer.room,
+                until: offer.until,
+                ticket: offer.request.ticket,
+                key,
+            });
+            return Some(offer.request);
+        }
+        None
+    }
+
+    pub(crate) fn accept(
+        &mut self,
+        reply: ReviewSealed,
+        control: &AmbientControlStatus,
+        now: u64,
+    ) -> bool {
+        if control != &self.control
+            || now < self.grant.issued_at_unix_ms
+            || !self.current(&self.owner.lock())
+        {
+            return false;
+        }
+        let Some(i) = self.pending.iter().position(|p| p.ticket == reply.ticket) else {
+            return false;
+        };
+        let receipt = self.pending.swap_remove(i);
+        if receipt.until <= Instant::now() {
+            return false;
+        }
+        // Authenticate outside the window lock. Recheck the *same* lease under
+        // that lock before any byte can be added to a still-present row.
+        let Some(pcm) = receipt.key.open(reply) else {
+            return false;
+        };
+        let mut state = self.owner.lock();
+        if receipt.until <= Instant::now() || !self.current(&state) {
+            return false;
+        }
+        let Some(archive) = state.window.as_mut().and_then(|w| w.archive.as_mut()) else {
+            return false;
+        };
+        if !archive.attach_other(receipt.room, receipt.ticket, &pcm, now) {
+            return false;
+        }
+        self.owner.change.notify_one();
+        true
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut state = self.owner.lock();
+        if state
+            .pair
+            .as_ref()
+            .is_some_and(|p| p.id.as_slice() == self.grant.session)
+        {
+            state.pair = None;
+        }
+    }
+}

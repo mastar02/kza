@@ -61,6 +61,7 @@ mod household;
 mod memory;
 mod reminders;
 mod routines;
+mod pair;
 mod socket;
 use auth::*;
 use dto::*;

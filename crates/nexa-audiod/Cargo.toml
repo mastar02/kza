@@ -17,7 +17,9 @@ hardware = ["dep:alsa", "dep:rusb", "dep:tokio-serial", "dep:ort"]
 [dependencies]
 futures-util = { version = "0.3", default-features = false }
 nexa-config.workspace = true
-nexa-proto.workspace = true
+nexa-proto = { workspace = true, features = ["private-pair"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.4", features = ["util"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -42,6 +44,4 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 hound = "3.5"
-hyper-util = { version = "0.1", features = ["tokio"] }
 proptest.workspace = true
-tower = { version = "0.4", features = ["util"] }

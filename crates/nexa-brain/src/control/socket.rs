@@ -132,6 +132,10 @@ impl BoundControl {
         );
         let stop = brain.shutdown_token();
         let server = Server::builder()
+            .add_service(pair::server(
+                Arc::clone(&brain),
+                self.path.with_file_name(sockets::AUDIO),
+            ))
             .add_service(BrainControlServiceServer::new(Control(brain)))
             .serve_with_incoming_shutdown(incoming, stop.cancelled_owned());
         supervise(server, failed).await

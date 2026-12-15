@@ -264,6 +264,7 @@ pub struct AudioService<A, P> {
     utterances: broadcast::Sender<AudioUtterance>,
     ambient_utterances: broadcast::Sender<AudioUtterance>,
     ambient_demand: watch::Sender<AmbientDemand>,
+    pub(crate) paired: crate::paired::Hub,
     diagnostics: Arc<AudioDiagnostics>,
     started: Instant,
     barge_in_enabled: bool,
@@ -331,6 +332,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             utterances: broadcast::channel(UTTERANCE_QUEUE).0,
             ambient_utterances: broadcast::channel(UTTERANCE_QUEUE).0,
             ambient_demand: watch::Sender::default(),
+            paired: crate::paired::Hub::default(),
             diagnostics: Arc::default(),
             started: Instant::now(),
             barge_in_enabled: true,
@@ -358,6 +360,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         &self,
         generation: Option<u64>,
         mut utterance: AudioUtterance,
+        totals: Option<crate::channel_comparison::Totals>,
     ) -> Result<bool, Status> {
         let demand = self.ambient_demand.borrow();
         if generation.is_none() || demand.generation() != generation {
@@ -366,6 +369,8 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             }
             // An expired comparison must not suppress the command.
             utterance.channels = None;
+        } else if let Some(pair) = totals {
+            self.paired.note(&utterance, pair);
         }
         self.publish_utterance(utterance)
     }
@@ -1043,8 +1048,9 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         request: Request<SubscribeUtterancesRequest>,
     ) -> Result<Response<Self::SubscribeUtterancesStream>, Status> {
         let commands = BroadcastStream::new(self.utterances.subscribe());
-        let include_ambient = request.into_inner().include_ambient;
+        let include_ambient = request.get_ref().include_ambient;
         let stream: Pin<Box<dyn Stream<Item = _> + Send>> = if include_ambient {
+            let witness = self.paired.subscriber(&request);
             let ambient = BroadcastStream::new(self.ambient_utterances.subscribe());
             self.ambient_demand.send_modify(|demand| {
                 if demand.subscribers == 0 {
@@ -1054,7 +1060,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
             });
             let subscription = AmbientSubscription(self.ambient_demand.clone());
             Box::pin(commands.merge(ambient).map(move |item| {
-                let _ = &subscription;
+                let _ = (&subscription, &witness);
                 item
             }))
         } else {

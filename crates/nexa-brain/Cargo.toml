@@ -14,7 +14,7 @@ nexa-ha.workspace = true
 nexa-household.workspace = true
 nexa-llm.workspace = true
 nexa-nlu.workspace = true
-nexa-proto.workspace = true
+nexa-proto = { workspace = true, features = ["private-pair"] }
 prost.workspace = true
 async-stream = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

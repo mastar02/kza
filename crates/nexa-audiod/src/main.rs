@@ -131,6 +131,7 @@ async fn run(options: Options) -> DaemonResult<()> {
             socket,
             Ma1260Connection::Simulation,
             Simulation,
+            false,
             rooms,
             DisabledShadow,
         )
@@ -237,6 +238,7 @@ async fn run(options: Options) -> DaemonResult<()> {
             socket,
             audio.ma1260_connection.clone(),
             output,
+            bundle.core.memory.ambient_enabled,
             rooms,
             shadow,
         )
@@ -251,6 +253,7 @@ async fn serve<C, V, W, P, S>(
     socket_path: PathBuf,
     amp: Ma1260Connection,
     output: P,
+    private_comparison: bool,
     rooms: Vec<RoomPipeline<C, V, W>>,
     shadow: S,
 ) -> DaemonResult<()>
@@ -294,6 +297,16 @@ where
     let incoming = socket.incoming()?;
 
     let (stop, shutdown) = watch::channel(false);
+    let review = if private_comparison && socket_path.file_name() == Some(sockets::AUDIO.as_ref()) {
+        let service = Arc::clone(&service);
+        let brain = socket_path.with_file_name(sockets::BRAIN);
+        let end = shutdown.clone();
+        Some(tokio::spawn(async move {
+            service.review_pairs(brain, end).await
+        }))
+    } else {
+        None
+    };
     let mut server_stop = shutdown.clone();
     let server = Server::builder()
         .add_service(AudioServiceServer::from_arc(Arc::clone(&service)))
@@ -330,6 +343,11 @@ where
         tracing::warn!(%error, "systemd stop notification failed");
     }
     stop.send_replace(true);
+    if let Some(task) = review {
+        // A diagnostic must never delay releasing the capture devices.
+        task.abort();
+        let _ = task.await;
+    }
     let stop_server = async {
         // Stream subscribers may live indefinitely. Give in-flight unary calls
         // time to finish, then release the server even if a client is idle.
