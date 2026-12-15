@@ -270,6 +270,83 @@ async fn valid_attempts_reach_only_private_transcription_and_pure_preview() -> R
 }
 
 #[tokio::test]
+async fn synthetic_signal_trials_stay_on_the_authorized_page_and_never_grant_a_turn() -> Result {
+    use nexa_household::Clock;
+    let (mut h, ha, llm, mut events) = setup().await?;
+    private_review::private_mode(&mut h, true).await?;
+    let revision = status(&mut h).await?.revision;
+    h.clock.advance(3);
+    let now = u64::try_from(h.clock.now())?;
+    let energy = 4_096_u64.pow(2) * 1280;
+    h.capture
+        .send(Ok(v1::AudioUtterance {
+            utterance_id: "synthetic-view".into(),
+            room_id: "living".into(),
+            capture_epoch: 1,
+            captured_at_unix_ms: now,
+            audio_start_bound_unix_ms: now - 80,
+            kind: Kind::Command.into(),
+            sample_rate: 16_000,
+            pcm_f32le: 0.125_f32.to_le_bytes().repeat(1280),
+            wake_score: 0.98,
+            rms: 0.125,
+            channels: Some(v1::ChannelComparison {
+                live_channel: Some(0),
+                voice_frames: 1,
+                background_frames: 0,
+                energy: vec![energy; 2],
+                voice_energy: vec![energy; 2],
+                background_energy: vec![0; 2],
+                clipped_samples: vec![0; 2],
+                zero_frames: vec![0; 2],
+            }),
+            ..Default::default()
+        }))
+        .await?;
+    rejected(&mut events, "synthetic-view").await?;
+    for expected in [
+        SttMode::Command,
+        SttMode::Ambient,
+        SttMode::Review,
+        SttMode::SignalTrial,
+        SttMode::SignalTrial,
+        SttMode::SignalTrial,
+    ] {
+        let seen = tokio::time::timeout(Duration::from_secs(9), h.modes.recv()).await?;
+        assert_eq!(seen, Some(expected));
+    }
+    let result = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let page = rows(&mut h, &revision).await?;
+            if page[0]["signal_trials"]["hp100"]["status"] != "pending" {
+                break Result::<Value>::Ok(page);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let row = &result[0];
+    assert_eq!(row["admitted"], false);
+    assert_eq!(row["text"], "Una frase sin nombre");
+    for (profile, intent) in [
+        ("neutral", "light_on"),
+        ("peak", "light_off"),
+        ("hp100", "room_on"),
+    ] {
+        assert_eq!(row["signal_trials"][profile]["status"], "done", "{profile}");
+        assert_eq!(
+            row["signal_trials"][profile]["guess"]["intent"], intent,
+            "{profile}"
+        );
+    }
+    assert!(h.tail.requests.lock().await.is_empty());
+    private_review::private_mode(&mut h, false).await?;
+    assert!(rows(&mut h, &revision).await.is_err());
+    assert_eq!(status(&mut h).await?.saved_requests, 0);
+    quiet(h, ha, llm, events).await
+}
+
+#[tokio::test]
 async fn private_conversations_and_secondary_reads_stay_in_the_archive() -> Result {
     let (mut h, ha, llm, mut events) = setup().await?;
     private_review::private_mode(&mut h, true).await?;

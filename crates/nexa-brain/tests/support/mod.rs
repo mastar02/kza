@@ -272,7 +272,48 @@ impl MlService for Ml {
                 .map(Response::new)
                 .ok_or_else(|| Status::unavailable("no synthetic command inference"));
         }
+        // A real S16 waveform, distinct from the text fixtures below.
+        // Deliberately emit opposing, actionable transcripts in private mode.
+        let mono = 0.125_f32.to_le_bytes().repeat(1280);
+        if request.mode() == SttMode::SignalTrial {
+            if request.pcm_f32le.len() != mono.len()
+                || request.language != "es"
+                || request.sample_rate != 16_000
+                || request.beam_size != 5
+                || !request.hotwords.is_empty()
+                || !request.initial_prompt.is_empty()
+            {
+                return Err(Status::invalid_argument("unexpected signal settings"));
+            }
+            let text = if request.pcm_f32le == mono {
+                "Nexa, prendé la luz"
+            } else if request.pcm_f32le == 0.5_f32.to_le_bytes().repeat(1280) {
+                "Nexa, apagá la luz"
+            } else if request.pcm_f32le.ends_with(&0_f32.to_le_bytes())
+                && request
+                    .pcm_f32le
+                    .starts_with(&(16_068_f32 / 32_768.).to_le_bytes())
+            {
+                "Nexa, prendé el escritorio"
+            } else {
+                return Err(Status::invalid_argument("unexpected synthetic signal"));
+            };
+            return Ok(Response::new(TranscribeResponse {
+                text: text.into(),
+                avg_logprob: -0.12,
+                no_speech_prob: 0.01,
+                compression_ratio: 1.1,
+                model_id: "whisper-v3-turbo".into(),
+                ..Default::default()
+            }));
+        }
         let mut bytes = request.pcm_f32le;
+        if bytes == mono
+            || (bytes.len() == mono.len() + 32_000
+                && bytes.get(16_000..16_000 + mono.len()) == Some(&mono[..]))
+        {
+            bytes = b"__private__".to_vec();
+        }
         let reviewing = request.mode == SttMode::Review as i32;
         if reviewing
             && (request.beam_size != 1
@@ -632,7 +673,7 @@ pub struct Harness {
     pub ambient_ready: Arc<AtomicBool>,
     pub identity_queries: Arc<AtomicUsize>,
     pub observations: mpsc::UnboundedReceiver<(RecordVoiceObservationRequest, ActorContext)>,
-    capture: mpsc::Sender<std::result::Result<AudioUtterance, Status>>,
+    pub(super) capture: mpsc::Sender<std::result::Result<AudioUtterance, Status>>,
     hang_next_subscription: Arc<AtomicBool>,
     shutdown: CancellationToken,
     jobs: JoinSet<Result>,
