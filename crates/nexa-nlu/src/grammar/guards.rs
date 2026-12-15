@@ -15,6 +15,32 @@ pub(crate) fn security_order(text: &str) -> bool {
     LOCK_ORDER.is_match(&plain) || ALARM_ORDER.is_match(&plain)
 }
 
+/// Recognize a direct prohibition without adding negative subjunctives to
+/// the action lexicon. A bare room names no device in ordinary conversation.
+pub(crate) fn negative_light_switch(core: &str) -> bool {
+    let core = core.strip_prefix('¡').unwrap_or(core);
+    let Some(body) = core.strip_prefix("no ") else {
+        return false;
+    };
+    let folded = fold(body.strip_suffix(['.', '!']).unwrap_or(body));
+    let body = folded.strip_prefix("me ").unwrap_or(&folded);
+    let Some((
+        "prendas" | "enciendas" | "encendas" | "apagues" | "prenda" | "encienda" | "apague",
+        target,
+    )) = body.split_once(' ')
+    else {
+        return false;
+    };
+    let target = ["el ", "la ", "las ", "los "]
+        .iter()
+        .find_map(|article| target.strip_prefix(article))
+        .unwrap_or(target);
+    let (noun, scope) = target.split_once(' ').unwrap_or((target, ""));
+    super::canonical_room(target).is_some()
+        || (entity_at(noun) == Some(Domain::Light)
+            && super::rooms::resolve_room(scope, None, Domain::Light, noun).is_ok())
+}
+
 /// Determine why speech with device evidence cannot authorize an immediate action.
 pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
     let folded = words(core);
@@ -27,7 +53,7 @@ pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
     {
         return Some(GrammarBlock::InvalidBrightness);
     }
-    if !has_device && !has_action {
+    if !has_device && !has_action && !negative_light_switch(core) {
         return None;
     }
     if let Some(reason) = speech_context(core, &folded) {
@@ -88,8 +114,8 @@ fn polite_switch(body: &str) -> bool {
     })
 }
 
-/// A model can suggest an appliance where the grammar saw none, as
-/// in "no apagues el escritorio". Check the whole request first.
+/// A model can suggest an appliance where the grammar saw none.
+/// Check the whole request first.
 pub(crate) fn inferred_action_limit(text: &str, wakes: &[String]) -> InferredActionLimit {
     use InferredActionLimit::{Block, LocalLightOn, Standard};
     let core = crate::normalize::strip_head(text, wakes);

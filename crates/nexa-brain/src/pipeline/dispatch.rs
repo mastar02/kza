@@ -225,7 +225,7 @@ pub(super) struct PreparedVoice {
     admitted: bool,
     pub(super) replace: bool,
     private_turn: bool,
-    repeat: bool,
+    notice: Option<&'static str>,
     light: Option<Arc<LightTurn>>,
     review_after_confirmation: bool,
     origin: VoiceOrigin,
@@ -560,13 +560,26 @@ impl Brain {
                 || weak_named_fragment(&routed.route, &stt)
                 || (independent && addressed && super::reread::unclear_light(&routed, &stt)));
         let repeat = fragment && shadow_veto_ok && !ring_open;
-        if repeat {
+        // The negation was rejected by the gate. A fresh independently
+        // addressed capture may receive a literal notice only. Do not
+        // weaken direct_command or count this as an admitted route.
+        let no_change = utterance.kind() == UtteranceKind::Command
+            && admitted
+            && trusted
+            && addressed
+            && self.router.rejected_light_switch(&routed);
+        let notice = if repeat {
             routed.decision.reason = Some(crate::events::WEAK_NAMED_FRAGMENT.into());
-        }
+            Some(crate::events::REPEAT_PROMPT)
+        } else if no_change {
+            Some(crate::events::NO_CHANGE_PROMPT)
+        } else {
+            None
+        };
         let private_turn = multi_rate
             || private_query
             || light_followup
-            || repeat
+            || notice.is_some()
             || clarify
             || implicit_split_request;
         let restricted = recovered || private_turn || room_lighting.is_some();
@@ -707,6 +720,7 @@ impl Brain {
             || (!admitted && !wake && !follow_up)
             || (matches!(routed.route, Route::Rejected)
                 && !routed.earcon_eligible
+                && !no_change
                 && reason != "security_order")
         {
             return Ok(None);
@@ -747,7 +761,7 @@ impl Brain {
             admitted,
             replace: admitted_route && !restricted,
             private_turn,
-            repeat,
+            notice,
             light,
             review_after_confirmation,
             origin,
@@ -755,7 +769,7 @@ impl Brain {
             // reply but cannot supply new authority to a generative model.
             model_action_deadline_ms: (!multi_rate
                 && !private_unnamed
-                && !clarify
+                && !private_turn
                 && direct_command
                 && trusted)
                 .then(|| {
@@ -781,11 +795,8 @@ impl Brain {
                 .await
                 .map(|_| ());
         }
-        if prepared.repeat {
-            return self
-                .say(turn, conversation, crate::events::REPEAT_PROMPT)
-                .await
-                .map(|_| ());
+        if let Some(notice) = prepared.notice {
+            return self.say(turn, conversation, notice).await.map(|_| ());
         }
         let mut confirmed_light = false;
         let routed = prepared.routed;

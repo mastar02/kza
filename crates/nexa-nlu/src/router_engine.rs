@@ -215,6 +215,17 @@ impl RouterEngine {
         )
     }
 
+    /// Only an already rejected direct prohibition can receive the
+    /// no-change notice. It must never produce a HomeCommand.
+    pub fn rejected_light_switch(&self, turn: &RoutedTurn) -> bool {
+        matches!(turn.route, Route::Rejected)
+            && turn.acceptance.reason == GateReason::NonImmediate(grammar::GrammarBlock::Negation)
+            && grammar::negative_light_switch(&strip_normalized_head(
+                &turn.decision.normalized_text,
+                &self.wakes,
+            ))
+    }
+
     /// Narrow an already gated turn after two microphones overlap. Re-parse
     /// without a source-room default. This path must never invoke the LLM.
     pub fn restrict_recovered_home(&self, turn: &mut RoutedTurn) -> bool {

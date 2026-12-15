@@ -128,6 +128,7 @@ impl Brain {
             crate::events::REPEAT_PROMPT => Some(crate::events::REPEAT_PROMPT),
             crate::events::ROOM_VERB_PROMPT => Some(crate::events::ROOM_VERB_PROMPT),
             crate::events::SCENE_NAME_PROMPT => Some(crate::events::SCENE_NAME_PROMPT),
+            crate::events::NO_CHANGE_PROMPT => Some(crate::events::NO_CHANGE_PROMPT),
             _ => None,
         };
         let payload = |status: &str| match notice {

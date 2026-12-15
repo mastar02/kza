@@ -946,6 +946,44 @@ fn naming_a_room_alone_is_distinct_from_naming_its_light_or_a_setting() {
 }
 
 #[test]
+fn negative_switch_forms_never_enter_the_positive_action_lexicon() {
+    use nexa_nlu::grammar::GrammarBlock;
+    let router = RouterEngine::default();
+    for phrase in [
+        "Nexa, no apagues el escritorio",
+        "Nexa, no prendás la cocina.",
+        "Nexa, no me enciendas la luz del living.",
+        "Nexa, no me apagués las luces, por favor.",
+    ] {
+        let turn = router.route(phrase, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{phrase}");
+        assert_eq!(
+            turn.acceptance.reason,
+            GateReason::NonImmediate(GrammarBlock::Negation)
+        );
+        assert!(router.rejected_light_switch(&turn), "{phrase}");
+        assert!(router.inferred_home_command(phrase, "living").is_none());
+    }
+    for phrase in [
+        "Nexa, apagues el escritorio",
+        "Nexa, prendas la cocina",
+        "Nexa, no apagues el escritorio y prendé la luz",
+        "Nexa, ¿no apagues el escritorio?",
+        "Nexa, dijo que no prendas la luz.",
+        "Nexa, no quiero que se oscurezca el escritorio.",
+        "Nexa, no prendas la luz mañana.",
+        "Nexa, «no prendas la luz»",
+    ] {
+        let turn = router.route(phrase, clear_wake());
+        assert!(!router.rejected_light_switch(&turn), "{phrase}");
+        assert!(
+            !matches!(turn.route, Route::Domotics(_) | Route::Compound(_)),
+            "{phrase}: {turn:?}"
+        );
+    }
+}
+
+#[test]
 fn rioplatense_courtesy_preserves_the_complete_imperative_only() {
     let router = RouterEngine::default();
     for (plain, polite) in [

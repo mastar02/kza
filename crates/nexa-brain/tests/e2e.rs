@@ -1113,20 +1113,76 @@ async fn a_model_needs_a_recent_clear_command_even_for_an_exact_light_match() ->
 async fn a_model_cannot_turn_a_negative_room_request_into_a_light_command() -> Result {
     let (mut h, ha, llm) = suggested_living_actions(&[
         ("no apagues el escritorio", "turn_on", 0.99),
+        ("no prendas la luz", "turn_on", 0.99),
+        ("no quiero que se oscurezca el escritorio", "turn_on", 0.99),
         ("está oscuro", "turn_off", 0.99),
         ("hay poca luz", "turn_on", 0.99),
     ])
     .await?;
+    let mut events = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+            )),
+        })
+        .await?
+        .into_inner();
+    for (i, text) in [
+        "Nexa, no apagues el escritorio.",
+        "Nexa, no prendas la luz.",
+        "Nexa, no enciendas las luces del living, por favor.",
+        "Nexa, no me apagués la luz.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("negative-{i}");
+        h.capture_from("living", &id, text, Kind::Command, 0.78, "")
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{text} {turn}");
+        assert_eq!(turn["reason"], "non_immediate:negation", "{text} {turn}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        let response = receive(&mut h.spoken)
+            .await
+            .map_err(|err| format!("{id} {turn} {err}"))?;
+        h.playback().await?;
+        assert!(
+            llm.received_requests().await.unwrap().is_empty(),
+            "{text} {turn}"
+        );
+        assert_eq!(response, "No hice cambios en la casa.");
+    }
+    h.capture_from(
+        "living",
+        "no-negative-window",
+        "Prendé la luz",
+        Kind::FollowUp,
+        0.0,
+        "",
+    )
+    .await?;
+    wait_for_expired_followup(&mut h).await?;
+    // An indirect remark can still reach the conversational model. An
+    // unsafe suggestion must be vetoed there independently of local parsing.
     h.capture_from(
         "living",
         "veto",
-        "Nexa, no apagues el escritorio.",
+        "Nexa, no quiero que se oscurezca el escritorio.",
         Kind::Command,
         0.78,
         "",
     )
     .await?;
-    let response = receive(&mut h.spoken).await?;
+    let turn: Value =
+        serde_json::from_str(&event(&mut events, Event::Turn, "veto").await?.payload_json)?;
+    assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM", "{turn}");
+    let response = receive(&mut h.spoken)
+        .await
+        .map_err(|err| format!("veto {turn} {err}"))?;
     h.playback().await?;
     assert_eq!(llm.received_requests().await.unwrap().len(), 1);
     let posts = ha

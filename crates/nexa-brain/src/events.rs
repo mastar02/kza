@@ -18,6 +18,7 @@ pub(crate) const WEAK_NAMED_FRAGMENT: &str = HomeClarification::LightVerb.code()
 pub(crate) const MISSING_SCENE_NAME: &str = HomeClarification::SceneName.code();
 pub(crate) const ASK_ROOM_PROMPT: &str = "Repetí mi nombre y el pedido con la habitación.";
 pub(crate) const REPEAT_PROMPT: &str = "No entendí bien. Repetí mi nombre y el pedido.";
+pub(crate) const NO_CHANGE_PROMPT: &str = "No hice cambios en la casa.";
 pub(crate) const ROOM_VERB_PROMPT: &str =
     "No hice cambios. Repetí mi nombre, decí «encendé» y nombrá la habitación.";
 pub(crate) const SCENE_NAME_PROMPT: &str =

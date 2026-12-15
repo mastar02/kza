@@ -434,7 +434,7 @@ impl Brain {
                 let reply = if readonly {
                     "No pude verificar el estado. No hice cambios."
                 } else {
-                    "No hice cambios en la casa."
+                    crate::events::NO_CHANGE_PROMPT
                 };
                 self.events.update_turn(
                     conversation,
