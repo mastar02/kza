@@ -6,7 +6,8 @@ const GAP: usize = 8; // 640 ms, same quiet boundary as connected speech.
 const MIN_VOICE: usize = 3;
 const MIN_AUDIBLE: usize = 2;
 const LOOK_BEHIND: usize = GAP + MIN_VOICE;
-const MAX_PREFIX: usize = 24; // Maximum 1.92 s prefix, excluding the wake frame.
+const MAX_PREFIX: usize = crate::runtime::WAKE_LOOKBACK_FRAMES;
+const _: () = assert!(MAX_PREFIX + LOOK_BEHIND < u64::BITS as usize);
 const MASK: u64 = (1 << (MAX_PREFIX + LOOK_BEHIND)) - 1;
 
 #[derive(Debug, Default)]
