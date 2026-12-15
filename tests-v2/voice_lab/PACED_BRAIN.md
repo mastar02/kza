@@ -51,3 +51,57 @@ coincidencia exacta del reloj por trama, geometría e intervalos.
   de captura. El simulador conserva la serialización de los turnos, sin
   seguimiento ni reproducción solapada. No mide tiempos de uso doméstico.
   No incluye modelos en vivo, llamadas externas ni dispositivos reales.
+
+## Reproducir el contraste
+
+El prerregistro está en `34ad20df532390a470b140e18fbf83834a749cda`.
+Usar directorios externos a Git. `FLOW` contiene el `run.json` de análisis
+y sus `cases.jsonl`, `BANK` el banco de pares, `TUNE` y `GUARD` los bancos
+fuente. `CACHE` es el archivo de inferencias compartidas. Conservar junto
+a cada traza nativa `$CAPTURE` su informe `$CAPTURE.cache.json`.
+
+En el checkout limpio del origen fijado, con los modelos locales del banco,
+ejecutar una vez por traza. Elegir tres nombres nuevos para `READS` con
+extensión `.jsonl`. Registrar sus SHA-256 y los del correspondiente
+`*.meta.json` al terminar cada lectura.
+
+```sh
+umask 077
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH="$PWD/workers/nexa-ml/src" \
+  python tests-v2/voice_lab/recognize.py "$BANK" "$ASSETS" "$READS" \
+  --capture "$CAPTURE" --engine turbo --precision float16 --beam 5 \
+  --cpu-threads 2 --device cuda --frozen
+sha256sum "$READS" "${READS%.jsonl}.meta.json"
+```
+
+Luego, desde el checkout limpio de este ensayo, con Cargo preparado para
+ejecutar sin red, pasar a cada opción la traza, sus lecturas y las dos
+huellas conservadas. El destino `OUT` debe ser nuevo y su padre existir.
+
+```sh
+python tests-v2/voice_lab/paced_brain.py "$OUT" \
+  --flow "$FLOW" --bank "$BANK" --cache "$CACHE" --tune "$TUNE" --guard "$GUARD" \
+  --current "$CUR" "$CUR_READS" "$CUR_READ_SHA" "$CUR_META_SHA" \
+  --h90 "$H90" "$H90_READS" "$H90_READ_SHA" "$H90_META_SHA" \
+  --subordinate "$SUB" "$SUB_READS" "$SUB_READ_SHA" "$SUB_META_SHA"
+```
+
+## Interpretación de run.json
+
+- `source` identifica el código de este ensayo. `protocol.flow` conserva
+  la procedencia de la captura y los desvíos del reloj por política.
+  `protocol.methods` liga cada lectura a su propia traza. El análisis
+  comprueba el programa, sus opciones y los paquetes declarados. Los
+  archivos congelados no permiten comprobar los pesos cargados en memoria.
+- `lexical.overall.current.first.requests` muestra WER en `all` y
+  `whole_only`. Cambian la política, posición o ámbito mediante las
+  claves hermanas y `lexical.by_gap`. WER es nulo sin palabras de referencia.
+  `asr_measured=false` indica que esta fase reutiliza lecturas, sin
+  volver a ejecutar ni cronometrar ASR.
+- `profiles.silent.overall.arms.single.methods.h90` usa las mismas reglas
+  de sesión que los demás perfiles y separaciones. Consultar
+  `both_requests`, `clips` y `deliveries`, además de `versus_current`
+  por tratamiento y `comparisons` entre tratamientos. Las `alerts`
+  describen resultados adversos aunque `state` sea `complete`.
+  Las diferencias de conteos con la captura acelerada no son un
+  contraste pareado de decisiones sobre las mismas publicaciones.
