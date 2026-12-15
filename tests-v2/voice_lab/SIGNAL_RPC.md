@@ -13,7 +13,8 @@ durante la prueba. Las dos rutas de referencia deben conservar los archivos
 originales. La salida debe ser nueva y externa a Git y a los insumos.
 
 ```sh
-CUDA_VISIBLE_DEVICES=0 python tests-v2/voice_lab/signal_rpc.py \
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 CUDA_VISIBLE_DEVICES=0 \
+  python tests-v2/voice_lab/signal_rpc.py \
   "$L/tune" "$L/assets" "$L/rc29rpc-tune" \
   --native "$L/h90-native-tune/run.json" \
   01929f9cedbfa9c95574c4aeed6dd0ab7cd1fa4e1a3a3533911997ef3df9d84c \
@@ -41,8 +42,10 @@ contra el evaluador del worker.
    del canal alternativo con ganancia 0,5 en unidades S16, redondeo al par
    más cercano y división por 32768. No aporta evidencia sobre dos salidas
    físicas de un XVF ni dispone de transcripción archivada.
-3. Evaluar cada señal con sesiones independientes de `WakeReplay` en CPU,
-   sin límite de tiempo. Iniciar un worker aislado en un socket Unix
+3. Usar un conjunto de sesiones de `WakeReplay` en CPU para la referencia
+   directa sin límite de tiempo. Reutilizar los pesos entre señales y
+   reiniciar el historial de cuadros en cada evaluación. Las sesiones
+   del worker son independientes. Iniciarlo en un socket Unix
    privado temporal. Solo cargar el turno compartido Turbo FP16 en
    `cuda:0`. Precalentar con una única RPC `REVIEW` sobre el primer
    recorte neutral, Large INT8 en CPU, con plazo de 120 s. Ese resultado
@@ -54,6 +57,10 @@ contra el evaluador del worker.
    archivos al terminar.
 
 ## Leer los agregados
+
+Las referencias directas y archivadas también pasan controles de validez
+antes de comparar. `malformed_direct` y `malformed_archive` invalidan
+la coincidencia correspondiente sin quitar su entrada del denominador.
 
 Solo se escribe `run.json`. Salida 2 indica entrada o ejecución inválida.
 Salida 0 indica medición terminada. Para afirmar paridad exigí

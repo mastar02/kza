@@ -44,7 +44,8 @@ LARGE = {
     "sha256": "db12093975db062581a0d41acf8862175cf00b4835cd3aff13db4bc81345e6f0",
 }
 LARGE_BIN = "69f74147e3334731bc3a76048724833325d2ec74642fb52620eda87352e3d4f1"
-INDICES = range(0, 112, 4)
+BANK_ROWS = 112
+INDICES = range(0, BANK_ROWS, 4)
 PROFILES = (*sv.VIEWS, "half")
 EPS = 1e-4
 SCORES = ("compression_ratio", "avg_logprob", "no_speech_prob")
@@ -93,7 +94,7 @@ def inputs(args, source, options):
             protocol["source"]["runners"][key] == source["runners"][key]
             for key in (*nbest.RUNNERS, "tests-v2/voice_lab/signal_views.py")
         )
-        and run["rows"] == len(expected) == INDICES.stop
+        and run["rows"] == len(expected) == BANK_ROWS
         and not path.is_symlink()
         and exp.digest(path) == run["views_sha256"],
         "unpaired_signal",
@@ -153,14 +154,15 @@ def weights(options, model):
         folder = "review-models" if name == "probe-12.onnx" else "models/wakeword"
         path = root / folder / name
         require(
-            not path.is_symlink() and exp.digest(exp.outside(path)) == pin, "wake_pin"
+            path.absolute() == exp.outside(path) and exp.digest(path) == pin,
+            "wake_pin",
         )
         files[name] = path
     return files, groups
 
 
 def direct(selected, models):
-    """Independent, unconstrained CPU sessions, before starting the worker."""
+    """A separate, reusable set of CPU sessions, before starting the worker."""
     replay = wake_replay.WakeReplay(models)
     for name, pcm, archived in selected:
         start = time.perf_counter()
@@ -169,14 +171,20 @@ def direct(selected, models):
 
 
 def valid_peaks(peaks, size):
+    frame = wake_replay._FRAME
+    # The two head indices start at one after the excluded warm-up.
+    last = (size + frame - 1) // frame + wake_replay._TAIL
+    direct = isinstance(peaks, wake_replay.Peaks)
     return (
         peaks.recipe == wake_replay.RECIPE
         and all(
-            peaks.HasField(k) and 0 <= getattr(peaks, k) <= 1
+            (direct or peaks.HasField(k))
+            and type(getattr(peaks, k)) in (float, int)
+            and 0 <= getattr(peaks, k) <= 1
             for k in ("primary_peak", "probe_peak")
         )
         and all(
-            1 <= f <= (size + 1279) // 1280 + 10
+            type(f) is int and 1 <= f <= last
             for f in (peaks.primary_frame, peaks.probe_frame)
         )
     )
@@ -191,7 +199,18 @@ def compare(item, status, response, rpc_ms):
         direct_ms=elapsed,
         status=status,
         direct_missing=peaks is None,
+        malformed_direct=peaks is not None and not valid_peaks(peaks, len(pcm)),
         archived=archived is not None,
+        malformed_archive=archived is not None
+        and not (
+            all(
+                type(archived.get(k)) in (int, float) and math.isfinite(archived[k])
+                for k in SCORES
+            )
+            and 0 <= archived["no_speech_prob"] <= 1
+            and archived.get("model_id") == nbest.MODEL
+            and isinstance(archived.get("text"), str)
+        ),
     )
     if response is None:
         return row
@@ -201,7 +220,11 @@ def compare(item, status, response, rpc_ms):
         or not 0 <= response.no_speech_prob <= 1
         or not all(math.isfinite(getattr(response, k)) for k in SCORES)
     )
-    if archived is not None and not row["invalid_turbo"]:
+    if (
+        archived is not None
+        and not row["malformed_archive"]
+        and not row["invalid_turbo"]
+    ):
         row["text_mismatch"] = response.text != archived["text"]
         row["score_delta"] = max(
             abs(getattr(response, k) - archived[k]) for k in SCORES
@@ -212,7 +235,7 @@ def compare(item, status, response, rpc_ms):
         row["absent"] = True
     elif not valid_peaks(response.wake_replay, len(pcm)):
         row["malformed"] = True
-    elif peaks is not None:
+    elif peaks is not None and not row["malformed_direct"]:
         actual = response.wake_replay
         for head in ("primary", "probe"):
             frame, score = head + "_frame", head + "_peak"
@@ -240,6 +263,8 @@ def summarize(rows):
             "score_mismatch",
             "stt_match",
             "direct_missing",
+            "malformed_direct",
+            "malformed_archive",
             "absent",
             "malformed",
             "frame_mismatch",
@@ -389,7 +414,8 @@ def execute(args, run):
     src = sv.source()
     for module in (runtime, server, wake_replay, whisper_slot, pb, rpc):
         require(
-            Path(module.__file__).resolve().is_relative_to(WORKER), "unexpected_worker"
+            Path(module.__file__).resolve().is_relative_to(WORKER.resolve()),
+            "unexpected_worker",
         )
     opts = plain.decoder_options(exp.outside(args.assets), "plain")
     selected, info, views = inputs(args, src, opts)
