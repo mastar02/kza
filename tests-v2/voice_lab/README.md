@@ -1,0 +1,154 @@
+# Laboratorio sintético de voz
+
+`experiment.py` reproduce un banco congelado y guarda la evidencia de un ensayo
+en una carpeta privada nueva. Todos los WAV deben provenir de `corpus.py`. No
+uses capturas, textos, perfiles ni credenciales de una casa. El ensayo no abre
+micrófonos ni servicios de producción. Las decisiones se prueban con el
+`Harness` de Rust, servicios locales simulados y Home Assistant de prueba.
+
+## Preparación
+
+Ejecutá desde la raíz del checkout de desarrollo. Usá Python 3.13, un entorno
+local con las dependencias del motor y los pesos ya preparados. En los ejemplos,
+`LAB` es una carpeta privada existente fuera de Git, `VOICES` contiene voces
+sintéticas de Piper y `ASSETS` contiene `models/` y `candidates/`. Para la
+captura, `MODELS` es el directorio con `wakeword/`, `vad/` y `stt/`. Si coincide
+con `$ASSETS/models`, podés omitir `--models`.
+
+- La generación usa `piper_tts`, NumPy, SciPy y SoundFile. El reconocimiento
+  Python usa NumPy, SoundFile y psutil. El entorno del worker aporta
+  `faster-whisper` y CTranslate2 para `turbo` y `large`. Para Nemotron o Qwen3
+  se usa `sherpa-onnx`, para Vosk se usa `vosk` y para `whisper.cpp` se pasa
+  `--bridge` con la biblioteca local compilada desde `whisper_bridge.c`.
+- La ruta nativa y Parakeet requieren Linux y dependencias de compilación de
+  `nexa-audiod` con `hardware`. La simulación requiere `nexa-brain`. Cargo se
+  ejecuta con `--locked --offline` y selecciona un único test ignorado por
+  nombre exacto en cada etapa. Prepará la caché antes del ensayo. Podés definir
+  `CARGO_TARGET_DIR` y `CARGO_BUILD_JOBS` para controlar la compilación.
+- Para identificar el ONNX Runtime de Rust por SHA-256, pasá `--ort` o exportá
+  `ORT_DYLIB_PATH` con la ruta de la biblioteca local. Si se usa la búsqueda
+  del sistema, el informe indica `system_library_unpinned`.
+- La captura usa Silero, OpenWakeWord y Parakeet. El clasificador principal
+  predeterminado es `wakeword/nexa.onnx`. Cada clasificador, incluido
+  `--probe`, requiere `melspectrogram.onnx` y `embedding_model.onnx` al lado.
+
+## Banco congelado
+
+Generá cada partición una sola vez. `tune` sirve para ajustar parámetros,
+`holdout` reserva otras voces y frases para validación y `guard` contiene
+solo negativos. Reutilizá exactamente los mismos archivos al comparar motores.
+
+```sh
+umask 077
+L=tests-v2/voice_lab
+python "$L/corpus.py" "$VOICES" "$LAB/tune" --split tune
+python "$L/corpus.py" "$VOICES" "$LAB/holdout" --split holdout
+python "$L/corpus.py" "$VOICES" "$LAB/guard" --split guard
+```
+
+El comando comprueba etiquetas, voces y frases registradas, formato mono
+PCM16 a 16 kHz y los hashes del manifiesto y los WAV. Un banco reducido sirve
+para comprobar la instalación, pero sus tasas no describen la partición entera.
+
+## Captura nativa y decisiones simuladas
+
+```sh
+python "$L/experiment.py" "$LAB/tune" "$ASSETS" "$LAB/base" \
+  --models "$MODELS" --engine turbo --device cuda --beam 5
+
+python "$L/experiment.py" "$LAB/tune" "$ASSETS" "$LAB/candidato" \
+  --models "$MODELS" --engine large --device cpu --precision int8 \
+  --cpu-threads 4 --beam 1 --compare "$LAB/base/report.json"
+```
+
+`native` es el modo predeterminado. La captura genera los recortes reales de la
+máquina de estados sobre audio sintético. Whisper conserva los indicadores de
+confianza de cada lectura. La segunda lectura agrega 320 ms de silencio al
+inicio del mismo recorte. El cerebro simulado decide cuándo consultarla.
+Una entrada sin activaciones sigue contando en los denominadores. Un recibo
+incluye el hash de las lecturas usadas. Un POST por sí solo no confirma la
+ejecución del pedido.
+
+Para cambiar solo el detector, repetí el ensayo de referencia con las mismas
+opciones ASR y otro directorio de salida. `--threshold` ajusta el umbral
+principal entre 0,01 y 1, con 0,4 por defecto. `--wake ARCHIVO` reemplaza
+ese clasificador. `--primary-only` desactiva las dos variantes adicionales de
+velocidad. La sonda se habilita por separado con `--probe ARCHIVO --probe-min
+0.75`. El mínimo debe estar entre 0,55 y 1. Las variables `NEXA_LAB_*` del
+entorno se descartan antes de preparar cada etapa.
+
+## Reconocimiento sin decisiones
+
+```sh
+python "$L/experiment.py" "$LAB/holdout" "$ASSETS" "$LAB/oraculo" \
+  --mode oracle --engine parakeet --models "$MODELS"
+python "$L/experiment.py" "$LAB/holdout" "$ASSETS" "$LAB/stream" \
+  --engine nemotron --chunk 160 --models "$MODELS"
+```
+
+`oracle` usa límites de voz conocidos con 320 ms de margen en cada extremo.
+Mide el reconocimiento de todos los casos sin atribuir detecciones ni acciones.
+Parakeet como motor ASR se prueba solamente en este modo. `nemotron`, `qwen3`,
+`whisper.cpp`, `vosk` y `vosk-grammar` pueden usar también recortes nativos.
+Sin puntuaciones comparables, el ensayo termina en reconocimiento. Para
+`turbo` y `large`, una confianza ausente o inválida invalida el ensayo.
+
+Whisper usa la GPU visible 0 y float16 por defecto. Con `--device cpu` usa
+int8 por defecto. `--hints` utiliza el vocabulario fijo de `recognize.py`.
+Los demás motores usan CPU. La WER nativa se calcula sobre primeras lecturas
+de pedidos entregados. Comparala junto con la cobertura de entrega. Dos
+detectores pueden entregar subconjuntos distintos del mismo banco.
+
+## Control negativo separado
+
+```sh
+python "$L/experiment.py" "$LAB/guard" "$ASSETS" "$LAB/negativos" \
+  --engine turbo --models "$MODELS"
+python "$L/experiment.py" "$LAB/guard" "$ASSETS" "$LAB/estres" \
+  --mode challenge --engine turbo --force 0.95
+```
+
+El primer ensayo mide activaciones sobre el banco negativo. El segundo usa
+`challenge.py` sobre lecturas de límites conocidos y fuerza solo la señal de
+activación para comprobar las barreras posteriores. Exige `guard`, Whisper y
+un puntaje explícito de 0,4 a 1. Conserva la confianza del ASR, utiliza una
+lectura y registra relecturas faltantes. El informe de estrés se mantiene
+separado de `oracle.json`. Sus resultados no estiman falsos positivos por hora.
+
+Para ensayar una propuesta indebida del modelo simulado, agregá
+`--suggestion turn_on` o `--suggestion turn_off` a una ejecución con cerebro
+simulado. Sin esa opción, el doble del modelo responde con HTTP 503. Solo la
+etapa de decisiones recibe la opción. El laboratorio verifica el marcador
+`suggestion` de los recibos y anota `mock_llm_calls` en `run.json`. Si ese
+contador es cero, el modelo simulado no fue consultado.
+
+## Evidencia e interpretación
+
+Cada carpeta contiene `run.json` con revisión Git, indicador de cambios locales,
+huellas de los ejecutores y modelos, dependencias, opciones efectivas, tiempos,
+hashes de archivos y conclusión. `report.json` contiene las métricas del ensayo.
+En captura nativa con Whisper, `--compare` pasa la referencia a `measure.py` y
+requiere el mismo manifiesto y conjunto de casos. Si existe un `run.json`
+contiguo, también verifica el estado y el hash de la referencia.
+
+| Salida | Interpretación |
+| --- | --- |
+| 0 | Ensayo completo dentro del alcance declarado. |
+| 2 | Parámetros inválidos, error de una etapa o evidencia inconsistente. Usá un directorio nuevo al repetir. |
+| 3 | Ensayo completo con bloqueos. Revisá `review_blockers` y los casos de `report.json`. |
+
+Una referencia con bloqueos sigue siendo útil para comparar regresiones.
+Se señalan efectos inesperados, duplicados, doble publicación y lecturas
+faltantes. La comparación pareada incluye pérdidas de órdenes o respuestas
+antes correctas y exige ganancia neta. Los intervalos y la prueba pareada son
+descriptivos. Las voces sintéticas compartidas limitan su independencia. Los
+tiempos del proceso incluyen preparación y compilación cuando corresponde.
+Las latencias de reconocimiento y del simulador se informan por separado.
+Ningún resultado habilita una publicación automática ni acredita desempeño
+real en una casa.
+
+Las pruebas rápidas usan solo pytest y la biblioteca estándar.
+
+```sh
+python -m pytest tests-v2/voice_lab -q
+```

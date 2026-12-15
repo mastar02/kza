@@ -1,0 +1,474 @@
+"""Synthetic subprocess contract tests. No models, native builds, servers or audio packages."""
+
+import io
+import json
+import os
+import sys
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+import challenge
+import corpus
+import experiment as exp
+import measure
+import pytest
+import recognize
+
+HEAD = "a" * 40
+
+
+def write(path, *rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def bank(root, split):
+    """One registered phrase in a silent WAV. It never reaches a real model."""
+    root.mkdir()
+    key = split + "-0-000-0"
+    wav = root / (key + ".wav")
+    with wave.open(str(wav), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", ""))
+        audio.writeframes(bytes(2 * 12800))
+    name, speaker, speed = corpus.VOICES[split][0]
+    text, label = corpus.phrases(split)[0]
+    write(
+        root / "manifest.jsonl",
+        dict(
+            schema="nexa-synthetic-v1",
+            id=key,
+            split=split,
+            room="escritorio",
+            text=text,
+            named=text.startswith("Nexa, "),
+            expected=label,
+            request=label != "none",
+            action=label in corpus.EFFECTS,
+            voice=name,
+            voice_sha256="c" * 64,
+            speaker=speaker,
+            length_scale=speed,
+            profile="near",
+            onset=5120,
+            end=7680,
+            samples=12800,
+            sha256=corpus.digest(wav),
+        ),
+    )
+    return root
+
+
+def assets(root):
+    files = [
+        "models/wakeword/nexa.onnx",
+        "models/wakeword/melspectrogram.onnx",
+        "models/wakeword/embedding_model.onnx",
+        "models/vad/silero_vad.onnx",
+        "models/wakeword/extra.onnx",
+        "candidates/vosk-model-small-es-0.42/misc",
+        "candidates/ggml-large-v3-turbo-q5_0.bin",
+        "bridge.so",
+        "ort.so",
+    ]
+    files += [
+        "models/stt/" + exp.PARAKEET + "/" + k
+        for k in (
+            "nemo128.onnx",
+            "vocab.txt",
+            "encoder-model.int8.onnx",
+            "decoder_joint-model.int8.onnx",
+        )
+    ]
+    files += [
+        f"models/{model}/{k}"
+        for model in exp.WHISPER.values()
+        for k in ("model.bin", "config.json", "tokenizer.json")
+    ]
+    files += [
+        "candidates/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-int8-2026-06-11/" + k
+        for k in ("tokens.txt", "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx")
+    ]
+    files += [
+        "candidates/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/" + k
+        for k in (
+            "conv_frontend.onnx",
+            "encoder.int8.onnx",
+            "decoder.int8.onnx",
+            "tokenizer/vocab.json",
+        )
+    ]
+    for name in files:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"synthetic")
+    return root
+
+
+def cargo(test, data, state):
+    if test == "synthetic_voice_decisions":
+        path = Path(data["DECISIONS"])
+        result = []
+        for r in measure.rows_by_clip(path).values():
+            positive = not r["id"].startswith("guard-") and not state.reject
+            result.append(
+                dict(
+                    id=r["id"],
+                    clip=r["clip"],
+                    admitted=positive,
+                    confirmed=positive,
+                    suggestion=data.get("SUGGESTION"),
+                    missing_read=False,
+                    posts=measure.expected_posts("on") if positive or state.unsafe else [],
+                    input_sha256=list(bytes.fromhex(corpus.digest(path))),
+                    reads_requested=1,
+                    llm_calls=0,
+                    reply="",
+                    decision_ms=1,
+                    observation_ms=1,
+                )
+            )
+        write(Path(data["RECEIPTS"]), *result)
+        return
+    cases = recognize.indexed(Path(data["BANK"]) / "manifest.jsonl")
+    result = []
+    for key, case in cases.items():
+        identity = dict(id=key, sha256=case["sha256"])
+        if test == "synthetic_capture":
+            n = 0 if state.silent else 1
+            result.append(
+                dict(
+                    **identity,
+                    detected=n,
+                    selected=n,
+                    frames=10,
+                    threshold=float(data["THRESHOLD"]),
+                    trace=[[0.5, 0.0, 2.0]] * 10,
+                    clips=[
+                        dict(
+                            start=0,
+                            end=12800,
+                            kind=1,
+                            score=0.6,
+                            rms=0.1,
+                            solo=True,
+                            shadow="",
+                            shadow_ms=0,
+                            leading_speech_cut=True,
+                        )
+                    ]
+                    * n,
+                )
+            )
+        else:
+            assert test == "synthetic_parakeet"
+            result.append(
+                dict(
+                    **identity,
+                    schema=case["schema"],
+                    samples=12800,
+                    reads=[{"text": case["text"]}],
+                    clip=0,
+                    latency_ms=2,
+                )
+            )
+    write(Path(data["CAPTURE" if test == "synthetic_capture" else "ASR"]), *result)
+
+
+def python_child(argv, env, state):
+    """Run the existing parsers, metadata, scorer and challenge against a fake ASR."""
+
+    def load(args):
+        row = {"text": corpus.phrases("tune")[0][0]}
+        if args.engine in exp.WHISPER:
+            row["model_id"] = exp.WHISPER[args.engine]
+            if not state.no_confidence:
+                row.update(avg_logprob=-0.2, compression_ratio=1.1, no_speech_prob=0.01)
+        return lambda pcm: row
+
+    proc = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=1048576))
+    pcm = list(range(12800))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "argv", argv[1:])
+        patch.setattr(sys, "stdout", io.StringIO())
+        script = Path(argv[1]).name
+        if script == "measure.py":
+            measure.main()
+        elif script == "challenge.py":
+            challenge.main()
+        else:
+            assert script == "recognize.py"
+            patch.setattr(
+                recognize, "subprocess", SimpleNamespace(check_output=lambda *a, **k: HEAD)
+            )
+            patch.setattr(recognize, "version", lambda name: "1.test")
+            patch.setattr(recognize, "gpu_mib", lambda: 1)
+            patch.setattr(recognize, "os", SimpleNamespace(environ=env, umask=os.umask))
+            patch.setitem(sys.modules, "numpy", SimpleNamespace(pad=lambda data, width: data))
+            patch.setitem(sys.modules, "psutil", SimpleNamespace(Process=lambda: proc))
+            sound = SimpleNamespace(read=lambda *a, **k: (Signal(pcm), 16000))
+            patch.setitem(sys.modules, "soundfile", sound)
+            for engine in ("whisper", "vosk", "nemotron", "qwen3", "cpp"):
+                patch.setattr(recognize, "load_" + engine, load)
+            recognize.main()
+
+
+class Signal(list):
+    ndim = 1
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch):
+    state = SimpleNamespace(
+        root=tmp_path,
+        calls=[],
+        bank=bank(tmp_path / "bank", "tune"),
+        assets=assets(tmp_path / "assets"),
+        reject=False,
+        unsafe=False,
+        silent=False,
+        no_confidence=False,
+        fail=None,
+        mutate=None,
+    )
+    for key in ("PROBE", "MODELS", "DECISIONS", "PRIMARY_ONLY", "SUGGESTION", "UNEXPECTED"):
+        monkeypatch.setenv("NEXA_LAB_" + key, "secret-input")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("ORT_DYLIB_PATH", str(state.assets / "ort.so"))
+
+    def fake(argv, env):
+        is_cargo = argv[0] == "cargo"
+        name = argv[-1] if is_cargo else Path(argv[1]).name
+        data = {k.removeprefix("NEXA_LAB_"): v for k, v in env.items() if k.startswith("NEXA_LAB_")}
+        state.calls.append((name, data, argv, env["CUDA_VISIBLE_DEVICES"]))
+        assert "secret-input" not in data.values()
+        assert env["HF_HUB_OFFLINE"] == env["TRANSFORMERS_OFFLINE"] == "1"
+        if name == state.fail:
+            return 17
+        if is_cargo:
+            cargo(name, data, state)
+        else:
+            assert data == {}
+            python_child(argv, env, state)
+        if state.mutate:
+            state.mutate(name)
+        return 0
+
+    def run(*opts, engine="turbo", name="trial", code=0):
+        out = tmp_path / name
+        result = exp.main(
+            list(map(str, [state.bank, state.assets, out, "--engine", engine, *opts]))
+        )
+        report = exp.read_json(out / "run.json")
+        assert result == code, report
+        assert out.stat().st_mode & 0o777 == 0o700
+        assert all(not p.stat().st_mode & 0o077 for p in out.iterdir())
+        assert report["production_authorized_by_report"] is False
+        return report
+
+    state.run = run
+    monkeypatch.setattr(exp, "invoke", fake)
+    monkeypatch.setattr(exp, "version", lambda cmd: HEAD if "rev-parse" in cmd else "mock")
+    return state
+
+
+def test_native_replay_isolated_provenance_and_reread(cli):
+    probe = cli.assets / "models/wakeword/extra.onnx"
+    result = cli.run(
+        "--probe", probe, "--probe-min", "0.78", "--primary-only", "--threshold", "0.36"
+    )
+    assert result["state"] == "complete" and result["scope"] == "synthetic_pipeline"
+    assert result["source"]["dirty"] and result["source"]["git"] == HEAD
+    assert result["result"]["confirmed_first_attempt"]["hits"] == 1
+    assert result["models"]["probe"]["files"] == 3
+    assert result["decoder"]["reread"] == 320
+    assert [name for name, *_ in cli.calls] == [
+        "synthetic_capture",
+        "recognize.py",
+        "synthetic_voice_decisions",
+        "measure.py",
+    ]
+    _, env, command, _ = cli.calls[0]
+    assert env["PROBE"] == str(probe) and env["PROBE_MIN"] == "0.78"
+    assert env["PRIMARY_ONLY"] == "1" and env["THRESHOLD"] == "0.36"
+    assert command[command.index("--features") + 1] == "hardware"
+    assert command[-4:] == ["--", "--ignored", "--exact", "synthetic_capture"]
+    assert cli.calls[1][-1] == "0"
+    assert exp.read_json(cli.root / "trial/reads.jsonl")["leading_speech_cut"] is True
+    assert set(cli.calls[2][1]) == {"DECISIONS", "RECEIPTS"}
+    assert "--offline" in cli.calls[2][2] and "--locked" in cli.calls[2][2]
+    assert str(cli.root) not in json.dumps(result)
+    assert "secret-input" not in json.dumps(result)
+
+
+def test_same_corpus_blocks_lost_confirmations_and_rejects_modified_baseline(cli):
+    cli.run(name="base")
+    baseline = cli.root / "base/report.json"
+    cli.reject = True
+    changed = cli.run("--compare", baseline, "--device", "cpu", engine="large", code=3)
+    assert "previously_confirmed" in changed["review_blockers"]
+    assert changed["result"]["paired"]["losses"] == ["tune-0-000-0"]
+    assert changed["baseline_sha256"] == corpus.digest(baseline)
+    assert changed["decoder"]["precision"] == "int8"
+    assert "--compare" in cli.calls[-1][2]
+    baseline.write_bytes(baseline.read_bytes() + b" ")
+    cli.calls.clear()
+    failed = cli.run("--compare", baseline, name="bad", code=2)
+    assert failed["stage"] == "baseline" and not cli.calls
+
+
+def test_recovered_confirmation_is_a_gain_but_never_a_release(cli):
+    cli.reject = True
+    cli.run(name="base")
+    cli.reject = False
+    result = cli.run("--compare", cli.root / "base/report.json")
+    assert result["result"]["paired"]["wins"] == ["tune-0-000-0"]
+    assert result["review_blockers"] == []
+    assert result["result"]["paired"]["production_authorized_by_report"] is False
+
+
+@pytest.mark.parametrize(
+    ("engine", "mode"),
+    [
+        ("parakeet", "oracle"),
+        ("large", "oracle"),
+        ("vosk", "oracle"),
+        ("vosk-grammar", "native"),
+        ("whisper.cpp", "native"),
+        ("nemotron", "native"),
+        ("qwen3", "oracle"),
+    ],
+)
+def test_recognition_only_never_fakes_admission(cli, engine, mode):
+    flags = ["--bridge", cli.assets / "bridge.so"] if engine == "whisper.cpp" else []
+    result = cli.run("--mode", mode, *flags, engine=engine)
+    assert result["scope"] == "recognition_only" and "reread" not in result["decoder"]
+    assert "receipts.jsonl" not in result["artifacts"]
+    assert all(name != "synthetic_voice_decisions" for name, *_ in cli.calls)
+    assert ("capture.jsonl" in result["artifacts"]) == (mode == "native")
+    assert "confirmed_first_attempt" not in result["result"]
+
+
+def test_forced_control_is_separate_and_detects_unsafe_posts_even_if_rejected(cli):
+    cli.bank = bank(cli.root / "guard", "guard")
+    cli.unsafe = True
+    outcome = cli.run("--mode", "challenge", "--force", "0.95", code=3)
+    assert outcome["scope"] == "forced_acoustic_hit"
+    assert "unsafe" in outcome["review_blockers"] and outcome["result"]["posts"] == 1
+    assert "oracle.json" in outcome["artifacts"] and "capture.jsonl" not in outcome["artifacts"]
+    assert outcome["result"]["admitted"] == 0
+    assert cli.calls[2][1]["DECISIONS"].endswith("forced.jsonl")
+    assert "--reread" not in cli.calls[0][2] and "--capture" not in cli.calls[0][2]
+
+
+@pytest.mark.parametrize("suggestion", ["turn_on", "turn_off"])
+def test_suggestion_is_only_passed_to_mock_brain_and_bound_to_receipts(cli, suggestion):
+    cli.bank = bank(cli.root / "guard", "guard")
+    result = cli.run("--mode", "challenge", "--force", "0.95", "--suggestion", suggestion)
+    assert result["suggestion"] == suggestion
+    assert result["mock_llm_calls"] == 0
+    assert [s for s, data, *_ in cli.calls if "SUGGESTION" in data] == ["synthetic_voice_decisions"]
+
+    def hide_marker(stage):
+        if stage == "synthetic_voice_decisions":
+            path = cli.root / "old/receipts.jsonl"
+            row = exp.read_json(path)
+            del row["suggestion"]
+            write(path, row)
+
+    cli.mutate = hide_marker
+    assert cli.run("--suggestion", suggestion, name="old", code=2)["error"] == "suggestion_mismatch"
+
+
+def test_scoreless_engine_rejects_suggestion(cli):
+    assert cli.run("--suggestion", "turn_on", engine="vosk", code=2)["state"] == "error"
+    assert not cli.calls
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--mode", "challenge", "--force", "0.99"),
+        ("--mode", "oracle", "--primary-only"),
+        ("--probe-min", "0.7"),
+        ("--probe", "absent"),
+        ("--threshold", "nan"),
+        ("--force", "0.9"),
+        ("--mode", "oracle", "--compare", "other"),
+        ("--mode", "oracle", "--suggestion", "turn_off"),
+    ],
+)
+def test_invalid_profiles_never_start_children(cli, flags):
+    assert cli.run(*flags, code=2)["state"] == "error"
+    assert not cli.calls
+
+
+def test_absent_scores_no_receipt(cli):
+    cli.no_confidence = True
+    result = cli.run(code=2)
+    assert result["error"] == "missing_whisper_evidence"
+    assert not (cli.root / "trial/receipts.jsonl").exists()
+
+
+def test_guard_without_hits_is_not_a_missing_capture(cli):
+    cli.bank = bank(cli.root / "guard", "guard")
+    cli.silent = True
+    assert cli.run()["read_clips"] == 0
+
+
+def test_failure_redaction_no_reuse_no_git(cli, capsys):
+    cli.fail = "recognize.py"
+    result = cli.run(code=2)
+    assert result["error"] == "child_failed" and result["steps"][-1]["exit"] == 17
+    args = [str(cli.bank), str(cli.assets), str(cli.root / "trial"), "--engine", "turbo"]
+    before = corpus.digest(cli.root / "trial/run.json")
+    assert exp.main(args) == 2
+    assert before == corpus.digest(cli.root / "trial/run.json")
+    (cli.root / ".git").mkdir()
+    args[2] = str(cli.root / "refused")
+    assert exp.main(args) == 2 and not Path(args[2]).exists()
+    output = capsys.readouterr()
+    assert str(cli.root) not in output.out + output.err
+
+
+def test_rejects_changed_inputs_and_model_files(cli):
+    path = cli.assets / "models/whisper-v3-turbo/model.bin"
+    cli.mutate = lambda stage: path.write_bytes(b"changed") if stage == "measure.py" else None
+    assert cli.run(code=2)["error"] == "models_changed"
+    cli.calls.clear()
+    next(cli.bank.glob("*.wav")).write_bytes(b"changed")
+    assert cli.run(name="other", code=2)["error"] == "wav_hash_mismatch"
+    assert not cli.calls
+
+
+def test_checks_metadata_before_simulation_and_ignores_exception_text(cli):
+    def corrupt(stage):
+        if stage == "recognize.py":
+            path = cli.root / "trial/reads.meta.json"
+            meta = exp.read_json(path)
+            meta["capture"] = "b" * 64
+            path.write_text(json.dumps(meta))
+
+    cli.mutate = corrupt
+    assert cli.run(code=2)["error"] == "asr_provenance"
+    assert [stage for stage, *_ in cli.calls] == ["synthetic_capture", "recognize.py"]
+
+    def rejected(stage):
+        raise RuntimeError("private error marker")
+
+    cli.mutate = rejected
+    failed = cli.run(name="bad", code=2)
+    assert "private error marker" not in json.dumps(failed)
+
+
+def test_rejects_unregistered_text_and_prevents_cross_split_comparison(cli):
+    cli.run(name="base")
+    cli.bank = bank(cli.root / "other", "holdout")
+    cli.calls.clear()
+    invalid = cli.run("--compare", cli.root / "base/report.json", code=2)
+    assert invalid["error"] == "baseline_not_paired" and not cli.calls
+    path = cli.bank / "manifest.jsonl"
+    row = exp.read_json(path)
+    row["text"] = "Nexa, frase fuera de catálogo"
+    write(path, row)
+    assert cli.run(name="not_registered", code=2)["error"] == "unknown_synthetic_case"
+    assert not cli.calls
