@@ -71,8 +71,42 @@ pub enum PlaybackStop {
     TransportCancelled,
 }
 
+type TailAnswer = std::result::Result<CommandTailResult, Status>;
+
+/// Normal fixtures simulate a live microphone after a quiet endpoint.
+/// A scripted decision may delay or veto a specific utterance instead.
+#[derive(Debug, Default, Clone)]
+pub struct TailScript {
+    pub requests: Arc<Mutex<Vec<WaitForCommandTailRequest>>>,
+    replies: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Receiver<TailAnswer>>>>,
+}
+
+impl TailScript {
+    pub async fn hold(&self, id: &str) -> tokio::sync::oneshot::Sender<TailAnswer> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(
+            self.replies
+                .lock()
+                .await
+                .insert(id.to_owned(), rx)
+                .is_none()
+        );
+        tx
+    }
+
+    pub async fn answer(&self, id: &str, state: CommandTailState) {
+        self.hold(id)
+            .await
+            .send(Ok(CommandTailResult {
+                state: state.into(),
+            }))
+            .unwrap();
+    }
+}
+
 #[derive(Debug)]
 pub struct Audio {
+    tail: TailScript,
     next_stop: Arc<Mutex<Option<PlaybackStop>>>,
     zones: HashSet<String>,
     capture: Arc<Mutex<mpsc::Receiver<std::result::Result<AudioUtterance, Status>>>>,
@@ -84,6 +118,24 @@ pub struct Audio {
 #[tonic::async_trait]
 impl AudioService for Audio {
     type SubscribeUtterancesStream = Stream<AudioUtterance>;
+
+    async fn wait_for_command_tail(
+        &self,
+        request: Request<WaitForCommandTailRequest>,
+    ) -> Reply<CommandTailResult> {
+        let data = request.into_inner();
+        let reply = self.tail.replies.lock().await.remove(&data.utterance_id);
+        self.tail.requests.lock().await.push(data);
+        let verdict = match reply {
+            Some(rx) => rx
+                .await
+                .map_err(|_| Status::unavailable("missing test verdict"))??,
+            None => CommandTailResult {
+                state: CommandTailState::Quiet.into(),
+            },
+        };
+        Ok(Response::new(verdict))
+    }
 
     async fn subscribe_utterances(
         &self,
@@ -561,6 +613,7 @@ pub fn bundle(dir: &Path) -> Result<LoadedBundle> {
 }
 
 pub struct Harness {
+    pub tail: TailScript,
     pub next_stop: Arc<Mutex<Option<PlaybackStop>>>,
     pub dir: TempDir,
     pub config: LoadedBundle,
@@ -633,7 +686,9 @@ impl Harness {
         let (observe, observations) = mpsc::unbounded_channel();
         let hang_next_subscription = Arc::new(AtomicBool::new(false));
         let next_stop = Arc::default();
+        let tail = TailScript::default();
         let audio = Audio {
+            tail: tail.clone(),
             next_stop: Arc::clone(&next_stop),
             zones: config
                 .rooms
@@ -746,6 +801,7 @@ impl Harness {
             dir,
             clock,
             spoken,
+            tail,
             next_stop,
             played,
             cancelled,

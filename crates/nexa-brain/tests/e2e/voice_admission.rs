@@ -3,6 +3,8 @@
 use super::*;
 #[path = "voice_admission/ambiguous_source.rs"]
 mod ambiguous_source;
+#[path = "voice_admission/command_tail.rs"]
+mod command_tail;
 
 const LIVING: &str = "light.grupo_living";
 const HALL: &str = "light.pasillo";
