@@ -340,6 +340,58 @@ fn outputs_parameters_and_exact_room_or_microphone_evidence() {
 }
 
 #[test]
+fn a_spoken_example_is_not_a_request_even_without_quote_marks() {
+    use nexa_nlu::grammar::{GrammarBlock, InferredActionLimit};
+    let router = RouterEngine::default();
+    for phrase in [
+        "Nexa prende la luz. Es un ejemplo que estoy leyendo.",
+        "Nexa, apagá el escritorio, eso era sólo un ejemplo.",
+        "Encendé el aire, fue una cita del manual.",
+        "Estoy citando, Nexa encendé las luces del hall.",
+        "Prendé la luz sería un ejemplo.",
+        "Nexa, cerrá la persiana, es solamente una frase de ejemplo.",
+        "Apagá el aire, entre comillas.",
+        "Nexa activá la escena, fin de la cita.",
+    ] {
+        let turn = router.route(phrase, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{phrase}");
+        assert_eq!(
+            turn.acceptance.reason,
+            GateReason::NonImmediate(GrammarBlock::ReportedSpeech),
+            "{phrase}"
+        );
+        assert_eq!(
+            router.inferred_action_limit(phrase),
+            InferredActionLimit::Block,
+            "{phrase}"
+        );
+        assert!(router.inferred_home_command(phrase, "escritorio").is_none());
+    }
+    for phrase in [
+        "Nexa, apagá la luz.",
+        "Encendé el escritorio.",
+        "Nexa, poné la luz amarilla.",
+    ] {
+        assert!(
+            matches!(router.route(phrase, clear_wake()).route, Route::Domotics(_)),
+            "{phrase}"
+        );
+    }
+    for phrase in [
+        "Nexa, dame un ejemplo de una estrella",
+        "Nexa, ¿a qué hora es la cita?",
+        "Tengo una cita, prendé la luz",
+        "Por ejemplo, la luz amarilla",
+    ] {
+        assert_ne!(
+            router.route(phrase, clear_wake()).acceptance.reason,
+            GateReason::NonImmediate(GrammarBlock::ReportedSpeech),
+            "{phrase}"
+        );
+    }
+}
+
+#[test]
 fn ambiguous_or_non_immediate_device_requests_have_no_effect() {
     let router = RouterEngine::default();
     let cases = [

@@ -106,6 +106,11 @@ fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
             return Some(reason);
         }
     }
+    // ASR often removes the quotation marks but keeps the spoken marker,
+    // sometimes as a separate sentence following a complete command.
+    if SPOKEN_QUOTATION.is_match(folded) {
+        return Some(GrammarBlock::ReportedSpeech);
+    }
     if PAST_ACTION.is_match(core)
         || PERFECT_ACTION.is_match(folded)
         || PAST_CONTEXT.is_match(folded)
@@ -278,6 +283,10 @@ regex_patterns! {
     NEGATION => r"\b(?:no|nunca|jamas|tampoco) \w+";
     CONDITIONAL => r"\b(?:ojala|si|cuando|aunque|en caso de que) \w+";
     REPORTED_SPEECH => r"\b(?:dije|dijo|dijiste|dijeron|coment[oé]|comentaste|comentaron|pregunt[oé]|preguntaste|preguntaron|avis[oé]|explic[oé])\b";
+    SPOKEN_QUOTATION => concat!(
+        r"\b(?:es|era|fue|seria) (?:(?:solo|solamente|apenas) )?(?:un ejemplo|una cita|una frase de ejemplo)\b",
+        r"|\b(?:estoy citando|entre comillas|fin de (?:la )?cita|(?:abro|cierro) comillas)\b"
+    );
     PAST_ACTION => r"\b(?:\w+(?:aste|iste|aron|ieron|asteis|isteis)|apagué|prendí|encendí|bajé|cerré|cambié|pausé|frené|puse|puso|pusimos|apag[oó]|prendi[oó]|encendi[oó]|subi[oó]|bajó|cerró|abri[oó]|(?:ajust|configur|dej|activ|desactiv|par|cambi|levant)[éó]|reprodujo|apagaba[ns]?|prend[ií]a[ns]?|encend[ií]a[ns]?|sub[ií]a[ns]?|bajaba[ns]?|cerraba[ns]?|abr[ií]a[ns]?|pon[ií]a[ns]?)\b";
     PERFECT_ACTION => r"\b(?:he|has|ha|hemos|han|habia[ns]?|habiamos|hubo|habras?) (?:\w+ ){0,2}(?:apagado|prendido|encendido|subido|bajado|cerrado|abierto|puesto|activado|desactivado|cambiado)\b";
     PAST_CONTEXT => r"\b(?:ayer|anteayer|anoche|recien|antes|(?:ya|yo) (?:subi|abri))\b";
