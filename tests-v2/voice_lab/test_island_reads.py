@@ -3,6 +3,20 @@
 import island_reads_score as score
 import measure
 import pytest
+from experiment import Invalid
+
+
+def test_unknown_categories_cannot_silently_remove_positions_from_the_denominator():
+    for field, choices in (("status", score.SHAPES), ("direction", score.DIRECTIONS)):
+        with pytest.raises(Invalid, match="unknown_read_category"):
+            score.histogram(
+                [{field: choices[0]}, {field: "unexpected"}], field, choices
+            )
+
+
+def test_missing_gap_group_rejects_an_incomplete_bank_explicitly():
+    with pytest.raises(Invalid, match="missing_pair_group"):
+        score.summary([])
 
 
 def request(hyp, status="whole", ref="Nexa, prendé la luz", expected="on"):
