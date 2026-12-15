@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -67,7 +68,7 @@ def args_for(argv):
     p.add_argument("output", type=Path)
     p.add_argument("--engine", required=True, choices=[*recognize.ENGINES, "parakeet"])
     p.add_argument(
-        "--mode", default="native", choices=["native", "oracle", "challenge"]
+        "--mode", default="native", choices=["native", "oracle", "challenge", "frozen"]
     )
     p.add_argument("--compare", type=Path)
     p.add_argument(
@@ -102,7 +103,9 @@ def args_for(argv):
 def settings(a):
     """Return only effective decoder options, also checked against its own metadata."""
     native = a.mode == "native"
+    frozen = a.mode == "frozen"
     whisper = a.engine in WHISPER
+    brain = whisper and a.mode in ("native", "challenge")
     if not native:
         require(
             not a.primary_only
@@ -118,26 +121,32 @@ def settings(a):
         )
     else:
         require(a.force is None, "forced_scores_only_for_challenge")
-    require(not a.compare or (native and whisper), "comparison_requires_native_whisper")
-    require(not a.capture_change or a.compare, "capture_change_requires_comparison")
+    require(not frozen or a.compare, "frozen_requires_reference")
     require(
-        not a.suggestion or (whisper and a.mode != "oracle"),
-        "suggestion_requires_brain",
+        not a.compare or frozen or (native and whisper),
+        "comparison_requires_native_whisper",
     )
     require(
-        not a.concurrency or (whisper and a.mode != "oracle"),
-        "concurrency_requires_brain",
+        not a.capture_change or (native and a.compare),
+        "capture_change_requires_comparison",
     )
+    require(not a.suggestion or brain, "suggestion_requires_brain")
+    require(not a.concurrency or brain, "concurrency_requires_brain")
     require((a.probe is None) == (a.probe_min is None), "incomplete_probe")
     require(a.probe_min is None or 0.55 <= a.probe_min <= 1, "invalid_probe_min")
     require(a.threshold is None or 0.01 <= a.threshold <= 1, "invalid_threshold")
     require((a.engine == "whisper.cpp") == bool(a.bridge), "invalid_bridge")
     require(a.engine == "nemotron" or not a.chunk, "invalid_chunk")
-    require(a.engine != "parakeet" or a.mode == "oracle", "parakeet_requires_oracle")
+    require(
+        a.engine != "parakeet" or a.mode in ("oracle", "frozen"),
+        "parakeet_requires_oracle_or_frozen",
+    )
     require(
         native or a.engine == "parakeet" or not (a.models or a.ort), "unused_models"
     )
     opts = {"engine": a.engine, "pad": 0}
+    if frozen:
+        opts["frozen"] = True
     if whisper:
         device = a.device or "cuda"
         precision = a.precision or ("int8" if device == "cpu" else "float16")
@@ -487,19 +496,137 @@ def baseline(path, cases, fingerprint, run):
     return report
 
 
+def frozen_reference(path, cases, bank):
+    """Only complete native v2 evidence can establish the original ASR inputs."""
+    index = path.with_name("run.json")
+    require(
+        path.name == "report.json" and index.is_file() and not index.is_symlink(),
+        "invalid_frozen_reference",
+    )
+    prior = read_json(index)
+    engine = prior["engine"]
+    brain = engine in WHISPER
+    require(
+        prior["schema"] == "nexa-experiment-v2"
+        and prior["state"] in ("complete", "blocked")
+        and prior["mode"] == "native"
+        and prior["scope"] == ("synthetic_pipeline" if brain else "recognition_only")
+        and prior["production_authorized_by_report"] is False
+        and prior["bank"] == bank
+        and prior["source"]["dirty"] is False
+        and re.fullmatch("[a-f0-9]{40}", prior["source"]["git"])
+        and engine in recognize.ENGINES
+        and "forced_score" not in prior,
+        "invalid_frozen_reference",
+    )
+    names = ["report.json", "reads.jsonl", "reads.meta.json", "capture.jsonl"]
+    if brain:
+        names.append("receipts.jsonl")
+    for name in names:
+        item = path.with_name(name)
+        require(
+            item.is_file()
+            and not item.is_symlink()
+            and prior["artifacts"][name] == digest(item),
+            "frozen_artifact_changed",
+        )
+    manifest = bank["manifest_sha256"]
+    capture = path.with_name("capture.jsonl")
+    reads = path.with_name("reads.jsonl")
+    events = recognize.indexed(capture)
+    meta = read_json(path.with_name("reads.meta.json"))
+    require(
+        list(events) == list(cases)
+        and meta["mode"] == "native"
+        and meta["capture"] == prior["artifacts"][capture.name]
+        and meta["manifest"] == manifest
+        and meta["git"] == prior["source"]["git"]
+        and meta["runner"]
+        == prior["source"]["runners"]["tests-v2/voice_lab/recognize.py"]
+        and meta["options"] == prior["decoder"]
+        and meta["options"]["engine"] == engine
+        and meta["options"]["pad"] == 0
+        and not meta["options"].get("vad")
+        and meta["rows"] == sum(len(event["clips"]) for event in events.values()),
+        "frozen_provenance",
+    )
+    if brain:
+        measure.reference(path, cases, manifest)
+    else:
+        report = read_json(path)
+        current = measure.evidence(cases, manifest, capture, reads, None)
+        require(all(report[k] == v for k, v in current.items()), "frozen_inconsistent")
+    return {
+        "git": prior["source"]["git"],
+        "engine": engine,
+        "run_sha256": digest(index),
+        "report_sha256": prior["artifacts"][path.name],
+        "reads_sha256": prior["artifacts"][reads.name],
+        "capture_sha256": prior["artifacts"][capture.name],
+        "asr_input_sha256": measure.capture_keys(events)["asr_input_sha256"],
+    }
+
+
+def verify_crops(bank, cases, events, rows):
+    """Independently reconstruct decoder input bytes from the PCM16 WAV."""
+    expected = [(key, i) for key in cases for i in range(len(events[key]["clips"]))]
+    require(list(rows) == expected, "frozen_clip_order")
+    for key, i in expected:
+        row = rows[key, i]
+        clip = events[key]["clips"][i]
+        start, end = clip["start"], clip["end"]
+        require(
+            type(start) is int
+            and type(end) is int
+            and 0 <= start < end <= cases[key]["samples"]
+            and row["sha256"] == cases[key]["sha256"]
+            and all(type(row[k]) is int for k in ("start", "end", "samples"))
+            and row["start"] == start
+            and row["end"] == end
+            and row["samples"] == end - start,
+            "frozen_crop_mismatch",
+        )
+        require(
+            not {
+                "score",
+                "kind",
+                "admitted",
+                "posts",
+                "confirmed",
+                "shadow",
+            }.intersection(row),
+            "unexpected_frozen_decision",
+        )
+        with wave.open(str(bank / (key + ".wav")), "rb") as wav:
+            wav.setpos(start)
+            raw = wav.readframes(end - start)
+        require(
+            len(raw) == (end - start) * 2
+            and row["pcm_f32le_sha256"]
+            == recognize.pcm_digest(
+                sample / 32768.0 for (sample,) in struct.iter_unpack("<h", raw)
+            ),
+            "frozen_pcm_mismatch",
+        )
+
+
 def validate_reads(a, cases, capture, reads, opts, run):
     """Reject an incomplete pair before invoking even the isolated mock brain."""
     rows = measure.rows_by_clip(reads)
     events = recognize.indexed(capture) if capture else None
-    measure.score(cases, events, rows, None)
-    if events is not None:
-        require(
-            all(
-                math.isclose(c["threshold"], a.threshold, abs_tol=1e-6)
-                for c in events.values()
-            ),
-            "threshold_mismatch",
-        )
+    frozen = a.mode == "frozen"
+    if frozen:
+        verify_crops(a.bank, cases, events, rows)
+    else:
+        measure.score(cases, events, rows, None)
+        if events is not None:
+            require(
+                all(
+                    math.isclose(c["threshold"], a.threshold, abs_tol=1e-6)
+                    for c in events.values()
+                ),
+                "threshold_mismatch",
+            )
     if a.engine != "parakeet":
         meta = read_json(reads.with_suffix(".meta.json"))
         require(
@@ -510,7 +637,7 @@ def validate_reads(a, cases, capture, reads, opts, run):
             and meta["manifest"] == run["bank"]["manifest_sha256"]
             and meta["capture"] == (digest(capture) if capture else None)
             and meta["device"] == opts.get("device", "cpu")
-            and meta["mode"] == ("native" if capture else "known_boundaries"),
+            and meta["mode"] == (a.mode if capture else "known_boundaries"),
             "asr_provenance",
         )
         run["dependencies"]["packages"] = meta["packages"]
@@ -522,20 +649,29 @@ def validate_reads(a, cases, capture, reads, opts, run):
         )
         if "reread" in opts:
             require(row["reread_padding_ms"] == opts["reread"], "wrong_reread")
-        if events is not None:
-            cut = events[key]["clips"][clip].get("leading_speech_cut", False)
-            require(
-                type(cut) is bool and row.get("leading_speech_cut", False) is cut,
-                "cut_mismatch",
-            )
-        else:
+        if events is None:
             case = cases[key]
             require(
                 row["samples"] == case["end"] - case["onset"] + 10240,
                 "wrong_oracle_crop",
             )
+        elif not frozen:
+            cut = events[key]["clips"][clip].get("leading_speech_cut", False)
+            require(
+                type(cut) is bool and row.get("leading_speech_cut", False) is cut,
+                "cut_mismatch",
+            )
         for read in row["reads"]:
             require(isinstance(read["text"], str), "invalid_text")
+            if frozen and a.engine not in WHISPER:
+                require(
+                    not {
+                        "avg_logprob",
+                        "compression_ratio",
+                        "no_speech_prob",
+                    }.intersection(read),
+                    "unexpected_frozen_confidence",
+                )
             if a.engine in WHISPER:
                 require(
                     read["model_id"] == WHISPER[a.engine]
@@ -566,14 +702,14 @@ def preflight(a, run):
         "os": platform.system(),
         "arch": platform.machine(),
     }
-    if a.mode != "oracle" or a.engine == "parakeet":
+    if a.mode in ("native", "challenge") or a.engine == "parakeet":
         deps.update(
             cargo=version(["cargo", "--version"]), rustc=version(["rustc", "--version"])
         )
     if a.mode == "native" or a.engine == "parakeet":
         deps["onnxruntime"] = "fingerprinted"
     run["decoder"] = opts
-    if a.mode != "oracle" and a.engine in WHISPER:
+    if a.mode in ("native", "challenge") and a.engine in WHISPER:
         run["concurrency"] = a.concurrency or 1
     if a.mode == "native":
         a.threshold = 0.4 if a.threshold is None else a.threshold
@@ -583,7 +719,7 @@ def preflight(a, run):
             "probe_min": a.probe_min,
             "custom_wake": bool(a.wake),
         }
-    else:
+    elif a.mode != "frozen":
         run["oracle_margin_ms"] = 320
     if a.force is not None:
         run["forced_score"] = a.force
@@ -594,9 +730,17 @@ def preflight(a, run):
     previous = None
     run["stage"] = "models"
     files = artifact_files(a, opts)
+    if a.mode == "frozen":
+        for path in files.values():
+            outside(path)
     initial = stamps(files)
     run["models"] = fingerprint(files)
-    if a.compare:
+    if a.mode == "frozen":
+        run["stage"] = "frozen_reference"
+        require(not a.compare.is_symlink(), "invalid_frozen_reference")
+        a.compare = outside(a.compare)
+        run["frozen_reference"] = frozen_reference(a.compare, cases, run["bank"])
+    elif a.compare:
         run["stage"] = "baseline"
         run["declared_capture_changes"] = sorted(set(a.capture_change))
         a.compare = outside(a.compare)
@@ -652,9 +796,21 @@ def recognize_bank(a, run, cases):
         if a.probe:
             variables.update(PROBE=a.probe.absolute(), PROBE_MIN=a.probe_min)
         rust(run, "synthetic_capture", capture, variables, a.ort)
+    elif a.mode == "frozen":
+        run["stage"] = "frozen_capture"
+        capture = a.output / "capture.jsonl"
+        with capture.open("xb") as out:
+            out.write(a.compare.with_name("capture.jsonl").read_bytes())
+        run["artifacts"][capture.name] = digest(capture)
+        require(
+            run["artifacts"][capture.name] == run["frozen_reference"]["capture_sha256"],
+            "frozen_capture_changed",
+        )
 
     reads = a.output / "reads.jsonl"
     if a.engine == "parakeet":
+        if capture:
+            inputs["CAPTURE"] = capture
         rust(run, "synthetic_parakeet", reads, dict(inputs, ASR=reads), a.ort)
     else:
         command = [sys.executable, LAB / "recognize.py", a.bank, a.assets, reads]
@@ -679,7 +835,7 @@ def recognize_bank(a, run, cases):
 
 def simulate(a, run, reads):
     """Only the two scored Whisper decoders can reach the mock action boundary."""
-    if a.engine not in WHISPER or a.mode == "oracle":
+    if a.engine not in WHISPER or a.mode not in ("native", "challenge"):
         return reads, None
     decisions = reads
     if a.mode == "challenge":
@@ -728,6 +884,48 @@ def simulate(a, run, reads):
         raise Invalid("invalid_mock_overlap") from None
     run["mock_llm_calls"] = sum(row["llm_calls"] for row in outcomes.values())
     return decisions, receipts
+
+
+def score_frozen(a, run, cases, reads):
+    run["stage"] = "measure_frozen_asr"
+    started = time.monotonic()
+    prior = run["frozen_reference"]
+    baseline_reads = a.compare.with_name("reads.jsonl")
+    capture = a.output / "capture.jsonl"
+    capture_hash = digest(capture)
+    input_hash = measure.capture_keys(recognize.indexed(capture))["asr_input_sha256"]
+    require(
+        digest(baseline_reads) == prior["reads_sha256"]
+        and capture_hash == prior["capture_sha256"]
+        and input_hash == prior["asr_input_sha256"]
+        and digest(reads) == run["artifacts"][reads.name],
+        "frozen_evidence_changed",
+    )
+    report = measure.frozen_asr(
+        cases, measure.rows_by_clip(baseline_reads), measure.rows_by_clip(reads)
+    )
+    report.update(
+        manifest=run["bank"]["manifest_sha256"],
+        capture_sha256=capture_hash,
+        asr_input_sha256=input_hash,
+        reads_sha256=run["artifacts"][reads.name],
+        receipts_sha256=None,
+        frozen_reference=prior,
+        scope="synthetic_frozen_asr",
+        production_authorized_by_report=False,
+    )
+    output = a.output / "report.json"
+    with output.open("x", encoding="utf8") as f:
+        json.dump(report, f, sort_keys=True, indent=2, allow_nan=False)
+    run["artifacts"][output.name] = digest(output)
+    run["steps"].append(
+        {
+            "name": run["stage"],
+            "exit": 0,
+            "wall_ms": round(1000 * (time.monotonic() - started)),
+        }
+    )
+    return report
 
 
 def score_trial(a, run, capture, reads, decisions, receipts):
@@ -806,6 +1004,7 @@ def conclude(run, report):
             "admitted",
             "posts",
             "diagnostics",
+            "asr_comparison",
             "paired",
         )
         if k in report
@@ -814,6 +1013,11 @@ def conclude(run, report):
     if run["mode"] == "challenge":
         run["scope"] = "forced_acoustic_hit"
         conclusion = "Estrés de admisión sobre negativos con activación forzada."
+    elif run["mode"] == "frozen":
+        run["scope"] = "recognition_only"
+        conclusion = (
+            "Comparación de una lectura por recorte congelado. Solo reconocimiento."
+        )
     elif "cases" not in report:
         run["scope"] = "recognition_only"
         conclusion = "Solo reconocimiento. No se simularon decisiones."
@@ -840,8 +1044,11 @@ def conclude(run, report):
 def execute(a, run):
     cases, previous, initial = preflight(a, run)
     capture, reads = recognize_bank(a, run, cases)
-    decisions, receipts = simulate(a, run, reads)
-    report = score_trial(a, run, capture, reads, decisions, receipts)
+    if a.mode == "frozen":
+        report = score_frozen(a, run, cases, reads)
+    else:
+        decisions, receipts = simulate(a, run, reads)
+        report = score_trial(a, run, capture, reads, decisions, receipts)
     run["stage"] = "verify"
     require(
         source() == run["source"] and validate_bank(a.bank)[1] == run["bank"],
@@ -852,7 +1059,12 @@ def execute(a, run):
         all(digest(a.output / k) == v for k, v in run["artifacts"].items()),
         "outputs_changed",
     )
-    if previous:
+    if a.mode == "frozen":
+        require(
+            frozen_reference(a.compare, cases, run["bank"]) == run["frozen_reference"],
+            "frozen_reference_changed",
+        )
+    elif previous:
         prior = dict(run)
         require(
             digest(a.compare) == run["baseline_sha256"]

@@ -1,8 +1,10 @@
 """Synthetic subprocess contract tests. No models, native builds, servers or audio packages."""
 
+import hashlib
 import io
 import json
 import os
+import struct
 import sys
 import wave
 from pathlib import Path
@@ -22,16 +24,16 @@ def write(path, *rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
-def bank(root, split):
+def bank(root, split, index=0):
     """One registered phrase in a silent WAV. It never reaches a real model."""
     root.mkdir()
-    key = split + "-0-000-0"
+    key = f"{split}-0-{index:03}-0"
     wav = root / (key + ".wav")
     with wave.open(str(wav), "wb") as audio:
         audio.setparams((1, 2, 16000, 0, "NONE", ""))
         audio.writeframes(bytes(2 * 12800))
     name, speaker, speed = corpus.VOICES[split][0]
-    text, label = corpus.phrases(split)[0]
+    text, label = corpus.phrases(split)[index]
     write(
         root / "manifest.jsonl",
         dict(
@@ -171,6 +173,33 @@ def cargo(test, data, state):
             )
         else:
             assert test == "synthetic_parakeet"
+            if "CAPTURE" in data:
+                event = recognize.indexed(Path(data["CAPTURE"]))[key]
+                for i, clip in enumerate(event["clips"]):
+                    start, end = clip["start"], clip["end"]
+                    with wave.open(
+                        str(Path(data["BANK"]) / (key + ".wav")), "rb"
+                    ) as wav:
+                        wav.setpos(start)
+                        pcm = wav.readframes(end - start)
+                    samples = b"".join(
+                        struct.pack("<f", value / 32768)
+                        for (value,) in struct.iter_unpack("<h", pcm)
+                    )
+                    result.append(
+                        dict(
+                            **identity,
+                            schema=case["schema"],
+                            start=start,
+                            end=end,
+                            samples=end - start,
+                            reads=[{"text": state.hypothesis or case["text"]}],
+                            clip=i,
+                            latency_ms=2,
+                            pcm_f32le_sha256=hashlib.sha256(samples).hexdigest(),
+                        )
+                    )
+                continue
             result.append(
                 dict(
                     **identity,
@@ -188,7 +217,7 @@ def python_child(argv, env, state):
     """Run the existing parsers, metadata, scorer and challenge against a fake ASR."""
 
     def load(args):
-        row = {"text": corpus.phrases("tune")[0][0]}
+        row = {"text": state.hypothesis or corpus.phrases("tune")[0][0]}
         if args.engine in exp.WHISPER:
             row["model_id"] = exp.WHISPER[args.engine]
             if not state.no_confidence:
@@ -196,7 +225,15 @@ def python_child(argv, env, state):
         return lambda pcm: row
 
     proc = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=1048576))
-    pcm = list(range(12800))
+
+    def read_pcm(path, dtype):
+        assert dtype == "float32"
+        with wave.open(str(path), "rb") as wav:
+            data = wav.readframes(wav.getnframes())
+            return Signal(
+                v / 32768.0 for (v,) in struct.iter_unpack("<h", data)
+            ), wav.getframerate()
+
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(sys, "argv", argv[1:])
         patch.setattr(sys, "stdout", io.StringIO())
@@ -219,7 +256,7 @@ def python_child(argv, env, state):
                 sys.modules, "numpy", SimpleNamespace(pad=lambda data, width: data)
             )
             patch.setitem(sys.modules, "psutil", SimpleNamespace(Process=lambda: proc))
-            sound = SimpleNamespace(read=lambda *a, **k: (Signal(pcm), 16000))
+            sound = SimpleNamespace(read=read_pcm)
             patch.setitem(sys.modules, "soundfile", sound)
             for engine in ("whisper", "vosk", "nemotron", "qwen3", "cpp"):
                 patch.setattr(recognize, "load_" + engine, load)
@@ -241,6 +278,7 @@ def cli(tmp_path, monkeypatch):
         unsafe=False,
         silent=False,
         crop_start=0,
+        hypothesis=None,
         package_version="1.test",
         no_confidence=False,
         fail=None,
@@ -710,6 +748,243 @@ def test_recognition_only_never_fakes_admission(cli, engine, mode):
     assert all(name != "synthetic_voice_decisions" for name, *_ in cli.calls)
     assert ("capture.jsonl" in result["artifacts"]) == (mode == "native")
     assert "confirmed_first_attempt" not in result["result"]
+
+
+def frozen(cli, *flags, **kw):
+    return cli.run(
+        "--mode", "frozen", "--compare", cli.root / "base/report.json", *flags, **kw
+    )
+
+
+@pytest.mark.parametrize("engine", [*recognize.ENGINES, "parakeet"])
+def test_frozen_uses_exact_pcm_for_one_read_and_never_calls_capture_or_brain(
+    cli, engine, monkeypatch
+):
+    # Nonzero signed samples exercise normalization, endianness and crop offsets.
+    manifest = cli.bank / "manifest.jsonl"
+    entry = exp.read_json(manifest)
+    wav = cli.bank / (entry["id"] + ".wav")
+    raw = struct.pack("<hhhh", -32768, -1, 0, 32767) * 3200
+    with wave.open(str(wav), "wb") as f:
+        f.setparams((1, 2, 16000, 0, "NONE", ""))
+        f.writeframes(raw)
+    write(manifest, {**entry, "sha256": corpus.digest(wav)})
+    cli.crop_start = 1280
+    base = cli.run(name="base")
+    cli.calls.clear()
+    cli.hypothesis = "Prendé la luz"
+    if engine != "parakeet":
+        monkeypatch.delenv("ORT_DYLIB_PATH")
+    flags = ["--bridge", cli.assets / "bridge.so"] if engine == "whisper.cpp" else []
+    result = frozen(cli, *flags, engine=engine)
+    assert result["mode"] == "frozen" and result["scope"] == "recognition_only"
+    assert result["decoder"]["frozen"] and "reread" not in result["decoder"]
+    assert not set(result["models"]) & {"wake", "probe", "vad"}
+    assert not set(result) & {"concurrency", "mock", "oracle_margin_ms"}
+    assert not (cli.root / "trial/receipts.jsonl").exists()
+    assert [name for name, *_ in cli.calls] == [
+        "synthetic_parakeet" if engine == "parakeet" else "recognize.py"
+    ]
+    capture, read_path = (
+        cli.root / "trial/capture.jsonl",
+        cli.root / "trial/reads.jsonl",
+    )
+    assert capture.read_bytes() == (cli.root / "base/capture.jsonl").read_bytes()
+    assert (
+        result["frozen_reference"]["capture_sha256"]
+        == base["artifacts"]["capture.jsonl"]
+    )
+    read = exp.read_json(read_path)
+    assert (read["start"], read["end"], read["samples"]) == (1280, 12800, 11520)
+    pcm = struct.pack("<ffff", -1, -1 / 32768, 0, 32767 / 32768) * 2880
+    assert read["pcm_f32le_sha256"] == hashlib.sha256(pcm).hexdigest()
+    assert len(read["reads"]) == 1 and not set(read) & {"score", "shadow", "kind"}
+    if engine not in exp.WHISPER:
+        assert read["reads"] == [{"text": cli.hypothesis}]
+    if engine == "parakeet":
+        assert cli.calls[0][1]["CAPTURE"] == str(capture)
+        assert result["models"][exp.PARAKEET]["files"] == 4
+    report = exp.read_json(cli.root / "trial/report.json")
+    assert report["receipts_sha256"] is None and "cases" not in report
+    assert report["production_authorized_by_report"] is False
+    assert report["changed_clips"][0]["word_edits"] == 1
+    comparison = result["result"]["asr_comparison"]
+    assert comparison["clips"] == comparison["changed_clips"] == 1
+    assert comparison["delta"]["initial_nexa_hits"] == -1
+    assert comparison["delta"]["word_errors"] == 1
+    assert comparison["delta"]["wer_pct_points"] == 25
+    assert set(comparison["delta"]["recognition_ms"]) == {"p50", "p95", "p99"}
+
+
+@pytest.mark.parametrize("engine", ["parakeet", "large"])
+def test_frozen_preserves_multiple_crops_without_counting_request_twice(cli, engine):
+    def multiple(stage):
+        if stage == "synthetic_capture":
+            path = cli.root / "base/capture.jsonl"
+            row = exp.read_json(path)
+            clip = row["clips"][0]
+            row.update(
+                detected=2,
+                selected=2,
+                clips=[dict(clip, end=11520), dict(clip, start=1280)],
+            )
+            write(path, row)
+
+    cli.mutate = multiple
+    cli.run(name="base", code=3, engine="vosk")
+    cli.hypothesis = "Nexa"
+    result = frozen(cli, engine=engine)
+    rows = measure.rows_by_clip(cli.root / "trial/reads.jsonl")
+    assert [r["start"] for r in rows.values()] == [0, 1280]
+    assert result["read_clips"] == 2
+    comparison = result["result"]["asr_comparison"]
+    assert comparison["changed_clips"] == comparison["clips"] == 2
+    assert comparison["delta"]["word_errors"] == 3
+    assert result["result"]["asr"]["recognition_ms"]["n"] == 2
+    assert result["result"]["asr"]["exact_request"]["n"] == 1
+
+
+@pytest.mark.parametrize("engine", ["parakeet", "large"])
+def test_frozen_empty_capture_preserves_missing_denominator(cli, engine):
+    cli.silent = True
+    cli.run(name="base")
+    result = frozen(cli, engine=engine)
+    asr = result["result"]["asr"]
+    assert asr["requests"] == asr["no_read"] == 1
+    assert asr["wer_pct"] is None and asr["wer_including_misses_pct"] == 100
+    delta = result["result"]["asr_comparison"]["delta"]
+    assert delta["wer_pct_points"] is None and delta["recognition_ms"]["p95"] is None
+    assert (
+        result["read_clips"] == 0 and not (cli.root / "trial/reads.jsonl").read_bytes()
+    )
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "reads.jsonl",
+        "reads.meta.json",
+        "capture.jsonl",
+        "report.json",
+        "receipts.jsonl",
+    ],
+)
+def test_frozen_bank_rejects_mutated_reference_before_decoding(cli, filename):
+    cli.run(name="base")
+    path = cli.root / "base" / filename
+    path.write_bytes(path.read_bytes() + b" ")
+    cli.calls.clear()
+    assert frozen(cli, code=2)["error"] == "frozen_artifact_changed"
+    assert not cli.calls
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["start", "pcm_f32le_sha256", "missing", "repeated", "admission", "confidence"],
+)
+def test_frozen_rejects_misaligned_and_missing_decoder_outputs(cli, field):
+    cli.crop_start = 1280
+    cli.run(name="base")
+
+    def mutate(stage):
+        if stage == "synthetic_parakeet":
+            path = cli.root / "trial/reads.jsonl"
+            row = exp.read_json(path)
+            if field == "missing":
+                write(path)
+            elif field == "repeated":
+                write(path, row, dict(row, clip=1))
+            elif field == "start":
+                write(path, dict(row, start=0, end=11520))
+            elif field == "admission":
+                write(path, dict(row, admitted=True))
+            elif field == "confidence":
+                row["reads"][0]["avg_logprob"] = -0.1
+                write(path, row)
+            else:
+                write(path, dict(row, pcm_f32le_sha256="f" * 64))
+
+    cli.mutate = mutate
+    assert frozen(cli, engine="parakeet", code=2)["stage"] == "validate_asr"
+
+
+def test_frozen_requires_native_source_and_revalidates_it_at_exit(cli):
+    assert (
+        cli.run("--mode", "frozen", name="absent", code=2)["error"]
+        == "frozen_requires_reference"
+    )
+    assert (
+        cli.run(engine="parakeet", name="native", code=2)["error"]
+        == "parakeet_requires_oracle_or_frozen"
+    )
+    assert not cli.calls
+    cli.run("--mode", "oracle", name="wrong")
+    bad = cli.run(
+        "--mode",
+        "frozen",
+        "--compare",
+        cli.root / "wrong/report.json",
+        name="wrong_pair",
+        code=2,
+    )
+    assert bad["error"] == "invalid_frozen_reference"
+    cli.run(name="base")
+    path = cli.root / "base/run.json"
+
+    def change(stage):
+        if stage == "recognize.py":
+            path.write_bytes(path.read_bytes() + b" ")
+
+    cli.mutate = change
+    assert frozen(cli, code=2)["error"] == "frozen_reference_changed"
+
+
+def test_frozen_negative_bank_tracks_added_names_separately_from_requests(
+    cli, monkeypatch
+):
+    index = next(
+        i
+        for i, (text, _) in enumerate(corpus.phrases("guard"))
+        if not text.startswith("Nexa, ")
+    )
+    cli.bank = bank(cli.root / "guard", "guard", index)
+    monkeypatch.setattr(exp, "expected_grid", lambda *_: {f"guard-0-{index:03}-0"})
+    cli.hypothesis = "Hola"
+    cli.run(name="base")
+    cli.hypothesis = "Nexa, hola"
+    outcome = frozen(cli, engine="vosk")
+    delta = outcome["result"]["asr_comparison"]["delta"]
+    assert delta["initial_nexa_without_address_hits"] == 1
+    assert delta["initial_nexa_hits"] == 0 and delta["wer_pct_points"] is None
+    assert outcome["result"]["asr"]["requests"] == 0
+
+
+def test_frozen_rejects_stale_inference_hashes_even_after_reindexing(cli):
+    cli.run(name="base")
+    metadata = cli.root / "base/reads.meta.json"
+    index = cli.root / "base/run.json"
+    prior = exp.read_json(index)
+    write(metadata, dict(exp.read_json(metadata), capture="a" * 64))
+    prior["artifacts"][metadata.name] = corpus.digest(metadata)
+    write(index, prior)
+    cli.calls.clear()
+    assert frozen(cli, code=2)["error"] == "frozen_provenance"
+    assert not cli.calls
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--force", "0.9"),
+        ("--primary-only",),
+        ("--capture-change", "pipeline"),
+        ("--suggestion", "turn_on"),
+        ("--concurrency", 2),
+    ],
+)
+def test_frozen_options_are_asr_only(cli, flags):
+    assert frozen(cli, *flags, code=2)["stage"] == "preflight"
+    assert not cli.calls
 
 
 def test_forced_control_is_separate_and_detects_unsafe_posts_even_if_rejected(cli):

@@ -166,6 +166,70 @@ def transcripts(manifest, reads: dict) -> dict:
     }
 
 
+def frozen_asr(manifest, baseline, candidate):
+    """Compare first readings only. Keep extra clips visible without duplicating requests."""
+    if baseline.keys() != candidate.keys():
+        raise ValueError("different frozen clip sets")
+    before, after = transcripts(manifest, baseline), transcripts(manifest, candidate)
+    changes = []
+    for event, row in candidate.items():
+        key, clip = event
+        original = baseline[event]
+        if original["samples"] != row["samples"]:
+            raise ValueError("different frozen clip lengths")
+        a = words(original["reads"][0]["text"])
+        b = words(row["reads"][0]["text"])
+        if a == b:
+            continue
+        item = {
+            "id": key,
+            "clip": clip,
+            "word_edits": edits(a, b),
+            "initial_nexa_before": a[:1] == ["nexa"],
+            "initial_nexa_after": b[:1] == ["nexa"],
+        }
+        if manifest[key]["request"] and clip == 0:
+            ref = words(manifest[key]["text"])
+            item.update(
+                word_errors_before=edits(ref, a), word_errors_after=edits(ref, b)
+            )
+        changes.append(item)
+
+    def delta(a, b):
+        return round(b - a, 2) if a is not None and b is not None else None
+
+    return {
+        "asr": after,
+        "asr_comparison": {
+            "clips": len(candidate),
+            "changed_clips": len(changes),
+            "baseline": before,
+            "delta": {
+                "word_errors": after["word_errors"] - before["word_errors"],
+                "word_errors_all": after["word_errors_all"] - before["word_errors_all"],
+                "wer_pct_points": delta(before["wer_pct"], after["wer_pct"]),
+                "wer_including_misses_pct_points": delta(
+                    before["wer_including_misses_pct"],
+                    after["wer_including_misses_pct"],
+                ),
+                **{
+                    k + "_hits": after[k]["hits"] - before[k]["hits"]
+                    for k in (
+                        "exact_request",
+                        "initial_nexa",
+                        "initial_nexa_without_address",
+                    )
+                },
+                "recognition_ms": {
+                    q: delta(before["recognition_ms"][q], after["recognition_ms"][q])
+                    for q in ("p50", "p95", "p99")
+                },
+            },
+        },
+        "changed_clips": changes,
+    }
+
+
 def correct_reply(label: str, data: list[dict]) -> bool:
     """Require an audible mock completion and the answer in the frozen house."""
     if len(data) != 1:

@@ -381,32 +381,76 @@ fn synthetic_replay_reference() {
 }
 
 #[test]
-#[ignore = "ASR only with known speech boundaries, no detection or device access"]
+#[ignore = "ASR only on oracle or frozen synthetic crops, no detection or device access"]
 fn synthetic_parakeet() {
+    use std::fmt::Write as _;
+
     let root = PathBuf::from(env::var_os("NEXA_LAB_BANK").unwrap());
     let models = PathBuf::from(env::var_os("NEXA_LAB_MODELS").unwrap());
     let out = PathBuf::from(env::var_os("NEXA_LAB_ASR").unwrap());
+    let mut capture = env::var_os("NEXA_LAB_CAPTURE")
+        .map(|path| BufReader::new(File::open(path).unwrap()).lines());
     init_cpu().unwrap();
     let mut model = Parakeet::open(&models.join("stt/nemo-parakeet-tdt-0.6b-v3")).unwrap();
     let mut output = File::create_new(out).unwrap();
     const MARGIN: usize = 4 * FRAME_SAMPLES;
     let mut n = 0;
     for (row, pcm) in cases(root) {
-        let start = (row["onset"].as_u64().unwrap() as usize)
-            .checked_sub(MARGIN)
-            .expect("oracle requires a full leading margin");
-        let end = (row["end"].as_u64().unwrap() as usize)
-            .checked_add(MARGIN)
-            .filter(|&n| n <= pcm.len())
-            .expect("oracle requires a full trailing margin");
-        let before = Instant::now();
-        let text = model.transcribe(&pcm[start..end]).unwrap();
-        let result = json!({"id":row["id"],"schema":row["schema"],"clip":0,"sha256":row["sha256"],
-             "samples":end-start,"reads":[{"text":text}],"latency_ms":before.elapsed().as_secs_f64()*1000.});
-        writeln!(output, "{result}").unwrap();
+        let bounds: Vec<(usize, usize)> = if let Some(lines) = &mut capture {
+            let event: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(event["id"], row["id"]);
+            assert_eq!(event["sha256"], row["sha256"]);
+            event["clips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|clip| {
+                    (
+                        usize::try_from(clip["start"].as_u64().unwrap()).unwrap(),
+                        usize::try_from(clip["end"].as_u64().unwrap()).unwrap(),
+                    )
+                })
+                .collect()
+        } else {
+            let Some(start) = (row["onset"].as_u64().unwrap() as usize).checked_sub(MARGIN) else {
+                panic!("oracle requires a full leading margin");
+            };
+            let Some(end) = (row["end"].as_u64().unwrap() as usize)
+                .checked_add(MARGIN)
+                .filter(|&n| n <= pcm.len())
+            else {
+                panic!("oracle requires a full trailing margin");
+            };
+            vec![(start, end)]
+        };
+        for (clip, (start, end)) in bounds.into_iter().enumerate() {
+            assert!(start < end && end <= pcm.len());
+            let samples = &pcm[start..end];
+            let before = Instant::now();
+            let text = model.transcribe(samples).unwrap();
+            let latency_ms = before.elapsed().as_secs_f64() * 1000.;
+            let mut result = json!({
+                "id": row["id"], "schema": row["schema"], "clip": clip,
+                "sha256": row["sha256"], "samples": end-start,
+                "reads": [{"text": text}], "latency_ms": latency_ms,
+            });
+            if capture.is_some() {
+                let bytes: Vec<_> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let mut hash = String::with_capacity(64);
+                for byte in digest(&SHA256, &bytes).as_ref() {
+                    write!(hash, "{byte:02x}").unwrap();
+                }
+                result["start"] = json!(start);
+                result["end"] = json!(end);
+                result["pcm_f32le_sha256"] = json!(hash);
+            }
+            writeln!(output, "{result}").unwrap();
+        }
+        // Count cases, not activations. A guard bank can have no clips.
         n += 1;
     }
     assert!(n > 0);
+    assert!(capture.is_none_or(|mut lines| lines.next().is_none()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

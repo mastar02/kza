@@ -98,8 +98,8 @@ python "$L/experiment.py" "$LAB/holdout" "$ASSETS" "$LAB/stream" \
 
 `oracle` usa límites de voz conocidos con 320 ms de margen en cada extremo.
 Mide el reconocimiento de todos los casos sin atribuir detecciones ni acciones.
-Parakeet como motor ASR se prueba solamente en este modo. `nemotron`, `qwen3`,
-`whisper.cpp`, `vosk` y `vosk-grammar` pueden usar también recortes nativos.
+`nemotron`, `qwen3`, `whisper.cpp`, `vosk` y `vosk-grammar` también admiten
+recortes nativos.
 Sin puntuaciones comparables, el ensayo termina en reconocimiento. Para
 `turbo` y `large`, una confianza ausente o inválida invalida el ensayo.
 
@@ -108,6 +108,33 @@ int8 por defecto. `--hints` utiliza el vocabulario fijo de `recognize.py`.
 Los demás motores usan CPU. La WER nativa se calcula sobre primeras lecturas
 de pedidos entregados. Comparala junto con la cobertura de entrega. Dos
 detectores pueden entregar subconjuntos distintos del mismo banco.
+
+## Comparar motores con los mismos recortes
+
+Usá como referencia una corrida `native` de la CLI v2 y conservá su carpeta
+completa. Elegí el mismo banco y una salida nueva por motor.
+
+```sh
+python "$L/experiment.py" "$LAB/tune" "$ASSETS" "$LAB/parakeet-fijo" \
+  --mode frozen --compare "$LAB/base/report.json" --engine parakeet --models "$MODELS"
+python "$L/experiment.py" "$LAB/tune" "$ASSETS" "$LAB/large-fijo" \
+  --mode frozen --compare "$LAB/base/report.json" --engine large --device cpu
+```
+
+`frozen` admite todos los motores. Parakeet usa CPU y el mismo par de modelos
+ONNX que el adaptador nativo. Admite `oracle` y `frozen`. El laboratorio
+copia la captura verificada, omite la detección y hace una lectura por recorte.
+Comprueba los límites y el SHA-256 del audio float32 LE contra el WAV original.
+Los motores conservan sus propias métricas. El ensayo omite la simulación
+de decisiones y acciones.
+
+En `report.json`, `asr_comparison.delta` resta la referencia al candidato.
+Incluye errores de palabras, WER en puntos porcentuales, aciertos de nombre
+y diferencias de latencia en milisegundos. `changed_clips` identifica las
+transcripciones que cambiaron tras normalizar las palabras. La WER evalúa el
+primer recorte de cada pedido. Los adicionales cuentan en las latencias.
+`wer_including_misses_pct` cuenta como omitidas las palabras de pedidos sin
+recorte. Un valor ausente indica que no hubo observaciones suficientes.
 
 ## Control negativo separado
 

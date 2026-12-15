@@ -7,12 +7,14 @@ substitute a made-up confidence to admit a simulated or a live household action.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+from array import array
 from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
@@ -37,6 +39,14 @@ def indexed(path: Path) -> dict[str, dict]:
     if not result:
         raise ValueError("empty input")
     return result
+
+
+def pcm_digest(samples):
+    """Hash exactly the mono float32 little-endian crop delivered to a decoder."""
+    pcm = array("f", samples)
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    return hashlib.sha256(pcm).hexdigest()
 
 
 def bank(bank_dir: Path, capture: Path | None = None):
@@ -297,6 +307,8 @@ def run(args) -> None:
         raise ValueError(
             "live reread requires native crops without VAD or symmetric padding"
         )
+    if args.frozen and (not args.capture or args.pad or args.reread or args.vad):
+        raise ValueError("frozen comparison requires one unmodified native crop")
     if gpu and os.environ.get("CUDA_VISIBLE_DEVICES") != "0":
         raise ValueError("limit this process to GPU 0 explicitly")
     proc = psutil.Process()
@@ -318,7 +330,11 @@ def run(args) -> None:
             for k, v in vars(args).items()
             if not isinstance(v, Path) and v is not None
         },
-        "mode": "native" if args.capture else "known_boundaries",
+        "mode": "frozen"
+        if args.frozen
+        else "native"
+        if args.capture
+        else "known_boundaries",
         "device": args.device if whisper else "cpu",
     }
     if not whisper:
@@ -353,6 +369,16 @@ def run(args) -> None:
         for row, index, view, pcm in bank(args.bank, args.capture):
             if args.pad:
                 pcm = np.pad(pcm, 16 * args.pad)
+            # Frozen ASR evidence carries crop coordinates instead of wake scores.
+            details = (
+                dict(
+                    start=view["start"],
+                    end=view["end"],
+                    pcm_f32le_sha256=pcm_digest(pcm),
+                )
+                if args.frozen
+                else {k: v for k, v in view.items() if k not in ("start", "end")}
+            )
             before = time.perf_counter()
             cpu = time.process_time()
             read = decoder(pcm)
@@ -372,7 +398,7 @@ def run(args) -> None:
                 "latency_ms": elapsed,
                 "cpu_ms": cpu_ms,
                 "reads": [read],
-                **{k: v for k, v in view.items() if k not in ("start", "end")},
+                **details,
             }
             if args.reread:
                 # The brain requests this only on specific queries. Never
@@ -405,6 +431,7 @@ def main() -> None:
     p.add_argument("--engine", required=True, choices=ENGINES)
     p.add_argument("--bridge", type=Path)
     p.add_argument("--capture", type=Path)
+    p.add_argument("--frozen", action="store_true", default=None)
     p.add_argument("--device", default="cuda", choices=["cpu", "cuda"])
     p.add_argument(
         "--precision",
