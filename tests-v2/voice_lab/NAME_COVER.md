@@ -50,3 +50,40 @@ la ruta habitual, sin nuevas admisiones negativas ni efectos indebidos o
 duplicados justificaría probar una política causal en laboratorio. La ausencia
 de pérdidas en el derivado es una propiedad de su selección. No demuestra
 que una cola o un verificador compartidos puedan preservarla en tiempo real.
+
+## Reproducción sin inferencia
+
+Ejecutar una vez por `BANK` (`tune`, `guard` y `holdout`), con un `OUT_NEW`
+distinto y aún inexistente fuera del repositorio y de las entradas. Usar un
+checkout limpio, las referencias nativas completas y los enlaces generados
+en `a1c68d389b4ca88cd550414863d20b4e7083493b`. Verificar las seis huellas
+por método contra el inventario de la corrida original. Conservar por separado
+los SHA-256 de `rebind.json` y de los recibos para los argumentos `*_SHA`.
+
+```bash
+sha256sum "$NATIVE_CUR/run.json" "$CAP_CUR" "$CAP_CUR.cache.json" \
+  "$CUR/rebind.json" "$CUR/reads.jsonl" "$CUR_RECEIPTS"
+sha256sum "$NATIVE_H90/run.json" "$CAP_H90" "$CAP_H90.cache.json" \
+  "$H90/rebind.json" "$H90/reads.jsonl" "$H90_RECEIPTS"
+
+python tests-v2/voice_lab/name_cover.py "$BANK" "$OUT_NEW" \
+  --current "$NATIVE_CUR/run.json" "$CAP_CUR" "$CUR/rebind.json" \
+    "$CUR_REBIND_SHA" "$CUR_RECEIPTS" "$CUR_RECEIPTS_SHA" \
+  --h90 "$NATIVE_H90/run.json" "$CAP_H90" "$H90/rebind.json" \
+    "$H90_REBIND_SHA" "$H90_RECEIPTS" "$H90_RECEIPTS_SHA"
+```
+
+`CAP_*` apunta a la captura sintética de la reproducción. La herramienta
+reconstruye cada enlace en un temporal, coteja las huellas de los programas,
+las referencias y el archivo auxiliar de caché y verifica cada `input_sha256`
+contra la totalidad de sus lecturas. Recalcula `measure.evidence` para los
+recibos originales. Las huellas permiten detectar sustituciones respecto del
+inventario confiable. Los recibos por sí solos no acreditan qué binario los creó.
+
+Consultar `run.json` sólo con `state=complete`. `protocol.current` y
+`protocol.h90` contienen las seis huellas y la referencia de caché.
+`result` compara `current`, `h90`, `derived` y el subconjunto `added_only`.
+`reasons` informa el primer motivo de cada selección y `transitions` los
+cambios pareados contra la vía habitual. `cases.jsonl` conserva por ID
+sintético el origen elegido, los desenlaces y las huellas de los eventos y
+recibos completos. No exporta audio, transcripciones ni tiempos.
