@@ -145,7 +145,6 @@ impl Series {
             && !u.room_id.trim().is_empty()
             && !u.utterance_id.trim().is_empty()
             && !u.leading_speech_cut
-            && !u.ambiguous_source
             && !u.continues_segment
             && u.follow_up_of.is_empty()
         {

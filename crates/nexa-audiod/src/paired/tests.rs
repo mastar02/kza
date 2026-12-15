@@ -109,10 +109,11 @@ fn setup() -> Lab {
 }
 
 #[test]
-fn only_the_matching_direct_crop_can_be_read_once_from_the_other_channel() {
-    for (live, frames) in [(0, 1), (1, 87)] {
+fn only_the_matching_winning_crop_can_be_read_once_from_the_other_channel() {
+    for (live, frames, ambiguous) in [(0, 1, false), (1, 87, false), (1, 33, true)] {
         let mut lab = setup();
-        let (u, totals, expected) = capture(&mut lab.tx, &mut lab.rx, live, frames);
+        let (mut u, totals, expected) = capture(&mut lab.tx, &mut lab.rx, live, frames);
+        u.ambiguous_source = ambiguous;
         let (req, key) = fetch(&u);
         assert!(lab.window.reply(&req, NOW).is_none());
         lab.hub.note(&u, totals);
@@ -160,7 +161,7 @@ fn a_stale_or_foreign_capability_cannot_select_a_slice() {
 }
 
 #[test]
-fn conversation_cut_carryover_or_uncertain_destination_get_no_slot() {
+fn conversation_cut_carryover_or_recovered_capture_get_no_slot() {
     for i in 0..11 {
         let mut lab = setup();
         let (mut u, totals, _) = capture(&mut lab.tx, &mut lab.rx, 0, 1);
@@ -169,7 +170,10 @@ fn conversation_cut_carryover_or_uncertain_destination_get_no_slot() {
             0 => u.kind = UtteranceKind::Ambient.into(),
             1 => u.kind = UtteranceKind::MultiRateWake.into(),
             2 => u.kind = UtteranceKind::FollowUp.into(),
-            3 => u.ambiguous_source = true,
+            3 => {
+                u.kind = UtteranceKind::RecoveredCommand.into();
+                u.ambiguous_source = true;
+            }
             4 => u.leading_speech_cut = true,
             5 => u.continues_segment = true,
             6 => u.follow_up_of = ID.into(),

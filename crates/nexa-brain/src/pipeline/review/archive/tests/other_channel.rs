@@ -132,7 +132,7 @@ fn only_the_latest_exact_direct_insert_can_request_once_even_in_rehearsal() {
     assert!(a.insert(0, 2000, &u, NOW, None));
     assert!(!a.attach_other(0, 1, &other, NOW));
     assert!(a.other_request(1, &u, NOW).is_none());
-    for mismatch in 0..7 {
+    for mismatch in 0..8 {
         let mut changed = u.clone();
         match mismatch {
             0 => changed.room_id = "other".into(),
@@ -141,6 +141,7 @@ fn only_the_latest_exact_direct_insert_can_request_once_even_in_rehearsal() {
             3 => changed.audio_start_bound_unix_ms += 1,
             4 => changed.capture_epoch += 1,
             5 => changed.pcm_f32le[0] ^= 1,
+            6 => changed.ambiguous_source = true,
             _ => changed.channels.as_mut().unwrap().live_channel = Some(0),
         }
         assert!(a.other_request(0, &changed, NOW).is_none());
@@ -172,6 +173,34 @@ fn first_running_epoch_zero_still_requires_an_exact_parent() {
 }
 
 #[test]
+fn a_tied_location_keeps_its_label_and_cannot_supply_an_implicit_room() {
+    let (mut u, other) = pair(1, 0, 33);
+    let mut a = Archive::new().unwrap();
+    u.ambiguous_source = true;
+    insert(&mut a, &u);
+    a.annotate(0, &u, "Nexa, la luz", false);
+    let mut changed = u.clone();
+    changed.ambiguous_source = false;
+    assert!(a.other_request(0, &changed, NOW).is_none());
+    let request = a.other_request(0, &u, NOW).unwrap();
+    assert!(a.attach_other(0, request.index, &other, NOW));
+    for _ in 0..2 {
+        let (id, ticket, mut input) = take(&mut a);
+        assert!(ticket.prepare(&mut input));
+        a.finish_signal(id, ticket, Ok(&result("Nexa, apagá la luz")));
+    }
+    let row = &page(&mut a)["rows"][0];
+    assert_eq!(row["evaluation"]["origin"], "ambiguous");
+    assert_eq!(row["admitted"], false);
+    for key in ["neutral", "other_neutral"] {
+        let trial = &row["signal_trials"][key];
+        assert_eq!(trial["status"], "done");
+        assert_eq!(trial["guess"]["intent"], "light_off");
+        assert!(trial["guess"]["target"].is_null());
+    }
+}
+
+#[test]
 fn unsuitable_origins_never_gain_an_implicit_request() {
     let (clean, pcm) = pair(1, 0, 2);
     for case in 0..16 {
@@ -185,7 +214,10 @@ fn unsuitable_origins_never_gain_an_implicit_request() {
             4 => u.follow_up_of = "parent".into(),
             5 => u.continues_segment = true,
             6 => u.leading_speech_cut = true,
-            7 => u.ambiguous_source = true,
+            7 => {
+                u.ambiguous_source = true;
+                u.leading_speech_cut = true;
+            }
             8 => u.room_id.clear(),
             9 => u.utterance_id.clear(),
             10 => u.captured_at_unix_ms = 0,

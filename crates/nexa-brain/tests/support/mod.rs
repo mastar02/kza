@@ -274,14 +274,14 @@ impl MlService for Ml {
         }
         // A real S16 waveform, distinct from the text fixtures below.
         // Deliberately emit opposing, actionable transcripts in private mode.
-        // The paired-channel fixtures exercise both complete frame limits.
-        // The long synthetic primary may also have a padded ambient reread.
+        // Exercise both frame limits and an intermediate 2.64 s crop.
+        // Synthetic primaries may also have a padded ambient reread.
+        const MID: usize = 33 * 1280;
         const LONG: usize = 87 * 1280;
-        let samples = if [LONG * 4, LONG * 4 + 32_000].contains(&request.pcm_f32le.len()) {
-            LONG
-        } else {
-            1280
-        };
+        let samples = [MID, LONG]
+            .into_iter()
+            .find(|n| [n * 4, n * 4 + 32_000].contains(&request.pcm_f32le.len()))
+            .unwrap_or(1280);
         let mono = 0.125_f32.to_le_bytes().repeat(samples);
         if request.mode() == SttMode::SignalTrial {
             if request.pcm_f32le.len() != mono.len()
@@ -300,7 +300,7 @@ impl MlService for Ml {
             } else if request.pcm_f32le == {
                 // Distinct alternating signed pairs. Exact sample order, sign,
                 // length and gain are all observable at the ML socket.
-                let first = if samples == LONG {
+                let first = if matches!(samples, MID | LONG) {
                     -0.375_f32
                 } else {
                     -0.25_f32

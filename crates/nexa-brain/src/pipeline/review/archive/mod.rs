@@ -494,11 +494,13 @@ impl Archive {
         let start = u.audio_start_bound_unix_ms;
         if row.index != self.count
             || row.room != room
-            || row.origin != "direct"
+            || !matches!(
+                (row.origin, u.ambiguous_source),
+                ("direct", false) | ("ambiguous", true)
+            )
             || row.kind != UtteranceKind::Command
             || u.kind() != row.kind
             || u.leading_speech_cut
-            || u.ambiguous_source
             || u.continues_segment
             || !u.follow_up_of.is_empty()
             || u.utterance_id.trim().is_empty()
@@ -554,7 +556,8 @@ impl Archive {
             return false;
         };
         if row.room != room
-            || row.origin != "direct"
+            || row.kind != UtteranceKind::Command
+            || !matches!(row.origin, "direct" | "ambiguous")
             || row.at > now
             || !row
                 .channels

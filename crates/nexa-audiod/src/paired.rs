@@ -1,4 +1,4 @@
-//! Optional comparison for an already delivered direct turn. Only opaque
+//! Optional comparison for an already delivered winning turn. Only opaque
 //! spans and tiny, short-lived bindings are kept here. No audio subscriber
 //! can request the other channel over the public AudioService.
 #[cfg(test)]
@@ -165,8 +165,9 @@ impl Hub {
 
     /// Called just before broadcast. Never contend with comparison work.
     pub(crate) fn note(&self, u: &AudioUtterance, totals: Totals) {
+        // A room tie does not change which physical device produced these
+        // samples. The winner alone publishes a Command. Never combine rooms.
         if u.kind() != UtteranceKind::Command
-            || u.ambiguous_source
             || u.leading_speech_cut
             || u.continues_segment
             || !u.follow_up_of.is_empty()
@@ -218,6 +219,7 @@ struct Window {
     grant: Option<ReviewGrant>,
     lease: Option<Lease>,
     renewed: Instant,
+    bound: usize,
 }
 
 impl Window {
@@ -228,6 +230,7 @@ impl Window {
             grant: None,
             lease: None,
             renewed: Instant::now(),
+            bound: 0,
         }
     }
 
@@ -263,12 +266,14 @@ impl Window {
         }
         self.lease = Some(lease);
         let mut rooms = self.hub.sources.lock().ok()?;
+        let mut bound = 0;
         for (id, source) in rooms.iter_mut() {
             if source.epoch == self.epoch && grant.room_ids.contains(id) {
                 if !source.ring.grant(lease.number) {
                     return None;
                 }
                 source.lease = Some(lease);
+                bound += 1;
                 if source
                     .slot
                     .as_ref()
@@ -277,6 +282,11 @@ impl Window {
                     source.slot = None
                 }
             }
+        }
+        drop(rooms);
+        if self.bound != bound {
+            self.bound = bound;
+            tracing::info!(bound, "private paired capture sources changed");
         }
         self.grant = Some(grant);
         self.renewed = Instant::now();
@@ -333,6 +343,9 @@ impl Drop for Window {
                 source.lease = None;
                 source.ring.clear();
             }
+        }
+        if self.bound > 0 {
+            tracing::info!("private paired capture closed");
         }
     }
 }

@@ -104,7 +104,7 @@ async fn only_an_active_private_session_receives_the_living_room_scope() {
 }
 
 #[tokio::test]
-async fn never_offer_stale_or_unscoped_samples_or_non_direct_attempts() {
+async fn never_offer_stale_or_unscoped_samples_or_non_winning_attempts() {
     for n in 0..9 {
         let (_dir, r) = opened(true).await;
         let mut session = r
@@ -116,7 +116,10 @@ async fn never_offer_stale_or_unscoped_samples_or_non_direct_attempts() {
             1 => u.room_id = "other".into(),
             2 => u.audio_start_bound_unix_ms = 10_001,
             3 => u.leading_speech_cut = true,
-            4 => u.ambiguous_source = true,
+            4 => {
+                u.ambiguous_source = true;
+                u.kind = UtteranceKind::RecoveredCommand.into();
+            }
             5 => u.kind = UtteranceKind::MultiRateWake.into(),
             6 => u.follow_up_of = "earlier".into(),
             7 => u.channels = None,

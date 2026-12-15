@@ -1,5 +1,5 @@
 //! A grant can exist only inside the current private window. Keep exactly
-//! one bounded path from a successful direct insertion to a sealed reply.
+//! one bounded path from a winning capture's insertion to a sealed reply.
 //! No access to routing, wake admission, text, playback or household calls.
 use super::{
     AudioUtterance, CancellationToken, Instant, Review, SecureRandom, SystemRandom, archive,

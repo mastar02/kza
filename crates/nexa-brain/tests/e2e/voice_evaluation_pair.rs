@@ -179,13 +179,14 @@ fn reply(request: &ReviewFetch) -> Result<ReviewSealed> {
     pair::seal(request, pcm).ok_or_else(|| "synthetic sealing failed".into())
 }
 
-async fn paired_neutrals(frames: u32, live: usize) -> Result {
+async fn paired_neutrals(frames: u32, live: usize, ambiguous: bool) -> Result {
     let (mut h, ha, llm, mut events) = setup_with_home(false).await?;
     private_review::private_mode(&mut h, true).await?;
     let revision = status(&mut h).await?.revision;
     let (mut link, grant) = Link::open(&h).await?;
     h.clock.advance(8);
-    let u = clip(&h, 1, frames, live)?;
+    let mut u = clip(&h, 1, frames, live)?;
+    u.ambiguous_source = ambiguous;
     submit(&mut h, &mut events, &u).await?;
     let request = timeout(WAIT, link.fetch(&grant, &u)).await??;
     let sealed = reply(&request)?;
@@ -222,13 +223,19 @@ async fn paired_neutrals(frames: u32, live: usize) -> Result {
     assert_eq!(page.as_array().map(Vec::len), Some(1));
     let row = &page[0];
     assert_eq!(row["admitted"], false);
-    assert_eq!(row["evaluation"]["origin"], "direct");
+    assert_eq!(
+        row["evaluation"]["origin"],
+        if ambiguous { "ambiguous" } else { "direct" }
+    );
     assert_eq!(row["channels"]["live_channel"], live);
     assert_eq!(row["channels"]["frames"], frames);
     assert_eq!(row["text"], "Una frase sin nombre");
     let trials = &row["signal_trials"];
     assert_eq!(trials["neutral"]["text"], "Nexa, prendé la luz");
     assert_eq!(trials["neutral"]["guess"]["intent"], "light_on");
+    if ambiguous {
+        assert!(trials["neutral"]["guess"]["target"].is_null());
+    }
     assert_eq!(trials["other_neutral"]["text"], "Nexa, apagá el escritorio");
     assert_eq!(trials["other_neutral"]["guess"]["intent"], "room_off");
     assert_eq!(
@@ -259,16 +266,21 @@ async fn paired_neutrals(frames: u32, live: usize) -> Result {
 
 #[tokio::test]
 async fn paired_single_frame_zero_epoch_is_private_once_only() -> Result {
-    paired_neutrals(1, 0).await
+    paired_neutrals(1, 0, false).await
 }
 
 #[tokio::test]
 async fn paired_maximum_crop_reverse_direction_is_private_once_only() -> Result {
-    paired_neutrals(87, 1).await
+    paired_neutrals(87, 1, false).await
 }
 
 #[tokio::test]
-async fn paired_grants_require_consent_presence_and_only_offer_complete_direct_origins() -> Result {
+async fn paired_uncertain_location_does_not_guess_a_destination_or_admit_the_request() -> Result {
+    paired_neutrals(33, 0, true).await
+}
+
+#[tokio::test]
+async fn paired_grants_require_consent_presence_and_only_offer_complete_winning_crops() -> Result {
     let (mut h, ha, llm, mut events) = setup_with_home(false).await?;
     denied(&h, BOOT).await?;
     let expected_revision = status(&mut h).await?.revision;
@@ -300,7 +312,10 @@ async fn paired_grants_require_consent_presence_and_only_offer_complete_direct_o
         let mut u = clip(&h, i, 1, 0)?;
         match i {
             0 => u.leading_speech_cut = true,
-            1 => u.ambiguous_source = true,
+            1 => {
+                u.ambiguous_source = true;
+                u.leading_speech_cut = true;
+            }
             2 => u.kind = Kind::MultiRateWake.into(),
             3 => u.follow_up_of = "prior".into(),
             4 => u.capture_epoch = 1,
