@@ -27,9 +27,31 @@ async fn proposed_switch(
     Ok((h, ha, llm, events))
 }
 
+async fn no_followup(h: &mut Harness, parent: &str) -> Result {
+    // Scripted confidence fixtures do not populate the acoustic parent.
+    // Address the actual capture so a mismatched parent cannot hide a permit.
+    h.capture_clip(
+        "Prendé la luz",
+        v1::AudioUtterance {
+            utterance_id: "after".into(),
+            room_id: "living".into(),
+            kind: Kind::FollowUp.into(),
+            follow_up_of: parent.into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    wait_for_expired_followup(h).await?;
+    assert!(
+        h.spoken.try_recv().is_err() && h.queries.try_recv().is_err(),
+        "{parent}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn bare_light_never_reaches_the_model_or_opens_a_listening_window() -> Result {
-    for tied in [false, true] {
+    for (tied, verified) in [(false, false), (false, true), (true, false), (true, true)] {
         for phrase in ["la luz", "luz", "la luz del escritorio"] {
             let (mut h, ha, llm, mut events) = proposed_switch(phrase).await?;
             let text = format!("Nexa, {phrase}");
@@ -42,7 +64,7 @@ async fn bare_light_never_reaches_the_model_or_opens_a_listening_window() -> Res
                     wake_score: 0.98,
                     uncontested_wake: !tied,
                     ambiguous_source: tied,
-                    parakeet_shadow_text: if tied {
+                    parakeet_shadow_text: if verified {
                         format!("{text}.")
                     } else {
                         String::new()
@@ -59,11 +81,8 @@ async fn bare_light_never_reaches_the_model_or_opens_a_listening_window() -> Res
             assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
             assert_eq!(turn["reason"], "weak_named_fragment");
             assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
-            h.capture_from("living", "after", "Prendé la luz", Kind::FollowUp, 0.0, "")
-                .await?;
-            wait_for_expired_followup(&mut h).await?;
+            no_followup(&mut h, "noun").await?;
             assert_eq!(h.tail.requests.lock().await.len(), 1);
-            assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
             h.stop().await?;
             assert!(posts(&ha).await?.is_empty() && posts(&llm).await?.is_empty());
         }
@@ -73,12 +92,19 @@ async fn bare_light_never_reaches_the_model_or_opens_a_listening_window() -> Res
 
 #[tokio::test]
 async fn prior_weak_fragments_keep_their_local_prompt_but_no_other_weak_case_gains_one() -> Result {
-    for (phrase, avg_logprob, legacy) in [
-        ("la luz", -0.84, true),
-        ("luz", -1.12, true),
-        ("la luz", -0.61, false),
-        ("luz", -0.84, false),
-        ("la luz del escritorio", -0.84, false),
+    // The old notice keeps its original candidate path. At the boundary
+    // only the recognition score changes eligibility, not a solo wake.
+    let legacy = Some("PATH_TYPE_SLOW_LLM");
+    let local = Some("PATH_TYPE_FAST_DOMOTICS");
+    for (phrase, avg_logprob, uncontested, accepted_path) in [
+        ("la luz", -0.84, false, legacy),
+        ("luz", -1.12, false, legacy),
+        ("la luz", -0.61, false, None),
+        ("la luz", -0.61, true, None),
+        ("la luz", -0.60, false, local),
+        ("la luz", -0.60, true, local),
+        ("luz", -0.84, false, None),
+        ("la luz del escritorio", -0.84, false, None),
     ] {
         let (mut h, ha, llm, mut events) = proposed_switch(phrase).await?;
         h.capture_scripted(
@@ -86,6 +112,7 @@ async fn prior_weak_fragments_keep_their_local_prompt_but_no_other_weak_case_gai
                 utterance_id: "weak".into(),
                 room_id: "living".into(),
                 kind: Kind::Command.into(),
+                uncontested_wake: uncontested,
                 wake_score: 0.98,
                 rms: 0.08,
                 ..Default::default()
@@ -102,45 +129,82 @@ async fn prior_weak_fragments_keep_their_local_prompt_but_no_other_weak_case_gai
         .await?;
         let turn: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, "weak").await?.payload_json)?;
-        assert_eq!(turn["admitted"], legacy, "{phrase} {avg_logprob} {turn}");
-        if legacy {
+        assert_eq!(
+            turn["admitted"],
+            accepted_path.is_some(),
+            "{phrase} {avg_logprob} {turn}"
+        );
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        if let Some(expected) = accepted_path {
+            assert_eq!(turn["path"], expected);
             assert_eq!(receive(&mut h.spoken).await?, REPEAT);
             h.playback().await?;
             assert_eq!(turn["reason"], "weak_named_fragment");
             assert_eq!(h.tail.requests.lock().await.len(), 1);
         } else {
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
             assert_eq!(turn["reason"], "unverified_clarification");
             assert!(h.tail.requests.lock().await.is_empty());
             assert!(h.spoken.try_recv().is_err());
         }
+        no_followup(&mut h, "weak").await?;
         h.stop().await?;
         assert!(posts(&ha).await?.is_empty() && posts(&llm).await?.is_empty());
     }
     Ok(())
 }
 
+async fn denied(
+    h: &mut Harness,
+    events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
+    id: &str,
+    path: &str,
+    reason: &str,
+) -> Result {
+    let turn: Value = serde_json::from_str(&event(events, Event::Turn, id).await?.payload_json)?;
+    // The path classifies the candidate. Only admitted/reason and the actual
+    // counters and requests establish whether the candidate proceeded.
+    assert_eq!(turn["path"], path, "{id} {turn}");
+    assert_eq!(turn["reason"], reason, "{id} {turn}");
+    assert_eq!(turn["admitted"], false, "{id} {turn}");
+    assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
+    no_followup(h, id).await?;
+    assert!(h.tail.requests.lock().await.is_empty(), "{id}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_nominal_turn_cannot_ignore_a_different_or_quoted_reading_or_a_cut() -> Result {
-    let (mut h, ha, llm, mut events) = proposed_switch("la luz").await?;
-    for (id, shadow) in [
-        ("question", "Nexa, ¿la luz?"),
-        ("quotation", "Nexa, «la luz»."),
-        ("negation", "Nexa, no prendas la luz."),
-        ("other-person", "Alexa, la luz"),
-        ("different-room", "Nexa, la luz del hall"),
-        ("verb", "Nexa, apagá la luz"),
-        ("punctuation", "..."),
-        ("cut", "Nexa, la luz"),
-        ("continued", "Nexa, la luz"),
-        ("recovered", "Nexa, la luz"),
+    for (id, phrase, shadow) in [
+        ("question", "la luz", "Nexa, ¿la luz?"),
+        ("quotation", "la luz", "Nexa, «la luz»."),
+        ("negation", "la luz", "Nexa, no prendas la luz."),
+        ("negation-first", "no prendas la luz", "Nexa, la luz"),
+        ("quote-first", "entre comillas, la luz", "Nexa, la luz"),
+        ("other-person", "la luz", "Alexa, la luz"),
+        ("added-room", "la luz", "Nexa, la luz del hall"),
+        (
+            "different-room",
+            "la luz del escritorio",
+            "Nexa, la luz del hall",
+        ),
+        ("verb", "la luz", "Nexa, apagá la luz"),
+        ("lost-verb", "prendé la luz", "Nexa, la luz"),
+        ("opposite-verb", "prendé la luz", "Nexa, apagá la luz"),
+        ("punctuation", "la luz", "..."),
+        ("cut", "la luz", "Nexa, la luz"),
+        ("continued", "la luz", "Nexa, la luz"),
+        ("recovered", "la luz", "Nexa, la luz"),
     ] {
+        let (mut h, ha, llm, mut events) = proposed_switch(phrase).await?;
         let kind = if id == "recovered" {
             Kind::RecoveredCommand
         } else {
             Kind::Command
         };
         h.capture_clip(
-            "Nexa, la luz",
+            &format!("Nexa, {phrase}"),
             v1::AudioUtterance {
                 utterance_id: id.into(),
                 room_id: "living".into(),
@@ -153,13 +217,71 @@ async fn a_nominal_turn_cannot_ignore_a_different_or_quoted_reading_or_a_cut() -
             },
         )
         .await?;
-        let turn: Value =
-            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
-        assert_eq!(turn["admitted"], false, "{id} {turn}");
-        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        let (path, reason) = match id {
+            "recovered" => ("PATH_TYPE_SLOW_LLM", "unverified_recovery"),
+            "cut" => ("PATH_TYPE_FAST_DOMOTICS", "preceding_speech_cut"),
+            "negation-first" => ("PATH_TYPE_REJECTED", "non_immediate:negation"),
+            "quote-first" => ("PATH_TYPE_REJECTED", "non_immediate:report_of_speech"),
+            "lost-verb" | "opposite-verb" => {
+                ("PATH_TYPE_FAST_DOMOTICS", "conflicting_action_evidence")
+            }
+            _ => ("PATH_TYPE_FAST_DOMOTICS", "unverified_clarification"),
+        };
+        denied(&mut h, &mut events, id, path, reason).await?;
+        let health = h.client.get_health(v1::Empty {}).await?.into_inner();
+        for counter in ["voice_admitted=0", "voice_rejected=1"] {
+            assert!(
+                health.detail.split("; ").any(|s| s == counter),
+                "{id} {counter}"
+            );
+        }
+        h.stop().await?;
+        assert!(
+            posts(&ha).await?.is_empty() && posts(&llm).await?.is_empty(),
+            "{id}"
+        );
     }
-    assert!(h.tail.requests.lock().await.is_empty());
-    assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_ringing_timer_vetoes_matching_light_nouns_and_remains_active() -> Result {
+    let (mut h, ha, llm, mut events) = proposed_switch("la luz").await?;
+    h.utterance(
+        "start",
+        "Nexa, poné un timer de dos segundos",
+        Kind::Command,
+    )
+    .await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Temporizador de 2 segundos iniciado."
+    );
+    h.playback().await?;
+    let calls = std::mem::take(&mut *h.tail.requests.lock().await);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].utterance_id, "start");
+    h.clock.advance(3);
+    h.brain.poll_household().await?;
+    assert!(
+        receive(&mut h.spoken)
+            .await?
+            .contains("Terminó el temporizador")
+    );
+    h.playback().await?;
+    h.utterance("ringing", "Nexa, la luz", Kind::Command)
+        .await?;
+    denied(
+        &mut h,
+        &mut events,
+        "ringing",
+        "PATH_TYPE_FAST_DOMOTICS",
+        "unverified_clarification",
+    )
+    .await?;
+    h.utterance("stop", "Nexa, listo", Kind::Command).await?;
+    assert_eq!(receive(&mut h.spoken).await?, "Detuve el timbre.");
+    h.playback().await?;
     h.stop().await?;
     assert!(posts(&ha).await?.is_empty() && posts(&llm).await?.is_empty());
     Ok(())
@@ -169,7 +291,7 @@ async fn a_nominal_turn_cannot_ignore_a_different_or_quoted_reading_or_a_cut() -
 async fn a_late_suffix_lost_audio_or_expiry_still_cancels_the_local_repeat() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     for (id, state, reason) in [
-        ("quote", Tail::Continued, "speech_continued"),
+        ("late-speech", Tail::Continued, "speech_continued"),
         ("lost", Tail::Unspecified, "speech_tail_unavailable"),
         ("expired", Tail::Quiet, "speech_tail_expired"),
     ] {
