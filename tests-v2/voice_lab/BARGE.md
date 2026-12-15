@@ -285,6 +285,35 @@ en otras simulaciones numéricas con semillas reservadas, pendientes de
 evaluar al fijar la candidata. Sus energías y proyecciones de señal no miden
 activaciones, comprensión del pedido ni respuesta en una sala.
 
+### Hipótesis pendiente sobre los cambios de trayecto
+
+En la grilla breve con P12 a 0,90 y `moving` en lazo cerrado, la cuarta
+candidata (`fe9bb082`) redujo de siete a dos las interrupciones de los 60
+controles de invocación. Hubo 34 entregas útiles sobre 60 pedidos. Siguen
+fallando los criterios de aceptación. Se descarta su promoción.
+
+Una voz independiente y una pérdida de alineación pueden aumentar el error
+de predicción. Un trayecto que se movió debería dejar un residuo que otro
+ajuste al parlante pueda explicar también en un bloque posterior. Antes de
+ensayar más supresión, conviene contar cuántos cortes indebidos estuvieron
+precedidos por esa señal, y cuántos pedidos legítimos presentaron lo mismo.
+
+Prueba propuesta, todavía sin implementar. Cuando el filtro descarte un
+ajuste por empeorar frente al último aceptado, comparar cuánto error de la
+predicción anterior eliminaría ese ajuste. Si elimina al menos la mitad,
+guardar sólo sus coeficientes durante un bloque. Al cerrar el bloque
+siguiente, antes de volver a ajustar, calcular los errores de ambos modelos.
+Contar una posible pérdida de alineación sólo si el alternativo vuelve a
+reducir a la mitad el error. Reutilizar la referencia existente. Mantener
+el cálculo en sombra y separar los resultados por tipo de ensayo sólo al
+puntuar.
+
+Descartar la hipótesis si el aviso llega en el bloque de la interrupción
+o después, si falta antes de algún corte indebido o si afecta a pedidos
+que ya se entregaban. Si anticipa los fallos sin esas regresiones, recién
+entonces evaluar en el laboratorio una revalidación de la alineación. La
+decisión podría influir como pronto en el bloque siguiente al aviso.
+
 ### Contrastar los filtros causales
 
 Con `--cancel-echo`, omitir `--echo-filter` o indicar `sparse` mantiene la
