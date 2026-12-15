@@ -2184,16 +2184,42 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         // Never replace the primary score. A live primary, a lost
         // sample, playback or an open continuation cancels a provisional
         // capture immediately. Keep the rolling prefix for the primary.
-        let available = current.is_none()
-            && standby.is_none()
-            && !speaking
-            && monitored.is_none()
-            && extra.is_some_and(|s| (0.0..=1.0).contains(&s))
-            && interrupted.stream.is_none()
-            && origin.is_some()
-            && !follow_up_window_open
-            && !follow_up_segment_active
-            && (0.0..*wake_threshold).contains(&score);
+        // One ordered decision drives both admission and the reason for
+        // cancelling an earlier provisional. All inputs belong to this frame.
+        let veto = if current.is_some() {
+            Some(ProvisionalVeto::Primary)
+        } else if standby.is_some() {
+            Some(ProvisionalVeto::Reserve)
+        } else if speaking || monitored.is_some() {
+            Some(if playback.is_some() {
+                ProvisionalVeto::Playback
+            } else if echo {
+                ProvisionalVeto::Echo
+            } else {
+                ProvisionalVeto::PlaybackState
+            })
+        } else if !extra.is_some_and(|s| (0.0..=1.0).contains(&s)) {
+            Some(if extra.is_none() {
+                ProvisionalVeto::SecondaryScore
+            } else {
+                ProvisionalVeto::InvalidSecondaryScore
+            })
+        } else if interrupted.stream.is_some() {
+            Some(ProvisionalVeto::Interruption)
+        } else if origin.is_none() {
+            Some(ProvisionalVeto::MissingStamp)
+        } else if follow_up_window_open || follow_up_segment_active {
+            Some(ProvisionalVeto::FollowUp)
+        } else if !(0.0..*wake_threshold).contains(&score) {
+            Some(if (0.0..=1.0).contains(&score) {
+                ProvisionalVeto::PrimaryScore
+            } else {
+                ProvisionalVeto::InvalidPrimaryScore
+            })
+        } else {
+            None
+        };
+        let available = veto.is_none();
         #[cfg(feature = "voice-lab")]
         if let Some(recording) = probe.step(lab_probe::Frame {
             available: available
@@ -2218,49 +2244,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             service.record_wake(&room.room_id, WakeEvent::Selected);
             enqueue_optional(service, &utterances, recording, &room.room_id);
         }
-        if provisional.as_ref().is_some_and(|(_, rec)| {
-            !available
-                || !rec
-                    .quiet_proof
-                    .as_ref()
-                    .is_some_and(crate::arbiter::QuietProof::current)
+        if let Some(cause) = provisional.as_ref().and_then(|(_, rec)| {
+            veto.or_else(|| match &rec.quiet_proof {
+                Some(proof) if proof.current() => None,
+                Some(_) => Some(ProvisionalVeto::InvalidProof),
+                None => Some(ProvisionalVeto::MissingProof),
+            })
         }) {
-            // Diagnose the first blocking condition only after cancellation.
-            // Never query playback, a model or the quiet proof twice.
-            let cause = if available {
-                if provisional
-                    .as_ref()
-                    .is_some_and(|(_, rec)| rec.quiet_proof.is_some())
-                {
-                    ProvisionalVeto::InvalidProof
-                } else {
-                    ProvisionalVeto::MissingProof
-                }
-            } else if current.is_some() {
-                ProvisionalVeto::Primary
-            } else if standby.is_some() {
-                ProvisionalVeto::Reserve
-            } else if playback.is_some() {
-                ProvisionalVeto::Playback
-            } else if echo {
-                ProvisionalVeto::Echo
-            } else if speaking {
-                ProvisionalVeto::PlaybackState
-            } else if extra.is_none() {
-                ProvisionalVeto::SecondaryScore
-            } else if !extra.is_some_and(|s| (0.0..=1.0).contains(&s)) {
-                ProvisionalVeto::InvalidSecondaryScore
-            } else if interrupted.stream.is_some() {
-                ProvisionalVeto::Interruption
-            } else if origin.is_none() {
-                ProvisionalVeto::MissingStamp
-            } else if follow_up_window_open || follow_up_segment_active {
-                ProvisionalVeto::FollowUp
-            } else if !(0.0..=1.0).contains(&score) {
-                ProvisionalVeto::InvalidPrimaryScore
-            } else {
-                ProvisionalVeto::PrimaryScore
-            };
             provisional = None;
             capture_busy.store(
                 speaking || follow_up_window_open || follow_up_segment_active,

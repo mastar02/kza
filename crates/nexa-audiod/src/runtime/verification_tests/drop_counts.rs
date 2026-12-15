@@ -79,7 +79,8 @@ async fn capture_loss_and_expiry_are_per_room_and_yield_is_not_a_drop() {
     service.record_wake(ROOM, WakeEvent::Yielded);
     service.record_wake(other, WakeEvent::GuardBlockedFrame);
     service.drop_command(MARKER, WakeDrop::NextTurn);
-    assert!(log.fields().is_empty());
+    let global_only = json!({"message":"wake counter unavailable","wake_drop_unattributed":true});
+    assert_eq!(log.fields(), [global_only.clone()]);
     service.drop_command(
         ROOM,
         WakeDrop::CaptureGap {
@@ -94,6 +95,7 @@ async fn capture_loss_and_expiry_are_per_room_and_yield_is_not_a_drop() {
     assert_eq!(
         fields,
         [
+            global_only,
             json!({"message":"capture samples lost; clearing partial speech","room_id":ROOM,"stage":"capture",
             "wake_dropped":true,"cause":"discontinuity","command":true,"discarded_samples":296}),
             json!({"message":"wake arbitration expired before completion","room_id":other,"stage":"arbitration",

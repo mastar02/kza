@@ -442,6 +442,10 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         self.diagnostics.utterances_dropped.fetch_add(1, Relaxed);
         if counted {
             reason.report(room_id);
+        } else {
+            // Keep global-only drops visible without printing an unchecked
+            // room name or passing them off as per-microphone increments.
+            tracing::warn!(wake_drop_unattributed = true, "wake counter unavailable");
         }
     }
 
