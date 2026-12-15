@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
+use nexa_audiod::arbiter::WakeArbiter;
 use nexa_audiod::capture_seal::{CaptureControl, CaptureState};
 use nexa_audiod::dsp::FRAME_SAMPLES;
 use nexa_audiod::grpc::AudioService;
@@ -12,13 +13,13 @@ use nexa_audiod::hw::{amp::Ma1260, simulation::Simulation};
 use nexa_audiod::ring::CaptureProducer;
 use nexa_audiod::runtime::{RoomPipeline, SharedShadow};
 use nexa_audiod::traits::{
-    AudioError, CaptureCounters, CaptureSource, DisabledShadow, VadEngine, WakeEngine,
+    AudioError, CaptureCounters, CaptureSource, DisabledShadow, ShadowStt, VadEngine, WakeEngine,
 };
 use nexa_config::{Ma1260Connection, RoomDefinition, XvfTuning};
 use nexa_proto::v1::audio_service_client::AudioServiceClient;
 use nexa_proto::v1::audio_service_server::AudioServiceServer;
 use nexa_proto::v1::{
-    AudioUtterance, CommandTailState as State, SubscribeUtterancesRequest, UtteranceKind,
+    AudioUtterance, CommandTailState as State, Empty, SubscribeUtterancesRequest, UtteranceKind,
     WaitForCommandTailRequest as Query,
 };
 use tokio::net::{UnixListener, UnixStream};
@@ -81,10 +82,10 @@ impl WakeEngine for Detector {
     }
 }
 
-fn room() -> RoomDefinition {
+fn room(id: &str) -> RoomDefinition {
     RoomDefinition {
-        room_id: "living".into(),
-        name: "living".into(),
+        room_id: id.into(),
+        name: id.into(),
         mic_usb_port: None,
         mic_serial: None,
         mic_channel: 0,
@@ -123,7 +124,37 @@ async fn frames(tx: &mpsc::Sender<Input>, count: usize, sample: f32) {
     }
 }
 
-async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: State) {
+struct Lab {
+    service: Arc<AudioService<Ma1260, Simulation>>,
+    client: AudioServiceClient<Channel>,
+    events: tonic::Streaming<AudioUtterance>,
+    server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+    _temp: tempfile::TempDir,
+}
+
+impl Lab {
+    async fn processed(&self, id: &str, count: u64) {
+        let mut client = self.client.clone();
+        loop {
+            let snapshot = client.get_microphones(Empty {}).await.unwrap().into_inner();
+            if snapshot
+                .microphones
+                .iter()
+                .any(|m| m.room_id == id && m.frames_captured >= count)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn stop(self) {
+        self.server.abort();
+        assert!(self.server.await.unwrap_err().is_cancelled());
+    }
+}
+
+async fn lab() -> Lab {
     let mut capture = CaptureControl::restore(CaptureState::default(), true).unwrap();
     capture.acknowledge_resumed(0).unwrap();
     let service = Arc::new(
@@ -156,16 +187,28 @@ async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: St
         .await
         .unwrap();
     let mut client = AudioServiceClient::new(channel);
-    let mut events = client
+    let events = client
         .subscribe_utterances(SubscribeUtterancesRequest::default())
         .await
         .unwrap()
         .into_inner();
+    Lab {
+        service,
+        client,
+        events,
+        server,
+        _temp: temp,
+    }
+}
+
+async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: State) {
+    let mut lab = lab().await;
+    let client = lab.client.clone();
     let (stop, shutdown) = watch::channel(false);
     let (tx, rx) = mpsc::channel(64);
     let worker = tokio::spawn(
-        RoomPipeline::new(&room(), Source(rx), Detector, Detector, 0.4).run(
-            service,
+        RoomPipeline::new(&room("living"), Source(rx), Detector, Detector, 0.4).run(
+            lab.service.clone(),
             Arc::new(SharedShadow::new(DisabledShadow)),
             shutdown,
         ),
@@ -173,7 +216,7 @@ async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: St
     frames(&tx, 1, 0.8).await;
     frames(&tx, 5, 0.04).await;
     frames(&tx, 8, 0.0).await;
-    let u = events.message().await.unwrap().unwrap();
+    let u = lab.events.message().await.unwrap().unwrap();
     assert_eq!(u.kind(), UtteranceKind::Command);
     assert_eq!(u.pcm_f32le.len(), 14 * FRAME_SAMPLES * 4);
     let key = query(&u);
@@ -198,7 +241,7 @@ async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: St
     assert_eq!(inspect(client.clone(), key).await, expected);
     if voiced >= 3 {
         frames(&tx, 8, 0.0).await;
-        let follow = events.message().await.unwrap().unwrap();
+        let follow = lab.events.message().await.unwrap().unwrap();
         assert_eq!(follow.kind(), UtteranceKind::FollowUp);
         assert_eq!(follow.follow_up_of, u.utterance_id);
         frames(&tx, 24, 0.0).await;
@@ -206,8 +249,7 @@ async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: St
     }
     stop.send_replace(true);
     worker.await.unwrap().unwrap();
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
+    lab.stop().await;
 }
 
 #[tokio::test]
@@ -239,6 +281,135 @@ async fn command_tail_uds_lost_input_is_never_quiet() {
         for fault in [Input::Gap, Input::Disconnect] {
             exercise(12, 0, Some(fault), State::Unspecified).await;
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn command_tail_uds_held_rescue_uses_the_original_endpoint() {
+    timeout(Duration::from_secs(6), async {
+        let mut lab = lab().await;
+        let arbiter = WakeArbiter::default();
+        let (stop, shutdown) = watch::channel(false);
+        let start = |id: &str| {
+            let (tx, rx) = mpsc::channel(64);
+            let pipe = RoomPipeline::new(&room(id), Source(rx), Detector, Detector, 0.4)
+                .with_arbiter(arbiter.clone());
+            let worker = tokio::spawn(pipe.run(
+                lab.service.clone(),
+                Arc::new(SharedShadow::new(DisabledShadow)),
+                shutdown.clone(),
+            ));
+            (tx, worker)
+        };
+        let (peer, hall) = start("hall");
+        let (mine, living) = start("living");
+        frames(&peer, 1, 0.95).await;
+        frames(&peer, 1, 0.0).await;
+        lab.processed("hall", 2).await;
+        frames(&mine, 1, 0.8).await;
+        frames(&mine, 4, 0.2).await;
+        frames(&mine, 18, 0.0).await;
+        lab.processed("living", 23).await;
+        // Only the reserved room hears these words. The louder room has
+        // not yet released its claim, so no UDS reader has the ID yet.
+        frames(&mine, 2, 0.04).await;
+        frames(&mine, 1, 0.0).await;
+        lab.processed("living", 26).await;
+        frames(&peer, 36, 0.0).await;
+        lab.processed("hall", 38).await;
+        frames(&mine, 4, 0.0).await;
+        let event = lab.events.message().await.unwrap().unwrap();
+        assert_eq!(event.room_id, "living");
+        assert_eq!(event.kind(), UtteranceKind::RecoveredCommand);
+        assert_eq!(
+            inspect(lab.client.clone(), query(&event)).await,
+            State::Continued
+        );
+        stop.send_replace(true);
+        hall.await.unwrap().unwrap();
+        living.await.unwrap().unwrap();
+        lab.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Default)]
+struct SecondView(f32);
+
+impl WakeEngine for SecondView {
+    fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        self.0 = if (samples[0] - 0.3).abs() < 1e-4 {
+            0.81
+        } else {
+            0.0
+        };
+        Detector.wake_score(samples)
+    }
+
+    fn additional_score(&self) -> Option<f32> {
+        Some(self.0)
+    }
+}
+
+struct Verifier(Arc<tokio::sync::Notify>, mpsc::Receiver<()>);
+
+impl ShadowStt for Verifier {
+    fn additional_only(&self) -> bool {
+        true
+    }
+
+    fn transcribe(&mut self, _: &[f32]) -> Result<String, AudioError> {
+        self.0.notify_one();
+        self.1.blocking_recv().ok_or(AudioError::Unavailable)?;
+        Ok("verified".into())
+    }
+}
+
+#[tokio::test]
+async fn command_tail_uds_secondary_observes_speech_during_verification() {
+    timeout(Duration::from_secs(6), async {
+        let mut lab = lab().await;
+        let (stop, shutdown) = watch::channel(false);
+        let (tx, rx) = mpsc::channel(64);
+        let verifying = Arc::new(tokio::sync::Notify::new());
+        let (release, held) = mpsc::channel(1);
+        let worker = tokio::spawn(
+            RoomPipeline::new(
+                &room("living"),
+                Source(rx),
+                Detector,
+                SecondView::default(),
+                0.4,
+            )
+            .run(
+                lab.service.clone(),
+                Arc::new(SharedShadow::new(Verifier(verifying.clone(), held))),
+                shutdown,
+            ),
+        );
+        frames(&tx, 24, 0.001).await;
+        frames(&tx, 10, 0.04).await;
+        frames(&tx, 1, 0.3).await;
+        frames(&tx, 14, 0.04).await;
+        frames(&tx, 11, 0.001).await;
+        verifying.notified().await;
+        frames(&tx, 2, 0.04).await;
+        frames(&tx, 1, 0.0).await;
+        lab.processed("living", 63).await;
+        release.send(()).await.unwrap();
+        let event = lab.events.message().await.unwrap().unwrap();
+        assert_eq!(event.kind(), UtteranceKind::MultiRateWake);
+        assert_eq!(event.parakeet_shadow_text, "verified");
+        assert_eq!(
+            inspect(lab.client.clone(), query(&event)).await,
+            State::Continued
+        );
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+        lab.stop().await;
     })
     .await
     .unwrap();
