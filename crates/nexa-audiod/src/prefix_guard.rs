@@ -93,6 +93,44 @@ mod tests {
     }
 
     #[test]
+    fn a_clause_outside_the_crop_can_be_separated_from_the_name() {
+        for kept in 15..=24 {
+            for quiet in [8, 14, 22, 30, 31] {
+                for head in [0, 6, 8] {
+                    let older = format!("#####+{}", ".".repeat(quiet - head));
+                    let clip = format!("{}{}", ".".repeat(head), "#".repeat(kept - head));
+                    let mut guard = trace(&(older + &clip));
+                    assert!(guard.clipped_speech(kept), "{kept} {quiet} {head}");
+                    // Never inherit a clause already delivered in an earlier turn.
+                    guard.retain_latest(kept);
+                    assert!(!guard.clipped_speech(kept));
+                }
+            }
+        }
+        // A single extra frame of the wake can fall outside the crop.
+        assert!(trace("#####+............########+.#######").clipped_speech(15));
+    }
+
+    #[test]
+    fn a_delayed_clause_needs_sustained_audible_voice_and_expires() {
+        for kept in 1..=24 {
+            let clip = "#".repeat(kept);
+            for prior in ["####+", "########", "+++#####+", "#######++"] {
+                let older = format!("{prior}{}", ".".repeat(32));
+                assert!(!trace(&(older + &clip)).clipped_speech(kept));
+            }
+            for prior in ["###", "##++", "#+++", "####!", "!!!!", "##!##", "#+#"] {
+                let last = if prior == "####!" { 31 } else { 10 };
+                let older = format!("{prior}{}", ".".repeat(last));
+                assert!(!trace(&(older + &clip)).clipped_speech(kept), "{prior}");
+            }
+        }
+        // An isolated syllable inside a kept prefix is not an omitted clause.
+        let clip = ".......####........#####";
+        assert!(!trace(clip).clipped_speech(clip.len()));
+    }
+
+    #[test]
     fn only_sustained_real_speech_can_veto_and_old_evidence_expires() {
         for prior in [
             "!",
