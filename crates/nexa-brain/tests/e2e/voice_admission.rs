@@ -3,6 +3,8 @@
 use super::*;
 #[path = "voice_admission/ambiguous_source.rs"]
 mod ambiguous_source;
+#[path = "voice_admission/cancel_guard.rs"]
+mod cancel_guard;
 #[path = "voice_admission/command_tail.rs"]
 mod command_tail;
 
