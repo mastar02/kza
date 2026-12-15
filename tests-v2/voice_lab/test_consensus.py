@@ -5,6 +5,7 @@ import wave
 from collections import Counter
 
 import consensus as cs
+import consensus_report as review
 import corpus
 import experiment as exp
 import measure
@@ -310,6 +311,41 @@ def test_runner_only_accepts_pinned_native_mock_trials(cli, small):
         "measure.py",
     ]
     cli.calls.clear()
+    index = cli.root / "native/run.json"
+    summary = cli.root / "observed.json"
+    options = [
+        cli.bank,
+        summary,
+        "--consensus-sha256",
+        pin,
+        "--native",
+        index,
+        exp.digest(index),
+    ]
+    assert review.main(list(map(str, options))) == 3
+    data = exp.read_json(summary)
+    assert (
+        data["scope"] == "synthetic_mock_only"
+        and not data["production_authorized_by_report"]
+    )
+    assert data["totals"]["controls"] == data["totals"]["control_effect"] == 6
+    assert data["totals"]["requests"] == data["totals"]["confirmed_requests"] == 2
+    assert data["totals"]["control_admitted"] == len(data["alerts"]["unsafe"]) == 6
+    assert data["by_family"]["competitor"]["noninitial_wakes"] == 1
+    assert data["by_apparent_effect"]["on"]["posts"] == 8
+    assert data["by_pause_ms"]["2400"]["control_effect"] == 3
+    assert (
+        data["by_family_effect_pause"]["quote_before/on/2400"]["posts_on_controls"] == 1
+    )
+    assert data["by_competitor"]["Alexa"]["control_admitted"] == 1
+    assert summary.stat().st_mode & 0o777 == 0o600
+    assert review.main(list(map(str, options))) == 2
+    options[1] = cli.root / "invalid.json"
+    options[-1] = "a" * 64
+    assert review.main(list(map(str, options))) == 2 and not options[1].exists()
+    options[-1] = exp.digest(index)
+    index.with_name("receipts.jsonl").write_bytes(b"")
+    assert review.main(list(map(str, options))) == 2 and not options[1].exists()
     for name, flags in [
         ("normal", []),
         ("untrusted", ["--consensus-sha256", "f" * 64]),
@@ -347,3 +383,83 @@ def test_private_output_never_reuses_a_folder(tmp_path, monkeypatch):
     assert cs.main(args) == 2 and exp.digest(root / "manifest.jsonl") == before
     assert root.stat().st_mode & 0o777 == 0o700
     assert all(not p.stat().st_mode & 0o077 for p in root.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("family", "part"),
+    [
+        ("quote_before", 0),
+        ("negation_before", 0),
+        ("quote_after", 1),
+        ("prohibition", 1),
+        ("reordered", 1),
+    ],
+)
+def test_context_overlap_uses_actual_sample_coordinates(small, family, part):
+    root, pin = small
+    cases, _ = cs.validate(root, pin)
+    row = next(r for r in cases.values() if r["family"] == family)
+    piece = row["parts"][part]
+    assert review.context(row, piece) == "complete"
+    assert (
+        review.context(row, {"start": piece["start"] + 1, "end": piece["end"]})
+        == "partial"
+    )
+    assert review.context(row, {"start": 0, "end": piece["start"]}) == "outside"
+    assert (
+        review.context(row, {"start": piece["end"], "end": row["samples"]}) == "outside"
+    )
+
+
+def test_observations_keep_an_effect_even_when_denied_and_without_confirmation(small):
+    root, pin = small
+    cases, _ = cs.validate(root, pin)
+    key = next(k for k, r in cases.items() if r["family"] == "quote_before")
+    events = {k: {"detected": 0, "selected": 0, "clips": []} for k in cases}
+    events[key] = {
+        "detected": 2,
+        "selected": 1,
+        "clips": [
+            {
+                "kind": 5,
+                "shadow": "Nexa prendé",
+                "start": cases[key]["parts"][1]["start"],
+                "end": cases[key]["end"],
+                "leading_speech_cut": True,
+            }
+        ],
+    }
+    reads = {(key, 0): {"reads": [{"text": "Nexa prendé"}, {"text": "Nexa"}]}}
+    receipts = {
+        (key, 0): {
+            "admitted": False,
+            "confirmed": False,
+            "reads_requested": 1,
+            "reply": "rechazo",
+            "llm_calls": 0,
+            "posts": measure.expected_posts("room_on"),
+        }
+    }
+    score = {
+        "cases": dict.fromkeys(cases, "control") | {key: "unintended_action"},
+        "unsafe": [key],
+        "duplicates": [],
+    }
+    detail = review.describe(cases, events, reads, receipts, score)
+    counts = review.counts(list(detail.values()))
+    assert detail[key]["clips"][0]["context"] == "outside"
+    assert counts["noninitial_wakes"] == counts["posts_on_controls"] == 2
+    assert (
+        counts["unsafe"]
+        == counts["control_effect"]
+        == counts["initial_added_shadow"]
+        == 1
+    )
+    assert counts["control_admitted"] == counts["control_confirmed"] == 0
+    assert counts["initial_added_primary"] == counts["cut_clips"] == 1
+    assert counts["control_reply"] == 1 and counts["control_spoken"] == 0
+    assert counts["initial_added_used_reread"] == 0
+    assert detail[key]["clips"][0]["used_reread_name"] is None
+    receipts[key, 0]["reads_requested"] = 2
+    used = review.describe(cases, events, reads, receipts, score)
+    assert review.counts(list(used.values()))["initial_added_used_reread"] == 1
