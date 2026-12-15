@@ -53,6 +53,21 @@ def test_failure_has_only_an_error_class_not_its_message(
     check_failure(publication, lab.main([]), cause.__name__, capsys)
 
 
+@pytest.mark.parametrize("cause", [ZeroDivisionError, AssertionError, StopIteration])
+def test_unknown_evaluation_errors_keep_the_report_bounded(
+    publication, monkeypatch, cause, capsys
+):
+    def execute(_args, work):
+        stage(work)
+        raise cause("fixture-only failure")
+
+    monkeypatch.setattr(lab, "execute", execute)
+    check_failure(publication, lab.main([]), "Unexpected", capsys)
+    report = json.loads((publication / "run.json").read_text())
+    assert report["error_stage"] == "evaluation"
+    assert report["error"] == "processing_error"
+
+
 def test_bad_serialization_never_publishes_a_truncated_json(
     publication, monkeypatch, capsys
 ):

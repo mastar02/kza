@@ -207,6 +207,10 @@ def produce(args, output, staging):
         reason, kind = "invalid_data", type(error).__name__
     except (OSError, subprocess.SubprocessError) as error:
         reason, kind = "execution_error", type(error).__name__
+    except Exception:
+        # CLI boundary: report a failed run without emitting an untrusted
+        # exception name, message or traceback. Never catch interrupts.
+        reason, kind = "processing_error", "Unexpected"
     # Discard all partial evidence. Exception messages and their arguments
     # may contain paths, untrusted values or transcripts, even on Invalid.
     report = dict(
