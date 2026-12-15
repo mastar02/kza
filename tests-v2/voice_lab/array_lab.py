@@ -372,10 +372,23 @@ def main(argv=None):
         action="store_true",
         help="Simular recuperación experimental entre tres o cuatro salas.",
     )
+    parser.add_argument(
+        "--onnx",
+        nargs=4,
+        metavar=("MODELS", "ORT", "VAD_SHA256", "ORT_SHA256"),
+        help="Comparar cuatro salas con VAD Silero y detector primario en CPU.",
+    )
     args = parser.parse_args(argv)
     previous = os.umask(0o077)
     try:
-        data = run(args.bank, args.report, args.full, args.group_recovery)
+        if args.onnx:
+            import array_onnx
+
+            data = array_onnx.run(
+                args.bank, args.report, args.full, args.group_recovery, args.onnx
+            )
+        else:
+            data = run(args.bank, args.report, args.full, args.group_recovery)
     except (
         exp.Invalid,
         KeyboardInterrupt,
