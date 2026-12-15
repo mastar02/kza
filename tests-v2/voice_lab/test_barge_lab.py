@@ -13,7 +13,7 @@ import pytest
 def cases():
     data = {}
     for voice in range(3):
-        for phrase, (_, label) in enumerate(corpus.phrases("tune")):
+        for phrase, (text, label) in enumerate(corpus.phrases("tune")):
             for distance in range(2):
                 key = f"tune-{voice}-{phrase:03}-{distance}"
                 data[key] = {
@@ -21,7 +21,7 @@ def cases():
                     "split": "tune",
                     "sha256": "a" * 64,
                     "request": label != "none",
-                    "named": label != "none",
+                    "named": text.startswith("Nexa, "),
                     "onset": 30 * lab.FRAME + 320 * distance,
                     "end": 50 * lab.FRAME,
                     "samples": 116 * lab.FRAME,
@@ -41,14 +41,21 @@ def native(plan):
             "speech": span - 1000,
             "speech_kept": span - 1000,
             "unmatched_chunks": 0,
+            "masked": 0,
+            "masked_prefix": 0,
         }
         yes = t["user"]
+        stop = yes and t.get("mode") != "reference"
         yield {
             "index": i,
             "observed": {
-                "stop_sample": 33 * lab.FRAME if yes else None,
-                "burst_us": 27_100 if yes else None,
-                "onnx_us": 2_600 if yes else None,
+                "stop_sample": 33 * lab.FRAME if stop else None,
+                "burst_us": 27_100 if stop else None,
+                "onnx_us": 2_600 if stop else None,
+                "threshold_frames": int(yes),
+                "masked_frames": 0,
+                "guard_blocked": 0,
+                "incomplete": 0,
                 "detected": int(yes),
                 "published": int(yes),
                 "dropped": 0,
@@ -71,6 +78,124 @@ def test_paired_grid_uses_other_voices_and_no_call_replies():
         b = plan["samples"][yes["reply"]]["id"]
         assert a[5] != b[5] and b.endswith("-049-0")
     assert set(lab.MIXES) == {(0, 0), (200, 80), (200, 200), (700, 80), (700, 200)}
+
+
+def test_contrast_preserves_the_original_grid_and_pairs_no_playback_by_wav_and_lead():
+    frozen = cases()
+    base = lab.make_plan(frozen, False)
+    both = lab.make_plan(frozen, False, contrast=True, named_playback=True)
+    assert both["trials"][:120] == base["trials"]
+    assert both["samples"][: len(base["samples"])] == base["samples"]
+    assert len(both["trials"]) == 120 + 24 + 120
+    full = lab.make_plan(cases(), True, contrast=True, named_playback=True)
+    assert len(full["trials"]) == 2040 + 408 + 2040
+    refs = [t for t in both["trials"] if t.get("mode") == "reference"]
+    assert refs == [{**t, "mode": "reference"} for t in base["trials"] if not t["gain"]]
+    for t in both["trials"]:
+        if t.get("mode") in ("mention", "invocation"):
+            reply = both["samples"][t["reply"]]["id"]
+            assert not t["user"] and not frozen[reply]["request"]
+            assert reply[5] != both["samples"][t["source"]]["id"][5]
+            assert reply.endswith("-055-0" if t["mode"] == "mention" else "-056-0")
+    observed = lab.score(both, list(native(both)))
+    assert observed["groups"] == lab.score(base, native(base))["groups"]
+    assert observed["contrast"]["no_playback"]["inputs"] == 6
+    assert observed["contrast"]["no_playback"]["user"]["trials"] == 12
+    assert observed["named_playback"]["mention"]["g700_d80"]["trials"] == 12
+
+
+def test_unpaired_counts_cannot_hide_crossed_losses_or_detector_failures():
+    plan = lab.make_plan(cases(), False, contrast=True)
+    rows = list(native(plan))
+
+    def miss(i, *, threshold=0, detected=0):
+        r = rows[i]["observed"]
+        r.update(published=0, threshold_frames=threshold, detected=detected)
+        c = r["coverage"]
+        c.update(retained=0, leading_lost=c["samples"], speech_kept=0, prefix_kept=0)
+        return r
+
+    # First two paired windows have opposite outcomes at each step. Counts
+    # alone misleadingly show no difference in the published_once total.
+    miss(120)
+    miss(10, threshold=1)["blocked"] = 1
+    echo = miss(2)
+    echo["masked_frames"] = 1
+    echo["coverage"].update(masked=lab.FRAME, masked_prefix=lab.FRAME)
+    miss(4, threshold=1, detected=1)["no_speech"] = 1
+    result = lab.score(plan, rows)
+    c = result["contrast"]
+    assert c["playback_vs_no_playback"]["published_once"] == {
+        "both": 10,
+        "lost": 1,
+        "gained": 1,
+        "neither": 0,
+    }
+    assert c["echo_vs_playback"]["g200_d80"]["published_once"] == {
+        "both": 10,
+        "lost": 1,
+        "gained": 1,
+        "neither": 0,
+    }
+    assert c["paths"]["g200_d80"]["published_once"]["010"] == 1
+    assert c["paths"]["g200_d80"]["published_once"]["101"] == 1
+    assert c["no_playback"]["repeat_disagreements"]["detected"] == 1
+    assert c["no_playback"]["user"]["unpublished_stages"]["no_threshold"] == 1
+    dry = result["groups"]["g0_d0"]["user"]
+    assert dry["unpublished_stages"]["not_admitted"] == 1
+    assert result["groups"]["g200_d80"]["prefix_320ms_masked"]["hits"] == lab.FRAME
+    failed = result["groups"]["g200_d200"]["user"]["unpublished_stages"]
+    assert failed["after_detection"] == 1
+
+
+def test_named_negatives_never_enter_positive_or_original_control_totals():
+    plan = lab.make_plan(cases(), False, named_playback=True)
+    rows = list(native(plan))
+    i = next(
+        i
+        for i, t in enumerate(plan["trials"])
+        if t.get("mode") == "invocation" and t["gain"] == 700 and t["delay_ms"] == 200
+    )
+    rows[i]["observed"].update(
+        stop_sample=31 * lab.FRAME,
+        burst_us=5100,
+        onnx_us=1100,
+        threshold_frames=3,
+        detected=2,
+        published=2,
+    )
+    data = lab.score(plan, rows)
+    assert "contrast" not in data
+    assert data["groups"]["all"]["control_interruptions"]["hits"] == 0
+    assert data["groups"]["all"]["control_publications"] == 0
+    assert data["named_playback"]["mention"]["all"]["false_detections"]["hits"] == 0
+    f = data["named_playback"]["invocation"]["g700_d200"]
+    assert f["false_detections"] == f["false_stops"] == f["false_publications"]
+    assert f["false_stops"] == lab.rate(1, 12)
+    assert f["published"] == f["detected"] == 2
+    assert f["duplicate_trials"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad", ["stop", "mask", "fake_reference", "named_user", "masked_retained"]
+)
+def test_reject_cross_contamination_between_control_and_user_paths(bad):
+    plan = lab.make_plan(cases(), False, contrast=True, named_playback=True)
+    rows = list(native(plan))
+    ref = next(i for i, t in enumerate(plan["trials"]) if t.get("mode") == "reference")
+    named = next(i for i, t in enumerate(plan["trials"]) if t.get("mode") == "mention")
+    if bad == "stop":
+        rows[ref]["observed"].update(stop_sample=31 * lab.FRAME, burst_us=10, onnx_us=1)
+    if bad == "mask":
+        rows[ref]["observed"]["masked_frames"] = 1
+    if bad == "fake_reference":
+        plan["trials"][ref]["gain"] = 200
+    if bad == "named_user":
+        plan["trials"][named]["user"] = True
+    if bad == "masked_retained":
+        rows[0]["observed"]["coverage"].update(masked=1280, masked_prefix=1280)
+    with pytest.raises(exp.Invalid):
+        lab.score(plan, rows)
 
 
 def test_timing_preserves_phase_and_separates_early_late_missed_and_control_stops():
@@ -101,8 +226,8 @@ def test_lost_audio_keeps_its_denominator_and_repeats_never_boost_retention():
     missing["published"] = 0
     c = missing["coverage"]
     c.update(retained=0, leading_lost=c["samples"], speech_kept=0, prefix_kept=0)
-    rows[4]["observed"]["published"] = 3
-    rows[5]["observed"]["published"] = 2
+    rows[4]["observed"].update(published=3, detected=3, threshold_frames=3)
+    rows[5]["observed"].update(published=2, detected=2, threshold_frames=2)
     report = lab.score(plan, rows)
     total = report["groups"]["all"]
     assert total["user"]["unpublished"] == 1
@@ -130,6 +255,8 @@ def test_lost_audio_keeps_its_denominator_and_repeats_never_boost_retention():
         "bad_voice",
         "altered_vad",
         "negative",
+        "overclaimed_activation",
+        "unregistered_publication",
     ],
 )
 def test_malformed_results_never_reach_the_summary(change):
@@ -152,12 +279,18 @@ def test_malformed_results_never_reach_the_summary(change):
         r["coverage"]["speech"] += 1
     if change == "negative":
         rows[1]["observed"]["coverage"] = r["coverage"]
+    if change == "overclaimed_activation":
+        r["blocked"] = 1
+    if change == "unregistered_publication":
+        r["detected"] = 0
     with pytest.raises((exp.Invalid, ValueError)):
         lab.score(plan, rows)
 
 
+@pytest.mark.parametrize("options", [[], ["--contrast", "--named-playback"]])
 def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
     monkeypatch,
+    options,
 ):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -194,13 +327,20 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
 
         monkeypatch.setattr(exp, "invoke", invoke)
         out = root / "ok.json"
-        extra = ["--ort", str(root / "ort.so"), "--threshold", "0.37"]
+        extra = ["--ort", str(root / "ort.so"), "--threshold", "0.37", *options]
         assert lab.main([str(bank), str(root), str(out), *extra]) == 0
         raw = out.read_text()
         report = json.loads(raw)
         assert report["assets"]["wake"]["files"] == 3
         assert not report["production_authorized_by_report"]
         assert report["groups"]["all"]["user"]["trials"] == 60
+        if options:
+            assert report["schema"] == "nexa-synthetic-barge-v2"
+            assert report["contrast"]["no_playback"]["user"]["trials"] == 12
+            assert report["named_playback"]["invocation"]["all"]["trials"] == 60
+        else:
+            assert report["schema"] == "nexa-synthetic-barge-v1"
+            assert "contrast" not in report and "named_playback" not in report
         assert all(
             x not in raw for x in (str(root), "pcm", "Nexa,", "transcript", "observed")
         )

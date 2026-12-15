@@ -95,3 +95,72 @@ La retención sólo prueba que llegó la mezcla de ese intervalo. La inteligibil
 el acierto de transcripción, las órdenes ejecutadas y la interrupción con
 parlantes físicos requieren pruebas independientes. El informe no contiene
 audio ni texto de conversaciones.
+
+## Separar la activación, la reproducción y el eco
+
+La grilla original queda disponible sin opciones adicionales. Podés combinar
+`--contrast` y `--named-playback` o pedir cada ampliación por separado. Los
+informes ampliados llevan el esquema `nexa-synthetic-barge-v2`. Conservan los
+grupos originales y sus denominadores. La salida breve de consola sigue
+correspondiendo a `groups.all`. Leé el JSON guardado para ver los contrastes.
+
+```sh
+python3 tests-v2/voice_lab/barge_lab.py "$TUNE" "$MODELS" "$EVID/contrast.json" \
+  --ort "$ORT" --threshold 0.4 --contrast --named-playback
+```
+
+| Opción | Casos adicionales | Con `--full` |
+| --- | ---: | ---: |
+| `--contrast` | 24 | 408 |
+| `--named-playback` | 120 | 2040 |
+| Total con ambas y la grilla original | 264 | 4488 |
+
+`--contrast` reproduce en el micrófono exactamente los mismos bloques que
+`g0_d0` y conserva la fase, el ruido y los tiempos del ensayo. La referencia
+omite la llamada al parlante. Enviar ceros por esa llamada activaría las
+reglas de reproducción. Los controles correspondientes siguen usando sólo
+ruido. No se calcula tiempo de interrupción para la referencia.
+
+- `contrast.no_playback` resume los resultados sin parlante. Se repite cada
+  WAV por cada adelanto para conservar el emparejamiento. En modo breve hay
+  6 entradas distintas y 12 observaciones de usuario. `repeat_disagreements`
+  cuenta cuántas entradas discrepan entre repeticiones de cada etapa.
+- `playback_vs_no_playback` compara la referencia con `g0_d0`.
+  `echo_vs_playback` compara `g0_d0` con cada ganancia y retardo. Cada
+  transición usa la misma entrada y adelanto. `both` y `neither` son los casos
+  coincidentes. `lost` y `gained` cuentan por separado pérdidas y recuperaciones.
+- `paths` cruza los tres resultados por pedido. Los bits siguen el orden de
+  `path_order`, primero sin parlante, luego con reproducción sin eco y por último
+  con eco. Por ejemplo, `paths.g700_d80.published_once.110` cuenta los pedidos
+  con una publicación en las dos primeras condiciones que pierden esa
+  propiedad al sumar eco. Una doble publicación también pierde esa propiedad.
+- Cada contraste separa un bloque que alcanzó el umbral (`above_threshold`),
+  una activación admitida (`detected`) y una única publicación (`published_once`).
+  En los totales por grupo, `threshold_frames` y `detected` cuentan bloques
+  y activaciones respectivamente. `above_threshold` y `trials_detected`
+  cuentan ensayos con al menos uno. `unpublished_stages` clasifica las ausencias
+  de publicación según la última etapa alcanzada.
+
+El detector recibe la señal posterior al veto de eco. `masked_frames` cuenta
+bloques con entrada no nula reemplazados por silencio antes del VAD.
+`interval_masked` y `prefix_320ms_masked` miden su intersección con el pedido
+y sus primeros 320 ms, incluso si nunca hubo publicación. El nombre puede
+estar sólo parcialmente dentro de esos 320 ms. Estos datos ayudan a localizar
+el fallo, pero no prueban cómo habría clasificado el detector la mezcla original.
+
+## Riesgo de que la respuesta interrumpa a Nexa
+
+`--named-playback` añade dos conjuntos de controles, siempre sin usuario.
+El parlante simulado de otra voz pronuncia «La palabra Nexa aparece en la
+pantalla» (`mention`) o «Nexa, no prendas la luz» (`invocation`). Ambas frases
+pertenecen a los negativos de `tune`. Se programa al menos una frase completa
+y se respeta cualquier interrupción anterior. El micrófono recibe únicamente
+ruido de fondo y el eco de lo ya emitido.
+
+En `named_playback`, cada conjunto separa las cinco combinaciones de ganancia
+y retardo. Revisá en particular `g700_d80` y `g700_d200`. `false_detections`,
+`false_stops` y `false_publications` cuentan ensayos con alguna activación,
+parada o publicación, respectivamente. `detected`, `published` y
+`duplicate_trials` permiten ver repeticiones. Una parada por energía o VAD
+puede ocurrir sin activación. Las publicaciones aquí son errores de captura
+simulada. La prueba carece de una vía de ejecución doméstica.

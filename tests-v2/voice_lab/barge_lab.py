@@ -21,6 +21,10 @@ PER_MS = corpus.HZ // 1000
 LEADS = (4, 16)
 MIXES = ((0, 0), (200, 80), (200, 200), (700, 80), (700, 200))
 SHORT = (6, 14, 9)
+NAMED = {
+    "mention": "La palabra Nexa aparece en la pantalla",
+    "invocation": "Nexa, no prendas la luz",
+}
 RUST = exp.ROOT / "crates/nexa-audiod/tests"
 RUNNERS = [
     Path(__file__),
@@ -49,7 +53,7 @@ CARGO = [
 ]
 
 
-def make_plan(cases, full):
+def make_plan(cases, full, *, contrast=False, named_playback=False):
     """Pair the same answer and timing with a voice and a noise-only microphone."""
     phrase = corpus.phrases("tune").index(
         ("Y continuamos el programa después de la pausa", "none")
@@ -101,10 +105,39 @@ def make_plan(cases, full):
                                     "user": user,
                                 }
                             )
+    # Keep the original grid as the exact prefix of every extended experiment.
+    # Never play an active request as a negative, even if the list is reordered.
+    original = trials.copy()
+    if contrast:
+        trials.extend({**t, "mode": "reference"} for t in original if not t["gain"])
+    if named_playback:
+        for mode, text in NAMED.items():
+            idx = corpus.phrases("tune").index((text, "none"))
+            for t in original:
+                if t["user"]:
+                    continue
+                voice = samples[t["reply"]]["id"].split("-")[1]
+                key = f"tune-{voice}-{idx:03}-0"
+                require(
+                    not cases[key]["request"]
+                    and cases[key]["named"] == (mode == "invocation"),
+                    "invalid_named_negative",
+                )
+                trials.append({**t, "mode": mode, "reply": register(key)})
     return {"samples": samples, "trials": trials}
 
 
-COUNTS = {"detected", "published", "dropped", "no_speech", "blocked"}
+COUNTS = {
+    "detected",
+    "published",
+    "dropped",
+    "no_speech",
+    "blocked",
+    "guard_blocked",
+    "incomplete",
+    "threshold_frames",
+    "masked_frames",
+}
 COVERAGE = {
     "samples",
     "retained",
@@ -113,6 +146,8 @@ COVERAGE = {
     "speech",
     "speech_kept",
     "unmatched_chunks",
+    "masked",
+    "masked_prefix",
 }
 
 
@@ -120,20 +155,48 @@ def nat(value):
     return type(value) is int and value >= 0
 
 
-def verify(sample, trial, r):
+def verify(sample, trial, reply, r):
     """Reject mismatched, incomplete or unexpectedly verbose native results."""
     require(
         set(r)
         == COUNTS
         | {"stop_sample", "burst_us", "onnx_us", "leading_speech_cut", "coverage"}
         and all(nat(r[k]) for k in COUNTS)
-        and type(r["leading_speech_cut"]) is bool,
+        and type(r["leading_speech_cut"]) is bool
+        and r["published"] + r["incomplete"] + r["no_speech"] <= r["detected"]
+        and r["masked_frames"] <= sample["samples"] // FRAME
+        and r["detected"] + r["blocked"] + r["guard_blocked"]
+        <= r["threshold_frames"]
+        <= sample["samples"] // FRAME,
         "invalid_result",
     )
     onset = sample["onset"]
     stop = r["stop_sample"]
     last = ((sample["end"] + FRAME - 1) // FRAME + 8) * FRAME
     start = (onset // FRAME - trial["lead"]) * FRAME
+    mode = trial.get("mode")
+    if mode in NAMED:
+        phrase = corpus.phrases("tune").index((NAMED[mode], "none"))
+        require(
+            not trial["user"]
+            and reply["id"].endswith(f"-{phrase:03}-0")
+            and reply["id"][5] != sample["id"][5],
+            "invalid_named_playback",
+        )
+        blocks = (reply["end"] - reply["onset"] + FRAME - 1) // FRAME
+        last = max(last, start + blocks * FRAME)
+    elif mode == "reference":
+        require(
+            trial["gain"]
+            == trial["delay_ms"]
+            == r["blocked"]
+            == r["masked_frames"]
+            == 0
+            and stop is None,
+            "active_reference",
+        )
+    else:
+        require(mode is None, "unknown_trial")
     require(
         stop is None or (nat(stop) and start < stop <= last and stop % FRAME == 0),
         "invalid_stop",
@@ -155,6 +218,10 @@ def verify(sample, trial, r):
         and all(nat(n) for n in c.values())
         and c["samples"] == span
         and c["retained"] + c["leading_lost"] <= span
+        and c["retained"] + c["masked"] <= span
+        and c["masked"] <= r["masked_frames"] * FRAME
+        and c["masked_prefix"] <= c["masked"]
+        and c["masked_prefix"] + c["prefix_kept"] <= min(span, 4 * FRAME)
         and c["speech"] <= span
         and c["speech_kept"] <= min(c["speech"], c["retained"])
         and c["prefix_kept"] <= min(c["retained"], 4 * FRAME)
@@ -187,24 +254,58 @@ def describe(sample, r):
 
 
 def publication_counts(rows):
+    missing = [r for r in rows if r["published"] == 0]
     return {
         "trials": len(rows),
+        "threshold_frames": sum(r["threshold_frames"] for r in rows),
+        "above_threshold": sum(r["threshold_frames"] > 0 for r in rows),
+        "masked_frames": sum(r["masked_frames"] for r in rows),
+        "trials_detected": sum(r["detected"] > 0 for r in rows),
         "detected": sum(r["detected"] for r in rows),
+        "published": sum(r["published"] for r in rows),
         "published_once": sum(r["published"] == 1 for r in rows),
-        "unpublished": sum(r["published"] == 0 for r in rows),
+        "unpublished": len(missing),
+        "unpublished_stages": {
+            "no_threshold": sum(r["threshold_frames"] == 0 for r in missing),
+            "not_admitted": sum(
+                r["threshold_frames"] > 0 and r["detected"] == 0 for r in missing
+            ),
+            "after_detection": sum(r["detected"] > 0 for r in missing),
+        },
         "duplicate_trials": sum(r["published"] > 1 for r in rows),
         "excess_publications": sum(max(0, r["published"] - 1) for r in rows),
         "guarded_prefix": sum(r["leading_speech_cut"] for r in rows),
         "no_speech": sum(r["no_speech"] for r in rows),
+        "incomplete": sum(r["incomplete"] for r in rows),
+        "guard_blocked_frames": sum(r["guard_blocked"] for r in rows),
         "dropped": sum(r["dropped"] for r in rows),
         "playback_blocked_frames": sum(r["blocked"] for r in rows),
+    }
+
+
+def coverage_stats(users):
+    windows = [u["coverage"] for u in users]
+    total = sum(c["samples"] for c in windows)
+    prefix = sum(min(4 * FRAME, c["samples"]) for c in windows)
+    return {
+        "interval_retained": rate(sum(c["retained"] for c in windows), total),
+        "interval_masked": rate(sum(c["masked"] for c in windows), total),
+        "speech_retained": rate(
+            sum(c["speech_kept"] for c in windows), sum(c["speech"] for c in windows)
+        ),
+        "prefix_320ms_retained": rate(sum(c["prefix_kept"] for c in windows), prefix),
+        "prefix_320ms_masked": rate(sum(c["masked_prefix"] for c in windows), prefix),
+        "leading_lost_ms": measure.percentiles(
+            [c["leading_lost"] / PER_MS for c in windows]
+        ),
+        "unmatched_chunks": sum(c["unmatched_chunks"] for c in windows),
+        "no_dry_vad": sum(c["speech"] == 0 for c in windows),
     }
 
 
 def summarize(pairs):
     users = [u for u, _ in pairs]
     negatives = [n for _, n in pairs]
-    windows = [u["coverage"] for u in users]
     timed = [u for u in users if u["audio_ms"] is not None]
     controlled = sum(
         u["state"] == "during"
@@ -232,29 +333,93 @@ def summarize(pairs):
             [r["burst_us"] / 1000 for r in timed]
         ),
         "onnx_ms": measure.percentiles([r["onnx_us"] / 1000 for r in timed]),
-        "interval_retained": rate(
-            sum(c["retained"] for c in windows), sum(c["samples"] for c in windows)
+        **coverage_stats(users),
+    }
+
+
+STAGES = {
+    "above_threshold": lambda r: r["threshold_frames"] > 0,
+    "detected": lambda r: r["detected"] > 0,
+    "published_once": lambda r: r["published"] == 1,
+}
+
+
+def transitions(sequences):
+    """Keep improvements and losses separate, even for identical totals."""
+    length = len(sequences[0])
+    labels = (
+        ("neither", "gained", "lost", "both")
+        if length == 2
+        else [f"{x:03b}" for x in range(8)]
+    )
+    counts = {}
+    for stage, success in STAGES.items():
+        hist = dict.fromkeys(labels, 0)
+        for sequence in sequences:
+            index = 0
+            for r in sequence:
+                index = 2 * index + int(success(r))
+            hist[labels[index]] += 1
+        counts[stage] = hist
+    return counts
+
+
+def contrast_stats(silent, playback, echoes):
+    # Each key is (source index, lead). A second no-playback measurement
+    # on the same WAV is a repeat, not another independent request.
+    require(silent.keys() == playback.keys(), "unpaired_reference")
+    sources = {key[0] for key in silent}
+    require(
+        silent.keys() == {(source, lead) for source in sources for lead in LEADS},
+        "unpaired_reference_lead",
+    )
+    users = [u for u, _ in silent.values()]
+    return {
+        "no_playback": {
+            "inputs": len(sources),
+            "user": publication_counts(users),
+            "control": publication_counts([n for _, n in silent.values()]),
+            "repeat_disagreements": {
+                stage: sum(
+                    len({ok(silent[source, lead][0]) for lead in LEADS}) > 1
+                    for source in sources
+                )
+                for stage, ok in STAGES.items()
+            },
+            **coverage_stats(users),
+        },
+        "playback_vs_no_playback": transitions(
+            [(silent[k][0], playback[k][0]) for k in silent]
         ),
-        "speech_retained": rate(
-            sum(c["speech_kept"] for c in windows), sum(c["speech"] for c in windows)
-        ),
-        "prefix_320ms_retained": rate(
-            sum(c["prefix_kept"] for c in windows),
-            sum(min(4 * FRAME, c["samples"]) for c in windows),
-        ),
-        "leading_lost_ms": measure.percentiles(
-            [c["leading_lost"] / PER_MS for c in windows]
-        ),
-        "unmatched_chunks": sum(c["unmatched_chunks"] for c in windows),
-        "no_dry_vad": sum(c["speech"] == 0 for c in windows),
+        "echo_vs_playback": {
+            echo: transitions([(playback[k][0], rows[k][0]) for k in silent])
+            for echo, rows in echoes.items()
+        },
+        "path_order": ["no_playback", "playback_no_echo", "playback_with_echo"],
+        "paths": {
+            echo: transitions(
+                [(silent[k][0], playback[k][0], rows[k][0]) for k in silent]
+            )
+            for echo, rows in echoes.items()
+        },
+    }
+
+
+def named_stats(rows):
+    return {
+        **publication_counts(rows),
+        "false_detections": rate(sum(r["detected"] > 0 for r in rows), len(rows)),
+        "false_stops": rate(sum(r["stop_sample"] is not None for r in rows), len(rows)),
+        "false_publications": rate(sum(r["published"] > 0 for r in rows), len(rows)),
     }
 
 
 def score(plan, native):
     groups = defaultdict(list)
     dry = {}
-    reference = {}
-    changed = defaultdict(list)
+    no_playback = {}
+    ordinary = defaultdict(dict)
+    named = defaultdict(lambda: defaultdict(dict))
     pending = None
     for i, (trial, row) in enumerate(zip(plan["trials"], native, strict=True)):
         require(
@@ -265,7 +430,16 @@ def score(plan, native):
         )
         sample = plan["samples"][trial["source"]]
         r = row["observed"]
-        verify(sample, trial, r)
+        verify(sample, trial, plan["samples"][trial["reply"]], r)
+        mode = trial.get("mode")
+        echo = f"g{trial['gain']}_d{trial['delay_ms']}"
+        base = (trial["source"], trial["lead"])
+        if mode in NAMED:
+            require(
+                pending is None and base not in named[mode][echo], "duplicate_control"
+            )
+            named[mode][echo][base] = r
+            continue
         if trial["user"]:
             require(pending is None, "missing_control")
             amount = r["coverage"]["speech"]
@@ -281,18 +455,28 @@ def score(plan, native):
         )
         pair = (pending, r)
         pending = None
+        if mode == "reference":
+            require(base not in no_playback, "duplicate_reference")
+            no_playback[base] = pair
+            continue
+        require(base not in ordinary[echo], "duplicate_window")
+        ordinary[echo][base] = pair
         distance = "near" if sample["id"].endswith("-0") else "far"
-        echo = f"g{trial['gain']}_d{trial['delay_ms']}"
         lead = f"lead_{trial['lead'] * 80}"
         for key in ("all", echo, distance, lead, f"{distance}_{lead}_{echo}"):
             groups[key].append(pair)
-        base = (trial["source"], trial["lead"])
-        if trial["gain"] == 0:
-            reference[base] = pair
-        else:
-            changed[echo].append((reference[base], pair))
     require(pending is None and groups, "incomplete_run")
-    return {
+    require(ordinary.keys() == {f"g{g}_d{d}" for g, d in MIXES}, "missing_mix")
+    reference = ordinary["g0_d0"]
+    require(
+        all(p.keys() == reference.keys() for p in ordinary.values()), "unpaired_mix"
+    )
+    echoes = {k: v for k, v in ordinary.items() if k != "g0_d0"}
+    changed = {
+        echo: [(reference[k], rows[k]) for k in reference]
+        for echo, rows in echoes.items()
+    }
+    result = {
         "groups": {key: summarize(pairs) for key, pairs in groups.items()},
         "vs_no_echo": {
             key: {
@@ -317,6 +501,25 @@ def score(plan, native):
             for key, rows in changed.items()
         },
     }
+    if no_playback:
+        result["contrast"] = contrast_stats(no_playback, reference, echoes)
+    if named:
+        require(
+            named.keys() == NAMED.keys()
+            and all(g.keys() == ordinary.keys() for g in named.values())
+            and all(
+                r.keys() == reference.keys() for g in named.values() for r in g.values()
+            ),
+            "unpaired_named_control",
+        )
+        result["named_playback"] = {
+            mode: {
+                "all": named_stats([r for rows in g.values() for r in rows.values()]),
+                **{echo: named_stats(list(rows.values())) for echo, rows in g.items()},
+            }
+            for mode, g in named.items()
+        }
+    return result
 
 
 def run(a):
@@ -327,7 +530,9 @@ def run(a):
     version = exp.source()["git"]
     cases, identity = exp.validate_bank(bank)
     require(identity["split"] == "tune", "tune_only")
-    plan = make_plan(cases, a.full)
+    plan = make_plan(
+        cases, a.full, contrast=a.contrast, named_playback=a.named_playback
+    )
     wake = (a.wake or a.models / "wakeword/nexa.onnx").absolute()
     files = {
         "wake": wake,
@@ -372,7 +577,9 @@ def run(a):
         "changed_inputs",
     )
     report = {
-        "schema": "nexa-synthetic-barge-v1",
+        "schema": "nexa-synthetic-barge-v2"
+        if a.contrast or a.named_playback
+        else "nexa-synthetic-barge-v1",
         "production_authorized_by_report": False,
         "git": version,
         "bank": identity,
@@ -401,6 +608,16 @@ def main(argv=None):
     parser.add_argument("--wake", type=Path)
     parser.add_argument("--threshold", type=float, default=0.4)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument(
+        "--contrast",
+        action="store_true",
+        help="Agregar referencia sin reproducción y contrastes pareados.",
+    )
+    parser.add_argument(
+        "--named-playback",
+        action="store_true",
+        help="Controles sin usuario en los que el parlante simulado dice Nexa.",
+    )
     args = parser.parse_args(argv)
     previous = os.umask(0o077)
     try:
