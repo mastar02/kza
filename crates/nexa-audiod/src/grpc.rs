@@ -13,7 +13,8 @@ use nexa_proto::v1::{
     Empty, ForgetCarriedOwnersRequest, ForgetCarriedOwnersResponse, HealthResponse, HealthState,
     MicCaptureState, MicrophoneRoomStatus, MicrophonesSnapshot, Permission, PlayAudioChunk,
     PlayAudioReceipt, Role, SetCaptureMuteRequest, SetZoneVolumeRequest,
-    SubscribeUtterancesRequest, UtteranceKind, WaitForCommandTailRequest, ZoneState, ZonesSnapshot,
+    SubscribeUtterancesRequest, UtteranceKind, WaitForCommandTailRequest, WakeCounters, ZoneState,
+    ZonesSnapshot,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
@@ -34,6 +35,7 @@ use crate::signal_watchdog::FrozenSignal;
 use crate::traits::{
     AmpTransport, AudioError, CaptureCounters, PlaybackOutput, PlaybackSession, PlaybackSpec,
 };
+use crate::wake_drop::WakeDrop;
 
 const PLAYBACK_SAMPLE_RATE: u32 = 24_000;
 const UTTERANCE_QUEUE: usize = 64;
@@ -182,7 +184,6 @@ pub(crate) enum WakeEvent {
     Selected,
     Recovered,
     Published,
-    Dropped,
 }
 
 struct PlaybackTrace<'a> {
@@ -434,24 +435,18 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         Some(OutputMonitor::new(Arc::clone(&zone.watchdog), probe?))
     }
 
-    pub(crate) fn drop_command(&self, room_id: &str) {
-        self.record_wake(room_id, WakeEvent::Dropped);
+    pub(crate) fn drop_command(&self, room_id: &str, reason: WakeDrop) {
+        // The journal must describe a registered microphone only. Release
+        // the snapshot lock before tracing, including on a slow log sink.
+        let counted = self.increment_wake(room_id, |counts| &mut counts.dropped);
         self.diagnostics.utterances_dropped.fetch_add(1, Relaxed);
+        if counted {
+            reason.report(room_id);
+        }
     }
 
     pub(crate) fn record_wake(&self, room_id: &str, event: WakeEvent) {
-        let Ok(mut snapshot) = lock(&self.microphones) else {
-            return;
-        };
-        let Some(mic) = snapshot
-            .microphones
-            .iter_mut()
-            .find(|mic| mic.room_id == room_id)
-        else {
-            return;
-        };
-        let counts = mic.wake.get_or_insert_default();
-        let count = match event {
+        self.increment_wake(room_id, |counts| match event {
             WakeEvent::GuardBlockedFrame => &mut counts.guard_blocked_frames,
             WakeEvent::PlaybackBlockedFrame => &mut counts.playback_blocked_frames,
             WakeEvent::Detected => &mut counts.detected,
@@ -461,9 +456,27 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             WakeEvent::Selected => &mut counts.selected,
             WakeEvent::Recovered => &mut counts.recovered,
             WakeEvent::Published => &mut counts.published,
-            WakeEvent::Dropped => &mut counts.dropped,
+        });
+    }
+
+    fn increment_wake(
+        &self,
+        room_id: &str,
+        counter: impl FnOnce(&mut WakeCounters) -> &mut u64,
+    ) -> bool {
+        let Ok(mut snapshot) = lock(&self.microphones) else {
+            return false;
         };
+        let Some(mic) = snapshot
+            .microphones
+            .iter_mut()
+            .find(|mic| mic.room_id == room_id)
+        else {
+            return false;
+        };
+        let count = counter(mic.wake.get_or_insert_default());
         *count = count.saturating_add(1);
+        true
     }
 
     pub(crate) fn update_microphone_frame(
@@ -607,19 +620,21 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
     pub fn publish_utterance(&self, utterance: AudioUtterance) -> Result<bool, Status> {
         let room_id = utterance.room_id.clone();
         let utterance_id = utterance.utterance_id.clone();
+        let origin = utterance.kind();
         let is_command = matches!(
-            utterance.kind(),
+            origin,
             UtteranceKind::Command | UtteranceKind::RecoveredCommand | UtteranceKind::MultiRateWake
         );
-        let kind = utterance.kind().as_str_name();
+        let kind = origin.as_str_name();
         let capture = self.capture_status.borrow();
         if running_epoch(&capture) != Some(utterance.capture_epoch) {
             drop(capture);
             if is_command {
-                self.record_wake(&room_id, WakeEvent::Dropped);
+                self.drop_command(&room_id, WakeDrop::EpochClosed(origin));
+            } else {
+                self.diagnostics.utterances_dropped.fetch_add(1, Relaxed);
+                tracing::warn!(%room_id, %utterance_id, kind, reason = "capture_epoch_closed", "utterance publication skipped");
             }
-            self.diagnostics.utterances_dropped.fetch_add(1, Relaxed);
-            tracing::warn!(%room_id, %utterance_id, kind, reason = "capture_epoch_closed", "utterance publication skipped");
             return Ok(false);
         }
         let channel = if utterance.kind() == UtteranceKind::Ambient {
@@ -629,21 +644,18 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         };
         let sent = channel.send(utterance);
         drop(capture);
-        if is_command {
-            self.record_wake(
-                &room_id,
-                if sent.is_ok() {
-                    WakeEvent::Published
-                } else {
-                    WakeEvent::Dropped
-                },
-            );
-        }
         match sent {
             Ok(subscribers) => {
+                if is_command {
+                    self.record_wake(&room_id, WakeEvent::Published);
+                }
                 self.diagnostics.utterances_published.fetch_add(1, Relaxed);
                 tracing::info!(%room_id, %utterance_id, kind, subscribers, "utterance published");
                 Ok(true)
+            }
+            Err(_) if is_command => {
+                self.drop_command(&room_id, WakeDrop::NoSubscribers(origin));
+                Ok(false)
             }
             Err(error) => {
                 self.diagnostics.utterances_dropped.fetch_add(1, Relaxed);

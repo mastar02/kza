@@ -18,6 +18,8 @@ const ROOM: &str = "simulated";
 const MARKER: &str = "sensitive synthetic payload";
 type Service = AudioService<Ma1260, Simulation>;
 
+mod drop_counts;
+
 #[derive(Default, Clone)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 
@@ -163,6 +165,8 @@ async fn closed_diagnostics_separate_disabled_empty_model_proof_and_worker_error
         (Reply::Success, "missing_quiet_proof"),
         (Reply::Success, "permit_closed"),
         (Reply::Success, "quiet_proof_invalid"),
+        #[cfg(feature = "voice-lab")]
+        (Reply::Success, "lab_permit_expired"),
     ] {
         let log = Log::default();
         let _guard = log.listen();
@@ -181,6 +185,12 @@ async fn closed_diagnostics_separate_disabled_empty_model_proof_and_worker_error
                 arbiter.quiet_proof(Instant::now() - Duration::from_secs(2), Duration::ZERO);
             drop(arbiter.begin("other", Instant::now(), 0.9, 0.03));
         }
+        #[cfg(feature = "voice-lab")]
+        if cause == "lab_permit_expired" {
+            rec.quiet_proof = WakeArbiter::default()
+                .quiet_proof(Instant::now() - Duration::from_secs(2), Duration::ZERO);
+            rec.lab_permit = Some(std::sync::Weak::new());
+        }
         send.try_send(rec).unwrap();
         let publish = publish_utterances(&service, &shadow, pending, &delivered, gate, epoch, ROOM);
         tokio::select! {
@@ -197,6 +207,11 @@ async fn closed_diagnostics_separate_disabled_empty_model_proof_and_worker_error
         assert_eq!(delivered.0.load(Ordering::Acquire), 0);
         match cause {
             "permit_closed" => log.rejected("unavailable_or_timeout", cause),
+            #[cfg(feature = "voice-lab")]
+            "lab_permit_expired" => log.dropped(
+                "secondary_publication",
+                json!({"message":"lab wake expired","cause":cause}),
+            ),
             "quiet_proof_invalid" => log.dropped(
                 "secondary_publication",
                 json!({
@@ -384,24 +399,41 @@ async fn publication_drop_markers_only_count_command_kinds_in_the_registered_roo
     }
 }
 
-#[test]
-fn secondary_queue_distinguishes_full_from_closed_and_keeps_the_first_clip() {
-    for closed in [false, true] {
-        let log = Log::default();
-        let _guard = log.listen();
-        let (tx, mut rx) = mpsc::channel(1);
-        let first = recording();
-        let id = first.id;
-        assert!(enqueue_secondary(&tx, first, ROOM));
-        if closed {
-            rx.close();
+#[tokio::test]
+async fn secondary_and_recovery_queues_distinguish_full_from_closed_and_keep_the_first_clip() {
+    for (kind, stage, message) in [
+        (
+            UtteranceKind::MultiRateWake,
+            "secondary_enqueue",
+            "additional wake enqueue failed",
+        ),
+        (
+            UtteranceKind::RecoveredCommand,
+            "recovery_enqueue",
+            "recovered wake enqueue failed",
+        ),
+    ] {
+        for closed in [false, true] {
+            let log = Log::default();
+            let _guard = log.listen();
+            let (service, _gate, _stop) = setup();
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut first = recording();
+            first.kind = kind;
+            let id = first.id;
+            assert!(enqueue_optional(&service, &tx, first, ROOM));
+            assert_eq!(counts(&service).await, (0, 0));
+            if closed {
+                rx.close();
+            }
+            let mut next = recording();
+            next.kind = kind;
+            assert!(!enqueue_optional(&service, &tx, next, ROOM));
+            assert_eq!(counts(&service).await, (1, 0));
+            assert_eq!(rx.try_recv().unwrap().id, id);
+            assert!(rx.try_recv().is_err());
+            let cause = if closed { "queue_closed" } else { "queue_full" };
+            log.dropped(stage, json!({"message": message, "cause":cause}));
         }
-        assert!(!enqueue_secondary(&tx, recording(), ROOM));
-        assert_eq!(rx.try_recv().unwrap().id, id);
-        assert!(rx.try_recv().is_err());
-        let cause = if closed { "queue_closed" } else { "queue_full" };
-        log.check(
-            json!({"room_id": ROOM, "message": "additional wake enqueue failed", "cause": cause}),
-        );
     }
 }

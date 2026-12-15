@@ -30,6 +30,7 @@ use crate::traits::{
     AmpTransport, AudioError, CaptureSource, DspProbe, PlaybackOutput, RecoveryPermit, ShadowStt,
     VadEngine, WakeEngine,
 };
+use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
@@ -374,51 +375,6 @@ pub struct SharedShadow<S> {
     permit: Arc<Semaphore>,
     enabled: bool,
     additional_only: bool,
-}
-
-// Only closed causes may cross the worker boundary. An adapter error or
-// a failed JoinHandle can carry data unsuitable for the service journal.
-#[derive(Clone, Copy)]
-enum ShadowFailure {
-    Disabled,
-    Empty,
-    Model,
-    MissingProof,
-    PermitClosed,
-    PermitTimeout,
-    WorkerTimeout,
-    WorkerJoin,
-    ModelLock,
-}
-
-impl ShadowFailure {
-    fn cause(self) -> &'static str {
-        match self {
-            Self::Disabled => "verifier_disabled",
-            Self::Empty => "empty_text",
-            Self::Model => "model_error",
-            Self::MissingProof => "missing_quiet_proof",
-            Self::PermitClosed => "permit_closed",
-            Self::PermitTimeout => "permit_timeout",
-            Self::WorkerTimeout => "worker_timeout",
-            Self::WorkerJoin => "worker_join_error",
-            Self::ModelLock => "model_lock_error",
-        }
-    }
-
-    fn log_rejection(self, room_id: &str) {
-        // Keep the original broad classification for existing log readers.
-        let reason = match self {
-            Self::Disabled | Self::Empty | Self::Model | Self::MissingProof => "no_verified_text",
-            _ => "unavailable_or_timeout",
-        };
-        tracing::warn!(
-            room_id,
-            reason,
-            cause = self.cause(),
-            "additional wake verification failed"
-        );
-    }
 }
 
 struct ShadowResult {
@@ -2065,11 +2021,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             #[cfg(feature = "voice-lab")]
             probe.veto();
             let command = current.is_some() || provisional.is_some() || standby.is_some();
+            let discarded_samples = filled + backlog;
             if command {
-                service.drop_command(&room.room_id);
+                service.drop_command(&room.room_id, WakeDrop::CaptureGap { discarded_samples });
+            } else {
+                tracing::warn!(room_id = %room.room_id, discarded_samples,
+                    command, "capture samples lost; clearing partial speech");
             }
-            tracing::warn!(room_id = %room.room_id, discarded_samples = filled + backlog,
-                command, "capture samples lost; clearing partial speech");
             current = None;
             provisional = None;
             standby = None;
@@ -2258,9 +2216,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }) {
             service.record_wake(&room.room_id, WakeEvent::Detected);
             service.record_wake(&room.room_id, WakeEvent::Selected);
-            if !enqueue_secondary(&utterances, recording, &room.room_id) {
-                service.drop_command(&room.room_id);
-            }
+            enqueue_optional(service, &utterances, recording, &room.room_id);
         }
         if provisional.as_ref().is_some_and(|(_, rec)| {
             !available
@@ -2269,13 +2225,48 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     .as_ref()
                     .is_some_and(crate::arbiter::QuietProof::current)
         }) {
+            // Diagnose the first blocking condition only after cancellation.
+            // Never query playback, a model or the quiet proof twice.
+            let cause = if available {
+                if provisional
+                    .as_ref()
+                    .is_some_and(|(_, rec)| rec.quiet_proof.is_some())
+                {
+                    ProvisionalVeto::InvalidProof
+                } else {
+                    ProvisionalVeto::MissingProof
+                }
+            } else if current.is_some() {
+                ProvisionalVeto::Primary
+            } else if standby.is_some() {
+                ProvisionalVeto::Reserve
+            } else if playback.is_some() {
+                ProvisionalVeto::Playback
+            } else if echo {
+                ProvisionalVeto::Echo
+            } else if speaking {
+                ProvisionalVeto::PlaybackState
+            } else if extra.is_none() {
+                ProvisionalVeto::SecondaryScore
+            } else if !extra.is_some_and(|s| (0.0..=1.0).contains(&s)) {
+                ProvisionalVeto::InvalidSecondaryScore
+            } else if interrupted.stream.is_some() {
+                ProvisionalVeto::Interruption
+            } else if origin.is_none() {
+                ProvisionalVeto::MissingStamp
+            } else if follow_up_window_open || follow_up_segment_active {
+                ProvisionalVeto::FollowUp
+            } else if !(0.0..=1.0).contains(&score) {
+                ProvisionalVeto::InvalidPrimaryScore
+            } else {
+                ProvisionalVeto::PrimaryScore
+            };
             provisional = None;
-            service.drop_command(&room.room_id);
             capture_busy.store(
                 speaking || follow_up_window_open || follow_up_segment_active,
                 Ordering::Release,
             );
-            tracing::info!(room_id=%room.room_id, "provisional wake superseded");
+            service.drop_command(&room.room_id, WakeDrop::Provisional(cause));
         }
         let alternate = secondary
             .update(
@@ -2365,15 +2356,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     service.record_wake(&room.room_id, WakeEvent::Recovered);
                     guard.record(now, CaptureOutcome::Accepted);
                     tracing::info!(room_id = %room.room_id, "complete wake recovered after peer rejected its endpoint");
-                    if utterances.try_send(clip).is_err() {
-                        service.drop_command(&room.room_id);
-                    }
+                    enqueue_optional(service, &utterances, clip, &room.room_id);
                 }
                 Some(ArbitrationOutcome::Yielded { winner_room }) => {
                     service.record_wake(&room.room_id, WakeEvent::Yielded);
                     tracing::info!(room_id = %room.room_id, winner_room, "utterance yielded to another room");
                 }
-                Some(ArbitrationOutcome::Expired) => service.drop_command(&room.room_id),
+                Some(ArbitrationOutcome::Expired) => {
+                    service.drop_command(&room.room_id, WakeDrop::StandbyExpired)
+                }
             }
         }
         if let Some((mut endpoint, mut recording, claim)) = current.take() {
@@ -2407,12 +2398,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
                 match decision {
                     ArbitrationOutcome::Expired => {
-                        tracing::warn!(
-                            room_id = %room.room_id,
-                            age_ms = unix_ms().saturating_sub(recording.time),
-                            "wake arbitration expired before completion"
+                        service.drop_command(
+                            &room.room_id,
+                            WakeDrop::ArbitrationExpired {
+                                age_ms: unix_ms().saturating_sub(recording.time),
+                            },
                         );
-                        service.drop_command(&room.room_id);
                         guard.record(now, CaptureOutcome::Rejected);
                     }
                     ArbitrationOutcome::Won => {
@@ -2585,10 +2576,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     debug_assert_eq!(last.index, ambient_clock.frame);
                     tails.begin(recording.id);
                     service.record_wake(&room.room_id, WakeEvent::Selected);
-                    if enqueue_secondary(&utterances, recording, &room.room_id) {
+                    if enqueue_optional(service, &utterances, recording, &room.room_id) {
                         secondary.submitted_through = Some(last.index);
-                    } else {
-                        service.drop_command(&room.room_id);
                     }
                 } else {
                     recording.log_endpoint(&room.room_id, decision, 0, false);
@@ -2795,17 +2784,24 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     }
 }
 
-fn enqueue_secondary(
+fn enqueue_optional<A: AmpTransport, P: PlaybackOutput>(
+    service: &AudioService<A, P>,
     pending: &mpsc::Sender<Recording>,
     recording: Recording,
     room_id: &str,
 ) -> bool {
-    let cause = match pending.try_send(recording) {
+    let (failure, unsent) = match pending.try_send(recording) {
         Ok(()) => return true,
-        Err(mpsc::error::TrySendError::Full(_)) => "queue_full",
-        Err(mpsc::error::TrySendError::Closed(_)) => "queue_closed",
+        Err(mpsc::error::TrySendError::Full(item)) => (QueueFailure::Full, item),
+        Err(mpsc::error::TrySendError::Closed(item)) => (QueueFailure::Closed, item),
     };
-    tracing::warn!(room_id, cause, "additional wake enqueue failed");
+    let reason = if unsent.kind == UtteranceKind::RecoveredCommand {
+        WakeDrop::RecoveryQueue(failure)
+    } else {
+        WakeDrop::SecondaryQueue(failure)
+    };
+    drop(unsent);
+    service.drop_command(room_id, reason);
     false
 }
 
@@ -2839,9 +2835,11 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                     return;
                 }
                 next = pending.recv() => {
-                    service.drop_command(room_id);
-                    let cause = if next.is_some() { "next_turn" } else { "queue_closed" };
-                    tracing::info!(room_id, cause, "additional wake verification cancelled");
+                    service.drop_command(room_id, if next.is_some() {
+                        WakeDrop::NextTurn
+                    } else {
+                        WakeDrop::VerificationQueueClosed
+                    });
                     let Some(next) = next else {return};
                     priority = Some(next);
                     continue;
@@ -2868,8 +2866,7 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 return;
             }
             Err(error) if verify => {
-                service.drop_command(room_id);
-                error.log_rejection(room_id);
+                service.drop_command(room_id, WakeDrop::Verification(error));
                 continue;
             }
             Err(error) => {
@@ -2906,32 +2903,26 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 .as_ref()
                 .is_some_and(|p| p.strong_count() == 0)
             {
-                service.drop_command(room_id);
+                service.drop_command(room_id, WakeDrop::LabPermitExpired);
                 continue;
             }
             let Some(proof) = recording.quiet_proof.take() else {
-                service.drop_command(room_id);
-                ShadowFailure::MissingProof.log_rejection(room_id);
+                service.drop_command(room_id, WakeDrop::Verification(ShadowFailure::MissingProof));
                 continue;
             };
             // A primary in ANY room wins through the entire 1.5 s overlap
             // and verification, even if it has already released its claim.
             let veto = if !proof.current() {
-                Some("quiet_proof_invalid")
+                Some(WakeDrop::InvalidProof)
             } else {
                 match service.playback_frame(&zone_id(room_id)) {
                     Ok(None) => None,
-                    Ok(Some(_)) => Some("playback_active"),
-                    Err(_) => Some("playback_state_error"),
+                    Ok(Some(_)) => Some(WakeDrop::PlaybackActive),
+                    Err(_) => Some(WakeDrop::PlaybackState),
                 }
             };
             if let Some(cause) = veto {
-                service.drop_command(room_id);
-                tracing::info!(
-                    room_id,
-                    cause,
-                    "verified clip superseded before publication"
-                );
+                service.drop_command(room_id, cause);
                 continue;
             }
             recording.uncontested_wake = true;
