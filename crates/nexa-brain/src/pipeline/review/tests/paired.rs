@@ -9,13 +9,12 @@ use std::{sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
 async fn opened(private: bool) -> (tempfile::TempDir, Arc<Review>) {
+    open_rooms(private, vec!["living".into(), "other".into()]).await
+}
+
+async fn open_rooms(private: bool, rooms: Vec<String>) -> (tempfile::TempDir, Arc<Review>) {
     let dir = tempfile::tempdir().unwrap();
-    let r = Review::open(
-        dir.path().join("consent"),
-        vec!["living".into(), "other".into()],
-        10_000,
-    )
-    .await;
+    let r = Review::open(dir.path().join("consent"), rooms, 10_000).await;
     assert!(!r.pair_available());
     let revision = r.status(10_000).await.revision;
     let config = if private {
@@ -159,6 +158,39 @@ async fn distinct_inflight_turns_in_one_room_keep_independent_exchange_keys() {
     assert!(session.accept(left.clone(), &clear, 12_102));
     assert!(!session.accept(left, &clear, 12_103));
     assert!(!session.accept(right, &clear, 12_104));
+}
+
+#[tokio::test]
+async fn a_burst_cannot_take_a_different_rooms_comparison_capacity() {
+    let (_dir, r) = open_rooms(true, vec!["living".into(), "cocina".into()]).await;
+    let clear = AmbientControlStatus::default();
+    let mut session = r.pair_session(0, 10_001, clear).unwrap();
+    let attempt = |n, room: &str| {
+        let mut u = turn();
+        u.utterance_id = format!("f6ac0499-e3fb-44c8-9f79-30578185ff{n:02x}");
+        u.room_id = room.into();
+        r.attempt(&u, 12_100);
+    };
+    // Hit the limit before the gRPC task even starts polling the queue.
+    for i in 0..5 {
+        attempt(i, "living");
+    }
+    attempt(5, "cocina");
+    for expected in ["living", "living", "cocina"] {
+        let request = tokio::time::timeout(Duration::from_millis(100), session.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.room_id, expected);
+        assert!(session.accept(pair::seal(&request, payload()).unwrap(), &clear, 12_101));
+    }
+    // Acceptance must release the room permit immediately.
+    attempt(6, "living");
+    let next = tokio::time::timeout(Duration::from_millis(100), session.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(next.utterance_id.ends_with("06"));
 }
 
 #[tokio::test]

@@ -124,10 +124,30 @@ fn only_the_matching_winning_crop_can_be_read_once_from_the_other_channel() {
 }
 
 #[test]
+fn a_burst_can_be_served_in_reverse_without_overwriting_an_earlier_binding() {
+    let mut lab = setup();
+    let (mut u, totals, expected) = capture(&mut lab.tx, &mut lab.rx, 0, 33);
+    u.ambiguous_source = true;
+    let (first, first_key) = fetch(&u);
+    lab.hub.note(&u, totals);
+    let (mut v, next, second_pcm) = capture(&mut lab.tx, &mut lab.rx, 0, 5);
+    v.utterance_id = "1d0a2f86-03f4-4ad6-aada-e183ceb22271".into();
+    let (second, second_key) = fetch(&v);
+    lab.hub.note(&v, next);
+    let right = lab.window.reply(&second, NOW).unwrap();
+    let left = lab.window.reply(&first, NOW).unwrap();
+    assert_eq!(first_key.open(left).unwrap().as_slice(), expected);
+    assert_eq!(second_key.open(right).unwrap().as_slice(), second_pcm);
+    assert!(lab.window.reply(&first, NOW).is_none());
+    assert!(lab.window.reply(&second, NOW).is_none());
+}
+
+#[test]
 fn a_stale_or_foreign_capability_cannot_select_a_slice() {
     for i in 0..13 {
         let mut lab = setup();
-        let (u, totals, _) = capture(&mut lab.tx, &mut lab.rx, 0, 2);
+        let (mut u, totals, _) = capture(&mut lab.tx, &mut lab.rx, 0, 2);
+        u.ambiguous_source = matches!(i, 3 | 7);
         lab.hub.note(&u, totals);
         let (mut bad, _) = fetch(&u);
         match i {
@@ -150,8 +170,10 @@ fn a_stale_or_foreign_capability_cannot_select_a_slice() {
                     .unwrap()
                     .get_mut(ROOM)
                     .unwrap()
-                    .slot
-                    .as_mut()
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .next()
                     .unwrap()
                     .expires = Instant::now()
             }
@@ -184,7 +206,12 @@ fn conversation_cut_carryover_or_recovered_capture_get_no_slot() {
         }
         lab.hub.note(&u, totals);
         assert!(lab.window.reply(&request, NOW).is_none(), "{i}");
-        assert!(lab.hub.sources.lock().unwrap()[ROOM].slot.is_none());
+        assert!(
+            lab.hub.sources.lock().unwrap()[ROOM]
+                .slots
+                .iter()
+                .all(Option::is_none)
+        );
     }
 }
 

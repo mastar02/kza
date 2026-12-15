@@ -9,14 +9,16 @@ use nexa_proto::{
     v1::{AmbientControlStatus, ReviewFetch, ReviewGrant, ReviewSealed},
 };
 use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 const MAX_ROOMS: usize = 4;
+const MAX_EXCHANGES: usize = MAX_ROOMS * pair::IN_FLIGHT_PER_ROOM;
 const ROOMS: [&str; MAX_ROOMS] = ["escritorio", "living", "cocina", "hall"];
 const TRANSIT: Duration = Duration::from_secs(2);
 
 struct Offer {
     room: usize,
+    permit: OwnedSemaphorePermit,
     until: Instant,
     request: ReviewFetch,
 }
@@ -27,6 +29,7 @@ pub(super) struct Sink {
     epoch: u64,
     cancelled: CancellationToken,
     out: mpsc::Sender<Offer>,
+    capacity: [Arc<Semaphore>; MAX_ROOMS],
 }
 
 impl Drop for Sink {
@@ -45,12 +48,17 @@ impl Sink {
     ) {
         if self.cancelled.is_cancelled()
             || self.epoch != u.capture_epoch
-            || !ROOMS.contains(&u.room_id.as_str())
             || u.audio_start_bound_unix_ms <= self.since
         {
             return;
         }
         // Never wait on a client or open the original if its queue is full.
+        let Some(index) = ROOMS.iter().position(|id| *id == u.room_id) else {
+            return;
+        };
+        let Ok(permit) = Arc::clone(&self.capacity[index]).try_acquire_owned() else {
+            return;
+        };
         let Ok(slot) = self.out.try_reserve() else {
             return;
         };
@@ -60,6 +68,7 @@ impl Sink {
         };
         slot.send(Offer {
             room,
+            permit,
             until,
             request: ReviewFetch {
                 session: self.id.to_vec(),
@@ -80,6 +89,7 @@ impl Sink {
 
 struct Pending {
     room: usize,
+    _permit: OwnedSemaphorePermit,
     ticket: u64,
     until: Instant,
     key: Opener,
@@ -126,7 +136,7 @@ impl Review {
         if id == [0; 16] || room_ids.is_empty() || room_ids.len() > MAX_ROOMS {
             return None;
         }
-        let (out, offers) = mpsc::channel(MAX_ROOMS);
+        let (out, offers) = mpsc::channel(MAX_EXCHANGES);
         let mut state = self.lock();
         if !state.private_ready() || state.pair.is_some() {
             return None;
@@ -146,13 +156,14 @@ impl Review {
             epoch,
             cancelled: cancelled.clone(),
             out,
+            capacity: std::array::from_fn(|_| Arc::new(Semaphore::new(pair::IN_FLIGHT_PER_ROOM))),
         });
         Some(Session {
             owner: Arc::clone(self),
             control,
             offers,
             cancelled,
-            pending: Vec::with_capacity(MAX_ROOMS),
+            pending: Vec::with_capacity(MAX_EXCHANGES),
             grant: ReviewGrant {
                 session: id.to_vec(),
                 capture_epoch: Some(epoch),
@@ -205,9 +216,9 @@ impl Session {
             }
             // A prior sealed reply may already be on the wire when the
             // same room wins again. Its one-shot key belongs to the row,
-            // not the room. Keep the same global limit and expiry.
+            // not the room. Keep its permit until acceptance or expiry.
             self.pending.retain(|p| p.until > Instant::now());
-            if self.pending.len() >= MAX_ROOMS {
+            if self.pending.len() >= MAX_EXCHANGES {
                 continue;
             }
             let Some(key) = pair::request(&mut offer.request) else {
@@ -215,6 +226,7 @@ impl Session {
             };
             self.pending.push(Pending {
                 room: offer.room,
+                _permit: offer.permit,
                 until: offer.until,
                 ticket: offer.request.ticket,
                 key,

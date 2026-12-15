@@ -348,6 +348,44 @@ async fn paired_grants_require_consent_presence_and_only_offer_complete_winning_
 }
 
 #[tokio::test]
+async fn paired_two_offers_in_one_room_complete_in_reverse_without_becoming_commands() -> Result {
+    let (mut h, ha, llm, mut events) = setup_with_home(false).await?;
+    private_review::private_mode(&mut h, true).await?;
+    let revision = status(&mut h).await?.revision;
+    let (mut link, grant) = Link::open(&h).await?;
+    h.clock.advance(4);
+    let a = clip(&h, 1, 33, 0)?;
+    submit(&mut h, &mut events, &a).await?;
+    let first = timeout(WAIT, link.fetch(&grant, &a)).await??;
+    h.clock.advance(1);
+    let b = clip(&h, 2, 1, 0)?;
+    submit(&mut h, &mut events, &b).await?;
+    let second = timeout(WAIT, link.fetch(&grant, &b)).await??;
+    assert_ne!(first.ticket, second.ticket);
+    link.send(reply(&second)?).await?;
+    link.send(reply(&first)?).await?;
+    timeout(WAIT, async {
+        loop {
+            let page = rows(&mut h, &revision).await?;
+            let list = page.as_array().ok_or("missing private rows")?;
+            if list.len() == 2
+                && list.iter().all(|r| {
+                    r["admitted"] == false
+                        && r["signal_trials"]["other_neutral"]["status"] == "pending"
+                })
+            {
+                break Result::<()>::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    private_review::private_mode(&mut h, false).await?;
+    link.closed().await?;
+    quiet(h, ha, llm, events).await
+}
+
+#[tokio::test]
 async fn paired_visitors_close_an_idle_stream_and_pending_bytes_never_cross_windows() -> Result {
     let (mut h, ha, llm, mut events) = setup_with_home(false).await?;
     private_review::private_mode(&mut h, true).await?;

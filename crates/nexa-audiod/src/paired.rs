@@ -89,7 +89,17 @@ struct Source {
     identity: Arc<()>,
     ring: OtherRing,
     lease: Option<Lease>,
-    slot: Option<Slot>,
+    slots: [Option<Slot>; pair::IN_FLIGHT_PER_ROOM],
+}
+
+impl Source {
+    fn discard_expired(&mut self, now: Instant) {
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|s| s.expires <= now) {
+                *slot = None;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -150,7 +160,7 @@ impl Hub {
                 identity: identity.clone(),
                 ring: ring.clone(),
                 lease: None,
-                slot: None,
+                slots: std::array::from_fn(|_| None),
             },
         ) {
             old.ring.clear();
@@ -198,10 +208,23 @@ impl Hub {
         {
             return;
         }
+        let now = Instant::now();
+        source.discard_expired(now);
+        if source
+            .slots
+            .iter()
+            .flatten()
+            .any(|s| s.utterance == u.utterance_id)
+        {
+            return;
+        }
+        let Some(slot) = source.slots.iter_mut().find(|s| s.is_none()) else {
+            return;
+        };
         let mut hash = [0; 32];
         hash.copy_from_slice(digest(&SHA256, &u.pcm_f32le).as_ref());
-        source.slot = Some(Slot {
-            expires: Instant::now() + Duration::from_millis(MAX_MS),
+        *slot = Some(Slot {
+            expires: now + Duration::from_millis(MAX_MS),
             utterance: u.utterance_id.clone(),
             captured: u.captured_at_unix_ms,
             start: u.audio_start_bound_unix_ms,
@@ -274,13 +297,7 @@ impl Window {
                 }
                 source.lease = Some(lease);
                 bound += 1;
-                if source
-                    .slot
-                    .as_ref()
-                    .is_some_and(|s| s.expires <= Instant::now())
-                {
-                    source.slot = None
-                }
+                source.discard_expired(Instant::now());
             }
         }
         drop(rooms);
@@ -313,10 +330,11 @@ impl Window {
             if source.lease != Some(lease) || source.epoch != self.epoch {
                 return None;
             }
-            if source.slot.as_ref()?.utterance != request.utterance_id {
-                return None;
-            }
-            (source.ring.clone(), source.slot.take()?)
+            let slot = source.slots.iter_mut().find(|s| {
+                s.as_ref()
+                    .is_some_and(|s| s.utterance == request.utterance_id)
+            })?;
+            (source.ring.clone(), slot.take()?)
         };
         if slot.expires <= Instant::now()
             || request.captured_at_unix_ms != slot.captured
@@ -339,7 +357,7 @@ impl Drop for Window {
             && let Ok(mut rooms) = self.hub.sources.lock()
         {
             for source in rooms.values_mut().filter(|s| s.lease == Some(lease)) {
-                source.slot = None;
+                source.slots.fill_with(|| None);
                 source.lease = None;
                 source.ring.clear();
             }

@@ -98,7 +98,9 @@ impl Hub {
         let mut client = ReviewIngressClient::new(channel)
             .max_decoding_message_size(2048)
             .max_encoding_message_size(224 * 1024);
-        let (tx, rx) = mpsc::channel(1);
+        // Even four concurrent pairs of requests have bounded space. A
+        // slow consumer never stalls the capture or the renewal timer.
+        let (tx, rx) = mpsc::channel(super::ROOMS.len() * nexa_proto::pair::IN_FLIGHT_PER_ROOM);
         tx.try_send(ReviewFrame {
             body: Some(Frame::Hello(ReviewHello {
                 capture_epoch: Some(epoch),

@@ -14,6 +14,10 @@ const FRAME: u32 = 1_280;
 const MAX_SAMPLES: u32 = 87 * FRAME;
 const PUBLIC_KEY_BYTES: usize = 32;
 
+/// Bound the queued and outstanding exchanges together. A burst from
+/// one device cannot consume another room's quota during a round trip.
+pub const IN_FLIGHT_PER_ROOM: usize = 2;
+
 fn canonical_uuid(id: &str) -> bool {
     id.len() == 36
         && id != "00000000-0000-0000-0000-000000000000"

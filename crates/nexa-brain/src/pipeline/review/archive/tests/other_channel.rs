@@ -184,7 +184,7 @@ fn a_tied_location_keeps_its_label_and_cannot_supply_an_implicit_room() {
     assert!(a.other_request(0, &changed, NOW).is_none());
     let request = a.other_request(0, &u, NOW).unwrap();
     assert!(a.attach_other(0, request.index, &other, NOW));
-    for _ in 0..2 {
+    for _ in 0..4 {
         let (id, ticket, mut input) = take(&mut a);
         assert!(ticket.prepare(&mut input));
         a.finish_signal(id, ticket, Ok(&result("Nexa, apagá la luz")));
@@ -192,7 +192,7 @@ fn a_tied_location_keeps_its_label_and_cannot_supply_an_implicit_room() {
     let row = &page(&mut a)["rows"][0];
     assert_eq!(row["evaluation"]["origin"], "ambiguous");
     assert_eq!(row["admitted"], false);
-    for key in ["neutral", "other_neutral"] {
+    for key in ["neutral", "other_neutral", "peak", "hp100"] {
         let trial = &row["signal_trials"][key];
         assert_eq!(trial["status"], "done");
         assert_eq!(trial["guess"]["intent"], "light_off");
