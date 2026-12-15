@@ -95,9 +95,19 @@ impl Paired {
         Some(report)
     }
 
-    /// Project only a rounded comparison of mean powers, never energy sums.
+    /// Project only rounded mean powers and their ratio, never energy sums.
     /// Both classes come from the live VAD, even for the other channel.
     pub(super) fn card(&self) -> serde_json::Value {
+        let db_rounded = |power: f64| {
+            let tenths = (100.0 * power.log10()).round() as i16;
+            f64::from(tenths) / 10.0
+        };
+        let levels = |energy: [u64; 2], frames: u32| {
+            // dBFS of the RMS over every sample in this class, including
+            // any zero frames. Digital silence has no finite dB value.
+            let full = f64::from(frames) * MAX_FRAME_ENERGY as f64;
+            energy.map(|sum| (sum > 0 && frames > 0).then(|| db_rounded(sum as f64 / full)))
+        };
         let db = |i: usize| {
             let (voice, floor) = (self.speech_energy[i], self.floor_energy[i]);
             if voice == 0 || floor == 0 || self.voice == 0 || self.background == 0 {
@@ -105,12 +115,16 @@ impl Paired {
             }
             let ratio = (voice as f64 / f64::from(self.voice))
                 / (floor as f64 / f64::from(self.background));
-            let tenths = (100.0 * ratio.log10()).round() as i16;
-            Some(f64::from(tenths) / 10.0)
+            // One rounding, independent of the two display levels.
+            Some(db_rounded(ratio))
         };
         serde_json::json!({
             "live_channel": self.live, "frames": self.frames, "voice_frames": self.voice,
             "background_frames": self.background, "power_ratio_db": [db(0), db(1)],
+            "levels_dbfs": {
+                "voice": levels(self.speech_energy, self.voice),
+                "background": levels(self.floor_energy, self.background),
+            },
             "clipped_samples": self.clipped, "zero_frames": self.zero,
         })
     }

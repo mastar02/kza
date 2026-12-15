@@ -5,11 +5,13 @@ use super::*;
 use nexa_proto::v1::ChannelComparison;
 
 fn wire() -> Value {
-    serde_json::from_str(include_str!(concat!(
+    let mut fixture: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../frontend/tests/privateReviewWire.json"
     )))
-    .unwrap()
+    .unwrap();
+    fixture["channels"]["levels_dbfs"] = fixture["levels_dbfs"].take();
+    fixture
 }
 
 fn input(id: u64) -> AudioUtterance {
@@ -88,6 +90,11 @@ fn missing_energy_is_not_zero_db_and_zero_db_is_not_missing() {
             channels["power_ratio_db"],
             json!([both.then_some(0.0), null])
         );
+        assert_eq!(channels["levels_dbfs"]["voice"], json!([-121.4, null]));
+        assert_eq!(
+            channels["levels_dbfs"]["background"],
+            json!([both.then_some(-121.4), null])
+        );
     }
 }
 
@@ -107,7 +114,39 @@ fn longest_clip_supports_full_scale_and_one_unit_of_background_energy() {
         m.zero_frames = vec![148, 150];
         let card = channels::Paired::validated(&u).unwrap().card();
         assert_eq!(card["power_ratio_db"], json!([db, null]));
+        let levels = &card["levels_dbfs"];
+        assert_eq!(
+            levels["voice"],
+            json!([if voice == 1 { 0.0 } else { -143.1 }, null])
+        );
+        assert_eq!(
+            levels["background"],
+            json!([if floor == 1 { 0.0 } else { -143.1 }, null])
+        );
     }
+}
+
+#[test]
+fn channel_levels_dbfs_distinguish_gain_from_contrast() {
+    let mut u = input(1);
+    let meta = u.channels.as_mut().unwrap();
+    // Same 2:1 RMS contrast on both channels, 4:1 absolute levels.
+    // One silent frame in channel 1 is already accounted for in the class means.
+    meta.voice_energy = [4096_u64, 1024].map(|x| x * x * 1280 * 12).into();
+    meta.background_energy = [2048_u64, 512].map(|x| x * x * 1280 * 8).into();
+    meta.energy = (0..2)
+        .map(|i| meta.voice_energy[i] + meta.background_energy[i] + 5)
+        .collect();
+    meta.clipped_samples = vec![0; 2];
+    let card = channels::Paired::validated(&u).unwrap().card();
+    assert_eq!(card["power_ratio_db"], json!([6.0, 6.0]));
+    assert_eq!(
+        card["levels_dbfs"],
+        json!({
+            "voice": [-18.1, -30.1],
+            "background": [-24.1, -36.1]
+        })
+    );
 }
 
 #[test]
