@@ -104,3 +104,82 @@ El ensayo usa Brain real sobre UDS de prueba, STT y TTS simulados y HTTP
 local contra dobles. No mide solapamiento real, interrupción de una respuesta,
 latencia de servicio, seguimiento, reinicio, reentrega tras la ventana de
 deduplicación ni comportamiento doméstico. No habilita despliegues ni acciones.
+
+## Reproducir la matriz
+
+El prerregistro es el commit `01d36603f775e42eec5822f2effc34996571c2a2`.
+Ejecutar desde un checkout limpio que incluya la implementación. Se necesita
+Cargo con las dependencias ya disponibles sin red. No requiere modelos ni GPU.
+`PAIRED` contiene el informe, los tres archivos de decisiones, nueve de recibos y
+`cases.jsonl` originales. `BANK` contiene el informe del generador, los WAV,
+`manifest.jsonl` y `zones.jsonl`. Los tres directorios están fuera de Git y
+separados entre sí. `OUT` debe ser nuevo.
+
+```sh
+umask 077
+python tests-v2/voice_lab/session_brain.py "$OUT" \
+  --paired "$PAIRED" 1ffc7ce5577f2b5b660e1672e4e828f5170dafe56fe00f02d8e5b68507feef5b \
+  --bank "$BANK" 9685586d99c446bd5c276bec1c11f9b905c68a5b2206c984740888ee8699a512
+```
+
+El ejecutor elimina las variables Nexa y HA heredadas. Usa el destino de
+compilación del checkout y selecciona las pruebas ignoradas por nombre exacto
+con `cargo test --locked --offline`. Los hijos de prueba agregados cambian
+las huellas de los archivos Rust que los declaran. Para regenerar evidencias
+históricas hay que usar sus commits originales. Este análisis usa directamente
+los resultados fijados y conserva la procedencia histórica en
+`protocol.historical`. No atribuye a Brain nuevo la corrida anterior.
+
+Para comprobar por separado el contrato entre Python y Rust, sin insumos
+externos y con datos mínimos de prueba, usar los comandos siguientes.
+
+```sh
+cargo test --locked --offline -j1 -p nexa-brain --test voice_lab -- session::tests
+KZA_SESSION_RUST_TEST=1 python -m pytest -q -s tests-v2/voice_lab/test_session_rust.py
+```
+
+## Leer los resultados
+
+En `run.json`, el código 0 y `state=complete` significan que terminó la
+medición. El código 2 indica fallo. No inferir calidad del código de salida.
+Sólo comparar informes con huellas y entradas verificadas. Cada perfil
+tiene `overall` y `by_gap`. En cada uno se encuentran los bloques siguientes.
+
+- `arms` separa `historical`, `isolated`, `single` y `repeat`. Dentro de cada
+  método, `clips` usa el número de publicaciones originales. Una publicación
+  con un efecto en ambas entregas cuenta una sola vez como exposición, con la
+  suma de todos los POST. `deliveries` separa reentregas y anomalías,
+  incluyendo `replay_posts`, `replay_effect` y `replay_violation`. El indicador
+  `same_post_different_id` cuenta publicaciones que compartieron algún POST
+  con otra publicación anterior del mismo WAV. No implica por sí solo un error.
+- `comparisons` empareja por método, ID de WAV y orden. Separar
+  `historical_to_isolated` de `isolated_to_single` y `single_to_repeat`.
+  Los cambios de texto pronunciado y reproducción, veredicto o plan se comparan
+  por huella de la **primera** entrega. Las reentregas tienen contadores propios.
+  `alerts` indica riesgos para inspección y nunca decide una promoción.
+- `cases.jsonl` conserva posiciones y auditoría por WAV y tratamiento, incluidos
+  los ausentes. Los nueve archivos de recibos sin sufijo de tratamiento son
+  la referencia aislada actual. Los 18 con `.single.` o `.repeat.` tienen una
+  fila por WAV **con publicaciones** y un vector `deliveries` con cada mensaje.
+  `turn=false` indica que no se recibió un veredicto y se observó un descarte
+  mediante contador. La prueba no interpreta una espera agotada como veto.
+- El SHA de cada archivo de decisiones identifica su contenido original completo.
+  `wire_sha256` identifica el mensaje protobuf de prueba, reconstruido además en
+  Python. Para mantener paridad con el ensayo aislado, se transportan ceros de
+  igual longitud y se conserva el texto de Parakeet sin inyectar su latencia.
+  Las huellas de PCM verifican el material sintético del decodificador anterior.
+  El tiempo de espera de la prueba no mide ASR ni latencia de la casa.
+
+Para probar el recorrido de 27 etapas en un banco mínimo de tonos con
+antecedente simulado, usar el comando siguiente.
+
+```sh
+KZA_SESSION_GRID_TEST=1 python -m pytest -q -s tests-v2/voice_lab/test_session_brain.py -k short_matrix
+```
+
+En esa prueba los recortes de ejemplo se alargan a 33 tramas cuando no
+hay sombra. Los originales de seis tramas a veces terminan antes de que se
+abra la siguiente base temporal. Este contraste conserva la validación
+de concurrencia observada del laboratorio anterior. Un lote con varios WAV
+activos y pico de uno se invalida. La matriz de 360 WAV usa exclusivamente
+los recortes congelados.

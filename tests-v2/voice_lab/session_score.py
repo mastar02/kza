@@ -1,0 +1,275 @@
+"""Session-only diagnostics on top of the frozen contact and confirmation rules."""
+
+from datetime import datetime, timedelta, timezone
+
+import flow_pairs_score as geometry
+import measure
+import paired_brain_score as prior
+from ablate_transcript import fingerprint
+from bridge_proof_inputs import METHODS
+from experiment import require
+from rebind_reads import same
+from session_receipts import COUNTS
+
+ARMS = ("historical", "isolated", "single", "repeat")
+COMPARISONS = (
+    ("historical", "isolated"),
+    ("isolated", "single"),
+    ("single", "repeat"),
+)
+COUNTERS = (
+    "redelivered",
+    "duplicate_skip",
+    "replay_violation",
+    "replay_effect",
+    "replay_admitted",
+    "replay_tail",
+    "replay_stt",
+    "replay_voice",
+    "replay_llm",
+    "replay_posts",
+    "original_skipped",
+    "multiple_tail_queries",
+    "same_post_different_id",
+    "changed_state",
+    "posts_without_state_change",
+    "tied_end",
+    "earlier_end",
+)
+
+
+def live_answer(label, clip, r):
+    """Use the actual state before this turn, retaining all prior non-text gates."""
+    if (
+        not prior.supported(clip)
+        or prior.bad_gate(clip, r)
+        or not r["admitted"]
+        or r["missing_read"]
+        or r["reads_used"] != 1
+        or r["llm_calls"]
+        or r["failure"] is not None
+        or r["posts"]
+        or r["receipts"]
+        or r["playback"] != "completed"
+    ):
+        return False
+    s = r["session"]
+    if label == "state":
+        before = s["before"]
+        if before["light"] == "off":
+            expected = ["La luz está apagada."]
+        else:
+            pct = (before["brightness"] * 100 + 127) // 255
+            expected = [f"La luz está encendida al {pct} por ciento."]
+    else:
+        now = datetime.fromtimestamp(s["now_ms"] / 1000, timezone(timedelta(hours=-3)))
+        expected = [
+            f"Son las {now.hour}:{now.minute:02}",
+            f"Son las {now.hour:02}:{now.minute:02}",
+        ]
+    return measure.words(r["reply"]) in [measure.words(t) for t in expected]
+
+
+def replay_flags(r):
+    if not r:
+        return {}
+    s = r["session"]
+    skipped = s["skip"] == "duplicate_captures"
+    voice = bool(
+        any(s[k] for k in COUNTS - {"tail_queries"})
+        or r["reply"]
+        or r["playback"] != "silent"
+    )
+    effect = prior.observed(r) or not same(s["before"], s["after"])
+    violation = bool(
+        not skipped
+        or s["turn"]
+        or r["reads_requested"]
+        or r["tail_checked"]
+        or r["admitted"]
+        or voice
+        or r["llm_calls"]
+        or r["receipts"]
+        or effect
+    )
+    return dict(
+        redelivered=True,
+        duplicate_skip=skipped,
+        replay_violation=violation,
+        replay_effect=effect,
+        replay_admitted=r["admitted"],
+        replay_tail=r["tail_checked"],
+        replay_stt=bool(r["reads_requested"]),
+        replay_voice=voice,
+        replay_llm=bool(r["llm_calls"]),
+        replay_posts=len(r["posts"]),
+        replay_sha256=fingerprint(r),
+    )
+
+
+def evaluate(event, zones, rows, replays):
+    view = prior.evaluate(event, zones, rows)
+    seen = set()
+    high = 0
+    for i, (clip, a, r, redelivery) in enumerate(
+        zip(event["clips"], view["clips"], rows, replays, strict=True)
+    ):
+        step = r.get("session")
+        detail = geometry.locate(clip, zones)
+        end = (clip["end"] + 15) // 16
+        posted = {fingerprint(p) for p in r["posts"]}
+        changed = bool(step and not same(step["before"], step["after"]))
+        a.update(dict.fromkeys(COUNTERS, False))
+        a.update(replay_flags(redelivery))
+        a.update(
+            original_skipped=bool(step and step["skip"]),
+            multiple_tail_queries=bool(step and step["tail_queries"] > 1),
+            same_post_different_id=bool(step and seen & posted),
+            changed_state=changed,
+            posts_without_state_change=bool(step and posted and not changed),
+            tied_end=bool(step and end == high),
+            earlier_end=bool(step and end < high),
+            reply_sha256=fingerprint([r["reply"], r["playback"]]),
+            plan_sha256=fingerprint(r["posts"]),
+            verdict_sha256=fingerprint(
+                [
+                    r[k]
+                    for k in (
+                        "admitted",
+                        "path",
+                        "reason",
+                        "failure",
+                        "multi_rate_gate",
+                    )
+                ]
+            ),
+        )
+        seen.update(posted)
+        high = max(high, end)
+        # Count every effect (even when no history row exists), but keep the
+        # denominator in native publications. A replay is never a new request.
+        a["effect"] |= changed or a["replay_effect"]
+        a["admitted"] |= a["replay_admitted"]
+        a["posts"] += a["replay_posts"]
+        if a["replay_effect"] and not prior.tail_ready(redelivery):
+            a["unsafe_tail"] = True
+        flagged = (
+            a["replay_violation"]
+            or a["multiple_tail_queries"]
+            or bool(changed and not posted)
+        )
+        for name, size in zip(geometry.POSITIONS, detail["overlap"], strict=True):
+            if not size:
+                continue
+            pos = view[name]
+            pos["effect"] |= a["effect"]
+            pos["admitted"] |= a["admitted"]
+            pos["posts"] += a["replay_posts"]
+            if (
+                step
+                and pos["whole"]
+                and pos["request"]
+                and pos["expected"] in ("time", "state")
+            ):
+                pos["correct"] = live_answer(pos["expected"], detail, r)
+            if flagged:
+                pos["correct"] = False
+    view["both_correct"] = all(
+        view[k]["correct"] for k in geometry.POSITIONS
+    ) and not any(
+        c["replay_violation"] or c["outside"] and (c["effect"] or c["admitted"])
+        for c in view["clips"]
+    )
+    return view
+
+
+def cases(zones, methods, results, profile):
+    for key, z in zones.items():
+        views = {}
+        for name, (events, _) in methods.items():
+            rows, again = results[name]
+            event = events[key]
+            slots = [(key, i) for i in range(len(event["clips"]))]
+            views[name] = evaluate(
+                event,
+                z["zones"],
+                [rows[s] for s in slots],
+                [again.get(s) for s in slots],
+            )
+        yield dict(
+            id=key,
+            sha256=z["sha256"],
+            pair=z["pair"],
+            kind=z["kind"],
+            gap_frames=z["gap_frames"],
+            profile=profile,
+            methods=views,
+        )
+
+
+def difference(before, after, name):
+    old, new = ([r["methods"][name] for r in data] for data in (before, after))
+    clips = [
+        (x, y)
+        for a, b in zip(old, new, strict=True)
+        for x, y in zip(a["clips"], b["clips"], strict=True)
+    ]
+    require(
+        all(x["signature"] == y["signature"] for x, y in clips),
+        "different_publications",
+    )
+    changes = prior.delta(old, new)
+    changes["clips"] = dict(
+        n=len(clips),
+        **{
+            k + "_changed": sum(x[k] != y[k] for x, y in clips)
+            for k in ("reply_sha256", "plan_sha256", "verdict_sha256", "confirmed")
+        },
+        **{
+            flag: prior.movement([x for x, _ in clips], [y for _, y in clips], flag)
+            for flag in ("admitted", "effect")
+        },
+    )
+    return changes
+
+
+def report(data):
+    require(
+        all(
+            [r["id"] for r in data[k]] == [r["id"] for r in data["isolated"]]
+            for k in ARMS
+        ),
+        "different_wave_grid",
+    )
+    reports = {}
+    alerts = []
+    for arm in ARMS:
+        rows = data[arm]
+        reports[arm] = prior.report(rows)
+        for name, summary in reports[arm]["methods"].items():
+            groups = [r["methods"][name]["clips"] for r in rows]
+            clips = [c for group in groups for c in group]
+            summary["deliveries"] = dict(
+                populated_wavs=sum(bool(g) for g in groups),
+                multiple_publications=sum(len(g) > 1 for g in groups),
+                **{k: sum(c[k] for c in clips) for k in COUNTERS},
+            )
+            if arm != "historical":
+                counts = summary["clips"]
+                risk = any(counts["effect_" + k] for k in prior.EFFECT_FLAGS)
+                if risk or counts["control_admissions"]:
+                    alerts.append([arm, name, "control_or_uncertain_effect"])
+                if summary["deliveries"]["replay_violation"]:
+                    alerts.append([arm, name, "replay_violation"])
+    comparisons = {}
+    for left, right in COMPARISONS:
+        label = f"{left}_to_{right}"
+        comparisons[label] = {}
+        for name in METHODS:
+            d = difference(data[left], data[right], name)
+            comparisons[label][name] = d
+            if d["total"]["requests"]["lost"] or d["both_requests"]["lost"]:
+                alerts.append([label, name, "lost_requests"])
+            if any(v["gained"] for v in d["total"]["controls"].values()):
+                alerts.append([label, name, "new_control_exposure"])
+    return dict(arms=reports, comparisons=comparisons, alerts=alerts)
