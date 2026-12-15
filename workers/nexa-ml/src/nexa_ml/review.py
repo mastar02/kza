@@ -7,8 +7,9 @@ import pathlib
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,6 +30,7 @@ REVIEW_MAX_SECONDS = 12
 # systemd allows 10 seconds for the entire process to stop.
 _DRAIN_WARN_S = 7.0
 _REPLAY_MAX_S = 2.0
+_TRIAL_REPLAY_MAX_S = 0.350
 _REPLY_MARGIN_S = 0.1
 _OPTIONS = TranscribeOptions(language="es", beam_size=1, vad_filter=False, initial_prompt=None, hotwords=None)
 
@@ -41,6 +43,13 @@ class ReplayRequest:
     result: Peaks | None = None
     status: str = "not_run"
     elapsed_ms: int | None = None
+
+
+@dataclass
+class _Operation:
+    """Last native submission under the review permit, even if its await is cancelled."""
+
+    native: Future[Any] | None = None
 
 
 class _MissingBundle(SlotUnavailableError):
@@ -122,6 +131,22 @@ class ReviewWhisper:
             pass
         logger.warning("Private review unavailable until restart reason=%s", reason)
 
+    @contextmanager
+    def _operation(self) -> Iterator[_Operation]:
+        if self._closed:
+            raise SlotUnavailableError("review closed")
+        if not self._permit.acquire(blocking=False):
+            raise ResourceExhaustedError("review busy")
+        work = _Operation()
+        try:
+            yield work
+        finally:
+            # Cancelling an asyncio Future does not stop an executing native call.
+            if work.native is None:
+                self._permit.release()
+            else:
+                work.native.add_done_callback(lambda _: self._permit.release())
+
     async def transcribe(
         self,
         audio: np.ndarray,
@@ -130,26 +155,21 @@ class ReviewWhisper:
         timing: InferenceTiming,
         replay: ReplayRequest | None = None,
     ) -> Transcription:
-        if self._closed:
-            raise SlotUnavailableError("review closed")
-        if not self._permit.acquire(blocking=False):
-            raise ResourceExhaustedError("review busy")
-        native: Future[Any] | None = None
-        try:
+        with self._operation() as work:
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nexa-ml-stt-review")
                 # A cancelled cold request leaves only the model loading, without
                 # holding its audio in the executor or starting a later decode.
-                native = self._executor.submit(self._load)
-                await asyncio.shield(asyncio.wrap_future(native))
+                work.native = self._executor.submit(self._load)
+                await asyncio.shield(asyncio.wrap_future(work.native))
             if self._closed or self._model is None:
                 raise SlotUnavailableError("review unavailable")
             infer = timing.wrap(
                 REVIEW_SLOT_ID, lambda model: transcribe_blocking(model, audio, opts, REVIEW_MODEL_ID)
             )
-            native = self._executor.submit(infer, self._model)
+            work.native = self._executor.submit(infer, self._model)
             try:
-                result = await asyncio.wrap_future(native)
+                result = await asyncio.wrap_future(work.native)
             except InvalidInputError:
                 raise InvalidInputError("invalid review input") from None
             except ResourceExhaustedError:
@@ -157,49 +177,63 @@ class ReviewWhisper:
             except Exception:
                 raise SlotUnavailableError("review inference failed") from None
             if replay is not None and self._wake is not None and not self._closed:
-                # Never queue a replay behind Whisper. Let a pending RPC cancellation
-                # run first and keep the same native permit throughout both stages.
-                await asyncio.sleep(0)
-                stopped = threading.Event()
-                started = time.monotonic()
-                replay.status = "deadline"
-                try:
-                    remaining = replay.remaining()
-                    budget = _REPLAY_MAX_S
-                    if remaining is not None:
-                        budget = min(budget, remaining - _REPLY_MARGIN_S)
-                    if budget > 0 and not self._closed:
-                        deadline = time.monotonic() + budget
-
-                        def stop() -> bool:
-                            return stopped.is_set() or self._closed or time.monotonic() >= deadline
-
-                        native = self._executor.submit(self._wake.evaluate, audio, stop=stop)
-                        async with asyncio.timeout(budget):
-                            peaks = await asyncio.wrap_future(native)
-                        remaining = replay.remaining()
-                        if not stop() and (remaining is None or remaining > 0):
-                            replay.result = peaks
-                            replay.status = "ok" if peaks is not None else "unavailable"
-                        elif self._closed:
-                            replay.status = "closing"
-                except asyncio.CancelledError:
-                    replay.status = "cancelled"
-                    raise
-                except TimeoutError:
-                    replay.status = "deadline"
-                except Exception:  # noqa: BLE001 - optional; preserve the completed transcription
-                    replay.status = "unavailable"
-                finally:
-                    stopped.set()
-                    replay.elapsed_ms = int((time.monotonic() - started) * 1000)
+                await self._replay(work, audio, replay, _REPLAY_MAX_S)
             return result
+
+    async def trial_replay(self, audio: np.ndarray, replay: ReplayRequest) -> None:
+        """Borrow only idle, warm CPU sessions. Never load Large or queue behind it."""
+        try:
+            with self._operation() as work:
+                if self._executor is None or self._wake is None or not self._wake.warm:
+                    replay.status = "not_ready"
+                    return
+                await self._replay(work, audio, replay, _TRIAL_REPLAY_MAX_S)
+        except ResourceExhaustedError:
+            replay.status = "busy"
+        except SlotUnavailableError:
+            replay.status = "closing"
+
+    async def _replay(self, work: _Operation, audio: np.ndarray, replay: ReplayRequest, limit: float) -> None:
+        stopped = threading.Event()
+        started = time.monotonic()
+        replay.status = "deadline"
+        try:
+            # Give pending RPC cancellation a turn without releasing the native permit.
+            await asyncio.sleep(0)
+            remaining = replay.remaining()
+            now = time.monotonic()
+            budget = limit - (now - started)
+            if remaining is not None:
+                budget = min(remaining - _REPLY_MARGIN_S, budget)
+            if self._closed:
+                replay.status = "closing"
+                return
+            if not budget > 0 or self._executor is None or self._wake is None:
+                return
+            deadline = now + budget
+
+            def stop() -> bool:
+                return stopped.is_set() or self._closed or time.monotonic() >= deadline
+
+            work.native = self._executor.submit(self._wake.evaluate, audio, stop=stop)
+            async with asyncio.timeout(deadline - time.monotonic()):
+                peaks = await asyncio.wrap_future(work.native)
+            remaining = replay.remaining()
+            if not stop() and (remaining is None or remaining > 0):
+                replay.result = peaks
+                replay.status = "ok" if peaks is not None else "unavailable"
+            elif self._closed:
+                replay.status = "closing"
+        except asyncio.CancelledError:
+            replay.status = "cancelled"
+            raise
+        except TimeoutError:
+            replay.status = "deadline"
+        except Exception:  # noqa: BLE001 - optional; preserve the completed transcription
+            replay.status = "unavailable"
         finally:
-            # Cancelling an asyncio Future does not stop an executing native call.
-            if native is None:
-                self._permit.release()
-            else:
-                native.add_done_callback(lambda _: self._permit.release())
+            stopped.set()
+            replay.elapsed_ms = int((time.monotonic() - started) * 1000)
 
     def _unload(self) -> float:
         self._wake = None

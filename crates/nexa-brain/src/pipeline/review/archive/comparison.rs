@@ -21,7 +21,7 @@ pub(super) struct Replay {
 }
 
 impl Replay {
-    fn checked(r: &nexa_proto::v1::WakeReplay, duration_ms: u32) -> Option<Self> {
+    pub(super) fn checked(r: &nexa_proto::v1::WakeReplay, duration_ms: u32) -> Option<Self> {
         let (primary_peak, probe_peak) = (r.primary_peak?, r.probe_peak?);
         let frames = 1..=duration_ms.div_ceil(80) + 10;
         if r.recipe != "oww-p12-v1"

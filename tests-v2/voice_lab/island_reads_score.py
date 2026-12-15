@@ -162,6 +162,7 @@ def counts(items, fields):
 
 def histogram(items, field, categories):
     seen = Counter(x[field] for x in items)
+    require(seen.keys() <= set(categories), "unknown_read_category")
     return {k: seen[k] for k in categories}
 
 
@@ -227,6 +228,9 @@ def comparison(pairs):
 
 
 def summary(rows):
+    # The signed plan has examples in every gap group. A missing group
+    # must not be reported as an experiment with zero errors.
+    require(bool(rows), "missing_pair_group")
     methods, changes = {}, {}
     current = [r["methods"]["current"] for r in rows]
     for name in ALL:

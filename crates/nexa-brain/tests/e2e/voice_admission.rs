@@ -7,6 +7,8 @@ mod ambiguous_source;
 mod cancel_guard;
 #[path = "voice_admission/command_tail.rs"]
 mod command_tail;
+#[path = "voice_admission/light_repair.rs"]
+mod light_repair;
 
 const LIVING: &str = "light.grupo_living";
 const HALL: &str = "light.pasillo";

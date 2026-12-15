@@ -22,4 +22,5 @@ mod signal_watchdog;
 pub mod socket;
 pub mod traits;
 pub mod wake_bank;
+mod wake_drop;
 mod wake_peak;

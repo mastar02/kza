@@ -53,6 +53,7 @@ STOP_GRACE_S = 5.0
 # sockaddr_un.sun_path: 104 bytes on Darwin/BSD, 108 on Linux (incl. NUL).
 MAX_SOCKET_PATH = 103 if sys.platform == "darwin" else 107
 _TRIAL_MAX_SECONDS = 7
+_TRIAL_RPC_S = 2.0
 _TRIAL_MODEL = "whisper-v3-turbo"
 _TRIAL_OPTIONS = TranscribeOptions(
     language="es", beam_size=5, vad_filter=False, initial_prompt=None, hotwords=None
@@ -166,7 +167,7 @@ class RpcObservation:
             "status": self.status.name,
             "error_kind": self.error_kind,
         }
-        if self.mode == "review":
+        if self.mode in ("review", "signal_trial"):
             fields.update(replay_status=self.replay_status, replay_ms=self.replay_ms)
         if self.status not in (grpc.StatusCode.OK, grpc.StatusCode.CANCELLED):
             level = logging.WARNING
@@ -279,14 +280,20 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                     initial_prompt=request.initial_prompt,
                     hotwords=request.hotwords,
                 )
+
+            def remaining() -> float | None:
+                if context.done() or context.cancelled():
+                    return 0.0
+                rpc = context.time_remaining()
+                if not trial:
+                    return rpc
+                # Older clients enforce only a local two-second timeout. Include
+                # admission, GPU queueing and inference even if gRPC has no deadline.
+                local = _TRIAL_RPC_S - (time.perf_counter_ns() - obs.started_ns) / 1e9
+                return local if rpc is None else min(rpc, local)
+
             replay = None
             if request.mode == ml_pb2.STT_MODE_REVIEW:
-
-                def remaining() -> float | None:
-                    if context.done() or context.cancelled():
-                        return 0.0
-                    return context.time_remaining()
-
                 replay = ReplayRequest(remaining)
                 try:
                     result = await self._rt.review.transcribe(audio, opts, timing=obs.timing, replay=replay)
@@ -307,6 +314,15 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 latency_ms=result.latency_ms,
                 model_id=model_id,
             )
+            if trial:
+                # The GPU lane has completed and the exact Turbo response is valid.
+                replay = ReplayRequest(remaining)
+                try:
+                    await self._rt.review.trial_replay(audio, replay)
+                except Exception:  # noqa: BLE001 - never lose Turbo on an optional adapter failure
+                    replay.result, replay.status, replay.elapsed_ms = None, "unavailable", None
+                finally:
+                    obs.replay_status, obs.replay_ms = replay.status, replay.elapsed_ms
             if replay is not None and replay.result is not None:
                 try:
                     scores = ml_pb2.WakeReplay(**asdict(replay.result))

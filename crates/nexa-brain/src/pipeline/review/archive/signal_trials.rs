@@ -3,7 +3,9 @@
 //! Never feed a result into a live turn.
 use super::super::{ACTIVE_RPC, Purpose, Work};
 use super::{
-    Archive, Check, Cipher, Failure, Part, Sealed, Segment, channels, fingerprint, readable,
+    Archive, Check, Cipher, Failure, Part, Sealed, Segment, channels,
+    comparison::Replay,
+    fingerprint, readable,
     signal_dsp::{self, Profile},
 };
 use nexa_proto::v1::{
@@ -29,6 +31,8 @@ struct View {
     check: Check,
     attempts: u8,
     text: Option<Sealed>,
+    // Included in size_of::<Series>(); no new store or additional PCM.
+    replay: Option<Replay>,
 }
 
 impl View {
@@ -37,6 +41,7 @@ impl View {
             check: Check::Ready,
             attempts: 0,
             text: None,
+            replay: None,
         }
     }
 }
@@ -198,12 +203,19 @@ impl Series {
                 .filter(|_| view.check == Check::Done)
                 .and_then(|t| cipher.open(row.index, row.room, part, t))
                 .and_then(|v| std::str::from_utf8(&v).ok().map(str::to_owned));
-            let status = if view.check == Check::Done && text.is_none() {
-                "unavailable"
+            // Failure to open a sealed result affects only this projection.
+            let check = if view.check == Check::Done && text.is_none() {
+                Check::Failed(Failure::Storage)
             } else {
-                view.check.label()
+                view.check
             };
-            card[label] = json!({"status":status, "text":text, "guess":null});
+            card[label] = json!({"status":check.label(), "text":text, "guess":null});
+            if let Check::Failed(cause) = check {
+                card[label]["failure"] = json!(cause);
+            }
+            if let Some(replay) = &view.replay {
+                card[label]["replay"] = json!(replay);
+            }
         }
         card
     }
@@ -318,6 +330,13 @@ impl Archive {
             view.check = Check::Ready;
             return;
         }
+        // A valid acoustic measurement may outlive a rejected transcription.
+        // Keep both independent, only for this accepted attempt and model.
+        view.replay = response
+            .ok()
+            .filter(|r| r.model_id == MODEL && super::super::valid_comparison(r))
+            .and_then(|r| r.wake_replay.as_ref())
+            .and_then(|r| Replay::checked(r, row.duration_ms));
         if let Some(result) = view.check.accept(response) {
             view.check = if result.model_id != MODEL
                 || result.text.len() > MAX_TEXT

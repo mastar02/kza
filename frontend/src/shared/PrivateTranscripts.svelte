@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { describeGuess, describeMissing, describeOrigin, describePrimary, simulatedOutcome, voiceLabel, type PrivatePage, type PrivateRow, type SignalReading } from '../lib/privateReview'
+  import { describeGuess, describeMissing, describeMissingSignal, describeOrigin, describePrimary, simulatedOutcome,
+    voiceLabel, type PrivatePage, type PrivateRow, type Replay, type SignalReading } from '../lib/privateReview'
 
   let { page, busy, load, close }: {
     page: PrivatePage; busy: boolean; load: (before: number) => void; close: () => void
@@ -8,6 +9,9 @@
   const threshold = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   const decibels = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   const percentage = new Intl.NumberFormat('es-UY', { style: 'percent', maximumFractionDigits: 4 })
+  // Match the detector's single-precision comparison before display rounding.
+  const primaryReference = Math.fround(0.40)
+  const probeReference = Math.fround(0.90)
   const adjustments = [
     ['peak', 'Pico objetivo del 75 %'],
     ['hp100', 'Filtro pasaaltos de 100 Hz + ajuste de pico'],
@@ -47,7 +51,9 @@
         <p dir="auto">{repeated ?? trial.text}</p>
         <small class="muted">{describeGuess(trial.guess)}</small>
       {:else}
-        <small class="muted">{trial.status === 'pending' ? 'Pendiente' : 'Sin resultado'}</small>
+        <small class="muted">{describeMissingSignal(trial)}</small>
+      {/if}{#if trial.replay}
+        {@render detectorPair(trial.replay, true)}
       {/if}
     </dd>
   </div>
@@ -62,12 +68,29 @@
   </tr>
 {/snippet}
 
-{#snippet detector(title: string, value: number, end: number, reference: number)}
+{#snippet detector(title: string, raw: number, end: number, reference: number, compact: boolean)}
+  {@const value = Math.fround(raw)}
   <div class="detector">
     <strong>{title}</strong>
     <span>{peak(value, end, reference)}</span>
-    <span>{value >= reference ? 'Alcanza' : 'No alcanza'} la referencia de {threshold.format(reference)}</span>
+    <span>{value >= reference ? 'Alcanza' : 'No alcanza'}{compact ? ' ' : ' la referencia de '}{threshold.format(reference)}</span>
   </div>
+{/snippet}
+
+{#snippet detectorPair(r: Replay, compact: boolean)}
+  <div class="detectors" class:compact>
+    {@render detector(compact ? 'OWW' : 'Máximo del detector principal · OWW',
+      r.primary_peak, r.primary_ms, primaryReference, compact)}
+    {@render detector(compact ? 'P12' : 'Máximo del candidato P12',
+      r.probe_peak, r.probe_ms, probeReference, compact)}
+  </div>
+{/snippet}
+
+{#snippet replayNote()}
+  <p class="muted replay-note">OWW (principal) y P12 (experimental) se reinician en silencio.
+    La prueba agrega 800 ms de silencio final. El tiempo marca el fin del primer bloque de 80 ms con el máximo.
+    El primer cruce puede ser anterior. Cada escala se compara con referencias fijas de laboratorio antes de redondear.
+    Alcanzarlas no demuestra que Nexa se activó en vivo ni autoriza pedidos.</p>
 {/snippet}
 
 {#snippet reading(row: PrivateRow, slot: 'first' | 'second' | 'third', title: string, value: string | null, changed: boolean, empty: string)}
@@ -166,18 +189,10 @@
         </details>
       {/if}
       {#if evaluation.replay}
-        {@const r = evaluation.replay}
         <details>
           <summary>Detección de «Nexa» en el mismo recorte</summary>
-          <div class="detectors">
-            {@render detector('Máximo del detector principal · OWW', r.primary_peak, r.primary_ms, 0.40)}
-            {@render detector('Máximo del candidato P12', r.probe_peak, r.probe_ms, 0.90)}
-          </div>
-          <p>Son referencias fijas de laboratorio. Se compara antes de redondear.
-            Alcanzar una referencia no demuestra que Nexa se activó en vivo.</p>
-          <p>Ambos vuelven a empezar en silencio y reciben 800 ms de silencio al final.
-            El tiempo indica el fin del primer bloque de 80 ms que alcanzó el máximo.
-            Los puntajes tienen escalas distintas. Esta prueba local no activa pedidos.</p>
+          {@render detectorPair(evaluation.replay, false)}
+          {@render replayNote()}
         </details>
       {/if}
       <div class="comparison">
@@ -204,6 +219,9 @@
             Los dos ajustes apuntan a un pico del 75 % con una ganancia de hasta ×4.
             Esta comparación no ejecuta pedidos ni cambia la configuración del micrófono.
           </p>
+          {#if trials.neutral.replay || trials.other_neutral?.replay || trials.peak.replay || trials.hp100.replay}
+            {@render replayNote()}
+          {/if}
           <dl class="comparison" class:paired={!!trials.other_neutral}>
             {#if trials.other_neutral && active !== undefined}
               {@render signal('Canal ' + active + ' activo · Sin ajustes', trials.neutral)}
@@ -239,6 +257,9 @@
   .outcome, .detector { background: var(--raised); border-radius: .4rem; padding: .5rem .65rem; line-height: 1.45 }
   .detectors { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr)); gap: .5rem; margin-block: .55rem }
   .detector { display: grid; gap: .2rem; font-size: .86rem }
+  .compact { grid-template-columns: repeat(auto-fit, minmax(min(9rem, 100%), 1fr)) }
+  .compact .detector { align-content: start; font-variant-numeric: tabular-nums; gap: .1rem; padding: .4rem .5rem }
+  .replay-note { font-size: .86rem }
   table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: .84rem; font-variant-numeric: tabular-nums }
   th, td { padding: .35rem .15rem; border-bottom: 1px solid var(--line); text-align: right }
   th:first-child { width: 45%; text-align: left }

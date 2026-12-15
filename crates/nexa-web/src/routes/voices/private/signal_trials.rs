@@ -1,5 +1,5 @@
 //! Private comparisons of one interval. No audio playback or action.
-use super::{Guess, Origin, Row};
+use super::{Failure, Guess, Origin, Replay, Row, string_variant};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -16,6 +16,14 @@ pub(super) struct Trials {
 #[serde(deny_unknown_fields)]
 struct Reading {
     status: String,
+    #[serde(
+        default,
+        deserialize_with = "string_variant",
+        skip_serializing_if = "Failure::missing"
+    )]
+    failure: Failure,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay: Option<Replay>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     text: Option<String>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -23,11 +31,12 @@ struct Reading {
 }
 
 // Only omission is backward compatible. Serde would otherwise also decode
-// positional arrays as structs, including the nested reading and guess.
+// positional arrays as structs, including the reading, guess and replay.
 pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Trials>, D::Error> {
     let fields = serde_json::Map::deserialize(d)?;
     if fields.values().any(|reading| {
         !reading.is_object()
+            || reading.get("replay").is_some_and(|r| !r.is_object())
             || !reading
                 .get("guess")
                 .is_some_and(|g| g.is_null() || g.is_object())
@@ -50,18 +59,27 @@ impl Trials {
                 matches!(row.evaluation.origin, Origin::Direct | Origin::Ambiguous)
                     && row.channels.is_some()
                     && row.duration_ms <= 87 * 80
-                    && other.valid()
+                    && other.valid(row.duration_ms)
             })
             && [&self.neutral, &self.peak, &self.hp100]
                 .into_iter()
-                .all(Reading::valid)
+                .all(|reading| reading.valid(row.duration_ms))
     }
 }
 
 impl Reading {
-    fn valid(&self) -> bool {
+    fn valid(&self, duration_ms: u32) -> bool {
+        if !self.failure.valid(&self.status)
+            || self.replay.as_ref().is_some_and(|r| !r.valid(duration_ms))
+        {
+            return false;
+        }
         match (self.status.as_str(), &self.text, &self.guess) {
-            ("pending" | "unavailable", None, None) => true,
+            ("pending", None, None) => self.replay.is_none(),
+            ("unavailable", None, None) => {
+                // Legacy failures without a cause cannot prove a response.
+                self.replay.is_none() || (!self.failure.missing() && self.failure.permits_replay())
+            }
             ("done", Some(text), Some(guess)) => {
                 text.len() <= 512
                     && !text.trim().is_empty()
@@ -105,6 +123,182 @@ mod tests {
 
     fn reject(row: &Value) {
         assert!(page(json!({"rows":[row]}), "fixture", 0, 80).is_err());
+    }
+
+    fn replay() -> Value {
+        json!({"primary_peak":0.4_f32, "probe_peak":0.9_f32, "primary_ms":80, "probe_ms":2800})
+    }
+
+    #[test]
+    fn private_trial_replay_requires_a_response_on_that_profile() {
+        for mut row in [sample(), paired()] {
+            let original = row["signal_trials"].clone();
+            assert!(valid(&row));
+            for key in original.as_object().unwrap().keys() {
+                row["signal_trials"] = original.clone();
+                row["signal_trials"][key] = original["neutral"].clone();
+                row["signal_trials"][key]["replay"] = replay();
+                assert!(valid(&row));
+                row["signal_trials"][key]["failure"] = json!("empty");
+                reject(&row);
+                for state in ["peak", "hp100"] {
+                    row["signal_trials"][key] = original[state].clone();
+                    row["signal_trials"][key]["replay"] = replay();
+                    reject(&row);
+                }
+                for failure in [
+                    "empty",
+                    "quality",
+                    "storage",
+                    "operation",
+                    "timeout",
+                    "busy",
+                    "interrupted",
+                ] {
+                    row["signal_trials"][key]["failure"] = json!(failure);
+                    if matches!(failure, "empty" | "quality" | "storage") {
+                        assert!(valid(&row), "{key} {failure}");
+                    } else {
+                        reject(&row);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn private_trial_replay_is_a_closed_object_bounded_by_the_crop_and_silence() {
+        let mut row = sample();
+        let path = "/signal_trials/neutral";
+        for bad in [
+            Value::Null,
+            json!([0.4, 0.9, 80, 2800]),
+            json!(false),
+            json!({}),
+        ] {
+            row.pointer_mut(path).unwrap()["replay"] = bad;
+            reject(&row);
+        }
+        for key in replay().as_object().unwrap().keys() {
+            let mut partial = replay();
+            partial.as_object_mut().unwrap().remove(key);
+            row.pointer_mut(path).unwrap()["replay"] = partial;
+            reject(&row);
+        }
+        for (key, bad) in [
+            ("primary_peak", json!(1.01)),
+            ("probe_peak", json!(-0.01)),
+            ("primary_peak", Value::Null),
+            ("probe_peak", json!("0.9")),
+            ("primary_ms", json!(0)),
+            ("probe_ms", json!(2880)),
+            ("primary_ms", json!(80.1)),
+            ("probe_ms", json!(81)),
+            ("audio", json!("unexpected")),
+        ] {
+            let mut invalid = replay();
+            invalid[key] = bad;
+            row.pointer_mut(path).unwrap()["replay"] = invalid;
+            reject(&row);
+        }
+        for length in [1_u32, 80, 81, 2001, 7000] {
+            let end = 80 * (length.div_ceil(80) + 10);
+            row["duration_ms"] = json!(length);
+            row.pointer_mut(path).unwrap()["replay"] = json!({
+                "primary_peak":0.0,"probe_peak":1.0,"primary_ms":end,"probe_ms":80
+            });
+            assert!(valid(&row));
+            row.pointer_mut(path).unwrap()["replay"]["primary_ms"] = json!(end + 80);
+            reject(&row);
+        }
+    }
+
+    #[test]
+    fn private_trial_replays_fit_a_full_page_with_maximum_escaped_text() {
+        let mut row = paired();
+        let room = "x".repeat(128);
+        row["room_id"] = json!(room);
+        let text = json!("\u{1}".repeat(4096));
+        row["text"] = text.clone();
+        row["alternative"] = text.clone();
+        row["check"] = json!("done");
+        let guess = row["evaluation"]["first"].clone();
+        row["evaluation"]["second"] = guess.clone();
+        row["evaluation"]["third"] = guess;
+        row["evaluation"]["status"] = json!("done");
+        row["evaluation"]["text"] = text;
+        row["evaluation"]["replay"] = replay();
+        let mut trial = row["signal_trials"]["neutral"].clone();
+        trial["text"] = json!("\"".repeat(512));
+        trial["replay"] = replay();
+        for key in ["neutral", "other_neutral", "peak", "hp100"] {
+            row["signal_trials"][key] = trial.clone();
+        }
+        let rows: Vec<_> = (1..=24)
+            .rev()
+            .map(|index| {
+                row["index"] = json!(index);
+                row.clone()
+            })
+            .collect();
+        let doc = json!({"rows":rows});
+        let projected = page(doc.clone(), &room, 0, 80).ok().unwrap();
+        assert!(doc == projected);
+        let bytes = projected.to_string().len();
+        assert!((24 * 3 * 4096 * 6..2 * 1024 * 1024).contains(&bytes));
+    }
+
+    #[test]
+    fn private_signal_failures_are_optional_and_closed_on_each_reading() {
+        for mut row in [sample(), paired()] {
+            let original = row["signal_trials"].clone();
+            for key in original.as_object().unwrap().keys() {
+                row["signal_trials"] = original.clone();
+                row["signal_trials"][key] = original["hp100"].clone();
+                assert!(valid(&row));
+                for cause in [
+                    "empty",
+                    "quality",
+                    "timeout",
+                    "interrupted",
+                    "busy",
+                    "operation",
+                    "storage",
+                ] {
+                    row["signal_trials"][key]["failure"] = json!(cause);
+                    assert!(valid(&row), "{key} {cause}");
+                }
+                for cause in [
+                    Value::Null,
+                    json!("missing"),
+                    json!("constructor"),
+                    json!("__proto__"),
+                    json!("raw message"),
+                    json!(0),
+                    json!(true),
+                    json!(["busy"]),
+                    json!({"busy":null}),
+                ] {
+                    row["signal_trials"][key]["failure"] = cause;
+                    reject(&row);
+                }
+                for template in ["neutral", "peak"] {
+                    row["signal_trials"][key] = original[template].clone();
+                    row["signal_trials"][key]["failure"] = json!("quality");
+                    reject(&row);
+                }
+                for (property, value) in [
+                    ("text", json!("rejected")),
+                    ("guess", original["neutral"]["guess"].clone()),
+                    ("error", json!("raw message")),
+                ] {
+                    row["signal_trials"][key] = original["hp100"].clone();
+                    row["signal_trials"][key]["failure"] = json!("empty");
+                    row["signal_trials"][key][property] = value;
+                    reject(&row);
+                }
+            }
+        }
     }
 
     #[test]

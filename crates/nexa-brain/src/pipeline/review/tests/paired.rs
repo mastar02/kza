@@ -246,6 +246,49 @@ async fn a_new_ambient_revision_a_pause_or_handoff_blocks_inflight_replies() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn periodic_renewal_alone_releases_all_silent_peers_permits() {
+    const { assert!(pair::IN_FLIGHT_PER_ROOM <= 256) };
+    let (_dir, r) = opened(true).await;
+    let clear = AmbientControlStatus::default();
+    let mut session = r.pair_session(0, 10_001, clear).unwrap();
+    let mut u = turn();
+    for i in 0..pair::IN_FLIGHT_PER_ROOM {
+        u.utterance_id = format!("f6ac0499-e3fb-44c8-9f79-30578185ff{i:02x}");
+        r.attempt(&u, 12_100);
+        let fetch = tokio::time::timeout(Duration::from_millis(100), session.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetch.utterance_id, u.utterance_id);
+    }
+    // This is the *pending* limit, not the queue limit. All requests
+    // were consumed above but the peer has not replied to any of them.
+    let blocked = turn();
+    r.attempt(&blocked, 12_100);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), session.next())
+            .await
+            .is_err()
+    );
+    // No new recordings or replies during expiry. The independent
+    // control tick must reclaim capacity even for one active room.
+    tokio::time::advance(Duration::from_millis(2_001)).await;
+    assert!(session.renew(&clear, 14_100).is_some());
+    let mut late = turn();
+    late.utterance_id = "a7773bb2-7fba-43d8-80fe-66a71b40fe5f".into();
+    late.captured_at_unix_ms = 14_090;
+    late.audio_start_bound_unix_ms = 13_000;
+    r.attempt(&late, 14_100);
+    let fetched = tokio::time::timeout(Duration::from_millis(100), session.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.utterance_id, late.utterance_id);
+    let sealed = pair::seal(&fetched, payload()).unwrap();
+    assert!(session.accept(sealed, &clear, 14_100));
+}
+
+#[tokio::test(start_paused = true)]
 async fn monotonic_deadline_and_bad_tags_are_terminal_even_if_wall_time_is_frozen() {
     for delay in [true, false] {
         let (_dir, r) = opened(true).await;

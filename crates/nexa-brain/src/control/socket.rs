@@ -236,6 +236,9 @@ mod tests {
     async fn accept_retries_reset_after_a_connection_and_permanent_errors_survive_eof() {
         use io::ErrorKind::{ConnectionAborted, Interrupted, PermissionDenied};
         let (failure, failed) = oneshot::channel();
+        // macOS may no longer return peer credentials after the other
+        // end has closed. Exercise the same live peer as the real client.
+        let mut peers = Vec::new();
         let mut calls = 0;
         let incoming = connections(
             || {
@@ -243,7 +246,10 @@ mod tests {
                 ready(match calls {
                     1 | 4 => Err(Interrupted.into()),
                     2 | 5 | 6 => Err(ConnectionAborted.into()),
-                    3 | 7 => UnixStream::pair().map(|(socket, _)| socket),
+                    3 | 7 => UnixStream::pair().map(|(socket, peer)| {
+                        peers.push(peer);
+                        socket
+                    }),
                     8 => Err(PermissionDenied.into()),
                     _ => panic!("retried a permanent error"),
                 })
@@ -276,11 +282,15 @@ mod tests {
         use rustix::io::Errno;
         let (failure, failed) = oneshot::channel();
         let mut errors = [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM].into_iter();
+        // Keep this peer alive through admission. A failed admission
+        // must terminate the test instead of synthesizing sockets forever.
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let mut socket = Some(socket);
         let incoming = connections(
             || {
                 ready(match errors.next() {
                     Some(error) => Err(io::Error::from_raw_os_error(error.raw_os_error())),
-                    None => UnixStream::pair().map(|(socket, _)| socket),
+                    None => Ok(socket.take().expect("healthy connection was not delivered")),
                 })
             },
             failure,

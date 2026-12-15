@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+mod session;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     error::Error,

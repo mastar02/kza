@@ -51,11 +51,14 @@ type Origin = keyof typeof origins
 export type Guess = {
   named: boolean; intent: keyof typeof intents; target: keyof typeof targets | null; percent: number | null
 }
+export type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
+type ReplayFailure = 'empty' | 'quality' | 'storage'
 export type SignalReading =
-  | { status: 'done'; text: string; guess: Guess }
-  | { status: 'pending' | 'unavailable'; text: null; guess: null }
+  | { status: 'done'; text: string; guess: Guess; replay?: Replay }
+  | { status: 'pending'; text: null; guess: null; replay?: never }
+  | { status: 'unavailable'; text: null; guess: null; failure?: keyof typeof failures; replay?: never }
+  | { status: 'unavailable'; text: null; guess: null; failure: ReplayFailure; replay: Replay }
 type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading> & { other_neutral?: SignalReading }
-type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
 type DbPair = [number | null, number | null]
 type ChannelLevels = { voice: DbPair; background: DbPair }
 type ChannelCard = {
@@ -105,8 +108,35 @@ function guess(value: unknown, text: string | null): Guess | null {
     percent: g.percent as number | null }
 }
 
-function signalReading(value: unknown): SignalReading {
+function checkedFailure(status: unknown, cause: unknown): keyof typeof failures {
+  if (status !== 'unavailable' || typeof cause !== 'string' || !Object.hasOwn(failures, cause)) {
+    throw new Error('Invalid private reading failure')
+  }
+  return cause as keyof typeof failures
+}
+
+function permitsReplay(failure: keyof typeof failures): failure is ReplayFailure {
+  return failure === 'empty' || failure === 'quality' || failure === 'storage'
+}
+
+function signalReading(value: unknown, duration: number): SignalReading {
   const r = record(value)
+  if (!r || !Object.hasOwn(r, 'replay')) return signalResult(value)
+  const { replay: raw, ...result } = r
+  const trial = signalResult(result)
+  if (trial.status === 'done') return { ...trial, replay: replay(raw, duration) }
+  if (trial.status === 'unavailable' && trial.failure && permitsReplay(trial.failure)) {
+    return { ...trial, failure: trial.failure, replay: replay(raw, duration) }
+  }
+  throw new Error('Invalid private signal replay')
+}
+
+function signalResult(value: unknown): Exclude<SignalReading, { replay: Replay }> {
+  const r = record(value)
+  if (r?.status === 'unavailable' && r.text === null && r.guess === null &&
+      exact(r, ['status', 'text', 'guess', 'failure'])) {
+    return { status: r.status, text: null, guess: null, failure: checkedFailure(r.status, r.failure) }
+  }
   if (!r || !exact(r, ['status', 'text', 'guess'])) throw new Error('Invalid private signal reading')
   const { status, text } = r
   if ((status === 'pending' || status === 'unavailable') && text === null && r.guess === null) {
@@ -137,10 +167,10 @@ function signalTrials(value: unknown, kind: PrivateRow['kind'], duration: number
     throw new Error('Invalid private signal comparison')
   }
   return {
-    neutral: signalReading(trials.neutral),
-    peak: signalReading(trials.peak),
-    hp100: signalReading(trials.hp100),
-    ...(paired ? { other_neutral: signalReading(trials.other_neutral) } : {}),
+    neutral: signalReading(trials.neutral, duration),
+    peak: signalReading(trials.peak, duration),
+    hp100: signalReading(trials.hp100, duration),
+    ...(paired ? { other_neutral: signalReading(trials.other_neutral, duration) } : {}),
   }
 }
 
@@ -169,13 +199,9 @@ function evaluation(value: unknown, original: string | null, alternative: string
   const reasons: Pick<Evaluation, 'second_failure' | 'third_failure'> = {}
   for (const key of ['second_failure', 'third_failure'] as const) {
     if (!e || !Object.hasOwn(e, key)) continue
-    const cause = e[key]
     const status = key === 'second_failure' ? check : e.status
-    if (status !== 'unavailable' || typeof cause !== 'string' || !Object.hasOwn(failures, cause)) {
-      throw new Error('Invalid private reading failure')
-    }
     keys.push(key)
-    reasons[key] = cause as keyof typeof failures
+    reasons[key] = checkedFailure(status, e[key])
   }
   if (e && Object.hasOwn(e, 'origin')) keys.push('origin')
   if (e && Object.hasOwn(e, 'primary_status')) {
@@ -185,7 +211,7 @@ function evaluation(value: unknown, original: string | null, alternative: string
     keys.push('primary_status')
   }
   if (e && Object.hasOwn(e, 'replay') && e.status !== 'pending' &&
-      (!reasons.third_failure || ['empty', 'quality', 'storage'].includes(reasons.third_failure))) keys.push('replay')
+      (!reasons.third_failure || permitsReplay(reasons.third_failure))) keys.push('replay')
   if (!e || !exact(e, keys) ||
       !content(e.text) || (e.status !== 'done' && e.status !== 'pending' && e.status !== 'unavailable') ||
       (e.status === 'done') !== (e.text !== null) || typeof e.changed !== 'boolean' ||
@@ -216,6 +242,11 @@ export function describeMissing(row: PrivateRow, slot: 'second' | 'third'): stri
   const reason = second ? row.evaluation.second_failure : row.evaluation.third_failure
   if (reason) return failures[reason]
   return second ? 'Sin segunda lectura fiable.' : 'Sin tercera lectura fiable.'
+}
+
+export function describeMissingSignal(reading: Exclude<SignalReading, { status: 'done' }>): string {
+  if (reading.status === 'pending') return 'Pendiente'
+  return reading.failure ? failures[reading.failure] : 'Sin resultado'
 }
 
 export function describeGuess(g: Guess): string {
