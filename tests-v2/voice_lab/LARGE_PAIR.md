@@ -84,3 +84,73 @@ secundarios. No usar estas dos redes Whisper como votos independientes.
   ambos bancos. Contabilizar por separado el beneficio textual si
   falla esta última condición. Ningún resultado da autorización para
   actuar. No extrapolar de señales sintéticas correlacionadas a la casa.
+
+## Ejecución reproducible
+
+El protocolo previo está en `b6cb9c435c8e01d20dac5cd989b9d2e7d6b2a989`.
+El lector lo verifica por contenido. Los tres archivos de pruebas Rust
+y `TIME_ORIGIN.md` que cambiaron desde el archivo rc30p01 se verifican
+contra sus huellas de `0d442a94` al comprobar ese archivo histórico.
+No se ejecutan esos programas. El nuevo informe conserva las huellas
+actuales y las históricas por separado. Las fuentes del decodificador,
+las lecturas, los modelos, los manifiestos y los recortes permanecen
+sujetos a sus verificaciones originales.
+
+En Linux como `yo`, usar el checkout limpio del ensayo y el mismo
+entorno Python de [PHASE_REPEAT](PHASE_REPEAT.md). Definir `L` como
+la raíz externa de los experimentos y `OUT` como un directorio nuevo.
+Large se espera en `$L/assets/models/whisper-large-v3`.
+
+```bash
+set -euo pipefail
+umask 077
+S=tests-v2/voice_lab
+ARGS=(
+  --assets "$L/assets"
+  --repeat "$L/rc30p01/run.json"
+  --tune "$L/tune" "$L/h90-native-tune/run.json"
+  01929f9cedbfa9c95574c4aeed6dd0ab7cd1fa4e1a3a3533911997ef3df9d84c
+  --guard "$L/guard" "$L/h90-native-guard/run.json"
+  6b5e44be361a52c330707f33fcb55324a970bd8f8eec889715f8d4626a537bf7
+  --holdout "$L/holdout" "$L/h90-native-holdout/run.json"
+  f513f5973a49a53df23c7b532a327d426ce553ed8db82ef7074dd68b43a519dc
+  --controls "$L/ctc-controls" "$L/rc24cn-plain/run.json"
+  86322556d02f3aa3192a16180c94d884c42e3c66dd51be52ad6f528c837c3a62
+)
+CUDA_VISIBLE_DEVICES=0 python -B "$S/large_pair.py" "$OUT" "${ARGS[@]}"
+```
+
+Conservar el SHA-256 impreso junto a `complete`. Para verificar en
+otro proceso, asignar esa huella registrada a `PIN` sin recalcularla
+desde el archivo bajo inspección. Repetir con las mismas entradas,
+revisión y versiones. Esta vía no carga un decodificador, no consulta
+la GPU ni crea resultados nuevos. Una discrepancia devuelve código 2.
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -B "$S/large_pair.py" "$OUT" \
+  --verify "$PIN" "${ARGS[@]}"
+```
+
+### Lectura del informe
+
+En `run.json`, cada banco de `splits` tiene un resumen por `groups`.
+Las métricas de `requests`, `requests_off`, `type_off`, `type_room_off`,
+`kind_5` y sus cruces corresponden a primeras entregas. Los recortes
+posteriores quedan en `extra_clips`. Los grupos se solapan.
+`coverage` distingue pedidos esperados, entregados y ausentes por tipo.
+`asr` conserva el WER tanto sobre lo entregado como sobre el total.
+
+Para cada métrica, `base` cuenta Turbo y `hits` cuenta Large.
+`gained`, `lost` y `net` cuentan cambios a nivel de recorte.
+`exact_text.union_ceiling` cuenta el techo de elegir retrospectivamente
+el mejor texto. `agrees_exact` puede subir aunque ambos textos fueran
+correctos según la métrica de transcripción. Solo
+`recovered_exact_with_agreement` exige además que Turbo haya fallado.
+Los controles sin Parakeet omiten las métricas de acuerdo. Las lecturas,
+puntuaciones y motivos de veto por fila se guardan en los cuatro JSONL
+sintéticos. Los tiempos originales de cada banco se resumen en `timing`.
+
+`eligibility` separa los impedimentos para estudiar el primario y las
+condiciones adicionales para estudiar la corroboración. Incluso un
+resultado favorable requiere validación independiente en el recorrido
+completo y en señales reales autorizadas.
