@@ -1,0 +1,238 @@
+//! Accelerated, in-memory microphone to real local review socket. No devices.
+use super::*;
+use crate::{
+    capture_seal::{CaptureControl, CaptureState},
+    grpc::AudioService,
+    hw::{amp::Ma1260, simulation::Simulation},
+    runtime::{RoomPipeline, SharedShadow},
+    traits::{AudioError, CaptureCounters, CaptureSource, ShadowStt, VadEngine, WakeEngine},
+};
+use nexa_config::{Ma1260Connection, RoomDefinition, XvfTuning};
+use nexa_proto::v1::{
+    Empty, SubscribeUtterancesRequest, audio_service_server::AudioService as AudioRpc,
+};
+use tokio_stream::StreamExt;
+
+struct Mic(mpsc::Receiver<f32>);
+
+impl CaptureSource for Mic {
+    async fn start(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
+    async fn stop(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
+    async fn run(
+        &mut self,
+        mut producer: CaptureProducer,
+        _: Arc<CaptureCounters>,
+    ) -> Result<(), AudioError> {
+        while let Some(level) = self.0.recv().await {
+            producer
+                .push(&[level; N])
+                .await
+                .map_err(|_| AudioError::Unavailable)?;
+        }
+        Ok(())
+    }
+}
+
+struct Detector;
+impl WakeEngine for Detector {
+    fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        Ok(if samples[0] > 0.5 { 0.9 } else { 0. })
+    }
+}
+
+impl VadEngine for Detector {
+    fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        Ok(if samples[0] != 0. { 1. } else { 0. })
+    }
+}
+
+impl ShadowStt for Detector {
+    fn transcribe(&mut self, _: &[f32]) -> Result<String, AudioError> {
+        panic!("a rejected capture is not a transcription request")
+    }
+}
+
+fn service() -> Arc<AudioService<Ma1260, Simulation>> {
+    let mut capture = CaptureControl::restore(CaptureState::default(), true).unwrap();
+    capture.acknowledge_resumed(0).unwrap();
+    Arc::new(
+        AudioService::new(
+            Arc::new(Mutex::new(capture)),
+            Ma1260::new(Ma1260Connection::Simulation),
+            Simulation,
+            [],
+        )
+        .unwrap()
+        .with_private_comparison(true),
+    )
+}
+
+async fn run() {
+    let service = service();
+    let hub = service.paired.as_ref().unwrap();
+    let mut req = Request::new(SubscribeUtterancesRequest {
+        include_ambient: true,
+    });
+    let (witness, _local) = UnixStream::pair().unwrap();
+    req.extensions_mut().insert(witness.connect_info());
+    let mut public = service
+        .subscribe_utterances(req)
+        .await
+        .unwrap()
+        .into_inner();
+    let (feed, samples) = mpsc::channel(10);
+    let (stop, shutdown) = watch::channel(false);
+    let room = RoomDefinition {
+        room_id: ROOM.into(),
+        name: ROOM.into(),
+        mic_usb_port: None,
+        mic_serial: None,
+        mic_channel: 0,
+        ma1260_zone: 1,
+        default_light: None,
+        default_climate: None,
+        xvf_tuning: XvfTuning {
+            pp_agc_max_gain: 16.,
+            pp_attns_mode: 1,
+            pp_attns_slope: 1.,
+            pp_min_nn: 0.4,
+        },
+    };
+    let worker = tokio::spawn(
+        RoomPipeline::new(&room, Mic(samples), Detector, Detector, 0.4).run(
+            service.clone(),
+            Arc::new(SharedShadow::new(Detector)),
+            shutdown.clone(),
+        ),
+    );
+    until(|| hub.sources.lock().unwrap().contains_key(ROOM)).await;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("brain.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (open, incoming) = oneshot::channel();
+    let (send, recv) = mpsc::channel(4);
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(ReviewIngressServer::new(Brain(Mutex::new(Some((
+                open, recv,
+            ))))))
+            .serve_with_incoming(UnixListenerStream::new(listener)),
+    );
+    let client = service.clone();
+    let client = tokio::spawn(async move { client.review_pairs(path, shutdown).await });
+    let mut stream = incoming.await.unwrap();
+    assert!(matches!(
+        stream.message().await.unwrap().unwrap().body,
+        Some(Frame::Hello(_))
+    ));
+    let since = unix_ms() - 1;
+    let renew = || async {
+        let mut permit = ReviewGrant {
+            issued_at_unix_ms: unix_ms(),
+            since_unix_ms: since,
+            ..grant()
+        };
+        let issued = permit.issued_at_unix_ms;
+        let keys = pair::incomplete::issue(&mut permit).unwrap();
+        send.send(Ok(ReviewDirective {
+            body: Some(Directive::Grant(permit)),
+        }))
+        .await
+        .unwrap();
+        until(|| hub.sources.lock().unwrap()[ROOM].incomplete.latest() == Some(issued)).await;
+        keys
+    };
+    let _first = renew().await;
+    // Health advances *before* inference. Observing the second frame
+    // proves the first post-grant ring boundary was already sampled
+    // while at most two frames were in flight.
+    feed.send(0.).await.unwrap();
+    feed.send(0.).await.unwrap();
+    loop {
+        let snapshot = service
+            .get_microphones(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        if snapshot.microphones[0].frames_captured >= 2 {
+            break;
+        }
+        sleep(Duration::from_millis(2)).await;
+    }
+    for _ in 0..25 {
+        feed.send(0.).await.unwrap();
+    }
+    feed.send(0.75).await.unwrap();
+    loop {
+        let snapshot = service
+            .get_microphones(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        if snapshot.microphones[0]
+            .wake
+            .as_ref()
+            .is_some_and(|w| w.detected == 1)
+        {
+            break;
+        }
+        sleep(Duration::from_millis(2)).await;
+    }
+    let mut keys = renew().await;
+    for _ in 0..62 {
+        feed.send(0.125).await.unwrap();
+    }
+    feed.send(-0.25).await.unwrap();
+    let Some(Frame::Incomplete(mut msg)) = stream.message().await.unwrap().unwrap().body else {
+        panic!("expected encrypted incomplete capture")
+    };
+    let pcm = keys.open(&mut msg).unwrap();
+    assert_eq!(msg.room_id, ROOM);
+    assert_eq!(msg.vad_voice_ms, 5_000);
+    let (samples, extra) = pcm.as_chunks::<2>();
+    assert!(extra.is_empty());
+    let expected = [(0, 15 * N), (24_576, N), (4_096, 62 * N), (-8_192, N / 2)]
+        .into_iter()
+        .flat_map(|(level, n)| std::iter::repeat_n(level, n));
+    assert!(samples.iter().copied().map(i16::from_le_bytes).eq(expected));
+    let snapshot = service
+        .get_microphones(Request::new(Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    let counts = snapshot.microphones[0].wake.as_ref().unwrap();
+    assert_eq!(
+        (
+            counts.detected,
+            counts.incomplete,
+            counts.selected,
+            counts.published,
+            counts.dropped
+        ),
+        (1, 1, 0, 0, 0)
+    );
+    assert!(
+        timeout(Duration::from_millis(50), public.next())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(50), stream.message())
+            .await
+            .is_err()
+    );
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    client.await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn a_rejected_primary_travels_only_on_the_private_socket() {
+    timeout(Duration::from_secs(5), run()).await.unwrap();
+}

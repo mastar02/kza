@@ -1,9 +1,12 @@
-//! Optional comparison for an already delivered winning turn. Only opaque
-//! spans and tiny, short-lived bindings are kept here. No audio subscriber
-//! can request the other channel over the public AudioService.
+//! Optional comparison for a winning turn, plus independent encrypted
+//! diagnostics for incomplete primary endpoints. Neither diagnostic is
+//! available to subscribers over the public AudioService.
+mod incomplete;
 #[cfg(test)]
 mod tests;
 mod transport;
+
+pub(crate) use incomplete::Rejected;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -88,6 +91,7 @@ struct Source {
     epoch: u64,
     identity: Arc<()>,
     ring: OtherRing,
+    incomplete: incomplete::Lane,
     lease: Option<Lease>,
     slots: [Option<Slot>; pair::IN_FLIGHT_PER_ROOM],
 }
@@ -124,6 +128,7 @@ struct Slot {
 pub(crate) struct Registration {
     hub: Hub,
     room: String,
+    incomplete: incomplete::Reader,
     identity: Arc<()>,
 }
 
@@ -146,12 +151,15 @@ impl Hub {
         producer: &mut CaptureProducer,
         room: &str,
         epoch: u64,
+        closed: watch::Receiver<bool>,
     ) -> Option<Registration> {
         if !ROOMS.contains(&room) {
             return None;
         }
         let ring = OtherRing::default();
         let identity = Arc::new(());
+        let incomplete = incomplete::Lane::new(closed);
+        let reader = incomplete.reader();
         let mut rooms = self.sources.lock().ok()?;
         if let Some(old) = rooms.insert(
             room.to_owned(),
@@ -159,6 +167,7 @@ impl Hub {
                 epoch,
                 identity: identity.clone(),
                 ring: ring.clone(),
+                incomplete,
                 lease: None,
                 slots: std::array::from_fn(|_| None),
             },
@@ -169,6 +178,7 @@ impl Hub {
         Some(Registration {
             hub: self.clone(),
             room: room.to_owned(),
+            incomplete: reader,
             identity,
         })
     }
@@ -239,7 +249,8 @@ impl Hub {
 struct Window {
     hub: Hub,
     epoch: u64,
-    grant: Option<ReviewGrant>,
+    grant: Option<Arc<ReviewGrant>>,
+    incomplete: Option<incomplete::Sink>,
     lease: Option<Lease>,
     renewed: Instant,
     bound: usize,
@@ -251,6 +262,7 @@ impl Window {
             hub,
             epoch,
             grant: None,
+            incomplete: None,
             lease: None,
             renewed: Instant::now(),
             bound: 0,
@@ -258,6 +270,15 @@ impl Window {
     }
 
     fn refresh(&mut self, grant: ReviewGrant, now: u64) -> Option<()> {
+        self.refresh_at(grant, now, crate::runtime::AmbientStamp::now())
+    }
+
+    fn refresh_at(
+        &mut self,
+        grant: ReviewGrant,
+        now: u64,
+        received: crate::runtime::AmbientStamp,
+    ) -> Option<()> {
         if grant.capture_epoch != Some(self.epoch)
             || grant.since_unix_ms == 0
             || grant.since_unix_ms > grant.issued_at_unix_ms
@@ -288,6 +309,12 @@ impl Window {
             return None;
         }
         self.lease = Some(lease);
+        let grant = Arc::new(grant);
+        if let Some(sink) = &mut self.incomplete
+            && !sink.advance(self.grant.as_deref(), &grant, received)
+        {
+            self.incomplete = None;
+        }
         let mut rooms = self.hub.sources.lock().ok()?;
         let mut bound = 0;
         for (id, source) in rooms.iter_mut() {
@@ -296,6 +323,11 @@ impl Window {
                     return None;
                 }
                 source.lease = Some(lease);
+                if let Some(sink) = &self.incomplete {
+                    source.incomplete.renew(&grant, sink, received);
+                } else {
+                    source.incomplete.clear();
+                }
                 bound += 1;
                 source.discard_expired(Instant::now());
             }
@@ -359,6 +391,7 @@ impl Drop for Window {
             for source in rooms.values_mut().filter(|s| s.lease == Some(lease)) {
                 source.slots.fill_with(|| None);
                 source.lease = None;
+                source.incomplete.clear();
                 source.ring.clear();
             }
         }
