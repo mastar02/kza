@@ -34,7 +34,7 @@ def outcome(row):
 
 def annotate(trial, sample, arm, observation, traces):
     """Measure raw crossing separately from a guarded runtime detection."""
-    measured = arm == "primary"
+    measured = arm not in ("forced", "silero")
     p = lab.PROFILES[trial["profile"]]
     names = [lab.ROOMS[(trial["rotation"] + role) % 4] for role in range(4)]
     times = []
@@ -157,20 +157,20 @@ def delta(pairs):
     return dict(changes)
 
 
-def group(rows):
-    arms = {name: describe([r["arms"][name] for r in rows]) for name in ARMS}
+def group(rows, names=ARMS):
+    arms = {name: describe([r["arms"][name] for r in rows]) for name in names}
     changes = {
         a + "_to_" + b: delta((r["arms"][a], r["arms"][b]) for r in rows)
-        for a, b in (*pairwise(ARMS), ("forced", "primary"))
+        for a, b in (*pairwise(names), (names[0], names[-1]))
     }
     return dict(arms=arms, changes=changes)
 
 
-def summarize(plan, rows):
+def aggregate(plan, rows, make_group):
     trials = list(zip(plan["trials"], rows, strict=True))
 
     def by_field(codes, key):
-        return {c: group([r for t, r in trials if key(t) == c]) for c in codes}
+        return {c: make_group([r for t, r in trials if key(t) == c]) for c in codes}
 
     profile = by_field(lab.PROFILES, lambda t: t["profile"])
     kind = by_field(
@@ -178,7 +178,7 @@ def summarize(plan, rows):
         lambda t: lab.TARGETS[t["profile"]][0],
     )
     rooms = {
-        name: group(
+        name: make_group(
             [
                 r
                 for t, r in trials
@@ -187,10 +187,17 @@ def summarize(plan, rows):
         )
         for i, name in enumerate(lab.ROOMS)
     }
+    return dict(
+        overall=make_group(rows), by_profile=profile, by_kind=kind, by_source=rooms
+    )
+
+
+def identical(plan, rows, name):
+    trials = list(zip(plan["trials"], rows, strict=True))
     # Only the two forced arms receive different programmed wake parameters.
     # Even if this comparison fails keep the counterexample in the report.
     a, b = (
-        [r["arms"]["primary"] for t, r in trials if t["profile"] == p]
+        [r["arms"][name] for t, r in trials if t["profile"] == p]
         for p in ("clear", "early_far")
     )
     mismatches = sum(
@@ -198,10 +205,17 @@ def summarize(plan, rows):
         or x["observed"]["counts"] != y["observed"]["counts"]
         for x, y in zip(a, b, strict=True)
     )
+    return len(a), mismatches
+
+
+def summarize(plan, rows):
+    result = aggregate(plan, rows, group)
+    kind = result["by_kind"]
+    n, mismatches = identical(plan, rows, "primary")
     primary = kind["source"]["arms"]["primary"]
     quiet = kind["quiet"]["arms"]["primary"]
     tie = kind["tie"]["arms"]["primary"]
-    all_rows = group(rows)
+    all_rows = result["overall"]
     blockers = dict(
         identical_signal_mismatches=mismatches,
         lost_source_vs_forced=kind["source"]["changes"]["forced_to_primary"]["lost"],
@@ -212,11 +226,8 @@ def summarize(plan, rows):
         tie_without_veto=tie["tie_without_room_veto"],
     )
     return dict(
-        overall=all_rows,
-        by_profile=profile,
-        by_kind=kind,
-        by_source=rooms,
-        identical_primary_pairs=len(a),
+        **result,
+        identical_primary_pairs=n,
         counterexamples=blockers,
         substitution_refuted=any(blockers.values()),
     )

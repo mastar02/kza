@@ -9,6 +9,7 @@ from pathlib import Path
 
 import array_lab as lab
 import array_onnx_score as metrics
+import array_onnx_p12 as probe
 import experiment as exp
 import rebind_reads as binder
 from experiment import require
@@ -33,6 +34,7 @@ def source():
                 "array_lab.py",
                 "array_onnx.py",
                 "array_onnx_score.py",
+                "array_onnx_p12.py",
                 "array_onnx.md",
                 "rebind_reads.py",
                 "ctc_crops.py",
@@ -74,13 +76,27 @@ def probability(bits):
     return value
 
 
-def traces(records):
+def timing(vad, scores, high):
+    above = [i for i, x in enumerate(high) if x]
+    return dict(
+        frames=len(vad),
+        primary_frames=len(above),
+        crossings=sum(i == 0 or not high[i - 1] for i in above),
+        first_frame=above[0] if above else None,
+        scores_sha256=hashlib.sha256(
+            b"".join(struct.pack("<II", v, p) for v, p in zip(vad, scores, strict=True))
+        ).hexdigest(),
+    )
+
+
+def traces(records, p12=False):
     cache = {}
     for row in records:
         key = row["pcm_sha256"]
         vad, primary = row["vad"], row["primary"]
         require(
-            set(row) == {"pcm_sha256", "vad", "primary"}
+            set(row)
+            == ({"pcm_sha256", "vad", "primary"} | ({"probe"} if p12 else set()))
             and SHA.fullmatch(key)
             and key not in cache
             and type(vad) is type(primary) is list
@@ -88,19 +104,25 @@ def traces(records):
             "invalid_trace",
         )
         high = [probability(value) >= binder.THRESHOLD for value in primary]
-        above = [i for i, x in enumerate(high) if x]
-        cache[key] = dict(
-            frames=len(vad),
+        cache[key] = timing(vad, primary, high) | dict(
             vad_frames=sum(probability(x) >= 0.5 for x in vad),
-            primary_frames=len(above),
-            crossings=sum(i == 0 or not high[i - 1] for i in above),
-            first_frame=above[0] if above else None,
-            scores_sha256=hashlib.sha256(
-                b"".join(
-                    struct.pack("<II", v, p) for v, p in zip(vad, primary, strict=True)
-                )
-            ).hexdigest(),
         )
+        if p12:
+            extra = row["probe"]
+            require(type(extra) is list and len(extra) == len(vad), "probe_length")
+            active = [probability(value) >= binder.PROBE_MIN for value in extra]
+            combined = [
+                q if h and not p else v
+                for q, h, p, v in zip(extra, active, high, primary, strict=True)
+            ]
+            cache[key]["p12"] = probe.acoustic(
+                high,
+                active,
+                timing(vad, extra, active),
+                timing(
+                    vad, combined, [p or h for p, h in zip(high, active, strict=True)]
+                ),
+            )
     return cache
 
 
@@ -119,7 +141,8 @@ def identity(t, role, frames):
     )
 
 
-def analyze(plan, native, cache):
+def analyze(plan, native, cache, reference=None):
+    names = probe.ARMS if reference else metrics.ARMS
     rows, mixtures = [], {}
     for i, (t, row) in enumerate(zip(plan["trials"], native, strict=True)):
         raw = row["observed"]
@@ -128,7 +151,7 @@ def analyze(plan, native, cache):
             and type(row["index"]) is int
             and row["index"] == i
             and set(raw) == {"arms", "pcm"}
-            and set(raw["arms"]) == set(metrics.ARMS)
+            and set(raw["arms"]) == set(names)
             and type(raw["pcm"]) is list
             and len(raw["pcm"]) == 4,
             "wrong_observation",
@@ -140,30 +163,38 @@ def analyze(plan, native, cache):
             slot = identity(t, role, trace["frames"])
             require(mixtures.setdefault(slot, key) == key, "mixture_changed")
         sample = plan["samples"][t["sample"]]
-        common = raw["arms"]["forced"]["signals"]
+        common = raw["arms"][names[0]]["signals"]
         arms = {}
-        for name in metrics.ARMS:
-            observation = raw["arms"][name]
+        for name in names:
+            observation = raw["arms"][name].copy()
+            measured = (
+                probe.applied(t, name, per_role, observation) if reference else per_role
+            )
             lab.validate(observation, t, sample)
             require(observation["signals"] == common, "arm_changed_mixture")
-            arms[name] = metrics.annotate(t, sample, name, observation, per_role)
+            arms[name] = metrics.annotate(t, sample, name, observation, measured)
         if i % 2:
             require(rows[-1]["reference_levels"] == common, "order_changed_mixture")
         rows.append(dict(index=i, pcm_sha256=keys, arms=arms, reference_levels=common))
     require(set(mixtures.values()) == set(cache), "unused_trace")
+    if reference:
+        probe.check_primary(reference, rows, cache)
+        summary = probe.summarize(plan, rows, cache)
+    else:
+        summary = metrics.summarize(plan, rows)
     return dict(
-        **metrics.summarize(plan, rows),
+        **summary,
         results=rows,
         trace_summary=dict(
             distinct_mixtures=len(cache),
             frames_inferred=sum(s["frames"] for s in cache.values()),
-            room_replays=len(rows) * len(metrics.ARMS) * 4,
+            room_replays=len(rows) * len(names) * 4,
             observations=cache,
         ),
     )
 
 
-def invoke(plan, models, ort, bank, group, tmp):
+def invoke(plan, models, ort, bank, group, tmp, extra=None):
     config = tmp / "plan.json"
     output = tmp / "observed.jsonl"
     trace_path = tmp / "trace.jsonl"
@@ -181,6 +212,8 @@ def invoke(plan, models, ort, bank, group, tmp):
         NEXA_ARRAY_RECOVERY="group" if group else "pair",
         ORT_DYLIB_PATH=str(ort),
     )
+    if extra:
+        env["NEXA_ARRAY_PROBE"] = str(extra["head"])
     command = lab.CARGO.copy()
     pos = command.index("--test")
     command[pos:pos] = ["--features", "hardware,voice-lab" if group else "hardware"]
@@ -192,9 +225,14 @@ def invoke(plan, models, ort, bank, group, tmp):
         "invalid_run",
     )
     with trace_path.open(encoding="utf8") as f:
-        cache = traces(json.loads(line) for line in f)
+        cache = traces((json.loads(line) for line in f), bool(extra))
     with output.open(encoding="utf8") as f:
-        result = analyze(plan, (json.loads(line) for line in f), cache)
+        result = analyze(
+            plan,
+            (json.loads(line) for line in f),
+            cache,
+            extra["reference"] if extra else None,
+        )
     return dict(
         plan_sha256=fingerprint,
         trace_sha256=exp.digest(trace_path),
@@ -203,7 +241,7 @@ def invoke(plan, models, ort, bank, group, tmp):
     )
 
 
-def run(bank, output, full, group, onnx):
+def run(bank, output, full, group, onnx, p12=None, reference=None):
     models, ort, vad_sha, ort_sha = onnx
     require(not output.is_symlink() and not output.exists(), "existing_output")
     bank, output, models, ort = (
@@ -216,8 +254,14 @@ def run(bank, output, full, group, onnx):
     src = source()
     cases, identity, pins = verify(bank, models, ort, vad_sha, ort_sha)
     plan = lab.make_plan(cases, full)
+    require(bool(p12) == bool(reference), "probe_reference_required")
+    extra = (
+        probe.configure(p12, reference, plan, identity, pins, group, full)
+        if p12
+        else None
+    )
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
-        result = invoke(plan, models, ort, bank, group, Path(tmp))
+        result = invoke(plan, models, ort, bank, group, Path(tmp), extra)
     require(
         verify(bank, models, ort, vad_sha, ort_sha)[1:] == (identity, pins)
         and source() == src,
@@ -243,6 +287,8 @@ def run(bank, output, full, group, onnx):
         plan=plan,
         **result,
     )
+    if extra:
+        run.update(probe.metadata(extra))
     with output.open("x", encoding="utf8") as out:
         json.dump(run, out, sort_keys=True, allow_nan=False, separators=(",", ":"))
         out.write("\n")

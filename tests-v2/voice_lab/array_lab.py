@@ -378,14 +378,34 @@ def main(argv=None):
         metavar=("MODELS", "ORT", "VAD_SHA256", "ORT_SHA256"),
         help="Comparar cuatro salas con VAD Silero y detector primario en CPU.",
     )
+    parser.add_argument(
+        "--p12",
+        type=Path,
+        metavar="PROBE_ONNX",
+        help="Simular competencia P12 a .90 con prioridad primaria en el mismo cuadro.",
+    )
+    parser.add_argument(
+        "--reference",
+        nargs=2,
+        metavar=("REPORT_3E69", "SHA256"),
+        help="Informe de referencia fijado, obligatorio sólo con --p12.",
+    )
     args = parser.parse_args(argv)
+    if bool(args.p12) != bool(args.reference) or (args.p12 and not args.onnx):
+        parser.error("P12 requires --onnx and a paired reference")
     previous = os.umask(0o077)
     try:
         if args.onnx:
             import array_onnx
 
             data = array_onnx.run(
-                args.bank, args.report, args.full, args.group_recovery, args.onnx
+                args.bank,
+                args.report,
+                args.full,
+                args.group_recovery,
+                args.onnx,
+                args.p12,
+                args.reference,
             )
         else:
             data = run(args.bank, args.report, args.full, args.group_recovery)
