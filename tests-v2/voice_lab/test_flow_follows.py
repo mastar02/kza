@@ -73,6 +73,7 @@ def one_method(setup, name="current", *, paced=False, change=None, fault=None):
     side = exp.read_json(sidepath)
     side["follow_report"] = dict(schema=inputs.SCHEMA, cases=reports)
     if paced:
+        side["pipeline_wall_sum_ms"] = side["frames"] * 80 + 1
         side["source_clock"] = dict(
             period_us=80_000,
             cases=[dict(id=k, late_us=[2] * v["frames"]) for k, v in events.items()],
@@ -100,6 +101,7 @@ def test_strict_single_method_and_no_replay_or_actions(setup, method, paced):
     assert run["protocol"]["followups_are_commands"] is False
     assert run["protocol"]["method"] == method
     assert run["protocol"]["clock"] == ("paced" if paced else "accelerated")
+    assert (run["protocol"]["source_clock"] is not None) is paced
     assert run["protocol_sha256"] == lab.fingerprint(run["protocol"])
     path = output / "cases.jsonl"
     assert exp.digest(path) == run["cases_sha256"]
@@ -134,6 +136,7 @@ def test_strict_single_method_and_no_replay_or_actions(setup, method, paced):
         lambda side, rows, f: side.update(mode="write"),
         lambda side, rows, f: side["policy"].update(probe_subordinate=True),
         lambda side, rows, f: side["source_clock"]["cases"][0]["late_us"].pop(),
+        lambda side, rows, f: side.update(pipeline_wall_sum_ms=side["frames"] * 80),
         lambda side, rows, f: side["follow_report"].update(schema="different"),
         lambda side, rows, f: rows.reverse(),
         lambda side, rows, f: rows.pop(),

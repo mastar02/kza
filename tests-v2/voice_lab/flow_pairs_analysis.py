@@ -148,6 +148,9 @@ def analyze(args, work):
         long_gap_frames=LONG,
         includes_followups=False,
         counts_located_by_position=False,
+        timing_scope="synthetic_source_enqueue_only",
+        pipeline_wall_bound="aggregate_only" if protocol["clock"] == "paced" else None,
+        service_latency_measured=False,
     )
     path = work / "cases.jsonl"
     write_rows(path, rows)

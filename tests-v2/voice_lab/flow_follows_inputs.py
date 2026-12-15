@@ -1,6 +1,5 @@
 """Verify one pinned pair replay, its observed follow-ups and the exact WAVs."""
 
-import json
 import re
 import wave
 from pathlib import Path
@@ -36,16 +35,9 @@ def source():
     for path in (
         "tests-v2/voice_lab/flow_follows_inputs.py",
         "tests-v2/voice_lab/flow_follows.py",
-        "crates/nexa-audiod/tests/voice_lab/cadence.rs",
     ):
         src["runners"][path] = exp.digest(exp.ROOT / path)
     return src
-
-
-def unique_fields(items):
-    data = dict(items)
-    require(len(items) == len(data), "duplicate_field")
-    return data
 
 
 def uint(n):
@@ -54,24 +46,6 @@ def uint(n):
 
 def validate_side(side, events, method, recipe, src, pin):
     require(side.keys() in (SIDE, SIDE | {"source_clock"}), "unexpected_report")
-    if "source_clock" in side:
-        clock = side["source_clock"]
-        require(
-            clock.keys() == {"period_us", "cases"}
-            and binder.same(clock["period_us"], 80_000)
-            and type(clock["cases"]) is list
-            and len(clock["cases"]) == len(events),
-            "bad_clock",
-        )
-        for row, event in zip(clock["cases"], events.values(), strict=True):
-            require(
-                row.keys() == {"id", "late_us"}
-                and row["id"] == event["id"]
-                and type(row["late_us"]) is list
-                and len(row["late_us"]) == event["frames"]
-                and all(map(uint, row["late_us"])),
-                "bad_clock_wave",
-            )
     report = side["follow_report"]
     require(
         report.keys() == {"schema", "cases"}
@@ -106,7 +80,7 @@ def validate_side(side, events, method, recipe, src, pin):
     if method == "subordinate":
         require(policy.pop("probe_subordinate", None) is True, "not_subordinate")
     binder.check_cache(side | {"policy": policy}, prior, src, events, pin)
-    return report["cases"]
+    return report["cases"], pairs.source_clock(side, events)
 
 
 def verify_wave(path, event, record, method):
@@ -233,10 +207,9 @@ def load(args, src):
     cases, labels, recipe = pairs.regenerate(root, args)
     events = recognize.indexed(path)
     proof.validate_events(events, cases)
-    with sidepath.open(encoding="utf8") as handle:
-        side = json.load(handle, object_pairs_hook=unique_fields)
+    side = pairs.read_side(path, pins)
     require(side["cache_sha256"] == pins[archive], "wrong_archive")
-    logs = validate_side(side, events, args.method, recipe, src, capture_sha)
+    logs, clock = validate_side(side, events, args.method, recipe, src, capture_sha)
     records = cache.envelope(archive, side)
     for event, log, record in zip(events.values(), logs, records, strict=True):
         wav = root / (event["id"] + ".wav")
@@ -252,7 +225,8 @@ def load(args, src):
         sidecar_sha256=side_sha,
         cache_sha256=pins[archive],
         bank_run_sha256=args.bank[1],
-        clock="paced" if "source_clock" in side else "accelerated",
+        clock="paced" if clock is not None else "accelerated",
+        source_clock=clock,
         counts_located_by_position=False,
         followups_are_commands=False,
         parent_reference="earlier_primary_index_zero_based",
