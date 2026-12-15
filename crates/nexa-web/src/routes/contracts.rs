@@ -229,6 +229,17 @@ pub(super) fn home_intent(body: &Value, actor: Option<ActorContext>) -> Result<H
         let valid = match key.as_str() {
             "brightness_pct" | "position" => value.as_u64().is_some_and(|n| n <= 100),
             "brightness" => value.as_u64().is_some_and(|n| n <= 255),
+            "rgb_color" => {
+                operation == "rgb_color"
+                    && domain == "light"
+                    && value.as_array().is_some_and(|channels| {
+                        channels.len() == 3
+                            && channels
+                                .iter()
+                                .all(|v| v.as_u64().is_some_and(|n| n <= 255))
+                            && channels.iter().any(|v| v.as_u64().is_some_and(|n| n > 0))
+                    })
+            }
             "color_temp_kelvin" => value.as_u64().is_some_and(|n| n > 0),
             "temperature" => value.as_f64().is_some_and(f64::is_finite),
             "hvac_mode" => value.as_str().is_some_and(|s| request_id(s).is_ok()),
@@ -244,6 +255,15 @@ pub(super) fn home_intent(body: &Value, actor: Option<ActorContext>) -> Result<H
                 .map_or_else(|| value.to_string(), str::to_owned),
         );
     }
+    if operation == "rgb_color"
+        && (!params.contains_key("rgb_color")
+            || params
+                .keys()
+                .any(|key| !matches!(key.as_str(), "rgb_color" | "brightness_pct"))
+            || params.get("brightness_pct").is_some_and(|v| v == "0"))
+    {
+        return Err(INVALID);
+    }
     Ok(HomeActionRequest {
         request_id: request_id(string(body, "request_id")?)?.into(),
         entity_id: entity.into(),
@@ -257,4 +277,47 @@ pub(super) fn projection(body: String) -> Result<Value> {
     serde_json::from_str::<StrictValue>(&body)
         .map(|value| value.0)
         .map_err(|_| BAD_UPSTREAM)
+}
+
+#[cfg(test)]
+mod rgb_contract {
+    use super::*;
+
+    #[test]
+    fn color_requires_three_unsigned_bytes_on_one_light() {
+        let mut request = json!({
+            "entity_id":"light.fixture", "operation":"rgb_color",
+            "request_id":"fixture", "rgb_color":[255,255,0],
+        });
+        let parsed = home_intent(&request, None).ok();
+        assert_eq!(
+            parsed
+                .as_ref()
+                .and_then(|p| p.params.get("rgb_color"))
+                .map(String::as_str),
+            Some("[255,255,0]")
+        );
+        for patch in [
+            json!({"rgb_color":"[255,255,0]"}),
+            json!({"rgb_color":[0,0,0]}),
+            json!({"rgb_color":[1,2]}),
+            json!({"rgb_color":[255,255,0,1]}),
+            json!({"rgb_color":[-1,255,0]}),
+            json!({"rgb_color":[256,0,0]}),
+            json!({"rgb_color":[true,0,1]}),
+            json!({"rgb_color":[1,0.2,1]}),
+            json!({"operation":"turn_on"}),
+            json!({"entity_id":"switch.fixture"}),
+            json!({"color_temp_kelvin":2700}),
+            json!({"brightness_pct":0}),
+        ] {
+            let mut invalid = request.clone();
+            if let (Some(dst), Some(src)) = (invalid.as_object_mut(), patch.as_object()) {
+                dst.extend(src.clone());
+            }
+            assert!(home_intent(&invalid, None).is_err(), "{invalid}");
+        }
+        request["brightness_pct"] = json!(40);
+        assert!(home_intent(&request, None).is_ok());
+    }
 }

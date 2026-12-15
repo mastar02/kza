@@ -48,6 +48,32 @@ describe('typed home operations', () => {
     }
   })
 
+  it('offers a deliberate color choice only on compatible lights and sends exact channels once', async () => {
+    const receipt = { request_id: 'color-id', entity_id: 'light.fixture', status: 'confirmed' }
+    const fetcher = transport(path => path === '/api/admin/auth/whoami'
+      ? identity(['home:read', 'home:control'])() : json(receipt))
+    const session = new Session(fetcher)
+    sessions.push(session)
+    await session.start()
+    const data = devices()
+    expect(commandFor(catalogFrom(data).entities[0]!, 'rgb_color', 'Amarillo')).toBeNull()
+    Object.assign(data.entities[0]!, { capabilities: ['rgb_color', 'color_temp_kelvin'] })
+    const catalog = catalogFrom(data)
+    const entity = catalog.entities[0]!
+    for (const raw of [undefined, '', '2700', 'Negro', 'toString', '255,255,0']) {
+      expect(commandFor(entity, 'rgb_color', raw)).toBeNull()
+    }
+    const command = commandFor(entity, 'rgb_color', 'Amarillo')
+    expect(command).toEqual({ operation: 'rgb_color', rgb_color: [255, 255, 0] })
+    expect(commandFor({ ...entity, domain: 'switch' }, 'rgb_color', 'Amarillo')).toBeNull()
+    await expect(submitAction(session, catalog, entity, { operation: 'rgb_color', rgb_color: [0, 0, 0] })).rejects.toThrow()
+    expect(await submitAction(session, catalog, entity, command!, 'color-id')).toEqual(receipt)
+    expect(fetcher.mock.calls).toHaveLength(2)
+    expect(JSON.parse(String(fetcher.mock.calls[1]![1]?.body))).toEqual({
+      entity_id: 'light.fixture', request_id: 'color-id', operation: 'rgb_color', rgb_color: [255, 255, 0],
+    })
+  })
+
   it('admits only the declared parameters and confirms the original receipt', async () => {
     const home = identity(['home:read', 'home:control'])
     const receipt = { request_id: 'test-id', entity_id: 'light.fixture', status: 'confirmed' } as const

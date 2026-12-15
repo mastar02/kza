@@ -5,6 +5,7 @@
 
 [entities]
 # "light.escritorio" = ["turn_on", "turn_off", "brightness", "color_temp_kelvin"]
+# Opt in separately to "rgb_color" on compatible lights and every reviewed group member.
 # "light.grupo_living" = ["turn_on", "turn_off", "brightness"]
 # "light.living" = ["brightness"]
 # "scene.lectura" = ["activate_scene"]

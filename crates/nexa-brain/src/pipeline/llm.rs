@@ -267,6 +267,10 @@ impl Brain {
         let mut entities: Vec<_> = snapshot
             .entities
             .into_iter()
+            .map(|mut entity| {
+                entity.capabilities.retain(|op| op != "rgb_color");
+                entity
+            })
             .filter(|entity| {
                 if entity.capabilities.is_empty()
                     || is_disallowed_security_entity(&entity.entity_id)
@@ -447,10 +451,11 @@ impl Brain {
                 );
                 return Ok(Some(reply.into()));
             }
-            let allowed = catalog.iter().any(|entity| {
-                entity.entity_id == action.entity_id
-                    && entity.capabilities.contains(&action.operation)
-            });
+            let allowed = action.operation != "rgb_color"
+                && catalog.iter().any(|entity| {
+                    entity.entity_id == action.entity_id
+                        && entity.capabilities.contains(&action.operation)
+                });
             let intent = if allowed {
                 flatten_params(&action.params)
                     .and_then(|params| {
@@ -485,7 +490,11 @@ impl Brain {
                 let entity_id = intent.entity_id.clone();
                 let operation = intent.operation.name();
                 let result = self
-                    .execute_voice_home(conversation, &intent, Some(decision.confidence))
+                    .execute_voice_home(
+                        conversation,
+                        &intent,
+                        crate::home::VoiceOrigin::Model(decision.confidence),
+                    )
                     .await;
                 let total_ms = started.elapsed().as_millis();
                 match &result {

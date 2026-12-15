@@ -76,6 +76,56 @@ impl ControlPolicy {
         }
     }
 
+    /// The panel and executor must expand the same state-backed groups.
+    pub fn reviewed_groups(grants: &HaControlPolicyConfig) -> HashMap<String, ReviewedGroup> {
+        grants
+            .groups
+            .iter()
+            .map(|(id, members)| {
+                (
+                    id.clone(),
+                    ReviewedGroup {
+                        members: members.clone(),
+                        source: MembershipSource::HaState,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Hide color if any grant, membership or capability is missing. The
+    /// executor repeats the checks against live state before sending.
+    pub fn offers_rgb(
+        &self,
+        id: &str,
+        frame: &crate::StateFrame,
+        now: tokio::time::Instant,
+    ) -> bool {
+        if frame.access_denied() || !frame.snapshot_is_fresh(now) {
+            return false;
+        }
+        let Ok(plan) = self.plan(&EffectIntent {
+            entity_id: id.to_owned(),
+            operation: Operation::RgbColor {
+                rgb_color: [255, 255, 0],
+                brightness: None,
+            },
+        }) else {
+            return false;
+        };
+        !plan.leaves.is_empty()
+            && plan.references.iter().all(|(id, reference)| {
+                frame.entity(id, now).is_ok_and(|state| {
+                    reference.validate(state).is_ok() && crate::operations::supports_rgb(state)
+                })
+            })
+            && plan.leaves.iter().all(|intent| {
+                frame
+                    .entity(&intent.entity_id, now)
+                    .is_ok_and(|state| intent.operation.validate_leaf(state, false).is_ok())
+            })
+    }
+
     /// Attach server-owned definitions. Each leaf must still have its own exact grant.
     pub fn with_effects(
         mut self,
@@ -133,6 +183,9 @@ impl ControlPolicy {
                 },
             );
             for effect in scene {
+                if matches!(effect.operation, Operation::RgbColor { .. }) {
+                    return Err(PlanError::InvalidExpansion);
+                }
                 self.expand(effect, &mut plan, &mut Vec::new(), &mut visits)?;
             }
         } else {
@@ -149,6 +202,10 @@ impl ControlPolicy {
             .validate()
             .map_err(|_| PlanError::InvalidParameters)?;
         if let Operation::ColorTempKelvin {
+            brightness: Some(_),
+            ..
+        }
+        | Operation::RgbColor {
             brightness: Some(_),
             ..
         } = &intent.operation

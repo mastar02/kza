@@ -53,6 +53,10 @@ pub enum Operation {
     Brightness {
         brightness: Brightness,
     },
+    RgbColor {
+        rgb_color: [u8; 3],
+        brightness: Option<Brightness>,
+    },
     ColorTempKelvin {
         color_temp_kelvin: u32,
         brightness: Option<Brightness>,
@@ -108,6 +112,7 @@ impl Operation {
             Self::ActivateScene => "activate_scene",
             Self::Brightness { .. } => "brightness",
             Self::ColorTempKelvin { .. } => "color_temp_kelvin",
+            Self::RgbColor { .. } => "rgb_color",
             Self::SetTemperature { .. } => "set_temperature",
             Self::SetHvacMode { .. } => "set_hvac_mode",
             Self::OpenCover => "open_cover",
@@ -141,6 +146,17 @@ impl Operation {
                         None => true,
                         Some(Brightness::Percent(value)) => (1..=100).contains(value),
                         Some(Brightness::Raw(value)) => *value > 0,
+                    }
+            }
+            Self::RgbColor {
+                rgb_color,
+                brightness,
+            } => {
+                *rgb_color != [0; 3]
+                    && match brightness {
+                        Some(Brightness::Percent(value)) => (1..=100).contains(value),
+                        Some(Brightness::Raw(value)) => *value > 0,
+                        None => true,
                     }
             }
             Self::SetTemperature { temperature } => temperature.is_finite(),
@@ -212,6 +228,7 @@ impl Operation {
         let valid = match self {
             Self::TurnOn | Self::TurnOff => true,
             Self::Brightness { .. } => dimmable(),
+            Self::RgbColor { .. } => supports_rgb(state),
             Self::ColorTempKelvin {
                 color_temp_kelvin, ..
             } => {
@@ -287,6 +304,38 @@ impl Operation {
             Self::TurnOff => current == "off",
             Self::Brightness { brightness } if brightness.value() == 0 => current == "off",
             Self::Brightness { brightness } => current == "on" && brightness_matches(*brightness),
+            Self::RgbColor {
+                rgb_color,
+                brightness,
+            } => {
+                current == "on"
+                    && supports_rgb(state)
+                    && attrs
+                        .get("color_mode")
+                        .and_then(Value::as_str)
+                        .is_some_and(|mode| {
+                            if !rgb_mode(mode)
+                                || !attrs
+                                    .get("supported_color_modes")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|modes| {
+                                        modes.iter().any(|m| m.as_str() == Some(mode))
+                                    })
+                            {
+                                return false;
+                            }
+                            // Allow small rounding after a color-space conversion.
+                            let tolerance = if mode == "rgb" { 0 } else { 3 };
+                            attribute::<[u8; 3]>(attrs, "rgb_color").is_some_and(|seen| {
+                                seen != [0; 3]
+                                    && seen
+                                        .iter()
+                                        .zip(rgb_color)
+                                        .all(|(a, b)| a.abs_diff(*b) <= tolerance)
+                            })
+                        })
+                    && brightness.is_none_or(brightness_matches)
+            }
             Self::ColorTempKelvin {
                 color_temp_kelvin,
                 brightness,
@@ -326,6 +375,16 @@ impl Operation {
                 }
                 "turn_on"
             }
+            Self::RgbColor {
+                rgb_color,
+                brightness,
+            } => {
+                body.insert("rgb_color".into(), json!(rgb_color));
+                if let Some(value) = brightness {
+                    value.insert(&mut body);
+                }
+                "turn_on"
+            }
             Self::SetTemperature { temperature } => {
                 body.insert("temperature".into(), json!(temperature));
                 self.name()
@@ -342,6 +401,25 @@ impl Operation {
         };
         (service, body)
     }
+}
+
+fn rgb_mode(value: &str) -> bool {
+    matches!(value, "hs" | "xy" | "rgb" | "rgbw" | "rgbww")
+}
+
+/// Requires a live light with an advertised chromatic mode. Check this
+/// independently on each reviewed group and each of its leaves.
+pub(crate) fn supports_rgb(state: &EntityState) -> bool {
+    domain(state.entity_id()) == Some("light")
+        && matches!(state.state(), "on" | "off")
+        && state
+            .attributes()
+            .get("supported_color_modes")
+            .and_then(Value::as_array)
+            .is_some_and(|modes| {
+                modes.iter().all(Value::is_string)
+                    && modes.iter().any(|m| m.as_str().is_some_and(rgb_mode))
+            })
 }
 
 fn attribute<T: DeserializeOwned>(attrs: &Map<String, Value>, key: &str) -> Option<T> {
@@ -363,6 +441,69 @@ pub enum OperationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_requires_a_real_color_mode_and_matching_observation() -> Result<(), serde_json::Error> {
+        let operation = Operation::RgbColor {
+            rgb_color: [255, 255, 0],
+            brightness: None,
+        };
+        let state = |modes: Value, active: &str, rgb: Value, value: &str| {
+            serde_json::from_value::<EntityState>(json!({
+                "entity_id":"light.test","state":value, "attributes":{
+                    "supported_color_modes":modes,"color_mode":active, "rgb_color":rgb,
+                    "color_temp_kelvin":2700,
+                }
+            }))
+        };
+        for name in ["xy", "hs", "rgb", "rgbw", "rgbww"] {
+            let light = state(json!([name]), name, json!([255, 255, 0]), "on")?;
+            assert_eq!(operation.validate_leaf(&light, false), Ok(()));
+            assert!(operation.observed(&light));
+        }
+        for modes in [
+            json!(null),
+            json!(["color_temp"]),
+            json!(["brightness"]),
+            json!(["xy", false]),
+        ] {
+            let light = state(modes, "xy", json!([255, 255, 0]), "on")?;
+            assert!(operation.validate_leaf(&light, false).is_err());
+            assert!(!operation.observed(&light));
+        }
+        for light in [
+            state(json!(["xy"]), "xy", json!([255, 255, 0]), "off")?,
+            state(json!(["xy"]), "xy", json!([255, 250, 0]), "on")?,
+            state(json!(["xy"]), "hs", json!([255, 255, 0]), "on")?,
+            state(json!(["rgb"]), "rgb", json!([255, 254, 0]), "on")?,
+            state(
+                json!(["xy", "color_temp"]),
+                "color_temp",
+                json!([255, 255, 0]),
+                "on",
+            )?,
+            state(json!(["xy"]), "xy", json!([255, 255, 0, 0]), "on")?,
+        ] {
+            assert!(!operation.observed(&light));
+        }
+        for bad in [
+            Operation::RgbColor {
+                rgb_color: [0; 3],
+                brightness: None,
+            },
+            Operation::RgbColor {
+                rgb_color: [255; 3],
+                brightness: Some(Brightness::Percent(0)),
+            },
+            Operation::RgbColor {
+                rgb_color: [255; 3],
+                brightness: Some(Brightness::Percent(101)),
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn missing_temperature_step_only_accepts_whole_degrees() -> Result<(), serde_json::Error> {

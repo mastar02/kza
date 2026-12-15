@@ -55,12 +55,14 @@ pub(super) fn brightness(text: &str) -> Result<Option<u8>, GrammarBlock> {
 }
 
 const COLORS: &[(&str, [u8; 3])] = &[
-    ("rojo", [255, 0, 0]),
     ("roja", [255, 0, 0]),
+    ("rojo", [255, 0, 0]),
     ("verde", [0, 255, 0]),
     ("azul", [0, 0, 255]),
-    ("amarillo", [255, 255, 0]),
     ("amarilla", [255, 255, 0]),
+    ("amarillo", [255, 255, 0]),
+    ("amarillas", [255, 255, 0]),
+    ("amarillos", [255, 255, 0]),
     ("naranja", [255, 128, 0]),
     ("naranjo", [255, 128, 0]),
     ("rosa", [255, 105, 180]),
@@ -73,24 +75,30 @@ const COLORS: &[(&str, [u8; 3])] = &[
     ("celeste", [135, 206, 235]),
     ("turquesa", [64, 224, 208]),
     ("cian", [0, 255, 255]),
-    ("blanco", [255, 255, 255]),
     ("blanca", [255, 255, 255]),
-    ("dorado", [255, 215, 0]),
+    ("blanco", [255, 255, 255]),
     ("dorada", [255, 215, 0]),
-    ("plateado", [192, 192, 192]),
+    ("dorado", [255, 215, 0]),
     ("plateada", [192, 192, 192]),
-    ("negro", [0, 0, 0]),
+    ("plateado", [192, 192, 192]),
     ("negra", [0, 0, 0]),
+    ("negro", [0, 0, 0]),
     ("magenta", [255, 0, 255]),
     ("fucsia", [255, 0, 255]),
 ];
+
+/// Prefer the first matching form, in agreement with "la luz".
+pub fn spoken_light_color(rgb: [u8; 3]) -> Option<&'static str> {
+    COLORS
+        .iter()
+        .find_map(|&(word, channels)| (channels == rgb && rgb != [0; 3]).then_some(word))
+}
 
 const TEMPS: &[(&str, u16)] = &[
     ("calida", 2700),
     ("calido", 2700),
     ("tibia", 2700),
     ("tibio", 2700),
-    ("amarilla", 2700),
     ("amarillenta", 2700),
     ("neutra", 4000),
     ("neutro", 4000),
@@ -133,6 +141,7 @@ impl SlotExtractor {
 pub(super) fn light<'a>(verb: Option<Verb>, noun: &str, tail: &'a str) -> CommandParts<'a> {
     let tail = strip_light_reason(tail);
     let (target, settings) = split_light_settings(tail);
+    let (target, settings) = named_color(target, settings);
     let target = target.trim_end_matches([',', ' ']);
     let target = if matches!(target, "encendida" | "encendidas" | "apagada" | "apagadas") {
         ""
@@ -168,6 +177,40 @@ pub(super) fn light<'a>(verb: Option<Verb>, noun: &str, tail: &'a str) -> Comman
         return Err(GrammarBlock::Incomplete);
     }
     Ok(Some((operation, target, slots)))
+}
+
+// Accept a named color on either side of a single explicit room. Do not
+// discard an unknown suffix, another room, or a second setting.
+fn named_color<'a>(target: &'a str, settings: Option<&'a str>) -> (&'a str, Option<&'a str>) {
+    let Some(setting) = settings else {
+        return (target, None);
+    };
+    let (head, suffix) = setting.split_once(' ').unwrap_or((setting, ""));
+    if !COLORS.iter().any(|(name, _)| *name == head) {
+        return (target, settings);
+    }
+    let target = ["de color", "en color", "color"]
+        .iter()
+        .find_map(|lead| {
+            target
+                .strip_suffix(lead)
+                .filter(|s| s.is_empty() || s.ends_with(' '))
+        })
+        .unwrap_or(target)
+        .trim_end();
+    if target.is_empty()
+        && ["de la ", "del ", "de ", "en la ", "en el "]
+            .iter()
+            .any(|p| {
+                suffix
+                    .strip_prefix(p)
+                    .and_then(super::canonical_room)
+                    .is_some()
+            })
+    {
+        return (suffix, Some(head));
+    }
+    (target, settings)
 }
 
 fn strip_light_reason(tail: &str) -> &str {

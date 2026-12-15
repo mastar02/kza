@@ -12,7 +12,7 @@ use nexa_proto::v1::{AudioUtterance, LiveEventKind, SttMode, TranscribeResponse,
 use serde_json::json;
 use tonic::Status;
 
-use crate::Brain;
+use crate::{Brain, home::VoiceOrigin};
 
 use super::{
     Turn,
@@ -206,6 +206,7 @@ pub(super) struct PreparedVoice {
     repeat: bool,
     light: Option<Arc<LightTurn>>,
     review_after_confirmation: bool,
+    origin: VoiceOrigin,
     model_action_deadline_ms: Option<u64>,
 }
 
@@ -382,6 +383,22 @@ impl Brain {
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
             routed.decision.reason = Some("exclaimed_light_switch".into());
         }
+        let color = if direct_command && trusted && addressed {
+            super::split_light::direct_color(utterance, &routed)
+        } else {
+            None
+        };
+        let color_denied = color.is_none() && super::split_light::has_color_action(&routed.route);
+        let origin = if color.is_some() {
+            VoiceOrigin::VerifiedColor
+        } else {
+            VoiceOrigin::Command
+        };
+        if let Some(command) = color {
+            routed.route = Route::Domotics(command);
+            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+            routed.decision.reason = Some("direct_light_color".into());
+        }
         let implicit_split_request = independent
             && trusted
             && utterance.wake_score >= 0.50
@@ -440,6 +457,8 @@ impl Brain {
             && self.active.followups.generation() != generation;
         let silent_drop_reason = if stale_context {
             Some("stale_voice_stream")
+        } else if color_denied {
+            Some("unverified_light_color")
         } else if fragment && !repeat {
             Some("fragment_vetoed")
         } else if room_denied && !repeat {
@@ -575,6 +594,7 @@ impl Brain {
             repeat,
             light,
             review_after_confirmation,
+            origin,
             // A conversational follow-up or a weak recognition can receive a
             // reply but cannot supply new authority to a generative model.
             model_action_deadline_ms: (direct_command && trusted)
@@ -624,7 +644,9 @@ impl Brain {
             Route::Rejected => return Ok(()),
             Route::RefusalOnly => "No puedo ejecutar esa acción por voz.".into(),
             Route::Domotics(command) => {
-                let (text, confirmed) = self.voice_action(&command, room, conversation).await;
+                let (text, confirmed) = self
+                    .voice_action(&command, room, conversation, prepared.origin)
+                    .await;
                 confirmed_light = confirmed;
                 if confirmed && prepared.review_after_confirmation {
                     // Recheck consent, epoch of the review window and age
@@ -645,7 +667,11 @@ impl Brain {
                     if part.security_refusal {
                         answers.push(crate::tasks::SECURITY_REFUSAL.into());
                     } else if let Some(command) = part.command {
-                        answers.push(self.voice_action(&command, room, conversation).await.0);
+                        answers.push(
+                            self.voice_action(&command, room, conversation, VoiceOrigin::Command)
+                                .await
+                                .0,
+                        );
                     } else if let Some(intent) = part.intent {
                         answers.push(
                             self.dispatch_household(&intent, &part.segment, turn, conversation)
@@ -776,6 +802,7 @@ impl Brain {
         command: &nexa_nlu::grammar::HomeCommand,
         room: &str,
         conversation: &str,
+        origin: VoiceOrigin,
     ) -> (String, bool) {
         let started = Instant::now();
         let Some(action) = self.resolve_voice_action(command, room) else {
@@ -809,7 +836,7 @@ impl Brain {
         }
         let entity_id = action.entity_id.clone();
         let operation = action.operation.name();
-        let result = self.execute_voice_home(conversation, &action, None).await;
+        let result = self.execute_voice_home(conversation, &action, origin).await;
         let latency_ms = started.elapsed().as_millis();
         match &result {
             Ok(receipt) => {

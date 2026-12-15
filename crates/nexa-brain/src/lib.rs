@@ -21,9 +21,7 @@ use std::{
 };
 
 use nexa_config::{ConfigError, LoadedBundle};
-use nexa_ha::{
-    ControlPolicy, ControlService, EffectIntent, HaClient, MembershipSource, ReviewedGroup,
-};
+use nexa_ha::{ControlPolicy, ControlService, EffectIntent, HaClient};
 use nexa_household::{Clock, HouseholdWorker, reminders::ReminderPolicy};
 use nexa_llm::{ApiKey, CancellationToken, CloudConsentGate, Endpoint, FailoverRouter};
 use nexa_nlu::{
@@ -91,19 +89,7 @@ impl HomeDependencies {
         let grants = &bundle.ha_controls;
         grants.validate()?;
         grants.validate_room_lighting(&bundle.rooms)?;
-        let groups = grants
-            .groups
-            .iter()
-            .map(|(entity_id, members)| {
-                (
-                    entity_id.clone(),
-                    ReviewedGroup {
-                        members: members.clone(),
-                        source: MembershipSource::HaState,
-                    },
-                )
-            })
-            .collect();
+        let groups = ControlPolicy::reviewed_groups(grants);
         let scenes = grants
             .scenes
             .iter()

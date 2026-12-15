@@ -213,7 +213,7 @@ mod tests {
     use crate::{
         Dependencies,
         clients::{UdsAudio, UdsMl, channel},
-        home::{HomeOrigin, scheduled_action},
+        home::{HomeOrigin, VoiceOrigin, scheduled_action},
     };
     use nexa_config::{
         HaControlPolicyConfig, LoadedBundle, NexaConfig, RoomLightingConfig, RoomsConfig,
@@ -312,6 +312,7 @@ mod tests {
         assert!(brain.allow_home(&action).is_err());
         // No HA dependency. Only authorized callers may reach that check.
         for (origin, code) in [
+            (HomeOrigin::DirectColor, Code::PermissionDenied),
             (HomeOrigin::Scheduled, Code::PermissionDenied),
             (HomeOrigin::LanguageModel, Code::PermissionDenied),
             (HomeOrigin::Panel, Code::Unavailable),
@@ -328,7 +329,7 @@ mod tests {
         }
         assert_eq!(
             brain
-                .execute_voice_home("direct", &action, Some(1.0))
+                .execute_voice_home("direct", &action, VoiceOrigin::Model(1.0))
                 .await
                 .err()
                 .map(|e| e.code()),

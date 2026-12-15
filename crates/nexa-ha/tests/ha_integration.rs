@@ -1451,3 +1451,60 @@ async fn interrupted_scene_distinguishes_observed_rejected_and_untouched_members
     })
     .await;
 }
+
+#[tokio::test]
+async fn rgb_preflight_checks_every_grant_group_and_leaf_before_the_first_post() {
+    paused(async {
+        for (variant, expected) in [
+            ("mixed", false), ("missing-mode",false), ("missing-grant",false),
+            ("missing-brightness",false), ("member-changed",false), ("ok",true),
+        ] {
+            let server = MockServer::start().await;
+            let mut policy = grants(&[
+                ("light.group", &["rgb_color","brightness"]),
+                ("light.first", &["rgb_color","brightness"]),
+                ("light.second", &["rgb_color","brightness"]),
+            ]);
+            if variant == "missing-grant" {policy.entities.remove("light.second");}
+            if variant == "missing-brightness" {
+                policy.entities.insert("light.second".into(),vec!["rgb_color".into()]);
+            }
+            policy.groups.insert("light.group".into(),vec!["light.first".into(),"light.second".into()]);
+            let groups = ControlPolicy::reviewed_groups(&policy);
+            let policy = ControlPolicy::new(policy).with_effects(HashMap::new(),groups);
+            let members = if variant=="member-changed" {
+                json!(["light.first","light.other"])
+            } else { json!(["light.first","light.second"]) };
+            let states = [
+                entity("light.group","off",json!({"entity_id":members, "supported_color_modes":
+                    [if variant=="missing-mode" {"color_temp"} else {"xy"}]})),
+                entity("light.first","off",json!({"supported_color_modes":["rgb"]})),
+                entity("light.second","off",json!({"supported_color_modes":[if variant=="mixed" {"color_temp"} else {"hs"}]})),
+            ];
+            authenticated("GET","/api/states").respond_with(response(200).set_body_json(states)).mount(&server).await;
+            for id in ["light.first","light.second"] {
+                authenticated("POST","/api/services/light/turn_on")
+                    .and(body_json(json!({"entity_id":id,"rgb_color":[255,255,0],"brightness_pct":35})))
+                    .respond_with(response(200)).expect(u64::from(expected)).mount(&server).await;
+            }
+            let ha=client(server.uri());
+            let _sync=StateSync::start(&ha);
+            wait_for(|| frame_has(&ha,"light.first","off")).await;
+            assert_eq!(policy.offers_rgb("light.group",&ha.frame(),Instant::now()),expected || variant=="missing-brightness","{variant}");
+            assert!(!policy.offers_rgb("light.group",&ha.frame(),Instant::now()+Duration::from_secs(300)));
+            let service=ControlService::new(ha,policy);
+            let result=service.execute(req(variant,"light.group",Operation::RgbColor{
+                rgb_color:[255,255,0], brightness:Some(Brightness::Percent(35))
+            })).await;
+            let expected_status = match variant {
+                "ok" => ActionStatus::Accepted,
+                "missing-grant" | "missing-brightness" => ActionStatus::NotSent(NotSentReason::Policy(PlanError::Denied)),
+                "member-changed" => ActionStatus::NotSent(NotSentReason::Policy(PlanError::MembershipChanged)),
+                _ => ActionStatus::NotSent(NotSentReason::Capability(OperationError::Unsupported)),
+            };
+            assert_eq!(result.expect("color receipt").status,expected_status,"{variant}");
+            assert_eq!(server.received_requests().await.expect("request log").iter()
+                .filter(|r| r.method.as_str()=="POST").count(),if expected {2} else {0},"{variant}");
+        }
+    }).await;
+}

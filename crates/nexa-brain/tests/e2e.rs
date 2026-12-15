@@ -1,3 +1,5 @@
+#[path = "e2e/light_color.rs"]
+mod light_color;
 #[path = "e2e/light_followup.rs"]
 mod light_followup;
 #[path = "e2e/playback_stop.rs"]

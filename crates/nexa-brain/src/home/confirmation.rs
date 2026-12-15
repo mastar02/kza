@@ -108,6 +108,21 @@ fn describe(domain: Domain, location: &str, operation: &Operation) -> Option<Str
         }
         (
             Domain::Light,
+            RgbColor {
+                rgb_color,
+                brightness,
+            },
+        ) => {
+            let color = nexa_nlu::grammar::spoken_light_color(*rgb_color)?;
+            let level = match brightness {
+                Some(Level::Percent(value)) => format!(" y al {value} por ciento"),
+                None => String::new(),
+                _ => return None,
+            };
+            format!("En {location}, la luz está {color}{level}.")
+        }
+        (
+            Domain::Light,
             ColorTempKelvin {
                 color_temp_kelvin,
                 brightness,

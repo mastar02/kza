@@ -86,6 +86,18 @@ pub(crate) fn typed_operation(
         ("brightness", 1) => Operation::Brightness {
             brightness: brightness()?,
         },
+        ("rgb_color", 1 | 2) => {
+            let rgb_color =
+                serde_json::from_str::<[u8; 3]>(param("rgb_color")?).map_err(|_| bad())?;
+            let brightness = (params.len() == 2).then(brightness).transpose()?;
+            if rgb_color == [0; 3] || matches!(brightness, Some(Brightness::Percent(0 | 101..))) {
+                return Err(bad());
+            }
+            Operation::RgbColor {
+                rgb_color,
+                brightness,
+            }
+        }
         ("color_temp_kelvin", 1 | 2) => Operation::ColorTempKelvin {
             color_temp_kelvin: param("color_temp_kelvin")?.parse().map_err(|_| bad())?,
             brightness: if params.len() == 2 {
@@ -120,6 +132,9 @@ pub(crate) fn scheduled_action(action: &HomeAction) -> Result<EffectIntent, Stat
     } else {
         &action.service
     };
+    if service == "rgb_color" {
+        return Err(Status::permission_denied("color requires a direct request"));
+    }
     let params = action
         .data
         .iter()
@@ -225,8 +240,16 @@ fn control_status(error: nexa_ha::ControlError) -> Status {
 pub(crate) enum HomeOrigin {
     Panel,
     DirectVoice,
+    DirectColor,
     LanguageModel,
     Scheduled,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VoiceOrigin {
+    Command,
+    VerifiedColor,
+    Model(f32),
 }
 
 impl Brain {
@@ -236,6 +259,11 @@ impl Brain {
         action: EffectIntent,
         origin: HomeOrigin,
     ) -> Result<nexa_ha::PendingReceipt, Status> {
+        if matches!(action.operation, Operation::RgbColor { .. })
+            && !matches!(origin, HomeOrigin::Panel | HomeOrigin::DirectColor)
+        {
+            return Err(Status::permission_denied("color requires a direct request"));
+        }
         // Virtual roots are deliberately outside the raw HA allowlist.
         // New call sites must state the origin at this single submission gate.
         if action.entity_id.starts_with("nexa_room.") {
@@ -282,12 +310,12 @@ impl Brain {
         &self,
         conversation: &str,
         action: &EffectIntent,
-        confidence: Option<f32>,
+        source: VoiceOrigin,
     ) -> Result<HomeActionReceipt, Status> {
-        let (prefix, origin) = if confidence.is_some() {
-            ("llm-voice", HomeOrigin::LanguageModel)
-        } else {
-            ("voice", HomeOrigin::DirectVoice)
+        let (prefix, origin, confidence) = match source {
+            VoiceOrigin::Model(value) => ("llm-voice", HomeOrigin::LanguageModel, Some(value)),
+            VoiceOrigin::Command => ("voice", HomeOrigin::DirectVoice, None),
+            VoiceOrigin::VerifiedColor => ("voice", HomeOrigin::DirectColor, None),
         };
         let pending = self.submit_home(crate::id(prefix), action.clone(), origin)?;
         let events = self.events.clone();
@@ -381,7 +409,19 @@ impl Brain {
         use grammar::{Domain as D, Operation as O};
         let slots = &command.slots;
         let operation = match command.operation {
-            O::On if command.domain == D::Light && slots.rgb_color.is_some() => return None,
+            O::On | O::SetLight if command.domain == D::Light && slots.rgb_color.is_some() => {
+                if slots.color_temp_kelvin.is_some()
+                    || slots.rgb_color == Some([0; 3])
+                    || command.room_only
+                {
+                    return None;
+                }
+                Operation::RgbColor {
+                    rgb_color: slots.rgb_color?,
+                    brightness: slots.brightness_pct.map(Brightness::Percent),
+                }
+            }
+            _ if slots.rgb_color.is_some() => return None,
             O::On if command.domain == D::Light && slots.color_temp_kelvin.is_some() => {
                 Operation::ColorTempKelvin {
                     color_temp_kelvin: slots.color_temp_kelvin?.into(),
@@ -395,7 +435,6 @@ impl Brain {
             }
             O::On => Operation::TurnOn,
             O::Off => Operation::TurnOff,
-            O::SetLight if slots.rgb_color.is_some() => return None,
             O::SetLight if slots.color_temp_kelvin.is_some() => Operation::ColorTempKelvin {
                 color_temp_kelvin: slots.color_temp_kelvin?.into(),
                 brightness: slots.brightness_pct.map(Brightness::Percent),
@@ -947,6 +986,10 @@ pub(crate) fn build_catalog_from_frame(
     let mut observed_count = 0usize;
     let mut max_reported_at = 0u64;
 
+    let rgb_policy = nexa_ha::ControlPolicy::new(controls.clone()).with_effects(
+        HashMap::new(),
+        nexa_ha::ControlPolicy::reviewed_groups(controls),
+    );
     let mut entities: Vec<HomeEntity> = entries
         .into_iter()
         .map(|(id, mut room_id)| {
@@ -968,7 +1011,10 @@ pub(crate) fn build_catalog_from_frame(
                 .and_then(Value::as_str)
                 .unwrap_or(&id)
                 .to_owned();
-            let capabilities = controls.entities.get(&id).cloned().unwrap_or_default();
+            let mut capabilities = controls.entities.get(&id).cloned().unwrap_or_default();
+            capabilities.retain(|op| {
+                op != "rgb_color" || frame.is_some_and(|f| rgb_policy.offers_rgb(&id, f, instant))
+            });
 
             if room_id.is_empty() {
                 let tokens = entity_tokens(&id, &friendly_name);

@@ -737,7 +737,7 @@ pub fn supports_ha_operation(entity_id: &str, operation: &str) -> bool {
     match ha_entity_domain(entity_id) {
         Some("light") => matches!(
             operation,
-            "turn_on" | "turn_off" | "brightness" | "color_temp_kelvin"
+            "turn_on" | "turn_off" | "brightness" | "color_temp_kelvin" | "rgb_color"
         ),
         Some("switch") => matches!(operation, "turn_on" | "turn_off"),
         Some("climate") => matches!(operation, "set_temperature" | "set_hvac_mode"),

@@ -47,6 +47,92 @@ fn switch(text: &str) -> Option<(Operation, Target)> {
     Some((op, room))
 }
 
+/// No generic wake alias, inferred noun, implied switch, reported speech or
+/// second instruction can acquire the new RGB permission. Parse the complete
+/// request independently of punctuation immediately after the exact name.
+pub(super) fn direct_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<HomeCommand> {
+    let text = &turn.decision.normalized_text;
+    let body = ["nexa ", "nexa, ", "nexa! ", "¡nexa! ", "nexa. "]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))?;
+    let body = body.strip_prefix('¡').unwrap_or(body);
+    let body = body.strip_suffix(['.', '!']).unwrap_or(body);
+    let folded = fold(body);
+    if !folded
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '%'))
+    {
+        return None;
+    }
+    let (verb, rest) = folded.split_once(' ')?;
+    if !matches!(
+        verb,
+        "pone"
+            | "poneme"
+            | "pon"
+            | "ponme"
+            | "prende"
+            | "encende"
+            | "enciende"
+            | "cambia"
+            | "cambiame"
+    ) || ![
+        "la luz ",
+        "las luces ",
+        "luz ",
+        "luces ",
+        "la lampara ",
+        "las lamparas ",
+    ]
+    .iter()
+    .any(|noun| rest.starts_with(noun))
+    {
+        return None;
+    }
+    let GrammarMatch::Command(cmd) = CommandGrammar::default().parse(body, Some(&u.room_id)) else {
+        return None;
+    };
+    if cmd.domain != Domain::Light
+        || cmd.room_only
+        || !matches!(cmd.operation, Operation::On | Operation::SetLight)
+        || cmd.slots.color_temp_kelvin.is_some()
+        || cmd.slots.rgb_color? == [0; 3]
+    {
+        return None;
+    }
+    let room = cmd.room.as_deref()?;
+    let precise = if cmd.target.is_empty() {
+        room == u.room_id && u.uncontested_wake && (LOCAL_FLOOR..=1.0).contains(&u.wake_score)
+    } else {
+        let target = ["de la ", "de el ", "en el ", "en la ", "del ", "de ", "en "]
+            .iter()
+            .find_map(|prefix| cmd.target.strip_prefix(prefix))
+            .unwrap_or(&cmd.target);
+        grammar::canonical_room(target) == Some(room)
+            && (EXPLICIT_FLOOR..=1.0).contains(&u.wake_score)
+    };
+    if !precise {
+        return None;
+    }
+    match &turn.route {
+        Route::Domotics(parsed) if parsed == &cmd => Some(cmd),
+        Route::SlowLlm if text.starts_with("¡nexa! ") || text.starts_with("nexa! ") => Some(cmd),
+        _ => None,
+    }
+}
+
+pub(super) fn has_color_action(route: &Route) -> bool {
+    match route {
+        Route::Domotics(command) => command.slots.rgb_color.is_some(),
+        Route::Compound(intent) => intent.parts.iter().any(|part| {
+            part.command
+                .as_ref()
+                .is_some_and(|cmd| cmd.slots.rgb_color.is_some())
+        }),
+        _ => false,
+    }
+}
+
 impl Brain {
     /// An exclamation after the exact name can hide an otherwise complete
     /// switch from the ordinary grammar. Preserve the original transcript.

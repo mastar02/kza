@@ -597,8 +597,18 @@ impl ServiceInner {
         plan: &EffectPlan,
         celsius: bool,
     ) -> Result<(), PreflightFailure> {
+        let color = plan
+            .leaves
+            .iter()
+            .any(|leaf| matches!(leaf.operation, Operation::RgbColor { .. }));
         for (entity_id, reference) in &plan.references {
             let observation = self.available(entity_id).await?;
+            if color && !crate::operations::supports_rgb(&observation.state) {
+                return Err((
+                    NotSentReason::Capability(OperationError::Unsupported),
+                    Health::Unobserved,
+                ));
+            }
             reference
                 .validate(&observation.state)
                 .map_err(|reason| (NotSentReason::Policy(reason), Health::Unobserved))?;

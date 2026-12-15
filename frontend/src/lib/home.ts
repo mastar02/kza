@@ -3,16 +3,23 @@ import type { Session } from './session'
 
 const operations = {
   turn_on: 'Encender', turn_off: 'Apagar', activate_scene: 'Activar escena',
-  brightness: 'Brillo (%)', color_temp_kelvin: 'Temperatura de color (K)',
+  brightness: 'Brillo (%)', rgb_color: 'Color de la luz', color_temp_kelvin: 'Temperatura de color (K)',
   set_temperature: 'Temperatura objetivo (°C)', set_hvac_mode: 'Modo del aire',
   open_cover: 'Abrir', close_cover: 'Cerrar', stop_cover: 'Detener', set_cover_position: 'Posición (% abierto)',
 } as const
+
+const lightColors: Record<string, [number, number, number]> = {
+  Amarillo: [255, 255, 0], Rojo: [255, 0, 0], Verde: [0, 255, 0], Azul: [0, 0, 255],
+  Naranja: [255, 128, 0], Rosa: [255, 105, 180], Violeta: [148, 0, 211], Celeste: [135, 206, 235],
+  Turquesa: [64, 224, 208], Cian: [0, 255, 255], Magenta: [255, 0, 255], Blanco: [255, 255, 255],
+}
 
 export type Operation = keyof typeof operations
 type BareOperation = 'turn_on' | 'turn_off' | 'activate_scene' | 'open_cover' | 'close_cover' | 'stop_cover'
 
 export type HomeCommand =
   | { operation: BareOperation }
+  | { operation: 'rgb_color'; rgb_color: [number, number, number] }
   | { operation: 'brightness'; brightness_pct: number }
   | { operation: 'color_temp_kelvin'; color_temp_kelvin: number }
   | { operation: 'set_temperature'; temperature: number }
@@ -38,7 +45,7 @@ export type Catalog = {
 }
 
 const byDomain: Record<string, readonly Operation[]> = {
-  light: ['turn_on', 'turn_off', 'brightness', 'color_temp_kelvin'],
+  light: ['turn_on', 'turn_off', 'brightness', 'color_temp_kelvin', 'rgb_color'],
   switch: ['turn_on', 'turn_off'],
   nexa_room: ['turn_on', 'turn_off'],
   climate: ['turn_on', 'turn_off', 'set_temperature', 'set_hvac_mode'],
@@ -162,6 +169,8 @@ export function controlFor(entity: Entity, operation: Operation): Control | null
     typeof step === 'number' && Number.isFinite(step) && step > 0
       ? { operation, label, kind: 'number', min, max, step } : null
   switch (operation) {
+    case 'rgb_color': return entity.domain === 'light' && entity.capabilities.includes(operation)
+      ? { operation, label, kind: 'select', options: Object.keys(lightColors) } : null
     case 'brightness': return range(limits.brightness_min ?? 0, limits.brightness_max ?? 100)
     case 'color_temp_kelvin': return range(limits.color_temp_min, limits.color_temp_max)
     case 'set_temperature': return range(limits.temperature_min, limits.temperature_max, limits.temperature_step)
@@ -179,7 +188,9 @@ export function commandFor(entity: Entity, operation: Operation, raw?: string): 
   if (!control) return null
   if (control.kind === 'button') return { operation: operation as BareOperation }
   if (control.kind === 'select') {
-    return raw && control.options.includes(raw) ? { operation: 'set_hvac_mode', hvac_mode: raw } : null
+    if (!raw || !control.options.includes(raw)) return null
+    if (operation === 'rgb_color') return { operation, rgb_color: [...lightColors[raw]!] }
+    return operation === 'set_hvac_mode' ? { operation, hvac_mode: raw } : null
   }
   if (!raw?.trim()) return null
   const value = Number(raw)
@@ -270,6 +281,12 @@ function receiptFrom(value: unknown, expected: ActionReceipt): ActionReceipt {
 
 function commandValue(command: HomeCommand): string | undefined {
   switch (command.operation) {
+    case 'rgb_color': {
+      const channels = command.rgb_color
+      return Array.isArray(channels) && channels.length === 3
+        ? Object.keys(lightColors).find(name => lightColors[name]!.every((value, i) => value === channels[i]))
+        : undefined
+    }
     case 'brightness': return String(command.brightness_pct)
     case 'color_temp_kelvin': return String(command.color_temp_kelvin)
     case 'set_temperature': return String(command.temperature)

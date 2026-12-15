@@ -244,6 +244,7 @@
                 <label>{control.label}
                   {#if control.kind === 'select'}
                     <select name="value" value={initialValue} required {disabled}>
+                      {#if operation === 'rgb_color'}<option value="" disabled>Elegí un color</option>{/if}
                       {#each control.options as option}<option value={option}>{option}</option>{/each}
                     </select>
                   {:else}

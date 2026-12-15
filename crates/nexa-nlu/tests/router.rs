@@ -1435,3 +1435,50 @@ fn model_proposals_require_whole_utterance_evidence_for_the_exact_command()
     assert_eq!(scene.target, "lectura");
     Ok(())
 }
+
+#[test]
+fn yellow_is_a_color_and_warm_is_a_temperature() {
+    let grammar = CommandGrammar::default();
+    for phrase in [
+        "Nexa, poné la luz amarilla",
+        "Nexa, poneme la luz en amarillo",
+        "Nexa, poné la luz de color amarillo",
+        "Nexa, poné las luces amarillas",
+        "Nexa, poné la luz del escritorio en amarillo",
+        "Nexa, poné la luz amarilla del escritorio",
+    ] {
+        let actual = grammar.parse(phrase, Some("escritorio"));
+        let GrammarMatch::Command(ref cmd) = actual else {
+            panic!("not a command for {phrase}: {actual:?}");
+        };
+        assert_eq!(cmd.room.as_deref(), Some("escritorio"), "{phrase}");
+        assert_eq!(cmd.operation, Operation::SetLight, "{phrase}");
+        assert_eq!(cmd.slots.rgb_color, Some([255, 255, 0]), "{phrase}");
+        assert_eq!(cmd.slots.color_temp_kelvin, None, "{phrase}");
+    }
+    for phrase in [
+        "Nexa, poné la luz amarilla y azul",
+        "Nexa, poné la luz amarilla del galpón remoto",
+        "Nexa, no pongas la luz amarilla",
+        "Nexa, poné la luz amarilla y cálida",
+        "Nexa, poné la luz amarilla en 2700 kelvin",
+        "Nexa, poné la luz amarilla de la cocina del living",
+    ] {
+        let parsed = grammar.parse(phrase, Some("escritorio"));
+        assert!(
+            !matches!(parsed, GrammarMatch::Command(_)),
+            "{phrase} {parsed:?}"
+        );
+    }
+    for phrase in [
+        "Nexa, poné la luz cálida",
+        "Nexa, poné la luz amarillenta",
+        "Nexa, poné la luz en 2700 kelvin",
+    ] {
+        let GrammarMatch::Command(cmd) = grammar.parse(phrase, Some("escritorio")) else {
+            panic!("missing temperature command")
+        };
+        assert_eq!(cmd.slots.rgb_color, None);
+        assert_eq!(cmd.slots.color_temp_kelvin, Some(2700));
+    }
+}
