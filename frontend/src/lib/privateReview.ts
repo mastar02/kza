@@ -4,6 +4,16 @@ const labels = {
   conversation: 'Charla', command: 'Pedido', follow_up: 'Seguimiento', recovered: 'Pedido recuperado',
 }
 
+const origins = {
+  direct: { kind: 'command', label: 'Captura directa' },
+  ambiguous: { kind: 'command', label: 'Captura ambigua' },
+  cut: { kind: 'command', label: 'Inicio recortado' },
+  secondary: { kind: 'command', label: 'Captura secundaria' },
+  ambient: { kind: 'conversation', label: 'Audio ambiental' },
+  recovered: { kind: 'recovered', label: 'Captura recuperada' },
+  follow_up: { kind: 'follow_up', label: 'Seguimiento' },
+} as const
+
 const intents = {
   unknown: 'Sin intención clara', blocked: 'Pedido bloqueado', clarify: 'Pedir aclaración',
   time: 'Consultar hora', temperature: 'Consultar temperatura', light_state: 'Consultar luz',
@@ -17,11 +27,13 @@ const targets = {
 }
 
 type Check = 'pending' | 'done' | 'unavailable'
+type Origin = keyof typeof origins
 export type Guess = {
   named: boolean; intent: keyof typeof intents; target: keyof typeof targets | null; percent: number | null
 }
 type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
 type Evaluation = {
+  origin?: Origin
   replay?: Replay
   status: Check; text: string | null; changed: boolean; possible_miss: boolean
   first: Guess | null; second: Guess | null; third: Guess | null
@@ -68,9 +80,17 @@ function replay(value: unknown, duration: number): Replay {
   return { primary_peak: r.primary_peak, probe_peak: r.probe_peak, primary_ms: r.primary_ms, probe_ms: r.probe_ms }
 }
 
-function evaluation(value: unknown, original: string | null, alternative: string | null, ambient: boolean, duration: number): Evaluation {
+function checkedOrigin(value: unknown, kind: PrivateRow['kind']): Origin {
+  if (typeof value !== 'string' || !Object.hasOwn(origins, value) || origins[value as Origin].kind !== kind) {
+    throw new Error('Invalid private origin')
+  }
+  return value as Origin
+}
+
+function evaluation(value: unknown, original: string | null, alternative: string | null, kind: PrivateRow['kind'], duration: number): Evaluation {
   const e = record(value)
   const keys = ['status', 'text', 'changed', 'possible_miss', 'first', 'second', 'third']
+  if (e && Object.hasOwn(e, 'origin')) keys.push('origin')
   if (e && Object.hasOwn(e, 'replay') && e.status !== 'pending') keys.push('replay')
   if (!e || !exact(e, keys) ||
       !content(e.text) || (e.status !== 'done' && e.status !== 'pending' && e.status !== 'unavailable') ||
@@ -80,17 +100,56 @@ function evaluation(value: unknown, original: string | null, alternative: string
   const first = guess(e.first, original)
   const second = guess(e.second, alternative)
   const third = guess(e.third, e.text)
-  if (e.possible_miss && (!ambient || !(first?.named || third?.named))) {
+  if (e.possible_miss && (kind !== 'conversation' || !(first?.named || third?.named))) {
     throw new Error('Invalid wake indicator')
   }
   const diagnostic = keys.includes('replay') ? { replay: replay(e.replay, duration) } : {}
-  return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss, first, second, third, ...diagnostic }
+  const source = keys.includes('origin') ? { origin: checkedOrigin(e.origin, kind) } : {}
+  return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss, first, second, third, ...diagnostic, ...source }
 }
 
 export function describeGuess(g: Guess): string {
   const action = g.percent === null ? intents[g.intent] : `Ajustar brillo al ${g.percent} %`
   const place = g.target === null ? '' : ' · ' + targets[g.target]
   return action + place + (g.named ? ' · «Nexa» al inicio' : ' · Sin «Nexa» al inicio')
+}
+
+export function describeOrigin(row: PrivateRow): string {
+  const origin = row.evaluation.origin
+  if (!origin) return 'Origen sin informar · Sin simulación'
+  return origins[origin].label + (origin === 'direct' ? '' : ' · Sin simulación')
+}
+
+// A fixed, fictional house. Only closed grammar slots are inputs. Never use
+// the source room, admission, replay scores or another reading to fill a gap.
+const lights = {
+  escritorio: 'el grupo de luces del escritorio', hall: 'la luz del hall',
+  living: 'la luz del living', cocina: 'la luz de la cocina',
+}
+
+export function simulatedOutcome(row: PrivateRow, reading: 'first' | 'second' | 'third'): string | null {
+  const e = row.evaluation
+  const g = e[reading]
+  if (row.kind !== 'command' || e.origin !== 'direct' || e.possible_miss || !g?.named) return null
+  switch (g.intent) {
+    case 'time': case 'temperature': case 'light_state': case 'climate_state':
+      return 'Consulta sin cambios en los dispositivos.'
+    case 'clarify': return 'Pediría una aclaración sin cambiar los dispositivos.'
+    case 'blocked': return 'Pedido bloqueado. Sin cambios.'
+  }
+  if (g.target === null || !Object.hasOwn(lights, g.target)) return null
+  const desk = g.target === 'escritorio'
+  const light = lights[g.target as keyof typeof lights]
+  const unchanged = desk ? ' Cosmos seguiría igual.' : ''
+  switch (g.intent) {
+    case 'light_on': return `Se encendería ${light}.${unchanged}`
+    case 'light_off': return `Se apagaría ${light}.${unchanged}`
+    case 'yellow': return `Se pondría ${light} en amarillo RGB #FFFF00.${unchanged}`
+    case 'brightness': return `Se ajustaría ${light} al ${g.percent} % de brillo.${unchanged}`
+    case 'room_on': return desk ? 'Se encendería el grupo de luces del escritorio y después se activaría Cosmos.' : null
+    case 'room_off': return desk ? 'Se detendría Cosmos y después se apagaría el grupo de luces del escritorio.' : null
+    default: return null
+  }
 }
 
 const count = (n: unknown): n is number =>
@@ -156,11 +215,12 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
     }
     cursor = row.index
     if (row.older) older = cursor
+    const kind = row.kind as PrivateRow['kind']
     return {
-      index: cursor, at: row.at_ms, duration: row.duration_ms, kind: row.kind as keyof typeof labels,
+      index: cursor, at: row.at_ms, duration: row.duration_ms, kind,
       session: row.session, voice: row.voice, text: row.text, alternative: row.alternative,
       check: row.check, changed: row.changed, admitted: row.admitted,
-      evaluation: evaluation(row.evaluation, row.text, row.alternative, row.kind === 'conversation', row.duration_ms),
+      evaluation: evaluation(row.evaluation, row.text, row.alternative, kind, row.duration_ms),
       continues: row.continues, interrupted: row.interrupted,
     }
   })

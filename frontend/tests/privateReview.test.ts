@@ -1,6 +1,8 @@
 import { mount, unmount } from 'svelte'
 import { describe, expect, it, vi } from 'vitest'
-import { channelTotals, comparisonTotals, describeGuess, privatePage, voiceLabel } from '../src/lib/privateReview'
+import {
+  channelTotals, comparisonTotals, describeGuess, describeOrigin, privatePage, simulatedOutcome, voiceLabel,
+} from '../src/lib/privateReview'
 import { Session } from '../src/lib/session'
 import CommandReview from '../src/nexo/CommandReview.svelte'
 import PrivateTranscripts from '../src/shared/PrivateTranscripts.svelte'
@@ -20,6 +22,99 @@ const compared = {
   evaluation: { status: 'done', text: 'Nexa, poné la luz del escritorio al 40 por ciento',
     changed: true, possible_miss: true, first, second, third },
 }
+const direct = {
+  ...compared, kind: 'command', session: null, voice: null, admitted: false, text: 'Nexa, prendé el escritorio',
+  evaluation: { ...compared.evaluation, origin: 'direct', possible_miss: false,
+    first: { named: true, intent: 'room_on', target: 'escritorio', percent: null } },
+}
+
+describe('hypothetical private house', () => {
+  const parse = (row: unknown) => privatePage([row], 'test-office', 'rev', 0).rows[0]!
+  const consequence = (patch: object) => simulatedOutcome(parse({
+    ...direct, evaluation: { ...direct.evaluation, first: { ...direct.evaluation.first, ...patch } },
+  }), 'first')
+
+  it('checks each origin against the kind and keeps older replies inert', () => {
+    const kinds = ['command', 'conversation', 'recovered', 'follow_up']
+    const valid = {
+      direct: 'command', ambiguous: 'command', cut: 'command', secondary: 'command',
+      ambient: 'conversation', recovered: 'recovered', follow_up: 'follow_up',
+    }
+    const old = { ...compared.evaluation, first: direct.evaluation.first, possible_miss: false }
+    for (const kind of kinds) {
+      const row = { ...direct, kind, admitted: null, session: kind === 'conversation' ? 2 : null, evaluation: old }
+      const legacy = parse(row)
+      expect(Object.hasOwn(legacy.evaluation, 'origin')).toBe(false)
+      expect(describeOrigin(legacy)).toContain('Sin simulación')
+      expect(simulatedOutcome(legacy, 'first')).toBeNull()
+      const withOrigin = (origin: unknown) => parse({ ...row, evaluation: { ...old, origin } })
+      for (const [origin, expected] of Object.entries(valid)) {
+        if (kind !== expected) {
+          expect(() => withOrigin(origin)).toThrow()
+          continue
+        }
+        const checked = withOrigin(origin)
+        expect(checked.evaluation.origin).toBe(origin)
+        if (origin !== 'direct') {
+          expect(describeOrigin(checked)).toContain('Sin simulación')
+          for (const slot of ['first', 'second', 'third'] as const) expect(simulatedOutcome(checked, slot)).toBeNull()
+        }
+      }
+      for (const bad of [null, undefined, true, 0, ['direct'], {}, 'Direct', 'other', ' direct', '__proto__', 'constructor']) {
+        expect(() => withOrigin(bad)).toThrow()
+      }
+    }
+    expect(() => parse({ ...direct, evaluation: { ...direct.evaluation, possible_miss: true } })).toThrow()
+    expect(() => parse({ ...direct, evaluation: { ...direct.evaluation, source: 'direct' } })).toThrow()
+  })
+
+  it('uses each named reading independently without using historical admission', () => {
+    for (const admitted of [null, false, true]) {
+      const row = parse({ ...direct, admitted })
+      expect(simulatedOutcome(row, 'first')).toBe('Se encendería el grupo de luces del escritorio y después se activaría Cosmos.')
+      expect(simulatedOutcome(row, 'second')).toBe('Se encendería la luz del hall.')
+      expect(simulatedOutcome(row, 'third')).toBe('Se ajustaría el grupo de luces del escritorio al 40 % de brillo. Cosmos seguiría igual.')
+    }
+    const missing = parse({ ...direct, alternative: null, check: 'pending', changed: false,
+      evaluation: { ...direct.evaluation, second: null } })
+    expect(simulatedOutcome(missing, 'second')).toBeNull()
+    expect(consequence({ intent: 'room_off' })).toBe('Se detendría Cosmos y después se apagaría el grupo de luces del escritorio.')
+    expect(consequence({ intent: 'light_off' })).toBe('Se apagaría el grupo de luces del escritorio. Cosmos seguiría igual.')
+  })
+
+  it('uses only the four fictional light targets and the one explicit room group', () => {
+    for (const target of ['cocina', 'escritorio', 'living', 'hall']) {
+      for (const intent of ['light_on', 'light_off', 'yellow']) {
+        const result = consequence({ intent, target })
+        expect(result).toContain(target)
+        expect(result?.includes('Cosmos seguiría igual')).toBe(target === 'escritorio')
+        if (intent === 'yellow') expect(result).toContain('amarillo RGB #FFFF00')
+      }
+      for (const percent of [0, 40, 100]) {
+        const result = consequence({ intent: 'brightness', percent, target })
+        expect(result).toContain(target)
+        expect(result).toContain(percent + ' % de brillo')
+      }
+      if (target !== 'escritorio') {
+        expect(consequence({ intent: 'room_on', target })).toBeNull()
+        expect(consequence({ intent: 'room_off', target })).toBeNull()
+      }
+    }
+    for (const intent of ['light_on', 'light_off', 'yellow', 'brightness', 'room_on', 'room_off']) {
+      const percent = intent === 'brightness' ? 40 : null
+      for (const target of [null, 'other']) expect(consequence({ intent, percent, target })).toBeNull()
+      expect(consequence({ intent, percent, named: false })).toBeNull()
+    }
+    for (const intent of ['time', 'temperature', 'light_state', 'climate_state']) {
+      expect(consequence({ intent, target: null })).toBe('Consulta sin cambios en los dispositivos.')
+    }
+    expect(consequence({ intent: 'clarify' })).toContain('sin cambiar los dispositivos')
+    expect(consequence({ intent: 'blocked' })).toContain('Sin cambios')
+    for (const intent of ['unknown', 'compound', 'scene', 'climate', 'light_setting']) {
+      expect(consequence({ intent })).toBeNull()
+    }
+  })
+})
 
 describe('private review diagnostics', () => {
   it('warns about incomplete indications and lets operators pause after malformed counters', async () => {
