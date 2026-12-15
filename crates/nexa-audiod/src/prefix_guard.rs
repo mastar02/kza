@@ -5,12 +5,20 @@
 const GAP: usize = 8; // 640 ms, same quiet boundary as connected speech.
 const MIN_VOICE: usize = 3;
 const MIN_AUDIBLE: usize = 2;
-const LOOK_BEHIND: usize = GAP + MIN_VOICE;
+const CONTIGUOUS: usize = GAP + MIN_VOICE;
+// Before an isolated wake, a sentence can still be a quotation. Use the
+// same 2.56 s interval as the no-speech endpoint. Across a pause insist
+// on four consecutive voice decisions, at least three of them audible.
+const CLAUSE_GAP: usize = 32;
+const CLAUSE_VOICE: usize = 4;
+const CLAUSE_AUDIBLE: u32 = 3;
+const CLAUSE: u64 = (1 << CLAUSE_VOICE) - 1;
+const LOOK_BEHIND: usize = CLAUSE_GAP + CLAUSE_VOICE;
 const MAX_PREFIX: usize = crate::runtime::WAKE_LOOKBACK_FRAMES;
 const _: () = assert!(MAX_PREFIX + LOOK_BEHIND < u64::BITS as usize);
 const MASK: u64 = (1 << (MAX_PREFIX + LOOK_BEHIND)) - 1;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct PrefixGuard {
     speech: u64,
     audible: u64,
@@ -38,14 +46,22 @@ impl PrefixGuard {
         }
         let voiced = |n: &usize| (self.speech >> n) & 1 != 0;
         let head = (0..kept).rev().take_while(|n| !voiced(n)).count();
-        let history = kept..kept + LOOK_BEHIND;
+        let history = kept..kept + CONTIGUOUS;
         let tail = history.clone().take_while(|n| !voiced(n)).count();
-        if head + tail >= GAP {
-            return false;
-        }
         let prior = history.skip(tail).take_while(voiced);
-        prior.clone().count() >= MIN_VOICE
+        if head + tail < GAP
+            && prior.clone().count() >= MIN_VOICE
             && prior.filter(|n| (self.audible >> n) & 1 != 0).count() >= MIN_AUDIBLE
+        {
+            return true;
+        }
+
+        // The first syllable can straddle the cut. A stray voiced frame
+        // there must not hide the earlier clause. Scan only omitted frames.
+        (kept..kept + CLAUSE_GAP.saturating_sub(head)).any(|offset| {
+            (self.speech >> offset) & CLAUSE == CLAUSE
+                && ((self.audible >> offset) & CLAUSE).count_ones() >= CLAUSE_AUDIBLE
+        })
     }
 }
 
@@ -87,9 +103,13 @@ mod tests {
         assert!(!guard.clipped_speech(20));
         assert!(trace("##+......########+.....#").clipped_speech(15));
         assert!(trace("####......########").clipped_speech(8));
-        assert!(!trace("####........########").clipped_speech(8));
+        // A sustained clause now vetoes even at the former 640 ms
+        // boundary. A brief onset still requires a connected phrase.
+        assert!(trace("####........########").clipped_speech(8));
+        assert!(!trace("###........########").clipped_speech(8));
         // The quiet boundary can straddle the cut.
-        assert!(!trace("####........########").clipped_speech(12));
+        assert!(trace("####........########").clipped_speech(12));
+        assert!(!trace("###........########").clipped_speech(12));
     }
 
     #[test]

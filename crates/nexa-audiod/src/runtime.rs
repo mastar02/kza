@@ -1269,6 +1269,9 @@ struct Recording {
     // Keep transcription context out of arbitration and earcon eligibility.
     onset_samples: usize,
     leading_speech_cut: bool,
+    // An earlier, still pending secondary may own the omitted clause.
+    // It can only retire the veto by publishing that exact endpoint.
+    cut_owned_by: Option<u64>,
     ambiguous_source: bool,
     score: f32,
     quiet_proof: Option<crate::arbiter::QuietProof>,
@@ -1293,6 +1296,7 @@ impl Recording {
             samples: Vec::new(),
             onset_samples: 0,
             leading_speech_cut: false,
+            cut_owned_by: None,
             ambiguous_source: false,
             score,
             quiet_proof: None,
@@ -1357,6 +1361,33 @@ impl Recording {
 
     fn decision_rms(&self) -> f32 {
         frame_rms(&self.samples[self.onset_samples..])
+    }
+
+    fn secondary_prefix(
+        &mut self,
+        mut guard: PrefixGuard,
+        kept: usize,
+        frame: u64,
+        submitted: Option<u64>,
+    ) {
+        self.leading_speech_cut = guard.clipped_speech(kept);
+        self.cut_owned_by = submitted.filter(|&through| {
+            if !self.leading_speech_cut || through == 0 || through >= frame {
+                return false;
+            }
+            let newer = usize::try_from(frame - through - 1).unwrap_or(usize::MAX);
+            guard.retain_latest(newer);
+            newer >= kept && !guard.clipped_speech(kept)
+        });
+    }
+
+    fn confirm_secondary_prefix(&mut self, delivered: &SecondaryDelivery) {
+        if self
+            .cut_owned_by
+            .is_some_and(|end| delivered.0.load(Ordering::Acquire) == end)
+        {
+            self.leading_speech_cut = false;
+        }
     }
 
     fn into_utterance(
@@ -2408,7 +2439,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         {
             let mut rec = Recording::new(UtteranceKind::MultiRateWake, score);
             let kept = preroll.len() - start;
-            rec.leading_speech_cut = prefix_guard.clipped_speech(kept);
+            rec.secondary_prefix(
+                prefix_guard,
+                kept,
+                ambient_clock.frame,
+                secondary.submitted_through,
+            );
             rec.quiet_proof = Some(proof);
             rec.onset_samples = kept.saturating_sub(WAKE_PREROLL_FRAMES) * FRAME_SAMPLES;
             for (prior, _, stamp) in preroll.range(start..) {
@@ -2703,6 +2739,9 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 continue;
             }
             recording.uncontested_wake = true;
+            // The verification worker publishes in order. If the earlier
+            // turn failed, it cannot excuse an omitted introduction.
+            recording.confirm_secondary_prefix(delivered);
         }
         let secondary_end = recording
             .sample_span
@@ -3630,6 +3669,32 @@ mod onset_tests {
             *stamp = None;
         }
         assert_eq!(secondary.fresh_prefix_start(&history, 0.002), None);
+    }
+
+    #[test]
+    fn only_an_exact_published_secondary_retires_its_own_introduction() {
+        let mut guard = PrefixGuard::default();
+        for pos in 1..=48 {
+            guard.push(matches!(pos, 1..=12 | 25..=48), 0.04);
+        }
+        let delivered = SecondaryDelivery::default();
+        for (submitted, published, veto) in [
+            (None, 20, true),
+            (Some(20), 0, true),
+            (Some(20), 19, true),
+            (Some(20), 20, false),
+            (Some(20), 21, true),
+            (Some(6), 6, true),   // More than one clause was omitted.
+            (Some(25), 25, true), // Overlaps the new prefix.
+            (Some(49), 49, true),
+        ] {
+            let mut clip = Recording::new(UtteranceKind::MultiRateWake, 0.8);
+            clip.secondary_prefix(guard, 24, 49, submitted);
+            assert!(clip.leading_speech_cut);
+            delivered.0.store(published, Ordering::Release);
+            clip.confirm_secondary_prefix(&delivered);
+            assert_eq!(clip.leading_speech_cut, veto, "{submitted:?}, {published}");
+        }
     }
 
     #[test]
