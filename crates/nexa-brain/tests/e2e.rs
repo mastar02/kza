@@ -749,6 +749,31 @@ async fn local_llm_home_router_executes_allowlisted_action_and_denies_security_d
     )
     .await?;
 
+    // An actionable inferred request must pass the same acoustic check
+    // before asking the model. No call or effect for a late correction.
+    h.tail
+        .answer("continued-light", v1::CommandTailState::Continued)
+        .await;
+    let mut acoustic_events = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+            )),
+        })
+        .await?
+        .into_inner();
+    h.utterance("continued-light", "Tengo poca luz acá", Kind::Command)
+        .await?;
+    let blocked: Value = serde_json::from_str(
+        &event(&mut acoustic_events, Event::Turn, "continued-light")
+            .await?
+            .payload_json,
+    )?;
+    assert_eq!(blocked["reason"], "speech_continued");
+    assert_eq!(blocked["admitted"], false);
+    assert!(h.spoken.try_recv().is_err());
     h.utterance("natural-light", "Tengo poca luz acá", Kind::Command)
         .await?;
     assert_eq!(receive(&mut h.spoken).await?, "Mandé la orden.");
@@ -762,6 +787,15 @@ async fn local_llm_home_router_executes_allowlisted_action_and_denies_security_d
     );
     let _ = h.playback().await?;
 
+    let checked = h
+        .tail
+        .requests
+        .lock()
+        .await
+        .iter()
+        .map(|r| r.utterance_id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(checked, ["continued-light", "natural-light"]);
     // A previous POST and a confident LLM answer do not establish device state.
     // This harness has no running HA sync.
     h.utterance("state-query", "¿Está encendida la luz?", Kind::Command)

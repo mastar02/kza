@@ -361,6 +361,24 @@ fn same_household_action(
     words(&a.complement) == words(&b.complement)
 }
 
+/// Refusals can be answered without waiting. A model proposal can only
+/// result in an effect after positive evidence for this stream and turn.
+#[derive(Clone, Copy)]
+pub(super) struct ModelActionWindow {
+    deadline_ms: u64,
+    quiet_generation: Option<u64>,
+}
+
+impl ModelActionWindow {
+    pub(super) fn expired(self, now: u64) -> bool {
+        now >= self.deadline_ms
+    }
+
+    pub(super) fn allows(self, now: u64, generation: u64) -> bool {
+        !self.expired(now) && self.quiet_generation == Some(generation)
+    }
+}
+
 pub(super) struct PreparedVoice {
     routed: RoutedTurn,
     transcript: String,
@@ -371,7 +389,7 @@ pub(super) struct PreparedVoice {
     light: Option<Arc<LightTurn>>,
     review_after_confirmation: bool,
     origin: VoiceOrigin,
-    model_action_deadline_ms: Option<u64>,
+    model_window: Option<ModelActionWindow>,
 }
 
 impl Brain {
@@ -901,7 +919,7 @@ impl Brain {
         let compound_clarification = admitted_route && self.check_compound(&mut routed, room);
         // This deadline only restricts a future model proposal. Display-only
         // paths, explicit state questions and refusals need no quiet period.
-        let model_action_deadline_ms = (admitted_route
+        let mut model_window = (admitted_route
             && matches!(routed.route, Route::SlowLlm)
             && !multi_rate
             && !private_unnamed
@@ -920,22 +938,30 @@ impl Brain {
                 .captured_at_unix_ms
                 .checked_add(RECOVERY_MAX_AGE_MS)
         })
-        .flatten();
+        .flatten()
+        .map(|deadline_ms| ModelActionWindow {
+            deadline_ms,
+            quiet_generation: None,
+        });
         // The model may still have to refuse an unsupported request. Keep
         // that response distinct from a timeout or a low-confidence denial.
-        let potential_model_effect = model_action_deadline_ms.is_some()
+        let potential_model_effect = model_window.is_some()
             && self.may_propose_effect(&routed.decision.normalized_text, room);
         // Require a fresh acoustic result once per actionable utterance,
         // before annotation, any follow-up grant, playback or effect.
         if admitted_route
             && notice.is_none()
             && (requests_effect(&routed.route) || potential_model_effect)
-            && let Some(reason) = self
+        {
+            if let Some(reason) = self
                 .tail_veto(utterance, generation, &previous, light_followup)
                 .await
-        {
-            silent_drop_reason = Some(reason);
-            admitted_route = false;
+            {
+                silent_drop_reason = Some(reason);
+                admitted_route = false;
+            } else if let Some(window) = &mut model_window {
+                window.quiet_generation = Some(generation);
+            }
         }
         let now_ms = self.now();
         self.review
@@ -1096,7 +1122,7 @@ impl Brain {
             light,
             review_after_confirmation,
             origin,
-            model_action_deadline_ms,
+            model_window,
         }))
     }
 
@@ -1187,7 +1213,7 @@ impl Brain {
                         conversation,
                         &routed.decision.normalized_text,
                         speaker_personality.as_deref(),
-                        prepared.model_action_deadline_ms,
+                        prepared.model_window,
                     )
                     .await;
             }
@@ -1395,6 +1421,19 @@ mod tests {
     use super::*;
     use nexa_nlu::grammar::{Domain, HomeCommand, Operation, Slots};
     use nexa_nlu::router_engine::RouterEngine;
+
+    #[test]
+    fn model_deadline_alone_never_authorizes_an_effect() {
+        let mut window = ModelActionWindow {
+            deadline_ms: 100,
+            quiet_generation: None,
+        };
+        assert!(!window.allows(90, 0));
+        window.quiet_generation = Some(7);
+        assert!(window.allows(99, 7));
+        assert!(!window.allows(99, 8));
+        assert!(!window.allows(100, 7));
+    }
 
     #[test]
     fn absent_secondary_scores_are_unknown_and_do_not_replace_the_primary_gate() {

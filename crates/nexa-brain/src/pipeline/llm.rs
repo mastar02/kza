@@ -15,7 +15,7 @@ use tonic::Status;
 
 use crate::Brain;
 
-use super::Turn;
+use super::{Turn, dispatch::ModelActionWindow};
 
 const VOICE_MAX_TOKENS: u32 = 120;
 const HOME_ROUTER_MAX_TOKENS: u32 = 140;
@@ -340,7 +340,7 @@ impl Brain {
         conversation: &str,
         text: &str,
         context: &[String],
-        model_action_deadline_ms: Option<u64>,
+        model_window: Option<ModelActionWindow>,
     ) -> Result<Option<String>, Status> {
         if self.home.deps.is_none() || self.config.ha_controls.entities.is_empty() {
             return Ok(None);
@@ -441,7 +441,7 @@ impl Brain {
             let readonly = is_readonly_state_query(text);
             if readonly
                 || limit == InferredActionLimit::Block
-                || model_action_deadline_ms.is_none_or(|end| self.now() >= end)
+                || model_window.is_none_or(|window| window.expired(self.now()))
             {
                 // A generated claim of state or success is not a receipt.
                 let reply = if readonly {
@@ -488,7 +488,9 @@ impl Brain {
             // The catalog bounds capabilities, not intent. Require the same
             // entity and typed values independently of the model and memory.
             if let Some(intent) = intent.filter(|intent| {
-                self.may_propose_effect(text, &turn.zone)
+                model_window.is_some_and(|window| {
+                    window.allows(self.now(), self.active.followups.generation())
+                }) && self.may_propose_effect(text, &turn.zone)
                     && match limit {
                         InferredActionLimit::Block => false,
                         InferredActionLimit::LocalLightOn => {
@@ -616,7 +618,7 @@ impl Brain {
         conversation: &str,
         text: &str,
         speaker_personality: Option<&str>,
-        model_action_deadline_ms: Option<u64>,
+        model_window: Option<ModelActionWindow>,
     ) -> Result<(), Status> {
         let context = match tokio::time::timeout(
             Duration::from_millis(1500),
@@ -637,7 +639,7 @@ impl Brain {
             }
         };
         if let Some(reply) = self
-            .try_local_home_router(turn, conversation, text, &context, model_action_deadline_ms)
+            .try_local_home_router(turn, conversation, text, &context, model_window)
             .await?
         {
             self.ambient

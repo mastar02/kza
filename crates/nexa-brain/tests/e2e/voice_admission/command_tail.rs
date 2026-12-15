@@ -160,3 +160,42 @@ async fn a_compound_waits_once_and_cannot_act_while_pending() -> Result {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn late_silence_cannot_refresh_the_original_command() -> Result {
+    let (h, ha, mut events) = setup().await?;
+    let reply = h.tail.hold("stale").await;
+    h.utterance("stale", "Nexa, apagá la luz", Kind::Command)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while h.tail.requests.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await?;
+    h.clock.advance(11);
+    reply
+        .send(Ok(v1::CommandTailResult {
+            state: Tail::Quiet.into(),
+        }))
+        .map_err(|_| "lost pending request")?;
+    vetoed(&mut events, "stale", "speech_tail_expired").await?;
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_transport_has_a_deadline_and_no_late_effect() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let pending = h.tail.hold("stalled").await;
+    h.utterance("stalled", "Nexa, apagá la luz", Kind::Command)
+        .await?;
+    vetoed(&mut events, "stalled", "speech_tail_unavailable").await?;
+    assert_eq!(h.tail.requests.lock().await.len(), 1);
+    drop(pending);
+    assert!(h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
+}
