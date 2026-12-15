@@ -465,7 +465,7 @@ async fn replay(t: &Trial, profile: &Profile, sample: &Sample, pcm: &[f32]) -> V
         ));
         published.push(json!({
             "room":u.room_id, "recovered":u.kind()==UtteranceKind::RecoveredCommand,
-            "solo":u.uncontested_wake
+            "solo":u.uncontested_wake, "ambiguous":u.ambiguous_source
         }));
     }
     for d in &drivers {

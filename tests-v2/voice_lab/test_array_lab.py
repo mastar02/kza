@@ -95,7 +95,13 @@ def native(plan, changes=None):
                 "selected": count,
             }
             events.extend(
-                {"room": room, "recovered": False, "solo": False} for _ in range(count)
+                {
+                    "room": room,
+                    "recovered": False,
+                    "solo": False,
+                    "ambiguous": trial["profile"] == "tie",
+                }
+                for _ in range(count)
             )
         yield {
             "index": i,
@@ -117,6 +123,8 @@ def test_losses_wrong_destinations_and_duplicates_reduce_accuracy_even_in_the_sa
     assert by_kind["fallback"]["selection"]["hits"] == 24
     assert by_kind["tie"]["selection"]["pct"] is None
     assert by_kind["tie"]["order_changed"] == 12
+    assert by_kind["tie"]["ambiguous_publications"] == 24
+    assert by_kind["tie"]["tie_without_room_veto"] == 0
     assert by_kind["quiet"]["selection"]["n"] == 0
     assert by_kind["quiet"]["quiet_with_publication"] == 1
     assert sum(s["selection"]["hits"] for s in report["by_source"].values()) == 116

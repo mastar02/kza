@@ -155,9 +155,13 @@ def validate(observation, trial, sample):
     require(isinstance(events, list), "invalid_events")
     for event in events:
         require(
-            set(event) == {"room", "recovered", "solo"}
+            set(event) == {"room", "recovered", "solo", "ambiguous"}
             and event["room"] in ROOMS
-            and type(event["recovered"]) is type(event["solo"]) is bool,
+            and type(event["recovered"])
+            is type(event["solo"])
+            is type(event["ambiguous"])
+            is bool
+            and not (event["solo"] and (event["ambiguous"] or event["recovered"])),
             "invalid_event",
         )
     p = PROFILES[trial["profile"]]
@@ -237,6 +241,17 @@ def summarize(rows):
             bool(r["winners"]) and r["kind"] == "quiet" for r in rows
         ),
         "tie_with_one_publication": categories["single"],
+        "ambiguous_publications": sum(
+            e["ambiguous"] for r in rows for e in r["observed"]["publications"]
+        ),
+        "tie_without_room_veto": sum(
+            r["kind"] == "tie"
+            and any(
+                not (e["ambiguous"] or e["recovered"])
+                for e in r["observed"]["publications"]
+            )
+            for r in rows
+        ),
         "order_pairs": len(pairs),
         "order_changed": sum(a != b for a, b in pairs),
         "published_by_room": dict(Counter(room for w in outcomes for room in w)),
@@ -320,7 +335,7 @@ def run(bank, output, full, group=False):
         "changed_inputs",
     )
     report = {
-        "schema": "nexa-synthetic-array-v1",
+        "schema": "nexa-synthetic-array-v2",
         "production_authorized_by_report": False,
         "bank": identity,
         "git": version,
