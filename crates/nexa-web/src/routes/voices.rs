@@ -1,4 +1,5 @@
 mod analysis;
+mod private;
 
 use super::*;
 
@@ -168,6 +169,30 @@ pub(super) async fn execute(
             } else {
                 return Err(INVALID);
             };
+            if raw_query.get("view").and_then(Value::as_str) == Some("private_review") {
+                let original = lease.actor();
+                let (room, revision, before) =
+                    private::authorize_query(&original, !fields.query.is_empty(), &raw_query)?;
+                let response = brain
+                    .query_voice_captures(VoiceCaptureQueryRequest {
+                        query_json: raw_query.to_string(),
+                        actor: actor(),
+                    })
+                    .await?;
+                let active = brain.get_command_review(actor_request()).await?;
+                let current = state.auth.validate(proof, private::READ).await?;
+                private::confirm(&original, &current.actor(), revision, &active)?;
+                let page = private::page(
+                    projection(response.payload_json)?,
+                    room,
+                    before,
+                    crate::auth::now() as u64,
+                )?;
+                let result = state
+                    .live
+                    .projection(connection, ws::Channel::VoiceCaptures, page)?;
+                return Ok((status, Json(result)).into_response());
+            }
             let analysis_page = if raw_query.get("view").is_some() {
                 lease.require(&[AdminManage])?;
                 if !fields.query.is_empty() {

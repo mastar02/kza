@@ -182,11 +182,35 @@ pub(super) async fn execute(
         ),
         SetCommandReview => {
             let enabled = boolean(&fields.body, "enabled")?;
+            let conversation_consent_confirmed =
+                fields.body.get("conversation_consent_confirmed").is_some();
             let (expected_revision, consent_confirmed) = if enabled {
-                exact_fields(
-                    &fields.body,
-                    &["enabled", "expected_revision", "consent_confirmed"],
-                )?;
+                if conversation_consent_confirmed {
+                    lease.require(&[
+                        AdminManage,
+                        ConversationsRead,
+                        VoicesRead,
+                        VoicesReview,
+                        AmbientControl,
+                    ])?;
+                    if !boolean(&fields.body, "conversation_consent_confirmed")? {
+                        return Err(INVALID);
+                    }
+                    exact_fields(
+                        &fields.body,
+                        &[
+                            "enabled",
+                            "expected_revision",
+                            "consent_confirmed",
+                            "conversation_consent_confirmed",
+                        ],
+                    )?;
+                } else {
+                    exact_fields(
+                        &fields.body,
+                        &["enabled", "expected_revision", "consent_confirmed"],
+                    )?;
+                }
                 let revision = string(&fields.body, "expected_revision")?;
                 if revision.is_empty()
                     || revision.len() > 64
@@ -206,6 +230,7 @@ pub(super) async fn execute(
                         enabled: Some(enabled),
                         expected_revision,
                         consent_confirmed,
+                        conversation_consent_confirmed,
                     })
                     .await?,
             )
@@ -222,13 +247,27 @@ pub(super) async fn execute(
 }
 
 fn review(v: CommandReviewStatus) -> Value {
-    json!({
+    let mut result = json!({
         "enabled":v.enabled,"revision":v.revision,"retained":v.retained,"capacity":v.capacity,
         "max_hours":v.max_hours,"compared":v.compared,"matches_160":v.matches_160,
         "matches_320":v.matches_320,"errors":v.errors,"preferred_padding_ms":v.preferred_padding_ms,
         "rooms":v.rooms,"persistence_failed":v.persistence_failed,
         "skipped_unverified":v.skipped_unverified,"skipped_boundary":v.skipped_boundary
-    })
+    });
+    if !v.private_mode {
+        return result;
+    }
+    let private = json!({
+        "private_mode":v.private_mode,"saved_requests":v.saved_requests,"saved_segments":v.saved_segments,
+        "rechecked":v.rechecked,"archive_skipped":v.archive_skipped,"archive_evicted":v.archive_evicted,
+        "recheck_failed":v.recheck_failed,"archive_seconds":v.archive_seconds,"archive_limit_mib":v.archive_limit_mib,
+        "voice_uncertain":v.voice_uncertain,"archive_sessions":v.archive_sessions,"recheck_changed":v.recheck_changed,
+        "archive_unverified":v.archive_unverified,"archive_boundary":v.archive_boundary,"archive_unreadable":v.archive_unreadable
+    });
+    if let (Some(target), Value::Object(extra)) = (result.as_object_mut(), private) {
+        target.extend(extra);
+    }
+    result
 }
 
 fn normalize_conversations(doc: &mut Value) {

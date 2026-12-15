@@ -369,7 +369,12 @@ impl Brain for Fixtures {
                     friendly_name: "Fixture light".into(),
                     state,
                     available: true,
-                    capabilities: vec!["turn_on".into(), "turn_off".into(), "brightness".into()],
+                    capabilities: vec![
+                        "turn_on".into(),
+                        "turn_off".into(),
+                        "brightness".into(),
+                        "rgb_color".into(),
+                    ],
                     observed_at_unix_ms: observed,
                     ..Default::default()
                 },
@@ -416,6 +421,13 @@ impl Brain for Fixtures {
         let permitted = match entity_operation {
             ("light.fixture", "turn_on" | "turn_off") | ("scene.fixture", "activate_scene") => {
                 params.is_empty()
+            }
+            ("light.fixture", "rgb_color") => {
+                params.len() == 1
+                    && params
+                        .get("rgb_color")
+                        .and_then(|v| serde_json::from_str::<[u8; 3]>(v).ok())
+                        .is_some_and(|rgb| rgb != [0; 3])
             }
             ("light.fixture", "brightness") => {
                 params.len() == 1
@@ -661,7 +673,19 @@ impl Brain for Fixtures {
         if enabled && (!request.consent_confirmed || request.expected_revision != v.revision) {
             return Err(Status::aborted("consent changed"));
         }
+        if enabled && v.private_mode && !request.conversation_consent_confirmed {
+            return Err(Status::failed_precondition(
+                "private mode needs current consent",
+            ));
+        }
+        v.private_mode |= request.conversation_consent_confirmed;
         v.enabled = enabled;
+        v.archive_limit_mib = 768;
+        v.saved_requests = u32::from(enabled && v.private_mode);
+        v.saved_segments = v.saved_requests * 2;
+        v.archive_sessions = v.saved_requests;
+        v.rechecked = v.saved_requests;
+        v.recheck_changed = v.saved_requests;
         v.preferred_padding_ms = if enabled { 320 } else { 0 };
         v.revision = uuid::Uuid::new_v4().to_string();
         Ok(v.clone())
@@ -716,6 +740,32 @@ impl Brain for Fixtures {
     ) -> Result<VoiceCaptureQueryResponse, Status> {
         let query: Value = serde_json::from_str(&request.query_json)
             .map_err(|_| Status::invalid_argument("fixture query"))?;
+        if query["view"] == "private_review" {
+            let active = locked(&self.review)?;
+            if !active.enabled || !active.private_mode || query["revision"] != active.revision {
+                return Err(Status::failed_precondition("fixture paused"));
+            }
+            let now = now_unix_ms();
+            let mut rows = vec![];
+            if query["room_id"] == "test-room" && query["before"] == 0 {
+                for (index, voice, text) in [
+                    (3, None, "Nexa, poné la luz amarilla"),
+                    (2, Some(2), "Segunda frase de prueba"),
+                    (1, Some(1), "Primera frase de prueba"),
+                ] {
+                    let command = voice.is_none();
+                    rows.push(json!({"room_id":"test-room","index":index,"kind":if command {"command"}else{"conversation"},
+                        "at_ms":now-(4-index)*1500,"duration_ms":1300,"session":voice.map(|_|1),"voice":voice,
+                        "continues":false,"interrupted":false,"admitted":command.then_some(false),
+                        "text":text,"alternative":command.then_some("Nexa, poné las luces amarillas"),
+                        "check":if command {"done"}else{"pending"},"changed":command,
+                        "expires_at":now/1000+300,"older":false}));
+                }
+            }
+            return Ok(VoiceCaptureQueryResponse {
+                payload_json: json!({"rows":rows}).to_string(),
+            });
+        }
         if query["view"] == "analysis" {
             let captures: Vec<_> = [(1, Some(1)), (1, Some(1)), (1, None), (2, Some(1))]
                 .into_iter()

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte'
   import ConversationAnalysis from './ConversationAnalysis.svelte'
+  import PrivateTranscripts from './PrivateTranscripts.svelte'
+  import { privatePage, type PrivatePage } from '../lib/privateReview'
   import { analysisFrom, type VoiceAnalysis } from '../lib/voiceAnalysis'
   import { Resource, rows, text } from '../lib/resource.svelte'
   import { SampleMedia, fingerprint, mediaRetired, sampleFrom } from '../lib/media'
@@ -13,6 +15,11 @@
   let { session }: { session: Session } = $props()
   const permissions = ['voices:read', 'voices:review']
   const analysisPermissions = [...permissions, 'admin:manage']
+  const privatePermissions = [...analysisPermissions, 'conversations:read']
+  const canReadPrivate = $derived(session.can(...privatePermissions, 'home:read'))
+  let transcripts = $state.raw<PrivatePage | null>(null)
+  let privateRequest = $state(false)
+  let generation = 0
   const canAnalyze = $derived(session.can(...analysisPermissions, 'home:read'))
   const rooms = new Resource(untrack(() => session), async signal =>
     rows(await session.request('/api/home/catalog', { permissions: ['home:read'], signal }), 'rooms').flatMap(item =>
@@ -81,8 +88,10 @@
         } else if (channel === 'voices:profiles') {
           profileRows = data as Profile[] ?? []
         } else if (channel === 'voices:captures') {
-          analysis = analyzing ? data as VoiceAnalysis | null : null
-          captureRows = analyzing ? [] : data as Capture[] ?? []
+          const isPrivate = record(data)?.private === true
+          transcripts = analyzing && isPrivate ? data as PrivatePage : null
+          analysis = analyzing && !isPrivate ? data as VoiceAnalysis | null : null
+          captureRows = !analyzing && Array.isArray(data) ? data as Capture[] : []
           selected = []
           profileName = ''
           if (!data) client?.discard('voices:review')
@@ -92,6 +101,9 @@
         clearSample()
         rooms.clear()
         room = ''
+        generation++
+        transcripts = null
+        privateRequest = false
         analysis = null
         requested = false
         selected = []
@@ -108,9 +120,34 @@
         rooms.clear()
       } else client?.discard('voices:review')
     }
+    const notice = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('nexa-review-pause') : null
+    const clearPrivate = () => { if (privateRequest || transcripts) chooseRoom('') }
+    if (notice) notice.onmessage = clearPrivate
+    let checking = false
+    const verify = async () => {
+      const open = transcripts
+      if (!open || checking) return
+      checking = true
+      try {
+        const active = await privateRevision()
+        if (open === transcripts && active !== open.revision) clearPrivate()
+      } catch {
+        if (open === transcripts) {
+          clearPrivate()
+          error = 'Se ocultaron las transcripciones porque no se pudo verificar el acceso. Volvé a elegir una sala.'
+        }
+      }
+      finally { checking = false }
+    }
+    const reviewTimer = window.setInterval(verify, 3000)
+    window.addEventListener('pagehide', clearPrivate)
     document.addEventListener('visibilitychange', expire)
     window.addEventListener('focus', expire)
     return () => {
+      generation++
+      notice?.close()
+      window.clearInterval(reviewTimer)
+      window.removeEventListener('pagehide', clearPrivate)
       rooms.destroy()
       client?.stop()
       client = undefined
@@ -120,6 +157,9 @@
   })
 
   function chooseRoom(id: string) {
+    generation++
+    privateRequest = false
+    transcripts = null
     client?.discard('voices:captures')
     room = id
     requested = false
@@ -133,6 +173,46 @@
     analyzing = !analyzing
     if (analyzing) void rooms.load()
     else { rooms.clear(); void refresh() }
+  }
+
+  async function privateRevision() {
+    const info = record(await session.request('/api/admin/command-review', {
+      permissions: privatePermissions, verifyIdentity: true, signal: AbortSignal.timeout(2500),
+    }))
+    return info?.enabled === true && info.private_mode === true && info.persistence_failed === false &&
+      typeof info.revision === 'string' && info.revision.length > 0 ? info.revision : null
+  }
+
+  async function loadPrivate(before = 0) {
+    const target = room
+    if (!client?.ready || document.hidden || busy || changing || !analyzing || !canReadPrivate ||
+        !rooms.data?.some(item => item.id === target)) return
+    const prior = transcripts?.revision
+    chooseRoom(target)
+    const epoch = generation
+    privateRequest = true
+    busy = true
+    try {
+      const revision = await privateRevision()
+      if (epoch !== generation || !client?.ready || document.hidden || !canReadPrivate) return
+      if (!revision || (before > 0 && prior !== revision)) {
+        error = 'No hay una revisión privada activa para esta consulta. Revisá Acceso y sistema.'
+        return
+      }
+      await client.read('voices:captures', '/api/voices/captures/query', {
+        permissions: privatePermissions, method: 'POST', verifyIdentity: true,
+        body: { view: 'private_review', room_id: target, revision, before },
+      }, items => {
+        if (epoch !== generation || !canReadPrivate || document.hidden) throw new Error('Review closed')
+        return privatePage(items, target, revision, before)
+      })
+      requested = epoch === generation && client?.ready === true
+    } catch (failure) {
+      if (epoch === generation && client?.ready) error = messageFor(failure)
+    } finally {
+      if (epoch === generation) privateRequest = false
+      busy = false
+    }
   }
 
   async function analyze() {
@@ -233,7 +313,7 @@
     <article class="card">
       <h3>Conversaciones por sala</h3>
       <p>Consultá solo registros con consentimiento. Los patrones son anónimos y no identifican personas.
-        El texto se carga cuando elegís Leer.</p>
+        El texto se carga al pedirlo. Consultar grupos muestra la captura habitual y Leer transcripciones privadas abre los tramos cifrados de la revisión actual.</p>
       <div class="inline-form">
         <label>Sala para analizar
           <select value={room} disabled={rooms.busy || status !== 'ready'} onchange={event => chooseRoom(event.currentTarget.value)}>
@@ -242,6 +322,9 @@
           </select>
         </label>
         <button class="primary" disabled={!room || busy || status !== 'ready'} onclick={analyze}>Consultar grupos</button>
+        {#if canReadPrivate}
+          <button disabled={!room || busy || status !== 'ready'} onclick={() => loadPrivate()}>Leer transcripciones privadas</button>
+        {/if}
         {#if room}<button onclick={() => chooseRoom('')}>Limpiar vista</button>{/if}
       </div>
       {#if rooms.error}
@@ -252,7 +335,9 @@
       {:else if rooms.data?.length === 0}
         <p class="muted">Sin salas disponibles.</p>
       {/if}
-      {#if analysis}
+      {#if transcripts && canReadPrivate && transcripts.room === room}
+        <PrivateTranscripts page={transcripts} {busy} load={loadPrivate} close={() => chooseRoom(room)} />
+      {:else if analysis}
         <ConversationAnalysis page={analysis} {sample} {busy} read={id => review(id, 'text')}
           close={() => client?.discard('voices:review')} />
       {:else if requested && !error && !busy}

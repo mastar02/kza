@@ -8,6 +8,7 @@
   const owner = untrack(() => session)
   const path = '/api/admin/command-review'
   const permissions = ['admin:manage']
+  const broadPermissions = [...permissions, 'voices:read', 'voices:review', 'conversations:read', 'ambient:control']
   const write = new Mutation(owner)
   const status = new Resource(owner, async signal =>
     record(await owner.request(path, { permissions, signal })) ?? null)
@@ -15,7 +16,10 @@
   const known = $derived(!status.error && typeof info?.enabled === 'boolean')
   const active = $derived(known && info?.enabled === true)
   const unsaved = $derived(info?.persistence_failed === true)
-  const canEnable = $derived(known && !active && !unsaved && typeof info?.revision === 'string' && info.revision.length > 0)
+  const privateMode = $derived(info?.private_mode === true)
+  const hasRevision = $derived(known && !unsaved && typeof info?.revision === 'string' && info.revision.length > 0)
+  const canEnable = $derived(hasRevision && !active && !privateMode)
+  const canExpand = $derived(hasRevision && (!active || !privateMode) && owner.can(...broadPermissions))
   const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : '–'
 
   onMount(() => {
@@ -33,20 +37,33 @@
     }
   })
 
-  function change(enabled: boolean) {
+  function change(enabled: boolean, includeChats = false) {
     if (write.busy || !owner.can('admin:manage')) return
-    if (enabled && (!canEnable || !window.confirm(
+    if (enabled && includeChats && (!canExpand || !window.confirm(
+      '¿Todas las personas de las salas aceptan guardar hasta 24 horas en KZA los pedidos, incluso los descartados, y los tramos hablados de conversaciones? El audio y los textos se cifran en memoria. Las etiquetas Voz 1 y Voz 2 se reinician en cada charla. Esta opción reemplaza la captura ambiental habitual por revisión privada, sin perfiles ni resúmenes permanentes de esas charlas. Se vacía la revisión anterior. Pausá antes de recibir visitas.'
+    ))) return
+    if (enabled && !includeChats && (!canEnable || !window.confirm(
       '¿Todas las personas que usan estas salas aceptan guardar pedidos de casa cifrados en KZA hasta 24 horas? Incluye órdenes de luz con sala explícita que se reconocen como «Next up» y que Home Assistant confirma. Nexa comparará los pedidos y podrá volver a interpretar una consulta de estado dudosa. Ambas tareas se hacen en KZA, sin repetir acciones.'
     ))) return
     const body = enabled
-      ? { enabled, expected_revision: info?.revision, consent_confirmed: true }
+      ? { enabled, expected_revision: info?.revision, consent_confirmed: true,
+          ...(includeChats ? { conversation_consent_confirmed: true } : {}) }
       : { enabled }
     status.clear()
-    void write.run(path, { method: 'POST', permissions, body }, () => status.load(), response => {
+    void write.run(path, { method: 'POST', permissions: includeChats ? broadPermissions : permissions, body }, () => status.load(), response => {
       const next = record(response)
       if (next?.persistence_failed === true) return 'No se pudo guardar la preferencia. Revisá el estado antes de reiniciar.'
       if (next?.enabled !== enabled) return 'Cambio sin confirmar. Volvé a consultar el estado.'
-      if (!enabled && next.retained === 0) return 'Revisión pausada. Se borraron los audios de revisión.'
+      if (includeChats && next.private_mode !== true) return 'No se confirmó el permiso de conversaciones.'
+      if (!enabled && next.retained === 0) {
+        if (next.private_mode === true && (next.saved_requests !== 0 || next.saved_segments !== 0)) return 'Borrado sin confirmar.'
+        if (typeof BroadcastChannel !== 'undefined') {
+          const notice = new BroadcastChannel('nexa-review-pause')
+          notice.postMessage('paused')
+          notice.close()
+        }
+        return 'Revisión pausada. Se borraron los audios de revisión.'
+      }
       return enabled ? 'Revisión local activada.' : 'Revisá el estado de los audios.'
     })
   }
@@ -56,12 +73,16 @@
   {#if !compact}<h2>Revisión de pedidos de voz</h2>{/if}
   <div class="button-row">
     <span class="pill" class:active>{unsaved ? 'Pausa sin guardar' : active ? 'Revisión local activa' : known ? 'Revisión en pausa' : 'Revisión sin verificar'}</span>
+    {#if privateMode}<span class="pill">{active ? 'Pedidos y conversaciones' : 'Modo visitas'}</span>{/if}
     {#if active || !known || unsaved}
       <button disabled={write.busy} onclick={() => change(false)}>Pausar y borrar audios</button>
     {/if}
     {#if !compact}
       {#if canEnable}
         <button disabled={write.busy || status.busy} onclick={() => change(true)}>Activar revisión</button>
+      {/if}
+      {#if canExpand}
+        <button disabled={write.busy || status.busy} onclick={() => change(true, true)}>Activar pedidos y conversaciones</button>
       {/if}
       <button disabled={write.busy || status.busy} onclick={() => status.load(true)}>Actualizar revisión</button>
     {/if}
@@ -71,7 +92,33 @@
   {#if unsaved}
     <p class="error" role="alert">La revisión está suspendida ahora. Podría reactivarse al reiniciar. Volvé a pausar y verificá el resultado.</p>
   {/if}
-  {#if compact}
+  {#if privateMode}
+    {#if active}
+      <p>Si hay visitas, pausá para borrar los audios y textos de esta revisión. Nexa seguirá atendiendo pedidos en vivo.</p>
+    {:else}
+      <p>Se suspende la revisión de pedidos y el procesamiento ambiental privado. Para silenciar los micrófonos usá Captura.</p>
+    {/if}
+    {#if !compact}
+      <p>En las {count(info?.rooms)} salas, KZA guarda en memoria cifrada los intentos de voz y los tramos hablados que superan el filtro de ambiente.
+        Se borran al pausar, al reiniciar o antes de {count(info?.max_hours)} horas. Si el servicio se cierra de forma inesperada, la revisión queda en pausa hasta que vuelvas a activarla. Con el límite de {count(info?.archive_limit_mib)} MiB se eliminan primero los más antiguos.</p>
+      <p>En Voces → Analizar conversaciones elegí una sala y pulsá Leer transcripciones privadas.
+        Los números de voz se reinician en cada charla. La revisión no ejecuta pedidos, no crea perfiles personales ni agrega resúmenes permanentes a la memoria ambiental.</p>
+      {#if active}
+        <div class="metrics">
+          <div><strong>{count(info?.saved_requests)}</strong><span>Intentos guardados</span></div>
+          <div><strong>{count(info?.archive_sessions)}</strong><span>Charlas</span></div>
+          <div><strong>{count(info?.saved_segments)}</strong><span>Tramos de charla</span></div>
+          <div><strong>{count(info?.voice_uncertain)}</strong><span>Sin voz asignada</span></div>
+          <div><strong>{count(info?.rechecked)}</strong><span>Segundas lecturas</span></div>
+          <div><strong>{count(info?.recheck_changed)}</strong><span>Lecturas diferentes</span></div>
+        </div>
+        <p class="muted">Lecturas sin resultado · {count(info?.recheck_failed)}. Tramos descartados · {count(info?.archive_skipped)}.
+          De esos, {count(info?.archive_unverified)} por inicio sin verificar y {count(info?.archive_boundary)} por posible audio anterior al permiso.
+          Errores al leer textos o etiquetas · {count(info?.archive_unreadable)}.
+          Eliminados por espacio · {count(info?.archive_evicted)}. Las diferencias entre lecturas no indican por sí solas cuál fue correcta.</p>
+      {/if}
+    {/if}
+  {:else if compact}
     <p class="muted">
       {active ? 'Si hay visitas, pausá la revisión.' : 'La revisión se configura en Acceso y sistema.'}
       Los micrófonos y la memoria ambiental se controlan aparte.
