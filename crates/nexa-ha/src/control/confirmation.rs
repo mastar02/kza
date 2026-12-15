@@ -2,6 +2,7 @@
 //! stream updates priority, then fill missing observations with one fresh,
 //! authorized read per pending leaf. Never renew the entire snapshot.
 
+use chrono::{DateTime, FixedOffset};
 use futures_util::{StreamExt, stream};
 use tokio::time::{Duration, Instant, sleep_until};
 
@@ -9,7 +10,7 @@ use super::{ActionStatus, EffectPlan, EffectReceipt, HaClient, Operation};
 use crate::{
     client::MAX_STATE_BYTES,
     policy::MAX_EFFECTS,
-    state::{StateFrame, is_fresh},
+    state::{Observation, StateFrame, is_fresh},
 };
 
 const STREAM_GRACE: Duration = Duration::from_millis(150);
@@ -18,10 +19,28 @@ const READS_PER_PLAN: usize = 2;
 // wire budget. Oversized responses leave WS and full refreshes in charge.
 const MAX_POINT_BYTES: usize = MAX_STATE_BYTES / MAX_EFFECTS;
 
+pub(super) type EntityVersion = Option<DateTime<FixedOffset>>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Dispatch {
+    pub(super) at: Instant,
+    pub(super) version: EntityVersion,
+}
+
+impl Dispatch {
+    // Order observations by the local monotonic clock, and HA versions
+    // only against the same entity. The clocks need no shared time base.
+    // A post-dispatch read may confirm an unchanged state, but must not
+    // go backwards relative to a newer preflight outside the shared frame.
+    fn accepts(self, entry: &Observation) -> bool {
+        entry.as_of > self.at && entry.state.reported_at() >= self.version
+    }
+}
+
 pub(super) struct Confirmation<'a> {
     client: &'a HaClient,
     plan: &'a EffectPlan,
-    dispatched: &'a [Instant],
+    dispatched: &'a [Dispatch],
     epoch: u64,
 }
 
@@ -40,7 +59,7 @@ impl<'a> Confirmation<'a> {
     pub(super) fn new(
         client: &'a HaClient,
         plan: &'a EffectPlan,
-        dispatched: &'a [Instant],
+        dispatched: &'a [Dispatch],
         epoch: u64,
     ) -> Self {
         Self {
@@ -52,7 +71,7 @@ impl<'a> Confirmation<'a> {
     }
 
     fn observable(&self, frame: &StateFrame, now: Instant) -> bool {
-        let Some(&started) = self.dispatched.first() else {
+        let Some(started) = self.dispatched.first().map(|d| d.at) else {
             return false;
         };
         self.client.inner.sync_slot.available_permits() == 0
@@ -81,7 +100,7 @@ impl<'a> Confirmation<'a> {
         let now = Instant::now();
         let observable = self.observable(&frame, now);
         let expired = deadline.is_some_and(|end| now >= end);
-        for ((leaf, &sent), effect) in self
+        for ((leaf, dispatch), effect) in self
             .plan
             .leaves
             .iter()
@@ -96,9 +115,9 @@ impl<'a> Confirmation<'a> {
             }
             let matched = observable
                 && (!expired || effect.status == ActionStatus::Confirmed)
-                && frame
-                    .current(&leaf.entity_id, now)
-                    .is_ok_and(|entry| entry.as_of > sent && leaf.operation.observed(&entry.state));
+                && frame.current(&leaf.entity_id, now).is_ok_and(|entry| {
+                    dispatch.accepts(entry) && leaf.operation.observed(&entry.state)
+                });
             effect.status = if matched {
                 ActionStatus::Confirmed
             } else {
@@ -119,7 +138,8 @@ impl<'a> Confirmation<'a> {
 
     async fn read_pending(&self, index: usize, deadline: Instant) {
         let leaf = &self.plan.leaves[index];
-        let sent = self.dispatched[index];
+        let dispatch = self.dispatched[index];
+        let sent = dispatch.at;
         let id = &leaf.entity_id;
         let pending = |frame: &StateFrame, now| {
             now < deadline
@@ -149,7 +169,7 @@ impl<'a> Confirmation<'a> {
         // and the receipt on the same observations, including unavailable.
         self.client.update_frame(|current| {
             let now = Instant::now();
-            if point.as_of <= sent
+            if !dispatch.accepts(&point)
                 || !pending(current, now)
                 || !is_fresh(point.as_of, now, current.max_staleness())
                 || point.state.reported_at() < current.entries.get(id)?.state.reported_at()

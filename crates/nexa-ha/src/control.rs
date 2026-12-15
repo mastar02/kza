@@ -20,7 +20,7 @@ use crate::{
 };
 
 mod confirmation;
-use confirmation::Confirmation;
+use confirmation::{Confirmation, Dispatch, EntityVersion};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +68,8 @@ pub enum ActionStatus {
     /// HA accepted the service call. The device's physical effect is unverified.
     Accepted,
     /// A new HA observation matched every requested leaf after its dispatch.
+    /// An already satisfied target can still match. This does not prove a
+    /// transition, its cause or the physical state of the device.
     Confirmed,
     Rejected(u16),
     /// The service may have executed. Replaying this request is unsafe.
@@ -454,27 +456,29 @@ impl ServiceInner {
         } else {
             false
         };
-        if !plan.references.is_empty()
-            && let Err((reason, health)) = self.preflight_plan(plan, celsius).await
-        {
-            return (ActionStatus::NotSent(reason), Vec::new(), health);
-        }
+        let versions = match self.preflight_plan(plan, celsius).await {
+            Ok(versions) => versions,
+            Err((reason, health)) => return (ActionStatus::NotSent(reason), Vec::new(), health),
+        };
         let mut effects = Vec::with_capacity(plan.leaves.len());
         let mut dispatched = Vec::with_capacity(plan.leaves.len());
-        for intent in &plan.leaves {
+        for (intent, prior) in plan.leaves.iter().zip(versions) {
             let (status, health) = match self.preflight_leaf(intent, celsius).await {
-                Ok(()) if !self.client.frame().permits_epoch(epoch) => (
+                Ok(_) if !self.client.frame().permits_epoch(epoch) => (
                     ActionStatus::NotSent(NotSentReason::AccessDenied),
                     Health::Unobserved,
                 ),
-                Ok(()) => {
+                Ok(version) => {
                     let (service, body) = intent.operation.service(&intent.entity_id);
                     // Planning has verified the entity syntax and closed domain allowlist.
                     let domain = intent
                         .entity_id
                         .split_once('.')
                         .map_or("", |(domain, _)| domain);
-                    dispatched.push(Instant::now());
+                    dispatched.push(Dispatch {
+                        at: Instant::now(),
+                        version: prior.max(version),
+                    });
                     match self.client.call_service(domain, service, &body).await {
                         Ok(()) => (ActionStatus::Accepted, Health::Healthy),
                         Err(error) => (dispatch_failure(&error), dependency_health(&error)),
@@ -530,7 +534,11 @@ impl ServiceInner {
         &self,
         plan: &EffectPlan,
         celsius: bool,
-    ) -> Result<(), PreflightFailure> {
+    ) -> Result<Vec<EntityVersion>, PreflightFailure> {
+        // A direct action only needs the immediate per-leaf preflight.
+        if plan.references.is_empty() {
+            return Ok(vec![None; plan.leaves.len()]);
+        }
         let color = plan
             .leaves
             .iter()
@@ -547,22 +555,24 @@ impl ServiceInner {
                 .validate(&observation.state)
                 .map_err(|reason| (NotSentReason::Policy(reason), Health::Unobserved))?;
         }
+        let mut versions = Vec::with_capacity(plan.leaves.len());
         for intent in &plan.leaves {
-            self.preflight_leaf(intent, celsius).await?;
+            versions.push(self.preflight_leaf(intent, celsius).await?);
         }
-        Ok(())
+        Ok(versions)
     }
 
     async fn preflight_leaf(
         &self,
         intent: &EffectIntent,
         celsius: bool,
-    ) -> Result<(), PreflightFailure> {
+    ) -> Result<EntityVersion, PreflightFailure> {
         let observation = self.available(&intent.entity_id).await?;
         intent
             .operation
             .validate_leaf(&observation.state, celsius)
-            .map_err(|error| (NotSentReason::Capability(error), Health::Unobserved))
+            .map_err(|error| (NotSentReason::Capability(error), Health::Unobserved))?;
+        Ok(observation.state.reported_at())
     }
 
     async fn available(&self, entity_id: &str) -> Result<Observation, PreflightFailure> {

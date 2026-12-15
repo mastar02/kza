@@ -33,7 +33,7 @@ impl House {
         timeout_ms: u64,
         point: impl Fn(&str) -> ResponseTemplate,
     ) -> Self {
-        Self::with_refresh(ids, ttl, timeout_ms, point, 60).await
+        Self::with_refresh(ids, ttl, timeout_ms, point, 60, None).await
     }
 
     async fn with_refresh(
@@ -42,6 +42,7 @@ impl House {
         timeout_ms: u64,
         point: impl Fn(&str) -> ResponseTemplate,
         refresh_s: u64,
+        preflight_version: Option<&str>,
     ) -> Self {
         let mut origin = HaOrigin::start().await;
         let scene = entity(SCENE, "unknown", json!({"entity_id":ids}));
@@ -55,8 +56,11 @@ impl House {
             .await;
         for &id in ids {
             // A is already in the desired state. Other lights start off.
-            let row = entity(id, if id == A { "on" } else { "off" }, json!({}));
+            let mut row = entity(id, if id == A { "on" } else { "off" }, json!({}));
             initial.push(row.clone());
+            if let Some(version) = preflight_version {
+                row["last_reported"] = json!(version);
+            }
             let after = point(id);
             let before = response(200).set_body_json(row);
             let sent = posts.clone();
@@ -96,6 +100,7 @@ impl House {
         let mut settings = config(origin.url.clone());
         settings.full_refresh_interval_s = refresh_s;
         settings.cache_max_staleness_s = ttl;
+        settings.unavailable_precheck_enabled = preflight_version.is_none();
         let ha = HaClient::new(&settings, TOKEN).expect("client");
         let sync = Some(StateSync::start(&ha));
         let ws = time::timeout(LIMIT, origin.sessions.recv())
@@ -309,8 +314,64 @@ async fn disconnection_after_dispatch_cannot_confirm_a_previously_matching_state
 }
 
 #[tokio::test]
+async fn new_observations_must_not_regress_the_version_seen_in_a_point_preflight() {
+    const PRIOR: &str = "2026-11-25T00:02:00Z";
+    const HISTORY: &str = "2026-11-25T00:01:00Z";
+    const NEW: &str = "2026-11-25T00:03:00Z";
+    // Compare only versions from the same HA entity. The test machine's
+    // wall clock need not be aligned with HA at all.
+    for (id, value, version, expected) in [
+        (A, "on", PRIOR, ActionStatus::Confirmed),
+        (B, "off", PRIOR, ActionStatus::Accepted),
+        (B, "off", NEW, ActionStatus::Accepted),
+        (B, "on", HISTORY, ActionStatus::Accepted),
+        (A, "on", HISTORY, ActionStatus::Accepted),
+        (B, "on", NEW, ActionStatus::Confirmed),
+    ] {
+        let point = |id: &str| {
+            let mut row = entity(id, value, json!({}));
+            row["last_reported"] = json!(version);
+            response(200).set_body_json(row)
+        };
+        let house = House::with_refresh(&[id], 60, 600, point, 60, Some(PRIOR)).await;
+        let receipt = house.finish(id, house.submit(id)).await;
+        assert_eq!(receipt.status, expected, "{id} {value} {version}");
+        assert_eq!(receipt.effects[0].status, expected);
+        assert_eq!(
+            house.reads_after_last_post().await,
+            [format!("/api/states/{id}")]
+        );
+        if expected == ActionStatus::Accepted && id == B {
+            assert!(frame_has(&house.ha, B, "off"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_stream_update_cannot_regress_the_point_preflight_either() {
+    let mut house = House::with_refresh(&[B], 60, 650, on, 60, Some("2026-11-25T00:02:00Z")).await;
+    let (posted, finish) = house.origin.hold_next("/api/services/light/turn_on");
+    let pending = house.submit(B);
+    time::timeout(LIMIT, posted)
+        .await
+        .expect("POST")
+        .expect("held");
+    let mut stale = entity(B, "on", json!({}));
+    stale["last_reported"] = json!("2026-11-25T00:01:00Z");
+    delta(&mut house.ws, B, stale).await;
+    time::timeout(LIMIT, wait_for(|| frame_has(&house.ha, B, "on")))
+        .await
+        .expect("event");
+    finish.send(()).expect("acknowledge");
+    let receipt = house.finish(B, pending).await;
+    assert_eq!(receipt.status, ActionStatus::Accepted);
+    assert_eq!(receipt.effects[0].status, ActionStatus::Accepted);
+    assert!(house.reads_after_last_post().await.is_empty());
+}
+
+#[tokio::test]
 async fn older_in_flight_snapshot_cannot_rewind_a_confirmed_leaf() {
-    let house = House::with_refresh(&[B], 60, 1_000, on, 1).await;
+    let house = House::with_refresh(&[B], 60, 1_000, on, 1, None).await;
     let (arrived, release) = house.origin.hold_next("/api/states");
     time::timeout(LIMIT, arrived)
         .await
