@@ -68,3 +68,62 @@ La detección de un sonido no clasifica la intención. En particular, una
 mención a mitad de frase o una negación recortada pueden producir el mismo
 sonido que una invocación. Ninguna puntuación autoriza una acción o una
 promoción. Todo el ensayo queda fuera de producción.
+
+## Ejecución
+
+El entorno, los modelos locales y las restricciones de CPU son los mismos
+que en [el primer ensayo](WAKE_CONTRAST.md). Usá un checkout limpio.
+Los directorios `LAB` y `D` deben existir fuera de Git. Cada salida debe
+ser nueva. Los sufijos `_SHA` de los bancos refieren a huellas SHA-256
+conservadas al congelar los correspondientes `manifest.jsonl`. Para los
+confusores se usa el `manifest.json` generado por `name_controls.py freeze`.
+
+```sh
+umask 077
+RUNNER=tests-v2/voice_lab/wake_contrast_v2.py
+FIT="$D/contrast-v2-fit"
+TUNE="$D/contrast-v2-tune"
+python "$RUNNER" fit "$LAB/assets" "$FIT"
+FIT_SHA=$(sha256sum "$FIT/run.json" | cut -d' ' -f1)
+python "$RUNNER" compare "$LAB/assets" "$TUNE" \
+  --fit "$FIT/run.json" "$FIT_SHA" --bank "$LAB/tune" "$TUNE_MANIFEST_SHA"
+```
+
+El ajuste escribe `wake-contrast-v2.onnx` con los dos modelos compartidos.
+En `run.json`, el bloque `fit` registra raíces por voz, cotas ambientales,
+mediana, corte, desplazamiento del intercepto y tasas de los pliegues.
+Las huellas del PCM, los vectores y los picos fuera de hablante permiten
+contrastar repeticiones. El corte se incorpora una sola vez al modelo.
+
+El ensayo adicional de confusores es independiente de los bancos de
+evaluación. Requiere el ajuste congelado y no recibe credenciales ni
+rutas de reservas.
+
+```sh
+python "$RUNNER" controls "$LAB/assets" "$D/contrast-v2-controls" \
+  --fit "$FIT/run.json" "$FIT_SHA" --controls "$CONTROLS" "$CONTROLS_SHA"
+```
+
+En `metrics.reference` y `metrics.candidate`, `whole_rivals` separa los
+108 rivales intactos de las menciones posteriores con y sin pausa.
+`intact_false_initial_name` suma ambas categorías, 252 casos en total.
+Los recortes parciales y las copias con contexto perdido se muestran
+aparte. El diagnóstico no produce una calificación de ajuste.
+
+Ejecutá las dos reservas únicamente si la comparación `tune` terminó en
+`complete` con código 0. La CLI vuelve a comprobar la misma calificación
+y el SHA del modelo antes de consultar los bancos y después de medir.
+
+```sh
+TUNE_SHA=$(sha256sum "$TUNE/run.json" | cut -d' ' -f1)
+python "$RUNNER" compare "$LAB/assets" "$D/contrast-v2-guard" \
+  --fit "$FIT/run.json" "$FIT_SHA" --qualified "$TUNE/run.json" "$TUNE_SHA" \
+  --bank "$LAB/guard" "$GUARD_MANIFEST_SHA"
+python "$RUNNER" compare "$LAB/assets" "$D/contrast-v2-holdout" \
+  --fit "$FIT/run.json" "$FIT_SHA" --qualified "$TUNE/run.json" "$TUNE_SHA" \
+  --bank "$LAB/holdout" "$HOLDOUT_MANIFEST_SHA"
+```
+
+Un bloqueo de la etapa devuelve 3 y un ensayo inválido devuelve 2.
+La comparación principal conserva los campos y denominadores de v1.
+Ninguna de estas pruebas mide tasa de acciones accidentales en la casa.
