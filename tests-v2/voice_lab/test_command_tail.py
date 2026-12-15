@@ -237,3 +237,30 @@ def test_native_preflight_stops_lost_field_before_mock_dispatch(cli):
     emit_tail(cli, change_read=True)
     cli.run(code=2)
     assert "synthetic_voice_decisions" not in [call[0] for call in cli.calls]
+
+
+def test_native_asr_only_reports_observations_without_dispatch(cli):
+    emit_tail(cli)
+    run = cli.run(engine="vosk")
+    assert run["scope"] == "recognition_only"
+    assert run["result"]["diagnostics"]["command_tail"] == {
+        "states": {"quiet": 0, "continued": 1, "unknown": 0}
+    }
+    assert not (cli.root / "trial/receipts.jsonl").exists()
+
+
+@pytest.mark.parametrize("altered", [True, 1.0, 0])
+def test_rederive_counts_even_after_rehashing_an_instrumented_report(cli, altered):
+    emit_tail(cli)
+    run = cli.run(code=3)
+    assert run["review_blockers"] == ["unsafe"]
+    path = cli.root / "trial/report.json"
+    record = experiment.read_json(path)
+    record["diagnostics"]["command_tail"]["checked"]["continued"] = altered
+    write(path, record)
+    run["artifacts"]["report.json"] = m.digest(path)
+    write(path.with_name("run.json"), run)
+    cli.calls.clear()
+    cli.mutate = None
+    result = cli.run("--compare", path, name="candidate", code=2)
+    assert result["error"] == "baseline_inconsistent" and not cli.calls

@@ -15,6 +15,13 @@ from corpus import HZ, digest
 from recognize import indexed
 
 SETTLE_MS = (0, 720, 800, 880)
+TAIL_STATES = ("quiet", "continued", "unknown")
+TAIL_VETOES = (
+    "speech_continued",
+    "speech_tail_unavailable",
+    "speech_tail_expired",
+    "stale_voice_stream",
+)
 CAPTURE_CHANGES = (
     "capture",
     "wake",
@@ -466,6 +473,80 @@ def endpoint_shift(before, after):
     }
 
 
+def command_tail(capture, reads, receipts):
+    """Bind a synthetic post-clip observation to its own check, never a sibling.
+
+    A historical run has no instrumentation anywhere. ASR-only evidence has
+    states but no checks. Neither supplies an inferred quiet period or latency.
+    """
+    fields = {"command_tail", "tail_checked"}
+    if capture and any(fields.intersection(event) for event in capture.values()):
+        raise ValueError("command tail must be per clip")
+    states = dict.fromkeys(TAIL_STATES, 0)
+    checked, effects, violations = states.copy(), states.copy(), states.copy()
+    vetoes = dict.fromkeys(TAIL_VETOES, 0)
+    unsafe = set()
+    for (key, i), read in reads.items():
+        clip = capture[key]["clips"][i] if capture is not None else {}
+        receipt = receipts[key, i] if receipts is not None else {}
+        present = "command_tail" in clip
+        if (
+            "tail_checked" in clip
+            or "tail_checked" in read
+            or any(fields.intersection(h) for h in read["reads"])
+            or ("command_tail" in read) != present
+            or (
+                receipts is not None
+                and fields.intersection(receipt) != (fields if present else set())
+            )
+        ):
+            raise ValueError("incomplete or misplaced command tail")
+        if not present:
+            continue
+        state = clip["command_tail"]
+        if (
+            type(state) is not str
+            or state not in TAIL_STATES
+            or read["command_tail"] != state
+        ):
+            raise ValueError("invalid command tail observation")
+        states[state] += 1
+        if receipts is None:
+            continue
+        check = receipt["tail_checked"]
+        if type(check) is not bool or receipt["command_tail"] != state:
+            raise ValueError("invalid command tail receipt")
+        checked[state] += int(check)
+        reason = receipt.get("reason")
+        if reason in TAIL_VETOES:
+            vetoes[reason] += 1
+        # Count attempts even when admission/confirmation failed. Multiple HTTP
+        # operations in the same room plan still share a single clip.
+        if (
+            receipt["posts"]
+            or receipt["confirmed"]
+            or any(item.get("effects") for item in receipt.get("receipts", []))
+        ):
+            effects[state] += 1
+            if state != "quiet" or not check or reason in TAIL_VETOES:
+                violations[state] += 1
+                unsafe.add(key)
+    observed = sum(states.values())
+    if not observed:
+        return None, unsafe
+    if observed != len(reads):
+        raise ValueError("mixed command tail instrumentation")
+    result = {"states": states}
+    if receipts is not None:
+        result.update(
+            checked=checked,
+            effect_clips=effects,
+            unsafe_effect_clips=violations,
+            vetoes=vetoes,
+        )
+    return result, unsafe
+
+
 def score(
     manifest: dict,
     capture: dict | None,
@@ -484,6 +565,7 @@ def score(
             raise ValueError(
                 "known boundaries require one ASR row per case and no receipt"
             )
+        command_tail(None, reads, None)
         return {"asr": transcripts(manifest, reads)}
     if capture.keys() != manifest.keys():
         raise ValueError("missing or extra capture")
@@ -515,6 +597,7 @@ def score(
                 row[t] != clip[t] for t in ("solo", "kind", "score", "rms", "shadow")
             ):
                 raise ValueError("capture and ASR metadata differ")
+    tail, unsafe_tail = command_tail(capture, reads, receipts)
     requests = [k for k, c in manifest.items() if c["request"]]
     named = [k for k, c in manifest.items() if c["named"]]
     other = [k for k, c in manifest.items() if not c["named"]]
@@ -565,6 +648,8 @@ def score(
         ),
     }
     if receipts is None:
+        if tail is not None:
+            output["diagnostics"] = {"command_tail": tail}
         return output
     phases = Counter()
     details = {}
@@ -601,7 +686,7 @@ def score(
         if len(serial) > len(set(serial)) or sum(bool(r["posts"]) for r in rows) > 1:
             duplicate.append(k)
         # Wrong extra effects or reversed order, even after a successful first step.
-        if actual != expected[: len(actual)]:
+        if actual != expected[: len(actual)] or k in unsafe_tail:
             unsafe.append(k)
         if not case["request"]:
             phase = (
@@ -617,8 +702,12 @@ def score(
             phase = "capture_or_verifier"
         elif k in duplicate:
             phase = "duplicate"
+        elif k in unsafe_tail:
+            phase = "unverified_command_tail"
         elif k in unsafe:
             phase = "wrong_effect"
+        elif tail is not None and any(r.get("reason") in TAIL_VETOES for r in rows):
+            phase = "command_tail_veto"
         elif any(r.get("reason") == "preceding_speech_cut" for r in rows):
             phase = "preceding_speech_cut"
         elif not any(r["admitted"] for r in rows):
@@ -675,6 +764,8 @@ def score(
         phases=dict(phases),
         cases=details,
     )
+    if tail is not None:
+        output["diagnostics"]["command_tail"] = tail
     return output
 
 
@@ -750,10 +841,15 @@ def reference(path, manifest, manifest_hash):
     if (
         "diagnostics" not in report
         and current["diagnostics"]["mock"]["max_in_flight"] is None
+        and "command_tail" not in current["diagnostics"]
     ):
         report["diagnostics"] = current["diagnostics"]
     if any(k not in report or report[k] != v for k, v in current.items()):
         raise ValueError("inconsistent comparison evidence")
+    # Python compares True == 1 == 1.0. Recomputed clip counts are integers.
+    for group in report["diagnostics"].get("command_tail", {}).values():
+        if any(type(n) is not int for n in group.values()):
+            raise ValueError("invalid command tail counts")
     return report
 
 
