@@ -183,6 +183,7 @@ def package(inputs, version="v1", *extra, ok=True):
     b"", b"simulation-only", b"voice-lab", b"linux-hardware-extra",
     b"linux-hardware\nnexa-audiod capture=voice-lab",
     b"simulation-only\nnexa-audiod capture=linux-hardware",
+    b"linux-hardware\nuse --simulation or build the daemon on Linux with --features hardware",
 ])
 def test_packager_refuses_missing_or_nonproduction_capture(inputs, backend):
     binary = inputs / "bin/nexa-audiod"
@@ -213,6 +214,17 @@ def test_release_provenance_and_reproducibility(inputs, monkeypatch):
     manifest = json.loads((first / "release-manifest.json").read_text())
     assert manifest["git_dirty"] is False
     assert manifest["timestamp_utc"] == "2024-01-01T00:00:00+00:00"
+
+    # A clean commit must not make a simulation artifact publishable.
+    if sys.platform.startswith("linux"):
+        audio = inputs / "bin/nexa-audiod"
+        previous = audio.read_bytes()
+        shutil.copy("/usr/bin/true", audio)
+        out = inputs / "missing-mode"
+        rejected = run_packager(inputs, deploy, "v1", out, ok=False)
+        assert "nexa-audiod" in rejected.stderr and "hardware" in rejected.stderr
+        assert not out.exists()
+        audio.write_bytes(previous)
 
     (repo / "untracked").touch()
     dirty = inputs / "dirty"
