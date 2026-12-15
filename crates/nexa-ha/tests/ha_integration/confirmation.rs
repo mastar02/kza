@@ -468,6 +468,48 @@ async fn a_later_snapshot_with_an_older_entity_version_cannot_rewind_a_confirmed
 }
 
 #[tokio::test]
+async fn stale_brightness_and_color_mode_cannot_rejuvenate_a_later_off_observation() {
+    // The initial and periodic snapshots say "on" at T1. The WS changes
+    // the light to "off" at T2 and clears its dynamic attributes.
+    let mut house = House::with_refresh(&[A], 60, 1_000, on, 1, None).await;
+    let mut latest = entity(A, "off", json!({"brightness":null,"color_mode":null}));
+    latest["last_updated"] = json!("2026-11-25T00:02:00Z");
+    delta(&mut house.ws, A, latest).await;
+    time::timeout(LIMIT, wait_for(|| frame_has(&house.ha, A, "off")))
+        .await
+        .expect("initial WS");
+    let expires = Instant::now() + Duration::from_secs(60);
+    time::timeout(
+        LIMIT,
+        wait_for(|| {
+            house
+                .ha
+                .frame()
+                .entity(SCENE, Instant::now())
+                .is_ok_and(|s| s.attributes()["revision"] == 3)
+        }),
+    )
+    .await
+    .expect("snapshot");
+    let frame = house.ha.frame();
+    let row = frame.entity(A, Instant::now()).expect("light");
+    assert_eq!(row.state(), "off");
+    assert!(
+        row.attributes()
+            .get("brightness")
+            .is_some_and(Value::is_null)
+    );
+    assert!(matches!(
+        frame.entity(A, expires),
+        Err(StateReadError::Stale)
+    ));
+    let receipt = house.finish(A, house.submit(A)).await;
+    // The fake's point GET is also old, so service acceptance is all we know.
+    assert_eq!(receipt.status, ActionStatus::Accepted);
+    assert_eq!(house.posts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn older_in_flight_snapshot_cannot_rewind_a_confirmed_leaf() {
     let house = House::with_refresh(&[B], 60, 1_000, on, 1, None).await;
     let (arrived, release) = house.origin.hold_next("/api/states");

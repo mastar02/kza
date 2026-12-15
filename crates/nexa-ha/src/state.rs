@@ -44,13 +44,34 @@ impl EntityState {
     /// versions are known. Never carry over permissions, membership or
     /// capability metadata across a change, an outage or a deletion.
     pub(crate) fn older_light_report(&self, prior: &Self) -> bool {
+        // Switching the light can clear or remove its dynamic attributes.
+        // Ignore only those fields. Require equal metadata in both
+        // directions so a removed capability is not silently restored.
+        let unchanged = |source: &Self, target: &Self| {
+            source.attributes.iter().all(|(key, value)| {
+                matches!(
+                    key.as_str(),
+                    "brightness"
+                        | "color_mode"
+                        | "color_temp"
+                        | "color_temp_kelvin"
+                        | "hs_color"
+                        | "rgb_color"
+                        | "rgbw_color"
+                        | "rgbww_color"
+                        | "xy_color"
+                        | "effect"
+                ) || target.attributes.get(key) == Some(value)
+            })
+        };
         self.reported_at()
             .zip(prior.reported_at())
             .is_some_and(|(new, old)| new < old)
             && self.entity_id.starts_with("light.")
             && self.entity_id == prior.entity_id
             && matches!(self.state(), "on" | "off")
-            && self.attributes == prior.attributes
+            && unchanged(self, prior)
+            && unchanged(prior, self)
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -316,6 +337,21 @@ mod tests {
             .attributes
             .insert("entity_id".into(), serde_json::json!(["light.other"]));
         assert!(changed.apply(&mut frame.clone()));
+        let mut dynamic = old.clone();
+        let attrs = &mut Arc::make_mut(&mut dynamic.state.as_mut().unwrap().state).attributes;
+        attrs.insert("brightness".into(), serde_json::json!(128));
+        attrs.insert("color_mode".into(), serde_json::json!("rgb"));
+        attrs.insert("rgb_color".into(), serde_json::json!([255, 255, 0]));
+        assert!(!dynamic.apply(&mut frame.clone()));
+        for key in ["supported_features", "supported_color_modes", "entity_id"] {
+            let mut changed = frame.clone();
+            Arc::make_mut(&mut changed.entries.get_mut("light.one").unwrap().state)
+                .attributes
+                .insert(key.into(), serde_json::json!(["test"]));
+            assert!(dynamic.apply(&mut changed), "preserved a removed {key}");
+            let state = changed.entity("light.one", dynamic.as_of).unwrap();
+            assert!(!state.attributes().contains_key(key));
+        }
         let mut unversioned = old.clone();
         Arc::make_mut(&mut unversioned.state.as_mut().unwrap().state).last_reported = None;
         assert!(unversioned.apply(&mut frame.clone()));
