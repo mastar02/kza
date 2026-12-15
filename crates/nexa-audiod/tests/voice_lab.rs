@@ -42,6 +42,10 @@ mod inference_cache;
 #[path = "voice_lab/delayed_probe.rs"]
 mod delayed_probe;
 
+#[cfg(feature = "voice-lab")]
+#[path = "voice_lab/probe_input.rs"]
+mod probe_input;
+
 struct Pcm(Arc<[f32]>);
 
 impl CaptureSource for Pcm {
@@ -131,18 +135,20 @@ impl RawWake {
     }
 }
 
-struct Measured {
+struct Measured<W, P> {
+    #[cfg(feature = "voice-lab")]
+    input: probe_input::Input,
     #[cfg(feature = "voice-lab")]
     delay: delayed_probe::Delay,
-    engine: Arc<Mutex<Wake>>,
-    probe: Option<(Arc<Mutex<OpenWakeWord>>, f32)>,
+    engine: Arc<Mutex<W>>,
+    probe: Option<(Arc<Mutex<P>>, f32)>,
     additional: Option<f32>,
     trace: Arc<Mutex<Vec<[f32; 3]>>>,
     #[cfg(feature = "voice-lab")]
     cursor: Option<inference_cache::Cursor>,
 }
 
-impl Measured {
+impl<W: WakeEngine, P: WakeEngine> Measured<W, P> {
     fn infer(&self, samples: &[f32]) -> Result<RawWake, AudioError> {
         let mut engine = self.engine.lock().unwrap();
         let start = Instant::now();
@@ -162,10 +168,13 @@ impl Measured {
     }
 }
 
-impl WakeEngine for Measured {
+impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
     fn reset(&mut self) {
         #[cfg(feature = "voice-lab")]
-        self.delay.reset();
+        {
+            self.delay.reset();
+            self.input.clear();
+        }
         #[cfg(feature = "voice-lab")]
         if let Some(cursor) = &self.cursor {
             cursor.reset_wake();
@@ -179,6 +188,12 @@ impl WakeEngine for Measured {
 
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
         #[cfg(feature = "voice-lab")]
+        if self.input.subordinate() {
+            // An inference error must not expose evidence from the prior frame.
+            self.input.clear();
+            self.additional = None;
+        }
+        #[cfg(feature = "voice-lab")]
         let raw = match &self.cursor {
             Some(cursor) => cursor.wake(samples, || self.infer(samples))?,
             None => self.infer(samples)?,
@@ -188,7 +203,12 @@ impl WakeEngine for Measured {
         // Policy belongs after inference, including when replaying a frozen bank.
         #[cfg(feature = "voice-lab")]
         let raw = self.delay.shift(raw);
-        self.additional = raw.additional(self.probe.as_ref().map(|(_, minimum)| *minimum))?;
+        let minimum = self.probe.as_ref().map(|(_, minimum)| *minimum);
+        #[cfg(feature = "voice-lab")]
+        let additional = self.input.additional(raw, minimum)?;
+        #[cfg(not(feature = "voice-lab"))]
+        let additional = raw.additional(minimum)?;
+        self.additional = additional;
         self.trace.lock().unwrap().push([
             raw.primary,
             self.additional.unwrap_or_default(),
@@ -200,9 +220,16 @@ impl WakeEngine for Measured {
     fn additional_score(&self) -> Option<f32> {
         self.additional
     }
+
+    #[cfg(feature = "voice-lab")]
+    fn lab_probe_score(&self) -> Option<f32> {
+        self.input.score()
+    }
 }
 
 struct Lab {
+    #[cfg(feature = "voice-lab")]
+    input: probe_input::Input,
     #[cfg(feature = "voice-lab")]
     probe_delay_ms: u64,
     vad: Arc<Mutex<Silero>>,
@@ -266,6 +293,8 @@ impl Lab {
                 cursor: cursor.clone(),
             },
             Measured {
+                #[cfg(feature = "voice-lab")]
+                input: self.input,
                 #[cfg(feature = "voice-lab")]
                 delay: delayed_probe::Delay::new(self.probe_delay_ms),
                 engine: self.wake.clone(),
@@ -611,6 +640,28 @@ async fn synthetic_capture() {
                     || env::var_os("NEXA_LAB_CACHE_WRITE").is_some())),
         "delaying the probe requires a signed synthetic bank and both detectors"
     );
+    let probe_min = probe_path.as_ref().map(|_| {
+        let minimum: f32 = env::var("NEXA_LAB_PROBE_MIN").unwrap().parse().unwrap();
+        assert!((0.55..=1.0).contains(&minimum));
+        minimum
+    });
+    let subordinate = env::var_os("NEXA_LAB_PROBE_SUBORDINATE");
+    #[cfg(not(feature = "voice-lab"))]
+    assert!(
+        subordinate.is_none(),
+        "subordinate probe requires voice-lab"
+    );
+    #[cfg(feature = "voice-lab")]
+    let input = probe_input::Input::configure(
+        subordinate.as_deref(),
+        threshold,
+        with_bank,
+        probe_min,
+        probe_delay_ms,
+        settle_ms,
+        env::var_os("NEXA_LAB_CACHE_READ").is_some()
+            ^ env::var_os("NEXA_LAB_CACHE_WRITE").is_some(),
+    );
     #[cfg(feature = "voice-lab")]
     let mut cache = inference_cache::Cache::open(
         &root,
@@ -620,6 +671,10 @@ async fn synthetic_capture() {
         probe_path.as_deref(),
         &out,
     );
+    #[cfg(feature = "voice-lab")]
+    if input.subordinate() {
+        cache.as_ref().unwrap().require_subordinate_heads();
+    }
     #[cfg(not(feature = "voice-lab"))]
     assert!(
         env::var_os("NEXA_LAB_CACHE_WRITE").is_none()
@@ -629,15 +684,15 @@ async fn synthetic_capture() {
     init_cpu().unwrap();
     let open = || OpenWakeWord::open(&model_path).unwrap();
     let extra = with_bank.then(|| [open(), open()]);
-    let probe = probe_path.map(|path| {
-        let minimum: f32 = env::var("NEXA_LAB_PROBE_MIN").unwrap().parse().unwrap();
-        assert!((0.55..=1.0).contains(&minimum));
+    let probe = probe_path.zip(probe_min).map(|(path, minimum)| {
         (
             Arc::new(Mutex::new(OpenWakeWord::open(&path).unwrap())),
             minimum,
         )
     });
     let lab = Lab {
+        #[cfg(feature = "voice-lab")]
+        input,
         #[cfg(feature = "voice-lab")]
         probe_delay_ms,
         #[cfg(feature = "voice-lab")]
@@ -692,7 +747,8 @@ async fn synthetic_capture() {
             threshold,
             settle_ms,
             probe_delay_ms,
-            lab.probe.as_ref().map(|(_, min)| *min),
+            probe_min,
+            input.subordinate(),
         );
     }
 }

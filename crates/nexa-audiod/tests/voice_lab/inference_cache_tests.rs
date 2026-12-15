@@ -278,3 +278,71 @@ fn no_unfinished_wave() {
     cursor.vad(&pcm()[..FRAME_SAMPLES], || Ok(0.)).unwrap();
     cursor.finish();
 }
+
+#[test]
+fn replay_of_the_same_scores_preserves_the_ordinary_trace_and_raw_probe() {
+    use crate::probe_input::Input;
+    let bytes = Archive::encode(recorded());
+    let mut split = Input::Subordinate(None);
+    let mut traces = Vec::new();
+    for with_probe in [false, true] {
+        let mut request = key();
+        if !with_probe {
+            request.probe = None;
+        }
+        let mut data = Archive::decode(&bytes, &request, 1);
+        let audio = pcm();
+        let cursor = Cursor::begin(
+            signal(&audio),
+            audio.clone(),
+            data.waves.pop_front(),
+            &request,
+        );
+        cursor.reset_vad();
+        cursor.reset_wake();
+        let mut trace = Vec::new();
+        for (i, samples) in audio.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
+            cursor.vad(samples, || panic!("native VAD")).unwrap();
+            let raw = cursor.wake(samples, || panic!("native wake")).unwrap();
+            let bank = if with_probe {
+                let score = split.additional(raw, Some(0.9)).unwrap();
+                assert_eq!(split.score(), output(i).probe);
+                score
+            } else {
+                raw.additional(None).unwrap()
+            };
+            trace.push([raw.primary, bank.unwrap(), raw.native_ms]);
+        }
+        cursor.finish();
+        traces.push(trace);
+    }
+    assert_eq!(traces[0], traces[1]);
+}
+
+#[test]
+fn native_and_replayed_subordinate_trials_require_the_reference_heads() {
+    let mut request = key();
+    request.primary[0] = PRIMARY_HEAD.into();
+    assert!(!request.subordinate_heads());
+    request.probe.as_mut().unwrap()[0] = P12_HEAD.into();
+    assert!(request.subordinate_heads());
+    request.bank = false;
+    assert!(!request.subordinate_heads());
+    request.bank = true;
+    request.probe.as_mut().unwrap()[1].clear();
+    assert!(!request.subordinate_heads());
+    request.probe = None;
+    assert!(!request.subordinate_heads());
+}
+
+#[test]
+fn only_the_new_policy_carries_the_nonmerge_marker() {
+    let ordinary = json!({
+        "threshold":0.40_f32,"settle_ms":0_u64,"probe_min":Some(0.90_f32),
+        "probe_delay_ms":0_u64,
+    });
+    let mut separate = ordinary.clone();
+    separate["probe_subordinate"] = json!(true);
+    assert_eq!(policy(0.40, 0, 0, Some(0.90), false), ordinary);
+    assert_eq!(policy(0.40, 0, 0, Some(0.90), true), separate);
+}

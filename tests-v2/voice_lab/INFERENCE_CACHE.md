@@ -103,3 +103,53 @@ PY
 cargo test --locked --offline -p nexa-audiod --features hardware,voice-lab \
   --test voice_lab inference_cache::tests
 ```
+
+## Ensayo de P12 subordinado en el simulador
+
+Sólo `synthetic_capture` con `hardware,voice-lab` admite
+`NEXA_LAB_PROBE_SUBORDINATE=1`. Para desactivarlo quitar la variable.
+Cualquier otro valor, incluso `0` o una cadena vacía, invalida la corrida.
+Se exige banco habitual, cabeza primaria de referencia, P12 con los mismos
+modelos auxiliares, umbrales 0,40 y 0,90, demora y asentamiento en cero, y
+una sola operación de caché sobre `tune`, `guard` o `holdout`.
+
+Con el entorno y la función `run_synthetic_capture` del ejemplo inicial,
+`CACHE_H90` es el archivo de inferencia H90 completo del banco seleccionado.
+Usar destinos nuevos en `D`. Cada operación corre en un subproceso de shell
+para aislar la variable experimental.
+
+```sh
+(
+  export NEXA_LAB_PROBE_SUBORDINATE=1
+  export NEXA_LAB_PROBE_MIN=0.90 NEXA_LAB_THRESHOLD=0.40
+  unset NEXA_LAB_PRIMARY_ONLY NEXA_LAB_WAKE
+  unset NEXA_LAB_PROBE_DELAY_MS NEXA_LAB_SETTLE_MS
+  unset NEXA_LAB_CACHE_WRITE
+  export NEXA_LAB_CACHE_READ="$CACHE_H90"
+  export NEXA_LAB_CAPTURE="$D/subordinada-replay.jsonl"
+  run_synthetic_capture
+)
+(
+  export NEXA_LAB_PROBE_SUBORDINATE=1
+  export NEXA_LAB_PROBE_MIN=0.90 NEXA_LAB_THRESHOLD=0.40
+  unset NEXA_LAB_PRIMARY_ONLY NEXA_LAB_WAKE
+  unset NEXA_LAB_PROBE_DELAY_MS NEXA_LAB_SETTLE_MS
+  unset NEXA_LAB_CACHE_READ
+  export NEXA_LAB_CACHE_WRITE="$D/subordinada-inferencia.json"
+  export NEXA_LAB_CAPTURE="$D/subordinada-nativa.jsonl"
+  run_synthetic_capture
+)
+```
+
+Verificar `policy.probe_subordinate == true` en cada `.cache.json` antes de
+comparar. El campo se omite en todas las políticas existentes. Conservar el
+informe junto a la captura. La traza sigue teniendo tres columnas. La primera
+es la primaria, la segunda contiene exclusivamente el máximo del banco de
+velocidades y la tercera conserva el tiempo de inferencia del conjunto
+grabado. Sobre la misma caché H90 debe coincidir cuadro por cuadro con una
+lectura habitual que omita ambas variables de la sonda y la de subordinación.
+
+La puntuación cruda de P12 llega a `lab_probe_score`, incluso bajo 0,90.
+El selector del simulador decide si puede usarla. Se limpia al reiniciar,
+antes de la siguiente inferencia y al cambiar de WAV. Este ensayo no ofrece
+una ruta de control doméstico ni mide latencia real de la instalación.

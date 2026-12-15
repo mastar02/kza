@@ -19,6 +19,10 @@ use serde_json::{Value, json};
 use super::RawWake;
 
 const FORMAT: &str = "nexa-synthetic-inference-v1";
+// The ordinary cache accepts arbitrary heads. Only the subordinate trial
+// binds their identities as well as checking the recorded inference key.
+const PRIMARY_HEAD: &str = "9d72210e285f2b6b940b7ebd686154552fa02d70d8084b72289674d5421fac11";
+const P12_HEAD: &str = "9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184";
 const BANKS: [(&str, usize); 3] = [
     (
         "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
@@ -113,6 +117,15 @@ struct Key {
 }
 
 impl Key {
+    fn subordinate_heads(&self) -> bool {
+        self.bank
+            && self.primary[0] == PRIMARY_HEAD
+            && self
+                .probe
+                .as_ref()
+                .is_some_and(|p| p[0] == P12_HEAD && p[1..] == self.primary[1..])
+    }
+
     fn verify(&self, request: &Self) {
         // A policy may omit a recorded input, never invent a missing one.
         let mut available = self.clone();
@@ -457,7 +470,31 @@ pub(super) struct Cache {
     frames: usize,
 }
 
+fn policy(
+    threshold: f32,
+    settle_ms: u64,
+    probe_delay_ms: u64,
+    probe_min: Option<f32>,
+    subordinate: bool,
+) -> Value {
+    let mut value = json!({
+        "threshold":threshold, "settle_ms":settle_ms, "probe_min":probe_min,
+        "probe_delay_ms":probe_delay_ms,
+    });
+    if subordinate {
+        value["probe_subordinate"] = json!(true);
+    }
+    value
+}
+
 impl Cache {
+    pub(super) fn require_subordinate_heads(&self) {
+        assert!(
+            self.request.subordinate_heads(),
+            "subordinate probe requires the reference primary, rate bank and P12"
+        );
+    }
+
     pub(super) fn open(
         root: &Path,
         models: &Path,
@@ -581,6 +618,7 @@ impl Cache {
         settle_ms: u64,
         probe_delay_ms: u64,
         probe_min: Option<f32>,
+        subordinate: bool,
     ) {
         assert!(
             self.processed == self.count && self.request == self.assets.key(),
@@ -602,8 +640,7 @@ impl Cache {
             "schema":FORMAT,"mode":mode,"cases":self.count,"frames":self.frames,
             "capture_sha256":sha(&self.capture),"cache_sha256":cache_sha,
             "requested":self.request,"stored":stored_key,
-            "policy":{"threshold":threshold,"settle_ms":settle_ms,"probe_min":probe_min,
-                       "probe_delay_ms":probe_delay_ms},
+            "policy":policy(threshold,settle_ms,probe_delay_ms,probe_min,subordinate),
             "trace_wake_timing":trace,"recorded_wake_sum_ms":self.native_ms,
             "replay_lookup_sum_ms":replay_lookup,
             "pipeline_wall_sum_ms":self.wall_ms,"parakeet":"live",
