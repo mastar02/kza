@@ -181,6 +181,87 @@ def test_no_wake_retains_denominator_and_never_creates_a_read(trial, split):
     assert all(not file.read_bytes() for file in trial.out.glob("*.decisions.jsonl"))
 
 
+def test_detection_without_publication_never_enters_the_ideal(trial):
+    def no_publication(stage):
+        if stage == "synthetic_capture":
+            path = trial.native.with_name("capture.jsonl")
+            native.write(path, exp.read_json(path) | {"clips": [], "no_speech": 1})
+
+    trial.mutate = no_publication
+    trial.run(name="native")
+    totals = trial.ablate()["result"]["requests"]
+    assert totals["no_wake"] == totals["published"] == 0
+    assert totals["request_partition"] == {"no_clip_after_wake": 1}
+    assert totals["scenarios"]["full_text"]["edited_clips"] == 0
+
+
+def test_exact_reference_cannot_remove_a_preceding_speech_cut(trial, monkeypatch):
+    trial.reject = True
+    trial.hypothesis = "prendé la luz"
+    trial.run(name="native")
+    invoke = exp.invoke
+
+    def replay(argv, env):
+        assert (
+            exp.read_json(Path(env["NEXA_LAB_DECISIONS"]))["leading_speech_cut"] is True
+        )
+        code = invoke(argv, env)
+        receipt = Path(env["NEXA_LAB_RECEIPTS"])
+        native.write(
+            receipt, exp.read_json(receipt) | {"reason": "preceding_speech_cut"}
+        )
+        return code
+
+    monkeypatch.setattr(exp, "invoke", replay)
+    totals = trial.ablate()["result"]["requests"]
+    assert totals["request_partition"] == {"still_incorrect_with_full_text": 1}
+    assert totals["full_text_request_failures"] == {"preceding_speech_cut": 1}
+    assert totals["scenarios"]["name_only"]["edited_clips"] == 0
+    assert totals["scenarios"]["full_text"]["edited_clips"] == 1
+
+
+def test_query_reply_scored_separately_from_a_simulated_action(trial, monkeypatch):
+    index = next(
+        i for i, (_, intent) in enumerate(corpus.phrases("holdout")) if intent == "time"
+    )
+    trial.bank = native.bank(trial.root / "holdout", "holdout", index)
+    monkeypatch.setattr(exp, "expected_grid", lambda *_: {f"holdout-0-{index:03}-0"})
+    trial.reject = True
+    trial.hypothesis = "Nexa, decime la fecha"
+
+    def prepare(stage):
+        if stage == "synthetic_capture":
+            path = trial.native.with_name("capture.jsonl")
+            row = exp.read_json(path)
+            row["clips"][0].update(leading_speech_cut=False)
+            native.write(path, row)
+
+    trial.mutate = prepare
+    trial.run(name="native")
+    trial.mutate = None
+    invoke = exp.invoke
+
+    def replay(argv, env):
+        code = invoke(argv, env)
+        path = Path(env["NEXA_LAB_RECEIPTS"])
+        row = exp.read_json(path)
+        if path.name == "full_text.receipts.jsonl":
+            row.update(reply="Son las 5:01.", playback="completed", admitted=True)
+        else:
+            # The second dispatch may take a different amount of wall time.
+            row.update(observation_ms=len(trial.calls) + 3)
+        native.write(path, row)
+        return code
+
+    monkeypatch.setattr(exp, "invoke", replay)
+    totals = trial.ablate()["result"]["by_expected"]["time"]
+    assert totals["request_partition"] == {"full_text_only_correct": 1}
+    assert totals["scenarios"]["full_text"]["phases"] == {"correct_reply": 1}
+    assert totals["control_vs_native"]["changed_decisions"] == 0
+    assert totals["full_text_vs_control"]["admitted"] == {"gained": 1, "lost": 0}
+    assert totals["full_text_vs_control"]["changed_decisions"] == 1
+
+
 def test_guard_keeps_named_negatives_and_counts_accidental_posts(trial):
     trial.bank = native.bank(trial.root / "guard", "guard")
     trial.unsafe = True
@@ -248,6 +329,28 @@ def test_invalid_reference_never_reaches_the_mock(trial, fault):
             f.write(b" ")
     trial.ablate(2, sha="a" * 64 if fault == "sha" else None)
     assert not trial.calls
+
+
+def test_reindexed_but_false_receipt_summary_is_recomputed(trial):
+    trial.run(name="native")
+    path = trial.native.with_name("report.json")
+    report = exp.read_json(path)
+    report["cases"]["tune-0-000-0"] = "duplicate"
+    native.write(path, report)
+    index = exp.read_json(trial.native)
+    index["artifacts"][path.name] = exp.digest(path)
+    native.write(trial.native, index)
+    trial.ablate(2)
+    assert not trial.calls
+
+
+@pytest.mark.parametrize("location", ["bank", "native"])
+def test_never_creates_output_inside_the_reference(trial, location):
+    trial.run(name="native")
+    output = (trial.bank if location == "bank" else trial.native.parent) / "invalid"
+    args = [trial.bank, output, "--native", trial.native, exp.digest(trial.native)]
+    assert lab.main(list(map(str, args))) == 2
+    assert not output.exists()
 
 
 @pytest.mark.parametrize(
