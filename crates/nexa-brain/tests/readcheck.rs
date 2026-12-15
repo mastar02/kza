@@ -43,6 +43,12 @@ impl Query {
     }
 }
 
+fn addressed_body(normalized: &str) -> Option<&str> {
+    ["nexa ", "nexa, ", "nexa! ", "¡nexa! ", "nexa. "]
+        .into_iter()
+        .find_map(|head| normalized.strip_prefix(head))
+}
+
 // More restrictive than multi_rate.rs. Inspect punctuation before words()
 // can erase a quotation or fold an alias into the exact name.
 fn question(router: &RouterEngine, text: &str) -> Option<Query> {
@@ -50,9 +56,7 @@ fn question(router: &RouterEngine, text: &str) -> Option<Query> {
         return None;
     }
     let normalized = normalize_utterance(text);
-    let body = ["nexa ", "nexa, ", "nexa! ", "¡nexa! ", "nexa. "]
-        .into_iter()
-        .find_map(|head| normalized.strip_prefix(head))?;
+    let body = addressed_body(&normalized)?;
     let inner = body.strip_prefix('¿').unwrap_or(body);
     let inner = inner.strip_suffix(['?', '.']).unwrap_or(inner);
     if !inner
@@ -116,9 +120,8 @@ fn question(router: &RouterEngine, text: &str) -> Option<Query> {
     }
 }
 
-fn same_question(router: &RouterEngine, primary: &str, shadow: &str) -> Option<Query> {
-    let first = question(router, primary)?;
-    (first == question(router, shadow)?).then_some(first)
+fn same_question(primary: Option<Query>, shadow: Option<Query>) -> Option<Query> {
+    if primary == shadow { primary } else { None }
 }
 
 #[test]
@@ -147,8 +150,10 @@ fn only_two_independently_parsed_questions_about_the_same_thing() {
             Query::NamedLightOn,
         ),
     ] {
-        assert_eq!(same_question(&router, first, second), Some(expected));
-        assert_eq!(same_question(&router, second, first), Some(expected));
+        let a = question(&router, first);
+        let b = question(&router, second);
+        assert_eq!(same_question(a, b), Some(expected));
+        assert_eq!(same_question(b, a), Some(expected));
     }
     // Accents alone already agree on the ordinary corroboration path.
     assert_eq!(words("Nexa, ¿qué hora es?"), words("nexa que hora es"));
@@ -195,8 +200,10 @@ fn malformed_or_unaddressed_text_never_repairs_the_other_read() {
             "Nexa ¿está apagada la luz del escritorio?",
         ),
     ] {
-        assert!(question(&router, first).is_some() && question(&router, second).is_some());
-        assert_eq!(same_question(&router, first, second), None);
+        let a = question(&router, first);
+        let b = question(&router, second);
+        assert!(a.is_some() && b.is_some());
+        assert_eq!(same_question(a, b), None);
     }
 }
 

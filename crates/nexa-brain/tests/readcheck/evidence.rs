@@ -12,7 +12,9 @@ use std::{
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 
-use super::{Query, RouterEngine, same_question, words};
+use super::{
+    Query, RouterEngine, addressed_body, normalize_utterance, question, same_question, words,
+};
 
 const TUNE: &str = "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da";
 type Result<T> = std::result::Result<T, &'static str>;
@@ -173,11 +175,16 @@ impl Summary {
         let shadow = read["shadow"].as_str().ok_or("missing shadow field")?;
         let independent = read["kind"] == 5 && !words(shadow).is_empty();
         let different = independent && words(primary) != words(shadow);
-        let pair = if independent {
-            same_question(router, primary, shadow)
+        let (first, second) = if independent {
+            (question(router, primary), question(router, shadow))
         } else {
-            None
+            (None, None)
         };
+        let pair = same_question(first, second);
+        let both_named = independent
+            && [primary, shadow]
+                .into_iter()
+                .all(|text| addressed_body(&normalize_utterance(text)).is_some());
         let veto = different && isolated_veto(turn);
         let candidate = veto && pair.is_some() && single && evidence(read);
 
@@ -195,6 +202,25 @@ impl Summary {
         self.count("independent_pairs", independent);
         self.count("unequal_words", different);
         self.count("confirmed_disagreement_vetoes", veto);
+        self.count("query_disagreement_vetoes", target && veto);
+        let named_veto = target && veto && both_named;
+        self.count("query_veto_both_named", named_veto);
+        self.count(
+            "named_veto_only_turbo",
+            named_veto && first.is_some() && second.is_none(),
+        );
+        self.count(
+            "named_veto_only_parakeet",
+            named_veto && second.is_some() && first.is_none(),
+        );
+        self.count(
+            "named_veto_neither",
+            named_veto && first.is_none() && second.is_none(),
+        );
+        self.count(
+            "named_veto_both_valid",
+            named_veto && first.is_some() && second.is_some(),
+        );
         self.count("typed_equal_words", !different && pair.is_some());
         self.count("typed_unequal_words", different && pair.is_some());
         self.count("candidate_expected", candidate && correct);
@@ -203,6 +229,7 @@ impl Summary {
             self.comparisons.push(json!({
                 "id":case["id"], "clip":read["clip"], "expected":expected,
                 "historical_admitted":turn["admitted"], "independent":independent,
+                "both_named":both_named, "turbo_query":first, "parakeet_query":second,
                 "unequal_words":different, "historical_disagreement_veto":veto,
                 "typed_pair":pair, "single":single, "recorded_evidence":evidence(read),
                 "candidate":candidate
@@ -266,6 +293,14 @@ pub(super) fn measure() -> Result<Value> {
         let target = matches!(case["expected"].as_str(), Some("time" | "state"));
         stats.count("query_cases", target);
         stats.count("queries_without_clips", target && clips.is_empty());
+        let id = case["id"].as_str().ok_or("missing case ID")?;
+        let original = report["cases"][id]
+            .as_str()
+            .ok_or("missing original outcome")?;
+        stats.count(
+            "historical_correct_replies",
+            target && original == "correct_reply",
+        );
         for (i, clip) in clips.iter().enumerate() {
             let read = parse(rows.next().ok_or("missing ASR")?)?;
             let turn = parse(turns.next().ok_or("missing TURN")?)?;
@@ -317,6 +352,25 @@ fn a_rejected_clip_is_not_automatically_a_candidate() -> Result<()> {
     };
     assert_eq!(measure(&read, &turn, true)?, 1);
     assert_eq!(measure(&read, &turn, false)?, 0);
+    let mut stats = Summary::default();
+    for (a, b) in [
+        ("Nexa decime en la hora", "Nexa decime la hora"),
+        ("Nexa qué hora tenemos", "Nexa qué ahora tenemos"),
+        ("Alexa decime la hora", "Nexa qué hora es"),
+    ] {
+        let mut changed = read.clone();
+        changed["reads"][0]["text"] = json!(a);
+        changed["shadow"] = json!(b);
+        stats.observe(&router, &case, true, &changed, &turn)?;
+    }
+    assert_eq!(stats.counts["query_disagreement_vetoes"], 3);
+    assert_eq!(stats.counts["query_veto_both_named"], 2);
+    assert_eq!(stats.counts["named_veto_only_turbo"], 1);
+    assert_eq!(stats.counts["named_veto_only_parakeet"], 1);
+    assert_eq!(stats.counts["candidate_expected"], 0);
+    // A spurious agreement on a control must be counted as unexpected.
+    stats.observe(&router, &json!({"expected":"none"}), true, &read, &turn)?;
+    assert_eq!(stats.counts["candidate_unexpected"], 1);
     for (key, value) in [
         ("admitted", json!(true)),
         ("reason", json!("preceding_speech_cut")),
