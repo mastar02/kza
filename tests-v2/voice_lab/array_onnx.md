@@ -206,3 +206,56 @@ duplicado, publicación en ruido, empate sin veto o discrepancia a señal
 idéntica impide proponer sustitución incluso con ganancia neta. No se
 estiman falsos positivos por hora, conversación, visitas ni cobertura en la
 casa real.
+
+### Uso del contraste P12
+
+El protocolo específico se fijó en `31b1a703`. Generar primero el informe
+de referencia con `3e69c93c` y su SHA externo. Usar la misma grilla rápida
+o completa y mantener la misma opción de recuperación para las dos corridas.
+`PROBE` es el archivo ONNX de P12 con `melspectrogram.onnx` y
+`embedding_model.onnx` en su directorio.
+
+```sh
+umask 077
+python tests-v2/voice_lab/array_lab.py "$TUNE" "$REPORT_P12" \
+  --onnx "$MODELS" "$ORT" "$VAD_SHA" "$ORT_SHA" \
+  --p12 "$PROBE" --reference "$REPORT_3E69" "$REPORT_SHA"
+```
+
+Se exige que `reference_git` sea la revisión anterior y que la reconstrucción
+de `primary` coincida caso por caso. Los puntajes ofrecidos en cada brazo
+se cotejan por una huella de los pares VAD y detector calculada por separado
+en Rust y Python. Una diferencia en una sola sala invalida el análisis.
+
+El informe emplea un esquema de simulación independiente y
+`rollout_eligible=false`. Los cruces no son admisiones. Los resultados del
+árbitro en competencia hipotética no describen la política secundaria
+del servicio.
+
+* `acoustic_coverage` se indexa por sala física. `primary` y `raw_p12`
+  cuentan los ensayos en que cruzó cada cabeza. `desk_p12` y `all_p12`
+  cuentan los ensayos con algún cruce ofrecido en cada simulación.
+  `n` incluye todos los perfiles. Los prefijos `local_` y `distant_`
+  restringen las cuentas a perfiles con objetivo inequívoco, al micrófono
+  de origen o a otro micrófono, respectivamente. Por sala hay 30 y 90
+  ensayos de esos tipos en la grilla rápida. Los controles sin voz,
+  empates y pérdidas de dispositivo quedan fuera de estos dos desgloses.
+* `first_relation` en la traza y las seis categorías por sala comparan
+  el primer cruce de cada cabeza sin importar si P12 está habilitada en
+  esa sala. `simultaneous_frames` contabiliza todos los cuadros en que
+  ambas alcanzaron el umbral. `later_probe_contributions` suma cuadros
+  posteriores al primer cruce local de primaria en los que sólo P12
+  alcanzó su umbral. Una contribución posterior puede no iniciar una
+  captura si el flujo de esa sala está ocupado.
+* En `overall.source_risk` y los restantes grupos, cada alternativa se
+  compara con `primary` sobre perfiles de origen inequívoco.
+  `initial_no_crossing_to` desglosa los resultados de los ensayos en que
+  antes no cruzaba ningún micrófono. `new_single_desk_clear` cuenta
+  entradas nuevas al estado de una única elección clara de escritorio
+  cuando el origen era otra sala. `new_wrong_clear` y `new_wrong_ambiguous`
+  cuentan entradas en cada categoría, incluso cambios de ambigüedad.
+  No se suman como si fueran nuevas órdenes.
+* `counterexamples` conserva cada motivo de refutación por brazo.
+  `substitution_refuted` compara las alternativas por separado. Las
+  ganancias y pérdidas en los ensayos repetidos no deben extrapolarse a
+  una tasa de uso doméstico.

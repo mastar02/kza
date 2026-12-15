@@ -174,18 +174,20 @@ def coverage(plan, rows, cache):
             c[q["first_relation"]] += 1
             c["simultaneous_frames"] += q["simultaneous_frames"]
             c["later_probe_contributions"] += q["later_probe_contributions"]
-            c["primary"] += trace["first_frame"] is not None
-            c["raw_p12"] += q["head"]["first_frame"] is not None
+            hits = {
+                "primary": trace["first_frame"] is not None,
+                "raw_p12": q["head"]["first_frame"] is not None,
+            }
             for arm in ARMS[1:]:
-                c[arm] += (
-                    enabled(room, arm)
-                    and q["combined"]["first_frame"] is not None
-                    or trace["first_frame"] is not None
-                )
+                hits[arm] = hits["primary"] or (enabled(room, arm) and hits["raw_p12"])
+            for key, hit in hits.items():
+                c[key] += hit
             if lab.TARGETS[trial["profile"]][0] == "source":
                 code = "local" if role == 0 else "distant"
                 c[code + "_n"] += 1
                 c[code + "_new_p12_only"] += q["first_relation"] == "p12_only"
+                for key, hit in hits.items():
+                    c[code + "_" + key] += hit
     relations = (
         "none",
         "primary_only",

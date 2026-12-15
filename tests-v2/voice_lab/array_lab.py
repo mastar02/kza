@@ -430,7 +430,14 @@ def main(argv=None):
         return 2
     finally:
         os.umask(previous)
-    print(json.dumps({"status": "measured", "by_kind": data}, sort_keys=True))
+    message = {"status": "measured", "by_kind": data}
+    if args.p12:
+        message.update(
+            simulation="hypothetical_competition_local_primary_priority_on_same_frame",
+            rollout_eligible=False,
+            production_authorized_by_report=False,
+        )
+    print(json.dumps(message, sort_keys=True))
     return 0
 
 

@@ -145,9 +145,15 @@ def paired(simulation, monkeypatch):
     ]
 
 
-def test_reference_bound_coverage_and_wrong_desk_are_separate(paired):
+def test_reference_bound_coverage_and_wrong_desk_are_separate(paired, capsys):
     assert lab.main(paired) == 0
     report = exp.read_json(Path(paired[1]))
+    console = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert console["simulation"] == report["simulation"]
+    assert (
+        not console["rollout_eligible"]
+        and not console["production_authorized_by_report"]
+    )
     assert report["reference_sha256"] == paired[-1]
     assert report["schema"] == "nexa-synthetic-array-p12-counterfactual-v1"
     assert all(
@@ -165,6 +171,10 @@ def test_reference_bound_coverage_and_wrong_desk_are_separate(paired):
     assert all(c[k]["primary"] == 0 and c[k]["p12_only"] == 192 for k in c)
     assert all(c[k]["all_p12"] == 192 for k in c)
     assert c["escritorio"]["desk_p12"] == 192
+    assert c["escritorio"]["local_n"] == c["escritorio"]["local_desk_p12"] == 30
+    assert c["escritorio"]["distant_n"] == c["escritorio"]["distant_desk_p12"] == 90
+    assert c["living"]["local_desk_p12"] == c["hall"]["distant_desk_p12"] == 0
+    assert c["living"]["local_all_p12"] == 30 and c["hall"]["distant_all_p12"] == 90
     assert all(c[k]["desk_p12"] == 0 for k in ("hall", "cocina", "living"))
     risk = report["overall"]["source_risk"]
     assert risk["desk_p12"]["initial_no_crossing_to"] == dict(
