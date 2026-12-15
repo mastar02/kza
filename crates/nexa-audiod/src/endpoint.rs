@@ -81,6 +81,8 @@ pub struct PostWakeEndpoint {
     last_level_voice: Duration,
     last_vad_voice: Duration,
     last_strong_level_voice: Duration,
+    #[cfg(feature = "voice-lab")]
+    lab_settle: Duration,
     frames: Vec<ObservedFrame>,
     quiet_below_floor: Vec<f32>,
     decision: EndpointDecision,
@@ -118,10 +120,20 @@ impl PostWakeEndpoint {
             last_level_voice: Duration::ZERO,
             last_vad_voice: Duration::ZERO,
             last_strong_level_voice: Duration::ZERO,
+            #[cfg(feature = "voice-lab")]
+            lab_settle: Duration::ZERO,
             frames: Vec::with_capacity(64),
             quiet_below_floor: Vec::with_capacity(64),
             decision: EndpointDecision::Listening,
         }
+    }
+
+    #[cfg(feature = "voice-lab")]
+    #[must_use]
+    pub(crate) fn with_lab_settle_ms(mut self, ms: u64) -> Self {
+        assert!(matches!(ms, 0 | 720 | 800 | 880));
+        self.lab_settle = Duration::from_millis(ms);
+        self
     }
 
     #[must_use]
@@ -217,6 +229,13 @@ impl PostWakeEndpoint {
             && self.elapsed - self.last_vad_voice >= VAD_END_SILENCE
             && self.elapsed - self.last_strong_level_voice >= LEVEL_END_SILENCE;
         let quiet = level_quiet || vad_agc_quiet;
+        // Experimental veto only. Preserve the existing evidence, hard cap
+        // and fast pre-roll branch. Count elapsed captured audio, not wall time.
+        #[cfg(feature = "voice-lab")]
+        let quiet = quiet
+            && (self.vad_voice < MIN_VOICE
+                || self.elapsed - self.last_vad_voice.max(self.last_strong_level_voice)
+                    >= self.lab_settle);
 
         let has_speech_evidence = self.has_speech_evidence();
 

@@ -132,6 +132,8 @@ struct Lab {
     probe: Option<(Arc<Mutex<OpenWakeWord>>, f32)>,
     verifier: Arc<SharedShadow<Verifier>>,
     threshold: f32,
+    #[cfg(feature = "voice-lab")]
+    settle_ms: u64,
 }
 
 fn room() -> RoomDefinition {
@@ -185,6 +187,8 @@ impl Lab {
             },
             self.threshold,
         );
+        #[cfg(feature = "voice-lab")]
+        let pipe = pipe.with_lab_settle_ms(self.settle_ms);
         let worker = tokio::spawn(pipe.run(service.clone(), self.verifier.clone(), shutdown));
         let frames = pcm.len() / FRAME_SAMPLES;
         let mut clips = Vec::new();
@@ -464,6 +468,14 @@ async fn synthetic_capture() {
         .parse()
         .unwrap();
     assert!((0.01..=1.0).contains(&threshold));
+    let settle_ms = env::var_os("NEXA_LAB_SETTLE_MS")
+        .map(|s| s.into_string().unwrap().parse::<u64>().unwrap())
+        .unwrap_or_default();
+    assert!(matches!(settle_ms, 0 | 720 | 800 | 880));
+    assert!(
+        settle_ms == 0 || cfg!(feature = "voice-lab"),
+        "missing voice-lab feature"
+    );
     init_cpu().unwrap();
     let model_path = env::var_os("NEXA_LAB_WAKE")
         .map(PathBuf::from)
@@ -481,6 +493,8 @@ async fn synthetic_capture() {
         )
     });
     let lab = Lab {
+        #[cfg(feature = "voice-lab")]
+        settle_ms,
         probe,
         vad: Arc::new(Mutex::new(
             Silero::open(&models.join("vad/silero_vad.onnx")).unwrap(),
@@ -505,6 +519,9 @@ async fn synthetic_capture() {
         result["id"] = row["id"].clone();
         result["sha256"] = row["sha256"].clone();
         result["threshold"] = json!(threshold);
+        if settle_ms != 0 {
+            result["settle_ms"] = json!(settle_ms);
+        }
         writeln!(output, "{result}").unwrap();
         n += 1;
     }

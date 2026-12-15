@@ -459,6 +459,8 @@ struct RoomProcessor<V, W> {
     room: MicrophoneRoomStatus,
     inference: Arc<Mutex<(V, W)>>,
     wake_threshold: f32,
+    #[cfg(feature = "voice-lab")]
+    lab_settle_ms: u64,
     follow_up_window: Duration,
     arbiter: WakeArbiter,
 }
@@ -484,10 +486,21 @@ where
                 },
                 inference: Arc::new(Mutex::new((vad, wake))),
                 wake_threshold,
+                #[cfg(feature = "voice-lab")]
+                lab_settle_ms: 0,
                 follow_up_window: FOLLOW_UP_WINDOW,
                 arbiter: WakeArbiter::default(),
             },
         }
+    }
+
+    /// Select the end-of-speech experiment for this synthetic pipeline only.
+    #[cfg(feature = "voice-lab")]
+    #[must_use]
+    pub fn with_lab_settle_ms(mut self, ms: u64) -> Self {
+        assert!(matches!(ms, 0 | 720 | 800 | 880));
+        self.processor.lab_settle_ms = ms;
+        self
     }
 
     /// Configure the post-command follow-up listening window duration.
@@ -1816,6 +1829,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         room,
         inference,
         wake_threshold,
+        #[cfg(feature = "voice-lab")]
+        lab_settle_ms,
         follow_up_window,
         arbiter,
     } = processor;
@@ -2293,6 +2308,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 floor,
                 preroll_voiced_frames >= PREROLL_MIN_VOICED_FRAMES,
             );
+            #[cfg(feature = "voice-lab")]
+            let endpoint = endpoint.with_lab_settle_ms(*lab_settle_ms);
             let mut recording = Recording::new(UtteranceKind::Command, score);
             let interruption_frames = interrupted.prepend(&mut recording, preroll.len() - start);
             recording.leading_speech_cut = !speaking
@@ -2403,6 +2420,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 .count();
             let endpoint =
                 PostWakeEndpoint::with_preroll_speech(floor, voiced >= PREROLL_MIN_VOICED_FRAMES);
+            #[cfg(feature = "voice-lab")]
+            let endpoint = endpoint.with_lab_settle_ms(*lab_settle_ms);
             tracing::info!(room_id=%room.room_id,score,threshold=wake_threshold.max(0.55),rms,
                 multi_rate=true,preroll_frames=kept,preroll_voiced_frames=voiced,"wake word detected");
             service.record_wake(&room.room_id, WakeEvent::Detected);
