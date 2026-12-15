@@ -1,0 +1,376 @@
+//! Ordinary single-wake commands with a live, simulated HA state feed. A
+//! successful HTTP response alone is insufficient for a spoken confirmation.
+use super::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU8, Ordering},
+};
+
+const DESK: &str = "escritorio";
+const LIGHT: &str = "light.grupo_escritorio";
+const LAMP: &str = "light.fixture";
+const AIR: &str = "climate.aire_escritorio";
+const READING: &str = "scene.escritorio_lectura";
+const WEATHER: &str = "weather.fixture";
+const HOME: &str = "PATH_TYPE_FAST_DOMOTICS";
+
+async fn office() -> Result<(Harness, MockServer)> {
+    let ha = MockServer::start().await;
+    let level = Arc::new(AtomicU8::new(0));
+    let cooling = Arc::new(AtomicBool::new(false));
+    let brightness = level.clone();
+    let mode = cooling.clone();
+    Mock::given(method("GET")).respond_with(move |r:&wiremock::Request| {
+        let value=brightness.load(Ordering::SeqCst);
+        let power=if value==0 {"off"} else {"on"};
+        let attrs=json!({"supported_color_modes":["brightness"],"brightness":value});
+        let mut group=attrs.clone();
+        group["entity_id"]=json!([LAMP]);
+        let air=if mode.load(Ordering::SeqCst) {"cool"} else {"off"};
+        let states=[
+            json!({"entity_id":LIGHT,"state":power,"attributes":group}),
+            json!({"entity_id":LAMP,"state":power,"attributes":attrs}),
+            json!({"entity_id":READING,"state":"unknown","attributes":{"entity_id":[LAMP]}}),
+            json!({"entity_id":WEATHER,"state":"sunny","attributes":{"temperature":21,"humidity":55}}),
+            json!({"entity_id":AIR,"state":air,"attributes":{
+                "hvac_modes":["off","cool","heat"],"temperature":22.5,"current_temperature":24,
+                "min_temp":16,"max_temp":30,"target_temp_step":0.5,"supported_features":1
+            }}),
+        ];
+        let row=match r.url.path() {
+            "/api/states"=>json!(states),
+            "/api/config"=>json!({"unit_system":{"temperature":"°C"}}),
+            path=>{
+                let Some(row)=states.into_iter().find(|v|path.strip_prefix("/api/states/")==v["entity_id"].as_str()) else {return ResponseTemplate::new(404)};
+                row
+            }
+        };
+        ResponseTemplate::new(200).set_body_json(row)
+    }).mount(&ha).await;
+    for (pct, raw) in [(40, 102), (80, 204)] {
+        let level = level.clone();
+        Mock::given(method("POST"))
+            .and(path("/api/services/light/turn_on"))
+            .and(body_json(json!({"entity_id":LAMP,"brightness_pct":pct})))
+            .respond_with(move |_: &wiremock::Request| {
+                level.store(raw, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!([]))
+            })
+            .mount(&ha)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/services/climate/set_hvac_mode"))
+        .and(body_json(json!({"entity_id":AIR,"hvac_mode":"cool"})))
+        .respond_with(move |_: &wiremock::Request| {
+            cooling.store(true, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!([]))
+        })
+        .mount(&ha)
+        .await;
+    let mut h = Harness::start_with_sync(|cfg| {
+        cfg.core.home_assistant.url = ha.uri();
+        cfg.core.home_assistant.weather_entity = WEATHER.into();
+        cfg.core.home_assistant.full_refresh_interval_s = 60;
+        cfg.core.llm.fast_router_url = format!("{}/fast/v1", ha.uri());
+        cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", ha.uri());
+        cfg.core.llm.cloud_consent = false;
+        for room in &mut cfg.rooms.rooms {
+            if room.room_id == DESK {
+                room.default_light = Some(LIGHT.into());
+                room.default_climate = Some(AIR.into());
+            }
+        }
+        let policy = &mut cfg.ha_controls;
+        *policy = Default::default();
+        for (id, op) in [
+            (LIGHT, "brightness"),
+            (LAMP, "brightness"),
+            (AIR, "set_hvac_mode"),
+            (READING, "activate_scene"),
+        ] {
+            policy.entities.insert(id.into(), vec![op.into()]);
+        }
+        policy.groups.insert(LIGHT.into(), vec![LAMP.into()]);
+        policy.scenes.insert(
+            READING.into(),
+            vec![nexa_config::SceneEffectConfig {
+                entity_id: LAMP.into(),
+                operation: "brightness".into(),
+                brightness_pct: Some(80),
+                brightness: None,
+                color_temp_kelvin: None,
+            }],
+        );
+    })
+    .await?;
+    private_review::private_mode(&mut h, true).await?;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let view = h
+                .client
+                .get_home_catalog(v1::GetHomeCatalogRequest {
+                    actor: Some(actor(Role::Home, &[P::HomeRead])),
+                })
+                .await?
+                .into_inner();
+            if !view.stale {
+                return Ok::<_, tonic::Status>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    Ok((h, ha))
+}
+
+async fn posts(ha: &MockServer) -> Result<Vec<Value>> {
+    ha.received_requests()
+        .await
+        .ok_or("missing request log")?
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| Ok(json!([r.url.path(), r.body_json::<Value>()?])))
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Forty,
+    Reading,
+    Cool,
+}
+
+impl Change {
+    fn post(self) -> Value {
+        match self {
+            Self::Cool => {
+                json!(["/api/services/climate/set_hvac_mode",{"entity_id":AIR,"hvac_mode":"cool"}])
+            }
+            Self::Forty => {
+                json!(["/api/services/light/turn_on",{"entity_id":LAMP,"brightness_pct":40}])
+            }
+            Self::Reading => {
+                json!(["/api/services/light/turn_on",{"entity_id":LAMP,"brightness_pct":80}])
+            }
+        }
+    }
+    fn verify(self, r: &v1::HomeActionReceipt) {
+        let (root, operation, leaf, effect) = match self {
+            Self::Forty => (LIGHT, "brightness", LAMP, "brightness"),
+            Self::Reading => (READING, "activate_scene", LAMP, "brightness"),
+            Self::Cool => (AIR, "set_hvac_mode", AIR, "set_hvac_mode"),
+        };
+        assert_eq!(r.entity_id, root);
+        assert_eq!(r.operation, operation);
+        assert_eq!(r.status, "confirmed");
+        assert_eq!(r.effects.len(), 1);
+        assert_eq!(r.effects[0].entity_id, leaf);
+        assert_eq!(r.effects[0].operation, effect);
+        assert_eq!(r.effects[0].status, "confirmed");
+    }
+}
+
+type Step<'a> = (&'a str, &'a str, &'a str, &'a str, Option<Change>);
+
+/// Every sequence starts with the lights and climate off. At most one
+/// mutation per sequence; later queries must reuse its confirmed state.
+async fn run(steps: &[Step<'_>]) -> Result {
+    let (mut h, ha) = office().await?;
+    let mut events = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+            )),
+        })
+        .await?
+        .into_inner();
+    let mut expected = None;
+    let mut sent = vec![];
+    for (i, &(source, text, path, reply, change)) in steps.iter().enumerate() {
+        h.clock.advance(60);
+        let id = format!("spoken-{i}");
+        h.capture_clip(
+            text,
+            v1::AudioUtterance {
+                room_id: source.into(),
+                utterance_id: id.clone(),
+                kind: Kind::Command.into(),
+                uncontested_wake: true,
+                wake_score: 0.84,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        if path.is_empty() {
+            assert_eq!(turn["admitted"], false, "{text} {turn}");
+            assert_eq!(turn["reason"], "non_immediate:negation", "{text} {turn}");
+        } else {
+            assert_eq!(turn["admitted"], true, "{text} {turn}");
+            assert_eq!(turn["path"], path, "{text} {turn}");
+            assert_eq!(receive(&mut h.spoken).await?, reply, "{text} {turn}");
+            h.playback().await?;
+            loop {
+                let playback: Value =
+                    serde_json::from_str(&event(&mut events, Event::Tts, &id).await?.payload_json)?;
+                if playback["status"] != "started" {
+                    assert_eq!(playback["status"], "completed", "{text}");
+                    break;
+                }
+            }
+        }
+        if let Some(action) = change {
+            assert!(expected.replace(action).is_none());
+            sent.push(action.post());
+        }
+        let receipts = h
+            .client
+            .list_ha_actions(v1::ListHaActionsRequest {
+                actor: Some(actor(Role::Operator, &[P::DiagnosticsRead])),
+                limit: 10,
+            })
+            .await?
+            .into_inner()
+            .receipts;
+        assert_eq!(receipts.len(), sent.len(), "{text}");
+        if let Some(action) = expected {
+            action.verify(&receipts[0]);
+        }
+        assert_eq!(posts(&ha).await?, sent, "{text}");
+        assert!(h.queries.try_recv().is_err(), "{text}");
+    }
+    drop(events);
+    h.stop().await?;
+    assert_eq!(posts(&ha).await?, sent);
+    Ok(())
+}
+
+#[tokio::test]
+async fn percentage_is_confirmed_then_visible_from_another_room() -> Result {
+    for text in [
+        "Nexa, poné la luz al 40 por ciento.",
+        "Nexa, poné la luz al cuarenta por ciento.",
+    ] {
+        run(&[
+            (
+                DESK,
+                text,
+                HOME,
+                "En el escritorio, la luz está al 40 por ciento.",
+                Some(Change::Forty),
+            ),
+            (
+                "hall",
+                "Nexa, ¿cómo está la luz del escritorio?",
+                HOME,
+                "La luz está encendida al 40 por ciento.",
+                None,
+            ),
+        ])
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_clock_weather_and_room_temperature_have_different_sources() -> Result {
+    // The harness starts at 1_800_000_000_000 ms, 05:00 in Montevideo.
+    run(&[
+        (
+            DESK,
+            "Nexa, ¿qué hora es?",
+            "PATH_TYPE_FAST_TIME",
+            "Son las 5:01.",
+            None,
+        ),
+        (
+            DESK,
+            "Nexa, ¿qué temperatura hace?",
+            "PATH_TYPE_FAST_WEATHER",
+            "Hay 21 grados, soleado, 55 por ciento de humedad.",
+            None,
+        ),
+        (
+            "living",
+            "Nexa, ¿qué temperatura hay en el escritorio?",
+            HOME,
+            "Hay 24 grados en ese ambiente.",
+            None,
+        ),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn climate_asks_for_a_mode_then_confirms_only_an_explicit_setting() -> Result {
+    run(&[
+        (
+            DESK,
+            "Nexa, prendé el aire.",
+            HOME,
+            "¿En qué modo? Podés decir «prendé el aire en frío».",
+            None,
+        ),
+        (
+            DESK,
+            "Nexa, prendé el aire en frío.",
+            HOME,
+            "El aire del escritorio está en modo frío.",
+            Some(Change::Cool),
+        ),
+        (
+            "hall",
+            "Nexa, ¿cómo está el aire del escritorio?",
+            HOME,
+            "El aire está en modo frío, a 22,5 grados. El ambiente está a 24 grados.",
+            None,
+        ),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn named_scene_changes_only_its_reviewed_leaf() -> Result {
+    run(&[
+        (
+            "hall",
+            "Nexa, activá la escena lectura del escritorio.",
+            HOME,
+            "Escena confirmada.",
+            Some(Change::Reading),
+        ),
+        (
+            DESK,
+            "Nexa, ¿cómo está la luz?",
+            HOME,
+            "La luz está encendida al 80 por ciento.",
+            None,
+        ),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn negation_and_an_unconfigured_destination_never_default_to_the_office() -> Result {
+    run(&[
+        (
+            DESK,
+            "Nexa, prendé el aire del hall.",
+            HOME,
+            "No tengo un aire configurado para esa habitación.",
+            None,
+        ),
+        (
+            DESK,
+            "Nexa, no pongas la luz al 40 por ciento.",
+            "",
+            "",
+            None,
+        ),
+    ])
+    .await
+}
