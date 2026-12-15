@@ -6,6 +6,7 @@ import os
 import pathlib
 import sys
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
@@ -13,7 +14,7 @@ from typing import Any
 import numpy as np
 
 from nexa_ml.observability import InferenceTiming
-from nexa_ml.offline import assert_offline_effective, reject_remote_source
+from nexa_ml.offline import OfflineViolationError, assert_offline_effective, reject_remote_source
 from nexa_ml.slot import InvalidInputError, ResourceExhaustedError, SlotUnavailableError
 from nexa_ml.whisper_slot import TranscribeOptions, Transcription, transcribe_blocking
 
@@ -22,7 +23,18 @@ logger = logging.getLogger(__name__)
 REVIEW_SLOT_ID = "stt-review"
 REVIEW_MODEL_ID = "whisper-large-v3-int8-cpu"
 REVIEW_MAX_SECONDS = 12
-_OPTIONS = TranscribeOptions("es", 1, False, None, None)
+# Measured from close(), including the overlapping gRPC grace period.
+# systemd allows 10 seconds for the entire process to stop.
+_DRAIN_WARN_S = 7.0
+_OPTIONS = TranscribeOptions(language="es", beam_size=1, vad_filter=False, initial_prompt=None, hotwords=None)
+
+
+class _MissingBundle(SlotUnavailableError):
+    """The local bundle is absent or incomplete."""
+
+
+class _UnsupportedBackend(SlotUnavailableError):
+    """The loader did not provide the required CPU int8 backend."""
 
 
 def review_loader(models_dir: str | None, *, offline: bool) -> Callable[[], Any]:
@@ -40,7 +52,7 @@ def review_loader(models_dir: str | None, *, offline: bool) -> Callable[[], Any]
         if not all(
             (root / filename).is_file() for filename in ("model.bin", "config.json", "tokenizer.json")
         ):
-            raise SlotUnavailableError("missing local review files")
+            raise _MissingBundle("missing local review files")
         from faster_whisper import WhisperModel  # noqa: PLC0415 - lazy, offline
 
         model = WhisperModel(
@@ -48,7 +60,7 @@ def review_loader(models_dir: str | None, *, offline: bool) -> Callable[[], Any]
         )
         if model.model.device != "cpu" or model.model.compute_type not in ("int8", "int8_float32"):
             model.model.unload_model()
-            raise SlotUnavailableError("unsupported review backend")
+            raise _UnsupportedBackend("unsupported review backend")
         return model
 
     return load
@@ -63,7 +75,9 @@ class ReviewWhisper:
         self._model: Any = None
         self._permit = threading.Lock()
         self._closed = False
-        self._drain: Future[None] | None = None
+        self._drain: Future[float] | None = None
+        self._drain_started = 0.0
+        self._drain_warned = False
 
     @staticmethod
     def options(*, language: str, beam_size: int, initial_prompt: str, hotwords: str) -> TranscribeOptions:
@@ -72,13 +86,26 @@ class ReviewWhisper:
         return _OPTIONS
 
     def _load(self) -> None:
+        reason = "priority"
         try:
             if sys.platform == "linux":
                 # On Linux nice is per thread. New CT2 workers inherit this priority.
                 os.nice(10)
+            reason = "loader"
             self._model = self._loader()
-        except Exception:  # noqa: BLE001 - unavailable until restart, no native diagnostics
-            logger.warning("Private review model unavailable")
+            if self._model is not None:
+                return
+        except _MissingBundle:
+            reason = "missing_bundle"
+        except _UnsupportedBackend:
+            reason = "unsupported_backend"
+        except OfflineViolationError:
+            reason = "offline_guard"
+        except SlotUnavailableError:
+            reason = "configuration"
+        except Exception:  # noqa: BLE001 - log only the fixed phase, never native diagnostics
+            pass
+        logger.warning("Private review unavailable until restart reason=%s", reason)
 
     async def transcribe(
         self, audio: np.ndarray, opts: TranscribeOptions, *, timing: InferenceTiming
@@ -103,6 +130,10 @@ class ReviewWhisper:
             native = self._executor.submit(infer, self._model)
             try:
                 return await asyncio.wrap_future(native)
+            except InvalidInputError:
+                raise InvalidInputError("invalid review input") from None
+            except ResourceExhaustedError:
+                raise ResourceExhaustedError("review resources exhausted") from None
             except Exception:
                 raise SlotUnavailableError("review inference failed") from None
         finally:
@@ -112,13 +143,14 @@ class ReviewWhisper:
             else:
                 native.add_done_callback(lambda _: self._permit.release())
 
-    def _unload(self) -> None:
+    def _unload(self) -> float:
         model, self._model = self._model, None
         if model is not None:
             try:
                 model.model.unload_model()
             except Exception:  # noqa: BLE001 - shutdown is best effort
                 logger.warning("Private review model unload failed")
+        return time.monotonic() - self._drain_started
 
     def close(self) -> None:
         """Reject new reviews and unload on the model thread after any active operation."""
@@ -126,10 +158,26 @@ class ReviewWhisper:
             return
         self._closed = True
         if self._executor is not None:
+            self._drain_started = time.monotonic()
             self._drain = self._executor.submit(self._unload)
             self._executor.shutdown(wait=False)
 
     async def wait_closed(self) -> None:
-        """Drain on worker shutdown without blocking the event loop."""
-        if self._drain is not None:
-            await asyncio.shield(asyncio.wrap_future(self._drain))
+        """Warn once if slow, retaining ownership until native work has returned."""
+        if self._drain is None:
+            return
+        drain = asyncio.wrap_future(self._drain)
+        remaining = _DRAIN_WARN_S - (time.monotonic() - self._drain_started)
+        # wait() times out without cancelling the queued unload behind the decode.
+        _, pending = await asyncio.wait({drain}, timeout=max(0.0, remaining))
+        if pending and not self._drain_warned:
+            self._drain_warned = True
+            elapsed = time.monotonic() - self._drain_started
+            logger.warning("Private review drain still pending elapsed_ms=%d", elapsed * 1000)
+        elapsed = await asyncio.shield(drain)
+        if elapsed >= _DRAIN_WARN_S and not self._drain_warned:
+            # A delayed server.stop() can enter wait_closed() after native completion.
+            self._drain_warned = True
+            logger.warning("Private review drain finished late elapsed_ms=%d", elapsed * 1000)
+        else:
+            logger.info("Private review drain finished elapsed_ms=%d", elapsed * 1000)

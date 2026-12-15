@@ -20,10 +20,10 @@ from nexa_ml.notify import SdNotifier
 from nexa_ml.observability import InferenceTiming
 from nexa_ml.offline import OfflineViolationError
 from nexa_ml.pb import common_pb2, ml_pb2, ml_pb2_grpc
-from nexa_ml.review import REVIEW_SLOT_ID, review_loader
+from nexa_ml.review import REVIEW_SLOT_ID, ReviewWhisper, review_loader
 from nexa_ml.runtime import MlRuntime, real_loaders
 from nexa_ml.server import serve
-from nexa_ml.slot import InvalidInputError, SlotUnavailableError
+from nexa_ml.slot import InvalidInputError, ResourceExhaustedError, SlotUnavailableError
 
 
 @pytest.fixture
@@ -69,6 +69,14 @@ async def assert_live(harness: Harness) -> None:
     for mode in (ml_pb2.STT_MODE_COMMAND, ml_pb2.STT_MODE_AMBIENT):
         output = await harness.stub.Transcribe(request(mode), timeout=1)
         assert output.model_id == "whisper-v3-turbo"
+
+
+def test_production_and_fixture_factories_both_supply_lazy_review(config, fakes, monkeypatch):
+    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        monkeypatch.setenv(name, "1")
+    assert callable(real_loaders(config).review_stt)
+    assert fakes.loaders(config.ambient_stt_workers).review_stt is fakes.review
+    assert fakes.review.loads == 0
 
 
 async def test_review_is_lazy_private_and_independent(harness: Harness, caplog) -> None:
@@ -173,7 +181,33 @@ async def test_private_failure_never_falls_back_or_changes_live_health(harness: 
         assert "private failure marker" not in exc.value.details()
     assert "private failure marker" not in caplog.text
     assert factory.loads == 1
+    if phase == "load":
+        assert caplog.text.count("unavailable until restart reason=loader") == 1
     assert not harness.fakes.command.models[0].calls
+    await assert_live(harness)
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (InvalidInputError, grpc.StatusCode.INVALID_ARGUMENT),
+        (ResourceExhaustedError, grpc.StatusCode.RESOURCE_EXHAUSTED),
+        (SlotUnavailableError, grpc.StatusCode.UNAVAILABLE),
+    ],
+)
+async def test_review_errors_keep_status_but_never_native_details(harness, error, status, caplog):
+    def fail():
+        raise error("private failure marker")
+
+    harness.fakes.review.hook = fail
+    with pytest.raises(grpc.aio.AioRpcError) as exc:
+        await harness.stub.Transcribe(request(), timeout=1)
+    assert exc.value.code() == status
+    assert "private failure marker" not in exc.value.details()
+    assert "private failure marker" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+    harness.fakes.review.hook = None
+    assert (await harness.stub.Transcribe(request(), timeout=1)).text
     await assert_live(harness)
 
 
@@ -205,7 +239,11 @@ async def test_cancelled_cold_request_does_not_leave_pcm_in_the_executor(harness
 
 
 @pytest.mark.parametrize("phase", ["load", "infer"])
-async def test_shutdown_drains_cancelled_review_on_its_own_thread(short_dir, config, fakes: Fakes, phase):
+async def test_shutdown_drains_cancelled_review_on_its_own_thread(
+    short_dir, config, fakes: Fakes, phase, monkeypatch, caplog
+):
+    monkeypatch.setattr("nexa_ml.review._DRAIN_WARN_S", 0.05)
+    caplog.set_level(logging.INFO, logger="nexa_ml.review")
     entered, release = gate(fakes.review, phase)
     runtime = MlRuntime(config, fakes.loaders(1))
     sock = short_dir / "ml.sock"
@@ -220,8 +258,15 @@ async def test_shutdown_drains_cancelled_review_on_its_own_thread(short_dir, con
             call.cancel()
             stop.set()
             async with asyncio.timeout(2):
-                while sock.exists():
+                while sock.exists() or "drain still pending" not in caplog.text:
                     await asyncio.sleep(0.01)
+            assert not task.done()
+            assert "drain finished" not in caplog.text
+            extra_wait = asyncio.create_task(runtime.review.wait_closed())
+            await asyncio.sleep(0.01)
+            extra_wait.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await extra_wait
             assert not task.done()
     finally:
         release.set()
@@ -231,6 +276,68 @@ async def test_shutdown_drains_cancelled_review_on_its_own_thread(short_dir, con
     model = fakes.review.models[0]
     assert model.model.unloaded == 1
     assert len(model.calls) == int(phase == "infer")
+    assert caplog.text.count("drain still pending elapsed_ms=") == 1
+    assert caplog.text.count("drain finished elapsed_ms=") == 1
+    assert "review hola" not in caplog.text
+
+
+async def test_overlapping_server_grace_does_not_hide_a_slow_completed_drain(harness, monkeypatch, caplog):
+    review = harness.runtime.review
+    started, release = gate(harness.fakes.review, "infer")
+    monkeypatch.setattr("nexa_ml.review._DRAIN_WARN_S", 0.02)
+    call = harness.stub.Transcribe(request(), timeout=2)
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        review.close()
+        await asyncio.sleep(0.04)
+    finally:
+        release.set()
+    await call
+    async with asyncio.timeout(1):
+        while not harness.fakes.review.models[0].model.unloaded:
+            await asyncio.sleep(0.001)
+    await review.wait_closed()
+    await review.wait_closed()
+    assert caplog.text.count("drain finished late elapsed_ms=") == 1
+    assert "still pending" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "reason", ["configuration", "missing_bundle", "unsupported_backend", "offline_guard", "priority"]
+)
+async def test_load_failure_logs_only_a_fixed_reason_once(reason, tmp_path, monkeypatch, caplog):
+    def deny(_increment):
+        raise PermissionError("private failure marker")
+
+    for flag in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        monkeypatch.setenv(flag, "0" if reason == "offline_guard" else "1")
+    if reason == "priority":
+        monkeypatch.setattr("nexa_ml.review.sys", types.SimpleNamespace(platform="linux"))
+        monkeypatch.setattr("nexa_ml.review.os", types.SimpleNamespace(nice=deny))
+    if reason == "unsupported_backend":
+        model = FakeWhisperModel("bad", None)
+        model.model.device = "cuda"
+        root = tmp_path / "whisper-large-v3"
+        root.mkdir()
+        for name in ("config.json", "model.bin", "tokenizer.json"):
+            (root / name).touch()
+        factory = types.SimpleNamespace(WhisperModel=lambda *args, **kwargs: model)
+        monkeypatch.setitem(sys.modules, "faster_whisper", factory)
+    loader = review_loader(str(tmp_path), offline=reason != "configuration")
+    review = ReviewWhisper(loader)
+    opts = review.options(language="es", beam_size=1, initial_prompt="", hotwords="")
+    try:
+        for _ in range(2):
+            with pytest.raises(SlotUnavailableError, match="review unavailable"):
+                await review.transcribe(np.zeros(8, np.float32), opts, timing=InferenceTiming())
+    finally:
+        review.close()
+        await review.wait_closed()
+    assert caplog.text.count(f"unavailable until restart reason={reason}") == 1
+    assert "private failure marker" not in caplog.text
+    assert str(tmp_path) not in caplog.text
+    assert "drain still pending" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 def test_only_complete_local_bundle_loads_int8_cpu(tmp_path: pathlib.Path, monkeypatch) -> None:

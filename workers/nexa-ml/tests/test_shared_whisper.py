@@ -35,6 +35,61 @@ def blocked(harness: Harness) -> Iterator[threading.Event]:
         release.set()
 
 
+async def test_native_release_notifies_on_loop_after_decrement(
+    harness: Harness, blocked: threading.Event
+) -> None:
+    slot = harness.runtime.command.slot
+    notify = slot.on_change
+    assert notify is not None
+    callbacks = []
+
+    def observe() -> None:
+        callbacks.append((threading.get_ident(), slot.inflight))
+        notify()
+
+    def hold(_model) -> int:
+        assert blocked.wait(GATE_TIMEOUT_S)
+        return threading.get_ident()
+
+    slot.on_change = observe
+    try:
+        task = slot.submit(hold)
+        assert slot.inflight == 1  # reserved synchronously before yielding
+        assert callbacks == []
+        blocked.set()
+        worker = await asyncio.wait_for(task, GATE_TIMEOUT_S)
+        assert worker != threading.get_ident()
+        assert callbacks == [(threading.get_ident(), 0)]
+    finally:
+        slot.on_change = notify
+
+
+async def test_command_can_overtake_an_already_notified_ambient(
+    harness: Harness, blocked: threading.Event
+) -> None:
+    active = await _enqueue(harness, 100)
+    ambient = await _enqueue(harness, 101, command=False)
+    slot = harness.runtime.command.slot
+    notify = slot.on_change
+    assert notify is not None
+    target = harness.runtime.command
+    opts = target.options(language="es", beam_size=5, initial_prompt="", hotwords="")
+    arriving = []
+
+    def handoff() -> None:
+        slot.on_change = notify
+        # Both callbacks run next turn, command first, after the ambient wake here.
+        arriving.append(asyncio.create_task(target.transcribe(np.zeros(102, np.float32), opts)))
+        notify()
+
+    slot.on_change = handoff
+    blocked.set()
+    async with asyncio.timeout(GATE_TIMEOUT_S):
+        await asyncio.gather(active, ambient)
+        await arriving[0]
+    assert [c["samples"] for c in harness.fakes.command.models[0].calls] == [100, 102, 101]
+
+
 async def test_shared_command_burst_rejects_overflow_before_inference(
     harness: Harness, blocked: threading.Event, config: MlConfig, caplog: pytest.LogCaptureFixture
 ) -> None:
