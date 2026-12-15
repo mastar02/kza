@@ -377,7 +377,15 @@ fn blanked_or_repeated_frames_never_inflate_retention() {
     assert_eq!(c["unmatched_chunks"], 1);
     assert_eq!(mix.coverage(None, &mix.injected, true)["retained"], 0);
     let processed = mix.injected.clone();
+    // Values are one-based. Altering the absent value 19 does not change
+    // coverage. Altering delivered value 18 removes exactly one block,
+    // despite its duplicate in the published clip.
     mix.injected[18 * FRAME_SAMPLES] += 0.05;
+    assert_eq!(
+        mix.coverage(Some(&clip), &processed, true)["retained"],
+        2 * FRAME_SAMPLES
+    );
+    mix.injected[17 * FRAME_SAMPLES] += 0.05;
     assert_eq!(
         mix.coverage(Some(&clip), &processed, true)["retained"],
         FRAME_SAMPLES
