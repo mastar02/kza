@@ -76,3 +76,69 @@ incluso con más aciertos netos. Explicar los contraejemplos por margen y
 posición. Estos pares no son independientes entre márgenes. Los recortes
 experimentales no han pasado el verificador ni las guardias del servicio.
 Incluso resultados favorables requieren validación independiente.
+
+## Reproducción y lectura
+
+El protocolo quedó fijado en `095310b8`. Usar un checkout limpio y las
+rutas y huellas de la corrida de [FLOW_PAIRS.md](FLOW_PAIRS.md). `OUT` es el
+directorio de los pares, `DEST` un destino nuevo y privado fuera de Git.
+Cada huella `*_SIDE_SHA` corresponde al archivo `<captura>.cache.json`.
+El selector no recibe las anotaciones. Su entrada por cuadro son VAD, RMS,
+cabeza primaria, máximo del banco y P12 sin mezclar.
+
+```sh
+umask 077
+python tests-v2/voice_lab/speech_islands.py "$DEST" \
+  --tune "$TUNE" --guard "$GUARD" --bank "$OUT" "$RUN_SHA" \
+  --cache "$CACHE" "$CACHE_SHA" \
+  --current "$CUR" "$CUR_SHA" "$CUR_SIDE_SHA" \
+  --h90 "$H90" "$H90_SHA" "$H90_SIDE_SHA" \
+  --subordinate "$SUB" "$SUB_SHA" "$SUB_SIDE_SHA"
+```
+
+- `run.json` vincula la revisión, parámetros, fuentes, huellas de las
+  entradas y salidas. `result.overall` agrega los cinco márgenes y
+  `result.by_gap` los separa. Por margen hay 48 pedidos y 24 controles en
+  cada posición. `two_requests` es el denominador de `both_whole`.
+- `methods` separa publicaciones de referencia y recortes propuestos.
+  `first` y `second` distinguen ausencia, contacto parcial, mezcla y
+  duplicación. `clipped_requests` requiere un primer contacto posterior
+  al inicio anotado. `native_cut_alerts` recoge la señal independiente del
+  guardia nativo. `quiet_s` mide silencio acústico, `outside_bodies_s`
+  tiempo fuera de los cuerpos y `digital_blank_s` ceros digitales. Los
+  tiempos suman lo que recibiría el lector por recorte, contando cada uso.
+- `wait_s` acumula el silencio esperado y `after_crop_s` la porción posterior
+  al recorte. `decision_after_end_ms` usa rango más próximo en pedidos
+  íntegros únicos. `post24` describe el horizonte posterior y no determina
+  qué clips aparecen. `diagnostics` incluye interrupciones de continuidad,
+  voz breve, exceso de duración y estado al final de cada onda.
+- `versus.named.current` y los demás pares indican cambios posicionales
+  frente a la misma entrada. `lost_both` cuenta pares que antes tenían
+  los dos pedidos íntegros y ya no los tienen. `counterexample` resume
+  los motivos de refutación. El código de salida 0 significa comparación
+  completa, aun cuando haya contraejemplos. El código 2 indica evidencia
+  inválida o ruta no disponible.
+- `cases.jsonl` contiene la evidencia por onda, las coordenadas y los
+  cruces iniciales observados. Los cuadros se numeran desde cero. El
+  extremo derecho y la decisión son exclusivos. `speech.jsonl` y
+  `named.jsonl` contienen sólo `id`, `sha256` y `clips` con `start` y
+  `end` en muestras. Las filas sin recortes también están presentes.
+  Son propuestas de intervalos derivadas de trazas, sin recibos nativos
+  ni puntuaciones de aceptación.
+
+Para una lectura **posterior** en el laboratorio, comprobar primero la
+huella indicada en `crops_sha256` y usar `recognize.py` en el entorno de
+ASR de [README.md](README.md). Mantener el mismo WAV, sin relleno ni
+un nuevo VAD. El comando anterior no abre modelos. Ejemplo para `named`,
+con `READS` fuera del repositorio y sin archivo previo.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 python tests-v2/voice_lab/recognize.py \
+  "$OUT" "$ASSETS" "$READS" --engine turbo --frozen \
+  --capture "$DEST/named.jsonl"
+```
+
+Sólo una referencia independiente permitiría llamar acierto de activación
+a un cruce próximo al comienzo. En particular, el selector no resuelve si
+una pausa larga separa dos invocaciones o una corrección. En la variante
+`named` un control expuesto sigue siendo un control aunque tenga nombre.
