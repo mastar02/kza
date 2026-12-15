@@ -21,6 +21,9 @@ service AudioService {
   // Real-time utterance stream from nexa-audiod -> nexa-brain.
   rpc SubscribeUtterances(SubscribeUtterancesRequest) returns (stream AudioUtterance);
 
+  // Read-only veto for an existing live capture. Never starts recording.
+  rpc WaitForCommandTail(WaitForCommandTailRequest) returns (CommandTailResult);
+
   // Streaming PCM playback from nexa-brain -> nexa-audiod (24kHz mono f32le).
   rpc PlayAudioStream(stream PlayAudioChunk) returns (PlayAudioReceipt);
   rpc CancelPlayback(CancelPlaybackRequest) returns (Empty);
@@ -138,6 +141,24 @@ message ForgetCarriedOwnersResponse {
 
 message SubscribeUtterancesRequest {
   bool include_ambient = 1;
+}
+
+message WaitForCommandTailRequest {
+  string utterance_id = 1;
+  string room_id = 2;
+  uint64 capture_epoch = 3;
+}
+
+// Only QUIET rules out this veto. It never authorizes a command.
+// Missing evidence, expiry and RPC errors must not be treated as QUIET.
+enum CommandTailState {
+  COMMAND_TAIL_STATE_UNSPECIFIED = 0;
+  COMMAND_TAIL_STATE_QUIET = 1;
+  COMMAND_TAIL_STATE_CONTINUED = 2;
+}
+
+message CommandTailResult {
+  CommandTailState state = 1;
 }
 
 enum UtteranceKind {
