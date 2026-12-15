@@ -149,9 +149,23 @@ impl CaptureConsumer {
         self.ring.slots()
     }
 
-    pub(crate) fn take_discontinuity(&self) -> bool {
-        self.signal.discontinuity.load(Ordering::Acquire)
-            && self.signal.discontinuity.swap(false, Ordering::AcqRel)
+    /// A reported XRUN or dropped write can lie anywhere in the backlog.
+    /// Retire exactly the observed queue, never chase the live producer.
+    /// The caller also discards its partially assembled frame.
+    pub(crate) fn discard_if_discontinuous(
+        &mut self,
+    ) -> Result<Option<usize>, rtrb::chunks::ChunkError> {
+        if !self.signal.discontinuity.load(Ordering::Acquire)
+            || !self.signal.discontinuity.swap(false, Ordering::AcqRel)
+        {
+            return Ok(None);
+        }
+        let pending = self.pending_samples();
+        if pending != 0 {
+            self.ring.read_chunk(pending)?.commit_all();
+            self.signal.writable.wake();
+        }
+        Ok(Some(pending))
     }
 
     /// Drain whatever is immediately available into the supplied buffer.

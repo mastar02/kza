@@ -1339,11 +1339,12 @@ impl AmbientClock {
         now: AmbientStamp,
     ) -> Option<AmbientStamp> {
         self.frame += 1;
-        if consumer.take_discontinuity()
-            || self
-                .bounds
-                .back()
-                .is_some_and(|(_, last)| !now.accepts(*last))
+        // A clock change invalidates review timing, not the captured PCM.
+        // Actual source loss is handled at the ring read, before inference.
+        if self
+            .bounds
+            .back()
+            .is_some_and(|(_, last)| !now.accepts(*last))
         {
             self.bounds.clear();
         }
@@ -1506,6 +1507,22 @@ fn infer_frame(
     ))
 }
 
+async fn reset_room_models(
+    inference: &Arc<Mutex<(impl VadEngine + 'static, impl WakeEngine + 'static)>>,
+) -> Result<(), AudioError> {
+    let reset = Arc::clone(inference);
+    tokio::task::spawn_blocking(move || {
+        let mut engines = reset
+            .lock()
+            .map_err(|error| unavailable("lock room models for reset", error))?;
+        engines.0.reset();
+        engines.1.reset();
+        Ok::<_, AudioError>(())
+    })
+    .await
+    .map_err(|error| unavailable("join room model reset", error))?
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     processor: &mut RoomProcessor<impl VadEngine + 'static, impl WakeEngine + 'static>,
@@ -1529,17 +1546,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         follow_up_window,
         arbiter,
     } = processor;
-    let reset = Arc::clone(inference);
-    tokio::task::spawn_blocking(move || {
-        let mut engines = reset
-            .lock()
-            .map_err(|error| unavailable("lock room models for reset", error))?;
-        engines.0.reset();
-        engines.1.reset();
-        Ok::<_, AudioError>(())
-    })
-    .await
-    .map_err(|error| unavailable("join room model reset", error))??;
+    reset_room_models(inference).await?;
 
     let mut noise = NoiseFloorTracker::default();
     let mut guard = AmbientGuard::default();
@@ -1587,6 +1594,42 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             return Ok(ProcessExit::Stopped);
         }
         filled += count;
+        if let Some(backlog) = consumer
+            .discard_if_discontinuous()
+            .map_err(|error| unavailable("discard discontinuous capture", error))?
+        {
+            // A lost syllable can invert a command. Drop the claim as a
+            // transport failure, never as an endpoint rejection that would
+            // release a competing room's reserve. Keep guard/cooldown state.
+            let command = current.is_some() || provisional.is_some() || standby.is_some();
+            if command {
+                service.drop_command(&room.room_id);
+            }
+            tracing::warn!(room_id = %room.room_id, discarded_samples = filled + backlog,
+                command, "capture samples lost; clearing partial speech");
+            current = None;
+            provisional = None;
+            standby = None;
+            secondary = SecondaryWake::default();
+            continuation = None;
+            non_wake = None;
+            preroll.clear();
+            interrupted.clear();
+            if let Err(error) = service.reset_barge_in_after_loss(&zone, epoch) {
+                tracing::warn!(room_id = %room.room_id, %error, "barge-in reset failed");
+            }
+            ambient_history = AmbientHistory::default();
+            ambient_clock.reset(&consumer, 0);
+            zero_streak = 0;
+            filled = 0;
+            // Preserve the original frame deadline even if the source
+            // repeatedly reports loss instead of making useful progress.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(AudioError::Unavailable);
+            }
+            reset_room_models(inference).await?;
+            continue;
+        }
         if filled < frame.len() {
             continue;
         }
@@ -2436,8 +2479,8 @@ mod onset_tests {
     }
 
     #[test]
-    fn a_gap_anywhere_in_the_command_disables_review_without_dropping_pcm() {
-        for loss_at in [None, Some(1), Some(3), Some(4), Some(5)] {
+    fn a_clock_jump_anywhere_in_the_command_disables_review_without_dropping_pcm() {
+        for jump_at in [None, Some(1), Some(3), Some(4), Some(5)] {
             let (_, demand) = watch::channel(AmbientDemand::default());
             let mut clock = AmbientClock::new(demand);
             let start = clock.bounds[0].1;
@@ -2446,18 +2489,20 @@ mod onset_tests {
             recording.time = later(start, 3 * 80).unix_ms;
             let mut frame = [0.02; FRAME_SAMPLES];
             for index in 1..=5 {
-                if loss_at == Some(index) {
-                    producer.mark_discontinuity();
-                }
                 assert!(producer.try_push(&frame).is_ok());
                 assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
-                let stamp = clock.finish_frame(&consumer, later(start, index * 80));
+                assert!(matches!(consumer.discard_if_discontinuous(), Ok(None)));
+                let mut now = later(start, index * 80);
+                if jump_at == Some(index) {
+                    now.unix_ms += 1000;
+                }
+                let stamp = clock.finish_frame(&consumer, now);
                 recording.append_stamped(&frame, stamp.map(|bound| FrameOrigin { index, bound }));
             }
             assert_eq!(recording.samples, vec![0.02; 5 * FRAME_SAMPLES]);
             assert_eq!(
                 recording.audio_start_bound(later(start, 400)),
-                if loss_at.is_none() { start.unix_ms } else { 0 }
+                if jump_at.is_none() { start.unix_ms } else { 0 }
             );
         }
     }
@@ -2587,12 +2632,22 @@ mod onset_tests {
         assert!(producer.try_push(&frame).is_ok());
         assert_eq!(producer.try_push(&frame), Err(crate::ring::PushError::Full));
         assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+        assert!(matches!(consumer.discard_if_discontinuous(), Ok(None)));
         assert!(producer.try_push(&frame).is_ok());
         assert!(clock.finish_frame(&consumer, later(start, 80)).is_some());
         assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
         assert!(clock.finish_frame(&consumer, later(start, 160)).is_some());
+        assert!(producer.try_push(&frame).is_ok());
         producer.mark_discontinuity();
-        assert!(clock.finish_frame(&consumer, later(start, 240)).is_none());
+        assert!(matches!(
+            consumer.discard_if_discontinuous(),
+            Ok(Some(FRAME_SAMPLES))
+        ));
+        assert_eq!(consumer.pending_samples(), 0);
+        clock.reset(&consumer, 0);
+        assert!(producer.try_push(&frame).is_ok());
+        assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
+        assert!(matches!(consumer.discard_if_discontinuous(), Ok(None)));
         assert!(clock.finish_frame(&consumer, later(start, 320)).is_some());
         let mut jump = later(start, 400);
         jump.unix_ms += 1_000;

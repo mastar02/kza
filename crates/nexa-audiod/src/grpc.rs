@@ -634,6 +634,17 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             .map(|playback| playback.frame.clone()))
     }
 
+    /// Speech on opposite sides of a capture gap is not continuous evidence
+    /// for interrupting output. Never cancel playback because of a gap.
+    pub(crate) fn reset_barge_in_after_loss(&self, zone: &str, epoch: u64) -> Result<(), Status> {
+        if let Some(playback) = lock(&self.playbacks)?.get_mut(zone)
+            && playback.capture_epoch == Some(epoch)
+        {
+            playback.detector = BargeIn::default();
+        }
+        Ok(())
+    }
+
     pub(crate) fn observe_playback(
         &self,
         room_id: &str,
@@ -1260,6 +1271,28 @@ mod tests {
             assert!(service.speaking("zone_living").unwrap());
             assert_eq!(check("living", 0, &current, false), usize::from(enabled));
             assert_eq!(check("living", 0, &current, false), 0);
+            assert_eq!(
+                slot.retire().unwrap(),
+                enabled.then_some(StopReason::BargeIn)
+            );
+
+            // Two loud frames before loss and one after it do not form
+            // sustained evidence. A different room or epoch cannot reset
+            // the new run of three loud frames in the active stream.
+            let (slot, _) = start();
+            let loud = || {
+                service
+                    .observe_capture_frame("living", 0, &[0.05; crate::dsp::FRAME_SAMPLES])
+                    .unwrap()
+            };
+            assert_eq!(loud(), 0);
+            assert_eq!(loud(), 0);
+            service.reset_barge_in_after_loss("zone_living", 0).unwrap();
+            assert_eq!(loud(), 0);
+            service.reset_barge_in_after_loss("zone_hall", 0).unwrap();
+            assert_eq!(loud(), 0);
+            service.reset_barge_in_after_loss("zone_living", 9).unwrap();
+            assert_eq!(loud(), usize::from(enabled));
             assert_eq!(
                 slot.retire().unwrap(),
                 enabled.then_some(StopReason::BargeIn)
