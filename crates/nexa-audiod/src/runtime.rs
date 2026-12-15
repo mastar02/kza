@@ -2193,11 +2193,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else if decision.dispatches() {
                 recording.endpoint = Some(endpoint.telemetry());
                 let final_rms = recording.decision_rms();
-                let (decision, reserve, alone) = if speaking {
-                    (claim.finish(final_rms, now), None, false)
-                } else {
-                    claim.finish_or_wait(final_rms, now)
-                };
+                let (decision, reserve, source) = claim.finish_capture(final_rms, now, !speaking);
                 if let Some(hold) = reserve {
                     standby = Some((hold, recording));
                     continue;
@@ -2213,7 +2209,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         guard.record(now, CaptureOutcome::Rejected);
                     }
                     ArbitrationOutcome::Won => {
-                        recording.uncontested_wake = alone;
+                        recording.uncontested_wake = !speaking && source.alone;
+                        recording.ambiguous_source = source.ambiguous;
                         service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
                         continuation = Some((now + *follow_up_window, recording.id));

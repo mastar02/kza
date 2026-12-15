@@ -27,9 +27,41 @@ struct Claim {
     wake_score: f32,
     won: bool,
     peers: u8,
+    // A yielding claim can finish before this one. Retain only the count
+    // and maximum of its normalized voice evidence until this election ends.
+    voiced_yields: u8,
+    strongest_yield: f32,
     // If the stronger peer was rejected *first*, apply exactly the same
     // restrictions. Store only the highest rejected peak and its room.
     rejected_peer: Option<(f32, String)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SourceEvidence {
+    pub alone: bool,
+    pub ambiguous: bool,
+}
+
+impl Claim {
+    /// Selecting one recording does not imply knowing which room to control.
+    /// Compare every competing microphone, including those that yielded
+    /// earlier. A dropout, unvoiced peak or missing evidence cannot make
+    /// a close call appear unambiguous.
+    fn source<'a>(&self, active: impl Iterator<Item = &'a Self>) -> SourceEvidence {
+        let mut voices = usize::from(self.voiced_yields);
+        let mut strongest = self.strongest_yield;
+        for other in active {
+            if other.sustained_voice > 0. {
+                voices += 1;
+                strongest = strongest.max(other.sustained_voice);
+            }
+        }
+        let alone = self.peers == 0;
+        let ambiguous = !alone
+            && (voices != usize::from(self.peers)
+                || !Group::clear_lead(self.sustained_voice, strongest));
+        SourceEvidence { alone, ambiguous }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -291,6 +323,8 @@ impl WakeArbiter {
         }
         state.claims.push(Claim {
             peers,
+            voiced_yields: 0,
+            strongest_yield: 0.,
             rejected_peer: None,
             id,
             room_id: room_id.to_owned(),
@@ -379,7 +413,7 @@ impl WakeArbiter {
         final_rms: f32,
         now: Instant,
         standby: bool,
-    ) -> (ArbitrationOutcome, Option<PendingWake>, bool) {
+    ) -> (ArbitrationOutcome, Option<PendingWake>, SourceEvidence) {
         let final_rms = sanitize(final_rms);
         let mut state = self
             .state
@@ -387,7 +421,7 @@ impl WakeArbiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune(&mut state.claims, now);
         let Some(index) = state.claims.iter().position(|claim| claim.id == id) else {
-            return (ArbitrationOutcome::Expired, None, false);
+            return (ArbitrationOutcome::Expired, None, SourceEvidence::default());
         };
         state.claims[index].peak_rms = state.claims[index].peak_rms.max(final_rms);
         state.note_activity(now);
@@ -431,6 +465,7 @@ impl WakeArbiter {
             .and_then(|g| g.preferred(&current, &state))
             .or_else(|| {
                 contenders
+                    .clone()
                     .max_by(|a, b| rank(a, b))
                     .filter(|best| rank(best, &current).is_gt())
             })
@@ -451,12 +486,13 @@ impl WakeArbiter {
         {
             (room.clone(), None, true)
         } else {
+            let source = current.source(contenders);
             state.reserve = None;
             state.group = None;
             state.claims[index].won = true;
             // A weaker or withdrawn microphone still counts as a peer.
             // Decide with the same lock as the winner, before pruning claims.
-            return (ArbitrationOutcome::Won, None, current.peers == 0);
+            return (ArbitrationOutcome::Won, None, source);
         };
         // The two-room rule is unchanged. A larger group can reserve just
         // one recording, and only behind a single non-voiced peak.
@@ -476,6 +512,16 @@ impl WakeArbiter {
             }
         }
         state.claims.remove(index);
+        if current.sustained_voice > 0. {
+            for peer in state
+                .claims
+                .iter_mut()
+                .filter(|c| !c.won && c.room_id != current.room_id && overlaps(&current, c))
+            {
+                peer.voiced_yields = peer.voiced_yields.saturating_add(1);
+                peer.strongest_yield = peer.strongest_yield.max(current.sustained_voice);
+            }
+        }
         let pending = can_wait.then(|| {
             state.reserve = Some(Reserve {
                 expires: (now + RESERVE_WINDOW).min(current.started_at + Duration::from_secs(8)),
@@ -493,7 +539,7 @@ impl WakeArbiter {
                 winner_room: preferred,
             },
             pending,
-            false,
+            SourceEvidence::default(),
         )
     }
 }
@@ -522,16 +568,25 @@ impl WakeClaim {
         self.arbiter.finish(self.id, final_rms, now, false).0
     }
 
-    /// A provisional yield can only be released for restricted admission
-    /// after the competing room explicitly rejects its own capture.
-    /// The final field is positive evidence of an uncontested direct win.
-    pub(crate) fn finish_or_wait(
+    /// Decide once, under the same lock, even when standby is disabled.
+    pub(crate) fn finish_capture(
         mut self,
         final_rms: f32,
         now: Instant,
-    ) -> (ArbitrationOutcome, Option<PendingWake>, bool) {
+        standby: bool,
+    ) -> (ArbitrationOutcome, Option<PendingWake>, SourceEvidence) {
         self.settled = true;
-        self.arbiter.finish(self.id, final_rms, now, true)
+        self.arbiter.finish(self.id, final_rms, now, standby)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_or_wait(
+        self,
+        final_rms: f32,
+        now: Instant,
+    ) -> (ArbitrationOutcome, Option<PendingWake>, bool) {
+        let (decision, reserve, evidence) = self.finish_capture(final_rms, now, true);
+        (decision, reserve, evidence.alone)
     }
 
     pub(crate) fn reject_endpoint(mut self) {
@@ -1157,6 +1212,75 @@ mod tests {
             claim.observe_frame(level, 0.88, 0.01);
         }
         claim
+    }
+
+    #[test]
+    fn best_audio_only_localizes_a_competition_with_a_clear_voice_lead() {
+        let at = Instant::now();
+        for finish_first in [false, true] {
+            for standby in [false, true] {
+                for (level, expected) in [(0.08, true), (0.061, true), (0.04, false)] {
+                    let arb = WakeArbiter::default();
+                    let leader = voiced(&arb, "hall", at, 0.08);
+                    let mut peer = Some(voiced(&arb, "living", at, level));
+                    if finish_first {
+                        let earlier = peer.take().unwrap().finish_capture(level, at, standby);
+                        assert!(matches!(earlier.0, ArbitrationOutcome::Yielded { .. }));
+                    }
+                    let (winner, _, source) = leader.finish_capture(0.08, at, standby);
+                    assert_eq!(winner, ArbitrationOutcome::Won);
+                    assert!(!source.alone);
+                    assert_eq!(
+                        source.ambiguous, expected,
+                        "{level} {finish_first} {standby}"
+                    );
+                    if let Some(last) = peer {
+                        assert!(matches!(
+                            last.finish(level, at),
+                            ArbitrationOutcome::Yielded { .. }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_competing_room_must_be_accounted_for_including_losses_and_withdrawals() {
+        let at = Instant::now();
+        for mode in ["solo", "clear", "drop", "quiet", "close", "unvoiced"] {
+            let arb = WakeArbiter::default();
+            let leader = voiced(&arb, "hall", at, 0.08);
+            if mode != "solo" {
+                let weak = voiced(&arb, "living", at, 0.02);
+                let level = if mode == "close" { 0.07 } else { 0.02 };
+                let peer = if mode == "unvoiced" {
+                    arb.begin("cocina", at, 0.95, level)
+                } else {
+                    voiced(&arb, "cocina", at, level)
+                };
+                match mode {
+                    "drop" => drop(peer),
+                    "quiet" => peer.reject_silence(),
+                    _ => assert!(matches!(
+                        peer.finish(level, at),
+                        ArbitrationOutcome::Yielded { .. }
+                    )),
+                }
+                assert!(matches!(
+                    weak.finish(0.02, at),
+                    ArbitrationOutcome::Yielded { .. }
+                ));
+            }
+            let (winner, _, source) = leader.finish_capture(0.08, at, true);
+            assert_eq!(winner, ArbitrationOutcome::Won, "{mode}");
+            assert_eq!(source.alone, mode == "solo");
+            assert_eq!(
+                source.ambiguous,
+                !matches!(mode, "solo" | "clear"),
+                "{mode}"
+            );
+        }
     }
 
     #[test]
