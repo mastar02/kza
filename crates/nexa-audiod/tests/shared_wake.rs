@@ -174,7 +174,7 @@ fn timed<T>(
     let mut scores = Vec::with_capacity(count);
     let mut sampled_ns = Vec::with_capacity(count.div_ceil(STRIDE));
     let started = Instant::now();
-    for (i, frame) in pcm.chunks_exact(FRAME_SAMPLES).enumerate() {
+    for (i, frame) in pcm.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
         if i % STRIDE == offset {
             let tick = Instant::now();
             let value = score(model, frame);
