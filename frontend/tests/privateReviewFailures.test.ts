@@ -2,6 +2,8 @@ import { mount, unmount } from 'svelte'
 import { describe, expect, it } from 'vitest'
 import { privatePage } from '../src/lib/privateReview'
 import PrivateTranscripts from '../src/shared/PrivateTranscripts.svelte'
+import sample from './privateSignalTrials.json'
+import wire from './privateReviewWire.json'
 
 const first = { named: false, intent: 'unknown', target: null, percent: null }
 const result = {
@@ -16,16 +18,18 @@ const row = {
 const read = (changes: object, top: object = {}) =>
   privatePage([{ ...row, ...top, evaluation: { ...result, ...changes } }], 'test-room', 'rev', 0)
 
+const causes = [
+  ['empty', 'El motor no devolvió texto.'],
+  ['quality', 'El resultado no pasó el filtro de calidad.'],
+  ['timeout', 'Se agotó el tiempo de lectura.'],
+  ['interrupted', 'Se interrumpió la lectura.'],
+  ['busy', 'El motor no tuvo capacidad disponible.'],
+  ['operation', 'El motor no pudo completar la operación.'],
+  ['storage', 'No se pudo abrir o guardar el contenido cifrado.'],
+]
+
 describe('temporary private reading failures', () => {
-  it.each([
-    ['empty', 'El motor no devolvió texto.'],
-    ['quality', 'El resultado no pasó el filtro de calidad.'],
-    ['timeout', 'Se agotó el tiempo de lectura.'],
-    ['interrupted', 'Se interrumpió la lectura.'],
-    ['busy', 'El motor no tuvo capacidad disponible.'],
-    ['operation', 'El motor no pudo completar la operación.'],
-    ['storage', 'No se pudo abrir o guardar el contenido cifrado.'],
-  ])('shows %s only on the affected reading', async (cause, label) => {
+  it.each(causes)('shows %s only on the affected reading', async (cause, label) => {
     const target = document.createElement('div')
     const other = cause === 'empty' ? 'busy' : 'empty'
     const page = read({ second_failure: cause, third_failure: other })
@@ -74,5 +78,44 @@ describe('temporary private reading failures', () => {
     expect(() => read({ second_failure: 'empty' }, { check: 'pending' })).toThrow()
     expect(() => read({ third_failure: 'quality', status: 'done', text: 'Prueba', third: first })).toThrow()
     expect(() => read({ second_failure: 'quality', second: first }, { check: 'done', alternative: 'Prueba' })).toThrow()
+  })
+})
+
+describe('private signal failures', () => {
+  const trials = sample.signal_trials
+  const readTrials = (signal_trials: object) =>
+    privatePage([{ ...sample, channels: wire.channels, signal_trials }], 'fixture', 'rev', 0)
+
+  it.each(causes)('shows %s only under the corresponding adjustment', async (failure, label) => {
+    const unavailable = { ...trials.hp100, failure }
+    for (const signal_trials of [
+      { ...trials, neutral: unavailable },
+      { ...trials, neutral: trials.hp100, other_neutral: unavailable, peak: unavailable, hp100: unavailable },
+    ]) {
+      const page = readTrials(signal_trials)
+      expect(page.rows[0]?.signal_trials).toEqual(signal_trials)
+      const target = document.createElement('div')
+      const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
+      try {
+        const values = [...target.querySelectorAll('dl.comparison dd')].map(node => node.textContent)
+        expect(values).toEqual('other_neutral' in signal_trials
+          ? ['Sin resultado', label, label, label] : [label, 'Pendiente', 'Sin resultado'])
+        expect(target.querySelector('dl.comparison p, dl.comparison .outcome, article button, article a, audio')).toBeNull()
+        for (const reading of target.querySelectorAll('.reading')) expect(reading.textContent).not.toContain(label)
+      } finally {
+        await unmount(view)
+      }
+      expect(target.textContent).toBe('')
+    }
+  })
+
+  it('rejects unknown, partial and contradictory causes on any channel or adjustment', () => {
+    for (const key of ['neutral', 'peak', 'hp100', 'other_neutral']) {
+      const project = (patch: object) => readTrials({ ...trials, [key]: { ...trials.hp100, ...patch } })
+      for (const failure of [null, undefined, 'missing', 'constructor', '__proto__', 'raw message', 0, true,
+        ['busy'], { busy: null }]) expect(() => project({ failure })).toThrow()
+      for (const patch of [trials.neutral, trials.peak, { text: 'rejected' }, { guess: trials.neutral.guess },
+        { error: 'raw message' }]) expect(() => project({ ...patch, failure: 'quality' })).toThrow()
+    }
   })
 })

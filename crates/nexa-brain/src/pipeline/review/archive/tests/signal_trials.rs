@@ -107,9 +107,45 @@ fn pending_signal_trials_open_at_most_one_sealed_slot_per_pass() {
     a.cipher = Cipher::new().unwrap();
     assert!(a.next_work("es", 14_000, expiry).is_none());
     let card = &page(&mut a)["rows"][0]["signal_trials"];
-    assert_eq!(card["neutral"]["status"], "unavailable");
+    assert_eq!(card["neutral"], unavailable("storage"));
     assert_eq!(card["peak"]["status"], "pending");
     assert_eq!(card["hp100"]["status"], "pending");
+}
+
+fn unavailable(failure: &str) -> Value {
+    json!({"status":"unavailable","failure":failure,"text":null,"guess":null})
+}
+
+#[test]
+fn failures_stay_on_the_affected_profile_without_exposing_rejected_text() {
+    let mut a = Archive::new().unwrap();
+    insert(&mut a, &paired(1, K::Command));
+    let (id, ticket, _) = take(&mut a);
+    a.finish_signal(id, ticket, Err(Failure::Operation));
+    let (_, ticket, _) = take(&mut a);
+    a.finish_signal(id, ticket, Err(Failure::Timeout));
+    let (_, ticket, _) = take(&mut a);
+    a.finish_signal(id, ticket, Ok(&response("Modelo ajeno")));
+    assert_eq!(
+        page(&mut a)["rows"][0]["signal_trials"],
+        json!({"neutral":unavailable("operation"),"peak":unavailable("timeout"),"hp100":unavailable("quality")})
+    );
+}
+
+#[test]
+fn an_unreadable_result_never_discloses_text_or_guess_or_changes_the_original() {
+    let mut a = Archive::new().unwrap();
+    insert(&mut a, &paired(1, K::Command));
+    let (id, ticket, _) = take(&mut a);
+    a.finish_signal(id, ticket, Ok(&result("Nexa, apagá la luz")));
+    let before = page(&mut a)["rows"][0]["signal_trials"].clone();
+    assert_eq!(before["neutral"]["status"], "done");
+    let key = std::mem::replace(&mut a.cipher, Cipher::new().unwrap());
+    let trials = &page(&mut a)["rows"][0]["signal_trials"];
+    assert_eq!(trials["neutral"], unavailable("storage"));
+    assert_eq!(trials["peak"], before["peak"]);
+    a.cipher = key;
+    assert_eq!(page(&mut a)["rows"][0]["signal_trials"], before);
 }
 
 #[test]
@@ -220,6 +256,7 @@ fn views_are_of_one_original_and_cannot_change_the_live_record() {
         let p = page(&mut a);
         let view = &p["rows"][0]["signal_trials"][name];
         assert_eq!(view["status"], "done");
+        assert!(view.get("failure").is_none());
         assert_eq!(view["text"], text);
         assert_eq!(view["guess"]["intent"], intent);
         if name != "hp100" {
@@ -247,6 +284,10 @@ fn both_expiries_apply_and_a_retry_cannot_complete_an_older_slot() {
     let (id, old, _) = take(&mut a);
     assert!(!a.signal_current(id, old, end - 2_000));
     a.finish_signal(id, old, Err(Failure::Interrupted));
+    assert_eq!(
+        page(&mut a)["rows"][0]["signal_trials"]["neutral"],
+        json!({"text":null,"guess":null,"status":"pending"})
+    );
     let (_, current, _) = take(&mut a);
     assert!(!a.signal_current(id, old, 14_000));
     a.finish_signal(id, old, Ok(&result("stale")));
@@ -257,7 +298,7 @@ fn both_expiries_apply_and_a_retry_cannot_complete_an_older_slot() {
     let p = page(&mut a);
     assert_eq!(
         p["rows"][0]["signal_trials"]["neutral"],
-        json!({"text":null,"guess":null,"status":"unavailable"})
+        unavailable("interrupted")
     );
     let (_, next, _) = take(&mut a);
     a.purge(end);
@@ -286,16 +327,19 @@ fn reject_non_command_missing_pairs_malformed_views_and_unexpected_models() {
             .all(|row| row.get("signal_trials").is_none())
     );
     assert!(a.next_work("es", 14_000, a.rows[0].deadline).is_none());
-    for (index, reply) in [
-        result(" \u{feff}"),
-        result("\u{feff}palabra"),
-        result("fin\ninicio"),
-        result(&"á".repeat(257)),
-        response("wrong model"),
-        TranscribeResponse {
-            avg_logprob: f32::NAN,
-            ..result("test")
-        },
+    for (index, (reply, failure)) in [
+        (result(" \u{feff}"), "empty"),
+        (result("\u{feff}palabra"), "quality"),
+        (result("fin\ninicio"), "quality"),
+        (result(&"á".repeat(257)), "quality"),
+        (response("wrong model"), "quality"),
+        (
+            TranscribeResponse {
+                avg_logprob: f32::NAN,
+                ..result("test")
+            },
+            "quality",
+        ),
     ]
     .iter()
     .enumerate()
@@ -313,12 +357,8 @@ fn reject_non_command_missing_pairs_malformed_views_and_unexpected_models() {
         let (_, token, _) = take(&mut a);
         a.finish_signal(id, token, Ok(&result("Nexa, apagá la luz")));
         let views = page(&mut a)["rows"][0]["signal_trials"].clone();
-        for key in ["neutral", "peak"] {
-            assert_eq!(
-                views[key],
-                json!({"text":null,"guess":null,"status":"unavailable"})
-            );
-        }
+        assert_eq!(views["neutral"], unavailable("quality"));
+        assert_eq!(views["peak"], unavailable(failure));
         assert_eq!(views["hp100"]["status"], "done");
         assert!(views["hp100"]["guess"]["target"].is_null());
     }

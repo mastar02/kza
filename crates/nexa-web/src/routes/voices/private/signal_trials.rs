@@ -108,6 +108,59 @@ mod tests {
     }
 
     #[test]
+    fn private_signal_failures_are_optional_and_closed_on_each_reading() {
+        for mut row in [sample(), paired()] {
+            let original = row["signal_trials"].clone();
+            for key in original.as_object().unwrap().keys() {
+                row["signal_trials"] = original.clone();
+                row["signal_trials"][key] = original["hp100"].clone();
+                assert!(valid(&row));
+                for cause in [
+                    "empty",
+                    "quality",
+                    "timeout",
+                    "interrupted",
+                    "busy",
+                    "operation",
+                    "storage",
+                ] {
+                    row["signal_trials"][key]["failure"] = json!(cause);
+                    assert!(valid(&row), "{key} {cause}");
+                }
+                for cause in [
+                    Value::Null,
+                    json!("missing"),
+                    json!("constructor"),
+                    json!("__proto__"),
+                    json!("raw message"),
+                    json!(0),
+                    json!(true),
+                    json!(["busy"]),
+                    json!({"busy":null}),
+                ] {
+                    row["signal_trials"][key]["failure"] = cause;
+                    reject(&row);
+                }
+                for template in ["neutral", "peak"] {
+                    row["signal_trials"][key] = original[template].clone();
+                    row["signal_trials"][key]["failure"] = json!("quality");
+                    reject(&row);
+                }
+                for (property, value) in [
+                    ("text", json!("rejected")),
+                    ("guess", original["neutral"]["guess"].clone()),
+                    ("error", json!("raw message")),
+                ] {
+                    row["signal_trials"][key] = original["hp100"].clone();
+                    row["signal_trials"][key]["failure"] = json!("empty");
+                    row["signal_trials"][key][property] = value;
+                    reject(&row);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn private_other_neutral_accepts_a_paired_direct_command_with_complete_frames() {
         check_pair("direct");
     }
