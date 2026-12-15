@@ -16,11 +16,27 @@ pub(crate) fn security_order(text: &str) -> bool {
 }
 
 /// Recognize a direct prohibition without adding negative subjunctives to
-/// the action lexicon. A bare room names no device in ordinary conversation.
+/// the action lexicon. An omitted object/clitic only permits the generic
+/// "No hice cambios en la casa" notice. It identifies no device or room.
 pub(crate) fn negative_light_switch(core: &str) -> bool {
     let core = core.strip_prefix('¡').unwrap_or(core);
     let folded = fold(core.strip_suffix(['.', '!']).unwrap_or(core));
-    let Some(("no" | "nunca" | "jamas" | "tampoco", body)) = folded.split_once(' ') else {
+    // Keep these immediate adverbs separate from scheduled instructions,
+    // quoted clauses and conjunctions. Strip at most one qualifier.
+    let phrase = ["por ahora", "ahora", "todavia", "aun"]
+        .iter()
+        .find_map(|adverb| {
+            folded
+                .strip_prefix(adverb)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .or_else(|| {
+                    folded
+                        .strip_suffix(adverb)
+                        .and_then(|rest| rest.strip_suffix(' '))
+                })
+        })
+        .unwrap_or(&folded);
+    let Some(("no" | "nunca" | "jamas" | "tampoco", body)) = phrase.split_once(' ') else {
         return false;
     };
     let body = body.strip_prefix("me ").unwrap_or(body);

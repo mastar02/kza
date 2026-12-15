@@ -11,6 +11,11 @@ async fn private_prohibitions_with_clitics_stay_local_without_admission_or_armin
             "Nexa, nunca prendas la luz",
             "Nexa, jamás apagués el escritorio.",
             "Nexa, no prendas la luz.",
+            "Nexa, no la apagues ahora.",
+            "Nexa, todavía no me la apagues.",
+            "Nexa, no lo prendas por ahora.",
+            "Nexa, tampoco prendas el escritorio ahora.",
+            "Nexa, no prendas todavía.",
         ]
         .into_iter()
         .enumerate()

@@ -959,6 +959,13 @@ fn negative_switch_forms_never_enter_the_positive_action_lexicon() {
         "Nexa, nunca prendas la luz",
         "Nexa, nunca prendas.",
         "Nexa, jamás me los apagues.",
+        "Nexa, no prendas la luz.",
+        "Nexa, no la apagues ahora.",
+        "Nexa, no lo prendas todavía.",
+        "Nexa, todavía no me la apagues.",
+        "Nexa, no me las prendas por ahora, por favor.",
+        "Nexa, tampoco prendas el escritorio ahora.",
+        "Nexa, no apagues aún.",
     ] {
         let turn = router.route(phrase, clear_wake());
         assert_eq!(turn.route, Route::Rejected, "{phrase}");
@@ -980,6 +987,10 @@ fn negative_switch_forms_never_enter_the_positive_action_lexicon() {
         "Nexa, «no prendas la luz»",
         "Nexa, no, prendé la luz.",
         "Nexa, nunca la prendas mañana.",
+        "Nexa, no la prendas ahora y apagá la del hall.",
+        "Nexa, si no la apagues ahora.",
+        "Nexa, no la prendas mientras esté la tele.",
+        "Nexa, no la prendas ahora o después.",
         "Nexa, no la prendas y apagá las del hall.",
     ] {
         let turn = router.route(phrase, clear_wake());
