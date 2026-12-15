@@ -83,3 +83,17 @@ Confrontarlo siempre con `result.retrospective_risk` y con `audit` de cada
 entrada. Una publicación posterior, un solapamiento de muestras y dos
 intentos simulados de producir efectos son riesgos diferentes. Los índices de
 cuadro empiezan en cero y los intervalos de muestras excluyen el extremo final.
+
+## Lectura de las reservas y de los choques
+
+`reserved` sólo contiene un puntaje si la cola terminal era `quiet` y el
+recorte estaba verificado sin competencia. `both_would_publish` y
+`both_would_post` comparten el denominador `conditional.eligible`. En
+`fafb1a48` este último contador también incluía los intentos de reservas
+luego excluidas. Si las dos corridas originales intentaron producir efectos
+en una de ellas, el diagnóstico se conserva en `audit.excluded_both_posted`
+y el total en `retrospective_risk.excluded_both_posted`. Ambos campos se
+omiten cuando no hay casos. Los cruces y solapamientos, `terminal_tail` y
+`further_h90_clips` se siguen observando para todas las reservas que llegaron
+al final de la cola, antes del filtro terminal. La corrección no cambia la
+resolución acústica ni `conditional.unique_gain`.

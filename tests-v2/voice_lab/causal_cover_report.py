@@ -51,13 +51,12 @@ def audit(cur, h90, decision):
     }
 
 
-def score_first(arm, cases, decisions):
+def score_first(arm, selected):
     """The original receipt for clip zero, without including any later reply.
 
     base.assess already authenticated the full files. Never write a mixed
     reads.jsonl, change clip numbers or retag an original input SHA.
     """
-    selected = {k: cases[k] for k, d in decisions.items() if d.reason in live.READY}
     if not selected:
         return {}
     evidence = {
@@ -87,13 +86,27 @@ def score_first(arm, cases, decisions):
 def rows(current, h90, cases, manifest, decisions):
     old = base.assess(current, cases, manifest)
     new = base.assess(h90, cases, manifest)
-    first = score_first(h90, cases, decisions)
+    audits = {
+        k: audit(current.events[k], h90.events[k], d) for k, d in decisions.items()
+    }
+    qualified = {k: cases[k] for k, diag in audits.items() if diag["conditional"]}
+    first = score_first(h90, qualified)
     posted = {
         k for (k, _), r in measure.rows_by_clip(current.receipts).items() if r["posts"]
     }
+    # Preserve collisions recorded in the original pair without crediting
+    # either a reply or a hypothetical POST to an ineligible reservation.
+    excluded = {
+        k for k in posted if k not in qualified and decisions[k].reason in live.READY
+    }
+    if excluded:
+        historical = measure.rows_by_clip(h90.receipts)
+        for k in excluded:
+            if historical[k, 0]["posts"]:
+                audits[k]["excluded_both_posted"] = True
     result = []
     for k, d in decisions.items():
-        diag = audit(current.events[k], h90.events[k], d)
+        diag = audits[k]
         trial = first.get(k)
         result.append(
             {
@@ -118,7 +131,9 @@ def rows(current, h90, cases, manifest, decisions):
 def summarize(records):
     requests = [r for r in records if r["request"]]
     controls = [r for r in records if not r["request"]]
-    qualified = [r for r in records if r["audit"]["conditional"]]
+    ready = [r for r in records if r["resolution"]["reason"] in live.READY]
+    qualified = [r for r in ready if r["audit"]["conditional"]]
+    excluded = sum(r["audit"].get("excluded_both_posted", False) for r in ready)
     gains = [r for r in records if r["conditional_gain"]]
 
     def metrics(arm):
@@ -160,13 +175,12 @@ def summarize(records):
             "both_would_publish": sum(
                 bool(r["current"]["publications"]) for r in qualified
             ),
-            "both_would_post": sum(r["both_would_post"] for r in records),
+            "both_would_post": sum(r["both_would_post"] for r in qualified),
+            **({"excluded_both_posted": excluded} if excluded else {}),
             "further_h90_clips": sum(
-                bool(r["reserved"] and r["audit"]["later_h90_spans"]) for r in records
+                bool(r["audit"]["later_h90_spans"]) for r in ready
             ),
             "terminal_mismatch": sum(r["audit"]["terminal_mismatch"] for r in records),
-            "terminal_tail": dict(
-                Counter(r["audit"]["terminal_tail"] for r in records if r["reserved"])
-            ),
+            "terminal_tail": dict(Counter(r["audit"]["terminal_tail"] for r in ready)),
         },
     }

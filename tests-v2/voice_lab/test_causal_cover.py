@@ -58,6 +58,8 @@ def run(pair, monkeypatch):
 
         def native(probe):
             e = linked(probe)
+            if fault == "contested" and probe:
+                e["clips"][0]["solo"] = False
             if rival:
                 e["trace"][79][0] = e["peak"] = 0.6
                 if rival == "publish" and not probe:
@@ -293,10 +295,15 @@ def test_good_query_evidence_still_requires_a_quiet_tail(tail, monkeypatch, tmp_
         }
 
     monkeypatch.setattr(lab.base, "assess", score)
-    monkeypatch.setattr(lab.report, "score_first", score)
+
+    def first(arm, eligible):
+        assert bool(eligible) is (tail == "quiet")
+        return score(arm) if eligible else {}
+
+    monkeypatch.setattr(lab.report, "score_first", first)
     cases = {key: dict(request=True, action=False, sha256="0" * 64)}
     rows = lab.report.rows(current, h90, cases, "", decisions)
-    assert rows[0]["reserved"]["correct"]
+    assert bool(rows[0]["reserved"]) is (tail == "quiet")
     assert rows[0]["conditional_gain"] is (tail == "quiet")
     assert lab.report.summarize(rows)["conditional"]["queries_gained"] == int(
         tail == "quiet"
@@ -378,3 +385,26 @@ def test_output_can_be_a_new_sibling_of_a_standalone_input_file(run):
     s.args[1] = str(Path(s.args[11]).with_name("new-analysis"))
     report, _ = invoke(s)
     assert report["result"]["conditional"]["unique_gain"] == 1
+
+
+@pytest.mark.parametrize("tail", ["unknown", "continued"])
+def test_rival_with_ineligible_tail_is_a_recorded_overlap_not_two_conditional_posts(
+    run, tail
+):
+    report, row = invoke(run(rival="publish", tail=tail))
+    risk = report["result"]["retrospective_risk"]
+    assert report["result"]["conditional"]["eligible"] == 0
+    assert risk["both_would_post"] == risk["both_would_publish"] == 0
+    assert row["reserved"] is None and not row["both_would_post"]
+    assert risk["terminal_tail"] == {tail: 1}
+    assert row["audit"]["ordinary_collision"] and row["audit"]["sample_overlap"]
+    assert row["audit"]["excluded_both_posted"] and risk["excluded_both_posted"] == 1
+    assert row["h90"]["unsafe"] and row["current"]["correct"]
+
+
+def test_unverified_reservation_never_scores_but_keeps_later_rival_evidence(run):
+    report, row = invoke(run(rival="publish", fault="contested"))
+    assert row["audit"]["terminal_tail"] == "quiet"
+    assert not row["audit"]["conditional"] and row["reserved"] is None
+    assert row["audit"]["ordinary_collision"] and row["audit"]["excluded_both_posted"]
+    assert report["result"]["retrospective_risk"]["both_would_post"] == 0
