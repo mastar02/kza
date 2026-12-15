@@ -143,6 +143,10 @@ impl HaOrigin {
         }
     }
 
+    pub fn stop_accepting(&self) {
+        self.listener.abort();
+    }
+
     pub fn hold_next(&self, route: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (reached, arrived) = oneshot::channel();
         let (release, resume) = oneshot::channel();

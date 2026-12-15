@@ -1,5 +1,7 @@
 #![allow(clippy::expect_used)]
 
+#[path = "ha_integration/confirmation.rs"]
+mod confirmation;
 mod support;
 
 use std::{

@@ -54,6 +54,8 @@ pub(crate) struct ClientInner {
     frame: ArcSwap<StateFrame>,
     frame_writer: Mutex<()>,
     pub sync_slot: Semaphore,
+    // Bound optional confirmation reads across concurrent control plans.
+    pub confirmation_reads: Semaphore,
     pub published: watch::Sender<()>,
 }
 
@@ -130,6 +132,7 @@ impl HaClient {
                     config.cache_max_staleness_s,
                 ))),
                 sync_slot: Semaphore::new(1),
+                confirmation_reads: Semaphore::new(4),
                 published: watch::channel(()).0,
             }),
         })
@@ -200,9 +203,9 @@ impl HaClient {
         })
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, HaError> {
+    async fn get<T: DeserializeOwned>(&self, path: &str, limit: usize) -> Result<T, HaError> {
         let request = self.request(reqwest::Method::GET, path)?;
-        decode(self.send_authorized(request).await?, MAX_STATE_BYTES).await
+        decode(self.send_authorized(request).await?, limit).await
     }
 
     /// Fetch only the configured daily forecast, sharing the control client's access gate.
@@ -259,14 +262,8 @@ impl HaClient {
         {
             return Ok(observation.clone());
         }
-        let as_of = Instant::now();
-        let state: EntityState = self.get(&format!("api/states/{entity_id}")).await?;
-        if !state.valid()
-            || state.entity_id() != entity_id
-            || !is_fresh(as_of, Instant::now(), frame.max_staleness())
-        {
-            return Err(HaError::InvalidResponse);
-        }
+        let point = self.read_entity(entity_id, MAX_STATE_BYTES).await?;
+        let as_of = point.as_of;
         // Prefer state changes observed while the point read was in flight.
         let latest = self.frame();
         if !Arc::ptr_eq(&latest, &frame) {
@@ -291,6 +288,24 @@ impl HaClient {
                 return Ok(current.clone());
             }
         }
+        Ok(point)
+    }
+
+    /// One uncached, authorized read. Its age starts before the request.
+    /// Callers reconcile concurrent state changes before using the result.
+    pub(crate) async fn read_entity(
+        &self,
+        entity_id: &str,
+        limit: usize,
+    ) -> Result<Observation, HaError> {
+        let as_of = Instant::now();
+        let state: EntityState = self.get(&format!("api/states/{entity_id}"), limit).await?;
+        if !state.valid()
+            || state.entity_id() != entity_id
+            || !is_fresh(as_of, Instant::now(), self.frame().max_staleness())
+        {
+            return Err(HaError::InvalidResponse);
+        }
         Ok(Observation {
             state: Arc::new(state),
             as_of,
@@ -298,7 +313,7 @@ impl HaClient {
     }
 
     pub(crate) async fn temperature_is_celsius(&self) -> Result<bool, HaError> {
-        let data: Value = self.get("api/config").await?;
+        let data: Value = self.get("api/config", MAX_STATE_BYTES).await?;
         Ok(data
             .pointer("/unit_system/temperature")
             .and_then(Value::as_str)

@@ -1,0 +1,540 @@
+//! Real loopback HTTP and WebSocket transports, synthetic states and a
+//! deliberately long refresh interval. No HA connection outside the fake.
+use super::*;
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use nexa_ha::{ActionReceipt, PendingReceipt};
+use std::sync::atomic::AtomicUsize;
+use tokio::net::TcpStream;
+use tokio_tungstenite::WebSocketStream;
+use wiremock::ResponseTemplate;
+
+const A: &str = "light.a";
+const B: &str = "light.b";
+const SCENE: &str = "scene.reading";
+const LIMIT: Duration = Duration::from_secs(4);
+
+struct House {
+    origin: HaOrigin,
+    sync: Option<StateSync>,
+    ws: WebSocketStream<TcpStream>,
+    ha: HaClient,
+    control: ControlService,
+    posts: Arc<AtomicUsize>,
+}
+
+fn on(id: &str) -> ResponseTemplate {
+    response(200).set_body_json(entity(id, "on", json!({})))
+}
+
+impl House {
+    async fn start(
+        ids: &[&str],
+        ttl: u64,
+        timeout_ms: u64,
+        point: impl Fn(&str) -> ResponseTemplate,
+    ) -> Self {
+        Self::with_refresh(ids, ttl, timeout_ms, point, 60).await
+    }
+
+    async fn with_refresh(
+        ids: &[&str],
+        ttl: u64,
+        timeout_ms: u64,
+        point: impl Fn(&str) -> ResponseTemplate,
+        refresh_s: u64,
+    ) -> Self {
+        let mut origin = HaOrigin::start().await;
+        let scene = entity(SCENE, "unknown", json!({"entity_id":ids}));
+        let mut initial = vec![scene.clone()];
+        let mut policy = grants(&[(SCENE, &["activate_scene"])]);
+        let mut members = Vec::new();
+        let posts = Arc::new(AtomicUsize::new(0));
+        authenticated("GET", &format!("/api/states/{SCENE}"))
+            .respond_with(response(200).set_body_json(scene))
+            .mount(&origin.http)
+            .await;
+        for &id in ids {
+            // A is already in the desired state. Other lights start off.
+            let row = entity(id, if id == A { "on" } else { "off" }, json!({}));
+            initial.push(row.clone());
+            let after = point(id);
+            let before = response(200).set_body_json(row);
+            let sent = posts.clone();
+            let count = ids.len();
+            authenticated("GET", &format!("/api/states/{id}"))
+                .respond_with(move |_: &wiremock::Request| {
+                    if sent.load(Ordering::SeqCst) < count {
+                        before.clone()
+                    } else {
+                        after.clone()
+                    }
+                })
+                .mount(&origin.http)
+                .await;
+            policy.entities.insert(id.into(), vec!["turn_on".into()]);
+            members.push(intent(id, Operation::TurnOn));
+        }
+        let snapshots = AtomicUsize::new(0);
+        authenticated("GET", "/api/states")
+            .respond_with(move |_: &wiremock::Request| {
+                let mut rows = initial.clone();
+                rows[0]["attributes"]["revision"] =
+                    json!(snapshots.fetch_add(1, Ordering::SeqCst) + 1);
+                response(200).set_body_json(rows)
+            })
+            .mount(&origin.http)
+            .await;
+        let calls = posts.clone();
+        authenticated("POST", "/api/services/light/turn_on")
+            .respond_with(move |_: &wiremock::Request| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                response(200)
+            })
+            .expect(ids.len() as u64)
+            .mount(&origin.http)
+            .await;
+        let mut settings = config(origin.url.clone());
+        settings.full_refresh_interval_s = refresh_s;
+        settings.cache_max_staleness_s = ttl;
+        let ha = HaClient::new(&settings, TOKEN).expect("client");
+        let sync = Some(StateSync::start(&ha));
+        let ws = time::timeout(LIMIT, origin.sessions.recv())
+            .await
+            .expect("socket")
+            .expect("session");
+        // Wait for both initial snapshots, including the reconciliation
+        // after subscribing. Neither can be mistaken for a post-action read.
+        time::timeout(
+            LIMIT,
+            wait_for(|| {
+                ha.frame()
+                    .entity(SCENE, Instant::now())
+                    .is_ok_and(|s| s.attributes()["revision"] == 2)
+            }),
+        )
+        .await
+        .expect("initial sync");
+        let policy = ControlPolicy::new(policy)
+            .with_effects(HashMap::from([(SCENE.into(), members)]), HashMap::new());
+        let control = ControlService::with_confirmation(
+            ha.clone(),
+            policy,
+            Duration::from_millis(timeout_ms),
+        );
+        Self {
+            origin,
+            sync,
+            ws,
+            ha,
+            control,
+            posts,
+        }
+    }
+
+    fn submit(&self, id: &str) -> PendingReceipt {
+        let op = if id == SCENE {
+            Operation::ActivateScene
+        } else {
+            Operation::TurnOn
+        };
+        self.control
+            .submit_with_clock(req(id, id, op), || 1)
+            .expect("submit")
+    }
+
+    async fn finish(&self, id: &str, pending: PendingReceipt) -> Arc<ActionReceipt> {
+        let receipt = time::timeout(LIMIT, pending.wait())
+            .await
+            .expect("deadline")
+            .expect("receipt");
+        assert_eq!(self.submit(id).wait().await.expect("retry"), receipt);
+        receipt
+    }
+
+    async fn reads_after_last_post(&self) -> Vec<String> {
+        let trace = self.origin.http.received_requests().await.expect("trace");
+        let last = trace
+            .iter()
+            .rposition(|r| r.method.as_str() == "POST")
+            .expect("POST");
+        trace[last + 1..]
+            .iter()
+            .map(|r| {
+                assert_eq!(r.method.as_str(), "GET");
+                r.url.path().to_owned()
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn only_unobserved_scene_leaves_get_a_single_confirmation_read() {
+    for stale in [false, true] {
+        for both_deltas in [false, true] {
+            let mut house = House::start(&[A, B], if stale { 1 } else { 60 }, 2_000, on).await;
+            if stale {
+                time::sleep(Duration::from_millis(1_050)).await;
+            }
+            assert_eq!(house.ha.frame().snapshot_is_fresh(Instant::now()), !stale);
+            let started = Instant::now();
+            let pending = house.submit(SCENE);
+            time::timeout(LIMIT, wait_for(|| house.posts.load(Ordering::SeqCst) == 2))
+                .await
+                .expect("both dispatches");
+            delta(&mut house.ws, B, entity(B, "on", json!({}))).await;
+            if both_deltas {
+                delta(&mut house.ws, A, entity(A, "on", json!({}))).await;
+            }
+            let receipt = house.finish(SCENE, pending).await;
+            let elapsed = started.elapsed();
+            let reads = house.reads_after_last_post().await;
+            println!("stale={stale} both_deltas={both_deltas} elapsed={elapsed:?} reads={reads:?}");
+            assert_eq!(receipt.status, ActionStatus::Confirmed);
+            assert!(frame_has(&house.ha, A, "on"));
+            assert!(frame_has(&house.ha, B, "on"));
+            assert_eq!(house.ha.frame().snapshot_is_fresh(Instant::now()), !stale);
+            if stale {
+                assert!(matches!(
+                    house.ha.frame().entity(SCENE, Instant::now()),
+                    Err(StateReadError::Stale)
+                ));
+            }
+            assert!(
+                receipt
+                    .effects
+                    .iter()
+                    .all(|e| e.status == ActionStatus::Confirmed)
+            );
+            if both_deltas {
+                assert!(reads.is_empty());
+            } else {
+                assert_eq!(reads, ["/api/states/light.a"]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn point_failures_cannot_confirm_or_extend_the_deadline_or_refresh_unrelated_entities() {
+    let mut older = entity(B, "on", json!({}));
+    older["last_updated"] = json!("2025-01-01T00:00:00Z");
+    for (case, read) in [
+        ("wrong", on(A)),
+        ("invalid", response(200).set_body_string("{")),
+        (
+            "oversized",
+            response(200).set_body_json(entity(B, "on", json!({"notes": "x".repeat(40 * 1024)}))),
+        ),
+        ("old", response(200).set_body_json(older)),
+        (
+            "off",
+            response(200).set_body_json(entity(B, "off", json!({}))),
+        ),
+        (
+            "unavailable",
+            response(200).set_body_json(entity(B, "unavailable", json!({}))),
+        ),
+        ("gone", response(404)),
+        ("forbidden", response(403)),
+        ("revoked", response(401)),
+        ("outage", response(503)),
+        ("late", on(B).set_delay(Duration::from_secs(3))),
+        ("ok", on(B)),
+    ] {
+        let house = House::start(&[B], 60, 450, |_| read.clone()).await;
+        let prior = house.ha.frame();
+        let started = Instant::now();
+        let receipt = house.finish(B, house.submit(B)).await;
+        let expected = if case == "ok" {
+            ActionStatus::Confirmed
+        } else {
+            ActionStatus::Accepted
+        };
+        assert_eq!(receipt.status, expected, "{case}");
+        assert_eq!(receipt.effects[0].status, expected, "{case}");
+        assert!(started.elapsed() < Duration::from_millis(1_500), "{case}");
+        assert_eq!(
+            house.reads_after_last_post().await,
+            ["/api/states/light.b"],
+            "{case}"
+        );
+        if case == "revoked" {
+            assert!(house.ha.frame().access_denied());
+            assert_eq!(
+                status(&house.control, "new", B, Operation::TurnOn).await,
+                ActionStatus::NotSent(NotSentReason::AccessDenied)
+            );
+        } else if case == "ok" {
+            assert!(frame_has(&house.ha, B, "on"));
+        } else if case == "unavailable" {
+            assert!(frame_has(&house.ha, B, "unavailable"));
+            assert_eq!(
+                status(&house.control, "new", B, Operation::TurnOn).await,
+                ActionStatus::NotSent(NotSentReason::Unavailable)
+            );
+        } else {
+            assert!(frame_has(&house.ha, B, "off"), "{case}");
+        }
+        let now = Instant::now();
+        assert_eq!(house.ha.frame().snapshot_age(now), prior.snapshot_age(now));
+        assert_eq!(prior.entity(B, now).expect("old frame").state(), "off");
+    }
+}
+
+#[tokio::test]
+async fn disconnection_after_dispatch_cannot_confirm_a_previously_matching_state() {
+    let mut house = House::start(&[A], 60, 700, on).await;
+    let (arrived, release) = house.origin.hold_next("/api/services/light/turn_on");
+    let pending = house.submit(A);
+    time::timeout(LIMIT, arrived)
+        .await
+        .expect("POST")
+        .expect("held");
+    time::timeout(LIMIT, wait_for(|| house.posts.load(Ordering::SeqCst) == 1))
+        .await
+        .expect("dispatched");
+    house.origin.stop_accepting();
+    house.ws.close(None).await.expect("stop WS");
+    release.send(()).expect("finish POST");
+    let receipt = house.finish(A, pending).await;
+    assert_eq!(receipt.status, ActionStatus::Accepted);
+    assert_eq!(receipt.effects[0].status, ActionStatus::Accepted);
+    time::timeout(
+        LIMIT,
+        wait_for(|| house.ha.frame().refresh_failure() == Some(RefreshFailure::Transport)),
+    )
+    .await
+    .expect("lost HA");
+    assert!(house.reads_after_last_post().await.is_empty());
+}
+
+#[tokio::test]
+async fn older_in_flight_snapshot_cannot_rewind_a_confirmed_leaf() {
+    let house = House::with_refresh(&[B], 60, 1_000, on, 1).await;
+    let (arrived, release) = house.origin.hold_next("/api/states");
+    time::timeout(LIMIT, arrived)
+        .await
+        .expect("next snapshot")
+        .expect("held");
+    let receipt = house.finish(B, house.submit(B)).await;
+    assert_eq!(receipt.status, ActionStatus::Confirmed);
+    assert!(frame_has(&house.ha, B, "on"));
+    release.send(()).expect("resume");
+    time::timeout(
+        LIMIT,
+        wait_for(|| {
+            house
+                .ha
+                .frame()
+                .entity(SCENE, Instant::now())
+                .is_ok_and(|s| s.attributes()["revision"] == 3)
+        }),
+    )
+    .await
+    .expect("old refresh published");
+    assert!(frame_has(&house.ha, B, "on"));
+    // A genuinely later snapshot is authoritative, even on disagreement.
+    time::timeout(LIMIT, wait_for(|| frame_has(&house.ha, B, "off")))
+        .await
+        .expect("later refresh");
+    assert_eq!(house.control.get_receipt(B).expect("sealed"), receipt);
+}
+
+#[tokio::test]
+async fn late_events_override_a_blocked_read_and_lost_sync_disables_confirmation() {
+    for event in ["on", "off", "unavailable", "removed", "stopped"] {
+        let mut house = House::start(&[B], 60, 600, on).await;
+        let (arrived, release) = house.origin.hold_next("/api/states/light.b");
+        let pending = house.submit(B);
+        time::timeout(LIMIT, arrived)
+            .await
+            .expect("GET")
+            .expect("held");
+        if event == "stopped" {
+            drop(house.sync.take());
+            tokio::task::yield_now().await;
+        } else {
+            let update = if event == "removed" {
+                Value::Null
+            } else {
+                entity(B, event, json!({"delta":true}))
+            };
+            delta(&mut house.ws, B, update).await;
+            time::timeout(
+                LIMIT,
+                wait_for(|| {
+                    let frame = house.ha.frame();
+                    let current = frame.entity(B, Instant::now());
+                    if event == "removed" {
+                        matches!(current, Err(StateReadError::Missing))
+                    } else {
+                        current.is_ok_and(|s| s.attributes().contains_key("delta"))
+                    }
+                }),
+            )
+            .await
+            .expect("published");
+        }
+        if event == "on" {
+            // A valid WS change should finish even while HTTP is suspended.
+            assert_eq!(
+                house.finish(B, pending).await.status,
+                ActionStatus::Confirmed
+            );
+        } else {
+            let _ = release.send(());
+            assert_eq!(
+                house.finish(B, pending).await.status,
+                ActionStatus::Accepted,
+                "{event}"
+            );
+            if event != "stopped" {
+                delta(&mut house.ws, B, entity(B, "on", json!({}))).await;
+                time::timeout(LIMIT, wait_for(|| frame_has(&house.ha, B, "on")))
+                    .await
+                    .expect("published after receipt");
+            }
+            assert_eq!(
+                house.control.get_receipt(B).expect("stored").status,
+                ActionStatus::Accepted
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_multi_member_receipt_rechecks_each_match_and_the_group_while_waiting() {
+    for scope_changed in [false, true] {
+        let mut house = House::start(&[A, B], 60, 700, on).await;
+        let (arrived, release) = house.origin.hold_next("/api/states/light.b");
+        let pending = house.submit(SCENE);
+        time::timeout(LIMIT, arrived)
+            .await
+            .expect("GET")
+            .expect("held");
+        time::timeout(LIMIT, async {
+            while house.reads_after_last_post().await.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both point reads");
+        let (id, updated) = if scope_changed {
+            (
+                SCENE,
+                entity(
+                    SCENE,
+                    "unknown",
+                    json!({"entity_id":[A,"light.foreign"],"delta":true}),
+                ),
+            )
+        } else {
+            (A, entity(A, "off", json!({"delta":true})))
+        };
+        delta(&mut house.ws, id, updated).await;
+        time::timeout(
+            LIMIT,
+            wait_for(|| {
+                house
+                    .ha
+                    .frame()
+                    .entity(id, Instant::now())
+                    .is_ok_and(|s| s.attributes().contains_key("delta"))
+            }),
+        )
+        .await
+        .expect("new evidence");
+        let _ = release.send(());
+        let receipt = house.finish(SCENE, pending).await;
+        assert_eq!(receipt.status, ActionStatus::Accepted);
+        assert_eq!(receipt.effects[0].status, ActionStatus::Accepted);
+        if !scope_changed {
+            assert_eq!(receipt.effects[1].status, ActionStatus::Confirmed);
+        }
+        assert_eq!(house.reads_after_last_post().await.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn no_stale_partial_confirmation_while_a_sibling_remains_unobservable() {
+    let house = House::start(&[A, B], 1, 1_600, |id| {
+        if id == A { on(id) } else { response(503) }
+    })
+    .await;
+    let receipt = house.finish(SCENE, house.submit(SCENE)).await;
+    assert_eq!(receipt.status, ActionStatus::Accepted);
+    assert!(
+        receipt
+            .effects
+            .iter()
+            .all(|leaf| leaf.status == ActionStatus::Accepted)
+    );
+}
+
+#[tokio::test]
+async fn expired_in_flight_evidence_cannot_confirm() {
+    let house = House::start(&[B], 1, 1_800, |id| {
+        on(id).set_delay(Duration::from_millis(1_100))
+    })
+    .await;
+    let receipt = house.finish(B, house.submit(B)).await;
+    assert_eq!(receipt.status, ActionStatus::Accepted);
+    assert_eq!(house.reads_after_last_post().await, ["/api/states/light.b"]);
+}
+
+#[tokio::test]
+async fn large_and_concurrent_controls_share_bounded_point_reads() {
+    let ids = [A, B, "light.c", "light.d", "light.e", "light.f"];
+    for (single_plan, bound) in [(true, 2), (false, 4)] {
+        let house = House::start(&ids, 60, 2_000, on).await;
+        let mut requests = FuturesUnordered::new();
+        for id in ids {
+            let (arrived, release) = house.origin.hold_next(&format!("/api/states/{id}"));
+            requests.push(async move {
+                arrived.await.expect("GET");
+                release
+            });
+        }
+        let actions = if single_plan {
+            vec![SCENE]
+        } else {
+            ids.to_vec()
+        };
+        let pending: Vec<_> = actions
+            .into_iter()
+            .map(|id| (id, house.submit(id)))
+            .collect();
+        let mut held = Vec::new();
+        for _ in 0..bound {
+            held.push(
+                time::timeout(LIMIT, requests.next())
+                    .await
+                    .expect("point read")
+                    .expect("held"),
+            );
+        }
+        // Every downstream GET is blocked. No further request can begin
+        // until a permit is returned, even across independent plans.
+        assert!(
+            time::timeout(Duration::from_millis(80), requests.next())
+                .await
+                .is_err()
+        );
+        for release in held {
+            release.send(()).expect("resume");
+        }
+        while let Some(release) = time::timeout(LIMIT, requests.next())
+            .await
+            .expect("next GET")
+        {
+            release.send(()).expect("resume");
+        }
+        for (id, request) in pending {
+            let receipt = house.finish(id, request).await;
+            assert_eq!(receipt.status, ActionStatus::Confirmed);
+        }
+        let mut paths = house.reads_after_last_post().await;
+        paths.sort();
+        assert_eq!(paths, ids.map(|id| format!("/api/states/{id}")));
+    }
+}

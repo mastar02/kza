@@ -124,6 +124,19 @@ impl HaClient {
                         if current.credential_rejected_at.is_some_and(|at| at >= as_of) {
                             return None;
                         }
+                        // A control can publish a point read outside the WS
+                        // queue while this snapshot is in flight. Preserve
+                        // those newer observations without restoring deleted
+                        // entries, replacing deltas or masking a newer HA version.
+                        for (id, latest) in &current.entries {
+                            if latest.as_of > as_of
+                                && let Some(row) = frame.entries.get_mut(id)
+                                && row.as_of == as_of
+                                && row.state.reported_at() <= latest.state.reported_at()
+                            {
+                                *row = latest.clone();
+                            }
+                        }
                         Some(frame)
                     }) {
                         tracing::info!(entity_count, "HA full state refresh published");

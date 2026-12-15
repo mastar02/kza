@@ -19,6 +19,9 @@ use crate::{
     state::Observation,
 };
 
+mod confirmation;
+use confirmation::Confirmation;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionRequest {
@@ -507,96 +510,20 @@ impl ServiceInner {
                         }),
                 );
                 if self.confirmation.is_some() {
-                    self.refresh_effects(plan, &dispatched, &mut effects, epoch);
+                    Confirmation::new(&self.client, plan, &dispatched, epoch)
+                        .refresh_partial(&mut effects);
                 }
                 return (overall, effects, health);
             }
         }
         if let Some(timeout) = self.confirmation
-            && self
-                .confirmed(plan, &dispatched, &mut effects, epoch, timeout)
+            && Confirmation::new(&self.client, plan, &dispatched, epoch)
+                .wait(&mut effects, timeout)
                 .await
         {
             return (ActionStatus::Confirmed, effects, Health::Healthy);
         }
         (ActionStatus::Accepted, effects, Health::Healthy)
-    }
-
-    // All checks use the same frame. A change away from a target while waiting
-    // for another device invalidates its earlier match.
-    fn refresh_effects(
-        &self,
-        plan: &EffectPlan,
-        dispatched: &[Instant],
-        effects: &mut [EffectReceipt],
-        epoch: u64,
-    ) -> bool {
-        let frame = self.client.frame();
-        let now = Instant::now();
-        let observable = frame.permits_epoch(epoch) && frame.snapshot_age(now).is_some();
-        for ((leaf, sent), effect) in plan.leaves.iter().zip(dispatched).zip(effects.iter_mut()) {
-            if !matches!(
-                effect.status,
-                ActionStatus::Accepted | ActionStatus::Confirmed
-            ) {
-                continue;
-            }
-            let matched = observable
-                && frame.current(&leaf.entity_id, now).is_ok_and(|entry| {
-                    entry.as_of > *sent && leaf.operation.observed(&entry.state)
-                });
-            effect.status = if matched {
-                ActionStatus::Confirmed
-            } else {
-                ActionStatus::Accepted
-            };
-        }
-        !effects.is_empty()
-            && effects
-                .iter()
-                .all(|effect| effect.status == ActionStatus::Confirmed)
-    }
-
-    // Observe the existing stream while the FIFO lanes are reserved. One deadline covers
-    // the entire plan. A timeout never permits replay, even when the caller disconnects.
-    async fn confirmed(
-        &self,
-        plan: &EffectPlan,
-        dispatched: &[Instant],
-        effects: &mut [EffectReceipt],
-        epoch: u64,
-        timeout: Duration,
-    ) -> bool {
-        if dispatched.is_empty()
-            || dispatched.len() != plan.leaves.len()
-            || self.client.inner.sync_slot.available_permits() != 0
-            || plan
-                .leaves
-                .iter()
-                .all(|leaf| matches!(leaf.operation, Operation::StopCover))
-        {
-            return false;
-        }
-        let Some(deadline) = Instant::now().checked_add(timeout) else {
-            return false;
-        };
-        let mut updates = self.client.inner.published.subscribe();
-        loop {
-            if self.refresh_effects(plan, dispatched, effects, epoch) {
-                return true;
-            }
-            let frame = self.client.frame();
-            if Instant::now() >= deadline
-                || !frame.permits_epoch(epoch)
-                || frame.snapshot_age(Instant::now()).is_none()
-                || !matches!(
-                    tokio::time::timeout_at(deadline, updates.changed()).await,
-                    Ok(Ok(()))
-                )
-            {
-                return false;
-            }
-        }
     }
 
     async fn preflight_plan(
