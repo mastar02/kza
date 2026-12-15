@@ -9,6 +9,8 @@ use nexa_nlu::{
 };
 use nexa_proto::v1::{AudioUtterance, PathType, TranscribeResponse};
 
+mod local_switch;
+
 fn body(text: &str) -> Option<&str> {
     ["nexa ", "nexa, ", "nexa! ", "¡nexa! ", "nexa. "]
         .into_iter()
@@ -152,6 +154,9 @@ impl Brain {
                 turn.decision.path = PathType::FastDomotics;
                 return true;
             }
+        }
+        if let Some(switch) = local_switch::parse(primary, room) {
+            return self.paired_local_switch(u, turn, second, switch);
         }
         if !imperative(primary) || !imperative(second) {
             return false;
