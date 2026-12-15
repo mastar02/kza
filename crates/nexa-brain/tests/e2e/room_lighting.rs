@@ -1,5 +1,8 @@
 //! Both user interfaces use the same ordered, idempotent room plan.
 //! All state and service calls are intercepted by a private mock server.
+#[path = "room_lighting/ambiguous_source.rs"]
+mod ambiguous_source;
+
 use super::*;
 use std::sync::{
     Arc,
