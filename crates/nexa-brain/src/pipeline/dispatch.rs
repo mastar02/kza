@@ -618,7 +618,6 @@ impl Brain {
         let admitted_route =
             admitted && !matches!(routed.route, Route::Rejected) && silent_drop_reason.is_none();
         let compound_clarification = admitted_route && self.check_compound(&mut routed, room);
-        let path = routed.decision.path.as_str_name();
         self.review
             .annotate(utterance, &stt.text, admitted_route, now_ms);
         // Padding calibration is narrower than private transcript review. Only a direct,
@@ -643,6 +642,18 @@ impl Brain {
             && trusted
             && !restricted
             && super::split_light::review_candidate(utterance, &routed);
+        // Classify the local read before reporting the path. Keep the
+        // original route for admission and retention checks above.
+        if admitted_route
+            && !private_turn
+            && matches!(routed.route, Route::SlowLlm | Route::Weather(_))
+            && let Some(query) = self.router.home_state_query(&routed, room)
+        {
+            routed.route = Route::HomeState(query);
+            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+            routed.decision.reason = Some("local_home_state_query".into());
+        }
+        let path = routed.decision.path.as_str_name();
         let effective_reason = silent_drop_reason.or(routed.decision.reason.as_deref());
         let reason = effective_reason.unwrap_or("none");
         tracing::info!(
@@ -835,23 +846,18 @@ impl Brain {
             }
             Route::Media(_) => "Ese control no está disponible.".into(),
             Route::Time(query) => world::describe_clock(query, &self.local_now()),
-            Route::Weather(_) | Route::SlowLlm => {
-                if let Some(query) = self.router.home_state_query(&routed, room) {
-                    self.home_state_reply(query)
-                } else if let Route::Weather(horizon) = routed.route {
-                    self.weather(horizon).await
-                } else {
-                    let speaker_personality = self.identify_speaker_personality(utterance).await;
-                    return self
-                        .slow_llm(
-                            turn,
-                            conversation,
-                            &routed.decision.normalized_text,
-                            speaker_personality.as_deref(),
-                            prepared.model_action_deadline_ms,
-                        )
-                        .await;
-                }
+            Route::Weather(horizon) => self.weather(horizon).await,
+            Route::SlowLlm => {
+                let speaker_personality = self.identify_speaker_personality(utterance).await;
+                return self
+                    .slow_llm(
+                        turn,
+                        conversation,
+                        &routed.decision.normalized_text,
+                        speaker_personality.as_deref(),
+                        prepared.model_action_deadline_ms,
+                    )
+                    .await;
             }
         };
         if !prepared.private_turn {

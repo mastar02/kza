@@ -140,6 +140,46 @@ async fn posts(ha: &MockServer) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn clock_and_light_state_are_local_queries_without_action_or_model_calls() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for (i, (text, is_time)) in [
+        ("Nexa, decime la hora", true),
+        ("Nexa, qué hora tenemos", true),
+        ("Nexa, ¿me podés decir qué hora es?", true),
+        ("Nexa, cómo está la luz", false),
+        ("Nexa, ¿cómo está la luz del escritorio?", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("local-query-{i}");
+        h.capture_from("escritorio", &id, text, Kind::Command, 0.79, "")
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        let spoken = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        assert!(h.queries.try_recv().is_err(), "{text} {turn}");
+        assert_eq!(turn["admitted"], true, "{text} {turn}");
+        if is_time {
+            assert!(
+                spoken.starts_with("Son las ") || spoken.starts_with("Es la "),
+                "{text} {spoken}"
+            );
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_TIME", "{text} {turn}");
+        } else {
+            assert_eq!(spoken, "La luz está apagada.", "{text} {turn}");
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{text} {turn}");
+            assert_eq!(turn["reason"], "local_home_state_query", "{text} {turn}");
+        }
+        assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
+    }
+    h.stop().await?;
+    assert!(posts(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn private_and_guest_actions_need_an_initial_name_or_a_verified_continuation() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     let mut expected = Vec::new();
