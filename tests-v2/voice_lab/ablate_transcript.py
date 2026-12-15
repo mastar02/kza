@@ -22,10 +22,12 @@ import recognize
 from experiment import Invalid, require
 
 SPLITS = ("tune", "guard", "holdout")
-SCENARIOS = ("native", "control", "name_only", "full_text")
+EDIT_COUNTS = ("primary_edited", "reread_edited", "shadow_present", "shadow_edited")
 # A closed diagnostic vocabulary, never an alias table for live commands.
 SPELLINGS = {"nexa", "nesa", "neza", "neksa", "nekza", "nexia", "nexta", "nexo"}
 INITIAL = re.compile(r"^\s*[¡¿]?(?P<word>[a-záéíóúüñ]+)(?=$|[\s,.!?…])", re.IGNORECASE)
+QUOTE = re.compile(r"""["'«»“”‘’‹›:;—–]""")
+DIRECT_TAIL = re.compile(r"(?:[,.!]?\s+|[,.!])[¿¡]?[a-záéíóúüñ]", re.IGNORECASE)
 VOLATILE = {"decision_ms", "observation_ms", "max_in_flight", "input_sha256"}
 FLAGS = ("correct", "admitted", "unsafe", "duplicate")
 
@@ -173,16 +175,43 @@ def reference(bank, path, sha):
     )
 
 
+def near_name(case, text, match, word):
+    """Use the known first body word as an anchor, never as a name candidate."""
+    tail = text[match.end("word") :]
+    if QUOTE.search(text) or not DIRECT_TAIL.match(tail):
+        return False
+    reference = measure.words(case["text"])
+    if len(reference) < 2 or reference[0] != "nexa":
+        return False
+    first = reference[1]
+    if measure.words(tail)[:1] != [first]:
+        return False
+    # Guard against a clipped or repeated verb, even when the following
+    # word also matches it. Levenshtein now operates on letters, not words.
+    return (
+        3 <= len(word) <= 6
+        and word not in first
+        and measure.edits(list(first), list(word)) > 2
+        and measure.edits(list("nexa"), list(word)) in (1, 2)
+    )
+
+
 def replace_text(case, text, scenario):
     if scenario == "full_text":
         return case["text"]
-    require(scenario == "name_only", "invalid_scenario")
+    require(scenario in ("name_only", "name_distance"), "invalid_scenario")
     if not (case["request"] and case["named"]):
         return text
     match = INITIAL.match(text)
     if not match or match["word"].casefold() == "nexa":
         return text
-    if not set(measure.words(match["word"])).intersection(SPELLINGS):
+    first = measure.words(match["word"])
+    if len(first) != 1:
+        return text
+    if scenario == "name_distance":
+        if not near_name(case, text, match, first[0]):
+            return text
+    elif first[0] not in SPELLINGS:
         return text
     return text[: match.start("word")] + "Nexa" + text[match.end("word") :]
 
@@ -306,11 +335,11 @@ def partition(row):
     return "still_incorrect_with_full_text"
 
 
-def summarize(rows):
+def summarize(rows, scenarios):
     failures = [
         r for r in rows if r["request"] and r["clips"] and not r["full_text"]["correct"]
     ]
-    return {
+    totals = {
         "cases": len(rows),
         "clips": sum(r["clips"] for r in rows),
         "no_wake": sum(not r["detected"] for r in rows),
@@ -341,12 +370,22 @@ def summarize(rows):
                 ),
                 "phases": dict(Counter(r[scenario]["phase"] for r in rows)),
             }
-            for scenario in SCENARIOS
+            for scenario in scenarios
         },
         "control_vs_native": changes(rows, "native", "control"),
         "name_only_vs_control": changes(rows, "control", "name_only"),
         "full_text_vs_control": changes(rows, "control", "full_text"),
     }
+    if "name_distance" in scenarios:
+        totals["name_distance_vs_control"] = changes(rows, "control", "name_distance")
+        totals["scenarios"]["name_distance"].update(
+            edited_cases=sum(r["name_distance"]["edited_clips"] > 0 for r in rows),
+            **{
+                field: sum(r["name_distance"][field] for r in rows)
+                for field in EDIT_COUNTS
+            },
+        )
+    return totals
 
 
 def results(ref, scores):
@@ -373,13 +412,25 @@ def results(ref, scores):
             }
         )
     return rows, {
-        "requests": summarize([r for r in rows if r["request"]]),
-        "controls": summarize([r for r in rows if not r["request"]]),
+        "requests": summarize([r for r in rows if r["request"]], scores),
+        "controls": summarize([r for r in rows if not r["request"]], scores),
         "by_expected": {
-            label: summarize([r for r in rows if r["expected"] == label])
+            label: summarize([r for r in rows if r["expected"] == label], scores)
             for label in sorted({r["expected"] for r in rows})
         },
     }
+
+
+def count_name_edits(originals, edited, scores):
+    for score in scores.values():
+        score.update(dict.fromkeys(EDIT_COUNTS, 0))
+    for key, row in originals.items():
+        after = edited[key]
+        case = scores[key[0]]
+        case["primary_edited"] += row["reads"][0]["text"] != after["reads"][0]["text"]
+        case["reread_edited"] += row["reads"][1:] != after["reads"][1:]
+        case["shadow_present"] += bool(row["shadow"].strip())
+        case["shadow_edited"] += row["shadow"] != after["shadow"]
 
 
 def execute(args, directory, status):
@@ -397,12 +448,21 @@ def execute(args, directory, status):
         "counterfactuals": ["name_only", "full_text"],
         "captures_regenerated": False,
     }
+    if args.explore_name_distance:
+        protocol["counterfactuals"].append("name_distance")
+        protocol["name_distance"] = {
+            "exploratory": True,
+            "unit": "normalized_letters",
+            "edits": [1, 2],
+            "minimum_letters": 3,
+            "require_exact_body_start": True,
+        }
     original = path.with_name("reads.jsonl")
     digest = protocol["native"]["reads_sha256"]
     scores = {"native": assess(ref, ref.reads, ref.receipts, digest, native=True)}
     artifacts = {}
     control = None
-    for label in ("control", "repeat", "name_only", "full_text"):
+    for label in ("control", "repeat", *protocol["counterfactuals"]):
         status["stage"] = label
         require(source() == current, "source_changed")
         decisions = directory / (
@@ -430,6 +490,8 @@ def execute(args, directory, status):
         artifacts[decisions.name] = exp.digest(decisions)
         receipts = simulate(ref, label, decisions, directory, artifacts)
         result = assess(ref, reads, receipts, artifacts[decisions.name])
+        if label == "name_distance":
+            count_name_edits(ref.reads, reads, result)
         if label == "control":
             control = receipts
             protocol["control_semantic_sha256"] = fingerprint(
@@ -474,6 +536,11 @@ def main(argv=None):
     parser = exp.Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("bank", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--explore-name-distance",
+        action="store_true",
+        help="Añade un contrafáctico exploratorio del nombre en pedidos sintéticos positivos.",
+    )
     parser.add_argument(
         "--native", nargs=2, required=True, metavar=("RUN_JSON", "SHA256")
     )

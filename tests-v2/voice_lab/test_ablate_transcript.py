@@ -77,7 +77,7 @@ def trial(cli):
     cli.native = cli.root / "native/run.json"
     cli.out = cli.root / "out"
 
-    def run(code=0, sha=None):
+    def run(code=0, sha=None, *, explore=False):
         cli.calls.clear()
         args = [
             cli.bank,
@@ -86,6 +86,8 @@ def trial(cli):
             cli.native,
             sha or exp.digest(cli.native),
         ]
+        if explore:
+            args.append("--explore-name-distance")
         assert lab.main(list(map(str, args))) == code
         data = exp.read_json(cli.out / "run.json")
         assert cli.out.stat().st_mode & 0o777 == 0o700
@@ -104,6 +106,124 @@ def trial(cli):
 
     cli.ablate = run
     return cli
+
+
+@pytest.mark.parametrize("word", ["Nexas", "Dexa", "Déxas", "NeX", "Nesxa"])
+def test_exploratory_distance_only_replaces_the_name_and_preserves_the_rest(word):
+    text = f"  ¡{word}!  Prendé, POR favor,  la luz."
+    assert (
+        lab.replace_text(POSITIVE, text, "name_distance")
+        == "  ¡Nexa!  Prendé, POR favor,  la luz."
+    )
+    assert lab.replace_text(POSITIVE, text, "name_only") == text
+    for named in (False, True):
+        assert (
+            lab.replace_text(
+                dict(POSITIVE, request=False, named=named), text, "name_distance"
+            )
+            == text
+        )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Nexas",
+        "Dijo Nexas, prendé la luz",
+        "¿Dijo Nexas, prendé la luz?",
+        "«Nexas, prendé la luz»",
+        "Nexas, «prendé la luz»",
+        "Nexas: prendé la luz",
+        "Nexas, no prendé la luz",
+        "Nexas, dijo que prendé la luz",
+        "Nexas, Nexa prendé la luz",
+        "Nexas prendé la luz, ¿dijo «Nexa»?",
+        "Nexa prendé la luz",
+        "Néxa prendé la luz",
+        "Nexasas prendé la luz",
+        "X prendé la luz",
+        "Nexas, apagá la luz",
+        "La luz",
+        "Prendé la luz",
+    ],
+)
+def test_exploratory_distance_skips_missing_indirect_and_quoted_names(text):
+    assert lab.replace_text(POSITIVE, text, "name_distance") == text
+
+
+def test_no_missing_name_or_clipped_action_becomes_a_wake_name():
+    for split in ("tune", "holdout"):
+        for sentence, label in corpus.phrases(split):
+            if label == "none":
+                continue
+            case = dict(POSITIVE, text=sentence)
+            body = sentence.removeprefix("Nexa, ")
+            for i in range(len(body.split()[0])):
+                assert lab.replace_text(case, body[i:], "name_distance") == body[i:]
+    case = dict(POSITIVE, text="Nexa, dejá la luz amarilla")
+    for text in (
+        "Dejá, dejá la luz amarilla",
+        "Eja, dejá la luz amarilla",
+        "Deja la luz amarilla",
+    ):
+        assert lab.replace_text(case, text, "name_distance") == text
+
+
+def test_exploratory_measurement_is_separate_and_tracks_verifier_and_reads(
+    trial, monkeypatch
+):
+    def prepare(stage):
+        if stage == "synthetic_capture":
+            path = trial.native.with_name("capture.jsonl")
+            row = exp.read_json(path)
+            row["clips"][0].update(
+                leading_speech_cut=False, kind=5, shadow="Dexa prendé la luz."
+            )
+            native.write(path, row)
+
+    trial.hypothesis = "Nexas, prendé la luz"
+    trial.mutate = prepare
+    trial.run(name="native")
+    trial.mutate = None
+    invoke = exp.invoke
+
+    def replay(argv, env):
+        row = exp.read_json(Path(env["NEXA_LAB_DECISIONS"]))
+        trial.reject = not row["shadow"].startswith("Nexa ") and row["shadow"] != PHRASE
+        return invoke(argv, env)
+
+    monkeypatch.setattr(exp, "invoke", replay)
+    old = trial.ablate()
+    assert len(trial.calls) == 4
+    trial.out = trial.root / "explore"
+    report = trial.ablate(explore=True)
+    assert len(trial.calls) == 5
+    assert report["protocol"]["counterfactuals"] == [
+        "name_only",
+        "full_text",
+        "name_distance",
+    ]
+    for group in ("requests", "controls"):
+        current = copy.deepcopy(report["result"][group])
+        distance = current["scenarios"].pop("name_distance")
+        gains = current.pop("name_distance_vs_control")
+        assert current == old["result"][group]
+        if group == "requests":
+            assert gains["correct"] == {"gained": 1, "lost": 0}
+            assert distance["edited_cases"] == distance["edited_clips"] == 1
+            assert (
+                distance["primary_edited"]
+                == distance["reread_edited"]
+                == distance["shadow_edited"]
+                == 1
+            )
+            assert distance["shadow_present"] == 1
+    edited = exp.read_json(trial.out / "name_distance.decisions.jsonl")
+    original = exp.read_json(trial.native.with_name("reads.jsonl"))
+    assert edited == original | {
+        "shadow": "Nexa prendé la luz.",
+        "reads": [r | {"text": PHRASE} for r in original["reads"]],
+    }
 
 
 def test_paired_control_rerun_current_revision_and_strict_mock_command(
