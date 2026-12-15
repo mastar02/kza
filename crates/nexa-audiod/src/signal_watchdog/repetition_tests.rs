@@ -1,0 +1,201 @@
+//! Local, synthetic XVF-format samples and a private subscriber. Exercise the
+//! observable event and the existing recovery API independently.
+use super::*;
+use crate::ring::capture_ring_with_frames;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tracing::{
+    Event, Level, Subscriber,
+    field::{Field, Visit},
+};
+use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+type Block = [f32; FRAME_SAMPLES];
+
+#[derive(Clone, Default)]
+struct Reports(Arc<AtomicUsize>);
+
+impl Visit for Reports {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        assert_eq!(field.name(), "period_frames");
+        assert!((2..=8).contains(&value));
+        self.0.fetch_add(value as usize, Ordering::Relaxed);
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        assert_eq!(field.name(), "message");
+        assert_eq!(format!("{value:?}"), "short periodic frame repetition");
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Reports {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        if event.metadata().target() == "nexa_audiod::signal_watchdog::repetition" {
+            assert_eq!(*event.metadata().level(), Level::DEBUG);
+            event.record(&mut self.clone());
+        }
+    }
+}
+
+impl Reports {
+    fn sum(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn listen(&self) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+    }
+}
+
+fn blocks(n: usize, mut source: impl FnMut(usize) -> f32) -> Vec<Block> {
+    (0..n)
+        .map(|block| {
+            std::array::from_fn(|i| {
+                // Exactly representable i16 mono, as in hw/alsa.rs.
+                (source(block * FRAME_SAMPLES + i) * 32_768.).round() / 32_768.
+            })
+        })
+        .collect()
+}
+
+fn microphone(n: usize) -> Vec<Block> {
+    let mut seed = 0x5ef6_a217_u32;
+    let mut filtered = 0.;
+    blocks(n, |i| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        filtered = 0.6 * filtered + 0.02 * (seed as i32 as f32 / i32::MAX as f32);
+        let t = std::f32::consts::TAU * i as f32 / SAMPLE_RATE as f32;
+        filtered + (0.05 + 0.04 * (3.1 * t).cos()) * (173. * t).sin()
+    })
+}
+
+fn feed(watch: &mut SignalWatchdog, input: &[Block], count: usize) {
+    for block in input.iter().cycle().take(count) {
+        assert_eq!(watch.observe(block, false), None);
+        assert!(!watch.freeze_started());
+    }
+}
+
+#[test]
+fn a_sustained_rotating_buffer_has_one_passive_event_at_its_fundamental_period() {
+    for period in 2..=8 {
+        let reports = Reports::default();
+        let _listener = reports.listen();
+        let input = microphone(period);
+        let mut watch = SignalWatchdog::default();
+        feed(&mut watch, &input, period + RUN_FRAMES - 1);
+        assert_eq!(reports.sum(), 0);
+        feed(&mut watch, &input[(RUN_FRAMES - 1) % period..], 1);
+        assert_eq!(reports.sum(), period, "unreported period {period}");
+        for block in input
+            .iter()
+            .cycle()
+            .skip(RUN_FRAMES % period)
+            .take(RUN_FRAMES * 2)
+        {
+            assert_eq!(watch.observe(block, false), None);
+        }
+        assert_eq!(reports.sum(), period, "more than one report per episode");
+        feed(&mut watch, &microphone(12), 12);
+        feed(&mut watch, &input, period + RUN_FRAMES);
+        assert_eq!(reports.sum(), 2 * period);
+    }
+}
+
+#[test]
+fn ordinary_noise_music_periodic_tones_constant_blocks_and_clipped_signals_are_excluded() {
+    let reports = Reports::default();
+    let _listener = reports.listen();
+    let count = RUN_FRAMES * 2;
+    let tau = std::f32::consts::TAU / SAMPLE_RATE as f32;
+    let mut watch = SignalWatchdog::default();
+    feed(&mut watch, &microphone(count), count);
+    feed(
+        &mut watch,
+        &blocks(count, |i| {
+            let t = i as f32 * tau;
+            (0.15 + 0.10 * (2.01 * t).sin()) * ((220. * t).sin() + (329.63 * t).cos())
+        }),
+        count,
+    );
+    for (period, cycles) in [(2, 87), (3, 35), (5, 176), (8, 2237)] {
+        let frequency = SAMPLE_RATE as f32 * cycles as f32 / (period * FRAME_SAMPLES) as f32;
+        let tone = blocks(period, |i| 0.25 * (frequency * tau * i as f32).sin());
+        feed(&mut watch, &tone, count);
+    }
+    feed(
+        &mut watch,
+        &[[0.0; FRAME_SAMPLES], [0.001; FRAME_SAMPLES]],
+        count,
+    );
+    let mut clipped = microphone(3);
+    for block in &mut clipped {
+        block[..30].fill(-1.);
+    }
+    feed(&mut watch, &clipped, count);
+    // A single repeated block is the existing supervisor's responsibility.
+    for (block, expected) in [
+        ([0.; FRAME_SAMPLES], FrozenSignal::Zeros),
+        ([0.002; FRAME_SAMPLES], FrozenSignal::Dc),
+        (microphone(1)[0], FrozenSignal::Repeated),
+    ] {
+        let mut watch = SignalWatchdog::default();
+        for i in 0..count {
+            let result = watch.observe(&block, i > 0);
+            assert_eq!(result, (i + 1 >= RUN_FRAMES).then_some(expected));
+        }
+    }
+    assert_eq!(reports.sum(), 0);
+}
+
+#[test]
+fn tiny_changes_anywhere_and_short_bursts_cannot_accumulate_evidence() {
+    let reports = Reports::default();
+    let _listener = reports.listen();
+    for changed in [0, 631, FRAME_SAMPLES - 1] {
+        let input = microphone(4);
+        let mut watch = SignalWatchdog::default();
+        for (i, block) in input.iter().cycle().take(4 * RUN_FRAMES).enumerate() {
+            let mut frame = *block;
+            if (i + 1).is_multiple_of(RUN_FRAMES - 1) {
+                frame[changed] += 1. / 32_768.;
+            }
+            assert_eq!(watch.observe(&frame, false), None);
+        }
+    }
+    assert_eq!(reports.sum(), 0);
+}
+
+#[tokio::test]
+async fn ring_loss_and_partial_reads_cannot_bridge_a_gap() {
+    let reports = Reports::default();
+    let _listener = reports.listen();
+    let input = microphone(3);
+    let mut watch = SignalWatchdog::default();
+    let (mut producer, mut consumer) = capture_ring_with_frames(2);
+    let mut actual = [0.; FRAME_SAMPLES];
+    for epoch in 0..2 {
+        for (i, block) in input.iter().cycle().take(RUN_FRAMES + 2).enumerate() {
+            let mut same = i != 0;
+            let split = 1 + i * 13 % (FRAME_SAMPLES - 1);
+            for (from, to) in [(0, split), (split, FRAME_SAMPLES)] {
+                assert!(producer.try_push(&block[from..to]).is_ok());
+                let (n, compared) = consumer.read_comparing(&mut actual[from..], same).await;
+                same = compared;
+                assert_eq!(n, to - from);
+                assert!(matches!(consumer.discard_if_discontinuous(), Ok(None)));
+            }
+            assert!(!same);
+            assert_eq!(watch.observe(&actual, same), None);
+        }
+        assert_eq!(reports.sum(), 0);
+        if epoch == 0 {
+            assert!(producer.try_push(&input[2][..51]).is_ok());
+            producer.mark_discontinuity();
+            assert!(matches!(consumer.discard_if_discontinuous(), Ok(Some(51))));
+            // Same reset as runtime on discarded samples or a new PCM owner.
+            watch = SignalWatchdog::default();
+        }
+    }
+    assert_eq!(watch.observe(&input[2], false), None);
+    assert_eq!(reports.sum(), 3);
+}

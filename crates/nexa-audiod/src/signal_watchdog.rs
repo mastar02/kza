@@ -289,3 +289,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod repetition_tests;
