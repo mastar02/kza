@@ -29,6 +29,134 @@ async fn refused(
 }
 
 #[tokio::test]
+async fn a_failed_or_unobserved_dimmer_never_arms_an_unnamed_switch() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    // 30% has no handler (404). 40% is accepted but the lamp stays at 50%.
+    Mock::given(method("POST"))
+        .and(path("/api/services/light/turn_on"))
+        .and(body_json(
+            json!({"entity_id":"light.escritorio","brightness_pct":40}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&ha)
+        .await;
+    let mut expected = Vec::new();
+    for private in [true, false] {
+        private_review::private_mode(&mut h, private).await?;
+        for (pct, reply) in [(30, "No pude enviar la orden."), (40, "Mandé la orden.")] {
+            h.clock.advance(20);
+            let id = format!("dimmer-{private}-{pct}");
+            h.capture_from(
+                "escritorio",
+                &id,
+                &format!("Nexa, prendé la luz al {pct}%"),
+                Kind::Command,
+                0.86,
+                "",
+            )
+            .await?;
+            completed(&mut h, &mut events, &id, reply).await?;
+            expected.push("/api/services/light/turn_on");
+            h.clock.advance(1);
+            let after = format!("after-{id}");
+            h.capture_from(
+                "escritorio",
+                &after,
+                "Apagá la luz",
+                Kind::FollowUp,
+                0.0,
+                "",
+            )
+            .await?;
+            let turn: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, &after).await?.payload_json)?;
+            if turn["admitted"] == true {
+                let _ = receive(&mut h.spoken).await?;
+                h.playback().await?;
+            }
+            assert_eq!(posts(&ha).await, expected, "{id}");
+            assert_eq!(turn["admitted"], false, "{id} {turn}");
+            assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+            assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+        }
+    }
+    h.stop().await
+}
+
+#[tokio::test]
+async fn a_private_dimmer_needs_complete_playback_a_later_capture_and_a_short_literal_followup()
+-> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let mut expected = Vec::new();
+    for private in [true, false] {
+        private_review::private_mode(&mut h, private).await?;
+        for scenario in [
+            "cut",
+            "early",
+            "expired",
+            "new-wake",
+            "different",
+            "quoted",
+            "other-room",
+        ] {
+            h.clock.advance(20);
+            let id = format!("dimmer-{private}-{scenario}");
+            if scenario == "cut" {
+                *h.next_stop.lock().await = Some(support::PlaybackStop::BargeIn);
+            }
+            h.capture_from(
+                "escritorio",
+                &id,
+                "Nexa, prendé la luz al 50%",
+                Kind::Command,
+                0.86,
+                "",
+            )
+            .await?;
+            let reply = "En el escritorio, la luz está al 50 por ciento.";
+            if scenario == "cut" {
+                assert_eq!(receive(&mut h.spoken).await?, reply);
+                let first = receive(&mut h.played).await?;
+                assert_eq!(
+                    receive(&mut h.cancelled).await?.barge_in_token,
+                    first.barge_in_token
+                );
+                for status in ["started", "cancelled"] {
+                    let msg = event(&mut events, Event::Tts, &id).await?;
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&msg.payload_json)?["status"],
+                        status
+                    );
+                }
+            } else {
+                completed(&mut h, &mut events, &id, reply).await?;
+            }
+            expected.push("/api/services/light/turn_on");
+            h.clock.advance(match scenario {
+                "early" => 0,
+                "expired" => 8,
+                _ => 1,
+            });
+            let kind = if scenario == "new-wake" {
+                Kind::Command
+            } else {
+                Kind::FollowUp
+            };
+            let text = match scenario {
+                "quoted" => "«Apagá la luz»",
+                "other-room" => "Apagá la luz del living",
+                "different" => "Poné la luz al 30%",
+                _ => "Apagá la luz",
+            };
+            let result = refused(&mut h, &mut events, &format!("after-{id}"), text, "", kind).await;
+            assert_eq!(posts(&ha).await, expected, "{id}");
+            result?;
+        }
+    }
+    h.stop().await
+}
+
+#[tokio::test]
 async fn aliases_cannot_direct_a_private_switch_or_get_authority_from_a_shadow() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     for private in [true, false] {
@@ -281,6 +409,13 @@ async fn private_state_queries_use_local_evidence_and_light_adjustments_keep_the
             "",
         )
         .await?;
+        let turn: Value = serde_json::from_str(
+            &event(&mut events, Event::Turn, "adjust-again")
+                .await?
+                .payload_json,
+        )?;
+        assert_eq!(turn["reason"], "confirmed_light_followup");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
         completed(
             &mut h,
             &mut events,

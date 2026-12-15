@@ -38,15 +38,17 @@ struct Window {
 #[derive(Debug)]
 pub(super) enum WindowKind {
     General,
-    AdjustedLight,
+    AdjustedLight(Arc<LightTurn>),
     Switch(Arc<LightTurn>),
 }
 
 impl WindowKind {
     pub(super) fn switch() -> Self {
-        Self::Switch(Arc::new(LightTurn {
-            completed: OnceLock::new(),
-        }))
+        Self::Switch(Arc::default())
+    }
+
+    pub(super) fn adjusted_light() -> Self {
+        Self::AdjustedLight(Arc::default())
     }
 }
 
@@ -64,7 +66,7 @@ impl Window {
 
 /// Only the original reply has a handle to arm this exact window. Replacing
 /// or removing the map entry makes a late receipt harmless, even for reused IDs.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct LightTurn {
     completed: OnceLock<(Duration, u64)>,
 }
@@ -80,7 +82,6 @@ pub(super) enum Previous {
     #[default]
     None,
     General,
-    AdjustedLight,
     // An active switch context. Absent permission means pending, unconfirmed,
     // outside the shorter limit, replayed or predating the completed reply.
     Light(Option<LightPermit>),
@@ -136,7 +137,9 @@ impl FollowUps {
             return None;
         }
         let light = match &kind {
-            WindowKind::Switch(handle) => Some(Arc::clone(handle)),
+            WindowKind::Switch(handle) | WindowKind::AdjustedLight(handle) => {
+                Some(Arc::clone(handle))
+            }
             _ => None,
         };
         session.rooms.insert(
@@ -181,7 +184,9 @@ impl FollowUps {
             WindowKind::Switch(light) => light,
             _ if u.kind() != UtteranceKind::FollowUp => return Previous::None,
             WindowKind::General => return Previous::General,
-            WindowKind::AdjustedLight => return Previous::AdjustedLight,
+            // Adjustments can authorize only a native continuation, never
+            // a fresh unaddressed acoustic wake. Both require completion.
+            WindowKind::AdjustedLight(light) => light,
         };
         let permit = light.completed.get().copied().and_then(|(start, ms)| {
             let expires = window.expires.min(start.saturating_add(LIGHT_WINDOW));
@@ -389,6 +394,59 @@ mod tests {
             "prendé el grupo",
         ] {
             assert_eq!(short_switch(text, "living"), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn adjustment_only_arms_one_later_native_capture_in_the_same_room_and_epoch() {
+        let windows = FollowUps::default();
+        let now = Duration::from_secs(1);
+        let open = || {
+            windows
+                .open(
+                    &capture("one"),
+                    0,
+                    Duration::from_secs(20),
+                    WindowKind::adjusted_light(),
+                )
+                .unwrap()
+        };
+        let mut next = capture("two");
+        next.kind = UtteranceKind::FollowUp.into();
+        let mut wrong_room = next.clone();
+        wrong_room.room_id = "hall".into();
+        let first = open();
+        assert!(matches!(windows.claim(&wrong_room, 0, now), Previous::None));
+        assert!(!windows.claim(&next, 0, now).permits_light(now, 1500));
+        first.complete(now, 1000);
+        assert!(matches!(windows.claim(&next, 0, now), Previous::None));
+        for case in [
+            "native",
+            "same-time",
+            "epoch",
+            "command",
+            "expired",
+            "lost-parent",
+        ] {
+            let handle = open();
+            handle.complete(now, 1000);
+            let mut capture = next.clone();
+            let mut when = now;
+            match case {
+                "same-time" => capture.captured_at_unix_ms = 1000,
+                "epoch" => capture.capture_epoch += 1,
+                "command" => capture.kind = UtteranceKind::Command.into(),
+                "expired" => when += LIGHT_WINDOW,
+                "lost-parent" => capture.follow_up_of = "other".into(),
+                _ => {}
+            }
+            let permission = windows.claim(&capture, 0, when);
+            assert_eq!(
+                permission.permits_light(when, 1500),
+                case == "native",
+                "{case}"
+            );
+            assert!(matches!(windows.claim(&next, 0, now), Previous::None));
         }
     }
 

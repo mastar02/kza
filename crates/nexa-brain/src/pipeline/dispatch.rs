@@ -249,6 +249,11 @@ pub(super) fn debug_voice_transcripts() -> bool {
     })
 }
 
+enum ConfirmedLight {
+    Switch,
+    Adjustment,
+}
+
 pub(super) struct PreparedVoice {
     routed: RoutedTurn,
     transcript: String,
@@ -641,15 +646,10 @@ impl Brain {
         let ordinary_followup_denied = protected
             && follow_up
             && !light_followup
-            && match &routed.route {
-                Route::Domotics(cmd) => {
-                    !matches!(previous, Previous::AdjustedLight)
-                        || cmd.domain != nexa_nlu::grammar::Domain::Light
-                        || cmd.room.as_deref() != Some(room)
-                }
-                Route::Compound(_) | Route::Household(_) => true,
-                _ => false,
-            };
+            && matches!(
+                &routed.route,
+                Route::Domotics(_) | Route::Compound(_) | Route::Household(_)
+            );
         let missing_initial_name =
             (private_unnamed && !light_followup && !read_only_route(&routed.route))
                 || (protected && (name == Address::Other || (recovered && !addressed)))
@@ -793,23 +793,26 @@ impl Brain {
         } else if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {
             let window =
                 Duration::from_secs(self.config.core.household.voice_choice_window_s.into());
-            // "On" can have brightness or color slots. Only a resolved,
-            // binary switch gets a narrower continuation than the general one.
+            // Keep the legacy general window for brightness and tone. In
+            // private/guest mode the only device exception is a verified
+            // local switch after completed playback and a confirmed receipt.
             let direct_light = matches!(&routed.route, Route::Domotics(cmd)
                 if cmd.domain == nexa_nlu::grammar::Domain::Light
                     && self.resolve_voice_action(cmd, room).is_some_and(|action|
                         matches!(action.operation, nexa_ha::Operation::TurnOn | nexa_ha::Operation::TurnOff)));
-            let kind = if direct_light {
-                WindowKind::switch()
-            } else if addressed
+            let adjustment = protected
+                && addressed
                 && trusted
                 && direct_command
                 && matches!(&routed.route, Route::Domotics(cmd)
                     if cmd.domain == nexa_nlu::grammar::Domain::Light
                         && cmd.room.as_deref() == Some(room)
-                        && (cmd.slots.brightness_pct.is_some() || cmd.slots.color_temp_kelvin.is_some()))
-            {
-                WindowKind::AdjustedLight
+                        && self.resolve_voice_action(cmd, room)
+                            .is_some_and(|action| self.local_light_adjustment(&action, room)));
+            let kind = if direct_light {
+                WindowKind::switch()
+            } else if adjustment {
+                WindowKind::adjusted_light()
             } else {
                 WindowKind::General
             };
@@ -821,7 +824,7 @@ impl Brain {
             );
             // Only an explicitly addressed ordinary command can create the
             // exception. A high score, alias, recovery or LLM is not enough.
-            if direct_light
+            if (direct_light || adjustment)
                 && matches!(&routed.route, Route::Domotics(cmd) if cmd.room.as_deref() == Some(room))
                 && !ring_open
                 && shadow_veto_ok
@@ -887,8 +890,10 @@ impl Brain {
                 let (text, confirmed) = self
                     .voice_action(&command, room, conversation, prepared.origin)
                     .await;
-                confirmed_light = confirmed;
-                if confirmed && prepared.review_after_confirmation {
+                confirmed_light = confirmed.is_some();
+                if matches!(confirmed, Some(ConfirmedLight::Switch))
+                    && prepared.review_after_confirmation
+                {
                     // Recheck consent, epoch of the review window and age
                     // after the HA call. No receipt means no retention.
                     self.review
@@ -1046,7 +1051,7 @@ impl Brain {
         room: &str,
         conversation: &str,
         origin: VoiceOrigin,
-    ) -> (String, bool) {
+    ) -> (String, Option<ConfirmedLight>) {
         let started = Instant::now();
         let Some(action) = self.resolve_voice_action(command, room) else {
             tracing::info!(route = "ha", room_id = %room, utterance_id = %conversation,
@@ -1056,10 +1061,10 @@ impl Brain {
             if command.domain == nexa_nlu::grammar::Domain::Scene {
                 return (
                     "No identifiqué la escena. Decime el nombre completo y la habitación.".into(),
-                    false,
+                    None,
                 );
             }
-            return ("¿A qué dispositivo te referís?".into(), false);
+            return ("¿A qué dispositivo te referís?".into(), None);
         };
         if command.domain == nexa_nlu::grammar::Domain::Climate
             && command.operation == nexa_nlu::grammar::Operation::On
@@ -1075,7 +1080,7 @@ impl Brain {
             } else {
                 "No tengo un aire configurado para esa habitación.".into()
             };
-            return (reply, false);
+            return (reply, None);
         }
         let entity_id = action.entity_id.clone();
         let operation = action.operation.name();
@@ -1101,13 +1106,21 @@ impl Brain {
         }
         // A follow-up token is created only for the local room. Review
         // may also concern a different, explicitly named destination.
-        let confirmed_light = command
-            .room
-            .as_deref()
-            .is_some_and(|target| self.local_light_switch(&action, target))
-            && result
+        let confirmed_light = command.room.as_deref().and_then(|target| {
+            if !result
                 .as_ref()
-                .is_ok_and(|receipt| crate::home::confirmed_effect(&action, receipt));
+                .is_ok_and(|receipt| crate::home::confirmed_effect(&action, receipt))
+            {
+                return None;
+            }
+            if self.local_light_switch(&action, target) {
+                Some(ConfirmedLight::Switch)
+            } else if target == room && self.local_light_adjustment(&action, target) {
+                Some(ConfirmedLight::Adjustment)
+            } else {
+                None
+            }
+        });
         (self.voice_action_reply(&action, &result), confirmed_light)
     }
 

@@ -43,8 +43,19 @@ impl Brain {
     }
 
     pub(crate) fn local_light_switch(&self, action: &EffectIntent, room: &str) -> bool {
+        matches!(action.operation, Operation::TurnOn | Operation::TurnOff)
+            && self.unique_light(action, room)
+    }
+
+    pub(crate) fn local_light_adjustment(&self, action: &EffectIntent, room: &str) -> bool {
+        matches!(
+            action.operation,
+            Operation::Brightness { .. } | Operation::ColorTempKelvin { .. }
+        ) && self.unique_light(action, room)
+    }
+
+    fn unique_light(&self, action: &EffectIntent, room: &str) -> bool {
         action.entity_id.starts_with("light.")
-            && matches!(action.operation, Operation::TurnOn | Operation::TurnOff)
             && self
                 .unique_destination(Domain::Light, &action.entity_id)
                 .is_some_and(|(destination, _)| destination == room)
