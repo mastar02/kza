@@ -1328,6 +1328,78 @@ mod tests {
     }
 
     #[test]
+    fn late_arrival_cannot_erase_a_third_room_from_an_open_election() {
+        let at = Instant::now();
+        let after = at + Duration::from_millis(640);
+        for lab in [false, true] {
+            for withdrawn in ["drop", "reject", "yield"] {
+                for blocked in [false, true] {
+                    let arb = if lab {
+                        WakeArbiter::synthetic_group()
+                    } else {
+                        WakeArbiter::default()
+                    };
+                    let early = voiced(&arb, "cocina", at, 0.01);
+                    let bridge = voiced(&arb, "hall", at, 0.03);
+                    match withdrawn {
+                        "drop" => drop(early),
+                        "reject" => early.reject_endpoint(),
+                        _ => assert!(matches!(
+                            early.finish(0.01, at),
+                            ArbitrationOutcome::Yielded { .. }
+                        )),
+                    }
+                    let late = voiced(&arb, "living", after, 0.08);
+                    if blocked {
+                        bridge.observe_rms(0.25);
+                        bridge.reject_silence();
+                        let (outcome, pending, _) = late.finish_capture(0.08, after, true);
+                        assert!(matches!(outcome, ArbitrationOutcome::Yielded { .. }));
+                        assert!(
+                            pending.is_none(),
+                            "late three-room rescue {lab} {withdrawn}"
+                        );
+                    } else {
+                        let (outcome, pending, source) = late.finish_capture(0.08, after, true);
+                        assert_eq!(outcome, ArbitrationOutcome::Won);
+                        assert!(
+                            pending.is_none() && source.ambiguous && !source.alone,
+                            "late inferred destination {lab} {withdrawn}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_delayed_wake_cannot_overrule_the_strongest_voice_already_held() {
+        let at = Instant::now();
+        let after = at + Duration::from_millis(800);
+        let arb = WakeArbiter::default();
+        let early = voiced(&arb, "cocina", at, 0.10);
+        let bridge = arb.begin("hall", at, 0.8, 0.21);
+        let (_, held, _) = early.finish_capture(0.10, at, true);
+        let held = held.expect("two-room reservation");
+        for _ in 0..3 {
+            bridge.observe_frame(0.02, 0.8, 0.01);
+        }
+        let late = voiced(&arb, "living", after, 0.08);
+        assert!(matches!(
+            late.finish(0.08, after),
+            ArbitrationOutcome::Yielded { .. }
+        ));
+        assert!(matches!(
+            bridge.finish(0.02, after),
+            ArbitrationOutcome::Yielded { .. }
+        ));
+        assert!(!matches!(
+            held.poll(after, false),
+            Some(ArbitrationOutcome::Won)
+        ));
+    }
+
+    #[test]
     fn a_completed_unvoiced_peer_cannot_displace_the_best_measured_voice() {
         // B's raw peak beats A, but A's normalized speech is stronger.
         // A quiet or loud C can finish a valid endpoint without sustaining
