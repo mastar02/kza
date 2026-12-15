@@ -24,6 +24,116 @@ fn project(row: &Value) -> Result<Value> {
     page(json!({"rows":[row]}), "fixture", 0, 80)
 }
 
+fn measured() -> Value {
+    let mut r = row();
+    let wire = wire();
+    r["channels"] = wire["channels"].clone();
+    r["channels"]["levels_dbfs"] = wire["levels_dbfs"].clone();
+    r
+}
+
+#[test]
+fn levels_round_trip_only_in_a_current_private_row_with_consistent_ratios() {
+    let mut r = measured();
+    assert_eq!(project(&r).ok(), Some(json!({"rows":[r]})));
+    assert!(page(json!({"rows":[r]}), "fixture", 0, 100).is_err());
+    assert!(page(json!({"rows":[r]}), "other", 0, 80).is_err());
+    for db in [23.7, 23.8, 23.9] {
+        r["channels"]["power_ratio_db"][0] = json!(db);
+        assert_eq!(project(&r).ok(), Some(json!({"rows":[r]})));
+    }
+    for db in [Value::Null, json!(23.6), json!(24.0)] {
+        r["channels"]["power_ratio_db"][0] = db;
+        assert!(project(&r).is_err());
+    }
+    r["channels"]["power_ratio_db"][0] = Value::Null;
+    r["channels"]["zero_frames"][0] = json!(12);
+    assert!(project(&r).is_err());
+    r["channels"]["levels_dbfs"]["voice"][0] = Value::Null;
+    assert!(project(&r).is_ok());
+    r["channels"]["power_ratio_db"][0] = json!(23.8);
+    assert!(project(&r).is_err());
+}
+
+#[test]
+fn levels_reject_extra_partial_and_positional_objects() {
+    let valid = wire()["levels_dbfs"].clone();
+    for bad in [
+        Value::Null,
+        json!(false),
+        json!(1),
+        json!({}),
+        json!([]),
+        json!([valid["voice"], valid["background"]]),
+        json!({"voice":valid["voice"]}),
+        json!({"background":valid["background"]}),
+        json!({"voice":valid["voice"], "background":valid["background"], "energy":[1,2]}),
+        json!({"voice":[0], "background":valid["background"]}),
+        json!({"voice":valid["voice"], "background":[1,2,3]}),
+    ] {
+        let mut r = measured();
+        r["channels"]["levels_dbfs"] = bad;
+        assert!(project(&r).is_err());
+    }
+    for bad in [
+        Value::Null,
+        json!(true),
+        json!("0"),
+        json!(-27.61),
+        json!(0.1),
+        json!(-143.2),
+    ] {
+        let mut r = measured();
+        r["channels"]["levels_dbfs"]["voice"][0] = bad;
+        assert!(project(&r).is_err());
+    }
+    let mut r = row();
+    r["levels_dbfs"] = valid;
+    assert!(project(&r).is_err());
+}
+
+#[test]
+fn levels_share_zero_frames_and_near_limit_samples_across_both_classes() {
+    let mut r = measured();
+    r["channels"]["levels_dbfs"] = json!({"voice":[null,-33.6],"background":[null,-31.4]});
+    r["channels"]["zero_frames"][0] = json!(20);
+    r["channels"]["clipped_samples"][0] = json!(0);
+    r["channels"]["power_ratio_db"][0] = Value::Null;
+    assert_eq!(project(&r).ok(), Some(json!({"rows":[r]})));
+    r["channels"]["zero_frames"][0] = json!(19);
+    assert!(project(&r).is_err());
+    r["duration_ms"] = json!(12000);
+    r["channels"] = json!({
+        "live_channel":0,"frames":150,"voice_frames":1,"background_frames":149,
+        "clipped_samples":[1280,0],"zero_frames":[148,150],"power_ratio_db":[143.1,null],
+        "levels_dbfs":{"voice":[0.0,null],"background":[-143.1,null]}
+    });
+    assert_eq!(project(&r).ok(), Some(json!({"rows":[r]})));
+    r["channels"]["clipped_samples"][0] = json!(1);
+    assert!(project(&r).is_err());
+    r["channels"]["clipped_samples"][0] = json!(1280);
+    r["channels"]["levels_dbfs"]["background"][0] = json!(-143.2);
+    assert!(project(&r).is_err());
+    r["channels"]["levels_dbfs"]["background"][0] = json!(-10.0);
+    r["channels"]["power_ratio_db"][0] = json!(10.0);
+    assert!(project(&r).is_err());
+
+    for (db, near, valid) in [
+        (-60.0, 0, true),
+        (-60.0, 1, false),
+        (0.0, 1280, true),
+        (0.0, 850, false),
+    ] {
+        r["duration_ms"] = json!(160);
+        r["channels"] = json!({
+            "live_channel":0,"frames":2,"voice_frames":1,"background_frames":1,
+            "clipped_samples":[near,0],"zero_frames":[0,2],"power_ratio_db":[0,null],
+            "levels_dbfs":{"voice":[db,null],"background":[db,null]}
+        });
+        assert_eq!(project(&r).is_ok(), valid);
+    }
+}
+
 #[test]
 fn old_rows_keep_their_shape_and_closed_failures_reject_contradictory_text() {
     let mut r = row();
