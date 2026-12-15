@@ -39,6 +39,15 @@ async fn setup_with_refresh(
     enabled: bool,
     refresh_s: u64,
 ) -> Result<(Harness, MockServer)> {
+    setup_fixture(mode, enabled, refresh_s, false).await
+}
+
+async fn setup_fixture(
+    mode: Mode,
+    enabled: bool,
+    refresh_s: u64,
+    capture_model_posts: bool,
+) -> Result<(Harness, MockServer)> {
     let ha = MockServer::start().await;
     let second = (mode == Mode::PartiallyOff).then_some(STEADY);
     let lamp = Arc::new(AtomicBool::new(second.is_some()));
@@ -121,9 +130,10 @@ async fn setup_with_refresh(
     }
     let mut h = Harness::start_with_sync(|cfg| {
         cfg.core.home_assistant.url = ha.uri();
-        // Capture any accidental model POST alongside the HA service calls.
-        cfg.core.llm.fast_router_url = format!("{}/fast/v1", ha.uri());
-        cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", ha.uri());
+        if capture_model_posts {
+            cfg.core.llm.fast_router_url = format!("{}/fast/v1", ha.uri());
+            cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", ha.uri());
+        }
         cfg.core.home_assistant.full_refresh_interval_s = refresh_s;
         cfg.core.audio.wake_threshold = 0.4;
         if enabled {

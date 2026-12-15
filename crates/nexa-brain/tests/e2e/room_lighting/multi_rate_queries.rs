@@ -2,9 +2,13 @@
 //! intercepted by the same loopback fixture as the home commands.
 use super::*;
 
+async fn setup_queries() -> Result<(Harness, MockServer)> {
+    setup_fixture(Mode::Healthy, true, 1, true).await
+}
+
 #[tokio::test]
 async fn direct_time_and_light_questions_stay_local_and_do_not_arm_a_followup() -> Result {
-    let (mut h, ha) = setup_with_verifier(Mode::Healthy, true).await?;
+    let (mut h, ha) = setup_queries().await?;
     let mut events = room_events(&mut h).await?;
     for (i, (primary, other, clock, score)) in [
         ("Nexa, decime la hora.", "Nexa decime la hora", true, 0.60),
@@ -116,7 +120,7 @@ async fn direct_time_and_light_questions_stay_local_and_do_not_arm_a_followup() 
 
 #[tokio::test]
 async fn neither_reader_can_turn_a_quote_or_an_indirect_request_into_a_query() -> Result {
-    let (mut h, ha) = setup_with_verifier(Mode::Healthy, true).await?;
+    let (mut h, ha) = setup_queries().await?;
     let mut events = room_events(&mut h).await?;
     for (i, (primary, second)) in [
         ("Nexa, ¿qué hora es?", "Nexa, «qué hora es»"),
@@ -180,7 +184,7 @@ async fn neither_reader_can_turn_a_quote_or_an_indirect_request_into_a_query() -
 
 #[tokio::test]
 async fn new_local_questions_require_an_uncontested_wake_at_the_higher_floor() -> Result {
-    let (mut h, ha) = setup_with_verifier(Mode::Healthy, true).await?;
+    let (mut h, ha) = setup_queries().await?;
     let mut events = room_events(&mut h).await?;
     for (i, text) in [
         "Nexa, decime la hora",
@@ -213,5 +217,50 @@ async fn new_local_questions_require_an_uncontested_wake_at_the_higher_floor() -
     assert!(h.spoken.try_recv().is_err());
     h.stop().await?;
     assert!(sent(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn agreement_does_not_override_the_confidence_or_age_limits() -> Result {
+    // The fixture's clock is fixed. Model the instant of the wake at 2 s
+    // into the clip, so 12 s of samples puts it exactly 10 s in the past.
+    for (id, text, silence, logprob, age_ms, expected) in [
+        ("edge", "Nexa, decime la hora.", 0.03, -0.50, 9_999, true),
+        ("old", "Nexa, decime la hora.", 0.03, -0.50, 10_000, false),
+        ("quiet", "Nexa, ¿cómo está la luz?", 0.031, -0.10, 0, false),
+        ("weak", "Nexa, ¿qué hora tenemos?", 0.01, -0.501, 0, false),
+    ] {
+        let (mut h, ha) = setup_queries().await?;
+        let mut events = room_events(&mut h).await?;
+        let mut clip = multi_rate_clip(&h, id, text);
+        clip.rms = 0.08;
+        h.capture_scripted(
+            clip,
+            (2_000 + age_ms) * 16,
+            vec![v1::TranscribeResponse {
+                text: text.into(),
+                avg_logprob: logprob,
+                no_speech_prob: silence,
+                compression_ratio: 1.2,
+                ..Default::default()
+            }],
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], expected, "{id} {turn}");
+        if expected {
+            assert_eq!(turn["reason"], "verified_multi_rate_query");
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_TIME");
+            receive(&mut h.spoken).await?;
+            h.playback().await?;
+        } else {
+            assert_eq!(turn["reason"], "unverified_multi_rate_wake");
+        }
+        assert!(h.queries.try_recv().is_err());
+        assert!(h.spoken.try_recv().is_err());
+        h.stop().await?;
+        assert!(sent(&ha).await.is_empty());
+    }
     Ok(())
 }
