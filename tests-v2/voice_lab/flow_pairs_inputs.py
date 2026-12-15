@@ -1,5 +1,6 @@
 """Verify the paired native bank, three policy captures and one inference archive."""
 
+import json
 import math
 import re
 import struct
@@ -18,6 +19,7 @@ from experiment import require
 
 MANIFEST = "5930dbdbfdc5f50a59f46c4714118ee02ec8456f81a00785e71203ab90fa0dfb"
 ZONES = "c1293dcf5475c0d15cd4d586874ca9485a8a7d3fae0ae2b96c3fed1000b23d53"
+PERIOD_US = 80_000
 
 
 def source():
@@ -33,7 +35,73 @@ def source():
         "name_cover.py",
     ):
         src["runners"]["tests-v2/voice_lab/" + name] = exp.digest(exp.LAB / name)
+    cadence = "crates/nexa-audiod/tests/voice_lab/cadence.rs"
+    src["runners"][cadence] = exp.digest(exp.ROOT / cadence)
     return src
+
+
+def read_side(path, pins):
+    def unique_fields(items):
+        data = dict(items)
+        require(len(items) == len(data), "duplicate_field")
+        return data
+
+    side = Path(str(path) + ".cache.json")
+    raw = side.read_bytes()
+    require(bank.digest(raw) == pins[side], "invalid_pin")
+    return json.loads(raw.decode("utf8"), object_pairs_hook=unique_fields)
+
+
+def source_clock(side, events):
+    """Validate synthetic enqueue times against their own WAV and absolute deadlines."""
+    if "source_clock" not in side:
+        return None
+    clock = side["source_clock"]
+    require(
+        side["mode"] == "read"
+        and type(clock) is dict
+        and clock.keys() == {"period_us", "cases"}
+        and binder.same(clock["period_us"], PERIOD_US)
+        and type(clock["cases"]) is list
+        and len(clock["cases"]) == len(events) > 0,
+        "bad_clock",
+    )
+    lags = []
+    overrun_wavs = minimum_us = 0
+    for row, (key, event) in zip(clock["cases"], events.items(), strict=True):
+        require(
+            type(row) is dict
+            and row.keys() == {"id", "late_us"}
+            and row["id"] == key == event["id"]
+            and type(row["late_us"]) is list
+            and type(event["frames"]) is int
+            and len(row["late_us"]) == event["frames"] > 0,
+            "bad_clock_wave",
+        )
+        previous = 0
+        for number, late in enumerate(row["late_us"], 1):
+            require(type(late) is int and 0 <= late < 2**64, "invalid_source_lag")
+            published = number * PERIOD_US + late
+            # Catch-up may reduce lag, but cannot reverse publication order.
+            require(published >= previous, "regressive_source_clock")
+            previous = published
+        minimum_us += previous
+        lags.extend(row["late_us"])
+        overrun_wavs += max(row["late_us"]) >= PERIOD_US
+    # Cache::finish reports only the aggregate over sequential WAVs.
+    # The sum of their last observed publications gives its lower bound.
+    wall = side["pipeline_wall_sum_ms"]
+    require(
+        binder.timing(wall) and wall >= minimum_us / 1000, "impossible_pipeline_time"
+    )
+    return dict(
+        period_us=PERIOD_US,
+        late_us=measure.percentiles(lags) | {"max": max(lags)},
+        frames_late_ge_period=sum(x >= PERIOD_US for x in lags),
+        wavs_late_ge_period=overrun_wavs,
+        min_pipeline_wall_us=minimum_us,
+        pipeline_wall_sum_ms=wall,
+    )
 
 
 def locate(args):
@@ -89,7 +157,7 @@ def regenerate(root, args):
 
 def load_h90(path, pins, cases, core):
     """The run that wrote the archive has no replay lookup time."""
-    side = exp.read_json(Path(str(path) + ".cache.json"))
+    side = read_side(path, pins)
     events = recognize.indexed(path)
     proof.validate_events(events, cases)
     rule = core["subordinate"]["policy"].copy()
@@ -165,6 +233,13 @@ def load(args, src):
     require(core["cache_sha256"] == pins[archive], "wrong_archive")
     path = paths["h90"]
     streams["h90"], side = load_h90(path, pins, cases, core)
+    clocks = {
+        method: source_clock(
+            side if method == "h90" else read_side(paths[method], pins), streams[method]
+        )
+        for method in proof.METHODS
+    }
+    require(len({c is None for c in clocks.values()}) == 1, "mixed_source_clocks")
     records = cache.envelope(archive, side)
     for key, record in zip(cases, records, strict=True):
         wave_path = root / (key + ".wav")
@@ -177,6 +252,9 @@ def load(args, src):
         sidecar_sha256=pins[Path(str(path) + ".cache.json")],
         **measure.capture_keys(streams["h90"]),
     )
+    for method, clock in clocks.items():
+        core[method]["source_clock"] = clock
+    core["clock"] = "accelerated" if clocks["h90"] is None else "paced"
     return (
         streams,
         labels,
