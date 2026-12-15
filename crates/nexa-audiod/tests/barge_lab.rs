@@ -29,6 +29,11 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::StreamExt;
 use tonic::Request;
 
+#[path = "barge_lab/cancel.rs"]
+mod cancel;
+#[path = "barge_lab/comparison.rs"]
+mod comparison;
+use comparison::Route;
 #[path = "barge_lab/playback.rs"]
 mod playback;
 #[path = "barge_lab/signal.rs"]
@@ -141,7 +146,8 @@ fn room() -> RoomDefinition {
     }
 }
 
-async fn replay(models: &Shared, mut mix: signal::Mix<'_>) -> Value {
+async fn replay(models: &Shared, mut mix: signal::Mix<'_>, route: Route<'_>) -> Value {
+    let mut pass = comparison::Pass::new(route);
     let threshold = {
         let mut m = models.lock().unwrap();
         m.vad.reset();
@@ -185,8 +191,10 @@ async fn replay(models: &Shared, mut mix: signal::Mix<'_>) -> Value {
     for n in 0..mix.frames() {
         // Delays are at least one block. The microphone only references
         // packets already accepted by the simulated 24 kHz speaker.
-        send.send(mix.input(n, output.emitted_until)).await.unwrap();
-        mix.observe_vad(n, arrived.recv().await.unwrap());
+        let frame = pass.frame(n, &mut mix, &mut output);
+        let nonzero = frame.iter().any(|&x| x != 0.);
+        send.send(frame).await.unwrap();
+        mix.observe_vad(n, nonzero, arrived.recv().await.unwrap());
         output.advance(&mix, n).await;
         if let Some((at, when)) = output.interrupted
             && at == n * FRAME_SAMPLES
@@ -233,21 +241,37 @@ async fn replay(models: &Shared, mut mix: signal::Mix<'_>) -> Value {
     stop.send_replace(true);
     release.send(()).unwrap();
     worker.await.unwrap().unwrap();
-    json!({
-        "stop_sample":output.interrupted.map(|(at,_)|at),
-        "burst_us":cost.map(|(wall,_)|wall),
-        "onnx_us":cost.map(|(_,engine)|engine),
-        "threshold_frames":threshold_frames,"masked_frames":mix.masked_frames(),
-        "guard_blocked":counts.guard_blocked_frames,"incomplete":counts.incomplete,
-        "detected":counts.detected,"published":counts.published,"dropped":counts.dropped,
-        "no_speech":counts.no_speech,"blocked":counts.playback_blocked_frames,
-        "leading_speech_cut":first.as_ref().is_some_and(|u|u.leading_speech_cut),
-        "coverage":mix.coverage(first.as_ref())
-    })
+    pass.finish(
+        &mix,
+        first.as_ref(),
+        json!({
+            "stop_sample":output.interrupted.map(|(at,_)|at),
+            "burst_us":cost.map(|(wall,_)|wall),
+            "onnx_us":cost.map(|(_,engine)|engine),
+            "threshold_frames":threshold_frames,"masked_frames":mix.masked_frames(),
+            "guard_blocked":counts.guard_blocked_frames,"incomplete":counts.incomplete,
+            "detected":counts.detected,"published":counts.published,"dropped":counts.dropped,
+            "no_speech":counts.no_speech,"blocked":counts.playback_blocked_frames,
+            "leading_speech_cut":first.as_ref().is_some_and(|u|u.leading_speech_cut),
+        }),
+    )
 }
 
 fn path(name: &str) -> PathBuf {
     PathBuf::from(env::var_os(name).unwrap())
+}
+
+async fn measure(
+    models: &Shared,
+    plan: &Plan,
+    signals: &[signal::Signal],
+    trial: &signal::Trial,
+    route: Route<'_>,
+) -> Value {
+    let mix = signal::Mix::new(&plan.samples, signals, trial);
+    tokio::time::timeout(Duration::from_secs(45), replay(models, mix, route))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -276,13 +300,31 @@ async fn synthetic_playback_interruption() {
         inference: Duration::ZERO,
     }));
     let mut out = BufWriter::new(File::create_new(path("NEXA_BARGE_RESULTS")).unwrap());
+    let compare = env::var("NEXA_BARGE_CANCEL").is_ok_and(|x| x == "1");
     assert!(!plan.trials.is_empty());
     for (index, t) in plan.trials.iter().enumerate() {
-        let mix = signal::Mix::new(&plan.samples, &signals, t);
-        let observed = tokio::time::timeout(Duration::from_secs(45), replay(&models, mix))
-            .await
-            .unwrap();
-        writeln!(out, "{}", json!({"index":index,"observed":observed})).unwrap();
+        let mut tape = Vec::new();
+        let observed = measure(
+            &models,
+            &plan,
+            &signals,
+            t,
+            Route::Baseline(compare.then_some(&mut tape)),
+        )
+        .await;
+        let mut row = json!({"index":index,"observed":observed});
+        if compare {
+            let candidate = measure(&models, &plan, &signals, t, Route::Live(&tape)).await;
+            // Reuse the candidate observation only when both incoming PCM
+            // and preceding speaker writes were identical for every frame.
+            row["shadow"] = if candidate["cancel"]["same_input"].as_bool().unwrap() {
+                Value::Null
+            } else {
+                measure(&models, &plan, &signals, t, Route::Shadow(&tape)).await
+            };
+            row["candidate"] = candidate;
+        }
+        writeln!(out, "{row}").unwrap();
     }
     out.flush().unwrap();
 }

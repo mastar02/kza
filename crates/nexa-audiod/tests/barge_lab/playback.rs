@@ -8,7 +8,7 @@ use nexa_proto::v1::{PlayAudioChunk, PlayAudioReceipt, ZoneState};
 use tokio_stream::wrappers::ReceiverStream;
 
 #[derive(Clone)]
-pub(super) struct Speaker(mpsc::UnboundedSender<()>);
+pub(super) struct Speaker(mpsc::UnboundedSender<Vec<f32>>);
 
 impl PlaybackOutput for Speaker {
     type Session = Self;
@@ -20,7 +20,9 @@ impl PlaybackOutput for Speaker {
 impl PlaybackSession for Speaker {
     async fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
         assert_eq!(samples.len(), 960);
-        self.0.send(()).map_err(|_| AudioError::Unavailable)
+        self.0
+            .send(samples.to_vec())
+            .map_err(|_| AudioError::Unavailable)
     }
     async fn finish(&mut self) -> Result<(), AudioError> {
         Ok(())
@@ -33,7 +35,8 @@ type Response = tokio::task::JoinHandle<(Instant, PlayAudioReceipt)>;
 pub(super) struct Playback {
     pub service: Arc<Service>,
     stream: mpsc::Sender<PlayAudioChunk>,
-    writes: mpsc::UnboundedReceiver<()>,
+    writes: mpsc::UnboundedReceiver<Vec<f32>>,
+    pub previous: Option<Vec<f32>>,
     task: Option<Response>,
     pub emitted_until: usize,
     pub interrupted: Option<(usize, Instant)>,
@@ -76,6 +79,7 @@ impl Playback {
             service,
             stream,
             writes,
+            previous: None,
             task,
             emitted_until: mix.first,
             interrupted: None,
@@ -85,6 +89,7 @@ impl Playback {
     // Called while the current inference is parked. The snapshot at n is
     // already fixed. No further audio may be written after a stop at n-1.
     pub async fn advance(&mut self, mix: &signal::Mix<'_>, n: usize) {
+        self.previous = None;
         if n < mix.first || self.task.is_none() {
             return;
         }
@@ -121,8 +126,9 @@ impl Playback {
             assert!(receipt.completed && !receipt.interrupted_by_barge_in);
         } else {
             // Two acknowledged writes prove the complete next reference is live.
-            self.writes.recv().await.unwrap();
-            self.writes.recv().await.unwrap();
+            let mut packet = self.writes.recv().await.unwrap();
+            packet.extend(self.writes.recv().await.unwrap());
+            self.previous = Some(packet);
             self.emitted_until = n + 1;
         }
     }

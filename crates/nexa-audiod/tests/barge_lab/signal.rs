@@ -161,12 +161,9 @@ impl<'a> Mix<'a> {
         self.trial.mode != Mode::Reference
     }
 
-    pub fn observe_vad(&mut self, n: usize, silent: bool) {
+    pub fn observe_vad(&mut self, n: usize, nonzero: bool, silent: bool) {
         // Don't attribute zero-valued input to the veto.
-        self.masked[n] = silent
-            && self.injected[n * FRAME_SAMPLES..(n + 1) * FRAME_SAMPLES]
-                .iter()
-                .any(|&x| x != 0.);
+        self.masked[n] = silent && nonzero;
     }
 
     pub fn masked_frames(&self) -> usize {
@@ -216,7 +213,12 @@ impl<'a> Mix<'a> {
     // Match each nonzero chunk exactly, even if intervening echo frames
     // were blanked. Credit only one unambiguous, ordered occurrence per
     // input frame, within the first publication. Never reconstruct speech.
-    pub fn coverage(&self, first: Option<&AudioUtterance>) -> Value {
+    pub fn coverage(
+        &self,
+        first: Option<&AudioUtterance>,
+        submitted: &[f32],
+        original_only: bool,
+    ) -> Value {
         if !self.trial.user {
             return Value::Null;
         }
@@ -237,8 +239,7 @@ impl<'a> Mix<'a> {
                 if chunk.iter().all(|x| *x == 0.) {
                     continue;
                 }
-                let mut matches = self
-                    .injected
+                let mut matches = submitted
                     .as_chunks::<FRAME_SAMPLES>()
                     .0
                     .iter()
@@ -248,7 +249,11 @@ impl<'a> Mix<'a> {
                     && matches.next().is_none()
                     && previous.is_none_or(|last| index > last)
                 {
-                    kept[index] = chunk.len();
+                    // A changed block can prove delivery of processed PCM.
+                    // It is never credited as the original microphone block.
+                    if !original_only || self.injected[index * FRAME_SAMPLES..].starts_with(chunk) {
+                        kept[index] = chunk.len();
+                    }
                     previous = Some(index);
                 } else {
                     unmatched += 1;
@@ -281,6 +286,29 @@ impl<'a> Mix<'a> {
             "masked":masked,"masked_prefix":masked_prefix,
             "speech":spoken,"speech_kept":spoken_kept,"unmatched_chunks":unmatched,
         })
+    }
+
+    // Oracle used only AFTER the pipeline has shut down. Neither this
+    // score nor the dry signal enters the cancellation algorithm.
+    pub fn deviation(&self, submitted: &[f32]) -> Value {
+        let span = if self.trial.user {
+            self.source.onset..self.source.end
+        } else {
+            0..self.source.samples
+        };
+        let mut input_error = 0.;
+        let mut output_error = 0.;
+        for i in span.clone() {
+            let at = if self.trial.user {
+                i
+            } else {
+                i % self.source.onset
+            };
+            let clean = f64::from(self.dry.pcm[at]);
+            input_error += (f64::from(self.injected[i]) - clean).powi(2);
+            output_error += (f64::from(submitted[i]) - clean).powi(2);
+        }
+        json!({"samples":span.len(),"input_error":input_error,"output_error":output_error})
     }
 }
 
@@ -341,13 +369,57 @@ fn blanked_or_repeated_frames_never_inflate_retention() {
             .collect(),
         ..Default::default()
     };
-    let c = mix.coverage(Some(&clip));
+    let c = mix.coverage(Some(&clip), &mix.injected, true);
     assert_eq!(c["samples"], 4 * FRAME_SAMPLES);
     assert_eq!(c["retained"], 2 * FRAME_SAMPLES);
     assert_eq!(c["leading_lost"], FRAME_SAMPLES);
     assert_eq!(c["speech_kept"], 2 * FRAME_SAMPLES);
     assert_eq!(c["unmatched_chunks"], 1);
-    assert_eq!(mix.coverage(None)["retained"], 0);
+    assert_eq!(mix.coverage(None, &mix.injected, true)["retained"], 0);
+    let processed = mix.injected.clone();
+    mix.injected[18 * FRAME_SAMPLES] += 0.05;
+    assert_eq!(
+        mix.coverage(Some(&clip), &processed, true)["retained"],
+        FRAME_SAMPLES
+    );
+    assert_eq!(
+        mix.coverage(Some(&clip), &processed, false)["retained"],
+        2 * FRAME_SAMPLES
+    );
+}
+
+#[tokio::test]
+async fn shadow_uses_baseline_writes_even_when_the_candidate_speaker_is_off() {
+    let (samples, signals, trial) = fixture();
+    let mut baseline = Mix::new(&samples, &signals, &trial);
+    let mut playback = playback::Playback::new(&baseline);
+    let mut tape = Vec::new();
+    let mut original = comparison::Pass::new(Route::Baseline(Some(&mut tape)));
+    for n in 0..baseline.frames() {
+        original.frame(n, &mut baseline, &mut playback);
+        playback.advance(&baseline, n).await;
+    }
+    assert!(playback.finished());
+    let (_, _, mut inactive) = fixture();
+    inactive.mode = Mode::Reference;
+    inactive.gain = 0;
+    inactive.delay_ms = 0;
+    let mut silent = playback::Playback::new(&Mix::new(&samples, &signals, &inactive));
+    for route in [Route::Live(&tape), Route::Shadow(&tape)] {
+        let fixed = matches!(&route, Route::Shadow(_));
+        let mut test = Mix::new(&samples, &signals, &trial);
+        let mut pass = comparison::Pass::new(route);
+        for n in 0..test.frames() {
+            pass.frame(n, &mut test, &mut silent);
+        }
+        let result = pass.finish(&test, None, json!({}));
+        assert_eq!(test.injected == baseline.injected, fixed);
+        assert_eq!(result["cancel"]["same_input"], fixed);
+        assert_eq!(
+            result["cancel"]["active_ns"].as_array().unwrap().is_empty(),
+            !fixed
+        );
+    }
 }
 
 #[tokio::test]
@@ -402,7 +474,7 @@ fn named_reply_keeps_the_user_absent_and_is_scheduled_in_full() {
         assert!(frame.iter().all(|&x| (0.0..0.4).contains(&x)));
     }
     assert!(mix.injected.iter().any(|&x| x > 0.39));
-    assert!(mix.coverage(None).is_null());
+    assert!(mix.coverage(None, &mix.injected, true).is_null());
 }
 
 #[test]
@@ -412,15 +484,21 @@ fn masking_requires_nonsilent_input_and_counts_only_the_intersection_with_the_pr
     samples[0].end += 320;
     let mut mix = Mix::new(&samples, &signals, &trial);
     mix.injected = vec![0.; samples[0].samples];
-    mix.observe_vad(15, true);
+    mix.observe_vad(15, false, true);
     assert_eq!(mix.masked_frames(), 0);
     mix.injected[16 * FRAME_SAMPLES] = 0.01;
     mix.injected[17 * FRAME_SAMPLES] = 0.01;
-    mix.observe_vad(16, true);
-    mix.observe_vad(17, false);
+    mix.observe_vad(16, true, true);
+    mix.observe_vad(17, true, false);
     assert_eq!(mix.masked_frames(), 1);
-    assert_eq!(mix.coverage(None)["masked_prefix"], FRAME_SAMPLES - 320);
-    assert_eq!(mix.coverage(None)["masked"], FRAME_SAMPLES - 320);
+    assert_eq!(
+        mix.coverage(None, &mix.injected, true)["masked_prefix"],
+        FRAME_SAMPLES - 320
+    );
+    assert_eq!(
+        mix.coverage(None, &mix.injected, true)["masked"],
+        FRAME_SAMPLES - 320
+    );
 }
 
 #[tokio::test]
