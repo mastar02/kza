@@ -163,8 +163,8 @@ impl Signal {
         let mut hash = Context::new(&SHA256);
         let mut bytes = [0u8; FRAME_SAMPLES * 4];
         let mut frames = Vec::with_capacity(pcm.len() / FRAME_SAMPLES);
-        for frame in pcm.chunks_exact(FRAME_SAMPLES) {
-            for (out, sample) in bytes.chunks_exact_mut(4).zip(frame) {
+        for frame in pcm.as_chunks::<FRAME_SAMPLES>().0.iter() {
+            for (out, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(frame) {
                 out.copy_from_slice(&sample.to_le_bytes());
             }
             hash.update(&bytes);

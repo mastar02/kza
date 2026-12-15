@@ -49,7 +49,7 @@ fn output(i: usize) -> RawWake {
 
 fn recorded() -> Bank {
     let cursor = recording();
-    for (i, samples) in pcm().chunks_exact(FRAME_SAMPLES).enumerate() {
+    for (i, samples) in pcm().as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
         cursor.vad(samples, || Ok(0.47)).unwrap();
         cursor.wake(samples, || Ok(output(i))).unwrap();
     }
@@ -80,7 +80,7 @@ fn exact_round_trip_skips_both_engines_and_applies_policy_only_after_replay() {
         );
         cursor.reset_vad();
         cursor.reset_wake();
-        for (i, samples) in audio.chunks_exact(FRAME_SAMPLES).enumerate() {
+        for (i, samples) in audio.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
             let vad = cursor
                 .vad(samples, || panic!("unexpected native VAD"))
                 .unwrap();
