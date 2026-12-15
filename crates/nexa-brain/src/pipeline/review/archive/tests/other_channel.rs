@@ -244,6 +244,22 @@ fn incorrect_size_energy_near_limit_count_or_zero_frames_consume_the_only_respon
 }
 
 #[test]
+fn storage_limit_applies_before_transfer_including_text_and_cipher_tags() {
+    for short in [0, 1] {
+        let (u, other) = pair(1, 1, 1);
+        let mut a = Archive::new().unwrap();
+        insert(&mut a, &u);
+        let original = a.used;
+        a.max_bytes = original + signal_trials::other_reservation(other.len()) - short;
+        let request = a.other_request(0, &u, NOW);
+        assert_eq!(request.is_some(), short == 0);
+        assert_eq!((a.used, a.rows.len(), a.evicted), (original, 1, 0));
+        assert_eq!(a.attach_other(0, a.rows[0].index, &other, NOW), short == 0);
+        assert_eq!(a.used, if short == 0 { a.max_bytes } else { original });
+    }
+}
+
+#[test]
 fn response_deadlines_erasure_and_capacity_preserve_the_original_limits() {
     for delta in [Some(1999_u64), Some(2000), None] {
         let (mut a, _, pcm, id) = requested();

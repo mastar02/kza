@@ -490,6 +490,7 @@ impl Archive {
     ) -> Option<OtherRequest> {
         let row = self.rows.back_mut()?;
         let pair = row.channels.as_ref()?;
+        let signals = row.signals.as_mut()?;
         let start = u.audio_start_bound_unix_ms;
         if row.index != self.count
             || row.room != room
@@ -511,6 +512,10 @@ impl Archive {
             || start.checked_add(LIFETIME.as_millis() as u64)? != row.until
             || row.deadline <= Instant::now()
             || channels::Paired::validated(u).as_ref() != Some(pair)
+            // Do not request an extra transfer we already know cannot fit.
+            // Nothing is charged here. Recheck after the UDS round trip.
+            || signal_trials::other_reservation(pair.samples() as usize * 2)
+                > self.max_bytes.saturating_sub(self.used)
         {
             return None;
         }
@@ -520,7 +525,7 @@ impl Archive {
         if *original != u.pcm_f32le {
             return None;
         }
-        row.signals.as_mut()?.request_other(u, now)?;
+        signals.request_other(u, now)?;
         Some(OtherRequest {
             index: row.index,
             live: pair.live(),

@@ -300,8 +300,8 @@ impl Archive {
         row.comparison.check = Check::Done;
     }
 
-    /// The operator can ask for up to 144 interpretations. Do this work
-    /// outside the audio/consent mutex and recheck visibility before return.
+    /// Up to seven interpretations per row (three readings, four trials).
+    /// Work outside the audio/consent mutex and recheck visibility before return.
     pub(in crate::pipeline::review) fn preview(page: &mut Value, room: &str) -> Option<()> {
         for row in page["rows"].as_array_mut()? {
             let source = match row["evaluation"]["origin"].as_str()? {
