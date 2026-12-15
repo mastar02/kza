@@ -585,6 +585,12 @@ fn policy(
 }
 
 impl Cache {
+    pub(super) fn paced_pairs_only(&self) -> bool {
+        self.loaded.is_some()
+            && self.follows.is_none()
+            && (self.request.manifest.as_str(), self.count) == PAIRS
+    }
+
     pub(super) fn require_subordinate_heads(&self) {
         assert!(
             self.request.subordinate_heads(),
