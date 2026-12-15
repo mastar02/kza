@@ -859,6 +859,14 @@ async fn command_review_is_operator_only_and_never_projects_samples() {
     assert_eq!(private, snapshot);
     assert_eq!(private["private_mode"], true);
     let cleared = document(write(json!({"enabled":false})).await).await;
+    assert_eq!(
+        private["channel_totals"],
+        json!({
+            "segments":3, "frames":48, "voice_frames":32, "background_frames":16,
+            "power_ratio_db":[20.0,10.0], "clipped_samples":[1,0], "zero_frames":[0,1]
+        })
+    );
+    assert!(cleared.get("channel_totals").is_none());
     for (key, expected) in [
         ("comparison_completed", 2),
         ("comparison_changed", 1),

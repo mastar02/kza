@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
   import { Mutation } from '../lib/mutation.svelte'
-  import { comparisonTotals } from '../lib/privateReview'
+  import { channelTotals, comparisonTotals } from '../lib/privateReview'
   import { Resource } from '../lib/resource.svelte'
   import { record, type Session } from '../lib/session'
 
@@ -19,6 +19,8 @@
   const unsaved = $derived(info?.persistence_failed === true)
   const privateMode = $derived(info?.private_mode === true)
   const comparison = $derived(comparisonTotals(info))
+  const channels = $derived(channelTotals(info))
+  const decibels = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   const hasRevision = $derived(known && !unsaved && typeof info?.revision === 'string' && info.revision.length > 0)
   const canEnable = $derived(hasRevision && !active && !privateMode)
   const canExpand = $derived(hasRevision && (!active || !privateMode) && owner.can(...broadPermissions))
@@ -130,13 +132,33 @@
             </dl>
           </div>
         </div>
-        <p><strong>Posibles activaciones perdidas · {comparison?.possible ?? '–'}</strong></p>
+        <p class="possible"><strong>Posibles activaciones perdidas · {comparison?.possible ?? '–'}</strong></p>
         <p class="muted">Se cuenta un tramo de charla cuando la lectura original o la tercera empieza con «Nexa» y
           no hay ningún intento de pedido simultáneo en la casa. Son indicios que requieren revisión.</p>
         <p class="muted">Tramos descartados · {count(info?.archive_skipped)}.
           De esos, {count(info?.archive_unverified)} por inicio sin verificar y {count(info?.archive_boundary)} por posible audio anterior al permiso.
           Errores al leer textos o etiquetas · {count(info?.archive_unreadable)}.
           Eliminados por espacio · {count(info?.archive_evicted)}. Las diferencias entre lecturas no indican por sí solas cuál fue correcta.</p>
+        {#if channels}
+          <details>
+            <summary>Comparar canales de audio</summary>
+            <p>Tramos con ambos canales en las salas con permiso · {channels.segments}.
+              De {channels.frames} tramas, el detector del canal activo clasificó {channels.voice} con voz y {channels.background} de fondo.</p>
+            <table aria-label="Mediciones de los dos canales de audio">
+              <thead><tr><th scope="col">Medida</th><th scope="col">Canal 0</th><th scope="col">Canal 1</th></tr></thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Voz / fondo (dB)</th>
+                  {#each channels.ratios as ratio}<td>{ratio === null ? '–' : decibels.format(ratio)}</td>{/each}
+                </tr>
+                <tr><th scope="row">Muestras saturadas</th>{#each channels.clipped as n}<td>{n}</td>{/each}</tr>
+                <tr><th scope="row">Tramas en cero</th>{#each channels.zeros as n}<td>{n}</td>{/each}</tr>
+              </tbody>
+            </table>
+            <p class="muted">Voz / fondo compara la potencia media de ambos grupos de tramas. El guion indica datos insuficientes.
+              Para saber qué canal reconoce mejor los pedidos hay que comparar sus transcripciones.</p>
+          </details>
+        {/if}
       {/if}
     {/if}
   {:else if compact}
@@ -180,4 +202,11 @@
   .comparisons { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; margin-block: 1rem }
   .comparisons h3 { font-size: .94rem; line-height: 1.4 }
   .comparisons dl { font-size: .9rem; font-variant-numeric: tabular-nums }
+  .possible { text-wrap: balance }
+  details { font-size: .9rem; margin-top: 1rem }
+  summary { cursor: pointer; font-weight: 600 }
+  table { width: 100%; border-collapse: collapse; font-size: .84rem; font-variant-numeric: tabular-nums; table-layout: fixed }
+  th, td { border-bottom: 1px solid var(--line); padding-block: .45rem; overflow-wrap: anywhere; text-align: end }
+  th:first-child { text-align: start; width: 43% }
+  tbody th { font-weight: 400 }
 </style>

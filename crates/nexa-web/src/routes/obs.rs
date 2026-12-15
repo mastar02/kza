@@ -246,6 +246,38 @@ pub(super) async fn execute(
     Ok((status, Json(value)).into_response())
 }
 
+// Keep 64-bit energy sums inside KZA. Compare the same two frame classes
+// on each channel, without inferring which channel transcribes better.
+fn channel_totals(t: &ChannelTotals) -> Option<Value> {
+    if t.segments == 0
+        || t.segments > t.frames
+        || t.voice_frames.checked_add(t.background_frames)? > t.frames
+        || [
+            t.voice_energy.len(),
+            t.background_energy.len(),
+            t.clipped_samples.len(),
+            t.zero_frames.len(),
+        ] != [2; 4]
+        || t.zero_frames.iter().any(|&zeros| zeros > t.frames)
+    {
+        return None;
+    }
+    let ratio = |index: usize| {
+        let (voice, background) = (t.voice_energy[index], t.background_energy[index]);
+        if voice == 0 || background == 0 || t.voice_frames == 0 || t.background_frames == 0 {
+            return None;
+        }
+        let voice_power = voice as f64 / f64::from(t.voice_frames);
+        let background_power = background as f64 / f64::from(t.background_frames);
+        Some(10.0 * (voice_power / background_power).log10())
+    };
+    Some(json!({
+        "segments":t.segments, "frames":t.frames, "voice_frames":t.voice_frames,
+        "background_frames":t.background_frames, "power_ratio_db":[ratio(0), ratio(1)],
+        "clipped_samples":t.clipped_samples, "zero_frames":t.zero_frames
+    }))
+}
+
 fn review(v: CommandReviewStatus) -> Result<Value> {
     let mut result = json!({
         "enabled":v.enabled,"revision":v.revision,"retained":v.retained,"capacity":v.capacity,
@@ -272,7 +304,122 @@ fn review(v: CommandReviewStatus) -> Result<Value> {
     if let (Some(target), Value::Object(extra)) = (result.as_object_mut(), private) {
         target.extend(extra);
     }
+    if v.enabled
+        && !v.persistence_failed
+        && let Some(totals) = v.channel_totals.as_ref().and_then(channel_totals)
+    {
+        result["channel_totals"] = totals;
+    }
     Ok(result)
+}
+
+#[test]
+fn paired_channel_power_is_normalized_and_unavailable_without_both_classes() {
+    let mut totals = ChannelTotals {
+        segments: 1,
+        frames: 3,
+        voice_frames: 2,
+        background_frames: 1,
+        voice_energy: vec![1 << 60, 2],
+        background_energy: vec![1 << 59, 10],
+        clipped_samples: vec![0, 0],
+        zero_frames: vec![0, 0],
+    };
+    let ratios =
+        |t: &ChannelTotals| channel_totals(t).unwrap_or_default()["power_ratio_db"].clone();
+    assert_eq!(ratios(&totals), json!([0.0, -10.0]));
+    totals.voice_energy[1] = 0;
+    assert_eq!(ratios(&totals), json!([0.0, null]));
+    totals.background_energy[0] = 0;
+    assert_eq!(ratios(&totals), json!([null, null]));
+    totals.voice_energy = vec![1, 2];
+    totals.background_energy = vec![1, 2];
+    totals.background_frames = 0;
+    assert_eq!(ratios(&totals), json!([null, null]));
+    totals.voice_frames = 0;
+    totals.background_frames = 1;
+    assert_eq!(ratios(&totals), json!([null, null]));
+}
+
+#[test]
+fn missing_invalid_and_paused_measurements_leave_status_available_without_channels() {
+    let totals = ChannelTotals {
+        segments: 1,
+        frames: 8,
+        voice_frames: 3,
+        background_frames: 4,
+        voice_energy: vec![10, 10],
+        background_energy: vec![2, 2],
+        clipped_samples: vec![0, 0],
+        zero_frames: vec![0, 0],
+    };
+    let status = CommandReviewStatus {
+        enabled: true,
+        private_mode: true,
+        channel_totals: Some(totals.clone()),
+        ..Default::default()
+    };
+    let omitted = |v| review(v).is_ok_and(|doc| doc.get("channel_totals").is_none());
+    assert!(!omitted(status.clone()));
+    for state in [
+        CommandReviewStatus {
+            enabled: false,
+            ..status.clone()
+        },
+        CommandReviewStatus {
+            persistence_failed: true,
+            ..status.clone()
+        },
+        CommandReviewStatus {
+            private_mode: false,
+            ..status.clone()
+        },
+        CommandReviewStatus {
+            channel_totals: None,
+            ..status.clone()
+        },
+    ] {
+        assert!(omitted(state));
+    }
+    for bad in [
+        ChannelTotals {
+            segments: 0,
+            ..totals.clone()
+        },
+        ChannelTotals {
+            frames: 6,
+            ..totals.clone()
+        },
+        ChannelTotals {
+            voice_frames: u32::MAX,
+            ..totals.clone()
+        },
+        ChannelTotals {
+            voice_energy: vec![1],
+            ..totals.clone()
+        },
+        ChannelTotals {
+            background_energy: vec![],
+            ..totals.clone()
+        },
+        ChannelTotals {
+            zero_frames: vec![9, 0],
+            ..totals.clone()
+        },
+        ChannelTotals {
+            zero_frames: vec![0, 0, 0],
+            ..totals.clone()
+        },
+        ChannelTotals {
+            clipped_samples: vec![0],
+            ..totals
+        },
+    ] {
+        assert!(omitted(CommandReviewStatus {
+            channel_totals: Some(bad),
+            ..status.clone()
+        }));
+    }
 }
 
 #[test]

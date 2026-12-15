@@ -226,6 +226,22 @@ message CommandReviewStatus {
   // Ambient segments starting with Nexa without an overlapping command attempt.
   // These are candidates for review, never confirmed false negatives.
   uint32 possible_wake_misses = 33;
+  // Present only for paired measurements retained in the private window.
+  ChannelTotals channel_totals = 34;
+}
+
+// All rooms combined. Each repeated field is a pair in channel order [0, 1].
+// The active channel's VAD assigns both channels to the same frame classes.
+// Energies are sums of squared S16 samples, not normalized powers.
+message ChannelTotals {
+  uint32 segments = 1;
+  uint32 frames = 2;
+  uint32 voice_frames = 3;
+  uint32 background_frames = 4;
+  repeated uint64 voice_energy = 5;
+  repeated uint64 background_energy = 6;
+  repeated uint32 clipped_samples = 7;
+  repeated uint32 zero_frames = 8;
 }
 
 message SubscribeLiveEventsRequest {

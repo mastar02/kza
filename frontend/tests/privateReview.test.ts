@@ -1,6 +1,6 @@
 import { mount, unmount } from 'svelte'
 import { describe, expect, it } from 'vitest'
-import { comparisonTotals, describeGuess, privatePage, voiceLabel } from '../src/lib/privateReview'
+import { channelTotals, comparisonTotals, describeGuess, privatePage, voiceLabel } from '../src/lib/privateReview'
 import PrivateTranscripts from '../src/shared/PrivateTranscripts.svelte'
 
 const first = { named: false, intent: 'unknown', target: null, percent: null }
@@ -132,5 +132,26 @@ describe('private comparison', () => {
       { comparison_failed: -1 }, { comparison_changed: 0.5 }, { possible_wake_misses: 2 ** 32 },
       { comparison_completed: '8' }, { comparison_changed: undefined },
     ]) expect(comparisonTotals({ ...info, ...patch })).toBeNull()
+  })
+
+  it('only shows an optional aggregate pair in an active private window', () => {
+    const info = { private_mode: true, enabled: true, persistence_failed: false }
+    const t = { segments: 2, frames: 24, voice_frames: 8, background_frames: 12,
+      power_ratio_db: [-0.25, 13.8], clipped_samples: [4, 0], zero_frames: [0, 1] }
+    const totals = (changes: object) => channelTotals({ ...info, channel_totals: { ...t, ...changes } })
+    expect(totals({})).toEqual({ segments: 2, frames: 24, voice: 8, background: 12,
+      ratios: [-0.25, 13.8], clipped: [4, 0], zeros: [0, 1] })
+    expect(totals({ power_ratio_db: [null, 0] })?.ratios).toEqual([null, 0])
+    expect(totals({ voice_frames: 0, power_ratio_db: [null, null] })?.ratios).toEqual([null, null])
+    expect(channelTotals(info)).toBeNull()
+    for (const patch of [{ private_mode: false }, { enabled: false }, { persistence_failed: true }]) {
+      expect(channelTotals({ ...info, ...patch, channel_totals: t })).toBeNull()
+    }
+    for (const patch of [
+      { segments: 0 }, { frames: 1 }, { background_frames: 0 }, { voice_frames: 13 },
+      { clipped_samples: [0] }, { clipped_samples: [-1, 1] }, { zero_frames: [2, 25] },
+      { zero_frames: [0, 1, 2] }, { power_ratio_db: [null] }, { power_ratio_db: [0, Infinity] },
+      { power_ratio_db: ['0', 1] }, { voice_energy: [1, 2] }, { room_id: 'private' },
+    ]) expect(totals(patch)).toBeNull()
   })
 })

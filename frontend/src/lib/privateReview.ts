@@ -80,13 +80,38 @@ export function describeGuess(g: Guess): string {
 const count = (n: unknown): n is number =>
   typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 0xffff_ffff
 
-export function comparisonTotals(value: unknown) {
+function activeReview(value: unknown) {
   const info = record(value)
   if (info?.private_mode !== true || info.enabled !== true || info.persistence_failed !== false) return null
+  return info
+}
+
+export function comparisonTotals(value: unknown) {
+  const info = activeReview(value)
+  if (!info) return null
   const { comparison_completed: completed, comparison_changed: changed, comparison_failed: failed,
     possible_wake_misses: possible } = info
   if (!count(completed) || !count(changed) || !count(failed) || !count(possible) || changed > completed) return null
   return { completed, changed, failed, possible }
+}
+
+function pair<T>(value: unknown, check: (n: unknown) => n is T): value is [T, T] {
+  return Array.isArray(value) && value.length === 2 && check(value[0]) && check(value[1])
+}
+
+export function channelTotals(value: unknown) {
+  const t = record(activeReview(value)?.channel_totals)
+  if (!t || !exact(t, ['segments', 'frames', 'voice_frames', 'background_frames',
+    'power_ratio_db', 'clipped_samples', 'zero_frames'])) return null
+  const { segments, frames, voice_frames: voice, background_frames: background,
+    power_ratio_db: ratios, clipped_samples: clipped, zero_frames: zeros } = t
+  if (!count(segments) || segments === 0 || !count(frames) || segments > frames ||
+      !count(voice) || !count(background) || voice + background > frames ||
+      !pair(clipped, count) || !pair(zeros, count) || zeros.some(n => n > frames)) return null
+  const ratio = (n: unknown): n is number | null =>
+    n === null || (voice > 0 && background > 0 && typeof n === 'number' && Number.isFinite(n))
+  if (!pair(ratios, ratio)) return null
+  return { segments, frames, voice, background, ratios, clipped, zeros }
 }
 
 export function privatePage(items: readonly unknown[], room: string, revision: string, before: number): PrivatePage {

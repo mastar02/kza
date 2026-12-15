@@ -690,6 +690,16 @@ impl Brain for Fixtures {
         v.comparison_failed = v.saved_requests;
         v.comparison_changed = v.saved_requests;
         v.possible_wake_misses = v.saved_requests;
+        v.channel_totals = (enabled && v.private_mode).then(|| ChannelTotals {
+            segments: 3,
+            frames: 48,
+            voice_frames: 32,
+            background_frames: 16,
+            voice_energy: vec![3_200_000_000_000, 320_000_000_000],
+            background_energy: vec![16_000_000_000, 16_000_000_000],
+            clipped_samples: vec![1, 0],
+            zero_frames: vec![0, 1],
+        });
         v.preferred_padding_ms = if enabled { 320 } else { 0 };
         v.revision = uuid::Uuid::new_v4().to_string();
         Ok(v.clone())
