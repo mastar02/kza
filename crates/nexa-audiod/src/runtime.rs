@@ -2229,7 +2229,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         recording.ambiguous_source = source.ambiguous;
                         service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
-                        continuation = Some((now + *follow_up_window, recording.id));
+                        // A tie can still carry an explicit destination.
+                        // It cannot open a room-local listening window.
+                        continuation =
+                            (!source.ambiguous).then_some((now + *follow_up_window, recording.id));
                         tokio::select! {
                             biased;
                             _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
