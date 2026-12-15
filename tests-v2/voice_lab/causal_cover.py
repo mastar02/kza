@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import sys
 import tempfile
+import wave
 from dataclasses import asdict
 from pathlib import Path
 
@@ -120,17 +122,24 @@ def execute(args, work):
 
 def output_dir(args):
     output = exp.outside(args.output)
+    # The native reference and rebind are directory bundles. Captures,
+    # sidecars and receipts are standalone files, sometimes in a shared
+    # parent. Never claim even a missing input path as the output folder.
+    protected = [args.bank.resolve()]
+    for values in (args.current, args.h90):
+        native, capture, link, receipts = base.inputs(values)
+        sidecar = Path(str(capture) + ".cache.json")
+        protected.extend((native.parent, link.parent, capture, sidecar, receipts))
+    if args.cache:
+        protected.append(Path(args.cache[0]).resolve())
     require(
-        not args.output.is_symlink() and not output.is_relative_to(args.bank.resolve()),
+        not args.output.is_symlink()
+        and all(
+            not output.is_relative_to(p) and not p.is_relative_to(output)
+            for p in protected
+        ),
         "output_overlaps_inputs",
     )
-    for values in (args.current, args.h90):
-        native, _, link, _ = base.inputs(values)
-        require(
-            not output.is_relative_to(native.parent)
-            and not output.is_relative_to(link.parent),
-            "output_overlaps_inputs",
-        )
     output.mkdir(mode=0o700)
     return output
 
@@ -182,7 +191,16 @@ def main(argv=None):
             run.update(data, state="complete")
         except Invalid as exc:
             run["error"] = exc.args[0]
-        except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
+        except (
+            ValueError,
+            OSError,
+            KeyError,
+            TypeError,
+            IndexError,
+            struct.error,
+            wave.Error,
+            EOFError,
+        ) as exc:
             run["error"] = "invalid_or_missing_evidence"
             run["category"] = type(exc).__name__
         with (output / "run.json").open("x", encoding="utf8") as out:

@@ -301,3 +301,80 @@ def test_good_query_evidence_still_requires_a_quiet_tail(tail, monkeypatch, tmp_
     assert lab.report.summarize(rows)["conditional"]["queries_gained"] == int(
         tail == "quiet"
     )
+
+
+@pytest.mark.parametrize("fault", ["short_read", "bad_header", "early_eof"])
+def test_failure_reading_an_already_verified_wave_leaves_only_an_error_report(
+    run, monkeypatch, fault
+):
+    s = run()
+    original = lab.cache.observe
+    validations = 0
+    validate = exp.validate_bank
+
+    def check(*a, **kw):
+        nonlocal validations
+        evidence = validate(*a, **kw)
+        validations += 1
+        return evidence
+
+    def broken(*_):
+        if fault == "short_read":
+            return b"\0\0"
+        if fault == "bad_header":
+            raise wave.Error("private diagnostic")
+        raise EOFError("private diagnostic")
+
+    def observe(*a):
+        # Break only this second read, after the signed references and WAV
+        # have been authenticated in both branches.
+        assert validations >= 2
+        with monkeypatch.context() as changes:
+            if fault == "short_read":
+                changes.setattr(wave.Wave_read, "readframes", broken)
+            else:
+                changes.setattr(wave, "open", broken)
+            return original(*a)
+
+    monkeypatch.setattr(exp, "validate_bank", check)
+    monkeypatch.setattr(lab.cache, "observe", observe)
+    failure = invoke(s, 2)
+    assert "private diagnostic" not in json.dumps(failure)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_the_sidecar_is_pinned_both_before_and_after_scoring(run, monkeypatch, when):
+    s = run()
+    sidecar = Path(s.args[11] + ".cache.json")
+    score = lab.report.rows
+
+    def change():
+        with sidecar.open("ab") as out:
+            out.write(b" ")
+
+    def mutate(*a):
+        rows = score(*a)
+        change()
+        return rows
+
+    if when == "before":
+        change()
+    else:
+        monkeypatch.setattr(lab.report, "rows", mutate)
+    assert invoke(s, 2)["error"] == "invalid_pin"
+
+
+@pytest.mark.parametrize("position", [4, 7, 11, 14, 17])
+def test_output_never_claims_a_missing_input_filename(run, position):
+    s = run()
+    destination = Path(s.args[1])
+    s.args[position] = str(destination)
+    assert lab.main(s.args) == 2
+    assert not destination.exists()
+
+
+def test_output_can_be_a_new_sibling_of_a_standalone_input_file(run):
+    s = run()
+    s.args[1] = str(Path(s.args[11]).with_name("new-analysis"))
+    report, _ = invoke(s)
+    assert report["result"]["conditional"]["unique_gain"] == 1
