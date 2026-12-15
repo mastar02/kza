@@ -4,7 +4,7 @@ use ring::{
     aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -29,6 +29,15 @@ pub(super) struct Cipher {
 pub(super) struct Sealed {
     seq: u64,
     data: Vec<u8>,
+}
+
+// Short-lived attachments can finish while the rest of the window still
+// needs its key. Zeroizing<Sealed> erases their ciphertext at that point.
+impl Zeroize for Sealed {
+    fn zeroize(&mut self) {
+        self.data.zeroize();
+        self.seq.zeroize();
+    }
 }
 
 fn nonce(seq: u64) -> Nonce {
@@ -98,6 +107,17 @@ impl Cipher {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_channel_can_be_erased_while_its_window_remains_open() {
+        let mut key = Cipher::new().unwrap();
+        let main = key.seal(9, 2, Part::Audio, b"original").unwrap();
+        let mut blob = key.seal(9, 2, Part::OtherAudio, b"synthetic").unwrap();
+        blob.zeroize();
+        assert!(blob.data.is_empty());
+        assert!(key.open(9, 2, Part::OtherAudio, &blob).is_none());
+        assert!(key.open(9, 2, Part::Audio, &main).is_some());
+    }
 
     #[test]
     fn signal_trials_cannot_be_substituted_for_each_other_or_the_real_turn() {

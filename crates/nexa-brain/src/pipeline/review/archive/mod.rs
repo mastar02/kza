@@ -570,6 +570,7 @@ impl Archive {
         let Some(audio) = self.cipher.seal(index, room, Part::OtherAudio, pcm_s16le) else {
             return false;
         };
+        let audio = Zeroizing::new(audio);
         if Instant::now() >= deadline.min(row.deadline) {
             return false;
         }

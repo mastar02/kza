@@ -43,9 +43,18 @@ impl View {
 
 enum Attachment {
     Disabled,
-    Eligible { epoch: u64, room: [u8; 32] },
-    Waiting { sent: u64, deadline: Instant },
-    Sealed { audio: Sealed, pcm_bytes: usize },
+    Eligible {
+        epoch: u64,
+        room: [u8; 32],
+    },
+    Waiting {
+        sent: u64,
+        deadline: Instant,
+    },
+    Sealed {
+        audio: Zeroizing<Sealed>,
+        pcm_bytes: usize,
+    },
 }
 
 impl Attachment {
@@ -175,7 +184,7 @@ impl Series {
             .then_some(deadline)
     }
 
-    pub(super) fn attach_other(&mut self, audio: Sealed, pcm_bytes: usize) {
+    pub(super) fn attach_other(&mut self, audio: Zeroizing<Sealed>, pcm_bytes: usize) {
         self.other = Attachment::Sealed { audio, pcm_bytes };
         self.views[OTHER] = Some(View::new());
     }
