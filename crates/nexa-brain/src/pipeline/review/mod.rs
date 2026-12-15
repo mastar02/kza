@@ -734,14 +734,17 @@ impl Review {
         }
         let job = window.next(language).map(Work::from).or_else(|| {
             let archive = window.archive.as_mut()?;
-            if let Some((id, input)) = archive.next(language) {
+            let budget = || expiry.saturating_duration_since(Instant::now()) > COMPARISON_RPC;
+            if !(budget() && archive.prefer_request_comparison())
+                && let Some((id, input)) = archive.next(language)
+            {
                 return Some(Work {
                     id,
                     input,
                     purpose: Purpose::Transcript,
                 });
             }
-            if expiry.saturating_duration_since(Instant::now()) <= COMPARISON_RPC {
+            if !budget() {
                 return None;
             }
             let (id, input) =
@@ -1174,19 +1177,16 @@ mod tests {
         let after = Instant::now() - IDLE;
         review.lock().last_live = after;
         let take = || review.schedule(12_000, "es", false, after).1.unwrap().1;
+        let finish = |id| {
+            let mut state = review.lock();
+            let window = state.window.as_mut().unwrap();
+            window.archive.as_mut().unwrap().finish(id, None);
+        };
         let ids = [(); 2].map(|()| {
             let work = take();
             assert_eq!(work.input.mode(), SttMode::Ambient);
             assert!(!work.input.hotwords.is_empty());
-            review
-                .lock()
-                .window
-                .as_mut()
-                .unwrap()
-                .archive
-                .as_mut()
-                .unwrap()
-                .finish(work.id, None);
+            finish(work.id);
             work.id
         });
         assert_ne!(ids[0], ids[1]);
@@ -1198,29 +1198,21 @@ mod tests {
         let short = review.schedule(near, "es", false, after).1.unwrap().1;
         assert_eq!(short.input.mode(), SttMode::Ambient);
         assert!(short.input.hotwords.is_empty());
-        review
-            .lock()
-            .window
-            .as_mut()
-            .unwrap()
-            .archive
-            .as_mut()
-            .unwrap()
-            .finish(short.id, None);
+        finish(short.id);
         for id in ids {
             let work = take();
             assert_eq!(work.input.mode(), SttMode::Review);
             assert_eq!(work.id, id);
-            review
-                .lock()
-                .window
-                .as_mut()
-                .unwrap()
-                .archive
-                .as_mut()
-                .unwrap()
-                .finish_comparison(id, None);
+            let mut state = review.lock();
+            let window = state.window.as_mut().unwrap();
+            let archive = window.archive.as_mut().unwrap();
+            if id == ids[0] {
+                archive.defer_comparison(id, true);
+            } else {
+                archive.finish_comparison(id, None);
+            }
         }
+        // One busy decoder cannot starve all the short reads.
         let background = take();
         assert_eq!(background.input.mode(), SttMode::Ambient);
         assert!(background.input.hotwords.is_empty());
