@@ -29,6 +29,9 @@ use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::transport::{Channel, Endpoint, Server};
 use tower::service_fn;
 
+#[path = "command_tail/latency.rs"]
+mod latency;
+
 enum Input {
     Frame(f32),
     RoomTone(u32),
@@ -233,6 +236,12 @@ impl Turn {
     }
 }
 
+async fn cue(tx: &mpsc::Sender<Input>) {
+    frames(tx, 1, 0.8).await;
+    frames(tx, 5, 0.04).await;
+    frames(tx, 8, 0.0).await;
+}
+
 async fn command(lab: &mut Lab) -> Turn {
     let (stop, shutdown) = watch::channel(false);
     let (tx, rx) = mpsc::channel(64);
@@ -243,9 +252,7 @@ async fn command(lab: &mut Lab) -> Turn {
             shutdown,
         ),
     );
-    frames(&tx, 1, 0.8).await;
-    frames(&tx, 5, 0.04).await;
-    frames(&tx, 8, 0.0).await;
+    cue(&tx).await;
     let command = lab.events.message().await.unwrap().unwrap();
     assert_eq!(command.kind(), UtteranceKind::Command);
     assert_eq!(command.pcm_f32le.len(), 14 * FRAME_SAMPLES * 4);
