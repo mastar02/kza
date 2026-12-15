@@ -9,6 +9,8 @@ use prost::Message;
 use ring::{aead, agreement, hkdf, rand::SystemRandom};
 use zeroize::Zeroizing;
 
+pub mod incomplete;
+
 const PURPOSE: &[u8] = b"nexa.v1/ReviewIngress/Exchange/paired-s16le/v1";
 const FRAME: u32 = 1_280;
 const MAX_SAMPLES: u32 = 87 * FRAME;
@@ -56,6 +58,7 @@ fn fresh_pair() -> Option<(agreement::EphemeralPrivateKey, Vec<u8>)> {
 }
 
 fn derive(
+    purpose: &[u8],
     private: agreement::EphemeralPrivateKey,
     peer: &[u8],
     fetch: &[u8],
@@ -65,7 +68,7 @@ fn derive(
     // Each public encoding is bound verbatim, including bits ignored by X25519.
     // The requester key is already inside the complete protobuf fetch.
     agreement::agree_ephemeral(private, &peer, |shared| {
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, PURPOSE).extract(shared);
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, purpose).extract(shared);
         let mut key = Zeroizing::new([0u8; 32]);
         prk.expand(&[fetch, responder], &aead::CHACHA20_POLY1305)
             .ok()?
@@ -127,29 +130,50 @@ pub fn request(fetch: &mut ReviewFetch) -> Option<Opener> {
 }
 
 /// Encrypt an exact, independently verified mono S16LE pair in place.
-pub fn seal(fetch: &ReviewFetch, mut pcm: Zeroizing<Vec<u8>>) -> Option<ReviewSealed> {
+pub fn seal(fetch: &ReviewFetch, pcm: Zeroizing<Vec<u8>>) -> Option<ReviewSealed> {
     if fetch.exchange_key.len() != PUBLIC_KEY_BYTES || pcm_len(fetch)? != pcm.len() {
         return None;
     }
     let (private, public) = fresh_pair()?;
     let context = Zeroizing::new(fetch.encode_to_vec());
-    let key = derive(private, &fetch.exchange_key, &context, &public)?;
+    let key = derive(PURPOSE, private, &fetch.exchange_key, &context, &public)?;
+    Some(ReviewSealed {
+        ticket: fetch.ticket,
+        exchange_key: public,
+        body: seal_body(key, &context, pcm)?,
+    })
+}
+
+fn seal_body(
+    key: aead::LessSafeKey,
+    context: &[u8],
+    mut pcm: Zeroizing<Vec<u8>>,
+) -> Option<Vec<u8>> {
     let tag = key
-        .seal_in_place_separate_tag(
-            single_nonce(),
-            aead::Aad::from(context.as_slice()),
-            &mut pcm[..],
-        )
+        .seal_in_place_separate_tag(single_nonce(), aead::Aad::from(context), &mut pcm[..])
         .ok()?;
     // Only ciphertext enters protobuf. Never grow a buffer containing plaintext.
     let mut body = Vec::with_capacity(pcm.len() + tag.as_ref().len());
     body.extend_from_slice(&pcm);
     body.extend_from_slice(tag.as_ref());
-    Some(ReviewSealed {
-        ticket: fetch.ticket,
-        exchange_key: public,
-        body,
-    })
+    Some(body)
+}
+
+fn open_body(
+    key: aead::LessSafeKey,
+    context: &[u8],
+    body: Vec<u8>,
+    size: usize,
+) -> Option<Zeroizing<Vec<u8>>> {
+    let mut pcm = Zeroizing::new(body);
+    let plain = key
+        .open_in_place(single_nonce(), aead::Aad::from(context), &mut pcm[..])
+        .ok()?;
+    if plain.len() != size {
+        return None;
+    }
+    pcm.truncate(size);
+    Some(pcm)
 }
 
 impl Opener {
@@ -162,24 +186,13 @@ impl Opener {
             return None;
         }
         let key = derive(
+            PURPOSE,
             self.private,
             &reply.exchange_key,
             &self.fetch,
             &reply.exchange_key,
         )?;
-        let mut pcm = Zeroizing::new(reply.body);
-        let plain = key
-            .open_in_place(
-                single_nonce(),
-                aead::Aad::from(self.fetch.as_slice()),
-                &mut pcm[..],
-            )
-            .ok()?;
-        if plain.len() != self.pcm_len {
-            return None;
-        }
-        pcm.truncate(self.pcm_len);
-        Some(pcm)
+        open_body(key, &self.fetch, reply.body, self.pcm_len)
     }
 }
 

@@ -21,6 +21,7 @@ redact!(
     v1::ReviewGrant,
     v1::ReviewFetch,
     v1::ReviewSealed,
+    v1::ReviewIncomplete,
 );
 
 #[cfg(test)]
@@ -55,6 +56,7 @@ mod tests {
                 issued_at_unix_ms: 42,
                 since_unix_ms: 41,
                 room_ids: vec!["fixture".into()],
+                incomplete_keys: vec![vec![7; 32]],
             };
             check(grant.clone())?;
             check(ReviewDirective {
@@ -72,6 +74,15 @@ mod tests {
                 body: Some(directive),
             })?;
         }
+        let capped = crate::v1::ReviewIncomplete {
+            utterance_id: "must-not-print".into(),
+            body: vec![77; 16],
+            ..Default::default()
+        };
+        check(capped.clone())?;
+        check(ReviewFrame {
+            body: Some(Frame::Incomplete(capped)),
+        })?;
         let reply = ReviewSealed {
             ticket: 3,
             exchange_key: vec![2; 32],

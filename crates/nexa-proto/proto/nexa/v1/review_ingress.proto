@@ -13,6 +13,7 @@ message ReviewFrame {
   oneof body {
     ReviewHello hello = 1;
     ReviewSealed sealed = 2;
+    ReviewIncomplete incomplete = 3;
   }
 }
 
@@ -34,6 +35,25 @@ message ReviewGrant {
   uint64 issued_at_unix_ms = 3;
   uint64 since_unix_ms = 4;
   repeated string room_ids = 5;
+  // Optional, one fresh X25519 public key per room in room_ids order,
+  // for at most one private capped observation per room and renewal.
+  // An empty list keeps this path disabled.
+  repeated bytes incomplete_keys = 6;
+}
+
+// A rejected endpoint with speech at the hard duration limit. No live
+// utterance, transcript, destination, authority, or follow-up relationship.
+// The grant, both keys and all metadata are authenticated with the body.
+message ReviewIncomplete {
+  string room_id = 1;
+  string utterance_id = 2;
+  uint64 issued_at_unix_ms = 3;
+  uint64 captured_at_unix_ms = 4;
+  uint64 audio_start_bound_unix_ms = 5;
+  uint32 vad_voice_ms = 6;
+  uint32 samples = 7;
+  bytes exchange_key = 8;
+  bytes body = 9; // Encrypted active mono S16LE and authentication tag.
 }
 
 message ReviewFetch {

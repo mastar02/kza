@@ -29,6 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ".nexa.v1.ReviewGrant",
         ".nexa.v1.ReviewFetch",
         ".nexa.v1.ReviewSealed",
+        ".nexa.v1.ReviewIncomplete",
     ]
     .into_iter()
     .fold(builder, |builder, path| builder.skip_debug(path));

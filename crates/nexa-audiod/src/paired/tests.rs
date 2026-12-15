@@ -19,6 +19,7 @@ fn grant() -> ReviewGrant {
         issued_at_unix_ms: NOW,
         since_unix_ms: 10_000,
         room_ids: vec![ROOM.into()],
+        incomplete_keys: Vec::new(),
     }
 }
 

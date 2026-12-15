@@ -170,6 +170,7 @@ impl Review {
                 issued_at_unix_ms: now,
                 since_unix_ms: now,
                 room_ids,
+                incomplete_keys: Vec::new(),
             },
         })
     }
