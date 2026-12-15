@@ -53,3 +53,33 @@ El cierre acústico se expresa en cuadros de 80 ms desde cero. No prueba cuándo
 estaba disponible la verificación. La consulta de cola ocurrió al final del WAV
 y puede haber expirado. No se simulan las colas reales de trabajo, el arbitraje
 entre salas ni las acciones físicas.
+
+## Reproducción por banco
+
+En un checkout limpio con las seis huellas por método verificadas según
+[NAME_COVER.md](NAME_COVER.md#reproducción-sin-inferencia), usar una carpeta
+nueva fuera del repositorio y de los insumos para cada corrida.
+
+```bash
+python tests-v2/voice_lab/causal_cover.py "$BANK" "$OUT_NEW" \
+  --current "$NATIVE_CUR/run.json" "$CAP_CUR" "$CUR/rebind.json" \
+    "$CUR_REBIND_SHA" "$CUR_RECEIPTS" "$CUR_RECEIPTS_SHA" \
+  --h90 "$NATIVE_H90/run.json" "$CAP_H90" "$H90/rebind.json" \
+    "$H90_REBIND_SHA" "$H90_RECEIPTS" "$H90_RECEIPTS_SHA" \
+  --cache "$CACHE_H90" "$CACHE_H90_SHA"
+```
+
+`CACHE_H90` es el archivo de inferencia sintética original. Su SHA-256
+debe coincidir con `cache_sha256` del enlace H90. Se validan la clave del
+modelo, las huellas por cuadro y por onda, las puntuaciones binarias y la
+traza de ambos métodos. Omitir `--cache` únicamente para contrastar la cota
+condicional sin reconstrucción de VAD. Nunca comparar esos modos como si
+aportaran la misma evidencia.
+
+Con `state=complete` consultar `run.json` y `cases.jsonl`. Cada `resolution`
+es inmutable. `protocol.resolution_sha256` permite comparar dos selecciones.
+`result.conditional.unique_gain` cuenta pedidos adicionales sólo una vez.
+Confrontarlo siempre con `result.retrospective_risk` y con `audit` de cada
+entrada. Una publicación posterior, un solapamiento de muestras y dos
+intentos simulados de producir efectos son riesgos diferentes. Los índices de
+cuadro empiezan en cero y los intervalos de muestras excluyen el extremo final.
