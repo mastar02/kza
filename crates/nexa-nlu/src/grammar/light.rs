@@ -396,7 +396,9 @@ regex_patterns! {
     BARE_PERCENT => r"\bal ([+\-−]?(?:[0-9]+(?:[.,][0-9]+)?|[.,][0-9]+))($|[^\w.,])";
     SPOKEN_PERCENT => r"\b(\w+(?: y \w+)?) (?:por ciento|porciento)\b";
     NUMERIC_KELVIN => r"\b([0-9]+) *(?:grados )?(?:k|kelvin)\b";
-    LIGHT_REASON => r", (?:hace (?:frio|calor)|llueve|esta lloviendo)\b";
+    // Only a complete terminal explanation may be removed. A later word
+    // can withdraw the whole request, even if both recognizers agree.
+    LIGHT_REASON => r", (?:hace (?:frio|calor)|llueve|esta lloviendo)\z";
     TOKEN => r"\S+";
     LIGHT_ADJUSTMENT => r"^(?:al?|con|hasta el) (?:[+\-−]?[0-9]|[.,][0-9]|[a-z]+ (?:y [a-z]+ )?(?:por *ciento|porciento)\b)";
     LIGHT_BRIGHTNESS_SETTING => r"^(.*?)(?: y)? (?:al|a|con) (.+)$";

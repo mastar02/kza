@@ -22,6 +22,43 @@ fn clear_wake() -> RouteContext<'static> {
 }
 
 #[test]
+fn an_optional_light_explanation_never_consumes_the_next_clause() {
+    let router = RouterEngine::default();
+    for verb in ["prendé", "apagá"] {
+        let base = format!("Nexa, {verb} la luz del living");
+        let expected = router.route(&base, clear_wake()).route;
+        assert!(matches!(expected, Route::Domotics(_)));
+        for reason in ["hace frío", "hace calor", "llueve", "está lloviendo"] {
+            let prefix = format!("{base}, {reason}");
+            let terminal = format!("{prefix}.");
+            assert_eq!(
+                router.route(&terminal, clear_wake()).route,
+                expected,
+                "{terminal}"
+            );
+            for ending in [
+                ", perdón, cancelá",
+                ", no",
+                " cancelalo",
+                ". Olvidate",
+                ", entre comillas",
+            ] {
+                let text = format!("{prefix}{ending}.");
+                let routed = router.route(&text, clear_wake());
+                assert!(
+                    !matches!(routed.route, Route::Domotics(_) | Route::Compound(_)),
+                    "{text}"
+                );
+                assert!(
+                    router.inferred_home_command(&text, "living").is_none(),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn normalization_preserves_spoken_accents_and_folds_canonical_equivalents() {
     assert_eq!(
         normalize_utterance("  PRENDE\u{301}\t la  luz\n "),
