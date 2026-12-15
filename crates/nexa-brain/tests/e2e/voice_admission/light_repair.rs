@@ -195,7 +195,6 @@ async fn denied(
 
 #[tokio::test]
 async fn unsafe_weak_fragments_neither_request_a_repeat_nor_return_to_the_model() -> Result {
-    let mut unexpected = Vec::new();
     for (phrase, score, continued, shadow) in [
         ("la luz", -0.84, true, ""),
         ("luz", -1.12, true, ""),
@@ -218,29 +217,17 @@ async fn unsafe_weak_fragments_neither_request_a_repeat_nor_return_to_the_model(
             },
         )
         .await?;
-        let turn: Value =
-            serde_json::from_str(&event(&mut events, Event::Turn, "weak").await?.payload_json)?;
-        if turn["admitted"] == true {
-            let reply = receive(&mut h.spoken).await?;
-            h.playback().await?;
-            unexpected.push((
-                phrase,
-                score,
-                continued,
-                shadow,
-                turn["reason"].clone(),
-                reply,
-            ));
-        } else {
-            assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
-            assert_eq!(turn["reason"], "fragment_vetoed");
-            assert!(h.tail.requests.lock().await.is_empty());
-        }
-        no_followup(&mut h, "weak").await?;
+        denied(
+            &mut h,
+            &mut events,
+            "weak",
+            "PATH_TYPE_SLOW_LLM",
+            "fragment_vetoed",
+        )
+        .await?;
         h.stop().await?;
         assert!(posts(&ha).await?.is_empty() && posts(&llm).await?.is_empty());
     }
-    assert!(unexpected.is_empty(), "{unexpected:?}");
     Ok(())
 }
 

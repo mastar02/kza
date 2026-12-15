@@ -288,6 +288,14 @@ fn weak_named_fragment(route: &Route, stt: &TranscribeResponse) -> bool {
     tokens.next() == Some("nexa") && tokens.count() == 1
 }
 
+// words() erases questions, quotes and punctuation-only secondary reads.
+// Keep the fragment classification on failure so the model never takes over.
+fn permits_weak_repeat(utterance: &AudioUtterance, text: &str) -> bool {
+    !utterance.continues_segment
+        && utterance.parakeet_shadow_text.is_empty()
+        && !text.contains(['¿', '?', '«', '»', '“', '”', '‘', '’', '"', '\'', '`'])
+}
+
 fn should_drop_low_confidence_llm(route: &Route, avg_logprob: f32, stt_text: &str) -> bool {
     matches!(route, Route::SlowLlm)
         && avg_logprob.is_finite()
@@ -758,7 +766,11 @@ impl Brain {
             && ((room_denied && independent && addressed)
                 || weak_named_fragment(&routed.route, &stt)
                 || (independent && addressed && super::reread::unclear_light(&routed, &stt)));
-        let repeat = fragment && shadow_veto_ok && !ring_open;
+        let repeat = fragment
+            && shadow_veto_ok
+            && !ring_open
+            && (!matches!(routed.route, Route::SlowLlm)
+                || permits_weak_repeat(utterance, &stt.text));
         // Keep the existing weak-fragment decision. A bare noun that would
         // otherwise go to chat can only ask for a complete new command.
         let bare_light = !fragment
