@@ -23,7 +23,7 @@ const FORMAT: &str = "nexa-synthetic-inference-v1";
 // binds their identities as well as checking the recorded inference key.
 const PRIMARY_HEAD: &str = "9d72210e285f2b6b940b7ebd686154552fa02d70d8084b72289674d5421fac11";
 const P12_HEAD: &str = "9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184";
-const BANKS: [(&str, usize); 3] = [
+const BANKS: [(&str, usize); 4] = [
     (
         "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
         348,
@@ -35,6 +35,11 @@ const BANKS: [(&str, usize); 3] = [
     (
         "ad400c763e6d2f5cc6a01317599c561d5547d952b5348172f25b8420a6cc3140",
         280,
+    ),
+    // 72 deterministic two-utterance sequences at five fixed gaps.
+    (
+        "5930dbdbfdc5f50a59f46c4714118ee02ec8456f81a00785e71203ab90fa0dfb",
+        360,
     ),
 ];
 
@@ -455,6 +460,7 @@ impl Cursor {
 }
 
 pub(super) struct Cache {
+    cadence: Vec<Value>,
     path: PathBuf,
     report: PathBuf,
     assets: Assets,
@@ -569,6 +575,7 @@ impl Cache {
             loaded,
             count,
             processed: 0,
+            cadence: Vec::new(),
             capture: Vec::new(),
             wall_ms: 0.,
             lookup_ms: 0.,
@@ -611,6 +618,12 @@ impl Cache {
         writeln!(self.capture, "{result}").unwrap();
     }
 
+    pub(super) fn cadence(&mut self, row: Value) {
+        assert!(self.loaded.is_some());
+        self.cadence.push(row);
+        assert_eq!(self.cadence.len(), self.processed);
+    }
+
     pub(super) fn finish(
         self,
         mut out: File,
@@ -636,7 +649,7 @@ impl Cache {
             publish(&self.path, &bytes);
             ("write", "native_ms", sha(&bytes))
         };
-        let report = json!({
+        let mut report = json!({
             "schema":FORMAT,"mode":mode,"cases":self.count,"frames":self.frames,
             "capture_sha256":sha(&self.capture),"cache_sha256":cache_sha,
             "requested":self.request,"stored":stored_key,
@@ -645,6 +658,10 @@ impl Cache {
             "replay_lookup_sum_ms":replay_lookup,
             "pipeline_wall_sum_ms":self.wall_ms,"parakeet":"live",
         });
+        if !self.cadence.is_empty() {
+            assert_eq!(self.cadence.len(), self.count);
+            report["source_clock"] = json!({"period_us":80_000,"cases":self.cadence});
+        }
         out.write_all(&self.capture).unwrap();
         out.sync_all().unwrap();
         publish(&self.report, &serde_json::to_vec_pretty(&report).unwrap());
