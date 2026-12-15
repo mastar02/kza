@@ -58,7 +58,9 @@ impl CaptureSource for Source {
                 }),
                 Input::Gap => {
                     sink.mark_discontinuity();
-                    [0.0; FRAME_SAMPLES]
+                    // Use nonzero samples so the digital-blank veto cannot
+                    // accidentally cover a missing discontinuity signal.
+                    [0.001; FRAME_SAMPLES]
                 }
                 Input::Disconnect => return Err(AudioError::Unavailable),
             };
@@ -149,12 +151,11 @@ impl Lab {
         let mut client = self.client.clone();
         loop {
             let snapshot = client.get_microphones(Empty {}).await.unwrap().into_inner();
-            if snapshot
-                .microphones
-                .iter()
-                .any(|m| m.room_id == id && m.frames_captured >= count)
-            {
-                return;
+            if let Some(mic) = snapshot.microphones.iter().find(|m| m.room_id == id) {
+                assert_eq!(mic.recoveries, 0, "unexpected capture restart in {id}");
+                if mic.frames_captured >= count {
+                    return;
+                }
             }
             tokio::task::yield_now().await;
         }
@@ -262,8 +263,12 @@ async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: St
     let turn = command(&mut lab).await;
     let tx = &turn.tx;
     let key = query(&turn.command);
+    let gap = matches!(loss, Some(Input::Gap));
     let send = async {
         room_tone(tx, quiet).await;
+        if gap {
+            lab.processed("living", 14 + quiet as u64).await;
+        }
         if let Some(fault) = loss {
             tx.send(fault).await.unwrap();
         } else {
@@ -280,6 +285,13 @@ async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: St
         (expected, expected),
         "silence {quiet}, speech {voiced}"
     );
+    if gap {
+        // Complete 24 clean frames across the loss without a device
+        // restart. They must never join into one quiet observation. The
+        // 25th is a fence because health updates before model inference.
+        room_tone(tx, 25 - quiet).await;
+        lab.processed("living", 14 + 25).await;
+    }
     assert_eq!(inspect(client.clone(), key).await, expected);
     if voiced >= 3 {
         frames(tx, 8, 0.0).await;
