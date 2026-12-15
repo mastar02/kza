@@ -339,6 +339,11 @@ async fn decode<T: DeserializeOwned>(mut response: Response, limit: usize) -> Re
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| HaError::Transport)? {
         if chunk.len() > limit - data.len() {
+            tracing::warn!(
+                reason = "response_too_large",
+                limit_bytes = limit,
+                "HA response exceeded the read limit"
+            );
             return Err(HaError::InvalidResponse);
         }
         data.extend_from_slice(&chunk);

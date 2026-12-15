@@ -136,48 +136,89 @@ impl<'a> Confirmation<'a> {
         }
     }
 
-    async fn read_pending(&self, index: usize, deadline: Instant) {
+    fn unobserved(&self, frame: &StateFrame, index: usize) -> bool {
+        let sent = self.dispatched[index].at;
+        let id = &self.plan.leaves[index].entity_id;
+        !removed(frame, id, sent)
+            && frame
+                .entries
+                .get(id)
+                .is_some_and(|entry| entry.as_of <= sent)
+    }
+
+    async fn read_pending(&self, index: usize, deadline: Instant) -> Option<(usize, Observation)> {
         let leaf = &self.plan.leaves[index];
-        let dispatch = self.dispatched[index];
-        let sent = dispatch.at;
-        let id = &leaf.entity_id;
-        let pending = |frame: &StateFrame, now| {
-            now < deadline
-                && self.observable(frame, now)
-                && !removed(frame, id, sent)
-                && frame
-                    .entries
-                    .get(id)
-                    .is_some_and(|entry| entry.as_of <= sent)
+        let pending = || {
+            let frame = self.client.frame();
+            let now = Instant::now();
+            now < deadline && self.observable(&frame, now) && self.unobserved(&frame, index)
         };
-        if matches!(leaf.operation, Operation::StopCover)
-            || !pending(&self.client.frame(), Instant::now())
+        if matches!(leaf.operation, Operation::StopCover) || !pending() {
+            return None;
+        }
+        let _permit = self.client.inner.confirmation_reads.acquire().await.ok()?;
+        if !pending() {
+            return None;
+        }
+        match self
+            .client
+            .read_entity(&leaf.entity_id, MAX_POINT_BYTES)
+            .await
         {
+            Ok(point) if self.dispatched[index].accepts(&point) => Some((index, point)),
+            Ok(_) => {
+                tracing::debug!(
+                    reason = "outdated_observation",
+                    "HA confirmation read discarded"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::debug!(%error, "HA confirmation read failed");
+                None
+            }
+        }
+    }
+
+    fn publish_reads(&self, reads: Vec<Option<(usize, Observation)>>, deadline: Instant) {
+        if reads.iter().all(Option::is_none) || Instant::now() >= deadline {
             return;
         }
-        let Ok(_permit) = self.client.inner.confirmation_reads.acquire().await else {
-            return;
-        };
-        if !pending(&self.client.frame(), Instant::now()) {
-            return;
-        }
-        let Ok(point) = self.client.read_entity(id, MAX_POINT_BYTES).await else {
-            return;
-        };
-        // Compare and publish under the same short writer lock as WS. Even
-        // a contradictory event arriving during HTTP wins. Keep the panel
-        // and the receipt on the same observations, including unavailable.
+        // Copy a potentially large map outside the WS writer lock. If
+        // another publication wins the race, merge only pending leaves
+        // into that new frame under the lock. Never replace a newer event.
+        let base = self.client.frame();
+        let prepared = base.as_ref().clone();
         self.client.update_frame(|current| {
             let now = Instant::now();
-            if !dispatch.accepts(&point)
-                || !pending(current, now)
-                || !is_fresh(point.as_of, now, current.max_staleness())
-                || point.state.reported_at() < current.entries.get(id)?.state.reported_at()
-            {
+            if now >= deadline || !self.observable(current, now) {
                 return None;
             }
-            let mut frame = current.clone();
-            frame.entries.insert(id.clone(), point);
+            let mut fresh = reads
+                .into_iter()
+                .flatten()
+                .filter(|(index, point)| {
+                    self.unobserved(current, *index)
+                        && is_fresh(point.as_of, now, current.max_staleness())
+                        && current
+                            .entries
+                            .get(point.state.entity_id())
+                            .is_some_and(|prior| {
+                                point.state.reported_at() >= prior.state.reported_at()
+                            })
+                })
+                .peekable();
+            fresh.peek()?;
+            let mut frame = if std::ptr::eq(current, base.as_ref()) {
+                prepared
+            } else {
+                current.clone()
+            };
+            for (_, point) in fresh {
+                frame
+                    .entries
+                    .insert(point.state.entity_id().to_owned(), point);
+            }
             Some(frame)
         });
     }
@@ -202,7 +243,10 @@ impl<'a> Confirmation<'a> {
         // tasks outlive this deadline or hold the FIFO lanes past it.
         let mut reads = stream::iter(0..self.plan.leaves.len())
             .map(|index| self.read_pending(index, deadline))
-            .buffer_unordered(READS_PER_PLAN);
+            .buffer_unordered(READS_PER_PLAN)
+            // Coalesce only results already available in this poll.
+            // Never wait for another HTTP response before publishing.
+            .ready_chunks(READS_PER_PLAN);
         let mut started_reads = false;
         let mut finished_reads = false;
         loop {
@@ -217,7 +261,10 @@ impl<'a> Confirmation<'a> {
                 _ = sleep_until(deadline) => {},
                 update = updates.changed() => if update.is_err() { return false; },
                 _ = sleep_until(start + STREAM_GRACE.min(timeout)), if !started_reads => started_reads = true,
-                result = reads.next(), if started_reads && !finished_reads => finished_reads = result.is_none()
+                result = reads.next(), if started_reads && !finished_reads => match result {
+                    Some(points) => self.publish_reads(points, deadline),
+                    None => finished_reads = true,
+                }
             }
         }
     }

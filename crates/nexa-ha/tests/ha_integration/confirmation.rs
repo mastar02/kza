@@ -465,53 +465,82 @@ async fn late_events_override_a_blocked_read_and_lost_sync_disables_confirmation
 
 #[tokio::test]
 async fn a_multi_member_receipt_rechecks_each_match_and_the_group_while_waiting() {
-    for scope_changed in [false, true] {
-        let mut house = House::start(&[A, B], 60, 700, on).await;
+    for case in ["leaf", "membership", "disabled", "removed", "denied"] {
+        let mut house = House::start(&[A, B], 60, 1_200, |id| {
+            if case == "denied" && id == B {
+                response(401)
+            } else {
+                response(200).set_body_json(entity(id, "on", json!({"point":true})))
+            }
+        })
+        .await;
         let (arrived, release) = house.origin.hold_next("/api/states/light.b");
         let pending = house.submit(SCENE);
         time::timeout(LIMIT, arrived)
             .await
             .expect("GET")
             .expect("held");
-        time::timeout(LIMIT, async {
-            while house.reads_after_last_post().await.len() < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("both point reads");
-        let (id, updated) = if scope_changed {
-            (
-                SCENE,
-                entity(
-                    SCENE,
-                    "unknown",
-                    json!({"entity_id":[A,"light.foreign"],"delta":true}),
-                ),
-            )
-        } else {
-            (A, entity(A, "off", json!({"delta":true})))
-        };
-        delta(&mut house.ws, id, updated).await;
+        // A's newer matching observation must already be available while
+        // B's GET is still suspended. A subsequent revocation undoes A too.
         time::timeout(
             LIMIT,
             wait_for(|| {
                 house
                     .ha
                     .frame()
-                    .entity(id, Instant::now())
-                    .is_ok_and(|s| s.attributes().contains_key("delta"))
+                    .entity(A, Instant::now())
+                    .is_ok_and(|s| s.attributes().contains_key("point"))
             }),
         )
         .await
-        .expect("new evidence");
+        .expect("first point published independently");
+        if case != "denied" {
+            let (id, updated) = match case {
+                "membership" => (
+                    SCENE,
+                    entity(
+                        SCENE,
+                        "unknown",
+                        json!({"entity_id":[A,"light.foreign"],"delta":true}),
+                    ),
+                ),
+                "disabled" => (
+                    SCENE,
+                    entity(
+                        SCENE,
+                        "unavailable",
+                        json!({"entity_id":[A,B],"delta":true}),
+                    ),
+                ),
+                "removed" => (SCENE, Value::Null),
+                _ => (A, entity(A, "off", json!({"delta":true}))),
+            };
+            delta(&mut house.ws, id, updated).await;
+            time::timeout(
+                LIMIT,
+                wait_for(|| {
+                    let frame = house.ha.frame();
+                    let current = frame.entity(id, Instant::now());
+                    if case == "removed" {
+                        matches!(current, Err(StateReadError::Missing))
+                    } else {
+                        current.is_ok_and(|s| s.attributes().contains_key("delta"))
+                    }
+                }),
+            )
+            .await
+            .expect("new evidence");
+        }
         let _ = release.send(());
         let receipt = house.finish(SCENE, pending).await;
         assert_eq!(receipt.status, ActionStatus::Accepted);
         assert_eq!(receipt.effects[0].status, ActionStatus::Accepted);
-        if !scope_changed {
+        if case == "leaf" {
             assert_eq!(receipt.effects[1].status, ActionStatus::Confirmed);
+        } else {
+            assert_eq!(receipt.effects[1].status, ActionStatus::Accepted, "{case}");
         }
+        assert_eq!(house.ha.frame().access_denied(), case == "denied");
         assert_eq!(house.reads_after_last_post().await.len(), 2);
     }
 }
@@ -597,5 +626,101 @@ async fn large_and_concurrent_controls_share_bounded_point_reads() {
         let mut paths = house.reads_after_last_post().await;
         paths.sort();
         assert_eq!(paths, ids.map(|id| format!("/api/states/{id}")));
+    }
+}
+
+#[tokio::test]
+async fn waiting_for_a_read_permit_cannot_outlive_the_confirmation_deadline() {
+    let ids = [A, B, "light.c", "light.d", "light.last"];
+    let mut house = House::start(&ids, 60, 3_000, on).await;
+    let mut held = Vec::new();
+    let mut pending = Vec::new();
+    for &id in &ids[..4] {
+        held.push(house.origin.hold_next(&format!("/api/states/{id}")));
+        pending.push((id, house.submit(id)));
+    }
+    let mut releases = Vec::new();
+    for (arrived, release) in held {
+        time::timeout(LIMIT, arrived)
+            .await
+            .expect("GET")
+            .expect("held");
+        releases.push(release);
+    }
+    let last = ids[4];
+    let waiting = ControlService::with_confirmation(
+        house.ha.clone(),
+        ControlPolicy::new(grants(&[(last, &["turn_on"])])),
+        Duration::from_millis(450),
+    );
+    let started = Instant::now();
+    assert_eq!(
+        status(&waiting, last, last, Operation::TurnOn).await,
+        ActionStatus::Accepted
+    );
+    assert!(started.elapsed() < Duration::from_millis(1_500));
+    for (id, _) in &pending {
+        delta(&mut house.ws, id, entity(id, "on", json!({}))).await;
+    }
+    for (id, action) in pending {
+        assert_eq!(
+            house.finish(id, action).await.status,
+            ActionStatus::Confirmed
+        );
+    }
+    drop(releases);
+    assert_eq!(
+        status(&waiting, last, last, Operation::TurnOn).await,
+        ActionStatus::Accepted
+    );
+    assert!(
+        house
+            .origin
+            .http
+            .received_requests()
+            .await
+            .expect("trace")
+            .iter()
+            .all(|r| r.url.path() != "/api/states/light.last")
+    );
+}
+
+#[tokio::test]
+async fn stop_cover_never_confirms_from_a_position_or_requests_a_point_read() {
+    const ID: &str = "cover.window";
+    let server = MockServer::start().await;
+    authenticated("GET", "/api/states")
+        .respond_with(response(200).set_body_json([entity(
+            ID,
+            "opening",
+            json!({"device_class":"blind","supported_features":8}),
+        )]))
+        .mount(&server)
+        .await;
+    authenticated("GET", "/api/states/cover.window")
+        .respond_with(response(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    authenticated("POST", "/api/services/cover/stop_cover")
+        .respond_with(response(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ha = client(server.uri());
+    let _sync = StateSync::start(&ha);
+    time::timeout(LIMIT, wait_for(|| frame_has(&ha, ID, "opening")))
+        .await
+        .expect("initial snapshot");
+    let service = ControlService::with_confirmation(
+        ha,
+        ControlPolicy::new(grants(&[(ID, &["stop_cover"])])),
+        Duration::from_secs(2),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            status(&service, ID, ID, Operation::StopCover).await,
+            ActionStatus::Accepted
+        );
     }
 }
