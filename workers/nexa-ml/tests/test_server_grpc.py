@@ -669,12 +669,17 @@ async def test_shared_single_whisper_prioritizes_command_over_ambient(short_dir)
             return await stub.Transcribe(_tx(mode), timeout=10)
 
         amb1 = asyncio.create_task(_call(ml_pb2.STT_MODE_AMBIENT))
-        await asyncio.to_thread(first_started.wait, 5)
-        amb2 = asyncio.create_task(_call(ml_pb2.STT_MODE_AMBIENT))
-        await asyncio.sleep(0.02)
-        cmd = asyncio.create_task(_call(ml_pb2.STT_MODE_COMMAND))
-        await asyncio.sleep(0.02)
-        release_first.set()
+        assert await asyncio.to_thread(first_started.wait, 5)
+        # Priority applies once both RPCs have reached the gate. Dispatching
+        # client tasks does not guarantee server admission within a fixed delay.
+        gate = runtime.command._gate
+        try:
+            amb2 = asyncio.create_task(_call(ml_pb2.STT_MODE_AMBIENT))
+            await _wait_until(lambda: len(gate._ambient) == 1)
+            cmd = asyncio.create_task(_call(ml_pb2.STT_MODE_COMMAND))
+            await _wait_until(lambda: len(gate._commands) == 1)
+        finally:
+            release_first.set()
         r1, r2, rc = await asyncio.gather(amb1, amb2, cmd)
         assert r1.model_id == "whisper-v3-turbo"
         assert r2.model_id == "whisper-v3-turbo"
