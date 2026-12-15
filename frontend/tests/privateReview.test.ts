@@ -117,6 +117,35 @@ describe('hypothetical private house', () => {
 })
 
 describe('private review diagnostics', () => {
+  it.each([false, true])('distinguishes boot-time isolation from consent (compact %s)', async compact => {
+    const who = identity(['admin:manage'], 'operator')
+    let enabled = true
+    const session = new Session(transport((path, options) => {
+      if (path === '/api/admin/auth/whoami') return who()
+      expect(path).toBe('/api/admin/command-review')
+      if (options.method === 'POST') {
+        expect(JSON.parse(String(options.body))).toEqual({ enabled: false })
+        enabled = false
+      }
+      return json({ enabled, voice_evaluation_only: true, private_mode: true, persistence_failed: false,
+        retained: 0, saved_requests: 0, saved_segments: 0 })
+    }))
+    await session.start()
+    const target = document.createElement('div')
+    const mounted = mount(CommandReview, { target, props: { session, compact } })
+    try {
+      await vi.waitFor(() => expect(target.textContent).toContain('Ensayo de voz activo'))
+      expect(target.textContent).not.toContain('seguirá atendiendo pedidos')
+      clickButton(target, 'Pausar y borrar audios')
+      await vi.waitFor(() => expect(target.textContent).toContain('Modo visitas'))
+      expect(target.textContent).toContain('Ensayo de voz activo')
+      expect(target.textContent).toContain('no ejecuta pedidos de voz')
+    } finally {
+      await unmount(mounted)
+      session.dispose()
+    }
+  })
+
   it('warns about incomplete indications and lets operators pause after malformed counters', async () => {
     const who = identity(['admin:manage'], 'operator')
     const requests: string[] = []
@@ -139,6 +168,7 @@ describe('private review diagnostics', () => {
     const mounted = mount(CommandReview, { target, props: { session } })
     try {
       await vi.waitFor(() => expect(target.textContent).toContain('Los indicios son incompletos'))
+      expect(target.textContent).not.toContain('Ensayo de voz activo')
       expect(target.textContent).toContain('sobreestimar las activaciones perdidas')
       changed = 99
       clickButton(target, 'Actualizar revisión')

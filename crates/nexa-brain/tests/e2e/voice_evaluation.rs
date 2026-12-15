@@ -171,6 +171,7 @@ async fn no_consent_legacy_or_guest_mode_never_falls_back_to_real_commands_or_me
                 .await?
                 .into_inner();
             assert!(legacy.enabled && !legacy.private_mode);
+            assert_eq!(legacy.voice_evaluation_only, Some(true));
         }
         if id == "guest" {
             private_review::private_mode(&mut h, true).await?;
@@ -182,6 +183,7 @@ async fn no_consent_legacy_or_guest_mode_never_falls_back_to_real_commands_or_me
             .await?;
         rejected(&mut events, id).await?;
         let view = status(&mut h).await?;
+        assert_eq!(view.voice_evaluation_only, Some(true));
         assert_eq!(
             (view.saved_requests, view.saved_segments, view.retained),
             (0, 0, 0)

@@ -18,13 +18,14 @@
   const active = $derived(known && info?.enabled === true)
   const unsaved = $derived(info?.persistence_failed === true)
   const privateMode = $derived(info?.private_mode === true)
+  const rehearsal = $derived(known && info?.voice_evaluation_only === true)
   const comparison = $derived(comparisonTotals(info))
   const incomplete = $derived([info?.archive_skipped, info?.archive_evicted, info?.archive_unreadable]
     .some(n => typeof n === 'number' && n > 0))
   const channels = $derived(channelTotals(info))
   const decibels = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   const hasRevision = $derived(known && !unsaved && typeof info?.revision === 'string' && info.revision.length > 0)
-  const canEnable = $derived(hasRevision && !active && !privateMode)
+  const canEnable = $derived(hasRevision && !active && !privateMode && !rehearsal)
   const canExpand = $derived(hasRevision && (!active || !privateMode) && owner.can(...broadPermissions))
   const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : '–'
 
@@ -77,6 +78,13 @@
 
 <div class:card={!compact} class:compact aria-label="Revisión local de pedidos" role="group">
   {#if !compact}<h2>Revisión de pedidos de voz</h2>{/if}
+  {#if rehearsal}
+    <div class="rehearsal" role="status">
+      <strong>Ensayo de voz activo</strong>
+      <p>Nexa no ejecuta pedidos de voz ni responde por los parlantes. Los controles manuales siguen disponibles.
+        Pausar o reanudar la revisión no cambia el modo de ensayo.</p>
+    </div>
+  {/if}
   <div class="button-row">
     <span class="pill" class:active>{unsaved ? 'Pausa sin guardar' : active ? 'Revisión local activa' : known ? 'Revisión en pausa' : 'Revisión sin verificar'}</span>
     {#if privateMode}<span class="pill">{active ? 'Pedidos y conversaciones' : 'Modo visitas'}</span>{/if}
@@ -100,7 +108,9 @@
   {/if}
   {#if privateMode}
     {#if active}
-      <p>Si hay visitas, pausá para borrar los audios y textos de esta revisión. Nexa seguirá atendiendo pedidos en vivo.</p>
+      <p>Si hay visitas, pausá para borrar los audios y textos de esta revisión.
+        {#if known && info?.voice_evaluation_only === false}Nexa seguirá atendiendo pedidos en vivo.{/if}
+      </p>
     {:else}
       <p>Se suspende la revisión de pedidos y el procesamiento ambiental privado. Para silenciar los micrófonos usá Captura.</p>
     {/if}
@@ -172,6 +182,8 @@
         {/if}
       {/if}
     {/if}
+  {:else if rehearsal}
+    <p class="muted">El ensayo solo compara lecturas cuando está activa la revisión privada de pedidos y conversaciones.</p>
   {:else if compact}
     <p class="muted">
       {active ? 'Si hay visitas, pausá la revisión.' : 'La revisión se configura en Acceso y sistema.'}
@@ -204,6 +216,8 @@
 </div>
 
 <style>
+  .rehearsal { border: 1px solid currentColor; border-radius: .55rem; padding: .85rem; margin-bottom: .9rem }
+  .rehearsal p { margin: .25rem 0 0; max-width: 65ch }
   .compact { margin: 0 0 1rem; border-left: 2px solid var(--line); padding-left: .85rem }
   .compact p { font-size: .88rem; margin: .42rem 0 0 }
   .pill:not(.active) { color: var(--muted) }

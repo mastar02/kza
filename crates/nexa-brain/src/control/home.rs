@@ -147,12 +147,20 @@ pub(super) async fn clear_llm_cooldown(
     ok(v1::Empty {})
 }
 
+fn review_status(
+    control: &Control,
+    mut status: v1::CommandReviewStatus,
+) -> Reply<v1::CommandReviewStatus> {
+    status.voice_evaluation_only = Some(control.0.config.core.audio.voice_evaluation_only);
+    ok(status)
+}
+
 pub(super) async fn get_command_review(
     control: &Control,
     request: Request<v1::ActorRequest>,
 ) -> Reply<v1::CommandReviewStatus> {
     authorize(request.get_ref().actor.as_ref(), &[P::AdminManage])?;
-    ok(control.0.review.status(control.0.now()).await)
+    review_status(control, control.0.review.status(control.0.now()).await)
 }
 
 pub(super) async fn set_command_review(
@@ -172,11 +180,12 @@ pub(super) async fn set_command_review(
             ],
         )?;
     }
-    ok(control
+    let status = control
         .0
         .review
         .configure(request.into_inner(), control.0.clock.clone())
-        .await?)
+        .await?;
+    review_status(control, status)
 }
 
 pub(super) async fn get_cloud_consent(

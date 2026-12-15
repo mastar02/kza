@@ -228,6 +228,9 @@ message CommandReviewStatus {
   uint32 possible_wake_misses = 33;
   // Present only for paired measurements retained in the private window.
   ChannelTotals channel_totals = 34;
+  // Read-only process mode. Never toggled by consent, guest mode, or a timer.
+  // Missing on older brains, which must not be taken as proof of isolation.
+  optional bool voice_evaluation_only = 35;
 }
 
 // All rooms combined. Each repeated field is a pair in channel order [0, 1].

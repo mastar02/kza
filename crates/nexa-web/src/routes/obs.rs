@@ -286,6 +286,9 @@ fn review(v: CommandReviewStatus) -> Value {
         "rooms":v.rooms,"persistence_failed":v.persistence_failed,
         "skipped_unverified":v.skipped_unverified,"skipped_boundary":v.skipped_boundary
     });
+    if let Some(only) = v.voice_evaluation_only {
+        result["voice_evaluation_only"] = only.into();
+    }
     if !v.private_mode {
         return result;
     }
@@ -343,6 +346,28 @@ fn paired_channel_power_is_normalized_and_unavailable_without_both_classes() {
     totals.voice_frames = 0;
     totals.background_frames = 1;
     assert_eq!(ratios(&totals), json!([null, null]));
+}
+
+#[test]
+fn evaluation_mode_is_independent_of_review_and_absent_on_older_brains() {
+    assert!(
+        review(CommandReviewStatus::default())
+            .get("voice_evaluation_only")
+            .is_none()
+    );
+    for private_mode in [false, true] {
+        for enabled in [false, true] {
+            for blocked in [false, true] {
+                let status = review(CommandReviewStatus {
+                    voice_evaluation_only: Some(blocked),
+                    private_mode,
+                    enabled,
+                    ..Default::default()
+                });
+                assert_eq!(status["voice_evaluation_only"], blocked);
+            }
+        }
+    }
 }
 
 #[test]
