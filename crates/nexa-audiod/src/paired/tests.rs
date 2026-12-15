@@ -96,7 +96,9 @@ struct Lab {
 fn setup() -> Lab {
     let hub = Hub::default();
     let (mut tx, mut rx) = capture_ring();
-    let source = hub.register(&mut tx, ROOM, 0).unwrap();
+    let source = hub
+        .register(&mut tx, ROOM, 0, watch::channel(false).1)
+        .unwrap();
     rx.compare_during(DEMAND);
     let mut window = Window::new(hub.clone(), 0);
     window.refresh(grant(), NOW).unwrap();
@@ -265,7 +267,10 @@ fn stale_peers_or_old_sources_cannot_cancel_new_instances() {
     drop(current);
     assert!(watchers.borrow().is_empty());
     let (mut tx, _rx) = capture_ring();
-    let reg = lab.hub.register(&mut tx, ROOM, 2).unwrap();
+    let reg = lab
+        .hub
+        .register(&mut tx, ROOM, 2, watch::channel(false).1)
+        .unwrap();
     drop(lab.source);
     assert_eq!(lab.hub.sources.lock().unwrap()[ROOM].epoch, 2);
     drop(reg);

@@ -32,6 +32,7 @@ use crate::traits::{
 };
 use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 
+mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
 
@@ -679,10 +680,14 @@ where
                 // The source may fill the ring before process_frames gets its first poll.
                 let ambient_clock = AmbientClock::new(service.ambient_demand());
                 consumer.compare_during(ambient_clock.generation);
-                let _registration = service
-                    .paired
-                    .as_ref()
-                    .and_then(|hub| hub.register(&mut producer, &room_id, epoch));
+                let registration = service.paired.as_ref().and_then(|hub| {
+                    hub.register(
+                        &mut producer,
+                        &room_id,
+                        epoch,
+                        room_gate.room_closed.clone(),
+                    )
+                });
                 let capture_run = async {
                     let result = tokio::select! {
                         biased;
@@ -703,6 +708,7 @@ where
                         &service,
                         consumer,
                         ambient_clock,
+                        registration.as_ref(),
                         utterances,
                         &delivered,
                         room_gate.clone(),
@@ -1547,15 +1553,15 @@ impl Recording {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct AmbientStamp {
-    at: Instant,
-    unix_ms: u64,
+pub(crate) struct AmbientStamp {
+    pub(crate) at: Instant,
+    pub(crate) unix_ms: u64,
     // Lower bound for review consent, independent of wake and speech onset.
     source_bound_ms: u64,
 }
 
 impl AmbientStamp {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         Self::sample(|| (Instant::now(), unix_ms(), Instant::now()))
     }
 
@@ -1587,7 +1593,7 @@ impl AmbientStamp {
     }
 
     // The queue deadline applies per frame. A continuous clip can span longer.
-    fn same_clock(self, earlier: Self) -> bool {
+    pub(crate) fn same_clock(self, earlier: Self) -> bool {
         let Some(elapsed) = self.at.checked_duration_since(earlier.at) else {
             return false;
         };
@@ -1899,6 +1905,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     service: &AudioService<A, P>,
     mut consumer: CaptureConsumer,
     mut ambient_clock: AmbientClock,
+    registration: Option<&crate::paired::Registration>,
     utterances: mpsc::Sender<Recording>,
     delivered: &SecondaryDelivery,
     mut gate: CaptureGate,
@@ -1944,6 +1951,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     // A new capture epoch starts with an empty diagnostic window.
     let mut recent_scores = crate::wake_peak::RecentScores::new();
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
+    let mut incomplete = incomplete::Boundary::default();
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
     let mut ambient_after = Instant::now();
@@ -1970,6 +1978,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             Ok(()) = ambient_clock.demand.changed() => {
                 let next = ambient_clock.demand.borrow_and_update().generation();
                 if next != ambient_clock.generation {
+                    incomplete.exclude_through(ambient_clock.frame);
                     #[cfg(feature = "voice-lab")]
                     probe.veto();
                     // Keep the original mono command and pre-roll. Retire
@@ -2041,6 +2050,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 tracing::warn!(room_id = %room.room_id, %error, "barge-in reset failed");
             }
             ambient_history = AmbientHistory::default();
+            incomplete.exclude_through(ambient_clock.frame);
             ambient_clock.reset(&consumer, 0);
             watchdog = SignalWatchdog::default();
             if let Some(check) = &mut freeze_check {
@@ -2112,6 +2122,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     "XVF3800 sustained near-clipping detected");
             }
             if let Some(signal) = frozen {
+                incomplete.exclude_through(ambient_clock.frame + 1);
                 tails.gap();
                 #[cfg(feature = "voice-lab")]
                 probe.veto();
@@ -2170,6 +2181,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
+        if speaking || follow_up_window_open || follow_up_segment_active {
+            incomplete.exclude_through(ambient_clock.frame);
+        }
         let origin = frame_stamp.map(|bound| FrameOrigin {
             index: ambient_clock.frame,
             bound,
@@ -2449,6 +2463,24 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     speaking || continuation.is_some_and(|(expires, _)| now < expires),
                     Ordering::Release,
                 );
+                // After releasing the rejected claim. Never enqueue an
+                // utterance, change its outcome or run the verifier here.
+                if decision == EndpointDecision::IncompleteAtMax
+                    && let Some(source) = registration
+                    && gate.epoch() == Some(epoch)
+                    && ambient_clock.generation.is_some()
+                    && ambient_clock.demand.borrow().generation() == ambient_clock.generation
+                    && let Some(clip) = incomplete.rejected(
+                        &recording,
+                        &endpoint,
+                        decision,
+                        ambient_clock.frame,
+                        epoch,
+                        AmbientStamp::now(),
+                    )
+                {
+                    let _ = source.review_incomplete(clip);
+                }
             }
             continue;
         }
@@ -2495,6 +2527,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let endpoint = endpoint.with_lab_settle_ms(*lab_settle_ms);
             let mut recording = Recording::new(UtteranceKind::Command, score);
             let interruption_frames = interrupted.prepend(&mut recording, preroll.len() - start);
+            if interruption_frames != 0 {
+                incomplete.exclude_through(ambient_clock.frame);
+            }
             recording.leading_speech_cut = !speaking
                 && interruption_frames == 0
                 && prefix_guard.clipped_speech(preroll.len() - start);

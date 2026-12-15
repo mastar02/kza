@@ -22,6 +22,8 @@ use tonic::{
 type Input = oneshot::Sender<Streaming<ReviewFrame>>;
 type Output = mpsc::Receiver<Result<ReviewDirective, Status>>;
 
+mod capture;
+
 struct Brain(Mutex<Option<(Input, Output)>>);
 
 #[tonic::async_trait]
@@ -59,7 +61,9 @@ async fn real_uds_bridges_only_the_witnessed_epoch_and_revokes_on_each_disconnec
     for close in 0..3 {
         let hub = Hub::default();
         let (mut tx, mut rx) = capture_ring();
-        let _source = hub.register(&mut tx, ROOM, 0).unwrap();
+        let _source = hub
+            .register(&mut tx, ROOM, 0, watch::channel(false).1)
+            .unwrap();
         rx.compare_during(DEMAND);
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("brain.sock");

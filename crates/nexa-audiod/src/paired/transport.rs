@@ -1,6 +1,6 @@
 //! Connect once per active capture epoch and consenting Brain subscription.
 //! Losing either endpoint destroys the window even without further requests.
-use super::{Hub, Window};
+use super::{Hub, Window, incomplete};
 use crate::{
     capture_seal::running_epoch,
     grpc::AudioService,
@@ -22,7 +22,6 @@ use tokio::{
     sync::{mpsc, watch},
     time::{sleep, timeout},
 };
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Endpoint, Uri};
 
 impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
@@ -50,17 +49,23 @@ impl Hub {
             if let Some(epoch) = epoch
                 && !self.listeners.borrow().is_empty()
             {
+                let observed = capture.clone();
                 tokio::select! {
                     biased;
                     _=capture.wait_for(|s| running_epoch(s)!=Some(epoch))=>(),
-                    _=self.connect(&path,epoch)=>(),
+                    _=self.connect(&path,epoch,observed)=>(),
                 }
             }
             sleep(Duration::from_secs(2)).await;
         }
     }
 
-    async fn connect(&self, path: &Path, epoch: u64) -> Option<()> {
+    async fn connect(
+        &self,
+        path: &Path,
+        epoch: u64,
+        capture: watch::Receiver<CaptureControlStatus>,
+    ) -> Option<()> {
         let socket = timeout(Duration::from_secs(1), UnixStream::connect(path))
             .await
             .ok()?
@@ -72,14 +77,27 @@ impl Hub {
         let pid = peer.pid().filter(|p| *p > 0)?;
         let mut listeners = self.listeners.subscribe();
         let witness = *listeners.borrow().get(&pid)?;
+        // The client body can be polled independently of the read side.
+        // Recheck the exact subscription and epoch before yielding diagnostics.
+        let observed = listeners.clone();
+        let live = move || {
+            capture.has_changed().is_ok()
+                && running_epoch(&capture.borrow()) == Some(epoch)
+                && observed.borrow().get(&pid) == Some(&witness)
+        };
         tokio::select! {
             biased;
             _=listeners.wait_for(|map|map.get(&pid)!=Some(&witness))=>None,
-            result=self.exchange(socket,epoch)=>result,
+            result=self.exchange(socket,epoch,live)=>result,
         }
     }
 
-    async fn exchange(&self, socket: UnixStream, epoch: u64) -> Option<()> {
+    async fn exchange(
+        &self,
+        socket: UnixStream,
+        epoch: u64,
+        live: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Option<()> {
         // Never allow an automatic reconnect by path behind a verified
         // peer. Re-admission always requires a fresh credential check.
         let mut one = Some(socket);
@@ -101,21 +119,20 @@ impl Hub {
         // Even four concurrent pairs of requests have bounded space. A
         // slow consumer never stalls the capture or the renewal timer.
         let (tx, rx) = mpsc::channel(super::ROOMS.len() * nexa_proto::pair::IN_FLIGHT_PER_ROOM);
+        let (sink, outgoing) = incomplete::outgoing(rx, live);
         tx.try_send(ReviewFrame {
             body: Some(Frame::Hello(ReviewHello {
                 capture_epoch: Some(epoch),
             })),
         })
         .ok()?;
-        let mut stream = timeout(
-            Duration::from_secs(2),
-            client.exchange(ReceiverStream::new(rx)),
-        )
-        .await
-        .ok()?
-        .ok()?
-        .into_inner();
+        let mut stream = timeout(Duration::from_secs(2), client.exchange(outgoing))
+            .await
+            .ok()?
+            .ok()?
+            .into_inner();
         let mut window = Window::new(self.clone(), epoch);
+        window.incomplete = Some(sink);
         loop {
             let left = Duration::from_secs(2).checked_sub(window.renewed.elapsed())?;
             let directive = timeout(left, stream.message()).await.ok()?.ok()??.body?;
