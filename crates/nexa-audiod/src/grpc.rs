@@ -9,11 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nexa_proto::v1::audio_service_server::AudioService as AudioServiceRpc;
 use nexa_proto::v1::{
-    ActorContext, AudioUtterance, CancelPlaybackRequest, CaptureControlStatus, Empty,
-    ForgetCarriedOwnersRequest, ForgetCarriedOwnersResponse, HealthResponse, HealthState,
+    ActorContext, AudioUtterance, CancelPlaybackRequest, CaptureControlStatus, CommandTailResult,
+    Empty, ForgetCarriedOwnersRequest, ForgetCarriedOwnersResponse, HealthResponse, HealthState,
     MicCaptureState, MicrophoneRoomStatus, MicrophonesSnapshot, Permission, PlayAudioChunk,
     PlayAudioReceipt, Role, SetCaptureMuteRequest, SetZoneVolumeRequest,
-    SubscribeUtterancesRequest, UtteranceKind, ZoneState, ZonesSnapshot,
+    SubscribeUtterancesRequest, UtteranceKind, WaitForCommandTailRequest, ZoneState, ZonesSnapshot,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
@@ -1076,6 +1076,13 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
             }
         });
         Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn wait_for_command_tail(
+        &self,
+        _request: Request<WaitForCommandTailRequest>,
+    ) -> Result<Response<CommandTailResult>, Status> {
+        Ok(Response::new(CommandTailResult::default()))
     }
 
     async fn play_audio_stream(
