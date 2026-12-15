@@ -163,9 +163,17 @@ async fn an_exact_name_after_another_turn_accepts_spoken_pauses_but_not_quotes_o
     let mut expected = Vec::new();
     for private in [true, false] {
         private_review::private_mode(&mut h, private).await?;
-        for (i, name) in ["Nexa…", "NEXA;", "Nexa -", "Nexa—", "Nexa?", "Nexa."]
-            .into_iter()
-            .enumerate()
+        for (i, name) in [
+            "Nexa…",
+            "NEXA;",
+            "Nexa -",
+            "Nexa—",
+            "Nexa?",
+            "Nexa.",
+            "Nexa, Nexa,",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let id = format!("pause-{private}-{i}");
             h.clock.advance(1);
@@ -198,6 +206,7 @@ async fn an_exact_name_after_another_turn_accepts_spoken_pauses_but_not_quotes_o
             "Nesa… prendé la luz",
             "Nexa.",
             "¡Nexa!",
+            "Nexa, Nexa.",
         ]
         .into_iter()
         .enumerate()
@@ -285,6 +294,9 @@ async fn aliases_cannot_direct_a_private_switch_or_get_authority_from_a_shadow()
             "",
             "Nexa, Alexa",
             "Nexa, Neza",
+            "Nexa, Nexa, Alexa",
+            "Nexa, che, Nexa, Google",
+            "Nexa, Nexa, por favor, Casa",
             "Alexa, Nexa",
         ]
         .into_iter()
@@ -304,6 +316,11 @@ async fn aliases_cannot_direct_a_private_switch_or_get_authority_from_a_shadow()
             ("«Nexa, encendé la luz»", ""),
             ("\"Nexa, prendé la luz.\"", "Nexa, prendé la luz."),
             ("Nexa, «prendé la luz».", ""),
+            ("Nexa, prendé la luz Alexa", ""),
+            ("Nexa, prendé la luz, Alexa", ""),
+            ("Nexa, prendé la luz, Alexa.", ""),
+            ("Nexa, prendé la luz", "Nexa, prendé la luz, Neza."),
+            ("Nexa, Nexa, «prendé la luz»", ""),
             ("Nexa, prendé la luz.", "Alexa, encendé la luz."),
             ("Nexa, prendé la luz.", "«Nexa, prendé la luz.»"),
             ("Nexa, prendé la luz.", "Nexa, no la prendas."),

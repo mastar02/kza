@@ -102,6 +102,10 @@ fn is_wake_variant(word: &str) -> bool {
     )
 }
 
+fn other_assistant(word: &str) -> bool {
+    (word != "nexa" && is_wake_variant(word)) || matches!(word, "siri" | "google" | "nexus")
+}
+
 // Read-only household intents can disclose lists, reminders, calendar
 // entries or integration details. Only these narrow local queries can
 // stand alone without an initial name.
@@ -125,12 +129,14 @@ enum Address {
 fn address(text: &str) -> Address {
     const PAUSE: &[char] = &[' ', ',', '.', '!', ':', ';', '-', '—', '–', '…', '?'];
     let other = |mut body: &str| {
-        // The grammar removes these fillers, so check the addressee and
-        // quotation marks underneath them before trusting a parsed command.
+        // The grammar removes fillers and repeated names. Check the
+        // addressee and quotation marks under them before trusting a route.
         for _ in 0..6 {
             let Some(next) = nexa_nlu::normalize::ADDRESS_FILLERS
                 .iter()
-                .find_map(|&word| {
+                .copied()
+                .chain(["nexa"])
+                .find_map(|word| {
                     body.strip_prefix(word)
                         .filter(|tail| tail.starts_with(PAUSE))
                 })
@@ -142,10 +148,13 @@ fn address(text: &str) -> Address {
                 .trim_start_matches(['¡', '¿']);
         }
         body.starts_with(['«', '»', '“', '”', '‘', '’', '"', '\'', '`'])
-            || words(body).split_whitespace().next().is_some_and(|word| {
-                (word != "nexa" && is_wake_variant(word))
-                    || matches!(word, "casa" | "siri" | "google" | "nexus")
-            })
+            || body
+                .rsplit_once(',')
+                .is_some_and(|(_, tail)| other_assistant(&words(tail)))
+            || words(body)
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word == "casa" || other_assistant(word))
     };
     if text.starts_with("next up, ") {
         return Address::Split;
@@ -157,7 +166,7 @@ fn address(text: &str) -> Address {
         let body = body
             .trim_start_matches(PAUSE)
             .trim_start_matches(['¡', '¿']);
-        return if !body.chars().any(char::is_alphanumeric) {
+        return if words(body).split_whitespace().all(|word| word == "nexa") {
             Address::Absent
         } else if other(body) {
             Address::Other
@@ -474,8 +483,9 @@ impl Brain {
             ..RouteContext::default()
         };
         let mut routed = self.router.route(&stt.text, context);
+        let primary = words(&stt.text);
         let shadow = words(&utterance.parakeet_shadow_text);
-        let corroborated = !shadow.is_empty() && shadow == words(&stt.text);
+        let corroborated = !shadow.is_empty() && shadow == primary;
         let shadow_veto_ok = shadow.is_empty() || corroborated;
         let admitted = (wake || (follow_up && shadow_veto_ok) || routed.acceptance.ring_stop)
             && (!routed.requires_veto || shadow_veto_ok);
@@ -526,7 +536,7 @@ impl Brain {
         let addressed = if protected {
             name == Address::Nexa
         } else {
-            words(&stt.text).split_whitespace().next() == Some("nexa")
+            primary.split_whitespace().next() == Some("nexa")
         };
         let private_unnamed = wake
             && utterance.kind() == UtteranceKind::Command
@@ -718,9 +728,23 @@ impl Brain {
                 || matches!(routed.route, Route::Domotics(_) | Route::HomeState(_)));
         // A second transcript may veto a conflicting addressee or a quote.
         // It cannot supply a name the primary recognition did not hear.
-        let conflicting_address = protected
+        // A trailing wake spelling can also be dropped by the parser. It
+        // may identify a different recipient even with no comma. A name
+        // inside a reminder or message is not by itself an addressee.
+        let foreign_tail = protected
+            && [&primary, &shadow].iter().any(|text| {
+                text.split_whitespace()
+                    .next_back()
+                    .is_some_and(other_assistant)
+            });
+        let conflicting_address = (protected
             && !utterance.parakeet_shadow_text.trim().is_empty()
-            && address(&normalize_utterance(&utterance.parakeet_shadow_text)) == Address::Other;
+            && address(&normalize_utterance(&utterance.parakeet_shadow_text)) == Address::Other)
+            || (foreign_tail
+                && matches!(
+                    routed.route,
+                    Route::Domotics(_) | Route::Compound(_) | Route::HomeState(_)
+                ));
         let ordinary_followup_denied = protected
             && follow_up
             && !light_followup
@@ -936,6 +960,7 @@ impl Brain {
             model_action_deadline_ms: (!multi_rate
                 && !private_unnamed
                 && !split
+                && !foreign_tail
                 && !private_turn
                 && direct_command
                 && trusted)
@@ -1251,6 +1276,8 @@ mod tests {
             ("Nexa.", Absent),
             ("¡Nexa!", Absent),
             ("Nexa, ...", Absent),
+            ("Nexa, Nexa.", Absent),
+            ("Nexa, Nexa, por favor, Alexa, prendé la luz", Other),
             ("Nexa…  prendé la luz", Nexa),
             ("NEXA; prendé la luz", Nexa),
             ("Nexa - prendé la luz", Nexa),
