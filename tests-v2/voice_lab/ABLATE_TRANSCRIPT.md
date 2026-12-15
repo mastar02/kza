@@ -82,6 +82,46 @@ negaciones. Si hay varias publicaciones cada una recibe la frase completa.
 Esto puede aumentar duplicados o alterar un veto. Los resultados describen
 solo esa sustitución artificial.
 
+## Exploración opcional del nombre
+
+En la corrida sintética de ajuste H90, `name_only` dejó intactos los 115
+recortes. La lista cerrada no contemplaba, por ejemplo, una terminación
+plural o una consonante inicial distinta. A raíz de ese resultado se añadió
+una quinta ejecución exploratoria, separada de la comparación anterior.
+Se activa en una salida nueva con
+
+```sh
+python tests-v2/voice_lab/ablate_transcript.py "$BANCO" "$SALIDA" \
+  --native "$NATIVA/run.json" "$SHA_NATIVO" --explore-name-distance
+```
+
+`name_distance` parte de las lecturas originales. Solo se considera un
+pedido positivo cuyo nombre inicial de referencia es Nexa. Para cada lectura
+se examina la primera palabra, con las mismas reglas de inicio que en
+`name_only`. Después de normalizar mayúsculas y tildes, debe tener de tres
+a seis letras y estar a una o dos inserciones, supresiones o sustituciones
+de `nexa` según la distancia de Levenshtein. Así se pueden probar formas
+como «Nexas» y «Dexa» sin enumerarlas como alternativas de reconocimiento.
+
+La palabra inmediatamente posterior debe coincidir con la primera palabra
+del cuerpo de la referencia. Se excluyen las citas marcadas, los prefijos y
+las formas incluidas en esa primera palabra del cuerpo o a dos ediciones o
+menos de ella. Por ejemplo, un fragmento del verbo «dejá» no debe pasar a
+ser un nombre. Se mantienen los negativos, los silencios del verificador,
+la puntuación, el resto del enunciado y las evidencias de cada motor.
+El conocimiento de la etiqueta sintética es indispensable. Esta distancia
+puede confundir palabras comunes y nombres ajenos, por lo que no define
+alias, permisos ni una política para el sistema doméstico.
+
+La opción conserva la partición original y los resultados de las otras
+series. En cada grupo, `scenarios.name_distance` informa los casos y recortes
+modificados en `edited_cases` y `edited_clips`. Los cambios de cada lectura
+Whisper se cuentan en `primary_edited` y `reread_edited`, incluso si el
+cerebro no solicitó la relectura preparada. `shadow_present` cuenta recortes
+con texto previo del verificador y `shadow_edited` cuántos cambiaron. Estas
+cuentas pueden solaparse. `name_distance_vs_control.correct.gained` y
+`lost` cuentan los casos recuperados y perdidos frente al control actual.
+
 ## Lectura de resultados
 
 La salida válida tiene `state=complete` y código de salida 0. `run.json`

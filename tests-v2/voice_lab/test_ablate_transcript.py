@@ -68,6 +68,14 @@ def test_every_existing_read_keeps_its_evidence_and_empty_verifier_stays_empty(
         "shadow": PHRASE if shadow.strip() else shadow,
         "reads": [r | {"text": PHRASE} for r in row["reads"]],
     }
+    # Only the primary matches this reference's body. A verifier that heard
+    # a different verb stays independent, even when its first word is close.
+    distance = lab.intervene(
+        dict(POSITIVE, text="Nexa, apagá la luz"), row, "name_distance"
+    )
+    assert distance == row | {
+        "reads": [row["reads"][0] | {"text": "Nexa, APAGÁ"}, *row["reads"][1:]]
+    }
 
 
 @pytest.fixture
@@ -293,7 +301,7 @@ def test_no_wake_retains_denominator_and_never_creates_a_read(trial, split):
         trial.bank = native.bank(trial.root / split, split)
     trial.silent = True
     trial.run(name="native")
-    report = trial.ablate()
+    report = trial.ablate(explore=True)
     group = report["result"]["controls" if split == "guard" else "requests"]
     assert group["no_wake"] == group["cases"] == 1
     assert group["clips"] == group["published"] == 0
@@ -387,7 +395,7 @@ def test_guard_keeps_named_negatives_and_counts_accidental_posts(trial):
     trial.unsafe = True
     trial.hypothesis = "Nesa no enciendas la luz"
     trial.run(name="native", code=3)
-    reports = trial.ablate()["result"]
+    reports = trial.ablate(explore=True)["result"]
     controls = reports["controls"]
     assert controls["cases"] == controls["published"] == 1
     assert reports["requests"]["cases"] == 0
@@ -395,6 +403,8 @@ def test_guard_keeps_named_negatives_and_counts_accidental_posts(trial):
         assert scenario["unsafe"] == 1 and not scenario["admitted"]
         assert scenario["correct"] == 0
     assert controls["scenarios"]["name_only"]["edited_clips"] == 0
+    assert controls["scenarios"]["name_distance"]["edited_cases"] == 0
+    assert controls["name_distance_vs_control"]["changed_decisions"] == 0
     assert controls["scenarios"]["full_text"]["edited_clips"] == 1
     assert (
         exp.read_json(trial.out / "full_text.decisions.jsonl")["reads"][0]["text"]
