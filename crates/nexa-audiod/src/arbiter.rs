@@ -67,15 +67,32 @@ impl Claim {
     /// invert two measured voices because a third room has no such evidence.
     /// A prior yield remains relevant even when its blocker was rejected.
     fn voice_veto<'a>(&'a self, active: impl Iterator<Item = &'a Self>) -> Option<&'a str> {
-        if self.peers < 2 || self.sustained_voice == 0. {
+        if self.peers < 2 {
             return None;
         }
+        if let Some((level, room)) = &self.strongest_yield
+            && *level > self.sustained_voice
+        {
+            return Some(room);
+        }
+        // The direct winner cannot ignore a louder unmeasured contender.
+        // A group reservation, when enabled for a test, is decided earlier.
         active
-            .map(|c| (c.sustained_voice, c.room_id.as_str()))
-            .chain(self.strongest_yield.as_ref().map(|(v, r)| (*v, r.as_str())))
-            .filter(|(v, _)| *v > self.sustained_voice)
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, room)| room)
+            .filter(|c| {
+                self.sustained_voice > 0. && c.sustained_voice == 0. && c.peak_rms >= self.peak_rms
+            })
+            .max_by(|a, b| a.peak_rms.total_cmp(&b.peak_rms))
+            .map(|c| c.room_id.as_str())
+    }
+
+    fn note_blocker(&mut self, other: &Self) {
+        if self
+            .rejected_peer
+            .as_ref()
+            .is_none_or(|(peak, _)| *peak < other.peak_rms)
+        {
+            self.rejected_peer = Some((other.peak_rms, other.room_id.clone()));
+        }
     }
 }
 
@@ -400,12 +417,8 @@ impl WakeArbiter {
                 if !candidate.won
                     && candidate.room_id != withdrawn.room_id
                     && close_starts(candidate, &withdrawn)
-                    && candidate
-                        .rejected_peer
-                        .as_ref()
-                        .is_none_or(|(rms, _)| *rms < withdrawn.peak_rms)
                 {
-                    candidate.rejected_peer = Some((withdrawn.peak_rms, withdrawn.room_id.clone()));
+                    candidate.note_blocker(&withdrawn);
                 }
             }
         }
@@ -456,10 +469,14 @@ impl WakeArbiter {
             .iter()
             .filter(|other| other.id != current.id && other.room_id != current.room_id)
             .filter(|other| overlaps(&current, other));
-        // One scale for the entire election. A peer with no evidence yet
-        // must still be able to hold a weaker capture for restricted rescue.
-        let sustained = current.sustained_voice > 0.
-            && contenders.clone().all(|other| other.sustained_voice > 0.);
+        // Keep the two-room peak fallback. With three or more microphones,
+        // one without sustained voice can veto the measured leader but
+        // cannot change the ranking between two measured voices.
+        let sustained = if current.peers > 1 {
+            current.sustained_voice > 0. || contenders.clone().any(|c| c.sustained_voice > 0.)
+        } else {
+            current.sustained_voice > 0. && contenders.clone().all(|c| c.sustained_voice > 0.)
+        };
         let level = |claim: &Claim| {
             if sustained {
                 claim.sustained_voice
@@ -529,12 +546,12 @@ impl WakeArbiter {
             }
         }
         state.claims.remove(index);
-        if current.sustained_voice > 0. {
-            for peer in state
-                .claims
-                .iter_mut()
-                .filter(|c| !c.won && c.room_id != current.room_id && overlaps(&current, c))
-            {
+        for peer in state
+            .claims
+            .iter_mut()
+            .filter(|c| !c.won && c.room_id != current.room_id && overlaps(&current, c))
+        {
+            if current.sustained_voice > 0. {
                 peer.voiced_yields = peer.voiced_yields.saturating_add(1);
                 if peer
                     .strongest_yield
@@ -543,6 +560,10 @@ impl WakeArbiter {
                 {
                     peer.strongest_yield = Some((current.sustained_voice, current.room_id.clone()));
                 }
+            } else if current.peers > 1 && peer.peers > 1 {
+                // Keep the same peak veto when the unmeasured endpoint
+                // completed first. This is never proof of NoSpeech.
+                peer.note_blocker(&current);
             }
         }
         let pending = can_wait.then(|| {
@@ -1303,6 +1324,45 @@ mod tests {
                 !matches!(mode, "solo" | "clear"),
                 "{mode}"
             );
+        }
+    }
+
+    #[test]
+    fn a_completed_unvoiced_peer_cannot_displace_the_best_measured_voice() {
+        // B's raw peak beats A, but A's normalized speech is stronger.
+        // A quiet or loud C can finish a valid endpoint without sustaining
+        // three consecutive VAD frames. It must not become a phantom winner.
+        for silent_peak in [0.05, 0.11, 0.40] {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let t = Instant::now();
+                let arb = WakeArbiter::default();
+                let a = voiced(&arb, "hall", t, 0.10);
+                let b = arb.begin("living", t, 0.96, 0.30);
+                for _ in 0..3 {
+                    b.observe_frame(0.30, 0.90, 0.05);
+                }
+                let c = arb.begin("cocina", t, 0.88, silent_peak);
+                let mut claims = [Some(a), Some(b), Some(c)];
+                let mut winners = Vec::new();
+                for i in order {
+                    let (out, hold, source) =
+                        claims[i].take().unwrap().finish_capture(0.0, t, true);
+                    assert!(hold.is_none() && !source.alone);
+                    if out == ArbitrationOutcome::Won {
+                        winners.push(i);
+                        assert!(source.ambiguous);
+                    }
+                }
+                let expected = if silent_peak < 0.10 { vec![0] } else { vec![] };
+                assert_eq!(winners, expected, "{order:?} peak {silent_peak}");
+            }
         }
     }
 

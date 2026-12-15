@@ -2741,6 +2741,9 @@ async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_w
                     .contains(&capture.audio_start_bound_unix_ms)
             );
             assert_eq!(capture.room_id, if recovered { "living" } else { "hall" });
+            if recovered {
+                assert!(capture.ambiguous_source);
+            }
             assert_eq!(
                 capture.kind(),
                 if recovered {

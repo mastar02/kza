@@ -2182,6 +2182,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 None => standby = Some((hold, clip)),
                 Some(ArbitrationOutcome::Won) => {
                     clip.kind = UtteranceKind::RecoveredCommand;
+                    clip.ambiguous_source = true;
                     service.record_wake(&room.room_id, WakeEvent::Selected);
                     service.record_wake(&room.room_id, WakeEvent::Recovered);
                     guard.record(now, CaptureOutcome::Accepted);
