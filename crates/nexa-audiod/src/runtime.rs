@@ -1001,13 +1001,20 @@ fn independent_onset(history: &VecDeque<PrerollFrame>, floor: f32) -> bool {
     sustained
 }
 
+type InterruptedFrame = ([f32; FRAME_SAMPLES], Option<FrameOrigin>);
+
 /// Only the clean, voiced lead-in to a local interruption may join the next
 /// acoustic command. Never feed this buffer to ambient or non-wake segments.
 #[derive(Default)]
 struct InterruptedSpeech {
     stream: Option<Arc<()>>,
     stopped_at: Option<Instant>,
-    frames: VecDeque<([f32; FRAME_SAMPLES], Option<FrameOrigin>)>,
+    audio_since_stop: Duration,
+    frames: VecDeque<InterruptedFrame>,
+    // A single pause can still make up part of a three-of-four stop.
+    // Keep the interrupted run separate so it cannot authorize a wake.
+    paused: VecDeque<InterruptedFrame>,
+    consecutive: usize,
 }
 
 impl InterruptedSpeech {
@@ -1033,31 +1040,67 @@ impl InterruptedSpeech {
                 .as_ref()
                 .is_some_and(|id| Arc::ptr_eq(stream, id))
             {
-                self.frames.clear();
+                self.clear();
                 self.stream = Some(Arc::clone(stream));
-                self.stopped_at = None;
             }
             if stopped {
                 self.stopped_at = Some(now);
+                self.audio_since_stop = Duration::ZERO;
             }
         } else if self
             .stopped_at
             .is_none_or(|t| now.saturating_duration_since(t) >= Self::LIFETIME)
         {
             self.clear();
+        } else {
+            // A backlog can arrive faster than real time. Bound only the
+            // reusable prefix here. Keep the original stream guard intact.
+            self.audio_since_stop += frame_duration(FRAME_SAMPLES);
         }
     }
 
-    fn remember(
+    fn observe(
         &mut self,
         frame: &[f32; FRAME_SAMPLES],
-        voiced: bool,
         origin: Option<FrameOrigin>,
+        rms: f32,
+        evidence: crate::barge_in::Evidence,
     ) {
-        if !voiced {
-            self.frames.clear();
-            return;
+        let clean = !evidence.echo
+            && (PREROLL_VAD_THRESHOLD..=1.).contains(&evidence.speech)
+            && rms >= evidence.floor * 1.2;
+        if evidence.voiced(rms, frame_duration(FRAME_SAMPLES)) {
+            self.consecutive = (self.consecutive + 1).min(3);
+        } else {
+            self.paused.clear();
+            if !clean && !evidence.echo && self.stopped_at.is_none() && self.consecutive > 0 {
+                // Move only the last one or two qualifying frames. Keep
+                // timing, but never retain the gap audio or its metrics.
+                std::mem::swap(&mut self.frames, &mut self.paused);
+                let start = self.paused.len().saturating_sub(self.consecutive.min(2));
+                self.paused.drain(..start);
+                self.paused.push_back((
+                    [0.; FRAME_SAMPLES],
+                    origin.map(|stamp| FrameOrigin {
+                        channels: None,
+                        ..stamp
+                    }),
+                ));
+            }
+            self.consecutive = 0;
         }
+        if clean {
+            self.push(frame, origin);
+        } else {
+            self.frames.clear();
+        }
+        if self.stopped_at.is_some() && self.paused.len() + self.consecutive == 4 {
+            self.paused.append(&mut self.frames);
+            std::mem::swap(&mut self.frames, &mut self.paused);
+        }
+    }
+
+    fn push(&mut self, frame: &[f32; FRAME_SAMPLES], origin: Option<FrameOrigin>) {
         if self.frames.len() == Self::MAX_FRAMES {
             self.frames.pop_front();
         }
@@ -1066,12 +1109,15 @@ impl InterruptedSpeech {
 
     fn clear(&mut self) {
         self.frames.clear();
+        self.paused.clear();
+        self.consecutive = 0;
         self.stopped_at = None;
+        self.audio_since_stop = Duration::ZERO;
         self.stream = None;
     }
 
     fn prepend(&mut self, recording: &mut Recording, ordinary: usize) -> usize {
-        let count = if self.stopped_at.is_some() {
+        let count = if self.stopped_at.is_some() && self.audio_since_stop < Self::LIFETIME {
             self.frames
                 .len()
                 .min(WAKE_PREROLL_FRAMES.saturating_sub(ordinary))
@@ -1635,6 +1681,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut ambient_history = AmbientHistory::default();
     let mut continuation: Option<(Instant, uuid::Uuid)> = None;
     let zone = zone_id(&room.room_id);
+    // Reopening a disconnected source may reuse the capture epoch and
+    // the speaker stream. Evidence from the prior device is not contiguous.
+    if let Err(error) = service.reset_barge_in_after_loss(&zone, epoch) {
+        tracing::warn!(room_id = %room.room_id, %error, "barge-in reset failed");
+    }
     let mut frame = [0.0; FRAME_SAMPLES];
     let mut filled = 0;
     // A trickle of incomplete USB reads must not keep the room "alive" forever.
@@ -1654,7 +1705,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     // comparison data immediately, including a reserved turn.
                     consumer.compare_during(next);
                     for stamp in preroll.iter_mut().filter_map(|(_, _, s)| s.as_mut())
-                        .chain(interrupted.frames.iter_mut().filter_map(|(_, s)| s.as_mut()))
+                        .chain(interrupted.frames.iter_mut().chain(interrupted.paused.iter_mut())
+                            .filter_map(|(_, s)| s.as_mut()))
                     {
                         stamp.channels = None;
                     }
@@ -1915,15 +1967,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     tracing::warn!(room_id = %room.room_id, %error, "barge-in observation failed")
                 }
             }
+            interrupted.track(Some(&view.identity), stopped, now);
+            if current.is_none() && !wake {
+                interrupted.observe(frame, origin, rms, evidence);
+            }
+        } else {
+            interrupted.track(None, false, now);
         }
-        interrupted.track(monitored.map(|view| &view.identity), stopped, now);
         if current.is_some() {
             interrupted.clear();
-        } else if monitored.is_some() && !wake {
-            let clean_speech = !echo
-                && (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech)
-                && rms >= noise.floor() * 1.2;
-            interrupted.remember(frame, clean_speech, origin);
         }
         let quiet = !capture_busy.load(Ordering::Acquire)
             && non_wake.is_none()
@@ -2190,6 +2242,22 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             );
         }
         if speaking {
+            // A matching reflection can still arrive in either of the
+            // first two frames after a local stop. Preserve elapsed time
+            // and any intervening clean speech in the wake-only prefix.
+            // Do not alter the ordinary history used by the endpoint,
+            // multi-room arbitration, follow-ups or ambient capture.
+            if echo
+                && monitored.is_none()
+                && interrupted.stopped_at.is_some()
+                && !interrupted.frames.is_empty()
+            {
+                if let Some((prior, voiced, stamp)) = preroll.back() {
+                    let clean = *voiced && frame_rms(prior) >= noise.floor() * 1.2;
+                    interrupted.push(without_echo(prior, !clean), *stamp);
+                }
+                interrupted.push(frame, origin);
+            }
             preroll.clear();
             prefix_guard = PrefixGuard::default();
         } else {
@@ -2536,9 +2604,9 @@ mod onset_tests {
                 let stream = Arc::new(());
                 held.track(Some(&stream), false, start.at);
                 // Only the last two frames fit alongside thirteen ordinary frames.
-                held.remember(&frame, true, None);
-                held.remember(&frame, true, origin(6));
-                held.remember(&frame, true, origin(7));
+                held.push(&frame, None);
+                held.push(&frame, origin(6));
+                held.push(&frame, origin(7));
                 held.track(Some(&stream), true, later(start, 560).at);
                 assert_eq!(held.prepend(&mut recording, 13), 2);
                 6
@@ -2950,11 +3018,45 @@ mod onset_tests {
         assert!(held.permits_wake(Some(&first), 0.5747, 0.42));
         assert!(!held.permits_wake(Some(&first), 0.52, 0.19));
         held.track(Some(&first), false, now);
-        held.remember(&[0.012; FRAME_SAMPLES], true, None);
+        held.observe(
+            &[0.012; FRAME_SAMPLES],
+            None,
+            0.012,
+            crate::barge_in::Evidence {
+                speech: 0.86,
+                floor: 0.002,
+                ..Default::default()
+            },
+        );
         assert!(held.permits_wake(Some(&first), 0.5747, 0.11));
         assert!(!held.permits_wake(Some(&other), 0.5747, 0.11));
-        held.remember(&[0.0; FRAME_SAMPLES], false, None);
+        held.observe(&[0.0; FRAME_SAMPLES], None, 0., Default::default());
+        assert!(!held.paused.is_empty());
         assert!(!held.permits_wake(Some(&first), 0.5747, 0.11));
+        held.track(Some(&other), false, now);
+        assert!(held.paused.is_empty());
+    }
+
+    #[test]
+    fn interruption_audio_cannot_outlive_its_sample_clock_in_a_burst() {
+        let now = Instant::now();
+        let stream = Arc::new(());
+        for elapsed in [11, 12, 13] {
+            let mut held = InterruptedSpeech::default();
+            held.track(Some(&stream), true, now);
+            held.push(&[0.021; FRAME_SAMPLES], None);
+            // A backlog can deliver over 960 ms of audio in a few milliseconds.
+            // The last of these frames is the incoming wake itself.
+            for _ in 0..elapsed {
+                held.track(None, false, now);
+            }
+            let mut recording = Recording::new(UtteranceKind::Command, 0.8);
+            assert_eq!(
+                held.prepend(&mut recording, elapsed - 1),
+                usize::from(elapsed < 12),
+                "post-stop audio frames = {elapsed}"
+            );
+        }
     }
 
     #[test]
@@ -2967,13 +3069,21 @@ mod onset_tests {
             let mut recording = Recording::new(UtteranceKind::Command, 0.8);
             held.track(Some(&first), false, now);
             for _ in 0..30 {
-                held.remember(&[0.008; FRAME_SAMPLES], true, None);
+                held.push(&[0.008; FRAME_SAMPLES], None);
             }
             assert_eq!(held.frames.len(), 8);
             held.track(Some(&first), mode != 1, now);
             match mode {
                 1 => held.track(None, false, now),
-                2 => held.remember(&[0.9; FRAME_SAMPLES], false, None),
+                2 => held.observe(
+                    &[0.; FRAME_SAMPLES],
+                    None,
+                    0.,
+                    crate::barge_in::Evidence {
+                        echo: true,
+                        ..Default::default()
+                    },
+                ),
                 3 => held.track(None, false, now + InterruptedSpeech::LIFETIME),
                 4 => held.track(Some(&other), true, now),
                 _ => held.track(None, false, now + Duration::from_millis(40)),
@@ -3066,7 +3176,7 @@ mod onset_tests {
         let stream = Arc::new(());
         held.track(Some(&stream), false, start.at);
         for _ in 0..5 {
-            held.remember(&[0.7; FRAME_SAMPLES], true, None);
+            held.push(&[0.7; FRAME_SAMPLES], None);
         }
         held.track(Some(&stream), true, start.at);
         assert_eq!(held.prepend(&mut r, history.len()), 0);

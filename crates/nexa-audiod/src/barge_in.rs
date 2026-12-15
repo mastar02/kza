@@ -19,6 +19,18 @@ pub(crate) struct Evidence {
     pub echo: bool,
 }
 
+impl Evidence {
+    /// The same voiced frame can contribute to the three-of-four stop
+    /// decision and to recovery of the onset after that stop.
+    pub(crate) fn voiced(self, rms: f32, duration: Duration) -> bool {
+        !self.echo
+            && (0.85..=1.0).contains(&self.speech)
+            && duration == Duration::from_millis(80)
+            && self.floor.is_finite()
+            && rms >= (2.0 * self.floor).max(0.0024)
+    }
+}
+
 impl BargeIn {
     /// An accepted acoustic wake can stop output immediately. Otherwise
     /// require sustained energy, 3 of 4 voiced frames or 2 strong ones.
@@ -50,10 +62,7 @@ impl BargeIn {
         if self.observe(active, rms, duration) {
             return Some("energy");
         }
-        let voice = (0.85..=1.0).contains(&evidence.speech)
-            && duration == Duration::from_millis(80)
-            && evidence.floor.is_finite()
-            && rms >= (2.0 * evidence.floor).max(0.0024);
+        let voice = evidence.voiced(rms, duration);
         self.voiced = ((self.voiced << 1) | u8::from(voice)) & 0xf;
         let strong = voice && evidence.speech >= 0.95 && rms >= 0.005;
         let consecutive = self.strong && strong;

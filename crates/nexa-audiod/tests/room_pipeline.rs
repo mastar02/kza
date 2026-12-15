@@ -24,6 +24,8 @@ use tonic::Request;
 mod channels;
 #[path = "room_pipeline/discontinuity.rs"]
 mod discontinuity;
+#[path = "room_pipeline/playback.rs"]
+mod playback;
 #[path = "room_pipeline/recovery.rs"]
 mod recovery;
 #[path = "room_pipeline/selection.rs"]
@@ -200,7 +202,11 @@ async fn wait_for_frames(service: &AudioService<Ma1260, Simulation>, count: u64)
     wait_for_input(service, None, count).await;
 }
 
-async fn wait_for_input(service: &AudioService<Ma1260, Simulation>, id: Option<&str>, count: u64) {
+async fn wait_for_input<P: nexa_audiod::traits::PlaybackOutput + 'static>(
+    service: &AudioService<Ma1260, P>,
+    id: Option<&str>,
+    count: u64,
+) {
     loop {
         let snapshot = service
             .get_microphones(Request::new(Empty {}))
@@ -2726,14 +2732,7 @@ async fn only_a_discarded_louder_endpoint_releases_the_original_rooms_complete_w
 /// should not have to outshout the speaker or repeat a clipped wake.
 #[tokio::test]
 async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_command_prefix() {
-    use hyper_util::rt::TokioIo;
-    use nexa_proto::v1::audio_service_client::AudioServiceClient;
-    use nexa_proto::v1::audio_service_server::AudioServiceServer;
     use nexa_proto::v1::{PlayAudioChunk, ZoneState};
-    use tokio::net::{UnixListener, UnixStream};
-    use tokio_stream::wrappers::UnixListenerStream;
-    use tonic::transport::{Endpoint, Server};
-    use tower::service_fn;
 
     tokio::time::timeout(Duration::from_secs(10), async {
         struct Voiced(f32);
@@ -2774,22 +2773,7 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 )
                 .unwrap(),
             );
-            let directory = tempfile::tempdir_in("/tmp").unwrap();
-            let path = directory.path().join("play.sock");
-            let listener = UnixListener::bind(&path).unwrap();
-            let server = tokio::spawn(
-                Server::builder()
-                    .add_service(AudioServiceServer::from_arc(service.clone()))
-                    .serve_with_incoming(UnixListenerStream::new(listener)),
-            );
-            let channel = Endpoint::from_static("http://[::]:50051")
-                .connect_with_connector(service_fn(move |_| {
-                    let path = path.clone();
-                    async { UnixStream::connect(path).await.map(TokioIo::new) }
-                }))
-                .await
-                .unwrap();
-            let mut client = AudioServiceClient::new(channel);
+            let (mut client, server, _socket) = playback::connect(service.clone()).await;
             let mut stream = service
                 .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
                     include_ambient: false,
