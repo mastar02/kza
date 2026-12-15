@@ -92,3 +92,68 @@ pérdida con una ganancia. Publicaciones repetidas no dan crédito adicional
 y sí pueden aportar contraejemplos. La primera reserva ya fue observada
 en otros ensayos. Ningún resultado de este experimento permite activar,
 autorizar una orden ni proponer por sí mismo una promoción a producción.
+
+## Ejecución sin red
+
+El protocolo se registró en `b591c3ab` antes de implementar el ensayo.
+Ejecutar los cuatro comandos desde un mismo checkout limpio. Usar el entorno
+de las referencias con Faster Whisper 1.2.1 y CTranslate2 4.9.1. `L` contiene
+los bancos y `assets`, `D` es una carpeta de trabajo existente fuera de Git.
+Cada subdirectorio de salida debe ser nuevo. `TUNE`, `GUARD` y `HOLDOUT` son
+directorios de resultados H90, `CONTROLS` es el banco de confusores y
+`PLAIN` la lectura archivada de `contrast_names.py --profile plain`.
+Fijar los SHA-256 originales por un canal independiente antes de las lecturas.
+
+```sh
+R=tests-v2/voice_lab/time_origin.py
+CUDA_VISIBLE_DEVICES=0 python "$R" "$L/tune" "$L/assets" "$D/time-tune" \
+  --native "$TUNE/run.json" "$TUNE_SHA"
+CUDA_VISIBLE_DEVICES=0 python "$R" "$L/guard" "$L/assets" "$D/time-guard" \
+  --native "$GUARD/run.json" "$GUARD_SHA"
+CUDA_VISIBLE_DEVICES=0 python "$R" "$L/holdout" "$L/assets" "$D/time-holdout" \
+  --native "$HOLDOUT/run.json" "$HOLDOUT_SHA"
+CUDA_VISIBLE_DEVICES=0 python "$R" "$CONTROLS" "$L/assets" "$D/time-controls" \
+  --plain "$PLAIN/run.json" "$PLAIN_SHA"
+```
+
+Conservar a continuación por separado los SHA-256 de los cuatro `run.json`
+nuevos. El siguiente análisis local imprime JSON agregado por stdout. Verifica
+las huellas de los archivos, la identidad de cada recorte y su lectura
+archivada, las condiciones comunes y las cantidades del protocolo, y vuelve
+a calcular los votos y vetos por fila. La comprobación de los PCM con los
+originales se realiza durante cada corrida, antes de descartar las señales.
+Este paso posterior depende de los cuatro pines externos.
+
+```sh
+python tests-v2/voice_lab/time_origin_compare.py \
+  --tune "$D/time-tune/run.json" "$TIME_TUNE_SHA" \
+  --guard "$D/time-guard/run.json" "$TIME_GUARD_SHA" \
+  --holdout "$D/time-holdout/run.json" "$TIME_HOLDOUT_SHA" \
+  --controls "$D/time-controls/run.json" "$TIME_CONTROLS_SHA"
+```
+
+## Lectura de los informes
+
+* Usar únicamente `run.json` en estado `complete` y etapa `done`. Las dos
+  lecturas nuevas alternan el orden dentro de `views.jsonl`. Cada fila
+  incluye el identificador sintético, `clip` y las tres transcripciones.
+  `ballot.changes` enumera qué cambió en esa fila por alternativa. El SHA
+  de cada fila excluye su propio campo `row_sha256`. No se generan WAV.
+* `result.requests` resume condiciones sobre primeros recortes recibidos.
+  `result.request_direction.off` aísla los pedidos de apagado. `exact_verb`
+  exige el token correspondiente incluso cuando otra forma conservaría
+  `same_polarity`. `name_and_exact_verb` cuenta coocurrencia. `gained` y
+  `lost` se refieren siempre a la presencia de la condición. Un aumento
+  de `opposite_polarity` o `missing_switch` es un resultado adverso.
+* `result.asr` muestra las tres WER individuales y `result.consensus_wer`
+  contabiliza abstenciones del consenso de texto. El nombre o el verbo
+  pueden obtener mayoría por condición sin que haya consenso de texto.
+  En confusores revisar `result.intact_noninitial`, `result.damaged` y
+  `result.groups` por separado.
+* `result.criterion` identifica cuántas filas bloquean cada alternativa. Los
+  motivos pueden coincidir en la misma fila. Por cautela, un cambio entre
+  encendido y apagado frente a la lectura archivada queda señalado incluso
+  si en ese caso particular corrigió un error. Revisar `opposite_neutral`
+  y `opposite_polarity` por separado. `merits_further_testing` sólo tiene
+  sentido tras verificar los cuatro conjuntos. Ningún resultado mide la
+  tasa doméstica de acciones correctas o accidentales.
