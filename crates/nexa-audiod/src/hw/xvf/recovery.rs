@@ -9,6 +9,43 @@ use crate::traits::AudioError;
 const DEBOUNCE: Duration = Duration::from_millis(25);
 const MAX_AGE: Duration = Duration::from_millis(125);
 
+pub(super) enum ReadFailure {
+    Io,
+    Other,
+}
+
+/// PP_AGCMAXGAIN can fail independently of the physical pin queries.
+/// A busy reply, timeout, absent device or permission error is not an
+/// affirmative diagnosis of the specific control fault.
+pub(super) fn stalled(
+    mut read: impl FnMut(ControlSetup, &mut [u8]) -> Result<usize, ReadFailure>,
+) -> bool {
+    let mut io_failure = || {
+        matches!(
+            read(ControlSetup::read(17, 11), &mut [0; 5]),
+            Err(ReadFailure::Io)
+        )
+    };
+    if !io_failure() {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    io_failure()
+}
+
+/// A total control failure vetoes USB reset. Only the specific repeated
+/// fault above with *working* mute reads can authorize the final check.
+pub(super) fn reset_if_stalled(
+    mut read: impl FnMut(ControlSetup, &mut [u8]) -> Result<usize, ReadFailure>,
+    permit: impl Fn() -> bool,
+    action: impl FnOnce() -> Result<(), AudioError>,
+) -> Result<bool, AudioError> {
+    if !stalled(&mut read) {
+        return Ok(false);
+    }
+    guarded(|setup, data| read(setup, data).ok(), permit, action)
+}
+
 pub(super) fn unmuted(mut read: impl FnMut(ControlSetup, &mut [u8]) -> Option<usize>) -> bool {
     // One status byte precedes each binary array. X1D09 (GPI[0]) is
     // active low while pressed. X0D30 (GPO[1]) is high when muted.
@@ -83,6 +120,63 @@ mod tests {
                     size
                 }));
             }
+        }
+    }
+
+    #[test]
+    fn a_total_control_failure_vetoes_usb_reset_even_when_gain_reads_stall() {
+        for (name, fault, expected_reads, expected_reset) in [
+            ("working control", 0, 1, false),
+            ("transient error", 1, 2, false),
+            ("timeout", 2, 1, false),
+            ("all reads fail", 3, 3, false),
+            ("mute LED unreadable", 4, 4, false),
+            ("hardware mute", 5, 4, false),
+            ("only gain reads fail", 6, 6, true),
+        ] {
+            let mut sequence = Vec::new();
+            let mut resets = 0;
+            let result = reset_if_stalled(
+                |setup, data| {
+                    sequence.push((setup.index, setup.value));
+                    if setup.index == 17 {
+                        assert_eq!(data.len(), 5);
+                        return match fault {
+                            0 => Ok(data.len()),
+                            1 if sequence.len() > 1 => Ok(data.len()),
+                            2 => Err(ReadFailure::Other),
+                            _ => Err(ReadFailure::Io),
+                        };
+                    }
+                    if fault == 3 || (fault == 4 && setup.index == 20) {
+                        return Err(ReadFailure::Io);
+                    }
+                    let size = valid(setup, data).ok_or(ReadFailure::Other);
+                    if fault == 5 && setup.index == 20 {
+                        data[2] = 1;
+                    }
+                    size
+                },
+                || true,
+                || {
+                    resets += 1;
+                    Ok(())
+                },
+            );
+            let full = [
+                (17, 0x8b),
+                (17, 0x8b),
+                (36, 0x80),
+                (20, 0x80),
+                (36, 0x80),
+                (20, 0x80),
+            ];
+            assert_eq!(sequence, full[..expected_reads], "{name}");
+            assert!(
+                matches!(result, Ok(done) if done == expected_reset),
+                "{name}"
+            );
+            assert_eq!(resets, usize::from(expected_reset), "{name}");
         }
     }
 

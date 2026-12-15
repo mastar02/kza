@@ -159,36 +159,11 @@ mod native {
             Err(AudioError::Unavailable)
         }
 
-        fn control_io_error(handle: &DeviceHandle<rusb::GlobalContext>) -> bool {
-            // Read PP_AGCMAXGAIN. Busy replies, USB timeouts, permission errors and
-            // a missing device do not establish a broken control channel.
-            let setup = ControlSetup::read(17, 11);
-            matches!(
-                handle.read_control(
-                    setup.request_type,
-                    setup.request,
-                    setup.value,
-                    setup.index,
-                    &mut [0; 5],
-                    TIMEOUT,
-                ),
-                Err(rusb::Error::Io)
-            )
-        }
-
-        fn repeated_control_error(handle: &DeviceHandle<rusb::GlobalContext>) -> bool {
-            if !Self::control_io_error(handle) {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            Self::control_io_error(handle)
-        }
-
-        fn read_pin_state(
+        fn read_for_recovery(
             handle: &DeviceHandle<rusb::GlobalContext>,
             setup: ControlSetup,
             data: &mut [u8],
-        ) -> Option<usize> {
+        ) -> Result<usize, recovery::ReadFailure> {
             handle
                 .read_control(
                     setup.request_type,
@@ -198,18 +173,18 @@ mod native {
                     data,
                     TIMEOUT,
                 )
-                .ok()
+                .map_err(|error| match error {
+                    rusb::Error::Io => recovery::ReadFailure::Io,
+                    _ => recovery::ReadFailure::Other,
+                })
         }
 
         /// Called only after the capture worker joined. The same verified USB handle
         /// serves the final probe and the device reset. Never reset the parent hub.
         pub(crate) fn reset_if_stalled(&self, permit: RecoveryPermit) -> Result<bool, AudioError> {
             let handle = self.open()?;
-            if !Self::repeated_control_error(&handle) {
-                return Ok(false);
-            }
-            recovery::guarded(
-                |setup, data| Self::read_pin_state(&handle, setup, data),
+            recovery::reset_if_stalled(
+                |setup, data| Self::read_for_recovery(&handle, setup, data),
                 permit,
                 || handle.reset().map_err(usb_error),
             )
@@ -271,7 +246,7 @@ mod native {
             let handle = self.open()?;
             let frame = reboot_frame();
             recovery::guarded(
-                |setup, data| Self::read_pin_state(&handle, setup, data),
+                |setup, data| Self::read_for_recovery(&handle, setup, data).ok(),
                 permit,
                 || write(&handle, frame.setup, &frame.payload),
             )
@@ -284,7 +259,9 @@ mod native {
             let device = self.clone();
             tokio::task::spawn_blocking(move || {
                 device.open().is_ok_and(|handle| {
-                    recovery::unmuted(|setup, data| Self::read_pin_state(&handle, setup, data))
+                    recovery::unmuted(|setup, data| {
+                        Self::read_for_recovery(&handle, setup, data).ok()
+                    })
                 })
             })
             .await
@@ -294,9 +271,9 @@ mod native {
         async fn control_stalled(&self) -> bool {
             let device = self.clone();
             tokio::task::spawn_blocking(move || {
-                device
-                    .open()
-                    .map(|handle| Self::repeated_control_error(&handle))
+                device.open().map(|handle| {
+                    recovery::stalled(|setup, data| Self::read_for_recovery(&handle, setup, data))
+                })
             })
             .await
             .map_err(|error| AudioError::Adapter(error.to_string()))
