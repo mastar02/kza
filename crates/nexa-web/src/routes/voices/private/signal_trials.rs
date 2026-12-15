@@ -1,5 +1,5 @@
-//! Private, independent readings of the active channel. No action or replay.
-use super::Guess;
+//! Private comparisons of one interval. No audio playback or action.
+use super::{Guess, Origin, Row};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -8,6 +8,8 @@ pub(super) struct Trials {
     neutral: Reading,
     peak: Reading,
     hp100: Reading,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_neutral: Option<Reading>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -38,9 +40,17 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
 }
 
 impl Trials {
-    pub(super) fn valid(&self, kind: &str, duration_ms: u32) -> bool {
-        kind == "command"
-            && (1..=7000).contains(&duration_ms)
+    pub(super) fn valid(&self, row: &Row) -> bool {
+        row.kind == "command"
+            && (1..=7000).contains(&row.duration_ms)
+            && self.other_neutral.as_ref().is_none_or(|other| {
+                // The channel card already binds both sides to the same
+                // whole 80 ms frames (1280 samples each at 16 kHz).
+                matches!(row.evaluation.origin, Origin::Direct)
+                    && row.channels.is_some()
+                    && row.duration_ms <= 87 * 80
+                    && other.valid()
+            })
             && [&self.neutral, &self.peak, &self.hp100]
                 .into_iter()
                 .all(Reading::valid)
@@ -75,6 +85,18 @@ mod tests {
         .unwrap()
     }
 
+    fn paired() -> Value {
+        let wire: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../frontend/tests/privateReviewWire.json"
+        )))
+        .unwrap();
+        let mut row = sample();
+        row["channels"] = wire["channels"].clone();
+        row["signal_trials"]["other_neutral"] = row["signal_trials"]["neutral"].clone();
+        row
+    }
+
     fn valid(row: &Value) -> bool {
         let doc = json!({"rows":[row]});
         page(doc.clone(), "fixture", 0, 80).ok() == Some(doc)
@@ -82,6 +104,127 @@ mod tests {
 
     fn reject(row: &Value) {
         assert!(page(json!({"rows":[row]}), "fixture", 0, 80).is_err());
+    }
+
+    #[test]
+    fn private_other_neutral_needs_a_paired_direct_command_with_complete_frames() {
+        let row = paired();
+        assert!(valid(&row));
+        assert!(page(json!({"rows":[row]}), "fixture", 0, 100).is_err());
+        assert!(page(json!({"rows":[row]}), "other", 0, 80).is_err());
+        let mut legacy = row.clone();
+        legacy.as_object_mut().unwrap().remove("channels");
+        reject(&legacy);
+        legacy["signal_trials"]
+            .as_object_mut()
+            .unwrap()
+            .remove("other_neutral");
+        assert!(valid(&legacy));
+        for (kind, origin) in [
+            ("command", json!("ambiguous")),
+            ("command", json!("cut")),
+            ("command", json!("secondary")),
+            ("command", json!({"direct":null})),
+            ("follow_up", json!("follow_up")),
+            ("recovered", json!("recovered")),
+            ("conversation", json!("ambient")),
+        ] {
+            let mut r = row.clone();
+            r["kind"] = json!(kind);
+            r["evaluation"]["origin"] = origin;
+            if kind == "conversation" {
+                r["admitted"] = Value::Null;
+                r["session"] = json!(1);
+            }
+            reject(&r);
+        }
+        let mut r = row.clone();
+        r["evaluation"].as_object_mut().unwrap().remove("origin");
+        reject(&r);
+        for (field, bad) in [
+            ("frames", json!(24)),
+            ("live_channel", json!(2)),
+            ("sample_rate", json!(16000)),
+            ("zero_frames", json!([25, 0])),
+            ("levels_dbfs", Value::Null),
+        ] {
+            let mut r = row.clone();
+            r["channels"][field] = bad;
+            reject(&r);
+        }
+        for frames in [1, 87] {
+            let mut r = row.clone();
+            r["channels"] = json!({"live_channel":0,"frames":frames,"voice_frames":1,
+                "background_frames":0,"clipped_samples":[0,0],"zero_frames":[0,0],
+                "power_ratio_db":[null,null]});
+            r["duration_ms"] = json!(frames * 80);
+            assert!(valid(&r));
+            r["duration_ms"] = json!(frames * 80 + 1);
+            reject(&r);
+        }
+    }
+
+    #[test]
+    fn private_other_neutral_is_one_closed_reading_or_absent() {
+        let row = paired();
+        let done = &row["signal_trials"]["neutral"];
+        let mut r = row.clone();
+        for key in ["peak", "hp100"] {
+            r["signal_trials"]["other_neutral"] = row["signal_trials"][key].clone();
+            assert!(valid(&r));
+        }
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!(false),
+            json!([done]),
+            json!(["done", done["text"], done["guess"]]),
+            json!({"status":"pending","text":"texto","guess":null}),
+            json!({"status":"unavailable","text":null}),
+        ] {
+            r["signal_trials"]["other_neutral"] = bad;
+            reject(&r);
+        }
+        for (key, bad) in [
+            ("status", json!("unavailable")),
+            ("status", json!("other")),
+            ("text", Value::Null),
+            ("text", json!(" ")),
+            ("text", json!("x\n")),
+            ("text", json!("ñ".repeat(257))),
+            ("guess", Value::Null),
+            ("guess", json!([true, "brightness", "hall", 40])),
+            (
+                "guess",
+                json!({"named":true,"intent":"brightness","target":"hall","percent":101}),
+            ),
+            ("audio", json!("unexpected")),
+        ] {
+            r["signal_trials"]["other_neutral"] = done.clone();
+            r["signal_trials"]["other_neutral"][key] = bad;
+            reject(&r);
+        }
+        r["signal_trials"]["other_neutral"] = done.clone();
+        r["signal_trials"]["other_neutral"]["text"] = json!("ñ".repeat(256));
+        assert!(valid(&r));
+        r["signal_trials"]["other_neutral"]["guess"]["private"] = json!(false);
+        reject(&r);
+        let mut rows = Vec::new();
+        for index in (1..=24).rev() {
+            let mut example = row.clone();
+            example["index"] = json!(index);
+            for key in ["neutral", "peak", "hp100", "other_neutral"] {
+                example["signal_trials"][key] = done.clone();
+                example["signal_trials"][key]["text"] = json!("x".repeat(512));
+            }
+            rows.push(example);
+        }
+        let full = json!({"rows":rows});
+        assert!(page(full.clone(), "fixture", 0, 80).ok() == Some(full));
+        let mut extra = row;
+        extra["index"] = json!(25);
+        rows.insert(0, extra);
+        assert!(page(json!({"rows":rows}), "fixture", 0, 80).is_err());
     }
 
     #[test]

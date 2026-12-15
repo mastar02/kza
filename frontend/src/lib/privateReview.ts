@@ -51,10 +51,10 @@ type Origin = keyof typeof origins
 export type Guess = {
   named: boolean; intent: keyof typeof intents; target: keyof typeof targets | null; percent: number | null
 }
-type SignalReading =
+export type SignalReading =
   | { status: 'done'; text: string; guess: Guess }
   | { status: 'pending' | 'unavailable'; text: null; guess: null }
-type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading>
+type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading> & { other_neutral?: SignalReading }
 type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
 type DbPair = [number | null, number | null]
 type ChannelLevels = { voice: DbPair; background: DbPair }
@@ -121,15 +121,24 @@ function signalReading(value: unknown): SignalReading {
   throw new Error('Invalid private signal reading')
 }
 
-function signalTrials(value: unknown, kind: PrivateRow['kind'], duration: number): SignalTrials {
+function signalTrials(value: unknown, kind: PrivateRow['kind'], duration: number,
+  origin: Origin | undefined, channels: ChannelCard | undefined): SignalTrials {
   const trials = record(value)
-  if (kind !== 'command' || duration > 7000 || !trials || !exact(trials, ['neutral', 'peak', 'hp100'])) {
+  const keys = ['neutral', 'peak', 'hp100']
+  const paired = trials && Object.hasOwn(trials, 'other_neutral')
+  // channelCard already enforced an integral number of 80 ms frames.
+  if (paired) {
+    if (origin !== 'direct' || !channels || channels.frames > 87) throw new Error('Invalid paired signal trial')
+    keys.push('other_neutral')
+  }
+  if (kind !== 'command' || duration > 7000 || !trials || !exact(trials, keys)) {
     throw new Error('Invalid private signal comparison')
   }
   return {
     neutral: signalReading(trials.neutral),
     peak: signalReading(trials.peak),
     hp100: signalReading(trials.hp100),
+    ...(paired ? { other_neutral: signalReading(trials.other_neutral) } : {}),
   }
 }
 
@@ -376,7 +385,8 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
   let older = 0
   const rows = items.map((item, i): PrivateRow => {
     const row = record(item)
-    if (!row || Object.hasOwn(row, 'levels_dbfs') || row.room_id !== room || !positive(row.index) || row.index >= cursor ||
+    if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'other_neutral') ||
+        row.room_id !== room || !positive(row.index) || row.index >= cursor ||
         !positive(row.at_ms) || !positive(row.duration_ms) || row.duration_ms > 12000 ||
         !positive(row.expires_at) || row.expires_at > Math.floor(row.at_ms / 1000) + 86400 ||
         typeof row.kind !== 'string' || !Object.hasOwn(labels, row.kind) ||
@@ -397,14 +407,16 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
     cursor = row.index
     if (row.older) older = cursor
     const kind = row.kind as PrivateRow['kind']
+    const channels = Object.hasOwn(row, 'channels') ? channelCard(row.channels, row.duration_ms) : undefined
+    const comparison = evaluation(row.evaluation, row.text, row.alternative, kind, row.duration_ms, row.admitted, row.check)
     return {
       index: cursor, at: row.at_ms, duration: row.duration_ms, kind,
       session: row.session, voice: row.voice, text: row.text, alternative: row.alternative,
       check: row.check, changed: row.changed, admitted: row.admitted,
-      ...(Object.hasOwn(row, 'channels') ? { channels: channelCard(row.channels, row.duration_ms) } : {}),
+      ...(channels ? { channels } : {}),
       ...(Object.hasOwn(row, 'signal_trials')
-        ? { signal_trials: signalTrials(row.signal_trials, kind, row.duration_ms) } : {}),
-      evaluation: evaluation(row.evaluation, row.text, row.alternative, kind, row.duration_ms, row.admitted, row.check),
+        ? { signal_trials: signalTrials(row.signal_trials, kind, row.duration_ms, comparison.origin, channels) } : {}),
+      evaluation: comparison,
       continues: row.continues, interrupted: row.interrupted,
     }
   })

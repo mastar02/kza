@@ -192,14 +192,18 @@ enum Failure {
     Storage,
 }
 
-impl Failure {
-    // Restrict the wire format to strings. Even {"busy":null} would otherwise
-    // be a valid externally tagged unit variant. Only omission means legacy.
-    fn read<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        use serde::{Deserialize, de::value::StringDeserializer};
-        Self::deserialize(StringDeserializer::<D::Error>::new(String::deserialize(d)?))
-    }
+// Externally tagged unit variants such as {"direct":null} are not valid
+// evidence of a direct command. Only omission means a legacy field.
+fn string_variant<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    use serde::{Deserialize, de::value::StringDeserializer};
+    T::deserialize(StringDeserializer::<D::Error>::new(String::deserialize(d)?))
+}
 
+impl Failure {
     fn missing(&self) -> bool {
         matches!(self, Self::Missing)
     }
@@ -225,17 +229,21 @@ struct Evaluation {
     primary_status: PrimaryStatus,
     #[serde(
         default,
-        deserialize_with = "Failure::read",
+        deserialize_with = "string_variant",
         skip_serializing_if = "Failure::missing"
     )]
     second_failure: Failure,
     #[serde(
         default,
-        deserialize_with = "Failure::read",
+        deserialize_with = "string_variant",
         skip_serializing_if = "Failure::missing"
     )]
     third_failure: Failure,
-    #[serde(default, skip_serializing_if = "Origin::missing")]
+    #[serde(
+        default,
+        deserialize_with = "string_variant",
+        skip_serializing_if = "Origin::missing"
+    )]
     origin: Origin,
     status: String,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -355,7 +363,7 @@ pub(super) fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Valu
             || row
                 .signal_trials
                 .as_ref()
-                .is_some_and(|trials| !trials.valid(&row.kind, row.duration_ms))
+                .is_some_and(|trials| !trials.valid(row))
             || (row.older && i + 1 != PAGE)
             || row
                 .text

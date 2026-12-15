@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { describeGuess, describeMissing, describeOrigin, describePrimary, simulatedOutcome, voiceLabel, type PrivatePage, type PrivateRow } from '../lib/privateReview'
+  import { describeGuess, describeMissing, describeOrigin, describePrimary, simulatedOutcome, voiceLabel, type PrivatePage, type PrivateRow, type SignalReading } from '../lib/privateReview'
 
   let { page, busy, load, close }: {
     page: PrivatePage; busy: boolean; load: (before: number) => void; close: () => void
@@ -9,10 +9,18 @@
   const decibels = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   const percentage = new Intl.NumberFormat('es-UY', { style: 'percent', maximumFractionDigits: 4 })
   const adjustments = [
-    ['neutral', 'Original · lectura de control'],
     ['peak', 'Pico objetivo del 75 %'],
     ['hp100', 'Filtro pasaaltos de 100 Hz + ajuste de pico'],
   ] as const
+  function sameText(row: PrivateRow, text: string | null) {
+    if (!text) return
+    if (text === row.signal_trials?.neutral.text) return 'Mismo texto que el canal activo sin ajustes.'
+    if (text === row.text) return 'Mismo texto que la lectura original.'
+    if (text === row.alternative) return 'Mismo texto que la segunda lectura.'
+    if (text === row.evaluation.text) return 'Mismo texto que la tercera lectura.'
+    if (text === row.signal_trials?.peak.text) return 'Mismo texto que el ajuste de pico.'
+    if (text === row.signal_trials?.hp100.text) return 'Mismo texto que el filtro pasaaltos.'
+  }
   function peak(value: number, end: number, reference: number) {
     if (value === 0) return 'Sin pico'
     const rounded = score.format(value)
@@ -30,6 +38,20 @@
     })
   })
 </script>
+
+{#snippet signal(label: string, trial: SignalReading, repeated?: string)}
+  <div>
+    <dt><strong>{label}</strong></dt>
+    <dd>
+      {#if trial.status === 'done'}
+        <p dir="auto">{repeated ?? trial.text}</p>
+        <small class="muted">{describeGuess(trial.guess)}</small>
+      {:else}
+        <small class="muted">{trial.status === 'pending' ? 'Pendiente' : 'Sin resultado'}</small>
+      {/if}
+    </dd>
+  </div>
+{/snippet}
 
 {#snippet levels(label: string, values: readonly (number | null)[], frames: number)}
   <tr>
@@ -167,25 +189,30 @@
       </div>
       {#if row.signal_trials}
         {@const trials = row.signal_trials}
+        {@const active = row.channels?.live_channel}
         <details>
-          <summary>Comparar ajustes de señal · Turbo local</summary>
-          <p>Turbo local vuelve a transcribir las mismas muestras del canal activo en español, sin pistas.
+          <summary>Comparar ajustes de señal · Turbo local{#if trials.other_neutral} · Ambos canales{/if}</summary>
+          <p>
+            {#if trials.other_neutral}
+              Turbo local compara el mismo intervalo de ambos canales en español, sin pistas.
+              Las dos lecturas sin ajustes usan la misma preparación neutra.
+              El pico y el filtro se prueban solo en el canal activo.
+            {:else}
+              Turbo local vuelve a transcribir las mismas muestras del canal activo en español, sin pistas.
+            {/if}
             Los dos ajustes apuntan a un pico del 75 % con una ganancia de hasta ×4.
-            Esta comparación no ejecuta pedidos ni cambia la configuración del micrófono.</p>
-          <dl class="comparison">
+            Esta {trials.other_neutral ? 'simulación' : 'comparación'} no ejecuta pedidos ni cambia la configuración del micrófono.
+          </p>
+          <dl class="comparison" class:paired={!!trials.other_neutral}>
+            {#if trials.other_neutral && active !== undefined}
+              {@render signal('Canal ' + active + ' activo · Sin ajustes', trials.neutral)}
+              {@render signal('Canal ' + (1 - active) + ' alternativo · Sin ajustes', trials.other_neutral,
+                sameText(row, trials.other_neutral.text))}
+            {:else}
+              {@render signal('Original · lectura de control', trials.neutral)}
+            {/if}
             {#each adjustments as [key, label]}
-              {@const trial = trials[key]}
-              <div>
-                <dt><strong>{label}</strong></dt>
-                <dd>
-                  {#if trial.status === 'done'}
-                    <p dir="auto">{trial.text}</p>
-                    <small class="muted">{describeGuess(trial.guess)}</small>
-                  {:else}
-                    <small class="muted">{trial.status === 'pending' ? 'Pendiente' : 'Sin resultado'}</small>
-                  {/if}
-                </dd>
-              </div>
+              {@render signal(label, trials[key])}
             {/each}
           </dl>
         </details>
@@ -203,6 +230,7 @@
   p { margin-block: .45rem; line-height: 1.5 }
   .notice { padding: .5rem .75rem; background: var(--raised); border-radius: .4rem; font-size: .9rem }
   .comparison { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .85rem; margin-top: .75rem }
+  .paired { grid-template-columns: repeat(2, minmax(0, 1fr)) }
   .comparison > div { border-top: 1px solid var(--line); padding-top: .55rem; min-width: 0 }
   .comparison strong, small { display: block; font-size: .84rem }
   .comparison p { white-space: pre-wrap }
