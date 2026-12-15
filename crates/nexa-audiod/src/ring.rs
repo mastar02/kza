@@ -1,8 +1,8 @@
 //! Bounded SPSC capture queue with a nonblocking producer and a sleeping consumer.
 
 use std::future::poll_fn;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use std::task::Poll;
 
@@ -23,6 +23,20 @@ struct Signal {
     source_bound_ms: AtomicU64,
     comparison_generation: AtomicU64,
     frame_anchor: AtomicU64,
+    other: OnceLock<channel_comparison::OtherRing>,
+}
+
+impl Signal {
+    fn invalidate_peer(&self) {
+        if let Some(other) = self.other.get() {
+            other.invalidate();
+        }
+    }
+}
+
+pub(crate) struct StereoSnapshot {
+    generation: Option<u64>,
+    ticket: Option<channel_comparison::Ticket>,
 }
 
 #[derive(Debug)]
@@ -83,6 +97,13 @@ pub fn capture_ring_with_frames(frames: usize) -> (CaptureProducer, CaptureConsu
 }
 
 impl CaptureProducer {
+    /// Install once, before handing the producer to the capture thread.
+    pub(crate) fn set_other(&mut self, ring: channel_comparison::OtherRing) {
+        if self.signal.other.get().is_none() && ring.attach() {
+            let _ = self.signal.other.set(ring);
+        }
+    }
+
     /// Earliest possible sample still upstream, even if this thread stalls
     /// between the read and the push. Zero means unknown.
     #[cfg(any(feature = "hardware", test))]
@@ -95,6 +116,7 @@ impl CaptureProducer {
     /// The source lost samples. A full queue alone is not a loss if the write is retried.
     pub fn mark_discontinuity(&self) {
         self.signal.discontinuity.store(true, Ordering::Release);
+        self.signal.invalidate_peer();
     }
 
     /// Total ring capacity in samples.
@@ -128,7 +150,7 @@ impl CaptureProducer {
 
     /// Enqueue the entire block, or return immediately without writing if it does not fit.
     pub fn try_push(&mut self, samples: &[f32]) -> Result<(), PushError> {
-        self.try_push_block(samples, None)
+        self.try_push_block(samples, None, None)
     }
 
     /// Snapshot before the device read. This is demand, never authorization
@@ -147,16 +169,48 @@ impl CaptureProducer {
         active: usize,
         before: Option<u64>,
     ) -> Result<(), PushError> {
+        self.try_push_compared(
+            mono,
+            stereo,
+            active,
+            StereoSnapshot {
+                generation: before,
+                ticket: None,
+            },
+        )
+    }
+
+    #[cfg(any(test, all(target_os = "linux", feature = "hardware")))]
+    pub(crate) fn stereo_snapshot(&self, margin_ms: Option<u64>) -> StereoSnapshot {
+        let generation = self.comparison_generation();
+        let ticket = generation.and_then(|_| {
+            if self.signal.discontinuity.load(Ordering::Acquire) {
+                return None;
+            }
+            self.signal.other.get()?.snapshot(margin_ms?)
+        });
+        StereoSnapshot { generation, ticket }
+    }
+
+    pub(crate) fn try_push_compared(
+        &mut self,
+        mono: &[f32],
+        stereo: &[i16],
+        active: usize,
+        before: StereoSnapshot,
+    ) -> Result<(), PushError> {
         let side = before
-            .filter(|_| before == self.comparison_generation())
+            .generation
+            .filter(|_| before.generation == self.comparison_generation())
             .map(|generation| (stereo, active, generation));
-        self.try_push_block(mono, side)
+        self.try_push_block(mono, side, before.ticket)
     }
 
     fn try_push_block(
         &mut self,
         samples: &[f32],
         side: Option<(&[i16], usize, u64)>,
+        ticket: Option<channel_comparison::Ticket>,
     ) -> Result<(), PushError> {
         if self.ring.is_abandoned() || self.signal.consumer_closed.load(Ordering::Acquire) {
             return Err(PushError::Closed);
@@ -173,6 +227,7 @@ impl CaptureProducer {
                 active,
                 generation,
                 self.signal.frame_anchor.load(Ordering::Acquire),
+                self.signal.other.get().zip(ticket),
             );
         }
         self.ring
@@ -190,6 +245,7 @@ impl CaptureProducer {
 
 impl Drop for CaptureProducer {
     fn drop(&mut self) {
+        self.signal.invalidate_peer();
         self.signal.producer_closed.store(true, Ordering::Release);
         self.signal.readable.wake();
     }
@@ -200,6 +256,7 @@ impl CaptureConsumer {
         self.signal
             .comparison_generation
             .store(0, Ordering::Release);
+        self.signal.invalidate_peer();
         self.channels.discard_queued();
         if let Some(next) = generation {
             self.signal
@@ -244,6 +301,7 @@ impl CaptureConsumer {
         self.signal
             .frame_anchor
             .store(self.channels.consumed, Ordering::Release);
+        self.signal.invalidate_peer();
         Ok(Some(pending))
     }
 

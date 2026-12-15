@@ -12,6 +12,7 @@ use alsa::pcm::{Access, Format, HwParams, PCM, State};
 use alsa::{Direction, ValueOr};
 use nexa_config::RoomDefinition;
 use tokio::sync::{mpsc, oneshot};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::dsp::{FRAME_SAMPLES, SAMPLE_RATE};
 use crate::hw::{sysfs, xvf::XvfUsb};
@@ -312,7 +313,7 @@ fn capture_loop(
         tracing::warn!(%room_id, "capture buffer duration unknown; command review disabled for this stream");
     }
     let io = pcm.io_i16().map_err(alsa_error)?;
-    let mut interleaved = vec![0_i16; FRAME_SAMPLES * channels];
+    let mut interleaved = Zeroizing::new(vec![0_i16; FRAME_SAMPLES * channels]);
     let mut mono = [0.0_f32; FRAME_SAMPLES];
     let mut xruns = BurstTracker::new(XRUN_BURST_LIMIT, XRUN_BURST_WINDOW);
     let mut last_progress = Instant::now();
@@ -320,7 +321,7 @@ fn capture_loop(
     let mut last_overrun_log: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
-        let comparison = producer.comparison_generation();
+        let comparison = producer.stereo_snapshot(margin_ms);
         producer.set_source_bound(
             margin_ms.map_or(0, |ms| crate::runtime::unix_ms().saturating_sub(ms)),
         );
@@ -335,7 +336,7 @@ fn capture_loop(
                     *dst = f32::from(frame[mic_channel]) / 32_768.0;
                 }
                 let pushed = if channels == 2 {
-                    producer.try_push_stereo(
+                    producer.try_push_compared(
                         &mono[..count],
                         &interleaved[..count * 2],
                         mic_channel,
@@ -344,6 +345,7 @@ fn capture_loop(
                 } else {
                     producer.try_push(&mono[..count])
                 };
+                interleaved[..count * channels].zeroize();
                 match pushed {
                     Ok(()) => overrun_since = None,
                     Err(PushError::Closed) => return Ok(()),

@@ -1,0 +1,396 @@
+//! The optional peer of an exact sequence of stereo measurements. The
+//! capture side only tries the lock. Losing a seal never loses live PCM.
+use std::fmt;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use ring::{
+    aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, Tag, UnboundKey},
+    rand::{SecureRandom, SystemRandom},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+use super::{FRAME_SAMPLES, Frame, Totals};
+
+const CAPACITY: usize = 150;
+const MAX_CLIP: u32 = 87;
+const TTL: Duration = Duration::from_secs(3);
+const HISTORY: Duration = Duration::from_secs(12);
+const BYTES: usize = FRAME_SAMPLES * 2;
+const STEP: u64 = FRAME_SAMPLES as u64;
+
+// Opaque, process-local coordinates. Changing source, demand, key or
+// continuity creates a different incarnation even at the same sample index.
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    incarnation: NonZeroU64,
+    end: u64,
+}
+
+impl fmt::Debug for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Span")
+    }
+}
+
+impl Span {
+    pub(super) fn then(self, next: Self) -> Option<Self> {
+        (self.incarnation == next.incarnation && self.end.checked_add(STEP)? == next.end)
+            .then_some(next)
+    }
+}
+
+// Sample coordinates, live side and demand are authenticated, so a copied,
+// reordered or truncated ciphertext cannot describe a different measurement.
+#[derive(Clone, Copy)]
+struct Block {
+    span: Span,
+    generation: u64,
+    live: u8,
+}
+
+impl Block {
+    fn index(self) -> usize {
+        ((self.span.end / STEP) % CAPACITY as u64) as usize
+    }
+
+    fn aad(self) -> Aad<[u8; 25]> {
+        let mut bytes = [0; 25];
+        bytes[..8].copy_from_slice(&self.span.incarnation.get().to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.span.end.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.generation.to_le_bytes());
+        bytes[24] = self.live;
+        Aad::from(bytes)
+    }
+}
+
+fn nonce(count: u64) -> Nonce {
+    let mut n = [0; 12];
+    n[4..].copy_from_slice(&count.to_le_bytes());
+    Nonce::assume_unique_for_key(n)
+}
+
+struct Slot {
+    sealed: [u8; BYTES],
+    tag: Tag,
+    counter: u64,
+    earliest: Option<Instant>,
+}
+
+impl Slot {
+    fn empty() -> Self {
+        Self {
+            sealed: [0; BYTES],
+            tag: Tag::from([0; 16]),
+            counter: 0,
+            earliest: None,
+        }
+    }
+
+    fn open(
+        &self,
+        key: &LessSafeKey,
+        block: Block,
+        now: Instant,
+        out: &mut [u8],
+    ) -> Option<Instant> {
+        let first = self.earliest?;
+        if now.checked_duration_since(first)? >= HISTORY {
+            return None;
+        }
+        out.copy_from_slice(self.sealed.get(..out.len())?);
+        key.open_in_place_separate_tag(nonce(self.counter), block.aad(), self.tag, out, 0..)
+            .ok()?;
+        Some(first)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Clock {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl Clock {
+    fn now() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    fn since(self, earlier: Self) -> Option<Duration> {
+        let elapsed = self.monotonic.checked_duration_since(earlier.monotonic)?;
+        let wall = self.wall.duration_since(earlier.wall).ok()?;
+        (wall.abs_diff(elapsed) <= Duration::from_millis(2)).then_some(elapsed)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Ticket {
+    incarnation: NonZeroU64,
+    earliest: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    // A revoked/expired opaque lease remains spent, even on a late refresh.
+    lease: u64,
+    key: Zeroizing<[u8; 32]>,
+    counter: u64,
+    window: Option<(Instant, Clock)>,
+    slots: Vec<Slot>,
+}
+
+impl State {
+    fn discard(&mut self) {
+        self.window = None;
+        // This can run on the producer when a lease has expired. Erase
+        // the only long-lived key and drop encrypted slots in constant time.
+        self.key.zeroize();
+        self.slots.clear();
+    }
+
+    fn current(&mut self) -> Option<Clock> {
+        let (_, refreshed) = self.window?;
+        let now = Clock::now();
+        if now.since(refreshed).is_some_and(|d| d < TTL) {
+            Some(now)
+        } else {
+            self.discard();
+            None
+        }
+    }
+
+    fn cipher(&self) -> Option<LessSafeKey> {
+        Some(LessSafeKey::new(
+            UnboundKey::new(&CHACHA20_POLY1305, &*self.key).ok()?,
+        ))
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    attached: AtomicBool,
+    incarnation: AtomicU64,
+    state: Mutex<State>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct OtherRing(Arc<Inner>);
+
+impl fmt::Debug for OtherRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OtherRing")
+    }
+}
+
+impl OtherRing {
+    pub(crate) fn attach(&self) -> bool {
+        !self.0.attached.swap(true, Ordering::AcqRel)
+    }
+
+    fn incarnation(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.0.incarnation.load(Ordering::Acquire))
+    }
+
+    /// A changed frame boundary must be visible even if the lock is busy.
+    /// Zero is terminal on exhaustion. Counters used by AEAD never reset here.
+    pub(crate) fn invalidate(&self) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .unwrap_or(0);
+        self.0.incarnation.store(id, Ordering::Release);
+    }
+
+    /// Control thread only. All entropy and storage are acquired here.
+    pub(crate) fn grant(&self, lease: u64) -> bool {
+        if lease == 0 {
+            self.clear();
+            return false;
+        }
+        let mut state = match self.0.state.lock() {
+            Ok(state) => state,
+            Err(err) => {
+                err.into_inner().discard();
+                return false;
+            }
+        };
+        if lease == state.lease {
+            let Some(now) = state.current() else {
+                return false;
+            };
+            if let Some((_, refresh)) = &mut state.window {
+                *refresh = now;
+            }
+            // Even without new frames, old ciphertext under this still
+            // active key should not remain after the next control refresh.
+            for slot in &mut state.slots {
+                if let Some(first) = slot.earliest
+                    && !now
+                        .monotonic
+                        .checked_duration_since(first)
+                        .is_some_and(|age| age < HISTORY)
+                {
+                    *slot = Slot::empty();
+                }
+            }
+            return true;
+        }
+        state.discard();
+        self.invalidate();
+        state.lease = lease;
+        if self.incarnation().is_none()
+            || state.slots.try_reserve_exact(CAPACITY).is_err()
+            || SystemRandom::new().fill(&mut *state.key).is_err()
+        {
+            state.discard();
+            return false;
+        }
+        state.counter = 0;
+        state.slots.resize_with(CAPACITY, Slot::empty);
+        let now = Clock::now();
+        state.window = Some((now.monotonic, now));
+        true
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.invalidate();
+        state.discard();
+        state.slots = Vec::new();
+    }
+
+    /// A read may include samples buffered by the driver. Unknown upstream
+    /// time, or any part of its bound before this key, disables the attachment.
+    #[cfg(any(test, all(target_os = "linux", feature = "hardware")))]
+    pub(crate) fn snapshot(&self, margin_ms: u64) -> Option<Ticket> {
+        let mut state = self.0.state.try_lock().ok()?;
+        let now = state.current()?;
+        let earliest = now
+            .monotonic
+            .checked_sub(Duration::from_millis(margin_ms))?;
+        (earliest >= state.window?.0).then_some(Ticket {
+            incarnation: self.incarnation()?,
+            earliest,
+        })
+    }
+
+    pub(super) fn save(
+        &self,
+        ticket: Ticket,
+        frame: &Frame,
+        next: u64,
+        offset: usize,
+        pairs: &[[i16; 2]],
+    ) -> Option<Span> {
+        let mut state = self.0.state.try_lock().ok()?;
+        let now = state.current()?.monotonic;
+        if self.incarnation()? != ticket.incarnation
+            || now.checked_duration_since(ticket.earliest)? >= HISTORY
+        {
+            return None;
+        }
+        let block = Block {
+            span: Span {
+                incarnation: ticket.incarnation,
+                end: next.checked_sub(offset as u64)?.checked_add(STEP)?,
+            },
+            generation: frame.generation,
+            live: frame.live,
+        };
+        let key = state.cipher()?;
+        // One nonce per *fragment*, including a re-sealed partial frame.
+        let count = state.counter.checked_add(1)?;
+        state.counter = count;
+        let slot = state.slots.get_mut(block.index())?;
+        let mut bytes = Zeroizing::new([0; BYTES]);
+        let earliest = if offset == 0 {
+            ticket.earliest
+        } else {
+            let previous = frame.other?;
+            if previous.incarnation != ticket.incarnation || previous.end != next {
+                return None;
+            }
+            slot.open(&key, block, now, &mut bytes[..offset * 2])?
+                .min(ticket.earliest)
+        };
+        let length = (offset + pairs.len()) * 2;
+        let data = bytes.get_mut(..length)?;
+        let other = 1 - usize::from(frame.live);
+        for (dst, pair) in data[offset * 2..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(pairs)
+        {
+            *dst = pair[other].to_le_bytes();
+        }
+        let tag = key
+            .seal_in_place_separate_tag(nonce(count), block.aad(), data)
+            .ok()?;
+        slot.sealed[..length].copy_from_slice(data);
+        slot.tag = tag;
+        slot.counter = count;
+        slot.earliest = Some(earliest);
+        Some(Span {
+            incarnation: ticket.incarnation,
+            end: next + pairs.len() as u64,
+        })
+    }
+
+    /// Recheck the same key and origin at every block and once on exit.
+    /// Never hold the lock across allocation or across the whole clip.
+    pub(crate) fn read(&self, totals: Totals, lease: u64) -> Option<Zeroizing<Vec<u8>>> {
+        let last = totals.other?;
+        if lease == 0
+            || !(1..=MAX_CLIP).contains(&totals.frames)
+            || self.incarnation()? != last.incarnation
+        {
+            return None;
+        }
+        let first = last.end.checked_sub(STEP * u64::from(totals.frames - 1))?;
+        let length = totals.frames as usize * BYTES;
+        let mut out = Zeroizing::new(Vec::new());
+        out.try_reserve_exact(length).ok()?;
+        out.resize(length, 0);
+        let mut earliest = None;
+        for (i, dst) in out.as_chunks_mut::<BYTES>().0.iter_mut().enumerate() {
+            let mut state = self.0.state.try_lock().ok()?;
+            let now = state.current()?.monotonic;
+            if state.lease != lease || self.incarnation()? != last.incarnation {
+                return None;
+            }
+            let block = Block {
+                span: Span {
+                    incarnation: last.incarnation,
+                    end: first + STEP * i as u64,
+                },
+                generation: totals.generation,
+                live: totals.live,
+            };
+            let start = state
+                .slots
+                .get(block.index())?
+                .open(&state.cipher()?, block, now, dst)?;
+            earliest = Some(start.min(earliest.unwrap_or(start)));
+        }
+        let mut state = self.0.state.try_lock().ok()?;
+        let age = state
+            .current()?
+            .monotonic
+            .checked_duration_since(earliest?)?;
+        (age < HISTORY && state.lease == lease && self.incarnation()? == last.incarnation)
+            .then_some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests;

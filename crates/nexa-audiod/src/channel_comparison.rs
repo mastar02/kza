@@ -1,5 +1,10 @@
 //! Transient totals from the same interleaved read as the live mono PCM.
-//! No second PCM queue. Missing evidence invalidates diagnostics, never audio.
+//! The separately authorized peer is sealed at source. Missing evidence
+//! invalidates only diagnostics, never the live mono path.
+
+mod other;
+use other::Span;
+pub(crate) use other::{OtherRing, Ticket};
 
 use nexa_proto::v1::ChannelComparison;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -14,6 +19,7 @@ pub(crate) struct Frame {
     clipped: [u16; 2],
     voice: bool,
     background: bool,
+    other: Option<Span>,
 }
 
 impl Frame {
@@ -99,6 +105,7 @@ impl Writer {
         live: usize,
         generation: u64,
         anchor: u64,
+        other: Option<(&OtherRing, Ticket)>,
     ) {
         let (pairs, tail) = raw.as_chunks::<2>();
         if live > 1
@@ -128,10 +135,15 @@ impl Writer {
             }
             let count = (FRAME_SAMPLES - offset).min(mono.len() - begin);
             let end = begin + count;
-            if let Some(frame) = &mut self.partial
-                && !frame.add(&mono[begin..end], &pairs[begin..end], generation, live)
-            {
-                self.partial = None;
+            if let Some(frame) = &mut self.partial {
+                let chunk = &pairs[begin..end];
+                if frame.add(&mono[begin..end], chunk, generation, live) {
+                    frame.other = other.and_then(|(ring, ticket)| {
+                        ring.save(ticket, frame, self.next, offset, chunk)
+                    });
+                } else {
+                    self.partial = None;
+                }
             }
             self.next += count as u64;
             if offset + count == FRAME_SAMPLES
@@ -186,6 +198,7 @@ pub(crate) struct Totals {
     background_energy: [u64; 2],
     clipped_samples: [u32; 2],
     zero_frames: [u32; 2],
+    other: Option<Span>,
 }
 
 impl Totals {
@@ -200,6 +213,11 @@ impl Totals {
         {
             return None;
         }
+        self.other = if self.frames == 0 {
+            frame.other
+        } else {
+            self.other.and_then(|prev| prev.then(frame.other?))
+        };
         self.frames += 1;
         self.voice_frames += u32::from(frame.voice);
         self.background_frames += u32::from(frame.background);
