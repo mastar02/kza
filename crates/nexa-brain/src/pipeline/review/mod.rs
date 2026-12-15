@@ -71,6 +71,13 @@ impl State {
     fn revoke_evaluation(&mut self) {
         if let Some(token) = self.evaluation.take() {
             token.cancel();
+            if let Some(archive) = self
+                .window
+                .as_mut()
+                .and_then(|window| window.archive.as_mut())
+            {
+                archive.cancel_evaluations();
+            }
         }
     }
 }
@@ -439,6 +446,12 @@ pub(super) enum AmbientPath {
 
 pub(super) use archive::Speech;
 
+enum Capture<'a> {
+    Attempt,
+    Rehearsal { scheduled: bool },
+    Conversation(&'a str, Speech<'a>),
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PageRequest {
@@ -468,19 +481,8 @@ impl Review {
         }
     }
 
-    fn store(
-        &self,
-        state: &mut State,
-        u: &AudioUtterance,
-        now: u64,
-        ambient: Option<(&str, Speech<'_>)>,
-    ) -> bool {
-        if !state.private
-            || state.persistence_failed
-            || ambient
-                .as_ref()
-                .is_some_and(|(generation, _)| *generation != state.generation)
-        {
+    fn store(&self, state: &mut State, u: &AudioUtterance, now: u64, capture: Capture<'_>) -> bool {
+        if !state.private || state.persistence_failed {
             return false;
         }
         let Some(room) = self.scope.iter().position(|id| id == &u.room_id) else {
@@ -492,7 +494,16 @@ impl Review {
         let Some(archive) = window.archive.as_mut() else {
             return false;
         };
-        let saved = archive.insert(room, window.since_ms, u, now, ambient.map(|(_, s)| s));
+        let saved = match capture {
+            Capture::Attempt => archive.insert(room, window.since_ms, u, now, None),
+            Capture::Rehearsal { scheduled } => {
+                archive.insert_evaluation(room, window.since_ms, u, now, scheduled)
+            }
+            Capture::Conversation(generation, speech) => {
+                generation == state.generation
+                    && archive.insert(room, window.since_ms, u, now, Some(speech))
+            }
+        };
         if saved {
             state.last_live = Instant::now();
             self.change.notify_one();
@@ -501,7 +512,7 @@ impl Review {
     }
 
     pub(super) fn attempt(&self, u: &AudioUtterance, now: u64) {
-        self.store(&mut self.lock(), u, now, None);
+        self.store(&mut self.lock(), u, now, Capture::Attempt);
     }
 
     pub(super) fn evaluation_window(&self) -> Option<CancellationToken> {
@@ -514,10 +525,12 @@ impl Review {
         &self,
         u: &AudioUtterance,
         now: u64,
+        scheduled: bool,
     ) -> Option<CancellationToken> {
         let mut state = self.lock();
         let closed = state.evaluation_window()?;
-        self.store(&mut state, u, now, None).then_some(closed)
+        let saved = self.store(&mut state, u, now, Capture::Rehearsal { scheduled });
+        (saved && scheduled).then_some(closed)
     }
 
     pub(super) fn private_source_allowed(
@@ -562,24 +575,33 @@ impl Review {
         if evaluation.is_some_and(CancellationToken::is_cancelled) {
             return false;
         }
-        self.store(&mut state, u, now, Some((generation, speech)))
+        self.store(
+            &mut state,
+            u,
+            now,
+            Capture::Conversation(generation, speech),
+        )
     }
 
     pub(super) fn annotate(&self, u: &AudioUtterance, text: &str, admitted: bool, now: u64) {
-        self.annotate_locked(&mut self.lock(), u, text, admitted, now);
+        self.annotate_locked(&mut self.lock(), u, now, |archive, room| {
+            archive.annotate(room, u, text, admitted)
+        });
     }
 
     pub(super) fn finish_evaluation(
         &self,
         closed: &CancellationToken,
         u: &AudioUtterance,
-        text: &str,
+        result: Result<&str, tonic::Code>,
         now: u64,
     ) {
         let mut state = self.lock();
         // The same lock serializes a late answer against revoke and replacement.
         if !closed.is_cancelled() {
-            self.annotate_locked(&mut state, u, text, false, now);
+            self.annotate_locked(&mut state, u, now, |archive, room| {
+                archive.finish_evaluation(room, u, result)
+            });
         }
     }
 
@@ -587,16 +609,15 @@ impl Review {
         &self,
         state: &mut State,
         u: &AudioUtterance,
-        text: &str,
-        admitted: bool,
         now: u64,
+        write: impl FnOnce(&mut archive::Archive, usize),
     ) {
         if let Some(window) = state.window.as_mut()
             && let Some(archive) = window.archive.as_mut()
         {
             archive.purge(now);
             if let Some(room) = self.scope.iter().position(|id| id == &u.room_id) {
-                archive.annotate(room, u, text, admitted);
+                write(archive, room);
             }
         }
     }
@@ -1024,9 +1045,9 @@ mod tests {
             utterance_id: "retry".into(),
             ..command()
         };
-        let ticket = review.evaluation_attempt(&u, 12_000).unwrap();
-        review.finish_evaluation(&first, &u, "tardía", 12_000);
-        review.finish_evaluation(&ticket, &u, "actual", 12_000);
+        let ticket = review.evaluation_attempt(&u, 12_000, true).unwrap();
+        review.finish_evaluation(&first, &u, Ok("tardía"), 12_000);
+        review.finish_evaluation(&ticket, &u, Ok("actual"), 12_000);
         let request = serde_json::json!({"view":"private_review","room_id":"living","revision":fresh.revision,"before":0});
         let page = review
             .transcript_page(&request.to_string(), 12_000)
@@ -1059,13 +1080,13 @@ mod tests {
             interrupted: false,
             reliable: false,
         };
-        assert!(review.evaluation_attempt(&u, 12_000).is_none());
+        assert!(review.evaluation_attempt(&u, 12_000, true).is_none());
         let active = review
             .configure(all_present(&initial.revision), clock.clone())
             .await
             .unwrap();
-        let first = review.evaluation_attempt(&u, 12_000).unwrap();
-        assert!(review.evaluation_attempt(&u, 12_000).is_none());
+        let first = review.evaluation_attempt(&u, 12_000, true).unwrap();
+        assert!(review.evaluation_attempt(&u, 12_000, true).is_none());
         let ambient = review.evaluation_window().unwrap();
         assert!(review.private_source_allowed(&part, 12_000, &active.revision, 0, Some(&ambient)));
         // Force the discontinuity that an already-polled future can straddle.
@@ -1083,7 +1104,7 @@ mod tests {
         assert!(review.speech(&part, 12_000, &active.revision, speech(), Some(&second)));
         review.forget("same");
         assert!(second.is_cancelled());
-        assert!(review.evaluation_attempt(&u, 12_000).is_none());
+        assert!(review.evaluation_attempt(&u, 12_000, true).is_none());
         let paused = review
             .configure(request_state(false, ""), clock.clone())
             .await
@@ -1094,9 +1115,9 @@ mod tests {
             .unwrap();
         // Simulate ID and timestamp reuse, even though capture dedup also
         // protects the live subscription. The first read must still lose.
-        let current = review.evaluation_attempt(&u, 12_000).unwrap();
-        review.finish_evaluation(&first, &u, "anterior", 12_000);
-        review.finish_evaluation(&current, &u, "nueva", 12_000);
+        let current = review.evaluation_attempt(&u, 12_000, true).unwrap();
+        review.finish_evaluation(&first, &u, Ok("anterior"), 12_000);
+        review.finish_evaluation(&current, &u, Ok("nueva"), 12_000);
         let request = serde_json::json!({"view":"private_review","revision":fresh.revision,"room_id":"living","before":0});
         let page = review
             .transcript_page(&request.to_string(), 12_000)

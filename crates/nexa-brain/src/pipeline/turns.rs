@@ -607,7 +607,9 @@ impl Brain {
                     self.events.skipped(AdmissionSkip::Duplicate);
                     return;
                 }
-                let closed = self.review.evaluation_attempt(&utterance, now_ms);
+                let closed = self
+                    .review
+                    .evaluation_attempt(&utterance, now_ms, result.is_ok());
                 self.event(
                     LiveEventKind::Turn,
                     &utterance.room_id,
@@ -914,17 +916,22 @@ impl Brain {
                 let _ = previous.await;
             }
             if closed.is_cancelled() || Instant::now() >= deadline {
-                return None;
+                return Err(tonic::Code::DeadlineExceeded);
             }
-            self.transcribe(&utterance, SttMode::Command).await.ok()
+            self.transcribe(&utterance, SttMode::Command)
+                .await
+                .map_err(|error| error.code())
         };
         let transcript = tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => return,
             _ = closed.cancelled() => return,
-            result = tokio::time::timeout_at(deadline, read) => result.ok().flatten(),
+            result = tokio::time::timeout_at(deadline, read) => result.unwrap_or(Err(tonic::Code::DeadlineExceeded)),
         };
-        let text = transcript.as_ref().map_or("", |t| t.text.as_str());
+        let text = match &transcript {
+            Ok(t) => Ok(t.text.as_str()),
+            Err(code) => Err(*code),
+        };
         self.review
             .finish_evaluation(&closed, &utterance, text, self.now());
     }

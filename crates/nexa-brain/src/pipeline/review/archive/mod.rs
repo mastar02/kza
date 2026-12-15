@@ -47,6 +47,7 @@ struct Segment {
     audio: Sealed,
     heard: Option<Sealed>,
     admitted: Option<bool>,
+    primary_status: Option<PrimaryStatus>,
     alternative: Option<Sealed>,
     check: Check,
     interruptions: u8,
@@ -57,6 +58,19 @@ struct Segment {
     voice: Option<u8>,
     continuation: bool,
     interrupted: bool,
+}
+
+// Rehearsal only. Never retain a model error or RPC details.
+#[derive(PartialEq, Eq, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PrimaryStatus {
+    Pending,
+    Ok,
+    Empty,
+    Failed,
+    Timeout,
+    Cancelled,
+    Skipped,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -267,6 +281,30 @@ impl Archive {
         false
     }
 
+    pub(super) fn insert_evaluation(
+        &mut self,
+        room: usize,
+        since: u64,
+        u: &AudioUtterance,
+        now: u64,
+        scheduled: bool,
+    ) -> bool {
+        let status = if scheduled {
+            PrimaryStatus::Pending
+        } else {
+            PrimaryStatus::Skipped
+        };
+        self.insert_inner(room, since, u, now, None, Some(status))
+    }
+
+    pub(super) fn cancel_evaluations(&mut self) {
+        for row in &mut self.rows {
+            if row.primary_status == Some(PrimaryStatus::Pending) {
+                row.primary_status = Some(PrimaryStatus::Cancelled);
+            }
+        }
+    }
+
     pub(super) fn insert(
         &mut self,
         room: usize,
@@ -274,6 +312,18 @@ impl Archive {
         u: &AudioUtterance,
         now: u64,
         speech: Option<Speech<'_>>,
+    ) -> bool {
+        self.insert_inner(room, since, u, now, speech, None)
+    }
+
+    fn insert_inner(
+        &mut self,
+        room: usize,
+        since: u64,
+        u: &AudioUtterance,
+        now: u64,
+        speech: Option<Speech<'_>>,
+        primary_status: Option<PrimaryStatus>,
     ) -> bool {
         self.purge(now);
         let key = fingerprint(&u.utterance_id);
@@ -285,7 +335,10 @@ impl Archive {
         if !self.verified(room, since, u, now) {
             return false;
         }
-        if self.try_insert(room, u, now, speech).is_some() {
+        if self
+            .try_insert(room, u, now, speech, primary_status)
+            .is_some()
+        {
             return true;
         }
         self.record_skip(room, since, u, now);
@@ -311,6 +364,7 @@ impl Archive {
         u: &AudioUtterance,
         now: u64,
         speech: Option<Speech<'_>>,
+        primary_status: Option<PrimaryStatus>,
     ) -> Option<()> {
         let start = u.audio_start_bound_unix_ms;
         let ambient = u.kind() == UtteranceKind::Ambient;
@@ -364,7 +418,8 @@ impl Archive {
             bytes,
             audio,
             heard: None,
-            admitted: None,
+            admitted: primary_status.map(|_| false),
+            primary_status,
             alternative: None,
             check: Check::Ready,
             interruptions: 0,
@@ -404,6 +459,33 @@ impl Archive {
     /// Fill in the first recognition when it becomes available. A missed
     /// admission never acquires authority just because it is reviewed here.
     pub(super) fn annotate(&mut self, room: usize, u: &AudioUtterance, text: &str, admitted: bool) {
+        self.first_read(room, u, text, admitted, None);
+    }
+
+    pub(super) fn finish_evaluation(
+        &mut self,
+        room: usize,
+        u: &AudioUtterance,
+        result: Result<&str, tonic::Code>,
+    ) {
+        let (text, status) = match result {
+            Ok(text) if text.len() > MAX_TEXT => ("", PrimaryStatus::Failed),
+            Ok(text) if readable(text) => (text, PrimaryStatus::Ok),
+            Ok(_) => ("", PrimaryStatus::Empty),
+            Err(tonic::Code::DeadlineExceeded) => ("", PrimaryStatus::Timeout),
+            Err(_) => ("", PrimaryStatus::Failed),
+        };
+        self.first_read(room, u, text, false, Some(status));
+    }
+
+    fn first_read(
+        &mut self,
+        room: usize,
+        u: &AudioUtterance,
+        text: &str,
+        admitted: bool,
+        status: Option<PrimaryStatus>,
+    ) {
         let key = fingerprint(&u.utterance_id);
         let Some(row) = self.rows.iter_mut().rev().find(|r| {
             r.turn == key
@@ -411,11 +493,15 @@ impl Archive {
                 && r.session.is_none()
                 && r.room == room
                 && r.kind == u.kind()
-                && r.admitted.is_none()
+                && match status {
+                    Some(_) => r.primary_status == Some(PrimaryStatus::Pending),
+                    None => r.primary_status.is_none() && r.admitted.is_none(),
+                }
         }) else {
             return;
         };
         row.admitted = Some(admitted);
+        row.primary_status = status;
         if readable(text) {
             row.heard = self
                 .cipher
@@ -423,6 +509,8 @@ impl Archive {
             if row.heard.is_some() {
                 row.comparison
                     .compare_first(&self.cipher, row.index, room, text);
+            } else if status.is_some() {
+                row.primary_status = Some(PrimaryStatus::Failed);
             }
             // A queued first pass may finish after the idle comparison.
             if row.heard.is_some()
@@ -614,7 +702,7 @@ impl Archive {
                 ),
             ) / 1000;
             let last = rows.len() + 1 == MAX_PAGE;
-            rows.push(json!({
+            let mut item = json!({
                 "room_id":room_id,"index":row.index,"kind":kind,"at_ms":row.at,
                 "duration_ms":row.duration_ms,"session":row.session,"voice":row.voice,
                 "continues":row.continuation,"interrupted":row.interrupted,"admitted":row.admitted,
@@ -629,7 +717,11 @@ impl Archive {
                 },
                 "check":check,"changed":row.changed,"expires_at":expires_at,
                 "older":last && candidates.peek().is_some(),
-            }));
+            });
+            if let Some(status) = row.primary_status {
+                item["evaluation"]["primary_status"] = json!(status);
+            }
+            rows.push(item);
             if last {
                 break;
             }

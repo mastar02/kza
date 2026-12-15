@@ -143,9 +143,40 @@ impl Origin {
     }
 }
 
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PrimaryStatus {
+    #[default]
+    #[serde(skip)]
+    Missing,
+    Pending,
+    Ok,
+    Empty,
+    Failed,
+    Timeout,
+    Cancelled,
+    Skipped,
+}
+
+impl PrimaryStatus {
+    fn missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    fn valid(&self, row: &Row) -> bool {
+        self.missing()
+            || (row.kind != "conversation"
+                && row.admitted == Some(false)
+                && !row.evaluation.origin.missing()
+                && matches!(self, Self::Ok) == row.text.is_some())
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Evaluation {
+    #[serde(default, skip_serializing_if = "PrimaryStatus::missing")]
+    primary_status: PrimaryStatus,
     #[serde(default, skip_serializing_if = "Origin::missing")]
     origin: Origin,
     status: String,
@@ -169,6 +200,7 @@ impl Evaluation {
             .into_iter()
             .any(|guess| guess.as_ref().is_some_and(|g| g.named));
         self.origin.valid(&row.kind)
+            && self.primary_status.valid(row)
             && matches!(self.status.as_str(), "pending" | "unavailable" | "done")
             && (self.status == "done") == self.text.is_some()
             && (!self.changed
