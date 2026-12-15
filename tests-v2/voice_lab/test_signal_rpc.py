@@ -47,6 +47,39 @@ def response(**changes):
     )
 
 
+@pytest.mark.parametrize(
+    "field,bad",
+    [
+        ("probe_peak", float("nan")),
+        ("primary_peak", float("inf")),
+        ("primary_peak", -1e-5),
+        ("probe_frame", 12),
+        ("primary_frame", True),
+        ("recipe", "other"),
+    ],
+)
+def test_bad_direct_reference_cannot_pass_parity(field, bad):
+    ref = sr.wake_replay.Peaks(**(asdict(PEAKS) | {field: bad}))
+    item = ("neutral", fixtures.pcm([1]), READ, ref, 1)
+    stats = sr.summarize([sr.compare(item, "ok", response(), 3)])
+    assert not stats["parity"] and not stats["wake_match"]
+    assert stats["malformed_direct"] == stats["stt_match"] == 1
+    json.dumps(stats, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    "field,bad",
+    [(k, float("nan")) for k in sr.SCORES]
+    + [("no_speech_prob", 1.00001), ("avg_logprob", float("-inf"))],
+)
+def test_bad_archive_cannot_pass_parity(field, bad):
+    item = ("peak", fixtures.pcm([1]), READ | {field: bad}, PEAKS, 1)
+    stats = sr.summarize([sr.compare(item, "ok", response(), 3)])
+    assert not stats["parity"] and not stats["stt_match"]
+    assert stats["malformed_archive"] == stats["wake_match"] == 1
+    json.dumps(stats, allow_nan=False)
+
+
 def test_mismatches_and_missing_data_are_not_dropped_or_scored_as_success():
     pcm = fixtures.pcm([1])
     item = ("neutral", pcm, READ, PEAKS, 2)
@@ -122,6 +155,7 @@ def route(h90, monkeypatch):
     monkeypatch.setattr(sr, "NATIVE", exp.digest(s.native))
     monkeypatch.setattr(sr, "SIGNAL", exp.digest(s.signal))
     monkeypatch.setattr(sr, "INDICES", range(1))
+    monkeypatch.setattr(sr, "BANK_ROWS", 1)
     monkeypatch.setattr(
         sr, "sys", NS(platform="linux", modules=sys.modules, version=sys.version)
     )
@@ -204,7 +238,8 @@ def test_real_uds_offline_route_and_only_aggregate_output(route):
 
 
 @pytest.mark.parametrize(
-    "fault", ["native", "signal", "rows", "views", "wav", "large", "wake", "gpu"]
+    "fault",
+    ["native", "signal", "rows", "views", "wav", "large", "wake", "gpu", "symlink"],
 )
 def test_refuse_changes_before_loading_anything(route, fault, monkeypatch):
     s = route
@@ -228,6 +263,10 @@ def test_refuse_changes_before_loading_anything(route, fault, monkeypatch):
         next(s.bank.glob("*.wav")).write_bytes(b"wrong")
     elif fault == "gpu":
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    elif fault == "symlink":
+        directory = s.assets / "review-models"
+        target = directory.rename(s.assets / "redirect")
+        directory.symlink_to(target, target_is_directory=True)
     else:
         path = (
             "models/whisper-large-v3/model.bin"
