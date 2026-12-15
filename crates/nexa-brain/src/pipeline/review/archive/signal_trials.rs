@@ -108,7 +108,7 @@ impl Series {
 }
 
 impl Archive {
-    /// Called only after the two existing review queues have had their turn.
+    /// Only a row that finished its own two earlier passes may enter here.
     /// Let other clips proceed when the ML queue or live audio interrupts us.
     pub(super) fn next_signal(&mut self, now: u64, expiry: Instant) -> Option<Work> {
         let until = now.checked_add(ACTIVE_RPC.as_millis() as u64)?;

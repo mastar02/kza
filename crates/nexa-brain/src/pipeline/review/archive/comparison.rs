@@ -133,6 +133,12 @@ impl Comparison {
 }
 
 impl Segment {
+    pub(super) fn fresh_comparison(&self) -> bool {
+        matches!(self.check, Check::Failed(_) | Check::Done)
+            && self.comparison.check == Check::Ready
+            && self.comparison.interruptions == 0
+    }
+
     pub(super) fn possible_miss(&self) -> bool {
         self.session.is_some() && self.comparison.named && !self.comparison.matched_attempt
     }
@@ -184,9 +190,7 @@ impl Archive {
             if row.check == Check::Ready {
                 return false;
             }
-            ready |= matches!(row.check, Check::Failed(_) | Check::Done)
-                && row.comparison.check == Check::Ready
-                && row.comparison.interruptions == 0;
+            ready |= row.fresh_comparison();
         }
         ready && wait >= super::super::IDLE
     }

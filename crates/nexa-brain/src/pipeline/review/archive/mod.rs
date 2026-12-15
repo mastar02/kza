@@ -123,6 +123,8 @@ pub(super) struct Archive {
     max_bytes: usize,
     used: usize,
     rows: VecDeque<Segment>,
+    // Idle review work only. No live turn, consent or admission depends on this count.
+    passes_since_signal: u8,
     talks: HashMap<usize, Talk>,
     skipped: u32,
     unverified: u32,
@@ -151,6 +153,7 @@ impl Archive {
             max_bytes: LIMIT_MIB as usize * 1024 * 1024,
             used: 0,
             rows: VecDeque::new(),
+            passes_since_signal: 0,
             talks: HashMap::new(),
             skipped: 0,
             unverified: 0,
@@ -569,12 +572,33 @@ impl Archive {
                 purpose: Purpose::Transcript,
             })
         };
-        if self.prefer_request_comparison() {
+        // Two idle slots normally cover one transcript and its independent
+        // comparison. A long conversation must not drain both queues before
+        // a ready command can get even its first same-crop measurement.
+        // Keep first passes and fresh comparisons for requests ahead of it.
+        let due = self.passes_since_signal >= 2;
+        let fresh_request = |row: &Segment| {
+            row.session.is_none() && (row.check == Check::Ready || row.fresh_comparison())
+        };
+        if due
+            && !self.rows.iter().any(fresh_request)
+            && let Some(job) = self.next_signal(now, expiry)
+        {
+            self.passes_since_signal = 0;
+            return Some(job);
+        }
+        let job = if self.prefer_request_comparison() {
             compare(self).or_else(|| read(self))
         } else {
             read(self).or_else(|| compare(self))
         }
-        .or_else(|| self.next_signal(now, expiry))
+        .or_else(|| self.next_signal(now, expiry))?;
+        self.passes_since_signal = if matches!(job.purpose, Purpose::Signal(_)) {
+            0
+        } else {
+            self.passes_since_signal.saturating_add(1)
+        };
+        Some(job)
     }
 
     /// Drain pending attempts before long conversations. The ML worker
