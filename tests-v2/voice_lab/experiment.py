@@ -1211,5 +1211,8 @@ def terminate(_signum, _frame):
 
 
 if __name__ == "__main__":
+    # The lazily loaded consensus validator imports Invalid from experiment.
+    # Share this script's class so its fixed error codes survive redaction.
+    sys.modules.setdefault("experiment", sys.modules[__name__])
     signal.signal(signal.SIGTERM, terminate)
     sys.exit(main())

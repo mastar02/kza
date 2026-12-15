@@ -1,6 +1,9 @@
 """Whole-control fixtures. No Piper, model, network, or service invocation."""
 
+import json
 import struct
+import subprocess
+import sys
 import wave
 from collections import Counter
 
@@ -287,7 +290,68 @@ def test_recomputed_piece_hash_cannot_replace_the_reference_request(small):
         exp.validate_bank(root, exp.digest(manifest))
 
 
-def test_runner_only_accepts_pinned_native_mock_trials(cli, small):
+def test_cli_reports_the_same_fixed_pin_error_as_the_imported_validator(tmp_path):
+    # Exercise the real __main__ import path, even from a dirty test checkout.
+    # Only preflight version probes are available. No compiler or models.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("git", "cargo", "rustc"):
+        tool = tools / name
+        tool.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            f"rev-parse) echo {native.HEAD} ;;\n"
+            "status) exit 0 ;;\n"
+            "--version) echo fixture ;;\n"
+            "*) exit 1 ;;\nesac\n"
+        )
+        tool.chmod(0o700)
+    bank = tmp_path / "consensus"
+    bank.mkdir()
+    # The manifest hash is checked after inventory and before any WAV is read.
+    for row in cs.plan():
+        (bank / f"{row.id}.wav").touch()
+    (bank / "manifest.jsonl").write_bytes(b"{}\n")
+    (bank / "provenance.json").touch()
+    for pin, reason in (
+        ("0" * 64, "consensus_sha256"),
+        ("malformed", "consensus_required"),
+    ):
+        with pytest.raises(exp.Invalid, match=f"^{reason}$"):
+            exp.validate_bank(bank, pin)
+        output = tmp_path / reason
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "tests-v2/voice_lab/experiment.py",
+                bank,
+                tmp_path / "assets",
+                output,
+                "--ort",
+                tmp_path / "runtime",
+                "--engine",
+                "turbo",
+                "--consensus-sha256",
+                pin,
+            ],
+            cwd=exp.ROOT,
+            env={"PATH": str(tools)},
+            capture_output=True,
+            timeout=20,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 2 and result.stderr == ""
+        status = json.loads(result.stdout)
+        record = exp.read_json(output / "run.json")
+        assert status["stage"] == record["stage"] == "bank"
+        assert status["error"] == record["error"] == reason
+        assert record["steps"] == [] and record["artifacts"] == {}
+        assert pin not in result.stdout and str(tmp_path) not in result.stdout
+
+
+def test_runner_only_accepts_pinned_native_mock_trials(cli, small, capsys):
     cli.bank, pin = small
 
     def adjust(stage):
@@ -344,8 +408,18 @@ def test_runner_only_accepts_pinned_native_mock_trials(cli, small):
     options[-1] = "a" * 64
     assert review.main(list(map(str, options))) == 2 and not options[1].exists()
     options[-1] = exp.digest(index)
-    index.with_name("receipts.jsonl").write_bytes(b"")
-    assert review.main(list(map(str, options))) == 2 and not options[1].exists()
+    receipts = index.with_name("receipts.jsonl")
+    original = measure.rows_by_clip(receipts)
+    target = (cs.key(0, 0, 1), 0)
+    capsys.readouterr()
+    for mutation in ({"posts": []}, {"llm_calls": 1}):
+        changed = original | {target: original[target] | mutation}
+        native.write(receipts, *changed.values())
+        assert list(measure.rows_by_clip(receipts)) == list(original)
+        assert exp.digest(receipts) != run["artifacts"]["receipts.jsonl"]
+        assert review.main(list(map(str, options))) == 2 and not options[1].exists()
+        out, err = capsys.readouterr()
+        assert out == "" and err == "frozen_artifact_changed\n"
     for name, flags in [
         ("normal", []),
         ("untrusted", ["--consensus-sha256", "f" * 64]),
