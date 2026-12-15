@@ -214,6 +214,13 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
     // Trial output forbids control characters. Quotes require two bytes.
     let trial = TranscribeResponse {
         model_id: "whisper-v3-turbo".into(),
+        wake_replay: Some(nexa_proto::v1::WakeReplay {
+            recipe: "oww-p12-v1".into(),
+            primary_peak: Some(0.333_333_34),
+            probe_peak: Some(0.9),
+            primary_frame: 24,
+            probe_frame: 35,
+        }),
         ..response(&"\"".repeat(512))
     };
     let third = TranscribeResponse {
@@ -244,9 +251,10 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
     assert_eq!(rows.len(), MAX_PAGE);
     assert!(rows.iter().all(|r| r["channels"] == wire()["channels"]));
     assert!(rows.iter().all(|r| {
-        ["neutral", "peak", "hp100"]
-            .iter()
-            .all(|key| r["signal_trials"][key]["text"] == trial.text)
+        ["neutral", "peak", "hp100"].iter().all(|key| {
+            r["signal_trials"][key]["text"] == trial.text
+                && r["signal_trials"][key]["replay"]["probe_ms"] == 2800
+        })
     }));
     assert_eq!(rows[MAX_PAGE - 1]["older"], true);
     let size = page.to_string().len();
