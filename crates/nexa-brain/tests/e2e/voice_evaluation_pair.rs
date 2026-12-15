@@ -19,6 +19,9 @@ use zeroize::Zeroizing;
 const BOOT: Option<u64> = Some(0);
 const WAIT: Duration = Duration::from_secs(2);
 
+#[path = "voice_incomplete.rs"]
+mod incomplete;
+
 struct Link {
     outgoing: mpsc::Sender<ReviewFrame>,
     incoming: tonic::Streaming<ReviewDirective>,

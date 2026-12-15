@@ -281,7 +281,10 @@ impl MlService for Ml {
         // Synthetic primaries may also have a padded ambient reread.
         const MID: usize = 33 * 1280;
         const LONG: usize = 87 * 1280;
-        let samples = [MID, LONG]
+        // A hard endpoint ends with a half-frame. Check the full 7 s at
+        // the ML socket as well as ordinary whole-frame captures.
+        const HARD_END: usize = 7 * 16_000;
+        let samples = [MID, LONG, HARD_END]
             .into_iter()
             .find(|n| [n * 4, n * 4 + 32_000].contains(&request.pcm_f32le.len()))
             .unwrap_or(1280);

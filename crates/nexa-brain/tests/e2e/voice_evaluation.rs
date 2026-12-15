@@ -13,11 +13,18 @@ async fn setup() -> Result<(Harness, MockServer, MockServer, Events)> {
 }
 
 async fn setup_with_home(home: bool) -> Result<(Harness, MockServer, MockServer, Events)> {
+    setup_review(home, true).await
+}
+
+async fn setup_review(
+    home: bool,
+    rehearsal: bool,
+) -> Result<(Harness, MockServer, MockServer, Events)> {
     let ha = MockServer::start().await;
     let llm = MockServer::start().await;
     let mut h = Harness::start(
         |cfg| {
-            cfg.core.audio.voice_evaluation_only = true;
+            cfg.core.audio.voice_evaluation_only = rehearsal;
             cfg.core.audio.multi_rate_wake = Some(nexa_config::MultiRateWake {
                 room_id: "living".into(),
                 verifier_model: "stt/second".into(),
