@@ -1800,19 +1800,19 @@ async fn dead_isochronous_watchdog_reboots_and_enforces_hourly_rate_limit() {
     .unwrap();
 }
 
-struct FixedAzimuthProbe(Arc<Notify>);
+struct FixedAzimuthProbe(Arc<AtomicUsize>);
 
 #[tonic::async_trait]
 impl DspProbe for FixedAzimuthProbe {
     async fn read_azimuth(&self) -> Option<f32> {
-        self.0.notify_one();
+        self.0.fetch_add(1, Ordering::Relaxed);
         Some(1.0)
     }
 }
 
 struct ContinuousDoaSource {
     frames: usize,
-    polled: Arc<Notify>,
+    polled: Arc<AtomicUsize>,
 }
 
 impl CaptureSource for ContinuousDoaSource {
@@ -1827,12 +1827,10 @@ impl CaptureSource for ContinuousDoaSource {
     ) -> Result<(), AudioError> {
         let mut buf = [0.0_f32; FRAME_SAMPLES];
         loop {
-            // Accelerate the 24 seconds of audio, but still require genuine
-            // polls during the initial silence and twice per capped segment.
-            // The second segment includes six frames of overlap.
-            if matches!(self.frames, 0 | 12 | 146 | 164 | 290) {
-                self.polled.notified().await;
-            }
+            // Advance both the 80 ms audio frames and 500 ms DSP polling on
+            // the same simulated clock. Two readings per 12 s are not proof
+            // of a stable direction throughout either complete segment.
+            tokio::time::sleep(Duration::from_millis(80)).await;
             let val = if self.frames < 5 {
                 0.001
             } else if self.frames < 310 {
@@ -1859,10 +1857,11 @@ impl CaptureSource for ContinuousDoaSource {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn continuous_ambient_speech_chains_without_blind_spot_and_tracks_doa() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let (_, service) = services();
+        let polled = Arc::new(AtomicUsize::new(0));
         let (stop, shutdown) = watch::channel(false);
         let mut ambient = service
             .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
@@ -1876,7 +1875,7 @@ async fn continuous_ambient_speech_chains_without_blind_spot_and_tracks_doa() {
                 &room("living"),
                 ContinuousDoaSource {
                     frames: 0,
-                    polled: Arc::new(Notify::new()),
+                    polled: Arc::clone(&polled),
                 },
                 Detector,
                 Detector,
@@ -1893,6 +1892,11 @@ async fn continuous_ambient_speech_chains_without_blind_spot_and_tracks_doa() {
         let second = ambient.next().await.unwrap().unwrap();
         assert!(!first.continues_segment);
         assert!(second.continues_segment);
+        let count = polled.load(Ordering::Relaxed);
+        assert!(
+            (46..=50).contains(&count),
+            "unexpected DSP cadence: {count}"
+        );
         for seg in [&first, &second] {
             assert!(seg.has_doa);
             assert!((seg.doa_azimuth_rad - 1.0).abs() < 0.05);

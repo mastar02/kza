@@ -1539,6 +1539,7 @@ struct NonWakeSegment {
     doa_cos_sum: f32,
     doa_samples: u32,
     last_doa_frame: usize,
+    doa_gap: bool,
     continues_segment: bool,
 }
 
@@ -1564,6 +1565,7 @@ impl NonWakeSegment {
             doa_cos_sum: 0.0,
             doa_samples: 0,
             last_doa_frame: 0,
+            doa_gap: false,
             continues_segment,
         }
     }
@@ -1585,6 +1587,13 @@ impl NonWakeSegment {
                 && let Some(angle) = auto_beam_rad
                 && angle.is_finite()
             {
+                // Cover both edges within one poll interval. Between
+                // observations allow one missed poll (e.g. a brief pause).
+                // Count audio time, even when queued frames drain in a burst.
+                let periods = if self.doa_samples == 0 { 1 } else { 2 };
+                let since = self.total_frames - self.last_doa_frame;
+                self.doa_gap |= frame_duration(since * FRAME_SAMPLES)
+                    > DSP_PROBE_INTERVAL * periods + frame_duration(FRAME_SAMPLES);
                 self.doa_sin_sum += angle.sin();
                 self.doa_cos_sum += angle.cos();
                 self.doa_samples = self.doa_samples.saturating_add(1);
@@ -1622,10 +1631,11 @@ impl NonWakeSegment {
             (self.voiced as f32 / self.total_frames.max(1) as f32).clamp(0.0, 1.0);
         self.recording.continues_segment = self.continues_segment;
         // One poll always has a circular concentration of 1.0. It says
-        // nothing about stability. Do not extrapolate an early pair over
-        // missing telemetry either. Ignore trimmed endpoint silence.
+        // nothing about stability. Neither a late pair nor matching polls
+        // around a gap prove coverage. Ignore trimmed endpoint silence.
         let unobserved = self.total_frames - self.quiet - self.last_doa_frame;
         if self.doa_samples >= 2
+            && !self.doa_gap
             && frame_duration(unobserved * FRAME_SAMPLES)
                 <= DSP_PROBE_INTERVAL + frame_duration(FRAME_SAMPLES)
         {
@@ -2613,6 +2623,46 @@ mod onset_tests {
         tx.send_replace(Some(beam));
         tx.send_replace(None);
         assert!(BeamReading::take(&mut rx).is_none());
+    }
+
+    #[test]
+    fn ambient_direction_requires_coverage_at_both_ends_and_across_the_clip() {
+        // Two agreeing polls cannot describe a whole 12-second voice turn
+        // when most of its early, middle or late samples went unobserved.
+        let direction = |poll: &dyn Fn(usize) -> bool| {
+            let mut segment =
+                NonWakeSegment::with_preroll(UtteranceKind::Ambient, Instant::now(), &[], false);
+            for index in 0..AMBIENT_MAX_FRAMES {
+                let done = segment.observe(
+                    &[0.025; FRAME_SAMPLES],
+                    true,
+                    poll(index).then_some(1.0),
+                    None,
+                );
+                assert_eq!(done, index + 1 == AMBIENT_MAX_FRAMES);
+            }
+            let Some((recording, true)) = segment.finish() else {
+                panic!("lost clip")
+            };
+            assert_eq!(recording.samples.len(), AMBIENT_MAX_FRAMES * FRAME_SAMPLES);
+            if !recording.has_doa {
+                assert_eq!(recording.doa_azimuth_rad, 0.);
+                assert_eq!(recording.doa_stability, 0.);
+            }
+            recording.has_doa
+        };
+        let normal = |i: usize| i.is_multiple_of(6);
+        assert!(direction(&normal));
+        assert!(direction(&|i| normal(i) && i != 72));
+        let gaps = [
+            direction(&|i| matches!(i, 139 | 145)),
+            direction(&|i| matches!(i, 0 | 145)),
+            direction(&|i| matches!(i, 0 | 6)),
+            direction(&|i| normal(i) && i >= 12),
+            direction(&|i| normal(i) && !(72..=78).contains(&i)),
+            direction(&|i| normal(i) && i < 144),
+        ];
+        assert_eq!(gaps, [false; 6]);
     }
 
     #[test]
