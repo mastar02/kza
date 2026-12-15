@@ -1,10 +1,11 @@
 import { mount, unmount } from 'svelte'
 import { describe, expect, it } from 'vitest'
-import { privatePage } from '../src/lib/privateReview'
+import { channelTotals, privatePage } from '../src/lib/privateReview'
 import PrivateTranscripts from '../src/shared/PrivateTranscripts.svelte'
 import wire from './privateReviewWire.json'
 
-const { channels } = wire
+const { channels, levels_dbfs: levels } = wire
+const measured = { ...channels, levels_dbfs: levels }
 const guess = { named: false, intent: 'unknown', target: null, percent: null }
 const evaluation = {
   origin: 'ambient', status: 'unavailable', text: null, changed: false, possible_miss: false,
@@ -47,6 +48,63 @@ describe('private per-clip channels', () => {
     expect(() => read({ duration_ms: 12000, channels: edge })).toThrow()
   })
 
+  it('keeps the two absolute levels private and accounts for independent rounding', () => {
+    const input = structuredClone(measured)
+    const page = read({ channels: input })
+    input.levels_dbfs.voice[0] = 0
+    expect(page.rows[0]?.channels).toEqual(measured)
+    for (const ratio of [23.7, 23.8, 23.9]) {
+      const card = { ...measured, power_ratio_db: [ratio, -2.2] }
+      expect(parse(card).rows[0]?.channels).toEqual(card)
+    }
+    expect(() => read({ channels: measured, room_id: 'other' })).toThrow()
+    expect(() => read({ channels: measured, expires_at: 86451 })).toThrow()
+    expect(() => read({ levels_dbfs: levels })).toThrow()
+    expect(() => read({ evaluation: { ...evaluation, levels_dbfs: levels } })).toThrow()
+    const { live_channel: _, ...rest } = measured
+    expect(channelTotals({ private_mode: true, enabled: true, persistence_failed: false,
+      channel_totals: { segments: 1, ...rest } })).toBeNull()
+  })
+
+  it('rejects malformed nested objects and incoherent dBFS or ratios', () => {
+    for (const bad of [undefined, null, 1, false, {}, [], [levels.voice, levels.background],
+      { voice: levels.voice }, { background: levels.background }, { ...levels, energy: [1, 2] },
+      { ...levels, voice: [0] }, { ...levels, background: [1, 2, 3] },
+      ...[null, undefined, true, '0', NaN, Infinity, -Infinity, -27.61, 0.1, -143.2]
+        .map(level => ({ ...levels, voice: [level, -33.6] }))]) {
+      expect(() => parse({ levels_dbfs: bad })).toThrow()
+    }
+    for (const ratio of [null, 23.6, 24.0]) {
+      expect(() => parse({ ...measured, power_ratio_db: [ratio, -2.2] })).toThrow()
+    }
+    expect(() => parse({ ...measured, voice_frames: 0, ...missing })).toThrow()
+    expect(() => parse({ ...measured, zero_frames: [12, 1], power_ratio_db: [null, -2.2] })).toThrow()
+  })
+
+  it('requires a shared allocation of nonzero frames and near-limit samples', () => {
+    const edge = { live_channel: 0, frames: 150, voice_frames: 1, background_frames: 149,
+      clipped_samples: [1280, 0], zero_frames: [148, 150], power_ratio_db: [143.1, null],
+      levels_dbfs: { voice: [0, null], background: [-143.1, null] } }
+    const longest = (patch: object) => read({ duration_ms: 12000, channels: { ...edge, ...patch } })
+    expect(longest({}).rows[0]?.channels).toEqual(edge)
+    expect(() => longest({ clipped_samples: [1, 0] })).toThrow()
+    expect(() => longest({ levels_dbfs: { voice: [0, null], background: [-143.2, null] } })).toThrow()
+    expect(() => longest({ levels_dbfs: { voice: [0, null], background: [-10, null] },
+      power_ratio_db: [10, null] })).toThrow()
+    const quiet = { levels_dbfs: { voice: [null, -33.6], background: [null, -31.4] },
+      power_ratio_db: [null, -2.2], clipped_samples: [0, 1] }
+    expect(parse({ ...quiet, zero_frames: [20, 1] }).rows[0]?.channels?.levels_dbfs).toEqual(quiet.levels_dbfs)
+    expect(() => parse({ ...quiet, zero_frames: [19, 1] })).toThrow()
+    const two = (db: number, count: number) => read({ duration_ms: 160, channels: {
+      ...edge, frames: 2, background_frames: 1, zero_frames: [0, 2], clipped_samples: [count, 0],
+      power_ratio_db: [0, null], levels_dbfs: { voice: [db, null], background: [db, null] },
+    } })
+    expect(two(-60, 0).rows).toHaveLength(1)
+    expect(two(0, 1280).rows).toHaveLength(1)
+    expect(() => two(-60, 1)).toThrow()
+    expect(() => two(0, 850)).toThrow()
+  })
+
   it('rejects partial, forged or misplaced data, incoherent frames, and impossible ratios', () => {
     for (const value of [undefined, null, [], 0, 'raw',
       ...Object.keys(channels).map(k => Object.fromEntries(Object.entries(channels).filter(([name]) => name !== k)))]) {
@@ -71,7 +129,11 @@ describe('private per-clip channels', () => {
 
   it('shows only the affected clip and clears all measurements on unmount', async () => {
     const silent = { ...channels, clipped_samples: [0, 1], zero_frames: [25, 1], power_ratio_db: [null, -2.2] }
-    const page = privatePage([{ ...row, index: 3, channels }, { ...row, index: 2, channels: silent }, row],
+    const extreme = { ...channels, frames: 1, voice_frames: 1, background_frames: 0,
+      ...missing, zero_frames: [0, 1], clipped_samples: [1280, 0],
+      levels_dbfs: { voice: [0, null], background: [null, null] } }
+    const page = privatePage([{ ...row, index: 4, channels: extreme, duration_ms: 80 },
+      { ...row, index: 3, channels: measured }, { ...row, index: 2, channels: silent }, row],
       'test-room', 'rev', 0)
     const target = document.createElement('div')
     const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
@@ -79,13 +141,20 @@ describe('private per-clip channels', () => {
       const cards = target.querySelectorAll('article')
       expect(cards[0]?.querySelector('table')).toBeNull()
       expect(cards[1]?.querySelector('td')?.textContent).toContain('–')
+      expect(cards[1]?.textContent).not.toContain('dBFS')
       const visible = cards[2]!
       expect(visible.querySelector('summary')?.textContent).toContain('Canal 1 activo')
       const cells = [...visible.querySelectorAll('td')].map(el => el.textContent)
-      expect(cells).toEqual(['23,8', '-2,2', '2', '1', '0', '1'])
+      expect(cells).toEqual(['23,8', '-2,2', '-27,6', '-33,6', '-51,4', '-31,4',
+        '2', '1', '0,0063%', '0,0031%', '0', '1'])
       for (const text of ['25 tramas', '12 con voz', '8 de fondo', '5 intermedias', 'Voz / fondo (dB)',
-        'Muestras saturadas', 'Tramas en cero']) expect(visible.textContent).toContain(text)
+        'Voz RMS (dBFS)', 'Fondo RMS (dBFS)', 'VAD', '99 %', 'Tramas en cero digital',
+        'saturación']) expect(visible.textContent).toContain(text)
+      expect(visible.textContent).not.toContain('Muestras saturadas')
       expect(visible.textContent).not.toContain('SNR')
+      const edge = [...cards[3]!.querySelectorAll('td')].map(el => el.textContent)
+      expect(edge).toEqual(['–', '–', '0,0', 'Cero digital', 'Sin tramas', 'Sin tramas',
+        '1280', '0', '100%', '0%', '0', '1'])
       expect(target.querySelector('article button, article a, article form, audio')).toBeNull()
     } finally {
       await unmount(view)

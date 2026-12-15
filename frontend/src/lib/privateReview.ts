@@ -56,9 +56,12 @@ type SignalReading =
   | { status: 'pending' | 'unavailable'; text: null; guess: null }
 type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading>
 type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
+type DbPair = [number | null, number | null]
+type ChannelLevels = { voice: DbPair; background: DbPair }
 type ChannelCard = {
   live_channel: 0 | 1; frames: number; voice_frames: number; background_frames: number
-  power_ratio_db: [number | null, number | null]; clipped_samples: [number, number]; zero_frames: [number, number]
+  power_ratio_db: DbPair; clipped_samples: [number, number]; zero_frames: [number, number]
+  levels_dbfs?: ChannelLevels
 }
 type Evaluation = {
   primary_status?: keyof typeof primaryReadings
@@ -271,11 +274,50 @@ function pair<T>(value: unknown, check: (n: unknown) => n is T): value is [T, T]
   return Array.isArray(value) && value.length === 2 && check(value[0]) && check(value[1])
 }
 
+// Mirror nexa-web's channel bounds. S16 energy stays below 2^48 even at 12 s.
+// For each possible number of nonzero frames, bound the count of samples at
+// |x| >= 32441 compatible with the independently rounded level.
+function levelBounds(frames: number, zeros: number, db: number | null) {
+  if (db === null) return [{ active: 0, min: 0, max: 0 }]
+  if (!frames || db > 0) return []
+  const full = 32768 ** 2, near = 32441 ** 2, below = 32440 ** 2
+  const scale = frames * 1280 * full
+  const low = Math.ceil(scale * 10 ** ((db - 0.05) / 10))
+  const high = Math.floor(Math.min(scale, scale * 10 ** ((db + 0.05) / 10)))
+  if (low > high) return []
+  const options = []
+  for (let active = Math.max(1, frames - zeros); active <= frames; active++) {
+    const samples = active * 1280
+    const min = Math.ceil(Math.max(0, low - samples * below) / (full - below))
+    // Nonzero frames with no near-limit sample need at least one unit each.
+    const max = Math.floor(Math.min(samples, high / near, (high - active) / (near - 1)))
+    if (min <= max) options.push({ active, min, max })
+  }
+  return options
+}
+
+function consistentLevels(card: ChannelCard, levels: ChannelLevels, i: 0 | 1) {
+  const v = levels.voice[i], b = levels.background[i], db = card.power_ratio_db[i]
+  if (v === null || b === null) {
+    if (db !== null) return false
+  } else if (db === null || Math.abs(v - b - db) > 0.100001) return false
+  const zero = card.zero_frames[i], near = card.clipped_samples[i]
+  const other = card.frames - card.voice_frames - card.background_frames
+  const voice = levelBounds(card.voice_frames, zero, v)
+  const background = levelBounds(card.background_frames, zero, b)
+  return voice.some(a => background.some(b => {
+    const left = card.frames - zero - a.active - b.active
+    return left >= 0 && left <= other && near >= a.min + b.min && near <= a.max + b.max + left * 1280
+  }))
+}
+
 function channelCard(value: unknown, duration: number): ChannelCard {
   const invalid = () => new Error('Invalid private channel comparison')
   const t = record(value)
-  if (!t || !exact(t, ['live_channel', 'frames', 'voice_frames', 'background_frames',
-    'power_ratio_db', 'clipped_samples', 'zero_frames'])) throw invalid()
+  const keys = ['live_channel', 'frames', 'voice_frames', 'background_frames',
+    'power_ratio_db', 'clipped_samples', 'zero_frames']
+  if (t && Object.hasOwn(t, 'levels_dbfs')) keys.push('levels_dbfs')
+  if (!t || !exact(t, keys)) throw invalid()
   const { live_channel: live, frames, voice_frames: voice, background_frames: floor,
     power_ratio_db: ratios, clipped_samples: clipped, zero_frames: zeros } = t
   const tenth = (n: unknown): n is number | null =>
@@ -283,11 +325,20 @@ function channelCard(value: unknown, duration: number): ChannelCard {
   if ((live !== 0 && live !== 1) || !positive(frames) || frames * 80 !== duration ||
       !count(voice) || !count(floor) || voice + floor > frames ||
       !pair(clipped, count) || !pair(zeros, count) || !pair(ratios, tenth)) throw invalid()
+  const card: ChannelCard = { live_channel: live, frames, voice_frames: voice, background_frames: floor,
+    power_ratio_db: [...ratios], clipped_samples: [...clipped], zero_frames: [...zeros] }
+  if (Object.hasOwn(t, 'levels_dbfs')) {
+    const levels = record(t.levels_dbfs)
+    if (!levels || !exact(levels, ['voice', 'background']) ||
+        !pair(levels.voice, tenth) || !pair(levels.background, tenth)) throw invalid()
+    card.levels_dbfs = { voice: [...levels.voice], background: [...levels.background] }
+  }
   for (const i of [0, 1] as const) {
     const db = ratios[i]
     const zero = zeros[i]
     const clips = clipped[i]
-    if (zero > frames || clips > (frames - zero) * 1280) throw invalid()
+    if (zero > frames || clips > (frames - zero) * 1280 ||
+        (card.levels_dbfs && !consistentLevels(card, card.levels_dbfs, i))) throw invalid()
     // One class must be capable of being entirely silent if a ratio is absent.
     if (db === null) {
       if (Math.min(voice, floor) > zero) throw invalid()
@@ -301,8 +352,7 @@ function channelCard(value: unknown, duration: number): ChannelCard {
     }
     if (!voice || !floor || frames - zero < 2 || db < -bound(voice) || db > bound(floor)) throw invalid()
   }
-  return { live_channel: live, frames, voice_frames: voice, background_frames: floor,
-    power_ratio_db: [...ratios], clipped_samples: [...clipped], zero_frames: [...zeros] }
+  return card
 }
 
 export function channelTotals(value: unknown) {
@@ -326,7 +376,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
   let older = 0
   const rows = items.map((item, i): PrivateRow => {
     const row = record(item)
-    if (!row || row.room_id !== room || !positive(row.index) || row.index >= cursor ||
+    if (!row || Object.hasOwn(row, 'levels_dbfs') || row.room_id !== room || !positive(row.index) || row.index >= cursor ||
         !positive(row.at_ms) || !positive(row.duration_ms) || row.duration_ms > 12000 ||
         !positive(row.expires_at) || row.expires_at > Math.floor(row.at_ms / 1000) + 86400 ||
         typeof row.kind !== 'string' || !Object.hasOwn(labels, row.kind) ||

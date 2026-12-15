@@ -7,6 +7,7 @@
   const score = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 3, maximumFractionDigits: 3 })
   const threshold = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   const decibels = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+  const percentage = new Intl.NumberFormat('es-UY', { style: 'percent', maximumFractionDigits: 4 })
   const adjustments = [
     ['neutral', 'Original · lectura de control'],
     ['peak', 'Pico objetivo del 75 %'],
@@ -29,6 +30,15 @@
     })
   })
 </script>
+
+{#snippet levels(label: string, values: readonly (number | null)[], frames: number)}
+  <tr>
+    <th scope="row">{label} RMS (dBFS)</th>
+    {#each values as db}
+      <td>{db !== null ? decibels.format(db || 0) : frames ? 'Cero digital' : 'Sin tramas'}</td>
+    {/each}
+  </tr>
+{/snippet}
 
 {#snippet detector(title: string, value: number, end: number, reference: number)}
   <div class="detector">
@@ -104,7 +114,8 @@
         {@const pair = row.channels}
         <details>
           <summary>Comparar canales de este tramo · Canal {pair.live_channel} activo</summary>
-          <p>El detector del canal activo clasificó {pair.frames} tramas de 80 ms · {pair.voice_frames} con voz,
+          <p>El detector de actividad de voz (VAD) del canal activo clasificó para ambos canales
+            {pair.frames} tramas de 80 ms · {pair.voice_frames} con voz,
             {pair.background_frames} de fondo y {pair.frames - pair.voice_frames - pair.background_frames} intermedias.</p>
           <table aria-label="Mediciones de los dos canales en este tramo">
             <thead><tr><th scope="col">Medida</th><th scope="col">Canal 0</th><th scope="col">Canal 1</th></tr></thead>
@@ -113,12 +124,23 @@
                 <th scope="row">Voz / fondo (dB)</th>
                 {#each pair.power_ratio_db as db}<td>{db === null ? '–' : decibels.format(db)}</td>{/each}
               </tr>
-              <tr><th scope="row">Muestras saturadas</th>{#each pair.clipped_samples as n}<td>{n}</td>{/each}</tr>
-              <tr><th scope="row">Tramas en cero</th>{#each pair.zero_frames as n}<td>{n}</td>{/each}</tr>
+              {#if pair.levels_dbfs}
+                {@render levels('Voz', pair.levels_dbfs.voice, pair.voice_frames)}
+                {@render levels('Fondo', pair.levels_dbfs.background, pair.background_frames)}
+              {/if}
+              <tr><th scope="row">Muestras cerca del límite (≥ 99 %)</th>{#each pair.clipped_samples as n}<td>{n}</td>{/each}</tr>
+              <tr>
+                <th scope="row">Porcentaje cerca del límite</th>
+                {#each pair.clipped_samples as n}<td>{percentage.format(n / (pair.frames * 1280))}</td>{/each}
+              </tr>
+              <tr><th scope="row">Tramas en cero digital</th>{#each pair.zero_frames as n}<td>{n}</td>{/each}</tr>
             </tbody>
           </table>
           <p class="muted">Voz / fondo compara la potencia media de las tramas con voz y las de fondo.
-            El guion indica datos insuficientes. Esta medida por sí sola no indica qué canal reconoce mejor.</p>
+            El guion indica datos insuficientes. En cero digital todas las muestras valen cero.
+            {#if pair.levels_dbfs}Los niveles RMS se expresan en dBFS, con 0 como máximo de escala.{/if}</p>
+          <p class="muted">El porcentaje se calcula sobre todas las muestras de cada canal.
+            Alcanzar el 99 % de escala no confirma saturación. Estos datos por sí solos no indican qué canal reconoce mejor.</p>
         </details>
       {/if}
       {#if evaluation.replay}
