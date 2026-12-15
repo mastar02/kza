@@ -182,6 +182,26 @@ message AudioUtterance {
   // or new COMMAND within a winner's window. Empty for ambient, recovery and MULTI_RATE_WAKE.
   // Receivers must match an admitted turn in the same room and capture epoch.
   string follow_up_of = 19;
+  // Optional transient diagnostics for this exact mono clip. Never a source
+  // of authority or a reason to select a different microphone or channel.
+  ChannelComparison channels = 20;
+}
+
+// Simultaneous S16_LE statistics, not a second audio stream. Present only
+// for complete 1280-sample frames at 16 kHz. All arrays have exactly two
+// entries in hardware channel order [0, 1]. Reject incomplete diagnostics
+// independently of the mono clip. Retention requires private review admission.
+message ChannelComparison {
+  optional uint32 live_channel = 1; // Zero-based index of the transmitted PCM.
+  // Both channels use the live VAD. Intermediate probabilities contribute
+  // only to total energy, clipping and exact-zero counts.
+  uint32 voice_frames = 2; // Probability in [0.5, 1].
+  uint32 background_frames = 3; // Probability in [0, 0.2).
+  repeated uint64 energy = 4; // Sum of squared signed 16-bit samples.
+  repeated uint64 voice_energy = 5;
+  repeated uint64 background_energy = 6;
+  repeated uint32 clipped_samples = 7; // Absolute sample >= 32441.
+  repeated uint32 zero_frames = 8; // Every sample is zero in that frame.
 }
 
 message PlayAudioChunk {

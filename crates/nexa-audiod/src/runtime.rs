@@ -1177,6 +1177,7 @@ impl Recording {
         latency_ms: u32,
     ) -> AudioUtterance {
         AudioUtterance {
+            channels: None,
             audio_start_bound_unix_ms: self.audio_start_bound(AmbientStamp::now()),
             utterance_id: self.id.to_string(),
             follow_up_of: match self.kind {
