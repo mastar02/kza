@@ -1,0 +1,601 @@
+//! Opt-in snapshots for frozen synthetic WAVs. Only inference values are
+//! replayed. RoomPipeline still owns the PCM, policy, endpoint and verifier.
+
+use std::collections::VecDeque;
+use std::env;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use nexa_audiod::dsp::{FRAME_SAMPLES, SAMPLE_RATE};
+use nexa_audiod::traits::AudioError;
+use ring::digest::{Context, SHA256, digest};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::RawWake;
+
+const FORMAT: &str = "nexa-synthetic-inference-v1";
+const BANKS: [(&str, usize); 3] = [
+    (
+        "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
+        348,
+    ),
+    (
+        "c1b3df9278ca225cbcd10097857fd03c091d2142f2427bb300ac518f861dbf07",
+        576,
+    ),
+    (
+        "ad400c763e6d2f5cc6a01317599c561d5547d952b5348172f25b8420a6cc3140",
+        280,
+    ),
+];
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        write!(out, "{b:02x}").unwrap();
+    }
+    out
+}
+
+fn sha(data: &[u8]) -> String {
+    hex(digest(&SHA256, data).as_ref())
+}
+
+fn external(path: &Path) {
+    assert!(
+        path.is_absolute() && !path.ancestors().any(|p| p.join(".git").exists()),
+        "cache mode needs absolute paths outside Git"
+    );
+}
+
+fn input(path: &Path) -> Vec<u8> {
+    external(path);
+    external(&path.canonicalize().unwrap());
+    assert!(path.is_file(), "missing inference asset");
+    fs::read(path).unwrap()
+}
+
+fn output(path: &Path) {
+    let parent = path.parent().unwrap();
+    external(parent);
+    assert!(
+        parent.canonicalize().unwrap() == parent && path.symlink_metadata().is_err(),
+        "output exists or traverses a link"
+    );
+}
+
+fn publish(path: &Path, bytes: &[u8]) {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    tmp.write_all(bytes).unwrap();
+    tmp.as_file().sync_all().unwrap();
+    tmp.persist_noclobber(path).unwrap();
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Key {
+    format: String,
+    manifest: String,
+    adapter: [String; 3],
+    ort: String,
+    arch: String,
+    rate: u32,
+    frame: usize,
+    vad: String,
+    primary: [String; 3],
+    bank: bool,
+    probe: Option<[String; 3]>,
+}
+
+impl Key {
+    fn verify(&self, request: &Self) {
+        // A policy may omit a recorded input, never invent a missing one.
+        let mut available = self.clone();
+        available.bank &= request.bank;
+        if request.probe.is_none() {
+            available.probe = None;
+        }
+        assert!(
+            available == *request,
+            "incompatible inference key or missing engine"
+        );
+    }
+}
+
+struct Assets {
+    manifest: PathBuf,
+    ort: PathBuf,
+    vad: PathBuf,
+    primary: PathBuf,
+    bank: bool,
+    probe: Option<PathBuf>,
+}
+
+impl Assets {
+    fn key(&self) -> Key {
+        let head = |path: &Path| {
+            [
+                sha(&input(path)),
+                sha(&input(&path.with_file_name("melspectrogram.onnx"))),
+                sha(&input(&path.with_file_name("embedding_model.onnx"))),
+            ]
+        };
+        Key {
+            format: FORMAT.into(),
+            manifest: sha(&input(&self.manifest)),
+            adapter: [
+                sha(include_bytes!("../../src/hw/onnx/mod.rs")),
+                sha(include_bytes!("../../src/hw/onnx/wake.rs")),
+                sha(include_bytes!("../../src/wake_bank.rs")),
+            ],
+            ort: sha(&input(&self.ort)),
+            arch: env::consts::ARCH.into(),
+            rate: SAMPLE_RATE,
+            frame: FRAME_SAMPLES,
+            vad: sha(&input(&self.vad)),
+            primary: head(&self.primary),
+            bank: self.bank,
+            probe: self.probe.as_deref().map(head),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Signal {
+    id: String,
+    wav: String,
+    pcm: String,
+    frames: Vec<String>,
+}
+
+impl Signal {
+    fn new(id: String, wav: String, pcm: &[f32]) -> Self {
+        assert!(
+            !pcm.is_empty() && pcm.len().is_multiple_of(FRAME_SAMPLES),
+            "partial PCM"
+        );
+        let mut hash = Context::new(&SHA256);
+        let mut bytes = [0u8; FRAME_SAMPLES * 4];
+        let mut frames = Vec::with_capacity(pcm.len() / FRAME_SAMPLES);
+        for frame in pcm.chunks_exact(FRAME_SAMPLES) {
+            for (out, sample) in bytes.chunks_exact_mut(4).zip(frame) {
+                out.copy_from_slice(&sample.to_le_bytes());
+            }
+            hash.update(&bytes);
+            frames.push(sha(&bytes));
+        }
+        Self {
+            id,
+            wav,
+            pcm: hex(hash.finish().as_ref()),
+            frames,
+        }
+    }
+}
+
+// Preserve the exact IEEE-754 values (including near a decision boundary).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scores {
+    vad: u32,
+    primary: u32,
+    bank: Option<u32>,
+    probe: Option<u32>,
+    native_wake_ms: u32,
+}
+
+impl Scores {
+    fn verify(&self, bank: bool, probe: bool) {
+        assert!(
+            self.bank.is_some() == bank && self.probe.is_some() == probe,
+            "missing or extra secondary score"
+        );
+        for value in [Some(self.vad), Some(self.primary), self.bank, self.probe]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                (0.0..=1.0).contains(&f32::from_bits(value)),
+                "invalid probability"
+            );
+        }
+        let ms = f32::from_bits(self.native_wake_ms);
+        assert!(ms.is_finite() && ms >= 0.0, "invalid native timing");
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wave {
+    signal: Signal,
+    scores: Vec<Scores>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bank {
+    key: Key,
+    waves: VecDeque<Wave>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Archive {
+    sha256: String,
+    bank: Bank,
+}
+
+impl Archive {
+    fn encode(bank: Bank) -> Vec<u8> {
+        let sha256 = sha(&serde_json::to_vec(&bank).unwrap());
+        serde_json::to_vec(&Self { sha256, bank }).unwrap()
+    }
+
+    fn decode(bytes: &[u8], key: &Key, count: usize) -> Bank {
+        let Self { sha256, bank } =
+            serde_json::from_slice(bytes).unwrap_or_else(|_| panic!("invalid cache encoding"));
+        assert_eq!(
+            sha256,
+            sha(&serde_json::to_vec(&bank).unwrap()),
+            "cache integrity failure"
+        );
+        bank.key.verify(key);
+        assert_eq!(bank.waves.len(), count, "incomplete bank");
+        for wave in &bank.waves {
+            assert!(
+                !wave.scores.is_empty() && wave.scores.len() == wave.signal.frames.len(),
+                "incomplete frame scores"
+            );
+            for scores in &wave.scores {
+                scores.verify(bank.key.bank, bank.key.probe.is_some());
+            }
+        }
+        bank
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Phase {
+    Start,
+    ResetWake,
+    Vad,
+    Wake(u32),
+}
+
+struct Stream {
+    pcm: Arc<[f32]>,
+    wave: Wave,
+    index: usize,
+    phase: Phase,
+    replay: bool,
+    bank: bool,
+    probe: bool,
+    started: Instant,
+    lookup_ms: f64,
+}
+
+impl Stream {
+    fn check_samples(&self, samples: &[f32]) {
+        let offset = self.index * FRAME_SAMPLES;
+        assert!(
+            samples.len() == FRAME_SAMPLES
+                && offset + FRAME_SAMPLES <= self.pcm.len()
+                && self.pcm[offset..offset + FRAME_SAMPLES]
+                    .iter()
+                    .zip(samples)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "model input mismatch at frame {}",
+            self.index
+        );
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Cursor(Arc<Mutex<Stream>>);
+
+impl Cursor {
+    fn begin(signal: Signal, pcm: Arc<[f32]>, loaded: Option<Wave>, key: &Key) -> Self {
+        let replay = loaded.is_some();
+        let wave = match loaded {
+            Some(wave) => {
+                assert!(
+                    wave.signal == signal,
+                    "different case, PCM or frame sequence"
+                );
+                wave
+            }
+            None => Wave {
+                signal,
+                scores: Vec::new(),
+            },
+        };
+        Self(Arc::new(Mutex::new(Stream {
+            pcm,
+            wave,
+            index: 0,
+            phase: Phase::Start,
+            replay,
+            bank: key.bank,
+            probe: key.probe.is_some(),
+            started: Instant::now(),
+            lookup_ms: 0.,
+        })))
+    }
+
+    pub(super) fn reset_vad(&self) {
+        let mut stream = self.0.lock().unwrap();
+        assert_eq!(stream.phase, Phase::Start, "unexpected model reset");
+        stream.phase = Phase::ResetWake;
+    }
+
+    pub(super) fn reset_wake(&self) {
+        let mut stream = self.0.lock().unwrap();
+        assert_eq!(stream.phase, Phase::ResetWake, "unexpected wake reset");
+        stream.phase = Phase::Vad;
+    }
+
+    pub(super) fn vad(
+        &self,
+        samples: &[f32],
+        infer: impl FnOnce() -> Result<f32, AudioError>,
+    ) -> Result<f32, AudioError> {
+        let tick = Instant::now();
+        let mut s = self.0.lock().unwrap();
+        assert_eq!(s.phase, Phase::Vad, "unexpected VAD call");
+        s.check_samples(samples);
+        let value = if s.replay {
+            f32::from_bits(s.wave.scores[s.index].vad)
+        } else {
+            infer()?
+        };
+        assert!((0.0..=1.0).contains(&value), "invalid VAD");
+        s.phase = Phase::Wake(value.to_bits());
+        if s.replay {
+            s.lookup_ms += tick.elapsed().as_secs_f64() * 1000.;
+        }
+        Ok(value)
+    }
+
+    pub(super) fn wake(
+        &self,
+        samples: &[f32],
+        infer: impl FnOnce() -> Result<RawWake, AudioError>,
+    ) -> Result<RawWake, AudioError> {
+        let tick = Instant::now();
+        let mut s = self.0.lock().unwrap();
+        let Phase::Wake(vad) = s.phase else {
+            panic!("unexpected wake call")
+        };
+        s.check_samples(samples);
+        let value = if s.replay {
+            let row = s.wave.scores[s.index];
+            RawWake {
+                primary: f32::from_bits(row.primary),
+                bank: row.bank.filter(|_| s.bank).map(f32::from_bits),
+                probe: row.probe.filter(|_| s.probe).map(f32::from_bits),
+                native_ms: f32::from_bits(row.native_wake_ms),
+            }
+        } else {
+            let raw = infer()?;
+            let row = Scores {
+                vad,
+                primary: raw.primary.to_bits(),
+                bank: raw.bank.map(f32::to_bits),
+                probe: raw.probe.map(f32::to_bits),
+                native_wake_ms: raw.native_ms.to_bits(),
+            };
+            row.verify(s.bank, s.probe);
+            s.wave.scores.push(row);
+            raw
+        };
+        s.index += 1;
+        s.phase = Phase::Vad;
+        if s.replay {
+            s.lookup_ms += tick.elapsed().as_secs_f64() * 1000.;
+        }
+        Ok(value)
+    }
+
+    fn finish(self) -> (Wave, f64, f64) {
+        let s = Arc::try_unwrap(self.0)
+            .unwrap_or_else(|_| panic!("inference worker still holds a cursor"))
+            .into_inner()
+            .unwrap();
+        assert!(
+            s.phase == Phase::Vad
+                && s.index == s.wave.signal.frames.len()
+                && s.index == s.wave.scores.len(),
+            "incomplete inference sequence"
+        );
+        (
+            s.wave,
+            s.started.elapsed().as_secs_f64() * 1000.,
+            s.lookup_ms,
+        )
+    }
+}
+
+pub(super) struct Cache {
+    path: PathBuf,
+    report: PathBuf,
+    assets: Assets,
+    request: Key,
+    data: Bank,
+    loaded: Option<String>,
+    count: usize,
+    processed: usize,
+    capture: Vec<u8>,
+    wall_ms: f64,
+    lookup_ms: f64,
+    native_ms: f64,
+    frames: usize,
+}
+
+impl Cache {
+    pub(super) fn open(
+        root: &Path,
+        models: &Path,
+        primary: &Path,
+        bank: bool,
+        probe: Option<&Path>,
+        capture: &Path,
+    ) -> Option<Self> {
+        let (path, replay) = match (
+            env::var_os("NEXA_LAB_CACHE_WRITE"),
+            env::var_os("NEXA_LAB_CACHE_READ"),
+        ) {
+            (None, None) => return None,
+            (Some(write), None) => (PathBuf::from(write), false),
+            (None, Some(read)) => (PathBuf::from(read), true),
+            _ => panic!("choose exactly one cache mode"),
+        };
+        let mut report = capture.as_os_str().to_os_string();
+        report.push(".cache.json");
+        let report = PathBuf::from(report);
+        for dest in [path.as_path(), capture, report.as_path()] {
+            assert!(
+                !dest.starts_with(root) && !dest.starts_with(models),
+                "cache outputs inside inputs"
+            );
+        }
+        assert!(path != capture && path != report, "conflicting cache paths");
+        output(capture);
+        output(&report);
+        if !replay {
+            output(&path);
+        }
+        assert_eq!(
+            probe.is_some(),
+            env::var_os("NEXA_LAB_PROBE_MIN").is_some(),
+            "incomplete P12 options"
+        );
+        let assets = Assets {
+            manifest: root.join("manifest.jsonl"),
+            ort: PathBuf::from(
+                env::var_os("ORT_DYLIB_PATH")
+                    .unwrap_or_else(|| panic!("cache requires ORT_DYLIB_PATH")),
+            ),
+            vad: models.join("vad/silero_vad.onnx"),
+            primary: primary.to_path_buf(),
+            bank,
+            probe: probe.map(PathBuf::from),
+        };
+        let request = assets.key();
+        let &(_, count) = BANKS
+            .iter()
+            .find(|(hash, _)| *hash == request.manifest)
+            .unwrap_or_else(|| panic!("unknown synthetic bank"));
+        let (data, loaded) = if replay {
+            assert!(
+                !path.is_symlink() && path.metadata().unwrap().len() <= 128 * 1024 * 1024,
+                "invalid cache file"
+            );
+            let bytes = input(&path);
+            (Archive::decode(&bytes, &request, count), Some(sha(&bytes)))
+        } else {
+            (
+                Bank {
+                    key: request.clone(),
+                    waves: VecDeque::new(),
+                },
+                None,
+            )
+        };
+        Some(Self {
+            path,
+            report,
+            assets,
+            request,
+            data,
+            loaded,
+            count,
+            processed: 0,
+            capture: Vec::new(),
+            wall_ms: 0.,
+            lookup_ms: 0.,
+            native_ms: 0.,
+            frames: 0,
+        })
+    }
+
+    pub(super) fn start(&mut self, row: &Value, pcm: Arc<[f32]>) -> Cursor {
+        assert!(self.processed < self.count, "too many WAVs");
+        let signal = Signal::new(
+            row["id"].as_str().unwrap().to_owned(),
+            row["sha256"].as_str().unwrap().to_owned(),
+            &pcm,
+        );
+        let cached = self
+            .loaded
+            .as_ref()
+            .map(|_| self.data.waves.pop_front().unwrap());
+        Cursor::begin(signal, pcm, cached, &self.request)
+    }
+
+    pub(super) fn complete(&mut self, cursor: Cursor, result: &Value) {
+        let (wave, ms, lookup_ms) = cursor.finish();
+        assert_eq!(result["id"], wave.signal.id);
+        assert_eq!(result["sha256"], wave.signal.wav);
+        assert_eq!(result["frames"], wave.scores.len());
+        self.wall_ms += ms;
+        self.lookup_ms += lookup_ms;
+        self.native_ms += wave
+            .scores
+            .iter()
+            .map(|x| f64::from(f32::from_bits(x.native_wake_ms)))
+            .sum::<f64>();
+        self.frames += wave.scores.len();
+        self.processed += 1;
+        if self.loaded.is_none() {
+            self.data.waves.push_back(wave);
+        }
+        writeln!(self.capture, "{result}").unwrap();
+    }
+
+    pub(super) fn finish(
+        self,
+        mut out: File,
+        threshold: f32,
+        settle_ms: u64,
+        probe_min: Option<f32>,
+    ) {
+        assert!(
+            self.processed == self.count && self.request == self.assets.key(),
+            "incomplete bank or changed inference assets"
+        );
+        let stored_key = self.data.key.clone();
+        let replay_lookup = self.loaded.as_ref().map(|_| self.lookup_ms);
+        let (mode, trace, cache_sha) = if let Some(pin) = self.loaded {
+            assert!(self.data.waves.is_empty(), "unconsumed waves");
+            assert_eq!(sha(&input(&self.path)), pin, "cache changed during replay");
+            ("read", "recorded_native_ms", pin)
+        } else {
+            assert_eq!(self.data.waves.len(), self.count);
+            let bytes = Archive::encode(self.data);
+            publish(&self.path, &bytes);
+            ("write", "native_ms", sha(&bytes))
+        };
+        let report = json!({
+            "schema":FORMAT,"mode":mode,"cases":self.count,"frames":self.frames,
+            "capture_sha256":sha(&self.capture),"cache_sha256":cache_sha,
+            "requested":self.request,"stored":stored_key,
+            "policy":{"threshold":threshold,"settle_ms":settle_ms,"probe_min":probe_min},
+            "trace_wake_timing":trace,"recorded_wake_sum_ms":self.native_ms,
+            "replay_lookup_sum_ms":replay_lookup,
+            "pipeline_wall_sum_ms":self.wall_ms,"parakeet":"live",
+        });
+        out.write_all(&self.capture).unwrap();
+        out.sync_all().unwrap();
+        publish(&self.report, &serde_json::to_vec_pretty(&report).unwrap());
+    }
+}
+
+#[cfg(test)]
+#[path = "inference_cache_tests.rs"]
+mod tests;

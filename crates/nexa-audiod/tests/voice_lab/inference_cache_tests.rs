@@ -1,0 +1,250 @@
+use super::*;
+
+fn key() -> Key {
+    Key {
+        format: FORMAT.into(),
+        manifest: "tune".into(),
+        adapter: ["session".into(), "oww".into(), "bank".into()],
+        ort: "runtime".into(),
+        arch: "cpu".into(),
+        rate: SAMPLE_RATE,
+        frame: FRAME_SAMPLES,
+        vad: "silero".into(),
+        primary: ["base".into(), "mel".into(), "embedding".into()],
+        bank: true,
+        probe: Some(["p12".into(), "mel".into(), "embedding".into()]),
+    }
+}
+
+fn pcm() -> Arc<[f32]> {
+    let mut audio = vec![0.125; 2 * FRAME_SAMPLES];
+    audio[FRAME_SAMPLES] = -0.25;
+    Arc::from(audio)
+}
+
+fn signal(audio: &[f32]) -> Signal {
+    Signal::new("test-a".into(), "synthetic".into(), audio)
+}
+
+fn recording() -> Cursor {
+    let audio = pcm();
+    let cursor = Cursor::begin(signal(&audio), audio, None, &key());
+    cursor.reset_vad();
+    cursor.reset_wake();
+    cursor
+}
+
+fn output(i: usize) -> RawWake {
+    RawWake {
+        primary: if i == 0 {
+            0.40
+        } else {
+            f32::from_bits(0.40_f32.to_bits() - 1)
+        },
+        bank: Some(0.65),
+        probe: Some(if i == 0 { 0.90 } else { 0.60 }),
+        native_ms: 1.25,
+    }
+}
+
+fn recorded() -> Bank {
+    let cursor = recording();
+    for (i, samples) in pcm().chunks_exact(FRAME_SAMPLES).enumerate() {
+        cursor.vad(samples, || Ok(0.47)).unwrap();
+        cursor.wake(samples, || Ok(output(i))).unwrap();
+    }
+    let (wave, _, _) = cursor.finish();
+    Bank {
+        key: key(),
+        waves: VecDeque::from([wave]),
+    }
+}
+
+#[test]
+fn exact_round_trip_skips_both_engines_and_applies_policy_only_after_replay() {
+    let bytes = Archive::encode(recorded());
+    assert_eq!(bytes, Archive::encode(recorded()));
+    for (bank, probe) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut request = key();
+        request.bank = bank;
+        if !probe {
+            request.probe = None;
+        }
+        let mut data = Archive::decode(&bytes, &request, 1);
+        let audio = pcm();
+        let cursor = Cursor::begin(
+            signal(&audio),
+            audio.clone(),
+            data.waves.pop_front(),
+            &request,
+        );
+        cursor.reset_vad();
+        cursor.reset_wake();
+        for (i, samples) in audio.chunks_exact(FRAME_SAMPLES).enumerate() {
+            let vad = cursor
+                .vad(samples, || panic!("unexpected native VAD"))
+                .unwrap();
+            let raw = cursor
+                .wake(samples, || panic!("unexpected native wake"))
+                .unwrap();
+            assert_eq!(vad.to_bits(), 0.47_f32.to_bits());
+            assert_eq!(raw.primary.to_bits(), output(i).primary.to_bits());
+            assert_eq!(raw.native_ms, output(i).native_ms);
+            assert_eq!(raw.bank, output(i).bank.filter(|_| bank));
+            assert_eq!(raw.probe, output(i).probe.filter(|_| probe));
+            if !probe {
+                assert_eq!(raw.additional(None).unwrap(), raw.bank);
+            } else if i == 0 {
+                assert_eq!(raw.additional(Some(0.9)).unwrap(), Some(0.9));
+                assert_eq!(
+                    raw.additional(Some(0.95)).unwrap(),
+                    Some(if bank { 0.65 } else { 0.0 })
+                );
+            } else {
+                assert_eq!(
+                    raw.additional(Some(0.55)).unwrap(),
+                    Some(if bank { 0.65 } else { 0.60 })
+                );
+            }
+        }
+        cursor.finish();
+        assert!(data.waves.is_empty());
+    }
+}
+
+#[test]
+fn every_changed_inference_input_invalidates_the_key() {
+    let bytes = Archive::encode(recorded());
+    let mutations: [fn(&mut Key); 10] = [
+        |k| k.format.clear(),
+        |k| k.manifest.clear(),
+        |k| k.adapter[2].clear(),
+        |k| k.ort.clear(),
+        |k| k.arch.clear(),
+        |k| k.rate *= 2,
+        |k| k.frame /= 2,
+        |k| k.vad.clear(),
+        |k| k.primary[1].clear(),
+        |k| k.probe.as_mut().unwrap()[0].clear(),
+    ];
+    for mutate in mutations {
+        let mut request = key();
+        mutate(&mut request);
+        assert!(std::panic::catch_unwind(|| Archive::decode(&bytes, &request, 1)).is_err());
+    }
+}
+
+#[test]
+#[should_panic(expected = "missing engine")]
+fn a_primary_only_recording_cannot_supply_a_secondary() {
+    let mut source = key();
+    source.bank = false;
+    source.verify(&key());
+}
+
+#[test]
+#[should_panic(expected = "missing engine")]
+fn a_missing_probe_cannot_be_requested() {
+    let mut source = key();
+    source.probe = None;
+    source.verify(&key());
+}
+
+#[test]
+#[should_panic(expected = "incomplete bank")]
+fn missing_wave() {
+    Archive::decode(&Archive::encode(recorded()), &key(), 2);
+}
+
+#[test]
+#[should_panic(expected = "incomplete frame scores")]
+fn partial_scores() {
+    let mut data = recorded();
+    data.waves[0].scores.pop();
+    Archive::decode(&Archive::encode(data), &key(), 1);
+}
+
+#[test]
+#[should_panic(expected = "invalid probability")]
+fn invalid_vad_bits() {
+    let mut data = recorded();
+    data.waves[0].scores[0].vad = f32::NAN.to_bits();
+    Archive::decode(&Archive::encode(data), &key(), 1);
+}
+
+#[test]
+#[should_panic(expected = "missing or extra secondary score")]
+fn a_failed_bank_is_not_a_zero() {
+    let mut data = recorded();
+    data.waves[0].scores[1].bank = None;
+    Archive::decode(&Archive::encode(data), &key(), 1);
+}
+
+#[test]
+#[should_panic(expected = "invalid cache encoding")]
+fn truncated_file() {
+    let mut bytes = Archive::encode(recorded());
+    bytes.pop();
+    Archive::decode(&bytes, &key(), 1);
+}
+
+#[test]
+#[should_panic(expected = "cache integrity failure")]
+fn valid_but_reordered_probabilities() {
+    let bytes = Archive::encode(recorded());
+    let mut archive: Archive = serde_json::from_slice(&bytes).unwrap();
+    archive.bank.waves[0].scores.swap(0, 1);
+    Archive::decode(&serde_json::to_vec(&archive).unwrap(), &key(), 1);
+}
+
+#[test]
+#[should_panic(expected = "different case")]
+fn same_wave_different_id() {
+    let audio = pcm();
+    let mut other = signal(&audio);
+    other.id = "test-b".into();
+    Cursor::begin(other, audio, recorded().waves.pop_front(), &key());
+}
+
+#[test]
+#[should_panic(expected = "different case")]
+fn changed_pcm_under_same_wav_label() {
+    let mut audio = pcm();
+    Arc::make_mut(&mut audio)[17] = 0.1249;
+    Cursor::begin(signal(&audio), audio, recorded().waves.pop_front(), &key());
+}
+
+#[test]
+#[should_panic(expected = "model input mismatch")]
+fn vad_wake_inputs_must_match() {
+    let cursor = recording();
+    let audio = pcm();
+    cursor.vad(&audio[..FRAME_SAMPLES], || Ok(0.)).unwrap();
+    cursor
+        .wake(&audio[FRAME_SAMPLES..], || Ok(output(0)))
+        .unwrap();
+}
+
+#[test]
+#[should_panic(expected = "unexpected model reset")]
+fn no_model_reset_midstream() {
+    let cursor = recording();
+    cursor.vad(&pcm()[..FRAME_SAMPLES], || Ok(0.)).unwrap();
+    cursor.reset_vad();
+}
+
+#[test]
+#[should_panic(expected = "unexpected wake call")]
+fn no_wake_without_vad() {
+    recording()
+        .wake(&pcm()[..FRAME_SAMPLES], || Ok(output(0)))
+        .unwrap();
+}
+
+#[test]
+#[should_panic(expected = "incomplete inference sequence")]
+fn no_unfinished_wave() {
+    let cursor = recording();
+    cursor.vad(&pcm()[..FRAME_SAMPLES], || Ok(0.)).unwrap();
+    cursor.finish();
+}

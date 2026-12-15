@@ -32,6 +32,10 @@ use tokio::sync::watch;
 use tokio_stream::StreamExt;
 use tonic::Request;
 
+#[cfg(feature = "voice-lab")]
+#[path = "voice_lab/inference_cache.rs"]
+mod inference_cache;
+
 struct Pcm(Arc<[f32]>);
 
 impl CaptureSource for Pcm {
@@ -71,29 +75,91 @@ impl ShadowStt for Verifier {
     }
 }
 
-struct Engine<T>(Arc<Mutex<T>>);
+struct Engine<T> {
+    model: Arc<Mutex<T>>,
+    #[cfg(feature = "voice-lab")]
+    cursor: Option<inference_cache::Cursor>,
+}
 
 impl<T: VadEngine> VadEngine for Engine<T> {
     fn reset(&mut self) {
-        self.0.lock().unwrap().reset();
+        #[cfg(feature = "voice-lab")]
+        if let Some(cursor) = &self.cursor {
+            cursor.reset_vad();
+        }
+        self.model.lock().unwrap().reset();
     }
 
     fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
-        self.0.lock().unwrap().speech_probability(samples)
+        let infer = || self.model.lock().unwrap().speech_probability(samples);
+        #[cfg(feature = "voice-lab")]
+        if let Some(cursor) = &self.cursor {
+            return cursor.vad(samples, infer);
+        }
+        infer()
     }
 }
 
 type Wake = WakeBank<OpenWakeWord>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RawWake {
+    primary: f32,
+    bank: Option<f32>,
+    probe: Option<f32>,
+    native_ms: f32,
+}
+
+impl RawWake {
+    fn additional(self, minimum: Option<f32>) -> Result<Option<f32>, AudioError> {
+        match (self.probe, minimum) {
+            (None, None) => Ok(self.bank),
+            (Some(score), Some(minimum)) => {
+                // None cancels an in-progress capture. A probe below its
+                // threshold still exists and supplies a live zero.
+                let candidate = if score >= minimum { score } else { 0.0 };
+                Ok(Some(candidate.max(self.bank.unwrap_or_default())))
+            }
+            _ => Err(AudioError::Rejected),
+        }
+    }
+}
 
 struct Measured {
     engine: Arc<Mutex<Wake>>,
     probe: Option<(Arc<Mutex<OpenWakeWord>>, f32)>,
     additional: Option<f32>,
     trace: Arc<Mutex<Vec<[f32; 3]>>>,
+    #[cfg(feature = "voice-lab")]
+    cursor: Option<inference_cache::Cursor>,
+}
+
+impl Measured {
+    fn infer(&self, samples: &[f32]) -> Result<RawWake, AudioError> {
+        let mut engine = self.engine.lock().unwrap();
+        let start = Instant::now();
+        let primary = engine.wake_score(samples)?;
+        let bank = engine.additional_score();
+        let probe = self
+            .probe
+            .as_ref()
+            .map(|(model, _)| model.lock().unwrap().wake_score(samples))
+            .transpose()?;
+        Ok(RawWake {
+            primary,
+            bank,
+            probe,
+            native_ms: start.elapsed().as_secs_f32() * 1000.,
+        })
+    }
 }
 
 impl WakeEngine for Measured {
     fn reset(&mut self) {
+        #[cfg(feature = "voice-lab")]
+        if let Some(cursor) = &self.cursor {
+            cursor.reset_wake();
+        }
         self.engine.lock().unwrap().reset();
         if let Some((probe, _)) = &self.probe {
             probe.lock().unwrap().reset();
@@ -102,23 +168,21 @@ impl WakeEngine for Measured {
     }
 
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
-        let mut engine = self.engine.lock().unwrap();
-        let start = Instant::now();
-        let score = engine.wake_score(samples)?;
-        self.additional = engine.additional_score();
-        if let Some((probe, minimum)) = &self.probe {
-            let score = probe.lock().unwrap().wake_score(samples)?;
-            // None means the secondary engine disappeared and cancels an
-            // in-progress capture. A score below the trigger is still live.
-            let candidate = if score >= *minimum { score } else { 0.0 };
-            self.additional = Some(candidate.max(self.additional.unwrap_or_default()));
-        }
+        #[cfg(feature = "voice-lab")]
+        let raw = match &self.cursor {
+            Some(cursor) => cursor.wake(samples, || self.infer(samples))?,
+            None => self.infer(samples)?,
+        };
+        #[cfg(not(feature = "voice-lab"))]
+        let raw = self.infer(samples)?;
+        // Policy belongs after inference, including when replaying a frozen bank.
+        self.additional = raw.additional(self.probe.as_ref().map(|(_, minimum)| *minimum))?;
         self.trace.lock().unwrap().push([
-            score,
+            raw.primary,
             self.additional.unwrap_or_default(),
-            start.elapsed().as_secs_f32() * 1000.,
+            raw.native_ms,
         ]);
-        Ok(score)
+        Ok(raw.primary)
     }
 
     fn additional_score(&self) -> Option<f32> {
@@ -156,7 +220,11 @@ fn room() -> RoomDefinition {
 }
 
 impl Lab {
-    async fn replay(&self, pcm: Arc<[f32]>) -> Value {
+    async fn replay(
+        &self,
+        pcm: Arc<[f32]>,
+        #[cfg(feature = "voice-lab")] cursor: Option<inference_cache::Cursor>,
+    ) -> Value {
         let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
         control.acknowledge_resumed(0).unwrap();
         let service = Arc::new(
@@ -178,12 +246,18 @@ impl Lab {
         let pipe = RoomPipeline::new(
             &room(),
             Pcm(pcm.clone()),
-            Engine(self.vad.clone()),
+            Engine {
+                model: self.vad.clone(),
+                #[cfg(feature = "voice-lab")]
+                cursor: cursor.clone(),
+            },
             Measured {
                 engine: self.wake.clone(),
                 probe: self.probe.clone(),
                 additional: None,
                 trace: trace.clone(),
+                #[cfg(feature = "voice-lab")]
+                cursor,
             },
             self.threshold,
         );
@@ -476,19 +550,34 @@ async fn synthetic_capture() {
         settle_ms == 0 || cfg!(feature = "voice-lab"),
         "missing voice-lab feature"
     );
-    init_cpu().unwrap();
     let model_path = env::var_os("NEXA_LAB_WAKE")
         .map(PathBuf::from)
         .unwrap_or_else(|| models.join("wakeword/nexa.onnx"));
+    let with_bank = env::var("NEXA_LAB_PRIMARY_ONLY").as_deref() != Ok("1");
+    let probe_path = env::var_os("NEXA_LAB_PROBE").map(PathBuf::from);
+    #[cfg(feature = "voice-lab")]
+    let mut cache = inference_cache::Cache::open(
+        &root,
+        &models,
+        &model_path,
+        with_bank,
+        probe_path.as_deref(),
+        &out,
+    );
+    #[cfg(not(feature = "voice-lab"))]
+    assert!(
+        env::var_os("NEXA_LAB_CACHE_WRITE").is_none()
+            && env::var_os("NEXA_LAB_CACHE_READ").is_none(),
+        "inference cache requires voice-lab"
+    );
+    init_cpu().unwrap();
     let open = || OpenWakeWord::open(&model_path).unwrap();
-    let extra = (env::var("NEXA_LAB_PRIMARY_ONLY").as_deref() != Ok("1")).then(|| [open(), open()]);
-    let probe = env::var_os("NEXA_LAB_PROBE").map(|path| {
+    let extra = with_bank.then(|| [open(), open()]);
+    let probe = probe_path.map(|path| {
         let minimum: f32 = env::var("NEXA_LAB_PROBE_MIN").unwrap().parse().unwrap();
         assert!((0.55..=1.0).contains(&minimum));
         (
-            Arc::new(Mutex::new(
-                OpenWakeWord::open(&PathBuf::from(path)).unwrap(),
-            )),
+            Arc::new(Mutex::new(OpenWakeWord::open(&path).unwrap())),
             minimum,
         )
     });
@@ -513,7 +602,14 @@ async fn synthetic_capture() {
     let mut n = 0;
     for (row, pcm) in cases(root) {
         let id = row["id"].as_str().unwrap();
-        let mut result = tokio::time::timeout(Duration::from_secs(12), lab.replay(pcm.into()))
+        let pcm = Arc::from(pcm);
+        #[cfg(feature = "voice-lab")]
+        let cursor = cache.as_mut().map(|c| c.start(&row, Arc::clone(&pcm)));
+        #[cfg(feature = "voice-lab")]
+        let replay = lab.replay(pcm, cursor.clone());
+        #[cfg(not(feature = "voice-lab"))]
+        let replay = lab.replay(pcm);
+        let mut result = tokio::time::timeout(Duration::from_secs(12), replay)
             .await
             .unwrap_or_else(|_| panic!("capture timeout at {id}"));
         result["id"] = row["id"].clone();
@@ -522,8 +618,22 @@ async fn synthetic_capture() {
         if settle_ms != 0 {
             result["settle_ms"] = json!(settle_ms);
         }
-        writeln!(output, "{result}").unwrap();
         n += 1;
+        #[cfg(feature = "voice-lab")]
+        if let Some(cache) = &mut cache {
+            cache.complete(cursor.unwrap(), &result);
+            continue;
+        }
+        writeln!(output, "{result}").unwrap();
     }
     assert!(n > 0);
+    #[cfg(feature = "voice-lab")]
+    if let Some(cache) = cache {
+        cache.finish(
+            output,
+            threshold,
+            settle_ms,
+            lab.probe.as_ref().map(|(_, min)| *min),
+        );
+    }
 }
