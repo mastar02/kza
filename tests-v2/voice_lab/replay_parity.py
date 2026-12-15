@@ -20,6 +20,7 @@ from experiment import Invalid, require
 TOLERANCE = 1e-5
 HEADS = {"primary": 0.40, "probe": 0.90}
 LIMIT = 12 * corpus.HZ
+EDGES = (1, 640, 1280, 1281, 1920, LIMIT - 1, LIMIT)
 
 
 def compare(native, replay, samples):
@@ -41,6 +42,19 @@ def compare(native, replay, samples):
         require(error <= TOLERANCE, "score_changed")
         deltas[label] = error
     return deltas
+
+
+def check_peaks(row, result, recipe, samples):
+    require(row["blocks"] == math.ceil(samples / corpus.FRAME), "wrong_block_count")
+    require(result is not None and result.recipe == recipe, "missing_replay")
+    return compare(
+        row["peaks"],
+        (
+            (result.primary_peak, result.primary_frame),
+            (result.probe_peak, result.probe_frame),
+        ),
+        samples,
+    )
 
 
 def replay_bank(bank, models, cases, rows, recipe):
@@ -67,15 +81,18 @@ def replay_bank(bank, models, cases, rows, recipe):
         start = time.monotonic()
         result = worker.evaluate(pcm)
         elapsed.append((time.monotonic() - start) * 1000)
-        require(result is not None and result.recipe == recipe, "missing_replay")
-        peaks = (
-            (result.primary_peak, result.primary_frame),
-            (result.probe_peak, result.probe_frame),
-        )
-        for label, delta in compare(row["peaks"], peaks, samples).items():
+        for label, delta in check_peaks(row, result, recipe, samples).items():
             worst[label] = max(worst[label], delta)
+    edges = next(iter(rows.values()))["edges"]
+    require(set(edges) == {str(n) for n in EDGES}, "missing_boundary")
+    for size in EDGES:
+        signal = ((np.arange(size) * 997 % 16384) - 8192).astype(np.float32)
+        signal /= 32768.0
+        signal[-1] = 0.875
+        check_peaks(edges[str(size)], worker.evaluate(signal), recipe, size)
     return {
         "pairs": len(elapsed),
+        "boundary_samples": EDGES,
         "peak_max_abs_error": worst,
         "replay_ms_p50_p95_p99": np.percentile(elapsed, [50, 95, 99]).tolist(),
         "first_ms": elapsed[0],

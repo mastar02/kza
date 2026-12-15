@@ -328,11 +328,8 @@ fn synthetic_replay_reference() {
     let mut primary = OpenWakeWord::open(&models.join("wakeword/nexa.onnx")).unwrap();
     let mut probe = OpenWakeWord::open(&models.join("wakeword/probe-12.onnx")).unwrap();
     let mut output = File::create_new(out).unwrap();
-    let silence = [0.0; FRAME_SAMPLES];
-    for (row, mut pcm) in cases(root) {
-        // Exactly the oww-p12-v1 contract. The review worker caps clips at
-        // 12 s. No detector state is carried between examples.
-        pcm.truncate(12 * 16_000);
+    let mut replay = |pcm: &[f32]| {
+        let silence = [0.0; FRAME_SAMPLES];
         let mut peaks = Vec::new();
         for model in [&mut primary, &mut probe] {
             model.reset();
@@ -340,22 +337,45 @@ fn synthetic_replay_reference() {
                 model.wake_score(&silence).unwrap();
             }
             let mut best = (-1.0_f32, 0);
-            for (i, frame) in pcm
-                .as_chunks::<FRAME_SAMPLES>()
-                .0
-                .iter()
-                .chain(std::iter::repeat_n(&silence, 10))
+            for (i, samples) in pcm
+                .chunks(FRAME_SAMPLES)
+                .chain(std::iter::repeat_n(silence.as_slice(), 10))
                 .enumerate()
             {
-                let score = model.wake_score(frame).unwrap();
+                // A clipped interval can end partway through the last
+                // block. Evaluate that signal once, then ten quiet blocks.
+                let mut frame = [0.0; FRAME_SAMPLES];
+                frame[..samples.len()].copy_from_slice(samples);
+                let score = model.wake_score(&frame).unwrap();
                 if score > best.0 {
                     best = (score, i + 1);
                 }
             }
             peaks.push(best);
         }
-        let result =
-            json!({"id":row["id"],"sha256":row["sha256"],"samples":pcm.len(),"peaks":peaks});
+        json!({"peaks":peaks,"blocks":pcm.len().div_ceil(FRAME_SAMPLES)})
+    };
+    for (n, (row, mut pcm)) in cases(root).enumerate() {
+        // Exactly the oww-p12-v1 contract. No state between examples.
+        pcm.truncate(12 * 16_000);
+        let mut result = replay(&pcm);
+        result["id"] = row["id"].clone();
+        result["sha256"] = row["sha256"].clone();
+        result["samples"] = json!(pcm.len());
+        if n == 0 {
+            // The fixed synthetic bank always contains whole frames.
+            // Also test short and partial blocks without accepting new
+            // external recordings or changing the bank's denominator.
+            let mut edges = json!({});
+            for count in [1_usize, 640, 1280, 1281, 1920, 191999, 192000] {
+                let mut signal: Vec<_> = (0..count)
+                    .map(|i| ((i * 997 % 16384) as f32 - 8192.) / 32768.)
+                    .collect();
+                signal[count - 1] = 0.875;
+                edges[count.to_string()] = replay(&signal);
+            }
+            result["edges"] = edges;
+        }
         writeln!(output, "{result}").unwrap();
     }
 }

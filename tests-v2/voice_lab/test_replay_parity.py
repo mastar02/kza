@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,6 +42,23 @@ def test_drift_never_produces_a_passing_report(head, index, value, reason):
 def test_missing_detector_is_not_a_match():
     with pytest.raises(Invalid, match="missing_head"):
         parity.compare(NATIVE, NATIVE[:1], 1280)
+
+
+@pytest.mark.parametrize("size", parity.EDGES)
+def test_last_block_is_never_lost_or_repeated(size):
+    result = SimpleNamespace(
+        primary_peak=0.4,
+        primary_frame=1,
+        probe_peak=0.89,
+        probe_frame=11,
+        recipe="test",
+    )
+    n = (size + 1279) // 1280
+    row = {"blocks": n, "peaks": NATIVE}
+    assert parity.check_peaks(row, result, "test", size) == {"primary": 0, "probe": 0}
+    row["blocks"] -= 1
+    with pytest.raises(Invalid, match="wrong_block_count"):
+        parity.check_peaks(row, result, "test", size)
 
 
 def test_error_report_has_no_input_and_is_never_replaced(tmp_path, monkeypatch):

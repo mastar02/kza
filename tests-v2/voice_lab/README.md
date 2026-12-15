@@ -198,7 +198,9 @@ aislado de Rust y compara cada clip con el worker de CPU. Se procesa hasta
 12 s en bloques de 80 ms con 30 bloques de silencio previo y 10 al final.
 Cada detector arranca sin contexto del clip anterior. La prueba exige el mismo
 primer máximo, error absoluto de hasta 0,00001 y coincidencia al cruzar
-0,40 en el principal y 0,90 en el experimental. El informe `run.json`
+0,40 en el principal y 0,90 en el experimental. Siete señales sintéticas
+aparte cubren los límites de una muestra a 12 segundos. El último bloque
+incompleto se rellena con ceros una sola vez. El informe `run.json`
 registra versiones, huellas, errores y duración. Un desacuerdo devuelve 2.
 Los umbrales sirven para detectar diferencias numéricas. Esta prueba no
 autoriza acciones ni estima la sensibilidad del sistema de sala.
