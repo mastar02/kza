@@ -25,6 +25,8 @@ pub struct OpenWakeWord {
     overlap: [f32; PCM_OVERLAP],
     mel_history: VecDeque<f32>,
     embedding_history: VecDeque<f32>,
+    #[cfg(feature = "voice-lab")]
+    diagnostic: Option<DiagnosticHead>,
 }
 
 impl OpenWakeWord {
@@ -57,9 +59,84 @@ impl OpenWakeWord {
             overlap: [0.0; PCM_OVERLAP],
             mel_history: VecDeque::new(),
             embedding_history: VecDeque::new(),
+            #[cfg(feature = "voice-lab")]
+            diagnostic: None,
         };
         model.reset();
         Ok(model)
+    }
+}
+
+// Synthetic measurements only. This classifier owns no PCM, embeddings,
+// threshold, score cache or wake-engine implementation. The primary's
+// history is authoritative, including warm-up, rejected frames and resets.
+#[cfg(feature = "voice-lab")]
+#[derive(Debug)]
+struct DiagnosticHead {
+    classifier: Session,
+    input: String,
+}
+
+#[cfg(feature = "voice-lab")]
+impl DiagnosticHead {
+    const WINDOW: usize = 12;
+
+    fn predict(&mut self, history: &[f32]) -> Result<f32, AudioError> {
+        let Some(start) = history.len().checked_sub(Self::WINDOW * EMBEDDING_SIZE) else {
+            return Ok(0.0);
+        };
+        let view =
+            TensorRef::from_array_view(([1, Self::WINDOW, EMBEDDING_SIZE], &history[start..]))
+                .map_err(adapter)?;
+        let prediction = self
+            .classifier
+            .run(ort::inputs! {
+                self.input.as_str() => view,
+            })
+            .map_err(adapter)?;
+        let (_, scores) = float(single_output(&prediction)?)?;
+        match scores {
+            &[score] if (0.0..=1.0).contains(&score) => Ok(score),
+            _ => Err(contract("diagnostic classifier score")),
+        }
+    }
+}
+
+#[cfg(feature = "voice-lab")]
+impl OpenWakeWord {
+    /// Attach a lab-only P12 head. Never replace or reset the primary on error.
+    pub fn attach_lab_probe(&mut self, path: &Path) -> Result<(), AudioError> {
+        self.diagnostic = None;
+        let classifier = session(path)?;
+        let [input] = classifier.inputs() else {
+            return Err(contract("diagnostic classifier input"));
+        };
+        let shape = input
+            .dtype()
+            .tensor_shape()
+            .ok_or_else(|| contract("diagnostic classifier input"))?;
+        if !matches!(shape.as_ref(), [1 | -1, 12, 96]) || self.window < DiagnosticHead::WINDOW {
+            return Err(contract("diagnostic classifier window"));
+        }
+        self.diagnostic = Some(DiagnosticHead {
+            input: input.name().to_owned(),
+            classifier,
+        });
+        Ok(())
+    }
+
+    /// Advance the ordinary primary exactly once. Only this diagnostic API
+    /// exposes the second score. A broken probe stays detached until reloaded.
+    pub fn lab_scores(&mut self, samples: &[f32]) -> Result<(f32, Option<f32>), AudioError> {
+        let primary = self.wake_score(samples)?;
+        let Some(probe) = &mut self.diagnostic else {
+            return Ok((primary, None));
+        };
+        let score = probe.predict(self.embedding_history.make_contiguous()).ok();
+        if score.is_none() {
+            self.diagnostic = None;
+        }
+        Ok((primary, score))
     }
 }
 
