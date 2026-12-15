@@ -341,8 +341,10 @@ fn synthetic_replay_reference() {
             }
             let mut best = (-1.0_f32, 0);
             for (i, frame) in pcm
-                .chunks_exact(FRAME_SAMPLES)
-                .chain(std::iter::repeat_n(silence.as_slice(), 10))
+                .as_chunks::<FRAME_SAMPLES>()
+                .0
+                .iter()
+                .chain(std::iter::repeat_n(&silence, 10))
                 .enumerate()
             {
                 let score = model.wake_score(frame).unwrap();
