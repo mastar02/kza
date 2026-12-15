@@ -430,6 +430,46 @@ fn same_clip_wake_diagnostics_are_bounded_and_never_confer_intent_or_admission()
 
 #[test]
 #[allow(clippy::unwrap_used)]
+fn private_preview_keeps_origin_and_never_invents_an_ambiguous_room() {
+    for (kind, cut, ambiguous, expected) in [
+        (K::Command, false, false, "direct"),
+        (K::Command, false, true, "ambiguous"),
+        (K::Command, true, false, "cut"),
+        (K::Command, true, true, "cut"),
+        (K::RecoveredCommand, false, false, "recovered"),
+        (K::FollowUp, false, false, "follow_up"),
+        (K::MultiRateWake, false, false, "secondary"),
+        (K::Ambient, false, false, "ambient"),
+    ] {
+        let mut a = Archive::new().unwrap();
+        let mut u = clip(1, 12_000, kind);
+        u.leading_speech_cut = cut;
+        u.ambiguous_source = ambiguous;
+        let metadata = (kind == K::Ambient).then(|| speech(&[]));
+        assert!(a.insert(0, 1_000, &u, 14_000, metadata));
+        if kind != K::Ambient {
+            a.annotate(0, &u, "Nexa, prendé la luz", false);
+        }
+        let (id, _) = a.next("es").unwrap();
+        a.finish(id, Some(&response("Nexa, apagá la luz del escritorio")));
+        let mut page = a.page(0, "living", 0, 15_000).unwrap();
+        Archive::preview(&mut page, "living").unwrap();
+        let evaluation = &page["rows"][0]["evaluation"];
+        assert_eq!(evaluation["origin"], expected);
+        if matches!(expected, "ambiguous" | "cut" | "recovered") {
+            assert!(
+                evaluation["first"]["target"].is_null(),
+                "{expected} {evaluation}"
+            );
+        } else if expected == "direct" {
+            assert_eq!(evaluation["first"]["target"], "living");
+        }
+        assert_eq!(evaluation["second"]["target"], "escritorio", "{expected}");
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
 fn independent_decoder_uses_unmodified_pcm_and_cannot_admit_a_turn() {
     let mut a = Archive::new().unwrap();
     let u = clip(1, 12_000, K::Command);

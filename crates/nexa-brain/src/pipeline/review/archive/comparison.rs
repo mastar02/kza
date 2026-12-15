@@ -222,9 +222,14 @@ impl Archive {
     /// outside the audio/consent mutex and recheck visibility before return.
     pub(in crate::pipeline::review) fn preview(page: &mut Value, room: &str) -> Option<()> {
         for row in page["rows"].as_array_mut()? {
-            let first = preview::guess(row["text"].as_str(), room);
-            let second = preview::guess(row["alternative"].as_str(), room);
-            let third = preview::guess(row["evaluation"]["text"].as_str(), room);
+            let source = match row["evaluation"]["origin"].as_str()? {
+                "recovered" | "ambiguous" | "cut" => "",
+                "ambient" | "follow_up" | "secondary" | "direct" => room,
+                _ => return None,
+            };
+            let first = preview::guess(row["text"].as_str(), source);
+            let second = preview::guess(row["alternative"].as_str(), source);
+            let third = preview::guess(row["evaluation"]["text"].as_str(), source);
             row["evaluation"]["first"] = first;
             row["evaluation"]["second"] = second;
             row["evaluation"]["third"] = third;

@@ -35,7 +35,11 @@ fn target(room: &str) -> &'static str {
 type Guess = (&'static str, Option<&'static str>, Option<u8>);
 
 fn device(command: &HomeCommand) -> Guess {
-    let room = command.room.as_deref().map(target);
+    let room = command
+        .room
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .map(target);
     let slot = &command.slots;
     let intent = match (command.domain, command.operation) {
         (Domain::Light, Operation::On) if command.room_only => "room_on",
@@ -71,12 +75,19 @@ fn predict(text: &str, source: &str) -> Guess {
     let turn = GRAMMAR.route(
         text,
         RouteContext {
-            source_room: Some(source),
+            source_room: (!source.is_empty()).then_some(source),
             ..Default::default()
         },
     );
     if let Some(query) = GRAMMAR.home_state_query(&turn, source) {
         return match query {
+            HomeStateQuery::Light(room)
+            | HomeStateQuery::Climate(room)
+            | HomeStateQuery::RoomTemperature(room)
+                if room.is_empty() =>
+            {
+                ("clarify", None, None)
+            }
             HomeStateQuery::Light(room) => ("light_state", Some(target(&room)), None),
             HomeStateQuery::Climate(room) => ("climate_state", Some(target(&room)), None),
             HomeStateQuery::RoomTemperature(room) => ("temperature", Some(target(&room)), None),

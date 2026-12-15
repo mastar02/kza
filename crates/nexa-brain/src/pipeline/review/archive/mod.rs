@@ -39,6 +39,9 @@ struct Segment {
     until: u64,
     deadline: Instant,
     kind: UtteranceKind,
+    // Diagnostic only. Never reconstruct a source-room default from a
+    // winning microphone when the capture itself withheld that evidence.
+    origin: &'static str,
     duration_ms: u32,
     bytes: usize,
     audio: Sealed,
@@ -347,6 +350,16 @@ impl Archive {
             until,
             deadline,
             kind: u.kind(),
+            origin: match u.kind() {
+                UtteranceKind::Ambient => "ambient",
+                UtteranceKind::RecoveredCommand => "recovered",
+                UtteranceKind::FollowUp => "follow_up",
+                UtteranceKind::MultiRateWake => "secondary",
+                UtteranceKind::Command if u.leading_speech_cut => "cut",
+                UtteranceKind::Command if u.ambiguous_source => "ambiguous",
+                UtteranceKind::Command => "direct",
+                _ => return None,
+            },
             duration_ms: u.pcm_f32le.len().div_ceil(64) as u32,
             bytes,
             audio,
@@ -607,6 +620,7 @@ impl Archive {
                 "continues":row.continuation,"interrupted":row.interrupted,"admitted":row.admitted,
                 "text":text,"alternative":alternative,
                 "evaluation":{
+                    "origin":row.origin,
                     "status":row.comparison.check.label(),
                     "text":third,
                     "changed":row.comparison.changed,

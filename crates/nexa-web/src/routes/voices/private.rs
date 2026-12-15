@@ -110,9 +110,44 @@ impl Replay {
     }
 }
 
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Origin {
+    // Wire compatibility with older local brain versions only. No origin
+    // from a previous version is evidence of a direct command.
+    #[default]
+    #[serde(skip)]
+    Missing,
+    Direct,
+    Ambiguous,
+    Cut,
+    Secondary,
+    Ambient,
+    Recovered,
+    FollowUp,
+}
+
+impl Origin {
+    fn missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    fn valid(&self, kind: &str) -> bool {
+        match self {
+            Self::Missing => true,
+            Self::Direct | Self::Ambiguous | Self::Cut | Self::Secondary => kind == "command",
+            Self::Ambient => kind == "conversation",
+            Self::Recovered => kind == "recovered",
+            Self::FollowUp => kind == "follow_up",
+        }
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Evaluation {
+    #[serde(default, skip_serializing_if = "Origin::missing")]
+    origin: Origin,
     status: String,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     text: Option<String>,
@@ -133,7 +168,8 @@ impl Evaluation {
         let named = [&self.first, &self.third]
             .into_iter()
             .any(|guess| guess.as_ref().is_some_and(|g| g.named));
-        matches!(self.status.as_str(), "pending" | "unavailable" | "done")
+        self.origin.valid(&row.kind)
+            && matches!(self.status.as_str(), "pending" | "unavailable" | "done")
             && (self.status == "done") == self.text.is_some()
             && (!self.changed
                 || (row.text.is_some() && self.text.is_some() && self.text != row.text))
@@ -416,6 +452,41 @@ mod tests {
         assert!(project(&command).is_err());
         command["evaluation"]["possible_miss"] = json!(false);
         assert!(project(&command).is_ok());
+        for (kind, origins) in [
+            ("command", &["direct", "secondary", "ambiguous", "cut"][..]),
+            ("recovered", &["recovered"]),
+            ("follow_up", &["follow_up"]),
+            ("conversation", &["ambient"]),
+        ] {
+            let mut typed = command.clone();
+            if kind == "conversation" {
+                typed["session"] = json!(1);
+            }
+            typed["kind"] = json!(kind);
+            for field in [
+                "direct",
+                "secondary",
+                "ambiguous",
+                "cut",
+                "recovered",
+                "follow_up",
+                "ambient",
+                "missing",
+                "arbitrary",
+            ] {
+                typed["evaluation"]["origin"] = json!(field);
+                let out = project(&typed);
+                if origins.contains(&field) {
+                    assert_eq!(out.ok(), Some(json!({"rows":[typed]})));
+                } else {
+                    assert!(out.is_err(), "{kind} {field}");
+                }
+            }
+            for invalid in [Value::Null, json!(true), json!({"direct":true})] {
+                typed["evaluation"]["origin"] = invalid;
+                assert!(project(&typed).is_err());
+            }
+        }
         command["text"] = Value::Null;
         command["changed"] = json!(false);
         command["evaluation"]["first"] = Value::Null;
