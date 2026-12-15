@@ -49,6 +49,115 @@ fn finish_active(a: &mut Archive) {
     a.finish_signal(id, ticket, Ok(&result("Control sintético")));
 }
 
+fn with_replay(text: &str, frame: u32) -> TranscribeResponse {
+    TranscribeResponse {
+        wake_replay: Some(nexa_proto::v1::WakeReplay {
+            recipe: "oww-p12-v1".into(),
+            primary_peak: Some(0.0),
+            probe_peak: Some(1.0),
+            primary_frame: frame,
+            probe_frame: 12,
+        }),
+        ..result(text)
+    }
+}
+
+#[test]
+fn signal_replay_stays_on_the_right_view_and_never_supplies_a_missing_intent() {
+    let (mut a, u, other, index) = requested();
+    assert!(a.attach_other(0, index, &other, NOW));
+    a.annotate(0, &u, "Nexa, la luz", false);
+    let mut before = page(&mut a)["rows"][0].clone();
+    before.as_object_mut().unwrap().remove("signal_trials");
+    let sizes = a.used;
+    for (i, name) in ["neutral", "other_neutral", "peak", "hp100"]
+        .into_iter()
+        .enumerate()
+    {
+        let (id, ticket, mut req) = take(&mut a);
+        assert!(ticket.prepare(&mut req));
+        let n = i as u32 + 1;
+        let mut reply = with_replay(if i == 1 { " " } else { "Nexa, apagá la luz" }, n);
+        if i == 2 {
+            reply.no_speech_prob = 0.95;
+        }
+        let projection = page(&mut a);
+        assert!(
+            projection["rows"][0]["signal_trials"][name]
+                .get("replay")
+                .is_none()
+        );
+        a.finish_signal(id, ticket, Ok(&reply));
+        a.finish_signal(id, ticket, Ok(&with_replay("Tardía", 11)));
+        let mut row = page(&mut a)["rows"][0].clone();
+        let views = row
+            .as_object_mut()
+            .unwrap()
+            .remove("signal_trials")
+            .unwrap();
+        let v = &views[name];
+        assert_eq!(
+            v["replay"],
+            json!({"primary_peak":0.0,"probe_peak":1.0,"primary_ms":80*n,"probe_ms":960})
+        );
+        if i == 1 || i == 2 {
+            assert_eq!(v["status"], "unavailable");
+            assert_eq!(v["failure"], if i == 1 { "empty" } else { "quality" });
+            assert!(v["text"].is_null() && v["guess"].is_null());
+        } else {
+            assert_eq!(v["status"], "done");
+            assert_eq!(v["guess"]["intent"], "light_off");
+        }
+        assert_eq!(row, before);
+    }
+    assert_eq!(
+        a.used,
+        sizes - super::super::signal_trials::other_reservation(other.len())
+    );
+    let doc = page(&mut a);
+    a.forget(&u.utterance_id);
+    assert_eq!(a.used, 0);
+    assert!(!a.visible(&doc));
+}
+
+#[test]
+fn signal_replay_invalid_fields_do_not_suppress_text_or_leak_through_retries() {
+    for n in 0..7 {
+        let (mut a, _, _, _) = requested();
+        let (id, ticket, _) = take(&mut a);
+        a.finish_signal(id, ticket, Err(Failure::Interrupted));
+        let (_, next, _) = take(&mut a);
+        a.finish_signal(id, ticket, Ok(&with_replay("Tardía", 1)));
+        let mut reply = with_replay("Nexa, apagá la luz", 1);
+        let pair = reply.wake_replay.as_mut().unwrap();
+        match n {
+            0 => pair.recipe = "different".into(),
+            1 => pair.primary_peak = Some(f32::NAN),
+            2 => pair.probe_frame = 13,
+            3 => pair.probe_peak = None,
+            4 => pair.primary_frame = 0,
+            5 => reply.model_id = "otro".into(),
+            _ => reply.avg_logprob = f32::INFINITY,
+        }
+        a.finish_signal(id, next, Ok(&reply));
+        let p = page(&mut a);
+        let view = &p["rows"][0]["signal_trials"]["neutral"];
+        assert!(view.get("replay").is_none());
+        assert_eq!(view["status"], if n >= 5 { "unavailable" } else { "done" });
+    }
+}
+
+#[test]
+fn signal_replay_disappears_after_erasure_and_keeps_no_result_for_a_late_response() {
+    let (mut a, u, _, _) = requested();
+    let (id, ticket, _) = take(&mut a);
+    let doc = page(&mut a);
+    a.forget(&u.utterance_id);
+    a.finish_signal(id, ticket, Ok(&with_replay("Tardía", 1)));
+    assert!(a.rows.is_empty() && !a.visible(&doc));
+    assert_eq!(a.used, 0);
+}
+
 #[test]
 fn both_directions_are_neutral_same_crop_readings_on_the_one_unmodified_row() {
     for (live, frames) in [(0, 1), (1, 87)] {
