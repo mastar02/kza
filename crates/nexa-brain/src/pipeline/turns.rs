@@ -742,6 +742,7 @@ impl Brain {
                 self.now(),
                 generation,
                 before.updated_at_unix_ms,
+                item.evaluation.as_ref(),
             )
         {
             return Ok("review_skipped");
@@ -814,6 +815,7 @@ impl Brain {
                         && transcript.avg_logprob >= -0.85
                         && utterance.speech_ratio >= 0.35,
                 },
+                item.evaluation.as_ref(),
             );
             return Ok(if saved { "observed" } else { "review_skipped" });
         }

@@ -526,9 +526,15 @@ impl Review {
         now: u64,
         generation: &str,
         resumed: u64,
+        evaluation: Option<&CancellationToken>,
     ) -> bool {
         let mut state = self.lock();
-        if state.persistence_failed || generation != state.generation {
+        // A pending pause may have revoked this work before it can replace
+        // the generation. A biased select alone cannot interrupt a poll.
+        if state.persistence_failed
+            || generation != state.generation
+            || evaluation.is_some_and(CancellationToken::is_cancelled)
+        {
             return false;
         }
         let Some(room) = self.scope.iter().position(|id| id == &u.room_id) else {
@@ -550,8 +556,13 @@ impl Review {
         now: u64,
         generation: &str,
         speech: Speech<'_>,
+        evaluation: Option<&CancellationToken>,
     ) -> bool {
-        self.store(&mut self.lock(), u, now, Some((generation, speech)))
+        let mut state = self.lock();
+        if evaluation.is_some_and(CancellationToken::is_cancelled) {
+            return false;
+        }
+        self.store(&mut state, u, now, Some((generation, speech)))
     }
 
     pub(super) fn annotate(&self, u: &AudioUtterance, text: &str, admitted: bool, now: u64) {
@@ -984,6 +995,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rehearsal_revokes_under_lock_before_a_queued_pause_changes_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let review = Review::open(dir.path().join("policy"), vec!["living".into()], 10_000).await;
+        let clock: Arc<dyn BrainClock> = Arc::new(TestClock);
+        let initial = review.status(10_000).await;
+        let u = AudioUtterance {
+            utterance_id: "same".into(),
+            ..command()
+        };
+        let part = AudioUtterance {
+            utterance_id: "speech".into(),
+            kind: UtteranceKind::Ambient.into(),
+            speech_ratio: 0.8,
+            ..command()
+        };
+        let speech = || Speech {
+            text: "prueba",
+            vector: &[],
+            model: "",
+            control: 1,
+            interrupted: false,
+            reliable: false,
+        };
+        assert!(review.evaluation_attempt(&u, 12_000).is_none());
+        let active = review
+            .configure(all_present(&initial.revision), clock.clone())
+            .await
+            .unwrap();
+        let first = review.evaluation_attempt(&u, 12_000).unwrap();
+        assert!(review.evaluation_attempt(&u, 12_000).is_none());
+        let ambient = review.evaluation_window().unwrap();
+        assert!(review.private_source_allowed(&part, 12_000, &active.revision, 0, Some(&ambient)));
+        // Force the discontinuity that an already-polled future can straddle.
+        // The archive and its revision are still valid when revocation begins.
+        let pending = review.register_change().unwrap();
+        assert!(review.ambient_path() == AmbientPath::Private(active.revision.clone()));
+        assert!(first.is_cancelled() && ambient.is_cancelled());
+        assert!(review.evaluation_window().is_none());
+        assert!(!review.private_source_allowed(&part, 12_000, &active.revision, 0, Some(&ambient)));
+        assert!(!review.speech(&part, 12_000, &active.revision, speech(), Some(&ambient)));
+        drop(pending);
+        let second = review.evaluation_window().unwrap();
+        assert!(!second.is_cancelled());
+        assert!(!review.speech(&part, 12_000, &active.revision, speech(), Some(&ambient)));
+        assert!(review.speech(&part, 12_000, &active.revision, speech(), Some(&second)));
+        review.forget("same");
+        assert!(second.is_cancelled());
+        assert!(review.evaluation_attempt(&u, 12_000).is_none());
+        let paused = review
+            .configure(request_state(false, ""), clock.clone())
+            .await
+            .unwrap();
+        let fresh = review
+            .configure(all_present(&paused.revision), clock)
+            .await
+            .unwrap();
+        // Simulate ID and timestamp reuse, even though capture dedup also
+        // protects the live subscription. The first read must still lose.
+        let current = review.evaluation_attempt(&u, 12_000).unwrap();
+        review.finish_evaluation(&first, &u, "anterior", 12_000);
+        review.finish_evaluation(&current, &u, "nueva", 12_000);
+        let request = serde_json::json!({"view":"private_review","revision":fresh.revision,"room_id":"living","before":0});
+        let page = review
+            .transcript_page(&request.to_string(), 12_000)
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(page["rows"][0]["text"], "nueva");
+        assert_eq!(page["rows"][0]["admitted"], false);
+        review.handoff_after_drain().await.unwrap();
+        assert!(current.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn private_comparison_waits_for_idle_yields_to_pause_and_respects_both_deadlines() {
         let dir = tempfile::tempdir().unwrap();
         let review = Review::open(dir.path().join("policy"), vec!["living".into()], 10_000).await;
@@ -1128,12 +1212,12 @@ mod tests {
             interrupted: false,
             reliable: false,
         };
-        assert!(!r.private_source_allowed(&part, 12_000, &fresh.revision, 0));
-        assert!(!r.speech(&part, 12_000, &fresh.revision, speech()));
-        assert!(!r.private_source_allowed(&part, 12_000, &active.revision, 10_340));
+        assert!(!r.private_source_allowed(&part, 12_000, &fresh.revision, 0, None));
+        assert!(!r.speech(&part, 12_000, &fresh.revision, speech(), None));
+        assert!(!r.private_source_allowed(&part, 12_000, &active.revision, 10_340, None));
         assert_eq!(r.status(12_000).await.archive_boundary, 1);
-        assert!(r.private_source_allowed(&part, 12_000, &active.revision, 10_010));
-        assert!(r.speech(&part, 12_000, &active.revision, speech()));
+        assert!(r.private_source_allowed(&part, 12_000, &active.revision, 10_010, None));
+        assert!(r.speech(&part, 12_000, &active.revision, speech(), None));
         let saved = r.status(12_000).await;
         assert_eq!((saved.saved_segments, saved.voice_uncertain), (1, 1));
         let guests = r
