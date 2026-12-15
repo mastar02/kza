@@ -32,7 +32,22 @@ struct Window {
     origin: String,
     capture_epoch: u64,
     expires: Duration,
-    light: Option<Arc<LightTurn>>,
+    kind: WindowKind,
+}
+
+#[derive(Debug)]
+pub(super) enum WindowKind {
+    General,
+    AdjustedLight,
+    Switch(Arc<LightTurn>),
+}
+
+impl WindowKind {
+    pub(super) fn switch() -> Self {
+        Self::Switch(Arc::new(LightTurn {
+            completed: OnceLock::new(),
+        }))
+    }
 }
 
 impl Window {
@@ -65,6 +80,7 @@ pub(super) enum Previous {
     #[default]
     None,
     General,
+    AdjustedLight,
     // An active switch context. Absent permission means pending, unconfirmed,
     // outside the shorter limit, replayed or predating the completed reply.
     Light(Option<LightPermit>),
@@ -113,24 +129,23 @@ impl FollowUps {
         u: &AudioUtterance,
         generation: u64,
         expires: Duration,
-        light: bool,
+        kind: WindowKind,
     ) -> Option<Arc<LightTurn>> {
         let mut session = self.session();
         if session.generation != generation {
             return None;
         }
-        let light = light.then(|| {
-            Arc::new(LightTurn {
-                completed: OnceLock::new(),
-            })
-        });
+        let light = match &kind {
+            WindowKind::Switch(handle) => Some(Arc::clone(handle)),
+            _ => None,
+        };
         session.rooms.insert(
             u.room_id.clone(),
             Window {
                 origin: u.utterance_id.clone(),
                 capture_epoch: u.capture_epoch,
                 expires,
-                light: light.clone(),
+                kind,
             },
         );
         light
@@ -162,12 +177,11 @@ impl FollowUps {
         if !window.matches(u, now) {
             return Previous::None;
         }
-        let Some(light) = &window.light else {
-            return if u.kind() == UtteranceKind::FollowUp {
-                Previous::General
-            } else {
-                Previous::None
-            };
+        let light = match &window.kind {
+            WindowKind::Switch(light) => light,
+            _ if u.kind() != UtteranceKind::FollowUp => return Previous::None,
+            WindowKind::General => return Previous::General,
+            WindowKind::AdjustedLight => return Previous::AdjustedLight,
         };
         let permit = light.completed.get().copied().and_then(|(start, ms)| {
             let expires = window.expires.min(start.saturating_add(LIGHT_WINDOW));
@@ -227,6 +241,14 @@ impl Brain {
 mod tests {
     use super::*;
 
+    fn kind(switch: bool) -> WindowKind {
+        if switch {
+            WindowKind::switch()
+        } else {
+            WindowKind::General
+        }
+    }
+
     fn capture(id: &str) -> AudioUtterance {
         AudioUtterance {
             room_id: "escritorio".into(),
@@ -244,7 +266,7 @@ mod tests {
         let windows = FollowUps::default();
         let now = Duration::from_secs(1);
         let origin = capture("one");
-        windows.open(&origin, 0, Duration::from_secs(30), false);
+        windows.open(&origin, 0, Duration::from_secs(30), WindowKind::General);
         // Even if STT subsequently fails, the second command has replaced
         // the acoustic parent. A third clip must not inherit the first turn.
         let _ = windows.claim(&capture("two"), 0, now);
@@ -261,7 +283,7 @@ mod tests {
         let now = Duration::from_secs(1);
         let origin = capture("one");
         let open = |light| {
-            if let Some(handle) = windows.open(&origin, 0, Duration::from_secs(20), light) {
+            if let Some(handle) = windows.open(&origin, 0, Duration::from_secs(20), kind(light)) {
                 handle.complete(now, 1_000);
             }
         };
@@ -290,7 +312,12 @@ mod tests {
         assert!(matches!(windows.claim(&next, 0, now), Previous::None));
         open(false);
         assert!(windows.active(&next, now));
-        windows.open(&capture("other"), 0, Duration::from_secs(30), false);
+        windows.open(
+            &capture("other"),
+            0,
+            Duration::from_secs(30),
+            WindowKind::General,
+        );
         assert!(matches!(windows.claim(&next, 0, now), Previous::None));
     }
 
@@ -305,7 +332,7 @@ mod tests {
         let mut recovery = native.clone();
         recovery.kind = UtteranceKind::RecoveredCommand.into();
         for light in [false, true] {
-            if let Some(handle) = windows.open(&origin, 0, Duration::from_secs(20), light) {
+            if let Some(handle) = windows.open(&origin, 0, Duration::from_secs(20), kind(light)) {
                 handle.complete(now, 1_000);
             }
             // Same valid parent, epoch, time and distinct candidate ID.
@@ -369,7 +396,7 @@ mod tests {
     fn only_the_next_capture_can_use_a_completed_turn_before_both_deadlines() {
         let windows = FollowUps::default();
         let origin = capture("one");
-        let open = || windows.open(&origin, 0, Duration::from_secs(30), true);
+        let open = || windows.open(&origin, 0, Duration::from_secs(30), WindowKind::switch());
         let when = Duration::from_secs(1);
         let light = open().unwrap();
         light.complete(when, 1_000);
@@ -415,7 +442,7 @@ mod tests {
             for restarted in [false, true] {
                 let mut next = capture("two");
                 next.kind = UtteranceKind::FollowUp.into();
-                windows.open(&origin, 0, Duration::from_secs(2), switch);
+                windows.open(&origin, 0, Duration::from_secs(2), kind(switch));
                 assert!(windows.active(&next, Duration::from_secs(1)));
                 let mut now = Duration::from_secs(2);
                 if restarted {
@@ -433,7 +460,14 @@ mod tests {
         let windows = FollowUps::default();
         let origin = capture("one");
         let next = capture("two");
-        let open = |gen_id| windows.open(&origin, gen_id, Duration::from_secs(2), true);
+        let open = |gen_id| {
+            windows.open(
+                &origin,
+                gen_id,
+                Duration::from_secs(2),
+                WindowKind::switch(),
+            )
+        };
         let when = Duration::from_secs(1);
         let stale = open(0).unwrap();
         windows.disconnect();

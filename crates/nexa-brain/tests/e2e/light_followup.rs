@@ -1,6 +1,8 @@
 //! Exercise the real audio subscription, admission, routing, HA and playback
 //! receipts. Both state reads and service calls are confined to Wiremock.
 use super::*;
+#[path = "light_followup/authority.rs"]
+mod authority;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

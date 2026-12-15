@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use nexa_nlu::{
     gate::{GateContext, SttConfidence},
     grammar::HomeCommand,
-    household::{HouseholdIntent, HouseholdOperation},
-    normalize::words,
+    household::HouseholdIntent,
+    normalize::{normalize_utterance, words},
     router_engine::{Route, RouteContext, RoutedTurn},
     world,
 };
@@ -17,7 +17,7 @@ use crate::{Brain, home::VoiceOrigin};
 
 use super::{
     Turn,
-    followup::{LightTurn, Previous},
+    followup::{LightTurn, Previous, WindowKind},
 };
 
 /// Minimum Whisper avg_logprob for uncorroborated SlowLlm transcripts lacking a wake word.
@@ -102,22 +102,52 @@ fn is_wake_variant(word: &str) -> bool {
     )
 }
 
-// A private/guest primary turn with no initial name can only answer a
-// locally classified query. In particular, a model's inferred action or a
-// second recognizer transcribing the same conversation is not authority.
+// Read-only household intents can disclose lists, reminders, calendar
+// entries or integration details. Only these narrow local queries can
+// stand alone without an initial name.
 fn read_only_route(route: &Route) -> bool {
-    match route {
-        Route::Time(_) | Route::HomeState(_) | Route::Weather(_) => true,
-        Route::Household(intent) => intent.operation == HouseholdOperation::Query,
-        Route::Compound(intent) => intent.parts.iter().all(|part| {
-            part.command.is_none()
-                && !part.security_refusal
-                && part
-                    .intent
-                    .as_ref()
-                    .is_some_and(|i| i.operation == HouseholdOperation::Query)
-        }),
-        _ => false,
+    matches!(
+        route,
+        Route::Time(_) | Route::HomeState(_) | Route::Weather(_)
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Address {
+    Nexa,
+    Split,
+    Other,
+    Absent,
+}
+
+// Inspect punctuation before words() erases quotation marks. Aliases
+// useful to a recognizer must not become household permissions.
+fn address(text: &str) -> Address {
+    let other = |body: &str| {
+        body.starts_with(['«', '»', '“', '”', '‘', '’', '"', '\'', '`'])
+            || words(body).split_whitespace().next().is_some_and(|word| {
+                (word != "nexa" && is_wake_variant(word))
+                    || matches!(word, "casa" | "siri" | "google" | "nexus")
+            })
+    };
+    if text.starts_with("next up, ") {
+        return Address::Split;
+    }
+    let text = text.strip_prefix(['¡', '¿']).unwrap_or(text);
+    if let Some(body) = text.strip_prefix("nexa")
+        && body.starts_with([' ', ',', '.', '!', ':'])
+    {
+        let body = body.trim_start_matches([' ', ',', '.', '!', ':', '¡', '¿']);
+        return if !body.is_empty() && !other(body) {
+            Address::Nexa
+        } else {
+            Address::Other
+        };
+    }
+    if other(text) {
+        Address::Other
+    } else {
+        Address::Absent
     }
 }
 
@@ -408,18 +438,17 @@ impl Brain {
                 "outside_pattern"
             });
         }
-        let plain = words(&stt.text);
-        let first = plain.split_whitespace().next();
-        let addressed = first == Some("nexa");
-        let named = first.is_some_and(|word| {
-            is_wake_variant(word)
-                && (word != "next" || routed.decision.normalized_text.starts_with("next up, "))
-        });
+        let protected = !self.review.permits_legacy() && !routed.acceptance.ring_stop;
+        let name = address(&routed.decision.normalized_text);
+        let addressed = if protected {
+            name == Address::Nexa
+        } else {
+            words(&stt.text).split_whitespace().next() == Some("nexa")
+        };
         let private_unnamed = wake
             && utterance.kind() == UtteranceKind::Command
-            && !routed.acceptance.ring_stop
-            && !named
-            && !self.review.permits_legacy();
+            && protected
+            && !matches!(name, Address::Nexa | Address::Split);
         // A strong second wake or matching shadow must still consume the
         // same single-use permit as a weaker, unnamed continuation.
         let after_light = matches!(previous, Previous::Light(_))
@@ -597,8 +626,36 @@ impl Brain {
         let stale_context = (follow_up || restricted)
             && !routed.acceptance.ring_stop
             && self.active.followups.generation() != generation;
+        let split = protected && name == Address::Split;
+        let verified_split = split
+            && utterance.kind() == UtteranceKind::Command
+            && direct_command
+            && trusted
+            && (implicit_split_request
+                || matches!(routed.route, Route::Domotics(_) | Route::HomeState(_)));
+        // A second transcript may veto a conflicting addressee or a quote.
+        // It cannot supply a name the primary recognition did not hear.
+        let conflicting_address = protected
+            && !utterance.parakeet_shadow_text.trim().is_empty()
+            && address(&normalize_utterance(&utterance.parakeet_shadow_text)) == Address::Other;
+        let ordinary_followup_denied = protected
+            && follow_up
+            && !light_followup
+            && match &routed.route {
+                Route::Domotics(cmd) => {
+                    !matches!(previous, Previous::AdjustedLight)
+                        || cmd.domain != nexa_nlu::grammar::Domain::Light
+                        || cmd.room.as_deref() != Some(room)
+                }
+                Route::Compound(_) | Route::Household(_) => true,
+                _ => false,
+            };
         let missing_initial_name =
-            private_unnamed && !light_followup && !read_only_route(&routed.route);
+            (private_unnamed && !light_followup && !read_only_route(&routed.route))
+                || (protected && (name == Address::Other || (recovered && !addressed)))
+                || (split && !verified_split)
+                || ordinary_followup_denied
+                || conflicting_address;
         // A cropped quotation can match a command in both engines. No
         // transcript, confidence, timer, or pending follow-up can restore
         // the missing context. Keep only the existing private evaluation.
@@ -663,7 +720,6 @@ impl Brain {
         // Classify the local read before reporting the path. Keep the
         // original route for admission and retention checks above.
         if admitted_route
-            && !private_turn
             && matches!(routed.route, Route::SlowLlm | Route::Weather(_))
             && let Some(query) = self.router.home_state_query(&routed, room)
         {
@@ -731,7 +787,7 @@ impl Brain {
             return Ok(None);
         }
         let mut light = None;
-        if admitted_route && (restricted || compound_clarification || private_unnamed) {
+        if admitted_route && (restricted || compound_clarification || private_unnamed || split) {
             // Do not inherit or extend another turn's listening window.
             self.active.followups.close(room);
         } else if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {
@@ -743,11 +799,25 @@ impl Brain {
                 if cmd.domain == nexa_nlu::grammar::Domain::Light
                     && self.resolve_voice_action(cmd, room).is_some_and(|action|
                         matches!(action.operation, nexa_ha::Operation::TurnOn | nexa_ha::Operation::TurnOff)));
+            let kind = if direct_light {
+                WindowKind::switch()
+            } else if addressed
+                && trusted
+                && direct_command
+                && matches!(&routed.route, Route::Domotics(cmd)
+                    if cmd.domain == nexa_nlu::grammar::Domain::Light
+                        && cmd.room.as_deref() == Some(room)
+                        && (cmd.slots.brightness_pct.is_some() || cmd.slots.color_temp_kelvin.is_some()))
+            {
+                WindowKind::AdjustedLight
+            } else {
+                WindowKind::General
+            };
             let pending = self.active.followups.open(
                 utterance,
                 generation,
                 monotonic.saturating_add(window),
-                direct_light,
+                kind,
             );
             // Only an explicitly addressed ordinary command can create the
             // exception. A high score, alias, recovery or LLM is not enough.
@@ -774,6 +844,7 @@ impl Brain {
             // reply but cannot supply new authority to a generative model.
             model_action_deadline_ms: (!multi_rate
                 && !private_unnamed
+                && !split
                 && !private_turn
                 && direct_command
                 && trusted)

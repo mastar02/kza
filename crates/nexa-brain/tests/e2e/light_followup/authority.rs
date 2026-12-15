@@ -1,0 +1,305 @@
+//! Private and guest control never treats a wake score, a quoted name,
+//! another assistant's name or speculative ASR as a direct request.
+use super::*;
+
+async fn refused(
+    h: &mut Harness,
+    events: &mut Events,
+    id: &str,
+    text: &str,
+    shadow: &str,
+    kind: Kind,
+) -> Result {
+    let score = if kind == Kind::Command { 0.98 } else { 0.0 };
+    h.capture_from("escritorio", id, text, kind, score, shadow)
+        .await?;
+    let turn: Value = serde_json::from_str(&event(events, Event::Turn, id).await?.payload_json)?;
+    if turn["admitted"] == true {
+        let _ = receive(&mut h.spoken).await?;
+        h.playback().await?;
+    }
+    assert_eq!(turn["admitted"], false, "{id} {text:?} {shadow:?} {turn}");
+    assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
+    assert!(
+        h.queries.try_recv().is_err() && h.spoken.try_recv().is_err(),
+        "{id} {turn}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn aliases_cannot_direct_a_private_switch_or_get_authority_from_a_shadow() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for private in [true, false] {
+        private_review::private_mode(&mut h, private).await?;
+        for (i, name) in [
+            "Nesa",
+            "Neza",
+            "Alexa",
+            "Kaza",
+            "Casa",
+            "Necks",
+            "Nexia",
+            "Nexta",
+            "Nexo",
+            "Neska",
+            "Nexca",
+            "Nexus",
+            "Next",
+            "Siri",
+            "Google",
+            "",
+            "Nexa, Alexa",
+            "Nexa, Neza",
+            "Alexa, Nexa",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = format!("{name}, encendé la luz.");
+            for (j, shadow) in ["", &text, "Nexa, encendé la luz."].into_iter().enumerate() {
+                h.clock.advance(10);
+                let id = format!("alias-{private}-{i}-{j}");
+                let result = refused(&mut h, &mut events, &id, &text, shadow, Kind::Command).await;
+                assert!(posts(&ha).await.is_empty(), "{id} {text}");
+                result?;
+            }
+        }
+        for (i, (text, shadow)) in [
+            ("   ", ""),
+            ("«Nexa, encendé la luz»", ""),
+            ("\"Nexa, prendé la luz.\"", "Nexa, prendé la luz."),
+            ("Nexa, «prendé la luz».", ""),
+            ("Nexa, prendé la luz.", "Alexa, encendé la luz."),
+            ("Nexa, prendé la luz.", "«Nexa, prendé la luz.»"),
+            ("Nexa, prendé la luz.", "Nexa, no la prendas."),
+            ("Alexa, está oscuro", ""),
+            ("Neza, poné un temporizador de dos minutos", ""),
+            ("Nesa, encendé la luz y apagá la del living", ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            h.clock.advance(10);
+            let id = format!("quoted-{private}-{i}");
+            refused(&mut h, &mut events, &id, text, shadow, Kind::Command).await?;
+            assert!(posts(&ha).await.is_empty(), "{id} {text}");
+        }
+    }
+    h.stop().await?;
+    assert!(posts(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reminders_need_a_direct_private_request_even_after_a_safe_query() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let due = u64::try_from(nexa_household::Clock::now(&*h.clock))? + 3_600_000;
+    h.client
+        .mutate_reminder(v1::ReminderMutationRequest {
+            operation: "create".into(),
+            actor: Some(actor(Role::Operator, &[P::TasksRead, P::TasksWrite])),
+            payload_json: json!({
+                "title": "regar plantas", "room": "escritorio", "due_at_unix_ms": due,
+            })
+            .to_string(),
+            ..Default::default()
+        })
+        .await?;
+    for private in [true, false] {
+        private_review::private_mode(&mut h, private).await?;
+        for (i, text) in [
+            "Qué recordatorios tengo",
+            "Alexa, qué recordatorios tengo",
+            "«Nexa, qué recordatorios tengo»",
+            "Next up, qué recordatorios tengo",
+            "Qué recordatorios tengo y qué temporizadores tengo",
+            "¿Qué hay en la lista de compras?",
+            "¿Cuáles son mis rutinas?",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            h.clock.advance(10);
+            let id = format!("sensitive-{private}-{i}");
+            refused(&mut h, &mut events, &id, text, text, Kind::Command).await?;
+        }
+        let id = format!("direct-{private}");
+        h.capture_from(
+            "escritorio",
+            &id,
+            "Nexa, qué recordatorios tengo",
+            Kind::Command,
+            0.86,
+            "",
+        )
+        .await?;
+        assert!(receive(&mut h.spoken).await?.contains("regar plantas"));
+        h.playback().await?;
+        for (i, text) in [
+            "Qué recordatorios tengo",
+            "Alexa, prendé la luz",
+            "Prendé la luz",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            h.clock.advance(10);
+            let id = format!("clock-{private}-{i}");
+            h.capture_from(
+                "escritorio",
+                &id,
+                "Nexa, qué hora es",
+                Kind::Command,
+                0.81,
+                "",
+            )
+            .await?;
+            let time = receive(&mut h.spoken).await?;
+            assert!(
+                time.starts_with("Son las ") || time.starts_with("Es la "),
+                "{time}"
+            );
+            h.playback().await?;
+            h.clock.advance(1);
+            refused(
+                &mut h,
+                &mut events,
+                &format!("after-{id}"),
+                text,
+                "",
+                Kind::FollowUp,
+            )
+            .await?;
+        }
+    }
+    h.stop().await?;
+    assert!(posts(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_assistant_cannot_consume_a_light_permit_to_act_or_chain_another_turn() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let mut expected = Vec::new();
+    for private in [true, false] {
+        private_review::private_mode(&mut h, private).await?;
+        for (i, kind) in [Kind::Command, Kind::FollowUp].into_iter().enumerate() {
+            let id = format!("after-light-{private}-{i}");
+            prime(&mut h, &mut events, &format!("parent-{id}")).await?;
+            expected.push("/api/services/light/turn_off");
+            h.clock.advance(1);
+            refused(&mut h, &mut events, &id, "Alexa, prendé la luz", "", kind).await?;
+            h.clock.advance(1);
+            refused(
+                &mut h,
+                &mut events,
+                &format!("again-{id}"),
+                "Prendé la luz",
+                "",
+                Kind::Command,
+            )
+            .await?;
+            assert_eq!(posts(&ha).await, expected);
+        }
+    }
+    h.stop().await?;
+    assert_eq!(posts(&ha).await, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_state_queries_use_local_evidence_and_light_adjustments_keep_their_followup()
+-> Result {
+    for private in [true, false] {
+        let (mut h, ha, mut events) = setup().await?;
+        private_review::private_mode(&mut h, true).await?;
+        if !private {
+            private_review::private_mode(&mut h, false).await?;
+        }
+        for (i, (kind, score)) in [
+            (Kind::FollowUp, 0.0),
+            (Kind::Command, 0.596),
+            (Kind::Command, 0.98),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("local-{i}");
+            prime(&mut h, &mut events, &format!("before-{id}")).await?;
+            h.clock.advance(1);
+            h.capture_from(
+                "escritorio",
+                &id,
+                "¿Cómo está la luz del escritorio?",
+                kind,
+                score,
+                "",
+            )
+            .await?;
+            let turn: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+            assert_eq!(turn["admitted"], true, "{turn}");
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{turn}");
+            completed(&mut h, &mut events, &id, "La luz está apagada.").await?;
+            h.clock.advance(1);
+            refused(
+                &mut h,
+                &mut events,
+                &format!("after-{id}"),
+                "Prendé la luz",
+                "",
+                Kind::Command,
+            )
+            .await?;
+        }
+        h.clock.advance(10);
+        h.capture_from(
+            "escritorio",
+            "adjust",
+            "Nexa, prendé la luz al 50%",
+            Kind::Command,
+            0.82,
+            "",
+        )
+        .await?;
+        completed(
+            &mut h,
+            &mut events,
+            "adjust",
+            "En el escritorio, la luz está al 50 por ciento.",
+        )
+        .await?;
+        h.clock.advance(1);
+        h.capture_from(
+            "escritorio",
+            "adjust-again",
+            "Apagá la luz",
+            Kind::FollowUp,
+            0.0,
+            "",
+        )
+        .await?;
+        completed(
+            &mut h,
+            &mut events,
+            "adjust-again",
+            "Luz apagada en el escritorio.",
+        )
+        .await?;
+        assert_eq!(
+            posts(&ha).await,
+            [
+                "/api/services/light/turn_off",
+                "/api/services/light/turn_off",
+                "/api/services/light/turn_off",
+                "/api/services/light/turn_on",
+                "/api/services/light/turn_off",
+            ]
+        );
+        assert!(h.queries.try_recv().is_err());
+        h.stop().await?;
+    }
+    Ok(())
+}
