@@ -28,12 +28,13 @@ struct Observation {
     deadline: Instant,
     frames: u8,
     voiced: bool,
+    digital_blank: bool,
     // Exactly one sender. Removing the entry also cancels its pending readers.
     done: watch::Sender<Option<Decision>>,
 }
 
 impl Observation {
-    fn observe(&mut self, now: Instant, voiced: Option<bool>) -> bool {
+    fn observe(&mut self, now: Instant, voiced: Option<bool>, digital_blank: bool) -> bool {
         if now >= self.deadline {
             return false;
         }
@@ -44,12 +45,15 @@ impl Observation {
             return false;
         };
         self.frames += 1;
+        // Even one 80 ms block of exact digital zeros can hide the start
+        // of speech or split a pair. A later clear pair can still veto.
+        self.digital_blank |= digital_blank;
         let state = if voiced && self.voiced {
             State::Continued
         } else if self.frames < FRAMES {
             self.voiced = voiced;
             return true;
-        } else if voiced {
+        } else if voiced || self.digital_blank {
             // An onset in the last frame cannot be classified as quiet.
             return false;
         } else {
@@ -202,6 +206,7 @@ impl Monitor<'_> {
                     deadline: now + PENDING,
                     frames: 0,
                     voiced: false,
+                    digital_blank: false,
                     done: watch::Sender::default(),
                 });
             }
@@ -215,7 +220,7 @@ impl Monitor<'_> {
             .then_some(vad >= 0.35 && rms >= 0.002);
         self.update(|entries| {
             let now = Instant::now();
-            entries.retain_mut(|entry| entry.observe(now, voiced));
+            entries.retain_mut(|entry| entry.observe(now, voiced, rms == 0.0));
         });
     }
 
