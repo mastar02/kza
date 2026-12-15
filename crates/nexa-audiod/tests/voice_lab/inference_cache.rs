@@ -66,7 +66,7 @@ fn output(path: &Path) {
     assert_eq!(
         parent
             .canonicalize()
-            .expect("missing cache output directory"),
+            .unwrap_or_else(|error| panic!("cannot resolve cache output directory: {error}")),
         parent,
         "use a canonical directory for cache output"
     );
@@ -79,7 +79,9 @@ fn output(path: &Path) {
 
 fn read_cache(path: &Path) -> Vec<u8> {
     external(path);
-    let metadata = path.symlink_metadata().expect("cannot inspect cache input");
+    let metadata = path
+        .symlink_metadata()
+        .unwrap_or_else(|error| panic!("cannot inspect cache input: {error}"));
     assert!(
         metadata.is_file() && metadata.len() <= 128 * 1024 * 1024,
         "invalid cache file"
