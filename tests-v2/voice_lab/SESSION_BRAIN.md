@@ -202,3 +202,111 @@ los recortes congelados.
   Rust y Python vincula ese límite y la codificación de prueba de
   `AudioUtterance`. Un cambio de grilla o de formato exige volver a verificar
   ambas fronteras.
+
+## Revisión de la puntuación de sesión
+
+La revisión posterior a `c90f63b7` distingue estos contadores en `deliveries`.
+Sólo reevalúa sesiones con estado observado. Las decisiones y la referencia
+aislada se mantienen.
+
+- `duplicate_skip` sigue contando los incrementos de duplicados observados
+  en reentregas. `clean_duplicate_skip` cuenta sólo los que además cumplieron
+  todas las condiciones de silencio y ausencia de actividad. Un POST
+  idempotente suma a `replay_effect` y `replay_violation` aunque haya descarte.
+- `same_post_different_id` compara el conjunto de POST de ambas entregas de
+  cada publicación con las anteriores del mismo WAV. Repetir en el mismo ID
+  no suma otra publicación. Dos recortes que tocan el mismo cuerpo siguen
+  anulando el crédito incluso si uno sólo tuvo efecto al reentregarse.
+- `post_state_mismatch` señala publicaciones en las que un plan exacto de
+  las seis acciones registradas dejó en alguna entrega un estado distinto
+  del que produciría `House::apply`. Se comparan también el brillo, el color,
+  Cosmos y el aire cuando debían permanecer iguales. Se conserva el recibo,
+  se alerta por separado de `effect_wrong_plan` y se anula el acierto.
+  Un estado ya aplicado puede conservarse con plan y confirmación completos.
+- La consulta usa el estado observado justo antes del turno o la hora
+  simulada. Exige que la casa no cambie y que el texto pasado al doble TTS
+  sea la respuesta esperada, conservando signos numéricos y separador de hora.
+  Se admite un punto final y la hora con o sin cero inicial.
+
+### Recalcular los tres tratamientos comunes
+
+Usar un checkout limpio con el evaluador nuevo. Desde la raíz, indicar en
+`RUN` el directorio de una corrida completa de sesiones o de
+[pares a 80 ms](PACED_BRAIN.md), en `RUN_SHA` la huella externa ya registrada
+de su `run.json` y en `BANK` el banco original de pares. Este cálculo verifica
+las huellas y lee los WAV sintéticos del banco para comprobar los recortes.
+No repite inferencias ni invoca Cargo. Sólo imprime JSON agregado al terminar.
+Los archivos de origen quedan intactos. El informe auxiliar incluye
+`isolated`, `single` y `repeat` con los contrastes comunes de `paced_brain`.
+Excluye el brazo histórico, WER y las métricas de reloj de captura.
+Comparar con las mismas claves de la corrida original, sin atribuirle
+el código del evaluador posterior.
+
+```sh
+PYTHONPATH=tests-v2/voice_lab python -B - "$RUN" "$RUN_SHA" "$BANK" <<'PY'
+import json
+import sys
+from pathlib import Path
+import experiment as exp
+import paced_brain as paced
+import paired_brain_io as proof
+import session_brain as lab
+import session_inputs as src
+from bridge_proof_inputs import METHODS, check_pins
+
+def rescore(out, sha, bank):
+    pins = {out / "run.json": sha, bank / "run.json": src.BANK,
+            bank / "manifest.jsonl": src.pairs.MANIFEST, bank / "zones.jsonl": src.pairs.ZONES}
+    check_pins(pins)
+    run = src.frozen.read_object(out / "run.json")
+    p = run["protocol"]
+    exp.require(run["schema"] in {lab.SCHEMA, "nexa-synthetic-paced-brain-v1"}
+                and run["state"] == "complete" and run["scope"] == "synthetic_pairs_only"
+                and run["production_authorized_by_report"] is False
+                and p["mock_profiles"] == lab.prior.PROFILES and p["serial_per_wave"] is True
+                and p["clock"] == "maximum_native_crop_end_ceil_ms"
+                and p["treatments"] == list(paced.ARMS)
+                and lab.fingerprint(p) == run["protocol_sha256"], "wrong_run")
+    src_protocol = p["historical"]["protocol"] if run["schema"] == lab.SCHEMA else p
+    files = {"cases.jsonl"}
+    for k in METHODS:
+        files.add(f"{k}.decisions.jsonl")
+        files.update(f"{k}.{profile}{suffix}.receipts.jsonl"
+                     for profile in lab.prior.PROFILES for suffix in ("", ".single", ".repeat"))
+    exp.require(files == set(run["artifacts"]), "wrong_artifacts")
+    src.frozen.merge_pins(pins, ((out / n, run["artifacts"][n]) for n in files))
+    check_pins(pins)
+    manifest, zones = src.grid(bank, pins)
+    methods = {k: src.inputs(out / f"{k}.decisions.jsonl", k, src_protocol["methods"][k],
+                             bank, manifest) for k in METHODS}
+    profiles = {}
+    for profile, suggestion in lab.prior.PROFILES.items():
+        data = {}
+        for arm in paced.ARMS:
+            result = {}
+            for k, (events, decisions) in methods.items():
+                digest = pins[out / f"{k}.decisions.jsonl"]
+                name = f"{k}.{profile}"
+                if arm == "isolated":
+                    path = out / f"{name}.receipts.jsonl"
+                    result[k] = proof.receipts(path, decisions, digest, suggestion), {}
+                else:
+                    path = out / f"{name}.{arm}.receipts.jsonl"
+                    result[k] = lab.receipts.load(path, decisions, digest, suggestion, k, arm)
+                lab.measure.command_tail(events, decisions, result[k][0])
+            data[arm] = list(lab.score.cases(zones, methods, result, profile))
+        profiles[profile] = dict(overall=paced.report(data), by_gap={
+            str(g): paced.report({a: [r for r in rows if r["gap_frames"] == g]
+                                  for a, rows in data.items()}) for g in lab.bank.GAPS})
+    check_pins(pins)
+    return dict(scope="synthetic_pairs_rescore_only", original_schema=run["schema"],
+                original_run_sha256=sha, original_git=run["source"]["git"],
+                score_git=exp.source()["git"], production_authorized_by_report=False,
+                profiles=profiles)
+
+try:
+    print(json.dumps(rescore(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])), allow_nan=False))
+except Exception:
+    raise SystemExit("No se pudo verificar la evidencia.") from None
+PY
+```
