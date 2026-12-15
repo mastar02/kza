@@ -1080,6 +1080,36 @@ async fn multi_rate_wake_keeps_named_actions_local_and_distinguishes_a_room_from
 }
 
 #[tokio::test]
+async fn a_continuing_secondary_light_request_cannot_interrupt_with_a_room_prompt() -> Result {
+    let (mut h, ha) = setup_with_verifier(Mode::Healthy, true).await?;
+    let mut events = room_events(&mut h).await?;
+    for (id, state) in [
+        ("continued", v1::CommandTailState::Continued),
+        ("unknown", v1::CommandTailState::Unspecified),
+    ] {
+        let mut clip = multi_rate_clip(&h, id, "Nexa, apaga la luz.");
+        clip.wake_score = 0.556;
+        h.tail.answer(id, state).await;
+        h.capture_clip("Nexa apagá la luz.", clip).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{turn}");
+        let reason = if state == v1::CommandTailState::Continued {
+            "speech_continued"
+        } else {
+            "speech_tail_unavailable"
+        };
+        assert_eq!(turn["reason"], reason);
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    }
+    assert_eq!(h.tail.requests.lock().await.len(), 2);
+    assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert!(sent(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn multi_rate_wake_never_guesses_a_destination_or_opens_a_follow_up() -> Result {
     let (mut h, ha) = setup_with_verifier(Mode::Healthy, true).await?;
     let mut events = room_events(&mut h).await?;

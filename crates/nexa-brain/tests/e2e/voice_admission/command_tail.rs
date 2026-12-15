@@ -76,6 +76,37 @@ async fn a_late_correction_precedes_every_effect_and_never_opens_a_followup() ->
 }
 
 #[tokio::test]
+async fn a_continuing_domestic_fragment_cannot_enter_a_dialogue_or_request_a_room() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for (id, text, tied) in [
+        ("ambiguous", "Nexa apagá la luz.", true),
+        ("broken", "Nexa, a para el escritorio.", false),
+        ("other-room", "Nexa, a para la cocina.", false),
+    ] {
+        h.tail.answer(id, Tail::Continued).await;
+        h.capture_clip(
+            text,
+            v1::AudioUtterance {
+                utterance_id: id.into(),
+                room_id: "living".into(),
+                kind: Kind::Command.into(),
+                wake_score: 0.98,
+                uncontested_wake: !tied,
+                ambiguous_source: tied,
+                ..Default::default()
+            },
+        )
+        .await?;
+        vetoed(&mut events, id, "speech_continued").await?;
+    }
+    assert_eq!(h.tail.requests.lock().await.len(), 3);
+    assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_disconnected_or_future_versions_do_not_certify_quiet() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     for (id, reply) in [
