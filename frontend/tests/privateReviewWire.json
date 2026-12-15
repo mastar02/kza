@@ -8,5 +8,9 @@
     "power_ratio_db": [23.8, -2.2],
     "clipped_samples": [2, 1],
     "zero_frames": [0, 1]
+  },
+  "levels_dbfs": {
+    "voice": [-27.6, -33.6],
+    "background": [-51.4, -31.4]
   }
 }
