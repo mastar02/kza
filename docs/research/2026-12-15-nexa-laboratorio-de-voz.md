@@ -19,7 +19,8 @@ instalación. Las acciones van a dispositivos simulados.
 | --- | ---: | --- | --- |
 | `tune` | 348 | Ajuste y comparación exploratoria | `c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da` |
 | `guard` | 576 | Órdenes negadas, citas, nombres similares, charla y otros controles | `c1b3df9278ca225cbcd10097857fd03c091d2142f2427bb300ac518f861dbf07` |
-| `holdout` | 280 | Evaluación reservada con otras frases y otras voces | `ad400c763e6d2f5cc6a01317599c561d5547d952b5348172f25b8420a6cc3140` |
+| `holdout` | 280 | Primera evaluación reservada. Desde 2.5.21 se usa para regresión | `ad400c763e6d2f5cc6a01317599c561d5547d952b5348172f25b8420a6cc3140` |
+| `blind` | 1760 | Segunda reserva sin examinar durante el ajuste | `1b6569ceb3c6b0d2d28aa45fc25ef7068843e199eb8e278f7be169fde5497a2e` |
 
 El ajuste usa tres voces Piper, incluidas las de Argentina y México, dos
 perfiles acústicos y 17 solicitudes diferentes. Hay 66 acciones de luz,
@@ -28,6 +29,13 @@ invocación inicial. El banco negativo adicional incluye 288 ejemplos
 dirigidos a Nexa y 288 sin destinatario inicial. Una respuesta conversacional
 a una pregunta dirigida a Nexa puede contar como admisión en un control sin
 que eso implique una acción. Se contabilizan por separado.
+
+La segunda reserva contiene 220 textos nuevos, cuatro perfiles y dos voces
+sintéticas nuevas, Angelina y Víctor. Ambas comparten una inicialización con
+la voz davefx del banco anterior. Hay 800 pedidos, de los que 512 son acciones,
+y dos grupos de 480 controles, con y sin nombre inicial. Se congela la
+versión candidata antes de mirar los resultados de cualquiera de las dos
+versiones en esta reserva.
 
 En la [referencia reproducible](../../tests-v2/voice_lab/reference-2.5.20.sh)
 se verifica el árbol completo `561842f41438c1abfe43582f497d36553eb9dd52`.
@@ -67,6 +75,33 @@ guarda 35 bits de actividad y 35 de actividad audible, sin extender el
 búfer de PCM. Las tasas por hora de estos bancos dependen de la densidad
 artificial de ejemplos difíciles.
 
+### Primer contraste de versiones
+
+Con la misma captura y las mismas primeras lecturas se repitió el recorrido
+del cerebro. Las decisiones de las dos compilaciones de 2.5.21 coincidieron
+en las 1204 entradas. El único cambio de 2.5.22 estuvo en la carga de
+modelos para la revisión privada. Los resultados de la tabla se midieron
+con 2.5.20 y la segunda compilación de 2.5.21.
+
+| Banco y métrica | 2.5.20 | 2.5.21 |
+| --- | ---: | ---: |
+| Ajuste, acciones confirmadas | 24/66 | 26/66 |
+| Ajuste, respuestas correctas | 8/36 | 8/36 |
+| Controles de `guard`, efectos indebidos | 7/576 | 0/576 |
+| Controles de `guard`, admisiones | 25/576 | 24/576 |
+| Primera reserva, pedidos entregados | 70/120 | 70/120 |
+| Primera reserva, acciones confirmadas | 6/80 | 16/80 |
+| Primera reserva, respuestas correctas | 5/40 | 6/40 |
+| Primera reserva, resultados completos | 11/120 | 22/120 |
+
+No se perdió ningún acierto previo en esos dos bancos de pedidos. En la
+primera reserva, la WER de las entregas fue 13,16 % y subió a 49,56 % con
+las omisiones. Hubo doce admisiones sobre controles, una activación acústica
+en 0,211 h sin invocación y cero efectos indebidos o duplicados. La latencia
+de primera lectura más decisión simulada fue 197 / 206 / 209 ms en p50, p95
+y p99. Falta sumar captura, espera de silencio, colas reales, confirmación
+del dispositivo y síntesis.
+
 ## Motores con límites de frase conocidos
 
 Se usan los mismos 348 WAV. La WER y los aciertos se calculan sobre los 102
@@ -83,14 +118,19 @@ GPU de ensayo una RTX 3070 de 8 GiB. No se usa la GPU del enrutador local.
 | Turbo FP16 con contexto «Nexa.» | 11,11 | 68 | 93 | 189 / 200 / 364 | 501 / 2252 |
 | Turbo INT8 con FP16 | 14,75 | 63 | 79 | 172 / 180 / 184 | 1248 / 1228 |
 | Large v3 INT8 con FP16 | 14,94 | 62 | 82 | 259 / 306 / 318 | 2017 / 2060 |
+| whisper.cpp Turbo q5_0 CPU | 15,13 | 66 | 78 | 23562 / 24111 / 45907 | 839 / CPU |
 | Parakeet TDT v3 CPU | 20,50 | 52 | 77 | 346 / 500 / 579 | sin muestra / CPU |
 | Qwen3 ASR 0,6B CPU | 18,58 | 52 | 74 | 574 / 777 / 862 | 1604 / CPU |
 | Nemotron 3.5 ASR CPU, bloques de 160 ms | 30,08 | 28 | 47 | 948 / 1462 / 1694 | 998 / CPU |
 | Vosk CPU, gramática cerrada | 36,97 | 0 | 0 | 33 / 50 / 59 | 156 / CPU |
 | Vosk CPU, libre | 41,57 | 0 | 0 | 199 / 290 / 358 | 190 / CPU |
 
-En estos ensayos Whisper usa [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
-1.2.1 y CTranslate2 4.9.1 con haz de cinco hipótesis. Se detuvo Large v3 en
+Las filas de Whisper en GPU usan [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
+1.2.1 y CTranslate2 4.9.1 con haz de cinco hipótesis. La prueba de
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.6, `96ec4d98`,
+usó dos hilos de CPU con prioridad reducida y completó las 348 entradas.
+El SHA-256 del modelo fue `394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2`.
+Se detuvo Large v3 en
 FP16 tras 31 casos por falta de margen de VRAM. No se extrapolaron sus
 resultados. Los dos métodos de contexto agregaron el nombre inicial una vez
 cada uno en los 234 ejemplos sin invocación inicial. Una prueba adicional
@@ -105,6 +145,29 @@ Para revisar la configuración consultá las fichas de
 [Nemotron](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
 y [Vosk](https://alphacephei.com/vosk/models).
 Los números de la tabla provienen de las ejecuciones locales.
+
+### Segundas lecturas sobre los cortes de la captura
+
+Se verificaron los bytes y límites de los mismos 73 cortes de `tune` antes
+de cada lectura. El SHA-256 de la entrada es
+`e7c9ee75f90da970c09ffe14b6ae101d0f31b021015b440703668648cbfdb6cb`.
+Son 62 pedidos y 11 controles. Las otras 40 solicitudes nunca llegaron al
+motor. Solo hay dos controles sin nombre inicial entre los entregados.
+Este ensayo no permite calificar la seguridad de la verificación de nombre.
+
+| Motor | WER recibidos % | WER con pérdidas % | Exactos / 62 | Nombre / 62 | p50 / p95 / p99 en ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Turbo FP16 | 9,69 | 44,64 | 45 | 56 | 191 / 201 / 351 |
+| Turbo FP16 con vocabulario | 5,94 | 42,34 | 50 | 62 | 192 / 201 / 349 |
+| Turbo INT8 con FP16 | 10,00 | 44,83 | 45 | 56 | 174 / 182 / 322 |
+| Large v3 INT8 con FP16 | 10,62 | 45,21 | 43 | 54 | 274 / 313 / 410 |
+| Parakeet TDT v3 CPU | 13,12 | 46,74 | 39 | 53 | 488 / 574 / 656 |
+| Qwen3 ASR 0,6B CPU | 20,31 | 51,15 | 27 | 49 | 655 / 842 / 964 |
+| Nemotron 3.5 ASR CPU, bloques de 160 ms | 26,88 | 55,17 | 17 | 21 | 3792 / 5978 / 6516 |
+
+Un reconocedor perfecto sobre estos recortes todavía perdería 40 pedidos.
+Por eso las siguientes pruebas separan selección de fuente, activación,
+enmascaramiento de eco, segmentación y lectura.
 
 ## Activación y final de frase
 
@@ -141,6 +204,31 @@ coincidieron en la posición para ambos modelos y en el cruce de sus
 umbrales. El error máximo absoluto fue 0,000000209 en el actual y cero en el
 experimental. La mediana del cálculo conjunto bajó de 279 a 164 ms en CPU.
 `replay_parity.py` reproduce la prueba. Solo verifica concordancia numérica.
+
+## Interrupciones durante una respuesta
+
+El [ensayo de reproducción](../../tests-v2/voice_lab/BARGE.md) en
+`189aefb3` combina seis pedidos sintéticos con dos tiempos de inicio. Cada
+variante repite 264 casos con detección real en el proceso de audio y sin
+salida acústica. La interrupción de la respuesta y la entrega de audio para
+su lectura se cuentan por separado. Las doce pruebas de cada condición se
+derivan de los mismos seis pedidos.
+
+| Condición | Interrupciones / 12 | Entregas actual 0,40 / 12 | Entregas P12 0,90 / 12 |
+| --- | ---: | ---: | ---: |
+| Sin reproducción | no aplica | 2 | 12 |
+| Reproducción sin eco | 12 | 2 | 11 |
+| Ganancia 0,20, retardo 80 ms | 9 | 0 | 4 |
+| Ganancia 0,20, retardo 200 ms | 11 | 0 | 3 |
+| Ganancia 0,70, retardo 80 ms | 7 | 0 | 0 |
+| Ganancia 0,70, retardo 200 ms | 4 | 0 | 0 |
+
+En las 43 interrupciones de 60 reproducciones la demora simulada fue
+480 / 1360 / 1660 ms en p50, p95 y p99. En los controles de reproducción
+sola no hubo interrupciones ni entregas, incluso con menciones de Nexa.
+Con ganancia 0,70 el veto de eco eliminó respectivamente el 87,50 % y el
+76,56 % de los primeros 320 ms. Una entrega de audio no demuestra una
+transcripción ni una acción exitosa.
 
 ## Límites estadísticos
 
