@@ -195,6 +195,35 @@ mod shutdown_tests {
     use std::future::{pending, ready};
 
     #[tokio::test]
+    async fn a_ready_last_poll_at_expiry_cannot_start_a_private_handoff() {
+        let mut started = false;
+        let result = drain(
+            None,
+            ready(Ok(())),
+            ready(()),
+            async { started = true },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(!started, "an expired drain must leave review paused");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_worker_cannot_hide_an_observed_control_failure() {
+        let failure = io::Error::other("control stopped while draining");
+        let result = drain(
+            None,
+            ready(Err(failure.into())),
+            pending(),
+            async { panic!("a failed server cannot authorize review") },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(result.is_err(), "Restart=on-failure must see the error");
+    }
+
+    #[tokio::test]
     async fn only_a_signal_and_both_drained_futures_allow_review_to_continue() {
         let mut resumed = 0;
         let handoff = async {
