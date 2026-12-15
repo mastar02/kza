@@ -140,3 +140,35 @@ Los campos de latencia de lectura proceden del lote original.
   fila por onda y perfil, con las tres políticas, las posiciones y los índices
   y huellas de los recibos. En mezclas el efecto puede proceder del vecino.
   No se infiere qué persona habló ni a quién correspondía una intención.
+
+## Verificación posterior del contrato
+
+El prerregistro canónico sigue en `8c11f4ace38a453f12a87244ff48f257f8c17f63`
+y precede al código del ensayo `4c9e7cb2`. Esta nota no modifica la grilla ni
+la puntuación. La primera versión ya exige `llm_calls == 0` para acreditar un
+pedido. El recibo cuenta solicitudes al modelo local, sin distinguir si el
+resultado fue decisivo. Por cautela se excluye también una llamada con
+respuesta 503 o sugerencia descartada, aun si la ruta es rápida. El contador
+`model_called` permite identificar esa limitación. Las consultas con POST
+fallan en `measure.correct_reply` incluso si el historial está vacío.
+
+Para contrastar las seis etiquetas de acción con Brain real y los servicios
+simulados locales, ejecutar en Linux o Mac con Cargo disponible sin red.
+
+```sh
+KZA_PAIRED_RUST_TEST=1 python -m pytest -q -s tests-v2/voice_lab/test_paired_brain_rust.py
+```
+
+La prueba usa texto sintético fijo y seis identificadores ajenos a la grilla.
+Comprueba los campos, las operaciones, el orden de los destinos, el estado
+confirmado y el veredicto del evaluador. Borra las entradas y los recibos
+temporales al terminar. Sirve para detectar cambios del contrato Rust y
+no añade muestras al resultado de los pares.
+
+Para las ejecuciones posteriores, el directorio de destino se reserva vacío.
+Los archivos y el informe terminado se publican juntos con un cambio de nombre
+de directorio en el mismo volumen. Si falla el análisis o la publicación,
+se intenta publicar únicamente un informe de error con categoría, clase y
+etapa, sin argumentos de la excepción. Si el almacenamiento tampoco permite
+eso, la CLI devuelve 2 y puede quedar la reserva vacía. Sólo una salida con
+código 0 y `state=complete` se interpreta como evidencia terminada.

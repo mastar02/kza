@@ -351,3 +351,48 @@ def test_duplicate_receipt_fields_are_invalid(tmp_path):
             bytes(range(32)).hex(),
             None,
         )
+
+
+def test_control_delta_keeps_new_and_removed_exposures_by_position():
+    def control(*rows):
+        return run([whole()] * len(rows), list(rows), ("none", "time"))
+
+    no = control()
+    touch = control(marker("time", admitted=False))
+    admitted = control(marker("time"))
+    effect = control(
+        marker(posts=measure.expected_posts("on"), receipts=[], confirmed=False)
+    )
+    changes = score.delta(
+        [no, touch, admitted, effect, no, admitted],
+        [effect, no, touch, admitted, touch, touch],
+    )
+    for key in ("first", "total"):
+        assert changes[key]["controls"] == {
+            "exposed": dict(gained=2, lost=1),
+            "admitted": dict(gained=1, lost=2),
+            "effect": dict(gained=1, lost=1),
+        }
+    assert changes["second"]["controls"]["exposed"] == dict(gained=0, lost=0)
+
+
+def test_post_without_history_disqualifies_question_and_counts_control_effects():
+    row = marker(
+        "time", posts=measure.expected_posts("on"), receipts=[], confirmed=False
+    )
+    proof.validated(row, {"command_tail": "quiet"}, list(range(32)))
+    for label in ("time", "none"):
+        result = run([whole()], [row], (label, "off"))
+        assert not result["first"]["correct"]
+        assert result["first"]["admitted"] and result["first"]["effect"]
+        assert result["clips"][0]["unattributed"]
+        summary = score.summarize([result])["clips"]
+        assert summary["effects"] == summary["posts"] == 1
+        assert summary["control_posts"] == int(label == "none")
+
+
+def test_model_call_even_without_proposal_or_slow_route_is_not_credited():
+    r = marker(llm_calls=1, path="FAST", suggestion=None)
+    row = run([whole()], [r])
+    assert row["first"]["effect"] and not row["first"]["correct"]
+    assert score.summarize([row])["clips"]["effect_model_called"] == 1
