@@ -39,7 +39,11 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
 }
 
 impl Hub {
-    async fn reconnect(&self, path: PathBuf, mut capture: watch::Receiver<CaptureControlStatus>) {
+    pub(super) async fn reconnect(
+        &self,
+        path: PathBuf,
+        mut capture: watch::Receiver<CaptureControlStatus>,
+    ) {
         loop {
             let epoch = running_epoch(&capture.borrow());
             if let Some(epoch) = epoch

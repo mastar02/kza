@@ -1,6 +1,7 @@
 //! End-to-end through both synthetic interleaved capture orientations.
 //! All bytes are test constants. No microphones, playback or live sockets.
 #![allow(clippy::unwrap_used)]
+mod socket;
 use super::*;
 use crate::ring::{CaptureConsumer, capture_ring};
 use zeroize::Zeroizing;
