@@ -130,6 +130,7 @@ enum Origin {
     Ambient,
     Recovered,
     FollowUp,
+    Incomplete,
 }
 
 impl Origin {
@@ -139,7 +140,8 @@ impl Origin {
 
     fn valid(&self, kind: &str) -> bool {
         match self {
-            Self::Missing => true,
+            Self::Missing => kind != "incomplete",
+            Self::Incomplete => kind == "incomplete",
             Self::Direct | Self::Ambiguous | Self::Cut | Self::Secondary => kind == "command",
             Self::Ambient => kind == "conversation",
             Self::Recovered => kind == "recovered",
@@ -245,6 +247,8 @@ struct Evaluation {
         skip_serializing_if = "Origin::missing"
     )]
     origin: Origin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vad_voice_ms: Option<u32>,
     status: String,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     text: Option<String>,
@@ -325,12 +329,42 @@ struct Row {
     older: bool,
 }
 
+impl Row {
+    // Option alone cannot distinguish an omitted key from explicit null.
+    // Do not turn a partial payload into evidence of a discarded capture.
+    fn valid_limit(&self, raw: &Value) -> bool {
+        let Some(evaluation) = raw.get("evaluation").and_then(Value::as_object) else {
+            return false;
+        };
+        if self.kind != "incomplete" {
+            return !evaluation.contains_key("vad_voice_ms");
+        }
+        (5080..=7000).contains(&self.duration_ms)
+            && self.duration_ms % 80 == 40
+            && self.evaluation.vad_voice_ms.is_some_and(|ms| {
+                (240..=5000).contains(&ms) && ms.is_multiple_of(40)
+            })
+            && self.admitted == Some(false)
+            && self.evaluation.primary_status.missing()
+            && self.channels.is_none()
+            && self.signal_trials.is_some()
+            && ["session", "voice", "text"].into_iter().all(|k| raw.get(k).is_some_and(Value::is_null))
+            && raw.get("alternative").is_some()
+            // Serde structs also accept positional arrays. Only named
+            // evidence of a private comparison belongs in this row.
+            && ["second", "third"].into_iter().all(|k| {
+                evaluation.get(k).is_some_and(|v| v.is_null() || v.is_object())
+            })
+            && evaluation.get("replay").is_none_or(Value::is_object)
+    }
+}
+
 pub(super) fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Value> {
-    let rows: Vec<Row> = serde_json::from_value(doc.get("rows").cloned().ok_or(BAD_UPSTREAM)?)
-        .map_err(|_| BAD_UPSTREAM)?;
-    if rows.len() > PAGE {
+    let raw = doc.get("rows").ok_or(BAD_UPSTREAM)?;
+    if raw.as_array().is_none_or(|items| items.len() > PAGE) {
         return Err(BAD_UPSTREAM);
     }
+    let rows: Vec<Row> = serde::Deserialize::deserialize(raw).map_err(|_| BAD_UPSTREAM)?;
     let mut cursor = if before == 0 { SAFE_INTEGER } else { before };
     for (i, row) in rows.iter().enumerate() {
         let ambient = row.kind == "conversation";
@@ -339,8 +373,9 @@ pub(super) fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Valu
             || row.index >= cursor
             || !matches!(
                 row.kind.as_str(),
-                "conversation" | "command" | "follow_up" | "recovered"
+                "conversation" | "command" | "follow_up" | "recovered" | "incomplete"
             )
+            || !row.valid_limit(&raw[i])
             || row.at_ms == 0
             || row.at_ms / 1000 > now
             || now.saturating_sub(row.at_ms / 1000) >= 86_400
@@ -378,6 +413,9 @@ pub(super) fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Valu
     }
     Ok(json!({"rows":rows}))
 }
+
+#[cfg(test)]
+mod incomplete;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,38 @@
+{
+  "room_id": "fixture",
+  "index": 2,
+  "kind": "incomplete",
+  "at_ms": 50000,
+  "duration_ms": 5080,
+  "expires_at": 100,
+  "session": null,
+  "voice": null,
+  "continues": false,
+  "interrupted": false,
+  "admitted": false,
+  "text": null,
+  "alternative": "Nexa, apagá la luz del hall",
+  "check": "done",
+  "changed": false,
+  "older": false,
+  "evaluation": {
+    "origin": "incomplete",
+    "vad_voice_ms": 240,
+    "status": "done",
+    "text": "Nexa, prendé la luz del hall",
+    "changed": false,
+    "possible_miss": false,
+    "first": null,
+    "second": { "named": true, "intent": "light_off", "target": "hall", "percent": null },
+    "third": { "named": true, "intent": "light_on", "target": "hall", "percent": null }
+  },
+  "signal_trials": {
+    "neutral": {
+      "status": "done",
+      "text": "Nexa, poné la luz amarilla del hall",
+      "guess": { "named": true, "intent": "yellow", "target": "hall", "percent": null }
+    },
+    "peak": { "status": "pending", "text": null, "guess": null },
+    "hp100": { "status": "unavailable", "failure": "quality", "text": null, "guess": null }
+  }
+}

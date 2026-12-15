@@ -229,6 +229,53 @@ test('Compara máximos por ajuste y canal sin otra lectura ni desbordes', async 
   await expect(measurements).toHaveCount(0)
 })
 
+test('Un audio al límite solo admite revisión privada y un dato inválido retira la página', async ({ page }) => {
+  test.setTimeout(30_000)
+  await startPrivate(page)
+  await page.goto('/obs')
+  const { read, display } = await openRoom(page)
+  let reads = 0
+  await page.route('**' + captures, async route => {
+    if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
+    const response = await route.fetch()
+    const json = await response.json()
+    const row = json.snapshot.rows[0]
+    const guess = row.evaluation.first
+    row.kind = 'incomplete'
+    row.duration_ms = 7000
+    row.text = null
+    row.changed = false
+    row.evaluation.first = null
+    row.evaluation.origin = 'incomplete'
+    row.evaluation.vad_voice_ms = ++reads === 1 ? 5000 : 5001
+    row.signal_trials = {
+      neutral: { status: 'done', text: 'Nexa, poné la luz amarilla en el hall', guess },
+      peak: { status: 'pending', text: null, guess: null },
+      hp100: { status: 'unavailable', text: null, guess: null, failure: 'quality' },
+    }
+    await route.fulfill({ response, json })
+  })
+  await read.click()
+  const card = display.getByRole('article').filter({ hasText: 'Audio incompleto' })
+  await expect(card).toContainText('Límite de duración')
+  await expect(card).toContainText('5000 ms de voz')
+  await expect(card).toContainText('Sin transcripción en vivo')
+  await expect(card).toContainText('No se envió a ejecución')
+  await expect(card).toContainText('Nexa, poné las luces amarillas')
+  await expect(card.locator('.outcome, a, audio, video, button, form')).toHaveCount(0)
+  await card.locator('summary').click()
+  await expect(card.locator('dt')).toHaveCount(3)
+  await expect(card.getByText('Nexa, poné la luz amarilla en el hall', { exact: true })).toBeVisible()
+  await page.setViewportSize({ width: 375, height: 800 })
+  expect(await card.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+  expect(reads).toBe(1)
+  await display.getByRole('button', { name: 'Ver los más recientes' }).click()
+  await expect(page.getByRole('alert')).toBeVisible()
+  await expect(display).toHaveCount(0)
+  await expect(page.getByText('Primera frase de prueba')).toHaveCount(0)
+  expect(reads).toBe(2)
+})
+
 test('La fila con vencimiento más próximo retira toda la vista aunque siga activa la revisión', async ({ page }) => {
   test.setTimeout(25_000)
   await startPrivate(page)
