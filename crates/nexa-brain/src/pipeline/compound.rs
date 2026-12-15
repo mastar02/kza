@@ -53,14 +53,20 @@ impl Brain {
                 } else {
                     reason
                 };
-                intent.parts.clear();
-                intent.operation = HouseholdOperation::Clarify;
-                intent.reason = Some(reason);
-                turn.route = Route::Household(intent.clone());
-                turn.decision.path = PathType::FastHousehold;
-                turn.decision.reason = Some(reason.into());
+                Self::clarify_compound(turn, reason);
                 true
             }
+        }
+    }
+
+    pub(super) fn clarify_compound(turn: &mut RoutedTurn, reason: &'static str) {
+        if let Route::Compound(intent) = &mut turn.route {
+            intent.parts.clear();
+            intent.operation = HouseholdOperation::Clarify;
+            intent.reason = Some(reason);
+            turn.route = Route::Household(intent.clone());
+            turn.decision.path = PathType::FastHousehold;
+            turn.decision.reason = Some(reason.into());
         }
     }
 

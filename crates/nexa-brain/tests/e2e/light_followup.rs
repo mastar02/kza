@@ -135,9 +135,13 @@ async fn prime(h: &mut Harness, events: &mut Events, id: &str) -> Result {
 
 #[tokio::test]
 async fn ambiguous_source_consumes_but_cannot_borrow_a_previous_switch_permit() -> Result {
-    let (mut h, ha, mut events) = setup().await?;
     for private in [true, false] {
-        private_review::private_mode(&mut h, private).await?;
+        // The health assertion checks an exact count of one expired capture.
+        let (mut h, ha, mut events) = setup().await?;
+        private_review::private_mode(&mut h, true).await?;
+        if !private {
+            private_review::private_mode(&mut h, false).await?;
+        }
         let parent = format!("parent-{private}");
         prime(&mut h, &mut events, &parent).await?;
         h.clock.advance(1);
@@ -173,9 +177,9 @@ async fn ambiguous_source_consumes_but_cannot_borrow_a_previous_switch_permit() 
         wait_for_expired_followup(&mut h).await?;
         assert!(h.spoken.try_recv().is_err());
         assert!(h.queries.try_recv().is_err());
+        h.stop().await?;
+        assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
     }
-    h.stop().await?;
-    assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"; 2]);
     Ok(())
 }
 

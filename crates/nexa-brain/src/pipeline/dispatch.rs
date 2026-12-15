@@ -761,7 +761,7 @@ impl Brain {
         // original route through the evidence checks below: a question about
         // the room must not replace a conflicting transcript or prohibition.
         let needs_room =
-            tied_color || (ambiguous_source && self.needs_source_room(&routed, &stt.text));
+            tied_color || (ambiguous_source && self.needs_source_room(&routed, &stt.text, room));
         let room_prompt = needs_room
             && trusted
             && name == Address::Nexa
@@ -882,9 +882,14 @@ impl Brain {
             None
         };
         if room_prompt && silent_drop_reason.is_none() {
-            routed.route = Route::RoomRequired;
-            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
-            routed.decision.reason = Some(crate::events::ASK_EXPLICIT_ROOM.into());
+            if matches!(&routed.route, Route::Compound(plan) if plan.parts.iter().any(|part| part.security_refusal))
+            {
+                Self::clarify_compound(&mut routed, crate::tasks::SECURITY_PART_BLOCKED);
+            } else {
+                routed.route = Route::RoomRequired;
+                routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+                routed.decision.reason = Some(crate::events::ASK_EXPLICIT_ROOM.into());
+            }
         }
         let admitted_route =
             admitted && !matches!(routed.route, Route::Rejected) && silent_drop_reason.is_none();
@@ -1037,7 +1042,7 @@ impl Brain {
                 light = pending;
             }
         }
-        let independent_target = !ambiguous_source || self.independent_model_target(&routed);
+        let independent_target = !ambiguous_source || self.independent_model_target(&routed, room);
         Ok(Some(PreparedVoice {
             routed,
             transcript: stt.text,
