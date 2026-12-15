@@ -98,6 +98,21 @@ fn pending_signal_trials_progress_during_a_conversation_backlog() {
 }
 
 #[test]
+fn pending_signal_trials_open_at_most_one_sealed_slot_per_pass() {
+    let mut a = Archive::new().unwrap();
+    insert(&mut a, &paired(1, K::Command));
+    let expiry = a.rows[0].deadline;
+    // Simulate a blob that cannot be authenticated without keeping or
+    // inspecting the previous key. No other profile was attempted.
+    a.cipher = Cipher::new().unwrap();
+    assert!(a.next_work("es", 14_000, expiry).is_none());
+    let card = &page(&mut a)["rows"][0]["signal_trials"];
+    assert_eq!(card["neutral"]["status"], "unavailable");
+    assert_eq!(card["peak"]["status"], "pending");
+    assert_eq!(card["hp100"]["status"], "pending");
+}
+
+#[test]
 fn pending_signal_trials_need_not_wait_for_ineligible_comparisons() {
     for limit in ["window", "wall", "monotonic"] {
         let mut a = Archive::new().unwrap();

@@ -586,10 +586,8 @@ impl Archive {
                         && row.comparison_fits(finish_by, deadline)
                         && row.fresh_comparison()))
         };
-        if due
-            && !self.rows.iter().any(fresh_request)
-            && let Some(job) = self.next_signal(now, expiry)
-        {
+        let signal_first = due && !self.rows.iter().any(fresh_request);
+        if signal_first && let Some(job) = self.next_signal(now, expiry) {
             self.passes_since_signal = 0;
             return Some(job);
         }
@@ -598,7 +596,15 @@ impl Archive {
         } else {
             read(self).or_else(|| compare(self))
         }
-        .or_else(|| self.next_signal(now, expiry))?;
+        .or_else(|| {
+            // A failed read of a sealed blob can change its state. Never
+            // attempt a second signal selection in this scheduling tick.
+            if signal_first {
+                None
+            } else {
+                self.next_signal(now, expiry)
+            }
+        })?;
         self.passes_since_signal = if matches!(job.purpose, Purpose::Signal(_)) {
             0
         } else {
