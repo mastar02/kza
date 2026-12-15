@@ -70,8 +70,29 @@ pub struct AudioConfig {
     pub silero_vad_model: String,
     #[serde(default)]
     pub parakeet_model: String,
+    /// Optional acoustic detection at additional rates on one microphone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_rate_wake: Option<MultiRateWake>,
     pub ma1260_connection: Ma1260Connection,
     pub barge_in_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MultiRateWake {
+    pub room_id: String,
+    pub verifier_model: PathBuf,
+}
+
+impl MultiRateWake {
+    fn validate_room(&self, rooms: &RoomsConfig) -> Result<(), ConfigError> {
+        if !rooms.rooms.iter().any(|r| r.room_id == self.room_id) {
+            return Err(ConfigError::Validation(
+                "multi_rate_wake requires a configured room".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -365,6 +386,21 @@ impl NexaConfig {
         if !(0.05..=0.99).contains(&self.audio.wake_threshold) {
             return Err(ConfigError::Validation(
                 "audio.wake_threshold must be within [0.05, 0.99]".into(),
+            ));
+        }
+        if let Some(aux) = &self.audio.multi_rate_wake
+            && (aux.room_id.trim().is_empty()
+                || aux.room_id.trim() != aux.room_id
+                || aux.verifier_model.as_os_str().is_empty()
+                || !aux
+                    .verifier_model
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                || !self.audio.parakeet_model.trim().is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "multi_rate_wake requires a room, a relative verifier model and no global shadow"
+                    .into(),
             ));
         }
         if self.ml.ambient_stt_workers == 0 || self.ml.ambient_stt_workers > 4 {
@@ -686,6 +722,9 @@ impl LoadedBundle {
         let base = dir.as_ref();
         let core = NexaConfig::load_file(base.join("nexa.toml"))?;
         let rooms = RoomsConfig::load_file(base.join("rooms.toml"))?;
+        if let Some(aux) = &core.audio.multi_rate_wake {
+            aux.validate_room(&rooms)?;
+        }
         let controls_path = base.join("ha-controls.toml");
         let ha_controls = if controls_path.is_file() {
             HaControlPolicyConfig::load_file(controls_path)?
@@ -802,6 +841,32 @@ mod tests {
             core.nlu.min_llm_command_confidence = v;
             assert!(core.validate().is_ok());
         }
+    }
+
+    #[test]
+    fn additional_acoustic_detection_is_opt_in_scoped_and_has_its_own_verifier() {
+        let cfg = NexaConfig::from_toml_str(sample_nexa_toml()).unwrap();
+        assert!(cfg.audio.multi_rate_wake.is_none());
+        assert!(
+            !toml::to_string(&cfg.audio)
+                .unwrap()
+                .contains("multi_rate_wake")
+        );
+        let text = format!(
+            "{}\n[audio.multi_rate_wake]\nroom_id='escritorio'\nverifier_model='stt/second'\n",
+            sample_nexa_toml()
+        );
+        let mut cfg = NexaConfig::from_toml_str(&text).unwrap();
+        let rooms: RoomsConfig = toml::from_str(sample_rooms_toml()).unwrap();
+        let v = cfg.audio.multi_rate_wake.as_mut().unwrap();
+        v.validate_room(&rooms).unwrap();
+        v.room_id = "not_a_room".into();
+        assert!(v.validate_room(&rooms).is_err());
+        for bad in ["", "../outside", "/absolute", "valid/../../outside", "."] {
+            assert!(NexaConfig::from_toml_str(&text.replace("stt/second", bad)).is_err());
+        }
+        cfg.audio.parakeet_model = "other".into();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

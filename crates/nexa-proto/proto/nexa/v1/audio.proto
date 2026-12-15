@@ -147,6 +147,9 @@ enum UtteranceKind {
   UTTERANCE_KIND_FOLLOW_UP = 3;
   // Consumers must opt into restricted admission. Never coerce unknown kinds to COMMAND.
   UTTERANCE_KIND_RECOVERED_COMMAND = 4;
+  // A real-time acoustic hit at a secondary rate. Never treat as COMMAND,
+  // follow-up or ambient. Requires a matching independent transcription.
+  UTTERANCE_KIND_MULTI_RATE_WAKE = 5;
 }
 
 message AudioUtterance {
@@ -166,16 +169,17 @@ message AudioUtterance {
   float doa_stability = 14;
   float speech_ratio = 15;
   bool continues_segment = 16;
-  // Positive evidence from the audio arbiter only. Unknown, competing,
+  // Positive evidence from the audio arbiter only (a solo primary win
+  // or no overlapping primary through verification). Unknown, competing,
   // recovered and follow-up captures must never infer this from room_id.
   bool uncontested_wake = 17;
-  // COMMAND, RECOVERED_COMMAND, FOLLOW_UP and AMBIENT only.
+  // COMMAND, MULTI_RATE_WAKE, RECOVERED_COMMAND, FOLLOW_UP and AMBIENT only.
   // Conservative lower bound on the earliest sample, including
   // ALSA buffering, interrupted speech, extra onset and pre-roll. Zero means
   // unverified. Never substitute captured_at_unix_ms (wake or onset) for review.
   uint64 audio_start_bound_unix_ms = 18;
   // Ephemeral acoustic parent, not permission. Set on the first FOLLOW_UP
-  // or new COMMAND within a winner's window. Empty for ambient and recovery.
+  // or new COMMAND within a winner's window. Empty for ambient, recovery and MULTI_RATE_WAKE.
   // Receivers must match an admitted turn in the same room and capture epoch.
   string follow_up_of = 19;
 }

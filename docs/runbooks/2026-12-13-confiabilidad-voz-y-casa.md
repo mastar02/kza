@@ -80,8 +80,9 @@ En **Casa → Micrófonos → Actividad de voz**, el pico de activación permite
 comparar salas aunque no haya un turno en el historial. Esperá 15 s sin
 llamar a Nexa, decí el nombre y una sola pregunta de estado. Mirá el pico
 y los contadores después de la actualización del panel, que consulta cada
-5 s. Una señal por debajo del umbral no inició el reconocimiento. Una señal
-que lo alcanzó todavía puede pasar por filtros o no aportar voz útil.
+5 s. Ese pico corresponde al detector principal. Si queda por debajo
+del umbral, revisá también el [detector adicional del escritorio](#detector-adicional-del-escritorio).
+Una señal que superó el umbral todavía puede pasar por filtros o no aportar voz útil.
 Si no hubo frase, contrastá también el estado de captura y los descartes.
 Los eventos `near-threshold wake score` están limitados a uno cada tres
 segundos por sala y pueden omitir el máximo.
@@ -120,11 +121,15 @@ Ver `recent_peak` y `a_subthreshold_peak` en las pruebas.
   publicados por el servicio de audio también incluyen audio ambiental y
   seguimientos. No compararlos directamente con los turnos admitidos.
 - Si el inicio de la voz cruza el límite de los 1,2 s previos a la activación,
-  audiod puede conservar hasta 400 ms más en memoria para la transcripción del
-  comando. Requiere al menos 160 ms sin voz antes del inicio y voz a ambos
-  lados del límite. El campo
-  `onset_frames` muestra cuántas tramas se agregaron. No se amplía la ventana
-  de ambiente o seguimiento ni la usada para decidir qué sala responde.
+  audiod puede conservar hasta 720 ms más para transcribir un pedido. El
+  máximo anterior era de 400 ms. Para ampliar ese margen hace falta una
+  pausa de al menos 160 ms, evidencia de voz contigua y marcas de captura
+  continuas. Si no se puede verificar, se conserva la regla anterior. No se
+  suma al audio de una interrupción. El límite del recorte sigue en 7 s.
+  En los pedidos ordinarios, `onset_frames` muestra las tramas adicionales.
+  Para un disparo tardío ya en silencio, `voiced_level` considera la energía
+  de dos tramas de voz consecutivas dentro de los 1,2 s originales. Excluye
+  picos aislados y todo el prefijo extra. No cambia el volumen transcrito.
 - En brain, `unverified_wake` cuenta activaciones sin evidencia suficiente.
   `queue_full` indica saturación. Cada sala admite una transcripción y una
   espera, con 10 s desde la recepción para completar la admisión. Una
@@ -196,6 +201,74 @@ Un conteo alto de activaciones sin validar no mide cuántos pedidos humanos se
 perdieron. Para medirlo hace falta una serie conocida de intentos por sala. No
 guardar grabaciones, transcripciones, credenciales ni identificadores personales
 en reportes de diagnóstico.
+
+### Detector adicional del escritorio
+
+**Estado** `proposed` · 2026-12-15 · Nexa v2. Ensayo operativo reversible
+para la rama de confiabilidad. Queda pendiente medir el resultado con la voz
+de los usuarios. Se mantienen los permisos de la casa y de revisión local.
+
+En el escritorio hubo pedidos que llegaron completos al micrófono, pero la
+activación principal no alcanzó el umbral. Otros disparos llegaron al terminar
+la frase. Que haya tramas USB recientes no demuestra que se haya entendido
+la orden. Las pruebas con voces sintéticas también encontraron frases sin
+nombre que superaron el umbral. Por eso se conserva el umbral principal y se
+descarta usar como órdenes los textos de conversaciones o del archivo.
+
+La opción queda apagada por defecto. En la sección `[audio]` de la configuración
+privada, con `parakeet_model` vacío y antes de `[audio.ma1260_connection]`,
+la opción de prueba para una sola sala es
+
+```toml
+multi_rate_wake = { room_id = "escritorio", verifier_model = "stt/nemo-parakeet-tdt-0.6b-v3" }
+```
+
+- En esa sala, dos instancias adicionales del mismo detector procesan
+  versiones de la señal alargadas un 10 % y un 20 %. Solo buscan el nombre.
+  La detección de voz y la transcripción reciben el sonido original.
+  Si falta un modelo opcional al iniciar, sigue el detector habitual.
+- La ruta adicional pide al menos 0,55, nunca menos que el umbral de la
+  sala, inicio separado, marcas continuas y voz sostenida. No interviene
+  durante una reproducción, un seguimiento o una reserva. Un disparo
+  principal de cualquier sala tiene prioridad durante el recorte y la
+  verificación. El intento adicional no puede hacer ceder al principal.
+- Se comparan Parakeet y Whisper en KZA. Ambos deben reconocer «Nexa»
+  al inicio y coincidir en todas las palabras, admitiendo diferencias de
+  acentuación y puntuación. Se comprueban también la puntuación de la orden,
+  la confianza de Whisper, la antigüedad y la gramática. El margen de
+  silencio para Parakeet es de 320 ms por extremo. El verificador tiene
+  1,8 s. Si falla, queda vacío o vence, se descarta el intento.
+- Solo pasan el encendido o apagado de la luz, el color con permiso RGB,
+  el conjunto explícito de la propia habitación, «¿cómo está la luz del
+  escritorio?» y «¿qué hora es?». Sin sala explícita se exige al menos 0,60
+  y activación única para cambiar una luz. Un pedido de encendido o apagado
+  local que no cumpla ese requisito pide la sala. El color ambiguo se descarta.
+  La vía adicional no permite clima, escenas, programaciones, modelo
+  conversacional, un segundo pedido ni interrupción de otro turno.
+- En **Sistema → Daemons y ML**, `multi_rate_admitted` y
+  `multi_rate_rejected` cuentan las decisiones de admisión del detector
+  adicional. `multi_rate_disagreement` cuenta el subconjunto de descartes por
+  palabras distintas. No sumarlos otra vez. Si no hay decisión, revisar los
+  descartes de audio, la cola y los fallos de transcripción. Los contadores
+  no incluyen texto. La actividad del detector no prueba una acción. Para
+  confirmarla usar el recibo de Home Assistant. Los turnos de esta vía no
+  muestran el texto de la voz en el historial ordinario. Las consultas
+  privadas no desplazan los recibos. El permiso de revisión cifrada es aparte.
+- Para verificar sin mover equipos, desde el escritorio decir «Nexa, ¿cómo
+  está la luz del escritorio?» una vez, esperar 15 s y repetir con una pausa
+  breve después del nombre. Comparar la sala, el pico principal, la selección,
+  la verificación y la admisión. Una frase de prueba negativa debe ejercitarse
+  en simulación aislada, nunca con dispositivos reales.
+- Para deshabilitar la prueba, quitar la opción con respaldo. Antes de
+  volver a una versión que no conoce la clave, restaurar la configuración
+  compatible. Verificar que no haya ediciones posteriores y conservar
+  propietario y modo. Promover y revertir el paquete completo por el
+  instalador habitual. Los reinicios vacían los recortes cifrados en memoria.
+
+La evidencia reproducible está en `crates/nexa-audiod/src/wake_bank.rs`,
+`crates/nexa-audiod/tests/room_pipeline.rs`, `crates/nexa-brain/tests/e2e/room_lighting.rs`
+y `crates/nexa-brain/tests/e2e/light_color.rs`. Los resultados sintéticos no
+establecen la tasa de aciertos de una persona en la sala.
 
 ### Interrumpir la respuesta desde la misma sala
 

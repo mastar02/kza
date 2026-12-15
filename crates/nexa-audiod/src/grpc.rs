@@ -571,7 +571,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         let utterance_id = utterance.utterance_id.clone();
         let is_command = matches!(
             utterance.kind(),
-            UtteranceKind::Command | UtteranceKind::RecoveredCommand
+            UtteranceKind::Command | UtteranceKind::RecoveredCommand | UtteranceKind::MultiRateWake
         );
         let kind = utterance.kind().as_str_name();
         let capture = self.capture_status.borrow();

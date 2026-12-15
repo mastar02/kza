@@ -117,7 +117,13 @@ fn grouping_is_per_room_epoch_model_control_and_conversation() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn first_sample_and_both_deadlines_bound_every_kind_even_with_a_clock_rewind() {
-    for k in [K::Command, K::RecoveredCommand, K::FollowUp, K::Ambient] {
+    for k in [
+        K::Command,
+        K::RecoveredCommand,
+        K::MultiRateWake,
+        K::FollowUp,
+        K::Ambient,
+    ] {
         let mut a = Archive::new().unwrap();
         let mut u = clip(1, 50_000, k);
         let speech_if_ambient = || (k == K::Ambient).then(|| speech(&[0.1; 192]));

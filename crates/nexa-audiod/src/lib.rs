@@ -16,4 +16,5 @@ pub mod ring;
 pub mod runtime;
 pub mod socket;
 pub mod traits;
+pub mod wake_bank;
 mod wake_peak;

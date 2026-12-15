@@ -222,7 +222,8 @@ impl Brain {
         let room = &utterance.room_id;
         let conversation = &utterance.utterance_id;
         let recovered = utterance.kind() == UtteranceKind::RecoveredCommand;
-        let wake = (recovered || utterance.kind() == UtteranceKind::Command)
+        let multi_rate = utterance.kind() == UtteranceKind::MultiRateWake;
+        let wake = (multi_rate || recovered || utterance.kind() == UtteranceKind::Command)
             && utterance.wake_score.is_finite()
             && utterance.wake_score >= self.config.core.audio.wake_threshold;
         let monotonic = self.clock.monotonic();
@@ -306,7 +307,7 @@ impl Brain {
         // can be answered locally. Never use that exception to send an order.
         let mut private_query = false;
         let mut state_check = None;
-        if !recovered && unverified_wake {
+        if !recovered && !multi_rate && unverified_wake {
             // Record which gate stopped the fallback without keeping any words,
             // target, or device state from an unverified utterance.
             let local_light_only = utterance.wake_score < LOCAL_STATE_WAKE_FLOOR;
@@ -362,7 +363,7 @@ impl Brain {
             routed.decision.reason = Some("confirmed_light_followup".into());
             state_check = None;
         }
-        let direct_command = utterance.kind() == UtteranceKind::Command
+        let direct_command = (multi_rate || utterance.kind() == UtteranceKind::Command)
             && wake
             && admitted
             && !unverified_wake
@@ -375,7 +376,7 @@ impl Brain {
             && !routed.acceptance.ring_stop
             && !routed.requires_veto
             && !routed.acceptance.refusal_only;
-        let independent = direct_command && shadow.is_empty();
+        let independent = !multi_rate && direct_command && shadow.is_empty();
         if independent
             && trusted
             && addressed
@@ -424,13 +425,42 @@ impl Brain {
             routed.decision.reason = Some(crate::events::ACOUSTIC_STATE_QUERY.into());
             private_query = true;
         }
+        let multi_rate_denied = multi_rate
+            && !(direct_command
+                && trusted
+                && corroborated
+                && addressed
+                && self.restrict_multi_rate(utterance, &stt, &mut routed));
+        if multi_rate && !multi_rate_denied && !matches!(routed.route, Route::RoomRequired) {
+            let reason = if matches!(routed.route, Route::Time(_) | Route::HomeState(_)) {
+                crate::events::MULTI_RATE_QUERY
+            } else {
+                crate::events::VERIFIED_MULTI_RATE
+            };
+            routed.decision.reason = Some(reason.into());
+        }
+        // Expose a bounded diagnostic, never the words that disagreed.
+        let multi_rate_gate = multi_rate.then_some(if shadow.is_empty() {
+            "missing_verifier"
+        } else if !corroborated {
+            "tokens_disagree"
+        } else if !addressed {
+            "missing_name"
+        } else if !direct_command || !trusted {
+            "insufficient_evidence"
+        } else if multi_rate_denied {
+            "outside_pattern"
+        } else {
+            "matched"
+        });
         let room_lighting = self.room_lighting_utterance(&routed);
         let room_denied = room_lighting.is_some()
             && !(room_lighting == Some(true)
                 && direct_command
                 && trusted
                 && utterance.wake_score >= 0.50);
-        let fragment = !recovered
+        let fragment = !multi_rate
+            && !recovered
             && admitted
             && !corroborated
             && ((room_denied && independent && addressed)
@@ -440,7 +470,8 @@ impl Brain {
         if repeat {
             routed.decision.reason = Some(crate::events::WEAK_NAMED_FRAGMENT.into());
         }
-        let private_turn = private_query || light_followup || repeat || implicit_split_request;
+        let private_turn =
+            multi_rate || private_query || light_followup || repeat || implicit_split_request;
         let restricted = recovered || private_turn || room_lighting.is_some();
         let path = routed.decision.path.as_str_name();
         let followup_drop_reason = should_drop_unverified_followup(
@@ -481,6 +512,8 @@ impl Brain {
                 != nexa_nlu::grammar::InferredActionLimit::LocalLightOn;
         let silent_drop_reason = if stale_context {
             Some("stale_voice_stream")
+        } else if multi_rate_denied {
+            Some("unverified_multi_rate_wake")
         } else if color_denied {
             Some("unverified_light_color")
         } else if fragment && !repeat {
@@ -537,6 +570,7 @@ impl Brain {
             admitted = admitted_route,
             reason,
             corroborated,
+            multi_rate_gate,
             state_check,
             "NLU route resolved"
         );
@@ -571,6 +605,7 @@ impl Brain {
                 "compression_ratio": stt.compression_ratio,
                 "path": path,
                 "reason": effective_reason,
+                "multi_rate_gate": multi_rate_gate,
                 "admitted": admitted_route,
             }),
         );
@@ -624,7 +659,7 @@ impl Brain {
             origin,
             // A conversational follow-up or a weak recognition can receive a
             // reply but cannot supply new authority to a generative model.
-            model_action_deadline_ms: (direct_command && trusted)
+            model_action_deadline_ms: (!multi_rate && direct_command && trusted)
                 .then(|| {
                     utterance
                         .captured_at_unix_ms

@@ -8,6 +8,7 @@
 mod dispatch;
 mod followup;
 pub(crate) mod llm;
+mod multi_rate;
 mod reread;
 pub(crate) mod review;
 mod split_light;

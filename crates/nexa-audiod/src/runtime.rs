@@ -308,6 +308,7 @@ pub struct SharedShadow<S> {
     model: Arc<Mutex<S>>,
     permit: Arc<Semaphore>,
     enabled: bool,
+    additional_only: bool,
 }
 
 struct ShadowResult {
@@ -319,10 +320,12 @@ struct ShadowResult {
 impl<S: ShadowStt + 'static> SharedShadow<S> {
     pub fn new(model: S) -> Self {
         let enabled = model.is_enabled();
+        let additional_only = model.additional_only();
         Self {
             model: Arc::new(Mutex::new(model)),
             permit: Arc::new(Semaphore::new(1)),
             enabled,
+            additional_only,
         }
     }
 
@@ -332,7 +335,8 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
         epoch: u64,
         recording: Recording,
     ) -> Result<Option<ShadowResult>, AudioError> {
-        if !self.enabled {
+        let verify = recording.kind == UtteranceKind::MultiRateWake;
+        if !self.enabled || (self.additional_only && !verify) {
             if gate.epoch() != Some(epoch) {
                 return Ok(None);
             }
@@ -358,7 +362,16 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
                 return Ok(None);
             }
             let started = Instant::now();
-            let text = model.transcribe(&recording.samples);
+            let text = if verify {
+                // Only the verifier receives 320 ms of silence at either end.
+                // Never extend the wire payload or the retained audio.
+                const PAD: usize = 4 * FRAME_SAMPLES;
+                let mut padded = vec![0.; recording.samples.len() + 2 * PAD];
+                padded[PAD..PAD + recording.samples.len()].copy_from_slice(&recording.samples);
+                model.transcribe(&padded)
+            } else {
+                model.transcribe(&recording.samples)
+            };
             let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u32::MAX);
             Ok(Some(ShadowResult {
                 recording,
@@ -862,6 +875,101 @@ fn wake_preroll_start(history: &VecDeque<PrerollFrame>, speaking: bool, floor: f
     fallback
 }
 
+fn late_voice_level(history: &VecDeque<PrerollFrame>, start: usize, quiet: bool) -> f32 {
+    if !quiet
+        || start >= history.len().saturating_sub(WAKE_PREROLL_FRAMES)
+        || !continuous_prefix(history, start)
+    {
+        return 0.;
+    }
+    recent_voice_level(history)
+}
+
+/// A late acoustic hit may land after the loudest part of the request.
+/// Count sustained voiced energy from the ordinary 1.2 s only. Reject
+/// isolated peaks and stop at the first pause of more than 160 ms.
+fn recent_voice_level(history: &VecDeque<PrerollFrame>) -> f32 {
+    let mut best = 0_f32;
+    let mut previous = 0_f32;
+    let mut gap = 0;
+    for (pcm, voiced, _) in history.iter().rev().take(WAKE_PREROLL_FRAMES) {
+        if !voiced {
+            previous = 0.;
+            gap += 1;
+            if gap > 2 {
+                break;
+            }
+            continue;
+        }
+        gap = 0;
+        let rms = frame_rms(pcm);
+        best = best.max(rms.min(previous));
+        previous = rms;
+    }
+    best
+}
+
+/// Give the ordinary detector at least 240 ms of priority. Earlier hits
+/// wait until 1.44 s from onset, bounded to 800 ms. A secondary view must
+/// never become an ordinary command, a follow-up or a playback interruption.
+#[derive(Default)]
+struct SecondaryWake(Option<(u8, f32)>);
+
+impl SecondaryWake {
+    fn update(
+        &mut self,
+        available: bool,
+        extra: Option<f32>,
+        threshold: f32,
+        history: &VecDeque<PrerollFrame>,
+    ) -> Option<f32> {
+        let Some(score) = extra.filter(|s| available && (0.0..=1.).contains(s)) else {
+            self.0 = None;
+            return None;
+        };
+        match self.0.take() {
+            Some((1, best)) => return Some(best.max(score)),
+            Some((frames, best)) => self.0 = Some((frames - 1, best.max(score))),
+            None if score >= threshold.max(0.55) => {
+                let first = history.iter().position(|(_, v, _)| *v)?;
+                let elapsed = history.len() - first;
+                let delay = 18_usize.saturating_sub(elapsed).clamp(3, 10);
+                self.0 = Some((delay as u8, score));
+            }
+            None => (),
+        }
+        None
+    }
+}
+
+/// Require a clean start, contiguous timestamps and sustained, recent VAD
+/// speech on the original PCM. Never extract a command out of a long phrase.
+fn independent_onset(history: &VecDeque<PrerollFrame>, floor: f32) -> bool {
+    if history.len() != WAKE_LOOKBACK_FRAMES || !continuous_prefix(history, 0) {
+        return false;
+    }
+    let Some(first) = history.iter().position(|(_, v, _)| *v) else {
+        return false;
+    };
+    if first < 4
+        || !history
+            .range(..2)
+            .all(|(pcm, _, _)| frame_rms(pcm) < (floor * 1.8).max(0.002))
+        || !history.iter().rev().take(5).any(|(_, v, _)| *v)
+        || history.iter().filter(|(_, v, _)| *v).count() < 4
+    {
+        return false;
+    }
+    let mut previous = false;
+    let mut sustained = false;
+    for (pcm, v, _) in history.range(first..) {
+        let strong = *v && frame_rms(pcm) >= (floor * 3.).max(0.006);
+        sustained |= strong && previous;
+        previous = strong;
+    }
+    sustained
+}
+
 /// Only the clean, voiced lead-in to a local interruption may join the next
 /// acoustic command. Never feed this buffer to ambient or non-wake segments.
 #[derive(Default)]
@@ -956,6 +1064,7 @@ struct Recording {
     // Keep transcription context out of arbitration and earcon eligibility.
     onset_samples: usize,
     score: f32,
+    quiet_proof: Option<crate::arbiter::QuietProof>,
     time: u64,
     sample_span: Option<(AmbientStamp, FrameOrigin)>,
     endpoint: Option<EndpointTelemetry>,
@@ -976,6 +1085,7 @@ impl Recording {
             samples: Vec::new(),
             onset_samples: 0,
             score,
+            quiet_proof: None,
             time: unix_ms(),
             sample_span: None,
             endpoint: None,
@@ -1014,6 +1124,7 @@ impl Recording {
                     self.kind,
                     UtteranceKind::Command
                         | UtteranceKind::RecoveredCommand
+                        | UtteranceKind::MultiRateWake
                         | UtteranceKind::FollowUp
                         | UtteranceKind::Ambient
                 ) && first.unix_ms <= self.time
@@ -1078,7 +1189,7 @@ impl Recording {
     fn command_levels(&self) -> Option<(u64, u64, u64)> {
         if !matches!(
             self.kind,
-            UtteranceKind::Command | UtteranceKind::RecoveredCommand
+            UtteranceKind::Command | UtteranceKind::RecoveredCommand | UtteranceKind::MultiRateWake
         ) {
             return None;
         }
@@ -1432,6 +1543,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
 
     let mut noise = NoiseFloorTracker::default();
     let mut guard = AmbientGuard::default();
+    let mut secondary = SecondaryWake::default();
+    let mut provisional: Option<(PostWakeEndpoint, Recording)> = None;
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
     let mut interrupted = InterruptedSpeech::default();
     let mut echo_tail = crate::echo::EchoTail::default();
@@ -1518,6 +1631,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         capture_busy.store(
             speaking
                 || current.is_some()
+                || provisional.is_some()
                 || standby.is_some()
                 || follow_up_window_open
                 || follow_up_segment_active,
@@ -1544,12 +1658,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let echo =
                 echo_tail.matches(playback.as_ref().and_then(|p| p.reference.as_ref()), &frame);
             let (speech, score) = infer_frame(&mut engines, &frame, echo)?;
-            Ok::<_, AudioError>((speech, score, playback, echo, echo_tail))
+            let extra = engines.1.additional_score();
+            Ok::<_, AudioError>((speech, score, extra, playback, echo, echo_tail))
         });
-        let (speech, score, playback, echo, tail) = tokio::select! {
+        let (speech, score, extra, playback, echo, tail) = tokio::select! {
             biased;
             _ = gate.closed(epoch) => {
-                drop((current, standby, non_wake));
+                drop((current, standby, non_wake, provisional));
                 inference_job.await.map_err(|error| unavailable("join room inference worker", error))??;
                 return Ok(ProcessExit::Stopped);
             }
@@ -1579,6 +1694,55 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if current.is_none() && !echo {
             recent_scores.observe(now, score);
         }
+        // Never replace the primary score. A live primary, a lost
+        // sample, playback or an open continuation cancels a provisional
+        // capture immediately. Keep the rolling prefix for the primary.
+        let available = current.is_none()
+            && standby.is_none()
+            && !speaking
+            && monitored.is_none()
+            && extra.is_some_and(|s| (0.0..=1.0).contains(&s))
+            && interrupted.stream.is_none()
+            && origin.is_some()
+            && !follow_up_window_open
+            && !follow_up_segment_active
+            && (0.0..*wake_threshold).contains(&score);
+        if provisional.as_ref().is_some_and(|(_, rec)| {
+            !available
+                || !rec
+                    .quiet_proof
+                    .as_ref()
+                    .is_some_and(crate::arbiter::QuietProof::current)
+        }) {
+            provisional = None;
+            service.drop_command(&room.room_id);
+            capture_busy.store(
+                speaking || follow_up_window_open || follow_up_segment_active,
+                Ordering::Release,
+            );
+            tracing::info!(room_id=%room.room_id, "provisional wake superseded");
+        }
+        let alternate = secondary
+            .update(
+                available && provisional.is_none(),
+                extra,
+                *wake_threshold,
+                &preroll,
+            )
+            .filter(|_| independent_onset(&preroll, noise.floor()))
+            .and_then(|score| {
+                // Include the trigger and any ALSA or queue backlog, even
+                // when inference consumed the last frames in a burst.
+                let nominal = frame_duration((preroll.len() + 1) * FRAME_SAMPLES);
+                let earliest = preroll
+                    .iter()
+                    .filter_map(|(_, _, f)| f.map(|v| v.bound.source_bound_ms))
+                    .min()?;
+                let buffered = Duration::from_millis(observed.unix_ms.checked_sub(earliest)?);
+                arbiter
+                    .quiet_proof(now, nominal.max(buffered))
+                    .map(|proof| (score, proof))
+            });
         let candidate = current.is_none() && !echo && score >= *wake_threshold;
         let wake = if !candidate {
             false
@@ -1734,7 +1898,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             continue;
         }
 
-        if monitored.is_none() && !echo && speech < 0.2 {
+        if provisional.is_none() && monitored.is_none() && !echo && speech < 0.2 {
             noise.observe(rms);
         }
         if wake {
@@ -1743,6 +1907,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // Endpoint evidence always comes from the original 15-frame window.
             let boundary = preroll.len().saturating_sub(WAKE_PREROLL_FRAMES);
             let start = wake_preroll_start(&preroll, speaking, floor);
+            // Only a proved late trigger, already past the loud syllable,
+            // may bring earlier energy to a normal multi-room election.
+            let voiced_level = late_voice_level(
+                &preroll,
+                start,
+                !speaking
+                    && interrupted.frames.is_empty()
+                    && origin.is_some()
+                    && rms < (floor * 1.8).max(0.006)
+                    && speech < PREROLL_VAD_THRESHOLD,
+            );
             let preroll_voiced_frames = preroll
                 .range(boundary..)
                 .filter(|(_, voiced, _)| *voiced)
@@ -1759,6 +1934,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 threshold = *wake_threshold,
                 rms,
                 interruption_frames,
+                voiced_level,
                 floor,
                 level_threshold = endpoint.level_threshold(),
                 preroll_frames = preroll.len() - start,
@@ -1779,10 +1955,74 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.append_stamped(&prior, stamp);
             }
             recording.append_stamped(&frame, origin);
-            let claim = arbiter.begin(&room.room_id, now, score, rms);
+            let claim = arbiter.begin(&room.room_id, now, score, rms.max(voiced_level));
             current = Some((endpoint, recording, claim));
             capture_busy.store(true, Ordering::Release);
             continue;
+        }
+        // Only the configured room has an auxiliary engine. Its endpoint
+        // never holds an arbitration claim, updates primary hysteresis or
+        // opens a continuation. Loss of the optional verifier is harmless.
+        let mut secondary_frame = false;
+        if let Some((mut endpoint, mut recording)) = provisional.take() {
+            secondary_frame = true;
+            let used = (endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000)
+                .min(frame.len());
+            recording.append_stamped(&frame[..used], origin);
+            let decision = endpoint.observe(rms, Some(speech), frame_duration(used));
+            if decision == EndpointDecision::Listening {
+                provisional = Some((endpoint, recording));
+            } else {
+                recording.endpoint = Some(endpoint.telemetry());
+                capture_busy.store(false, Ordering::Release);
+                if decision.dispatches() && recording.sample_span.is_some() {
+                    service.record_wake(&room.room_id, WakeEvent::Selected);
+                    if utterances.try_send(recording).is_err() {
+                        service.drop_command(&room.room_id);
+                    }
+                } else {
+                    recording.log_endpoint(&room.room_id, decision, 0, false);
+                    service.record_wake(
+                        &room.room_id,
+                        if decision == EndpointDecision::NoSpeech {
+                            WakeEvent::NoSpeech
+                        } else {
+                            WakeEvent::Incomplete
+                        },
+                    );
+                }
+            }
+        } else if let Some((score, proof)) = alternate
+            && guard.permits_secondary(now, score)
+        {
+            let mut rec = Recording::new(UtteranceKind::MultiRateWake, score);
+            rec.quiet_proof = Some(proof);
+            rec.onset_samples = (WAKE_LOOKBACK_FRAMES - WAKE_PREROLL_FRAMES) * FRAME_SAMPLES;
+            for (prior, _, stamp) in &preroll {
+                rec.append_stamped(prior, *stamp);
+            }
+            rec.append_stamped(&frame, origin);
+            let floor = noise.floor();
+            let voiced = preroll
+                .iter()
+                .rev()
+                .take(WAKE_PREROLL_FRAMES)
+                .filter(|(_, v, _)| *v)
+                .count();
+            let endpoint =
+                PostWakeEndpoint::with_preroll_speech(floor, voiced >= PREROLL_MIN_VOICED_FRAMES);
+            tracing::info!(room_id=%room.room_id,score,threshold=wake_threshold.max(0.55),rms,
+                multi_rate=true,preroll_frames=preroll.len(),preroll_voiced_frames=voiced,"wake word detected");
+            service.record_wake(&room.room_id, WakeEvent::Detected);
+            provisional = Some((endpoint, rec));
+            capture_busy.store(true, Ordering::Release);
+            secondary_frame = true;
+            // As for a primary, never publish the same voice as conversation.
+            if non_wake.is_some() {
+                tracing::info!(room_id=%room.room_id, "ambient segment retired for provisional wake");
+            }
+            non_wake = None;
+            ambient_history = AmbientHistory::default();
         }
         if score >= NEAR_WAKE_LOG_MIN
             && near_wake_logged_at.is_none_or(|at| now.duration_since(at) >= NEAR_WAKE_LOG_INTERVAL)
@@ -1808,6 +2048,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // (e.g. dishes/water in cocina) never sets preroll_voiced=true.
             let frame_voiced = (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech);
             preroll.push_back((frame, frame_voiced, origin));
+        }
+        if secondary_frame {
+            continue;
         }
 
         let follow_up =
@@ -1920,21 +2163,76 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
     epoch: u64,
     room_id: &str,
 ) {
+    let mut priority = None;
     loop {
-        let recording = tokio::select! {
-            biased;
-            _ = gate.closed(epoch) => return,
-            recording = pending.recv() => recording,
+        let recording = if let Some(next) = priority.take() {
+            next
+        } else {
+            tokio::select! {
+                biased;
+                _ = gate.closed(epoch) => return,
+                next = pending.recv() => match next {Some(r)=>r,None=>return},
+            }
         };
-        let Some(recording) = recording else { return };
         let utterance_id = recording.id;
+        let verify = recording.kind == UtteranceKind::MultiRateWake;
+        let verify_gate = gate.clone();
+        let inference = async {
+            let job = shadow.transcribe(verify_gate, epoch, recording);
+            if !verify {
+                return job.await;
+            }
+            // A cancelled blocking inference retains its semaphore permit.
+            // The ordinary path doesn't acquire this verifier's permit.
+            let Some(result) = tokio::time::timeout(Duration::from_millis(1800), job)
+                .await
+                .map_err(|_| AudioError::Unavailable)??
+            else {
+                return Ok(None);
+            };
+            if !result.text.as_ref().is_ok_and(|s| !s.trim().is_empty()) {
+                return Err(AudioError::Rejected);
+            }
+            let proof = result
+                .recording
+                .quiet_proof
+                .as_ref()
+                .ok_or(AudioError::Rejected)?;
+            tokio::time::sleep_until(proof.through().into()).await;
+            Ok(Some(result))
+        };
+        let result = if verify {
+            tokio::select! {
+                biased;
+                _ = gate.closed(epoch) => return,
+                next = pending.recv() => {
+                    service.drop_command(room_id);
+                    let Some(next)=next else {return};
+                    priority=Some(next);
+                    continue;
+                }
+                result = inference => result,
+            }
+        } else {
+            inference.await
+        };
         let ShadowResult {
-            recording,
+            mut recording,
             text,
             latency_ms,
-        } = match shadow.transcribe(gate.clone(), epoch, recording).await {
+        } = match result {
             Ok(Some(result)) => result,
             Ok(None) => return,
+            Err(error) if verify => {
+                service.drop_command(room_id);
+                let reason = if matches!(error, AudioError::Rejected) {
+                    "no_verified_text"
+                } else {
+                    "unavailable_or_timeout"
+                };
+                tracing::warn!(room_id,%utterance_id,reason,"additional wake verification failed");
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(room_id, %utterance_id, error = %error.cause(), "Parakeet worker unavailable");
                 continue;
@@ -1956,6 +2254,20 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 String::new()
             }
         };
+        if verify {
+            let Some(proof) = recording.quiet_proof.take() else {
+                service.drop_command(room_id);
+                continue;
+            };
+            // A primary in ANY room wins through the entire 1.5 s overlap
+            // and verification, even if it has already released its claim.
+            if !proof.current() || !matches!(service.playback_frame(&zone_id(room_id)), Ok(None)) {
+                service.drop_command(room_id);
+                tracing::info!(room_id,%utterance_id,"verified clip superseded before publication");
+                continue;
+            }
+            recording.uncontested_wake = true;
+        }
         let utterance = recording.into_utterance(room_id, epoch, text, latency_ms);
         let room_closed = gate.room_closed.borrow();
         // The service checks the epoch and sends under the committed ingress gate.
@@ -2497,6 +2809,84 @@ mod onset_tests {
         assert_eq!(r.samples.len(), 7 * SAMPLE_RATE as usize);
         assert_eq!(r.audio_start_bound(later(start, 7000)), start.unix_ms);
         assert!(!r.samples.contains(&0.7));
+    }
+
+    #[test]
+    fn a_late_hit_competes_with_recent_sustained_speech_but_not_spikes_or_extra_context() {
+        let start = AmbientStamp::now();
+        let mut h = onset_fixture(start, 4);
+        h[6].0.fill(0.8);
+        h[7].0.fill(0.8);
+        h[19].0.fill(0.9);
+        h[21].0.fill(0.068);
+        h[22].0.fill(0.054);
+        h[23].1 = false;
+        let start_index = wake_preroll_start(&h, false, 0.002);
+        let level = late_voice_level(&h, start_index, true);
+        assert_eq!(late_voice_level(&h, start_index, false), 0.);
+        assert_eq!(
+            late_voice_level(&h, WAKE_ONSET_FRAMES + MAX_QUIET_PREFIX, true),
+            0.
+        );
+        let mut on_time = onset_fixture(start, 11);
+        on_time[20].0.fill(0.8);
+        on_time[21].0.fill(0.8);
+        assert_eq!(
+            late_voice_level(&on_time, wake_preroll_start(&on_time, false, 0.002), true),
+            0.
+        );
+        assert_eq!(level, 0.054);
+        let arbiter = WakeArbiter::default();
+        let peer = arbiter.begin("hall", start.at, 0.69, 0.027);
+        let local = arbiter.begin("escritorio", start.at, 0.56, 0.001_f32.max(level));
+        assert!(matches!(
+            peer.finish(0.017, start.at),
+            ArbitrationOutcome::Yielded { .. }
+        ));
+        assert_eq!(local.finish(0.018, start.at), ArbitrationOutcome::Won);
+        h[22].1 = false;
+        assert_eq!(recent_voice_level(&h), 0.04);
+        h[21].1 = false;
+        assert_eq!(recent_voice_level(&h), 0.);
+    }
+
+    #[test]
+    fn multi_rate_wake_requires_recent_contiguous_independent_speech() {
+        let start = AmbientStamp::now();
+        let h = onset_fixture(start, 6);
+        assert!(independent_onset(&h, 0.002));
+        assert!(!independent_onset(&onset_fixture(start, 3), 0.002));
+        assert!(!independent_onset(&onset_fixture(start, 21), 0.002));
+        let mut noise = h.clone();
+        for (pcm, _, _) in &mut noise {
+            pcm.fill(0.001);
+        }
+        assert!(!independent_onset(&noise, 0.002));
+        for index in 0..h.len() {
+            let mut gap = h.clone();
+            gap[index].2 = None;
+            assert!(!independent_onset(&gap, 0.002));
+        }
+        let mut ended = h.clone();
+        for (_, v, _) in ended.range_mut(19..) {
+            *v = false;
+        }
+        assert!(!independent_onset(&ended, 0.002));
+        let mut pending = SecondaryWake::default();
+        for cancel in [None, Some(0.9), Some(f32::NAN)] {
+            assert_eq!(pending.update(true, Some(0.55), 0.4, &h), None);
+            assert_eq!(pending.update(false, cancel, 0.4, &h), None);
+            for _ in 0..12 {
+                assert_eq!(pending.update(true, Some(0.549), 0.4, &h), None);
+            }
+        }
+        for _ in 0..12 {
+            assert_eq!(pending.update(true, Some(0.6), 0.7, &h), None);
+        }
+        assert_eq!(pending.update(true, Some(0.7), 0.7, &h), None);
+        assert_eq!(pending.update(true, Some(0.8), 0.7, &h), None);
+        assert_eq!(pending.update(true, Some(0.), 0.7, &h), None);
+        assert_eq!(pending.update(true, Some(0.), 0.7, &h), Some(0.8));
     }
 
     #[test]

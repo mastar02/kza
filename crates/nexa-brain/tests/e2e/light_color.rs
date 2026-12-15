@@ -49,6 +49,10 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         cfg.core.home_assistant.url = ha.uri();
         cfg.core.home_assistant.full_refresh_interval_s = 1;
         cfg.core.audio.wake_threshold = 0.4;
+        cfg.core.audio.multi_rate_wake = Some(nexa_config::MultiRateWake {
+            room_id: "escritorio".into(),
+            verifier_model: "stt/verifier".into(),
+        });
         cfg.ha_controls.entities.insert(
             "light.escritorio".into(),
             vec![
@@ -235,6 +239,74 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         assert_eq!(posted, expected, "{id}");
         h.clock.advance(1);
     }
+    // A second detector cannot grant an implicit target on a tie,
+    // correct a conflicting color or bypass the RGB receipt path.
+    use nexa_household::Clock;
+    let local = "Nexa, poné la luz amarilla.";
+    let named = "Nexa, poné la luz amarilla del escritorio.";
+    let black = "Nexa, poné la luz negra.";
+    let temperature = "Nexa, poné la luz cálida.";
+    for (id, text, solo, score, second, send) in [
+        ("extra-ambiguous", local, false, 0.9, local, false),
+        (
+            "extra-disagree",
+            local,
+            true,
+            0.87,
+            "nexa pone la luz roja",
+            false,
+        ),
+        ("extra-black", black, true, 0.90, black, false),
+        ("extra-kelvin", temperature, true, 0.90, temperature, false),
+        ("extra-below", local, true, 0.599, local, false),
+        (
+            "extra-exact",
+            local,
+            true,
+            0.60,
+            "nexa pone la luz amarilla",
+            true,
+        ),
+        ("extra-explicit", named, true, 0.55, named, true),
+    ] {
+        h.clock.advance(60);
+        yellow.store(false, Ordering::SeqCst);
+        h.capture_clip(
+            text,
+            v1::AudioUtterance {
+                utterance_id: id.into(),
+                room_id: "escritorio".into(),
+                kind: Kind::MultiRateWake.into(),
+                wake_score: score,
+                uncontested_wake: solo,
+                parakeet_shadow_text: second.into(),
+                audio_start_bound_unix_ms: h.clock.now() as u64 - 2050,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], send, "{id}: {turn}");
+        if send {
+            assert_eq!(
+                receive(&mut h.spoken).await?,
+                "En el escritorio, la luz está amarilla."
+            );
+            h.playback().await?;
+            expected.push(json!({"entity_id":"light.escritorio","rgb_color":[255,255,0]}));
+        }
+        let posted = ha
+            .received_requests()
+            .await
+            .ok_or("missing requests")?
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .map(|r| serde_json::from_slice::<Value>(&r.body))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(posted, expected, "{id}");
+    }
+    h.stop().await?;
     Ok(())
 }
 

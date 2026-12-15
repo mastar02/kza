@@ -10,6 +10,8 @@ use tokio::sync::broadcast;
 
 const CAPACITY: usize = 128;
 pub(crate) const ACOUSTIC_STATE_QUERY: &str = "acoustic_state_query";
+pub(crate) const VERIFIED_MULTI_RATE: &str = "verified_multi_rate_wake";
+pub(crate) const MULTI_RATE_QUERY: &str = "verified_multi_rate_query";
 pub(crate) const ASK_EXPLICIT_ROOM: &str = "ask_explicit_room";
 pub(crate) const WEAK_NAMED_FRAGMENT: &str = "weak_named_fragment";
 pub(crate) const ASK_ROOM_PROMPT: &str = "Repetí mi nombre y el pedido con la habitación.";
@@ -38,6 +40,9 @@ pub(crate) struct VoiceCounts {
     pub admitted: u64,
     pub rejected: u64,
     pub unverified_wake: u64,
+    pub multi_rate_admitted: u64,
+    pub multi_rate_rejected: u64,
+    pub multi_rate_disagreement: u64,
     pub failed: u64,
     pub queue_full: u64,
     pub expired_followups: u64,
@@ -124,6 +129,21 @@ impl Events {
             if history.erased_turns.iter().any(|id| id == turn) {
                 return;
             }
+            if kind == LiveEventKind::Turn
+                && payload["kind"] == nexa_proto::v1::UtteranceKind::MultiRateWake.as_str_name()
+            {
+                let c = &mut history.counts;
+                match payload["admitted"].as_bool() {
+                    Some(true) => c.multi_rate_admitted = c.multi_rate_admitted.saturating_add(1),
+                    Some(false) => {
+                        c.multi_rate_rejected = c.multi_rate_rejected.saturating_add(1);
+                        if payload["multi_rate_gate"] == "tokens_disagree" {
+                            c.multi_rate_disagreement = c.multi_rate_disagreement.saturating_add(1);
+                        }
+                    }
+                    None => (),
+                }
+            }
             match kind {
                 LiveEventKind::Turn if payload["admitted"] == false => {
                     history.counts.rejected = history.counts.rejected.saturating_add(1);
@@ -141,7 +161,12 @@ impl Events {
                 LiveEventKind::Turn
                     if matches!(
                         payload["reason"].as_str(),
-                        Some(ACOUSTIC_STATE_QUERY | WEAK_NAMED_FRAGMENT | ASK_EXPLICIT_ROOM)
+                        Some(
+                            ACOUSTIC_STATE_QUERY
+                                | WEAK_NAMED_FRAGMENT
+                                | ASK_EXPLICIT_ROOM
+                                | MULTI_RATE_QUERY
+                        )
                     ) =>
                 {
                     history.counts.admitted = history.counts.admitted.saturating_add(1);
@@ -307,11 +332,7 @@ mod tests {
         let original = events.conversations("", CAPACITY);
         for i in 0..256 {
             let id = format!("private-{i}");
-            let reason = if i % 2 == 0 {
-                ACOUSTIC_STATE_QUERY
-            } else {
-                WEAK_NAMED_FRAGMENT
-            };
+            let reason = [ACOUSTIC_STATE_QUERY, WEAK_NAMED_FRAGMENT, MULTI_RATE_QUERY][i % 3];
             events.publish(
                 LiveEventKind::Turn,
                 "living",

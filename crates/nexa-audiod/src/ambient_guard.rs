@@ -28,7 +28,7 @@ pub enum CaptureOutcome {
 }
 
 /// Keep a separate instance per room. The caller supplies the monotonic clock.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct AmbientGuard {
     state: GuardState,
     last_reject: Option<Instant>,
@@ -56,6 +56,12 @@ impl AmbientGuard {
             self.rejects.clear();
         }
         self.state
+    }
+
+    /// Consult the same cooldown without changing a primary detector's
+    /// timers, even when a future sensitivity setting changes the floors.
+    pub(crate) fn permits_secondary(&self, now: Instant, score: f32) -> bool {
+        self.clone().allow_wake(now, score)
     }
 
     /// Apply guard policy to a candidate already detected by the wake engine.
@@ -112,5 +118,36 @@ impl AmbientGuard {
                 .is_some_and(|last| now.saturating_duration_since(last) < FOLLOW_UP_GRACE),
             GuardState::Cooldown => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_rate_wake_never_moves_the_primary_rejection_or_cooldown_clock() {
+        let mut guard = AmbientGuard::default();
+        let t = Instant::now();
+        for _ in 0..STRICT_REJECTS {
+            guard.record(t, CaptureOutcome::Rejected);
+        }
+        assert_eq!(guard.state(t), GuardState::Strict);
+        let almost = t + QUIET_TO_NORMAL - Duration::from_millis(1);
+        assert!(!guard.permits_secondary(almost, STRICT_SCORE - 0.01));
+        assert!(guard.permits_secondary(almost, 0.56));
+        assert_eq!(guard.last_reject, Some(t));
+        assert_eq!(guard.state(t + QUIET_TO_NORMAL), GuardState::Normal);
+
+        let t = t + QUIET_TO_NORMAL;
+        for _ in 0..STRICT_REJECTS + COOLDOWN_REJECTS {
+            guard.record(t, CaptureOutcome::Rejected);
+        }
+        assert_eq!(guard.state(t), GuardState::Cooldown);
+        assert!(!guard.permits_secondary(t, 0.56));
+        assert!(guard.permits_secondary(t + COOLDOWN, 0.56));
+        assert_eq!(guard.cooldown_start, Some(t));
+        assert_eq!(guard.state, GuardState::Cooldown);
+        assert_eq!(guard.state(t + COOLDOWN), GuardState::Strict);
     }
 }

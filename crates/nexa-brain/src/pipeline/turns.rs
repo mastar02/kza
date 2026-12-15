@@ -429,6 +429,24 @@ impl Brain {
             self.events.skipped(AdmissionSkip::Invalid);
             return;
         }
+        if utterance.kind() == UtteranceKind::MultiRateWake
+            && !self
+                .config
+                .core
+                .audio
+                .multi_rate_wake
+                .as_ref()
+                .is_some_and(|c| c.room_id == utterance.room_id)
+        {
+            // Fail closed on mismatched daemon configurations before touching
+            // either recognizer, the private review or a prior continuation.
+            self.events.skipped(AdmissionSkip::Invalid);
+            self.event(
+                LiveEventKind::Turn, &utterance.room_id, &utterance.utterance_id,
+                json!({"kind":utterance.kind().as_str_name(), "admitted":false, "reason":"multi_rate_not_configured"}),
+            );
+            return;
+        }
         let brain = Arc::clone(self);
         if utterance.kind() == UtteranceKind::Ambient {
             if !ambient_enabled || self.review.ambient_path() == super::review::AmbientPath::Paused
@@ -448,7 +466,10 @@ impl Brain {
             }
         } else if matches!(
             utterance.kind(),
-            UtteranceKind::Command | UtteranceKind::RecoveredCommand | UtteranceKind::FollowUp
+            UtteranceKind::Command
+                | UtteranceKind::RecoveredCommand
+                | UtteranceKind::MultiRateWake
+                | UtteranceKind::FollowUp
         ) {
             // Keep only in the separately authorized volatile review. This
             // includes clips that admission must discard without running STT.

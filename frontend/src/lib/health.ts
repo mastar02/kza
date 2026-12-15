@@ -12,6 +12,9 @@ const brain = new Map(Object.entries({
   queue_full: 'Pedidos descartados por cola llena',
   expired_followups: 'Seguimientos vencidos',
   invalid_audio: 'Entradas de audio inválidas',
+  multi_rate_admitted: 'Detector adicional · turnos admitidos',
+  multi_rate_rejected: 'Detector adicional · descartes',
+  multi_rate_disagreement: 'Descartes por transcripciones distintas',
 }))
 const audio = new Map(Object.entries({
   utterance_subscribers: 'Receptores del canal de voz',

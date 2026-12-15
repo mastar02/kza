@@ -33,8 +33,15 @@ struct Claim {
 #[derive(Debug, Default)]
 struct State {
     next_id: u64,
+    last_activity: Option<Instant>,
     claims: Vec<Claim>,
     reserve: Option<Reserve>,
+}
+
+impl State {
+    fn note_activity(&mut self, now: Instant) {
+        self.last_activity = Some(self.last_activity.map_or(now, |t| t.max(now)));
+    }
 }
 
 // There is only one reserve across the entire arbiter. No samples are shared.
@@ -75,7 +82,50 @@ pub struct WakeClaim {
     settled: bool,
 }
 
+/// Read-only evidence for a secondary detector. It is never registered
+/// as a claim, cannot cancel a reserve and cannot make a primary yield.
+#[derive(Debug)]
+pub(crate) struct QuietProof {
+    arbiter: WakeArbiter,
+    generation: u64,
+    started: Instant,
+}
+
+impl QuietProof {
+    pub(crate) fn current(&self) -> bool {
+        self.arbiter
+            .state
+            .lock()
+            .is_ok_and(|s| s.next_id == self.generation)
+    }
+
+    pub(crate) fn through(&self) -> Instant {
+        self.started + OVERLAP_WINDOW
+    }
+}
+
 impl WakeArbiter {
+    /// A primary that appeared and was withdrawn still counts. No data
+    /// from any other microphone is returned to the caller.
+    pub(crate) fn quiet_proof(&self, now: Instant, prefix: Duration) -> Option<QuietProof> {
+        let state = self.state.lock().ok()?;
+        let recent = |t| now.saturating_duration_since(t) <= OVERLAP_WINDOW.max(prefix);
+        if state.reserve.is_some()
+            || state.last_activity.is_some_and(recent)
+            || state.claims.iter().any(|c| match c.completed_at {
+                None => now.saturating_duration_since(c.started_at) <= RETENTION_WINDOW,
+                Some(t) => recent(t),
+            })
+        {
+            return None;
+        }
+        Some(QuietProof {
+            arbiter: self.clone(),
+            generation: state.next_id,
+            started: now,
+        })
+    }
+
     /// Register a newly detected acoustic wake for `room_id`.
     #[must_use]
     pub fn begin(
@@ -93,6 +143,7 @@ impl WakeArbiter {
         // A newer activation, in any room, always supersedes a deferred one.
         state.reserve = None;
         state.next_id = state.next_id.wrapping_add(1).max(1);
+        state.note_activity(now);
         let id = state.next_id;
         let mut peers = 0u8;
         for claim in state.claims.iter_mut().filter(|claim| !claim.won) {
@@ -137,6 +188,7 @@ impl WakeArbiter {
             return;
         };
         let withdrawn = state.claims.remove(index);
+        state.note_activity(Instant::now());
         if invalid_endpoint && !withdrawn.won {
             for candidate in &mut state.claims {
                 if !candidate.won
@@ -181,6 +233,7 @@ impl WakeArbiter {
             return (ArbitrationOutcome::Expired, None, false);
         };
         state.claims[index].peak_rms = state.claims[index].peak_rms.max(final_rms);
+        state.note_activity(now);
         state.claims[index].completed_at = Some(now);
         let current = state.claims[index].clone();
 
@@ -380,6 +433,64 @@ fn prune(claims: &mut Vec<Claim>, now: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_proof_never_blocks_or_outlives_a_primary_or_its_reserve() {
+        let t = Instant::now();
+        let arb = WakeArbiter::default();
+        let token = arb.quiet_proof(t, Duration::ZERO).unwrap();
+        assert!(token.current());
+        let main = arb.begin("hall", t, 0.41, 0.01);
+        assert!(arb.quiet_proof(t, Duration::ZERO).is_none());
+        assert!(!token.current());
+        assert_eq!(main.finish_or_wait(0.01, t).0, ArbitrationOutcome::Won);
+        assert!(
+            arb.quiet_proof(t + OVERLAP_WINDOW, Duration::ZERO)
+                .is_none()
+        );
+        let later = t + OVERLAP_WINDOW + Duration::from_millis(1);
+        let quiet = arb.quiet_proof(later, Duration::ZERO).unwrap();
+        drop(arb.begin("hall", later, 0.42, 0.01));
+        assert!(!quiet.current());
+        assert!(arb.quiet_proof(later, Duration::ZERO).is_none());
+        let arb = WakeArbiter::default();
+        let (main, hold) = competing_pair(&arb, t);
+        main.reject_endpoint();
+        assert!(
+            arb.quiet_proof(t + Duration::from_secs(2), Duration::ZERO)
+                .is_none()
+        );
+        assert_eq!(
+            hold.poll(t + Duration::from_secs(2), false),
+            Some(ArbitrationOutcome::Won)
+        );
+    }
+
+    #[test]
+    fn secondary_proof_covers_the_whole_live_prefix_including_buffered_audio() {
+        let t = Instant::now();
+        let arb = WakeArbiter::default();
+        let main = arb.begin("hall", t, 0.69, 0.03);
+        let end = t + Duration::from_millis(200);
+        assert_eq!(main.finish(0.04, end), ArbitrationOutcome::Won);
+        let prefix = Duration::from_millis(1920);
+        assert!(
+            arb.quiet_proof(t + Duration::from_millis(1800), prefix)
+                .is_none()
+        );
+        assert!(arb.quiet_proof(end + prefix, prefix).is_none());
+        assert!(
+            arb.quiet_proof(end + prefix + Duration::from_millis(1), prefix)
+                .is_some()
+        );
+        assert!(
+            arb.quiet_proof(
+                end + Duration::from_millis(2400),
+                Duration::from_millis(2450)
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn louder_overlapping_room_wins_even_when_quieter_room_finishes_first() {

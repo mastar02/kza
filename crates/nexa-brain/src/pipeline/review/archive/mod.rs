@@ -300,6 +300,7 @@ impl Archive {
                     UtteranceKind::Command
                         | UtteranceKind::FollowUp
                         | UtteranceKind::RecoveredCommand
+                        | UtteranceKind::MultiRateWake
                 ))
             || u.sample_rate != 16000
             || u.pcm_f32le.is_empty()
@@ -555,7 +556,7 @@ impl Archive {
             };
             let kind = match row.kind {
                 UtteranceKind::Ambient => "conversation",
-                UtteranceKind::Command => "command",
+                UtteranceKind::Command | UtteranceKind::MultiRateWake => "command",
                 UtteranceKind::FollowUp => "follow_up",
                 UtteranceKind::RecoveredCommand => "recovered",
                 _ => return None,

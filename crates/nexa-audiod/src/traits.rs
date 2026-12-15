@@ -110,10 +110,20 @@ pub trait WakeEngine: Send {
     fn reset(&mut self) {}
 
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError>;
+
+    /// Optional extra evidence, never an unrestricted wake.
+    fn additional_score(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// Run the single shared shadow recognizer off the real-time capture path.
 pub trait ShadowStt: Send {
+    /// Keep the ordinary command and follow-up path off an opt-in verifier.
+    fn additional_only(&self) -> bool {
+        false
+    }
+
     fn is_enabled(&self) -> bool {
         true
     }

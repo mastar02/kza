@@ -513,6 +513,352 @@ async fn a_late_wake_keeps_a_cut_onset_but_not_previous_or_continuous_speech() {
     .unwrap();
 }
 
+#[derive(Default)]
+struct SecondView(f32);
+
+impl WakeEngine for SecondView {
+    fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        self.0 = if (samples[0] - 0.3).abs() < 1e-4 {
+            0.81
+        } else {
+            0.
+        };
+        Detector.wake_score(samples)
+    }
+
+    fn additional_score(&self) -> Option<f32> {
+        Some(self.0)
+    }
+}
+
+struct ExtraVerifier(Arc<AtomicUsize>);
+
+impl ShadowStt for ExtraVerifier {
+    fn additional_only(&self) -> bool {
+        true
+    }
+
+    fn transcribe(&mut self, samples: &[f32]) -> Result<String, AudioError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let pad = 4 * FRAME_SAMPLES;
+        assert!(
+            samples[..pad]
+                .iter()
+                .chain(&samples[samples.len() - pad..])
+                .all(|x| *x == 0.)
+        );
+        // The first held frame is real, quiet input. No interpolation in STT.
+        assert_eq!(samples[pad], 0.001);
+        assert_eq!(samples[pad + 16 * FRAME_SAMPLES], 0.3);
+        Ok("verified".into())
+    }
+}
+
+#[tokio::test]
+async fn multi_rate_wake_is_secondary_only_and_never_creates_a_continuation() {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        for main in [true, false] {
+            let (_, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let (sender, receiver) = mpsc::channel(64);
+            let mut stream = service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+                .await
+                .unwrap()
+                .into_inner();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("escritorio"),
+                    FrameSource(receiver),
+                    Detector,
+                    SecondView::default(),
+                    0.4,
+                )
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(ExtraVerifier(calls.clone()))),
+                    shutdown,
+                ),
+            );
+            frames(&sender, 24, 0.001).await;
+            frames(&sender, 10, 0.04).await;
+            frames(&sender, 1, 0.3).await;
+            frames(&sender, 6, 0.04).await;
+            // Main fires seven frames after the secondary. It keeps priority.
+            frames(&sender, 1, if main { 0.8 } else { 0.04 }).await;
+            frames(&sender, 7, 0.04).await;
+            frames(&sender, 11, 0.001).await;
+            let u = stream.next().await.unwrap().unwrap();
+            assert!((1..=u.captured_at_unix_ms).contains(&u.audio_start_bound_unix_ms));
+            assert!(u.follow_up_of.is_empty() && u.uncontested_wake);
+            if main {
+                assert_eq!(u.kind(), UtteranceKind::Command);
+                assert!(u.parakeet_shadow_text.is_empty());
+                assert_eq!(u.wake_score, 0.9);
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(u.kind(), UtteranceKind::MultiRateWake);
+                assert_eq!(u.parakeet_shadow_text, "verified");
+                assert_eq!(u.wake_score, 0.81);
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                assert_eq!(u.pcm_f32le[..4], 0.001_f32.to_le_bytes());
+                assert_eq!(
+                    u.pcm_f32le[16 * FRAME_SAMPLES * 4..][..4],
+                    0.3_f32.to_le_bytes()
+                );
+                frames(&sender, 8, 0.04).await;
+                frames(&sender, 10, 0.001).await;
+                wait_for_frames(&service, 78).await;
+                assert_quiet(&mut stream).await;
+            }
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+struct SlowVerifier(Arc<Notify>, bool);
+
+impl ShadowStt for SlowVerifier {
+    fn additional_only(&self) -> bool {
+        true
+    }
+    fn transcribe(&mut self, _: &[f32]) -> Result<String, AudioError> {
+        self.0.notify_one();
+        if self.1 {
+            std::thread::sleep(Duration::from_millis(2050));
+            return Err(AudioError::Rejected);
+        }
+        Ok("test".into())
+    }
+}
+
+async fn synthetic_candidate(tx: &mpsc::Sender<Result<f32, AudioError>>) {
+    frames(tx, 24, 0.001).await;
+    frames(tx, 10, 0.04).await;
+    frames(tx, 1, 0.3).await;
+    frames(tx, 14, 0.04).await;
+    frames(tx, 11, 0.001).await;
+}
+
+#[tokio::test]
+async fn multi_rate_wake_cannot_block_a_peer_during_verification_or_on_timeout() {
+    use nexa_audiod::arbiter::{ArbitrationOutcome, WakeArbiter};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for timeout in [false, true] {
+            let (_, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let (sender, receiver) = mpsc::channel(64);
+            let mut stream = service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+                .await
+                .unwrap()
+                .into_inner();
+            let started = Arc::new(Notify::new());
+            let arbiter = WakeArbiter::default();
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("escritorio"),
+                    FrameSource(receiver),
+                    Detector,
+                    SecondView::default(),
+                    0.4,
+                )
+                .with_arbiter(arbiter.clone())
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(SlowVerifier(started.clone(), timeout))),
+                    shutdown,
+                ),
+            );
+            synthetic_candidate(&sender).await;
+            started.notified().await;
+            let now = Instant::now();
+            let main = arbiter.begin("hall", now, 0.41, 0.002);
+            assert_eq!(main.finish(0.002, now), ArbitrationOutcome::Won);
+            // Even a failed verification cannot retire the room publisher.
+            loop {
+                let status = service
+                    .get_microphones(Request::new(Empty {}))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let counts = status.microphones[0].wake.as_ref().unwrap();
+                if counts.dropped > 0 {
+                    assert_eq!(counts.published, 0);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_quiet(&mut stream).await;
+            frames(&sender, 1, 0.8).await;
+            frames(&sender, 7, 0.04).await;
+            frames(&sender, 11, 0.001).await;
+            let next = stream.next().await.unwrap().unwrap();
+            assert_eq!(next.kind(), UtteranceKind::Command);
+            assert!(next.parakeet_shadow_text.is_empty());
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn multi_rate_wake_drops_empty_or_failed_stt_and_yields_to_same_room_immediately() {
+    struct Blocked(Arc<Notify>, Option<std::sync::mpsc::Receiver<()>>, bool);
+    impl ShadowStt for Blocked {
+        fn additional_only(&self) -> bool {
+            true
+        }
+        fn transcribe(&mut self, _: &[f32]) -> Result<String, AudioError> {
+            self.0.notify_one();
+            if let Some(wait) = self.1.take() {
+                wait.recv_timeout(Duration::from_secs(3))
+                    .map_err(|_| AudioError::Unavailable)?;
+                return Ok("delayed".into());
+            }
+            if self.2 {
+                Ok("    ".into())
+            } else {
+                Err(AudioError::Rejected)
+            }
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for mode in 0..3 {
+            let (_, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let (sender, receiver) = mpsc::channel(64);
+            let mut stream = service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+                .await
+                .unwrap()
+                .into_inner();
+            let started = Arc::new(Notify::new());
+            let (release, wait) = std::sync::mpsc::channel();
+            let blocked = Blocked(started.clone(), (mode == 2).then_some(wait), mode == 0);
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("escritorio"),
+                    FrameSource(receiver),
+                    Detector,
+                    SecondView::default(),
+                    0.4,
+                )
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(blocked)),
+                    shutdown,
+                ),
+            );
+            synthetic_candidate(&sender).await;
+            started.notified().await;
+            if mode != 2 {
+                loop {
+                    let status = service
+                        .get_microphones(Request::new(Empty {}))
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    let counts = status.microphones[0].wake.as_ref().unwrap();
+                    if counts.dropped > 0 {
+                        assert_eq!(counts.published, 0);
+                        break;
+                    }
+                    assert_eq!(counts.published, 0);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            frames(&sender, 1, 0.8).await;
+            frames(&sender, 7, 0.04).await;
+            frames(&sender, 11, 0.001).await;
+            let primary = tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(primary.kind(), UtteranceKind::Command);
+            assert!(primary.parakeet_shadow_text.is_empty());
+            if mode == 2 {
+                // Release after the ordinary result, without depending on a sleep.
+                release.send(()).unwrap();
+            }
+            assert_quiet(&mut stream).await;
+            let status = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            let counts = status.microphones[0].wake.as_ref().unwrap();
+            assert_eq!((counts.dropped, counts.published), (1, 1));
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn multi_rate_wake_preserves_a_later_primary_and_stays_out_of_followups() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_, service) = services();
+        let (stop, shutdown) = watch::channel(false);
+        let (sender, receiver) = mpsc::channel(64);
+        let mut stream = service
+            .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::spawn(
+            RoomPipeline::new(
+                &room("escritorio"),
+                FrameSource(receiver),
+                Detector,
+                SecondView::default(),
+                0.4,
+            )
+            .run(
+                service.clone(),
+                Arc::new(SharedShadow::new(ExtraVerifier(calls.clone()))),
+                shutdown,
+            ),
+        );
+        frames(&sender, 24, 0.001).await;
+        frames(&sender, 10, 0.04).await;
+        frames(&sender, 1, 0.3).await;
+        frames(&sender, 11, 0.04).await;
+        // Secondary recording already open. Retain the prefix for this real hit.
+        frames(&sender, 1, 0.8).await;
+        frames(&sender, 6, 0.04).await;
+        frames(&sender, 10, 0.001).await;
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.kind(), UtteranceKind::Command);
+        assert!(
+            first
+                .pcm_f32le
+                .as_chunks::<4>()
+                .0
+                .contains(&0.3_f32.to_le_bytes())
+        );
+        synthetic_candidate(&sender).await;
+        let follow = stream.next().await.unwrap().unwrap();
+        assert_eq!(follow.kind(), UtteranceKind::FollowUp);
+        assert_eq!(follow.follow_up_of, first.utterance_id);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_delayed_detector_includes_only_the_current_onset_after_a_quiet_gap() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -2325,7 +2671,23 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 Detector.speech_probability(samples).map(|p| p * self.0)
             }
         }
-        for (lead, confidence, needs_wake) in [(2, 0.86, true), (3, 0.86, false), (2, 1.0, false)] {
+        #[derive(Default)]
+        struct DualPlayback(SecondView);
+        impl WakeEngine for DualPlayback {
+            fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+                self.0.wake_score(samples)?;
+                MarginalWake.wake_score(samples)
+            }
+            fn additional_score(&self) -> Option<f32> {
+                self.0.additional_score()
+            }
+        }
+        for (lead, confidence, needs_wake, provisional) in [
+            (2, 0.86, true, false),
+            (3, 0.86, false, false),
+            (2, 1., false, false),
+            (2, 0.86, true, true),
+        ] {
             let (capture, _) = services();
             let service = Arc::new(
                 AudioService::new(
@@ -2371,7 +2733,7 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                     &room("living"),
                     FrameSource(receiver),
                     Voiced(confidence),
-                    MarginalWake,
+                    DualPlayback::default(),
                     0.4,
                 )
                 .run(
@@ -2380,6 +2742,16 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                     shutdown,
                 ),
             );
+            let prior = if provisional {
+                frames(&sender, 24, 0.0008).await;
+                frames(&sender, 10, 0.04).await;
+                frames(&sender, 1, 0.3).await;
+                frames(&sender, 10, 0.04).await;
+                wait_for_frames(&service, 45).await;
+                45
+            } else {
+                0
+            };
             let response = tokio::spawn(async move {
                 // The fake mic encodes detections as constant levels. A constant
                 // output correlates perfectly with every level once two 40 ms
@@ -2421,7 +2793,7 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
             // two strong ones should stop TTS before the wake arrives.
             frames(&sender, 1, 0.001).await;
             frames(&sender, lead, 0.017).await;
-            wait_for_frames(&service, (lead + 1) as u64).await;
+            wait_for_frames(&service, (prior + lead + 1) as u64).await;
             if needs_wake {
                 assert!(!response.is_finished());
                 frames(&sender, 1, 0.65).await;
@@ -2453,7 +2825,9 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 .into_inner();
             let counts = snapshot.microphones[0].wake.as_ref().unwrap();
             // The quiet 0.001 frame was marginal while the same output was active.
-            assert_eq!(counts.detected, 1);
+            assert_eq!(counts.detected, 1 + u64::from(provisional));
+            assert_eq!(counts.dropped, u64::from(provisional));
+            assert_eq!(counts.published, 1);
             assert_eq!(
                 (counts.guard_blocked_frames, counts.playback_blocked_frames),
                 (0, 1)

@@ -20,6 +20,10 @@ enum Mode {
 }
 
 async fn setup(mode: Mode) -> Result<(Harness, MockServer)> {
+    setup_with_verifier(mode, false).await
+}
+
+async fn setup_with_verifier(mode: Mode, enabled: bool) -> Result<(Harness, MockServer)> {
     let ha = MockServer::start().await;
     let lamp = Arc::new(AtomicBool::new(false));
     let effect = Arc::new(AtomicBool::new(false));
@@ -90,6 +94,12 @@ async fn setup(mode: Mode) -> Result<(Harness, MockServer)> {
         cfg.core.home_assistant.url = ha.uri();
         cfg.core.home_assistant.full_refresh_interval_s = 1;
         cfg.core.audio.wake_threshold = 0.4;
+        if enabled {
+            cfg.core.audio.multi_rate_wake = Some(nexa_config::MultiRateWake {
+                room_id: "escritorio".into(),
+                verifier_model: "stt/verifier".into(),
+            });
+        }
         for room in &mut cfg.rooms.rooms {
             if room.room_id == "escritorio" {
                 room.default_light = Some(LIGHT.into());
@@ -627,5 +637,248 @@ async fn exclaimed_name_never_bypasses_admission_or_repairs_an_ambiguous_request
     }
     h.stop().await?;
     assert!(sent(&ha).await.is_empty());
+    Ok(())
+}
+
+fn multi_rate_clip(h: &Harness, id: &str, second: &str) -> v1::AudioUtterance {
+    use nexa_household::Clock;
+    v1::AudioUtterance {
+        utterance_id: id.into(),
+        room_id: "escritorio".into(),
+        kind: Kind::MultiRateWake.into(),
+        uncontested_wake: true,
+        wake_score: 0.73,
+        parakeet_shadow_text: second.into(),
+        audio_start_bound_unix_ms: h.clock.now() as u64 - 2_050,
+        capture_epoch: 7,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn multi_rate_wake_keeps_named_actions_local_and_distinguishes_a_room_from_its_light()
+-> Result {
+    let (mut h, ha) = setup_with_verifier(Mode::Healthy, true).await?;
+    let mut events = room_events(&mut h).await?;
+    for (i, (request, second, expected)) in [
+        (
+            "Nexa, prendé el escritorio.",
+            "Nexa prende el escritorio",
+            "Luces encendidas y Cosmos activado en el escritorio.",
+        ),
+        (
+            "Nexa apagá el escritorio.",
+            "nexa apaga el escritorio.",
+            "Cosmos detenido y luces apagadas en el escritorio.",
+        ),
+        (
+            "Nexa, prendé la luz.",
+            "Nexa prende la luz",
+            "Luz encendida en el escritorio.",
+        ),
+        (
+            "Nexa, apagá la luz del escritorio.",
+            "Nexa apaga la luz del escritorio",
+            "Luz apagada en el escritorio.",
+        ),
+        (
+            "Nexa, ¿cómo está la luz del escritorio?",
+            "Nexa como esta la luz del escritorio",
+            "apagada",
+        ),
+        ("Nexa, ¿qué hora es?", "nexa que hora es", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.clock.advance(60);
+        let id = format!("verified-{i}");
+        let mut clip = multi_rate_clip(&h, &id, second);
+        if i == 2 {
+            clip.wake_score = 0.60;
+        }
+        if i == 1 || i == 3 {
+            clip.uncontested_wake = false;
+            clip.wake_score = 0.55;
+        }
+        h.capture_clip(request, clip).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{request}: {turn}");
+        assert_eq!(
+            turn["reason"],
+            if i >= 4 {
+                "verified_multi_rate_query"
+            } else {
+                "verified_multi_rate_wake"
+            },
+            "{request}: {turn}"
+        );
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        let reply = receive(&mut h.spoken).await?;
+        assert!(
+            !reply.is_empty() && reply.contains(expected),
+            "{request}: {reply}"
+        );
+        h.playback().await?;
+    }
+    let health = h.client.get_health(v1::Empty {}).await?.into_inner();
+    assert!(
+        health
+            .detail
+            .contains("multi_rate_admitted=6; multi_rate_rejected=0; multi_rate_disagreement=0")
+    );
+    h.stop().await?;
+    assert_eq!(
+        sent(&ha).await,
+        [
+            "light/turn_on",
+            "switch/turn_on",
+            "switch/turn_off",
+            "light/turn_off",
+            "light/turn_on",
+            "light/turn_off"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_rate_wake_never_guesses_a_destination_or_opens_a_follow_up() -> Result {
+    let (mut h, ha) = setup_with_verifier(Mode::Healthy, true).await?;
+    let mut events = room_events(&mut h).await?;
+    for (i, (solo, score)) in [(false, 0.99), (true, 0.599)].into_iter().enumerate() {
+        h.clock.advance(60);
+        let id = format!("ambiguous-{i}");
+        let mut clip = multi_rate_clip(&h, &id, "Nexa prende la luz");
+        clip.uncontested_wake = solo;
+        clip.wake_score = score;
+        h.capture_clip("Nexa, prendé la luz.", clip).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{turn}");
+        assert_ne!(turn["reason"], "verified_multi_rate_wake");
+        let reply = receive(&mut h.spoken).await?;
+        assert!(
+            reply.contains("habitación") || reply.contains("sala"),
+            "{reply}"
+        );
+        h.playback().await?;
+        h.capture_clip(
+            "prendé la luz",
+            v1::AudioUtterance {
+                utterance_id: format!("no-parent-{i}"),
+                room_id: "escritorio".into(),
+                kind: Kind::FollowUp.into(),
+                capture_epoch: 7,
+                follow_up_of: id,
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    // A direct status query as a barrier on the same room worker. If a
+    // follow-up started playback it would arrive before this clock reply.
+    let id = "status-barrier";
+    h.capture_clip(
+        "Nexa, ¿qué hora es?",
+        multi_rate_clip(&h, id, "nexa que hora es"),
+    )
+    .await?;
+    let turn: Value =
+        serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+    assert_eq!(turn["reason"], "verified_multi_rate_query");
+    let reply = receive(&mut h.spoken).await?;
+    assert!(!reply.to_lowercase().contains("luz"), "{reply}");
+    h.playback().await?;
+    h.stop().await?;
+    assert!(sent(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_rate_wake_rejects_missing_untrusted_or_nonlocal_evidence_without_reply() -> Result {
+    let text = "Nexa, prendé el escritorio.";
+    for enabled in [false, true] {
+        let (mut h, ha) = setup_with_verifier(Mode::Healthy, enabled).await?;
+        let mut events = room_events(&mut h).await?;
+        for (i, (primary, other)) in [
+            (text, ""),
+            (text, "Nexa apaga el escritorio"),
+            (text, "Nexa, ¿prendé el escritorio?"),
+            (text, "Prendé el escritorio"),
+            ("Next up, prendé el escritorio.", ""),
+            ("Nexa, aprendé el escritorio.", ""),
+            ("Nexa, prendé la luz de la cocina.", ""),
+            ("Nexa, no prendas la luz del escritorio.", ""),
+            ("Nexa, ¿prendé el escritorio?", ""),
+            ("Nexa, prendé el escritorio y apagá la luz.", ""),
+            ("Dije Nexa, prendé el escritorio.", ""),
+            ("Prendé la luz del escritorio.", ""),
+            ("Nexa, encendé el aire del escritorio.", ""),
+            ("Nexa, ¿cómo está la luz de la cocina?", ""),
+            ("Nexa, contame un cuento.", ""),
+            ("Nexa, poné un temporizador de tres minutos.", ""),
+            ("Nexa, apagá el escritorio mañana.", ""),
+            ("Nexa, apaga el escritorio", ""),
+            (text, ""),
+            (text, ""),
+            (text, ""),
+            (text, ""),
+            (text, ""),
+            (text, ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !enabled && i > 0 {
+                break;
+            }
+            h.clock.advance(60);
+            let id = format!("denied-{i}");
+            let mut clip = multi_rate_clip(
+                &h,
+                &id,
+                if !enabled || other.is_empty() && i > 0 {
+                    primary
+                } else {
+                    other
+                },
+            );
+            if enabled {
+                match i {
+                    17 => clip.room_id = "hall".into(),
+                    18 => clip.audio_start_bound_unix_ms = 0,
+                    19 => clip.audio_start_bound_unix_ms -= 5000,
+                    20 => clip.follow_up_of = "old-command".into(),
+                    21 => clip.wake_score = 0.5499,
+                    22 => clip.continues_segment = true,
+                    23 => clip.audio_start_bound_unix_ms += 4000,
+                    _ => (),
+                }
+            }
+            h.capture_clip(primary, clip).await?;
+            let turn: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+            assert_eq!(turn["admitted"], false, "{i}: {turn}");
+            assert_eq!(
+                turn["reason"],
+                if !enabled || i == 17 {
+                    "multi_rate_not_configured"
+                } else {
+                    "unverified_multi_rate_wake"
+                },
+                "{i}: {turn}"
+            );
+            assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        }
+        let health = h.client.get_health(v1::Empty {}).await?.into_inner();
+        let rejected = if enabled { 24 } else { 1 };
+        let disagreement = if enabled { 2 } else { 0 };
+        assert!(health.detail.contains(&format!("multi_rate_admitted=0; multi_rate_rejected={rejected}; multi_rate_disagreement={disagreement}")), "{}",health.detail);
+        assert!(h.spoken.try_recv().is_err());
+        h.stop().await?;
+        assert!(sent(&ha).await.is_empty());
+    }
     Ok(())
 }

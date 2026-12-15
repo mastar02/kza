@@ -11,6 +11,14 @@ describe('voice health in system diagnostics', () => {
     ])
   })
 
+  it('separates extra admissions and the subset rejected for STT disagreement', () => {
+    expect(daemonDetails('brain', 'multi_rate_admitted=1; multi_rate_rejected=7; multi_rate_disagreement=3')).toEqual([
+      { label: 'Detector adicional · turnos admitidos', value: '1' },
+      { label: 'Detector adicional · descartes', value: '7' },
+      { label: 'Descartes por transcripciones distintas', value: '3' },
+    ])
+  })
+
   it('keeps intentional mute distinct from an output problem even without capture frames', () => {
     expect(daemonDetails('audio', 'capture muted; stale_rooms=0; playback_degraded_rooms=1')).toEqual([
       { label: 'Audio', value: 'Captura silenciada' },

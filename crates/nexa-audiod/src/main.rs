@@ -146,17 +146,22 @@ async fn run(options: Options) -> DaemonResult<()> {
         enum HardwareShadow {
             Disabled,
             Parakeet(Box<Parakeet>),
+            Verifier(Box<Parakeet>),
         }
 
         impl ShadowStt for HardwareShadow {
             fn is_enabled(&self) -> bool {
-                matches!(self, Self::Parakeet(_))
+                !matches!(self, Self::Disabled)
+            }
+
+            fn additional_only(&self) -> bool {
+                matches!(self, Self::Verifier(_))
             }
 
             fn transcribe(&mut self, samples: &[f32]) -> Result<String, AudioError> {
                 match self {
                     Self::Disabled => Ok(String::new()),
-                    Self::Parakeet(model) => model.transcribe(samples),
+                    Self::Parakeet(model) | Self::Verifier(model) => model.transcribe(samples),
                 }
             }
         }
@@ -164,7 +169,15 @@ async fn run(options: Options) -> DaemonResult<()> {
         init_cpu()?;
         let models = &bundle.core.paths.models_dir;
         let audio = &bundle.core.audio;
-        let shadow = if audio.parakeet_model.trim().is_empty() {
+        let shadow = if let Some(extra) = &audio.multi_rate_wake {
+            match Parakeet::open(&models.join(&extra.verifier_model)) {
+                Ok(model) => HardwareShadow::Verifier(Box::new(model)),
+                Err(_) => {
+                    tracing::warn!("optional wake verifier unavailable; keeping primary detector");
+                    HardwareShadow::Disabled
+                }
+            }
+        } else if audio.parakeet_model.trim().is_empty() {
             tracing::info!(
                 parakeet_mode = "disabled",
                 "shadow STT disabled by configuration"
@@ -182,7 +195,28 @@ async fn run(options: Options) -> DaemonResult<()> {
         let mut rooms = Vec::new();
         for room in &bundle.rooms.rooms {
             let vad = Silero::open(&models.join(&audio.silero_vad_model))?;
-            let wake = OpenWakeWord::open(&models.join(&audio.wake_model))?;
+            let path = models.join(&audio.wake_model);
+            let primary = OpenWakeWord::open(&path)?;
+            let extra = if shadow.additional_only()
+                && audio
+                    .multi_rate_wake
+                    .as_ref()
+                    .is_some_and(|e| e.room_id == room.room_id)
+            {
+                match OpenWakeWord::open(&path).and_then(|a| Ok([a, OpenWakeWord::open(&path)?])) {
+                    Ok(pair) => {
+                        tracing::info!(room_id=%room.room_id,"multi-rate wake ready with independent verifier");
+                        Some(pair)
+                    }
+                    Err(_) => {
+                        tracing::warn!(room_id=%room.room_id,"additional detector unavailable; keeping primary detector");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let wake = nexa_audiod::wake_bank::WakeBank::new(primary, extra);
             rooms.push(
                 RoomPipeline::new(
                     room,
