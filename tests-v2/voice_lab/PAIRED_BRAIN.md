@@ -77,3 +77,66 @@ por separado, sin ajustar umbrales ni cambiar una frase tras ver las salidas.
    Todo efecto sobre un control o de atribución incierta merece revisión,
    incluso cuando otros pedidos mejoren. Nunca emitir autorización ni una
    recomendación automática de promoción.
+
+## Reproducción sin descargar modelos
+
+Prerregistro `8c11f4ac`. Ejecutar desde la raíz de un checkout limpio que
+incluya esta CLI y conserve las fuentes registradas de las capturas e islas.
+Usar los mismos argumentos y las cinco lecturas **sin pistas** de
+[ISLAND_READS.md](ISLAND_READS.md). Los SHA deben provenir de sus corridas
+de origen. El directorio `RESULTS` debe ser nuevo y estar fuera de Git.
+Se necesita la caché de compilación de dependencias de Cargo para trabajo
+sin red. Cada ejecución queda acotada a su propio `target`.
+
+```sh
+umask 077
+python tests-v2/voice_lab/paired_brain.py "$RESULTS" \
+  --tune "$TUNE" --guard "$GUARD" --bank "$OUT" "$RUN_SHA" \
+  --cache "$CACHE" "$CACHE_SHA" \
+  --current "$CUR" "$CUR_SHA" "$CUR_SIDE_SHA" \
+  --h90 "$H90" "$H90_SHA" "$H90_SIDE_SHA" \
+  --subordinate "$SUB" "$SUB_SHA" "$SUB_SIDE_SHA" \
+  --islands "$DEST" "$ISLANDS_RUN_SHA" \
+  --reads-current "$CUR_READS" "$CUR_READS_SHA" "$CUR_META_SHA" \
+  --reads-h90 "$H90_READS" "$H90_READS_SHA" "$H90_META_SHA" \
+  --reads-subordinate "$SUB_READS" "$SUB_READS_SHA" "$SUB_META_SHA" \
+  --reads-speech "$SPEECH_READS" "$SPEECH_READS_SHA" "$SPEECH_META_SHA" \
+  --reads-named "$NAMED_READS" "$NAMED_READS_SHA" "$NAMED_META_SHA"
+```
+
+Cada ensayo usa `experiment.rust` con `--locked --offline`. Sólo se entregan
+al harness los dos archivos y la concurrencia mediante `NEXA_LAB_DECISIONS`,
+`NEXA_LAB_RECEIPTS` y `NEXA_LAB_CONCURRENCY=4`. En los dos perfiles de
+sugerencia se agrega `NEXA_LAB_SUGGESTION`. Los valores ambientales heredados
+de Nexa se descartan. Cada recorte tiene una decisión común a los tres perfiles
+en `MÉTODO.decisions.jsonl` y un recibo por perfil en
+`MÉTODO.PERFIL.receipts.jsonl`. El campo adicional `paired_source` liga los
+archivos y la política al hash del lote. Rust ignora esa procedencia al
+decidir. Los textos sólo aparecen en estos archivos sintéticos externos.
+
+## Cómo leer el informe
+
+Código 0 significa que se completaron las nueve simulaciones. Ante evidencia
+inválida o ensayo incompleto el código es 2. No reutilizar un destino previo.
+En `run.json`, `artifacts` identifica los archivos por SHA-256. En `steps`
+figuran duraciones del proceso, máximo observado de decisiones concurrentes
+y comprobaciones de cola. Los tiempos incluyen preparación del simulador.
+Los campos de latencia de lectura proceden del lote original.
+
+- `profiles.silent.overall.methods.current.first.actions` da el desglose de la
+  primera posición. Se cambia el perfil por `turn_on` o `turn_off`, el método
+  por `h90` o `subordinate`, la posición por `second` o `total` y la clase por
+  `requests`, `questions` o `controls`. Los aciertos se leen como `correct / n`.
+  En controles sólo se mide exposición, admisiones y efectos.
+- `both_requests` mide ambos pedidos completos. `clips` contiene efectos por
+  publicación y POST, incluidos los no atribuibles a una posición íntegra de
+  acción. `effect_wrong_plan` separa errores en un destino de acción conocido.
+  `effect_duplicate` marca contactos duplicados y `effect_repeated_post`
+  repeticiones del mismo POST dentro del clip. El tipo 5 requiere además que
+  Brain haya informado `multi_rate_gate=matched` para dar crédito.
+- `versus_current` compara por posición en la misma onda. Para controles,
+  `gained` significa una exposición nueva y `lost`, una eliminada. Se puede
+  sustituir `overall` por `by_gap.24` u otro margen. En `cases.jsonl` hay una
+  fila por onda y perfil, con las tres políticas, las posiciones y los índices
+  y huellas de los recibos. En mezclas el efecto puede proceder del vecino.
+  No se infiere qué persona habló ni a quién correspondía una intención.
