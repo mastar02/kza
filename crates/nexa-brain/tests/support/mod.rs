@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     path::Path,
     sync::{
@@ -188,9 +188,12 @@ impl AudioService for Audio {
     }
 }
 
+type ScriptedReads = Arc<Mutex<Option<VecDeque<TranscribeResponse>>>>;
+
 #[derive(Debug)]
 pub struct Ml {
     frames: u32,
+    script: ScriptedReads,
     pub synthesis: mpsc::UnboundedSender<String>,
     pub transcription: mpsc::UnboundedSender<SttMode>,
 }
@@ -204,6 +207,17 @@ impl MlService for Ml {
         self.transcription
             .send(request.mode())
             .map_err(|_| Status::cancelled("test done"))?;
+        if let Some(reads) = self.script.lock().await.as_mut() {
+            // Idle private review must never consume a live reread. An exhausted
+            // script fails closed rather than repeating a previous hypothesis.
+            if request.mode() != SttMode::Command {
+                return Err(Status::unavailable("no synthetic ambient inference"));
+            }
+            return reads
+                .pop_front()
+                .map(Response::new)
+                .ok_or_else(|| Status::unavailable("no synthetic command inference"));
+        }
         let mut bytes = request.pcm_f32le;
         while bytes.last() == Some(&0) {
             bytes.pop();
@@ -540,6 +554,7 @@ pub struct Harness {
     pub played: mpsc::UnboundedReceiver<PlayAudioChunk>,
     pub cancelled: mpsc::UnboundedReceiver<CancelPlaybackRequest>,
     pub modes: mpsc::UnboundedReceiver<SttMode>,
+    script: ScriptedReads,
     pub queries: mpsc::UnboundedReceiver<QueryMemoryRequest>,
     acoustic_parents: Mutex<HashMap<String, String>>,
     pub ambient_ready: Arc<AtomicBool>,
@@ -614,8 +629,10 @@ impl Harness {
             played: play,
             cancelled: cancel,
         };
+        let script = ScriptedReads::default();
         let ml = Ml {
             frames,
+            script: script.clone(),
             synthesis,
             transcription,
         };
@@ -715,6 +732,7 @@ impl Harness {
             played,
             cancelled,
             modes,
+            script,
             queries,
             observations,
             ambient_ready,
@@ -808,6 +826,37 @@ impl Harness {
         if clip.kind() == UtteranceKind::Command || self.ambient_ready.load(Ordering::SeqCst) {
             clip.audio_start_bound_unix_ms = clip.captured_at_unix_ms.saturating_sub(2_001);
         }
+        self.capture.send(Ok(clip)).await?;
+        Ok(())
+    }
+
+    /// Inject one synthetic decision per isolated voice lab. Zeroes preserve
+    /// the real crop length on the wire. The STT mock uses only scripted reads.
+    #[allow(dead_code)] // The other integration binaries use the text fixtures.
+    pub async fn capture_scripted(
+        &self,
+        mut clip: AudioUtterance,
+        samples: usize,
+        reads: Vec<TranscribeResponse>,
+    ) -> Result {
+        if !(1..=1_048_576).contains(&samples) {
+            return Err("synthetic clip outside the brain PCM limit".into());
+        }
+        let mut script = self.script.lock().await;
+        if script.is_some() {
+            return Err("synthetic lab requires a fresh harness per clip".into());
+        }
+        *script = Some(reads.into());
+        drop(script);
+        clip.sample_rate = 16_000;
+        clip.pcm_f32le = vec![0; samples * 4];
+        // captured_at denotes the wake, not the end of the recording. The
+        // schema has no offset, so bound pre-roll by 24 frames plus the trigger
+        // (25 × 80 ms) and preserve the full crop duration up to delivery.
+        let duration_ms = u64::try_from(samples)?.div_ceil(16);
+        clip.audio_start_bound_unix_ms =
+            u64::try_from(self.clock.now())?.saturating_sub(duration_ms);
+        clip.captured_at_unix_ms = clip.audio_start_bound_unix_ms + duration_ms.min(2_000);
         self.capture.send(Ok(clip)).await?;
         Ok(())
     }

@@ -1,0 +1,502 @@
+//! Synthetic transcripts only. Run `cargo test -p nexa-brain --test voice_lab -- --ignored`
+//! with NEXA_LAB_DECISIONS and a new NEXA_LAB_RECEIPTS path, both JSONL.
+//! The harness uses a fresh database, UDS services, private review and loopback
+//! fixtures per clip. It never opens microphones, models or a production socket.
+//! `admitted` is the brain's TURN verdict after the real gates. A reply or a
+//! clarification alone proves no action. `confirmed` requires admission, actual
+//! service POSTs and receipts with the same multiset of leaf entity IDs and
+//! every effect confirmed by a newer HA snapshot. Report even unexpected POSTs
+//! on rejected turns. Only the caller knows the intended action and order.
+
+#[allow(dead_code)]
+mod support;
+
+use std::{
+    collections::HashSet,
+    env,
+    sync::{Arc, Mutex, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+use futures_util::{StreamExt, stream};
+use nexa_config::{LoadedBundle, MultiRateWake, RoomLightingConfig, SceneEffectConfig};
+use nexa_proto::v1::{self as v1, LiveEventKind as Event, Permission as P, Role, SttMode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use support::{Harness, Result, actor, event};
+use tokio::{io::AsyncWriteExt, time::timeout};
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+const ROOM: &str = "escritorio";
+const GROUP: &str = "light.grupo_escritorio";
+const LAMP: &str = "light.fixture";
+const COSMOS: &str = "switch.escritorio_cosmos";
+const AIR: &str = "climate.aire_escritorio";
+const WEATHER: &str = "weather.forecast_home";
+const SCENES: [(&str, u8); 2] = [
+    ("scene.escritorio_lectura", 80),
+    ("scene.escritorio_manana", 60),
+];
+
+#[derive(Deserialize)]
+struct Read {
+    text: String,
+    avg_logprob: f32,
+    compression_ratio: f32,
+    no_speech_prob: f32,
+}
+
+#[derive(Deserialize)]
+struct Clip {
+    schema: String,
+    id: String,
+    clip: usize,
+    kind: i32,
+    score: f32,
+    solo: bool,
+    rms: f32,
+    samples: usize,
+    shadow: String,
+    reads: Vec<Read>,
+}
+
+fn parse(input: &str) -> Result<Vec<Clip>> {
+    let mut keys = HashSet::new();
+    let mut clips = Vec::new();
+    for (i, line) in input.lines().enumerate() {
+        let row: Clip = serde_json::from_str(line)
+            .map_err(|_| format!("invalid synthetic input fields on line {}", i + 1))?;
+        if row.schema != "nexa-synthetic-v1"
+            || !matches!(row.kind, 1 | 5)
+            || !(1..=1_048_576).contains(&row.samples)
+            || !row.score.is_finite()
+            || !row.rms.is_finite()
+            || !(1..=2).contains(&row.reads.len())
+            || row.reads.iter().any(|r| {
+                !r.avg_logprob.is_finite()
+                    || !r.compression_ratio.is_finite()
+                    || !r.no_speech_prob.is_finite()
+            })
+            || row.id.is_empty()
+            || row.id.len() > 96
+            || !row
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+            || !keys.insert((row.id.clone(), row.clip))
+        {
+            return Err(format!("invalid or duplicate synthetic clip on line {}", i + 1).into());
+        }
+        clips.push(row);
+    }
+    Ok(clips)
+}
+
+struct House {
+    light_on: bool,
+    brightness: u8,
+    rgb: [u8; 3],
+    cosmos: bool,
+    mode: String,
+}
+
+impl House {
+    fn snapshot(&self) -> Vec<Value> {
+        let state = |on| if on { "on" } else { "off" };
+        let attrs = json!({"supported_color_modes":["rgb"],"color_mode":"rgb",
+            "rgb_color":self.rgb,"brightness":self.brightness});
+        let mut group = attrs.clone();
+        group["entity_id"] = json!([LAMP]);
+        let mut rows = vec![
+            json!({"entity_id":GROUP,"state":state(self.light_on),"attributes":group}),
+            json!({"entity_id":LAMP,"state":state(self.light_on),"attributes":attrs}),
+            json!({"entity_id":COSMOS,"state":state(self.cosmos),"attributes":{}}),
+            json!({"entity_id":AIR,"state":self.mode,"attributes":{
+                "hvac_modes":["off","heat","cool"],"current_temperature":23,
+                "min_temp":16,"max_temp":30,"target_temp_step":1,"supported_features":1}}),
+            json!({"entity_id":WEATHER,"state":"sunny","attributes":{"temperature":21,"humidity":55}}),
+        ];
+        for (scene, _) in SCENES {
+            rows.push(
+                json!({"entity_id":scene,"state":"unknown","attributes":{"entity_id":[LAMP]}}),
+            );
+        }
+        rows
+    }
+
+    fn apply(&mut self, service: &str, body: &Value) -> Option<()> {
+        match (service, body["entity_id"].as_str()?) {
+            ("light/turn_on", LAMP) => {
+                let mut brightness = self.brightness;
+                let mut rgb = self.rgb;
+                for (field, value) in body.as_object()? {
+                    match field.as_str() {
+                        "entity_id" => {}
+                        "brightness_pct" => {
+                            let pct = value.as_u64().filter(|p| (1..=100).contains(p))?;
+                            brightness = u8::try_from((pct * 255 + 50) / 100).ok()?;
+                        }
+                        "rgb_color" => rgb = serde_json::from_value(value.clone()).ok()?,
+                        _ => return None,
+                    }
+                }
+                self.light_on = true;
+                self.brightness = brightness;
+                self.rgb = rgb;
+            }
+            ("light/turn_off", LAMP) => self.light_on = false,
+            ("switch/turn_on", COSMOS) => self.cosmos = true,
+            ("switch/turn_off", COSMOS) => self.cosmos = false,
+            ("climate/set_hvac_mode", AIR) => {
+                let mode = body["hvac_mode"].as_str()?;
+                if !matches!(mode, "off" | "cool" | "heat") {
+                    return None;
+                }
+                self.mode = mode.into();
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+async fn mock_home() -> MockServer {
+    let server = MockServer::start().await;
+    let house = Arc::new(Mutex::new(House {
+        light_on: false,
+        brightness: 255,
+        rgb: [0, 0, 255],
+        cosmos: false,
+        mode: "off".into(),
+    }));
+    let view = house.clone();
+    Mock::given(method("GET"))
+        .respond_with(move |req: &wiremock::Request| {
+            let path = req.url.path();
+            let rows = view
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot();
+            let body = match path {
+                "/api/states" => json!(rows),
+                "/api/config" => json!({"unit_system":{"temperature":"°C"}}),
+                _ => {
+                    let Some(row) = rows
+                        .into_iter()
+                        .find(|r| path.strip_prefix("/api/states/") == r["entity_id"].as_str())
+                    else {
+                        return ResponseTemplate::new(404);
+                    };
+                    row
+                }
+            };
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(move |req: &wiremock::Request| {
+            let Some(service) = req.url.path().strip_prefix("/api/services/") else {
+                // Both language model endpoints terminate here, without a model.
+                return ResponseTemplate::new(503);
+            };
+            let mut state = house
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if req
+                .body_json::<Value>()
+                .ok()
+                .and_then(|b| state.apply(service, &b))
+                .is_some()
+            {
+                ResponseTemplate::new(200).set_body_json(json!([]))
+            } else {
+                ResponseTemplate::new(400)
+            }
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+fn configure(cfg: &mut LoadedBundle, server: &MockServer) {
+    cfg.core.home_assistant.url = server.uri();
+    cfg.core.home_assistant.full_refresh_interval_s = 1;
+    cfg.core.home_assistant.weather_entity = WEATHER.into();
+    cfg.core.llm.cloud_consent = false;
+    cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", server.uri());
+    cfg.core.llm.fast_router_url = format!("{}/local/v1", server.uri());
+    cfg.core.memory.ambient_enabled = true;
+    cfg.core.audio.multi_rate_wake = Some(MultiRateWake {
+        room_id: ROOM.into(),
+        verifier_model: "stt/verifier".into(),
+    });
+    for room in &mut cfg.rooms.rooms {
+        if room.room_id == ROOM {
+            room.default_light = Some(GROUP.into());
+            room.default_climate = Some(AIR.into());
+        }
+    }
+    let policy = &mut cfg.ha_controls;
+    policy.entities.clear();
+    for id in [GROUP, LAMP] {
+        policy.entities.insert(
+            id.into(),
+            ["turn_on", "turn_off", "brightness", "rgb_color"]
+                .map(String::from)
+                .into(),
+        );
+    }
+    policy
+        .entities
+        .insert(COSMOS.into(), vec!["turn_on".into(), "turn_off".into()]);
+    policy
+        .entities
+        .insert(AIR.into(), vec!["set_hvac_mode".into()]);
+    policy.groups.insert(GROUP.into(), vec![LAMP.into()]);
+    policy.room_lighting.insert(
+        ROOM.into(),
+        RoomLightingConfig {
+            light_group: GROUP.into(),
+            cosmos_switch: COSMOS.into(),
+        },
+    );
+    for (id, pct) in SCENES {
+        policy
+            .entities
+            .insert(id.into(), vec!["activate_scene".into()]);
+        policy.scenes.insert(
+            id.into(),
+            vec![SceneEffectConfig {
+                entity_id: LAMP.into(),
+                operation: "brightness".into(),
+                brightness_pct: Some(pct),
+                brightness: None,
+                color_temp_kelvin: None,
+            }],
+        );
+    }
+}
+
+fn operator() -> v1::ActorContext {
+    actor(
+        Role::Operator,
+        &[
+            P::AdminManage,
+            P::DiagnosticsRead,
+            P::ConversationsRead,
+            P::VoicesRead,
+            P::VoicesReview,
+            P::AmbientControl,
+        ],
+    )
+}
+
+async fn prepare(h: &mut Harness) -> Result {
+    h.ambient_ready.store(true, Ordering::SeqCst);
+    let initial = h
+        .client
+        .get_command_review(v1::ActorRequest {
+            actor: Some(operator()),
+        })
+        .await?
+        .into_inner();
+    let private = h
+        .client
+        .set_command_review(v1::SetCommandReviewRequest {
+            actor: Some(operator()),
+            enabled: Some(true),
+            consent_confirmed: true,
+            conversation_consent_confirmed: true,
+            expected_revision: initial.revision,
+        })
+        .await?
+        .into_inner();
+    if !private.enabled || !private.private_mode {
+        return Err("synthetic review did not become private".into());
+    }
+    // Position the fixed household clock after consent and the longest possible
+    // clip. All RPC timings and HA confirmation waits use real monotonic time.
+    h.clock.advance(90);
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let view = h
+                .client
+                .get_home_catalog(v1::GetHomeCatalogRequest {
+                    actor: Some(actor(Role::Home, &[P::HomeRead])),
+                })
+                .await?
+                .into_inner();
+            if !view.stale {
+                return Ok::<_, tonic::Status>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+async fn observe(h: &mut Harness, row: &Clip) -> Result<Value> {
+    prepare(h).await?;
+    let mut events = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(operator()),
+        })
+        .await?
+        .into_inner();
+    let reads = row
+        .reads
+        .iter()
+        .map(|r| v1::TranscribeResponse {
+            text: r.text.clone(),
+            avg_logprob: r.avg_logprob,
+            compression_ratio: r.compression_ratio,
+            no_speech_prob: r.no_speech_prob,
+            ..Default::default()
+        })
+        .collect();
+    let id = format!("{}-{}", row.id, row.clip);
+    let clip = v1::AudioUtterance {
+        utterance_id: id.clone(),
+        room_id: ROOM.into(),
+        capture_epoch: 1,
+        kind: row.kind,
+        wake_score: row.score,
+        uncontested_wake: row.solo,
+        rms: row.rms,
+        parakeet_shadow_text: row.shadow.clone(),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    h.capture_scripted(clip, row.samples, reads).await?;
+    let turn: Value =
+        serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+    let decision_ms = started.elapsed().as_millis();
+    let admitted = turn["admitted"].as_bool().unwrap_or(false);
+    let mut requested = 0;
+    while let Ok(mode) = h.modes.try_recv() {
+        if mode == SttMode::Command {
+            requested += 1;
+        }
+    }
+    // A rejected route can still issue a refusal. Observe its local TTS start
+    // separately from silent rejection. Never add this grace to decision_ms.
+    let mut playback = "silent".to_owned();
+    let wait = if admitted {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(250)
+    };
+    if let Ok(first) = timeout(wait, event(&mut events, Event::Tts, &id)).await {
+        let mut current = first?;
+        loop {
+            let tts: Value = serde_json::from_str(&current.payload_json)?;
+            playback = tts["status"].as_str().ok_or("missing TTS status")?.into();
+            if playback != "started" {
+                break;
+            }
+            current = event(&mut events, Event::Tts, &id).await?;
+        }
+    } else if admitted {
+        playback = "timeout".into();
+    }
+    let elapsed_ms = started.elapsed().as_millis();
+    let mut speech = Vec::new();
+    while let Ok(part) = h.spoken.try_recv() {
+        speech.push(part);
+    }
+    let history = h
+        .client
+        .list_ha_actions(v1::ListHaActionsRequest {
+            actor: Some(operator()),
+            limit: 128,
+        })
+        .await?
+        .into_inner()
+        .receipts;
+    let receipts: Vec<_> = history.iter().map(|r| {
+        let effects: Vec<_> = r.effects.iter().map(|e| {
+            json!({"entity_id":e.entity_id,"operation":e.operation,"status":e.status})
+        }).collect();
+        json!({"entity_id":r.entity_id,"operation":r.operation,"status":r.status,"effects":effects})
+    }).collect();
+    Ok(json!({
+        "id":row.id,"clip":row.clip,"admitted":admitted,"reason":turn["reason"],"path":turn["path"],
+        "multi_rate_gate":turn["multi_rate_gate"],"failure":turn["code"],"reply":speech.join(" "),
+        "reads_used":row.reads.len().min(requested),"reads_requested":requested,
+        "missing_read":requested > row.reads.len(),"receipts":receipts,"playback":playback,
+        "decision_ms":decision_ms,"observation_ms":elapsed_ms,
+    }))
+}
+
+async fn run_clip(row: Clip) -> Result<Value> {
+    let server = mock_home().await;
+    let mut h = Harness::start_with_sync(|cfg| configure(cfg, &server)).await?;
+    let result = observe(&mut h, &row).await;
+    h.stop().await?;
+    let mut outcome = result?;
+    let mut posts = Vec::new();
+    let mut llm_calls = 0;
+    for req in server
+        .received_requests()
+        .await
+        .ok_or("no HA request log")?
+    {
+        if req.method != "POST" {
+            continue;
+        }
+        if let Some(service) = req.url.path().strip_prefix("/api/services/") {
+            posts.push(json!({"path":service,"body":req.body_json::<Value>()?}));
+        } else if req.url.path().starts_with("/local/") {
+            llm_calls += 1;
+        } else {
+            return Err("unexpected POST outside the mock HA and local LLM routes".into());
+        }
+    }
+    let receipts = outcome["receipts"].as_array().ok_or("missing receipts")?;
+    let mut targets: Vec<_> = posts
+        .iter()
+        .map(|p| p["body"]["entity_id"].as_str())
+        .collect();
+    let mut observed = Vec::new();
+    let mut confirmed = outcome["admitted"] == true && !posts.is_empty() && !receipts.is_empty();
+    for receipt in receipts {
+        let effects = receipt["effects"].as_array().ok_or("missing effects")?;
+        confirmed &= receipt["status"] == "confirmed" && !effects.is_empty();
+        for effect in effects {
+            confirmed &= effect["status"] == "confirmed";
+            observed.push(effect["entity_id"].as_str());
+        }
+    }
+    targets.sort_unstable();
+    observed.sort_unstable();
+    outcome["confirmed"] = json!(confirmed && targets == observed);
+    outcome["posts"] = Value::Array(posts);
+    outcome["llm_calls"] = json!(llm_calls);
+    Ok(outcome)
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic JSONL paths, never production inputs"]
+async fn synthetic_voice_decisions() -> Result {
+    let input = env::var_os("NEXA_LAB_DECISIONS").ok_or("missing NEXA_LAB_DECISIONS")?;
+    let path = env::var_os("NEXA_LAB_RECEIPTS").ok_or("missing NEXA_LAB_RECEIPTS")?;
+    let rows = parse(&tokio::fs::read_to_string(input).await?)?;
+    let mut runs = stream::iter(rows).map(run_clip).buffered(4);
+    let mut output = Vec::new();
+    while let Some(row) = runs.next().await {
+        serde_json::to_writer(&mut output, &row?)?;
+        output.push(b'\n');
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .await?;
+    file.write_all(&output).await?;
+    file.flush().await?;
+    Ok(())
+}
