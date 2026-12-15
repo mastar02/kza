@@ -3,8 +3,10 @@
 use nexa_proto::v1::{AudioUtterance, ChannelTotals, CommandReviewStatus};
 
 const FRAME: u32 = 1280;
-const MAX_FRAME_ENERGY: u64 = FRAME as u64 * (1 << 30);
+const FULL_SCALE: u64 = 1 << 30;
+const MAX_FRAME_ENERGY: u64 = FRAME as u64 * FULL_SCALE;
 const CLIP_SQUARED: u64 = 32_441 * 32_441;
+const UNCLIPPED_SQUARED: u64 = 32_440 * 32_440;
 
 // A segment is at most 150 frames. Even 8192 simultaneous rows of full-scale
 // samples fit both the sample counts and the unsigned sums of squares.
@@ -15,6 +17,7 @@ const _: () = {
 };
 
 pub(super) struct Paired {
+    live: u32,
     frames: u32,
     voice: u32,
     background: u32,
@@ -29,8 +32,8 @@ impl Paired {
     pub(super) fn validated(u: &AudioUtterance) -> Option<Self> {
         let m = u.channels.as_ref()?;
         let bytes = u.pcm_f32le.len();
-        if !matches!(m.live_channel, Some(0 | 1))
-            || bytes == 0
+        let live = m.live_channel.filter(|&n| n < 2)?;
+        if bytes == 0
             || bytes > super::MAX_PCM_BYTES
             || !bytes.is_multiple_of(FRAME as usize * 4)
             || u.sample_rate != 16_000
@@ -42,6 +45,7 @@ impl Paired {
         let background = m.background_frames;
         let other = frames.checked_sub(voice)?.checked_sub(background)?;
         let report = Self {
+            live,
             frames,
             voice,
             background,
@@ -56,18 +60,59 @@ impl Paired {
             let remainder = energy
                 .checked_sub(report.speech_energy[i])?
                 .checked_sub(report.floor_energy[i])?;
-            if report.speech_energy[i] > u64::from(voice) * MAX_FRAME_ENERGY
-                || report.floor_energy[i] > u64::from(background) * MAX_FRAME_ENERGY
-                || remainder > u64::from(other) * MAX_FRAME_ENERGY
-                || energy < u64::from(nonzero)
-                || energy > u64::from(nonzero) * MAX_FRAME_ENERGY
-                || report.clipped[i] > nonzero * FRAME
-                || energy < u64::from(report.clipped[i]) * CLIP_SQUARED
+            // Each nonempty class needs enough nonzero frames for its energy.
+            // A class with no energy consumes its entire count in zero frames.
+            let groups = [
+                (voice, report.speech_energy[i]),
+                (background, report.floor_energy[i]),
+                (other, remainder),
+            ];
+            let mut least = 0;
+            let mut most = 0;
+            let mut min_clips = 0;
+            let mut max_clips = 0;
+            for (count, sum) in groups {
+                if sum > u64::from(count) * MAX_FRAME_ENERGY {
+                    return None;
+                }
+                least += sum.div_ceil(MAX_FRAME_ENERGY);
+                most += sum.min(u64::from(count));
+                let samples = u64::from(count * FRAME);
+                min_clips += sum
+                    .saturating_sub(samples * UNCLIPPED_SQUARED)
+                    .div_ceil(FULL_SCALE - UNCLIPPED_SQUARED);
+                max_clips += samples.min(sum / CLIP_SQUARED);
+            }
+            let clipped = u64::from(report.clipped[i]);
+            let rest = u64::from(nonzero * FRAME).checked_sub(clipped)?;
+            if !(least..=most).contains(&u64::from(nonzero))
+                || !(min_clips..=max_clips).contains(&clipped)
+                || energy > clipped * FULL_SCALE + rest * UNCLIPPED_SQUARED
             {
                 return None;
             }
         }
         Some(report)
+    }
+
+    /// Project only a rounded comparison of mean powers, never energy sums.
+    /// Both classes come from the live VAD, even for the other channel.
+    pub(super) fn card(&self) -> serde_json::Value {
+        let db = |i: usize| {
+            let (voice, floor) = (self.speech_energy[i], self.floor_energy[i]);
+            if voice == 0 || floor == 0 || self.voice == 0 || self.background == 0 {
+                return None;
+            }
+            let ratio = (voice as f64 / f64::from(self.voice))
+                / (floor as f64 / f64::from(self.background));
+            let tenths = (100.0 * ratio.log10()).round() as i16;
+            Some(f64::from(tenths) / 10.0)
+        };
+        serde_json::json!({
+            "live_channel": self.live, "frames": self.frames, "voice_frames": self.voice,
+            "background_frames": self.background, "power_ratio_db": [db(0), db(1)],
+            "clipped_samples": self.clipped, "zero_frames": self.zero,
+        })
     }
 
     /// Totals have the same lifetime as their sealed rows. No standalone

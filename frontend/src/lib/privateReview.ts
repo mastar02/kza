@@ -52,6 +52,10 @@ export type Guess = {
   named: boolean; intent: keyof typeof intents; target: keyof typeof targets | null; percent: number | null
 }
 type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
+type ChannelCard = {
+  live_channel: 0 | 1; frames: number; voice_frames: number; background_frames: number
+  power_ratio_db: [number | null, number | null]; clipped_samples: [number, number]; zero_frames: [number, number]
+}
 type Evaluation = {
   primary_status?: keyof typeof primaryReadings
   second_failure?: keyof typeof failures
@@ -63,6 +67,7 @@ type Evaluation = {
 }
 
 export type PrivateRow = {
+  channels?: ChannelCard
   index: number; at: number; kind: keyof typeof labels; session: number | null; voice: number | null
   text: string | null; alternative: string | null; changed: boolean; check: Check; evaluation: Evaluation
   admitted: boolean | null; continues: boolean; interrupted: boolean; duration: number
@@ -233,6 +238,40 @@ function pair<T>(value: unknown, check: (n: unknown) => n is T): value is [T, T]
   return Array.isArray(value) && value.length === 2 && check(value[0]) && check(value[1])
 }
 
+function channelCard(value: unknown, duration: number): ChannelCard {
+  const invalid = () => new Error('Invalid private channel comparison')
+  const t = record(value)
+  if (!t || !exact(t, ['live_channel', 'frames', 'voice_frames', 'background_frames',
+    'power_ratio_db', 'clipped_samples', 'zero_frames'])) throw invalid()
+  const { live_channel: live, frames, voice_frames: voice, background_frames: floor,
+    power_ratio_db: ratios, clipped_samples: clipped, zero_frames: zeros } = t
+  const tenth = (n: unknown): n is number | null =>
+    n === null || (typeof n === 'number' && Number.isInteger(n * 10))
+  if ((live !== 0 && live !== 1) || !positive(frames) || frames * 80 !== duration ||
+      !count(voice) || !count(floor) || voice + floor > frames ||
+      !pair(clipped, count) || !pair(zeros, count) || !pair(ratios, tenth)) throw invalid()
+  for (const i of [0, 1] as const) {
+    const db = ratios[i]
+    const zero = zeros[i]
+    const clips = clipped[i]
+    if (zero > frames || clips > (frames - zero) * 1280) throw invalid()
+    // One class must be capable of being entirely silent if a ratio is absent.
+    if (db === null) {
+      if (Math.min(voice, floor) > zero) throw invalid()
+      continue
+    }
+    // Same full-scale S16 and half-tenth rounding bounds as the private web projection.
+    const bound = (n: number) => {
+      const saturated = Math.max(0, clips - (frames - n) * 1280)
+      const least = Math.max(1, n - zero, saturated * 32441 ** 2)
+      return 10 * Math.log10(1280 * 32768 ** 2 * n / least) + 0.05
+    }
+    if (!voice || !floor || frames - zero < 2 || db < -bound(voice) || db > bound(floor)) throw invalid()
+  }
+  return { live_channel: live, frames, voice_frames: voice, background_frames: floor,
+    power_ratio_db: [...ratios], clipped_samples: [...clipped], zero_frames: [...zeros] }
+}
+
 export function channelTotals(value: unknown) {
   const t = record(activeReview(value)?.channel_totals)
   if (!t || !exact(t, ['segments', 'frames', 'voice_frames', 'background_frames',
@@ -279,6 +318,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
       index: cursor, at: row.at_ms, duration: row.duration_ms, kind,
       session: row.session, voice: row.voice, text: row.text, alternative: row.alternative,
       check: row.check, changed: row.changed, admitted: row.admitted,
+      ...(Object.hasOwn(row, 'channels') ? { channels: channelCard(row.channels, row.duration_ms) } : {}),
       evaluation: evaluation(row.evaluation, row.text, row.alternative, kind, row.duration_ms, row.admitted, row.check),
       continues: row.continues, interrupted: row.interrupted,
     }

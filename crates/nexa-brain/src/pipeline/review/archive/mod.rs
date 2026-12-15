@@ -763,6 +763,9 @@ impl Archive {
             if let Check::Failed(cause) = row.comparison.check {
                 item["evaluation"]["third_failure"] = json!(cause);
             }
+            if let Some(pair) = &row.channels {
+                item["channels"] = pair.card();
+            }
             rows.push(item);
             if last {
                 break;

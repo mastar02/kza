@@ -2,6 +2,7 @@
 //! registers a POST with no query parameters. No profile IDs are exposed.
 #[cfg(test)]
 mod channel_cards;
+mod channels;
 
 use super::{
     BAD_UPSTREAM, INVALID, Result, Value, exact_fields, json, request_id, string, unsigned,
@@ -299,6 +300,12 @@ struct Row {
     check: String,
     changed: bool,
     evaluation: Evaluation,
+    #[serde(
+        default,
+        deserialize_with = "channels::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    channels: Option<channels::Card>,
     expires_at: u64,
     older: bool,
 }
@@ -334,6 +341,10 @@ pub(super) fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Valu
             || (row.check == "done") != row.alternative.is_some()
             || (row.changed && (row.text.is_none() || row.alternative.is_none()))
             || !row.evaluation.valid(row)
+            || row
+                .channels
+                .as_ref()
+                .is_some_and(|c| !c.valid(row.duration_ms))
             || (row.older && i + 1 != PAGE)
             || row
                 .text

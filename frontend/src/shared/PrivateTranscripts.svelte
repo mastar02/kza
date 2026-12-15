@@ -6,6 +6,7 @@
   } = $props()
   const score = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 3, maximumFractionDigits: 3 })
   const threshold = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const decibels = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   function peak(value: number, end: number, reference: number) {
     if (value === 0) return 'Sin pico'
     const rounded = score.format(value)
@@ -94,6 +95,27 @@
         <p class="notice"><strong>Posible activación perdida.</strong> Se leyó «Nexa» al inicio sin un intento simultáneo
           en ninguna sala. Puede ser una mención durante la charla.</p>
       {/if}
+      {#if row.channels}
+        {@const pair = row.channels}
+        <details>
+          <summary>Comparar canales de este tramo · Canal {pair.live_channel} activo</summary>
+          <p>El detector del canal activo clasificó {pair.frames} tramas de 80 ms · {pair.voice_frames} con voz,
+            {pair.background_frames} de fondo y {pair.frames - pair.voice_frames - pair.background_frames} intermedias.</p>
+          <table aria-label="Mediciones de los dos canales en este tramo">
+            <thead><tr><th scope="col">Medida</th><th scope="col">Canal 0</th><th scope="col">Canal 1</th></tr></thead>
+            <tbody>
+              <tr>
+                <th scope="row">Voz / fondo (dB)</th>
+                {#each pair.power_ratio_db as db}<td>{db === null ? '–' : decibels.format(db)}</td>{/each}
+              </tr>
+              <tr><th scope="row">Muestras saturadas</th>{#each pair.clipped_samples as n}<td>{n}</td>{/each}</tr>
+              <tr><th scope="row">Tramas en cero</th>{#each pair.zero_frames as n}<td>{n}</td>{/each}</tr>
+            </tbody>
+          </table>
+          <p class="muted">Voz / fondo compara la potencia media de las tramas con voz y las de fondo.
+            El guion indica datos insuficientes. Esta medida por sí sola no indica qué canal reconoce mejor.</p>
+        </details>
+      {/if}
       {#if evaluation.replay}
         {@const r = evaluation.replay}
         <details>
@@ -135,6 +157,9 @@
   .outcome, .detector { background: var(--raised); border-radius: .4rem; padding: .5rem .65rem; line-height: 1.45 }
   .detectors { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr)); gap: .5rem; margin-block: .55rem }
   .detector { display: grid; gap: .2rem; font-size: .86rem }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: .84rem; font-variant-numeric: tabular-nums }
+  th, td { padding: .35rem .15rem; border-bottom: 1px solid var(--line); text-align: right }
+  th:first-child { width: 45%; text-align: left }
   small { margin-top: .3rem }
   .change { color: var(--accent) }
   @container (max-width: 42rem) {

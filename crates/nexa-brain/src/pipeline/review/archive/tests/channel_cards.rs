@@ -92,6 +92,25 @@ fn missing_energy_is_not_zero_db_and_zero_db_is_not_missing() {
 }
 
 #[test]
+fn longest_clip_supports_full_scale_and_one_unit_of_background_energy() {
+    let max = 1280 * (1_u64 << 30);
+    for (voice, floor, db) in [(1, 149, 143.1), (149, 1, -143.1)] {
+        let mut u = input(1);
+        u.pcm_f32le.resize(MAX_PCM_BYTES, 0);
+        let m = u.channels.as_mut().unwrap();
+        m.voice_frames = voice;
+        m.background_frames = floor;
+        m.voice_energy = vec![if voice == 1 { max } else { 1 }, 0];
+        m.background_energy = vec![if floor == 1 { max } else { 1 }, 0];
+        m.energy = vec![max + 1, 0];
+        m.clipped_samples = vec![1280, 0];
+        m.zero_frames = vec![148, 150];
+        let card = channels::Paired::validated(&u).unwrap().card();
+        assert_eq!(card["power_ratio_db"], json!([db, null]));
+    }
+}
+
+#[test]
 fn impossible_input_disables_only_the_pair() {
     for case in 0..4 {
         let mut a = Archive::new().unwrap();

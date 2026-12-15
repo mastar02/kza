@@ -39,6 +39,14 @@ describe('private per-clip channels', () => {
     }
   })
 
+  it('permits the rounded S16 extreme on a 12 s clip and nothing above it', () => {
+    const edge = { live_channel: 0, frames: 150, voice_frames: 1, background_frames: 149,
+      clipped_samples: [1280, 0], zero_frames: [148, 150], power_ratio_db: [143.1, null] }
+    expect(read({ duration_ms: 12000, channels: edge }).rows[0]?.channels).toEqual(edge)
+    edge.power_ratio_db[0] = 143.2
+    expect(() => read({ duration_ms: 12000, channels: edge })).toThrow()
+  })
+
   it('rejects partial, forged or misplaced data, incoherent frames, and impossible ratios', () => {
     for (const value of [undefined, null, [], 0, 'raw',
       ...Object.keys(channels).map(k => Object.fromEntries(Object.entries(channels).filter(([name]) => name !== k)))]) {
@@ -52,6 +60,7 @@ describe('private per-clip channels', () => {
       { frames: 0 }, { frames: 24 }, { frames: 25.1 }, { voice_frames: 18 }, { background_frames: 14 },
       { voice_frames: -1 }, { background_frames: 2.1 }, { zero_frames: [0] }, { zero_frames: [-1, 0] },
       { zero_frames: [0, 26] }, { clipped_samples: [32001, 0] }, { clipped_samples: [0, 30721] },
+      { clipped_samples: [32000, 1] },
       { clipped_samples: [0, 0, 0] }, { clipped_samples: [1, null] }, { power_ratio_db: [false, 2] },
       { power_ratio_db: [NaN, 1] }, { power_ratio_db: [0, Infinity] }, { power_ratio_db: [0] },
       { power_ratio_db: [-144, 0] }, { power_ratio_db: [1, 144] }, { power_ratio_db: [1.23, 1] },

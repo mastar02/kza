@@ -61,13 +61,25 @@ fn valid_missing_measurements_require_an_explanation_in_the_counts() {
     r["channels"]["zero_frames"] = json!([25, 1]);
     r["channels"]["clipped_samples"] = json!([0, 1]);
     assert_eq!(project(&r).ok(), Some(json!({"rows":[r]})));
+    r["duration_ms"] = json!(12000);
+    r["channels"] = json!({"live_channel":0, "frames":150, "voice_frames":1, "background_frames":149,
+        "clipped_samples":[1280,0], "zero_frames":[148,150], "power_ratio_db":[143.1,null]});
+    assert_eq!(project(&r).ok(), Some(json!({"rows":[r]})));
+    r["channels"]["power_ratio_db"] = json!([143.2, null]);
+    assert!(project(&r).is_err());
 }
 
 #[test]
 fn channels_are_optional_but_present_data_must_be_exact_and_physically_possible() {
     let mut r = row();
     let channels = wire()["channels"].clone();
-    for invalid in [Value::Null, json!("bad"), json!(true), json!([])] {
+    for invalid in [
+        Value::Null,
+        json!("bad"),
+        json!(true),
+        json!([]),
+        json!([1, 25, 12, 8, [23.8, -2.2], [2, 1], [0, 1]]),
+    ] {
         r["channels"] = invalid;
         assert!(project(&r).is_err());
     }
@@ -89,6 +101,7 @@ fn channels_are_optional_but_present_data_must_be_exact_and_physically_possible(
         ("zero_frames", json!([24, 0])),
         ("zero_frames", json!([26, 0])),
         ("clipped_samples", json!([0, 30721])),
+        ("clipped_samples", json!([32000, 1])),
         ("clipped_samples", json!([32001, 0])),
         ("clipped_samples", json!([0, null])),
         ("clipped_samples", json!([0, 0, 0])),
