@@ -1,5 +1,5 @@
 //! A new capture may ignore its own room's past loss, but not another
-//! room's stronger signal. Exercise actual arbitration, not the storage.
+//! room's stronger signal.
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -99,5 +99,47 @@ fn ignoring_own_loss_is_local_to_this_decision_not_the_next_room() {
         let (outcome, hold, _) = cocina.finish_capture(0.08, after, true);
         assert!(matches!(outcome, ArbitrationOutcome::Yielded { .. }));
         assert!(hold.is_none());
+
+        // With the last overlapping claim gone, no veto may remain.
+        let next = after + OVERLAP_WINDOW + Duration::from_millis(1);
+        let fresh = voiced(&arb, "escritorio", next, 0.02);
+        let (outcome, hold, source) = fresh.finish_capture(0.02, next, true);
+        assert_eq!(outcome, ArbitrationOutcome::Won);
+        assert!(hold.is_none() && source.alone && !source.ambiguous);
+    }
+}
+
+#[test]
+fn merging_repeated_rooms_and_ties_matches_the_full_history() {
+    // Two highest measurements belong to one room. Every insertion order
+    // and split between live peers must preserve the best *other* room.
+    let entries = [
+        ("cocina", 12.),
+        ("hall", 10.),
+        ("cocina", 11.),
+        ("living", 10.),
+    ];
+    for order in completion_orders() {
+        let samples = order.map(|i| entries[i]);
+        for split in 0..=samples.len() {
+            let mut current = RoomMaxima::default();
+            let mut other = RoomMaxima::default();
+            for &(room, level) in &samples[..split] {
+                current.record(room, level);
+            }
+            for &(room, level) in &samples[split..] {
+                other.record(room, level);
+            }
+            current.inherit(&other);
+            for room in ["cocina", "hall", "living", "escritorio"] {
+                let expected = samples
+                    .iter()
+                    .filter(|(owner, _)| *owner != room)
+                    .map(|(_, level)| *level)
+                    .max_by(f32::total_cmp);
+                let got = current.strongest_except(room).map(|(level, _)| *level);
+                assert_eq!(got, expected, "{room} {order:?} split {split}");
+            }
+        }
     }
 }
