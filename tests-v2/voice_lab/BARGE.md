@@ -269,6 +269,22 @@ activo. Se deben revisar también las latencias, los prefijos recibidos y
 el error de señal. Cumplir estos objetivos en datos de ajuste no bastaría
 para recomendar el uso en casa.
 
+### Criterios previos a la cuarta candidata
+
+La tercera candidata, congelada en `b307bced`, consiguió 43 y 45 entregas
+en `pair`, 34 y 35 en `diffuse` y 35 y 36 en `moving`. En esa última
+acústica se observaron siete interrupciones del control de invocación en
+cada comparación. Un ajuste que explica su primer bloque puede fallar al
+llegar otras reflexiones o al moverse la fuente. Se evaluará la predicción
+de un bloque posterior antes de relajar la supresión.
+
+Para esta prueba con P12 a 0,90 se mantienen los mínimos de la tabla
+anterior, la exigencia de cero errores en controles y duplicados y el mismo
+presupuesto por bloque activo. Se comprobará por separado la sensibilidad
+en otras simulaciones numéricas con semillas reservadas, pendientes de
+evaluar al fijar la candidata. Sus energías y proyecciones de señal no miden
+activaciones, comprensión del pedido ni respuesta en una sala.
+
 ### Contrastar los tres filtros causales
 
 Con `--cancel-echo`, omitir `--echo-filter` o indicar `sparse` mantiene la
