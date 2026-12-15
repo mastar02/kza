@@ -36,3 +36,70 @@ envía frases al cerebro y no modifica la reproducción del asistente.
    las negaciones, los nombres rivales y el contexto parcial o ausente.
    Las copias idénticas con prefijo eliminado no son pedidos ni errores
    de destinatario intactos. Ninguna métrica establece autorización.
+
+## Ejecución sin red
+
+Usá un checkout limpio y el mismo entorno de Python que generó las
+referencias. Se comprueban Faster Whisper 1.2.1, CTranslate2 4.9.1 y las
+versiones archivadas de NumPy y psutil. H90 requiere además el mismo
+SoundFile. El remuestreo usa NumPy en CPU. Las dos lecturas adicionales
+usan el mismo Turbo local con dos hilos de CPU y GPU 0.
+
+Las variables de entrada apuntan a carpetas externas a Git. `L` contiene
+los bancos y pesos, `D` es una carpeta de trabajo existente y cada salida
+debe ser nueva. `H90` contiene la corrida nativa correspondiente al banco,
+`CONTROLS` los WAV de `name_controls.py` y `PLAIN` la corrida neutral de
+`contrast_names.py`. Fijá de antemano los SHA-256 de los dos `run.json`.
+Cada comando es independiente.
+
+```sh
+R=tests-v2/voice_lab/rate_views.py
+CUDA_VISIBLE_DEVICES=0 python "$R" "$L/tune" "$L/assets" "$D/rate-tune" \
+  --native "$H90/run.json" "$H90_SHA"
+CUDA_VISIBLE_DEVICES=0 python "$R" "$CONTROLS" "$L/assets" "$D/rate-controls" \
+  --plain "$PLAIN/run.json" "$PLAIN_SHA"
+```
+
+El modo nativo admite exclusivamente H90 de `a332f34e` con umbrales
+0,40 y 0,90, los hashes de los detectores originales y los manifiestos
+fijados de `tune`, `guard` o `holdout`. Para cada banco se requiere su
+propia referencia. El otro modo comprueba la grilla de confusores,
+las relaciones entre sus recortes y el perfil `plain`. Ambos verifican
+las fuentes relevantes, el modelo Turbo, las opciones, las huellas de
+la evidencia y la identidad del PCM antes de medir. Cada fila
+de `views.jsonl` registra el SHA-256 del protocolo, de la fila original y
+de los tres PCM. El hash de la fila excluye su propio campo `row_sha256`.
+No se escriben WAV nuevos.
+
+## Lectura de los resultados
+
+Usá únicamente `run.json` con `state=complete` y `stage=done`. Cada
+condición de `result` indica su denominador `n`, su frecuencia `neutral` y
+el número de casos en que aparece en al menos una lectura (`any_view`).
+Para `slow`, `fast` y `two_of_three`, `gained` y `lost` cuentan transiciones
+frente a la lectura original. Un aumento de `opposite_polarity`, por ejemplo,
+representa más inversiones. `text_agreement` cuenta transcripciones
+normalizadas no vacías repetidas al menos dos veces, incluso incorrectas.
+La coincidencia con la referencia se mide por separado en `exact_text`.
+
+En H90, `requests` contempla el primer recorte entregado. `two_of_three_all`
+usa todos los pedidos, incluidas las omisiones anteriores a ASR.
+`asr` muestra WER por vista, condicional y contando omisiones.
+`leading_cut` es un desglose superpuesto y `extra_clips` queda separado.
+En los controles, `intact_noninitial` excluye los nombres cortados y los
+prefijos parciales o ausentes. `groups` los muestra por separado y
+`names` detalla los rivales y las apariciones después de un corte.
+No se puntúa el texto completo donde falta parte del original.
+
+Las negaciones son marcadores léxicos. `negative_sequence` compara orden y
+cantidad, `negative_before_name` examina la posición y `lost_all_negatives`
+registra la pérdida total. La polaridad sigue un repertorio explícito de
+verbos. Ni el alcance de una negación ni la intención se infieren de esos
+datos. Un voto combina condiciones observadas en cada lectura sin formar
+un texto nuevo ni decidir una acción.
+
+`timing` separa los percentiles p50, p95 y p99 de la neutral archivada,
+el filtro y la inferencia por vista. `additional_serial_ms` suma ambas
+vistas por caso antes de calcular percentiles. La suma con los tiempos
+archivados estima el coste en serie. El circuito completo queda sin medir.
+El pico de GPU se muestrea cada diez entradas y puede omitir transitorios.
