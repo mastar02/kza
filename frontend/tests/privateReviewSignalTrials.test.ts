@@ -90,6 +90,10 @@ describe('private signal trials', () => {
         expect(details?.querySelector('summary')?.textContent).toContain('Comparar ajustes de señal')
         details?.querySelector('summary')?.click()
         expect(details?.open).toBe(true)
+        expect(details?.querySelectorAll('dt')).toHaveLength(3)
+        const values = [...details!.querySelectorAll('dd')].map(item => item.textContent)
+        expect(values[0]).toContain(done.text)
+        expect(values.slice(1)).toEqual(['Pendiente', 'Sin resultado'])
         for (const text of ['Turbo local', 'español', 'sin pistas', 'canal activo', 'mismas muestras',
           'Original', 'control', '75 %', '×4', '100 Hz', 'Pendiente', 'Sin resultado', done.text,
           'Ajustar brillo al 40 % · Hall', 'no ejecuta pedidos']) {
@@ -107,6 +111,30 @@ describe('private signal trials', () => {
     } finally {
       request.mockRestore()
       storage.mockRestore()
+    }
+  })
+
+  it('keeps the three independent guesses separate from the live readings and simulated results', async () => {
+    const page = project({
+      neutral: { ...done, text: '<em>Texto sintético</em>' },
+      peak: { status: 'done', text: 'Nexa, qué hora es',
+        guess: { named: true, intent: 'time', target: null, percent: null } },
+      hp100: { status: 'done', text: 'Apagá la luz del living',
+        guess: { named: false, intent: 'light_off', target: 'living', percent: null } },
+    })
+    const target = document.createElement('div')
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
+    try {
+      expect(target.querySelectorAll('.reading')).toHaveLength(3)
+      expect(target.querySelector('.reading p')?.textContent).toBe(legacy.text)
+      const [control, peak, filtered] = target.querySelectorAll('details dd')
+      expect(control?.querySelector('em')).toBeNull()
+      expect(control?.querySelector('p')?.textContent).toBe('<em>Texto sintético</em>')
+      expect(peak?.textContent).toContain('Consultar hora · «Nexa» al inicio')
+      expect(filtered?.textContent).toContain('Apagar luz · Living · Sin «Nexa» al inicio')
+      expect(target.querySelector('details .outcome')).toBeNull()
+    } finally {
+      await unmount(view)
     }
   })
 })

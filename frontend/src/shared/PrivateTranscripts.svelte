@@ -7,6 +7,11 @@
   const score = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 3, maximumFractionDigits: 3 })
   const threshold = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   const decibels = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+  const adjustments = [
+    ['neutral', 'Original · lectura de control'],
+    ['peak', 'Pico objetivo del 75 %'],
+    ['hp100', 'Filtro pasaaltos de 100 Hz + ajuste de pico'],
+  ] as const
   function peak(value: number, end: number, reference: number) {
     if (value === 0) return 'Sin pico'
     const rounded = score.format(value)
@@ -61,7 +66,7 @@
     <button onclick={close}>Ocultar transcripciones</button>
   </div>
   <p class="muted">Las voces se numeran desde 1 en cada charla. El ruido puede separar una misma voz o dejarla sin asignar.</p>
-  <p class="muted">Cada lectura de un pedido directo con «Nexa» al inicio se evalúa por separado en una casa ficticia.
+  <p class="muted">Las tres lecturas principales de un pedido directo con «Nexa» al inicio se evalúan por separado en una casa ficticia.
     Para un pedido local como «prendé la luz», la gramática puede usar la sala de la captura si el origen es claro.
     La simulación no verifica permisos, no predice la admisión, no ejecuta pedidos ni confirma cambios reales.
     Un pedido admitido también puede fallar.</p>
@@ -138,6 +143,31 @@
         {@render reading(row, 'third', 'Tercera lectura · Whisper large-v3 en CPU', evaluation.text, evaluation.changed,
           describeMissing(row, 'third'))}
       </div>
+      {#if row.signal_trials}
+        {@const trials = row.signal_trials}
+        <details>
+          <summary>Comparar ajustes de señal · Turbo local</summary>
+          <p>Turbo local vuelve a transcribir las mismas muestras del canal activo en español, sin pistas.
+            Los dos ajustes apuntan a un pico del 75 % con una ganancia de hasta ×4.
+            Esta comparación no ejecuta pedidos ni cambia la configuración del micrófono.</p>
+          <dl class="comparison">
+            {#each adjustments as [key, label]}
+              {@const trial = trials[key]}
+              <div>
+                <dt><strong>{label}</strong></dt>
+                <dd>
+                  {#if trial.status === 'done'}
+                    <p dir="auto">{trial.text}</p>
+                    <small class="muted">{describeGuess(trial.guess)}</small>
+                  {:else}
+                    <small class="muted">{trial.status === 'pending' ? 'Pendiente' : 'Sin resultado'}</small>
+                  {/if}
+                </dd>
+              </div>
+            {/each}
+          </dl>
+        </details>
+      {/if}
     </article>
   {/each}
 </section>
@@ -151,9 +181,10 @@
   p { margin-block: .45rem; line-height: 1.5 }
   .notice { padding: .5rem .75rem; background: var(--raised); border-radius: .4rem; font-size: .9rem }
   .comparison { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .85rem; margin-top: .75rem }
-  .reading { border-top: 1px solid var(--line); padding-top: .55rem; min-width: 0 }
-  .reading strong, small { display: block; font-size: .84rem }
-  .reading p { white-space: pre-wrap }
+  .comparison > div { border-top: 1px solid var(--line); padding-top: .55rem; min-width: 0 }
+  .comparison strong, small { display: block; font-size: .84rem }
+  .comparison p { white-space: pre-wrap }
+  dd { margin: 0 }
   .outcome, .detector { background: var(--raised); border-radius: .4rem; padding: .5rem .65rem; line-height: 1.45 }
   .detectors { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr)); gap: .5rem; margin-block: .55rem }
   .detector { display: grid; gap: .2rem; font-size: .86rem }

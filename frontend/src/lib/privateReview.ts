@@ -51,6 +51,10 @@ type Origin = keyof typeof origins
 export type Guess = {
   named: boolean; intent: keyof typeof intents; target: keyof typeof targets | null; percent: number | null
 }
+type SignalReading =
+  | { status: 'done'; text: string; guess: Guess }
+  | { status: 'pending' | 'unavailable'; text: null; guess: null }
+type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading>
 type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
 type ChannelCard = {
   live_channel: 0 | 1; frames: number; voice_frames: number; background_frames: number
@@ -68,6 +72,7 @@ type Evaluation = {
 
 export type PrivateRow = {
   channels?: ChannelCard
+  signal_trials?: SignalTrials
   index: number; at: number; kind: keyof typeof labels; session: number | null; voice: number | null
   text: string | null; alternative: string | null; changed: boolean; check: Check; evaluation: Evaluation
   admitted: boolean | null; continues: boolean; interrupted: boolean; duration: number
@@ -95,6 +100,34 @@ function guess(value: unknown, text: string | null): Guess | null {
         : g.percent !== null)) throw new Error('Invalid private interpretation')
   return { named: g.named, intent: g.intent as Guess['intent'], target: g.target as Guess['target'],
     percent: g.percent as number | null }
+}
+
+function signalReading(value: unknown): SignalReading {
+  const r = record(value)
+  if (!r || !exact(r, ['status', 'text', 'guess'])) throw new Error('Invalid private signal reading')
+  const { status, text } = r
+  if ((status === 'pending' || status === 'unavailable') && text === null && r.guess === null) {
+    return { status, text: null, guess: null }
+  }
+  // TextEncoder would silently replace unpaired UTF-16 surrogates.
+  if (status === 'done' && typeof text === 'string' && text.length <= 512 && text.trim() &&
+      !/[\p{Cc}\p{Cs}\uFEFF]/u.test(text) && encoder.encode(text).length <= 512) {
+    const interpretation = guess(r.guess, text)
+    if (interpretation) return { status, text, guess: interpretation }
+  }
+  throw new Error('Invalid private signal reading')
+}
+
+function signalTrials(value: unknown, kind: PrivateRow['kind'], duration: number): SignalTrials {
+  const trials = record(value)
+  if (kind !== 'command' || duration > 7000 || !trials || !exact(trials, ['neutral', 'peak', 'hp100'])) {
+    throw new Error('Invalid private signal comparison')
+  }
+  return {
+    neutral: signalReading(trials.neutral),
+    peak: signalReading(trials.peak),
+    hp100: signalReading(trials.hp100),
+  }
 }
 
 function replay(value: unknown, duration: number): Replay {
@@ -319,6 +352,8 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
       session: row.session, voice: row.voice, text: row.text, alternative: row.alternative,
       check: row.check, changed: row.changed, admitted: row.admitted,
       ...(Object.hasOwn(row, 'channels') ? { channels: channelCard(row.channels, row.duration_ms) } : {}),
+      ...(Object.hasOwn(row, 'signal_trials')
+        ? { signal_trials: signalTrials(row.signal_trials, kind, row.duration_ms) } : {}),
       evaluation: evaluation(row.evaluation, row.text, row.alternative, kind, row.duration_ms, row.admitted, row.check),
       continues: row.continues, interrupted: row.interrupted,
     }
