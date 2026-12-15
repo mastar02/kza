@@ -23,7 +23,7 @@ const FORMAT: &str = "nexa-synthetic-inference-v1";
 // binds their identities as well as checking the recorded inference key.
 const PRIMARY_HEAD: &str = "9d72210e285f2b6b940b7ebd686154552fa02d70d8084b72289674d5421fac11";
 const P12_HEAD: &str = "9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184";
-const BANKS: [(&str, usize); 3] = [
+const BANKS: [(&str, usize); 4] = [
     (
         "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
         348,
@@ -35,6 +35,11 @@ const BANKS: [(&str, usize); 3] = [
     (
         "ad400c763e6d2f5cc6a01317599c561d5547d952b5348172f25b8420a6cc3140",
         280,
+    ),
+    // 72 deterministic two-utterance sequences at five fixed gaps.
+    (
+        "5930dbdbfdc5f50a59f46c4714118ee02ec8456f81a00785e71203ab90fa0dfb",
+        360,
     ),
 ];
 
