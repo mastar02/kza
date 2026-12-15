@@ -1413,6 +1413,53 @@ mod tests {
     }
 
     #[test]
+    fn a_late_third_room_cannot_bypass_a_rejected_peak() {
+        let at = Instant::now();
+        let after = at + Duration::from_millis(800);
+        for before in [true, false] {
+            let arb = WakeArbiter::default();
+            let mut peak = Some(arb.begin("cocina", at, 0.75, 0.27));
+            let bridge = voiced(&arb, "hall", at, 0.025);
+            if before {
+                peak.take().unwrap().reject_silence();
+            }
+            let late = voiced(&arb, "living", after, 0.08);
+            if let Some(peak) = peak {
+                peak.reject_silence();
+            }
+            for c in [late, bridge] {
+                let (decision, hold, _) = c.finish_capture(0.01, after, true);
+                assert!(matches!(decision, ArbitrationOutcome::Yielded { .. }));
+                assert!(hold.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_retrigger_never_yields_to_its_own_past_voice() {
+        let at = Instant::now();
+        let after = at + Duration::from_millis(1300);
+        let arb = WakeArbiter::default();
+        let early = voiced(&arb, "cocina", at, 0.10);
+        let bridge = arb.begin("hall", at, 0.8, 0.21);
+        assert!(matches!(
+            early.finish(0.10, at),
+            ArbitrationOutcome::Yielded { .. }
+        ));
+        for _ in 0..3 {
+            bridge.observe_frame(0.02, 0.8, 0.01);
+        }
+        let late = voiced(&arb, "cocina", after, 0.08);
+        let (decision, hold, source) = late.finish_capture(0.08, after, true);
+        assert_eq!(decision, ArbitrationOutcome::Won);
+        assert!(source.ambiguous && hold.is_none());
+        assert!(matches!(
+            bridge.finish(0.02, after),
+            ArbitrationOutcome::Yielded { .. }
+        ));
+    }
+
+    #[test]
     fn a_completed_unvoiced_peer_cannot_displace_the_best_measured_voice() {
         // B's raw peak beats A, but A's normalized speech is stronger.
         // A quiet or loud C can finish a valid endpoint without sustaining
