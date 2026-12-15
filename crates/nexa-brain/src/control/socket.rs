@@ -3,8 +3,13 @@ use nexa_proto::sockets;
 use rustix::fs::{FlockOperation, OFlags, flock};
 use std::{ffi::OsStr, os::unix::fs::OpenOptionsExt};
 
-fn private_node(metadata: &fs::Metadata, uid: u32) -> bool {
-    metadata.uid() == uid && metadata.nlink() == 1 && metadata.mode() & 0o7777 == 0o600
+fn recoverable_socket(metadata: &fs::Metadata, uid: u32) -> bool {
+    // UMask=0077 creates the socket as 0700. SIGKILL may precede the
+    // chmod to 0600. Neither state grants access to group or other users.
+    metadata.file_type().is_socket()
+        && metadata.uid() == uid
+        && metadata.nlink() == 1
+        && matches!(metadata.mode() & 0o7777, 0o600 | 0o700)
 }
 
 /// Serialize inspection, cleanup and binding, including during startup and
@@ -20,7 +25,12 @@ fn lock_owner(dir: &Path, uid: u32) -> io::Result<fs::File> {
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
         .open(&path)?;
     let file = lock.metadata()?;
-    if !file.is_file() || !private_node(&file, uid) || file.len() != 0 {
+    if !file.is_file()
+        || file.uid() != uid
+        || file.nlink() != 1
+        || file.mode() & 0o7777 != 0o600
+        || file.len() != 0
+    {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
@@ -35,9 +45,7 @@ fn lock_owner(dir: &Path, uid: u32) -> io::Result<fs::File> {
 /// explicit refusal and an unchanged private socket identify a stale path.
 async fn recover_socket(path: &Path, uid: u32) -> io::Result<()> {
     let old = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() && private_node(&metadata, uid) => {
-            metadata
-        }
+        Ok(metadata) if recoverable_socket(&metadata, uid) => metadata,
         Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -52,8 +60,8 @@ async fn recover_socket(path: &Path, uid: u32) -> io::Result<()> {
         _ => return Err(io::ErrorKind::AddrInUse.into()),
     }
     let current = fs::symlink_metadata(path)?;
-    if !current.file_type().is_socket()
-        || !private_node(&current, uid)
+    if !recoverable_socket(&current, uid)
+        || current.mode() != old.mode()
         || current.dev() != old.dev()
         || current.ino() != old.ino()
     {
