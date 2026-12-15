@@ -1,6 +1,31 @@
 use super::*;
 
+// The classifier preserves the raw complement after the verb. A wake or
+// courtesy prefix changes the verb's word index. Only the text between the
+// verb and literal can name a destination, never the message itself.
+fn destination(intent: &HouseholdIntent, input: &str) -> Result<Option<String>, &'static str> {
+    let (start, end) = intent.literal_span.ok_or(CLARIFY)?;
+    let prefix = input
+        .get(..end)
+        .and_then(|text| text.trim_end().strip_suffix(&intent.complement))
+        .and_then(|head| input.get(head.len()..start))
+        .ok_or(CLARIFY)?;
+    let prefix = words(prefix);
+    let prefix = prefix.strip_suffix(" que").unwrap_or(&prefix);
+    match prefix {
+        "" | "que" => Ok(None),
+        _ => match prefix.split_once(' ') {
+            Some(("en" | "a" | "al" | "por" | "para", name)) => Ok(Some(name.into())),
+            _ => Err("¿En qué habitación?"),
+        },
+    }
+}
+
 impl Brain {
+    pub(crate) fn intercom_needs_source(intent: &HouseholdIntent, input: &str) -> bool {
+        matches!(destination(intent, input), Ok(None))
+    }
+
     pub(crate) fn intercom(&self) -> Result<Intercom, Status> {
         Intercom::new(
             self.config
@@ -45,25 +70,11 @@ impl Brain {
         if message.is_empty() || message.chars().count() > 320 {
             return Ok(CLARIFY.into());
         }
-        // The classifier preserves the raw complement after the verb.
-        // A wake or a courtesy prefix changes the verb's word index. Use
-        // only the text between the verb and the literal for the address.
-        let Some(prefix) = input
-            .get(..end)
-            .and_then(|text| text.trim_end().strip_suffix(&intent.complement))
-            .and_then(|head| input.get(head.len()..start))
-        else {
-            return Ok(CLARIFY.into());
+        let destination = match destination(intent, input) {
+            Ok(destination) => destination,
+            Err(message) => return Ok(message.into()),
         };
-        let prefix = words(prefix);
-        let prefix = prefix.strip_suffix(" que").unwrap_or(&prefix);
-        let destination = match prefix {
-            "" | "que" => None,
-            _ => match prefix.split_once(' ') {
-                Some(("en" | "a" | "al" | "por" | "para", name)) => Some(name),
-                _ => return Ok("¿En qué habitación?".into()),
-            },
-        };
+        let destination = destination.as_deref();
         let all = matches!(
             destination,
             Some("toda la casa" | "todo el hogar" | "todos lados" | "todas las habitaciones")

@@ -50,7 +50,7 @@ fn switch(text: &str) -> Option<(Operation, Target)> {
 /// No generic wake alias, inferred noun, implied switch, reported speech or
 /// second instruction can acquire the new RGB permission. Parse the complete
 /// request independently of punctuation immediately after the exact name.
-pub(super) fn direct_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<HomeCommand> {
+fn color_request(turn: &RoutedTurn, source: Option<&str>) -> Option<HomeCommand> {
     let text = &turn.decision.normalized_text;
     let body = ["nexa ", "nexa, ", "nexa! ", "¡nexa! ", "nexa. "]
         .iter()
@@ -90,7 +90,7 @@ pub(super) fn direct_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<Home
     {
         return None;
     }
-    let GrammarMatch::Command(cmd) = CommandGrammar::default().parse(body, Some(&u.room_id)) else {
+    let GrammarMatch::Command(cmd) = CommandGrammar::default().parse(body, source) else {
         return None;
     };
     if cmd.domain != Domain::Light
@@ -101,6 +101,23 @@ pub(super) fn direct_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<Home
     {
         return None;
     }
+    match &turn.route {
+        Route::Domotics(parsed) if parsed == &cmd => Some(cmd),
+        Route::SlowLlm if text.starts_with("¡nexa! ") || text.starts_with("nexa! ") => Some(cmd),
+        _ => None,
+    }
+}
+
+/// The original syntax and signal checks can justify a local question.
+/// Neither the question nor a contradictory solo-winner bit grants RGB.
+pub(super) fn unscoped_color(u: &AudioUtterance, turn: &RoutedTurn) -> bool {
+    (LOCAL_FLOOR..=1.0).contains(&u.wake_score)
+        && color_request(turn, None).is_some_and(|c| c.target.is_empty() && c.room.is_none())
+}
+
+pub(super) fn direct_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<HomeCommand> {
+    let tied = u.kind() == nexa_proto::v1::UtteranceKind::Command && u.ambiguous_source;
+    let cmd = color_request(turn, (!tied).then_some(u.room_id.as_str()))?;
     let room = cmd.room.as_deref()?;
     let precise = if cmd.target.is_empty() {
         room == u.room_id && u.uncontested_wake && (LOCAL_FLOOR..=1.0).contains(&u.wake_score)
@@ -112,14 +129,7 @@ pub(super) fn direct_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<Home
         grammar::canonical_room(target) == Some(room)
             && (EXPLICIT_FLOOR..=1.0).contains(&u.wake_score)
     };
-    if !precise {
-        return None;
-    }
-    match &turn.route {
-        Route::Domotics(parsed) if parsed == &cmd => Some(cmd),
-        Route::SlowLlm if text.starts_with("¡nexa! ") || text.starts_with("nexa! ") => Some(cmd),
-        _ => None,
-    }
+    precise.then_some(cmd)
 }
 
 pub(super) fn has_color_action(route: &Route) -> bool {

@@ -455,6 +455,11 @@ impl Brain {
         let conversation = &utterance.utterance_id;
         let recovered = utterance.kind() == UtteranceKind::RecoveredCommand;
         let multi_rate = utterance.kind() == UtteranceKind::MultiRateWake;
+        // Keep the microphone for playback and accounting. The winner of
+        // an acoustic tie must never fill an unspoken destination.
+        let ambiguous_source =
+            utterance.kind() == UtteranceKind::Command && utterance.ambiguous_source;
+        let query_source = if ambiguous_source { "" } else { room.as_str() };
         let wake = (multi_rate || recovered || utterance.kind() == UtteranceKind::Command)
             && utterance.wake_score.is_finite()
             && utterance.wake_score >= self.config.core.audio.wake_threshold;
@@ -508,7 +513,7 @@ impl Brain {
                 ..GateContext::default()
             },
             acoustic_wake: wake,
-            source_room: (!recovered).then_some(room),
+            source_room: (!recovered && !ambiguous_source).then_some(room),
             wake_score: utterance.wake_score,
             rms: utterance.rms,
             ..RouteContext::default()
@@ -603,7 +608,7 @@ impl Brain {
         if ((after_light && follow_up) || private_unnamed)
             && admitted
             && routed.acceptance.accept
-            && let Some(query) = self.router.home_state_query(&routed, room)
+            && let Some(query) = self.router.home_state_query(&routed, query_source)
         {
             routed.route = Route::HomeState(query);
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
@@ -612,6 +617,7 @@ impl Brain {
             && !private_query
             && !matches!(routed.route, Route::Time(_) | Route::HomeState(_));
         let light_followup = light_attempt
+            && !ambiguous_source
             && admitted
             && clear
             && previous.permits_light(self.clock.monotonic(), now_ms)
@@ -635,6 +641,7 @@ impl Brain {
             && !routed.acceptance.refusal_only;
         let independent = !multi_rate && direct_command && shadow.is_empty();
         if independent
+            && !ambiguous_source
             && trusted
             && addressed
             && let Some(command) = self.exclaimed_light(utterance, &routed)
@@ -643,6 +650,11 @@ impl Brain {
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
             routed.decision.reason = Some("exclaimed_light_switch".into());
         }
+        let tied_color = ambiguous_source
+            && direct_command
+            && trusted
+            && addressed
+            && super::split_light::unscoped_color(utterance, &routed);
         let color = if direct_command && trusted && addressed {
             super::split_light::direct_color(utterance, &routed)
         } else {
@@ -665,7 +677,7 @@ impl Brain {
             && super::reread::missing_room(&routed);
         if implicit_split_request {
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
-            if let Some(command) = self.uncontested_light(utterance, &routed) {
+            if !ambiguous_source && let Some(command) = self.uncontested_light(utterance, &routed) {
                 routed.route = Route::Domotics(command);
                 routed.decision.reason = Some("uncontested_local_light".into());
             } else {
@@ -745,7 +757,21 @@ impl Brain {
         } else {
             None
         };
+        // Preflight every clause before dispatch or deduplication. Keep the
+        // original route through the evidence checks below: a question about
+        // the room must not replace a conflicting transcript or prohibition.
+        let needs_room =
+            tied_color || (ambiguous_source && self.needs_source_room(&routed, &stt.text));
+        let room_prompt = needs_room
+            && trusted
+            && name == Address::Nexa
+            && !unverified_wake
+            && admitted
+            && routed.acceptance.accept
+            && !routed.acceptance.refusal_only
+            && !light_attempt;
         let private_turn = multi_rate
+            || room_prompt
             || private_query
             || light_followup
             || notice.is_some()
@@ -826,7 +852,7 @@ impl Brain {
             Some("stale_voice_stream")
         } else if multi_rate_denied {
             Some("unverified_multi_rate_wake")
-        } else if color_denied {
+        } else if color_denied && !(room_prompt && tied_color) {
             Some("unverified_light_color")
         } else if clarify_denied {
             Some("unverified_clarification")
@@ -850,9 +876,16 @@ impl Brain {
             && self.conflicting_action_evidence(utterance, &stt.text, &routed.route, context)
         {
             Some("conflicting_action_evidence")
+        } else if needs_room && !room_prompt {
+            Some("ambiguous_source")
         } else {
             None
         };
+        if room_prompt && silent_drop_reason.is_none() {
+            routed.route = Route::RoomRequired;
+            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+            routed.decision.reason = Some(crate::events::ASK_EXPLICIT_ROOM.into());
+        }
         let admitted_route =
             admitted && !matches!(routed.route, Route::Rejected) && silent_drop_reason.is_none();
         let compound_clarification = admitted_route && self.check_compound(&mut routed, room);
@@ -885,7 +918,7 @@ impl Brain {
         if admitted_route
             && notice.is_none()
             && matches!(routed.route, Route::SlowLlm | Route::Weather(_))
-            && let Some(query) = self.router.home_state_query(&routed, room)
+            && let Some(query) = self.router.home_state_query(&routed, query_source)
         {
             routed.route = Route::HomeState(query);
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
@@ -952,7 +985,12 @@ impl Brain {
         }
         let mut light = None;
         if admitted_route
-            && (restricted || compound_clarification || private_unnamed || split || private_ring)
+            && (ambiguous_source
+                || restricted
+                || compound_clarification
+                || private_unnamed
+                || split
+                || private_ring)
         {
             // Do not inherit or extend another turn's listening window.
             self.active.followups.close(room);
@@ -999,6 +1037,7 @@ impl Brain {
                 light = pending;
             }
         }
+        let independent_target = !ambiguous_source || self.independent_model_target(&routed);
         Ok(Some(PreparedVoice {
             routed,
             transcript: stt.text,
@@ -1012,6 +1051,7 @@ impl Brain {
             // A conversational follow-up or a weak recognition can receive a
             // reply but cannot supply new authority to a generative model.
             model_action_deadline_ms: (!multi_rate
+                && independent_target
                 && !private_unnamed
                 && !split
                 && !foreign_tail
