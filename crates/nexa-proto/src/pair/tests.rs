@@ -213,6 +213,7 @@ fn untouched_key_requires_exact_fetch_as_associated_data() -> Check {
     let pending = request(&mut fetch).ok_or("request failed")?;
     let reply = paired(&fetch)?;
     let key = derive(
+        PURPOSE,
         pending.private,
         &reply.exchange_key,
         &pending.fetch,
