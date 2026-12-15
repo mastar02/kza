@@ -1,4 +1,4 @@
-"""faster-whisper STT: one COMMAND slot (v3-turbo) and an AMBIENT pool (N x large-v3).
+"""faster-whisper STT: one COMMAND slot shared with AMBIENT or a separate AMBIENT pool.
 
 Each Whisper instance is a :class:`~nexa_ml.slot.ModelSlot` with its own standard
 ``ThreadPoolExecutor(max_workers=1)``; nothing from the legacy
@@ -7,13 +7,13 @@ per mode (COMMAND off, AMBIENT on) because the proto carries no such field.
 """
 
 import asyncio
-import contextlib
 import logging
 import math
 import pathlib
 import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -191,57 +191,64 @@ def faster_whisper_loader(
 
 
 class WhisperPriorityGate:
-    """Arbitrates one shared Whisper slot so COMMAND always preempts queued AMBIENT work."""
+    """Bounded FIFO queues with strict COMMAND priority on a shared model.
 
-    def __init__(self) -> None:
-        self._busy = False
-        self._commands_waiting = 0
-        self._ambient_waiting = 0
-        self._cond: asyncio.Condition | None = None
+    COMMAND counts running and waiting jobs against max_pending. AMBIENT
+    retains its own waiting budget so a full background queue cannot exclude
+    a new command. Only the selected head is submitted to the native lane.
+    """
 
-    def _condition(self) -> asyncio.Condition:
-        if self._cond is None:
-            self._cond = asyncio.Condition()
-        return self._cond
+    def __init__(self, slot: ModelSlot, *, max_pending: int) -> None:
+        self.slot = slot
+        self._max_pending = max_pending
+        self._commands: deque[asyncio.Event] = deque()
+        self._ambient: deque[asyncio.Event] = deque()
+        self._running_command = False
+        # RPC cancellation cannot interrupt an active CTranslate2 call.
+        # ModelSlot notifies the event loop when the native thread finishes.
+        slot.on_change = self._slot_changed
 
-    @contextlib.asynccontextmanager
-    async def command(self) -> AsyncIterator[None]:
-        cond = self._condition()
-        async with cond:
-            self._commands_waiting += 1
-            try:
-                await cond.wait_for(lambda: not self._busy)
-                self._busy = True
-            finally:
-                self._commands_waiting -= 1
-                if not self._busy:
-                    cond.notify_all()
+    def _slot_changed(self) -> None:
+        if not self.slot.inflight:
+            self._running_command = False
+        if self.slot.state is not SlotState.READY:
+            # Reject all queued audio when a reload starts, before the swap.
+            for ticket in (*self._commands, *self._ambient):
+                ticket.set()
+            return
+        self._wake_next()
+
+    def _wake_next(self) -> None:
+        waiting = self._commands or self._ambient
+        if waiting and not self.slot.inflight:
+            waiting[0].set()
+
+    def _require_ready(self) -> None:
+        if self.slot.state is not SlotState.READY:
+            raise SlotUnavailableError(f"slot {self.slot.slot_id} is {self.slot.state.value}")
+
+    async def run(self, infer: Callable[[Any], Transcription], *, command: bool) -> Transcription:
+        """Wait for priority and reserve the native slot in the same event-loop step."""
+        self._require_ready()
+        queue = self._commands if command else self._ambient
+        if len(queue) + int(command and self._running_command) >= self._max_pending:
+            raise ResourceExhaustedError("shared Whisper queue is full")
+
+        ticket = asyncio.Event()
+        queue.append(ticket)
         try:
-            yield
+            # A new COMMAND can arrive after an AMBIENT wake but before it resumes.
+            while self.slot.inflight or (self._commands or self._ambient)[0] is not ticket:
+                await ticket.wait()
+                ticket.clear()
+                self._require_ready()
+            future = self.slot.submit(infer)
+            self._running_command = command
         finally:
-            async with cond:
-                self._busy = False
-                cond.notify_all()
-
-    @contextlib.asynccontextmanager
-    async def ambient(self, max_waiting: int) -> AsyncIterator[None]:
-        cond = self._condition()
-        async with cond:
-            if self._busy or self._commands_waiting > 0:
-                if self._ambient_waiting >= max_waiting:
-                    raise ResourceExhaustedError("shared ambient queue is full")
-                self._ambient_waiting += 1
-                try:
-                    await cond.wait_for(lambda: not self._busy and self._commands_waiting == 0)
-                finally:
-                    self._ambient_waiting -= 1
-            self._busy = True
-        try:
-            yield
-        finally:
-            async with cond:
-                self._busy = False
-                cond.notify_all()
+            # Also pass on a wake if the selected waiter was just cancelled.
+            queue.remove(ticket)
+            self._wake_next()
+        return await self.slot.track(future)
 
 
 class WhisperSlot:
@@ -285,8 +292,7 @@ class WhisperSlot:
             self.slot.slot_id, lambda model: transcribe_blocking(model, audio, opts, name)
         )
         if self._gate is not None:
-            async with self._gate.command():
-                return await self.slot.run(infer)
+            return await self._gate.run(infer, command=True)
         return await self.slot.run(infer)
 
 
@@ -295,20 +301,17 @@ class SharedWhisperAmbient:
 
     def __init__(
         self,
-        slot: ModelSlot,
         *,
         gate: WhisperPriorityGate,
         vad_filter: bool,
         default_beam: int,
         default_language: str,
-        max_waiting: int,
     ) -> None:
-        self.slot = slot
+        self.slot = gate.slot
         self._gate = gate
         self.vad_filter = vad_filter
         self.default_beam = default_beam
         self.default_language = default_language
-        self._max_waiting = max_waiting
 
     @property
     def template(self) -> "SharedWhisperAmbient":
@@ -337,8 +340,7 @@ class SharedWhisperAmbient:
         infer = (timing or InferenceTiming()).wrap(
             self.slot.slot_id, lambda model: transcribe_blocking(model, audio, opts, name)
         )
-        async with self._gate.ambient(self._max_waiting):
-            return await self.slot.run(infer)
+        return await self._gate.run(infer, command=False)
 
 
 class WhisperPool:

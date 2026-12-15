@@ -112,15 +112,16 @@ class MlRuntime:
             and config.ambient_stt_device == config.command_stt_device
             and config.ambient_stt_compute_type == config.command_stt_compute_type
         )
-        gate = WhisperPriorityGate() if shared_stt else None
+        command_slot = ModelSlot(
+            COMMAND_SLOT_ID,
+            config.command_stt_model,
+            config.command_stt_device,
+            loaders.command_stt,
+            max_pending=mp,
+        )
+        gate = WhisperPriorityGate(command_slot, max_pending=mp) if shared_stt else None
         self.command = WhisperSlot(
-            ModelSlot(
-                COMMAND_SLOT_ID,
-                config.command_stt_model,
-                config.command_stt_device,
-                loaders.command_stt,
-                max_pending=mp,
-            ),
+            command_slot,
             vad_filter=config.command_vad_filter,
             default_beam=config.command_beam_size,
             default_language=config.stt_language,
@@ -135,12 +136,10 @@ class MlRuntime:
             )
             members: list[WhisperSlot] = []
             self.ambient: WhisperPool | SharedWhisperAmbient = SharedWhisperAmbient(
-                self.command.slot,
                 gate=gate,
                 vad_filter=config.ambient_vad_filter,
                 default_beam=config.ambient_beam_size,
                 default_language=config.stt_language,
-                max_waiting=mp,
             )
         else:
             members = [
