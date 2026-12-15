@@ -307,6 +307,12 @@ struct Row {
         skip_serializing_if = "Option::is_none"
     )]
     channels: Option<channels::Card>,
+    #[serde(
+        default,
+        deserialize_with = "signal_trials::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    signal_trials: Option<signal_trials::Trials>,
     expires_at: u64,
     older: bool,
 }
@@ -346,6 +352,10 @@ pub(super) fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Valu
                 .channels
                 .as_ref()
                 .is_some_and(|c| !c.valid(row.duration_ms))
+            || row
+                .signal_trials
+                .as_ref()
+                .is_some_and(|trials| !trials.valid(&row.kind, row.duration_ms))
             || (row.older && i + 1 != PAGE)
             || row
                 .text

@@ -1,3 +1,67 @@
+//! Private, independent readings of the active channel. No action or replay.
+use super::Guess;
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Trials {
+    neutral: Reading,
+    peak: Reading,
+    hp100: Reading,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Reading {
+    status: String,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    text: Option<String>,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    guess: Option<Guess>,
+}
+
+// Only omission is backward compatible. Serde would otherwise also decode
+// positional arrays as structs, including the nested reading and guess.
+pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Trials>, D::Error> {
+    let fields = serde_json::Map::deserialize(d)?;
+    if fields.values().any(|reading| {
+        !reading.is_object()
+            || !reading
+                .get("guess")
+                .is_some_and(|g| g.is_null() || g.is_object())
+    }) {
+        return Err(serde::de::Error::custom("invalid private signal reading"));
+    }
+    Trials::deserialize(serde_json::Value::Object(fields))
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("invalid private signal trials"))
+}
+
+impl Trials {
+    pub(super) fn valid(&self, kind: &str, duration_ms: u32) -> bool {
+        kind == "command"
+            && (1..=7000).contains(&duration_ms)
+            && [&self.neutral, &self.peak, &self.hp100]
+                .into_iter()
+                .all(Reading::valid)
+    }
+}
+
+impl Reading {
+    fn valid(&self) -> bool {
+        match (self.status.as_str(), &self.text, &self.guess) {
+            ("pending" | "unavailable", None, None) => true,
+            ("done", Some(text), Some(guess)) => {
+                text.len() <= 512
+                    && !text.trim().is_empty()
+                    && !text.chars().any(|c| c.is_control() || c == '\u{feff}')
+                    && guess.valid()
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
