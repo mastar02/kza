@@ -491,6 +491,33 @@ def test_lab_wait_only_reaches_synthetic_capture_and_binds_metadata(cli, ms):
         assert "settle_ms" not in row
 
 
+@pytest.mark.parametrize("value", ["-80", "640", "760", "900", "800.0", "yes"])
+def test_reject_unregistered_wait_before_opening_a_bank(value):
+    with pytest.raises(SystemExit) as error:
+        exp.args_for(
+            ["bank", "assets", "new", "--engine", "turbo", "--settle-ms", value]
+        )
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("ms", [0, 800])
+def test_wait_rejects_a_relabelled_or_incomplete_new_reference(cli, ms):
+    cli.run("--settle-ms", ms, name="old")
+    folder = cli.root / "old"
+    report = exp.read_json(folder / "report.json")
+    metadata = exp.read_json(folder / "run.json")
+    if ms:
+        metadata["capture"]["settle_ms"] = 720
+    else:
+        del report["endpoint"]
+        write(folder / "report.json", report)
+        metadata["artifacts"]["report.json"] = corpus.digest(folder / "report.json")
+    write(folder / "run.json", metadata)
+    cli.calls.clear()
+    result = cli.run("--compare", folder / "report.json", code=2)
+    assert result["error"] == "baseline_inconsistent" and not cli.calls
+
+
 def test_wait_compares_against_legacy_capture_without_weakening_drift_check(cli):
     cli.reject = True
     cli.run(name="old")

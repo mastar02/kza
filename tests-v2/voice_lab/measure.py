@@ -725,6 +725,7 @@ def reference(path, manifest, manifest_hash):
         raise ValueError("missing comparison evidence")
     profile = None
     index = path.with_name("run.json")
+    prior = None
     if index.is_file():
         prior = json.loads(index.read_text(encoding="utf8"))
         if (
@@ -739,11 +740,12 @@ def reference(path, manifest, manifest_hash):
         raise ValueError("unknown empty simulation")
     current = evidence(manifest, manifest_hash, *files, profile=profile, comparing=True)
     settle = current["endpoint"]["settle_ms"]
-    if index.is_file():
+    if prior is not None:
         expected = prior.get("capture", {}).get("settle_ms", 0)
         if type(expected) is not int or expected != settle:
             raise ValueError("post-wake metadata differs from capture")
-    if "endpoint" not in report and settle == 0:
+    legacy = prior is None or "settle_ms" not in prior.get("capture", {})
+    if "endpoint" not in report and settle == 0 and legacy:
         report["endpoint"] = current["endpoint"]
     if (
         "diagnostics" not in report
