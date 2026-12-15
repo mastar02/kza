@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { describeGuess, describeMissing, describeOrigin, describePrimary, simulatedOutcome, voiceLabel, type PrivatePage, type PrivateRow, type SignalReading } from '../lib/privateReview'
+  import { describeGuess, describeMissing, describeMissingSignal, describeOrigin, describePrimary, simulatedOutcome,
+    voiceLabel, type PrivatePage, type PrivateRow, type SignalReading } from '../lib/privateReview'
 
   let { page, busy, load, close }: {
     page: PrivatePage; busy: boolean; load: (before: number) => void; close: () => void
@@ -47,7 +48,7 @@
         <p dir="auto">{repeated ?? trial.text}</p>
         <small class="muted">{describeGuess(trial.guess)}</small>
       {:else}
-        <small class="muted">{trial.status === 'pending' ? 'Pendiente' : 'Sin resultado'}</small>
+        <small class="muted">{describeMissingSignal(trial)}</small>
       {/if}
     </dd>
   </div>

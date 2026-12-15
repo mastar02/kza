@@ -1,5 +1,5 @@
 //! Private comparisons of one interval. No audio playback or action.
-use super::{Guess, Origin, Row};
+use super::{Failure, Guess, Origin, Row, string_variant};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -16,6 +16,12 @@ pub(super) struct Trials {
 #[serde(deny_unknown_fields)]
 struct Reading {
     status: String,
+    #[serde(
+        default,
+        deserialize_with = "string_variant",
+        skip_serializing_if = "Failure::missing"
+    )]
+    failure: Failure,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     text: Option<String>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -60,6 +66,9 @@ impl Trials {
 
 impl Reading {
     fn valid(&self) -> bool {
+        if !self.failure.valid(&self.status) {
+            return false;
+        }
         match (self.status.as_str(), &self.text, &self.guess) {
             ("pending" | "unavailable", None, None) => true,
             ("done", Some(text), Some(guess)) => {

@@ -198,12 +198,16 @@ impl Series {
                 .filter(|_| view.check == Check::Done)
                 .and_then(|t| cipher.open(row.index, row.room, part, t))
                 .and_then(|v| std::str::from_utf8(&v).ok().map(str::to_owned));
-            let status = if view.check == Check::Done && text.is_none() {
-                "unavailable"
+            // Failure to open a sealed result affects only this projection.
+            let check = if view.check == Check::Done && text.is_none() {
+                Check::Failed(Failure::Storage)
             } else {
-                view.check.label()
+                view.check
             };
-            card[label] = json!({"status":status, "text":text, "guess":null});
+            card[label] = json!({"status":check.label(), "text":text, "guess":null});
+            if let Check::Failed(cause) = check {
+                card[label]["failure"] = json!(cause);
+            }
         }
         card
     }

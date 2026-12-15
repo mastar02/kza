@@ -88,18 +88,18 @@ describe('private signal failures', () => {
 
   it.each(causes)('shows %s only under the corresponding adjustment', async (failure, label) => {
     const unavailable = { ...trials.hp100, failure }
-    for (const signal_trials of [
-      { ...trials, neutral: unavailable },
-      { ...trials, neutral: trials.hp100, other_neutral: unavailable, peak: unavailable, hp100: unavailable },
-    ]) {
+    const profiles = ['neutral', 'other_neutral', 'peak', 'hp100']
+    for (const key of profiles) {
+      const signal_trials = key === 'neutral' ? { ...trials, neutral: unavailable }
+        : { neutral: trials.hp100, other_neutral: trials.hp100, peak: trials.hp100, hp100: trials.hp100, [key]: unavailable }
       const page = readTrials(signal_trials)
       expect(page.rows[0]?.signal_trials).toEqual(signal_trials)
       const target = document.createElement('div')
       const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
       try {
         const values = [...target.querySelectorAll('dl.comparison dd')].map(node => node.textContent)
-        expect(values).toEqual('other_neutral' in signal_trials
-          ? ['Sin resultado', label, label, label] : [label, 'Pendiente', 'Sin resultado'])
+        expect(values).toEqual(key === 'neutral' ? [label, 'Pendiente', 'Sin resultado']
+          : profiles.map(profile => profile === key ? label : 'Sin resultado'))
         expect(target.querySelector('dl.comparison p, dl.comparison .outcome, article button, article a, audio')).toBeNull()
         for (const reading of target.querySelectorAll('.reading')) expect(reading.textContent).not.toContain(label)
       } finally {
