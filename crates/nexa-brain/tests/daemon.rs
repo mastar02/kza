@@ -6,6 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nexa_brain::control::BoundControl;
+use nexa_proto::sockets;
+
 struct Daemon(Child);
 
 impl Drop for Daemon {
@@ -13,6 +16,77 @@ impl Drop for Daemon {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[tokio::test]
+async fn control_socket_excludes_another_live_brain() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let path = tmp.path().join("runtime").join(sockets::BRAIN);
+    let first = BoundControl::bind(&path)?;
+    let before = fs::symlink_metadata(&path)?;
+    assert!(BoundControl::bind(&path).is_err());
+    let after = fs::symlink_metadata(&path)?;
+    assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+    tokio::net::UnixStream::connect(&path).await?;
+    drop(first);
+    assert!(!path.try_exists()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_socket_recovers_after_sigkill() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::{fs::FileTypeExt, process::ExitStatusExt};
+    const CHILD: &str = "NEXA_TEST_SOCKET_HOLDER";
+    if matches!(std::env::var(CHILD).as_deref(), Ok("1")) {
+        // Run only the socket owner in a child test process. No daemon,
+        // configuration, production runtime path or service is involved.
+        let dir = tempfile::tempdir_in(".")?;
+        let _owner = BoundControl::bind(&dir.path().join("r").join(sockets::BRAIN))?;
+        fs::write(dir.path().join("ready"), [])?;
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        return Err("test owner was not stopped".into());
+    }
+    let root = tempfile::tempdir_in("/tmp")?;
+    let mut child = Daemon(
+        Command::new(std::env::current_exe()?)
+            .current_dir(root.path())
+            .args(["--exact", "control_socket_recovers_after_sigkill"])
+            .env(CHILD, "1")
+            .spawn()?,
+    );
+    let path = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "test owner exited early: {status}"
+                )));
+            }
+            for entry in fs::read_dir(root.path())? {
+                let dir = entry?.path();
+                if dir.join("ready").try_exists()? {
+                    return Ok(dir.join("r").join(sockets::BRAIN));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    // The second process cannot start while the owner is alive.
+    assert!(BoundControl::bind(&path).is_err());
+    tokio::net::UnixStream::connect(&path).await?;
+    child.0.kill()?;
+    assert_eq!(child.0.wait()?.signal(), Some(9));
+    assert!(fs::symlink_metadata(&path)?.file_type().is_socket());
+    let restarted = BoundControl::bind(&path)?;
+    assert_eq!(
+        fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    tokio::net::UnixStream::connect(&path).await?;
+    drop(restarted);
+    assert!(!path.try_exists()?);
+    Ok(())
 }
 
 fn wait_for_notification(
