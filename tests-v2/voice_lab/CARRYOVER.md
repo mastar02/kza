@@ -75,3 +75,69 @@ retenciones, descartes, reproducción y tiempos de verificación reales.
 Concatenar inferencias reiniciadas por WAV no conserva esos estados. Los
 márgenes del generador y las ventanas de referencia pertenecen al montaje
 o a la auditoría posterior. No están disponibles para decidir en vivo.
+
+## Ejecución
+
+Desde un checkout limpio y con los dos SHA-256 de `run.json` tomados de un
+inventario confiable, ejecutar en un destino nuevo fuera de Git. `CUR`,
+`H90` y `SUB` son los tres JSONL de captura y `CACHE` es el archivo de
+inferencia H90, en cada caso del banco correspondiente. Se necesitan sus
+`.cache.json` adyacentes y el `cases.jsonl` de cada prueba nativa. Se
+comprueban los mismos archivos de ejecución que en la prueba nativa aunque
+el commit de esta herramienta sea posterior.
+
+```sh
+python tests-v2/voice_lab/carryover.py "$OUT_NEW" \
+  --tune "$TUNE" "$PROOF_TUNE/run.json" "$PROOF_TUNE_SHA" \
+    "$CUR_TUNE" "$H90_TUNE" "$SUB_TUNE" "$CACHE_TUNE" \
+  --guard "$GUARD" "$PROOF_GUARD/run.json" "$PROOF_GUARD_SHA" \
+    "$CUR_GUARD" "$H90_GUARD" "$SUB_GUARD" "$CACHE_GUARD"
+```
+
+El código de salida 2 indica insumos inválidos o destino no disponible.
+El código 0 indica que se terminó la medición. Consultar `counterexample`
+en `run.json`, incluso con `state=complete`. `cases.jsonl` conserva las
+observaciones de cada ocurrencia en cada recorrido, sin texto ni audio.
+Para repetir las pruebas sintéticas pequeñas usar
+`python -m pytest -q tests-v2/voice_lab/test_carryover*.py`.
+
+## Lectura de los resultados
+
+- `isolated` cuenta las referencias únicas por banco. Cada perfil identifica
+  el banco inicial en `first` y el margen solicitado en `target`. El valor
+  `null` conserva todos los márgenes. `gap_frames` mide la distancia entre
+  cuerpos redondeados. Puede contener fondo activo y no garantiza silencio.
+  `gap_mismatches` indica en cuántas juntas se obtuvo otro margen.
+- `crossings` clasifica cuadros donde el cruce de P12 es visible en H90.
+  Un banco mayor que la sonda puede ocultarla y tiene prioridad de todos
+  modos. `reservations` cuenta propuestas, `unmatched_reservations` las que
+  no coinciden con el primer cruce de un aporte nativo. `prior_to_ordinary`
+  cuenta entradas en las que se reservó antes del primer cruce habitual.
+- `requests` y `controls` tienen como base las ocurrencias de aportes
+  nativos aislados. `reserved` exige reservar justo en el primer cruce.
+  `trace_ready` exige además evidencia acústica íntegra. Se excluyen
+  solapamientos en ambos sentidos, incluso cuando el nuevo recorte tiene
+  una cola válida. `ready_across_join` distingue las colas reconstruidas
+  con cuadros de la siguiente entrada. `lost` cuenta pérdidas una vez.
+  `loss_flags` permite varios motivos por pérdida. `late_ordinary` y
+  `partial_late_horizon` describen las oportunidades con evidencia íntegra
+  y conservan la competencia posterior separada del veto.
+- `checks` informa los contraejemplos. Para observar ventanas habituales
+  se toma el primer cruce hasta el cierre publicado más 24 cuadros. Es
+  una protección de referencia, sin inferir que el servicio estuvo ocupado.
+  `early_extra` cuenta los rearmados tempranos frente a todas las ventanas
+  adicionales de referencia. `early_reserved_extra` se limita a aquellas
+  que se reservaron en el primer cruce. Con cierre recortado se marca
+  `missing_closes` y sólo se contrasta el prefijo disponible.
+- Los índices empiezan en cero y `stop` es exclusivo. Las esperas se miden
+  en cuadros de 80 ms, por rango más próximo. `arm_wait_frames` va del
+  bloqueo al primer armado posterior, incluido el arranque en frío. Omite
+  bloqueos que no terminan. `through_tail_frames` mide del primer cruce al
+  último cuadro de cola para oportunidades acústicamente íntegras. Los
+  tiempos de verificación y la validez del permiso posterior quedan abiertos.
+
+Una miniatura de regresión muestra el límite de la hipótesis. Si el detector
+de fin de frase espera diez cuadros silenciosos antes de cerrar, al armar
+tras 24 cuadros desde la última voz aún faltan diez observaciones de cola.
+Otra prueba introduce una reserva dentro de la cola habitual anterior. La
+evidencia a favor de un recorte aislado no resuelve ese solapamiento.
