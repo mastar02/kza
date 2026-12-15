@@ -336,15 +336,18 @@ fn unreadable_attachment_is_terminal_and_does_not_fall_back_to_active_audio() {
     let row = &page(&mut a)["rows"][0];
     assert_eq!(row["signal_trials"]["neutral"]["status"], "done");
     assert_eq!(
-        row["signal_trials"]["other_neutral"]["status"],
-        "unavailable"
+        row["signal_trials"]["other_neutral"],
+        json!({"status":"unavailable","failure":"storage","text":null,"guess":null})
     );
     assert_eq!(row["signal_trials"]["peak"]["status"], "pending");
 }
 
 #[test]
 fn retries_keep_sealed_audio_until_terminal_failure_and_ignore_late_results() {
-    for terminal in 0..4 {
+    for (terminal, failure) in ["busy", "timeout", "quality", "empty"]
+        .into_iter()
+        .enumerate()
+    {
         let (mut a, u, pcm, id) = requested();
         let base = a.used;
         assert!(a.attach_other(0, id, &pcm, NOW));
@@ -368,7 +371,7 @@ fn retries_keep_sealed_audio_until_terminal_failure_and_ignore_late_results() {
         assert_eq!(a.rows[0].bytes, base);
         assert_eq!(
             page(&mut a)["rows"][0]["signal_trials"]["other_neutral"],
-            json!({"status":"unavailable","text":null,"guess":null})
+            json!({"status":"unavailable","failure":failure,"text":null,"guess":null})
         );
         a.finish_signal(id, last, Ok(&result("Segunda respuesta")));
         assert_eq!(a.used, base);
