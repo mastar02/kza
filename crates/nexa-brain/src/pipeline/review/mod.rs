@@ -607,7 +607,7 @@ impl Review {
             return (Duration::from_secs(86_400), None);
         };
         window.purge(now);
-        let Some(expiry) = window.next_expiry() else {
+        let Some(expiry) = window.next_expiry(now) else {
             return (Duration::from_secs(86_400), None);
         };
         // Recheck the wall-clock ceiling after suspend as well as monotonic time.

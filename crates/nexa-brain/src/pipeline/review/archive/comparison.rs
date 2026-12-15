@@ -5,7 +5,8 @@ use super::{
     Archive, Check, Cipher, LIFETIME, Part, Sealed, Segment, SttMode, TranscribeRequest,
     TranscribeResponse, Value, preview, readable,
 };
-use crate::pipeline::review::{valid_comparison, vault::fingerprint};
+use crate::pipeline::review::{COMPARISON_RPC, valid_comparison, vault::fingerprint};
+use tokio::time::Instant;
 
 pub(super) const MODEL: &str = "whisper-large-v3-int8-cpu";
 
@@ -90,11 +91,13 @@ impl Archive {
         &mut self,
         finish_by: u64,
     ) -> Option<(u64, TranscribeRequest)> {
+        let deadline = Instant::now() + COMPARISON_RPC;
         let row = self
             .rows
             .iter_mut()
             .filter(|r| {
                 r.until > finish_by
+                    && r.deadline > deadline
                     && r.comparison.check == Check::Ready
                     && matches!(r.check, Check::Failed | Check::Done)
             })
@@ -128,7 +131,9 @@ impl Archive {
             if busy {
                 c.busy = c.busy.saturating_add(1);
             }
-            c.check = if c.busy > 2 {
+            // Keep a single difficult segment from repeatedly loading the
+            // native queue under sustained live activity.
+            c.check = if c.busy > 2 || c.interruptions >= 4 {
                 Check::Failed
             } else {
                 Check::Ready

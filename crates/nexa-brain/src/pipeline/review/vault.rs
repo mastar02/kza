@@ -152,15 +152,21 @@ impl Vault {
         Some(())
     }
 
-    pub fn next_expiry(&self) -> Option<Instant> {
+    // A wall-clock step can move a different clip to the front, even when
+    // admission happened in monotonic order. Never start a decode that
+    // would delay either kind of expiry in this single-consumer worker.
+    pub fn next_expiry(&self, now: u64) -> Option<Instant> {
+        let clock = Instant::now();
         self.clips
-            .front()
-            .map(|clip| clip.expires)
-            .into_iter()
+            .iter()
+            .map(|clip| {
+                let left = Duration::from_millis(clip.expires_unix_ms.saturating_sub(now));
+                clip.expires.min(clock + left.min(LIFETIME))
+            })
             .chain(
                 self.archive
                     .as_ref()
-                    .and_then(|archive| archive.next_deadline()),
+                    .and_then(|archive| archive.next_deadline(now, clock)),
             )
             .min()
     }
@@ -274,6 +280,18 @@ mod tests {
         assert_eq!(v.clips.len(), LIMIT - 1);
         v.purge(50_000 + 24 * 3600 * 1000);
         assert!(v.clips.is_empty());
+    }
+
+    #[test]
+    fn earliest_expiry_can_move_in_either_direction_without_reordering_clips() {
+        let mut v = Vault::new(0).unwrap();
+        v.save("a", &[0; 16], "example", 50_000).unwrap();
+        v.save("b", &[0; 16], "example", 10_000).unwrap();
+        let now = v.clips[1].expires_unix_ms - 1_000;
+        assert!(v.next_expiry(now).unwrap() <= Instant::now() + Duration::from_secs(1));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        v.clips[1].expires = deadline;
+        assert_eq!(v.next_expiry(1), Some(deadline));
     }
 
     #[test]

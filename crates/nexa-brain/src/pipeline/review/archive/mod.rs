@@ -171,10 +171,13 @@ impl Archive {
         });
     }
 
-    pub(super) fn next_deadline(&self) -> Option<Instant> {
+    pub(super) fn next_deadline(&self, now: u64, clock: Instant) -> Option<Instant> {
         self.rows
             .iter()
-            .map(|r| r.deadline)
+            .map(|r| {
+                let left = Duration::from_millis(r.until.saturating_sub(now));
+                r.deadline.min(clock + left.min(LIFETIME))
+            })
             .chain(self.talks.values().map(|t| t.fresh_until))
             .min()
     }

@@ -315,6 +315,32 @@ fn blank_or_unrenderable_output_is_never_a_completed_review() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
+fn private_decoder_requires_both_budgets_and_retires_repeated_interruptions() {
+    let mut a = Archive::new().unwrap();
+    let u = clip(1, 12_000, K::Command);
+    assert!(a.insert(0, 1_000, &u, 14_000, None));
+    let (id, _) = a.next("es").unwrap();
+    a.finish(id, None);
+    let until = a.rows[0].until;
+    let clock = Instant::now();
+    assert_eq!(
+        a.next_deadline(until - 2_000, clock),
+        Some(clock + Duration::from_secs(2))
+    );
+    assert!(a.comparison(until).is_none());
+    let deadline = a.rows[0].deadline;
+    a.rows[0].deadline = clock + super::super::COMPARISON_RPC;
+    assert!(a.comparison(20_000).is_none());
+    a.rows[0].deadline = deadline;
+    for _ in 0..4 {
+        assert_eq!(a.comparison(20_000).unwrap().0, id);
+        a.defer_comparison(id, false);
+    }
+    assert!(a.comparison(20_000).is_none());
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
 fn independent_decoder_uses_unmodified_pcm_and_cannot_admit_a_turn() {
     let mut a = Archive::new().unwrap();
     let u = clip(1, 12_000, K::Command);
