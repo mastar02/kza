@@ -43,12 +43,19 @@ mod signal;
 
 // Pass owns and times one canceller per replay. Select its implementation
 // here, without feeding any trial metadata into either DSP implementation.
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    Sparse,
+    Robust,
+    Guarded,
+}
+
 tokio::task_local! {
-    static ROBUST: bool;
+    static FILTER: Filter;
 }
 
 mod cancel {
-    use super::{ROBUST, robust, sparse};
+    use super::{FILTER, Filter, robust, sparse};
 
     pub(super) enum Canceller {
         Sparse(sparse::Canceller),
@@ -57,10 +64,13 @@ mod cancel {
 
     impl Canceller {
         pub fn new() -> Self {
-            if ROBUST.try_with(|selected| *selected).unwrap_or(false) {
-                Self::Robust(robust::Canceller::new())
-            } else {
-                Self::Sparse(sparse::Canceller::new())
+            match FILTER
+                .try_with(|selected| *selected)
+                .unwrap_or(Filter::Sparse)
+            {
+                Filter::Sparse => Self::Sparse(sparse::Canceller::new()),
+                Filter::Robust => Self::Robust(robust::Canceller::new()),
+                Filter::Guarded => Self::Robust(robust::Canceller::guarded()),
             }
         }
 
@@ -77,11 +87,16 @@ mod cancel {
 async fn filter_choice_is_local_to_the_requested_replay() {
     use cancel::Canceller;
     assert!(matches!(Canceller::new(), Canceller::Sparse(_)));
-    ROBUST
-        .scope(true, async {
-            assert!(matches!(Canceller::new(), Canceller::Robust(_)));
-        })
-        .await;
+    for filter in [Filter::Robust, Filter::Guarded] {
+        FILTER
+            .scope(filter, async {
+                let Canceller::Robust(selected) = Canceller::new() else {
+                    panic!("wrong canceller");
+                };
+                assert_eq!(selected.is_guarded(), filter == Filter::Guarded);
+            })
+            .await;
+    }
     assert!(matches!(Canceller::new(), Canceller::Sparse(_)));
 }
 
@@ -347,12 +362,13 @@ async fn synthetic_playback_interruption() {
     }));
     let mut out = BufWriter::new(File::create_new(path("NEXA_BARGE_RESULTS")).unwrap());
     let compare = env::var("NEXA_BARGE_CANCEL").is_ok_and(|x| x == "1");
-    let robust = match env::var("NEXA_BARGE_FILTER").as_deref() {
-        Ok("robust") => true,
-        Ok("sparse") | Err(env::VarError::NotPresent) => false,
+    let filter = match env::var("NEXA_BARGE_FILTER").as_deref() {
+        Ok("guarded") => Filter::Guarded,
+        Ok("robust") => Filter::Robust,
+        Ok("sparse") | Err(env::VarError::NotPresent) => Filter::Sparse,
         _ => panic!("unknown laboratory echo filter"),
     };
-    assert!(compare || !robust);
+    assert!(compare || filter == Filter::Sparse);
     assert!(!plan.trials.is_empty());
     for (index, t) in plan.trials.iter().enumerate() {
         let mut tape = Vec::new();
@@ -366,12 +382,14 @@ async fn synthetic_playback_interruption() {
         .await;
         let mut row = json!({"index":index,"observed":observed});
         if compare {
-            if robust {
-                row["echo_filter"] = json!("causal_multipath_v2");
+            match filter {
+                Filter::Sparse => {}
+                Filter::Robust => row["echo_filter"] = json!("causal_multipath_v2"),
+                Filter::Guarded => row["echo_filter"] = json!("causal_guarded_multipath_v3"),
             }
-            let candidate = ROBUST
+            let candidate = FILTER
                 .scope(
-                    robust,
+                    filter,
                     measure(&models, &plan, &signals, t, Route::Live(&tape)),
                 )
                 .await;
@@ -380,9 +398,9 @@ async fn synthetic_playback_interruption() {
             row["shadow"] = if candidate["cancel"]["same_input"].as_bool().unwrap() {
                 Value::Null
             } else {
-                ROBUST
+                FILTER
                     .scope(
-                        robust,
+                        filter,
                         measure(&models, &plan, &signals, t, Route::Shadow(&tape)),
                     )
                     .await

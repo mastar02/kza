@@ -10,7 +10,7 @@ const POWER_FLOOR: f32 = N as f32 * 0.002 * 0.002;
 const MAX_PATHS: usize = 10;
 
 // Fractional delay from two neighbouring samples, with a signed gain.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Path {
     at: usize,
     a: f32,
@@ -110,10 +110,16 @@ fn whiten(samples: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-// Rank delays with a sparse 4 kHz probe. The winning delay must explain
+// Rank delays with a 4 kHz probe. The winning delay must explain
 // the full 16 kHz block before it can become a path. Bound the search
 // behind the strongest path, and prefer recent output in exact ties.
-fn discover(x: &[f32], history: &[f32], reference: &[f32], paths: &[Path]) -> Option<Path> {
+fn discover(
+    x: &[f32],
+    history: &[f32],
+    reference: &[f32],
+    paths: &[Path],
+    dense: bool,
+) -> Option<Path> {
     let probe = whiten(x);
     let (begin, end) = match paths.first() {
         None => (0, LAST),
@@ -121,15 +127,17 @@ fn discover(x: &[f32], history: &[f32], reference: &[f32], paths: &[Path]) -> Op
     };
     let mut best = 0.;
     let mut lag = 0;
+    // The denser probe reduces confusion between repeated pitches.
+    let (start, stride) = if dense { (1, 1) } else { (2, 4) };
     for offset in (begin / 4..=end / 4).rev() {
         let y = &reference[offset..offset + N / 4];
         let mut xy = 0.;
         let mut yy = 0.;
-        let mut i = 2;
+        let mut i = start;
         while i < probe.len() {
             xy += probe[i] * y[i];
             yy += y[i] * y[i];
-            i += 4;
+            i += stride;
         }
         if yy > 1e-8 && xy * xy > best * yy {
             best = xy * xy / yy;
@@ -156,6 +164,56 @@ fn discover(x: &[f32], history: &[f32], reference: &[f32], paths: &[Path]) -> Op
     Some(path)
 }
 
+// Coordinate descent with a local delay correction for drift.
+// Bound gain changes and never flip polarity during tracking.
+fn track(
+    paths: &mut [Path],
+    history: &[f32],
+    residual: &mut [f32],
+    ratio: std::ops::RangeInclusive<f32>,
+) {
+    for path in paths {
+        path.apply(history, residual, 1.);
+        let (update, _) = refine(residual, history, path.at, 2);
+        if ratio.contains(&(update.gain() / path.gain())) {
+            *path = update;
+        }
+        path.apply(history, residual, -1.);
+    }
+}
+
+// A new independent voice raises residual power. Once a path is learned,
+// do not let a poor new fit teach the suppressor to erase that voice. A
+// relocated direct path has already passed the full reacquisition test.
+fn guarded_uncertainty(
+    prior: &[Path],
+    proposal: &[Path],
+    last_error: f32,
+    prediction_error: f32,
+    fit_error: f32,
+) -> Option<f32> {
+    let direct = proposal[0];
+    let same = prior.first().is_some_and(|p| p.at.abs_diff(direct.at) <= 8);
+    if same && last_error < 0.03 && fit_error > (2.5 * last_error).max(0.022) {
+        return None;
+    }
+    // Even a small fitted residual can be misleading immediately after
+    // a large correction. Raise the bound in a reverberant or unstable room.
+    let correction = if same {
+        prediction_error - fit_error
+    } else {
+        0.
+    };
+    let reflections =
+        proposal[1..].iter().map(|p| p.gain().powi(2)).sum::<f32>() / direct.gain().powi(2);
+    Some(
+        (3. * fit_error)
+            .max(1.25 * correction)
+            .max(0.32 * reflections)
+            .clamp(0.003, 0.36),
+    )
+}
+
 // Short running powers distinguish near speech from the expected modelling
 // error. A slower peak keeps the late tail of a loud echo out of the VAD.
 // No lookahead: even a partial frame is conditioned only on its own prefix.
@@ -168,18 +226,23 @@ struct Envelope {
 }
 
 impl Envelope {
-    fn suppress(&mut self, raw: f32, residual: f32, uncertainty: f32) -> f32 {
+    fn suppress(&mut self, raw: f32, residual: f32, uncertainty: f32, guarded: bool) -> f32 {
         let predicted = raw - residual;
         self.raw += 0.012 * (raw * raw - self.raw);
         self.echo += 0.012 * (predicted * predicted - self.echo);
         self.left += 0.012 * (residual * residual - self.left);
-        self.peak = self.echo.max(self.peak * 0.9985);
+        let (decay, tail) = if guarded {
+            (0.9993, 0.32)
+        } else {
+            (0.9985, 0.12)
+        };
+        self.peak = self.echo.max(self.peak * decay);
         if raw == 0. || self.left > self.raw * 1.25 {
             // Never inject an inverted reference into silence. A diverging
             // estimate should leave the original echo available to the veto.
             return raw;
         }
-        let expected = uncertainty * (self.echo + 0.12 * self.peak);
+        let expected = uncertainty * (self.echo + tail * self.peak);
         let keep = ((self.left - expected) / expected.max(1e-10)).clamp(0., 1.);
         (residual * keep).clamp(-1., 1.)
     }
@@ -191,6 +254,8 @@ pub(super) struct Canceller {
     paths: Vec<Path>,
     envelope: Envelope,
     uncertainty: f32,
+    guarded: bool,
+    last_error: f32,
 }
 
 impl Canceller {
@@ -201,7 +266,20 @@ impl Canceller {
             paths: Vec::with_capacity(MAX_PATHS),
             envelope: Envelope::default(),
             uncertainty: 0.,
+            guarded: false,
+            last_error: 1.,
         }
+    }
+
+    pub fn guarded() -> Self {
+        Self {
+            guarded: true,
+            ..Self::new()
+        }
+    }
+
+    pub fn is_guarded(&self) -> bool {
+        self.guarded
     }
 
     pub fn process(&mut self, mic: &mut [f32], previous_output: Option<&[f32]>) -> bool {
@@ -221,6 +299,7 @@ impl Canceller {
                 self.paths.clear();
                 self.envelope = Envelope::default();
                 self.uncertainty = 0.;
+                self.last_error = 1.;
                 return false;
             }
         }
@@ -233,7 +312,9 @@ impl Canceller {
                 path.apply(&self.history, &mut residual, -1.);
             }
             for (x, r) in mic.iter_mut().zip(&residual) {
-                *x = self.envelope.suppress(*x, *r, self.uncertainty);
+                *x = self
+                    .envelope
+                    .suppress(*x, *r, self.uncertainty, self.guarded);
             }
         }
         self.learn(&raw, residual);
@@ -246,11 +327,13 @@ impl Canceller {
             return;
         }
         let mut reference = None;
-        if self.paths.is_empty() || energy(&residual) > 0.45 * power {
+        let prior = self.guarded.then(|| self.paths.clone());
+        let prediction = energy(&residual);
+        if self.paths.is_empty() || prediction > 0.45 * power {
             // This can be independent speech or a sudden room change. Freeze
             // unless a new reference alone explains most of the input.
             let coarse = reference.insert(whiten(&self.history));
-            let Some(path) = discover(raw, &self.history, coarse, &[]) else {
+            let Some(path) = discover(raw, &self.history, coarse, &[], self.guarded) else {
                 return;
             };
             self.paths.clear();
@@ -258,33 +341,94 @@ impl Canceller {
             residual = *raw;
             path.apply(&self.history, &mut residual, -1.);
         } else {
-            // Coordinate descent with a local delay correction for drift.
-            // Bound gain changes and never flip polarity during tracking.
-            for path in &mut self.paths {
-                path.apply(&self.history, &mut residual, 1.);
-                let (update, _) = refine(&residual, &self.history, path.at, 2);
-                let ratio = update.gain() / path.gain();
-                if (0.72..=1.30).contains(&ratio) {
-                    *path = update;
-                }
-                path.apply(&self.history, &mut residual, -1.);
-            }
+            track(&mut self.paths, &self.history, &mut residual, 0.72..=1.30);
         }
         // Limit fresh reflections per block. Only search when the current
         // fit leaves measurable energy in the microphone.
-        for _ in 0..2 {
+        let budget = if self.guarded { 5 } else { 2 };
+        for _ in 0..budget {
             if self.paths.len() >= MAX_PATHS || energy(&residual) < 0.002 * power {
                 break;
             }
             let coarse = reference.get_or_insert_with(|| whiten(&self.history));
-            let Some(path) = discover(&residual, &self.history, coarse, &self.paths) else {
+            let Some(path) = discover(&residual, &self.history, coarse, &self.paths, self.guarded)
+            else {
                 break;
             };
             self.paths.push(path);
             path.apply(&self.history, &mut residual, -1.);
         }
-        self.uncertainty = (3. * energy(&residual) / power).clamp(0.022, 0.36);
+        if let Some(prior) = prior {
+            if self.paths.len() > 1 {
+                track(&mut self.paths, &self.history, &mut residual, 0.62..=1.50);
+            }
+            let error = energy(&residual) / power;
+            if let Some(bound) = guarded_uncertainty(
+                &prior,
+                &self.paths,
+                self.last_error,
+                prediction / power,
+                error,
+            ) {
+                self.last_error = error;
+                self.uncertainty = bound;
+            } else {
+                self.paths = prior;
+            }
+        } else {
+            self.uncertainty = (3. * energy(&residual) / power).clamp(0.022, 0.36);
+        }
     }
+}
+
+#[test]
+fn guarded_estimate_freezes_on_a_quieter_independent_voice() {
+    let reply = wave(8221);
+    let user = wave(91);
+    let mut f = Canceller::guarded();
+    for n in 1..=9 {
+        let mut x = reply[(n - 1) * N..n * N].to_vec();
+        let dry = &user[n * N..(n + 1) * N];
+        let prior = f.paths.clone();
+        let previous_error = f.last_error;
+        if n >= 6 {
+            for (sample, &voice) in x.iter_mut().zip(dry) {
+                *sample += 0.4 * voice;
+            }
+        }
+        f.process(&mut x, Some(&speaker(&reply, n)));
+        if n >= 6 {
+            assert!(!prior.is_empty());
+            assert_eq!(prior, f.paths);
+            assert_eq!(previous_error, f.last_error);
+            // Retain the voice itself, not just energy in the same window.
+            let projection = dot(&x, dry) / (0.4 * energy(dry));
+            assert!(
+                (0.80..1.20).contains(&projection),
+                "projection {projection}"
+            );
+        }
+    }
+}
+
+#[test]
+fn guarded_estimate_discounts_unstable_and_reverberant_paths() {
+    let direct = Path {
+        at: LAST - 10,
+        a: 1.,
+        b: 0.,
+    };
+    let late = Path {
+        at: LAST - 140,
+        a: -0.4,
+        b: 0.,
+    };
+    let stable = guarded_uncertainty(&[direct], &[direct], 0.001, 0.001, 0.001).unwrap();
+    let changed = guarded_uncertainty(&[direct], &[direct], 0.001, 0.08, 0.001).unwrap();
+    let diffuse = guarded_uncertainty(&[direct], &[direct, late], 0.001, 0.001, 0.001).unwrap();
+    assert!(changed > stable && diffuse > stable);
+    assert!(guarded_uncertainty(&[direct], &[direct], 0.001, 0.1, 0.08).is_none());
+    assert!(guarded_uncertainty(&[direct], &[late], 0.001, 1.2, 0.08).is_some());
 }
 
 #[test]
@@ -292,45 +436,46 @@ fn learns_new_fractional_delays_and_preserves_independent_speech() {
     let reply = wave(4_159);
     let user = wave(6_337);
     for (delay, gain) in [(1_493, 0.62), (3_081, -0.68)] {
-        let mut f = Canceller::new();
-        let mut echo = [0.; 2];
-        let mut error = [0.; 2];
-        for n in 1..24 {
-            let packet = speaker(&reply, n);
-            let mut mic = [0.; N];
-            let talking = usize::from(n >= 18);
-            for (i, x) in mic.iter_mut().enumerate() {
-                let t = n * N + i;
-                let at = |lag| t.checked_sub(lag).map_or(0., |k| reply[k]);
-                let point = |lag| 0.2 * at(lag + 1) + 0.8 * at(lag);
-                *x = gain
-                    * (point(delay) - 0.39 * point(delay + 214)
-                        + 0.24 * point(delay + 587)
-                        + 0.16 * point(delay + 1_193)
-                        - 0.08 * point(delay + 1_941));
+        for mut f in [Canceller::new(), Canceller::guarded()] {
+            let mut echo = [0.; 2];
+            let mut error = [0.; 2];
+            for n in 1..24 {
+                let packet = speaker(&reply, n);
+                let mut mic = [0.; N];
+                let talking = usize::from(n >= 18);
+                for (i, x) in mic.iter_mut().enumerate() {
+                    let t = n * N + i;
+                    let at = |lag| t.checked_sub(lag).map_or(0., |k| reply[k]);
+                    let point = |lag| 0.2 * at(lag + 1) + 0.8 * at(lag);
+                    *x = gain
+                        * (point(delay) - 0.39 * point(delay + 214)
+                            + 0.24 * point(delay + 587)
+                            + 0.16 * point(delay + 1_193)
+                            - 0.08 * point(delay + 1_941));
+                    if n >= 12 {
+                        echo[talking] += *x * *x;
+                    }
+                    if talking == 1 {
+                        *x += user[t];
+                    }
+                }
+                f.process(&mut mic, Some(&packet));
+                if n == 15 {
+                    assert!(f.paths.len() >= 3, "delay {delay}, paths {}", f.paths.len());
+                }
                 if n >= 12 {
-                    echo[talking] += *x * *x;
-                }
-                if talking == 1 {
-                    *x += user[t];
-                }
-            }
-            f.process(&mut mic, Some(&packet));
-            if n == 15 {
-                assert!(f.paths.len() >= 3, "delay {delay}, paths {}", f.paths.len());
-            }
-            if n >= 12 {
-                for (i, x) in mic.iter().enumerate() {
-                    let dry = if talking == 1 { user[n * N + i] } else { 0. };
-                    error[talking] += (x - dry).powi(2);
+                    for (i, x) in mic.iter().enumerate() {
+                        let dry = if talking == 1 { user[n * N + i] } else { 0. };
+                        error[talking] += (x - dry).powi(2);
+                    }
                 }
             }
-        }
-        for i in 0..2 {
-            assert!(
-                error[i] < 0.10 * echo[i],
-                "delay {delay}, talking {i}, {error:?}/{echo:?}"
-            );
+            for i in 0..2 {
+                assert!(
+                    error[i] < 0.10 * echo[i],
+                    "delay {delay}, talking {i}, {error:?}/{echo:?}"
+                );
+            }
         }
     }
 }
@@ -338,67 +483,72 @@ fn learns_new_fractional_delays_and_preserves_independent_speech() {
 #[test]
 fn changed_delay_reacquires_without_turning_a_mute_into_speech() {
     let reply = wave(84);
-    let mut f = Canceller::new();
-    for n in 1..20 {
-        let offset = if n < 8 { 0 } else { 353 };
-        let first = (n - 1) * N - offset;
-        let mut x = reply[first..first + N].to_vec();
-        let before = energy(&x);
-        assert!(f.process(&mut x, Some(&speaker(&reply, n))));
-        if n == 6 || n == 15 {
-            assert!(energy(&x) < 0.02 * before);
-            assert!(f.paths[0].at.abs_diff(LAST - offset) <= 1);
+    for mut f in [Canceller::new(), Canceller::guarded()] {
+        for n in 1..20 {
+            let offset = if n < 8 { 0 } else { 353 };
+            let first = (n - 1) * N - offset;
+            let mut x = reply[first..first + N].to_vec();
+            let before = energy(&x);
+            assert!(f.process(&mut x, Some(&speaker(&reply, n))));
+            if n == 6 || n == 15 {
+                assert!(energy(&x) < 0.02 * before);
+                assert!(f.paths[0].at.abs_diff(LAST - offset) <= 1);
+            }
         }
+        let mut muted = [0.; N];
+        assert!(f.process(&mut muted, Some(&speaker(&reply, 20))));
+        assert_eq!(muted, [0.; N]);
+        for _ in 0..HISTORY / N {
+            f.process(&mut muted, None);
+        }
+        assert!(f.paths.is_empty());
+        assert_eq!(f.envelope.peak, 0.);
+        assert!(f.history.iter().all(|&x| x == 0.));
+        let mut dry = reply[..N].to_vec();
+        assert!(!f.process(&mut dry, None));
+        assert_eq!(dry, reply[..N]);
+        assert_eq!(f.last_error, 1.);
     }
-    let mut muted = [0.; N];
-    assert!(f.process(&mut muted, Some(&speaker(&reply, 20))));
-    assert_eq!(muted, [0.; N]);
-    for _ in 0..HISTORY / N {
-        f.process(&mut muted, None);
-    }
-    assert!(f.paths.is_empty());
-    assert_eq!(f.envelope.peak, 0.);
-    assert!(f.history.iter().all(|&x| x == 0.));
-    let mut dry = reply[..N].to_vec();
-    assert!(!f.process(&mut dry, None));
-    assert_eq!(dry, reply[..N]);
 }
 
 #[test]
 fn independent_microphone_is_unchanged_without_a_match() {
     let mic = wave(15_238);
     let reply = wave(844);
-    let mut f = Canceller::new();
-    for n in 1..24 {
-        let packet = speaker(&reply, n);
-        let dry = &mic[n * N..(n + 1) * N];
-        let mut x = dry.to_vec();
-        f.process(&mut x, Some(&packet));
-        assert!(f.paths.is_empty());
-        assert_eq!(x, dry);
+    for mut f in [Canceller::new(), Canceller::guarded()] {
+        for n in 1..24 {
+            let packet = speaker(&reply, n);
+            let dry = &mic[n * N..(n + 1) * N];
+            let mut x = dry.to_vec();
+            f.process(&mut x, Some(&packet));
+            assert!(f.paths.is_empty());
+            assert_eq!(x, dry);
+        }
     }
 }
 
 #[test]
 fn learned_filter_cannot_look_ahead_within_the_current_mic_block() {
     let reply = wave(511);
-    let mut a = Canceller::new();
-    let mut b = Canceller::new();
-    for n in 1..=4 {
-        let packet = speaker(&reply, n);
-        let raw = &reply[(n - 1) * N..n * N];
-        let mut x = raw.to_vec();
-        let mut y = raw.to_vec();
-        if n == 4 {
-            y[417..].fill(0.98);
-        }
-        a.process(&mut x, Some(&packet));
-        b.process(&mut y, Some(&packet));
-        assert_eq!(x[..417], y[..417]);
-        if n == 1 {
-            assert_eq!(x, raw);
-        } else {
-            assert_ne!(x[..417], raw[..417]);
+    for create in [Canceller::new, Canceller::guarded] {
+        let mut a = create();
+        let mut b = create();
+        for n in 1..=4 {
+            let packet = speaker(&reply, n);
+            let raw = &reply[(n - 1) * N..n * N];
+            let mut x = raw.to_vec();
+            let mut y = raw.to_vec();
+            if n == 4 {
+                y[417..].fill(0.98);
+            }
+            a.process(&mut x, Some(&packet));
+            b.process(&mut y, Some(&packet));
+            assert_eq!(x[..417], y[..417]);
+            if n == 1 {
+                assert_eq!(x, raw);
+            } else {
+                assert_ne!(x[..417], raw[..417]);
+            }
         }
     }
 }
