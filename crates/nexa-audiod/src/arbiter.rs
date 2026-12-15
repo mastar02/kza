@@ -38,6 +38,85 @@ struct State {
     last_activity: Option<Instant>,
     claims: Vec<Claim>,
     reserve: Option<Reserve>,
+    group: Option<Group>,
+}
+
+/// Three or four simultaneous microphones can all lose to one loud
+/// non-speech transient. Track only evidence for restricted recovery.
+/// A group is invalidated on any abort, new activation or ordinary win.
+#[derive(Debug, Default)]
+struct Group {
+    // Completed peers other than the single held recording.
+    completed: u8,
+    strongest: f32,
+    silent: bool,
+}
+
+impl Group {
+    fn start(claims: &[Claim], peers: u8) -> Option<Self> {
+        if !(2..=3).contains(&peers) {
+            return None;
+        }
+        // All microphones must have overlapped one another from the start.
+        // No replacement, repeated room or earlier unfinished election.
+        for (index, claim) in claims.iter().enumerate().filter(|(_, c)| !c.won) {
+            if claim.peers != peers
+                || claims[..index].iter().any(|other| {
+                    !other.won && (claim.room_id == other.room_id || !close_starts(claim, other))
+                })
+            {
+                return None;
+            }
+        }
+        Some(Self::default())
+    }
+
+    fn clear_lead(leader: f32, other: f32) -> bool {
+        // Conservatively require at least twice the sustained speech power
+        // relative to each room's own noise threshold. A tie cannot recover.
+        other > 0. && leader >= std::f32::consts::SQRT_2 * other
+    }
+
+    fn can_hold(&self, current: &Claim, blocked: Option<u64>, claims: &[Claim]) -> bool {
+        if self.silent != blocked.is_none()
+            || current.sustained_voice == 0.
+            || (self.completed > 0 && !Self::clear_lead(current.sustained_voice, self.strongest))
+        {
+            return false;
+        }
+        let mut others = self.completed;
+        for c in claims
+            .iter()
+            .filter(|c| c.id != current.id && overlaps(current, c))
+        {
+            if c.won {
+                return false;
+            }
+            if Some(c.id) == blocked {
+                if c.sustained_voice != 0. {
+                    return false;
+                }
+            } else if Self::clear_lead(current.sustained_voice, c.sustained_voice) {
+                others += 1;
+            } else {
+                return false;
+            }
+        }
+        others + 1 == current.peers
+    }
+
+    fn ready(&self, candidate: &Claim) -> bool {
+        self.silent
+            && self.completed + 1 == candidate.peers
+            && Self::clear_lead(candidate.sustained_voice, self.strongest)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Exit {
+    Aborted,
+    Rejected,
+    NoSpeech,
 }
 
 impl State {
@@ -178,6 +257,7 @@ impl WakeArbiter {
             wake_score: sanitize(wake_score),
             won: false,
         });
+        state.group = Group::start(&state.claims, peers);
         WakeClaim {
             arbiter: self.clone(),
             id,
@@ -201,7 +281,7 @@ impl WakeArbiter {
         }
     }
 
-    fn withdraw(&self, id: u64, invalid_endpoint: bool) {
+    fn withdraw(&self, id: u64, exit: Exit) {
         let mut state = self
             .state
             .lock()
@@ -211,6 +291,14 @@ impl WakeArbiter {
         };
         let withdrawn = state.claims.remove(index);
         state.note_activity(Instant::now());
+        let invalid_endpoint = exit != Exit::Aborted;
+        if let Some(group) = &mut state.group {
+            if !group.silent && exit == Exit::NoSpeech && withdrawn.sustained_voice == 0. {
+                group.silent = true;
+            } else {
+                state.group = None;
+            }
+        }
         if invalid_endpoint && !withdrawn.won {
             for candidate in &mut state.claims {
                 if !candidate.won
@@ -310,13 +398,29 @@ impl WakeArbiter {
             (room.clone(), None, true)
         } else {
             state.reserve = None;
+            state.group = None;
             state.claims[index].won = true;
             // A weaker or withdrawn microphone still counts as a peer.
             // Decide with the same lock as the winner, before pruning claims.
             return (ArbitrationOutcome::Won, None, current.peers == 0);
         };
-        // Never change a previous winner or release a third microphone.
-        let can_wait = standby && eligible && current.peers == 1 && state.reserve.is_none();
+        // The two-room rule is unchanged. A larger group can reserve just
+        // one recording, and only behind a single non-voiced peak.
+        let can_wait = standby
+            && state.reserve.is_none()
+            && ((eligible && current.peers == 1)
+                || state
+                    .group
+                    .as_ref()
+                    .is_some_and(|group| group.can_hold(&current, blocked_by, &state.claims)));
+        if !can_wait && let Some(group) = &mut state.group {
+            if current.sustained_voice > 0. {
+                group.completed += 1;
+                group.strongest = group.strongest.max(current.sustained_voice);
+            } else {
+                state.group = None;
+            }
+        }
         state.claims.remove(index);
         let pending = can_wait.then(|| {
             state.reserve = Some(Reserve {
@@ -378,7 +482,12 @@ impl WakeClaim {
 
     pub(crate) fn reject_endpoint(mut self) {
         self.settled = true;
-        self.arbiter.withdraw(self.id, true);
+        self.arbiter.withdraw(self.id, Exit::Rejected);
+    }
+
+    pub(crate) fn reject_silence(mut self) {
+        self.settled = true;
+        self.arbiter.withdraw(self.id, Exit::NoSpeech);
     }
 }
 
@@ -404,12 +513,27 @@ impl PendingWake {
         if reserve.blocked_by.is_some() {
             return None;
         }
+        if reserve.candidate.peers > 1 {
+            let Some(group) = &state.group else {
+                state.reserve = None;
+                return yielded();
+            };
+            // Active peers may still acquire stronger voice evidence.
+            if !group.ready(&reserve.candidate) {
+                if group.completed + 1 < reserve.candidate.peers {
+                    return None;
+                }
+                state.reserve = None;
+                return yielded();
+            }
+        }
         // Selection and retirement are atomic. A late detection observes
         // the same winning claim as it would on the immediate path.
         let mut winner = reserve.candidate.clone();
         winner.completed_at = Some(now);
         winner.won = true;
         state.reserve = None;
+        state.group = None;
         state.claims.push(winner);
         Some(ArbitrationOutcome::Won)
     }
@@ -435,7 +559,7 @@ impl Drop for PendingWake {
 impl Drop for WakeClaim {
     fn drop(&mut self) {
         if !self.settled {
-            self.arbiter.withdraw(self.id, false);
+            self.arbiter.withdraw(self.id, Exit::Aborted);
         }
     }
 }
@@ -848,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn no_reserve_for_distant_activations_or_three_way_interference() {
+    fn no_reserve_for_distant_activations_or_unverified_three_way_interference() {
         for crowd in [false, true] {
             let arb = WakeArbiter::default();
             let t = Instant::now();
@@ -971,6 +1095,159 @@ mod tests {
         }
         assert_eq!(orders.len(), 24);
         orders
+    }
+
+    fn voiced(arb: &WakeArbiter, room: &str, at: Instant, level: f32) -> WakeClaim {
+        let claim = arb.begin(room, at, 0.74, level);
+        for _ in 0..3 {
+            claim.observe_frame(level, 0.88, 0.01);
+        }
+        claim
+    }
+
+    #[test]
+    fn group_releases_only_the_voice_leader_after_all_other_decisions_in_every_order() {
+        for order in completion_orders() {
+            for count in [3, 4] {
+                let t = Instant::now();
+                let arb = WakeArbiter::default();
+                let mut claims = [
+                    Some(voiced(&arb, "escritorio", t, 0.09)),
+                    Some(arb.begin("living", t, 0.92, 0.35)),
+                    Some(voiced(&arb, "hall", t, 0.04)),
+                    (count == 4).then(|| voiced(&arb, "cocina", t, 0.023)),
+                ];
+                let mut held: Option<PendingWake> = None;
+                let mut left = count;
+                for i in order {
+                    let Some(c) = claims[i].take() else { continue };
+                    left -= 1;
+                    if i == 1 {
+                        c.reject_silence();
+                    } else {
+                        let (out, candidate, alone) = c.finish_or_wait(0.02, t);
+                        assert!(matches!(out, ArbitrationOutcome::Yielded { .. }) && !alone);
+                        assert_eq!(candidate.is_some(), i == 0, "{order:?}");
+                        if candidate.is_some() {
+                            held = candidate;
+                        }
+                    }
+                    if let Some(r) = &held {
+                        assert_eq!(
+                            r.poll(t, false),
+                            (left == 0).then_some(ArbitrationOutcome::Won)
+                        );
+                    }
+                }
+                let late = arb.begin("hall", t, 1., 1.);
+                assert!(matches!(
+                    late.finish_or_wait(1., t),
+                    (ArbitrationOutcome::Yielded { .. }, None, false)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn unproved_group_cannot_open_the_two_room_fallback() {
+        for event in [
+            "gap",
+            "near_tie",
+            "two_silent",
+            "incomplete",
+            "repeat_room",
+            "unvoiced",
+            "distant",
+        ] {
+            let t = Instant::now();
+            let arb = WakeArbiter::default();
+            let leader = voiced(&arb, "hall", t, 0.08);
+            let blocker = arb.begin("living", t, 0.94, 0.25);
+            let other = voiced(
+                &arb,
+                if event == "repeat_room" {
+                    "hall"
+                } else {
+                    "cocina"
+                },
+                if event == "distant" {
+                    t + Duration::from_millis(1501)
+                } else {
+                    t
+                },
+                match event {
+                    "near_tie" => 0.07,
+                    "unvoiced" | "two_silent" => 0.,
+                    _ => 0.03,
+                },
+            );
+            match event {
+                "gap" => drop(other),
+                "incomplete" => other.reject_endpoint(),
+                "two_silent" => other.reject_silence(),
+                _ => {
+                    let _ = other.finish_or_wait(0., t);
+                }
+            }
+            blocker.reject_silence();
+            let (result, pending, alone) = leader.finish_or_wait(0., t);
+            assert!(
+                matches!(result, ArbitrationOutcome::Yielded { .. }),
+                "{event}"
+            );
+            assert!(!alone && pending.is_none(), "{event}");
+        }
+    }
+
+    #[test]
+    fn late_voice_or_an_interrupted_group_never_releases_the_held_clip() {
+        for event in [
+            "gap",
+            "muted",
+            "incomplete",
+            "stronger",
+            "tie",
+            "superseded",
+            "timeout",
+            "new",
+        ] {
+            let t = Instant::now();
+            let arb = WakeArbiter::default();
+            let leader = voiced(&arb, "hall", t, 0.08);
+            let blocker = arb.begin("living", t, 0.95, 0.25);
+            let other = voiced(&arb, "escritorio", t, 0.025);
+            let held = leader.finish_or_wait(0.03, t).1.unwrap();
+            if event == "new" {
+                drop(arb.begin("cocina", t, 0.7, 0.05));
+            }
+            if matches!(event, "stronger" | "tie") {
+                for _ in 0..3 {
+                    other.observe_frame(if event == "tie" { 0.08 } else { 0.12 }, 0.9, 0.01);
+                }
+            }
+            if event == "gap" {
+                drop(other);
+            } else {
+                let _ = other.finish_or_wait(0.02, t);
+            }
+            match event {
+                "incomplete" => blocker.reject_endpoint(),
+                "muted" => drop(blocker),
+                _ => blocker.reject_silence(),
+            }
+            let now = if event == "timeout" {
+                t + RESERVE_WINDOW
+            } else {
+                t
+            };
+            assert!(
+                matches!(
+                    held.poll(now, event == "superseded"),
+                    Some(ArbitrationOutcome::Yielded { .. })
+                ),
+                "{event}"
+            );
+        }
     }
 
     #[test]

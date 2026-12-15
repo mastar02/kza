@@ -2227,7 +2227,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     }
                 }
             } else {
-                claim.reject_endpoint();
+                if decision == EndpointDecision::NoSpeech && endpoint.telemetry().peak_vad < 0.2 {
+                    claim.reject_silence();
+                } else {
+                    claim.reject_endpoint();
+                }
                 recording.endpoint = Some(endpoint.telemetry());
                 service.record_wake(
                     &room.room_id,
