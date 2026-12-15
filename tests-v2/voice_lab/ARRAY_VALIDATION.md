@@ -75,3 +75,40 @@ regla, pero sus resultados de reconocimiento previos ya se conocen.
    solo indica que esta prueba sintética no refutó la hipótesis.
    No autoriza despliegue, ni mide precisión de acciones, ASR, latencia
    del servicio o comportamiento de micrófonos reales.
+
+## Reproducción en Linux
+
+Ejecutar como cuenta de desarrollo desde el commit de implementación
+limpio que sigue a `ff23cd1c`. Un checkout posterior en el que cambió
+alguna de las 75 fuentes de referencia se rechaza por diseño. Se usa el
+entorno CPU local con Cargo offline de [la prueba de ajuste](ARRAY_PERSISTENCE.md#reproducción-en-linux).
+En los comandos, `HOLDOUT` es el directorio `holdout`, `TUNING` es el
+archivo `rc30wi2.json` original y `RUN` y `CHECK` son directorios nuevos
+fuera de Git, de los bancos y de los modelos. No abrir el conjunto ciego.
+
+```sh
+S=tests-v2/voice_lab/array_validation.py
+python -B "$S" "$HOLDOUT" "$TUNING" "$RUN" --onnx "$MODELS" "$ORT" "$P12"
+python -B "$S" "$HOLDOUT" "$TUNING" "$CHECK" --reuse "$RUN" "$RUN_SHA"
+```
+
+Usar para `RUN_SHA` la huella externa `report_sha256` emitida por el
+primer comando. Se crean cuatro pares de directorios de recibos
+`primary` y `paired`, uno por variante. Cada recorrido conserva el plan
+nativo, las trazas de probabilidades y los contadores y testigos sintéticos
+fuera de Git. Los WAV temporales se retiran tras cada variante.
+El segundo comando comprueba las huellas, vuelve a calcular los resultados
+desde esos recibos con los identificadores originales y exige el mismo
+informe, salvo la referencia a la ejecución reabierta. No ejecuta Cargo,
+no vuelve a inferir y no requiere los modelos.
+
+El código 2 indica que faltó evidencia íntegra. No sobrescribir las
+carpetas parciales de una medición fallida. El código 0 indica que
+hay una medición completa, incluso si la regla fue refutada. Ver
+`run.json`, `decision.near`, `decision.stress` y `decision.not_refuted`.
+En `matrices.<variante>.summary`, `source` incluye la retención exacta,
+los controles y los cambios entre señales idénticas antes y después del
+veto. `by_arm` contiene las transiciones, `by_voice` separa los resultados
+por voz sintética en el orden de `inputs.independence.voices` y
+`by_outcome` detalla el arbitraje original. La elegibilidad de cada voz
+es descriptiva. Los criterios de rechazo se aplican por matriz y política.
