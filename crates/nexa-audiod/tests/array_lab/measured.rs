@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Wake, Waker};
 
 use nexa_audiod::dsp::FRAME_SAMPLES;
@@ -37,25 +38,64 @@ pub(super) struct Feed {
     pcm: Arc<[f32]>,
 }
 
-impl Feed {
-    pub(super) fn vad(&self, index: usize, samples: &[f32], proxy: f32) -> f32 {
-        // The room must consume exactly the same samples, in order. The two
-        // inference callbacks see the same frame in runtime::infer_frame.
+// Both callbacks have independent cursors. A cold timeline for each replay
+// prevents a skipped or repeated call from hiding in a run of identical PCM.
+// Hashing scores offline never advances this live pair of cursors.
+#[derive(Clone)]
+pub(super) struct Timeline {
+    feed: Feed,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Timeline {
+    pub(super) fn new(feed: Feed) -> Self {
+        Self {
+            feed,
+            calls: Arc::default(),
+        }
+    }
+
+    fn check(&self, index: usize, wake: bool, samples: &[f32]) {
+        assert_eq!(
+            self.calls.fetch_add(1, Ordering::Relaxed),
+            2 * index + usize::from(wake),
+            "model call out of phase"
+        );
         let start = index * FRAME_SAMPLES;
-        let expected = &self.pcm[start..start + FRAME_SAMPLES];
+        let expected = &self.feed.pcm[start..start + FRAME_SAMPLES];
         assert!(
             samples
                 .iter()
                 .map(|f| f.to_bits())
-                .eq(expected.iter().map(|f| f.to_bits()))
+                .eq(expected.iter().map(|f| f.to_bits())),
+            "PCM misalignment"
         );
-        match self.arm {
+    }
+
+    pub(super) fn vad(&self, index: usize, samples: &[f32], proxy: f32) -> f32 {
+        self.check(index, false, samples);
+        match self.feed.arm {
             Arm::Forced => proxy,
-            _ => self.trace.vad[index],
+            _ => self.feed.trace.vad[index],
         }
     }
 
-    pub(super) fn wake(&self, index: usize, forced: f32) -> f32 {
+    pub(super) fn wake(&self, index: usize, samples: &[f32], forced: f32) -> f32 {
+        self.check(index, true, samples);
+        self.feed.score(index, forced)
+    }
+
+    pub(super) fn finish(&self) {
+        assert_eq!(
+            self.calls.load(Ordering::Relaxed),
+            self.feed.trace.vad.len() * 2,
+            "incomplete model calls"
+        );
+    }
+}
+
+impl Feed {
+    fn score(&self, index: usize, forced: f32) -> f32 {
         match self.arm {
             Arm::Forced | Arm::Silero => forced,
             Arm::Primary => self.trace.primary[index],
@@ -80,7 +120,7 @@ impl Feed {
         let mut hash = Hasher::new(&SHA256);
         for (n, vad) in self.trace.vad.iter().enumerate() {
             hash.update(&vad.to_le_bytes());
-            hash.update(&self.wake(n, 0.0).to_le_bytes());
+            hash.update(&self.score(n, 0.0).to_le_bytes());
         }
         hex(hash)
     }
@@ -205,7 +245,11 @@ pub(super) async fn arm_fence(
     let done = Arc::new(Drained(Notify::new()));
     let capacity = producer.capacity();
     let waker = Waker::from(done.clone());
-    let mut reserve = std::pin::pin!(producer.push(&pcm[..capacity]));
+    // The wait has to request the entire ring, even if a future fixture
+    // is shorter than its capacity. No filler enters the capture stream.
+    let filler = (pcm.len() < capacity).then(|| vec![0.; capacity]);
+    let full = &filler.as_deref().unwrap_or(pcm)[..capacity];
+    let mut reserve = std::pin::pin!(producer.push(full));
     assert!(
         reserve
             .as_mut()
@@ -359,8 +403,12 @@ mod tests {
         let mut feed = first;
         for arm in [Arm::Forced, Arm::Silero, Arm::Primary] {
             feed.arm = arm;
-            let v = feed.vad(1, &[0.; FRAME_SAMPLES], 1.);
-            let w = feed.wake(1, 0.9);
+            let timeline = Timeline::new(feed.clone());
+            let frame = [0.; FRAME_SAMPLES];
+            timeline.vad(0, &frame, 1.);
+            timeline.wake(0, &frame, 0.9);
+            let v = timeline.vad(1, &frame, 1.);
+            let w = timeline.wake(1, &frame, 0.9);
             assert_eq!(v, if arm == Arm::Forced { 1. } else { 0.02 });
             assert_eq!(w, if arm == Arm::Primary { 0.4 } else { 0.9 });
         }
@@ -399,6 +447,115 @@ mod tests {
             trials: trials.into(),
         };
         (plan, vec![pcm])
+    }
+
+    #[test]
+    fn synthetic_pcm_matches_independent_gain_delay_hit_and_seed_wrap_vector() {
+        // Python struct.pack("<f") after each operation, hashlib.sha256
+        // over the 112 complete f32le blocks. Seed MAX + role 1 wraps to 0.
+        let (mut plan, sources) = fixture(None);
+        let profile = plan.profiles.get_mut("p").unwrap();
+        profile.gain[1] = 1950;
+        profile.hit = Some(1);
+        let input = synthesize(&plan.samples[0], &sources[0], profile, 1, u32::MAX);
+        assert_eq!(input.trigger, 36);
+        assert_eq!(
+            sha(&input.pcm),
+            "e2945948995dd4fb2d121cb0779b1f59586f5548cba0ce3c99828e68890de6ae"
+        );
+    }
+
+    #[tokio::test]
+    async fn fence_drains_exactly_one_sample_even_on_short_inputs() {
+        for blocks in [1, 2, 24] {
+            let (mut producer, mut consumer) = nexa_audiod::ring::capture_ring_with_frames(blocks);
+            let (tx, rx) = oneshot::channel();
+            let (notify, armed) = oneshot::channel();
+            assert!(tx.send(notify).is_ok());
+            arm_fence(&mut producer, &[0.25; FRAME_SAMPLES], rx)
+                .await
+                .unwrap();
+            let marker = armed.await.unwrap();
+            let mut pcm = [42.; FRAME_SAMPLES];
+            assert_eq!(consumer.try_read(&mut pcm), 1);
+            assert_eq!(pcm[0], 0.);
+            assert_eq!(pcm[1], 42.);
+            assert_eq!(consumer.try_read(&mut pcm), 0);
+            tokio::time::timeout(std::time::Duration::from_millis(500), marker.0.notified())
+                .await
+                .unwrap();
+        }
+    }
+
+    fn zeros() -> Feed {
+        Cache::new(MarkerVad(0), MarkerWake(0, 2), None, vec![])
+            .resolve(vec![0.; 3 * FRAME_SAMPLES].into())
+    }
+
+    #[test]
+    #[should_panic(expected = "PCM misalignment")]
+    fn timed_wake_rejects_different_samples_even_for_silence() {
+        let timeline = Timeline::new(zeros());
+        timeline.vad(0, &[0.; FRAME_SAMPLES], 0.);
+        let mut trigger = crate::TimedWake {
+            feed: Some(timeline),
+            index: 0,
+            trigger: 1,
+            score: 0.90,
+        };
+        let mut wrong = [0.; FRAME_SAMPLES];
+        wrong[FRAME_SAMPLES - 1] = -0.;
+        let _ = trigger.wake_score(&wrong);
+    }
+
+    #[test]
+    #[should_panic(expected = "PCM misalignment")]
+    fn barrier_vad_rejects_different_samples_even_for_silence() {
+        let (step, wait) = std::sync::mpsc::channel();
+        let (ready, _waiting) = tokio::sync::mpsc::unbounded_channel();
+        let mut vad = crate::BarrierVad {
+            feed: Some(Timeline::new(zeros())),
+            index: 0,
+            voiced: vec![false; 3],
+            ready,
+            step: wait,
+        };
+        let mut wrong = [0.; FRAME_SAMPLES];
+        wrong[0] = -0.;
+        step.send(()).unwrap();
+        let _ = vad.speech_probability(&wrong);
+    }
+
+    #[test]
+    #[should_panic(expected = "model call out of phase")]
+    fn same_pcm_cannot_mask_advanced_wake_cursor() {
+        let timeline = Timeline::new(zeros());
+        timeline.vad(0, &[0.; FRAME_SAMPLES], 0.);
+        timeline.clone().wake(1, &[0.; FRAME_SAMPLES], 0.);
+    }
+
+    #[test]
+    #[should_panic(expected = "model call out of phase")]
+    fn same_pcm_cannot_mask_repeated_vad_cursor() {
+        let timeline = Timeline::new(zeros());
+        timeline.vad(0, &[0.; FRAME_SAMPLES], 0.);
+        timeline.clone().wake(0, &[0.; FRAME_SAMPLES], 0.);
+        timeline.vad(0, &[0.; FRAME_SAMPLES], 0.);
+    }
+
+    #[test]
+    #[should_panic(expected = "incomplete model calls")]
+    fn final_fence_requires_a_matching_wake_even_after_a_detection() {
+        let mut feed = zeros();
+        feed.arm = Arm::Primary;
+        let timeline = Timeline::new(feed);
+        let frame = [0.; FRAME_SAMPLES];
+        timeline.vad(0, &frame, 0.);
+        assert!(timeline.wake(0, &frame, 0.) < 0.4);
+        timeline.vad(1, &frame, 0.);
+        assert_eq!(timeline.wake(1, &frame, 0.), 0.4);
+        timeline.vad(2, &frame, 0.);
+        timeline.finish();
     }
 
     async fn observations(loss: Option<usize>, at: usize) -> Vec<Value> {
@@ -480,7 +637,7 @@ mod tests {
             pcm: Arc::new([]),
         };
         assert_eq!(
-            [0, 1, 2, 3].map(|i| view.wake(i, 1.)),
+            [0, 1, 2, 3].map(|i| view.score(i, 1.)),
             [0.40, 0.68, 0.90, 0.32]
         );
         let mut base = view.clone();

@@ -269,7 +269,7 @@ impl CaptureSource for Source {
 // arbitration. A notification from the end of inference on n would race that
 // decision. Only blocking workers wait here; the Tokio driver stays runnable.
 struct BarrierVad {
-    feed: Option<measured::Feed>,
+    feed: Option<measured::Timeline>,
     voiced: Vec<bool>,
     index: usize,
     ready: mpsc::UnboundedSender<usize>,
@@ -295,25 +295,26 @@ impl VadEngine for BarrierVad {
 }
 
 struct TimedWake {
-    feed: Option<measured::Feed>,
+    feed: Option<measured::Timeline>,
     index: usize,
     trigger: usize,
     score: f32,
 }
 
 impl WakeEngine for TimedWake {
-    fn wake_score(&mut self, _: &[f32]) -> Result<f32, AudioError> {
+    fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
         let hit = self.index == self.trigger;
         self.index += 1;
         let forced = if hit { self.score } else { 0. };
         Ok(self
             .feed
             .as_ref()
-            .map_or(forced, |f| f.wake(self.index - 1, forced)))
+            .map_or(forced, |f| f.wake(self.index - 1, samples, forced)))
     }
 }
 
 struct Driver {
+    timeline: Option<measured::Timeline>,
     drain: Option<oneshot::Sender<measured::Fence>>,
     last: usize,
     step: sync::Sender<()>,
@@ -355,6 +356,7 @@ impl Driver {
         } else {
             (None, None)
         };
+        let timeline = input.feed.map(measured::Timeline::new);
         let pipe = RoomPipeline::new(
             &room,
             Source {
@@ -365,13 +367,13 @@ impl Driver {
             },
             BarrierVad {
                 voiced: input.voiced,
-                feed: input.feed.clone(),
+                feed: timeline.clone(),
                 index: 0,
                 ready: arrive,
                 step: wait,
             },
             TimedWake {
-                feed: input.feed,
+                feed: timeline.clone(),
                 index: 0,
                 trigger: input.trigger,
                 score: input.score,
@@ -386,6 +388,7 @@ impl Driver {
                 .unwrap();
         });
         Self {
+            timeline,
             drain,
             last,
             step,
@@ -404,9 +407,15 @@ impl Driver {
         } else if let Some(drain) = self.drain.take() {
             let (notify, armed) = oneshot::channel();
             assert!(drain.send(notify).is_ok());
-            let marker = armed.await.unwrap();
+            let marker = tokio::time::timeout(Duration::from_secs(5), armed)
+                .await
+                .unwrap_or_else(|_| panic!("synthetic drain not armed"))
+                .unwrap();
             self.step.send(()).unwrap();
-            marker.0.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), marker.0.notified())
+                .await
+                .unwrap_or_else(|_| panic!("final synthetic scalar not consumed"));
+            self.timeline.as_ref().unwrap().finish();
             true
         } else {
             return;

@@ -261,3 +261,38 @@ def test_hypothetical_requires_explicit_onnx_probe_and_reference(arg):
     with pytest.raises(SystemExit) as exc:
         lab.main(["a", "b", *arg])
     assert exc.value.code == 2
+
+
+def test_same_wrong_room_is_an_absolute_blocker_without_new_attribution():
+    """A persistent clear mistake rejects replacement, even with a silent probe."""
+    plan = lab.make_plan(primary.marker.grid(), False)
+    baseline, records = primary.fixture(plan)
+    idx = next(i for i, t in enumerate(plan["trials"]) if t["profile"] == "gain")
+    observed = baseline[idx]["observed"]["arms"]["primary"]
+    old = observed["publications"][0]["room"]
+    other = lab.ROOMS[(lab.ROOMS.index(old) + 1) % 4]
+    observed["counts"][old].update(selected=0, published=0)
+    observed["counts"][other].update(selected=1, published=1)
+    observed["publications"][0]["room"] = other
+    cache = replay.traces(records)
+    reference = replay.analyze(plan, baseline, cache)
+    rows = copy.deepcopy(baseline)
+    for row in rows:
+        replayed = row["observed"]
+        common = replayed["arms"]["primary"]
+        hashes = [cache[k]["scores_sha256"] for k in replayed["pcm"]]
+        replayed["arms"] = {
+            arm: common | dict(scores_sha256=hashes) for arm in probe.ARMS
+        }
+    both = replay.traces((s | dict(probe=[0] * len(s["vad"])) for s in records), True)
+    result = replay.analyze(plan, rows, both, reference)
+    for name in probe.ARMS[1:]:
+        assert result["overall"]["source_risk"][name]["new_wrong_clear"] == 0
+        assert result["overall"]["source_risk"][name]["lost_clear"] == 0
+        assert (
+            result["overall"]["changes"]["primary_to_" + name]["different_publication"]
+            == 0
+        )
+        blockers = result["counterexamples"][name]
+        assert {k: v for k, v in blockers.items() if v} == dict(wrong_clear=1)
+        assert result["substitution_refuted"][name]

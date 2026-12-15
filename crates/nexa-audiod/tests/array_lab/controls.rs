@@ -290,6 +290,16 @@ mod tests {
         let scene = &mut plan.scenes[0];
         let (x, mix) = channel(scene, p, &pcm, 0);
         let (y, opposite) = channel(scene, p, &pcm, 2);
+        // Python f32le vectors with the two staggered origins, opposite
+        // relative delays, B scaled by 0.75 and the shared xorshift bed.
+        assert_eq!(
+            measured::sha(&x),
+            "7b4be17e754c0cfd9ae85aba2a8bf93575a9defa328ae523729dd5582d1254ee"
+        );
+        assert_eq!(
+            measured::sha(&y),
+            "4ad4362d7cdf73ef9b97d2283eaaa39a03a3d31509b06b3623a263c07ec5d495"
+        );
         assert!(x[16 * FRAME_SAMPLES] > 0.097 && y[8 * FRAME_SAMPLES] > 0.147);
         assert!(x[15 * FRAME_SAMPLES] < 0.05 && y[7 * FRAME_SAMPLES] < 0.01);
         assert!(mix["a"]["rms_ppm"].as_u64() > opposite["a"]["rms_ppm"].as_u64());
@@ -315,6 +325,10 @@ mod tests {
         pcm[0].fill(0.99);
         pcm[1].fill(0.98);
         let (wave, levels) = channel(&plan.scenes[0], &plan.profile, &pcm, 0);
+        assert_eq!(
+            measured::sha(&wave),
+            "d338b783939a8f0a03e8eae695e095db195123eafd58e6bcf9f9d06f80a16735"
+        );
         assert_eq!(levels["a"]["saturated"], 0);
         assert_eq!(levels["b"]["saturated"], 0);
         assert_eq!(levels["mixed"]["saturated"], 30 * FRAME_SAMPLES);
