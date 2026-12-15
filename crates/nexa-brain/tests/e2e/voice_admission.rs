@@ -429,12 +429,16 @@ async fn climate_setup() -> Result<(Harness, MockServer)> {
     let h = Harness::start(
         |cfg| {
             cfg.core.home_assistant.url = ha.uri();
-            cfg.rooms
+            if let Some(living) = cfg
+                .rooms
                 .rooms
                 .iter_mut()
                 .find(|room| room.room_id == "living")
-                .unwrap()
-                .default_climate = Some(id.into());
+            {
+                living.default_climate = Some(id.into());
+            } else {
+                return;
+            }
             cfg.ha_controls.entities.insert(
                 id.into(),
                 vec!["set_temperature".into(), "set_hvac_mode".into()],

@@ -54,7 +54,10 @@ async fn only_an_independent_typed_target_can_validate_a_model_proposal() -> Res
         let reply = receive(&mut h.spoken).await?;
         h.playback().await?;
         assert_eq!(
-            llm.received_requests().await.unwrap().len(),
+            llm.received_requests()
+                .await
+                .ok_or("missing model requests")?
+                .len(),
             expected_calls,
             "{id} {reply}"
         );
