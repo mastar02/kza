@@ -177,3 +177,24 @@ def test_partial_vad_or_subthreshold_probe_never_invents_evidence():
     h90["trace"][24][1] = binder.PROBE_MIN - 0.01
     with pytest.raises(exp.Invalid, match="incompatible_trace"):
         live.decide(live.project(cur, h90))
+
+
+def test_exact_f32_scores_are_preserved_without_repairing_rounded_crops():
+    # Both fields of the native event use the same promoted f32. A different
+    # decimal in just one of them is insufficient evidence of an exact match.
+    frames = stream()
+    clip = frames[END].ends[0]
+    assert (live.HISTORY, live.TAIL) == (24, 24)
+    assert live.base.native_score(0.90) == binder.PROBE_MIN == clip.score
+    assert live.base.native_score(0.40) == binder.THRESHOLD
+    assert live.base.native_score(0.55) == live.base.BANK_MIN
+    for peak, claimed, expected in [
+        (binder.PROBE_MIN, binder.PROBE_MIN, "quiet_prefix"),
+        (0.90, 0.90, "quiet_prefix"),
+        (binder.PROBE_MIN, 0.90, "unanchored_probe"),
+        (0.90, binder.PROBE_MIN, "unanchored_probe"),
+        (binder.PROBE_MIN, binder.PROBE_MIN + 2**-24, "unanchored_probe"),
+    ]:
+        frames[24] = replace(frames[24], merged=peak)
+        frames[END] = replace(frames[END], ends=(replace(clip, score=claimed),))
+        assert live.decide(frames).reason == expected
