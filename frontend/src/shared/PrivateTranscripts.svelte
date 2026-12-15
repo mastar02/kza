@@ -4,6 +4,7 @@
   let { page, busy, load, close }: {
     page: PrivatePage; busy: boolean; load: (before: number) => void; close: () => void
   } = $props()
+  const score = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 3, maximumFractionDigits: 3 })
   const time = new Intl.DateTimeFormat('es-UY', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
   const groups = $derived.by(() => {
     const seen = new Set<number>()
@@ -62,6 +63,16 @@
       {#if evaluation.possible_miss}
         <p class="notice"><strong>Posible activación perdida.</strong> Se leyó «Nexa» al inicio sin un intento simultáneo
           en ninguna sala. Puede ser una mención durante la charla.</p>
+      {/if}
+      {#if evaluation.replay}
+        {@const r = evaluation.replay}
+        <details>
+          <summary>Detección de «Nexa» en el mismo recorte</summary>
+          <p>Máximo del detector principal · {score.format(r.primary_peak)} a los {r.primary_ms} ms</p>
+          <p>Máximo del candidato P12 · {score.format(r.probe_peak)} a los {r.probe_ms} ms</p>
+          <p>Ambos vuelven a empezar en silencio y reciben 800 ms de silencio al final.
+            Los puntajes tienen escalas distintas. Esta prueba local no activa pedidos.</p>
+        </details>
       {/if}
       <div class="comparison">
         {@render reading('Lectura original', row.text, evaluation.first, false, 'Sin transcripción inicial.')}

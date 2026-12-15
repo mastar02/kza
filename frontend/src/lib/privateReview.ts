@@ -20,7 +20,9 @@ type Check = 'pending' | 'done' | 'unavailable'
 export type Guess = {
   named: boolean; intent: keyof typeof intents; target: keyof typeof targets | null; percent: number | null
 }
+type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
 type Evaluation = {
+  replay?: Replay
   status: Check; text: string | null; changed: boolean; possible_miss: boolean
   first: Guess | null; second: Guess | null; third: Guess | null
 }
@@ -55,9 +57,22 @@ function guess(value: unknown, text: string | null): Guess | null {
     percent: g.percent as number | null }
 }
 
-function evaluation(value: unknown, original: string | null, alternative: string | null, ambient: boolean): Evaluation {
+function replay(value: unknown, duration: number): Replay {
+  const r = record(value)
+  const score = (p: unknown): p is number => typeof p === 'number' && p >= 0 && p <= 1
+  const frame = (n: unknown): n is number => positive(n) && n % 80 === 0 && n / 80 <= Math.ceil(duration / 80) + 10
+  if (!r || !exact(r, ['primary_peak', 'probe_peak', 'primary_ms', 'probe_ms']) ||
+      !score(r.primary_peak) || !score(r.probe_peak) || !frame(r.primary_ms) || !frame(r.probe_ms)) {
+    throw new Error('Invalid private wake replay')
+  }
+  return { primary_peak: r.primary_peak, probe_peak: r.probe_peak, primary_ms: r.primary_ms, probe_ms: r.probe_ms }
+}
+
+function evaluation(value: unknown, original: string | null, alternative: string | null, ambient: boolean, duration: number): Evaluation {
   const e = record(value)
-  if (!e || !exact(e, ['status', 'text', 'changed', 'possible_miss', 'first', 'second', 'third']) ||
+  const keys = ['status', 'text', 'changed', 'possible_miss', 'first', 'second', 'third']
+  if (e && Object.hasOwn(e, 'replay') && e.status !== 'pending') keys.push('replay')
+  if (!e || !exact(e, keys) ||
       !content(e.text) || (e.status !== 'done' && e.status !== 'pending' && e.status !== 'unavailable') ||
       (e.status === 'done') !== (e.text !== null) || typeof e.changed !== 'boolean' ||
       (e.changed && (!original || !e.text || original === e.text)) ||
@@ -68,7 +83,8 @@ function evaluation(value: unknown, original: string | null, alternative: string
   if (e.possible_miss && (!ambient || !(first?.named || third?.named))) {
     throw new Error('Invalid wake indicator')
   }
-  return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss, first, second, third }
+  const diagnostic = keys.includes('replay') ? { replay: replay(e.replay, duration) } : {}
+  return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss, first, second, third, ...diagnostic }
 }
 
 export function describeGuess(g: Guess): string {
@@ -144,7 +160,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
       index: cursor, at: row.at_ms, duration: row.duration_ms, kind: row.kind as keyof typeof labels,
       session: row.session, voice: row.voice, text: row.text, alternative: row.alternative,
       check: row.check, changed: row.changed, admitted: row.admitted,
-      evaluation: evaluation(row.evaluation, row.text, row.alternative, row.kind === 'conversation'),
+      evaluation: evaluation(row.evaluation, row.text, row.alternative, row.kind === 'conversation', row.duration_ms),
       continues: row.continues, interrupted: row.interrupted,
     }
   })

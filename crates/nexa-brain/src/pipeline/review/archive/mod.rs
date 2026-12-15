@@ -611,6 +611,7 @@ impl Archive {
                     "text":third,
                     "changed":row.comparison.changed,
                     "possible_miss":row.possible_miss(),
+                    "replay":row.comparison.replay,
                 },
                 "check":check,"changed":row.changed,"expires_at":expires_at,
                 "older":last && candidates.peek().is_some(),

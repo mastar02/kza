@@ -10,6 +10,38 @@ use tokio::time::Instant;
 
 pub(super) const MODEL: &str = "whisper-large-v3-int8-cpu";
 
+/// Private review only. A replay starts from silence, not from the room's
+/// live model state. A score cannot create even a possible-miss label.
+#[derive(serde::Serialize)]
+pub(super) struct Replay {
+    primary_peak: f32,
+    probe_peak: f32,
+    primary_ms: u32,
+    probe_ms: u32,
+}
+
+impl Replay {
+    fn checked(r: &nexa_proto::v1::WakeReplay, duration_ms: u32) -> Option<Self> {
+        let (primary_peak, probe_peak) = (r.primary_peak?, r.probe_peak?);
+        let frames = 1..=duration_ms.div_ceil(80) + 10;
+        if r.recipe != "oww-p12-v1"
+            || !(1..=12_000).contains(&duration_ms)
+            || !(0.0..=1.0).contains(&primary_peak)
+            || !(0.0..=1.0).contains(&probe_peak)
+            || !frames.contains(&r.primary_frame)
+            || !frames.contains(&r.probe_frame)
+        {
+            return None;
+        }
+        Some(Self {
+            primary_peak,
+            probe_peak,
+            primary_ms: r.primary_frame * 80,
+            probe_ms: r.probe_frame * 80,
+        })
+    }
+}
+
 pub(super) fn usable(result: &TranscribeResponse) -> bool {
     valid_comparison(result)
         && readable(&result.text)
@@ -20,6 +52,7 @@ pub(super) fn usable(result: &TranscribeResponse) -> bool {
 
 pub(super) struct Comparison {
     pub(super) result: Option<Sealed>,
+    pub(super) replay: Option<Replay>,
     pub(super) check: Check,
     pub(super) changed: bool,
     pub(super) named: bool,
@@ -32,6 +65,7 @@ impl Comparison {
     pub(super) fn new() -> Self {
         Self {
             result: None,
+            replay: None,
             check: Check::Ready,
             changed: false,
             named: false,
@@ -154,9 +188,18 @@ impl Archive {
             return;
         };
         row.comparison.check = Check::Failed;
-        let Some(result) = response.filter(|r| r.model_id == MODEL && usable(r)) else {
+        let Some(result) = response.filter(|r| r.model_id == MODEL) else {
             return;
         };
+        // A failed transcript quality check does not invalidate acoustic
+        // measurements. Conversely, a bad diagnostic cannot hide good text.
+        row.comparison.replay = result
+            .wake_replay
+            .as_ref()
+            .and_then(|r| Replay::checked(r, row.duration_ms));
+        if !usable(result) {
+            return;
+        }
         let Some(third) = self
             .cipher
             .seal(id, row.room, Part::Comparison, result.text.as_bytes())

@@ -126,6 +126,18 @@ describe('private comparison', () => {
     expect(read({ ...item, evaluation: { ...evaluation, status: 'unavailable' } }).rows[0]?.evaluation.text).toBeNull()
   })
 
+  it('keeps optional replay scores inside reviewed clips and rejects inconsistent frame positions', () => {
+    const replay = { primary_peak: 0.4, probe_peak: 0.9, primary_ms: 80, probe_ms: 2720 }
+    const reading = { ...compared.evaluation, replay }
+    expect(compare(reading).rows[0]?.evaluation.replay).toEqual(replay)
+    for (const extra of [{ primary_peak: NaN }, { probe_peak: 1.01 }, { primary_ms: 0 },
+      { probe_ms: 2800 }, { probe_ms: 81 }, { audio: 'x' }]) {
+      expect(() => compare({ ...reading, replay: { ...replay, ...extra } })).toThrow()
+    }
+    expect(() => read({ ...item, evaluation: { ...evaluation, replay } })).toThrow()
+    expect(() => compare({ ...reading, replay: null })).toThrow()
+  })
+
   it('rejects mismatched reads, implicit nulls, unknown keys and invalid percentages', () => {
     const done = compared.evaluation
     for (const bad of [undefined, null, 'done', { ...done, audio: 'forbidden' }, ...Object.keys(done).map(key =>

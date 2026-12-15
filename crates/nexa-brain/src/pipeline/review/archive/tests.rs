@@ -341,6 +341,95 @@ fn private_decoder_requires_both_budgets_and_retires_repeated_interruptions() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
+fn same_clip_wake_diagnostics_are_bounded_and_never_confer_intent_or_admission() {
+    use nexa_proto::v1::WakeReplay;
+    let pair = WakeReplay {
+        recipe: "oww-p12-v1".into(),
+        primary_peak: Some(0.125),
+        probe_peak: Some(1.0),
+        primary_frame: 1,
+        probe_frame: 35,
+    };
+    for (valid, replay) in [
+        (true, pair.clone()),
+        (
+            false,
+            WakeReplay {
+                recipe: "unexpected".into(),
+                ..pair.clone()
+            },
+        ),
+        (
+            false,
+            WakeReplay {
+                primary_peak: Some(f32::NAN),
+                ..pair.clone()
+            },
+        ),
+        (
+            false,
+            WakeReplay {
+                probe_peak: None,
+                ..pair.clone()
+            },
+        ),
+        (
+            false,
+            WakeReplay {
+                primary_frame: 0,
+                ..pair.clone()
+            },
+        ),
+        (
+            false,
+            WakeReplay {
+                probe_frame: 36,
+                ..pair.clone()
+            },
+        ),
+        (
+            false,
+            WakeReplay {
+                probe_peak: Some(1.1),
+                ..pair.clone()
+            },
+        ),
+    ] {
+        let mut a = Archive::new().unwrap();
+        let u = clip(1, 12_000, K::Command);
+        assert!(a.insert(0, 1_000, &u, 14_000, None));
+        let (id, _) = a.next("es").unwrap();
+        a.finish(id, None);
+        let (id, _) = a.comparison(20_000).unwrap();
+        let result = TranscribeResponse {
+            model_id: comparison::MODEL.to_owned(),
+            wake_replay: Some(replay),
+            no_speech_prob: if valid { 0.99 } else { 0.01 },
+            ..response("una prueba")
+        };
+        a.finish_comparison(id, Some(&result));
+        let mut page = a.page(0, "living", 0, 15_000).unwrap();
+        Archive::preview(&mut page, "living").unwrap();
+        let row = &page["rows"][0];
+        assert!(row["admitted"].is_null());
+        let e = &row["evaluation"];
+        assert_eq!(e["possible_miss"], false);
+        if valid {
+            assert_eq!(
+                e["replay"],
+                json!({"primary_peak":0.125,"probe_peak":1.0,
+                                         "primary_ms":80,"probe_ms":2800})
+            );
+            assert!(e["text"].is_null() && e["third"].is_null());
+        } else {
+            assert!(e["replay"].is_null());
+            assert_eq!(e["text"], "una prueba");
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
 fn independent_decoder_uses_unmodified_pcm_and_cannot_admit_a_turn() {
     let mut a = Archive::new().unwrap();
     let u = clip(1, 12_000, K::Command);

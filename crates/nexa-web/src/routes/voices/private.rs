@@ -92,12 +92,34 @@ impl Guess {
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
+struct Replay {
+    primary_peak: f64,
+    probe_peak: f64,
+    primary_ms: u32,
+    probe_ms: u32,
+}
+
+impl Replay {
+    fn valid(&self, duration_ms: u32) -> bool {
+        [self.primary_peak, self.probe_peak]
+            .into_iter()
+            .all(|p| (0.0..=1.0).contains(&p))
+            && [self.primary_ms, self.probe_ms].into_iter().all(|ms| {
+                ms > 0 && ms.is_multiple_of(80) && ms / 80 <= duration_ms.div_ceil(80) + 10
+            })
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 struct Evaluation {
     status: String,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     text: Option<String>,
     changed: bool,
     possible_miss: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay: Option<Replay>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     first: Option<Guess>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -116,6 +138,10 @@ impl Evaluation {
             && (!self.changed
                 || (row.text.is_some() && self.text.is_some() && self.text != row.text))
             && (!self.possible_miss || (row.kind == "conversation" && named))
+            && self
+                .replay
+                .as_ref()
+                .is_none_or(|replay| self.status != "pending" && replay.valid(row.duration_ms))
             && [
                 (&self.first, &row.text),
                 (&self.second, &row.alternative),
@@ -292,6 +318,30 @@ mod tests {
                 "possible_miss":true,"first":first,"second":second,"third":third}});
         let project = |r: &Value| page(json!({"rows":[r]}), "fixture", 0, 80);
         assert_eq!(project(&row).ok(), Some(json!({"rows":[row]})));
+        let mut pair = row.clone();
+        pair["evaluation"]["replay"] = json!({
+            "primary_peak":0.0, "probe_peak":1.0, "primary_ms":80, "probe_ms":2000
+        });
+        assert_eq!(project(&pair).ok(), Some(json!({"rows":[pair]})));
+        for (field, value) in [
+            ("primary_peak", json!(1.1)),
+            ("probe_peak", json!(-0.01)),
+            ("primary_ms", json!(0)),
+            ("probe_ms", json!(81)),
+            ("probe_ms", json!(2080)),
+            ("pcm", json!("data")),
+            ("extra", json!("unauthorized")),
+        ] {
+            let mut invalid = pair.clone();
+            invalid["evaluation"]["replay"][field] = value;
+            assert!(project(&invalid).is_err());
+        }
+        pair["evaluation"]["status"] = json!("pending");
+        pair["evaluation"]["text"] = Value::Null;
+        pair["evaluation"]["third"] = Value::Null;
+        pair["evaluation"]["changed"] = json!(false);
+        pair["evaluation"]["possible_miss"] = json!(false);
+        assert!(project(&pair).is_err());
         for target in [
             None,
             Some("hall"),
