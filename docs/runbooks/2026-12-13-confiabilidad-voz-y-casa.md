@@ -370,6 +370,39 @@ La implementación y las pruebas están en `crates/nexa-audiod/src/arbiter.rs`,
 `crates/nexa-audiod/tests/room_pipeline.rs`, `crates/nexa-nlu/tests/router.rs`
 y `crates/nexa-brain/tests/e2e.rs`.
 
+### Sala incierta y audio elegido
+
+**Estado** `proposed` · 2026-12-15 · Nexa v2. Prueba reversible de la rama
+de confiabilidad para 2.5.23. Sigue vigente la restricción de recuperación
+entre dos salas. No se habilita el rescate de tres o cuatro.
+
+Un micrófono lejano puede detectar el nombre antes que el cercano. Un golpe
+también puede producir el mayor pico de la casa. Para comparar las señales
+se toma el nivel sostenido durante tres bloques de 80 ms con probabilidad de
+voz de al menos 0,50, relativo al umbral de ruido de cada sala. El comienzo
+puede aprovechar hasta dos bloques previos contiguos y verificados. No se
+modifican las muestras entregadas al reconocedor. Se conserva evidencia de
+las otras capturas aunque hayan cedido antes de la elección.
+
+Si hay competencia, para inferir una habitación se exige evidencia de voz
+en todas las capturas y una ventaja de amplitud de al menos √2 sobre la
+siguiente. En caso de duda, el audio aún puede servir para una consulta o
+un pedido con destino propio. El indicador `ambiguous_source` impide usar
+la ubicación del micrófono como destino. No concede permisos. En un empate,
+«prendé la luz» necesita aclaración. «Prendé el escritorio» conserva sus
+comprobaciones de nombre, destino, permisos y capacidades. Una orden con
+varias partes se comprueba completa antes de empezar. No se abre una
+ventana de seguimiento local a partir del empate.
+
+En una instalación con varias salas revisar tanto la selección como la
+admisión y el recibo. Un audio publicado una sola vez puede requerir una
+aclaración. En el [banco de cuatro salas](../../tests-v2/voice_lab/ARRAY.md)
+se simulan las activaciones, la actividad de voz y las desconexiones. Para
+revertir, volver al paquete anterior completo con el instalador de KZA.
+Evitar mezclar un proceso de audio nuevo con un receptor que ignore el
+campo de sala incierta. Antes de reiniciar, terminar las comparaciones
+privadas útiles.
+
 ### Segunda orden de luz en la misma sala
 
 **Estado** `accepted` · 2026-12-14 · decisión del responsable de KZA para
@@ -858,6 +891,45 @@ Ver `pipeline::review::archive::tests`, `pipeline::review::speakers`,
 `shutdown_tests`, `nexa-brain/tests/e2e/private_review.rs` y
 `tests-v2/e2e/specs/private-review.spec.ts`. Validar la activación real
 con los indicadores del servicio.
+
+### Interpretar las lecturas en paralelo
+
+**Estado** `proposed` · 2026-12-15 · Nexa v2. La vista de revisión privada
+contrasta las lecturas disponibles sobre el mismo recorte. La gramática
+local informa la intención y el destino que reconoce. Los cruces de 0,40
+en el modelo habitual y 0,90 en el experimental P12 son referencias de
+laboratorio. Reiniciar el detector al comienzo del recorte cambia su
+historia. Ni el cruce ni el acuerdo entre motores validan el pedido.
+
+La simulación del panel usa una casa ficticia de cuatro salas. Solo expone
+un desenlace hipotético para lecturas con el nombre en una captura directa
+apta. La gramática puede asignar el origen de una captura directa a una
+orden de luz local. El panel nunca completa un destino ausente con otra
+lectura. Separa la luz del escritorio
+del conjunto con Cosmos y distingue el orden de encendido y apagado. No
+consulta la instalación, no llama al modelo conversacional y no genera
+recibos. Tramos ambientales, recuperados, secundarios, con recorte inicial,
+de seguimiento, de origen incierto o de versiones sin origen identificado
+quedan sin simulación. Los resultados desaparecen con la ventana privada.
+La pausa para visitas y el límite de 24 horas siguen vigentes.
+
+### Recuperación del proceso de voz
+
+Si el cerebro se detiene, comprobar el estado de la unidad y el contador de
+reinicios antes de tocar el socket. El proceso comprueba la propiedad y la
+exclusión mutua al recuperar un socket huérfano. Un fallo breve al aceptar
+clientes tiene reintentos acotados. Una avería persistente o un fin inesperado
+del servidor debe quedar visible como fallo para que systemd lo recupere.
+No eliminar el socket manualmente mientras pueda existir otro propietario.
+
+Solo se inicia el relevo de la preferencia privada con señal de cierre,
+ambos trabajos terminados correctamente y dentro de dos segundos. Si la
+escritura ya empezó, se espera con el bloqueo tomado. El supervisor limita
+la parada completa. Si el proceso muere justo después de publicar el
+marcador mediante renombrado, el arranque puede verlo igual que en un cierre
+normal. Después de cualquier caída comprobar el modo de revisión. Para
+visitas, pausar y verificar la confirmación antes de continuar. El marcador
+no contiene las grabaciones y el reinicio destruye la ventana.
 
 ## Cuando HA deniega el acceso
 

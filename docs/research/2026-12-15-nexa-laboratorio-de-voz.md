@@ -44,6 +44,33 @@ artefactos generados de otro protocolo y se repitió desde cero. Las etiquetas
 no intervienen en la captura. Para analizar transcripción por separado sí se
 recorta cada muestra según límites conocidos, con 320 ms a cada lado.
 
+## Equipos y observación de producción
+
+Los cuatro XVF3800 informaron firmware 2.0.6. Se consultaron en modo de
+lectura. Cada uno estaba detrás de un concentrador de 480 Mbit/s. Dos
+compartían controlador y los otros dos estaban en controladores distintos.
+Cada micrófono declaraba 400 mA y estaba activo, con la suspensión automática
+del dispositivo desactivada. Esos descriptores no miden la tensión ni la
+corriente entregada por un cable. Las cuatro capturas ALSA usaban S16_LE
+intercalado a 16 kHz, dos canales, período de 320 muestras y búfer de 5120.
+
+Los canales de salida informaron `OP_L = [8,0]` y `OP_R = [7,3]`. La salida
+ASR estaba habilitada con ganancia 1. Los equipos informaron ganancia de
+micrófono 90, referencia 8, AGC activo con límite 16, limitador y control
+de eco activos. En una lectura dos habían alcanzado el límite del AGC y
+dos informaban convergencia del cancelador. Son instantáneas. No prueban
+que el cancelador reciba una referencia útil durante una respuesta. No se
+cambió el firmware, el canal de captura ni los niveles del servidor.
+
+En 901 sondeos de 2.5.20 cada 10 segundos, durante 9000 segundos, las cuatro
+capturas avanzaron a 12,5 bloques/s. La antigüedad máxima observada fue
+80 ms. Hubo un descarte de audio, sin aumentos de los contadores de desborde
+de ALSA o del anillo. De 65 turnos con decisión de admisión, uno fue admitido
+y 64 rechazados, 60 por falta de una invocación verificada. Esta proporción
+no mide la sensibilidad. Se desconoce cuántos eran pedidos y cuántos eran
+disparos espurios. El sondeo puede pasar por alto cortes breves, señal inútil
+y pedidos que nunca llegaron a activar un detector.
+
 ## Medición inicial de la cadena
 
 El simulador entrega a la captura los WAV mono de 16 kHz en bloques de
@@ -205,6 +232,89 @@ umbrales. El error máximo absoluto fue 0,000000209 en el actual y cero en el
 experimental. La mediana del cálculo conjunto bajó de 279 a 164 ms en CPU.
 `replay_parity.py` reproduce la prueba. Solo verifica concordancia numérica.
 
+### Dos usos distintos de P12
+
+En `a332f34e` se mantuvieron el modelo habitual y los dos ritmos adicionales.
+Se permitió que P12 a 0,90 alimentara la misma ruta secundaria restringida
+de doble transcripción. En `84900d89` se ensayó P12 a 0,90 como única
+cabeza y 800 ms de silencio reforzado con
+[`--settle-ms`](../../tests-v2/voice_lab/ENDPOINT.md). Ambas corridas
+usan la misma habitación simulada y Whisper Turbo con haz 5 sin indicaciones.
+
+| Ensayo sintético | Entregadas / 102 | Correctas / 102 | Entregadas / 120 | Correctas / 120 | Admisiones en 576 controles |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Referencia 2.5.21 | 62 | 34 | 70 | 22 | 24 |
+| P12 adicional | 98 | 40 | 91 | 22 | 24 |
+| P12 único y 800 ms | 98 | 63 | 90 | 36 | 44 |
+
+Como detector adicional se ganaron siete aciertos y se perdió uno en ajuste.
+El disparo anticipado cambió el recorte. En la primera reserva, entregar
+21 pedidos adicionales no recuperó ninguna respuesta correcta. En ajuste
+hubo 28 desacuerdos de palabras entre motores y doce descartes por patrón
+en la vía secundaria. Como detector único se ganaron 31 y se perdieron dos
+en ajuste. En la primera reserva se ganaron 14 sin pérdidas. No hubo efectos
+indebidos ni duplicados observados con esos parámetros, pero las admisiones
+en controles subieron también en la primera reserva, de doce a 21. Ambos
+ensayos quedan bloqueados para sustituir el detector.
+
+En el [ensayo de cómputo compartido](../../tests-v2/voice_lab/SHARED_WAKE.md)
+se compararon 54.389 tramas y 348 pares de picos. Compartir el historial
+de espectrogramas y representaciones dio resultados idénticos a las dos
+cabezas independientes. Sobre 6802 tramas medidas, la mediana por bloque
+fue 1,059 ms con la habitual, 2,113 ms con ambas independientes y 1,065 ms
+con ambas compartidas. La prueba de CPU no mide verificación ni despacho.
+
+### Verificación fonética y por letras
+
+Se probaron dos modelos Wav2Vec2 cuantizados con la
+[prueba de prefijo CTC](../../tests-v2/voice_lab/INITIAL_CTC.md).
+Cada ejecución usa dos hilos de CPU, WAV completos y un umbral elegido
+solo en ajuste. Se evalúa el nombre inicial, sin autoridad para actuar.
+
+| Representación y decisión | Pedidos / 102 | Falsos en 288 sin nombre de guard | Falsos en 252 controles intactos de confusión |
+| --- | ---: | ---: | ---: |
+| Letras, ruta más probable | 77 | 0 | 2 |
+| Letras, probabilidad acumulada ≥ 0,00001 | 100 | 6 | 47 |
+| Fonemas, ruta más probable | 81 | 0 | 7 |
+| Fonemas, probabilidad acumulada ≥ 0,025 | 102 | 0 | 15 |
+
+La mediana por WAV en ajuste fue 1069 ms para letras y 1086 ms para
+fonemas, con picos de proceso de 1689 y 1806 MiB. Los 15 falsos fonéticos
+intactos fueron 11 de 12 «Nexas» y 4 de 12 «Nexia». Al cortar parcialmente
+una negación, el verificador fonético marcó el nombre como inicial en 17/36
+casos. Con una cita fueron 12/36. Si el prefijo desaparecía del todo, el
+sufijo era idéntico por construcción al pedido y se marcó en ambos grupos
+36/36 veces. La evidencia anterior al recorte es imprescindible.
+
+## Selección con cuatro micrófonos
+
+El [simulador de salas](../../tests-v2/voice_lab/ARRAY.md) rotó 51 ondas
+entre cuatro orígenes y dos órdenes de llegada, con ocho perfiles. Son
+3264 ensayos de activación y VAD controlados. La señal, el árbitro y la
+publicación recorren el proceso de audio. El SHA-256 del plan es
+`ed1c5b1331c61aee2aa08f4770ec74e88a96d7dbd0247fafdbef7daefbe89389`.
+
+| Perfil | Referencia 30038b18 | Voz sostenida 5ee102e6 |
+| --- | ---: | ---: |
+| Voz clara, ganancia, impacto o desconexión, por perfil | 408/408 | 408/408 |
+| Micrófono lejano anticipado | 400/408 | 408/408 |
+| Impacto lejano sin voz, tres o más salas | 0/408 | 0/408 |
+| Publicaciones con silencio | 0 | 0 |
+| Empates con una única publicación | 408 | 408 |
+| Ensayos con duplicados | 0 | 0 |
+
+En los 204 pares empatados, invertir el orden cambió el micrófono elegido.
+La versión con voz sostenida indicó origen ambiguo en los 408 empates y
+las 408 desconexiones. La ruta simulada de reserva de grupo consiguió
+408/408 en el caso de impacto sin voz, todos ambiguos. Se mantiene fuera de
+producción. Pruebas dirigidas posteriores encontraron y reprodujeron la
+pérdida de evidencia cuando una sala llega después de que otra se retiró,
+y una ventana de continuación acústica tras un empate. Se agregaron pruebas
+específicas de ambas condiciones. Al repetir los 3264 casos sin rescate
+de grupo en `5ee102e6` se conservaron los resultados de `2d9ab5f5`. El
+[procedimiento operativo](../runbooks/2026-12-13-confiabilidad-voz-y-casa.md#sala-incierta-y-audio-elegido)
+explica la distinción entre elegir audio e inferir un destino.
+
 ## Interrupciones durante una respuesta
 
 El [ensayo de reproducción](../../tests-v2/voice_lab/BARGE.md) en
@@ -229,6 +339,15 @@ sola no hubo interrupciones ni entregas, incluso con menciones de Nexa.
 Con ganancia 0,70 el veto de eco eliminó respectivamente el 87,50 % y el
 76,56 % de los primeros 320 ms. Una entrega de audio no demuestra una
 transcripción ni una acción exitosa.
+
+El primer filtro causal aumentó las entregas con P12 de 18/60 a 53/60
+usando las mismas mezclas. Al dejar que la interrupción cambiara el resto
+de la reproducción, se obtuvieron 54/60. Se interrumpieron 60/60 con una
+demora de 240 / 700 / 940 ms. Con siete trayectos en lugar de dos se
+obtuvieron 31 y 30 entregas, respectivamente, y diez interrupciones falsas
+en 120 controles con nombre. Al simular movimiento y deriva se obtuvieron
+28 y 26 entregas. Se descarta desplegar el filtro sobre la base del primer
+resultado. Las mezclas permanecen como regresión para los siguientes ensayos.
 
 ## Límites estadísticos
 
