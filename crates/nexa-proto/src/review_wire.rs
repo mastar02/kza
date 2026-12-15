@@ -1,0 +1,85 @@
+//! Never expose review identifiers, digests, key material or payloads in Debug.
+use crate::v1;
+use std::fmt;
+
+macro_rules! redact {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("[private review]")
+            }
+        }
+    )+};
+}
+
+redact!(
+    v1::ReviewFrame,
+    v1::review_frame::Body,
+    v1::ReviewDirective,
+    v1::review_directive::Body,
+    v1::ReviewHello,
+    v1::ReviewGrant,
+    v1::ReviewFetch,
+    v1::ReviewSealed,
+);
+
+#[cfg(test)]
+mod tests {
+    use crate::v1::{
+        ReviewDirective, ReviewFetch, ReviewFrame, ReviewGrant, ReviewHello, ReviewSealed,
+        review_directive::Body as Directive, review_frame::Body as Frame,
+    };
+    use prost::Message;
+
+    fn check<T: Message + PartialEq + Default>(message: T) -> Result<(), prost::DecodeError> {
+        let decoded = T::decode(message.encode_to_vec().as_slice())?;
+        assert_eq!(message, decoded);
+        assert_eq!(format!("{decoded:#?}"), "[private review]");
+        Ok(())
+    }
+
+    #[test]
+    fn epoch_presence_survives_nested_protobuf_even_at_boot() -> Result<(), prost::DecodeError> {
+        for epoch in [None, Some(0), Some(42)] {
+            let hello = ReviewHello {
+                capture_epoch: epoch,
+            };
+            assert_eq!(hello.encode_to_vec().is_empty(), epoch.is_none());
+            check(hello)?;
+            let frame = Frame::Hello(hello);
+            assert_eq!(format!("{frame:?}"), "[private review]");
+            check(ReviewFrame { body: Some(frame) })?;
+            let grant = ReviewGrant {
+                session: vec![1; 16],
+                capture_epoch: epoch,
+                issued_at_unix_ms: 42,
+                since_unix_ms: 41,
+                room_ids: vec!["fixture".into()],
+            };
+            check(grant.clone())?;
+            check(ReviewDirective {
+                body: Some(Directive::Grant(grant)),
+            })?;
+            let fetch = ReviewFetch {
+                capture_epoch: epoch,
+                ticket: 3,
+                ..Default::default()
+            };
+            check(fetch.clone())?;
+            let directive = Directive::Fetch(fetch);
+            assert_eq!(format!("{directive:?}"), "[private review]");
+            check(ReviewDirective {
+                body: Some(directive),
+            })?;
+        }
+        let reply = ReviewSealed {
+            ticket: 3,
+            exchange_key: vec![2; 32],
+            body: vec![7; 16],
+        };
+        check(reply.clone())?;
+        check(ReviewFrame {
+            body: Some(Frame::Sealed(reply)),
+        })
+    }
+}

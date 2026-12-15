@@ -8,16 +8,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proto_root.join("nexa/v1/ml.proto"),
         proto_root.join("nexa/v1/memory.proto"),
         proto_root.join("nexa/v1/control.proto"),
+        #[cfg(feature = "private-pair")]
+        proto_root.join("nexa/v1/review_ingress.proto"),
     ];
 
     for proto in &protos {
         println!("cargo:rerun-if-changed={}", proto.display());
     }
 
-    tonic_build::configure()
+    let builder = tonic_build::configure()
         .build_server(true)
-        .build_client(true)
-        .compile_protos(&protos, &[proto_root])?;
+        .build_client(true);
+    // prost requires Debug on Message. Supply redacted implementations for
+    // the dedicated review exchange, including the two oneof bodies.
+    #[cfg(feature = "private-pair")]
+    let builder = [
+        ".nexa.v1.ReviewFrame",
+        ".nexa.v1.ReviewDirective",
+        ".nexa.v1.ReviewHello",
+        ".nexa.v1.ReviewGrant",
+        ".nexa.v1.ReviewFetch",
+        ".nexa.v1.ReviewSealed",
+    ]
+    .into_iter()
+    .fold(builder, |builder, path| builder.skip_debug(path));
+
+    builder.compile_protos(&protos, &[proto_root])?;
 
     Ok(())
 }

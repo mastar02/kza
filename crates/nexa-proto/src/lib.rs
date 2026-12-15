@@ -10,6 +10,9 @@ pub mod v1 {
     tonic::include_proto!("nexa.v1");
 }
 
+#[cfg(feature = "private-pair")]
+mod review_wire;
+
 /// Canonical socket file names under `$XDG_RUNTIME_DIR/nexa/`.
 pub mod sockets {
     pub const AUDIO: &str = "audio.sock";

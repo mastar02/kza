@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package nexa.v1;
+
+// Dedicated local review exchange. Not part of the live utterance stream.
+// Authenticate the peer and revalidate consent, epoch, age and ownership
+// independently at both ends. No message is permission to act on a device.
+service ReviewIngress {
+  rpc Exchange(stream ReviewFrame) returns (stream ReviewDirective);
+}
+
+message ReviewFrame {
+  oneof body {
+    ReviewHello hello = 1;
+    ReviewSealed sealed = 2;
+  }
+}
+
+message ReviewDirective {
+  oneof body {
+    ReviewGrant grant = 1;
+    ReviewFetch fetch = 2;
+  }
+}
+
+message ReviewHello {
+  // Required by the receiver. Zero is a valid initial capture epoch.
+  optional uint64 capture_epoch = 1;
+}
+
+message ReviewGrant {
+  bytes session = 1;
+  optional uint64 capture_epoch = 2;
+  uint64 issued_at_unix_ms = 3;
+  uint64 since_unix_ms = 4;
+  repeated string room_ids = 5;
+}
+
+message ReviewFetch {
+  bytes session = 1;
+  string utterance_id = 2;
+  string room_id = 3;
+  optional uint64 capture_epoch = 4;
+  uint64 captured_at_unix_ms = 5;
+  uint64 audio_start_bound_unix_ms = 6;
+  uint32 live_channel = 7;
+  uint32 samples = 8;
+  bytes active_sha256 = 9;
+  bytes exchange_key = 10; // One-use requester X25519 public key.
+  uint64 ticket = 11;
+}
+
+message ReviewSealed {
+  uint64 ticket = 1;
+  bytes exchange_key = 2; // One-use responder X25519 public key.
+  bytes body = 3; // Encrypted paired mono S16LE and authentication tag.
+}
