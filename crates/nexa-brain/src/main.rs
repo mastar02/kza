@@ -29,28 +29,43 @@ use tokio::time::{Instant, timeout_at};
 struct Options {
     config_dir: PathBuf,
     standalone: bool,
+    force_voice_evaluation: bool,
 }
 
 impl Options {
     fn parse() -> io::Result<Self> {
-        let mut args = env::args_os().skip(1);
-        let mut config_dir = env::var_os("NEXA_CONFIG_DIR").map(PathBuf::from);
+        Self::from_args(
+            env::args_os().skip(1),
+            env::var_os("NEXA_CONFIG_DIR").map(PathBuf::from),
+        )
+    }
+
+    fn from_args(
+        mut args: impl Iterator<Item = std::ffi::OsString>,
+        mut config_dir: Option<PathBuf>,
+    ) -> io::Result<Self> {
         let mut standalone = false;
+        let mut force_voice_evaluation = false;
         while let Some(argument) = args.next() {
             match argument.to_str() {
                 Some("--config-dir" | "--config") => {
-                    config_dir = Some(PathBuf::from(args.next().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "--config-dir requires a directory",
-                        )
-                    })?));
+                    config_dir = Some(PathBuf::from(
+                        args.next()
+                            .filter(|p| !p.is_empty() && !p.as_encoded_bytes().starts_with(b"--"))
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "--config-dir requires a directory",
+                                )
+                            })?,
+                    ));
                 }
                 Some("--standalone-test") => standalone = true,
+                Some("--voice-evaluation-only") => force_voice_evaluation = true,
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "usage: nexa-brain [--config-dir PATH] [--standalone-test]",
+                        "usage: nexa-brain [--config-dir PATH] [--standalone-test] [--voice-evaluation-only]",
                     ));
                 }
             }
@@ -58,7 +73,16 @@ impl Options {
         Ok(Self {
             config_dir: config_dir.unwrap_or_else(|| PathBuf::from("/etc/nexa")),
             standalone,
+            force_voice_evaluation,
         })
+    }
+
+    fn load_config(&self) -> Result<LoadedBundle, nexa_config::ConfigError> {
+        let mut config = LoadedBundle::load_from_dir(&self.config_dir)?;
+        // A temporary user-unit override can only *add* the block. It must
+        // never undo the site policy or need a copy of the private config.
+        config.core.audio.voice_evaluation_only |= self.force_voice_evaluation;
+        Ok(config)
     }
 }
 
@@ -77,9 +101,8 @@ async fn run() -> Result<(), BrainError> {
     let options = Options::parse()?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let config =
-        tokio::task::spawn_blocking(move || LoadedBundle::load_from_dir(options.config_dir))
-            .await??;
+    let standalone = options.standalone;
+    let config = tokio::task::spawn_blocking(move || options.load_config()).await??;
     let runtime = env::var_os("RUNTIME_DIRECTORY")
         .map(PathBuf::from)
         .or_else(|| env::var_os("XDG_RUNTIME_DIR").map(|dir| Path::new(&dir).join("nexa")))
@@ -87,7 +110,7 @@ async fn run() -> Result<(), BrainError> {
     // Keep exclusive ownership until both control and voice have drained,
     // even when the control server finishes first.
     let bound = BoundControl::bind(&runtime.join(sockets::BRAIN)).await?;
-    let token = home_token(&config.core.paths.secrets_dir, options.standalone).await?;
+    let token = home_token(&config.core.paths.secrets_dir, standalone).await?;
     let home = token
         .as_deref()
         .map(|token| HomeDependencies::new(&config, token))
@@ -199,6 +222,50 @@ fn main() -> Result<(), BrainError> {
     let result = runtime.block_on(run());
     runtime.shutdown_timeout(Duration::from_millis(400));
     result
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    #[test]
+    fn evaluation_switch_can_only_add_a_block() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("rooms.toml"),
+            include_str!("../../../config/nexa/rooms.example.toml"),
+        )?;
+        let base = include_str!("../../../config/nexa/nexa.toml");
+        for site in [false, true] {
+            let toml = base.replacen(
+                "[audio]",
+                &format!("[audio]\nvoice_evaluation_only = {site}"),
+                1,
+            );
+            std::fs::write(dir.path().join("nexa.toml"), &toml)?;
+            for flag in [false, true] {
+                let mut args = vec!["--config-dir".into(), dir.path().as_os_str().to_owned()];
+                if flag {
+                    args.push("--voice-evaluation-only".into());
+                }
+                let options = Options::from_args(args.into_iter(), Some("/unused".into()))?;
+                assert!(!options.standalone);
+                assert_eq!(
+                    options.load_config()?.core.audio.voice_evaluation_only,
+                    flag || site
+                );
+                assert_eq!(std::fs::read_to_string(dir.path().join("nexa.toml"))?, toml);
+            }
+        }
+        for invalid in [
+            vec!["--config-dir", "--voice-evaluation-only"],
+            vec!["--voice-evaluation-only=false"],
+            vec!["--voice-evaluation-only", "--enable-voice"],
+        ] {
+            assert!(Options::from_args(invalid.into_iter().map(Into::into), None).is_err());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

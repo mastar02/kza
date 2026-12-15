@@ -956,10 +956,17 @@ de salida, como temporizadores o respuestas habladas.
 
 1. Como operador de Nexa, avisar a los habitantes. Esperar que terminen
    las lecturas privadas útiles y guardar una copia comprobada de la
-   configuración. Con el paquete compatible, bajo `[audio]` y antes de
-   cualquier subsección, usar `voice_evaluation_only = true`. Por defecto
-   está desactivado y la clave se omite. Aplicar el cambio mediante el
-   procedimiento de servicio de KZA.
+   configuración y de las unidades. Para un ensayo temporal como usuario
+   `nexa`, comprobar que la orden de arranque efectiva sea la del paquete.
+   En una extensión propia y reversible de `nexa-brain.service`, mantener
+   esa misma orden con `--voice-evaluation-only` agregado al final.
+   Aplicar la actualización de unidades de usuario y reiniciar Brain
+   mediante el procedimiento de KZA. El argumento solo puede activar
+   el bloqueo. Una versión antigua que no lo reconozca rechazará el
+   arranque. No se necesita modificar ni duplicar `/etc/nexa`.
+   En una instalación ya configurada para ensayos también sirve
+   `voice_evaluation_only = true` bajo `[audio]`. Por defecto está
+   desactivado y la clave se omite.
 2. Comprobar la versión de Brain, la conexión con audio y el aviso
    **Ensayo de voz activo** en la revisión de Casa o Acceso. Verificar
    además que el estado administrativo de la revisión tenga
@@ -989,9 +996,11 @@ de salida, como temporizadores o respuestas habladas.
 6. Al aparecer visitas, pausar y borrar audios. El bloqueo de ejecución
    sigue activo aun en pausa. Para salir del ensayo confirmar que la tanda
    terminó, agotar las comparaciones útiles y avisar antes de reactivar
-   la voz. Restaurar la configuración compatible comprobando cambios
-   intermedios. Reiniciar Brain con su servicio de usuario y verificar el
-   estado desactivado. Para volver a 2.5.23 quitar primero la clave nueva,
+   la voz. Quitar solo la extensión del ensayo tras verificar su huella.
+   Restaurar la configuración compatible comprobando cambios intermedios.
+   Recargar las unidades de usuario, reiniciar Brain y verificar el estado
+   desactivado. Para volver a 2.5.23 quitar primero tanto el argumento
+   como la clave nueva si se usaron,
    usar `deploy/install-release.sh --user rollback v2.5.23` desde la
    instalación y comprobar el manifiesto, servicios y panel. El respaldo
    no contiene los pedidos de la ventana efímera.
