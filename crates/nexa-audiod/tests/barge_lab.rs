@@ -71,6 +71,7 @@ struct Models {
     wake: OpenWakeWord,
     inference: Duration,
     threshold: f32,
+    threshold_frames: usize,
 }
 type Shared = Arc<Mutex<Models>>;
 
@@ -79,7 +80,7 @@ type Shared = Arc<Mutex<Models>>;
 // including observe_playback, even if the RPC receipt is still in flight.
 struct Barrier {
     models: Shared,
-    ready: mpsc::UnboundedSender<()>,
+    ready: mpsc::UnboundedSender<bool>,
     permit: sync::Receiver<()>,
 }
 
@@ -88,7 +89,11 @@ impl VadEngine for Barrier {
         self.models.lock().unwrap().vad.reset();
     }
     fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
-        self.ready.send(()).map_err(|_| AudioError::Unavailable)?;
+        // The production echo matcher precedes both stateful engines. Mark
+        // what they actually saw without running a second detector.
+        self.ready
+            .send(samples.iter().all(|&x| x == 0.))
+            .map_err(|_| AudioError::Unavailable)?;
         self.permit
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| AudioError::Unavailable)?;
@@ -110,6 +115,9 @@ impl WakeEngine for Primary {
         let start = Instant::now();
         let score = models.wake.wake_score(samples)?;
         models.inference += start.elapsed();
+        if score >= models.threshold {
+            models.threshold_frames += 1;
+        }
         Ok(score)
     }
 }
@@ -139,9 +147,10 @@ async fn replay(models: &Shared, mut mix: signal::Mix<'_>) -> Value {
         m.vad.reset();
         m.wake.reset();
         m.inference = Duration::ZERO;
+        m.threshold_frames = 0;
         m.threshold
     };
-    let mut output = playback::Playback::new(mix.first);
+    let mut output = playback::Playback::new(&mix);
     let service = output.service.clone();
     let mut events = service
         .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
@@ -177,7 +186,7 @@ async fn replay(models: &Shared, mut mix: signal::Mix<'_>) -> Value {
         // Delays are at least one block. The microphone only references
         // packets already accepted by the simulated 24 kHz speaker.
         send.send(mix.input(n, output.emitted_until)).await.unwrap();
-        arrived.recv().await.unwrap();
+        mix.observe_vad(n, arrived.recv().await.unwrap());
         output.advance(&mix, n).await;
         if let Some((at, when)) = output.interrupted
             && at == n * FRAME_SAMPLES
@@ -197,6 +206,7 @@ async fn replay(models: &Shared, mut mix: signal::Mix<'_>) -> Value {
     // decision. It is never allowed to open another capture.
     send.send(vec![0.; FRAME_SAMPLES]).await.unwrap();
     arrived.recv().await.unwrap();
+    let threshold_frames = models.lock().unwrap().threshold_frames;
     let counts = loop {
         let mut snapshot = service
             .get_microphones(Request::new(Empty {}))
@@ -227,6 +237,8 @@ async fn replay(models: &Shared, mut mix: signal::Mix<'_>) -> Value {
         "stop_sample":output.interrupted.map(|(at,_)|at),
         "burst_us":cost.map(|(wall,_)|wall),
         "onnx_us":cost.map(|(_,engine)|engine),
+        "threshold_frames":threshold_frames,"masked_frames":mix.masked_frames(),
+        "guard_blocked":counts.guard_blocked_frames,"incomplete":counts.incomplete,
         "detected":counts.detected,"published":counts.published,"dropped":counts.dropped,
         "no_speech":counts.no_speech,"blocked":counts.playback_blocked_frames,
         "leading_speech_cut":first.as_ref().is_some_and(|u|u.leading_speech_cut),
@@ -260,6 +272,7 @@ async fn synthetic_playback_interruption() {
         vad,
         wake,
         threshold,
+        threshold_frames: 0,
         inference: Duration::ZERO,
     }));
     let mut out = BufWriter::new(File::create_new(path("NEXA_BARGE_RESULTS")).unwrap());

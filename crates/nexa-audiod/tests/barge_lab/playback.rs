@@ -40,7 +40,7 @@ pub(super) struct Playback {
 }
 
 impl Playback {
-    pub fn new(first: usize) -> Self {
+    pub fn new(mix: &signal::Mix<'_>) -> Self {
         let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
         control.acknowledge_resumed(0).unwrap();
         let (speaker, writes) = mpsc::unbounded_channel();
@@ -58,22 +58,26 @@ impl Playback {
             )
             .unwrap(),
         );
-        let mut client = AudioServiceClient::new(AudioServiceServer::from_arc(service.clone()));
         let (stream, rx) = mpsc::channel(1);
-        let task = tokio::spawn(async move {
-            let receipt = client
-                .play_audio_stream(ReceiverStream::new(rx))
-                .await
-                .unwrap()
-                .into_inner();
-            (Instant::now(), receipt)
+        // A silent RPC would still reserve the zone and engage the playback
+        // veto. Never open one for the microphone-only reference.
+        let task = mix.uses_playback().then(|| {
+            let mut client = AudioServiceClient::new(AudioServiceServer::from_arc(service.clone()));
+            tokio::spawn(async move {
+                let receipt = client
+                    .play_audio_stream(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                (Instant::now(), receipt)
+            })
         });
         Self {
             service,
             stream,
             writes,
-            task: Some(task),
-            emitted_until: first,
+            task,
+            emitted_until: mix.first,
             interrupted: None,
         }
     }

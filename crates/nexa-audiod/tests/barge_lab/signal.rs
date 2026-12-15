@@ -15,6 +15,16 @@ pub(super) struct Sample {
     samples: usize,
 }
 
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    #[default]
+    Ordinary,
+    Reference,
+    Mention,
+    Invocation,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Trial {
@@ -24,6 +34,8 @@ pub(super) struct Trial {
     pub lead: usize,
     pub gain: u16,
     pub delay_ms: usize,
+    #[serde(default)]
+    mode: Mode,
 }
 
 pub(super) struct Signal {
@@ -103,6 +115,7 @@ pub(super) struct Mix<'a> {
     pub first: usize,
     pub end: usize,
     pub injected: Vec<f32>,
+    masked: Vec<bool>,
 }
 
 impl<'a> Mix<'a> {
@@ -111,7 +124,21 @@ impl<'a> Mix<'a> {
         let dry = &signals[trial.source];
         let answer = samples[trial.reply].answer(&signals[trial.reply]);
         let first = source.onset / FRAME_SAMPLES - trial.lead;
-        let end = source.end.div_ceil(FRAME_SAMPLES) + 8;
+        let mut end = source.end.div_ceil(FRAME_SAMPLES) + 8;
+        match trial.mode {
+            Mode::Ordinary => {}
+            Mode::Reference => assert!(trial.gain == 0 && trial.delay_ms == 0),
+            Mode::Mention | Mode::Invocation => {
+                let suffix = if trial.mode == Mode::Mention {
+                    "-055-0"
+                } else {
+                    "-056-0"
+                };
+                assert!(!trial.user && samples[trial.reply].id.ends_with(suffix));
+                // Even short source windows must schedule the entire negative.
+                end = end.max(first + answer.len().div_ceil(FRAME_SAMPLES));
+            }
+        }
         assert!(first > 0 && end < source.samples / FRAME_SAMPLES);
         assert!(trial.gain == 0 || trial.delay_ms >= 80);
         Self {
@@ -122,11 +149,28 @@ impl<'a> Mix<'a> {
             first,
             end,
             injected: Vec::with_capacity(source.samples),
+            masked: vec![false; source.samples / FRAME_SAMPLES],
         }
     }
 
     pub fn frames(&self) -> usize {
         self.source.samples / FRAME_SAMPLES
+    }
+
+    pub fn uses_playback(&self) -> bool {
+        self.trial.mode != Mode::Reference
+    }
+
+    pub fn observe_vad(&mut self, n: usize, silent: bool) {
+        // Don't attribute zero-valued input to the veto.
+        self.masked[n] = silent
+            && self.injected[n * FRAME_SAMPLES..(n + 1) * FRAME_SAMPLES]
+                .iter()
+                .any(|&x| x != 0.);
+    }
+
+    pub fn masked_frames(&self) -> usize {
+        self.masked.iter().filter(|&&v| v).count()
     }
 
     // The speaker runs at 24 kHz. Resample the same 16 kHz answer by 3/2,
@@ -215,11 +259,16 @@ impl<'a> Mix<'a> {
         let mut spoken_kept = 0;
         let mut retained = 0;
         let mut prefix = 0;
+        let mut masked = 0;
+        let mut masked_prefix = 0;
         let mut first_sample = self.source.end;
         for i in self.source.onset..self.source.end {
             let voice = self.dry.speech[i / FRAME_SAMPLES];
             spoken += usize::from(voice);
-            if i % FRAME_SAMPLES < kept[i / FRAME_SAMPLES] {
+            if self.masked[i / FRAME_SAMPLES] {
+                masked += 1;
+                masked_prefix += usize::from(i - self.source.onset < 4 * FRAME_SAMPLES);
+            } else if i % FRAME_SAMPLES < kept[i / FRAME_SAMPLES] {
                 first_sample = first_sample.min(i);
                 retained += 1;
                 spoken_kept += usize::from(voice);
@@ -229,6 +278,7 @@ impl<'a> Mix<'a> {
         json!({
             "samples":self.source.end-self.source.onset,"retained":retained,
             "leading_lost":first_sample-self.source.onset,"prefix_kept":prefix,
+            "masked":masked,"masked_prefix":masked_prefix,
             "speech":spoken,"speech_kept":spoken_kept,"unmatched_chunks":unmatched,
         })
     }
@@ -256,6 +306,7 @@ fn fixture() -> ([Sample; 2], [Signal; 2], Trial) {
             lead: 4,
             gain: 200,
             delay_ms: 80,
+            mode: Mode::Ordinary,
         },
     )
 }
@@ -300,12 +351,85 @@ fn blanked_or_repeated_frames_never_inflate_retention() {
 }
 
 #[tokio::test]
+async fn reference_has_the_same_microphone_blocks_but_never_opens_output() {
+    let (samples, mut signals, mut reference) = fixture();
+    let (_, _, mut ordinary) = fixture();
+    for (i, x) in signals[0].pcm.iter_mut().enumerate() {
+        *x = (i % 131) as f32 / 1024.;
+    }
+    ordinary.gain = 0;
+    ordinary.delay_ms = 0;
+    reference.gain = 0;
+    reference.delay_ms = 0;
+    reference.mode = Mode::Reference;
+    for user in [true, false] {
+        ordinary.user = user;
+        reference.user = user;
+        let mut live = Mix::new(&samples, &signals, &ordinary);
+        let mut dry = Mix::new(&samples, &signals, &reference);
+        let mut output = playback::Playback::new(&dry);
+        for n in 0..live.frames() {
+            output.advance(&dry, n).await;
+            assert!(output.finished() && output.interrupted.is_none());
+            assert_eq!(output.emitted_until, dry.first);
+            assert_eq!(live.input(n, n), dry.input(n, output.emitted_until));
+            let zones = output
+                .service
+                .get_zones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!zones.zones[0].speaking);
+        }
+    }
+}
+
+#[test]
+fn named_reply_keeps_the_user_absent_and_is_scheduled_in_full() {
+    let (mut samples, mut signals, mut trial) = fixture();
+    samples[1].id = "tune-1-055-0".into();
+    samples[1].onset = FRAME_SAMPLES;
+    samples[1].end = 20 * FRAME_SAMPLES;
+    signals[0].pcm[samples[0].onset..].fill(0.9);
+    trial.mode = Mode::Mention;
+    trial.user = false;
+    trial.gain = 700;
+    let mut mix = Mix::new(&samples, &signals, &trial);
+    assert_eq!(mix.end - mix.first, 19);
+    for n in 0..mix.frames() {
+        let frame = mix.input(n, n.min(mix.end));
+        // Only the delayed 0.5 reply at gain 0.7 and its reflection.
+        assert!(frame.iter().all(|&x| (0.0..0.4).contains(&x)));
+    }
+    assert!(mix.injected.iter().any(|&x| x > 0.39));
+    assert!(mix.coverage(None).is_null());
+}
+
+#[test]
+fn masking_requires_nonsilent_input_and_counts_only_the_intersection_with_the_prefix() {
+    let (mut samples, signals, trial) = fixture();
+    samples[0].onset += 320;
+    samples[0].end += 320;
+    let mut mix = Mix::new(&samples, &signals, &trial);
+    mix.injected = vec![0.; samples[0].samples];
+    mix.observe_vad(15, true);
+    assert_eq!(mix.masked_frames(), 0);
+    mix.injected[16 * FRAME_SAMPLES] = 0.01;
+    mix.injected[17 * FRAME_SAMPLES] = 0.01;
+    mix.observe_vad(16, true);
+    mix.observe_vad(17, false);
+    assert_eq!(mix.masked_frames(), 1);
+    assert_eq!(mix.coverage(None)["masked_prefix"], FRAME_SAMPLES - 320);
+    assert_eq!(mix.coverage(None)["masked"], FRAME_SAMPLES - 320);
+}
+
+#[tokio::test]
 async fn in_process_rpc_proves_completion_and_barge_in_without_models() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (samples, signals, trial) = fixture();
         let mix = Mix::new(&samples, &signals, &trial);
         for interrupt in [true, false] {
-            let mut output = playback::Playback::new(mix.first);
+            let mut output = playback::Playback::new(&mix);
             for n in mix.first..=mix.end {
                 output.advance(&mix, n).await;
                 if interrupt && n == mix.first {
