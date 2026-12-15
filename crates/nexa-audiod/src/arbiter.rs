@@ -137,6 +137,19 @@ impl WakeArbiter {
         wake_score: f32,
         initial_rms: f32,
     ) -> WakeClaim {
+        self.begin_with_lead(room_id, now, wake_score, initial_rms, [0.; 2])
+    }
+
+    /// Up to two voiced frames immediately before this trigger can complete
+    /// a three-frame window. A pre-trigger peak alone cannot enter the rank.
+    pub(crate) fn begin_with_lead(
+        &self,
+        room_id: &str,
+        now: Instant,
+        wake_score: f32,
+        initial_rms: f32,
+        lead: [f32; 2],
+    ) -> WakeClaim {
         let mut state = self
             .state
             .lock()
@@ -160,7 +173,7 @@ impl WakeArbiter {
             started_at: now,
             completed_at: None,
             peak_rms: sanitize(initial_rms),
-            last_voice: [0.; 2],
+            last_voice: lead.map(sanitize),
             sustained_voice: 0.,
             wake_score: sanitize(wake_score),
             won: false,
@@ -854,6 +867,38 @@ mod tests {
             assert!(matches!(out, ArbitrationOutcome::Yielded { .. }));
             assert!(hold.is_none());
             a.reject_endpoint();
+        }
+    }
+
+    #[test]
+    fn late_trigger_keeps_the_stressed_syllable_only_across_continuous_speech() {
+        for voice in [0.1, 0.9] {
+            let t = Instant::now();
+            let arb = WakeArbiter::default();
+            let first = arb.begin("hall", t, 0.9, 0.04);
+            for _ in 0..3 {
+                first.observe_frame(0.04, 0.9, 0.01);
+            }
+            let local = arb.begin_with_lead(
+                "living",
+                t + Duration::from_millis(240),
+                0.6,
+                0.07,
+                [7., 6.],
+            );
+            local.observe_frame(0.07, voice, 0.01);
+            for _ in 0..3 {
+                local.observe_frame(0.02, 0.9, 0.01);
+            }
+            let end = t + Duration::from_secs(2);
+            assert_eq!(
+                first.finish(0.02, end) == ArbitrationOutcome::Won,
+                voice < 0.5
+            );
+            assert_eq!(
+                local.finish(0.02, end) == ArbitrationOutcome::Won,
+                voice >= 0.5
+            );
         }
     }
 

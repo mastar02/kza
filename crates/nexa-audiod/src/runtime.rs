@@ -956,6 +956,33 @@ fn wake_preroll_start(history: &VecDeque<PrerollFrame>, speaking: bool, floor: f
     fallback
 }
 
+/// Seed only the still-open, contiguous portion of a 240 ms voice window.
+/// Different microphone triggers can straddle the same stressed syllable.
+fn voice_lead(
+    history: &VecDeque<PrerollFrame>,
+    at: Option<FrameOrigin>,
+    threshold: f32,
+) -> [f32; 2] {
+    let mut result = [0.; 2];
+    let Some(mut next) = at else { return result };
+    for ((pcm, voiced, older), slot) in history.iter().rev().zip(result.iter_mut().rev()) {
+        let Some(prev) = older else { break };
+        if !voiced
+            || prev.index.checked_add(1) != Some(next.index)
+            || !next.bound.accepts(prev.bound)
+        {
+            break;
+        }
+        let rms = frame_rms(pcm);
+        if !(threshold > 0. && rms >= threshold) {
+            break;
+        }
+        *slot = rms / threshold;
+        next = *prev;
+    }
+    result
+}
+
 fn late_voice_level(history: &VecDeque<PrerollFrame>, start: usize, quiet: bool) -> f32 {
     if !quiet
         || start >= history.len().saturating_sub(WAKE_PREROLL_FRAMES)
@@ -2282,11 +2309,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 .map(|(_, parent)| parent);
             ambient_history = AmbientHistory::default();
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
+            let lead = if !speaking && interruption_frames == 0 && !recording.leading_speech_cut {
+                voice_lead(&preroll, origin, endpoint.level_threshold())
+            } else {
+                [0.; 2]
+            };
             for (prior, _, stamp) in preroll.drain(..).skip(start) {
                 recording.append_stamped(&prior, stamp);
             }
             recording.append_stamped(frame, origin);
-            let claim = arbiter.begin(&room.room_id, now, score, rms.max(voiced_level));
+            let claim =
+                arbiter.begin_with_lead(&room.room_id, now, score, rms.max(voiced_level), lead);
             claim.observe_frame(rms, speech, endpoint.level_threshold());
             current = Some((endpoint, recording, claim));
             capture_busy.store(true, Ordering::Release);
@@ -2830,6 +2863,38 @@ mod onset_tests {
         assert!(!record(UtteranceKind::Ambient, 12, false).has_doa);
         assert!(!record(UtteranceKind::Ambient, 24, true).has_doa);
         assert!(!record(UtteranceKind::FollowUp, 12, true).has_doa);
+    }
+
+    #[test]
+    fn voice_lead_uses_only_two_adjacent_voiced_frames_above_the_room_floor() {
+        let start = AmbientStamp::now();
+        let at = |index| {
+            Some(FrameOrigin {
+                index,
+                bound: later(start, index * 80),
+                channels: None,
+            })
+        };
+        let mut history = VecDeque::from([
+            ([0.75; FRAME_SAMPLES], true, at(1)),
+            ([0.125; FRAME_SAMPLES], true, at(2)),
+            ([0.25; FRAME_SAMPLES], true, at(3)),
+        ]);
+        let lead = |h: &VecDeque<_>| voice_lead(h, at(4), 0.0625);
+        assert_eq!(lead(&history), [2., 4.]);
+        assert_eq!(voice_lead(&history, None, 0.0625), [0.; 2]);
+        assert_eq!(voice_lead(&history, at(5), 0.0625), [0.; 2]);
+        assert_eq!(voice_lead(&history, at(4), 0.5), [0.; 2]);
+        history[1].1 = false;
+        assert_eq!(lead(&history), [0., 4.]);
+        history[1].1 = true;
+        history[1].2 = at(1);
+        assert_eq!(lead(&history), [0., 4.]);
+        history[2].1 = false;
+        assert_eq!(lead(&history), [0.; 2]);
+        history[2].1 = true;
+        history[2].2 = None;
+        assert_eq!(lead(&history), [0.; 2]);
     }
 
     #[test]
