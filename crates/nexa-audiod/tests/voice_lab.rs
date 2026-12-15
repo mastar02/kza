@@ -49,6 +49,31 @@ mod probe_input;
 #[path = "voice_lab/cadence.rs"]
 mod cadence;
 
+#[cfg(feature = "voice-lab")]
+#[path = "voice_lab/early_tail.rs"]
+mod early_tail;
+
+async fn tail_state(
+    service: &AudioService<Ma1260, Simulation>,
+    request: WaitForCommandTailRequest,
+    timeout_ms: u64,
+) -> &'static str {
+    let result = tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        service.wait_for_command_tail(Request::new(request)),
+    )
+    .await;
+    match result
+        .ok()
+        .and_then(Result::ok)
+        .map(|v| v.into_inner().state())
+    {
+        Some(CommandTailState::Quiet) => "quiet",
+        Some(CommandTailState::Continued) => "continued",
+        _ => "unknown",
+    }
+}
+
 struct Pcm(Arc<[f32]>, Option<cadence::Cadence>);
 
 impl CaptureSource for Pcm {
@@ -277,6 +302,7 @@ impl Lab {
         &self,
         pcm: Arc<[f32]>,
         clock: Option<cadence::Cadence>,
+        #[cfg(feature = "voice-lab")] mut readings: Option<&mut early_tail::Readings>,
         #[cfg(feature = "voice-lab")] cursor: Option<inference_cache::Cursor>,
         #[cfg(feature = "voice-lab")] mut follows: Option<&mut inference_cache::Follows>,
     ) -> Value {
@@ -361,21 +387,27 @@ impl Lab {
                 event = events.next() => {
                     let u = event.unwrap().unwrap();
                     #[cfg(feature = "voice-lab")]
+                    let received = readings.as_ref().map(|_| Instant::now());
+                    #[cfg(feature = "voice-lab")]
                     if let Some(log) = follows.as_deref_mut() {
                         log.observe(&u, &pcm, false);
                     }
                     if u.kind() == UtteranceKind::FollowUp { continue; }
                     assert!(matches!(u.kind(), UtteranceKind::Command | UtteranceKind::MultiRateWake));
                     assert!(u.pcm_f32le.len().is_multiple_of(4));
-                    let samples: Vec<_> = u.pcm_f32le.as_chunks::<4>().0.iter()
-                        .map(|b| f32::from_le_bytes(*b)).collect();
-                    let start = (0..=pcm.len()-samples.len()).step_by(FRAME_SAMPLES)
-                        .find(|&n| pcm[n..n+samples.len()] == samples).unwrap();
                     endpoints.push(WaitForCommandTailRequest {
                         utterance_id: u.utterance_id,
                         room_id: u.room_id,
                         capture_epoch: u.capture_epoch,
                     });
+                    #[cfg(feature = "voice-lab")]
+                    if let Some(log) = readings.as_deref_mut() {
+                        log.observe(received.unwrap(), &service, endpoints.last().unwrap());
+                    }
+                    let samples: Vec<_> = u.pcm_f32le.as_chunks::<4>().0.iter()
+                        .map(|b| f32::from_le_bytes(*b)).collect();
+                    let start = (0..=pcm.len()-samples.len()).step_by(FRAME_SAMPLES)
+                        .find(|&n| pcm[n..n+samples.len()] == samples).unwrap();
                     clips.push(json!({
                         "start":start, "end":start+samples.len(), "kind":u.kind,
                         "score":u.wake_score, "rms":u.rms, "solo":u.uncontested_wake,
@@ -391,21 +423,18 @@ impl Lab {
         // Recorded decision time is not the latency of live capture.
         assert_eq!(endpoints.len(), clips.len());
         for (request, clip) in endpoints.into_iter().zip(&mut clips) {
-            let result = tokio::time::timeout(
-                Duration::from_millis(250),
-                service.wait_for_command_tail(Request::new(request)),
-            )
-            .await;
-            let status = match result
-                .ok()
-                .and_then(Result::ok)
-                .map(|v| v.into_inner().state())
-            {
-                Some(CommandTailState::Quiet) => "quiet",
-                Some(CommandTailState::Continued) => "continued",
-                _ => "unknown",
-            };
+            #[cfg(feature = "voice-lab")]
+            let before = readings.as_ref().map(|_| Instant::now());
+            let status = tail_state(&service, request, 250).await;
+            #[cfg(feature = "voice-lab")]
+            if let Some(log) = readings.as_deref_mut() {
+                log.late(before.unwrap(), status);
+            }
             clip["command_tail"] = json!(status);
+        }
+        #[cfg(feature = "voice-lab")]
+        if let Some(log) = readings {
+            log.drain().await;
         }
         stop.send_replace(true);
         worker.await.unwrap().unwrap();
@@ -718,13 +747,16 @@ async fn synthetic_capture() {
     assert!(
         env::var_os("NEXA_LAB_CACHE_WRITE").is_none()
             && env::var_os("NEXA_LAB_CACHE_READ").is_none()
-            && env::var_os("NEXA_LAB_FOLLOW_REPORT").is_none(),
-        "inference cache and follow report require voice-lab"
+            && env::var_os("NEXA_LAB_FOLLOW_REPORT").is_none()
+            && env::var_os("NEXA_LAB_TAIL_REPORT").is_none(),
+        "inference cache and reports require voice-lab"
     );
     let paced = cadence::enabled(
         env::var_os("NEXA_LAB_PACED").as_deref(),
         cfg!(feature = "voice-lab") && env::var_os("NEXA_LAB_CACHE_READ").is_some(),
     );
+    #[cfg(feature = "voice-lab")]
+    let mut report = early_tail::open(&out, paced, cache.as_ref());
     init_cpu().unwrap();
     let open = || OpenWakeWord::open(&model_path).unwrap();
     let extra = with_bank.then(|| [open(), open()]);
@@ -773,7 +805,15 @@ async fn synthetic_capture() {
         #[cfg(feature = "voice-lab")]
         let mut follows = cache.as_ref().and_then(inference_cache::Cache::follows);
         #[cfg(feature = "voice-lab")]
-        let replay = lab.replay(pcm, clock.clone(), cursor.clone(), follows.as_mut());
+        let mut readings = report.as_ref().map(|_| early_tail::Readings::default());
+        #[cfg(feature = "voice-lab")]
+        let replay = lab.replay(
+            pcm,
+            clock.clone(),
+            readings.as_mut(),
+            cursor.clone(),
+            follows.as_mut(),
+        );
         #[cfg(not(feature = "voice-lab"))]
         let replay = lab.replay(pcm, clock);
         let mut result = tokio::time::timeout(limit, replay)
@@ -781,6 +821,10 @@ async fn synthetic_capture() {
             .unwrap_or_else(|_| panic!("capture timeout at {id}"));
         result["id"] = row["id"].clone();
         result["sha256"] = row["sha256"].clone();
+        #[cfg(feature = "voice-lab")]
+        if let Some(report) = &mut report {
+            writeln!(report, "{}", readings.unwrap().finish(&result)).unwrap();
+        }
         result["threshold"] = json!(threshold);
         if settle_ms != 0 {
             result["settle_ms"] = json!(settle_ms);
