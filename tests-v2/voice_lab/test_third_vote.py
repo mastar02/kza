@@ -45,6 +45,24 @@ def evidence(t=TEXT, q=QWEN, p=PARAKEET):
     return old, third, new
 
 
+@pytest.mark.parametrize(
+    "metric", ["avg_logprob", "compression_ratio", "no_speech_prob"]
+)
+@pytest.mark.parametrize("bad", [None, False, "0", float("nan"), float("inf")])
+def test_no_strict_vote_from_missing_or_non_numeric_confidence(metric, bad):
+    old, third, new = evidence()
+    old["reads"][0][metric] = bad
+    assert report.vote(old, third, new)["reason"] == "signal"
+    del old["reads"][0][metric]
+    assert report.vote(old, third, new)["reason"] == "signal"
+
+
+def test_decision_and_mock_must_see_the_same_verifier():
+    old, third, new = evidence()
+    with pytest.raises(exp.Invalid, match="different_shadow"):
+        report.vote(old, third, new | {"shadow": TEXT})
+
+
 def test_matches_rust_without_number_rewrite_or_aliases():
     assert report.words("¡NEXA! Año 40%, A_b2") == ("nexa", "ano", "40", "a_b2")
     assert report.words("Nexa, ENCENDE\u0301") == ("nexa", "encende")

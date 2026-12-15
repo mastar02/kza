@@ -71,6 +71,10 @@ def strict_reason(original, rebound, third):
     if rebound["command_tail"] != "quiet":
         return "tail"
     first = original["reads"][0]
+    for key in ("no_speech_prob", "avg_logprob", "compression_ratio"):
+        value = first.get(key)
+        if type(value) not in (int, float) or not -1 <= value <= 2:
+            return "signal"
     if not (
         0 < original["rms"] <= 1
         and 0.60 <= original["score"] <= 1
@@ -115,6 +119,9 @@ def compare(expected, actual):
 def vote(original, third, rebound):
     t = original["reads"][0]["text"]
     p = original["shadow"]
+    # Rebinding may replace timing and clipping metadata, never the words
+    # that determined which synthetic input was eligible for substitution.
+    require(rebound is None or rebound.get("shadow") == p, "different_shadow")
     q = third["reads"][0]["text"]
     old, new = compare(t, p), compare(t, q)
     secondary = original["kind"] == 5

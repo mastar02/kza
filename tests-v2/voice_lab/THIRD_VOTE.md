@@ -48,9 +48,13 @@ autorización, vigencia, ni ejecución.
    lista completa de palabras idéntica, comenzando exactamente por Nexa y con
    cuerpo. Puede ocultar advertencias del verificador original. Se excluye de
    toda decisión de continuación.
-5. El brazo **estricto** añade tres superficies explícitas de imperativo local
-   de luz con Nexa inicial, idéntico verbo y destino. Solo permite variar
-   cortesía y presencia del artículo. Se abstiene ante contexto adicional,
+5. El brazo **estricto** exige que las tres lecturas coincidan en una forma
+   directa con Nexa inicial, idéntico verbo y destino. La expresión `DIRECT`
+   admite prender, encender y apagar, variantes con «me», luz o luces,
+   la sala implícita o «del escritorio». La comparación conserva el número
+   y el pronombre, permite variar cortesía y artículo e ignora acentos.
+   «Nexa prende la luz» también podría ser una descripción. Por eso la
+   forma sintáctica por sí sola no demuestra un pedido. Se abstiene ante contexto adicional,
    preguntas, citas, negaciones, otras intenciones, corte inicial en cualquiera
    de las capturas, competencia o cola distinta de `quiet`. Exige RMS positivo,
    puntuación al menos 0,60 y los límites conservadores de Turbo para
@@ -63,7 +67,8 @@ autorización, vigencia, ni ejecución.
    local. Usar como control las lecturas originales del vínculo. Evaluar cada
    pedido completo, sus efectos y la respuesta. Exigir más pedidos correctos
    en ajuste y reserva, sin pérdidas en ningún conjunto ni nuevas exposiciones
-   en controles, efectos indebidos, duplicados o salidas a un modelo. La grilla
+   en controles ni nuevas salidas a un modelo. Exigir además cero efectos
+   indebidos y cero duplicados en términos absolutos. La grilla
    solo negativa debe permanecer sin exposiciones nuevas. Sin recibos no se
    puede concluir mejora de ejecución. Ningún informe promueve una versión.
 
@@ -84,14 +89,22 @@ al modelo ordenadas bajo `LC_ALL=C`.
 ```bash
 set -eu
 umask 077
+MODEL_LIST=$(realpath "$MODEL_LIST")
 MODEL="$ASSETS/candidates/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
 MODEL_SHA=d09690ea73f57ad10a67a6f6c3c168a0006223e1a64398a1d68fc1c6cb16ebf9
 printf '%s  %s\n' "$MODEL_SHA" "$MODEL_LIST" | sha256sum -c -
-(cd "$MODEL" && sha256sum -c "$MODEL_LIST")
+verify_model() (
+  set -eo pipefail
+  cd "$MODEL"
+  test -z "$(find tokenizer -type l -print -quit)"
+  find conv_frontend.onnx decoder.int8.onnx encoder.int8.onnx tokenizer -type f -print0 |
+    LC_ALL=C sort -z | xargs -0 sha256sum | cmp - "$MODEL_LIST"
+)
+verify_model
 CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 \
   python tests-v2/voice_lab/recognize.py "$BANK" "$ASSETS" "$Q/third.jsonl" \
   --capture "$N/capture.jsonl" --engine qwen3 --cpu-threads 2 --frozen
-(cd "$MODEL" && sha256sum -c "$MODEL_LIST")
+verify_model
 sha256sum "$Q/third.jsonl" "$Q/third.meta.json"
 ```
 
@@ -103,6 +116,9 @@ archivo auxiliar, las lecturas y la captura. Se verifica el inventario de
 los 21 programas de esa revisión y se exige reconstruir el mismo vínculo
 con el código del análisis. Es válido omitir `--rebind` para estudiar
 únicamente el acuerdo textual. En ese caso `strict_available=false`.
+Definir `N_SHA`, `Q_SHA`, `META_SHA` y `R_SHA` con las huellas de los cuatro
+archivos que las preceden en el comando. Elegir dos rutas de salida nuevas
+fuera del repositorio, `OUT` y `OUT_COMPARE`.
 
 ```bash
 COMMON=(--bank "$BANK" --assets "$ASSETS" --model "$MODEL_LIST" "$MODEL_SHA"
@@ -119,6 +135,8 @@ requiere un archivo de recibos nuevo. Usar el mismo binario de laboratorio,
 `NEXA_LAB_CONCURRENCY=1` y `NEXA_LAB_SUGGESTION` sin definir. No simular
 con las filas de `votes.jsonl`, que solo contienen diagnósticos. La columna
 `shadow_ms` de las tres entradas sigue midiendo Parakeet.
+Usar `CONTROL`, `OPT` y `STRICT` para las rutas de los tres recibos y sus
+variables con sufijo `_SHA` para las huellas registradas al generarlos.
 
 ```bash
 python tests-v2/voice_lab/third_vote.py "$OUT_COMPARE" "${COMMON[@]}" \

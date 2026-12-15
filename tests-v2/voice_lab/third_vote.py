@@ -134,18 +134,21 @@ def main(argv=None):
             with tempfile.TemporaryDirectory(dir=output) as scratch:
                 work = Path(scratch)
                 data = execute(args, work)
+                # Do not publish simulator inputs if the report itself is invalid.
+                json.dumps(data, allow_nan=False)
                 for name in data["artifacts"]:
                     (work / name).rename(output / name)
             run.update(data, state="complete")
-        except (Exception, KeyboardInterrupt) as error:
+        except Exception as error:
             run["error"] = (
                 str(error)
                 if isinstance(error, Invalid)
                 else "invalid_or_missing_evidence"
             )
         run["ended_utc"] = datetime.now(UTC).isoformat()
+        report_json = json.dumps(run, sort_keys=True, indent=2, allow_nan=False)
         with (output / "run.json").open("x", encoding="utf8") as dest:
-            json.dump(run, dest, sort_keys=True, indent=2, allow_nan=False)
+            dest.write(report_json)
         print(run["state"], run.get("error", run.get("clips")))
         return 0 if run["state"] == "complete" else 2
     finally:
