@@ -178,7 +178,9 @@ pub fn short_home_fragment(text: &str) -> bool {
     let (lead, target) = tokens.split_at(i);
     let short = match lead {
         [] | [_] | [_, "la" | "el" | "las" | "los"] => true,
-        [a, b, "la" | "el" | "las" | "los"] => a.len().min(b.len()) <= 2,
+        // A stray initial letter or a split known verb, not arbitrary
+        // short words in conversational phrases such as "me gusta".
+        [a, b, "la" | "el" | "las" | "los"] => a.len() == 1 || action(&format!("{a}{b}")).is_some(),
         _ => false,
     };
     let nominal = match target {
@@ -233,6 +235,7 @@ mod tests {
             "Nexa, a para la cocina.",
             "Nexa, a paga el aire acondicionado",
             "Nexa, pren de las lámparas del salón",
+            "Nexa, enc endé la luz del hall",
             "Nexa, a para la luz de la cocina",
             "Nexa, apa ga la sala de estar",
             "Nexa, la oficina",
@@ -253,6 +256,10 @@ mod tests {
             "Nexa, explicame cómo encender el aire",
             "Nexa, dame una receta de cocina",
             "Nexa, una receta de cocina",
+            "Nexa, me gusta la música",
+            "Nexa, hablame de la cocina",
+            "Nexa, vivo en la cocina",
+            "Nexa, voy a la cocina",
             "Nexa, luz y sombra",
             "Nexa, la luz del día",
             "Nexa, a para el escritorio que tengo en casa",

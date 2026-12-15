@@ -115,6 +115,9 @@ async fn ordinary_chat_mentions_do_not_wait_for_the_tail_or_authorize_model_acti
         "quién prendió el escritorio",
         "¿cómo funciona una lámpara?",
         "contame algo sobre la música del salón",
+        "me gusta la música",
+        "hablame de la cocina",
+        "vivo en la cocina",
     ]
     .map(|phrase| (phrase, "turn_on", 0.99));
     // The model proposes the same real-looking effect to every question.
@@ -146,6 +149,47 @@ async fn ordinary_chat_mentions_do_not_wait_for_the_tail_or_authorize_model_acti
         assert!(posts(&ha).await?.is_empty(), "{phrase}");
     }
     h.stop().await
+}
+
+#[tokio::test]
+async fn a_repeat_notice_and_split_verbs_still_require_the_end_of_speech() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for (id, text, score, state, expected) in [
+        (
+            "weak",
+            "__weak_fragment__",
+            0.55,
+            Tail::Continued,
+            "speech_continued",
+        ),
+        (
+            "split",
+            "Nexa, enc endé la luz del hall.",
+            0.98,
+            Tail::Continued,
+            "speech_continued",
+        ),
+        (
+            "unknown",
+            "Nexa, a para la sala de estar.",
+            0.98,
+            Tail::Unspecified,
+            "speech_tail_unavailable",
+        ),
+    ] {
+        h.clock.advance(10);
+        h.tail.answer(id, state).await;
+        h.capture_from("living", id, text, Kind::Command, score, "")
+            .await?;
+        vetoed(&mut events, id, expected).await?;
+        let calls = std::mem::take(&mut *h.tail.requests.lock().await);
+        assert_eq!(calls.len(), 1, "{id}");
+        assert_eq!(calls[0].utterance_id, id);
+    }
+    assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
 }
 
 #[tokio::test]
