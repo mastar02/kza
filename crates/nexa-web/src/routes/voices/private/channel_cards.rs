@@ -93,6 +93,35 @@ fn levels_reject_extra_partial_and_positional_objects() {
 }
 
 #[test]
+fn every_display_tenth_survives_json_and_integer_s16_levels_are_admitted() {
+    // Same quantizer as Paired::card, then through the actual page parser.
+    for n in -1431..=1431 {
+        let value = f64::from(n) / 10.;
+        let round_trip: f64 = serde_json::from_str(&json!(value).to_string()).unwrap();
+        assert_eq!(round_trip * 10., f64::from(n));
+    }
+    // Sweep uniform samples, including the near-limit transition.
+    // A half-scale background also exercises independent ratio rounding.
+    let mut r = row();
+    r["duration_ms"] = json!(160);
+    let tenth = |x: f64| (200. * x.log10()).round() / 10.;
+    for n in (1..=32768).step_by(37).chain([32440, 32441, 32767, 32768]) {
+        let level = f64::from(n) / 32768.;
+        let near = if n >= 32441 { 1280 } else { 0 };
+        let db = tenth(level);
+        let background = tenth(0.5);
+        let ratio = tenth(level / 0.5);
+        r["channels"] = json!({
+            "live_channel":0,"frames":2,"voice_frames":1,"background_frames":1,
+            "clipped_samples":[near,near],"zero_frames":[0,0],"power_ratio_db":[ratio,-ratio],
+            "levels_dbfs":{"voice":[db,background],"background":[background,db]}
+        });
+        let decoded: Value = serde_json::from_str(&r.to_string()).unwrap();
+        assert!(project(&decoded).is_ok(), "amplitude {n}");
+    }
+}
+
+#[test]
 fn levels_share_zero_frames_and_near_limit_samples_across_both_classes() {
     let mut r = measured();
     r["channels"]["levels_dbfs"] = json!({"voice":[null,-33.6],"background":[null,-31.4]});

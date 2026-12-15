@@ -131,7 +131,8 @@ fn channel_levels_dbfs_distinguish_gain_from_contrast() {
     let mut u = input(1);
     let meta = u.channels.as_mut().unwrap();
     // Same 2:1 RMS contrast on both channels, 4:1 absolute levels.
-    // One silent frame in channel 1 is already accounted for in the class means.
+    // input() supplies one entirely silent frame on the second channel.
+    assert_eq!(meta.zero_frames, [0, 1]);
     meta.voice_energy = [4096_u64, 1024].map(|x| x * x * 1280 * 12).into();
     meta.background_energy = [2048_u64, 512].map(|x| x * x * 1280 * 8).into();
     meta.energy = (0..2)
