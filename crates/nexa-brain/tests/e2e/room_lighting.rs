@@ -4,6 +4,8 @@
 mod ambiguous_source;
 #[path = "room_lighting/multi_rate_queries.rs"]
 mod multi_rate_queries;
+#[path = "room_lighting/multi_rate_switches.rs"]
+mod multi_rate_switches;
 
 use super::*;
 use std::sync::{
