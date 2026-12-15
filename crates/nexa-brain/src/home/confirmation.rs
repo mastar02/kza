@@ -294,6 +294,37 @@ mod tests {
             );
             assert!(!brain.local_light_switch(&action, "living"));
         }
+        for operation in [
+            Operation::Brightness {
+                brightness: Level::Percent(50),
+            },
+            Operation::ColorTempKelvin {
+                color_temp_kelvin: 3200,
+                brightness: None,
+            },
+        ] {
+            let action = EffectIntent {
+                entity_id: "light.stairs".into(),
+                operation,
+            };
+            assert!(brain.local_light_adjustment(&action, "hall"));
+            assert!(!brain.local_light_adjustment(&action, "living"));
+            assert!(!brain.local_light_switch(&action, "hall"));
+            let shared = EffectIntent {
+                entity_id: "light.shared".into(),
+                ..action
+            };
+            assert!(!brain.local_light_adjustment(&shared, "living"));
+            assert!(!brain.local_light_adjustment(&shared, "cocina"));
+        }
+        let color = EffectIntent {
+            entity_id: "light.stairs".into(),
+            operation: Operation::RgbColor {
+                rgb_color: [255, 255, 0],
+                brightness: None,
+            },
+        };
+        assert!(!brain.local_light_adjustment(&color, "hall"));
         brain.shutdown();
         Ok(())
     }

@@ -212,6 +212,7 @@ async fn a_private_dimmer_needs_complete_playback_a_later_capture_and_a_short_li
             "expired",
             "new-wake",
             "different",
+            "short-adjustment",
             "quoted",
             "other-room",
         ] {
@@ -262,6 +263,7 @@ async fn a_private_dimmer_needs_complete_playback_a_later_capture_and_a_short_li
                 "quoted" => "«Apagá la luz»",
                 "other-room" => "Apagá la luz del living",
                 "different" => "Poné la luz al 30%",
+                "short-adjustment" => "Subila al 50",
                 _ => "Apagá la luz",
             };
             let result = refused(&mut h, &mut events, &format!("after-{id}"), text, "", kind).await;
