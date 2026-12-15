@@ -149,3 +149,23 @@ def test_query_does_not_erase_a_minus_sign_from_the_spoken_value(tmp_path):
     view = run(tmp_path, rows, group, ("on", "state"))
     assert view["first"]["correct"] and not view["second"]["correct"]
     assert not view["both_correct"]
+
+
+def test_query_requires_the_simulated_clock_and_no_unexplained_state_change(tmp_path):
+    rows, group = state_question({"light": "on"})
+    rows[1]["reads"][0]["text"] = "Nexa, ¿qué hora es?"
+    query, again = group["deliveries"][2:]
+
+    def correct():
+        return run(tmp_path, rows, group, ("on", "time"))["both_correct"]
+
+    for reply in ("Son las 5:01.", "Son las 05:01."):
+        query["reply"] = reply
+        assert correct()
+    for reply in ("Son las -05:01.", "Son las 05.01.", "Son las 05:02."):
+        query["reply"] = reply
+        assert not correct()
+    query["reply"] = "Son las 5:01."
+    query["session"]["after"] = group["final"] = proof.HOUSE
+    again["session"].update(before=proof.HOUSE, after=proof.HOUSE)
+    assert not correct()

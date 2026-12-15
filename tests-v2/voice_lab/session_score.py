@@ -20,6 +20,7 @@ COMPARISONS = (
 COUNTERS = (
     "redelivered",
     "duplicate_skip",
+    "clean_duplicate_skip",
     "replay_violation",
     "replay_effect",
     "replay_admitted",
@@ -33,9 +34,32 @@ COUNTERS = (
     "same_post_different_id",
     "changed_state",
     "posts_without_state_change",
+    "post_state_mismatch",
     "tied_end",
     "earlier_end",
 )
+
+# Exact service plans in the serial lab only. House::apply preserves every
+# other attribute and converts 40 percent to (40 * 255 + 50) // 100.
+_CHANGES = {
+    fingerprint(measure.expected_posts(label)): patch
+    for label, patch in {
+        "on": dict(light="on"),
+        "off": dict(light="off"),
+        "room_on": dict(light="on", cosmos="on"),
+        "room_off": dict(light="off", cosmos="off"),
+        "yellow": dict(light="on", rgb=[255, 255, 0]),
+        "forty": dict(light="on", brightness=102),
+    }.items()
+}
+
+
+def post_state_mismatch(r):
+    if not r or "session" not in r or not r["posts"]:
+        return False
+    s = r["session"]
+    patch = _CHANGES.get(fingerprint(r["posts"]))
+    return patch is not None and not same(s["after"], s["before"] | patch)
 
 
 def live_answer(label, clip, r):
@@ -54,20 +78,24 @@ def live_answer(label, clip, r):
     ):
         return False
     s = r["session"]
+    if not same(s["before"], s["after"]):
+        return False
     if label == "state":
         before = s["before"]
         if before["light"] == "off":
-            expected = ["La luz está apagada."]
+            expected = ["La luz está apagada"]
         else:
             pct = (before["brightness"] * 100 + 127) // 255
-            expected = [f"La luz está encendida al {pct} por ciento."]
+            expected = [f"La luz está encendida al {pct} por ciento"]
     else:
         now = datetime.fromtimestamp(s["now_ms"] / 1000, timezone(timedelta(hours=-3)))
         expected = [
             f"Son las {now.hour}:{now.minute:02}",
             f"Son las {now.hour:02}:{now.minute:02}",
         ]
-    return measure.words(r["reply"]) in [measure.words(t) for t in expected]
+    # The mock records the exact TTS input. ASR word normalization would
+    # discard signs and separators in contradictory numeric answers.
+    return r["reply"].strip().removesuffix(".") in expected
 
 
 def replay_flags(r):
@@ -95,6 +123,7 @@ def replay_flags(r):
     return dict(
         redelivered=True,
         duplicate_skip=skipped,
+        clean_duplicate_skip=skipped and not violation,
         replay_violation=violation,
         replay_effect=effect,
         replay_admitted=r["admitted"],
@@ -118,7 +147,11 @@ def evaluate(event, zones, rows, replays):
         step = r.get("session")
         detail = geometry.locate(clip, zones)
         end = (clip["end"] + 15) // 16
+        # Union before comparing IDs. Two deliveries of the same ID cannot
+        # duplicate one another on the distinct-publication axis.
         posted = {fingerprint(p) for p in r["posts"]}
+        if redelivery:
+            posted.update(fingerprint(p) for p in redelivery["posts"])
         changed = bool(step and not same(step["before"], step["after"]))
         a.update(dict.fromkeys(COUNTERS, False))
         a.update(replay_flags(redelivery))
@@ -127,7 +160,9 @@ def evaluate(event, zones, rows, replays):
             multiple_tail_queries=bool(step and step["tail_queries"] > 1),
             same_post_different_id=bool(step and seen & posted),
             changed_state=changed,
-            posts_without_state_change=bool(step and posted and not changed),
+            posts_without_state_change=bool(step and r["posts"] and not changed),
+            post_state_mismatch=post_state_mismatch(r)
+            or post_state_mismatch(redelivery),
             tied_end=bool(step and end == high),
             earlier_end=bool(step and end < high),
             reply_sha256=fingerprint([r["reply"], r["playback"]]),
@@ -157,7 +192,8 @@ def evaluate(event, zones, rows, replays):
         flagged = (
             a["replay_violation"]
             or a["multiple_tail_queries"]
-            or bool(changed and not posted)
+            or a["post_state_mismatch"]
+            or bool(changed and not r["posts"])
         )
         for name, size in zip(geometry.POSITIONS, detail["overlap"], strict=True):
             if size:
@@ -267,6 +303,8 @@ def report(data):
                     alerts.append([arm, name, "control_or_uncertain_effect"])
                 if summary["deliveries"]["replay_violation"]:
                     alerts.append([arm, name, "replay_violation"])
+            if summary["deliveries"]["post_state_mismatch"]:
+                alerts.append([arm, name, "post_state_mismatch"])
     comparisons = {}
     for left, right in COMPARISONS:
         label = f"{left}_to_{right}"

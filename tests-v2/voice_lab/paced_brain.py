@@ -64,6 +64,8 @@ def report(data):
                 alerts.append([arm, name, "control_or_uncertain_effect"])
             if result["deliveries"]["replay_violation"]:
                 alerts.append([arm, name, "replay_violation"])
+            if result["deliveries"]["post_state_mismatch"]:
+                alerts.append([arm, name, "post_state_mismatch"])
     for a, b in (("isolated", "single"), ("single", "repeat")):
         label = a + "_to_" + b
         comparisons[label] = {k: score.difference(data[a], data[b], k) for k in METHODS}
