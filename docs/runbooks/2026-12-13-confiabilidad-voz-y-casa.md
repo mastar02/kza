@@ -951,6 +951,87 @@ interrumpe, el reintento pierde esa prioridad. Se respeta el presupuesto
 de caducidad más próximo en ambos relojes. Un resultado pendiente puede
 perderse al reiniciar.
 
+### Comparar canales y ajustes por pedido
+
+**Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una activación puede
+contener el nombre y el objeto, pero perder el verbo o la sala. Antes de
+cambiar el canal, la ganancia o el detector, separar esos problemas en la
+vista privada de la sala. Rigen los permisos, la pausa y la caducidad de
+[Pedidos y conversaciones con voces anónimas](#pedidos-y-conversaciones-con-voces-anónimas).
+
+1. En **Analizar conversaciones**, localizar el tramo por sala y hora.
+   Verificar su duración y origen. Comparar por separado el nombre inicial,
+   las negaciones, el verbo, el objeto y el destino. Si faltan lecturas,
+   distinguir una fila pendiente de un resultado vacío, rechazado por
+   calidad, interrumpido, ocupado, agotado por tiempo o fallido.
+2. Abrir **Comparar canales de este tramo**. Los bloques de 80 ms proceden
+   del mismo intervalo y de la misma generación de captura. El canal activo
+   clasifica los bloques para ambos lados. Se muestran la relación de
+   potencias medias de voz y fondo, las muestras saturadas y los bloques
+   íntegramente en cero. Si falta voz o fondo medible aparece un guion.
+   Una relación mayor puede coexistir con saturación, eco o peor dicción.
+   Los contadores de 2.5.24 eran globales. Es imposible reconstruir el
+   audio alternativo a partir de esas cifras.
+3. Para un pedido directo o del detector secundario de hasta siete segundos,
+   con medidas de ambos canales válidas, abrir **Comparar ajustes de señal**.
+   El trabajador local vuelve a leer el canal activo con Turbo en español,
+   haz de cinco, sin vocabulario ni contexto. Se prueban el original,
+   el ajuste de pico al 75 % y el pasaaltos de 100 Hz seguido del mismo
+   ajuste. La ganancia nunca supera cuatro veces el nivel de entrada.
+   Cada prueba vuelve a partir de la misma matriz de muestras. El primer
+   resultado permite distinguir un cambio de preparación de un cambio de
+   reconocedor. Las cifras de canal y las tres transcripciones representan
+   pruebas distintas.
+4. Comparar cada intención y destino hipotéticos. Un desacuerdo sobre el
+   verbo exige revisar el reconocimiento. Si la sala es ambigua, no usar
+   la intensidad por sí sola para asignarla. Un tramo ambiental sin pedido
+   correlacionado puede ser una omisión. Se necesita una referencia
+   independiente para contarla como tal.
+
+El procesamiento espera al menos cinco segundos desde el último pedido y
+da prioridad a las lecturas anteriores. Usa el modelo ambiental compartido
+con baja prioridad. Las interrupciones y la falta de capacidad permiten
+hasta tres intentos por ajuste. Cada resultado queda cifrado por separado
+en la misma ventana, con un máximo de 512 bytes de texto. No se conserva
+otra copia de audio. La pausa solicitada bloquea el ingreso y la consulta
+privada aun mientras espera confirmar el cambio. Al borrar, vencer o
+cerrar se pierden las comparaciones. No cambian la captura, el vocabulario,
+la política de la casa ni la autorización de un turno.
+
+Se descartó aplicar el filtro en vivo por su efecto en controles negativos.
+Ver [resultados sintéticos](../research/2026-12-15-nexa-laboratorio-de-voz.md#comparación-de-señal)
+y [receta reproducible](../../tests-v2/voice_lab/SIGNAL_VIEWS.md).
+
+### Cuando el pedido termina antes de la frase
+
+**Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación
+o una corrección puede quedar fuera del recorte que recibió el reconocedor.
+El servicio de audio comprueba el comienzo y vigila los 24 bloques siguientes
+al cierre en la misma captura. Solo guarda el veredicto durante unos segundos.
+La observación transcurre en paralelo con el reconocimiento. Antes de una
+acción local o de una propuesta de acción del modelo se requiere evidencia
+de silencio válido de ese mismo pedido. Una consulta local de hora o estado
+no espera esa comprobación. El silencio por sí solo nunca autoriza nada.
+
+| Motivo | Qué revisar |
+| --- | --- |
+| `speech_continued` | La voz siguió después del final detectado. Revisar pausas y segmentación. |
+| `speech_tail_unavailable` | No se pudo probar el silencio. Comprobar pérdida de tramas, ceros digitales, reproducción local, cierre de captura y conexión con audio. |
+| `speech_tail_expired` | Venció el pedido o el permiso de seguimiento. No volver a enviar el pedido. |
+| `stale_voice_stream` | Cambió la suscripción mientras se esperaba la evidencia. Revisar reconexiones. |
+
+El margen suma hasta 1920 ms de observación acústica desde el cierre,
+además del tiempo de segmentación. Una pausa aún mayor puede dejar
+información fuera y una segunda persona puede vetar una orden válida.
+No deducir seguridad absoluta de los ensayos. Ver
+[medición y límites](../research/2026-12-15-nexa-laboratorio-de-voz.md#continuación-y-pérdidas-de-audio).
+Para retirar el cambio, comprobar el cierre de las lecturas privadas y
+usar `deploy/install-release.sh --user rollback v2.5.24` desde la
+instalación verificada de Nexa. Esa versión carece de este resguardo.
+Mantener el bloqueo de ensayo durante la revisión de una regresión de
+acciones, comprobar el manifiesto de destino y relevar de nuevo las cuatro
+salas. No reutilizar ningún audio anterior para comprobar acciones.
+
 ### Ensayo de voz sin ejecución
 
 **Estado** `proposed` · 2026-12-15 · Nexa v2. En 2.5.24 se propone

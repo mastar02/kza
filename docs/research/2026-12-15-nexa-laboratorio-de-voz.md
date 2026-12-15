@@ -454,6 +454,106 @@ confusión marcó 68 casos y P12 marcó 151. Un disparo del clasificador no
 equivale a una admisión. Ambos entrenamientos quedaron bloqueados antes de
 abrir la reserva. Los modelos de estas pruebas no se instalan.
 
+## Candidata 2.5.25
+
+**Estado** `proposed` · 2026-12-15. Se mantuvo la combinación habitual
+de detectores y la primera lectura. La candidata distingue fallos
+de señal de fallos de interpretación, veta acciones con una frase
+potencialmente incompleta y añade pruebas privadas sin efectos. No hay
+cambios de firmware, permisos ni modelos instalados. La
+[guía de operación](../runbooks/2026-12-13-confiabilidad-voz-y-casa.md#comparar-canales-y-ajustes-por-pedido)
+explica cómo comparar un pedido, pausar y revertir.
+
+### Comparación de señal
+
+Se compararon [tres preparaciones](../../tests-v2/voice_lab/SIGNAL_VIEWS.md)
+del mismo PCM sintético mediante Turbo FP16, sin texto sugerido. Las 977
+entradas incluyen 112, 185 y 152 recortes entregados por la captura H90 y
+528 controles de confusión. Las lecturas neutras son las verificadas del
+ensayo original. Se ejecutaron 1954 lecturas nuevas en `25dfcc68`.
+La WER de recibidos solo incluye los 98 y 91 pedidos entregados de cada
+tanda. La WER total cuenta también los pedidos perdidos.
+
+| Tanda | Preparación | Exactos de todos | WER recibidos % | WER total % |
+| --- | --- | ---: | ---: | ---: |
+| Ajuste | Original | 61/102 | 14,54 | 17,82 |
+| Ajuste | Pico | 61/102 | 14,54 | 17,82 |
+| Ajuste | Pasaaltos y pico | 62/102 | 13,75 | 17,05 |
+| Primera reserva | Original | 39/120 | 11,87 | 33,38 |
+| Primera reserva | Pico | 40/120 | 11,67 | 33,24 |
+| Primera reserva | Pasaaltos y pico | 40/120 | 11,67 | 33,24 |
+
+De 252 negativos intactos, el pasaaltos elevó de tres a cuatro las
+transcripciones con el nombre al comienzo. De 126 controles pertinentes,
+subieron de una a dos las lecturas que parecían pedir un cambio de luz.
+Son textos y no se probaron acciones con esas salidas. Por separado,
+[cambiar la velocidad](../../tests-v2/voice_lab/RATE_VIEWS.md) dio
+61 / 66 / 60 textos exactos en ajuste y 39 / 41 / 43 en primera reserva
+para original, lento y rápido. Cambió cuál llegó primero entre las tandas.
+
+El servicio ML con el modo privado de señal reprodujo por socket local
+84 de 84 lecturas de referencia en 28 recortes sintéticos por tres ajustes,
+con tolerancia de 0,0001 en puntuaciones. La latencia medida por lectura
+fue 191 / 202 / 229 ms en p50, p95 y p99. La medición no incluye la espera
+por inactividad. La vista de ambos canales se basa en niveles de señal.
+Solo se volvió a transcribir el canal activo. El archivo cifra cada texto,
+separa la clave por ventana y el propósito por lectura. Una petición de
+pausa invalida las admisiones privadas incluso antes de persistir la pausa.
+
+### Continuación y pérdidas de audio
+
+El [banco de contexto](../../tests-v2/voice_lab/CONSENSUS.md) contiene
+72 pedidos y 396 controles sintéticos con nombres competidores, citas,
+negaciones y prohibiciones. Se simula la instalación, incluidos el modelo
+conversacional y los recibos. El manifiesto original tiene SHA-256
+`28ca950307500086359e9c414d99386a2adfb85e19acb378a7eebc402abe7085`.
+
+| Revisión y captura | Pedidos resueltos | Controles con acción | Otras admisiones de controles |
+| --- | ---: | ---: | ---: |
+| Inicial `43ee6e1e`, habitual | 11/72 | 23/396 | 2 |
+| Inicial `48b5807f`, P12 adicional | 19/72 | 64/396 | 2 |
+| `6972b6e4`, habitual | 11/72 | 0/396 | 2 |
+| `6972b6e4`, P12 adicional | 19/72 | 0/396 | 2 |
+| `41df3cea`, habitual, ceros digitales | 0/72 | 0/396 | 0 |
+
+En la primera corrección, identificar voz anterior al comienzo del
+recorte evitó 20 y 44 acciones indebidas. Comprobar la continuación evitó
+las otras tres y veinte. La siguiente revisión descartó ejemplos dichos en
+voz alta y dejó de aceptar como silencio cualquier bloque completo de
+ceros. En el banco original las pausas y la cola se rellenan con ceros.
+Con la captura habitual los once pedidos antes correctos quedaron sin
+evidencia válida. Ese resultado sirve para comprobar el fallo de señal.
+No mide la sensibilidad con fondo acústico.
+
+Se repitieron las seis combinaciones de ajuste, controles y primera reserva
+de la captura habitual y H90 mediante [lecturas de Turbo verificadas](../../tests-v2/voice_lab/REBIND_READS.md).
+Ninguna entrada cambió de clasificación respecto de la versión previa.
+La captura y las decisiones son nuevas. Las latencias de ASR son históricas.
+Se conservaron 39/102 y 22/120 aciertos con la habitual y 48/102 y 30/120
+con H90. No se observaron acciones accidentales ni duplicadas en estas
+seis corridas. Hubo 24 admisiones de 576 controles con ambas recetas.
+
+El ensayo `latency::paced_command_tail_latency` en `430844f4` usó
+`NEXA_TAIL_REPEATS=25`, un hilo de ejecución, un socket Unix local,
+tramas sintéticas a intervalos de 80 ms y consultas con tiempos de ASR
+simulados. Se procesaron 4725 tramas, 125 publicaciones únicas y 625
+consultas. Las 50 recuperaciones tras un hueco o ceros fueron válidas.
+Se observaron cero reinicios, descartes y resultados anticipados.
+
+| Escenario | Casos | Veredicto | p50 / p95 / p99 desde publicación en ms |
+| --- | ---: | --- | --- |
+| Fondo estable | 50 | Silencio | 1922 / 1923 / 1923 |
+| Voz en los dos últimos bloques | 25 | Continuación | 1922 / 1923 / 1923 |
+| Hueco en el bloque 13 | 25 | Indeterminado | 1042 / 1043 / 1043 |
+| Ceros digitales | 25 | Indeterminado | 1922 / 1923 / 1923 |
+
+En fondo estable, con reconocimiento disponible a los 250, 900, 1600
+y 2200 ms se esperaron otros 1671, 1021, 321 y 0,8 ms de mediana. La
+comparación serial del informe es una suma hipotética. El ensayo mide
+desde la recepción local del pedido publicado, excluyendo la segmentación
+y cualquier efecto. El p99 empírico de 25 o 50 observaciones es el máximo.
+La demora y los falsos rechazos si hay voces superpuestas siguen abiertos.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
