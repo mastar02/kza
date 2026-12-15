@@ -1865,6 +1865,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         follow_up_window,
         arbiter,
     } = processor;
+    let tails = service.command_tails.open(
+        &room.room_id,
+        epoch,
+        gate.room_closed.clone(),
+        gate.shutdown.clone(),
+    );
     reset_room_models(inference).await?;
 
     let mut noise = NoiseFloorTracker::default();
@@ -1953,6 +1959,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // A lost syllable can invert a command. Drop the claim as a
             // transport failure, never as an endpoint rejection that would
             // release a competing room's reserve. Keep guard/cooldown state.
+            tails.gap();
             let command = current.is_some() || provisional.is_some() || standby.is_some();
             if command {
                 service.drop_command(&room.room_id);
@@ -2019,6 +2026,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         *received_frame = true;
         // A registry failure must continue to suppress ambient capture.
         let playback = service.playback_frame(&zone);
+        let playback_unknown = playback.is_err();
         let speaking = !matches!(playback, Ok(None));
         let playback = playback.ok().flatten();
         let follow_up_window_open =
@@ -2043,6 +2051,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     "XVF3800 sustained near-clipping detected");
             }
             if let Some(signal) = frozen {
+                tails.gap();
                 let busy = capture_busy.load(Ordering::Acquire);
                 if watchdog.freeze_started() {
                     service.record_frozen_signal(signal);
@@ -2088,6 +2097,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let speaking = speaking || echo;
         let frame = without_echo(&frame, echo);
         let (rms, speech) = if echo { (0.0, 0.0) } else { (rms, speech) };
+        tails.frame(speech, rms, echo || playback_unknown);
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
@@ -2253,6 +2263,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 let final_rms = recording.decision_rms();
                 let (decision, reserve, source) = claim.finish_capture(final_rms, now, !speaking);
                 if let Some(hold) = reserve {
+                    // Observe from the original endpoint, not from the later rescue.
+                    tails.begin(recording.id);
                     standby = Some((hold, recording));
                     continue;
                 }
@@ -2267,6 +2279,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         guard.record(now, CaptureOutcome::Rejected);
                     }
                     ArbitrationOutcome::Won => {
+                        tails.begin(recording.id);
                         recording.uncontested_wake = !speaking && source.alone;
                         recording.ambiguous_source = source.ambiguous;
                         service.record_wake(&room.room_id, WakeEvent::Selected);
@@ -2433,6 +2446,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     && let Some((_, last)) = recording.sample_span
                 {
                     debug_assert_eq!(last.index, ambient_clock.frame);
+                    tails.begin(recording.id);
                     service.record_wake(&room.room_id, WakeEvent::Selected);
                     if utterances.try_send(recording).is_err() {
                         service.drop_command(&room.room_id);
@@ -2609,6 +2623,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             };
             let mut recording = recording;
             recording.follow_up_of = Some(parent);
+            tails.begin(recording.id);
             tokio::select! {
                 biased;
                 _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),

@@ -25,6 +25,7 @@ use crate::barge_in::{BargeIn, Evidence};
 use crate::capture_seal::{
     CaptureError, CapturePhase, SharedCapture, change_capture, running_epoch,
 };
+use crate::command_tail::CommandTails;
 use crate::dsp::{frame_duration, frame_rms};
 use crate::echo::EchoReference;
 use crate::ma1260::{Command, CommandFrame, LAST_ZONE, percent_to_step, step_to_percent};
@@ -254,6 +255,7 @@ fn playback_log_id(request_id: &str, token: &str) -> String {
 pub struct AudioService<A, P> {
     capture: SharedCapture,
     capture_status: watch::Receiver<CaptureControlStatus>,
+    pub(crate) command_tails: CommandTails,
     amp: A,
     output: P,
     zones: BTreeMap<String, Zone>,
@@ -317,6 +319,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         Ok(Self {
             capture,
             capture_status,
+            command_tails: CommandTails::default(),
             amp,
             output,
             zones: configured,
@@ -1080,9 +1083,15 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
 
     async fn wait_for_command_tail(
         &self,
-        _request: Request<WaitForCommandTailRequest>,
+        request: Request<WaitForCommandTailRequest>,
     ) -> Result<Response<CommandTailResult>, Status> {
-        Ok(Response::new(CommandTailResult::default()))
+        let state = self
+            .command_tails
+            .wait(request.get_ref(), self.capture_status.clone())
+            .await;
+        Ok(Response::new(CommandTailResult {
+            state: state as i32,
+        }))
     }
 
     async fn play_audio_stream(
