@@ -77,3 +77,62 @@ al segundo pedido. También puede exponer controles o perder aciertos.
   resultados parciales. No invocar modelos en vivo, dispositivos físicos,
   servicios externos ni datos privados. No habilita promoción, ajustes de
   permisos ni inferencias sobre el uso doméstico.
+
+## Ejecución y lectura del resultado
+
+El prerregistro quedó en `e082bb8347df4d79ccf5ee2fc182c3cf3d9cbb41`.
+Esta guía detalla cómo correrlo y cómo leer los desgloses descriptivos.
+Requiere un checkout limpio, el entorno de Python del banco y las dependencias
+de Cargo ya disponibles. Todos los insumos y el directorio nuevo de salida
+deben estar fuera de Git. Usar como `BRAIN` la carpeta de `rc29pb1` con
+`run.json` y los tres `*.decisions.jsonl`. Usar los mismos argumentos
+del análisis de [PACED_TAIL](PACED_TAIL.md), cambiando el destino a otro
+directorio que todavía no exista.
+
+```sh
+python -B tests-v2/voice_lab/session_tail.py "$BRAIN" "$OUT" \
+  --prior "$PRIOR" --bank "$BANK" --cache "$CACHE" \
+  --tune "$TUNE" --guard "$GUARD" \
+  --current "$CUR" "$CUR_SHA" "$CUR_SIDE_SHA" "$CUR.tails.jsonl" "$CUR_TAIL_SHA" \
+  --h90 "$H90" "$H90_SHA" "$H90_SIDE_SHA" "$H90.tails.jsonl" "$H90_TAIL_SHA" \
+  --subordinate "$SUB" "$SUB_SHA" "$SUB_SIDE_SHA" "$SUB.tails.jsonl" "$SUB_TAIL_SHA"
+```
+
+El proceso valida las fuentes antes de correr Cargo con `--offline --locked`.
+Al terminar vuelve a verificar sus huellas. Reservar el destino lleva a
+una publicación atómica de `run.json` con `state=complete` y los archivos
+declarados en `artifacts`, o únicamente un informe de error. Código de salida
+2 si la comparación no es válida. Un conflicto `quiet` y `continued` en
+el mismo recorte queda registrado como `conflicting_tail`.
+
+- Consultar primero `coverage[política].overall` y `by_gap`. Cada unidad
+  cuenta ondas, posiciones y publicaciones por separado. `paired` y
+  `unpaired` conservan las coberturas anterior y actual.
+  `excluded_by_reason` aplica la primera causa entre cantidad, geometría
+  y evidencia. `observations` describe las cuatro lecturas de la parte
+  emparejada. `coverage.jsonl` conserva las lecturas de todas las ondas.
+- Para cada combinación de `profiles[perfil][política]`, elegir `overall`
+  o `by_gap[margen]`. En `arms.late` y `arms["250"]` figuran las cuentas
+  de `first`, `second`, `total`, `both_requests`, `clips` y `by_tail`.
+  `late_to_250` mide ganancias y pérdidas sobre las mismas posiciones.
+  En controles, `contacted` cuenta exposiciones. Una publicación que
+  toca las dos posiciones cuenta una sola vez en `clips`. Los efectos son
+  intentos o cambios en el doble, incluso sin admisión o confirmación.
+- Revisar `alerts` y los casos de `cases.jsonl`. Un POST repetido en IDs
+  distintos aparece en `same_post_different_id`. Puede tratarse de dos
+  pedidos legítimos. Las huellas por turno permiten detectar diferencias
+  de conducta con entradas idénticas hasta ese punto. La comparación
+  excluye IDs aleatorios de recibos, tiempos de proceso, pico de
+  concurrencia y la huella del archivo de entrada de cada tratamiento.
+- Como desglose descriptivo adicional, `by_first_change` agrupa cada onda
+  emparejada una vez por la primera transición de `late` a `250` que difiere,
+  aunque Brain no consulte ese dato. `same` incluye las ondas sin
+  publicaciones. El sufijo `_compatible_expiry` usa el criterio de ocho
+  segundos de PACED_TAIL. Los sobrepasos del presupuesto se señalan
+  aparte. Ninguno de estos grupos altera los criterios de acierto ni
+  demuestra por qué cambió una respuesta o si llegaría a tiempo en vivo.
+- Los subdirectorios `late` y `250` contienen las decisiones y los recibos
+  de cada ejecución. Cada archivo de decisiones conserva el enlace a la
+  lectura original en `paired_source.archive` y las huellas de la adquisición
+  actual. Sin publicaciones emparejadas se deja el guion vacío, se omite
+  esa pasada y se emite la alerta correspondiente.
