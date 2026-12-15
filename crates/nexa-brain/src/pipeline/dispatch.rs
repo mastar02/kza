@@ -779,21 +779,22 @@ impl Brain {
         // may identify a different recipient even with no comma. A name
         // inside a reminder or message is not by itself an addressee.
         let foreign_tail = protected && (foreign_recipient(&primary) || foreign_recipient(&shadow));
+        let checks_recipient = match &routed.route {
+            Route::Domotics(_) | Route::Compound(_) | Route::HomeState(_) => true,
+            Route::Household(intent) if changes_household(intent) => !matches!(
+                (intent.family, intent.operation),
+                (
+                    HouseholdFamily::Reminder | HouseholdFamily::List,
+                    HouseholdOperation::Create
+                ) | (HouseholdFamily::List, HouseholdOperation::AddItem)
+                    | (HouseholdFamily::Intercom, HouseholdOperation::Execute)
+            ),
+            _ => false,
+        };
         let conflicting_address = (protected
             && !utterance.parakeet_shadow_text.trim().is_empty()
             && address(&normalize_utterance(&utterance.parakeet_shadow_text)) == Address::Other)
-            || (foreign_tail
-                && matches!(
-                    routed.route,
-                    Route::Domotics(_)
-                        | Route::Compound(_)
-                        | Route::HomeState(_)
-                        | Route::Household(HouseholdIntent {
-                            family: HouseholdFamily::Timer,
-                            operation: HouseholdOperation::Create,
-                            ..
-                        })
-                ));
+            || (foreign_tail && checks_recipient);
         let ordinary_followup_denied = protected
             && follow_up
             && !light_followup

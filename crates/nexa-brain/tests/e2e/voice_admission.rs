@@ -273,6 +273,24 @@ async fn standalone_intercom_keeps_the_original_quoted_message_and_never_execute
                 .all(|chunk| chunk.zone_id == zone)
         );
     }
+    // A name inside a complete quoted message is content. It does not
+    // change either the recipient or the action requested by the speaker.
+    h.clock.advance(10);
+    let text = "Nexa, anunciá en la cocina: «Volvió Alexa»";
+    h.capture_from("living", "literal-name", text, Kind::Command, 0.98, text)
+        .await?;
+    for (expected, zone) in [
+        ("Volvió Alexa", "zone_cocina"),
+        ("Aviso enviado.", "zone_living"),
+    ] {
+        assert_eq!(receive(&mut h.spoken).await?, expected);
+        assert!(
+            h.playback()
+                .await?
+                .iter()
+                .all(|chunk| chunk.zone_id == zone)
+        );
+    }
     assert!(h.queries.try_recv().is_err());
     h.stop().await?;
     assert!(posts(&ha).await?.is_empty());

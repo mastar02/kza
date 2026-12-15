@@ -409,6 +409,46 @@ async fn courtesy_cannot_hide_a_different_addressee_for_a_light() -> Result {
 }
 
 #[tokio::test]
+async fn private_effects_cannot_ignore_a_foreign_recipient_at_the_end() -> Result {
+    let commands = [
+        "Nexa, activá el no molestar Alexa, por favor",
+        "Nexa, cancelá el temporizador Siri!",
+        "Nexa, pausá el temporizador Alexa, porfa.",
+        "Nexa, ejecutá la rutina buenas noches Google",
+        "Nexa, apagá la luz en diez minutos Siri.",
+        "Nexa, apagá la luz, Siri!",
+        "Nexa, prendé la luz Alexa por favor porfa",
+    ];
+    for guest in [false, true] {
+        let (mut h, ha, mut events) = setup().await?;
+        private_review::private_mode(&mut h, true).await?;
+        if guest {
+            private_review::private_mode(&mut h, false).await?;
+        }
+        for (i, text) in commands.iter().enumerate() {
+            for (j, other) in ["", *text].iter().enumerate() {
+                let id = format!("foreign-control-{guest}-{i}-{j}");
+                h.clock.advance(10);
+                refused(&mut h, &mut events, &id, text, other, Kind::Command).await?;
+            }
+        }
+        h.clock.advance(10);
+        refused(
+            &mut h,
+            &mut events,
+            "other-timer",
+            "Nexa, cancelá el temporizador",
+            commands[1],
+            Kind::Command,
+        )
+        .await?;
+        h.stop().await?;
+        assert!(posts(&ha).await.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn courtesy_cannot_hide_a_different_addressee_for_a_timer() -> Result {
     check_courtesy_tail(
         "Nexa, poné un temporizador de cinco minutos",
