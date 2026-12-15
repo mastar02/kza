@@ -20,6 +20,33 @@ const read = (patch: object) => privatePage([{ ...row, ...patch }], 'test-room',
 const parse = (patch: object) => read({ channels: { ...channels, ...patch } })
 const missing = { power_ratio_db: [null, null] }
 
+// Derive the wire directly from synthetic S16 frame sums, independent of the
+// inverse bounds in privateReview.ts. Ratios use unrounded mean powers.
+function checkSignal(frames: number, voice: number, background: number,
+  frame: (index: number, channel: number) => [energy: number, near: number]) {
+  const tenth = (db: number) => Math.sign(db) * Math.round(10 * Math.abs(db)) / 10
+  const pair = [0, 1].map(channel => {
+    let zeros = 0, near = 0, v = 0, b = 0
+    for (let i = 0; i < frames; i++) {
+      const [energy, count] = frame(i, channel)
+      if (!energy) zeros++
+      near += count
+      if (i < voice) v += energy
+      else if (i < voice + background) b += energy
+    }
+    const level = (e: number, n: number) => e ? tenth(10 * Math.log10(e / (n * 1280 * 32768 ** 2))) : null
+    const ratio = v && b ? tenth(10 * Math.log10((v / voice) / (b / background))) : null
+    return { zeros, near, ratio, voice: level(v, voice), background: level(b, background) }
+  })
+  const card = { live_channel: 0, frames, voice_frames: voice, background_frames: background,
+    clipped_samples: pair.map(c => c.near), zero_frames: pair.map(c => c.zeros),
+    power_ratio_db: pair.map(c => c.ratio),
+    levels_dbfs: { voice: pair.map(c => c.voice), background: pair.map(c => c.background) } }
+  const actual = read({ channels: card, duration_ms: frames * 80 }).rows[0]?.channels
+  if (!actual?.levels_dbfs) throw new Error('Lost synthetic levels')
+  return actual.levels_dbfs
+}
+
 describe('private per-clip channels', () => {
   it('preserves legacy rows and the shared projection, with no defaults from the room', () => {
     expect(read({}).rows[0]).not.toHaveProperty('channels')
@@ -103,6 +130,47 @@ describe('private per-clip channels', () => {
     expect(two(0, 1280).rows).toHaveLength(1)
     expect(() => two(-60, 1)).toThrow()
     expect(() => two(0, 850)).toThrow()
+  })
+
+  it('preserves synthetic signals on both sides of half-tenth boundaries and the sparse S16 limit', () => {
+    for (let i = 0; i <= 900; i++) {
+      // Mix adjacent S16 amplitudes in one 80 ms frame. Move one sample
+      // from the lower amplitude to the higher to cross the rounding edge.
+      const boundary = -(i + 0.5) / 10
+      const power = 32768 ** 2 * 10 ** (boundary / 10)
+      const x = Math.floor(Math.sqrt(power))
+      const below = Math.floor((power - x ** 2) * 1280 / (2 * x + 1))
+      const db = checkSignal(1, 1, 0, (_, side) => {
+        const k = below + side
+        const energy = (1280 - k) * x ** 2 + k * (x + 1) ** 2
+        return [energy, x >= 32441 ? 1280 : x === 32440 ? k : 0]
+      })
+      expect(db.voice).toEqual([-(i + 1) / 10, -i / 10])
+    }
+    const sparse = checkSignal(150, 149, 1, (i, side) => {
+      if ((i === 149) === (side === 0)) return [1280 * 32768 ** 2, 1280]
+      return [i === 0 || i === 149 ? 1 : 0, 0]
+    })
+    expect(sparse).toEqual({ voice: [-143.1, 0], background: [0, -121.4] })
+  })
+
+  it('accepts 8192 deterministic paired S16 mixtures including unclassified frames', () => {
+    let seed = 0x5a5a1234
+    const draw = (n: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      return (seed >>> 8) % n
+    }
+    const magnitudes = [0, 1, 2, 3, 17, 99, 233, 3030, 10910, 31045, 32440, 32441, 32767, 32768]
+    for (let i = 0; i < 8192; i++) {
+      const n = 1 + draw(150)
+      const v = draw(n + 1)
+      const b = draw(n - v + 1)
+      checkSignal(n, v, b, () => {
+        const x = magnitudes[draw(magnitudes.length)]!
+        const samples = [0, 1, 1280, draw(1281)][draw(4)]!
+        return [samples * x ** 2, x >= 32441 ? samples : 0]
+      })
+    }
   })
 
   it('rejects partial, forged or misplaced data, incoherent frames, and impossible ratios', () => {
