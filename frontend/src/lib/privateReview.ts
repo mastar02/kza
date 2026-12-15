@@ -36,6 +36,16 @@ const primaryReadings = {
   skipped: 'Se omitió la lectura inicial por falta de capacidad.',
 }
 
+const failures = {
+  empty: 'El motor no devolvió texto.',
+  quality: 'El resultado no pasó el filtro de calidad.',
+  timeout: 'Se agotó el tiempo de lectura.',
+  interrupted: 'Se interrumpió la lectura.',
+  busy: 'El motor no tuvo capacidad disponible.',
+  operation: 'El motor no pudo completar la operación.',
+  storage: 'No se pudo abrir o guardar el contenido cifrado.',
+}
+
 type Check = 'pending' | 'done' | 'unavailable'
 type Origin = keyof typeof origins
 export type Guess = {
@@ -44,6 +54,8 @@ export type Guess = {
 type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
 type Evaluation = {
   primary_status?: keyof typeof primaryReadings
+  second_failure?: keyof typeof failures
+  third_failure?: keyof typeof failures
   origin?: Origin
   replay?: Replay
   status: Check; text: string | null; changed: boolean; possible_miss: boolean
@@ -99,9 +111,20 @@ function checkedOrigin(value: unknown, kind: PrivateRow['kind']): Origin {
 }
 
 function evaluation(value: unknown, original: string | null, alternative: string | null, kind: PrivateRow['kind'],
-  duration: number, admitted: boolean | null): Evaluation {
+  duration: number, admitted: boolean | null, check: Check): Evaluation {
   const e = record(value)
   const keys = ['status', 'text', 'changed', 'possible_miss', 'first', 'second', 'third']
+  const reasons: Pick<Evaluation, 'second_failure' | 'third_failure'> = {}
+  for (const key of ['second_failure', 'third_failure'] as const) {
+    if (!e || !Object.hasOwn(e, key)) continue
+    const cause = e[key]
+    const status = key === 'second_failure' ? check : e.status
+    if (status !== 'unavailable' || typeof cause !== 'string' || !Object.hasOwn(failures, cause)) {
+      throw new Error('Invalid private reading failure')
+    }
+    keys.push(key)
+    reasons[key] = cause as keyof typeof failures
+  }
   if (e && Object.hasOwn(e, 'origin')) keys.push('origin')
   if (e && Object.hasOwn(e, 'primary_status')) {
     if (!keys.includes('origin') || kind === 'conversation' || admitted !== false ||
@@ -109,7 +132,8 @@ function evaluation(value: unknown, original: string | null, alternative: string
         (e.primary_status === 'ok') !== (original !== null)) throw new Error('Invalid private rehearsal status')
     keys.push('primary_status')
   }
-  if (e && Object.hasOwn(e, 'replay') && e.status !== 'pending') keys.push('replay')
+  if (e && Object.hasOwn(e, 'replay') && e.status !== 'pending' &&
+      (!reasons.third_failure || ['empty', 'quality', 'storage'].includes(reasons.third_failure))) keys.push('replay')
   if (!e || !exact(e, keys) ||
       !content(e.text) || (e.status !== 'done' && e.status !== 'pending' && e.status !== 'unavailable') ||
       (e.status === 'done') !== (e.text !== null) || typeof e.changed !== 'boolean' ||
@@ -125,12 +149,21 @@ function evaluation(value: unknown, original: string | null, alternative: string
   const source = keys.includes('origin') ? { origin: checkedOrigin(e.origin, kind) } : {}
   const primary = keys.includes('primary_status') ? { primary_status: e.primary_status as keyof typeof primaryReadings } : {}
   return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss,
-    first, second, third, ...diagnostic, ...source, ...primary }
+    first, second, third, ...diagnostic, ...source, ...primary, ...reasons }
 }
 
 export function describePrimary(row: PrivateRow): string {
   const status = row.evaluation.primary_status
   return status ? primaryReadings[status] : 'Sin transcripción inicial.'
+}
+
+export function describeMissing(row: PrivateRow, slot: 'second' | 'third'): string {
+  const second = slot === 'second'
+  const status = second ? row.check : row.evaluation.status
+  if (status === 'pending') return second ? 'Segunda lectura pendiente.' : 'Tercera lectura pendiente.'
+  const reason = second ? row.evaluation.second_failure : row.evaluation.third_failure
+  if (reason) return failures[reason]
+  return second ? 'Sin segunda lectura fiable.' : 'Sin tercera lectura fiable.'
 }
 
 export function describeGuess(g: Guess): string {
@@ -246,7 +279,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
       index: cursor, at: row.at_ms, duration: row.duration_ms, kind,
       session: row.session, voice: row.voice, text: row.text, alternative: row.alternative,
       check: row.check, changed: row.changed, admitted: row.admitted,
-      evaluation: evaluation(row.evaluation, row.text, row.alternative, kind, row.duration_ms, row.admitted),
+      evaluation: evaluation(row.evaluation, row.text, row.alternative, kind, row.duration_ms, row.admitted, row.check),
       continues: row.continues, interrupted: row.interrupted,
     }
   })

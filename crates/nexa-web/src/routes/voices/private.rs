@@ -172,11 +172,64 @@ impl PrimaryStatus {
     }
 }
 
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Failure {
+    #[default]
+    #[serde(skip)]
+    Missing,
+    Empty,
+    Quality,
+    Timeout,
+    Interrupted,
+    Busy,
+    Operation,
+    Storage,
+}
+
+impl Failure {
+    // Restrict the wire format to strings. Even {"busy":null} would otherwise
+    // be a valid externally tagged unit variant. Only omission means legacy.
+    fn read<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::{Deserialize, de::value::StringDeserializer};
+        Self::deserialize(StringDeserializer::<D::Error>::new(String::deserialize(d)?))
+    }
+
+    fn missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    fn valid(&self, status: &str) -> bool {
+        self.missing() || status == "unavailable"
+    }
+
+    // A replay requires a third model response. Text may still be absent,
+    // fail quality filtering or fail to seal after that response.
+    fn permits_replay(&self) -> bool {
+        matches!(
+            self,
+            Self::Missing | Self::Empty | Self::Quality | Self::Storage
+        )
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Evaluation {
     #[serde(default, skip_serializing_if = "PrimaryStatus::missing")]
     primary_status: PrimaryStatus,
+    #[serde(
+        default,
+        deserialize_with = "Failure::read",
+        skip_serializing_if = "Failure::missing"
+    )]
+    second_failure: Failure,
+    #[serde(
+        default,
+        deserialize_with = "Failure::read",
+        skip_serializing_if = "Failure::missing"
+    )]
+    third_failure: Failure,
     #[serde(default, skip_serializing_if = "Origin::missing")]
     origin: Origin,
     status: String,
@@ -201,15 +254,18 @@ impl Evaluation {
             .any(|guess| guess.as_ref().is_some_and(|g| g.named));
         self.origin.valid(&row.kind)
             && self.primary_status.valid(row)
+            && self.second_failure.valid(&row.check)
+            && self.third_failure.valid(&self.status)
             && matches!(self.status.as_str(), "pending" | "unavailable" | "done")
             && (self.status == "done") == self.text.is_some()
             && (!self.changed
                 || (row.text.is_some() && self.text.is_some() && self.text != row.text))
             && (!self.possible_miss || (row.kind == "conversation" && named))
-            && self
-                .replay
-                .as_ref()
-                .is_none_or(|replay| self.status != "pending" && replay.valid(row.duration_ms))
+            && self.replay.as_ref().is_none_or(|replay| {
+                self.status != "pending"
+                    && self.third_failure.permits_replay()
+                    && replay.valid(row.duration_ms)
+            })
             && [
                 (&self.first, &row.text),
                 (&self.second, &row.alternative),
@@ -617,6 +673,14 @@ mod tests {
                 let mut valid = row.clone();
                 valid["evaluation"][key] = json!(reason);
                 assert_eq!(project(&valid).ok(), Some(json!({"rows":[valid]})));
+                let mut replay = valid.clone();
+                replay["evaluation"]["replay"] = json!({
+                    "primary_peak":0.4,"probe_peak":0.9,"primary_ms":80,"probe_ms":240
+                });
+                assert_eq!(
+                    project(&replay).is_ok(),
+                    key == "second_failure" || matches!(reason, "empty" | "quality" | "storage")
+                );
                 for status in ["pending", "done"] {
                     let mut invalid = valid.clone();
                     let second = key == "second_failure";

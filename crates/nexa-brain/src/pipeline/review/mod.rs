@@ -793,12 +793,10 @@ impl Brain {
                 }
                 result = tokio::time::timeout(timeout,self.ml.transcribe(input))=>result,
             };
-            let busy =
-                matches!(&result, Ok(Err(status)) if status.code()==tonic::Code::ResourceExhausted);
-            let response = result.ok().and_then(Result::ok).filter(valid_comparison);
+            let response = archive::classify(&result);
             match purpose {
                 Purpose::Padding { profile, expected } => {
-                    if let Some(response) = response {
+                    if let Ok(response) = response {
                         let matched = vault::fingerprint(&response.text) == expected;
                         self.review
                             .score(&generation, id, profile, matched, self.now());
@@ -812,13 +810,13 @@ impl Brain {
                     {
                         archive.purge(self.now());
                         if matches!(purpose, Purpose::Transcript) {
-                            archive.finish(id, response.as_ref());
-                        } else if busy {
+                            archive.finish(id, response);
+                        } else if matches!(response, Err(archive::Failure::Busy)) {
                             // A canceled native inference can still be winding down.
                             archive.defer_comparison(id, true);
                             after = Instant::now() + IDLE;
                         } else {
-                            archive.finish_comparison(id, response.as_ref());
+                            archive.finish_comparison(id, response);
                         }
                     }
                 }
@@ -1161,7 +1159,11 @@ mod tests {
         let finish = |id| {
             let mut state = review.lock();
             let window = state.window.as_mut().unwrap();
-            window.archive.as_mut().unwrap().finish(id, None);
+            window
+                .archive
+                .as_mut()
+                .unwrap()
+                .finish(id, Err(archive::Failure::Operation));
         };
         let ids = [(); 2].map(|()| {
             let work = take();
@@ -1190,7 +1192,7 @@ mod tests {
             if id == ids[0] {
                 archive.defer_comparison(id, true);
             } else {
-                archive.finish_comparison(id, None);
+                archive.finish_comparison(id, Err(archive::Failure::Operation));
             }
         }
         // One busy decoder cannot starve all the short reads.
@@ -1233,7 +1235,7 @@ mod tests {
                 .archive
                 .as_mut()
                 .unwrap()
-                .finish(work.id, None);
+                .finish(work.id, Err(archive::Failure::Operation));
             state.pending_changes = 1;
         }
         assert!(next(12_000, false).is_none());

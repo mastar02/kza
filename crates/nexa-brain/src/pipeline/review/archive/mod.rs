@@ -20,6 +20,7 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use super::{speakers::Speakers, vault::MAX_HOURS};
+pub(super) use comparison::{Failure, classify};
 use seal::{Cipher, Part, Sealed};
 
 pub(super) const LIMIT_MIB: u32 = 768;
@@ -77,7 +78,7 @@ enum PrimaryStatus {
 enum Check {
     Ready,
     Running,
-    Failed,
+    Failed(Failure),
     Done,
 }
 
@@ -86,7 +87,7 @@ impl Check {
         match self {
             Self::Ready | Self::Running => "pending",
             Self::Done => "done",
-            Self::Failed => "unavailable",
+            Self::Failed(_) => "unavailable",
         }
     }
 }
@@ -572,7 +573,7 @@ impl Archive {
             .iter_mut()
             .filter(|r| r.check == Check::Ready)
             .min_by_key(|r| (r.session.is_some(), r.interruptions, r.index))?;
-        row.check = Check::Failed;
+        row.check = Check::Failed(Failure::Storage);
         let pcm = self
             .cipher
             .open(row.index, row.room, Part::Audio, &row.audio)?;
@@ -613,7 +614,7 @@ impl Archive {
         }
     }
 
-    pub(super) fn finish(&mut self, index: u64, result: Option<&TranscribeResponse>) {
+    pub(super) fn finish(&mut self, index: u64, result: Result<&TranscribeResponse, Failure>) {
         let Some(row) = self
             .rows
             .iter_mut()
@@ -621,15 +622,14 @@ impl Archive {
         else {
             return;
         };
-        row.check = Check::Failed;
-        let Some(result) = result else { return };
-        if !comparison::usable(result) {
+        let Some(result) = row.check.accept(result) else {
             return;
-        }
+        };
         let Some(alternative) =
             self.cipher
                 .seal(index, row.room, Part::Alternative, result.text.as_bytes())
         else {
+            row.check = Check::Failed(Failure::Storage);
             return;
         };
         let original = row
@@ -664,9 +664,9 @@ impl Archive {
             duration += u64::from(row.duration_ms);
             out.rechecked += u32::from(row.check == Check::Done);
             out.recheck_changed += u32::from(row.changed);
-            out.recheck_failed += u32::from(row.check == Check::Failed);
+            out.recheck_failed += u32::from(matches!(row.check, Check::Failed(_)));
             out.comparison_completed += u32::from(row.comparison.check == Check::Done);
-            out.comparison_failed += u32::from(row.comparison.check == Check::Failed);
+            out.comparison_failed += u32::from(matches!(row.comparison.check, Check::Failed(_)));
             out.comparison_changed += u32::from(row.comparison.changed);
             out.possible_wake_misses += u32::from(row.possible_miss());
         }
@@ -756,6 +756,12 @@ impl Archive {
             });
             if let Some(status) = row.primary_status {
                 item["evaluation"]["primary_status"] = json!(status);
+            }
+            if let Check::Failed(cause) = row.check {
+                item["evaluation"]["second_failure"] = json!(cause);
+            }
+            if let Check::Failed(cause) = row.comparison.check {
+                item["evaluation"]["third_failure"] = json!(cause);
             }
             rows.push(item);
             if last {

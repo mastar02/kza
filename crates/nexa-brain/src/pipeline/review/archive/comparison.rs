@@ -42,12 +42,59 @@ impl Replay {
     }
 }
 
-pub(super) fn usable(result: &TranscribeResponse) -> bool {
-    valid_comparison(result)
-        && readable(&result.text)
-        && (0.0..=0.7).contains(&result.no_speech_prob)
-        && (-1.1..=0.0).contains(&result.avg_logprob)
-        && (0.1..=2.4).contains(&result.compression_ratio)
+// Retain only a closed, terminal cause in the existing volatile segment.
+// Never keep transport details, a model identifier or the rejected text.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::pipeline::review) enum Failure {
+    Empty,
+    Quality,
+    Timeout,
+    Interrupted,
+    Busy,
+    Operation,
+    Storage,
+}
+
+pub(in crate::pipeline::review) fn classify(
+    rpc: &Result<Result<TranscribeResponse, tonic::Status>, tokio::time::error::Elapsed>,
+) -> Result<&TranscribeResponse, Failure> {
+    use tonic::Code;
+    match rpc {
+        Err(_) => Err(Failure::Timeout),
+        Ok(Err(status)) => Err(match status.code() {
+            Code::DeadlineExceeded => Failure::Timeout,
+            Code::Cancelled => Failure::Interrupted,
+            Code::ResourceExhausted => Failure::Busy,
+            _ => Failure::Operation,
+        }),
+        // Preserve the transport-level filter for padding trials and wake replay.
+        Ok(Ok(result)) if valid_comparison(result) => Ok(result),
+        Ok(Ok(_)) => Err(Failure::Quality),
+    }
+}
+
+impl Check {
+    pub(super) fn accept<'a>(
+        &mut self,
+        response: Result<&'a TranscribeResponse, Failure>,
+    ) -> Option<&'a TranscribeResponse> {
+        let cause = match response {
+            Err(cause) => cause,
+            Ok(r) if !valid_comparison(r) => Failure::Quality,
+            Ok(r) if !readable(&r.text) => Failure::Empty,
+            Ok(r)
+                if (0.0..=0.7).contains(&r.no_speech_prob)
+                    && (-1.1..=0.0).contains(&r.avg_logprob)
+                    && (0.1..=2.4).contains(&r.compression_ratio) =>
+            {
+                return Some(r);
+            }
+            Ok(_) => Failure::Quality,
+        };
+        *self = Self::Failed(cause);
+        None
+    }
 }
 
 pub(super) struct Comparison {
@@ -137,7 +184,7 @@ impl Archive {
             if row.check == Check::Ready {
                 return false;
             }
-            ready |= matches!(row.check, Check::Failed | Check::Done)
+            ready |= matches!(row.check, Check::Failed(_) | Check::Done)
                 && row.comparison.check == Check::Ready
                 && row.comparison.interruptions == 0;
         }
@@ -156,10 +203,10 @@ impl Archive {
                 r.until > finish_by
                     && r.deadline > deadline
                     && r.comparison.check == Check::Ready
-                    && matches!(r.check, Check::Failed | Check::Done)
+                    && matches!(r.check, Check::Failed(_) | Check::Done)
             })
             .min_by_key(|r| (r.session.is_some(), r.comparison.interruptions, r.index))?;
-        row.comparison.check = Check::Failed;
+        row.comparison.check = Check::Failed(Failure::Storage);
         let mut pcm = self
             .cipher
             .open(row.index, row.room, Part::Audio, &row.audio)?;
@@ -190,8 +237,10 @@ impl Archive {
             }
             // Keep a single difficult segment from repeatedly loading the
             // native queue under sustained live activity.
-            c.check = if c.busy > 2 || c.interruptions >= 4 {
-                Check::Failed
+            c.check = if c.busy > 2 {
+                Check::Failed(Failure::Busy)
+            } else if c.interruptions >= 4 {
+                Check::Failed(Failure::Interrupted)
             } else {
                 Check::Ready
             };
@@ -201,7 +250,7 @@ impl Archive {
     pub(in crate::pipeline::review) fn finish_comparison(
         &mut self,
         id: u64,
-        response: Option<&TranscribeResponse>,
+        response: Result<&TranscribeResponse, Failure>,
     ) {
         let Some(row) = self
             .rows
@@ -210,23 +259,26 @@ impl Archive {
         else {
             return;
         };
-        row.comparison.check = Check::Failed;
-        let Some(result) = response.filter(|r| r.model_id == MODEL) else {
+        let response = response.and_then(|result| {
+            if result.model_id != MODEL {
+                return Err(Failure::Operation);
+            }
+            // A failed transcript quality check does not invalidate acoustic
+            // measurements. Conversely, a bad diagnostic cannot hide good text.
+            row.comparison.replay = result
+                .wake_replay
+                .as_ref()
+                .and_then(|r| Replay::checked(r, row.duration_ms));
+            Ok(result)
+        });
+        let Some(result) = row.comparison.check.accept(response) else {
             return;
         };
-        // A failed transcript quality check does not invalidate acoustic
-        // measurements. Conversely, a bad diagnostic cannot hide good text.
-        row.comparison.replay = result
-            .wake_replay
-            .as_ref()
-            .and_then(|r| Replay::checked(r, row.duration_ms));
-        if !usable(result) {
-            return;
-        }
         let Some(third) = self
             .cipher
             .seal(id, row.room, Part::Comparison, result.text.as_bytes())
         else {
+            row.comparison.check = Check::Failed(Failure::Storage);
             return;
         };
         row.comparison.changed = row

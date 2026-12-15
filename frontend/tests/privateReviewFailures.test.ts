@@ -51,6 +51,17 @@ describe('temporary private reading failures', () => {
     expect(third.rows[0]?.evaluation).not.toHaveProperty('second_failure')
   })
 
+  it('keeps valid acoustic evidence when the text alone was unusable', () => {
+    const replay = { primary_peak: 0.4, probe_peak: 0.9, primary_ms: 80, probe_ms: 240 }
+    for (const reason of ['empty', 'quality', 'storage']) {
+      const page = read({ second_failure: 'busy', third_failure: reason, replay })
+      expect(page.rows[0]?.evaluation.replay).toEqual(replay)
+    }
+    for (const reason of ['busy', 'timeout', 'interrupted', 'operation']) {
+      expect(() => read({ third_failure: reason, replay })).toThrow()
+    }
+  })
+
   it('rejects explicit null, inherited names, raw messages and reasons on pending or completed readings', () => {
     for (const key of ['second_failure', 'third_failure']) {
       for (const value of [null, undefined, 'constructor', '__proto__', 'missing', 'failed', 'RPC text',

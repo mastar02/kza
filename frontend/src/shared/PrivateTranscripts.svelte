@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { describeGuess, describeOrigin, describePrimary, simulatedOutcome, voiceLabel, type PrivatePage, type PrivateRow } from '../lib/privateReview'
+  import { describeGuess, describeMissing, describeOrigin, describePrimary, simulatedOutcome, voiceLabel, type PrivatePage, type PrivateRow } from '../lib/privateReview'
 
   let { page, busy, load, close }: {
     page: PrivatePage; busy: boolean; load: (before: number) => void; close: () => void
@@ -112,9 +112,9 @@
       <div class="comparison">
         {@render reading(row, 'first', 'Lectura original', row.text, false, describePrimary(row))}
         {@render reading(row, 'second', 'Segunda lectura · ajuste local', row.alternative, row.changed,
-          row.check === 'pending' ? 'Segunda lectura pendiente.' : 'Sin segunda lectura fiable.')}
+          describeMissing(row, 'second'))}
         {@render reading(row, 'third', 'Tercera lectura · Whisper large-v3 en CPU', evaluation.text, evaluation.changed,
-          evaluation.status === 'pending' ? 'Tercera lectura pendiente.' : 'Sin tercera lectura fiable.')}
+          describeMissing(row, 'third'))}
       </div>
     </article>
   {/each}

@@ -637,6 +637,22 @@ fn comparison_rejects_bad_quality_wrong_engine_swapped_fields_and_stale_results(
 
 #[test]
 #[allow(clippy::unwrap_used)]
+fn authentication_failure_cannot_be_mistaken_for_filtered_speech() {
+    let mut a = Archive::new().unwrap();
+    let u = clip(1, 12_000, K::Command);
+    assert!(a.insert(0, 1_000, &u, 14_000, None));
+    a.cipher = Cipher::new().unwrap();
+    assert!(a.next("es").is_none());
+    assert!(a.comparison(20_000).is_none());
+    let doc = a.page(0, "fixture", 0, 15_000).unwrap();
+    let row = &doc["rows"][0];
+    assert_eq!(row["evaluation"]["second_failure"], "storage");
+    assert_eq!(row["evaluation"]["third_failure"], "storage");
+    assert!(row["alternative"].is_null() && row["evaluation"]["text"].is_null());
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
 fn empty_readings_and_retryable_interruptions_remain_distinct() {
     let mut a = Archive::new().unwrap();
     let u = clip(1, 12_000, K::Command);
