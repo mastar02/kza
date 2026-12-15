@@ -48,6 +48,7 @@ enum Filter {
     Sparse,
     Robust,
     Guarded,
+    Predictive,
 }
 
 tokio::task_local! {
@@ -71,6 +72,7 @@ mod cancel {
                 Filter::Sparse => Self::Sparse(sparse::Canceller::new()),
                 Filter::Robust => Self::Robust(robust::Canceller::new()),
                 Filter::Guarded => Self::Robust(robust::Canceller::guarded()),
+                Filter::Predictive => Self::Robust(robust::Canceller::predictive()),
             }
         }
 
@@ -87,13 +89,14 @@ mod cancel {
 async fn filter_choice_is_local_to_the_requested_replay() {
     use cancel::Canceller;
     assert!(matches!(Canceller::new(), Canceller::Sparse(_)));
-    for filter in [Filter::Robust, Filter::Guarded] {
+    for filter in [Filter::Robust, Filter::Guarded, Filter::Predictive] {
         FILTER
             .scope(filter, async {
                 let Canceller::Robust(selected) = Canceller::new() else {
                     panic!("wrong canceller");
                 };
-                assert_eq!(selected.is_guarded(), filter == Filter::Guarded);
+                assert_eq!(selected.is_guarded(), filter != Filter::Robust);
+                assert_eq!(selected.is_predictive(), filter == Filter::Predictive);
             })
             .await;
     }
@@ -363,6 +366,7 @@ async fn synthetic_playback_interruption() {
     let mut out = BufWriter::new(File::create_new(path("NEXA_BARGE_RESULTS")).unwrap());
     let compare = env::var("NEXA_BARGE_CANCEL").is_ok_and(|x| x == "1");
     let filter = match env::var("NEXA_BARGE_FILTER").as_deref() {
+        Ok("predictive") => Filter::Predictive,
         Ok("guarded") => Filter::Guarded,
         Ok("robust") => Filter::Robust,
         Ok("sparse") | Err(env::VarError::NotPresent) => Filter::Sparse,
@@ -386,6 +390,7 @@ async fn synthetic_playback_interruption() {
                 Filter::Sparse => {}
                 Filter::Robust => row["echo_filter"] = json!("causal_multipath_v2"),
                 Filter::Guarded => row["echo_filter"] = json!("causal_guarded_multipath_v3"),
+                Filter::Predictive => row["echo_filter"] = json!("causal_predictive_multipath_v4"),
             }
             let candidate = FILTER
                 .scope(

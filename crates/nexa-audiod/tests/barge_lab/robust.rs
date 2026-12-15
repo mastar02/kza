@@ -214,6 +214,52 @@ fn guarded_uncertainty(
     )
 }
 
+// Measure the previous model on a block it has never seen. A good fit on
+// one block alone can miss the arrival of later reflections. A prediction
+// that injects energy or a jump beyond the tracking radius invalidates it.
+#[derive(Clone, Copy)]
+struct Alignment {
+    verified: bool,
+    scale: f32,
+}
+
+impl Default for Alignment {
+    fn default() -> Self {
+        Self {
+            verified: false,
+            scale: 1.,
+        }
+    }
+}
+
+impl Alignment {
+    fn forecast(&mut self, error: f32) {
+        if error > 1.5 {
+            *self = Self::default();
+        } else if error < 0.09 {
+            self.verified = true;
+        }
+    }
+
+    fn accept(&mut self, prior: &[Path], new: Path, prediction: f32, uncertainty: f32) {
+        if prior.first().is_none_or(|p| p.at.abs_diff(new.at) > 2) {
+            *self = Self::default();
+        } else {
+            // Ease suppression smoothly only if both the prior prediction
+            // and the current estimate are precise.
+            self.scale = (prediction / 0.025).max(uncertainty / 0.04).min(1.).powi(3);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Gate {
+    decay: f32,
+    tail: f32,
+    divergence: f32,
+    bound: f32,
+}
+
 // Short running powers distinguish near speech from the expected modelling
 // error. A slower peak keeps the late tail of a loud echo out of the VAD.
 // No lookahead: even a partial frame is conditioned only on its own prefix.
@@ -226,23 +272,18 @@ struct Envelope {
 }
 
 impl Envelope {
-    fn suppress(&mut self, raw: f32, residual: f32, uncertainty: f32, guarded: bool) -> f32 {
+    fn suppress(&mut self, raw: f32, residual: f32, gate: Gate) -> f32 {
         let predicted = raw - residual;
         self.raw += 0.012 * (raw * raw - self.raw);
         self.echo += 0.012 * (predicted * predicted - self.echo);
         self.left += 0.012 * (residual * residual - self.left);
-        let (decay, tail) = if guarded {
-            (0.9993, 0.32)
-        } else {
-            (0.9985, 0.12)
-        };
-        self.peak = self.echo.max(self.peak * decay);
-        if raw == 0. || self.left > self.raw * 1.25 {
+        self.peak = self.echo.max(self.peak * gate.decay);
+        if raw == 0. || self.left > self.raw * gate.divergence {
             // Never inject an inverted reference into silence. A diverging
             // estimate should leave the original echo available to the veto.
             return raw;
         }
-        let expected = uncertainty * (self.echo + tail * self.peak);
+        let expected = gate.bound * (self.echo + gate.tail * self.peak);
         let keep = ((self.left - expected) / expected.max(1e-10)).clamp(0., 1.);
         (residual * keep).clamp(-1., 1.)
     }
@@ -256,6 +297,7 @@ pub(super) struct Canceller {
     uncertainty: f32,
     guarded: bool,
     last_error: f32,
+    alignment: Option<Alignment>,
 }
 
 impl Canceller {
@@ -268,6 +310,7 @@ impl Canceller {
             uncertainty: 0.,
             guarded: false,
             last_error: 1.,
+            alignment: None,
         }
     }
 
@@ -280,6 +323,36 @@ impl Canceller {
 
     pub fn is_guarded(&self) -> bool {
         self.guarded
+    }
+
+    pub fn predictive() -> Self {
+        Self {
+            alignment: Some(Alignment::default()),
+            ..Self::guarded()
+        }
+    }
+
+    pub fn is_predictive(&self) -> bool {
+        self.alignment.is_some()
+    }
+
+    fn gate(&self) -> Gate {
+        let mut gate = Gate {
+            decay: if self.guarded { 0.9993 } else { 0.9985 },
+            tail: if self.guarded { 0.32 } else { 0.12 },
+            divergence: 1.25,
+            bound: self.uncertainty,
+        };
+        if let Some(alignment) = self.alignment {
+            if alignment.verified {
+                gate.bound *= alignment.scale;
+                gate.divergence += 1.25 * (1. - alignment.scale);
+            } else {
+                gate.bound = gate.bound.max(0.22);
+                gate.tail = 0.45;
+            }
+        }
+        gate
     }
 
     pub fn process(&mut self, mic: &mut [f32], previous_output: Option<&[f32]>) -> bool {
@@ -300,6 +373,7 @@ impl Canceller {
                 self.envelope = Envelope::default();
                 self.uncertainty = 0.;
                 self.last_error = 1.;
+                self.alignment = self.alignment.map(|_| Alignment::default());
                 return false;
             }
         }
@@ -311,10 +385,9 @@ impl Canceller {
             for path in &self.paths {
                 path.apply(&self.history, &mut residual, -1.);
             }
+            let gate = self.gate();
             for (x, r) in mic.iter_mut().zip(&residual) {
-                *x = self
-                    .envelope
-                    .suppress(*x, *r, self.uncertainty, self.guarded);
+                *x = self.envelope.suppress(*x, *r, gate);
             }
         }
         self.learn(&raw, residual);
@@ -329,6 +402,9 @@ impl Canceller {
         let mut reference = None;
         let prior = self.guarded.then(|| self.paths.clone());
         let prediction = energy(&residual);
+        if let Some(alignment) = &mut self.alignment {
+            alignment.forecast(prediction / power);
+        }
         if self.paths.is_empty() || prediction > 0.45 * power {
             // This can be independent speech or a sudden room change. Freeze
             // unless a new reference alone explains most of the input.
@@ -372,6 +448,9 @@ impl Canceller {
             ) {
                 self.last_error = error;
                 self.uncertainty = bound;
+                if let Some(alignment) = &mut self.alignment {
+                    alignment.accept(&prior, self.paths[0], prediction / power, bound);
+                }
             } else {
                 self.paths = prior;
             }
@@ -379,6 +458,81 @@ impl Canceller {
             self.uncertainty = (3. * energy(&residual) / power).clamp(0.022, 0.36);
         }
     }
+}
+
+#[test]
+fn first_fit_does_not_expose_a_late_reflection() {
+    let reply = wave(5_332);
+    let mut first = Canceller::guarded();
+    let mut second = Canceller::predictive();
+    for n in 1..=2 {
+        let packet = speaker(&reply, n);
+        let mut x = reply[(n - 1) * N..n * N].to_vec();
+        for (i, sample) in x.iter_mut().enumerate() {
+            if let Some(t) = (n * N + i).checked_sub(2 * N + 101) {
+                *sample += 0.24 * reply[t];
+            }
+        }
+        let mut y = x.clone();
+        first.process(&mut x, Some(&packet));
+        second.process(&mut y, Some(&packet));
+        if n == 1 {
+            assert!(!second.alignment.unwrap().verified);
+            assert!(!second.paths.is_empty());
+        } else {
+            assert!(energy(&x) > POWER_FLOOR && energy(&y) < 0.25 * energy(&x));
+        }
+    }
+}
+
+#[test]
+fn verified_prediction_retains_a_weak_independent_onset() {
+    // Isolate the gate from resampling error by using the observed reference
+    // as the acoustic direct path. The two runs receive identical packets.
+    let reply = wave(659);
+    let user = wave(987);
+    let mut guarded = Canceller::guarded();
+    let mut predictive = Canceller::predictive();
+    for n in 1..=4 {
+        let packet = speaker(&reply, n);
+        let mut x = [0.; N];
+        resample(&packet, &mut x);
+        let dry = &user[n * N..(n + 1) * N];
+        if n == 4 {
+            for (s, v) in x.iter_mut().zip(dry) {
+                *s += 0.06 * v;
+            }
+        }
+        let mut y = x;
+        guarded.process(&mut x, Some(&packet));
+        predictive.process(&mut y, Some(&packet));
+        if n == 4 {
+            let projection = |z: &[f32]| dot(z, dry) / (0.06 * energy(dry));
+            assert!(projection(&y) > 0.9 && projection(&y) > projection(&x));
+        }
+    }
+}
+
+#[test]
+fn independent_validation_expires_on_mismatch_relocation_and_reference_loss() {
+    let mut f = Canceller::predictive();
+    let reply = wave(9347);
+    for n in 1..=8 {
+        let lag = if n > 4 { 281 } else { 0 };
+        let at = (n - 1) * N - lag;
+        let mut x = reply[at..at + N].to_vec();
+        f.process(&mut x, Some(&speaker(&reply, n)));
+        assert_eq!(f.alignment.unwrap().verified, n != 1 && n != 5);
+    }
+    assert!(f.gate().bound < f.uncertainty);
+    f.alignment.as_mut().unwrap().forecast(1.65);
+    assert!(!f.alignment.unwrap().verified);
+    assert!(f.gate().bound >= 0.22);
+    for _ in 0..HISTORY / N {
+        f.process(&mut [0.; N], None);
+    }
+    assert!(!f.alignment.unwrap().verified);
+    assert_eq!(f.alignment.unwrap().scale, 1.);
 }
 
 #[test]
@@ -436,7 +590,11 @@ fn learns_new_fractional_delays_and_preserves_independent_speech() {
     let reply = wave(4_159);
     let user = wave(6_337);
     for (delay, gain) in [(1_493, 0.62), (3_081, -0.68)] {
-        for mut f in [Canceller::new(), Canceller::guarded()] {
+        for mut f in [
+            Canceller::new(),
+            Canceller::guarded(),
+            Canceller::predictive(),
+        ] {
             let mut echo = [0.; 2];
             let mut error = [0.; 2];
             for n in 1..24 {
@@ -483,7 +641,11 @@ fn learns_new_fractional_delays_and_preserves_independent_speech() {
 #[test]
 fn changed_delay_reacquires_without_turning_a_mute_into_speech() {
     let reply = wave(84);
-    for mut f in [Canceller::new(), Canceller::guarded()] {
+    for mut f in [
+        Canceller::new(),
+        Canceller::guarded(),
+        Canceller::predictive(),
+    ] {
         for n in 1..20 {
             let offset = if n < 8 { 0 } else { 353 };
             let first = (n - 1) * N - offset;
@@ -515,7 +677,11 @@ fn changed_delay_reacquires_without_turning_a_mute_into_speech() {
 fn independent_microphone_is_unchanged_without_a_match() {
     let mic = wave(15_238);
     let reply = wave(844);
-    for mut f in [Canceller::new(), Canceller::guarded()] {
+    for mut f in [
+        Canceller::new(),
+        Canceller::guarded(),
+        Canceller::predictive(),
+    ] {
         for n in 1..24 {
             let packet = speaker(&reply, n);
             let dry = &mic[n * N..(n + 1) * N];
@@ -530,7 +696,7 @@ fn independent_microphone_is_unchanged_without_a_match() {
 #[test]
 fn learned_filter_cannot_look_ahead_within_the_current_mic_block() {
     let reply = wave(511);
-    for create in [Canceller::new, Canceller::guarded] {
+    for create in [Canceller::new, Canceller::guarded, Canceller::predictive] {
         let mut a = create();
         let mut b = create();
         for n in 1..=4 {
