@@ -96,6 +96,7 @@ def native_cancel(plan, *, echo_filter="sparse"):
     [
         ("robust", "causal_multipath_v2", "guarded"),
         ("guarded", "causal_guarded_multipath_v3", "robust"),
+        ("predictive", "causal_predictive_multipath_v4", "guarded"),
     ],
 )
 def test_filter_identity_changes_neither_grid_nor_scoring(name, label, other):
@@ -451,8 +452,10 @@ def test_malformed_results_never_reach_the_summary(change):
         [],
         ["--contrast", "--named-playback"],
         ["--contrast", "--named-playback", "--cancel-echo"],
-        ["--contrast", "--named-playback", "--cancel-echo", "--echo-filter", "robust"],
-        ["--contrast", "--named-playback", "--cancel-echo", "--echo-filter", "guarded"],
+        *[
+            ["--contrast", "--named-playback", "--cancel-echo", "--echo-filter", key]
+            for key in lab.FILTERS
+        ],
     ],
 )
 def test_cli_records_model_identity_and_rejects_a_change_during_measurement(

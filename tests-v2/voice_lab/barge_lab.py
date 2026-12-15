@@ -30,6 +30,7 @@ FILTERS = {
     "sparse": "causal_sparse_two_path_v1",
     "robust": "causal_multipath_v2",
     "guarded": "causal_guarded_multipath_v3",
+    "predictive": "causal_predictive_multipath_v4",
 }
 RUST = exp.ROOT / "crates/nexa-audiod/tests"
 RUNNERS = [
@@ -859,7 +860,7 @@ def main(argv=None):
     parser.add_argument(
         "--echo-filter",
         choices=tuple(FILTERS),
-        help="Con --cancel-echo, elegir sparse (dos trayectos por defecto), robust (varios) o guarded (ajuste protegido).",
+        help="Con --cancel-echo, elegir sparse (por defecto), robust, guarded o predictive (validación posterior).",
     )
     parser.add_argument(
         "--contrast",

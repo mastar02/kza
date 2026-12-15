@@ -285,18 +285,18 @@ en otras simulaciones numéricas con semillas reservadas, pendientes de
 evaluar al fijar la candidata. Sus energías y proyecciones de señal no miden
 activaciones, comprensión del pedido ni respuesta en una sala.
 
-### Contrastar los tres filtros causales
+### Contrastar los filtros causales
 
 Con `--cancel-echo`, omitir `--echo-filter` o indicar `sparse` mantiene la
-candidata original. Los valores `robust` y `guarded` ensayan la segunda y
-la tercera en `robust.rs`. Los tres reciben la misma información de entrada y
+candidata original. Los valores `robust`, `guarded` y `predictive` ensayan
+las siguientes en `robust.rs`. Todos reciben la misma información de entrada y
 comparten la conversión de las escrituras a 16 kHz. Ninguno recibe el
 perfil acústico, la respuesta futura, el plan ni la voz seca.
 
 ```sh
 for perfil in pair diffuse moving
 do
-  for filtro in sparse robust guarded
+  for filtro in sparse robust guarded predictive
   do
     python3 tests-v2/voice_lab/barge_lab.py "$TUNE" "$MODELS" \
       "$EVID/barge-${filtro}-${perfil}.json" --ort "$ORT" --wake "$P12" \
@@ -310,8 +310,9 @@ Para cada perfil comprobá la igualdad de `plan_sha256`, `assets`, `bank` y
 `threshold`. Compará en primer lugar los resultados con entrada fija y
 después los de lazo cerrado. Cada informe contrasta una candidata con la
 misma tubería sin filtro. `cancel_echo.filter` identifica
-`causal_sparse_two_path_v1`, `causal_multipath_v2` o
-`causal_guarded_multipath_v3`. El análisis rechaza filas de otra candidata,
+`causal_sparse_two_path_v1`, `causal_multipath_v2`,
+`causal_guarded_multipath_v3` o `causal_predictive_multipath_v4`.
+El análisis rechaza filas de otra candidata,
 incluso si los identificadores de ensayo coinciden.
 
 La segunda candidata busca en los últimos 640 ms de salida y estima hasta
@@ -336,6 +337,16 @@ menos posibilidades de convertirse en el nuevo ruido esperado. El supresor
 toma en cuenta el error restante, la magnitud de la última corrección y la
 energía relativa de las reflexiones. Mantiene una cola de eco más larga y
 permite un piso menor de atenuación si el ajuste es estable y preciso.
+
+La cuarta candidata parte de la tercera. Antes de actualizar los trayectos
+compara la predicción del bloque anterior con el micrófono actual. Hasta
+lograr un error menor al 9 % de la energía de la entrada mantiene una
+supresión más fuerte. Si restar el eco eleva la energía por encima del
+150 % de la original o cambia el trayecto directo en más de dos muestras,
+exige una nueva validación. Cuando la predicción y el ajuste son precisos
+relaja la supresión gradualmente para conservar los comienzos débiles.
+La decisión se aplica al bloque siguiente. Estas comprobaciones no dependen
+de un retardo concreto de la sala, el texto ni el momento del pedido.
 
 Una voz débil puede parecerse al residuo y perderse. Un cambio brusco de
 trayecto puede dejar eco sin cancelar hasta el siguiente ajuste. Revisá
