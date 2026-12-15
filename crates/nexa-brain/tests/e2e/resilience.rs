@@ -421,6 +421,42 @@ async fn bad_playback_receipt_and_recapture_after_reconnect_do_not_repeat_an_eff
 }
 
 #[tokio::test]
+async fn two_runtimes_cannot_subscribe_as_the_same_household_at_once() -> Result {
+    let ha = house().await;
+    let state = tempfile::tempdir_in("/tmp")?;
+    let mut first = boot(&ha, state.path()).await?;
+    let mut events = subscribe(&mut first).await?;
+    until(&mut first, |_| true).await?;
+
+    // Each boot has independent runtime sockets. Even if two live clients
+    // could both receive the broadcast, only the household lock owner may
+    // finish opening a brain and start voice processing for that state.
+    let error = match boot(&ha, state.path()).await {
+        Ok(second) => {
+            second.stop().await?;
+            return Err("two live brains opened the same household".into());
+        }
+        Err(error) => error,
+    };
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::WouldBlock),
+        "unexpected startup error: {error}"
+    );
+    assert!(posts(&ha).await?.is_empty());
+    first
+        .capture_from("living", "unique", ON, Kind::Command, 0.98, "")
+        .await?;
+    action(&mut first, &mut events, "unique", "zone_living").await?;
+    receipts(&mut first, 1).await?;
+    finish(first, events).await?;
+    assert_eq!(posts(&ha).await?, ["turn_on"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_followup_from_a_previous_instance_expires_even_with_the_same_state_and_clock() -> Result
 {
     let ha = house().await;
