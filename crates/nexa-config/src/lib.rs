@@ -75,6 +75,10 @@ pub struct AudioConfig {
     pub multi_rate_wake: Option<MultiRateWake>,
     pub ma1260_connection: Ma1260Connection,
     pub barge_in_enabled: bool,
+    /// Boot-only rehearsal. Voice attempts cannot start a turn, even if
+    /// private review is unavailable. This flag grants no recording consent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice_evaluation_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -841,6 +845,31 @@ mod tests {
             core.nlu.min_llm_command_confidence = v;
             assert!(core.validate().is_ok());
         }
+    }
+
+    #[test]
+    fn voice_evaluation_is_explicit_and_absent_from_normal_configs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let normal = NexaConfig::from_toml_str(sample_nexa_toml())?;
+        assert!(!normal.audio.voice_evaluation_only);
+        let configured = |flag: &str| {
+            NexaConfig::from_toml_str(&sample_nexa_toml().replacen(
+                "[audio]",
+                &format!("[audio]\nvoice_evaluation_only = {flag}"),
+                1,
+            ))
+        };
+        assert_eq!(configured("false")?, normal);
+        assert!(!toml::to_string(&normal)?.contains("voice_evaluation_only"));
+        let evaluation = configured("true")?;
+        assert!(evaluation.audio.voice_evaluation_only);
+        let encoded = toml::to_string(&evaluation)?;
+        assert!(encoded.contains("voice_evaluation_only = true"));
+        assert_eq!(NexaConfig::from_toml_str(&encoded)?, evaluation);
+        for bad in ["'true'", "1", "[]"] {
+            assert!(configured(bad).is_err());
+        }
+        Ok(())
     }
 
     #[test]
