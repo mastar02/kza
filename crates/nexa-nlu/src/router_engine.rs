@@ -98,9 +98,11 @@ fn scoped_device(plain: &str) -> Option<(&str, &'static str)> {
     Some((device, room))
 }
 
-// "Está prendida la luz..." can also be a statement. Without a verified name
-// require both Spanish question marks and exactly one complete local clause.
-fn marked_state_question(text: &str, query: &grammar::HomeStateQuery) -> bool {
+/// Check a normalized, already parsed yes/no question without its addressee.
+/// "Está prendida la luz..." can also be a statement. Require both Spanish
+/// question marks, one complete local clause and the same explicit room.
+#[must_use]
+pub fn marked_state_question(text: &str, query: &grammar::HomeStateQuery) -> bool {
     let Some(body) = text.strip_prefix('¿').and_then(|s| s.strip_suffix('?')) else {
         return false;
     };

@@ -4,8 +4,8 @@ use crate::Brain;
 use nexa_nlu::{
     grammar::{Domain, HomeStateQuery, Slots},
     normalize::{normalize_utterance, without_terminal_courtesy, words},
-    router_engine::{Route, RoutedTurn},
-    world::ClockQuery,
+    router_engine::{Route, RoutedTurn, marked_state_question},
+    world::{ClockQuery, WeatherHorizon},
 };
 use nexa_proto::v1::{AudioUtterance, PathType, TranscribeResponse};
 
@@ -118,6 +118,20 @@ impl Brain {
                 return (input == "que hora es" && u.uncontested_wake)
                     || (unique && direct_time(&core));
             }
+            // The current outdoor reading only uses the configured local
+            // cache. Never extend this exception to forecasts or HVAC.
+            if unique
+                && matches!(turn.route, Route::Weather(WeatherHorizon::Current))
+                && matches!(
+                    core.as_str(),
+                    "que temperatura hace"
+                        | "que temperatura hace afuera"
+                        | "cuantos grados hace"
+                        | "cuantos grados hace afuera"
+                )
+            {
+                return true;
+            }
             let named = matches!(
                 input.strip_suffix(room),
                 Some(
@@ -127,12 +141,14 @@ impl Brain {
                         | "como esta la luz en la "
                 )
             );
-            if (named || (unique && direct_light_status(&core)))
-                && let Some(HomeStateQuery::Light(target)) =
-                    self.router.home_state_query(turn, room)
+            if let Some(query @ HomeStateQuery::Light(target)) =
+                self.router.home_state_query(turn, room).as_ref()
                 && target == room
+                && (named
+                    || (unique
+                        && (direct_light_status(&core) || marked_state_question(primary, query))))
             {
-                turn.route = Route::HomeState(HomeStateQuery::Light(target));
+                turn.route = Route::HomeState(query.clone());
                 turn.decision.path = PathType::FastDomotics;
                 return true;
             }

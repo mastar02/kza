@@ -706,7 +706,7 @@ impl Brain {
                 && addressed
                 && self.restrict_multi_rate(utterance, &stt, &mut routed));
         if multi_rate && !multi_rate_denied && !matches!(routed.route, Route::RoomRequired) {
-            let reason = if matches!(routed.route, Route::Time(_) | Route::HomeState(_)) {
+            let reason = if read_only_route(&routed.route) {
                 crate::events::MULTI_RATE_QUERY
             } else {
                 crate::events::VERIFIED_MULTI_RATE
