@@ -145,6 +145,11 @@ async fn session(
     Ok((report, audit))
 }
 
+fn closed<T>(measurement: Result<T>, shutdown: Result) -> Result<T> {
+    shutdown?;
+    measurement
+}
+
 async fn run_session(
     slots: Vec<Slot>,
     suggestion: Option<Suggestion>,
@@ -154,8 +159,7 @@ async fn run_session(
     let server = mock_home(suggestion).await;
     let mut h = Harness::start_with_sync(|cfg| configure(cfg, &server)).await?;
     let outcome = session(&mut h, &server, &slots, repeat, dispatches).await;
-    h.stop().await?;
-    let (report, audit) = outcome?;
+    let (report, audit) = closed(outcome, h.stop().await)?;
     audit.verify_closed(&server).await?;
     Ok(report)
 }

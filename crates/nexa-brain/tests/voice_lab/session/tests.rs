@@ -119,3 +119,53 @@ async fn rejection_also_consumes_the_id_but_not_the_next_read() -> Result {
     assert_eq!(report["skips"]["duplicate_captures"], 2);
     Ok(())
 }
+
+#[test]
+fn blank_line_between_clips_is_not_skipped_or_reassociated() {
+    let a = example(0, "Nexa, prendé la luz", "quiet");
+    let b = example(1, "Nexa, apagá la luz", "continued");
+    for blank in ["", "  ", "\t"] {
+        assert!(sessions(&format!("{a}\n{blank}\n{b}\n"), "current").is_err());
+    }
+}
+
+#[test]
+fn last_registered_wave_matches_the_python_protobuf_vector() -> Result {
+    let mut last = example(0, "Nexa, apagá la luz", "quiet");
+    last["id"] = json!("tune-90-071-4");
+    last["kind"] = json!(5);
+    last["shadow"] = json!("Nexa, apagá la luz");
+    last["leading_speech_cut"] = json!(true);
+    let groups = sessions(&last.to_string(), "current")?;
+    let packet = groups[0][0].packet(1_800_000_090_000);
+    let sha = digest(&SHA256, &packet.encode_to_vec());
+    use std::fmt::Write;
+    let mut hex = String::new();
+    for byte in sha.as_ref() {
+        write!(hex, "{byte:02x}")?;
+    }
+    assert_eq!(
+        hex,
+        "e79b7cb131ca1f150a419410e5dc6e2ab654772ed7b3ca03db8ce07c79e7ce44"
+    );
+    for id in [
+        "tune-90-072-0",
+        "tune-90-071-5",
+        "tune-90-72-0",
+        "tune-90-+71-0",
+    ] {
+        last["id"] = json!(id);
+        assert!(sessions(&last.to_string(), "current").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn shutdown_is_required_but_cannot_mask_the_primary_measurement_error() -> Result {
+    let both = closed::<()>(Err("measurement".into()), Err("shutdown".into()));
+    assert!(matches!(both, Err(e) if e.to_string() == "measurement"));
+    let only = closed(Ok(7), Err("shutdown".into()));
+    assert!(matches!(only, Err(e) if e.to_string() == "shutdown"));
+    assert_eq!(closed(Ok(7), Ok(()))?, 7);
+    Ok(())
+}
