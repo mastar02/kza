@@ -146,8 +146,9 @@ async fn session(
 }
 
 fn closed<T>(measurement: Result<T>, shutdown: Result) -> Result<T> {
+    let value = measurement?;
     shutdown?;
-    measurement
+    Ok(value)
 }
 
 async fn run_session(
@@ -206,6 +207,8 @@ async fn synthetic_voice_sessions() -> Result {
         let mut row = result??;
         row["policy"] = json!(policy);
         row["treatment"] = json!(treatment);
+        // One run-wide high-water mark per published wave, not per playback.
+        let peak = dispatches.peak.load(Ordering::Relaxed);
         for step in row["deliveries"]
             .as_array_mut()
             .ok_or("missing deliveries")?
@@ -213,7 +216,7 @@ async fn synthetic_voice_sessions() -> Result {
             step["input_sha256"] = json!(sha.as_ref());
             step["suggestion"] = json!(suggestion.map(Suggestion::operation));
             step["concurrency"] = json!(4);
-            step["max_in_flight"] = json!(dispatches.peak.load(Ordering::Relaxed));
+            step["max_in_flight"] = json!(peak);
         }
         let mut output = serde_json::to_vec(&row)?;
         output.push(b'\n');
