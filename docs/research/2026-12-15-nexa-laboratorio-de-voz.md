@@ -728,6 +728,169 @@ Estas son trazas concatenadas. Queda pendiente verificar inferencia y
 publicación sobre una señal continua, incluida la intervención de otras
 salas. Se descarta promover cualquiera de las dos reglas con estos datos.
 
+## Comparar canales y frases seguidas
+
+**Estado** `proposed` · Nexa 2.5.28. La propuesta conserva las decisiones
+de captura y ejecución. Contrasta el segundo canal en privado y resuelve
+localmente una aclaración para luces. Se descarta inferir una acción a
+partir de un sustantivo o de la transcripción de fondo. Ver la
+[operación y reversión](../runbooks/2026-12-13-confiabilidad-voz-y-casa.md#releer-el-mismo-intervalo-del-otro-canal).
+
+### Señal observada en la casa
+
+En una consulta de la ventana autorizada de 2.5.27 había 207 recortes.
+Se calcularon los agregados en KZA. Las etiquetas de la aplicación indican
+el camino de entrada. No acreditan que alguien haya dado una orden.
+Los canales provienen de un mismo micrófono. Se tomó el mismo conjunto de
+cuadros de voz y fondo para ambos, elegido por el canal activo. La diferencia
+es la mediana de las diferencias por recorte en dB. Un valor positivo
+favorece al canal activo en esta medida de contraste.
+
+| Sala | Recortes | Con voz y fondo medibles en ambos | Diferencia en dB | Recortes cerca del límite activo |
+| --- | ---: | ---: | ---: | ---: |
+| Escritorio | 51 | 46 | 12,5 | 6 |
+| Cocina | 41 | 36 | 8,1 | 12 |
+| Living | 50 | 43 | 12,2 | 11 |
+| Hall | 65 | 58 | 11,0 | 17 |
+| Total | 207 | 183 | 11,3 | 46 |
+
+En 12.529.920 muestras por canal hubo 1193 cerca del límite en el activo
+y 299 en el alternativo. Ninguno tuvo cuadros enteramente nulos en esos
+recortes. Esto no descarta omisiones fuera de los intervalos conservados.
+No se deduce fidelidad del verbo ni distancia a partir de esta relación.
+Hasta 2.5.27 solo el canal activo podía volver a transcribirse. Una vez
+perdido el otro canal no se reconstruye con las estadísticas.
+
+### Verificación con un tercer motor
+
+El [protocolo de tercer voto](../../tests-v2/voice_lab/THIRD_VOTE.md)
+en `bd8cdd82` añadió Qwen3 ASR 0,6B en CPU a 449 recortes H90 sintéticos.
+La regla estricta mantuvo todos los totales. La hipótesis optimista ganó
+tres acciones y una consulta en ajuste y una consulta en primera reserva.
+Se expusieron cuatro controles nuevos en `guard` y dos en primera reserva.
+Ninguno añadió una admisión. No hubo efectos indebidos ni duplicados
+observados en ese simulador. Se bloqueó la promoción.
+
+| Banco | Recortes | Tercer motor p50 / p95 / p99 en ms | Pedidos antes y con hipótesis optimista |
+| --- | ---: | --- | --- |
+| Ajuste | 112 | 691 / 906 / 1000 | 48 → 52 de 102 |
+| Controles | 185 | 770 / 1222 / 1295 | Sin pedidos |
+| Primera reserva | 152 | 695 / 867 / 927 | 30 → 31 de 120 |
+
+### Cobertura de dos frases
+
+Se generaron [360 ondas continuas](../../tests-v2/voice_lab/FLOW_PAIRS.md)
+con 72 pares de ajuste y controles repetidos a 320, 640, 1920, 3200 y
+7680 ms de separación nominal. Hay 480 posiciones de pedido y 240 de
+control. En 120 ondas ambas posiciones eran pedidos. La señal completa
+suma 5542,72 s. Se midió inicialmente con inferencia acelerada. El ritmo
+de captura real y el tiempo de respuesta de los servicios son otras medidas.
+
+La referencia habitual usa el umbral 0,40. H90 ensaya P12 a 0,90.
+La variante subordinada reserva prioridad a la ruta habitual. Las otras
+dos son [segmentaciones experimentales](../../tests-v2/voice_lab/SPEECH_ISLANDS.md)
+que conservan un episodio de voz y, en un brazo, exigen además evidencia
+de nombre al comienzo. Estas últimas nunca llegan al simulador doméstico.
+
+| Método | Recortes | Primeros íntegros | Segundos íntegros | Ambos de 120 | Controles tocados de 240 | Recortes mixtos |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Habitual | 290 | 82 | 98 | 8 | 80 | 50 |
+| H90 | 369 | 101 | 139 | 8 | 92 | 72 |
+| Subordinada | 344 | 101 | 113 | 8 | 96 | 68 |
+| Episodio con nombre | 434 | 135 | 149 | 63 | 105 | 98 |
+| Episodio de voz | 593 | 144 | 152 | 72 | 225 | 119 |
+
+H90 modificó 84 publicaciones de referencia. La subordinada mantuvo
+todas las habituales. Un [observador de seguimientos](../../tests-v2/voice_lab/flow_follows.py)
+añadió 54 recortes por cada uno de los tres primeros métodos. Solo 12
+eran íntegros con padre y 42 eran parciales. Hubo ocho nuevas posiciones
+con contacto doble y once controles adicionales expuestos. Ver una misma
+posición en dos recortes no implica haber actuado dos veces.
+
+### Reconocimiento y casa simulada por posición
+
+En [dos pasadas de Turbo](../../tests-v2/voice_lab/ISLAND_READS.md), FP16
+y haz de cinco, se procesaron los mismos 2030 recortes por pasada. Entre
+los métodos hubo 1190 coincidencias de intervalo por pasada y ninguna
+diferencia de texto normalizado para esos pares en el mismo brazo. El
+texto exacto usa las 480 posiciones. La WER íntegra solo usa posiciones
+con un contacto completo. En controles se cuenta el nombre al inicio
+junto con un verbo de riesgo en la misma lectura, aun si es una cita.
+
+| Método | Exactos sin pistas | WER global / íntegra sin pistas | Exactos con pistas | Controles con nombre y verbo sin / con pistas |
+| --- | ---: | --- | ---: | --- |
+| Habitual | 127 | 65,03 / 9,91 % | 144 | 32 / 47 |
+| H90 | 159 | 53,78 / 11,16 % | 192 | 40 / 54 |
+| Subordinada | 148 | 58,94 / 10,12 % | 172 | 41 / 56 |
+| Episodio con nombre | 158 | 49,65 / 15,69 % | 214 | 40 / 59 |
+| Episodio de voz | 158 | 48,43 / 17,04 % | 223 | 42 / 67 |
+
+La diferencia entre WER global e íntegra justifica trabajar sobre los
+límites del audio. Agregar vocabulario elevó las coincidencias en frases
+de control. Se descarta usarlo para demostrar que el pedido se dirige a Nexa.
+
+El [ensayo de Brain](../../tests-v2/voice_lab/PAIRED_BRAIN.md), fijado en
+`8c11f4ac` e implementado en `4c9e7cb2`, usó la lectura sin pistas, una
+casa simulada nueva por recorte y concurrencia cuatro. El modelo local
+simulado fallaba o proponía encender o apagar. Los tres perfiles dieron
+los siguientes totales en las nueve corridas.
+
+| Método | Acciones de 325 | Consultas de 155 | Total de 480 | Dos pedidos correctos de 120 | Controles admitidos de 240 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Habitual | 40 | 27 | 67 | 2 | 7 |
+| H90 | 46 | 44 | 90 | 2 | 7 |
+| Subordinada | 44 | 38 | 82 | 2 | 7 |
+
+A 320 ms, ningún método acreditó un solo pedido. A 7680 ms los totales
+fueron 30, 35 y 36 sobre 96 posiciones de pedido. En cada método hubo
+cuatro recortes con efectos que el criterio conservador deja sin atribuir.
+Tres fueron contactos parciales de un mismo ejemplo de color con distintos
+márgenes. En el cuarto, dos recortes tocaron la segunda posición pero solo
+uno produjo los dos efectos del conjunto con Cosmos. No hubo efectos sobre
+controles ni dos recortes con efectos para la misma posición. La simulación
+no mide deduplicación entre sesiones, conversación persistente, tiempos
+de reproducción ni ejecución física. Tampoco suministra una segunda
+lectura si Brain la solicita. Se rechaza promover estas políticas con
+esta evidencia.
+
+### Aviso local y regresión
+
+En seis casos sintéticos de luz sin verbo se variaron el sustantivo, el
+artículo, la sala explícita y la ambigüedad de origen. Las seis consultas
+al modelo se convirtieron en seis avisos locales de repetición. Con la
+sugerencia simulada de encendido, las dos versiones tuvieron cero acciones
+y no abrieron seguimiento. Las pruebas de baja confianza conservan los
+dos avisos legítimos. Con una negación o una discrepancia no se debe
+reconstruir una orden.
+
+Se cotejaron `bdfb2c8e` y `80fbc685` sobre las mismas lecturas y capturas
+ya vinculadas de habitual y H90, con los tres bancos y los tres perfiles
+de sugerencia. Se verificaron las huellas de cada entrada y los 2283 recibos
+resultaron iguales salvo tiempos y concurrencia máxima observada. El banco
+anterior no contenía esos seis casos. Las cifras se mantuvieron en 39/102
+y 22/120 pedidos con la ruta habitual, 48/102 y 30/120 con H90. El cotejo
+de recibos reproducidos se mantuvo separado de la comparación nativa de
+reconocedores, que exige metadatos de origen distintos.
+
+### Huellas de los ensayos
+
+SHA-256 de los informes `run.json`, salvo los dos manifiestos de recibos
+que corresponden a `output.pins`. Las ondas, los modelos y las lecturas
+permanecen fuera del repositorio.
+
+| Ensayo | SHA-256 |
+| --- | --- |
+| Voto de ajuste | `f46c126c04147946cd2344ab29fc381ee9fc0db523b1b4c89fa68610ac84f2ac` |
+| Voto de controles | `66f4f9c7e62498978e83832248d43c3ea745914389b2b1b509fc1b1a09d81ec4` |
+| Voto de primera reserva | `6b04e8c2b3fdfaf2b257f183f7f783099bcbfd2bfe08b31b83c9994355df49be` |
+| Pares | `ca9f4c4efa3df70c9a437c55ae3d5b4e16a30a031f8186352910ec361dd721a2` |
+| Episodios | `014e2986f965cd4b8e54979c55177dcebdded07bc7aa3b05b6f849553fd0583c` |
+| Turbo sin pistas | `d1561cb8ea775341e00da318382201097ad9e214ec07496165c997214bc89073` |
+| Turbo con pistas | `59a9db1bc3e6576a154700c8af4ca585b1d72873acada4aafa93b8406c0954fe` |
+| Simulación por posición | `1f2e932f2c92017c4703c6f5c1ff2e8b71d176dd0faa7ccf51c88ca744c89979` |
+| Recibos de referencia | `406738858768428db101a30140ff665f227f87c85a29e1c5f6add92513e8ffc7` |
+| Recibos con aviso local | `f9af8c0a891474aefda47f8e483e0125e3ecc7d9b533b9dfcaeb7dd1f2aace43` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

@@ -1046,6 +1046,65 @@ respaldo, y usar `deploy/install-release.sh --user rollback v2.5.26`
 desde `/opt/nexa`. La vuelta conserva la protección de cancelaciones y
 pierde el desglose nuevo.
 
+### Releer el mismo intervalo del otro canal
+
+**Estado** `proposed` · 2026-12-15 · Nexa 2.5.28. En pedidos como
+«Nexa, apagá la luz» puede faltar el verbo en la transcripción. Un mejor
+nivel de voz tampoco garantiza que el canal conserve esa sílaba. El
+contraste debe usar el mismo micrófono, el mismo intervalo y el mismo
+reconocedor. No se elige canal, volumen ni destino a partir de esta prueba.
+
+1. Confirmar que sigue habilitada la [ventana de revisión privada](#pedidos-y-conversaciones-con-voces-anónimas).
+   Con visitas, mantener la pausa y el borrado. El permiso de revisión
+   de pedidos por sí solo no habilita el canal alternativo.
+2. En la ficha del pedido, desplegar **Comparar ajustes de señal · Turbo
+   local**. Cuando aparece **Ambos canales**, cotejar las dos filas
+   **Sin ajustes**. Las lecturas usan Turbo local en español con haz de
+   cinco y sin pistas. El pico y el pasaaltos siguen correspondiendo
+   al canal activo. La ficha muestra hipótesis de intención y destino.
+   No reproduce audio, cambia la sala ni envía acciones.
+3. Buscar el nombre al principio, el verbo, la negación, el objeto y
+   el destino en cada lectura. Si solo se entiende «Nexa, la luz» en
+   una lectura directa, clara, admitida y sin conflicto, corresponde
+   pedir que se repita. El aviso se resuelve localmente y no abre un
+   seguimiento. Una lectura posterior del archivo nunca completa la
+   orden original.
+4. Si falta la cuarta fila, comprobar en `nexa-audiod` el contador
+   `bound` de `private paired capture sources changed` y el cierre
+   `private paired capture closed`. Vincular una fuente no demuestra
+   que se haya conservado una pareja. Verificar también el origen y la
+   continuidad del recorte y distinguir una lectura aún pendiente de una
+   no disponible.
+
+Solo entran órdenes directas de 1 a 87 cuadros completos de 80 ms, con
+ambos canales válidos. Una sala de origen incierta sigue siendo incierta.
+Quedan fuera el inicio recortado, las continuaciones, el seguimiento,
+la captura ambiental, la recuperación y el detector secundario. Una
+pérdida, un cambio de fuente o un desacuerdo de muestras anulan el par.
+Si no hay capacidad se conserva la vía habitual.
+
+El servicio de audio necesita una concesión vigente del proceso de
+revisión. Se coteja la identidad del par local con los sockets de los
+servicios, de modo `0600`. La renovación se emite cada segundo y el
+enlace tolera menos de dos segundos sin renovar. El anillo cifrado de
+la señal alternativa cubre como máximo 12 s. La transferencia por
+socket Unix utiliza X25519 efímero, HKDF-SHA256 y ChaCha20-Poly1305
+de un solo uso, vinculados al pedido y a la huella del intervalo activo.
+Hay dos plazas por sala entre solicitudes en cola y en espera de réplica.
+
+La señal alternativa se contabiliza en el límite de la misma ventana
+cifrada y se libera al finalizar su lectura o al descartar el tramo.
+El texto cifrado caduca con la fila original, siempre antes de 24 h.
+No se permite reproducir solicitudes antiguas contra la casa. Antes
+de reiniciar, comprobar tanto las segundas lecturas y comparaciones
+como los estados de los ajustes por tramo. El reinicio pierde la ventana.
+Para volver tras verificar el respaldo, ejecutar desde `/opt/nexa`
+`deploy/install-release.sh --user rollback v2.5.27`. Se recupera la
+comparación del canal activo y se pierde la lectura del canal alternativo
+y el aviso local para el fragmento nominal de alta confianza.
+
+Ver [resultados y límites](../research/2026-12-15-nexa-laboratorio-de-voz.md#comparar-canales-y-frases-seguidas).
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación
