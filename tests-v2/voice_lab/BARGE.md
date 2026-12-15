@@ -216,6 +216,32 @@ El estimador solo ve la referencia emitida y el micrófono mezclado.
 Revisar interrupciones y publicaciones del parlante solo, incluso si la
 métrica de entrega de voz mejora.
 
+### Criterios previos al segundo filtro
+
+Hipótesis anotada antes de evaluar la segunda candidata y antes de conocer
+los resultados de `moving`. Un filtro que deja pasar sólo parte del sonido
+del parlante puede quitar la correlación que permitía vetarlo y conservar
+suficiente voz para una falsa interrupción. Se evaluará una estimación de
+varios trayectos con protección ante una cancelación incierta.
+
+Para la grilla breve con P12 a 0,90 se fijan los siguientes criterios. Son
+objetivos de laboratorio. No autorizan cambios en la casa.
+
+- En las tres acústicas y en las dos comparaciones se exigen cero cortes
+  y cero publicaciones sin usuario en `control`, `mention` e `invocation`,
+  además de cero duplicados. Se revisan por separado las falsas activaciones.
+- En cada acústica se busca superar las publicaciones únicas sin filtro.
+  En `pair` se busca conservar al menos el 90 % de las entregas de la primera
+  candidata, 53 y 54 de 60 respectivamente con entrada fija y lazo cerrado.
+  En `diffuse` se busca al menos 31 y 30 de 60 respectivamente. Para `moving`
+  se anticipa una caída frente al caso estacionario y se exige mejora sobre
+  su propia referencia sin filtro.
+- Como presupuesto orientativo de CPU compartida se usan p95 de 8 ms y p99
+  de 20 ms por bloque activo, con cero bloques por encima de 80 ms.
+  Registrar el perfil de compilación y comparar sobre la misma máquina.
+- Si se itera tras abrir los resultados de un escenario, ese escenario pasa
+  a ser de ajuste. La generalización requiere configuraciones independientes.
+
 ### Dos comparaciones sobre la misma grilla
 
 El informe `nexa-synthetic-barge-v3` mantiene los resultados originales en la
