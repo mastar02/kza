@@ -3,9 +3,16 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+#[path = "voice_evaluation_pair.rs"]
+mod paired;
+
 type Events = tonic::Streaming<v1::LiveRuntimeEvent>;
 
 async fn setup() -> Result<(Harness, MockServer, MockServer, Events)> {
+    setup_with_home(true).await
+}
+
+async fn setup_with_home(home: bool) -> Result<(Harness, MockServer, MockServer, Events)> {
     let ha = MockServer::start().await;
     let llm = MockServer::start().await;
     let mut h = Harness::start(
@@ -21,7 +28,7 @@ async fn setup() -> Result<(Harness, MockServer, MockServer, Events)> {
             cfg.core.llm.cloud_gateway_url = format!("{}/v1", llm.uri());
             cfg.core.llm.cloud_consent = true;
         },
-        true,
+        home,
     )
     .await?;
     h.ambient_ready.store(true, Ordering::SeqCst);

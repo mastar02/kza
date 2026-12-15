@@ -274,7 +274,15 @@ impl MlService for Ml {
         }
         // A real S16 waveform, distinct from the text fixtures below.
         // Deliberately emit opposing, actionable transcripts in private mode.
-        let mono = 0.125_f32.to_le_bytes().repeat(1280);
+        // The paired-channel fixtures exercise both complete frame limits.
+        // The long synthetic primary may also have a padded ambient reread.
+        const LONG: usize = 87 * 1280;
+        let samples = if [LONG * 4, LONG * 4 + 32_000].contains(&request.pcm_f32le.len()) {
+            LONG
+        } else {
+            1280
+        };
+        let mono = 0.125_f32.to_le_bytes().repeat(samples);
         if request.mode() == SttMode::SignalTrial {
             if request.pcm_f32le.len() != mono.len()
                 || request.language != "es"
@@ -287,8 +295,21 @@ impl MlService for Ml {
             }
             let text = if request.pcm_f32le == mono {
                 "Nexa, prendé la luz"
-            } else if request.pcm_f32le == 0.5_f32.to_le_bytes().repeat(1280) {
+            } else if request.pcm_f32le == 0.5_f32.to_le_bytes().repeat(samples) {
                 "Nexa, apagá la luz"
+            } else if request.pcm_f32le == {
+                // Distinct alternating signed pairs. Exact sample order, sign,
+                // length and gain are all observable at the ML socket.
+                let first = if samples == LONG {
+                    -0.375_f32
+                } else {
+                    -0.25_f32
+                };
+                [first.to_le_bytes(), 0.0625_f32.to_le_bytes()]
+                    .concat()
+                    .repeat(samples / 2)
+            } {
+                "Nexa, apagá el escritorio"
             // HP100 starts at round(4096 * 4 / (1 + tan(pi * 100 / 16000))).
             // Keep the fixture independent from the production DSP.
             } else if request.pcm_f32le.ends_with(&0_f32.to_le_bytes())
