@@ -30,7 +30,7 @@ struct Claim {
     // A yielding claim can finish before this one. Retain only the count
     // and maximum of its normalized voice evidence until this election ends.
     voiced_yields: u8,
-    strongest_yield: f32,
+    strongest_yield: Option<(f32, String)>,
     // If the stronger peer was rejected *first*, apply exactly the same
     // restrictions. Store only the highest rejected peak and its room.
     rejected_peer: Option<(f32, String)>,
@@ -49,7 +49,7 @@ impl Claim {
     /// a close call appear unambiguous.
     fn source<'a>(&self, active: impl Iterator<Item = &'a Self>) -> SourceEvidence {
         let mut voices = usize::from(self.voiced_yields);
-        let mut strongest = self.strongest_yield;
+        let mut strongest = self.strongest_yield.as_ref().map_or(0., |(v, _)| *v);
         for other in active {
             if other.sustained_voice > 0. {
                 voices += 1;
@@ -61,6 +61,21 @@ impl Claim {
             && (voices != usize::from(self.peers)
                 || !Group::clear_lead(self.sustained_voice, strongest));
         SourceEvidence { alone, ambiguous }
+    }
+
+    /// Peak energy is a fallback for missing speech evidence. It must not
+    /// invert two measured voices because a third room has no such evidence.
+    /// A prior yield remains relevant even when its blocker was rejected.
+    fn voice_veto<'a>(&'a self, active: impl Iterator<Item = &'a Self>) -> Option<&'a str> {
+        if self.peers < 2 || self.sustained_voice == 0. {
+            return None;
+        }
+        active
+            .map(|c| (c.sustained_voice, c.room_id.as_str()))
+            .chain(self.strongest_yield.as_ref().map(|(v, r)| (*v, r.as_str())))
+            .filter(|(v, _)| *v > self.sustained_voice)
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, room)| room)
     }
 }
 
@@ -324,7 +339,7 @@ impl WakeArbiter {
         state.claims.push(Claim {
             peers,
             voiced_yields: 0,
-            strongest_yield: 0.,
+            strongest_yield: None,
             rejected_peer: None,
             id,
             room_id: room_id.to_owned(),
@@ -481,6 +496,8 @@ impl WakeArbiter {
                     claim.id == id || claim.id == other.id || !overlaps(&current, claim)
                 });
             (other.room_id, Some(other.id), eligible)
+        } else if let Some(room) = current.voice_veto(contenders.clone()) {
+            (room.to_owned(), None, false)
         } else if let Some((peak, room)) = &current.rejected_peer
             && *peak >= current.peak_rms
         {
@@ -519,7 +536,13 @@ impl WakeArbiter {
                 .filter(|c| !c.won && c.room_id != current.room_id && overlaps(&current, c))
             {
                 peer.voiced_yields = peer.voiced_yields.saturating_add(1);
-                peer.strongest_yield = peer.strongest_yield.max(current.sustained_voice);
+                if peer
+                    .strongest_yield
+                    .as_ref()
+                    .is_none_or(|(v, _)| *v < current.sustained_voice)
+                {
+                    peer.strongest_yield = Some((current.sustained_voice, current.room_id.clone()));
+                }
             }
         }
         let pending = can_wait.then(|| {
@@ -1280,6 +1303,44 @@ mod tests {
                 !matches!(mode, "solo" | "clear"),
                 "{mode}"
             );
+        }
+    }
+
+    #[test]
+    fn rejected_peak_cannot_promote_a_weaker_voice_by_endpoint_order() {
+        // A third microphone has more analog gain but just half the sustained
+        // signal relative to its room's noise. Neither speaker can be rescued
+        // after a 3-room election blocked by an unvoiced peak.
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let t = Instant::now();
+            let arb = WakeArbiter::default();
+            let impact = arb.begin("hall", t, 0.95, 0.20);
+            let leader = voiced(&arb, "cocina", t, 0.10);
+            let other = arb.begin("living", t, 0.92, 0.25);
+            for _ in 0..3 {
+                other.observe_frame(0.25, 0.9, 0.05);
+            }
+            let mut claims = [Some(impact), Some(leader), Some(other)];
+            for i in order {
+                let c = claims[i].take().unwrap();
+                if i == 0 {
+                    c.reject_endpoint();
+                } else {
+                    let (result, reserve, _) = c.finish_capture(0.01, t, true);
+                    assert!(
+                        matches!(result, ArbitrationOutcome::Yielded { .. }),
+                        "{order:?} at {i}"
+                    );
+                    assert!(reserve.is_none());
+                }
+            }
         }
     }
 
