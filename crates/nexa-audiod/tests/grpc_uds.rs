@@ -190,17 +190,8 @@ impl Harness {
                 .serve_with_incoming(UnixListenerStream::new(listener))
                 .await
         });
-        let channel = Endpoint::from_static("http://[::]:50051")
-            .connect_timeout(TIMEOUT)
-            .timeout(TIMEOUT)
-            .connect_with_connector(service_fn(move |_| {
-                let path = path.clone();
-                async { UnixStream::connect(path).await.map(TokioIo::new) }
-            }))
-            .await
-            .unwrap();
         Self {
-            client: AudioServiceClient::new(channel),
+            client: connect(path).await,
             service,
             control,
             amp,
@@ -214,6 +205,19 @@ impl Harness {
         self.server.abort();
         assert!(self.server.await.unwrap_err().is_cancelled());
     }
+}
+
+async fn connect(path: std::path::PathBuf) -> AudioServiceClient<Channel> {
+    let channel = Endpoint::from_static("http://[::]:50051")
+        .connect_timeout(TIMEOUT)
+        .timeout(TIMEOUT)
+        .connect_with_connector(service_fn(move |_| {
+            let path = path.clone();
+            async { UnixStream::connect(path).await.map(TokioIo::new) }
+        }))
+        .await
+        .unwrap();
+    AudioServiceClient::new(channel)
 }
 
 fn running_capture() -> CaptureControl {
@@ -661,6 +665,90 @@ async fn playback_adapter_errors_retire_the_zone_and_increment_health_over_uds()
         assert_eq!(events.finished, 3);
     }
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_fresh_uds_subscription_receives_only_new_publications_even_with_an_older_wake() {
+    async fn next_id(stream: &mut tonic::Streaming<AudioUtterance>) -> String {
+        timeout(TIMEOUT, stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .utterance_id
+    }
+
+    let mut h = Harness::start(running_capture()).await;
+    let publish = |id: &str, captured: u64| {
+        h.service
+            .publish_utterance(AudioUtterance {
+                utterance_id: id.into(),
+                room_id: "living".into(),
+                kind: UtteranceKind::Command.into(),
+                captured_at_unix_ms: captured,
+                capture_epoch: 0,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let mut old = h
+        .client
+        .subscribe_utterances(SubscribeUtterancesRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(publish("seen", 10_000));
+    assert_eq!(next_id(&mut old).await, "seen");
+    assert!(publish("unread", 10_000));
+
+    // Keep the previous subscription alive but unread. A new RPC on a
+    // separate UDS connection must start at the tail, even if the old
+    // transport has not yet observed its peer disconnecting.
+    let path = h._temp.path().join("audio.sock");
+    let mut next = connect(path.clone()).await;
+    let mut replacement = next
+        .subscribe_utterances(SubscribeUtterancesRequest {
+            include_ambient: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    // Detection time precedes publication: a still-recording command or
+    // a wall-clock correction can put a new publication before the old wake.
+    assert!(publish("in-flight", 8_500));
+    assert_eq!(next_id(&mut replacement).await, "in-flight");
+    // Broadcast is not a single-consumer queue. An overlapping live
+    // subscriber also receives the one publication made during overlap.
+    assert_eq!(next_id(&mut old).await, "unread");
+    assert_eq!(next_id(&mut old).await, "in-flight");
+    drop((old, replacement, next));
+
+    // Synchronize with receiver teardown on the server, not a fixed delay.
+    timeout(TIMEOUT, async {
+        loop {
+            let health = h.client.get_health(Empty {}).await.unwrap().into_inner();
+            if health.detail.contains("utterance_subscribers=0;") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!publish("no-listener", 11_000));
+    let mut cold = connect(path).await;
+    let mut restarted = cold
+        .subscribe_utterances(SubscribeUtterancesRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(publish("fresh", 11_000));
+    assert_eq!(next_id(&mut restarted).await, "fresh");
+    let health = cold.get_health(Empty {}).await.unwrap().into_inner();
+    assert!(health.detail.contains("utterances_published=4;"));
+    assert!(health.detail.contains("utterances_dropped=1;"));
+    drop((restarted, cold));
+    h.shutdown().await;
 }
 
 #[tokio::test]
