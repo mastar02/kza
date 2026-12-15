@@ -179,6 +179,56 @@ test('Descarta respuestas en vuelo al dejar la sala y limpia al ocultar o perder
   await expect(page.getByText('Primera frase de prueba')).toHaveCount(0)
 })
 
+test('Compara máximos por ajuste y canal sin otra lectura ni desbordes', async ({ page }) => {
+  test.setTimeout(30_000)
+  await startPrivate(page)
+  await page.goto('/obs')
+  const { read, display } = await openRoom(page)
+  let reads = 0
+  await page.route('**' + captures, async route => {
+    if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
+    reads++
+    const response = await route.fetch()
+    const json = await response.json()
+    const row = json.snapshot.rows[0]
+    const replay = { primary_peak: Math.fround(0.4), probe_peak: Math.fround(0.9), primary_ms: 80, probe_ms: 2800 }
+    const done = { status: 'done', text: row.text, guess: row.evaluation.first, replay }
+    row.duration_ms = 2000
+    row.evaluation.origin = 'ambiguous'
+    row.channels = { live_channel: 1, frames: 25, voice_frames: 12, background_frames: 8,
+      power_ratio_db: [23.8, -2.2], clipped_samples: [2, 1], zero_frames: [0, 1] }
+    row.signal_trials = {
+      neutral: done,
+      other_neutral: { status: 'unavailable', failure: 'empty', text: null, guess: null,
+        replay: { ...replay, probe_peak: 0.89999, probe_ms: 320 } },
+      peak: { ...done, replay: { ...replay, primary_ms: 480 } },
+      hp100: { ...done, replay: { ...replay, primary_peak: 0, probe_ms: 640 } },
+    }
+    await route.fulfill({ response, json })
+  })
+  await read.click()
+  const summary = display.locator('summary').filter({ hasText: 'Comparar ajustes de señal' })
+  const measurements = display.locator('dl.comparison .detector')
+  await expect(summary).toBeVisible()
+  await expect(measurements.first()).toBeHidden()
+  await summary.click()
+  await expect(measurements).toHaveCount(8)
+  await expect(measurements.nth(1)).toContainText('Alcanza')
+  await expect(measurements.nth(3)).toContainText('Menos de 0,900 a los 320 ms')
+  await expect(display.locator('article .outcome, audio, video')).toHaveCount(0)
+  for (const width of [1366, 375]) {
+    await page.setViewportSize({ width, height: 840 })
+    await expect(measurements.last()).toBeVisible()
+    expect(await measurements.evaluateAll(nodes => nodes.every(node => {
+      const box = node.getBoundingClientRect()
+      return box.left >= 0 && box.right <= window.innerWidth && node.scrollWidth <= node.clientWidth
+    }))).toBe(true)
+  }
+  expect(reads).toBe(1)
+  await page.getByRole('button', { name: 'Limpiar vista' }).click()
+  await expect(measurements).toHaveCount(0)
+})
+
 test('La fila con vencimiento más próximo retira toda la vista aunque siga activa la revisión', async ({ page }) => {
   test.setTimeout(25_000)
   await startPrivate(page)

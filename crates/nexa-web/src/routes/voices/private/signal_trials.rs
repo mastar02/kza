@@ -116,6 +116,129 @@ mod tests {
         assert!(page(json!({"rows":[row]}), "fixture", 0, 80).is_err());
     }
 
+    fn replay() -> Value {
+        json!({"primary_peak":0.4_f32, "probe_peak":0.9_f32, "primary_ms":80, "probe_ms":2800})
+    }
+
+    #[test]
+    fn private_trial_replay_requires_a_response_on_that_profile() {
+        for mut row in [sample(), paired()] {
+            let original = row["signal_trials"].clone();
+            assert!(valid(&row));
+            for key in original.as_object().unwrap().keys() {
+                row["signal_trials"] = original.clone();
+                row["signal_trials"][key] = original["neutral"].clone();
+                row["signal_trials"][key]["replay"] = replay();
+                assert!(valid(&row));
+                row["signal_trials"][key]["failure"] = json!("empty");
+                reject(&row);
+                for state in ["peak", "hp100"] {
+                    row["signal_trials"][key] = original[state].clone();
+                    row["signal_trials"][key]["replay"] = replay();
+                    reject(&row);
+                }
+                for failure in [
+                    "empty",
+                    "quality",
+                    "storage",
+                    "operation",
+                    "timeout",
+                    "busy",
+                    "interrupted",
+                ] {
+                    row["signal_trials"][key]["failure"] = json!(failure);
+                    if matches!(failure, "empty" | "quality" | "storage") {
+                        assert!(valid(&row), "{key} {failure}");
+                    } else {
+                        reject(&row);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn private_trial_replay_is_a_closed_object_bounded_by_the_crop_and_silence() {
+        let mut row = sample();
+        let path = "/signal_trials/neutral";
+        for bad in [
+            Value::Null,
+            json!([0.4, 0.9, 80, 2800]),
+            json!(false),
+            json!({}),
+        ] {
+            row.pointer_mut(path).unwrap()["replay"] = bad;
+            reject(&row);
+        }
+        for key in replay().as_object().unwrap().keys() {
+            let mut partial = replay();
+            partial.as_object_mut().unwrap().remove(key);
+            row.pointer_mut(path).unwrap()["replay"] = partial;
+            reject(&row);
+        }
+        for (key, bad) in [
+            ("primary_peak", json!(1.01)),
+            ("probe_peak", json!(-0.01)),
+            ("primary_peak", Value::Null),
+            ("probe_peak", json!("0.9")),
+            ("primary_ms", json!(0)),
+            ("probe_ms", json!(2880)),
+            ("primary_ms", json!(80.1)),
+            ("probe_ms", json!(81)),
+            ("audio", json!("unexpected")),
+        ] {
+            let mut invalid = replay();
+            invalid[key] = bad;
+            row.pointer_mut(path).unwrap()["replay"] = invalid;
+            reject(&row);
+        }
+        for length in [1_u32, 80, 81, 2001, 7000] {
+            let end = 80 * (length.div_ceil(80) + 10);
+            row["duration_ms"] = json!(length);
+            row.pointer_mut(path).unwrap()["replay"] = json!({
+                "primary_peak":0.0,"probe_peak":1.0,"primary_ms":end,"probe_ms":80
+            });
+            assert!(valid(&row));
+            row.pointer_mut(path).unwrap()["replay"]["primary_ms"] = json!(end + 80);
+            reject(&row);
+        }
+    }
+
+    #[test]
+    fn private_trial_replays_fit_a_full_page_with_maximum_escaped_text() {
+        let mut row = paired();
+        let room = "x".repeat(128);
+        row["room_id"] = json!(room);
+        let text = json!("\u{1}".repeat(4096));
+        row["text"] = text.clone();
+        row["alternative"] = text.clone();
+        row["check"] = json!("done");
+        let guess = row["evaluation"]["first"].clone();
+        row["evaluation"]["second"] = guess.clone();
+        row["evaluation"]["third"] = guess;
+        row["evaluation"]["status"] = json!("done");
+        row["evaluation"]["text"] = text;
+        row["evaluation"]["replay"] = replay();
+        let mut trial = row["signal_trials"]["neutral"].clone();
+        trial["text"] = json!("\"".repeat(512));
+        trial["replay"] = replay();
+        for key in ["neutral", "other_neutral", "peak", "hp100"] {
+            row["signal_trials"][key] = trial.clone();
+        }
+        let rows: Vec<_> = (1..=24)
+            .rev()
+            .map(|index| {
+                row["index"] = json!(index);
+                row.clone()
+            })
+            .collect();
+        let doc = json!({"rows":rows});
+        let projected = page(doc.clone(), &room, 0, 80).ok().unwrap();
+        assert!(doc == projected);
+        let bytes = projected.to_string().len();
+        assert!((24 * 3 * 4096 * 6..2 * 1024 * 1024).contains(&bytes));
+    }
+
     #[test]
     fn private_signal_failures_are_optional_and_closed_on_each_reading() {
         for mut row in [sample(), paired()] {
