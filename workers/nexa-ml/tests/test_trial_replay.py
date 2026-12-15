@@ -15,6 +15,7 @@ import test_signal_trial as trial
 import test_wake_replay as wake
 from conftest import GATE_TIMEOUT_S, Harness
 
+from nexa_ml import review as review_module
 from nexa_ml import server
 from nexa_ml.config import MlConfig
 from nexa_ml.observability import InferenceTiming
@@ -131,11 +132,22 @@ async def test_busy_review_never_queues_trial_replay(harness, ort, caplog):
 
 
 @pytest.mark.parametrize("phase", ["timeout", "cancel", "close"])
-async def test_trial_abandonment_keeps_native_permit_but_releases_turbo(harness, ort, phase, caplog):
+async def test_trial_abandonment_keeps_native_permit_but_releases_turbo(
+    harness, ort, phase, caplog, monkeypatch
+):
     caplog.set_level("INFO", logger="nexa_ml.server")
     await warm(harness, ort)
     review = harness.runtime.review
     entered, release = threading.Event(), threading.Event()
+
+    evaluate = review._wake.evaluate
+    refs = []
+
+    def observe(audio, *, stop):
+        refs.append(weakref.ref(audio))
+        return evaluate(audio, stop=stop)
+
+    monkeypatch.setattr(review._wake, "evaluate", observe)
 
     def block(name):
         entered.set()
@@ -172,12 +184,15 @@ async def test_trial_abandonment_keeps_native_permit_but_releases_turbo(harness,
     await trial.wait_for(lambda: not review._permit.locked())
     assert ort.names == ["melspectrogram.onnx"]
     assert all(not array.any() for array in ort.buffers)
+    del call
+    gc.collect()
+    assert len(refs) == 1 and refs[0]() is None
     if phase != "close":
         ort.before_run = None
         assert (await harness.stub.Transcribe(trial.tx(), timeout=1)).HasField("wake_replay")
 
 
-@pytest.mark.parametrize("phase", ["failed", "invalid", "old", "bad_head"])
+@pytest.mark.parametrize("phase", ["failed", "wrapper", "invalid", "old", "bad_head"])
 async def test_optional_failure_never_discards_a_valid_trial(harness, ort, caplog, monkeypatch, phase):
     caplog.set_level("INFO", logger="nexa_ml.server")
     await warm(harness, ort)
@@ -185,7 +200,13 @@ async def test_optional_failure_never_discards_a_valid_trial(harness, ort, caplo
     def fail(*args, **kwargs):
         raise RuntimeError("private-marker")
 
-    if phase == "failed":
+    async def broken_wrapper(audio, replay):
+        replay.result = wake.wr.Peaks(0.4, 0.8, 1, 1)
+        raise RuntimeError("private-marker")
+
+    if phase == "wrapper":
+        monkeypatch.setattr(harness.runtime.review, "trial_replay", broken_wrapper)
+    elif phase == "failed":
         monkeypatch.setattr(harness.runtime.review._wake, "evaluate", fail)
     elif phase == "invalid":
         monkeypatch.setattr(harness.runtime.review._wake, "evaluate", lambda *args, **kwargs: object())
@@ -195,7 +216,7 @@ async def test_optional_failure_never_discards_a_valid_trial(harness, ort, caplo
         ort.bad = "probe-12.onnx"
     unchanged(await harness.stub.Transcribe(trial.tx(), timeout=1))
     assert not harness.runtime.review._permit.locked()
-    status = "unavailable" if phase in ("bad_head", "failed") else "invalid_output"
+    status = "unavailable" if phase in ("bad_head", "failed", "wrapper") else "invalid_output"
     assert f"replay_status={status}" in caplog.text
     assert "private-marker" not in caplog.text and "cmd hola" not in caplog.text
     assert all(not array.any() for array in ort.buffers)
@@ -245,3 +266,25 @@ async def test_trial_accounts_for_elapsed_request_and_rpc_margin(
     assert result.HasField("wake_replay") == bool(ort.names) == allowed
     if not allowed:
         unchanged(result)
+
+
+@pytest.mark.parametrize(("remaining", "age_ms", "cap"), [(None, 0, 0.350), (0.3, 0, 0.2), (3, 1750, 0.15)])
+async def test_trial_timeout_is_capped_by_both_clocks(harness, ort, monkeypatch, remaining, age_ms, cap):
+    await warm(harness, ort)
+    budgets = []
+
+    class Loop:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        def timeout(self, seconds):
+            budgets.append(seconds)
+            return asyncio.timeout(seconds)
+
+    monkeypatch.setattr(review_module, "asyncio", Loop())
+    elapsed = SimpleNamespace(perf_counter_ns=lambda: time.perf_counter_ns() + age_ms * 1_000_000)
+    monkeypatch.setattr(server, "time", elapsed)
+    context = SimpleNamespace(done=lambda: False, cancelled=lambda: False, time_remaining=lambda: remaining)
+    result = await server.MlServicer(harness.runtime).Transcribe(trial.tx(), context)
+    assert result.text == "cmd hola mundo"
+    assert len(budgets) == 1 and 0 < budgets[0] <= cap
