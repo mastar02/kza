@@ -49,6 +49,33 @@ async fn no_followup(h: &mut Harness, parent: &str) -> Result {
     Ok(())
 }
 
+async fn scripted_noun(
+    h: &Harness,
+    phrase: &str,
+    avg_logprob: f32,
+    clip: v1::AudioUtterance,
+) -> Result {
+    h.capture_scripted(
+        v1::AudioUtterance {
+            utterance_id: "weak".into(),
+            room_id: "living".into(),
+            kind: Kind::Command.into(),
+            wake_score: 0.98,
+            rms: 0.08,
+            ..clip
+        },
+        32_000,
+        vec![v1::TranscribeResponse {
+            text: format!("Nexa, {phrase}"),
+            avg_logprob,
+            no_speech_prob: 0.01,
+            compression_ratio: 1.1,
+            ..Default::default()
+        }],
+    )
+    .await
+}
+
 #[tokio::test]
 async fn bare_light_never_reaches_the_model_or_opens_a_listening_window() -> Result {
     for (tied, verified) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -99,6 +126,8 @@ async fn prior_weak_fragments_keep_their_local_prompt_but_no_other_weak_case_gai
     for (phrase, avg_logprob, uncontested, accepted_path) in [
         ("la luz", -0.84, false, legacy),
         ("luz", -1.12, false, legacy),
+        ("la luz.", -0.84, false, legacy),
+        ("luz!", -1.12, false, legacy),
         ("la luz", -0.61, false, None),
         ("la luz", -0.61, true, None),
         ("la luz", -0.60, false, local),
@@ -107,24 +136,14 @@ async fn prior_weak_fragments_keep_their_local_prompt_but_no_other_weak_case_gai
         ("la luz del escritorio", -0.84, false, None),
     ] {
         let (mut h, ha, llm, mut events) = proposed_switch(phrase).await?;
-        h.capture_scripted(
+        scripted_noun(
+            &h,
+            phrase,
+            avg_logprob,
             v1::AudioUtterance {
-                utterance_id: "weak".into(),
-                room_id: "living".into(),
-                kind: Kind::Command.into(),
                 uncontested_wake: uncontested,
-                wake_score: 0.98,
-                rms: 0.08,
                 ..Default::default()
             },
-            32_000,
-            vec![v1::TranscribeResponse {
-                text: format!("Nexa, {phrase}"),
-                avg_logprob,
-                no_speech_prob: 0.01,
-                compression_ratio: 1.1,
-                ..Default::default()
-            }],
         )
         .await?;
         let turn: Value =
@@ -171,6 +190,57 @@ async fn denied(
     assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
     no_followup(h, id).await?;
     assert!(h.tail.requests.lock().await.is_empty(), "{id}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsafe_weak_fragments_neither_request_a_repeat_nor_return_to_the_model() -> Result {
+    let mut unexpected = Vec::new();
+    for (phrase, score, continued, shadow) in [
+        ("la luz", -0.84, true, ""),
+        ("luz", -1.12, true, ""),
+        ("la luz", -0.84, false, "..."),
+        ("luz", -1.12, false, "?"),
+        ("¿luz?", -1.12, false, ""),
+        ("luz?", -1.12, false, ""),
+        ("«luz»", -1.12, false, ""),
+        ("“la luz”", -0.84, false, ""),
+    ] {
+        let (mut h, ha, llm, mut events) = proposed_switch(phrase).await?;
+        scripted_noun(
+            &h,
+            phrase,
+            score,
+            v1::AudioUtterance {
+                continues_segment: continued,
+                parakeet_shadow_text: shadow.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, "weak").await?.payload_json)?;
+        if turn["admitted"] == true {
+            let reply = receive(&mut h.spoken).await?;
+            h.playback().await?;
+            unexpected.push((
+                phrase,
+                score,
+                continued,
+                shadow,
+                turn["reason"].clone(),
+                reply,
+            ));
+        } else {
+            assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
+            assert_eq!(turn["reason"], "fragment_vetoed");
+            assert!(h.tail.requests.lock().await.is_empty());
+        }
+        no_followup(&mut h, "weak").await?;
+        h.stop().await?;
+        assert!(posts(&ha).await?.is_empty() && posts(&llm).await?.is_empty());
+    }
+    assert!(unexpected.is_empty(), "{unexpected:?}");
     Ok(())
 }
 
