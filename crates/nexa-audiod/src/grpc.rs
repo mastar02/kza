@@ -264,7 +264,7 @@ pub struct AudioService<A, P> {
     utterances: broadcast::Sender<AudioUtterance>,
     ambient_utterances: broadcast::Sender<AudioUtterance>,
     ambient_demand: watch::Sender<AmbientDemand>,
-    pub(crate) paired: crate::paired::Hub,
+    pub(crate) paired: Option<crate::paired::Hub>,
     diagnostics: Arc<AudioDiagnostics>,
     started: Instant,
     barge_in_enabled: bool,
@@ -332,7 +332,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             utterances: broadcast::channel(UTTERANCE_QUEUE).0,
             ambient_utterances: broadcast::channel(UTTERANCE_QUEUE).0,
             ambient_demand: watch::Sender::default(),
-            paired: crate::paired::Hub::default(),
+            paired: None,
             diagnostics: Arc::default(),
             started: Instant::now(),
             barge_in_enabled: true,
@@ -341,6 +341,14 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
 
     pub fn with_barge_in(mut self, enabled: bool) -> Self {
         self.barge_in_enabled = enabled;
+        self
+    }
+
+    /// Install the transport only for an opted-in real daemon. This
+    /// never grants access to a frame: each grant also needs the private
+    /// session, a live subscription and the current ingress epoch.
+    pub fn with_private_comparison(mut self, enabled: bool) -> Self {
+        self.paired = enabled.then(crate::paired::Hub::default);
         self
     }
 
@@ -369,8 +377,8 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             }
             // An expired comparison must not suppress the command.
             utterance.channels = None;
-        } else if let Some(pair) = totals {
-            self.paired.note(&utterance, pair);
+        } else if let (Some(hub), Some(pair)) = (&self.paired, totals) {
+            hub.note(&utterance, pair);
         }
         self.publish_utterance(utterance)
     }
@@ -1050,7 +1058,10 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let commands = BroadcastStream::new(self.utterances.subscribe());
         let include_ambient = request.get_ref().include_ambient;
         let stream: Pin<Box<dyn Stream<Item = _> + Send>> = if include_ambient {
-            let witness = self.paired.subscriber(&request);
+            let witness = self
+                .paired
+                .as_ref()
+                .and_then(|hub| hub.subscriber(&request));
             let ambient = BroadcastStream::new(self.ambient_utterances.subscribe());
             self.ambient_demand.send_modify(|demand| {
                 if demand.subscribers == 0 {
@@ -1360,6 +1371,22 @@ mod tests {
         assert_ne!(playback_log_id(&id, &id), id);
         let id = playback_log_id("customer name\n", "separate-token");
         assert!(uuid::Uuid::parse_str(&id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn private_comparison_is_opt_in_without_a_dormant_capture_ring() {
+        let capture = CaptureControl::restore(CaptureState::default(), true).unwrap();
+        let service = AudioService::new(
+            Arc::new(Mutex::new(capture)),
+            Ma1260::new(Ma1260Connection::Simulation),
+            Simulation,
+            [],
+        )
+        .unwrap();
+        assert!(service.paired.is_none());
+        let service = service.with_private_comparison(true);
+        assert!(service.paired.is_some());
+        assert!(service.with_private_comparison(false).paired.is_none());
     }
 
     #[tokio::test]

@@ -289,15 +289,18 @@ where
         amp_mode = amp.mode(),
         "configured MA1260 amplifier transport"
     );
+    let private_comparison =
+        private_comparison && socket_path.file_name() == Some(sockets::AUDIO.as_ref());
     let service = Arc::new(
         AudioService::new(Arc::clone(&capture), amp, output, zones)?
-            .with_barge_in(bundle.core.audio.barge_in_enabled),
+            .with_barge_in(bundle.core.audio.barge_in_enabled)
+            .with_private_comparison(private_comparison),
     );
     let mut socket = AudioSocket::bind(&socket_path).await?;
     let incoming = socket.incoming()?;
 
     let (stop, shutdown) = watch::channel(false);
-    let review = if private_comparison && socket_path.file_name() == Some(sockets::AUDIO.as_ref()) {
+    let review = if private_comparison {
         let service = Arc::clone(&service);
         let brain = socket_path.with_file_name(sockets::BRAIN);
         let end = shutdown.clone();

@@ -136,6 +136,32 @@ async fn never_offer_stale_or_unscoped_samples_or_non_winning_attempts() {
 }
 
 #[tokio::test]
+async fn distinct_inflight_turns_in_one_room_keep_independent_exchange_keys() {
+    let (_dir, r) = opened(true).await;
+    let clear = AmbientControlStatus::default();
+    let mut session = r.pair_session(0, 10_001, clear).unwrap();
+    let first = offered(&r, &mut session).await;
+    let mut u = turn();
+    u.utterance_id = "f6ac0499-e3fb-44c8-9f79-30578185ff30".into();
+    u.captured_at_unix_ms += 80;
+    u.audio_start_bound_unix_ms += 80;
+    r.attempt(&u, 12_100);
+    let second = tokio::time::timeout(Duration::from_millis(100), session.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.utterance_id, u.utterance_id);
+    assert_ne!(first.ticket, second.ticket);
+    assert_ne!(first.exchange_key, second.exchange_key);
+    let left = pair::seal(&first, payload()).unwrap();
+    let right = pair::seal(&second, payload()).unwrap();
+    assert!(session.accept(right.clone(), &clear, 12_101));
+    assert!(session.accept(left.clone(), &clear, 12_102));
+    assert!(!session.accept(left, &clear, 12_103));
+    assert!(!session.accept(right, &clear, 12_104));
+}
+
+#[tokio::test]
 async fn registration_of_a_pause_and_erasure_revoke_the_link_before_returning() {
     let clear = AmbientControlStatus::default();
     for erase in [false, true] {

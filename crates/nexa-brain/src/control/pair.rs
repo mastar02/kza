@@ -128,3 +128,30 @@ impl ReviewIngress for Ingress {
         Ok(Response::new(Box::pin(output)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+    use tonic::transport::server::Connected;
+
+    #[tokio::test]
+    async fn paired_peer_must_own_the_listening_audio_socket()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let socket = dir.path().join("audio.sock");
+        let mut request = Request::new(());
+        assert!(peer_pid(&request).is_err());
+        let (client, _server) = UnixStream::pair()?;
+        request.extensions_mut().insert(client.connect_info());
+        let pid = peer_pid(&request)?;
+        assert_eq!(pid, i32::try_from(std::process::id())?);
+        assert!(check_peer(pid, &socket).await.is_err());
+        let listener = UnixListener::bind(&socket)?;
+        check_peer(pid, &socket).await?;
+        assert!(check_peer(pid.saturating_add(1), &socket).await.is_err());
+        drop(listener);
+        assert!(check_peer(pid, &socket).await.is_err());
+        Ok(())
+    }
+}

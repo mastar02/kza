@@ -81,7 +81,7 @@ fn single_nonce() -> aead::Nonce {
 
 /// One pending exchange. Drop on cancellation. An opening attempt consumes it.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0382
 /// use nexa_proto::{pair::Opener, v1::ReviewSealed};
 /// fn twice(pending: Opener, a: ReviewSealed, b: ReviewSealed) {
 ///     let _ = pending.open(a);
@@ -89,12 +89,12 @@ fn single_nonce() -> aead::Nonce {
 /// }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// fn cloneable<T: Clone>() {}
 /// cloneable::<nexa_proto::pair::Opener>();
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// fn printable<T: std::fmt::Debug>() {}
 /// printable::<nexa_proto::pair::Opener>();
 /// ```

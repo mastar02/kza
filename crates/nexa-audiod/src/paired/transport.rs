@@ -29,11 +29,12 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
     /// A failure here can lose a diagnostic only. This future owns no
     /// capture task, inference permit or output transport.
     pub async fn review_pairs(&self, brain: PathBuf, mut stop: watch::Receiver<bool>) {
+        let Some(hub) = &self.paired else { return };
         let capture = self.capture_status_receiver();
         tokio::select! {
             biased;
             _=stop.wait_for(|s| *s)=>(),
-            _=self.paired.reconnect(brain,capture)=>(),
+            _=hub.reconnect(brain,capture)=>(),
         }
     }
 }

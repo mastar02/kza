@@ -723,7 +723,10 @@ where
                 // The source may fill the ring before process_frames gets its first poll.
                 let ambient_clock = AmbientClock::new(service.ambient_demand());
                 consumer.compare_during(ambient_clock.generation);
-                let _registration = service.paired.register(&mut producer, &room_id, epoch);
+                let _registration = service
+                    .paired
+                    .as_ref()
+                    .and_then(|hub| hub.register(&mut producer, &room_id, epoch));
                 let capture_run = async {
                     let result = tokio::select! {
                         biased;

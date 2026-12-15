@@ -203,8 +203,10 @@ impl Session {
             if offer.until <= Instant::now() {
                 continue;
             }
-            self.pending
-                .retain(|p| p.until > Instant::now() && p.room != offer.room);
+            // A prior sealed reply may already be on the wire when the
+            // same room wins again. Its one-shot key belongs to the row,
+            // not the room. Keep the same global limit and expiry.
+            self.pending.retain(|p| p.until > Instant::now());
             if self.pending.len() >= MAX_ROOMS {
                 continue;
             }
