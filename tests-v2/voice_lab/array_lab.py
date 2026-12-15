@@ -144,14 +144,8 @@ def make_plan(cases, full):
     return {"samples": samples, "profiles": PROFILES, "trials": trials}
 
 
-def validate(observation, trial, sample):
-    """Never copy arbitrary native fields, names, transcripts or samples to the report."""
-    require(
-        set(observation) == {"counts", "publications", "signals"}, "invalid_observation"
-    )
-    counts, signals = observation["counts"], observation["signals"]
-    require(set(counts) == set(signals) == set(ROOMS), "missing_channel")
-    events = observation["publications"]
+def validate_publications(counts, events):
+    require(set(counts) == set(ROOMS), "missing_channel")
     require(isinstance(events, list), "invalid_events")
     for event in events:
         require(
@@ -164,16 +158,35 @@ def validate(observation, trial, sample):
             and not (event["solo"] and (event["ambiguous"] or event["recovered"])),
             "invalid_event",
         )
+    for room, w in counts.items():
+        require(
+            set(w) == COUNTERS and all(type(n) is int and n >= 0 for n in w.values()),
+            "invalid_counter",
+        )
+        local = [e for e in events if e["room"] == room]
+        require(
+            w["published"] == len(local)
+            and w["recovered"] == sum(e["recovered"] for e in local),
+            "publication_mismatch",
+        )
+
+
+def validate(observation, trial, sample):
+    """Never copy arbitrary native fields, names, transcripts or samples to the report."""
+    require(
+        set(observation) == {"counts", "publications", "signals"}, "invalid_observation"
+    )
+    counts, signals = observation["counts"], observation["signals"]
+    require(set(counts) == set(signals) == set(ROOMS), "missing_channel")
+    validate_publications(counts, observation["publications"])
     p = PROFILES[trial["profile"]]
     for i, room in enumerate(ROOMS):
         role = (i - trial["rotation"]) % 4
-        w, s = counts[room], signals[room]
-        for row, fields in [(w, COUNTERS), (s, SIGNALS)]:
-            require(
-                set(row) == fields
-                and all(type(n) is int and n >= 0 for n in row.values()),
-                "invalid_counter",
-            )
+        s = signals[room]
+        require(
+            set(s) == SIGNALS and all(type(n) is int and n >= 0 for n in s.values()),
+            "invalid_counter",
+        )
         trigger = sample["onset"] // FRAME + p["delay"][role] + p["wake"][role]
         frames = trigger + 5 if p["loss"] == role else sample["samples"] // FRAME
         require(
@@ -185,12 +198,6 @@ def validate(observation, trial, sample):
             "invalid_signal",
         )
         require(bool(p["signal"][role]) == bool(s["voice_frames"]), "missing_stimulus")
-        local = [e for e in events if e["room"] == room]
-        require(
-            w["published"] == len(local)
-            and w["recovered"] == sum(e["recovered"] for e in local),
-            "publication_mismatch",
-        )
     if p["shared_noise"]:
         require(all(s == signals[ROOMS[0]] for s in signals.values()), "unequal_tie")
 
@@ -372,10 +379,43 @@ def main(argv=None):
         action="store_true",
         help="Simular recuperación experimental entre tres o cuatro salas.",
     )
+    parser.add_argument(
+        "--onnx",
+        nargs=4,
+        metavar=("MODELS", "ORT", "VAD_SHA256", "ORT_SHA256"),
+        help="Comparar cuatro salas con VAD Silero y detector primario en CPU.",
+    )
+    parser.add_argument(
+        "--p12",
+        type=Path,
+        metavar="PROBE_ONNX",
+        help="Simular competencia P12 a .90 con prioridad primaria en el mismo cuadro.",
+    )
+    parser.add_argument(
+        "--reference",
+        nargs=2,
+        metavar=("REPORT_3E69", "SHA256"),
+        help="Informe de referencia fijado, obligatorio sólo con --p12.",
+    )
     args = parser.parse_args(argv)
+    if bool(args.p12) != bool(args.reference) or (args.p12 and not args.onnx):
+        parser.error("P12 requires --onnx and a paired reference")
     previous = os.umask(0o077)
     try:
-        data = run(args.bank, args.report, args.full, args.group_recovery)
+        if args.onnx:
+            import array_onnx
+
+            data = array_onnx.run(
+                args.bank,
+                args.report,
+                args.full,
+                args.group_recovery,
+                args.onnx,
+                args.p12,
+                args.reference,
+            )
+        else:
+            data = run(args.bank, args.report, args.full, args.group_recovery)
     except (
         exp.Invalid,
         KeyboardInterrupt,
@@ -397,7 +437,14 @@ def main(argv=None):
         return 2
     finally:
         os.umask(previous)
-    print(json.dumps({"status": "measured", "by_kind": data}, sort_keys=True))
+    message = {"status": "measured", "by_kind": data}
+    if args.p12:
+        message.update(
+            simulation="hypothetical_competition_local_primary_priority_on_same_frame",
+            rollout_eligible=False,
+            production_authorized_by_report=False,
+        )
+    print(json.dumps(message, sort_keys=True))
     return 0
 
 
