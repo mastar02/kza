@@ -114,10 +114,22 @@ impl ReviewIngress for Ingress {
                         Directive::Fetch(fetch)
                     },
                     frame=input.message()=>{
-                        let Ok(Some(ReviewFrame {body:Some(Frame::Sealed(sealed))}))=frame else {break};
+                        let Ok(Some(ReviewFrame {body:Some(body)}))=frame else {break};
                         let Ok(current)=brain.ambient_control().await else {break};
-                        if !session.accept(sealed,&current,brain.now()) { break }
-                        tracing::debug!("private paired reading attached");
+                        match body {
+                            Frame::Sealed(sealed) => {
+                                if !session.accept(sealed,&current,brain.now()) { break }
+                                tracing::debug!("private paired reading attached");
+                            }
+                            Frame::Incomplete(observation) => {
+                                // A stale optional measurement cannot tear down the
+                                // exchange of paired readings for live requests.
+                                if session.accept_incomplete(observation,&current,|| brain.now()) {
+                                    tracing::debug!("private incomplete observation retained");
+                                }
+                            }
+                            Frame::Hello(_) => break,
+                        }
                         continue
                     }
                 };

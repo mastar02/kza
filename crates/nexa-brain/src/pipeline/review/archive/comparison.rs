@@ -167,7 +167,11 @@ impl Archive {
         // Both orders are possible across rooms. No cross-room voice or
         // transcript matching, retained link, or inferred speaker identity.
         for other in &mut self.rows {
-            if row.session.is_some() == other.session.is_some() || !row.overlaps(other) {
+            // A discarded endpoint never explains away an ambient miss.
+            if other.incomplete()
+                || row.session.is_some() == other.session.is_some()
+                || !row.overlaps(other)
+            {
                 continue;
             }
             if row.session.is_some() {
@@ -185,7 +189,7 @@ impl Archive {
         let mut ready = false;
         let mut wait = std::time::Duration::ZERO;
         for row in &self.rows {
-            if row.session.is_some() {
+            if !row.request() {
                 if row.check == Check::Ready {
                     wait += super::super::MIN_GAP;
                 }
@@ -212,7 +216,7 @@ impl Archive {
                     && r.comparison.check == Check::Ready
                     && matches!(r.check, Check::Failed(_) | Check::Done)
             })
-            .min_by_key(|r| (r.session.is_some(), r.comparison.interruptions, r.index))?;
+            .min_by_key(|r| (!r.request(), r.comparison.interruptions, r.index))?;
         row.comparison.check = Check::Failed(Failure::Storage);
         let mut pcm = self
             .cipher
@@ -305,7 +309,7 @@ impl Archive {
     pub(in crate::pipeline::review) fn preview(page: &mut Value, room: &str) -> Option<()> {
         for row in page["rows"].as_array_mut()? {
             let source = match row["evaluation"]["origin"].as_str()? {
-                "recovered" | "ambiguous" | "cut" => "",
+                "recovered" | "ambiguous" | "cut" | "incomplete" => "",
                 "ambient" | "follow_up" | "secondary" | "direct" => room,
                 _ => return None,
             };

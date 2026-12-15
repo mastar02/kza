@@ -1,4 +1,4 @@
-//! Same-crop comparisons for verified private stereo captures. An optional
+//! Same-crop comparisons for verified private captures. An optional
 //! opposite channel remains sealed only until its neutral pass terminates.
 //! Never feed a result into a live turn.
 use super::super::{ACTIVE_RPC, Purpose, Work};
@@ -160,10 +160,18 @@ impl Series {
         } else {
             Attachment::Disabled
         };
-        Some(Box::new(Self {
+        Some(Self::new(other))
+    }
+
+    pub(super) fn for_incomplete() -> Box<Self> {
+        Self::new(Attachment::Disabled)
+    }
+
+    fn new(other: Attachment) -> Box<Self> {
+        Box::new(Self {
             views: std::array::from_fn(|i| (i != OTHER).then(View::new)),
             other,
-        }))
+        })
     }
 
     pub(super) fn request_other(&mut self, u: &AudioUtterance, now: u64) -> Option<()> {
@@ -249,7 +257,7 @@ impl Archive {
                     let view = v.as_ref()?;
                     (view.check == Check::Ready).then_some((slot, view))
                 })?;
-                let key = (view.attempts, r.index);
+                let key = (!r.request(), view.attempts, r.index);
                 Some((key, r, slot))
             })
             .min_by_key(|x| x.0)
@@ -264,7 +272,7 @@ impl Archive {
             let Some(pcm) = self
                 .cipher
                 .open(row.index, row.room, Part::OtherAudio, audio)
-                .and_then(|raw| signal_dsp::other_neutral(&raw))
+                .and_then(|raw| signal_dsp::expand_s16(&raw))
             else {
                 series.other.release(&mut self.used, &mut row.bytes, false);
                 return None;

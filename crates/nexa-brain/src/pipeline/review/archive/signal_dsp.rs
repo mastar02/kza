@@ -21,8 +21,8 @@ fn encode(sample: i16) -> [u8; 4] {
     (f32::from(sample) / 32_768.0).to_le_bytes()
 }
 
-/// Expand the sealed opposite channel only for its own neutral pass.
-pub(super) fn other_neutral(pcm: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+/// Decode authenticated S16 observations into the archive's mono F32 format.
+pub(in crate::pipeline::review) fn expand_s16(pcm: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let (samples, tail) = pcm.as_chunks::<2>();
     if !tail.is_empty() || !(1..=MAX_SAMPLES).contains(&samples.len()) {
         return None;

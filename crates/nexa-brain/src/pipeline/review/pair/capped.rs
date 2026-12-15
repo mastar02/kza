@@ -1,0 +1,101 @@
+//! Only the authenticated private stream can offer a discarded endpoint.
+//! No AudioUtterance is constructed. On revocation the stream and all
+//! outstanding decryption capabilities die with the session.
+use super::{AmbientControlStatus, Instant, ReviewGrant, Session, TRANSIT};
+use nexa_proto::{pair::incomplete, v1::ReviewIncomplete};
+
+struct Batch {
+    issued: u64,
+    until: Instant,
+    keys: Option<incomplete::Keys>,
+}
+
+impl Batch {
+    fn current(&self, now: u64) -> bool {
+        now.checked_sub(self.issued)
+            .is_some_and(|age| age < TRANSIT.as_millis() as u64)
+            && Instant::now() < self.until
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Renewals {
+    newest: Option<Batch>,
+    previous: Option<Batch>,
+}
+
+impl Renewals {
+    pub(super) fn issue(&mut self, mut grant: ReviewGrant) -> Option<ReviewGrant> {
+        let issued = grant.issued_at_unix_ms;
+        if let Some(latest) = &self.newest
+            && (issued <= latest.issued || !latest.current(issued))
+        {
+            // A discontinuity ends the stream. A reconnect creates a new
+            // session and a fresh lower bound for the entire clip.
+            return None;
+        }
+        let batch = Batch {
+            issued,
+            until: Instant::now() + TRANSIT,
+            // Failure disables this optional reading. The grant still
+            // carries the separate authorization for a paired channel.
+            keys: incomplete::issue(&mut grant),
+        };
+        self.previous = self.newest.replace(batch);
+        Some(grant)
+    }
+
+    fn find(&mut self, issued: u64, now: u64) -> Option<&mut Batch> {
+        [&mut self.newest, &mut self.previous]
+            .into_iter()
+            .flatten()
+            .find(|b| b.issued == issued && b.current(now))
+    }
+}
+
+impl Session {
+    pub(crate) fn accept_incomplete(
+        &mut self,
+        mut msg: ReviewIncomplete,
+        control: &AmbientControlStatus,
+        clock: impl Fn() -> u64,
+    ) -> bool {
+        let now = clock();
+        if control != &self.control
+            || now < self.grant.issued_at_unix_ms
+            || !self.current(&self.owner.lock())
+        {
+            return false;
+        }
+        let Some(batch) = self.capped.find(msg.issued_at_unix_ms, now) else {
+            return false;
+        };
+        // Authentication consumes the room's slot even on a bad tag.
+        // Expand the exact S16 bytes outside the review mutex. Both
+        // temporary buffers are wiped regardless of the outcome.
+        let Some(pcm) = batch
+            .keys
+            .as_mut()
+            .and_then(|keys| keys.open(&mut msg))
+            .and_then(|bytes| super::archive::expand_s16(&bytes))
+        else {
+            return false;
+        };
+        let Some(room) = self.owner.scope.iter().position(|r| *r == msg.room_id) else {
+            return false;
+        };
+        let mut state = self.owner.lock();
+        let checked = clock();
+        if checked < now || !batch.current(checked) || !self.current(&state) {
+            return false;
+        }
+        let Some(archive) = state.window.as_mut().and_then(|w| w.archive.as_mut()) else {
+            return false;
+        };
+        if !archive.insert_incomplete(room, self.grant.since_unix_ms, &msg, &pcm, checked) {
+            return false;
+        }
+        self.owner.change.notify_one();
+        true
+    }
+}

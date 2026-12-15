@@ -1,6 +1,7 @@
-//! A grant can exist only inside the current private window. Keep exactly
-//! one bounded path from a winning capture's insertion to a sealed reply.
+//! A grant can exist only inside the current private window. Winning captures
+//! and discarded endpoints have separate keys and disjoint payloads.
 //! No access to routing, wake admission, text, playback or household calls.
+mod capped;
 use super::{
     AudioUtterance, CancellationToken, Instant, Review, SecureRandom, SystemRandom, archive,
 };
@@ -102,6 +103,7 @@ pub(crate) struct Session {
     offers: mpsc::Receiver<Offer>,
     pub(crate) cancelled: CancellationToken,
     pending: Vec<Pending>,
+    capped: capped::Renewals,
 }
 
 impl Review {
@@ -164,6 +166,7 @@ impl Review {
             offers,
             cancelled,
             pending: Vec::with_capacity(MAX_EXCHANGES),
+            capped: capped::Renewals::default(),
             grant: ReviewGrant {
                 session: id.to_vec(),
                 capture_epoch: Some(epoch),
@@ -204,7 +207,7 @@ impl Session {
         }
         self.pending.retain(|p| p.until > Instant::now());
         self.grant.issued_at_unix_ms = now;
-        Some(self.grant.clone())
+        self.capped.issue(self.grant.clone())
     }
 
     pub(crate) async fn next(&mut self) -> Option<ReviewFetch> {

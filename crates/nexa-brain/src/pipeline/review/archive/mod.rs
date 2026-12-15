@@ -2,6 +2,7 @@
 //! is sealed in a bounded volatile store. Never send a clip to an action API.
 mod channels;
 mod comparison;
+mod incomplete;
 mod preview;
 mod seal;
 mod signal_dsp;
@@ -24,6 +25,7 @@ use zeroize::Zeroizing;
 use super::{speakers::Speakers, vault::MAX_HOURS};
 pub(super) use comparison::{Failure, classify};
 use seal::{Cipher, Part, Sealed};
+pub(super) use signal_dsp::expand_s16;
 pub(super) use signal_trials::Ticket as SignalTicket;
 
 pub(super) const LIMIT_MIB: u32 = 768;
@@ -44,6 +46,12 @@ pub(super) struct OtherRequest {
     pub(super) sha256: [u8; 32],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Published(UtteranceKind),
+    Incomplete { vad_voice_ms: u32 },
+}
+
 struct Segment {
     index: u64,
     turn: [u8; 32],
@@ -51,7 +59,7 @@ struct Segment {
     at: u64,
     until: u64,
     deadline: Instant,
-    kind: UtteranceKind,
+    kind: Source,
     // Diagnostic only. Never reconstruct a source-room default from a
     // winning microphone when the capture itself withheld that evidence.
     origin: &'static str,
@@ -426,7 +434,7 @@ impl Archive {
             at: u.captured_at_unix_ms,
             until,
             deadline,
-            kind: u.kind(),
+            kind: Source::Published(u.kind()),
             origin: match u.kind() {
                 UtteranceKind::Ambient => "ambient",
                 UtteranceKind::RecoveredCommand => "recovered",
@@ -470,7 +478,9 @@ impl Archive {
             self.label(&mut row, u, s)?;
         }
         while self.used + bytes > self.max_bytes || self.rows.len() >= MAX_ROWS {
-            let removed = self.rows.pop_front()?;
+            // Lose a discarded endpoint before displacing a published row.
+            let victim = self.rows.iter().position(Segment::incomplete).unwrap_or(0);
+            let removed = self.rows.remove(victim)?;
             self.used = self.used.saturating_sub(removed.bytes);
             self.evicted = self.evicted.saturating_add(1);
         }
@@ -498,8 +508,8 @@ impl Archive {
                 (row.origin, u.ambiguous_source),
                 ("direct", false) | ("ambiguous", true)
             )
-            || row.kind != UtteranceKind::Command
-            || u.kind() != row.kind
+            || row.kind != Source::Published(UtteranceKind::Command)
+            || Source::Published(u.kind()) != row.kind
             || u.leading_speech_cut
             || u.continues_segment
             || !u.follow_up_of.is_empty()
@@ -556,7 +566,7 @@ impl Archive {
             return false;
         };
         if row.room != room
-            || row.kind != UtteranceKind::Command
+            || row.kind != Source::Published(UtteranceKind::Command)
             || !matches!(row.origin, "direct" | "ambiguous")
             || row.at > now
             || !row
@@ -619,7 +629,7 @@ impl Archive {
                 && r.at == u.captured_at_unix_ms
                 && r.session.is_none()
                 && r.room == room
-                && r.kind == u.kind()
+                && r.kind == Source::Published(u.kind())
                 && match status {
                     Some(_) => r.primary_status == Some(PrimaryStatus::Pending),
                     None => r.primary_status.is_none() && r.admitted.is_none(),
@@ -692,7 +702,7 @@ impl Archive {
         let deadline = Instant::now() + COMPARISON_RPC;
         let fresh_request = |row: &Segment| {
             // Do not wait behind a longer pass that cannot run in this window.
-            row.session.is_none()
+            row.request()
                 && (row.check == Check::Ready
                     || (expiry > deadline
                         && row.comparison_fits(finish_by, deadline)
@@ -732,7 +742,7 @@ impl Archive {
             .rows
             .iter_mut()
             .filter(|r| r.check == Check::Ready)
-            .min_by_key(|r| (r.session.is_some(), r.interruptions, r.index))?;
+            .min_by_key(|r| (!r.request(), r.interruptions, r.index))?;
         row.check = Check::Failed(Failure::Storage);
         let pcm = self
             .cipher
@@ -742,7 +752,7 @@ impl Archive {
         audio.resize(16_000, 0);
         audio.extend_from_slice(&pcm);
         audio.resize(audio.len() + 16_000, 0);
-        let command = row.session.is_none();
+        let command = row.request();
         Some((
             row.index,
             TranscribeRequest {
@@ -883,10 +893,13 @@ impl Archive {
                 continue;
             };
             let kind = match row.kind {
-                UtteranceKind::Ambient => "conversation",
-                UtteranceKind::Command | UtteranceKind::MultiRateWake => "command",
-                UtteranceKind::FollowUp => "follow_up",
-                UtteranceKind::RecoveredCommand => "recovered",
+                Source::Incomplete { .. } => "incomplete",
+                Source::Published(UtteranceKind::Ambient) => "conversation",
+                Source::Published(UtteranceKind::Command | UtteranceKind::MultiRateWake) => {
+                    "command"
+                }
+                Source::Published(UtteranceKind::FollowUp) => "follow_up",
+                Source::Published(UtteranceKind::RecoveredCommand) => "recovered",
                 _ => return None,
             };
             let check = row.check.label();
@@ -909,11 +922,16 @@ impl Archive {
                     "text":third,
                     "changed":row.comparison.changed,
                     "possible_miss":row.possible_miss(),
-                    "replay":row.comparison.replay,
                 },
                 "check":check,"changed":row.changed,"expires_at":expires_at,
                 "older":last && candidates.peek().is_some(),
             });
+            if let Some(replay) = &row.comparison.replay {
+                item["evaluation"]["replay"] = json!(replay);
+            }
+            if let Source::Incomplete { vad_voice_ms } = row.kind {
+                item["evaluation"]["vad_voice_ms"] = json!(vad_voice_ms);
+            }
             if let Some(status) = row.primary_status {
                 item["evaluation"]["primary_status"] = json!(status);
             }
