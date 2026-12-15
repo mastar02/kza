@@ -943,23 +943,38 @@ impl Brain {
             deadline_ms,
             quiet_generation: None,
         });
-        // The model may still have to refuse an unsupported request. Keep
-        // that response distinct from a timeout or a low-confidence denial.
         let potential_model_effect = model_window.is_some()
             && self.may_propose_effect(&routed.decision.normalized_text, room);
-        // Require a fresh acoustic result once per actionable utterance,
-        // before annotation, any follow-up grant, playback or effect.
-        if admitted_route
-            && notice.is_none()
-            && (requests_effect(&routed.route) || potential_model_effect)
-        {
+        // A cropped quote can ask for a room or reach chat before its
+        // qualifying words arrive. Wait before those replies too. Keep
+        // local state queries on their existing fast path.
+        let wait_for_reply = repeat
+            || matches!(
+                routed.route,
+                Route::RoomRequired | Route::HomeClarification(_)
+            )
+            || (wake
+                && matches!(routed.route, Route::SlowLlm)
+                && nexa_nlu::grammar::mentions_home_target(&stt.text)
+                && self
+                    .router
+                    .home_state_query(&routed, query_source)
+                    .is_none());
+        let wait_for_action =
+            notice.is_none() && (requests_effect(&routed.route) || potential_model_effect);
+        if admitted_route && (wait_for_action || wait_for_reply) {
             if let Some(reason) = self
                 .tail_veto(utterance, generation, &previous, light_followup)
                 .await
             {
                 silent_drop_reason = Some(reason);
                 admitted_route = false;
-            } else if let Some(window) = &mut model_window {
+            } else if wait_for_action
+                && potential_model_effect
+                && let Some(window) = &mut model_window
+            {
+                // A check performed only for a reply cannot grant a model
+                // the right to propose an operation.
                 window.quiet_generation = Some(generation);
             }
         }

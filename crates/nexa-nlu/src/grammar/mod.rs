@@ -162,6 +162,14 @@ pub fn canonical_room(alias: &str) -> Option<&'static str> {
         .find_map(|&(key, room)| (key == alias).then_some(room))
 }
 
+/// Broad lexical hint for waiting on a possibly incomplete utterance.
+/// A noun alone never supplies an intent, a room or an action.
+pub fn mentions_home_target(text: &str) -> bool {
+    words(text)
+        .split_whitespace()
+        .any(|w| entity_at(w).is_some() || canonical_room(w).is_some())
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SlotExtractor;
 
