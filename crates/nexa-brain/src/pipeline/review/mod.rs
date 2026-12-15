@@ -1130,6 +1130,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_idle_command_comparison_is_not_queued_behind_a_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let review = Review::open(dir.path().join("policy"), vec!["living".into()], 10_000).await;
+        let initial = review.status(10_000).await;
+        let active = review
+            .configure(all_present(&initial.revision), Arc::new(TestClock))
+            .await
+            .unwrap();
+        // A short idle interval can end before a transcript backlog drains.
+        // Under load we should still get the independent read of the request.
+        for i in 0..16 {
+            let part = AudioUtterance {
+                utterance_id: format!("ambient-{i}"),
+                kind: UtteranceKind::Ambient.into(),
+                speech_ratio: 0.8,
+                ..command()
+            };
+            assert!(review.speech(
+                &part,
+                12_000,
+                &active.revision,
+                Speech {
+                    text: "prueba",
+                    vector: &[],
+                    model: "",
+                    control: 1,
+                    interrupted: false,
+                    reliable: false
+                },
+                None
+            ));
+        }
+        for id in ["one", "two"] {
+            review.attempt(
+                &AudioUtterance {
+                    utterance_id: id.into(),
+                    ..command()
+                },
+                12_000,
+            );
+        }
+        let after = Instant::now() - IDLE;
+        review.lock().last_live = after;
+        let take = || review.schedule(12_000, "es", false, after).1.unwrap().1;
+        let ids = [(); 2].map(|()| {
+            let work = take();
+            assert_eq!(work.input.mode(), SttMode::Ambient);
+            assert!(!work.input.hotwords.is_empty());
+            review
+                .lock()
+                .window
+                .as_mut()
+                .unwrap()
+                .archive
+                .as_mut()
+                .unwrap()
+                .finish(work.id, None);
+            work.id
+        });
+        assert_ne!(ids[0], ids[1]);
+        assert!(review.schedule(12_000, "es", true, after).1.is_none());
+        // Neither a command nor a comparison can override the budget of the
+        // oldest private clip. The short job still fits at this instant.
+        let near =
+            command().audio_start_bound_unix_ms + (u64::from(vault::MAX_HOURS) * 3600 - 70) * 1000;
+        let short = review.schedule(near, "es", false, after).1.unwrap().1;
+        assert_eq!(short.input.mode(), SttMode::Ambient);
+        assert!(short.input.hotwords.is_empty());
+        review
+            .lock()
+            .window
+            .as_mut()
+            .unwrap()
+            .archive
+            .as_mut()
+            .unwrap()
+            .finish(short.id, None);
+        for id in ids {
+            let work = take();
+            assert_eq!(work.input.mode(), SttMode::Review);
+            assert_eq!(work.id, id);
+            review
+                .lock()
+                .window
+                .as_mut()
+                .unwrap()
+                .archive
+                .as_mut()
+                .unwrap()
+                .finish_comparison(id, None);
+        }
+        let background = take();
+        assert_eq!(background.input.mode(), SttMode::Ambient);
+        assert!(background.input.hotwords.is_empty());
+        review.activity();
+        assert!(review.schedule(12_000, "es", false, after).1.is_none());
+    }
+
+    #[tokio::test]
     async fn private_comparison_waits_for_idle_yields_to_pause_and_respects_both_deadlines() {
         let dir = tempfile::tempdir().unwrap();
         let review = Review::open(dir.path().join("policy"), vec!["living".into()], 10_000).await;
