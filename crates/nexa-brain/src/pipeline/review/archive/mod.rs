@@ -35,6 +35,15 @@ const NEWEST_UNIX_MS: u64 = 45_000;
 const MAX_PCM_BYTES: usize = 12 * 16_000 * 4;
 const MAX_PAGE: usize = 24;
 
+// Internal correlation only. The caller additionally binds the authorization
+// window, capture epoch and producer. Never include this in a page or event.
+pub(super) struct OtherRequest {
+    pub(super) index: u64,
+    pub(super) live: u32,
+    pub(super) samples: u32,
+    pub(super) sha256: [u8; 32],
+}
+
 struct Segment {
     index: u64,
     turn: [u8; 32],
@@ -393,8 +402,8 @@ impl Archive {
         {
             return None;
         }
-        // Charge all possible ciphertexts and bookkeeping at insert time.
-        // The signal views only reuse the original audio in this window.
+        // The optional opposite channel is charged separately at attachment.
+        // An absent or invalid response must not evict another row.
         let channels = channels::Paired::validated(u);
         let signals = signal_trials::Series::for_request(u, channels.as_ref());
         let bytes = u.pcm_f32le.len()
@@ -469,6 +478,101 @@ impl Archive {
         self.match_attempts(&mut row);
         self.rows.push_back(row);
         Some(())
+    }
+
+    /// Called under the same consent lock as a successful insert. Only the
+    /// last row can issue a request, including after eviction or erasure.
+    pub(super) fn other_request(
+        &mut self,
+        room: usize,
+        u: &AudioUtterance,
+        now: u64,
+    ) -> Option<OtherRequest> {
+        let row = self.rows.back_mut()?;
+        let pair = row.channels.as_ref()?;
+        let start = u.audio_start_bound_unix_ms;
+        if row.index != self.count
+            || row.room != room
+            || row.origin != "direct"
+            || row.kind != UtteranceKind::Command
+            || u.kind() != row.kind
+            || u.leading_speech_cut
+            || u.ambiguous_source
+            || u.continues_segment
+            || !u.follow_up_of.is_empty()
+            || u.utterance_id.trim().is_empty()
+            || u.capture_epoch == 0
+            || u.room_id.trim().is_empty()
+            || row.turn != fingerprint(&u.utterance_id)
+            || start == 0
+            || start > row.at
+            || row.at != u.captured_at_unix_ms
+            || row.at > now
+            || now - start >= NEWEST_UNIX_MS
+            || start.checked_add(LIFETIME.as_millis() as u64)? != row.until
+            || row.deadline <= Instant::now()
+            || channels::Paired::validated(u).as_ref() != Some(pair)
+        {
+            return None;
+        }
+        // Do not keep a second plaintext fingerprint of any clip. Bind the
+        // exact F32LE bytes in this call to the authenticated original.
+        let original = self.cipher.open(row.index, room, Part::Audio, &row.audio)?;
+        if *original != u.pcm_f32le {
+            return None;
+        }
+        row.signals.as_mut()?.request_other(u, now)?;
+        Some(OtherRequest {
+            index: row.index,
+            live: pair.live(),
+            samples: pair.samples(),
+            sha256: digest(&SHA256, &original).as_ref().try_into().ok()?,
+        })
+    }
+
+    /// A bad or late response consumes the one delivery opportunity. Never
+    /// insert a row or lengthen its life to accommodate the other channel.
+    pub(super) fn attach_other(
+        &mut self,
+        room: usize,
+        index: u64,
+        pcm_s16le: &[u8],
+        now: u64,
+    ) -> bool {
+        self.purge(now);
+        let Some(row) = self.rows.iter_mut().rev().find(|r| r.index == index) else {
+            return false;
+        };
+        let Some(signals) = row.signals.as_mut() else {
+            return false;
+        };
+        let Some(deadline) = signals.consume_request(now) else {
+            return false;
+        };
+        if row.room != room
+            || row.origin != "direct"
+            || row.at > now
+            || !row
+                .channels
+                .as_ref()
+                .is_some_and(|p| p.matches_other(pcm_s16le))
+        {
+            return false;
+        }
+        let bytes = signal_trials::other_reservation(pcm_s16le.len());
+        if bytes > self.max_bytes.saturating_sub(self.used) {
+            return false;
+        }
+        let Some(audio) = self.cipher.seal(index, room, Part::OtherAudio, pcm_s16le) else {
+            return false;
+        };
+        if Instant::now() >= deadline.min(row.deadline) {
+            return false;
+        }
+        signals.attach_other(audio, pcm_s16le.len());
+        row.bytes += bytes;
+        self.used += bytes;
+        true
     }
 
     /// Fill in the first recognition when it becomes available. A missed

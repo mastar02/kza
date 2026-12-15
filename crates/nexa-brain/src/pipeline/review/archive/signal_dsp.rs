@@ -21,6 +21,20 @@ fn encode(sample: i16) -> [u8; 4] {
     (f32::from(sample) / 32_768.0).to_le_bytes()
 }
 
+/// Expand the sealed opposite channel only for its own neutral pass.
+pub(super) fn other_neutral(pcm: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let (samples, tail) = pcm.as_chunks::<2>();
+    if !tail.is_empty() || !(1..=MAX_SAMPLES).contains(&samples.len()) {
+        return None;
+    }
+    let mut output = Zeroizing::new(Vec::new());
+    output.try_reserve_exact(samples.len() * 4).ok()?;
+    for &bytes in samples {
+        output.extend_from_slice(&encode(i16::from_le_bytes(bytes)));
+    }
+    Some(output)
+}
+
 fn filter(x: f64, profile: Profile, history: &mut [f64; 2]) -> f64 {
     if profile != Profile::Hp100 {
         return x;

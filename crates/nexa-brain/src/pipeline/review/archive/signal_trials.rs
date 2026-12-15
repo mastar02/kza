@@ -1,9 +1,9 @@
-//! Same-crop comparisons for verified private stereo captures. No extra
-//! audio is retained. Each view is reconstructed from the original only
-//! when the idle worker can run it. Never feed a result into a live turn.
+//! Same-crop comparisons for verified private stereo captures. An optional
+//! opposite channel remains sealed only until its neutral pass terminates.
+//! Never feed a result into a live turn.
 use super::super::{ACTIVE_RPC, Purpose, Work};
 use super::{
-    Archive, Check, Cipher, Failure, Part, Sealed, Segment, channels, readable,
+    Archive, Check, Cipher, Failure, Part, Sealed, Segment, channels, fingerprint, readable,
     signal_dsp::{self, Profile},
 };
 use nexa_proto::v1::{
@@ -16,8 +16,14 @@ use zeroize::Zeroizing;
 const MAX_TEXT: usize = 512;
 const MAX_ATTEMPTS: u8 = 3;
 const MODEL: &str = "whisper-v3-turbo";
+const OTHER: usize = 1;
+const RESPONSE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 // Text bytes, three AEAD tags and room for allocator bookkeeping.
 pub(super) const RESERVATION: usize = 3 * (MAX_TEXT + 16) + size_of::<Series>() + 128;
+
+pub(super) fn other_reservation(pcm_bytes: usize) -> usize {
+    pcm_bytes + 16 + MAX_TEXT + 16 + 64
+}
 
 struct View {
     check: Check,
@@ -35,18 +41,45 @@ impl View {
     }
 }
 
-pub(super) struct Series([View; 3]);
+enum Attachment {
+    Disabled,
+    Eligible { epoch: u64, room: [u8; 32] },
+    Waiting { sent: u64, deadline: Instant },
+    Sealed { audio: Sealed, pcm_bytes: usize },
+}
+
+impl Attachment {
+    fn release(&mut self, used: &mut usize, bytes: &mut usize, keep_text: bool) {
+        if let Self::Sealed { pcm_bytes, .. } = self {
+            let refund = if keep_text {
+                *pcm_bytes + 16
+            } else {
+                other_reservation(*pcm_bytes)
+            };
+            *used -= refund;
+            *bytes -= refund;
+            *self = Self::Disabled;
+        }
+    }
+}
+
+pub(super) struct Series {
+    views: [Option<View>; 4],
+    other: Attachment,
+}
 
 // Bind both the cryptographic domain and the presentation key to a fixed
 // position. A result cannot be substituted between recipes or retries.
-const PROFILES: [(Profile, Part, &str); 3] = [
+const PROFILES: [(Profile, Part, &str); 4] = [
     (Profile::Neutral, Part::SignalNeutral, "neutral"),
+    (Profile::Neutral, Part::OtherNeutral, "other_neutral"),
     (Profile::Peak, Part::SignalPeak, "peak"),
     (Profile::Hp100, Part::SignalHp100, "hp100"),
 ];
 
 #[derive(Clone, Copy)]
 pub(in crate::pipeline::review) struct Ticket {
+    id: u64,
     slot: usize,
     attempt: u8,
 }
@@ -66,8 +99,8 @@ impl Ticket {
         true
     }
 
-    fn current(self, view: &View) -> bool {
-        view.check == Check::Running && view.attempts == self.attempt
+    fn current(self, id: u64, view: &View) -> bool {
+        self.id == id && view.check == Check::Running && view.attempts == self.attempt
     }
 }
 
@@ -84,12 +117,59 @@ impl Series {
         {
             return None;
         }
-        Some(Box::new(Self(std::array::from_fn(|_| View::new()))))
+        let other = if u.kind() == UtteranceKind::Command
+            && u.capture_epoch != 0
+            && !u.room_id.trim().is_empty()
+            && !u.utterance_id.trim().is_empty()
+            && !u.leading_speech_cut
+            && !u.ambiguous_source
+            && !u.continues_segment
+            && u.follow_up_of.is_empty()
+        {
+            Attachment::Eligible {
+                epoch: u.capture_epoch,
+                room: fingerprint(&u.room_id),
+            }
+        } else {
+            Attachment::Disabled
+        };
+        Some(Box::new(Self {
+            views: std::array::from_fn(|i| (i != OTHER).then(View::new)),
+            other,
+        }))
+    }
+
+    pub(super) fn request_other(&mut self, u: &AudioUtterance, now: u64) -> Option<()> {
+        if !matches!(&self.other, Attachment::Eligible { epoch, room }
+            if *epoch == u.capture_epoch && *room == fingerprint(&u.room_id))
+        {
+            return None;
+        }
+        self.other = Attachment::Waiting {
+            sent: now,
+            deadline: Instant::now() + RESPONSE_TTL,
+        };
+        Some(())
+    }
+
+    pub(super) fn consume_request(&mut self, now: u64) -> Option<Instant> {
+        let Attachment::Waiting { sent, deadline } = self.other else {
+            return None;
+        };
+        self.other = Attachment::Disabled;
+        (now.checked_sub(sent)? < RESPONSE_TTL.as_millis() as u64 && Instant::now() < deadline)
+            .then_some(deadline)
+    }
+
+    pub(super) fn attach_other(&mut self, audio: Sealed, pcm_bytes: usize) {
+        self.other = Attachment::Sealed { audio, pcm_bytes };
+        self.views[OTHER] = Some(View::new());
     }
 
     pub(super) fn card(&self, cipher: &Cipher, row: &Segment) -> Value {
         let mut card = json!({});
-        for (view, (_, part, label)) in self.0.iter().zip(PROFILES) {
+        for (view, (_, part, label)) in self.views.iter().zip(PROFILES) {
+            let Some(view) = view else { continue };
             let text = view
                 .text
                 .as_ref()
@@ -127,26 +207,45 @@ impl Archive {
                 {
                     return None;
                 }
-                let views = &r.signals.as_ref()?.0;
-                if views.iter().any(|v| v.check == Check::Running) {
+                let views = &r.signals.as_ref()?.views;
+                if views.iter().flatten().any(|v| v.check == Check::Running) {
                     return None;
                 }
-                let slot = views.iter().position(|v| v.check == Check::Ready)?;
-                let key = (views[slot].attempts, r.index);
+                let (slot, view) = views.iter().enumerate().find_map(|(slot, v)| {
+                    let view = v.as_ref()?;
+                    (view.check == Check::Ready).then_some((slot, view))
+                })?;
+                let key = (view.attempts, r.index);
                 Some((key, r, slot))
             })
             .min_by_key(|x| x.0)
             .map(|(_, r, i)| (r, i))?;
-        let view = &mut row.signals.as_mut()?.0[slot];
+        let series = row.signals.as_mut()?;
+        let view = series.views[slot].as_mut()?;
         view.check = Check::Failed(Failure::Storage);
-        let mut pcm = self
-            .cipher
-            .open(row.index, row.room, Part::Audio, &row.audio)?;
+        let mut pcm = if slot == OTHER {
+            let Attachment::Sealed { audio, .. } = &series.other else {
+                return None;
+            };
+            let Some(pcm) = self
+                .cipher
+                .open(row.index, row.room, Part::OtherAudio, audio)
+                .and_then(|raw| signal_dsp::other_neutral(&raw))
+            else {
+                series.other.release(&mut self.used, &mut row.bytes, false);
+                return None;
+            };
+            pcm
+        } else {
+            self.cipher
+                .open(row.index, row.room, Part::Audio, &row.audio)?
+        };
         view.attempts += 1;
         view.check = Check::Running;
         Some(Work {
             id: row.index,
             purpose: Purpose::Signal(Ticket {
+                id: row.index,
                 slot,
                 attempt: view.attempts,
             }),
@@ -169,7 +268,8 @@ impl Archive {
                 && row
                     .signals
                     .as_ref()
-                    .is_some_and(|v| t.current(&v.0[t.slot]))
+                    .and_then(|v| v.views[t.slot].as_ref())
+                    .is_some_and(|view| t.current(id, view))
         })
     }
 
@@ -185,8 +285,10 @@ impl Archive {
         let Some(views) = row.signals.as_mut() else {
             return;
         };
-        let view = &mut views.0[t.slot];
-        if !t.current(view) {
+        let Some(view) = views.views[t.slot].as_mut() else {
+            return;
+        };
+        if !t.current(id, view) {
             return;
         }
         if matches!(response, Err(Failure::Interrupted | Failure::Busy)) && t.attempt < MAX_ATTEMPTS
@@ -194,27 +296,31 @@ impl Archive {
             view.check = Check::Ready;
             return;
         }
-        let Some(result) = view.check.accept(response) else {
-            return;
-        };
-        if result.model_id != MODEL
-            || result.text.len() > MAX_TEXT
-            || !readable(&result.text)
-            || result
-                .text
-                .chars()
-                .any(|c| c.is_control() || c == '\u{feff}')
-        {
-            view.check = Check::Failed(Failure::Quality);
-            return;
+        if let Some(result) = view.check.accept(response) {
+            view.check = if result.model_id != MODEL
+                || result.text.len() > MAX_TEXT
+                || !readable(&result.text)
+                || result
+                    .text
+                    .chars()
+                    .any(|c| c.is_control() || c == '\u{feff}')
+            {
+                Check::Failed(Failure::Quality)
+            } else {
+                view.text =
+                    self.cipher
+                        .seal(id, row.room, PROFILES[t.slot].1, result.text.as_bytes());
+                if view.text.is_some() {
+                    Check::Done
+                } else {
+                    Check::Failed(Failure::Storage)
+                }
+            };
         }
-        view.text = self
-            .cipher
-            .seal(id, row.room, PROFILES[t.slot].1, result.text.as_bytes());
-        view.check = if view.text.is_some() {
-            Check::Done
-        } else {
-            Check::Failed(Failure::Storage)
-        };
+        if t.slot == OTHER {
+            views
+                .other
+                .release(&mut self.used, &mut row.bytes, view.text.is_some());
+        }
     }
 }

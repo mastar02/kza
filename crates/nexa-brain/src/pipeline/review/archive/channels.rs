@@ -16,9 +16,11 @@ const _: () = {
     assert!(samples as u64 <= u64::MAX >> 30);
 };
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Paired {
     live: u32,
     frames: u32,
+    energy: [u64; 2],
     voice: u32,
     background: u32,
     speech_energy: [u64; 2],
@@ -47,6 +49,7 @@ impl Paired {
         let report = Self {
             live,
             frames,
+            energy: m.energy.as_slice().try_into().ok()?,
             voice,
             background,
             speech_energy: m.voice_energy.as_slice().try_into().ok()?,
@@ -54,8 +57,7 @@ impl Paired {
             clipped: m.clipped_samples.as_slice().try_into().ok()?,
             zero: m.zero_frames.as_slice().try_into().ok()?,
         };
-        let total: &[u64; 2] = m.energy.as_slice().try_into().ok()?;
-        for (i, &energy) in total.iter().enumerate() {
+        for (i, &energy) in report.energy.iter().enumerate() {
             let nonzero = frames.checked_sub(report.zero[i])?;
             let remainder = energy
                 .checked_sub(report.speech_energy[i])?
@@ -93,6 +95,34 @@ impl Paired {
             }
         }
         Some(report)
+    }
+
+    pub(super) fn live(&self) -> u32 {
+        self.live
+    }
+
+    pub(super) fn samples(&self) -> u32 {
+        self.frames * FRAME
+    }
+
+    // These are independent totals over the SAME complete crop. Per-class
+    // energies cannot be reconstructed without the live VAD frame labels.
+    pub(super) fn matches_other(&self, pcm: &[u8]) -> bool {
+        if pcm.len() != self.samples() as usize * 2 {
+            return false;
+        }
+        let (mut energy, mut near, mut zero) = (0_u64, 0_u32, 0_u32);
+        for frame in pcm.chunks_exact(FRAME as usize * 2) {
+            let before = energy;
+            for &bytes in frame.as_chunks::<2>().0 {
+                let magnitude = u64::from(i16::from_le_bytes(bytes).unsigned_abs());
+                energy += magnitude * magnitude;
+                near += u32::from(magnitude >= 32_441);
+            }
+            zero += u32::from(before == energy);
+        }
+        let other = 1 - self.live as usize;
+        (energy, near, zero) == (self.energy[other], self.clipped[other], self.zero[other])
     }
 
     /// Project only rounded mean powers and their ratio, never energy sums.
