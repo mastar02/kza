@@ -151,3 +151,21 @@ pueden coincidir en una misma fila.
   `receipts.jsonl`. Una lista vacía conserva la ausencia de elección.
   Un mismo identificador puede aparecer miles de veces. `duplicate_skips`
   en esos grupos cuenta referencias ponderadas al mismo descarte.
+
+### Silencio, destino y pérdidas
+
+- La clase `quiet` simula ausencia de voz. Incluso en `explicit`, una
+  lectura inyectada no autoriza actuar en ese control. Todo efecto se
+  cuenta en `forbidden_effect`. Es distinto de la cola `quiet` posterior
+  a una frase. En `tie` y `fallback` sí hay voz. Solo el destino explícito
+  puede acreditarse allí, aparte, en `explicit_control_confirmed`.
+- «La luz del escritorio» nombra la luz. Su grupo simulado tiene una sola
+  hoja, `light.fixture_escritorio`. Se exige ese único efecto y que Cosmos
+  conserve el estado inicial. «El escritorio» designa el conjunto de luz y
+  Cosmos, una orden distinta que no forma parte de estas lecturas.
+- Para `source` y cada lectura positiva (`off`, `on`, `explicit`), calcular
+  por versión las órdenes sin envío como `n − with_post` y las que no se
+  completaron correctamente como `n − correct_confirmed`. Ambas incluyen
+  `absent` (sin publicación). La segunda incluye también envíos erróneos
+  o sin confirmar. No sumar estas cifras. `paired.lost_correct` cuenta
+  solo los aciertos originales que se perdieron al aplicar el veto.
