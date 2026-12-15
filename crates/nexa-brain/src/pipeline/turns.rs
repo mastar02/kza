@@ -42,6 +42,13 @@ const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
 const RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
+fn live_capture(now_ms: u64, captured_ms: u64) -> bool {
+    captured_ms != 0
+        && now_ms
+            .checked_sub(captured_ms)
+            .is_some_and(|age| Duration::from_millis(age) < TURN_TIMEOUT)
+}
+
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
@@ -162,6 +169,35 @@ struct AdmissionQueue {
     // Opaque audiod recording IDs only. Shared by all rooms and retained
     // through resubscription, even if the first turn failed or was cancelled.
     recent: HashMap<String, Instant>,
+    // If there is no room for another ID, refuse the pre-overload
+    // backlog even after one of the earlier reservations expires.
+    overflow: Option<(u64, Instant)>,
+}
+
+impl AdmissionQueue {
+    fn consume(
+        &mut self,
+        id: &str,
+        captured_ms: u64,
+        received: Instant,
+    ) -> Result<(), AdmissionSkip> {
+        self.recent
+            .retain(|_, at| received.duration_since(*at) < TURN_TIMEOUT);
+        if self.recent.contains_key(id) {
+            return Err(AdmissionSkip::Duplicate);
+        }
+        if self.overflow.is_some_and(|(through, at)| {
+            received.duration_since(at) < TURN_TIMEOUT && captured_ms <= through
+        }) {
+            return Err(AdmissionSkip::QueueFull);
+        }
+        if self.recent.len() >= MAX_RECENT_CAPTURES {
+            self.overflow = Some((captured_ms, received));
+            return Err(AdmissionSkip::QueueFull);
+        }
+        self.recent.insert(id.to_owned(), received);
+        Ok(())
+    }
 }
 
 struct Admission {
@@ -174,22 +210,29 @@ struct Admission {
 }
 
 impl ActiveTurns {
-    /// Reserve in capture order, before spawning. Never wait for another room or for TTS.
+    #[cfg(test)]
     fn reserve(&self, zone: &str, capture: &str) -> Result<Admission, AdmissionSkip> {
+        self.reserve_capture(zone, capture, 1, None)
+    }
+
+    /// Reserve in capture order, before spawning. Never wait for another room or for TTS.
+    fn reserve_capture(
+        &self,
+        zone: &str,
+        capture: &str,
+        captured_ms: u64,
+        skip: Option<AdmissionSkip>,
+    ) -> Result<Admission, AdmissionSkip> {
         let mut queue = self
             .admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let received = Instant::now();
-        queue
-            .recent
-            .retain(|_, at| received.duration_since(*at) < TURN_TIMEOUT);
-        if queue.recent.contains_key(capture) {
-            return Err(AdmissionSkip::Duplicate);
-        }
-        // Under overload, never evict a still-live ID to admit another action.
-        if queue.recent.len() >= MAX_RECENT_CAPTURES {
-            return Err(AdmissionSkip::QueueFull);
+        // Even a rejected follow-up or a full lane consumes this capture.
+        // Reconnecting must not dispatch a previously discarded recording.
+        queue.consume(capture, captured_ms, received)?;
+        if let Some(reason) = skip {
+            return Err(reason);
         }
         let lane = queue
             .lanes
@@ -203,7 +246,6 @@ impl ActiveTurns {
             .map_err(|_| AdmissionSkip::QueueFull)?;
         let (release, next) = oneshot::channel();
         let previous = lane.tail.replace(next);
-        queue.recent.insert(capture.to_owned(), received);
         Ok(Admission {
             generation: self.followups.generation(),
             received,
@@ -441,8 +483,8 @@ impl Brain {
         ambient_enabled: bool,
     ) {
         if !self.zone(&utterance.room_id)
-            || utterance.utterance_id.is_empty()
             || utterance.utterance_id.len() > 128
+            || utterance.utterance_id.trim().is_empty()
             || utterance.sample_rate != self.config.core.audio.capture_sample_rate
             || utterance.pcm_f32le.is_empty()
             || !utterance.pcm_f32le.len().is_multiple_of(4)
@@ -501,27 +543,28 @@ impl Brain {
             // After the ID guard expires, the original capture can no longer
             // be live. Do not retain or transcribe delayed or future audio.
             let now_ms = self.now();
-            if utterance.captured_at_unix_ms == 0
-                || now_ms
-                    .checked_sub(utterance.captured_at_unix_ms)
-                    .is_none_or(|age| Duration::from_millis(age) >= TURN_TIMEOUT)
-            {
+            if !live_capture(now_ms, utterance.captured_at_unix_ms) {
                 self.events.skipped(AdmissionSkip::Stale);
                 return;
             }
-            let result = if utterance.kind() == UtteranceKind::FollowUp
+            let skip = if utterance.kind() == UtteranceKind::FollowUp
                 && !self
                     .active
                     .followups
                     .active(&utterance, self.clock.monotonic())
             {
-                Err(AdmissionSkip::ExpiredFollowup)
+                Some(AdmissionSkip::ExpiredFollowup)
             } else if jobs.len() >= self.config.rooms.rooms.len().saturating_mul(4) {
-                Err(AdmissionSkip::QueueFull)
+                Some(AdmissionSkip::QueueFull)
             } else {
-                self.active
-                    .reserve(&utterance.room_id, &utterance.utterance_id)
+                None
             };
+            let result = self.active.reserve_capture(
+                &utterance.room_id,
+                &utterance.utterance_id,
+                utterance.captured_at_unix_ms,
+                skip,
+            );
             // Keep discarded attempts in the separately authorized volatile
             // review, excluding known duplicates.
             if !matches!(result, Err(AdmissionSkip::Duplicate)) {
@@ -999,8 +1042,12 @@ mod tests {
         ));
         drop(first);
         assert!(wait.await.is_err());
+        assert!(matches!(
+            active.reserve("living", "three"),
+            Err(AdmissionSkip::Duplicate)
+        ));
         let mut third = active
-            .reserve("living", "three")
+            .reserve("living", "new-after-pressure")
             .map_err(|_| "room did not recover")?;
         assert!(matches!(
             active.reserve("living", "four"),
@@ -1052,14 +1099,42 @@ mod tests {
             active.reserve("hall", "one"),
             Err(AdmissionSkip::Duplicate)
         ));
-        active
+        let mut queue = active
             .admission
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .recent
-            .insert("one".into(), Instant::now() - TURN_TIMEOUT);
-        assert!(active.reserve("hall", "next").is_ok());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = Instant::now();
+        // Simulate one recently skipped recording immediately before the
+        // older entries expire, without subtracting from system uptime.
+        for accepted in queue.recent.values_mut() {
+            *accepted = at;
+        }
+        let overflow_at = at + TURN_TIMEOUT - Duration::from_millis(1);
+        assert!(matches!(
+            queue.consume("dropped", 2, overflow_at),
+            Err(AdmissionSkip::QueueFull)
+        ));
+        let later = at + TURN_TIMEOUT;
+        assert!(matches!(
+            queue.consume("dropped", 2, later),
+            Err(AdmissionSkip::QueueFull)
+        ));
+        assert!(queue.consume("fresh", 3, later).is_ok());
+        assert!(
+            queue
+                .consume("after-expiry", 1, later + TURN_TIMEOUT)
+                .is_ok()
+        );
         Ok(())
+    }
+
+    #[test]
+    fn capture_age_rejects_missing_expired_and_future_timestamps() {
+        assert!(live_capture(100_000, 100_000));
+        assert!(live_capture(100_000, 25_001));
+        for invalid in [0, 25_000, 100_001, u64::MAX] {
+            assert!(!live_capture(100_000, invalid));
+        }
     }
 
     #[tokio::test]
@@ -1106,6 +1181,20 @@ mod tests {
         let (distill_tx, _distill_rx) = mpsc::channel(1);
         let mut jobs = JoinSet::new();
         let now = brain.now();
+        for invalid in ["", "    "] {
+            let mut invalid_id = utterance.clone();
+            invalid_id.captured_at_unix_ms = now;
+            invalid_id.utterance_id = invalid.into();
+            brain.accept(
+                invalid_id,
+                &mut jobs,
+                &mut ambient_rooms,
+                &distill_tx,
+                false,
+            );
+        }
+        assert_eq!(brain.events.counts().invalid, 2);
+        assert!(jobs.is_empty());
         for invalid in [0, now - 75_000, now + 60_000] {
             utterance.captured_at_unix_ms = invalid;
             brain.accept(
@@ -1119,6 +1208,21 @@ mod tests {
         assert_eq!(brain.events.counts().stale_captures, 3);
         assert!(jobs.is_empty());
         utterance.captured_at_unix_ms = now;
+        let mut expired = utterance.clone();
+        expired.utterance_id = "missed-followup".into();
+        expired.kind = UtteranceKind::FollowUp.into();
+        brain.accept(
+            expired.clone(),
+            &mut jobs,
+            &mut ambient_rooms,
+            &distill_tx,
+            false,
+        );
+        assert_eq!(brain.events.counts().expired_followups, 1);
+        expired.kind = UtteranceKind::Command.into();
+        brain.accept(expired, &mut jobs, &mut ambient_rooms, &distill_tx, false);
+        assert_eq!(brain.events.counts().duplicate_captures, 1);
+        assert!(jobs.is_empty());
         let capacity = brain.config.rooms.rooms.len() * 4;
         for _ in 0..capacity {
             jobs.spawn(std::future::pending());
@@ -1136,6 +1240,16 @@ mod tests {
         assert!(brain.active.busy(&utterance.room_id));
 
         jobs.shutdown().await;
+        brain.accept(
+            utterance.clone(),
+            &mut jobs,
+            &mut ambient_rooms,
+            &distill_tx,
+            false,
+        );
+        assert!(jobs.is_empty());
+        assert_eq!(brain.events.counts().duplicate_captures, 2);
+        utterance.utterance_id = "new-after-recovery".into();
         brain.accept(utterance, &mut jobs, &mut ambient_rooms, &distill_tx, false);
         assert_eq!(jobs.len(), 1);
         assert!(
