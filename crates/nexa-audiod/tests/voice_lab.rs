@@ -1,0 +1,400 @@
+//! Offline replay of a frozen synthetic bank through the real capture state machine.
+//! No ALSA, USB, network, user sockets, stored conversations or device adapters.
+#![cfg(all(target_os = "linux", feature = "hardware"))]
+#![allow(clippy::unwrap_used)]
+
+use std::collections::HashSet;
+use std::env;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nexa_audiod::capture_seal::{CaptureControl, CaptureState};
+use nexa_audiod::dsp::FRAME_SAMPLES;
+use nexa_audiod::grpc::AudioService;
+use nexa_audiod::hw::amp::Ma1260;
+use nexa_audiod::hw::onnx::{OpenWakeWord, Parakeet, Silero, init_cpu};
+use nexa_audiod::hw::simulation::Simulation;
+use nexa_audiod::ring::CaptureProducer;
+use nexa_audiod::runtime::{RoomPipeline, SharedShadow};
+use nexa_audiod::traits::{
+    AudioError, CaptureCounters, CaptureSource, ShadowStt, VadEngine, WakeEngine,
+};
+use nexa_audiod::wake_bank::WakeBank;
+use nexa_config::{Ma1260Connection, RoomDefinition, XvfTuning};
+use nexa_proto::v1::audio_service_server::AudioService as AudioRpc;
+use nexa_proto::v1::{Empty, SubscribeUtterancesRequest, UtteranceKind};
+use ring::digest::{SHA256, digest};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio_stream::StreamExt;
+use tonic::Request;
+
+struct Pcm(Arc<[f32]>);
+
+impl CaptureSource for Pcm {
+    async fn start(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
+
+    async fn run(
+        &mut self,
+        mut producer: CaptureProducer,
+        _: Arc<CaptureCounters>,
+    ) -> Result<(), AudioError> {
+        for frame in self.0.as_chunks::<FRAME_SAMPLES>().0 {
+            producer
+                .push(frame)
+                .await
+                .map_err(|_| AudioError::Unavailable)?;
+        }
+        // Closing the device aborts an in-flight endpoint, so await the test shutdown.
+        std::future::pending().await
+    }
+
+    async fn stop(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
+}
+
+struct Verifier(Parakeet);
+
+impl ShadowStt for Verifier {
+    fn additional_only(&self) -> bool {
+        true
+    }
+
+    fn transcribe(&mut self, samples: &[f32]) -> Result<String, AudioError> {
+        self.0.transcribe(samples)
+    }
+}
+
+struct Engine<T>(Arc<Mutex<T>>);
+
+impl<T: VadEngine> VadEngine for Engine<T> {
+    fn reset(&mut self) {
+        self.0.lock().unwrap().reset();
+    }
+
+    fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        self.0.lock().unwrap().speech_probability(samples)
+    }
+}
+
+type Wake = WakeBank<OpenWakeWord>;
+
+struct Measured {
+    engine: Arc<Mutex<Wake>>,
+    probe: Option<(Arc<Mutex<OpenWakeWord>>, f32)>,
+    additional: Option<f32>,
+    trace: Arc<Mutex<Vec<[f32; 3]>>>,
+}
+
+impl WakeEngine for Measured {
+    fn reset(&mut self) {
+        self.engine.lock().unwrap().reset();
+        if let Some((probe, _)) = &self.probe {
+            probe.lock().unwrap().reset();
+        }
+        self.additional = None;
+    }
+
+    fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        let mut engine = self.engine.lock().unwrap();
+        let start = Instant::now();
+        let score = engine.wake_score(samples)?;
+        self.additional = engine.additional_score();
+        if let Some((probe, minimum)) = &self.probe {
+            let score = probe.lock().unwrap().wake_score(samples)?;
+            // None means the secondary engine disappeared and cancels an
+            // in-progress capture. A score below the trigger is still live.
+            let candidate = if score >= *minimum { score } else { 0.0 };
+            self.additional = Some(candidate.max(self.additional.unwrap_or_default()));
+        }
+        self.trace.lock().unwrap().push([
+            score,
+            self.additional.unwrap_or_default(),
+            start.elapsed().as_secs_f32() * 1000.,
+        ]);
+        Ok(score)
+    }
+
+    fn additional_score(&self) -> Option<f32> {
+        self.additional
+    }
+}
+
+struct Lab {
+    vad: Arc<Mutex<Silero>>,
+    wake: Arc<Mutex<Wake>>,
+    probe: Option<(Arc<Mutex<OpenWakeWord>>, f32)>,
+    verifier: Arc<SharedShadow<Verifier>>,
+    threshold: f32,
+}
+
+fn room() -> RoomDefinition {
+    RoomDefinition {
+        room_id: "escritorio".into(),
+        name: "escritorio".into(),
+        mic_usb_port: None,
+        mic_serial: None,
+        mic_channel: 0,
+        ma1260_zone: 1,
+        default_light: None,
+        default_climate: None,
+        xvf_tuning: XvfTuning {
+            pp_agc_max_gain: 16.,
+            pp_attns_mode: 1,
+            pp_attns_slope: 1.,
+            pp_min_nn: 0.51,
+        },
+    }
+}
+
+impl Lab {
+    async fn replay(&self, pcm: Arc<[f32]>) -> Value {
+        let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
+        control.acknowledge_resumed(0).unwrap();
+        let service = Arc::new(
+            AudioService::new(
+                Arc::new(Mutex::new(control)),
+                Ma1260::new(Ma1260Connection::Simulation),
+                Simulation,
+                [],
+            )
+            .unwrap(),
+        );
+        let mut events = service
+            .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        let (stop, shutdown) = watch::channel(false);
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let pipe = RoomPipeline::new(
+            &room(),
+            Pcm(pcm.clone()),
+            Engine(self.vad.clone()),
+            Measured {
+                engine: self.wake.clone(),
+                probe: self.probe.clone(),
+                additional: None,
+                trace: trace.clone(),
+            },
+            self.threshold,
+        );
+        let worker = tokio::spawn(pipe.run(service.clone(), self.verifier.clone(), shutdown));
+        let frames = pcm.len() / FRAME_SAMPLES;
+        let mut clips = Vec::new();
+        let mut drained = false;
+        let counts = loop {
+            let status = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            if let Some(r) = status.microphones.first() {
+                assert_eq!(r.recoveries, 0, "unexpected capture restart");
+                let w = r.wake.as_ref().unwrap();
+                let complete = trace.lock().unwrap().len() == frames
+                    && r.frames_captured as usize == frames
+                    && w.selected <= w.published + w.dropped
+                    && w.published as usize == clips.len();
+                if complete && drained {
+                    break *w;
+                }
+                drained = complete;
+            }
+            tokio::select! {
+                event = events.next() => {
+                    let u = event.unwrap().unwrap();
+                    if u.kind() == UtteranceKind::FollowUp { continue; }
+                    assert!(matches!(u.kind(), UtteranceKind::Command | UtteranceKind::MultiRateWake));
+                    assert!(u.pcm_f32le.len().is_multiple_of(4));
+                    let samples: Vec<_> = u.pcm_f32le.as_chunks::<4>().0.iter()
+                        .map(|b| f32::from_le_bytes(*b)).collect();
+                    let start = (0..=pcm.len()-samples.len()).step_by(FRAME_SAMPLES)
+                        .find(|&n| pcm[n..n+samples.len()] == samples).unwrap();
+                    clips.push(json!({
+                        "start":start, "end":start+samples.len(), "kind":u.kind,
+                        "score":u.wake_score, "rms":u.rms, "solo":u.uncontested_wake,
+                        "shadow":u.parakeet_shadow_text, "shadow_ms":u.parakeet_latency_ms,
+                    }));
+                }
+                _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+            }
+        };
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.len(), frames);
+        let peak = |i: usize| trace.iter().map(|row| row[i]).fold(0_f32, f32::max);
+        json!({
+            "detected":counts.detected, "selected":counts.selected, "dropped":counts.dropped,
+            "no_speech":counts.no_speech, "incomplete":counts.incomplete,
+            "guard":counts.guard_blocked_frames, "clips":clips,
+            "frames":frames,"peak":peak(0),"secondary":peak(1),"max_wake_ms":peak(2),
+            "trace": *trace,
+        })
+    }
+}
+
+fn cases(root: PathBuf) -> impl Iterator<Item = (Value, Vec<f32>)> {
+    let mut ids = HashSet::new();
+    BufReader::new(File::open(root.join("manifest.jsonl")).unwrap())
+        .lines()
+        .map(move |line| {
+            let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            assert_eq!(row["schema"], "nexa-synthetic-v1");
+            let id = row["id"].as_str().unwrap();
+            assert!((1..=96).contains(&id.len()) && ids.insert(id.to_owned()));
+            assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+            let split = row["split"].as_str().unwrap();
+            assert!(matches!(split, "tune" | "holdout" | "guard"));
+            assert!(id.starts_with(&format!("{split}-")));
+            let bytes = std::fs::read(root.join(format!("{id}.wav"))).unwrap();
+            let actual = digest(&SHA256, &bytes);
+            let expected = row["sha256"].as_str().unwrap().as_bytes();
+            assert_eq!(expected.len(), 64);
+            for (pair, byte) in expected.as_chunks::<2>().0.iter().zip(actual.as_ref()) {
+                assert_eq!(
+                    u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap(),
+                    *byte
+                );
+            }
+            let mut wav = hound::WavReader::new(std::io::Cursor::new(bytes)).unwrap();
+            assert_eq!(
+                (
+                    wav.spec().sample_rate,
+                    wav.spec().channels,
+                    wav.spec().bits_per_sample
+                ),
+                (16000, 1, 16)
+            );
+            let pcm: Vec<_> = wav
+                .samples::<i16>()
+                .map(|s| f32::from(s.unwrap()) / 32768.)
+                .collect();
+            assert!(pcm.len().is_multiple_of(FRAME_SAMPLES));
+            assert_eq!(row["samples"], pcm.len());
+            (row, pcm)
+        })
+}
+
+#[test]
+#[ignore = "silero activity on known synthetic frames only, no device access"]
+fn synthetic_activity() {
+    let root = PathBuf::from(env::var_os("NEXA_LAB_BANK").unwrap());
+    let models = PathBuf::from(env::var_os("NEXA_LAB_MODELS").unwrap());
+    let out = PathBuf::from(env::var_os("NEXA_LAB_ACTIVITY").unwrap());
+    init_cpu().unwrap();
+    let mut vad = Silero::open(&models.join("vad/silero_vad.onnx")).unwrap();
+    let mut output = File::create_new(out).unwrap();
+    let mut n = 0;
+    for (row, pcm) in cases(root) {
+        vad.reset();
+        let activity: Vec<_> = pcm
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+            .iter()
+            .map(|chunk| {
+                [
+                    vad.speech_probability(chunk).unwrap(),
+                    nexa_audiod::dsp::frame_rms(chunk),
+                ]
+            })
+            .collect();
+        writeln!(
+            output,
+            "{}",
+            json!({"id":row["id"],"sha256":row["sha256"],"activity":activity})
+        )
+        .unwrap();
+        n += 1;
+    }
+    assert!(n > 0);
+}
+
+#[test]
+#[ignore = "ASR only with known speech boundaries, no detection or device access"]
+fn synthetic_parakeet() {
+    let root = PathBuf::from(env::var_os("NEXA_LAB_BANK").unwrap());
+    let models = PathBuf::from(env::var_os("NEXA_LAB_MODELS").unwrap());
+    let out = PathBuf::from(env::var_os("NEXA_LAB_ASR").unwrap());
+    init_cpu().unwrap();
+    let mut model = Parakeet::open(&models.join("stt/nemo-parakeet-tdt-0.6b-v3")).unwrap();
+    let mut output = File::create_new(out).unwrap();
+    const MARGIN: usize = 4 * FRAME_SAMPLES;
+    let mut n = 0;
+    for (row, pcm) in cases(root) {
+        let start = row["onset"].as_u64().unwrap() as usize - MARGIN;
+        let end = row["end"].as_u64().unwrap() as usize + MARGIN;
+        let before = Instant::now();
+        let text = model.transcribe(&pcm[start..end]).unwrap();
+        let result = json!({"id":row["id"],"schema":row["schema"],"clip":0,"sha256":row["sha256"],
+             "samples":end-start,"reads":[{"text":text}],"latency_ms":before.elapsed().as_secs_f64()*1000.});
+        writeln!(output, "{result}").unwrap();
+        n += 1;
+    }
+    assert!(n > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires synthetic manifest and local ONNX assets, no hardware access"]
+async fn synthetic_capture() {
+    let root = PathBuf::from(env::var_os("NEXA_LAB_BANK").unwrap());
+    let models = PathBuf::from(env::var_os("NEXA_LAB_MODELS").unwrap());
+    let out = PathBuf::from(env::var_os("NEXA_LAB_CAPTURE").unwrap());
+    let threshold: f32 = env::var("NEXA_LAB_THRESHOLD")
+        .unwrap_or("0.4".into())
+        .parse()
+        .unwrap();
+    assert!((0.01..=1.0).contains(&threshold));
+    init_cpu().unwrap();
+    let model_path = env::var_os("NEXA_LAB_WAKE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| models.join("wakeword/nexa.onnx"));
+    let open = || OpenWakeWord::open(&model_path).unwrap();
+    let extra = (env::var("NEXA_LAB_PRIMARY_ONLY").as_deref() != Ok("1")).then(|| [open(), open()]);
+    let probe = env::var_os("NEXA_LAB_PROBE").map(|path| {
+        let minimum: f32 = env::var("NEXA_LAB_PROBE_MIN").unwrap().parse().unwrap();
+        assert!((0.55..=1.0).contains(&minimum));
+        (
+            Arc::new(Mutex::new(
+                OpenWakeWord::open(&PathBuf::from(path)).unwrap(),
+            )),
+            minimum,
+        )
+    });
+    let lab = Lab {
+        probe,
+        vad: Arc::new(Mutex::new(
+            Silero::open(&models.join("vad/silero_vad.onnx")).unwrap(),
+        )),
+        wake: Arc::new(Mutex::new(WakeBank::new(open(), extra))),
+        verifier: Arc::new(SharedShadow::new(Verifier(
+            Parakeet::open(&models.join("stt/nemo-parakeet-tdt-0.6b-v3")).unwrap(),
+        ))),
+        threshold,
+    };
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out)
+        .unwrap();
+    let mut n = 0;
+    for (row, pcm) in cases(root) {
+        let id = row["id"].as_str().unwrap();
+        let mut result = tokio::time::timeout(Duration::from_secs(12), lab.replay(pcm.into()))
+            .await
+            .unwrap_or_else(|_| panic!("capture timeout at {id}"));
+        result["id"] = row["id"].clone();
+        result["sha256"] = row["sha256"].clone();
+        result["threshold"] = json!(threshold);
+        writeln!(output, "{result}").unwrap();
+        n += 1;
+    }
+    assert!(n > 0);
+}

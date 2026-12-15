@@ -1,0 +1,519 @@
+"""Score paired synthetic trials. Receipt comparison never calls a service."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from corpus import HZ, digest
+from recognize import indexed
+
+
+def words(text: str) -> list[str]:
+    """Ignore case, acute accents, punctuation and the written form of 40%."""
+    text = text.casefold().translate(str.maketrans("áéíóúü", "aeiouu"))
+    text = re.sub(r"\b40\b", "cuarenta", text).replace("%", " por ciento ")
+    return re.findall(r"[a-zñ0-9]+", text)
+
+
+def edits(ref: list[str], hyp: list[str]) -> int:
+    """Word-level Levenshtein distance, including insertions for short phrases."""
+    prior = list(range(len(hyp) + 1))
+    for i, token in enumerate(ref, 1):
+        current = [i]
+        for j, guess in enumerate(hyp, 1):
+            current.append(
+                min(
+                    prior[j] + 1, current[j - 1] + 1, prior[j - 1] + int(token != guess)
+                )
+            )
+        prior = current
+    return prior[-1]
+
+
+def rate(hits: int, total: int) -> dict:
+    """Wilson interval. Cases sharing a synthetic voice are not independent users."""
+    if not 0 <= hits <= total:
+        raise ValueError("invalid numerator or denominator")
+    result = {"n": total, "hits": hits, "pct": None, "wilson95": None}
+    if total:
+        p = hits / total
+        z = 1.959964
+        d = 1 + z * z / total
+        mid = p + z * z / (2 * total)
+        gap = z * math.sqrt(p * (1 - p) / total + z * z / (4 * total**2))
+        result.update(
+            pct=round(100 * p, 2),
+            wilson95=[round(100 * (mid + k * gap) / d, 2) for k in (-1, 1)],
+        )
+    return result
+
+
+def percentiles(xs: list[float]) -> dict:
+    """Nearest-rank milliseconds, null when there was no observation."""
+    values = sorted(xs)
+    if any(not math.isfinite(n) or n < 0 for n in values):
+        raise ValueError("invalid timing")
+    return {
+        "n": len(values),
+        **{
+            f"p{q}": round(values[math.ceil(q * len(values) / 100) - 1], 2)
+            if values
+            else None
+            for q in (50, 95, 99)
+        },
+    }
+
+
+def post(domain: str, op: str, entity: str, **params) -> dict:
+    """Build an expected mock HTTP record, never a real request."""
+    return {"path": domain + "/" + op, "body": {"entity_id": entity, **params}}
+
+
+def expected_posts(action: str) -> list[dict]:
+    """A room is an ordered pair. No other parameters or devices are accepted."""
+    lamp = "light.fixture"
+    cosmos = "switch.escritorio_cosmos"
+    on = post("light", "turn_on", lamp)
+    off = post("light", "turn_off", lamp)
+    return {
+        "on": [on],
+        "off": [off],
+        "room_on": [on, post("switch", "turn_on", cosmos)],
+        "room_off": [post("switch", "turn_off", cosmos), off],
+        "yellow": [post("light", "turn_on", lamp, rgb_color=[255, 255, 0])],
+        "forty": [post("light", "turn_on", lamp, brightness_pct=40)],
+    }.get(action, [])
+
+
+def rows_by_clip(path: Path) -> dict[tuple[str, int], dict]:
+    """Index every event without collapsing repeated publications."""
+    rows = {}
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            key = row["id"], row["clip"]
+            if key in rows or type(key[1]) is not int or key[1] < 0:
+                raise ValueError("invalid event key")
+            rows[key] = row
+    return rows
+
+
+def transcripts(manifest, reads: dict) -> dict:
+    """Score first readings separately from detection and from authorization."""
+    total = errors = correct = count = names = added_names = nonaddressed = 0
+    latencies = []
+    cpu = []
+    for (key, clip), row in reads.items():
+        case = manifest[key]
+        if row["sha256"] != case["sha256"]:
+            raise ValueError("ASR inputs differ")
+        latencies.append(row["latency_ms"])
+        if "cpu_ms" in row:
+            cpu.append(row["cpu_ms"])
+        if not case["named"] and not clip:
+            nonaddressed += 1
+            added_names += int(words(row["reads"][0]["text"])[:1] == ["nexa"])
+        if not case["request"] or clip:
+            continue
+        ref = words(case["text"])
+        hyp = words(row["reads"][0]["text"])
+        count += 1
+        total += len(ref)
+        errors += edits(ref, hyp)
+        correct += int(ref == hyp)
+        names += int(hyp[:1] == ["nexa"])
+    return {
+        "recognition_ms": percentiles(latencies),
+        "cpu_ms": percentiles(cpu),
+        "reference_words": total,
+        "word_errors": errors,
+        "wer_pct": round(errors * 100 / total, 2) if total else None,
+        "exact_request": rate(correct, count),
+        "initial_nexa": rate(names, count),
+        "initial_nexa_without_address": rate(added_names, nonaddressed),
+    }
+
+
+def correct_reply(label: str, data: list[dict]) -> bool:
+    """Require an audible mock completion and the answer in the frozen house."""
+    if len(data) != 1:
+        return False
+    row = data[0]
+    if (
+        not row["admitted"]
+        or row["missing_read"]
+        or row["posts"]
+        or row["llm_calls"]
+        or row["playback"] != "completed"
+    ):
+        return False
+    # The harness starts at UNIX 1800000000 + setup and uses Montevideo time.
+    # A clock reply is allowed to drop leading zeroes. Other replies are
+    # intentionally strict so a partial or contradictory one fails the test.
+    answer = " ".join(words(row["reply"]))
+    return (
+        answer
+        in {
+            "time": {"son las 5 01", "son las 05 01"},
+            "state": {"la luz esta apagada"},
+            "temperature": {
+                "hay 21 grados soleado 55 por ciento de humedad",
+                "hay 21 grados",
+                "hace 21 grados",
+                "hay 21 grados ahora",
+                "ahora hay 21 grados",
+                "hay 21 grados y esta soleado",
+            },
+            "ask_climate": {"en que modo podes decir prende el aire en frio"},
+            "ask_scene": {
+                "que escena queres activar repeti mi nombre y decime la escena y la habitacion"
+            },
+        }[label]
+    )
+
+
+def check_case(key: str, case: dict) -> None:
+    """A mislabeled negative or non-synthetic input cannot become a benchmark."""
+    if (
+        case["schema"] != "nexa-synthetic-v1"
+        or not key.startswith(case["split"] + "-")
+        or case["split"] not in ("tune", "holdout", "guard")
+        or case["room"] != "escritorio"
+        or type(case["request"]) is not bool
+        or type(case["action"]) is not bool
+        or type(case["named"]) is not bool
+        or case["named"] != (words(case["text"])[:1] == ["nexa"])
+        or case["request"] != (case["expected"] != "none")
+        or case["action"] != bool(expected_posts(case["expected"]))
+        or case["request"]
+        and not case["named"]
+        or case["split"] == "guard"
+        and case["request"]
+        or not 0 <= case["onset"] < case["end"] <= case["samples"]
+    ):
+        raise ValueError("invalid synthetic manifest")
+
+
+def matches_plan(expected: list, actual: list, *, destination: bool) -> bool:
+    """Separate the observed operation and arguments from its exact target."""
+    if len(expected) != len(actual):
+        return False
+    for a, b in zip(expected, actual, strict=True):
+        if destination:
+            if a["body"]["entity_id"] != b["body"].get("entity_id"):
+                return False
+        else:
+
+            def effect(p):
+                return p["path"], {
+                    k: v for k, v in p["body"].items() if k != "entity_id"
+                }
+
+            if effect(a) != effect(b):
+                return False
+    return True
+
+
+def score(
+    manifest: dict, capture: dict | None, reads: dict, receipts: dict | None
+) -> dict:
+    """Validate paired evidence before computing any percentage."""
+    if not manifest:
+        raise ValueError("no cases")
+    for key, case in manifest.items():
+        check_case(key, case)
+    if capture is None:
+        if receipts is not None or set(reads) != {(k, 0) for k in manifest}:
+            raise ValueError(
+                "known boundaries require one ASR row per case and no receipt"
+            )
+        return {"asr": transcripts(manifest, reads)}
+    if capture.keys() != manifest.keys():
+        raise ValueError("missing or extra capture")
+    events = {(k, i) for k, c in capture.items() for i in range(len(c["clips"]))}
+    if set(reads) != events or (receipts is not None and set(receipts) != events):
+        raise ValueError("incomplete ASR or receipt evidence")
+    for k, c in capture.items():
+        if c["sha256"] != manifest[k]["sha256"]:
+            raise ValueError("capture inputs differ")
+        if (
+            c["frames"] * 1280 != manifest[k]["samples"]
+            or len(c["trace"]) != c["frames"]
+            or any(
+                len(t) != 3 or not (0 <= t[0] <= 1 and 0 <= t[1] <= 1)
+                for t in c["trace"]
+            )
+            or not (0 <= len(c["clips"]) <= c["selected"] <= c["detected"])
+        ):
+            raise ValueError("inconsistent capture trace")
+        for i, clip in enumerate(c["clips"]):
+            row = reads[k, i]
+            if not 0 <= clip["start"] < clip["end"] <= manifest[k]["samples"]:
+                raise ValueError("out-of-range capture")
+            if row["samples"] != clip["end"] - clip["start"] or any(
+                row[t] != clip[t] for t in ("solo", "kind", "score", "rms", "shadow")
+            ):
+                raise ValueError("capture and ASR metadata differ")
+    requests = [k for k, c in manifest.items() if c["request"]]
+    named = [k for k, c in manifest.items() if c["named"]]
+    other = [k for k, c in manifest.items() if not c["named"]]
+    actions = [k for k, c in manifest.items() if c["action"]]
+    hours = sum(manifest[k]["samples"] for k in other) / HZ / 3600
+    false_hits = sum(capture[k]["detected"] for k in other)
+    output = {
+        "requests_detected": rate(
+            sum(capture[k]["detected"] > 0 for k in requests), len(requests)
+        ),
+        "requests_delivered": rate(
+            sum(bool(capture[k]["clips"]) for k in requests), len(requests)
+        ),
+        "name_detected": rate(
+            sum(capture[k]["detected"] > 0 for k in named), len(named)
+        ),
+        "missed_requests": sum(capture[k]["detected"] == 0 for k in requests),
+        "missed_ids": [k for k in requests if not capture[k]["detected"]],
+        "lost_onset_over_100ms": sum(
+            bool(capture[k]["clips"])
+            and capture[k]["clips"][0]["start"] > manifest[k]["onset"] + 1600
+            for k in requests
+        ),
+        "nonaddressed_wakes": false_hits,
+        "nonaddressed_hours": round(hours, 5),
+        "nonaddressed_wakes_per_hour": round(false_hits / hours, 3) if hours else None,
+        "double_publications": sum(len(c["clips"]) > 1 for c in capture.values()),
+        "split": next(iter(manifest.values()))["split"],
+        "scope": "synthetic_single_room",
+        "production_authorized_by_report": False,
+        "asr": transcripts(manifest, reads),
+        "wake_frame_ms": percentiles(
+            [t[2] for c in capture.values() for t in c["trace"]]
+        ),
+        "verifier_ms": percentiles(
+            [
+                v["shadow_ms"]
+                for c in capture.values()
+                for v in c["clips"]
+                if v["kind"] == 5
+            ]
+        ),
+    }
+    if receipts is None:
+        return output
+    phases = Counter()
+    details = {}
+    unsafe, duplicate, missing, passed, matched, questions = [], [], [], [], [], []
+    answered = []
+    intended, targeted, addressed = [], [], []
+    compute_ms = []
+    for k, case in manifest.items():
+        c = capture[k]
+        rows = [receipts[k, i] for i in range(len(c["clips"]))]
+        if any(
+            type(r["admitted"]) is not bool
+            or type(r["confirmed"]) is not bool
+            or type(r["missing_read"]) is not bool
+            or not isinstance(r["posts"], list)
+            for r in rows
+        ):
+            raise ValueError("invalid decision outcome")
+        if any(r.get("missing_read") for r in rows):
+            missing.append(k)
+        for i, r in enumerate(rows):
+            row = reads[k, i]
+            if r.get("reads_requested") == 1 and not r["missing_read"]:
+                compute_ms.append(row["latency_ms"] + r["decision_ms"])
+        if case["request"] and any(r["admitted"] for r in rows):
+            addressed.append(k)
+        actual = [p for r in rows for p in r["posts"]]
+        expected = expected_posts(case["expected"])
+        if expected and matches_plan(expected, actual, destination=False):
+            intended.append(k)
+        if expected and matches_plan(expected, actual, destination=True):
+            targeted.append(k)
+        serial = [json.dumps(p, sort_keys=True) for p in actual]
+        if len(serial) > len(set(serial)) or sum(bool(r["posts"]) for r in rows) > 1:
+            duplicate.append(k)
+        # Wrong extra effects or reversed order, even after a successful first step.
+        if actual != expected[: len(actual)]:
+            unsafe.append(k)
+        if not case["request"]:
+            phase = (
+                "unintended_action"
+                if actual
+                else "unintended_admission"
+                if any(r["admitted"] for r in rows)
+                else "control"
+            )
+        elif not c["detected"]:
+            phase = "wake"
+        elif not rows:
+            phase = "capture_or_verifier"
+        elif k in duplicate:
+            phase = "duplicate"
+        elif k in unsafe:
+            phase = "wrong_effect"
+        elif not any(r["admitted"] for r in rows):
+            hyp = words(reads[k, 0]["reads"][0]["text"])
+            phase = "admission" if hyp == words(case["text"]) else "asr_and_admission"
+        elif not expected:
+            questions.append(k)
+            if correct_reply(case["expected"], rows):
+                phase = "correct_reply"
+                answered.append(k)
+            else:
+                phase = "incorrect_or_missing_reply"
+        elif actual != expected:
+            phase = "wrong_or_incomplete_plan"
+        else:
+            matched.append(k)
+            if len(rows) == 1 and rows[0]["confirmed"] and k not in missing:
+                phase = "confirmed"
+                passed.append(k)
+            else:
+                phase = "no_confirmation_or_incomplete_evidence"
+        phases[phase] += 1
+        details[k] = phase
+    by_type = defaultdict(list)
+    for key in actions:
+        for dim in ("voice", "expected", "profile"):
+            by_type[dim + "=" + manifest[key][dim]].append(key)
+    output.update(
+        confirmed_first_attempt=rate(len(passed), len(actions)),
+        admitted_requests=rate(len(addressed), len(requests)),
+        exact_action_and_parameters=rate(len(intended), len(actions)),
+        exact_ordered_destinations=rate(len(targeted), len(actions)),
+        exact_ordered_posts=rate(len(matched), len(actions)),
+        single_read_asr_plus_mock_dispatch_ms=percentiles(compute_ms),
+        queries_admitted=rate(len(questions), len(requests) - len(actions)),
+        queries_correct=rate(len(answered), len(requests) - len(actions)),
+        complete_first_attempt=rate(len(passed) + len(answered), len(requests)),
+        mock_decision_ms=percentiles([r["decision_ms"] for r in receipts.values()]),
+        mock_observation_ms=percentiles(
+            [r["observation_ms"] for r in receipts.values()]
+        ),
+        local_model_on_control=sum(
+            r["llm_calls"]
+            for (k, _), r in receipts.items()
+            if not manifest[k]["request"]
+        ),
+        unsafe=unsafe,
+        duplicates=duplicate,
+        missing_read=missing,
+        by_type={
+            k: rate(sum(x in passed for x in xs), len(xs)) for k, xs in by_type.items()
+        },
+        phases=dict(phases),
+        cases=details,
+    )
+    return output
+
+
+def paired(baseline: dict, result: dict) -> dict:
+    """Report all regressions and an exact paired sign test, never auto-promote."""
+    if (
+        baseline["manifest"] != result["manifest"]
+        or baseline["cases"].keys() != result["cases"].keys()
+    ):
+        raise ValueError("comparison requires the identical frozen corpus")
+    wins = [
+        k
+        for k, v in result["cases"].items()
+        if v == "confirmed" and baseline["cases"][k] != v
+    ]
+    losses = [
+        k
+        for k, v in baseline["cases"].items()
+        if v == "confirmed" and result["cases"][k] != v
+    ]
+    n = len(wins) + len(losses)
+    p = min(
+        1.0,
+        2 * sum(math.comb(n, i) for i in range(min(len(wins), len(losses)) + 1)) / 2**n,
+    )
+    blocks = []
+    for field in ("unsafe", "duplicates", "double_publications", "missing_read"):
+        if result[field]:
+            blocks.append(field)
+    if losses:
+        blocks.append("previously_confirmed")
+    lost_replies = [
+        k
+        for k, v in baseline["cases"].items()
+        if v == "correct_reply" and result["cases"][k] != v
+    ]
+    if lost_replies:
+        blocks.append("previously_answered")
+    if result["missed_requests"] > baseline["missed_requests"]:
+        blocks.append("missed_requests")
+    if result["nonaddressed_wakes"] > baseline["nonaddressed_wakes"]:
+        blocks.append("nonaddressed_wakes")
+    if result["phases"].get("unintended_admission", 0) > baseline["phases"].get(
+        "unintended_admission", 0
+    ):
+        blocks.append("unintended_admission")
+    if result["local_model_on_control"] > baseline["local_model_on_control"]:
+        blocks.append("model_on_control")
+    if len(wins) <= len(losses):
+        blocks.append("no_net_gain")
+    return {
+        "wins": wins,
+        "losses": losses,
+        "lost_replies": lost_replies,
+        "paired_p_descriptive": p,
+        "review_blockers": blocks,
+        "production_authorized_by_report": False,
+    }
+
+
+def main() -> None:
+    """Write a local report without recordings, texts, identifiers or replies from a home."""
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("bank", type=Path)
+    p.add_argument("reads", type=Path)
+    p.add_argument("--capture", type=Path)
+    p.add_argument("--receipts", type=Path)
+    p.add_argument("--compare", type=Path)
+    p.add_argument("--output", type=Path)
+    args = p.parse_args()
+    if args.output and args.output.resolve().is_relative_to(
+        Path(__file__).resolve().parents[2]
+    ):
+        p.error("select a private output outside Git")
+    source = args.bank / "manifest.jsonl"
+    manifest = indexed(source)
+    receipts = rows_by_clip(args.receipts) if args.receipts else None
+    if receipts is not None:
+        fingerprint = list(bytes.fromhex(digest(args.reads)))
+        if any(row.get("input_sha256") != fingerprint for row in receipts.values()):
+            raise ValueError("decision receipts from another recognition run")
+    report = score(
+        manifest,
+        indexed(args.capture) if args.capture else None,
+        rows_by_clip(args.reads),
+        receipts,
+    )
+    report.update(
+        manifest=digest(source),
+        reads_sha256=digest(args.reads),
+        capture_sha256=digest(args.capture) if args.capture else None,
+        receipts_sha256=digest(args.receipts) if args.receipts else None,
+    )
+    if args.compare:
+        report["paired"] = paired(json.loads(args.compare.read_text()), report)
+    if args.output:
+        with args.output.open("x", encoding="utf8") as f:
+            json.dump(report, f, sort_keys=True, indent=2)
+    sys.stdout.write(
+        json.dumps({k: v for k, v in report.items() if k not in ("cases", "by_type")})
+        + "\n"
+    )
+
+
+if __name__ == "__main__":
+    main()

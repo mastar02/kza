@@ -40,4 +40,5 @@ tokio = { workspace = true, features = ["test-util"] }
 hound = "3.5"
 hyper-util = { version = "0.1", features = ["tokio"] }
 proptest.workspace = true
+ring = "0.17.14"
 tower = { version = "0.4", features = ["util"] }

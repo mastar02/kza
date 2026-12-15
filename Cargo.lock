@@ -1477,6 +1477,7 @@ dependencies = [
  "nexa-proto",
  "ort",
  "proptest",
+ "ring",
  "rtrb",
  "rusb",
  "rustix",

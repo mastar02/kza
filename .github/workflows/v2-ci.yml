@@ -218,4 +218,4 @@ jobs:
         env:
           NEXA_MEMORYD_BIN: ${{ github.workspace }}/target/debug/nexa-memoryd
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: python -m pytest tests-v2/smoke tools/nexa-migrate/tests -q
+        run: python -m pytest tests-v2/smoke tests-v2/voice_lab tools/nexa-migrate/tests -q

@@ -21,6 +21,7 @@ use std::{
 use futures_util::{StreamExt, stream};
 use nexa_config::{LoadedBundle, MultiRateWake, RoomLightingConfig, SceneEffectConfig};
 use nexa_proto::v1::{self as v1, LiveEventKind as Event, Permission as P, Role, SttMode};
+use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use support::{Harness, Result, actor, event};
@@ -69,15 +70,18 @@ fn parse(input: &str) -> Result<Vec<Clip>> {
         if row.schema != "nexa-synthetic-v1"
             || !matches!(row.kind, 1 | 5)
             || !(1..=1_048_576).contains(&row.samples)
-            || !row.score.is_finite()
-            || !row.rms.is_finite()
+            || !(0.0..=1.0).contains(&row.score)
+            || !(0.0..=1.0).contains(&row.rms)
             || !(1..=2).contains(&row.reads.len())
             || row.reads.iter().any(|r| {
                 !r.avg_logprob.is_finite()
                     || !r.compression_ratio.is_finite()
                     || !r.no_speech_prob.is_finite()
             })
-            || row.id.is_empty()
+            || !row
+                .id
+                .split_once('-')
+                .is_some_and(|(s, _)| matches!(s, "tune" | "guard" | "holdout"))
             || row.id.len() > 96
             || !row
                 .id
@@ -89,6 +93,7 @@ fn parse(input: &str) -> Result<Vec<Clip>> {
         }
         clips.push(row);
     }
+    // No activations is a valid outcome for a corpus of distractors.
     Ok(clips)
 }
 
@@ -483,11 +488,16 @@ async fn run_clip(row: Clip) -> Result<Value> {
 async fn synthetic_voice_decisions() -> Result {
     let input = env::var_os("NEXA_LAB_DECISIONS").ok_or("missing NEXA_LAB_DECISIONS")?;
     let path = env::var_os("NEXA_LAB_RECEIPTS").ok_or("missing NEXA_LAB_RECEIPTS")?;
-    let rows = parse(&tokio::fs::read_to_string(input).await?)?;
+    let raw = tokio::fs::read_to_string(input).await?;
+    let input_hash = digest(&SHA256, raw.as_bytes());
+    let rows = parse(&raw)?;
     let mut runs = stream::iter(rows).map(run_clip).buffered(4);
     let mut output = Vec::new();
     while let Some(row) = runs.next().await {
-        serde_json::to_writer(&mut output, &row?)?;
+        let mut row = row?;
+        // A reused clip ID is not evidence that the ASR outputs matched.
+        row["input_sha256"] = json!(input_hash.as_ref());
+        serde_json::to_writer(&mut output, &row)?;
         output.push(b'\n');
     }
     let mut file = tokio::fs::OpenOptions::new()
