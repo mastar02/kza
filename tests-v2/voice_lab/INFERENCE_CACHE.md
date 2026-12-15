@@ -22,7 +22,7 @@ export NEXA_LAB_THRESHOLD=0.40
 export NEXA_LAB_PROBE="$NEXA_LAB_MODELS/wakeword/probe-12.onnx"
 export NEXA_LAB_PROBE_MIN=0.90
 unset NEXA_LAB_CACHE_READ NEXA_LAB_CACHE_WRITE NEXA_LAB_PRIMARY_ONLY
-unset NEXA_LAB_WAKE NEXA_LAB_SETTLE_MS
+unset NEXA_LAB_WAKE NEXA_LAB_SETTLE_MS NEXA_LAB_PROBE_DELAY_MS
 
 run_synthetic_capture() {
   cargo test --locked --offline -p nexa-audiod --features hardware,voice-lab \
@@ -46,6 +46,17 @@ umbral usar otra salida, conservando la misma lectura de caché. Se admite
 **ambas** variables de la sonda se omite P12. Cada motor solicitado debe
 haber sido grabado. `NEXA_LAB_WAKE` permite una cabeza principal alternativa
 siempre que su huella y sus dos modelos auxiliares coincidan entre pasadas.
+
+Con banco multivelocidad y sonda se puede cambiar únicamente el instante en
+que se ofrece la puntuación de la sonda. `NEXA_LAB_PROBE_DELAY_MS` admite
+0, 480, 640 y 800. El primer valor conserva las decisiones originales. En
+ajuste P12 se anticipaba al banco previo entre cuatro y trece bloques de
+80 ms. El ensayo compara tres desplazamientos alrededor de su mediana.
+Cada WAV empieza sin historia. Un reinicio o la ausencia de puntuación
+descartan los valores previos. El detector habitual, el banco multivelocidad
+y VAD reciben las muestras actuales. La política se anota en el informe de
+caché. No usar este retardo en vivo. Una puntuación desplazada no informa
+si cambiaron los permisos, las salas o la reproducción entre los bloques.
 
 ## Validación y límites
 

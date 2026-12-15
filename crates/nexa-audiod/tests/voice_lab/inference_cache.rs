@@ -563,6 +563,7 @@ impl Cache {
         mut out: File,
         threshold: f32,
         settle_ms: u64,
+        probe_delay_ms: u64,
         probe_min: Option<f32>,
     ) {
         assert!(
@@ -585,7 +586,8 @@ impl Cache {
             "schema":FORMAT,"mode":mode,"cases":self.count,"frames":self.frames,
             "capture_sha256":sha(&self.capture),"cache_sha256":cache_sha,
             "requested":self.request,"stored":stored_key,
-            "policy":{"threshold":threshold,"settle_ms":settle_ms,"probe_min":probe_min},
+            "policy":{"threshold":threshold,"settle_ms":settle_ms,"probe_min":probe_min,
+                       "probe_delay_ms":probe_delay_ms},
             "trace_wake_timing":trace,"recorded_wake_sum_ms":self.native_ms,
             "replay_lookup_sum_ms":replay_lookup,
             "pipeline_wall_sum_ms":self.wall_ms,"parakeet":"live",

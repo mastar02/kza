@@ -36,6 +36,10 @@ use tonic::Request;
 #[path = "voice_lab/inference_cache.rs"]
 mod inference_cache;
 
+#[cfg(feature = "voice-lab")]
+#[path = "voice_lab/delayed_probe.rs"]
+mod delayed_probe;
+
 struct Pcm(Arc<[f32]>);
 
 impl CaptureSource for Pcm {
@@ -126,6 +130,8 @@ impl RawWake {
 }
 
 struct Measured {
+    #[cfg(feature = "voice-lab")]
+    delay: delayed_probe::Delay,
     engine: Arc<Mutex<Wake>>,
     probe: Option<(Arc<Mutex<OpenWakeWord>>, f32)>,
     additional: Option<f32>,
@@ -157,6 +163,8 @@ impl Measured {
 impl WakeEngine for Measured {
     fn reset(&mut self) {
         #[cfg(feature = "voice-lab")]
+        self.delay.reset();
+        #[cfg(feature = "voice-lab")]
         if let Some(cursor) = &self.cursor {
             cursor.reset_wake();
         }
@@ -176,6 +184,8 @@ impl WakeEngine for Measured {
         #[cfg(not(feature = "voice-lab"))]
         let raw = self.infer(samples)?;
         // Policy belongs after inference, including when replaying a frozen bank.
+        #[cfg(feature = "voice-lab")]
+        let raw = self.delay.shift(raw);
         self.additional = raw.additional(self.probe.as_ref().map(|(_, minimum)| *minimum))?;
         self.trace.lock().unwrap().push([
             raw.primary,
@@ -191,6 +201,8 @@ impl WakeEngine for Measured {
 }
 
 struct Lab {
+    #[cfg(feature = "voice-lab")]
+    probe_delay_ms: u64,
     vad: Arc<Mutex<Silero>>,
     wake: Arc<Mutex<Wake>>,
     probe: Option<(Arc<Mutex<OpenWakeWord>>, f32)>,
@@ -252,6 +264,8 @@ impl Lab {
                 cursor: cursor.clone(),
             },
             Measured {
+                #[cfg(feature = "voice-lab")]
+                delay: delayed_probe::Delay::new(self.probe_delay_ms),
                 engine: self.wake.clone(),
                 probe: self.probe.clone(),
                 additional: None,
@@ -555,6 +569,19 @@ async fn synthetic_capture() {
         .unwrap_or_else(|| models.join("wakeword/nexa.onnx"));
     let with_bank = env::var("NEXA_LAB_PRIMARY_ONLY").as_deref() != Ok("1");
     let probe_path = env::var_os("NEXA_LAB_PROBE").map(PathBuf::from);
+    let probe_delay_ms = env::var_os("NEXA_LAB_PROBE_DELAY_MS")
+        .map(|s| s.into_string().unwrap().parse::<u64>().unwrap())
+        .unwrap_or_default();
+    assert!(matches!(probe_delay_ms, 0 | 480 | 640 | 800));
+    assert!(
+        probe_delay_ms == 0
+            || (probe_path.is_some()
+                && with_bank
+                && cfg!(feature = "voice-lab")
+                && (env::var_os("NEXA_LAB_CACHE_READ").is_some()
+                    || env::var_os("NEXA_LAB_CACHE_WRITE").is_some())),
+        "delaying the probe requires a signed synthetic bank and both detectors"
+    );
     #[cfg(feature = "voice-lab")]
     let mut cache = inference_cache::Cache::open(
         &root,
@@ -582,6 +609,8 @@ async fn synthetic_capture() {
         )
     });
     let lab = Lab {
+        #[cfg(feature = "voice-lab")]
+        probe_delay_ms,
         #[cfg(feature = "voice-lab")]
         settle_ms,
         probe,
@@ -633,6 +662,7 @@ async fn synthetic_capture() {
             output,
             threshold,
             settle_ms,
+            probe_delay_ms,
             lab.probe.as_ref().map(|(_, min)| *min),
         );
     }
