@@ -1,7 +1,7 @@
 //! Check all device clauses before dispatching any part of a compound turn.
 use crate::{
     Brain,
-    tasks::{OVERLAPPING_EFFECTS, UNVERIFIED_EFFECTS},
+    tasks::{HOME_UNAVAILABLE, OVERLAPPING_EFFECTS, SECURITY_PART_BLOCKED, UNVERIFIED_EFFECTS},
 };
 use nexa_ha::{EffectIntent, HvacMode, Operation};
 use nexa_nlu::{
@@ -39,6 +39,7 @@ impl Brain {
         {
             return false;
         }
+        let security = intent.parts.iter().any(|part| part.security_refusal);
         match self.check_device_parts(intent, room) {
             Ok(collapsed) => {
                 if collapsed {
@@ -47,6 +48,11 @@ impl Brain {
                 false
             }
             Err(reason) => {
+                let reason = if security {
+                    SECURITY_PART_BLOCKED
+                } else {
+                    reason
+                };
                 intent.parts.clear();
                 intent.operation = HouseholdOperation::Clarify;
                 intent.reason = Some(reason);
@@ -63,7 +69,7 @@ impl Brain {
         intent: &mut HouseholdIntent,
         room: &str,
     ) -> Result<bool, &'static str> {
-        let home = self.home.deps.as_ref().ok_or(UNVERIFIED_EFFECTS)?;
+        let home = self.home.deps.as_ref().ok_or(HOME_UNAVAILABLE)?;
         let mut roots = Vec::new();
         let mut leaves = Vec::new();
         let mut collapsed = false;

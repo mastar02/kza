@@ -128,6 +128,48 @@ async fn clipped_intro_vetoes_exact_agreement_before_any_admission() -> Result {
 }
 
 #[tokio::test]
+async fn unavailable_home_and_a_security_refusal_survive_a_compound_admission_failure() -> Result {
+    let mut offline = Harness::start(|_| {}, false).await?;
+    offline
+        .utterance(
+            "offline",
+            "Nexa, prendé la luz del living y apagá la luz del hall",
+            Kind::Command,
+        )
+        .await?;
+    let reply = receive(&mut offline.spoken).await?;
+    offline.playback().await?;
+    assert!(
+        reply.contains("Home Assistant") && reply.contains("No hice cambios"),
+        "{reply}"
+    );
+    assert!(!reply.contains("Repetí"), "{reply}");
+    assert!(offline.queries.try_recv().is_err());
+    offline.stop().await?;
+
+    let (mut h, ha, mut events) = setup().await?;
+    for (i, text) in [
+        "Nexa, prendé la luz y apagá la luz de la cocina y cerrá la puerta con llave",
+        "Nexa, cerrá la puerta con llave y prendé la luz y activá la escena lectura",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("security-{i}");
+        h.utterance(&id, text, Kind::Command).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        assert!(posts(&ha).await?.is_empty(), "{turn}");
+        assert_eq!(reply.matches("cerraduras").count(), 1, "{reply} {turn}");
+        assert!(reply.contains("No hice cambios"), "{reply} {turn}");
+        assert!(h.queries.try_recv().is_err());
+    }
+    h.stop().await
+}
+
+#[tokio::test]
 async fn one_capture_is_consumed_once_even_if_resent_from_another_room() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     let request = "Nexa, prendé la luz";

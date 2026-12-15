@@ -35,6 +35,8 @@ pub(crate) const SECURITY_REFUSAL: &str = "No controlo cerraduras ni alarmas de 
 const CLARIFY: &str = "Me falta un dato. ¿Podés repetirlo?";
 pub(crate) const OVERLAPPING_EFFECTS: &str = "overlapping_device_effects";
 pub(crate) const UNVERIFIED_EFFECTS: &str = "unverified_device_effects";
+pub(crate) const HOME_UNAVAILABLE: &str = "home_unavailable";
+pub(crate) const SECURITY_PART_BLOCKED: &str = "compound_security_refusal";
 
 pub(crate) fn household_status(error: Error) -> Status {
     match error {
@@ -83,7 +85,16 @@ impl Brain {
     ) -> Result<String, Status> {
         use Family::*;
         if intent.operation == Op::Clarify {
+            if intent.reason == Some(SECURITY_PART_BLOCKED) {
+                return Ok(format!(
+                    "{SECURITY_REFUSAL} {}",
+                    crate::events::NO_CHANGE_PROMPT
+                ));
+            }
             return Ok(match intent.reason {
+                Some(HOME_UNAVAILABLE) => {
+                    "No tengo conexión con Home Assistant. No hice cambios en la casa."
+                }
                 Some(OVERLAPPING_EFFECTS) => {
                     "Hay dos pedidos para el mismo dispositivo. ¿Qué querés que haga?"
                 }
