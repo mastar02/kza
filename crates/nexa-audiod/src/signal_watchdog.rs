@@ -6,6 +6,8 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant};
 
+mod repetition;
+
 pub(crate) const RUN_FRAMES: usize = (6 * SAMPLE_RATE as usize).div_ceil(FRAME_SAMPLES);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +31,7 @@ impl FrozenSignal {
 pub(crate) struct SignalWatchdog {
     identical: usize,
     clipped: usize,
+    repetition: repetition::Repetition,
 }
 
 /// Space unavailable hardware checks even when the input produces a
@@ -125,6 +128,9 @@ impl SignalWatchdog {
         // At least 1% near the rails in every frame. Diagnostic only:
         // neither clipping nor a low RMS is a reason to restart capture.
         let near_rails = frame.iter().filter(|s| s.abs() >= 0.99).count();
+        // A periodic digital source can be genuine. This observer has no
+        // return channel to the clipping counters or recovery decision.
+        self.repetition.observe(frame, same || near_rails > 0);
         self.clipped = if near_rails >= FRAME_SAMPLES.div_ceil(100) {
             self.clipped.saturating_add(1)
         } else {

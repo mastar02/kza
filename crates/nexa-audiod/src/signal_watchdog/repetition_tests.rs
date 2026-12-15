@@ -199,3 +199,69 @@ async fn ring_loss_and_partial_reads_cannot_bridge_a_gap() {
     assert_eq!(watch.observe(&input[2], false), None);
     assert_eq!(reports.sum(), 3);
 }
+
+fn ordinary_level() -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(Level::INFO)
+            .finish(),
+    )
+}
+
+#[test]
+fn disabled_observation_forgets_a_partial_episode() {
+    let reports = Reports::default();
+    let _listener = reports.listen();
+    let input = microphone(4);
+    let mut watch = SignalWatchdog::default();
+    feed(&mut watch, &input, 76);
+    {
+        let _quiet = ordinary_level();
+        feed(&mut watch, &input, 4);
+    }
+    feed(&mut watch, &input, 4);
+    assert_eq!(reports.sum(), 0);
+    feed(&mut watch, &input, RUN_FRAMES);
+    assert_eq!(reports.sum(), 4);
+}
+
+/// Measure whole-watchdog cost on identical rotated blocks with a new
+/// disruption after every event. No wall-clock threshold in automation.
+#[test]
+fn profile_watchdog_on_exact_loops_with_and_without_debug() {
+    const PERIOD: usize = 8;
+    const BURSTS: usize = 32;
+    let input = microphone(PERIOD + 10);
+    let _quiet = ordinary_level();
+    for enabled in [false, true] {
+        let reports = Reports::default();
+        let _listener = enabled.then(|| reports.listen());
+        let mut watch = SignalWatchdog::default();
+        let mut times = Vec::new();
+        for _ in 0..BURSTS {
+            let blocks = input[..PERIOD]
+                .iter()
+                .cycle()
+                .take(RUN_FRAMES + PERIOD)
+                .chain(&input[PERIOD..]);
+            for block in blocks {
+                let start = std::time::Instant::now();
+                let outcome = watch.observe(std::hint::black_box(block), false);
+                times.push(start.elapsed().as_nanos());
+                assert!(outcome.is_none());
+            }
+        }
+        assert_eq!(reports.sum(), usize::from(enabled) * BURSTS * PERIOD);
+        times.sort_unstable();
+        let n = times.len();
+        let percentile = |p: usize| times[(n * p).div_ceil(100) - 1];
+        eprintln!(
+            "repetition debug={enabled} state_bytes={} frames={n} ns_p50={} ns_p95={} ns_p99={} ns_max={}",
+            std::mem::size_of::<SignalWatchdog>(),
+            percentile(50),
+            percentile(95),
+            percentile(99),
+            percentile(100)
+        );
+    }
+}
