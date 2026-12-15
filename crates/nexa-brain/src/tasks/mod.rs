@@ -33,6 +33,7 @@ use voice_ops::{list_voice, reminder, routine, timer};
 
 pub(crate) const SECURITY_REFUSAL: &str = "No controlo cerraduras ni alarmas de seguridad por voz.";
 const CLARIFY: &str = "Me falta un dato. ¿Podés repetirlo?";
+const SEPARATE_INTERCOM: &str = "Pedime el aviso por separado.";
 pub(crate) const OVERLAPPING_EFFECTS: &str = "overlapping_device_effects";
 pub(crate) const UNVERIFIED_EFFECTS: &str = "unverified_device_effects";
 pub(crate) const HOME_UNAVAILABLE: &str = "home_unavailable";
@@ -92,6 +93,7 @@ impl Brain {
                 ));
             }
             return Ok(match intent.reason {
+                Some("intercom_part") => SEPARATE_INTERCOM,
                 Some(HOME_UNAVAILABLE) => {
                     "No tengo conexión con Home Assistant. No hice cambios en la casa."
                 }

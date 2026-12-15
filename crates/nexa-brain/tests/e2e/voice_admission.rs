@@ -128,6 +128,158 @@ async fn clipped_intro_vetoes_exact_agreement_before_any_admission() -> Result {
 }
 
 #[tokio::test]
+async fn a_matching_shadow_cannot_promote_a_rejected_primary() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    private_review::private_mode(&mut h, true).await?;
+    h.capture_scripted(
+        v1::AudioUtterance {
+            utterance_id: "rejected".into(),
+            room_id: "living".into(),
+            capture_epoch: 1,
+            kind: Kind::Command.into(),
+            rms: 0.08,
+            uncontested_wake: true,
+            wake_score: 0.98,
+            parakeet_shadow_text: "Nexa encende la luz".into(),
+            ..Default::default()
+        },
+        32_000,
+        vec![v1::TranscribeResponse {
+            text: "Nexa, encendé la luz.".into(),
+            avg_logprob: -1.90,
+            no_speech_prob: 0.91,
+            compression_ratio: 4.5,
+            ..Default::default()
+        }],
+    )
+    .await?;
+    let turn: Value = serde_json::from_str(
+        &event(&mut events, Event::Turn, "rejected")
+            .await?
+            .payload_json,
+    )?;
+    assert_eq!(turn["admitted"], false, "{turn}");
+    assert_eq!(turn["reason"], "high_compression", "{turn}");
+    assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn directed_intercom_with_an_unknown_room_never_plays_the_message_locally() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    private_review::private_mode(&mut h, true).await?;
+    for (id, text) in [
+        (
+            "unknown-room",
+            "Nexa, anunciá en el garaje: «Llegó el café»",
+        ),
+        (
+            "two-rooms",
+            "Nexa, anunciá en el hall y el living: «Llegó el café»",
+        ),
+        (
+            "unknown-room-polite",
+            "Nexa, por favor, avisá en el garaje que llegó el café",
+        ),
+    ] {
+        h.clock.advance(1);
+        h.capture_from("living", id, text, Kind::Command, 0.98, text)
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD", "{turn}");
+        let spoken = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        assert_eq!(spoken, "¿En qué habitación?", "{id}");
+    }
+    assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_compound_intercom_cannot_send_an_earlier_action_without_a_verified_message() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    private_review::private_mode(&mut h, true).await?;
+    for (id, text) in [
+        (
+            "last",
+            "Nexa, apagá la luz del living y anunciá en el garaje: «Llegó el café»",
+        ),
+        (
+            "first",
+            "Nexa, anunciá en el living: «Llegó el café» y apagá la luz",
+        ),
+        (
+            "trailing-room",
+            "Nexa, anunciá «Llegó el café» en el garaje",
+        ),
+    ] {
+        h.clock.advance(1);
+        h.capture_from("living", id, text, Kind::Command, 0.98, text)
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        let spoken = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        assert!(posts(&ha).await?.is_empty(), "{turn} {spoken}");
+        assert_eq!(spoken, "Pedime el aviso por separado.", "{id} {turn}");
+    }
+    assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+    h.stop().await
+}
+
+#[tokio::test]
+async fn standalone_intercom_keeps_the_original_quoted_message_and_never_executes_it() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    private_review::private_mode(&mut h, true).await?;
+    let text = "¡NEXA!  ANUNCIÁ en el living: «CAFÉ listo y apagá la luz»";
+    let shadow = "Nexa, anunciá en el living: «café listo y apagá la luz»";
+    h.capture_from("living", "literal", text, Kind::Command, 0.98, shadow)
+        .await?;
+    let turn: Value = serde_json::from_str(
+        &event(&mut events, Event::Turn, "literal")
+            .await?
+            .payload_json,
+    )?;
+    assert_eq!(turn["admitted"], true, "{turn}");
+    assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD", "{turn}");
+    for expected in ["CAFÉ listo y apagá la luz", "Aviso enviado."] {
+        assert_eq!(receive(&mut h.spoken).await?, expected);
+        assert!(
+            h.playback()
+                .await?
+                .iter()
+                .all(|chunk| chunk.zone_id == "zone_living")
+        );
+    }
+    h.clock.advance(2);
+    let text = "Nexa, por favor, avisá en la cocina que llegó el café";
+    h.capture_from("living", "directed", text, Kind::Command, 0.98, text)
+        .await?;
+    for (expected, zone) in [
+        ("llegó el café", "zone_cocina"),
+        ("Aviso enviado.", "zone_living"),
+    ] {
+        assert_eq!(receive(&mut h.spoken).await?, expected);
+        assert!(
+            h.playback()
+                .await?
+                .iter()
+                .all(|chunk| chunk.zone_id == zone)
+        );
+    }
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn household_mutations_need_consistent_values_and_cannot_be_authorized_by_a_shadow() -> Result
 {
     let (mut h, ha, mut events) = setup().await?;
@@ -149,6 +301,11 @@ async fn household_mutations_need_consistent_values_and_cannot_be_authorized_by_
             "Nexa, no pongas timer de dos minutos",
         ),
         (
+            "indirect",
+            "Nexa, poné timer de dos minutos",
+            "Nexa, explicame cómo es un temporizador",
+        ),
+        (
             "compound",
             "Nexa, poné un temporizador de 5 minutos y apagá la luz del living",
             "Nexa, poné un temporizador de 9 minutos y apagá la luz del living",
@@ -167,6 +324,11 @@ async fn household_mutations_need_consistent_values_and_cannot_be_authorized_by_
             "destination",
             "Nexa, anunciá en la sala: «Está listo»",
             "Nexa, anunciá en el hall: «Está listo»",
+        ),
+        (
+            "message-tail",
+            "Nexa, anunciá en la sala: «CAFÉ frío» en la cocina",
+            "Nexa, anunciá en la sala: «CAFÉ frío» en el hall",
         ),
     ] {
         h.clock.advance(1);

@@ -26,41 +26,72 @@ impl Brain {
         let Some((start, end)) = intent.literal_span else {
             return Ok(CLARIFY.into());
         };
-        let message = input
-            .get(start..end)
-            .unwrap_or_default()
-            .trim_matches(|c: char| c.is_whitespace() || ['"', '\'', '«', '»'].contains(&c));
+        let raw = input.get(start..end).unwrap_or_default().trim();
+        let message = if let Some((body, close)) =
+            [('«', '»'), ('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’')]
+                .into_iter()
+                .find_map(|(open, close)| raw.strip_prefix(open).map(|tail| (tail, close)))
+        {
+            let Some((literal, rest)) = body.split_once(close) else {
+                return Ok(CLARIFY.into());
+            };
+            if !rest.trim_matches([' ', '.', '!', '?']).is_empty() {
+                return Ok(SEPARATE_INTERCOM.into());
+            }
+            literal.trim()
+        } else {
+            raw
+        };
         if message.is_empty() || message.chars().count() > 320 {
             return Ok(CLARIFY.into());
         }
-        let prefix = words(input.get(..start).unwrap_or_default());
-        let directed = prefix
-            .split_whitespace()
-            .nth(1)
-            .is_some_and(|word| matches!(word, "en" | "a" | "al" | "por" | "para"));
-        let all = [
-            "toda la casa",
-            "todo el hogar",
-            "todos lados",
-            "todas las habitaciones",
-        ]
-        .iter()
-        .any(|phrase| prefix.contains(phrase));
-        let room = self.config.rooms.rooms.iter().find(|room| {
-            prefix.split_whitespace().any(|word| {
-                word == room.room_id || canonical_room(word) == Some(room.room_id.as_str())
-            }) || prefix.contains(&words(&room.name))
-        });
+        // The classifier preserves the raw complement after the verb.
+        // A wake or a courtesy prefix changes the verb's word index. Use
+        // only the text between the verb and the literal for the address.
+        let Some(prefix) = input
+            .get(..end)
+            .and_then(|text| text.trim_end().strip_suffix(&intent.complement))
+            .and_then(|head| input.get(head.len()..start))
+        else {
+            return Ok(CLARIFY.into());
+        };
+        let prefix = words(prefix);
+        let prefix = prefix.strip_suffix(" que").unwrap_or(&prefix);
+        let destination = match prefix {
+            "" | "que" => None,
+            _ => match prefix.split_once(' ') {
+                Some(("en" | "a" | "al" | "por" | "para", name)) => Some(name),
+                _ => return Ok("¿En qué habitación?".into()),
+            },
+        };
+        let all = matches!(
+            destination,
+            Some("toda la casa" | "todo el hogar" | "todos lados" | "todas las habitaciones")
+        );
+        let mut target = turn.zone.as_str();
+        if let Some(name) = destination
+            && !all
+        {
+            let name = name
+                .strip_prefix("la ")
+                .or_else(|| name.strip_prefix("el "))
+                .unwrap_or(name);
+            let mut rooms = self.config.rooms.rooms.iter().filter(|room| {
+                name == room.room_id
+                    || canonical_room(name) == Some(room.room_id.as_str())
+                    || name == words(&room.name)
+            });
+            let (Some(room), None) = (rooms.next(), rooms.next()) else {
+                return Ok("¿En qué habitación?".into());
+            };
+            target = &room.room_id;
+        }
         let intercom = self.intercom()?;
-        let target =
-            self.output_zone(room.map_or(turn.zone.as_str(), |room| room.room_id.as_str()));
+        let target = self.output_zone(target);
         let ids = [target.as_str()];
         let targets = if all {
             nexa_household::intercom::Targets::All
         } else {
-            if directed && room.is_none() {
-                return Ok("¿En qué habitación?".into());
-            }
             nexa_household::intercom::Targets::Zones(&ids)
         };
         let mut heard = false;

@@ -1303,6 +1303,99 @@ impl Brain {
 mod tests {
     use super::*;
     use nexa_nlu::grammar::{Domain, HomeCommand, Operation, Slots};
+    use nexa_nlu::router_engine::RouterEngine;
+
+    #[test]
+    fn absent_secondary_scores_are_unknown_and_do_not_replace_the_primary_gate() {
+        use nexa_nlu::gate::{GateReason, GateSettings};
+        use nexa_nlu::router_engine::RouterSettings;
+        let router = RouterEngine::new(RouterSettings {
+            gate: GateSettings {
+                enforce_confidence: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let unknown = SttConfidence::default();
+        assert_eq!(
+            (
+                unknown.avg_logprob,
+                unknown.no_speech_prob,
+                unknown.compression_ratio
+            ),
+            (None, None, None)
+        );
+        let mut context = RouteContext {
+            acoustic_wake: true,
+            source_room: Some("living"),
+            ..Default::default()
+        };
+        context.gate.confidence.avg_logprob = Some(-1.9);
+        let text = "Nexa, encendé la luz";
+        let primary = router.route(text, context);
+        context.gate.confidence = unknown;
+        let shadow = router.route(text, context);
+        assert_eq!(primary.acceptance.reason, GateReason::LowConfidence);
+        assert!(!requests_effect(&primary.route));
+        assert!(requests_effect(&shadow.route));
+        assert_eq!(primary.acceptance.confidence.avg_logprob, Some(-1.9));
+        assert_eq!(shadow.acceptance.confidence, unknown);
+    }
+
+    #[test]
+    fn household_evidence_checks_each_effect_but_excludes_queries_and_clarifications() {
+        let router = RouterEngine::default();
+        let context = RouteContext {
+            acoustic_wake: true,
+            source_room: Some("living"),
+            ..Default::default()
+        };
+        for (text, operation) in [
+            ("Nexa, qué recordatorios tengo", HouseholdOperation::Query),
+            (
+                "Nexa, prendé la luz y apagá la luz",
+                HouseholdOperation::Clarify,
+            ),
+        ] {
+            let turn = router.route(text, context);
+            assert!(
+                matches!(&turn.route, Route::Household(i) if i.operation == operation),
+                "{turn:?}"
+            );
+            assert!(!requests_effect(&turn.route));
+        }
+        let timer = "Nexa, poné un timer de dos minutos";
+        let turn = router.route(timer, context);
+        assert!(requests_effect(&turn.route));
+        let Route::Household(intent) = turn.route else {
+            panic!("timer")
+        };
+        let same = |other| same_household_action(&intent, timer, &other, timer);
+        let mut variant = intent.clone();
+        variant.rule = "alternate";
+        variant.verb = "inicia".into();
+        assert!(same(variant));
+        for variant in [
+            HouseholdIntent {
+                family: HouseholdFamily::Reminder,
+                ..intent.clone()
+            },
+            HouseholdIntent {
+                operation: HouseholdOperation::Cancel,
+                ..intent.clone()
+            },
+            HouseholdIntent {
+                reason: Some("other_person"),
+                ..intent.clone()
+            },
+            HouseholdIntent {
+                complement: "tres minutos".into(),
+                ..intent.clone()
+            },
+        ] {
+            assert!(!same(variant));
+        }
+    }
 
     #[test]
     fn exact_address_retains_the_body_boundary_and_empty_name_is_not_a_conflict() {

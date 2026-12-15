@@ -3,7 +3,7 @@
 use crate::grammar::{self, GrammarBlock, GrammarMatch, Operation as DeviceOperation};
 use crate::normalize::fold;
 
-use super::HouseholdFamily::{Compound, DeferredAction, List, Reminder};
+use super::HouseholdFamily::{Compound, DeferredAction, Intercom, List, Reminder};
 use super::HouseholdOperation::{Clarify, Create, Execute};
 use super::lexicon::{
     CANCEL, CLEAR, CONJUNCTIONS, CONTENT_MARKERS, DETERMINERS, DISABLE, DOMOTICS, INTERCOM, PAUSE,
@@ -178,6 +178,12 @@ pub(super) fn compound(
         HouseholdIntent::new(Compound, Clarify, "R5", utt.heard(), verb.form).because(reason)
     };
     let intents: Vec<_> = segments.iter().map(single).collect();
+    // Intercom spans refer to the original recording transcript. A
+    // normalized compound segment cannot preserve its recipient or literal.
+    // Ask before sending any earlier clause, including device operations.
+    if intents.iter().flatten().any(|i| i.family == Intercom) {
+        return Some(clarify("intercom_part"));
+    }
     if intents
         .iter()
         .flatten()
