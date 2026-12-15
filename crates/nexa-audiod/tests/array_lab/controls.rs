@@ -192,6 +192,8 @@ pub(super) async fn run<W: WakeEngine>(
             for v in raw["arms"].as_object_mut().unwrap().values_mut() {
                 v.as_object_mut().unwrap().remove("signals");
             }
+            raw["rotation"] = json!(t.rotation);
+            raw["order"] = json!(t.order);
             trials.push(raw);
         }
         writeln!(
@@ -349,7 +351,9 @@ mod tests {
         let scene = serde_json::from_slice::<Value>(&rows).unwrap();
         let views = scene["trials"].as_array().unwrap();
         assert_eq!(views.len(), 8);
-        for trial in views {
+        for (trial, expected) in views.iter().zip(&plan.scenes[0].trials) {
+            assert_eq!(trial["rotation"], expected.rotation);
+            assert_eq!(trial["order"], json!(expected.order));
             for arm in trial["arms"].as_object().unwrap().values() {
                 assert!(arm.get("signals").is_none());
                 assert!(arm["publications"].as_array().unwrap().is_empty());

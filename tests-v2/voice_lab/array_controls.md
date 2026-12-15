@@ -91,3 +91,52 @@ forzados, ASR, permisos, recibos, ejecución ni promoción de política.
   Faltan transferencia acústica y ruido reales entre salas, reverberación y
   DSP de cada micrófono, dinámica y reproducción de TV, variación de voces
   rioplatenses, conversación prolongada sin reinicios y trayectorias reales.
+
+## Reproducción en Linux
+
+Desde el checkout limpio, usar un archivo nuevo fuera de Git por ejecución.
+Las dos rutas de los bancos se validan contra `rebind_reads.BANKS`. Se
+verifican también los WAV, la primaria, P12, sus dos frontales adyacentes,
+los SHA externos de Silero y de la biblioteca ORT y las fuentes antes y
+después de la medición. La referencia `primary` se construye en la misma
+corrida porque los controles tienen ondas distintas del ensayo de pedidos.
+
+```sh
+python tests-v2/voice_lab/array_controls.py "$TUNE" "$GUARD" "$OUT" \
+  --onnx "$MODELS" "$ORT" "$VAD_SHA" "$ORT_SHA" --p12 "$PROBE"
+```
+
+Agregar `--full` para el inventario completo y `--group-recovery` únicamente
+en una réplica independiente para ensayar la recuperación experimental.
+El lanzador ejecuta Cargo sin red, con un job, limita ORT a CPU y borra las
+trazas intermedias. El JSON contiene el identificador del protocolo
+`a831e31936f5eeedad9fefff9e3315149efbfb79` y los SHA de plan, traza, salida
+nativa y modelos. Las trazas completas se sustituyen por resúmenes y
+huellas de los scores. El informe conserva los identificadores sintéticos
+y los intervalos anotados sin texto ni muestras.
+
+### Consulta del informe
+
+* `summary.strata` separa banco, mezcla y tipo de control. En `by_origin` se
+  fija la sala de A y, para B sola, la de B. `summary.by_control` desglosa
+  la clase y posición temporal. `summary.paired` compara cada mezcla con sus
+  dos controles individuales bajo idénticos órdenes y posiciones. No sumar
+  estos recuentos como si fueran observaciones independientes.
+* `crossed`, `detected` y `published` cuentan réplicas con al menos un evento.
+  `detections` y `emissions` cuentan eventos individuales. `raw_p12_trials`
+  observa la cabeza cruda sin restringirla a escritorio. `versus_primary`
+  señala presencia adicional o perdida a mezcla constante. `order_changed`
+  cuenta pares con distinta sala, cantidad, ambigüedad o marca de reserva al
+  invertir las entregas, sin premiar que cambie el orden de la lista.
+* `per_scene_hour` usa horas sintéticas y promedia las repeticiones de cada
+  escena. `extra_frames` es la diferencia con el mayor WAV de esa escena,
+  incluidos el desplazamiento inicial y el relleno adicional. `results`
+  permite revisar cada control y cada sala. `timing` mide el fin del primer
+  bloque sobre el umbral respecto del comienzo anotado de cada cuerpo. El
+  índice de cuadro comienza en cero. `boundary` significa que los canales
+  del primer cruce simultáneo tocan conjuntos de cuerpos distintos.
+* `summary.signal` cuenta canales y muestras saturadas de las escenas
+  renderizadas, incluyendo aportes reutilizados en mezclas. `levels` detalla
+  por rol el RMS, pico y muestras al límite de cada aporte y del resultado,
+  más el pico previo a limitar la suma. La escala de amplitud es 1 000 000
+  para fondo de escala digital.

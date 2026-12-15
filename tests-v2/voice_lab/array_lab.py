@@ -144,14 +144,8 @@ def make_plan(cases, full):
     return {"samples": samples, "profiles": PROFILES, "trials": trials}
 
 
-def validate(observation, trial, sample):
-    """Never copy arbitrary native fields, names, transcripts or samples to the report."""
-    require(
-        set(observation) == {"counts", "publications", "signals"}, "invalid_observation"
-    )
-    counts, signals = observation["counts"], observation["signals"]
-    require(set(counts) == set(signals) == set(ROOMS), "missing_channel")
-    events = observation["publications"]
+def validate_publications(counts, events):
+    require(set(counts) == set(ROOMS), "missing_channel")
     require(isinstance(events, list), "invalid_events")
     for event in events:
         require(
@@ -164,16 +158,35 @@ def validate(observation, trial, sample):
             and not (event["solo"] and (event["ambiguous"] or event["recovered"])),
             "invalid_event",
         )
+    for room, w in counts.items():
+        require(
+            set(w) == COUNTERS and all(type(n) is int and n >= 0 for n in w.values()),
+            "invalid_counter",
+        )
+        local = [e for e in events if e["room"] == room]
+        require(
+            w["published"] == len(local)
+            and w["recovered"] == sum(e["recovered"] for e in local),
+            "publication_mismatch",
+        )
+
+
+def validate(observation, trial, sample):
+    """Never copy arbitrary native fields, names, transcripts or samples to the report."""
+    require(
+        set(observation) == {"counts", "publications", "signals"}, "invalid_observation"
+    )
+    counts, signals = observation["counts"], observation["signals"]
+    require(set(counts) == set(signals) == set(ROOMS), "missing_channel")
+    validate_publications(counts, observation["publications"])
     p = PROFILES[trial["profile"]]
     for i, room in enumerate(ROOMS):
         role = (i - trial["rotation"]) % 4
-        w, s = counts[room], signals[room]
-        for row, fields in [(w, COUNTERS), (s, SIGNALS)]:
-            require(
-                set(row) == fields
-                and all(type(n) is int and n >= 0 for n in row.values()),
-                "invalid_counter",
-            )
+        s = signals[room]
+        require(
+            set(s) == SIGNALS and all(type(n) is int and n >= 0 for n in s.values()),
+            "invalid_counter",
+        )
         trigger = sample["onset"] // FRAME + p["delay"][role] + p["wake"][role]
         frames = trigger + 5 if p["loss"] == role else sample["samples"] // FRAME
         require(
@@ -185,12 +198,6 @@ def validate(observation, trial, sample):
             "invalid_signal",
         )
         require(bool(p["signal"][role]) == bool(s["voice_frames"]), "missing_stimulus")
-        local = [e for e in events if e["room"] == room]
-        require(
-            w["published"] == len(local)
-            and w["recovered"] == sum(e["recovered"] for e in local),
-            "publication_mismatch",
-        )
     if p["shared_noise"]:
         require(all(s == signals[ROOMS[0]] for s in signals.values()), "unequal_tie")
 
