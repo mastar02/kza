@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::dsp::{NOISE_FLOOR_DEFAULT, NOISE_FLOOR_MAX, NOISE_FLOOR_MIN};
 
 const MIN_LISTEN: Duration = Duration::from_secs(1);
-const MAX_CAPTURE: Duration = Duration::from_secs(5);
+pub(crate) const MAX_CAPTURE: Duration = Duration::from_secs(5);
 const NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(2_500);
 const PREROLL_ONLY_SETTLE: Duration = Duration::from_millis(1_200);
 const MIN_VOICE: Duration = Duration::from_millis(240);

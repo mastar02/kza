@@ -60,6 +60,21 @@ const _: () = {
 const WAKE_PREROLL_FRAMES: usize = 15; // 1.2 s pre-roll so continuous commands finishing as wake fires are preserved.
 const WAKE_ONSET_FRAMES: usize = 5;
 const WAKE_HISTORY_FRAMES: usize = WAKE_PREROLL_FRAMES + WAKE_ONSET_FRAMES;
+// Another 320 ms can prove the quiet gap before a late trigger. Even the
+// longest command (24+1 frames, then 5 s) stays within the 7 s review bound.
+const MAX_QUIET_PREFIX: usize = 4;
+const ONSET_GAP: usize = 2;
+const BRIDGE_SPEECH_FRAMES: usize = 4;
+const WAKE_LOOKBACK_FRAMES: usize = WAKE_HISTORY_FRAMES + MAX_QUIET_PREFIX;
+const _: () = {
+    assert!(WAKE_PREROLL_FRAMES >= BRIDGE_SPEECH_FRAMES);
+    assert!(WAKE_ONSET_FRAMES >= 2 * ONSET_GAP);
+    assert!(
+        (WAKE_LOOKBACK_FRAMES + 1) * FRAME_SAMPLES
+            + crate::endpoint::MAX_CAPTURE.as_millis() as usize * SAMPLE_RATE as usize / 1000
+            <= 7 * SAMPLE_RATE as usize
+    );
+};
 const PREROLL_MIN_VOICED_FRAMES: usize = 3; // 240 ms of speech inside pre-roll.
 const PREROLL_VAD_THRESHOLD: f32 = 0.35;
 const NEAR_WAKE_LOG_MIN: f32 = 0.15;
@@ -761,25 +776,90 @@ struct FrameOrigin {
 
 type PrerollFrame = ([f32; FRAME_SAMPLES], bool, Option<FrameOrigin>);
 
-// A late classifier hit can cut off the name at the start of the usual 1.2 s.
-// Only retain the extra 400 ms for a single onset after quiet with at least
-// two voiced frames on each side of that boundary. Never use it during playback.
-fn preserve_wake_onset(
-    history: &VecDeque<PrerollFrame>,
-    previous_quiet: bool,
-    speaking: bool,
-) -> bool {
-    if speaking || history.len() != WAKE_HISTORY_FRAMES {
+fn continuous_prefix(history: &VecDeque<PrerollFrame>, start: usize) -> bool {
+    let mut frames = history.range(start..).map(|(_, _, stamp)| *stamp);
+    let Some(Some(first)) = frames.next() else {
         return false;
-    }
-    let quiet = history.iter().take_while(|(_, voiced, _)| !*voiced).count();
-    // At least 160 ms without voice. Only the VAD bit of a discarded
-    // frame can count towards that gap, never its samples.
-    (quiet >= 2 || (quiet == 1 && previous_quiet))
-        && quiet + 2 <= WAKE_ONSET_FRAMES
-        && history
-            .range(quiet..WAKE_ONSET_FRAMES + 2)
+    };
+    let mut last = first;
+    frames.all(|origin| {
+        let Some(next) = origin else { return false };
+        let valid = last.index.checked_add(1) == Some(next.index)
+            && next.bound.accepts(last.bound)
+            && next.bound.same_clock(first.bound);
+        last = next;
+        valid
+    })
+}
+
+/// Keep a connected onset that crosses the usual 1.2 s boundary. Work
+/// backwards from the current word, never from the oldest available frame.
+/// Discard everything before the quiet gap, including previous speech.
+fn wake_preroll_start(history: &VecDeque<PrerollFrame>, speaking: bool, floor: f32) -> usize {
+    let boundary = history.len().saturating_sub(WAKE_PREROLL_FRAMES);
+    if speaking
+        || history.len() < WAKE_HISTORY_FRAMES
+        || !history
+            .range(boundary..boundary + ONSET_GAP)
             .all(|(_, voiced, _)| *voiced)
+    {
+        return boundary;
+    }
+
+    // Preserve the original VAD-only rule even if background noise is
+    // above the stricter limit for extending further. The prior VAD bit is
+    // now in the longer history; it contributes no samples on this path.
+    let old = boundary - WAKE_ONSET_FRAMES;
+    let quiet = history
+        .range(old..boundary)
+        .take_while(|(_, v, _)| !v)
+        .count();
+    let fallback = if (quiet >= ONSET_GAP || (quiet == 1 && old > 0 && !history[old - 1].1))
+        && quiet + ONSET_GAP <= WAKE_ONSET_FRAMES
+        && history.range(old + quiet..boundary).all(|(_, v, _)| *v)
+    {
+        old
+    } else {
+        boundary
+    };
+    if history.len() < WAKE_LOOKBACK_FRAMES {
+        return fallback;
+    }
+
+    let mut first = boundary;
+    while first > 0 && history[first - 1].1 {
+        first -= 1;
+    }
+    if boundary - first < ONSET_GAP {
+        // VAD can lag the first consonant. Only bridge 160 ms of strong
+        // sound immediately followed by at least 320 ms of actual speech.
+        if !history
+            .range(boundary..boundary + BRIDGE_SPEECH_FRAMES)
+            .all(|(_, v, _)| *v)
+            || !history
+                .range(boundary - ONSET_GAP..boundary)
+                .all(|(pcm, _, _)| frame_rms(pcm) >= (floor * 3.0).max(0.006))
+        {
+            return fallback;
+        }
+        first = boundary - ONSET_GAP;
+    }
+    let lead = history
+        .range(..first)
+        .rev()
+        .take(MAX_QUIET_PREFIX)
+        .take_while(|(pcm, v, _)| !v && frame_rms(pcm) < (floor * 1.8).max(0.002))
+        .count();
+    if lead >= ONSET_GAP && first - lead < fallback {
+        let extra = first - lead;
+        if continuous_prefix(history, extra) {
+            return extra;
+        }
+        // Never take away an existing live onset because review metadata
+        // is missing. append_stamped still vetoes any unverifiable review.
+        tracing::debug!("extra wake prefix dropped at a capture discontinuity");
+    }
+    fallback
 }
 
 /// Only the clean, voiced lead-in to a local interruption may join the next
@@ -1352,8 +1432,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
 
     let mut noise = NoiseFloorTracker::default();
     let mut guard = AmbientGuard::default();
-    let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_HISTORY_FRAMES);
-    let mut previous_quiet = false;
+    let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
     let mut interrupted = InterruptedSpeech::default();
     let mut echo_tail = crate::echo::EchoTail::default();
     let mut near_wake_logged_at: Option<Instant> = None;
@@ -1663,11 +1742,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let floor = noise.floor();
             // Endpoint evidence always comes from the original 15-frame window.
             let boundary = preroll.len().saturating_sub(WAKE_PREROLL_FRAMES);
-            let start = if preserve_wake_onset(&preroll, previous_quiet, speaking) {
-                0
-            } else {
-                boundary
-            };
+            let start = wake_preroll_start(&preroll, speaking, floor);
             let preroll_voiced_frames = preroll
                 .range(boundary..)
                 .filter(|(_, voiced, _)| *voiced)
@@ -1699,7 +1774,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 .filter(|(expires, _)| now < *expires)
                 .map(|(_, parent)| parent);
             ambient_history = AmbientHistory::default();
-            previous_quiet = false;
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
             for (prior, _, stamp) in preroll.drain(..).skip(start) {
                 recording.append_stamped(&prior, stamp);
@@ -1726,10 +1800,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         if speaking {
             preroll.clear();
-            previous_quiet = false;
         } else {
-            if preroll.len() == WAKE_HISTORY_FRAMES {
-                previous_quiet = preroll.pop_front().is_some_and(|(_, voiced, _)| !voiced);
+            if preroll.len() == WAKE_LOOKBACK_FRAMES {
+                preroll.pop_front();
             }
             // Require real Silero VAD speech for pre-roll voicing so non-speech clatter
             // (e.g. dishes/water in cocina) never sets preroll_voiced=true.
@@ -2373,8 +2446,139 @@ mod onset_tests {
         assert_eq!(r.command_levels(), None);
     }
 
+    fn onset_fixture(start: AmbientStamp, first: usize) -> VecDeque<PrerollFrame> {
+        (0..WAKE_LOOKBACK_FRAMES)
+            .map(|i| {
+                (
+                    [if i < first { 0. } else { 0.04 }; FRAME_SAMPLES],
+                    i >= first,
+                    Some(FrameOrigin {
+                        index: i as u64,
+                        bound: later(start, i as u64 * 80),
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn longest_prefix_cannot_stack_with_barge_in_and_preserves_the_original_bound() {
+        let start = AmbientStamp::now();
+        let history = onset_fixture(start, 2);
+        assert_eq!(wake_preroll_start(&history, false, 0.002), 0);
+        assert_eq!(wake_preroll_start(&history, true, 0.002), 9);
+        let mut r = Recording::new(UtteranceKind::Command, 0.65);
+        r.time = later(start, 24 * 80).unix_ms;
+        let mut held = InterruptedSpeech::default();
+        let stream = Arc::new(());
+        held.track(Some(&stream), false, start.at);
+        for _ in 0..5 {
+            held.remember(&[0.7; FRAME_SAMPLES], true, None);
+        }
+        held.track(Some(&stream), true, start.at);
+        assert_eq!(held.prepend(&mut r, history.len()), 0);
+        for (pcm, _, origin) in &history {
+            r.append_stamped(pcm, *origin);
+        }
+        for index in 24..=87 {
+            let n = if index == 87 {
+                FRAME_SAMPLES / 2
+            } else {
+                FRAME_SAMPLES
+            };
+            r.append_stamped(
+                &[0.04; FRAME_SAMPLES][..n],
+                Some(FrameOrigin {
+                    index,
+                    bound: later(start, index * 80),
+                }),
+            );
+        }
+        assert_eq!(r.samples.len(), 7 * SAMPLE_RATE as usize);
+        assert_eq!(r.audio_start_bound(later(start, 7000)), start.unix_ms);
+        assert!(!r.samples.contains(&0.7));
+    }
+
+    #[test]
+    fn no_extended_onset_across_missing_frames_or_clock_changes() {
+        let start = AmbientStamp::now();
+        for loss in [0, 1, 3, 8, 9, 23] {
+            let mut history = onset_fixture(start, 2);
+            history[loss].2 = None;
+            assert_eq!(wake_preroll_start(&history, false, 0.002), 9);
+            let mut r = Recording::new(UtteranceKind::Command, 0.7);
+            r.time = later(start, 1920).unix_ms;
+            for (pcm, _, stamp) in &history {
+                r.append_stamped(pcm, *stamp);
+            }
+            assert_eq!(r.audio_start_bound(later(start, 2020)), 0);
+            assert_eq!(r.samples.len(), 24 * FRAME_SAMPLES);
+            history[loss].2 = Some(FrameOrigin {
+                index: 1000,
+                bound: later(start, loss as u64 * 80),
+            });
+            assert_eq!(wake_preroll_start(&history, false, 0.002), 9);
+            let mut skew = later(start, loss as u64 * 80);
+            skew.unix_ms += 200;
+            history[loss].2 = Some(FrameOrigin {
+                index: loss as u64,
+                bound: skew,
+            });
+            assert_eq!(wake_preroll_start(&history, false, 0.002), 9);
+        }
+    }
+
+    #[test]
+    fn an_unverifiable_extension_keeps_the_ordinary_live_onset_only() {
+        for missing in [3, 4, 7, 19, 23] {
+            let start = AmbientStamp::now();
+            let mut h = onset_fixture(start, 7);
+            assert_eq!(wake_preroll_start(&h, false, 0.002), 3);
+            h[missing].2 = None;
+            let from = wake_preroll_start(&h, false, 0.002);
+            assert_eq!(from, 4);
+            let mut recording = Recording::new(UtteranceKind::Command, 0.6);
+            recording.time = later(start, 1920).unix_ms;
+            for (frame, _, stamp) in h.range(from..) {
+                recording.append_stamped(frame, *stamp);
+            }
+            let expected = if missing < from {
+                later(start, 320).unix_ms
+            } else {
+                0
+            };
+            assert_eq!(recording.audio_start_bound(later(start, 2000)), expected);
+        }
+    }
+
+    #[test]
+    fn energetic_bridge_needs_a_quiet_gap_and_four_adjacent_voice_frames() {
+        let start = AmbientStamp::now();
+        let mut h = onset_fixture(start, 8);
+        h[7].0.fill(0.005);
+        assert_eq!(wake_preroll_start(&h, false, 0.0006), 9);
+        h[7].0.fill(0.012);
+        assert_eq!(wake_preroll_start(&h, false, 0.005), 9);
+        assert_eq!(wake_preroll_start(&h, false, 0.003), 3);
+        h[6].0.fill(0.005);
+        assert_eq!(wake_preroll_start(&h, false, 0.003), 3);
+        assert_eq!(wake_preroll_start(&h, false, 0.002), 9);
+        h[11].1 = false;
+        assert_eq!(wake_preroll_start(&h, false, 0.003), 9);
+        h[11].1 = true;
+        h[8].1 = false;
+        h[9].1 = false;
+        assert_eq!(wake_preroll_start(&h, false, 0.003), 9);
+        let mut background = onset_fixture(start, 6);
+        for (pcm, _, _) in background.range_mut(..6) {
+            pcm.fill(0.005);
+        }
+        assert_eq!(wake_preroll_start(&background, false, 0.001), 4);
+    }
+
     #[test]
     fn extra_onset_never_survives_playback_or_decides_which_room_wins() {
+        let stamp = AmbientStamp::now();
         let mut history: VecDeque<PrerollFrame> = (0..WAKE_HISTORY_FRAMES)
             .map(|i| {
                 (
@@ -2386,12 +2590,15 @@ mod onset_tests {
                         0.02
                     }; FRAME_SAMPLES],
                     i >= 2,
-                    None,
+                    Some(FrameOrigin {
+                        index: i as u64,
+                        bound: later(stamp, i as u64 * 80),
+                    }),
                 )
             })
             .collect();
-        assert!(preserve_wake_onset(&history, false, false));
-        assert!(!preserve_wake_onset(&history, true, true));
+        assert_eq!(wake_preroll_start(&history, false, 0.002), 0);
+        assert_eq!(wake_preroll_start(&history, true, 0.002), WAKE_ONSET_FRAMES);
         let mut capture = Recording::new(UtteranceKind::Command, 0.83);
         capture.onset_samples = WAKE_ONSET_FRAMES * FRAME_SAMPLES;
         for (frame, _, _) in &history {
@@ -2411,6 +2618,9 @@ mod onset_tests {
             Some(ArbitrationOutcome::Yielded { .. })
         ));
         history.pop_front();
-        assert!(!preserve_wake_onset(&history, true, false));
+        assert_eq!(
+            wake_preroll_start(&history, false, 0.002),
+            WAKE_ONSET_FRAMES - 1
+        );
     }
 }

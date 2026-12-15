@@ -514,6 +514,86 @@ async fn a_late_wake_keeps_a_cut_onset_but_not_previous_or_continuous_speech() {
 }
 
 #[tokio::test]
+async fn a_delayed_detector_includes_only_the_current_onset_after_a_quiet_gap() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Each frame lasts 80 ms. The short quiet gap before this name can
+        // lie entirely outside the old 1.6 s buffer.
+        for (prior, expected) in [
+            ([0., 0., 0.03, 0.03, 0.03, 0.03, 0.03, 0.03, 0.03], 24),
+            ([0.11, 0.11, 0., 0., 0.03, 0.03, 0.03, 0.03, 0.03], 22),
+            ([0., 0., 0., 0., 0., 0., 0.03, 0.03, 0.03], 22),
+            // Preceding energy can start before Silero marks the first frame.
+            // < 13 quiet frames, so the 0.002 default noise floor applies.
+            ([0., 0., 0., 0., 0., 0., 0., 0.009, 0.009], 21),
+            ([0.11, 0.11, 0.11, 0., 0.03, 0.03, 0.03, 0.03, 0.03], 15),
+            ([0.11; 9], 15),
+            ([0., 0., 0., 0., 0., 0., 0., 0., 0.009], 15),
+        ] {
+            let (_, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let (sender, receiver) = mpsc::channel(64);
+            let mut stream = service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+                .await
+                .unwrap()
+                .into_inner();
+            let worker = tokio::spawn(
+                RoomPipeline::new(
+                    &room("escritorio"),
+                    FrameSource(receiver),
+                    Detector,
+                    Detector,
+                    0.4,
+                )
+                .run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(Shadow)),
+                    shutdown,
+                ),
+            );
+            frames(&sender, 1, 0.11).await;
+            for value in prior {
+                frames(&sender, 1, value).await;
+            }
+            frames(&sender, 15, 0.04).await;
+            frames(&sender, 1, 0.8).await;
+            // Final 40 ms (of 8 quiet frames) closes the endpoint at its exact 5 s cap.
+            frames(&sender, 55, 0.2).await;
+            frames(&sender, 8, 0.).await;
+            let u = stream.next().await.unwrap().unwrap();
+            assert_eq!(u.kind(), UtteranceKind::Command);
+            assert_eq!(
+                u.pcm_f32le.len(),
+                ((expected + 1) * FRAME_SAMPLES + 5 * 16000) * 4
+            );
+            assert!(u.pcm_f32le.len() <= 7 * 16000 * 4);
+            assert!((1..=u.captured_at_unix_ms).contains(&u.audio_start_bound_unix_ms));
+            let chunks = u.pcm_f32le.as_chunks::<{ FRAME_SAMPLES * 4 }>().0;
+            let levels = chunks
+                .iter()
+                .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                levels.iter().position(|v| *v == 0.8),
+                Some(expected),
+                "{prior:?}"
+            );
+            assert!(!levels.contains(&0.11));
+            assert_eq!(&levels[..expected - 15], &prior[24 - expected..]);
+            // The remaining half frame at the cap is quiet.
+            let branch = &levels[expected - 15..];
+            let rms =
+                (branch.iter().map(|x| x * x).sum::<f32>() / (branch.len() as f32 + 0.5)).sqrt();
+            assert!((u.rms - rms).abs() < 0.00001);
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn wake_discards_pending_ambient_and_arms_one_same_epoch_follow_up() {
     let started = test_clock_ms();
     tokio::time::timeout(Duration::from_secs(5), async {
