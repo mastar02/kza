@@ -31,6 +31,9 @@ use crate::traits::{
     VadEngine, WakeEngine,
 };
 
+#[cfg(feature = "voice-lab")]
+mod lab_probe;
+
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 const STABLE_CAPTURE: Duration = Duration::from_secs(5);
@@ -1275,6 +1278,8 @@ struct Recording {
     ambiguous_source: bool,
     score: f32,
     quiet_proof: Option<crate::arbiter::QuietProof>,
+    #[cfg(feature = "voice-lab")]
+    lab_permit: Option<std::sync::Weak<()>>,
     time: u64,
     sample_span: Option<(AmbientStamp, FrameOrigin)>,
     channels: Option<channel_comparison::Totals>,
@@ -1300,6 +1305,8 @@ impl Recording {
             ambiguous_source: false,
             score,
             quiet_proof: None,
+            #[cfg(feature = "voice-lab")]
+            lab_permit: None,
             time: unix_ms(),
             sample_span: None,
             channels: Some(channel_comparison::Totals::default()),
@@ -1876,6 +1883,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut noise = NoiseFloorTracker::default();
     let mut guard = AmbientGuard::default();
     let mut secondary = SecondaryWake::default();
+    #[cfg(feature = "voice-lab")]
+    let mut probe = lab_probe::Probe::default();
     let mut provisional: Option<(PostWakeEndpoint, Recording)> = None;
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
     // Pre-roll accepts a softer onset than room ranking. Keep the last
@@ -1914,6 +1923,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             Ok(()) = ambient_clock.demand.changed() => {
                 let next = ambient_clock.demand.borrow_and_update().generation();
                 if next != ambient_clock.generation {
+                    #[cfg(feature = "voice-lab")]
+                    probe.veto();
                     // Keep the original mono command and pre-roll. Retire
                     // comparison data immediately, including a reserved turn.
                     consumer.compare_during(next);
@@ -1960,6 +1971,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // transport failure, never as an endpoint rejection that would
             // release a competing room's reserve. Keep guard/cooldown state.
             tails.gap();
+            #[cfg(feature = "voice-lab")]
+            probe.veto();
             let command = current.is_some() || provisional.is_some() || standby.is_some();
             if command {
                 service.drop_command(&room.room_id);
@@ -2051,6 +2064,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             }
             if let Some(signal) = frozen {
                 tails.gap();
+                #[cfg(feature = "voice-lab")]
+                probe.veto();
                 let busy = capture_busy.load(Ordering::Acquire);
                 if watchdog.freeze_started() {
                     service.record_frozen_signal(signal);
@@ -2076,6 +2091,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 echo_tail.matches(playback.as_ref().and_then(|p| p.reference.as_ref()), &frame);
             let (speech, score) = infer_frame(&mut engines, &frame, echo)?;
             let extra = engines.1.additional_score();
+            #[cfg(feature = "voice-lab")]
+            let extra = (extra, engines.1.lab_probe_score());
             Ok::<_, AudioError>((speech, score, extra, playback, echo, echo_tail))
         });
         let (speech, score, extra, playback, echo, tail) = tokio::select! {
@@ -2090,6 +2107,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         .map_err(|error| unavailable("join room inference worker", error))??;
         echo_tail = tail;
+        #[cfg(feature = "voice-lab")]
+        let (extra, lab_score) = extra;
         // Discard matching output even on an already-open capture, preserving
         // elapsed time. Keep the raw buffer intact for in-place comparison
         // with the next read, but never pass an echo on to a segment.
@@ -2126,6 +2145,32 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             && !follow_up_window_open
             && !follow_up_segment_active
             && (0.0..*wake_threshold).contains(&score);
+        #[cfg(feature = "voice-lab")]
+        if let Some(recording) = probe.step(lab_probe::Frame {
+            available: available
+                && provisional.is_none()
+                && *wake_threshold == 0.40
+                && *lab_settle_ms == 0,
+            bank: extra,
+            score: lab_score,
+            samples: frame,
+            speech,
+            rms,
+            floor: noise.floor(),
+            history: &preroll,
+            prefix: prefix_guard,
+            origin,
+            observed,
+            arbiter,
+            guard: &guard,
+            tails: &tails,
+        }) {
+            service.record_wake(&room.room_id, WakeEvent::Detected);
+            service.record_wake(&room.room_id, WakeEvent::Selected);
+            if utterances.try_send(recording).is_err() {
+                service.drop_command(&room.room_id);
+            }
+        }
         if provisional.as_ref().is_some_and(|(_, rec)| {
             !available
                 || !rec
@@ -2760,6 +2805,15 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             }
         };
         if verify {
+            #[cfg(feature = "voice-lab")]
+            if recording
+                .lab_permit
+                .as_ref()
+                .is_some_and(|p| p.strong_count() == 0)
+            {
+                service.drop_command(room_id);
+                continue;
+            }
             let Some(proof) = recording.quiet_proof.take() else {
                 service.drop_command(room_id);
                 continue;

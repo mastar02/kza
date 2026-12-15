@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::capture_seal::running_epoch;
 
-const FRAMES: u8 = 24;
+pub(crate) const FRAMES: u8 = 24;
 const PENDING: Duration = Duration::from_millis(2500);
 const RETAIN: Duration = Duration::from_secs(8);
 const PER_ROOM: usize = 32;
@@ -226,6 +226,22 @@ impl Monitor<'_> {
 
     pub(crate) fn gap(&self) {
         self.update(Vec::clear);
+    }
+
+    /// Inspect an existing terminal verdict without waiting on the capture thread.
+    #[cfg(feature = "voice-lab")]
+    pub(crate) fn lab_quiet(&self, id: Uuid) -> bool {
+        let mut quiet = false;
+        self.update(|entries| {
+            quiet = entries.iter().any(|entry| {
+                entry.id == id
+                    && entry
+                        .done
+                        .borrow()
+                        .is_some_and(|d| d.state == State::Quiet && Instant::now() < d.expires)
+            });
+        });
+        quiet
     }
 }
 
