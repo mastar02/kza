@@ -202,6 +202,92 @@ async fn household_mutations_need_consistent_values_and_cannot_be_authorized_by_
 }
 
 #[tokio::test]
+async fn a_climate_mode_and_setpoint_keep_the_requested_order_even_when_ha_refuses_one() -> Result {
+    let ha = MockServer::start().await;
+    let id = "climate.aire_living";
+    Mock::given(method("GET"))
+        .and(path(format!("/api/states/{id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entity_id":id,"state":"off","attributes":{
+                "hvac_modes":["off","cool","heat"],"min_temp":16,"max_temp":30,
+                "target_temp_step":0.5,"supported_features":1
+            }
+        })))
+        .mount(&ha)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/config"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"unit_system":{"temperature":"°C"}})),
+        )
+        .mount(&ha)
+        .await;
+    let mode = "/api/services/climate/set_hvac_mode";
+    let setpoint = "/api/services/climate/set_temperature";
+    let cold = json!({"entity_id":id,"hvac_mode":"cool"});
+    let accepted = json!({"entity_id":id,"temperature":22.0});
+    let rejected = json!({"entity_id":id,"temperature":23.0});
+    for (service, body, status) in [
+        (mode, &cold, 200),
+        (setpoint, &accepted, 200),
+        (setpoint, &rejected, 400),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(service))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&ha)
+            .await;
+    }
+    let mut h = Harness::start(
+        |cfg| {
+            cfg.core.home_assistant.url = ha.uri();
+            cfg.rooms
+                .rooms
+                .iter_mut()
+                .find(|room| room.room_id == "living")
+                .unwrap()
+                .default_climate = Some(id.into());
+            cfg.ha_controls.entities.insert(
+                id.into(),
+                vec!["set_temperature".into(), "set_hvac_mode".into()],
+            );
+        },
+        true,
+    )
+    .await?;
+    for (name, text, expected) in [
+        (
+            "mode-first",
+            "Nexa, poné el aire en modo frío y poné el aire a 22 grados",
+            "Mandé la orden. Mandé la orden.",
+        ),
+        (
+            "setpoint-first",
+            "Nexa, poné el aire a 23 grados y poné el aire en modo frío",
+            "No pude enviar la orden. Mandé la orden.",
+        ),
+    ] {
+        h.utterance(name, text, Kind::Command).await?;
+        let spoken = receive(&mut h.spoken).await?;
+        assert_eq!(spoken, expected, "{name} {:?}", posts(&ha).await?);
+        h.playback().await?;
+    }
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert_eq!(
+        posts(&ha).await?,
+        [
+            json!([mode, cold]),
+            json!([setpoint, accepted]),
+            json!([setpoint, rejected]),
+            json!([mode, cold]),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unavailable_home_and_a_security_refusal_survive_a_compound_admission_failure() -> Result {
     let mut offline = Harness::start(|_| {}, false).await?;
     offline
