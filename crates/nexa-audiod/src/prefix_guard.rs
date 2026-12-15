@@ -17,6 +17,14 @@ pub(super) struct PrefixGuard {
 }
 
 impl PrefixGuard {
+    /// Match a delivered prefix without losing newer look-behind evidence
+    /// outside the PCM ring, such as speech leading into a quoted wake.
+    pub(super) fn retain_latest(&mut self, count: usize) {
+        let keep = (1u64 << count.min(MAX_PREFIX + LOOK_BEHIND)) - 1;
+        self.speech &= keep;
+        self.audible &= keep;
+    }
+
     pub(super) fn push(&mut self, voice: bool, rms: f32) {
         self.speech = ((self.speech << 1) | u64::from(voice)) & MASK;
         self.audible = ((self.audible << 1) | u64::from(voice && rms >= 0.002)) & MASK;
@@ -54,6 +62,21 @@ mod tests {
             );
         }
         g
+    }
+
+    #[test]
+    fn retiring_a_delivered_prefix_preserves_the_look_behind_of_later_speech() {
+        assert_eq!(MAX_PREFIX, 24);
+        let mut guard = trace(&"#".repeat(MAX_PREFIX + LOOK_BEHIND));
+        guard.retain_latest(usize::MAX);
+        assert!(guard.clipped_speech(MAX_PREFIX));
+        guard.retain_latest(MAX_PREFIX + MIN_VOICE);
+        assert!(guard.clipped_speech(MAX_PREFIX));
+        guard.retain_latest(MAX_PREFIX);
+        assert!(!guard.clipped_speech(MAX_PREFIX));
+        assert!(guard.clipped_speech(MAX_PREFIX - MIN_VOICE));
+        guard.retain_latest(0);
+        assert!(!guard.clipped_speech(1));
     }
 
     #[test]

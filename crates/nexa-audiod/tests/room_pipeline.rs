@@ -27,6 +27,8 @@ mod channels;
 mod discontinuity;
 #[path = "room_pipeline/playback.rs"]
 mod playback;
+#[path = "room_pipeline/publication.rs"]
+mod publication;
 #[path = "room_pipeline/recovery.rs"]
 mod recovery;
 #[path = "room_pipeline/selection.rs"]

@@ -1,7 +1,7 @@
 //! Room supervision and capture ownership across device and inference I/O.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -621,6 +621,10 @@ where
                     close_room.send_replace(true);
                     result
                 };
+                // The two futures are polled by this same room task. A
+                // successful delivery and a competing primary claim cannot
+                // interleave within their synchronous sections.
+                let delivered = SecondaryDelivery::default();
                 let processing = async {
                     let result = process_frames(
                         &mut self.processor,
@@ -628,6 +632,7 @@ where
                         consumer,
                         ambient_clock,
                         utterances,
+                        &delivered,
                         room_gate.clone(),
                         epoch,
                         Arc::clone(&capture_busy),
@@ -644,6 +649,7 @@ where
                     &service,
                     &shadow,
                     pending,
+                    &delivered,
                     room_gate.clone(),
                     epoch,
                     &room_id,
@@ -1684,6 +1690,33 @@ async fn reset_room_models(
     .map_err(|error| unavailable("join room model reset", error))?
 }
 
+/// A provisional wake keeps its original PCM available to a priority
+/// detector. Only a successful delivery spends that history. The frame
+/// index belongs to this session; it does not depend on review timestamps.
+#[derive(Default)]
+struct SecondaryDelivery(AtomicU64);
+
+impl SecondaryDelivery {
+    fn consume_before(
+        &self,
+        frame: u64,
+        preroll: &mut VecDeque<PrerollFrame>,
+        guard: &mut PrefixGuard,
+    ) {
+        let through = self.0.swap(0, Ordering::Acquire);
+        if through == 0 {
+            return;
+        }
+        // The verifier may finish many frames after the endpoint. Preserve
+        // everything since then, even if a clock change removed its stamp.
+        // History is contiguous and excludes the frame under inference.
+        let newer =
+            usize::try_from(frame.saturating_sub(through).saturating_sub(1)).unwrap_or(usize::MAX);
+        preroll.drain(..preroll.len().saturating_sub(newer));
+        guard.retain_latest(newer);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     processor: &mut RoomProcessor<impl VadEngine + 'static, impl WakeEngine + 'static>,
@@ -1691,6 +1724,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     mut consumer: CaptureConsumer,
     mut ambient_clock: AmbientClock,
     utterances: mpsc::Sender<Recording>,
+    delivered: &SecondaryDelivery,
     mut gate: CaptureGate,
     epoch: u64,
     capture_busy: Arc<AtomicBool>,
@@ -2149,6 +2183,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             noise.observe(rms);
         }
         if wake {
+            // Only crop when taking the primary. Until then, retain the
+            // original quiet evidence for another independent onset.
+            // This runs after the last await before the primary claim.
+            delivered.consume_before(ambient_clock.frame, &mut preroll, &mut prefix_guard);
             service.record_wake(&room.room_id, WakeEvent::Detected);
             let floor = noise.floor();
             // Endpoint evidence always comes from the original 15-frame window.
@@ -2432,6 +2470,7 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
     service: &AudioService<A, P>,
     shadow: &SharedShadow<S>,
     mut pending: mpsc::Receiver<Recording>,
+    delivered: &SecondaryDelivery,
     mut gate: CaptureGate,
     epoch: u64,
     room_id: &str,
@@ -2541,15 +2580,26 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             }
             recording.uncontested_wake = true;
         }
+        let secondary_end = recording
+            .sample_span
+            .filter(|_| verify)
+            .map(|(_, last)| last.index);
         let generation = recording.channels.map(|total| total.generation);
         let utterance = recording.into_utterance(room_id, epoch, text, latency_ms, generation);
         let room_closed = gate.room_closed.borrow();
         // The service checks the epoch and sends under the committed ingress gate.
-        if !*room_closed
-            && !*gate.shutdown.borrow()
-            && let Err(error) = service.publish_for_demand(generation, utterance)
-        {
-            tracing::warn!(room_id, %utterance_id, %error, "utterance publication failed");
+        if !*room_closed && !*gate.shutdown.borrow() {
+            match service.publish_for_demand(generation, utterance) {
+                Ok(true) => {
+                    if let Some(end) = secondary_end {
+                        delivered.0.store(end, Ordering::Release);
+                    }
+                }
+                Ok(false) => (),
+                Err(error) => {
+                    tracing::warn!(room_id, %utterance_id, %error, "utterance publication failed")
+                }
+            }
         }
     }
 }
