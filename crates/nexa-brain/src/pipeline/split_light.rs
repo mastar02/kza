@@ -163,8 +163,9 @@ impl Brain {
         }
         let text = &turn.decision.normalized_text;
         let body = text
-            .strip_prefix("¡nexa! ")
-            .or_else(|| text.strip_prefix("nexa! "))?;
+            .strip_prefix("¡nexa!")
+            .or_else(|| text.strip_prefix("nexa!"))?;
+        let body = body.strip_prefix(' ').unwrap_or(body);
         let room = u.room_id.as_str();
         let expected = super::followup::short_switch(body, room)?;
         let GrammarMatch::Command(command) = CommandGrammar::default().parse(body, Some(room))

@@ -81,22 +81,22 @@ impl Brain {
         let Some(place) = location(target) else {
             return Some(false);
         };
-        let Some(body) = text
-            .strip_prefix("next up, ")
-            .or_else(|| text.strip_prefix("nexa, "))
-            // A short pause after the name can be transcribed as a period.
-            // Match one separator, keeping the entire command body intact.
-            .or_else(|| text.strip_prefix("nexa. "))
-            .or_else(|| text.strip_prefix("¡nexa! "))
-            .or_else(|| text.strip_prefix("nexa! "))
-            .or_else(|| text.strip_prefix("nexa "))
+        // STT may omit the space after one separator. Keep punctuation
+        // inside the command intact and the split-name spelling exact.
+        let ordinary_body = text
+            .strip_prefix("nexa")
+            .and_then(|tail| tail.strip_prefix([' ', ',', '.']));
+        let Some(body) = ordinary_body
+            .or_else(|| text.strip_prefix("¡nexa!"))
+            .or_else(|| text.strip_prefix("nexa!"))
+            .map(|body| body.strip_prefix(' ').unwrap_or(body))
+            .or_else(|| text.strip_prefix("next up, "))
         else {
             return Some(false);
         };
         // Courtesy is only for a direct ordinary "Nexa" address. Keep the
         // split and exclaimed wake exceptions on their original grammar.
-        let ordinary =
-            text.starts_with("nexa, ") || text.starts_with("nexa. ") || text.starts_with("nexa ");
+        let ordinary = ordinary_body.is_some();
         let body = if ordinary {
             without_terminal_courtesy(body)
         } else {
