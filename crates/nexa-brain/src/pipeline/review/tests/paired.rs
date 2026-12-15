@@ -247,6 +247,7 @@ async fn a_new_ambient_revision_a_pause_or_handoff_blocks_inflight_replies() {
 
 #[tokio::test(start_paused = true)]
 async fn periodic_renewal_alone_releases_all_silent_peers_permits() {
+    const { assert!(pair::IN_FLIGHT_PER_ROOM <= 256) };
     let (_dir, r) = opened(true).await;
     let clear = AmbientControlStatus::default();
     let mut session = r.pair_session(0, 10_001, clear).unwrap();
@@ -260,9 +261,18 @@ async fn periodic_renewal_alone_releases_all_silent_peers_permits() {
             .unwrap();
         assert_eq!(fetch.utterance_id, u.utterance_id);
     }
-    // No new recordings or replies: the independent control tick must
-    // reclaim capacity, including for a single active room.
-    tokio::time::advance(Duration::from_secs(2)).await;
+    // This is the *pending* limit, not the queue limit. All requests
+    // were consumed above but the peer has not replied to any of them.
+    let blocked = turn();
+    r.attempt(&blocked, 12_100);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), session.next())
+            .await
+            .is_err()
+    );
+    // No new recordings or replies during expiry. The independent
+    // control tick must reclaim capacity even for one active room.
+    tokio::time::advance(Duration::from_millis(2_001)).await;
     assert!(session.renew(&clear, 14_100).is_some());
     let mut late = turn();
     late.utterance_id = "a7773bb2-7fba-43d8-80fe-66a71b40fe5f".into();
