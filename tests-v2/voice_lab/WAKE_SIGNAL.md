@@ -40,3 +40,32 @@ No mide hardware estéreo, aceptación, recorrido continuo o tiempo en vivo.
   ninguno de los tres bancos, para la misma cabeza. Advertir los casos
   nuevos de controles con nombre por separado. No se permite promover una
   preparación ni autorizar acciones a partir de esta prueba.
+
+## Ejecución
+
+Desde el checkout limpio en Linux, usar el entorno de Python de
+`replay_parity.py` con NumPy y ONNX Runtime. `ASSETS` contiene
+`models/wakeword` y `review-models`, con los cuatro archivos verificados
+por el trabajador de revisión. El directorio de salida debe ser nuevo,
+fuera de Git y de los bancos. No usar grabaciones personales.
+
+```sh
+export CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+nice -n 13 python -B tests-v2/voice_lab/wake_signal.py "$OUT" \
+  --tune "$LAB/tune" --guard "$LAB/guard" --holdout "$LAB/holdout" \
+  --assets "$ASSETS" --jobs 3
+sha256sum "$OUT/run.json"
+```
+
+Con tres procesos cada banco utiliza un trabajador y una sesión propia
+por modelo. Con `--jobs 1` los bancos se ejecutan en serie. El primer
+cálculo sobre silencio mide la carga de cada banco y queda fuera de los
+percentiles. Cada preparación se mide desde la entrada en `evaluate` hasta
+el retorno de los dos máximos, sin incluir la preparación ni el disco.
+Se informa por separado si el máximo está en alguno de los diez cuadros
+de margen del detector después del intervalo.
+
+Leer `banks.<banco>.groups.<grupo>.views.<vista>.<cabeza>` y `criterion`.
+Los archivos JSONL por banco conservan huellas, posiciones, grupo y
+puntuaciones. La ausencia de `run.json` indica que no hay evidencia válida.
+Una prueba fallida puede dejar una reserva vacía. No sustituir el directorio.
