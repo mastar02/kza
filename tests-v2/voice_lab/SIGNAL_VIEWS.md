@@ -78,3 +78,57 @@ estirar, rellenar, concatenar, compensar fase ni emitir cola de filtro.
    cruces aunque el total sea igual. Un resultado favorable requiere todavía
    evidencia independiente en la casa. La frecuencia sintética de un error
    no estima su frecuencia en producción.
+
+## Ejecución y lectura de evidencia
+
+La sección anterior se congeló antes de programar el ensayo. El SHA-256
+de las primeras 80 líneas de este archivo es
+`e540a2a9a536ef75812917b882ca1cfaa8e50924c04182288bba54281f7edafc`.
+La corrida registra además las huellas de las fuentes y de la guía completa.
+
+Usá el entorno local y las entradas externas a Git de
+[RATE_VIEWS.md](RATE_VIEWS.md). Se necesitan una salida nueva y el pin
+externo propio de cada referencia. Ejecutá en serie en un checkout limpio.
+
+```sh
+R=tests-v2/voice_lab/signal_views.py
+CUDA_VISIBLE_DEVICES=0 python "$R" "$L/tune" "$L/assets" "$D/signal-tune" \
+  --native "$H90_TUNE/run.json" "$H90_TUNE_SHA"
+CUDA_VISIBLE_DEVICES=0 python "$R" "$L/guard" "$L/assets" "$D/signal-guard" \
+  --native "$H90_GUARD/run.json" "$H90_GUARD_SHA"
+CUDA_VISIBLE_DEVICES=0 python "$R" "$L/holdout" "$L/assets" "$D/signal-holdout" \
+  --native "$H90_HOLDOUT/run.json" "$H90_HOLDOUT_SHA"
+CUDA_VISIBLE_DEVICES=0 python "$R" "$CONTROLS" "$L/assets" "$D/signal-controls" \
+  --plain "$PLAIN/run.json" "$PLAIN_SHA"
+```
+
+Usá únicamente `run.json` con `state=complete` y `stage=done`. Para cotejar
+con otra corrida de velocidades sobre la misma referencia, comprobá primero
+`protocol.reference.inputs_sha256`. Cada fila de `views.jsonl` conserva
+`input`, `order`, `signals`, `views` y `ballot`, además de la huella de protocolo
+y `row_sha256` calculada antes de agregar ese campo. La lectura neutral
+permanece literal. Los perfiles aparecen por su nombre en todo el informe.
+
+- `result` usa los denominadores de las vistas de velocidad, incluidos
+  `asr` para pedidos y `names` para controles. `result.paired` desglosa
+  sobre el primer recorte las tres comparaciones `peak_vs_neutral`,
+  `hp100_vs_neutral` y `hp100_vs_peak`. `gained` significa que la condición
+  aparece únicamente en la variante de la izquierda. Una ganancia en
+  `opposite_polarity` es una regresión. Para falsos nombres iniciales usá
+  `unnamed.name` en H90 e `intact_noninitial.name` en los controles,
+  seleccionando la comparación correspondiente dentro de cada grupo.
+- `signals` mide pico y RMS en unidades PCM16 por recorte. `rail_samples`
+  cuenta valores de −32768 o 32767. Estar en el raíl no demuestra saturación
+  analógica previa. Cualquier desborde del perfil impide completar la prueba.
+  La ganancia representa el factor posterior al filtro. Los percentiles de
+  los cruces son diferencias pareadas, con signo.
+- `timing` separa lo archivado en `neutral`, el procesamiento en `filter_ms`,
+  la inferencia en `decode_ms` y su suma en `latency_ms`. Excluye el cálculo
+  de huellas, el análisis de niveles y la escritura. Se muestrea la GPU
+  cada diez entradas. El bucle de filtrado usa Python y su coste no predice
+  el de una futura implementación nativa.
+- Para reproducir en Rust, usar los coeficientes `f64` de `protocol.signal`,
+  multiplicaciones y sumas separadas y `round_ties_even` antes de convertir a
+  `i16`. Cotejar `pcm16le_sha256` y `pcm_f32le_sha256` con la misma entrada.
+  La ganancia depende del recorte completo, por lo que este ensayo no evalúa
+  el uso en streaming, el detector de nombre ni las decisiones de la casa.
