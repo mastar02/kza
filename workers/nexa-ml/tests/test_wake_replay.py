@@ -161,6 +161,26 @@ def test_exact_frontend_per_head_window_and_first_maximum(ort, samples):
     assert len(ort.loaded) == 4
 
 
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux service directory traversal")
+def test_search_only_ancestors_still_allow_verified_model_reads(ort, monkeypatch):
+    original = os.open
+    opened = []
+
+    def confined_open(path, flags, *args, **kwargs):
+        if flags & os.O_DIRECTORY:
+            if not flags & os.O_PATH:
+                raise PermissionError("directory listings unavailable")
+            assert flags & os.O_NOFOLLOW
+        else:
+            assert flags & os.O_NOFOLLOW and not flags & os.O_PATH
+            opened.append(path)
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", confined_open)
+    assert wr.WakeReplay(ort.root).evaluate(np.zeros(1280, np.float32)) is not None
+    assert opened == list(ort.files)
+
+
 @pytest.mark.parametrize("case", ["missing", "symlink", "directory_link", "fifo", "relative", "traversal"])
 def test_local_pinned_files_only(ort, case):
     root = ort.root

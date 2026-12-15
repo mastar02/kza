@@ -53,10 +53,13 @@ def _verified(path: Path) -> bytes:
     if path.anchor != "/" or ".." in path.parts:
         raise ValueError
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    parent = os.open("/", flags | os.O_DIRECTORY)
+    # The service may traverse ancestors without permission to list them.
+    # Retain a no-follow directory handle at each step. Read only the final file.
+    directory = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open("/", directory)
     try:
         for part in path.parts[1:-1]:
-            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            child = os.open(part, directory, dir_fd=parent)
             os.close(parent)
             parent = child
         fd = os.open(path.name, flags, dir_fd=parent)
