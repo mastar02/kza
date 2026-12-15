@@ -280,13 +280,17 @@ async fn an_exact_name_after_another_turn_accepts_spoken_pauses_but_not_quotes_o
     for private in [true, false] {
         private_review::private_mode(&mut h, private).await?;
         for (i, name) in [
+            "Nexa… ",
+            "NEXA; ",
+            "Nexa - ",
+            "Nexa— ",
+            "Nexa? ",
+            "Nexa. ",
+            "Nexa, Nexa, ",
             "Nexa…",
-            "NEXA;",
-            "Nexa -",
             "Nexa—",
+            "Nexa–",
             "Nexa?",
-            "Nexa.",
-            "Nexa, Nexa,",
         ]
         .into_iter()
         .enumerate()
@@ -296,7 +300,7 @@ async fn an_exact_name_after_another_turn_accepts_spoken_pauses_but_not_quotes_o
             h.capture_from(
                 "escritorio",
                 &id,
-                &format!("{name} prendé la luz"),
+                &format!("{name}prendé la luz"),
                 Kind::Command,
                 0.86,
                 "",
@@ -317,10 +321,15 @@ async fn an_exact_name_after_another_turn_accepts_spoken_pauses_but_not_quotes_o
             "Nexa, che, «prendé la luz».",
             "Nexa— Neza, prendé la luz",
             "Nexa? Siri, prendé la luz",
+            "Nexa—«prendé la luz»",
+            "Nexa?Alexa, prendé la luz",
+            "Nesa…prendé la luz",
             "«Nexa? prendé la luz»",
             "Nexa - “prendé la luz”",
             "Nesa… prendé la luz",
             "Nexa.",
+            "Nexa?",
+            "Nexa…",
             "¡Nexa!",
             "Nexa, Nexa.",
         ]

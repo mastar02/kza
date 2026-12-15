@@ -108,12 +108,13 @@ pub fn without_terminal_courtesy(text: &str) -> &str {
 
 pub(crate) fn strip_normalized_head(mut text: &str, wakes: &[String]) -> String {
     // A pause after the exact initial name can be transcribed as a dash,
-    // ellipsis or a question addressed to Nexa. Require a separate body.
+    // ellipsis or a question addressed to Nexa, with or without a space.
     // Do not change alias matching, exclamations or punctuation in the body.
     if let Some(tail) = text
         .strip_prefix("nexa")
         .and_then(|tail| tail.trim_start().strip_prefix(['…', '—', '–', '?']))
-        .and_then(|tail| tail.strip_prefix(' '))
+        .map(str::trim_start)
+        .filter(|body| !body.is_empty())
     {
         text = tail;
     }
