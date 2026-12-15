@@ -140,6 +140,140 @@ async fn posts(ha: &MockServer) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn private_and_guest_actions_need_an_initial_name_or_a_verified_continuation() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let mut expected = Vec::new();
+    for private in [true, false] {
+        private_review::private_mode(&mut h, private).await?;
+        for (i, text) in [
+            "Prendé la luz",
+            "Apagá la luz del escritorio.",
+            "Poné la luz al 50%.",
+            "Nexus, prende la luz",
+            "Prendé la luz, Nexa",
+            "Bueno, Nexa, prendé la luz.",
+            "Ayer le dije a Nexa, prendé la luz",
+            "¿Podrías prenderme la luz del escritorio?",
+            "Está oscuro.",
+            "Prendé la luz y apagá la del living.",
+            "Poné un temporizador de dos minutos.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, other) in ["", text].into_iter().enumerate() {
+                h.clock.advance(10);
+                let id = format!("unnamed-{private}-{i}-{j}");
+                h.capture_from("escritorio", &id, text, Kind::Command, 0.98, other)
+                    .await?;
+                let turn: Value = serde_json::from_str(
+                    &event(&mut events, Event::Turn, &id).await?.payload_json,
+                )?;
+                if turn["admitted"] == true {
+                    let _ = receive(&mut h.spoken).await?;
+                    h.playback().await?;
+                }
+                assert_eq!(posts(&ha).await, expected, "{text} {turn}");
+                assert_eq!(turn["admitted"], false, "{text} {turn}");
+                assert_eq!(turn["wake_gate"], "missing_initial_name", "{text} {turn}");
+                assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+            }
+        }
+        assert!(h.spoken.try_recv().is_err());
+        assert!(h.queries.try_recv().is_err());
+        // Explicit split name, verified first action and the one-use
+        // continuation remain independent of the private review setting.
+        let split = format!("split-{private}");
+        h.capture_from(
+            "escritorio",
+            &split,
+            "Next up, prendé la luz del escritorio.",
+            Kind::Command,
+            0.81,
+            "",
+        )
+        .await?;
+        completed(
+            &mut h,
+            &mut events,
+            &split,
+            "Luz encendida en el escritorio.",
+        )
+        .await?;
+        expected.push("/api/services/light/turn_on");
+        for (i, (kind, score, other)) in [
+            (Kind::Command, 0.98, ""),
+            (Kind::Command, 0.98, "Prendé la luz"),
+            (Kind::FollowUp, 0.0, ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("permit-{private}-{i}");
+            prime(&mut h, &mut events, &format!("parent-{id}")).await?;
+            h.clock.advance(1);
+            h.capture_from("escritorio", &id, "Prendé la luz", kind, score, other)
+                .await?;
+            let turn: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+            assert_eq!(turn["reason"], "confirmed_light_followup", "{id} {turn}");
+            completed(&mut h, &mut events, &id, "Luz encendida en el escritorio.").await?;
+            expected.extend([
+                "/api/services/light/turn_off",
+                "/api/services/light/turn_on",
+            ]);
+            h.clock.advance(1);
+            let next = format!("chained-{id}");
+            h.capture_from("escritorio", &next, "Apagá la luz", Kind::Command, 0.98, "")
+                .await?;
+            let turn: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, &next).await?.payload_json)?;
+            assert_eq!(turn["admitted"], false, "{next} {turn}");
+            assert_eq!(posts(&ha).await, expected);
+        }
+    }
+    h.stop().await?;
+    assert_eq!(posts(&ha).await, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_read_only_queries_do_not_lend_an_unnamed_voice_a_control_window() -> Result {
+    for private in [true, false] {
+        let (mut h, ha, mut events) = setup().await?;
+        private_review::private_mode(&mut h, true).await?;
+        if !private {
+            private_review::private_mode(&mut h, false).await?;
+        }
+        h.capture_from(
+            "escritorio",
+            "state",
+            "¿Cómo está la luz del escritorio?",
+            Kind::Command,
+            0.98,
+            "",
+        )
+        .await?;
+        completed(&mut h, &mut events, "state", "La luz está apagada.").await?;
+        h.clock.advance(1);
+        h.capture_from(
+            "escritorio",
+            "after-state",
+            "Prendé la luz",
+            Kind::FollowUp,
+            0.0,
+            "",
+        )
+        .await?;
+        wait_for_expired_followup(&mut h).await?;
+        assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+        h.stop().await?;
+        assert!(posts(&ha).await.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_barge_in_preserves_the_action_but_never_opens_the_light_window() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     *h.next_stop.lock().await = Some(support::PlaybackStop::BargeIn);

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use nexa_nlu::{
     gate::{GateContext, SttConfidence},
     grammar::HomeCommand,
-    household::HouseholdIntent,
+    household::{HouseholdIntent, HouseholdOperation},
     normalize::words,
     router_engine::{Route, RouteContext, RoutedTurn},
     world,
@@ -100,6 +100,25 @@ fn is_wake_variant(word: &str) -> bool {
             | "next"
             | "necks"
     )
+}
+
+// A private/guest primary turn with no initial name can only answer a
+// locally classified query. In particular, a model's inferred action or a
+// second recognizer transcribing the same conversation is not authority.
+fn read_only_route(route: &Route) -> bool {
+    match route {
+        Route::Time(_) | Route::HomeState(_) | Route::Weather(_) => true,
+        Route::Household(intent) => intent.operation == HouseholdOperation::Query,
+        Route::Compound(intent) => intent.parts.iter().all(|part| {
+            part.command.is_none()
+                && !part.security_refusal
+                && part
+                    .intent
+                    .as_ref()
+                    .is_some_and(|i| i.operation == HouseholdOperation::Query)
+        }),
+        _ => false,
+    }
 }
 
 fn is_bare_clitic_command(text: &str) -> bool {
@@ -389,19 +408,30 @@ impl Brain {
                 "outside_pattern"
             });
         }
-        // A fresh Command with enough independent evidence must still work.
-        // Only a native continuation or an otherwise unverified wake can
-        // need the extra permission. Preserve independent read-only routes.
-        let addressed = words(&stt.text).split_whitespace().next() == Some("nexa");
+        let plain = words(&stt.text);
+        let first = plain.split_whitespace().next();
+        let addressed = first == Some("nexa");
+        let named = first.is_some_and(|word| {
+            is_wake_variant(word)
+                && (word != "next" || routed.decision.normalized_text.starts_with("next up, "))
+        });
+        let private_unnamed = wake
+            && utterance.kind() == UtteranceKind::Command
+            && !routed.acceptance.ring_stop
+            && !named
+            && !self.review.permits_legacy();
+        // A strong second wake or matching shadow must still consume the
+        // same single-use permit as a weaker, unnamed continuation.
         let after_light = matches!(previous, Previous::Light(_))
-            && (follow_up || unverified_wake)
+            && (follow_up
+                || unverified_wake
+                || (private_unnamed && matches!(routed.route, Route::Domotics(_))))
             && !recovered
             && !addressed
             && !routed.acceptance.ring_stop;
         // State queries can initially look like conversation or weather to
         // the router. Resolve them on the same local path used by respond().
-        if after_light
-            && follow_up
+        if ((after_light && follow_up) || private_unnamed)
             && admitted
             && routed.acceptance.accept
             && let Some(query) = self.router.home_state_query(&routed, room)
@@ -554,28 +584,8 @@ impl Brain {
         let stale_context = (follow_up || restricted)
             && !routed.acceptance.ring_stop
             && self.active.followups.generation() != generation;
-        // A nearby conversation can trip even a strong wake. In anonymous
-        // review and guest mode, never open a free-form chat on that alone.
-        // Keep independently parsed home requests and active follow-ups.
-        let unnamed_chat = wake
-            && !follow_up
-            && !restricted
-            && !routed.acceptance.ring_stop
-            && matches!(routed.route, Route::SlowLlm)
-            && !self.review.permits_legacy()
-            && !words(&stt.text)
-                .split_whitespace()
-                .next()
-                .is_some_and(is_wake_variant)
-            && self.router.home_state_query(&routed, room).is_none()
-            && self
-                .router
-                .inferred_home_command(&routed.decision.normalized_text, room)
-                .is_none()
-            && self
-                .router
-                .inferred_action_limit(&routed.decision.normalized_text)
-                != nexa_nlu::grammar::InferredActionLimit::LocalLightOn;
+        let missing_initial_name =
+            private_unnamed && !light_followup && !read_only_route(&routed.route);
         let silent_drop_reason = if stale_context {
             Some("stale_voice_stream")
         } else if multi_rate_denied {
@@ -594,7 +604,7 @@ impl Brain {
             Some("busy_recovery")
         } else if light_attempt && !light_followup {
             Some("unverified_light_followup")
-        } else if (unverified_wake && !private_turn) || unnamed_chat {
+        } else if (unverified_wake && !private_turn) || missing_initial_name {
             Some("unverified_wake")
         } else if let Some(drop_reason) = followup_drop_reason {
             Some(drop_reason)
@@ -677,6 +687,7 @@ impl Brain {
                 "compression_ratio": stt.compression_ratio,
                 "path": path,
                 "reason": effective_reason,
+                "wake_gate": missing_initial_name.then_some("missing_initial_name"),
                 "multi_rate_gate": multi_rate_gate,
                 "admitted": admitted_route,
             }),
@@ -690,7 +701,7 @@ impl Brain {
             return Ok(None);
         }
         let mut light = None;
-        if admitted_route && (restricted || compound_clarification) {
+        if admitted_route && (restricted || compound_clarification || private_unnamed) {
             // Do not inherit or extend another turn's listening window.
             self.active.followups.close(room);
         } else if admitted_route && wake && !matches!(routed.route, Route::RefusalOnly) {
@@ -731,7 +742,11 @@ impl Brain {
             origin,
             // A conversational follow-up or a weak recognition can receive a
             // reply but cannot supply new authority to a generative model.
-            model_action_deadline_ms: (!multi_rate && !clarify && direct_command && trusted)
+            model_action_deadline_ms: (!multi_rate
+                && !private_unnamed
+                && !clarify
+                && direct_command
+                && trusted)
                 .then(|| {
                     utterance
                         .captured_at_unix_ms

@@ -25,6 +25,23 @@ async fn status(h: &mut Harness) -> Result<v1::CommandReviewStatus> {
         .into_inner())
 }
 
+pub(super) async fn private_mode(h: &mut Harness, enable: bool) -> Result {
+    let expected_revision = status(h).await?.revision;
+    let changed = h
+        .client
+        .set_command_review(v1::SetCommandReviewRequest {
+            actor: Some(operator()),
+            enabled: Some(enable),
+            consent_confirmed: enable,
+            conversation_consent_confirmed: enable,
+            expected_revision,
+        })
+        .await?
+        .into_inner();
+    assert!(changed.private_mode && changed.enabled == enable);
+    Ok(())
+}
+
 fn query(revision: &str, room: &str) -> v1::VoiceCaptureQueryRequest {
     v1::VoiceCaptureQueryRequest {
         actor: Some(operator()),
@@ -376,20 +393,7 @@ async fn private_and_guest_chat_require_a_name_and_skip_legacy_identity() -> Res
     let mut logged = 0;
     for mode in ["legacy", "private", "guests"] {
         if mode != "legacy" {
-            let revision = status(&mut h).await?.revision;
-            let enable = mode == "private";
-            let changed = h
-                .client
-                .set_command_review(v1::SetCommandReviewRequest {
-                    actor: Some(operator()),
-                    enabled: Some(enable),
-                    consent_confirmed: enable,
-                    conversation_consent_confirmed: enable,
-                    expected_revision: revision,
-                })
-                .await?
-                .into_inner();
-            assert!(changed.private_mode && changed.enabled == enable);
+            private_mode(&mut h, mode == "private").await?;
         }
         for (tag, phrase) in [
             ("ambient", "El mantel amarillo queda en el escritorio."),
@@ -431,7 +435,11 @@ async fn private_and_guest_chat_require_a_name_and_skip_legacy_identity() -> Res
             .await?;
             let turn: Value =
                 serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
-            let allowed = mode == "legacy" || !matches!(tag, "ambient" | "shadow" | "mention");
+            let allowed = mode == "legacy"
+                || !matches!(
+                    tag,
+                    "ambient" | "shadow" | "mention" | "switch" | "indirect" | "request"
+                );
             if tag == "weak-state" {
                 assert_eq!(turn["reason"], "acoustic_state_query", "{id} {turn}");
                 assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
@@ -450,6 +458,7 @@ async fn private_and_guest_chat_require_a_name_and_skip_legacy_identity() -> Res
                 }
             } else {
                 assert_eq!(turn["reason"], "unverified_wake");
+                assert_eq!(turn["wake_gate"], "missing_initial_name");
                 assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
                 assert!(h.spoken.try_recv().is_err());
             }
