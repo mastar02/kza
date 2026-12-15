@@ -120,8 +120,9 @@ export function describeOrigin(row: PrivateRow): string {
   return origins[origin].label + (origin === 'direct' ? '' : ' · Sin simulación')
 }
 
-// A fixed, fictional house. Only closed grammar slots are inputs. Never use
-// the source room, admission, replay scores or another reading to fill a gap.
+// A fixed, fictional house. In a direct clip the grammar can resolve a
+// local request using the known room. The client never fills a missing
+// slot with the room, admission, replay scores or a different reading.
 const lights = {
   escritorio: 'el grupo de luces del escritorio', hall: 'la luz del hall',
   living: 'la luz del living', cocina: 'la luz de la cocina',

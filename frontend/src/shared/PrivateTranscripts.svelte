@@ -60,9 +60,10 @@
     <button onclick={close}>Ocultar transcripciones</button>
   </div>
   <p class="muted">Las voces se numeran desde 1 en cada charla. El ruido puede separar una misma voz o dejarla sin asignar.</p>
-  <p class="muted">La gramática local estima la intención y el destino. Cada lectura de un pedido directo con «Nexa» al inicio
-    se compara por separado en una casa ficticia. La simulación no verifica permisos, no predice la admisión,
-    no ejecuta pedidos ni confirma cambios reales. Un pedido admitido también puede fallar.</p>
+  <p class="muted">Cada lectura de un pedido directo con «Nexa» al inicio se evalúa por separado en una casa ficticia.
+    Para un pedido local como «prendé la luz», la gramática puede usar la sala de la captura si el origen es claro.
+    La simulación no verifica permisos, no predice la admisión, no ejecuta pedidos ni confirma cambios reales.
+    Un pedido admitido también puede fallar.</p>
   <div class="button-row">
     {#if page.older}<button disabled={busy} onclick={() => load(page.older)}>Ver tramos anteriores</button>{/if}
     <button disabled={busy} onclick={() => load(0)}>Ver los más recientes</button>
