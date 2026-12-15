@@ -68,7 +68,7 @@ def native(plan):
         }
 
 
-def native_cancel(plan, *, robust=False):
+def native_cancel(plan, *, echo_filter="sparse"):
     for t, row in zip(plan["trials"], native(plan), strict=True):
         sample = plan["samples"][t["source"]]
         live = deepcopy(row["observed"])
@@ -86,35 +86,42 @@ def native_cancel(plan, *, robust=False):
                 "output_error": 1.0 if t["gain"] else 0.0,
             },
         }
-        if robust:
-            row["echo_filter"] = "causal_multipath_v2"
+        if echo_filter != "sparse":
+            row["echo_filter"] = lab.FILTERS[echo_filter]
         yield {**row, "candidate": live, "shadow": None}
 
 
-def test_filter_identity_changes_neither_grid_nor_scoring():
+@pytest.mark.parametrize(
+    "name, label, other",
+    [
+        ("robust", "causal_multipath_v2", "guarded"),
+        ("guarded", "causal_guarded_multipath_v3", "robust"),
+    ],
+)
+def test_filter_identity_changes_neither_grid_nor_scoring(name, label, other):
     plan = lab.make_plan(cases(), False, contrast=True, named_playback=True)
     original = deepcopy(plan)
     first = lab.score_cancellation(plan, native_cancel(plan))
-    rows = list(native_cancel(plan, robust=True))
-    second = lab.score_cancellation(plan, rows, echo_filter="robust")
+    rows = list(native_cancel(plan, echo_filter=name))
+    second = lab.score_cancellation(plan, rows, echo_filter=name)
     assert first["cancel_echo"].pop("filter") == "causal_sparse_two_path_v1"
-    assert second["cancel_echo"].pop("filter") == "causal_multipath_v2"
+    assert second["cancel_echo"].pop("filter") == label
     assert first == second
     assert original == plan
     with pytest.raises(exp.Invalid, match="invalid_comparison"):
         lab.score_cancellation(plan, rows)
     with pytest.raises(exp.Invalid, match="unknown_echo_filter"):
         lab.score_cancellation(plan, rows, echo_filter="other")
-    rows[-1]["echo_filter"] = "causal_sparse_two_path_v1"
+    rows[-1]["echo_filter"] = lab.FILTERS[other]
     with pytest.raises(exp.Invalid, match="invalid_comparison"):
-        lab.score_cancellation(plan, rows, echo_filter="robust")
+        lab.score_cancellation(plan, rows, echo_filter=name)
     del rows[-1]["echo_filter"]
     with pytest.raises(exp.Invalid, match="invalid_comparison"):
-        lab.score_cancellation(plan, rows, echo_filter="robust")
+        lab.score_cancellation(plan, rows, echo_filter=name)
 
 
 def test_filter_choice_requires_cancellation(capsys):
-    for choice in ("sparse", "robust"):
+    for choice in lab.FILTERS:
         args = ["bank", "models", "report", "--ort", "ort", "--echo-filter", choice]
         assert lab.main(args) == 2
         assert "echo_filter_requires_cancel_echo" in capsys.readouterr().err
@@ -445,6 +452,7 @@ def test_malformed_results_never_reach_the_summary(change):
         ["--contrast", "--named-playback"],
         ["--contrast", "--named-playback", "--cancel-echo"],
         ["--contrast", "--named-playback", "--cancel-echo", "--echo-filter", "robust"],
+        ["--contrast", "--named-playback", "--cancel-echo", "--echo-filter", "guarded"],
     ],
 )
 def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
@@ -472,6 +480,7 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
             lambda _: (cases(), {"split": "tune", "manifest_sha256": "c" * 64}),
         )
         changed = False
+        name = options[-1] if "--echo-filter" in options else "sparse"
 
         def invoke(cmd, env):
             assert "--ignored" in cmd and "--offline" in cmd and "hardware" in cmd
@@ -479,11 +488,12 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
             assert env["NEXA_BARGE_THRESHOLD"] == "0.37"
             cancel = "--cancel-echo" in options
             assert env["NEXA_BARGE_CANCEL"] == str(int(cancel))
-            robust = "robust" in options
-            assert env["NEXA_BARGE_FILTER"] == ("robust" if robust else "sparse")
+            assert env["NEXA_BARGE_FILTER"] == name
             plan = json.loads(Path(env["NEXA_BARGE_PLAN"]).read_text())
             with Path(env["NEXA_BARGE_RESULTS"]).open("x") as handle:
-                result = native_cancel(plan, robust=robust) if cancel else native(plan)
+                result = (
+                    native_cancel(plan, echo_filter=name) if cancel else native(plan)
+                )
                 handle.writelines(json.dumps(row) + "\n" for row in result)
             if changed:
                 (root / "vad/silero_vad.onnx").write_bytes(b"changed")
@@ -501,11 +511,7 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
         if "--cancel-echo" in options:
             assert report["schema"] == "nexa-synthetic-barge-v3"
             assert report["cancel_echo"]["trials"] == 264
-            assert report["cancel_echo"]["filter"] == (
-                "causal_multipath_v2"
-                if "robust" in options
-                else "causal_sparse_two_path_v1"
-            )
+            assert report["cancel_echo"]["filter"] == lab.FILTERS[name]
             assert len(report["runner_sha256"]["robust.rs"]) == 64
             assert report["plan"] == lab.make_plan(
                 cases(), False, contrast=True, named_playback=True

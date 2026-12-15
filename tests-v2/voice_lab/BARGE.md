@@ -269,18 +269,18 @@ activo. Se deben revisar también las latencias, los prefijos recibidos y
 el error de señal. Cumplir estos objetivos en datos de ajuste no bastaría
 para recomendar el uso en casa.
 
-### Contrastar los dos filtros causales
+### Contrastar los tres filtros causales
 
 Con `--cancel-echo`, omitir `--echo-filter` o indicar `sparse` mantiene la
-candidata original. El valor `robust` ensaya la segunda candidata en
-`robust.rs`. Ambos filtros reciben la misma información de entrada y
+candidata original. Los valores `robust` y `guarded` ensayan la segunda y
+la tercera en `robust.rs`. Los tres reciben la misma información de entrada y
 comparten la conversión de las escrituras a 16 kHz. Ninguno recibe el
 perfil acústico, la respuesta futura, el plan ni la voz seca.
 
 ```sh
 for perfil in pair diffuse moving
 do
-  for filtro in sparse robust
+  for filtro in sparse robust guarded
   do
     python3 tests-v2/voice_lab/barge_lab.py "$TUNE" "$MODELS" \
       "$EVID/barge-${filtro}-${perfil}.json" --ort "$ORT" --wake "$P12" \
@@ -294,8 +294,9 @@ Para cada perfil comprobá la igualdad de `plan_sha256`, `assets`, `bank` y
 `threshold`. Compará en primer lugar los resultados con entrada fija y
 después los de lazo cerrado. Cada informe contrasta una candidata con la
 misma tubería sin filtro. `cancel_echo.filter` identifica
-`causal_sparse_two_path_v1` o `causal_multipath_v2`. El análisis rechaza una
-fila de la otra candidata, incluso si los identificadores de ensayo coinciden.
+`causal_sparse_two_path_v1`, `causal_multipath_v2` o
+`causal_guarded_multipath_v3`. El análisis rechaza filas de otra candidata,
+incluso si los identificadores de ensayo coinciden.
 
 La segunda candidata busca en los últimos 640 ms de salida y estima hasta
 diez trayectos por correlación y mínimos cuadrados. Puede corregir fracciones
@@ -308,6 +309,17 @@ muestra la energía residual con el error estimado y atenúa los restos de
 eco. Si la corrección inyectaría energía excesiva, deja pasar el original
 al veto de la tubería. Conserva los ceros del micrófono y descarta estado
 al caducar las escrituras del parlante.
+
+La tercera candidata usa una sonda de correlación más densa a 4 kHz. Busca
+hasta cinco reflexiones nuevas por bloque y vuelve a ajustar el conjunto
+cuando hay más de un trayecto. Mantiene el límite de diez. Si el trayecto
+principal apenas se mueve, el error anterior era menor al 3 % de la energía
+de entrada y la nueva estimación supera tanto el 2,2 % como 2,5 veces el
+error anterior, descarta el ajuste. Así una segunda voz simultánea tiene
+menos posibilidades de convertirse en el nuevo ruido esperado. El supresor
+toma en cuenta el error restante, la magnitud de la última corrección y la
+energía relativa de las reflexiones. Mantiene una cola de eco más larga y
+permite un piso menor de atenuación si el ajuste es estable y preciso.
 
 Una voz débil puede parecerse al residuo y perderse. Un cambio brusco de
 trayecto puede dejar eco sin cancelar hasta el siguiente ajuste. Revisá

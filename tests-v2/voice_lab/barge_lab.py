@@ -26,7 +26,11 @@ NAMED = {
     "mention": "La palabra Nexa aparece en la pantalla",
     "invocation": "Nexa, no prendas la luz",
 }
-FILTERS = {"sparse": "causal_sparse_two_path_v1", "robust": "causal_multipath_v2"}
+FILTERS = {
+    "sparse": "causal_sparse_two_path_v1",
+    "robust": "causal_multipath_v2",
+    "guarded": "causal_guarded_multipath_v3",
+}
 RUST = exp.ROOT / "crates/nexa-audiod/tests"
 RUNNERS = [
     Path(__file__),
@@ -855,7 +859,7 @@ def main(argv=None):
     parser.add_argument(
         "--echo-filter",
         choices=tuple(FILTERS),
-        help="Con --cancel-echo, usar sparse (dos trayectos por defecto) o robust (varios trayectos).",
+        help="Con --cancel-echo, elegir sparse (dos trayectos por defecto), robust (varios) o guarded (ajuste protegido).",
     )
     parser.add_argument(
         "--contrast",
