@@ -1,12 +1,36 @@
 //! Synthetic XVF capture. No ALSA, USB, speaker or on-disk samples.
 
 use super::*;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Default)]
 pub(super) struct Events {
     starts: AtomicUsize,
     stops: AtomicUsize,
     pub(super) reboots: AtomicUsize,
+    allow_recovery: AtomicBool,
+    pub(super) checks: AtomicUsize,
+}
+
+impl Events {
+    pub(super) fn unmuted() -> Self {
+        Self {
+            allow_recovery: AtomicBool::new(true),
+            ..Self::default()
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl DspProbe for Events {
+    async fn read_azimuth(&self) -> Option<f32> {
+        None
+    }
+
+    async fn unmuted_for_recovery(&self) -> bool {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        self.allow_recovery.load(Ordering::Relaxed)
+    }
 }
 
 pub(super) struct Mic<S>(pub(super) S, pub(super) Arc<Events>);
@@ -35,13 +59,18 @@ impl<S: CaptureSource> CaptureSource for Mic<S> {
         true
     }
 
-    async fn reboot(&mut self) -> Result<(), AudioError> {
+    fn dsp_probe(&self) -> Option<Arc<dyn DspProbe>> {
+        Some(self.1.clone())
+    }
+
+    async fn reboot(&mut self, permit: RecoveryPermit) -> Result<bool, AudioError> {
+        assert!(permit());
         assert_eq!(
             self.1.starts.load(Ordering::Relaxed),
             self.1.stops.load(Ordering::Relaxed)
         );
         self.1.reboots.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -68,7 +97,7 @@ impl Wave {
     }
 }
 
-struct Frames(mpsc::Receiver<(Wave, usize)>);
+struct Frames(mpsc::Receiver<Option<(Wave, usize)>>);
 
 impl CaptureSource for Frames {
     async fn start(&mut self) -> Result<(), AudioError> {
@@ -80,7 +109,8 @@ impl CaptureSource for Frames {
         mut producer: CaptureProducer,
         _: Arc<CaptureCounters>,
     ) -> Result<(), AudioError> {
-        while let Some((wave, frames)) = self.0.recv().await {
+        while let Some(input) = self.0.recv().await {
+            let (wave, frames) = input.ok_or(AudioError::Unavailable)?;
             for i in 0..frames {
                 let block = wave.frame(i);
                 // Different boundaries in successive frames, with a
@@ -105,7 +135,7 @@ impl CaptureSource for Frames {
 struct Rig {
     service: Arc<AudioService<Ma1260, Simulation>>,
     control: Arc<Mutex<CaptureControl>>,
-    tx: mpsc::Sender<(Wave, usize)>,
+    tx: mpsc::Sender<Option<(Wave, usize)>>,
     events: Arc<Events>,
     stop: watch::Sender<bool>,
     workers: tokio::task::JoinHandle<()>,
@@ -116,7 +146,7 @@ impl Rig {
         let (control, service) = services();
         let (stop, shutdown) = watch::channel(false);
         let (tx, rx) = mpsc::channel(4);
-        let events = Arc::new(Events::default());
+        let events = Arc::new(Events::unmuted());
         let mic = Mic(Frames(rx), events.clone());
         let worker = RoomPipeline::new(&room("living"), mic, vad, wake, 0.4);
         let handle = tokio::spawn(worker.run(
@@ -140,7 +170,7 @@ impl Rig {
     }
 
     async fn send(&self, wave: Wave, count: usize) {
-        self.tx.send((wave, count)).await.unwrap();
+        self.tx.send(Some((wave, count))).await.unwrap();
     }
 
     async fn status(&self) -> nexa_proto::v1::MicrophoneRoomStatus {
@@ -169,6 +199,91 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn a_live_muted_or_unverified_stream_must_not_be_closed_reset_or_polled_repeatedly() {
+    tokio::time::timeout(Duration::from_secs(7), async {
+        let rig = Rig::start(Simulation, Simulation);
+        rig.events.allow_recovery.store(false, Ordering::Relaxed);
+        let mut stream = rig
+            .service
+            .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
+                include_ambient: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        for (i, wave) in [Wave::Dc(0.), Wave::Dc(1. / 32768.), Wave::Repeated]
+            .into_iter()
+            .enumerate()
+        {
+            rig.send(wave, 160).await;
+            wait_for_frames(&rig.service, i as u64 * 160 + 1).await;
+            while rig.events.reboots.load(Ordering::Relaxed) == 0
+                && rig.status().await.frames_captured < (i as u64 + 1) * 160
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 0, "{wave:?}");
+            assert_eq!(rig.events.stops.load(Ordering::Relaxed), 0, "{wave:?}");
+        }
+        rig.send(Wave::Quiet, 12).await;
+        wait_for_frames(&rig.service, 492).await;
+        assert_eq!(rig.events.starts.load(Ordering::Relaxed), 1);
+        assert_eq!(rig.events.checks.load(Ordering::Relaxed), 3);
+        let health = rig.health().await;
+        for field in [
+            "capture_zero_runs=1",
+            "capture_dc_runs=1",
+            "capture_repeated_runs=1",
+            "watchdog_reboots=0",
+        ] {
+            assert!(health.contains(field), "{health}");
+        }
+        assert_quiet(&mut stream).await;
+        rig.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_changed_block_discards_an_already_successful_freeze_check() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let rig = Rig::start(Simulation, Simulation);
+        rig.send(Wave::Repeated, 75).await;
+        while rig.events.checks.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        rig.send(Wave::Quiet, 80).await;
+        wait_for_frames(&rig.service, 155).await;
+        assert_eq!(rig.events.checks.load(Ordering::Relaxed), 1);
+        assert_eq!(rig.events.stops.load(Ordering::Relaxed), 0);
+        assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 0);
+        rig.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn receiving_complete_silent_frames_is_not_a_failed_start() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let rig = Rig::start(Simulation, Simulation);
+        for i in 1..=3 {
+            rig.send(Wave::Dc(0.), 2).await;
+            wait_for_frames(&rig.service, i * 2).await;
+            rig.tx.send(None).await.unwrap();
+            while rig.events.starts.load(Ordering::Relaxed) <= i as usize {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 0);
+        rig.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn repeated_pcm_or_nonzero_dc_reboot_after_75_whole_frames() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for (wave, detail) in [
@@ -180,20 +295,20 @@ async fn repeated_pcm_or_nonzero_dc_reboot_after_75_whole_frames() {
             rig.send(wave, 74).await;
             wait_for_frames(&rig.service, 74).await;
             assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 0);
-            rig.send(wave, 2).await;
-            while rig.events.reboots.load(Ordering::Relaxed) == 0 {
-                assert!(
-                    rig.status().await.frames_captured < 76,
-                    "missed frozen input {wave:?}"
-                );
+            rig.send(wave, 1).await;
+            while rig.events.checks.load(Ordering::Relaxed) == 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             assert_eq!(rig.status().await.frames_captured, 75);
+            assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 0);
+            // The read-only preflight cannot authorize itself. A further
+            // identical block is required before leaving the PCM stream.
+            rig.send(wave, 1).await;
             while rig.events.starts.load(Ordering::Relaxed) < 2 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             rig.send(Wave::Quiet, 80).await;
-            wait_for_frames(&rig.service, 155).await;
+            wait_for_frames(&rig.service, 156).await;
             assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 1);
             assert_eq!(rig.status().await.recoveries, 1);
             let health = rig.health().await;
@@ -270,12 +385,17 @@ async fn all_freeze_types_share_the_same_room_reboot_budget() {
         .into_iter()
         .enumerate()
         {
-            rig.send(wave, 75).await;
-            while rig.events.starts.load(Ordering::Relaxed) < i + 2 {
+            rig.send(wave, 80).await;
+            while rig.events.starts.load(Ordering::Relaxed) < (i + 2).min(5) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert_eq!(rig.events.reboots.load(Ordering::Relaxed), (i + 1).min(4));
         }
+        while !rig.health().await.contains("capture_dc_runs=2") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(rig.events.checks.load(Ordering::Relaxed), 4);
+        assert_eq!(rig.events.starts.load(Ordering::Relaxed), 5);
         let health = rig.health().await;
         for detail in [
             "capture_zero_runs=1",

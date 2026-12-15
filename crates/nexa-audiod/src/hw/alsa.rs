@@ -19,7 +19,7 @@ use crate::ring::{CaptureProducer, PushError};
 use crate::runtime::{BurstTracker, zone_id};
 use crate::traits::{
     AudioError, CaptureCounters, CaptureSource, DspProbe, PlaybackOutput, PlaybackSession,
-    PlaybackSpec,
+    PlaybackSpec, RecoveryPermit,
 };
 
 const CAPTURE_POLL_MS: u32 = 50;
@@ -78,6 +78,36 @@ impl AlsaCapture {
             device: None,
             port: None,
         }
+    }
+
+    // Resolve the configured identity again after capture has stopped.
+    // Never transfer a recovery decision to a replacement at a different port.
+    async fn recover(
+        &mut self,
+        permit: RecoveryPermit,
+        operation: fn(&XvfUsb, RecoveryPermit) -> Result<bool, AudioError>,
+    ) -> Result<bool, AudioError> {
+        if self.worker.is_some() {
+            return Err(AudioError::Rejected);
+        }
+        let expected = self.port.clone();
+        let room = self.room.clone();
+        tokio::task::spawn_blocking(move || {
+            if !permit() {
+                return Ok(false);
+            }
+            let (port, _) = sysfs::resolve(
+                Path::new(SYSFS),
+                room.mic_usb_port.as_deref(),
+                room.mic_serial.as_deref(),
+            )?;
+            if expected.is_some_and(|old| port != old) {
+                return Err(AudioError::Rejected);
+            }
+            operation(&XvfUsb::new(port), permit)
+        })
+        .await
+        .map_err(|error| channel_error("join XVF recovery", error))?
     }
 }
 
@@ -186,46 +216,12 @@ impl CaptureSource for AlsaCapture {
         true
     }
 
-    async fn reboot(&mut self) -> Result<(), AudioError> {
-        let port = if let Some(port) = self.port.clone() {
-            port
-        } else if let Some(port) = self.room.mic_usb_port.clone() {
-            port
-        } else if let Some(serial) = self.room.mic_serial.clone() {
-            tokio::task::spawn_blocking(move || {
-                sysfs::resolve(Path::new(SYSFS), None, Some(&serial)).map(|(port, _)| port)
-            })
-            .await
-            .map_err(|error| channel_error("resolve XVF port for reboot", error))??
-        } else {
-            return Err(AudioError::Unavailable);
-        };
-        XvfUsb::new(port).reboot().await
+    async fn reboot(&mut self, permit: RecoveryPermit) -> Result<bool, AudioError> {
+        self.recover(permit, XvfUsb::reboot).await
     }
 
-    async fn reset_stalled_usb(&mut self) -> Result<bool, AudioError> {
-        if self.worker.is_some() {
-            return Err(AudioError::Rejected);
-        }
-        let expected = self
-            .port
-            .clone()
-            .or_else(|| self.room.mic_usb_port.clone())
-            .ok_or(AudioError::Unavailable)?;
-        let room = self.room.clone();
-        tokio::task::spawn_blocking(move || {
-            let (port, _) = sysfs::resolve(
-                Path::new(SYSFS),
-                room.mic_usb_port.as_deref(),
-                room.mic_serial.as_deref(),
-            )?;
-            if port != expected {
-                return Err(AudioError::Rejected);
-            }
-            XvfUsb::new(port).reset_if_stalled()
-        })
-        .await
-        .map_err(|error| channel_error("join XVF output recovery", error))?
+    async fn reset_stalled_usb(&mut self, permit: RecoveryPermit) -> Result<bool, AudioError> {
+        self.recover(permit, XvfUsb::reset_if_stalled).await
     }
 
     fn dsp_probe(&self) -> Option<Arc<dyn DspProbe>> {

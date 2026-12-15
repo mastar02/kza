@@ -952,6 +952,9 @@ async fn repeated_protocol_errors_recover_only_after_quiet_and_control_failure_o
         async fn control_stalled(&self) -> bool {
             true
         }
+        async fn unmuted_for_recovery(&self) -> bool {
+            true
+        }
     }
 
     struct Source(Arc<Mutex<Vec<&'static str>>>);
@@ -990,7 +993,11 @@ async fn repeated_protocol_errors_recover_only_after_quiet_and_control_failure_o
         fn dsp_probe(&self) -> Option<Arc<dyn DspProbe>> {
             Some(Arc::new(Fault))
         }
-        async fn reset_stalled_usb(&mut self) -> Result<bool, AudioError> {
+        async fn reset_stalled_usb(
+            &mut self,
+            permit: nexa_audiod::traits::RecoveryPermit,
+        ) -> Result<bool, AudioError> {
+            assert!(permit());
             self.0.lock().unwrap().push("reset");
             Ok(true)
         }

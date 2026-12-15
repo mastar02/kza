@@ -1,6 +1,10 @@
 //! XVF input health from complete, consecutive raw PCM frames.
 
 use crate::dsp::{FRAME_SAMPLES, SAMPLE_RATE};
+use crate::traits::DspProbe;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 
 pub(crate) const RUN_FRAMES: usize = (6 * SAMPLE_RATE as usize).div_ceil(FRAME_SAMPLES);
 
@@ -25,6 +29,53 @@ impl FrozenSignal {
 pub(crate) struct SignalWatchdog {
     identical: usize,
     clipped: usize,
+}
+
+/// Never retire an otherwise live stream for digital silence or a stuck
+/// block without checking physical mute first. One background preflight per
+/// uninterrupted run. A failed read leaves the current PCM owner in place.
+pub(crate) struct FreezeCheck {
+    probe: Option<Arc<dyn DspProbe>>,
+    requested: bool,
+    task: JoinSet<Option<Instant>>,
+}
+
+impl FreezeCheck {
+    pub(crate) fn new(probe: Option<Arc<dyn DspProbe>>) -> Self {
+        Self {
+            probe,
+            requested: false,
+            task: JoinSet::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if self.requested {
+            self.requested = false;
+            self.task = JoinSet::new();
+        }
+    }
+
+    pub(crate) fn permitted(&mut self, idle: bool) -> bool {
+        if !idle {
+            if !self.task.is_empty() {
+                self.task = JoinSet::new();
+            }
+            return false;
+        }
+        if let Some(result) = self.task.try_join_next() {
+            return matches!(result, Ok(Some(at)) if at.elapsed() < Duration::from_millis(250));
+        }
+        if !self.requested
+            && let Some(probe) = &self.probe
+        {
+            self.requested = true;
+            let probe = Arc::clone(probe);
+            self.task
+                .spawn(async move { probe.unmuted_for_recovery().await.then(Instant::now) });
+        }
+        false
+    }
 }
 
 impl SignalWatchdog {

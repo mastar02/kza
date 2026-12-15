@@ -53,7 +53,17 @@ pub trait DspProbe: Send + Sync {
     async fn control_stalled(&self) -> bool {
         false
     }
+
+    /// Read-only preflight before giving up a still-running PCM stream.
+    /// Missing, stale or ambiguous hardware mute information is a veto.
+    async fn unmuted_for_recovery(&self) -> bool {
+        false
+    }
 }
+
+/// Recheck the capture epoch and shutdown state on the hardware worker
+/// immediately before a reset. This never substitutes for physical mute.
+pub type RecoveryPermit = Box<dyn Fn() -> bool + Send>;
 
 /// One room's mono f32 capture source at 16 kHz.
 pub trait CaptureSource: Send {
@@ -81,13 +91,20 @@ pub trait CaptureSource: Send {
         false
     }
 
-    /// Issue a hardware reboot on supported capture devices (e.g. XVF3800 USB).
-    fn reboot(&mut self) -> impl Future<Output = Result<(), AudioError>> + Send {
-        async { Ok(()) }
+    /// Return true only for a completed reboot. A veto is not an adapter
+    /// failure and must never enable an alternative reset.
+    fn reboot(
+        &mut self,
+        _permit: RecoveryPermit,
+    ) -> impl Future<Output = Result<bool, AudioError>> + Send {
+        async { Ok(false) }
     }
 
     /// Revalidate and reset a stalled control endpoint after all capture I/O has stopped.
-    fn reset_stalled_usb(&mut self) -> impl Future<Output = Result<bool, AudioError>> + Send {
+    fn reset_stalled_usb(
+        &mut self,
+        _permit: RecoveryPermit,
+    ) -> impl Future<Output = Result<bool, AudioError>> + Send {
         async { Ok(false) }
     }
 

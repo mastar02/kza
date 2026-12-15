@@ -142,8 +142,12 @@ impl OutputMonitor {
             && self.watchdog.access.try_write().is_ok()
         {
             let probe = Arc::clone(&self.probe);
-            self.check
-                .spawn(async move { (failed, probe.control_stalled().await) });
+            self.check.spawn(async move {
+                // An unreadable mute state is not permission to retire
+                // working capture, even with proven playback trouble.
+                let ready = probe.control_stalled().await && probe.unmuted_for_recovery().await;
+                (failed, ready)
+            });
         }
         None
     }
@@ -158,6 +162,7 @@ mod tests {
     struct Probe {
         reads: AtomicUsize,
         stalled: bool,
+        unmuted: bool,
     }
 
     #[tonic::async_trait]
@@ -170,15 +175,20 @@ mod tests {
             self.reads.fetch_add(1, Ordering::Relaxed);
             self.stalled
         }
+
+        async fn unmuted_for_recovery(&self) -> bool {
+            self.unmuted
+        }
     }
 
     #[tokio::test]
     async fn probe_requires_quiet_and_two_independent_faults() {
-        for stalled in [true, false] {
+        for (stalled, unmuted) in [(true, true), (true, false), (false, true)] {
             let watchdog = Arc::new(OutputWatchdog::default());
             let probe = Arc::new(Probe {
                 reads: AtomicUsize::new(0),
                 stalled,
+                unmuted,
             });
             let mut monitor = OutputMonitor::new(Arc::clone(&watchdog), probe.clone());
             let now = Instant::now();
@@ -201,9 +211,9 @@ mod tests {
             tokio::task::yield_now().await;
             assert_eq!(probe.reads.load(Ordering::Relaxed), 2);
             let guard = monitor.observe(true, due + QUIET);
-            assert_eq!(guard.is_some(), stalled);
+            assert_eq!(guard.is_some(), stalled && unmuted);
             assert!(watchdog.pending(due + QUIET).is_none());
-            assert_eq!(watchdog.access.try_read().is_err(), stalled);
+            assert_eq!(watchdog.access.try_read().is_err(), stalled && unmuted);
             drop(guard);
             assert!(watchdog.access.try_read().is_ok());
         }

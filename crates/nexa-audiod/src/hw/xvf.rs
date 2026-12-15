@@ -2,6 +2,9 @@
 
 use nexa_config::XvfTuning;
 
+#[cfg(any(test, all(target_os = "linux", feature = "hardware")))]
+mod recovery;
+
 pub const INTERFACE: u8 = 3;
 const REQUEST: u8 = 0;
 const WRITE_VENDOR: u8 = 0x40;
@@ -111,11 +114,11 @@ mod native {
     use rusb::DeviceHandle;
 
     use super::{
-        ControlSetup, INTERFACE, azimuth_read_setup, parse_auto_beam_f32, reboot_frame,
+        ControlSetup, INTERFACE, azimuth_read_setup, parse_auto_beam_f32, reboot_frame, recovery,
         tuning_frames,
     };
     use crate::hw::sysfs::parse_usb_port;
-    use crate::traits::{AudioError, DspProbe, XvfTransport};
+    use crate::traits::{AudioError, DspProbe, RecoveryPermit, XvfTransport};
 
     const XVF_VID: u16 = 0x2886;
     const XVF_PID: u16 = 0x001a;
@@ -181,15 +184,35 @@ mod native {
             Self::control_io_error(handle)
         }
 
+        fn read_pin_state(
+            handle: &DeviceHandle<rusb::GlobalContext>,
+            setup: ControlSetup,
+            data: &mut [u8],
+        ) -> Option<usize> {
+            handle
+                .read_control(
+                    setup.request_type,
+                    setup.request,
+                    setup.value,
+                    setup.index,
+                    data,
+                    TIMEOUT,
+                )
+                .ok()
+        }
+
         /// Called only after the capture worker joined. The same verified USB handle
         /// serves the final probe and the device reset. Never reset the parent hub.
-        pub(crate) fn reset_if_stalled(&self) -> Result<bool, AudioError> {
+        pub(crate) fn reset_if_stalled(&self, permit: RecoveryPermit) -> Result<bool, AudioError> {
             let handle = self.open()?;
             if !Self::repeated_control_error(&handle) {
                 return Ok(false);
             }
-            handle.reset().map_err(usb_error)?;
-            Ok(true)
+            recovery::guarded(
+                |setup, data| Self::read_pin_state(&handle, setup, data),
+                permit,
+                || handle.reset().map_err(usb_error),
+            )
         }
 
         pub(crate) fn apply(&self, tuning: &nexa_config::XvfTuning) -> Result<(), AudioError> {
@@ -244,19 +267,30 @@ mod native {
 
         /// Deliberately reboot only the device at this port. The next capture start
         /// resolves the re-enumerated device and reapplies room tuning.
-        pub async fn reboot(&self) -> Result<(), AudioError> {
-            let device = self.clone();
-            tokio::task::spawn_blocking(move || {
-                let frame = reboot_frame();
-                write(&device.open()?, frame.setup, &frame.payload)
-            })
-            .await
-            .map_err(|_| AudioError::Unavailable)?
+        pub(crate) fn reboot(&self, permit: RecoveryPermit) -> Result<bool, AudioError> {
+            let handle = self.open()?;
+            let frame = reboot_frame();
+            recovery::guarded(
+                |setup, data| Self::read_pin_state(&handle, setup, data),
+                permit,
+                || write(&handle, frame.setup, &frame.payload),
+            )
         }
     }
 
     #[tonic::async_trait]
     impl DspProbe for XvfUsb {
+        async fn unmuted_for_recovery(&self) -> bool {
+            let device = self.clone();
+            tokio::task::spawn_blocking(move || {
+                device.open().is_ok_and(|handle| {
+                    recovery::unmuted(|setup, data| Self::read_pin_state(&handle, setup, data))
+                })
+            })
+            .await
+            .unwrap_or(false)
+        }
+
         async fn control_stalled(&self) -> bool {
             let device = self.clone();
             tokio::task::spawn_blocking(move || {

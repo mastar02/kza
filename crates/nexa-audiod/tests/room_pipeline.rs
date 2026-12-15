@@ -11,7 +11,8 @@ use nexa_audiod::hw::{amp::Ma1260, simulation::Simulation};
 use nexa_audiod::ring::{CaptureProducer, PushError};
 use nexa_audiod::runtime::{RoomPipeline, SharedShadow, run_capture_control};
 use nexa_audiod::traits::{
-    AudioError, CaptureCounters, CaptureSource, DspProbe, ShadowStt, VadEngine, WakeEngine,
+    AudioError, CaptureCounters, CaptureSource, DspProbe, RecoveryPermit, ShadowStt, VadEngine,
+    WakeEngine,
 };
 use nexa_config::{Ma1260Connection, RoomDefinition, XvfTuning};
 use nexa_proto::v1::audio_service_server::AudioService as AudioRpc;
@@ -1742,9 +1743,14 @@ impl CaptureSource for DeadIsochSource {
         true
     }
 
-    async fn reboot(&mut self) -> Result<(), AudioError> {
+    fn dsp_probe(&self) -> Option<Arc<dyn DspProbe>> {
+        Some(Arc::new(watchdog::Events::unmuted()))
+    }
+
+    async fn reboot(&mut self, permit: RecoveryPermit) -> Result<bool, AudioError> {
+        assert!(permit());
         self.reboots.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1768,13 +1774,24 @@ async fn dead_isochronous_watchdog_reboots_and_enforces_hourly_rate_limit() {
             Detector,
             0.4,
         );
-        let worker = tokio::spawn(pipeline.run(service, shadow, shutdown.clone()));
+        let worker = tokio::spawn(pipeline.run(service.clone(), shadow, shutdown.clone()));
         let coordinator = tokio::spawn(run_capture_control(capture, shutdown));
 
-        while starts.load(Ordering::Relaxed) < 6 {
+        while starts.load(Ordering::Relaxed) < 5 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        while !service
+            .get_health(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner()
+            .detail
+            .contains("capture_zero_runs=5")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(reboots.load(Ordering::Relaxed), 4);
+        assert_eq!(starts.load(Ordering::Relaxed), 5);
         stop.send_replace(true);
         worker.await.unwrap().unwrap();
         coordinator.await.unwrap().unwrap();
@@ -2192,7 +2209,7 @@ async fn dsp_probe_runs_only_with_ambient_demand_and_pauses_during_active_wake_c
 }
 
 struct NoAudioFailSource {
-    reject_firmware: bool,
+    firmware: fn() -> Result<bool, AudioError>,
     events: Arc<Mutex<Vec<&'static str>>>,
 }
 
@@ -2219,22 +2236,28 @@ impl CaptureSource for NoAudioFailSource {
         true
     }
 
-    async fn reboot(&mut self) -> Result<(), AudioError> {
-        self.events.lock().unwrap().push("reboot");
-        if self.reject_firmware {
-            return Err(AudioError::Unavailable);
-        }
-        Ok(())
+    async fn reboot(&mut self, permit: RecoveryPermit) -> Result<bool, AudioError> {
+        assert!(permit());
+        let result = (self.firmware)();
+        self.events
+            .lock()
+            .unwrap()
+            .push(if matches!(result, Ok(false)) {
+                "veto"
+            } else {
+                "reboot"
+            });
+        result
     }
 
-    async fn reset_stalled_usb(&mut self) -> Result<bool, AudioError> {
+    async fn reset_stalled_usb(&mut self, permit: RecoveryPermit) -> Result<bool, AudioError> {
+        assert!(permit());
         self.events.lock().unwrap().push("reset");
         Ok(true)
     }
 }
 
-#[tokio::test]
-async fn failed_firmware_reboot_can_request_one_device_check_after_three_silent_failures() {
+async fn failed_start_recovery(veto: bool) -> (Vec<&'static str>, String) {
     let (capture, _) = services();
     let service = Arc::new(
         AudioService::new(
@@ -2256,7 +2279,11 @@ async fn failed_firmware_reboot_can_request_one_device_check_after_three_silent_
         RoomPipeline::new(
             &room("living"),
             NoAudioFailSource {
-                reject_firmware: true,
+                firmware: if veto {
+                    || Ok(false)
+                } else {
+                    || Err(AudioError::Unavailable)
+                },
                 events: events.clone(),
             },
             Detector,
@@ -2274,9 +2301,9 @@ async fn failed_firmware_reboot_can_request_one_device_check_after_three_silent_
             .lock()
             .unwrap()
             .iter()
-            .filter(|e| **e == "reboot")
+            .filter(|e| **e == "reboot" || **e == "veto")
             .count()
-            < 2
+            < if veto { 1 } else { 2 }
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2286,6 +2313,28 @@ async fn failed_firmware_reboot_can_request_one_device_check_after_three_silent_
     stop.send_replace(true);
     worker.await.unwrap().unwrap();
     let log = events.lock().unwrap().clone();
+    let health = service
+        .get_health(Request::new(Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    (log, health.detail)
+}
+
+#[tokio::test]
+async fn firmware_veto_is_neither_a_reboot_nor_permission_for_usb_reset() {
+    let (log, detail) = failed_start_recovery(true).await;
+    assert_eq!(
+        &log[..7],
+        ["start", "stop", "start", "stop", "start", "stop", "veto"]
+    );
+    assert!(!log.contains(&"reset"));
+    assert!(detail.contains("watchdog_reboots=0"));
+}
+
+#[tokio::test]
+async fn failed_firmware_reboot_can_request_one_device_check_after_three_silent_failures() {
+    let (log, detail) = failed_start_recovery(false).await;
     assert_eq!(
         &log[..8],
         [
@@ -2293,12 +2342,7 @@ async fn failed_firmware_reboot_can_request_one_device_check_after_three_silent_
         ]
     );
     assert_eq!(log.iter().filter(|e| **e == "reset").count(), 1);
-    let health = service
-        .get_health(Request::new(Empty {}))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(health.detail.contains("watchdog_reboots=1"));
+    assert!(detail.contains("watchdog_reboots=1"));
 }
 
 #[tokio::test]
@@ -2311,7 +2355,7 @@ async fn watchdog_stops_before_reboot_and_reboots_after_consecutive_no_audio_fai
             RoomPipeline::new(
                 &room("living"),
                 NoAudioFailSource {
-                    reject_firmware: false,
+                    firmware: || Ok(true),
                     events: Arc::clone(&events),
                 },
                 Detector,
@@ -2401,10 +2445,15 @@ impl CaptureSource for PartialZeroSource {
         true
     }
 
-    async fn reboot(&mut self) -> Result<(), AudioError> {
+    fn dsp_probe(&self) -> Option<Arc<dyn DspProbe>> {
+        Some(Arc::new(watchdog::Events::unmuted()))
+    }
+
+    async fn reboot(&mut self, permit: RecoveryPermit) -> Result<bool, AudioError> {
+        assert!(permit());
         self.events.lock().unwrap().push("reboot");
         self.reboots.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -2555,9 +2604,10 @@ impl CaptureSource for IntermittentInput {
     fn supports_dead_isoch_watchdog(&self) -> bool {
         true
     }
-    async fn reboot(&mut self) -> Result<(), AudioError> {
+    async fn reboot(&mut self, permit: RecoveryPermit) -> Result<bool, AudioError> {
+        assert!(permit());
         self.reboots.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -2783,7 +2833,7 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 .into_inner();
             let (stop, shutdown) = watch::channel(false);
             let (sender, receiver) = mpsc::channel(64);
-            let events = Arc::new(watchdog::Events::default());
+            let events = Arc::new(watchdog::Events::unmuted());
             let worker = tokio::spawn(
                 RoomPipeline::new(
                     &room("living"),
@@ -2862,6 +2912,7 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                     health.detail
                 );
                 assert_eq!(events.reboots.load(Ordering::Relaxed), 0);
+                assert_eq!(events.checks.load(Ordering::Relaxed), 0);
             }
             // Two moderate frames need a wake. Three moderate frames or
             // two strong ones should stop TTS before the wake arrives.

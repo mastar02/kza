@@ -165,7 +165,7 @@ async fn a_gap_during_a_partial_read_clears_the_hardware_watchdog() {
         let (_, service) = services();
         let (tx, rx) = mpsc::channel(4);
         let (stop, shutdown) = watch::channel(false);
-        let events = Arc::new(watchdog::Events::default());
+        let events = Arc::new(watchdog::Events::unmuted());
         let resets = Arc::new(AtomicUsize::new(0));
         let worker = tokio::spawn(
             RoomPipeline::new(
@@ -189,6 +189,7 @@ async fn a_gap_during_a_partial_read_clears_the_hardware_watchdog() {
             }
             wait_for_frames(&service, turn * 74).await;
             assert_eq!(events.reboots.load(Ordering::Relaxed), 0);
+            assert_eq!(events.checks.load(Ordering::Relaxed), 0);
             if turn == 1 {
                 tx.send((false, vec![0.001; FRAME_SAMPLES - 1]))
                     .await
@@ -199,6 +200,11 @@ async fn a_gap_during_a_partial_read_clears_the_hardware_watchdog() {
                 }
             }
         }
+        tx.send((false, vec![0.001; FRAME_SAMPLES])).await.unwrap();
+        while events.checks.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(events.reboots.load(Ordering::Relaxed), 0);
         tx.send((false, vec![0.001; FRAME_SAMPLES])).await.unwrap();
         while events.reboots.load(Ordering::Relaxed) == 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;

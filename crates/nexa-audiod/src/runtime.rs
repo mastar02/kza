@@ -23,10 +23,10 @@ use crate::endpoint::{EndpointDecision, EndpointTelemetry, PostWakeEndpoint};
 use crate::grpc::{AmbientDemand, AudioService, WakeEvent};
 use crate::prefix_guard::PrefixGuard;
 use crate::ring::{CaptureConsumer, capture_ring_with_frames};
-use crate::signal_watchdog::{FrozenSignal, RUN_FRAMES, SignalWatchdog};
+use crate::signal_watchdog::{FreezeCheck, FrozenSignal, RUN_FRAMES, SignalWatchdog};
 use crate::traits::{
-    AmpTransport, AudioError, CaptureSource, DspProbe, PlaybackOutput, ShadowStt, VadEngine,
-    WakeEngine,
+    AmpTransport, AudioError, CaptureSource, DspProbe, PlaybackOutput, RecoveryPermit, ShadowStt,
+    VadEngine, WakeEngine,
 };
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
@@ -285,6 +285,11 @@ struct CaptureGate {
 }
 
 impl CaptureGate {
+    fn recovery_permit(&self, epoch: u64) -> RecoveryPermit {
+        let gate = self.clone();
+        Box::new(move || gate.epoch() == Some(epoch))
+    }
+
     fn epoch(&self) -> Option<u64> {
         if *self.shutdown.borrow() || *self.room_closed.borrow() {
             return None;
@@ -419,7 +424,7 @@ pub struct RoomPipeline<C, V, W> {
 #[derive(Debug)]
 struct RoomProcessor<V, W> {
     // Survives inference errors. A working mic must not be rebooted for a model fault.
-    had_signal: bool,
+    received_frame: bool,
     room: MicrophoneRoomStatus,
     inference: Arc<Mutex<(V, W)>>,
     wake_threshold: f32,
@@ -437,7 +442,7 @@ where
         Self {
             source,
             processor: RoomProcessor {
-                had_signal: false,
+                received_frame: false,
                 room: MicrophoneRoomStatus {
                     room_id: room.room_id.clone(),
                     room_name: room.name.clone(),
@@ -515,7 +520,7 @@ where
             };
 
             let started = Instant::now();
-            self.processor.had_signal = false;
+            self.processor.received_frame = false;
             let (producer, mut consumer) = capture_ring_with_frames(CAPTURE_RING_FRAMES);
             let (utterances, pending) = mpsc::channel(1);
             let capture_busy = Arc::new(AtomicBool::new(false));
@@ -568,6 +573,7 @@ where
                 && gate.epoch() == Some(epoch)
             {
                 let dsp_probe = self.source.dsp_probe();
+                let freeze_check = check_dead_isoch.then(|| FreezeCheck::new(dsp_probe.clone()));
                 let output_monitor = check_dead_isoch
                     .then(|| service.output_monitor(&zone_id(&room_id), dsp_probe.clone()))
                     .flatten();
@@ -604,7 +610,7 @@ where
                         epoch,
                         Arc::clone(&capture_busy),
                         beam_rx,
-                        check_dead_isoch,
+                        freeze_check,
                         output_monitor,
                         &reboot_limiter,
                     )
@@ -666,7 +672,7 @@ where
             };
             retired?;
 
-            if self.processor.had_signal || gate.epoch().is_none() {
+            if self.processor.received_frame || gate.epoch().is_none() {
                 consecutive_no_audio_failures = 0;
             } else if frozen.is_none() && session_had_error {
                 consecutive_no_audio_failures = consecutive_no_audio_failures.saturating_add(1);
@@ -687,9 +693,9 @@ where
                                 %room_id,
                                 reason,
                                 consecutive_no_audio_failures,
-                                "XVF3800 watchdog issuing hardware reboot"
+                                "XVF3800 watchdog checking hardware reboot"
                             );
-                            let reboot = self.source.reboot().await;
+                            let reboot = self.source.reboot(gate.recovery_permit(epoch)).await;
                             drop(slot);
                             if let Err(error) = reboot {
                                 tracing::warn!(
@@ -703,8 +709,10 @@ where
                                 {
                                     output_guard = service.after_failed_reboot(&zone_id(&room_id));
                                 }
-                            } else {
+                            } else if matches!(reboot, Ok(true)) {
                                 service.record_watchdog_reboot();
+                            } else {
+                                tracing::info!(%room_id, "XVF3800 reboot withheld by capture or hardware mute guard");
                             }
                         } else {
                             tracing::warn!(
@@ -722,13 +730,17 @@ where
                     // No live PCM handle remains. Output repair shares the room's
                     // hardware budget and additionally permits just one attempt/hour.
                     if reboot_limiter.try_acquire(Instant::now()) {
-                        match self.source.reset_stalled_usb().await {
+                        match self
+                            .source
+                            .reset_stalled_usb(gate.recovery_permit(epoch))
+                            .await
+                        {
                             Ok(true) => {
                                 service.record_watchdog_reboot();
                                 tracing::warn!(%room_id, "XVF3800 watchdog reset stalled USB device");
                             }
                             Ok(false) => {
-                                tracing::info!(%room_id, "XVF3800 control failure not confirmed; reset skipped")
+                                tracing::info!(%room_id, "XVF3800 control fault or safe reset not confirmed; reset skipped")
                             }
                             Err(error) => {
                                 tracing::warn!(%room_id, error = %error.cause(), "XVF3800 USB recovery failed")
@@ -1649,12 +1661,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     epoch: u64,
     capture_busy: Arc<AtomicBool>,
     mut latest_azimuth: watch::Receiver<Option<BeamReading>>,
-    check_dead_isoch: bool,
+    mut freeze_check: Option<FreezeCheck>,
     mut output_monitor: Option<crate::output_watchdog::OutputMonitor>,
     reboot_limiter: &RebootRateLimiter,
 ) -> Result<ProcessExit, AudioError> {
     let RoomProcessor {
-        had_signal,
+        received_frame,
         room,
         inference,
         wake_threshold,
@@ -1767,6 +1779,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             ambient_history = AmbientHistory::default();
             ambient_clock.reset(&consumer, 0);
             watchdog = SignalWatchdog::default();
+            if let Some(check) = &mut freeze_check {
+                check.clear();
+            }
             compare = false;
             filled = 0;
             // Preserve the original frame deadline even if the source
@@ -1804,9 +1819,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             tracing::warn!(room_id = %room.room_id, %error, "microphone diagnostics update failed");
         }
 
-        if rms > 0.0 {
-            *had_signal = true;
-        }
+        // A complete frame of digital silence may be hardware mute. It
+        // proves the transport is alive even if a later read fails.
+        *received_frame = true;
         // A registry failure must continue to suppress ambient capture.
         let playback = service.playback_frame(&zone);
         let speaking = !matches!(playback, Ok(None));
@@ -1824,7 +1839,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 || follow_up_segment_active,
             Ordering::Release,
         );
-        if check_dead_isoch {
+        if let Some(check) = &mut freeze_check {
             compare = true;
             let frozen = watchdog.observe(&frame, same);
             if watchdog.clipping_started() {
@@ -1839,9 +1854,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     tracing::warn!(room_id = %room.room_id, reason = signal.reason(),
                         frames = RUN_FRAMES, busy, "XVF3800 frozen input detected");
                 }
-                if !busy {
+                if check.permitted(!busy && reboot_limiter.available(Instant::now())) {
                     return Ok(ProcessExit::Frozen(signal));
                 }
+            } else {
+                check.clear();
             }
         }
 
