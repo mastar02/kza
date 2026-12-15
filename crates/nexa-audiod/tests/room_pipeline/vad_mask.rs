@@ -303,7 +303,6 @@ async fn identical_pcm_with_and_without_an_unvoiced_primary_before_the_clear_wak
 }
 
 #[tokio::test]
-#[ignore = "candidate target: preserve the second request at the end of the no-speech window"]
 async fn no_loss_when_speech_begins_on_the_last_two_frames() {
     for gap in [31, 32] {
         let track = Track::new(gap, 0.41, 0., 0, 0.07);

@@ -10,7 +10,7 @@ const COOLDOWN: Duration = Duration::from_secs(30);
 const QUIET_TO_NORMAL: Duration = Duration::from_secs(120);
 const FOLLOW_UP_GRACE: Duration = Duration::from_secs(12);
 const STRICT_SCORE: f32 = 0.45;
-const COOLDOWN_OVERRIDE: f32 = 0.85;
+pub(crate) const COOLDOWN_OVERRIDE: f32 = 0.85;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum GuardState {

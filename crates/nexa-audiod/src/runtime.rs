@@ -2234,7 +2234,18 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let used = remaining.min(frame.len());
             recording.append_stamped(&frame[..used], origin);
             claim.observe_frame(rms, speech, endpoint.level_threshold());
-            let decision = endpoint.observe(rms, Some(speech), frame_duration(used));
+            // A second peak can keep a just-started word intact. It cannot
+            // change the original claim, score, parent, timing or prefix.
+            let decision = endpoint.observe_primary(
+                rms,
+                Some(speech),
+                frame_duration(used),
+                !speaking && !recording.leading_speech_cut && recording.follow_up_of.is_none(),
+                || {
+                    score >= wake_threshold.max(crate::ambient_guard::COOLDOWN_OVERRIDE)
+                        && guard.permits_secondary(now, score)
+                },
+            );
             if decision == EndpointDecision::Listening {
                 current = Some((endpoint, recording, claim));
             } else if decision.dispatches() {
@@ -2342,6 +2353,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let endpoint = PostWakeEndpoint::with_preroll_speech(
                 floor,
                 preroll_voiced_frames >= PREROLL_MIN_VOICED_FRAMES,
+            )
+            .with_late_onset_allowed(
+                !speaking
+                    && interrupted.frames.is_empty()
+                    && preroll_voiced_frames == 0
+                    && (0.0..0.2).contains(&speech),
             );
             #[cfg(feature = "voice-lab")]
             let endpoint = endpoint.with_lab_settle_ms(*lab_settle_ms);

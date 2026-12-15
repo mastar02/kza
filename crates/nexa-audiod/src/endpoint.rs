@@ -61,6 +61,15 @@ impl EndpointDecision {
     }
 }
 
+// Only a silent primary may wait for the rest of a word that begins
+// at the no-speech deadline. Ordinary and secondary endpoints stay off.
+#[derive(Debug, PartialEq, Eq)]
+enum LateOnset {
+    Off,
+    Eligible,
+    Confirming,
+}
+
 /// One post-wake capture. Starts from the room's pre-wake noise floor and can adapt
 /// downward if hardware AGC ducks the post-wake room floor after the wake word.
 #[derive(Debug)]
@@ -69,6 +78,7 @@ pub struct PostWakeEndpoint {
     current_floor: f32,
     level_threshold: f32,
     preroll_voiced: bool,
+    late_onset: LateOnset,
     peak_voice_rms: f32,
     peak_vad: f32,
     saw_vad: bool,
@@ -108,6 +118,7 @@ impl PostWakeEndpoint {
             current_floor: floor,
             level_threshold: floor * NOISE_RATIO,
             preroll_voiced,
+            late_onset: LateOnset::Off,
             peak_voice_rms: 0.0,
             peak_vad: 0.0,
             saw_vad: false,
@@ -126,6 +137,14 @@ impl PostWakeEndpoint {
             quiet_below_floor: Vec::with_capacity(64),
             decision: EndpointDecision::Listening,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_late_onset_allowed(mut self, allowed: bool) -> Self {
+        if allowed && !self.preroll_voiced {
+            self.late_onset = LateOnset::Eligible;
+        }
+        self
     }
 
     #[cfg(feature = "voice-lab")]
@@ -174,10 +193,43 @@ impl PostWakeEndpoint {
         vad_probability: Option<f32>,
         duration: Duration,
     ) -> EndpointDecision {
+        self.observe_primary(rms, vad_probability, duration, false, || false)
+    }
+
+    pub(crate) fn observe_primary(
+        &mut self,
+        rms: f32,
+        vad_probability: Option<f32>,
+        duration: Duration,
+        available: bool,
+        strong_wake: impl FnOnce() -> bool,
+    ) -> EndpointDecision {
         if self.decision != EndpointDecision::Listening || duration.is_zero() {
             return self.decision;
         }
         let duration = duration.min(self.remaining());
+        // Frames 31 and 32 have fewer than 240 ms left to establish
+        // speech. Require a new strong peak on the very first voiced
+        // frame, then continuous VAD AND level through all three frames.
+        // A playback or gap cancels this one chance, never resets the cap.
+        let mut interrupted = false;
+        if self.late_onset != LateOnset::Off {
+            let voiced = available
+                && duration == Duration::from_millis(80)
+                && rms.is_finite()
+                && rms >= self.effective_level_threshold()
+                && vad_probability.is_some_and(|p| (VAD_THRESHOLD..=1.).contains(&p));
+            if self.late_onset == LateOnset::Confirming {
+                interrupted = !voiced;
+            } else if !available
+                || !self.voice.is_zero()
+                || self.peak_vad >= VAD_MIN_SPEECH_EVIDENCE
+            {
+                self.late_onset = LateOnset::Off;
+            } else if voiced && self.elapsed + 2 * duration >= NO_SPEECH_TIMEOUT && strong_wake() {
+                self.late_onset = LateOnset::Confirming;
+            }
+        }
         let frame = ObservedFrame {
             rms,
             vad_probability,
@@ -239,7 +291,16 @@ impl PostWakeEndpoint {
 
         let has_speech_evidence = self.has_speech_evidence();
 
-        if self.voice >= min_voice && self.elapsed >= MIN_LISTEN && quiet && has_speech_evidence {
+        if self.voice >= MIN_VOICE {
+            self.late_onset = LateOnset::Off;
+        }
+        if interrupted {
+            self.decision = EndpointDecision::NoSpeech;
+        } else if self.voice >= min_voice
+            && self.elapsed >= MIN_LISTEN
+            && quiet
+            && has_speech_evidence
+        {
             self.decision = EndpointDecision::Complete;
         } else if self.preroll_voiced
             && self.voice < PREROLL_MIN_POST_VOICE
@@ -252,6 +313,7 @@ impl PostWakeEndpoint {
             self.close_at_max();
         } else if (!has_speech_evidence || (self.voice < MIN_VOICE && !self.preroll_voiced))
             && self.elapsed >= NO_SPEECH_TIMEOUT
+            && self.late_onset != LateOnset::Confirming
         {
             self.decision = EndpointDecision::NoSpeech;
         }
@@ -506,6 +568,103 @@ mod tests {
             }
         }
         assert_eq!(clatter_decision, EndpointDecision::NoSpeech);
+    }
+}
+
+#[cfg(test)]
+mod late_onset_tests {
+    use super::{EndpointDecision::*, *};
+
+    const FRAME: Duration = Duration::from_millis(80);
+
+    fn quiet(n: usize) -> PostWakeEndpoint {
+        let mut e = PostWakeEndpoint::new(0.001).with_late_onset_allowed(true);
+        for _ in 0..n {
+            assert_eq!(
+                e.observe_primary(0., Some(0.), FRAME, true, || panic!("unneeded guard check")),
+                Listening
+            );
+        }
+        e
+    }
+
+    #[test]
+    fn playback_or_a_break_in_joint_evidence_aborts_on_either_confirmation_frame() {
+        for before in [30, 31] {
+            for extra in [0, 1] {
+                for (available, rms, vad) in [
+                    (false, 0.07, Some(1.)), // Playback started.
+                    (true, 0.0001, Some(1.)),
+                    (true, 0.07, Some(0.499)),
+                    (true, 0.07, None),
+                    (true, 0.07, Some(f32::NAN)),
+                    (true, f32::NAN, Some(1.)),
+                ] {
+                    let mut e = quiet(before);
+                    assert_eq!(
+                        e.observe_primary(0.07, Some(1.), FRAME, true, || true),
+                        Listening
+                    );
+                    for _ in 0..extra {
+                        assert_eq!(
+                            e.observe_primary(0.07, Some(1.), FRAME, true, || panic!()),
+                            Listening
+                        );
+                    }
+                    assert_eq!(
+                        e.observe_primary(rms, vad, FRAME, available, || panic!()),
+                        NoSpeech
+                    );
+                    assert_eq!(
+                        e.observe_primary(0.07, Some(1.), FRAME, true, || true),
+                        NoSpeech
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_nonprimary_or_preceding_partial_voice_never_borrows_the_later_peak() {
+        let mut ordinary = PostWakeEndpoint::new(0.001);
+        for _ in 0..31 {
+            assert_eq!(ordinary.observe(0., Some(0.), FRAME), Listening);
+        }
+        assert_eq!(ordinary.observe(0.05, Some(1.), FRAME), NoSpeech);
+
+        for (available, rms, vad) in [(false, 0., 0.), (true, 0., 0.2), (true, 0.05, 0.)] {
+            let mut e = quiet(30);
+            assert_eq!(
+                e.observe_primary(rms, Some(vad), FRAME, available, || panic!()),
+                Listening
+            );
+            assert_eq!(
+                e.observe_primary(0.05, Some(1.), FRAME, true, || panic!()),
+                NoSpeech
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_strong_peak_does_not_buy_a_new_capture_or_reset_its_clock() {
+        let mut e = quiet(31);
+        let mut checks = 0;
+        for _ in 0..31 {
+            assert_eq!(
+                e.observe_primary(0.05, Some(0.5), FRAME, true, || {
+                    checks += 1;
+                    true
+                }),
+                Listening
+            );
+        }
+        assert_eq!(checks, 1);
+        assert_eq!(e.remaining(), Duration::from_millis(40));
+        assert_eq!(
+            e.observe_primary(0.05, Some(0.5), FRAME, true, || panic!()),
+            IncompleteAtMax
+        );
+        assert!(e.remaining().is_zero());
     }
 }
 
