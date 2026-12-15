@@ -19,6 +19,8 @@
   const unsaved = $derived(info?.persistence_failed === true)
   const privateMode = $derived(info?.private_mode === true)
   const comparison = $derived(comparisonTotals(info))
+  const incomplete = $derived([info?.archive_skipped, info?.archive_evicted, info?.archive_unreadable]
+    .some(n => typeof n === 'number' && n > 0))
   const channels = $derived(channelTotals(info))
   const decibels = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   const hasRevision = $derived(known && !unsaved && typeof info?.revision === 'string' && info.revision.length > 0)
@@ -132,9 +134,18 @@
             </dl>
           </div>
         </div>
-        <p class="possible"><strong>Posibles activaciones perdidas · {comparison?.possible ?? '–'}</strong></p>
-        <p class="muted">Se cuenta un tramo de charla cuando la lectura original o la tercera empieza con «Nexa» y
-          no hay ningún intento de pedido simultáneo en la casa. Son indicios que requieren revisión.</p>
+        {#if comparison}
+          <p class="possible"><strong>Posibles activaciones perdidas · {comparison.possible}</strong></p>
+          <p class="muted">Se cuenta un tramo de charla cuando la lectura original o la tercera empieza con «Nexa» y
+            no se conservó un intento de pedido simultáneo en ninguna sala. Son indicios que requieren revisión.</p>
+          {#if incomplete}
+            <p>Faltan tramos. Los indicios son incompletos y pueden sobreestimar las activaciones perdidas
+              si se descartó un pedido que Nexa sí detectó.</p>
+          {/if}
+        {:else}
+          <p role="alert" class="error">No se pudieron verificar los contadores de la tercera lectura.
+            Podés pausar y borrar los audios igual.</p>
+        {/if}
         <p class="muted">Tramos descartados · {count(info?.archive_skipped)}.
           De esos, {count(info?.archive_unverified)} por inicio sin verificar y {count(info?.archive_boundary)} por posible audio anterior al permiso.
           Errores al leer textos o etiquetas · {count(info?.archive_unreadable)}.

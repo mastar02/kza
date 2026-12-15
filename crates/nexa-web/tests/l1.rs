@@ -784,6 +784,87 @@ async fn system_daemons_ml_reload_and_zone_volume_enforce_permissions_and_bounds
 }
 
 #[tokio::test]
+async fn inconsistent_diagnostics_cannot_block_get_or_mask_a_confirmed_pause() {
+    use nexa_proto::v1::{ActorRequest, CommandReviewStatus, SetCommandReviewRequest};
+    use nexa_web::clients::Brain;
+
+    struct BrokenCounts(Arc<dyn Brain>);
+    fn corrupt(mut v: CommandReviewStatus) -> CommandReviewStatus {
+        v.comparison_changed = u32::MAX;
+        v
+    }
+    #[tonic::async_trait]
+    impl Brain for BrokenCounts {
+        async fn get_command_review(
+            &self,
+            req: ActorRequest,
+        ) -> Result<CommandReviewStatus, tonic::Status> {
+            self.0.get_command_review(req).await.map(corrupt)
+        }
+        async fn set_command_review(
+            &self,
+            req: SetCommandReviewRequest,
+        ) -> Result<CommandReviewStatus, tonic::Status> {
+            self.0.set_command_review(req).await.map(corrupt)
+        }
+    }
+
+    let mut fixture = TestMode::new().await.unwrap();
+    fixture.clients.brain = Arc::new(BrokenCounts(fixture.clients.brain));
+    let app = fixture
+        .app(Origin::parse(ORIGIN).unwrap(), false, None)
+        .unwrap();
+    let request = async |method: &str, body: Body| {
+        let response = call(
+            &app,
+            method,
+            "/api/admin/command-review",
+            Some(OPERATOR_TOKEN),
+            Some(ORIGIN),
+            body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let doc = document(response).await;
+        for key in [
+            "comparison_completed",
+            "comparison_failed",
+            "comparison_changed",
+            "possible_wake_misses",
+            "rows",
+            "text",
+            "voice",
+            "room_id",
+        ] {
+            assert!(doc.get(key).is_none());
+        }
+        doc
+    };
+    let initial = request("GET", Body::empty()).await;
+    let active = request(
+        "POST",
+        Body::from(
+            json!({
+                "enabled": true, "expected_revision":initial["revision"], "consent_confirmed":true,
+                "conversation_consent_confirmed":true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(active["enabled"], true);
+    assert_eq!(request("GET", Body::empty()).await, active);
+    let paused = request("POST", Body::from(r#"{"enabled":false}"#)).await;
+    assert_eq!(paused["enabled"], false);
+    assert_eq!(paused["private_mode"], true);
+    assert_ne!(paused["revision"], active["revision"]);
+    for key in ["retained", "saved_requests", "saved_segments"] {
+        assert_eq!(paused[key], 0);
+    }
+    assert_eq!(request("GET", Body::empty()).await, paused);
+}
+
+#[tokio::test]
 async fn command_review_is_operator_only_and_never_projects_samples() {
     let fixture = TestMode::new().await.unwrap();
     let app = fixture

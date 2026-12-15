@@ -1,7 +1,10 @@
 import { mount, unmount } from 'svelte'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { channelTotals, comparisonTotals, describeGuess, privatePage, voiceLabel } from '../src/lib/privateReview'
+import { Session } from '../src/lib/session'
+import CommandReview from '../src/nexo/CommandReview.svelte'
 import PrivateTranscripts from '../src/shared/PrivateTranscripts.svelte'
+import { clickButton, identity, json, transport } from './helpers'
 
 const first = { named: false, intent: 'unknown', target: null, percent: null }
 const second = { named: true, intent: 'light_on', target: 'hall', percent: null }
@@ -17,6 +20,47 @@ const compared = {
   evaluation: { status: 'done', text: 'Nexa, poné la luz del escritorio al 40 por ciento',
     changed: true, possible_miss: true, first, second, third },
 }
+
+describe('private review diagnostics', () => {
+  it('warns about incomplete indications and lets operators pause after malformed counters', async () => {
+    const who = identity(['admin:manage'], 'operator')
+    const requests: string[] = []
+    let enabled = true
+    let changed = 0
+    const session = new Session(transport((path, options) => {
+      if (path === '/api/admin/auth/whoami') return who()
+      expect(path).toBe('/api/admin/command-review')
+      requests.push(options.method ?? 'GET')
+      if (options.method === 'POST') {
+        expect(JSON.parse(String(options.body))).toEqual({ enabled: false })
+        enabled = false
+      }
+      return json({ enabled, private_mode: true, persistence_failed: false,
+        retained: 0, saved_requests: 0, saved_segments: 0, archive_skipped: 1, comparison_completed: 2,
+        comparison_failed: 0, comparison_changed: changed, possible_wake_misses: 1 })
+    }))
+    await session.start()
+    const target = document.createElement('div')
+    const mounted = mount(CommandReview, { target, props: { session } })
+    try {
+      await vi.waitFor(() => expect(target.textContent).toContain('Los indicios son incompletos'))
+      expect(target.textContent).toContain('sobreestimar las activaciones perdidas')
+      changed = 99
+      clickButton(target, 'Actualizar revisión')
+      await vi.waitFor(() => expect(target.querySelector('[role=alert]')?.textContent)
+        .toContain('No se pudieron verificar los contadores'))
+      expect(target.textContent).not.toContain('99')
+      expect(target.textContent).not.toContain('Posibles activaciones perdidas')
+      clickButton(target, 'Pausar y borrar audios')
+      await vi.waitFor(() => expect(target.textContent).toContain('Revisión pausada. Se borraron los audios'))
+      expect(target.textContent).toContain('Modo visitas')
+      expect(requests).toEqual(['GET', 'GET', 'POST', 'GET'])
+    } finally {
+      await unmount(mounted)
+      session.dispose()
+    }
+  })
+})
 
 describe('single-room private transcript', () => {
   it('keeps the original and alternative separate and leaves unknown speakers unnamed', () => {

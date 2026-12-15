@@ -179,7 +179,7 @@ pub(super) async fn execute(
             brain
                 .get_command_review(ActorRequest { actor: actor() })
                 .await?,
-        )?,
+        ),
         SetCommandReview => {
             let enabled = boolean(&fields.body, "enabled")?;
             let conversation_consent_confirmed =
@@ -233,7 +233,7 @@ pub(super) async fn execute(
                         conversation_consent_confirmed,
                     })
                     .await?,
-            )?
+            )
         }
         Cloud => cloud(brain.get_cloud_consent(lease.actor()).await?, false),
         CloudWithdraw => cloud(
@@ -278,7 +278,7 @@ fn channel_totals(t: &ChannelTotals) -> Option<Value> {
     }))
 }
 
-fn review(v: CommandReviewStatus) -> Result<Value> {
+fn review(v: CommandReviewStatus) -> Value {
     let mut result = json!({
         "enabled":v.enabled,"revision":v.revision,"retained":v.retained,"capacity":v.capacity,
         "max_hours":v.max_hours,"compared":v.compared,"matches_160":v.matches_160,
@@ -287,22 +287,26 @@ fn review(v: CommandReviewStatus) -> Result<Value> {
         "skipped_unverified":v.skipped_unverified,"skipped_boundary":v.skipped_boundary
     });
     if !v.private_mode {
-        return Ok(result);
-    }
-    if v.comparison_changed > v.comparison_completed {
-        return Err(BAD_UPSTREAM);
+        return result;
     }
     let private = json!({
         "private_mode":v.private_mode,"saved_requests":v.saved_requests,"saved_segments":v.saved_segments,
         "rechecked":v.rechecked,"archive_skipped":v.archive_skipped,"archive_evicted":v.archive_evicted,
         "recheck_failed":v.recheck_failed,"archive_seconds":v.archive_seconds,"archive_limit_mib":v.archive_limit_mib,
         "voice_uncertain":v.voice_uncertain,"archive_sessions":v.archive_sessions,"recheck_changed":v.recheck_changed,
-        "archive_unverified":v.archive_unverified,"archive_boundary":v.archive_boundary,"archive_unreadable":v.archive_unreadable,
-        "comparison_completed":v.comparison_completed,"comparison_failed":v.comparison_failed,
-        "comparison_changed":v.comparison_changed,"possible_wake_misses":v.possible_wake_misses
+        "archive_unverified":v.archive_unverified,"archive_boundary":v.archive_boundary,"archive_unreadable":v.archive_unreadable
     });
     if let (Some(target), Value::Object(extra)) = (result.as_object_mut(), private) {
         target.extend(extra);
+    }
+    // A diagnostic inconsistency must not mask the confirmed pause/erase state.
+    if v.comparison_changed <= v.comparison_completed {
+        result["comparison_completed"] = v.comparison_completed.into();
+        result["comparison_failed"] = v.comparison_failed.into();
+        result["comparison_changed"] = v.comparison_changed.into();
+        result["possible_wake_misses"] = v.possible_wake_misses.into();
+    } else {
+        tracing::warn!("Omitting inconsistent private review comparison counters");
     }
     if v.enabled
         && !v.persistence_failed
@@ -310,7 +314,7 @@ fn review(v: CommandReviewStatus) -> Result<Value> {
     {
         result["channel_totals"] = totals;
     }
-    Ok(result)
+    result
 }
 
 #[test]
@@ -359,7 +363,7 @@ fn missing_invalid_and_paused_measurements_leave_status_available_without_channe
         channel_totals: Some(totals.clone()),
         ..Default::default()
     };
-    let omitted = |v| review(v).is_ok_and(|doc| doc.get("channel_totals").is_none());
+    let omitted = |v| review(v).get("channel_totals").is_none();
     assert!(!omitted(status.clone()));
     for state in [
         CommandReviewStatus {
@@ -433,9 +437,9 @@ fn comparison_counts_are_private_aggregate_only() {
         possible_wake_misses: 2,
         ..Default::default()
     };
-    let public = review(state.clone()).ok().unwrap_or_default();
+    let public = review(state.clone());
     state.private_mode = true;
-    let private = review(state.clone()).ok().unwrap_or_default();
+    let private = review(state.clone());
     for (key, expected) in [
         ("comparison_completed", 7),
         ("comparison_changed", 4),
@@ -449,7 +453,10 @@ fn comparison_counts_are_private_aggregate_only() {
         assert!(private.get(key).is_none());
     }
     state.comparison_changed = 8;
-    assert!(review(state).is_err());
+    let incomplete = review(state);
+    assert_eq!(incomplete["enabled"], true);
+    assert!(incomplete.get("comparison_completed").is_none());
+    assert!(incomplete.get("comparison_changed").is_none());
 }
 
 fn normalize_conversations(doc: &mut Value) {
