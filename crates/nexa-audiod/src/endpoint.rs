@@ -588,18 +588,40 @@ mod late_onset_tests {
         e
     }
 
+    const INTERRUPTIONS: [(bool, f32, Option<f32>); 6] = [
+        (false, 0.07, Some(1.)), // Playback started.
+        (true, 0.0001, Some(1.)),
+        (true, 0.07, Some(0.499)),
+        (true, 0.07, None),
+        (true, 0.07, Some(f32::NAN)),
+        (true, f32::NAN, Some(1.)),
+    ];
+
+    #[test]
+    fn an_incomplete_first_frame_cannot_use_a_strong_peak_at_expiry() {
+        for before in [30, 31] {
+            for (available, rms, vad) in INTERRUPTIONS {
+                let mut e = quiet(before);
+                let mut result = e.observe_primary(rms, vad, FRAME, available, || {
+                    panic!("invalid onset queried guard")
+                });
+                if before == 30 {
+                    assert_eq!(result, Listening);
+                    result = e.observe_primary(0.07, Some(1.), FRAME, true, || {
+                        panic!("cannot rearm after partial voice")
+                    });
+                }
+                assert_eq!(result, NoSpeech);
+                assert_eq!(e.remaining(), Duration::from_millis(2_440));
+            }
+        }
+    }
+
     #[test]
     fn playback_or_a_break_in_joint_evidence_aborts_on_either_confirmation_frame() {
         for before in [30, 31] {
             for extra in [0, 1] {
-                for (available, rms, vad) in [
-                    (false, 0.07, Some(1.)), // Playback started.
-                    (true, 0.0001, Some(1.)),
-                    (true, 0.07, Some(0.499)),
-                    (true, 0.07, None),
-                    (true, 0.07, Some(f32::NAN)),
-                    (true, f32::NAN, Some(1.)),
-                ] {
+                for (available, rms, vad) in INTERRUPTIONS {
                     let mut e = quiet(before);
                     assert_eq!(
                         e.observe_primary(0.07, Some(1.), FRAME, true, || true),
