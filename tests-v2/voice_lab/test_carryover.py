@@ -200,6 +200,29 @@ def test_fail_closed_on_mismatched_provenance_or_trace(inputs, fault, reason):
     assert "profiles" not in report
 
 
+def test_internal_failure_drops_partial_evidence(inputs, monkeypatch):
+    output, argv = inputs()
+    original = lab.audit.summarize
+
+    def broken(rows):
+        if rows[0]["target"] is not None:
+            raise KeyError("late_ordinary")
+        return original(rows)
+
+    monkeypatch.setattr(lab.audit, "summarize", broken)
+    assert lab.main(argv) == 2
+    assert [p.name for p in output.iterdir()] == ["run.json"]
+    result = exp.read_json(output / "run.json")
+    assert result["error"] == "replay_internal_error"
+    assert result["state"] == "error" and "profiles" not in result
+
+
+def test_a_verified_window_requires_native_publication():
+    streams = {name: {"clip": {"clips": []}} for name in lab.proof.METHODS}
+    with pytest.raises(exp.Invalid, match="verified_without_clip"):
+        lab.inputs.entry({"id": "clip"}, streams, None, True)
+
+
 def test_no_holdout_blind_or_overlapping_input(inputs):
     output, argv = inputs()
     for name in ("holdout", "blind"):

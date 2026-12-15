@@ -44,6 +44,7 @@ class Entry:
 def entry(case, streams, signal, verified):
     key = case["id"]
     cur, h90, native = (streams[k][key] for k in proof.METHODS)
+    require(not verified or native["clips"], "verified_without_clip")
     frames = tuple(live.project(cur, h90, signal))
     pulses = tuple(map(pulse, frames))
     window = None

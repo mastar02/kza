@@ -50,8 +50,23 @@ def execute(args, detail):
         for first in audit.ORDERS:
             order = audit.schedule(banks, first)
             for target in audit.GAPS:
-                rows = list(audit.replay(order, first, target))
-                profiles.append(audit.summarize(rows))
+                try:
+                    rows = list(audit.replay(order, first, target))
+                    profiles.append(audit.summarize(rows))
+                except Invalid:
+                    raise
+                except (
+                    KeyError,
+                    IndexError,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                    ArithmeticError,
+                    RuntimeError,
+                ) as err:
+                    # Do not confuse a failure in the experiment itself
+                    # with missing evidence, or include partial results.
+                    raise Invalid("replay_internal_error") from err
                 for row in rows:
                     handle.write(
                         json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n"
