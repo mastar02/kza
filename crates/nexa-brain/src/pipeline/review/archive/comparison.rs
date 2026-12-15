@@ -133,6 +133,10 @@ impl Comparison {
 }
 
 impl Segment {
+    pub(super) fn comparison_fits(&self, finish_by: u64, deadline: Instant) -> bool {
+        self.until > finish_by && self.deadline > deadline
+    }
+
     pub(super) fn fresh_comparison(&self) -> bool {
         matches!(self.check, Check::Failed(_) | Check::Done)
             && self.comparison.check == Check::Ready
@@ -204,8 +208,7 @@ impl Archive {
             .rows
             .iter_mut()
             .filter(|r| {
-                r.until > finish_by
-                    && r.deadline > deadline
+                r.comparison_fits(finish_by, deadline)
                     && r.comparison.check == Check::Ready
                     && matches!(r.check, Check::Failed(_) | Check::Done)
             })

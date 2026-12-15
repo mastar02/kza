@@ -552,12 +552,12 @@ impl Archive {
         expiry: Instant,
     ) -> Option<super::Work> {
         use super::{COMPARISON_RPC, Purpose, Work};
+        let finish_by = now.saturating_add(COMPARISON_RPC.as_millis() as u64);
         let compare = |archive: &mut Self| {
             if expiry.saturating_duration_since(Instant::now()) <= COMPARISON_RPC {
                 return None;
             }
-            let (id, input) =
-                archive.comparison(now.saturating_add(COMPARISON_RPC.as_millis() as u64))?;
+            let (id, input) = archive.comparison(finish_by)?;
             Some(Work {
                 id,
                 input,
@@ -577,8 +577,14 @@ impl Archive {
         // a ready command can get even its first same-crop measurement.
         // Keep first passes and fresh comparisons for requests ahead of it.
         let due = self.passes_since_signal >= 2;
+        let deadline = Instant::now() + COMPARISON_RPC;
         let fresh_request = |row: &Segment| {
-            row.session.is_none() && (row.check == Check::Ready || row.fresh_comparison())
+            // Do not wait behind a longer pass that cannot run in this window.
+            row.session.is_none()
+                && (row.check == Check::Ready
+                    || (expiry > deadline
+                        && row.comparison_fits(finish_by, deadline)
+                        && row.fresh_comparison()))
         };
         if due
             && !self.rows.iter().any(fresh_request)

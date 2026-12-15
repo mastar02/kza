@@ -67,6 +67,8 @@ fn page(a: &mut Archive) -> Value {
 fn pending_signal_trials_progress_during_a_conversation_backlog() {
     let mut a = Archive::new().unwrap();
     insert(&mut a, &paired(1, K::Command));
+    // insert() completed both primary review jobs through next_work().
+    assert_eq!(a.passes_since_signal, 2);
     let expiry = a.rows[0].deadline;
     for n in 2..=18 {
         let u = clip(n, 13_000, K::Ambient);
@@ -93,6 +95,34 @@ fn pending_signal_trials_progress_during_a_conversation_backlog() {
     }
     assert_eq!(seen, (2..=18).collect::<Vec<_>>());
     assert_eq!(slots, [0, 3, 6]);
+}
+
+#[test]
+fn pending_signal_trials_need_not_wait_for_ineligible_comparisons() {
+    for limit in ["window", "wall", "monotonic"] {
+        let mut a = Archive::new().unwrap();
+        insert(&mut a, &paired(1, K::Command));
+        let mut expiry = a.rows[0].deadline;
+        assert!(a.insert(0, 1_000, &paired(2, K::Command), 14_000, None));
+        let work = a.next_work("es", 14_000, expiry).unwrap();
+        assert_eq!(work.id, 2);
+        assert!(matches!(work.purpose, Purpose::Transcript));
+        a.finish(work.id, Err(Failure::Quality));
+        // A comparison needs 18 s. A signal trial needs only two.
+        let short = Instant::now() + Duration::from_secs(9);
+        match limit {
+            "window" => expiry = short,
+            "wall" => a.rows[1].until = 23_000,
+            _ => a.rows[1].deadline = short,
+        }
+        let ambient = clip(3, 13_000, K::Ambient);
+        assert!(a.insert(0, 1_000, &ambient, 14_000, Some(speech(&[]))));
+        let work = a.next_work("es", 14_000, expiry).unwrap();
+        assert_eq!(work.id, 1, "{limit}");
+        assert!(matches!(work.purpose, Purpose::Signal(_)));
+        assert!(a.rows[1].comparison.check == Check::Ready);
+        assert!(a.rows[2].check == Check::Ready);
+    }
 }
 
 #[test]
