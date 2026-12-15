@@ -64,6 +64,63 @@ fn page(a: &mut Archive) -> Value {
 }
 
 #[test]
+fn pending_signal_trials_progress_during_a_conversation_backlog() {
+    let mut a = Archive::new().unwrap();
+    insert(&mut a, &paired(1, K::Command));
+    let expiry = a.rows[0].deadline;
+    for n in 2..=18 {
+        let u = clip(n, 13_000, K::Ambient);
+        assert!(a.insert(0, 1_000, &u, 14_000, Some(speech(&[]))));
+        let (id, _) = a.next("es").unwrap();
+        a.finish(id, Err(Failure::Quality));
+    }
+    let mut slots = Vec::new();
+    let mut seen = Vec::new();
+    for pos in 0..20 {
+        let Work { id, purpose, .. } = a.next_work("es", 14_000, expiry).unwrap();
+        match purpose {
+            Purpose::Signal(t) => {
+                assert_eq!(id, 1);
+                slots.push(pos);
+                a.finish_signal(id, t, Ok(&result("Nexa")));
+            }
+            Purpose::Comparison => {
+                seen.push(id);
+                a.finish_comparison(id, Err(Failure::Quality));
+            }
+            _ => panic!("already checked"),
+        }
+    }
+    assert_eq!(seen, (2..=18).collect::<Vec<_>>());
+    assert_eq!(slots, [0, 3, 6]);
+}
+
+#[test]
+fn pending_signal_trials_give_way_to_fresh_requests_but_share_ambient_slots() {
+    let mut a = Archive::new().unwrap();
+    insert(&mut a, &paired(1, K::Command));
+    let expiry = a.rows[0].deadline;
+    for n in 2..=8 {
+        let u = clip(n, 13_000, K::Ambient);
+        assert!(a.insert(0, 1_000, &u, 14_000, Some(speech(&[]))));
+    }
+    // A new request still receives both existing passes before the optional views.
+    insert(&mut a, &paired(9, K::MultiRateWake));
+    let (id, t, _) = take(&mut a);
+    assert_eq!(id, 1);
+    a.finish_signal(id, t, Err(Failure::Interrupted));
+    for n in [2, 3] {
+        let work = a.next_work("es", 14_000, expiry).unwrap();
+        assert_eq!(work.id, n);
+        assert!(matches!(work.purpose, Purpose::Transcript));
+        a.finish(n, Err(Failure::Operation));
+    }
+    // Retries yield to never-attempted profiles, including other commands.
+    let (id, _, _) = take(&mut a);
+    assert_eq!(id, 9);
+}
+
+#[test]
 fn views_are_of_one_original_and_cannot_change_the_live_record() {
     let mut a = Archive::new().unwrap();
     let u = paired(1, K::Command);
