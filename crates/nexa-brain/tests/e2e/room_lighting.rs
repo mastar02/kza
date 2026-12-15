@@ -2,6 +2,8 @@
 //! All state and service calls are intercepted by a private mock server.
 #[path = "room_lighting/ambiguous_source.rs"]
 mod ambiguous_source;
+#[path = "room_lighting/multi_rate_queries.rs"]
+mod multi_rate_queries;
 
 use super::*;
 use std::sync::{
@@ -119,6 +121,9 @@ async fn setup_with_refresh(
     }
     let mut h = Harness::start_with_sync(|cfg| {
         cfg.core.home_assistant.url = ha.uri();
+        // Capture any accidental model POST alongside the HA service calls.
+        cfg.core.llm.fast_router_url = format!("{}/fast/v1", ha.uri());
+        cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", ha.uri());
         cfg.core.home_assistant.full_refresh_interval_s = refresh_s;
         cfg.core.audio.wake_threshold = 0.4;
         if enabled {

@@ -1,0 +1,217 @@
+//! Compare two live STT readings. All POSTs, including LLM calls, are
+//! intercepted by the same loopback fixture as the home commands.
+use super::*;
+
+#[tokio::test]
+async fn direct_time_and_light_questions_stay_local_and_do_not_arm_a_followup() -> Result {
+    let (mut h, ha) = setup_with_verifier(Mode::Healthy, true).await?;
+    let mut events = room_events(&mut h).await?;
+    for (i, (primary, other, clock, score)) in [
+        ("Nexa, decime la hora.", "Nexa decime la hora", true, 0.60),
+        (
+            "Nexa, ¿qué hora tenemos?",
+            "Nexa que hora tenemos",
+            true,
+            0.60,
+        ),
+        ("Nexa, ¿qué hora tenés?", "nexa que hora tenes", true, 0.81),
+        (
+            "Nexa, ¿me podés decir qué hora es?",
+            "Nexa me podes decir que hora es",
+            true,
+            0.82,
+        ),
+        ("Nexa, ¿qué horas son?", "Nexa que horas son", true, 0.83),
+        (
+            "Nexa, decime la hora, por favor.",
+            "Nexa decime la hora por favor",
+            true,
+            0.83,
+        ),
+        (
+            "Nexa, ¿cómo está la luz?",
+            "Nexa como esta la luz",
+            false,
+            0.60,
+        ),
+        (
+            "Nexa, ¿cómo están las luces?",
+            "Nexa como estan las luces",
+            false,
+            0.82,
+        ),
+        (
+            "Nexa, ¿qué brillo tiene la luz?",
+            "Nexa que brillo tiene la luz",
+            false,
+            0.82,
+        ),
+        (
+            "Nexa, decime cómo está la luz.",
+            "Nexa decime como esta la luz",
+            false,
+            0.82,
+        ),
+        // Preserve the two established readings at the old floor.
+        ("Nexa, ¿qué hora es?", "Nexa que hora es", true, 0.55),
+        (
+            "Nexa, ¿cómo está la luz del escritorio?",
+            "Nexa como esta la luz del escritorio",
+            false,
+            0.55,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("direct-{i}");
+        let mut clip = multi_rate_clip(&h, &id, other);
+        clip.wake_score = score;
+        h.capture_clip(primary, clip).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{primary} {turn}");
+        assert_eq!(
+            turn["reason"], "verified_multi_rate_query",
+            "{primary} {turn}"
+        );
+        assert_eq!(turn["multi_rate_gate"], "matched");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        if clock {
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_TIME");
+            assert!(
+                reply.starts_with("Son las ") || reply.starts_with("Es la "),
+                "{primary} {reply}"
+            );
+        } else {
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
+            assert_eq!(reply, "La luz está apagada.", "{primary}");
+        }
+        if i == 6 {
+            h.clock.advance(1);
+            h.capture_clip(
+                "Prendé la luz",
+                v1::AudioUtterance {
+                    utterance_id: "after-light-query".into(),
+                    room_id: "escritorio".into(),
+                    kind: Kind::FollowUp.into(),
+                    capture_epoch: 7,
+                    follow_up_of: id,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            wait_for_expired_followup(&mut h).await?;
+        }
+    }
+    assert!(h.queries.try_recv().is_err());
+    assert!(h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(sent(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn neither_reader_can_turn_a_quote_or_an_indirect_request_into_a_query() -> Result {
+    let (mut h, ha) = setup_with_verifier(Mode::Healthy, true).await?;
+    let mut events = room_events(&mut h).await?;
+    for (i, (primary, second)) in [
+        ("Nexa, ¿qué hora es?", "Nexa, «qué hora es»"),
+        (
+            "Nexa, «cómo está la luz del escritorio»",
+            "Nexa como esta la luz del escritorio",
+        ),
+        ("Nexa, ¿cómo está la luz?", "Nexa, “cómo está la luz”"),
+        ("Nexa, 'decime la hora'", "Nexa decime la hora"),
+        ("Nexa, decime la hora.", "Nexa, decime la fecha."),
+        ("Nexa, ¿cómo está la luz?", "Nexa como estan las luces"),
+        ("Nexa, ¿cómo está la luz?", "Nexa, apagá la luz"),
+        ("Nexa, decime la hora.", "Decime la hora"),
+        ("Nexa, ¿qué hora tenemos?", "Nesa, ¿qué hora tenemos?"),
+        ("Nexa, ¿cómo está la luz?", ""),
+        ("¿Cómo está la luz?", "Nexa cómo está la luz"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("dispute-{i}");
+        h.capture_clip(primary, multi_rate_clip(&h, &id, second))
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{primary} {second} {turn}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    }
+    for (i, text) in [
+        "Nexa, quería saber qué hora es.",
+        "Nexa, ¿qué día tenemos?",
+        "Nexa, decime la fecha.",
+        "Nexa, decime la hora y apagá la luz.",
+        "Nexa, no me digas la hora.",
+        "Nexa, ¿cómo está la luz de la cocina?",
+        "Nexa, ¿cómo está la luz del escritorio y la cocina?",
+        "Nexa, ¿cómo está la luz? ¡Apagala!",
+        "Nexa, ¿cómo está el aire?",
+        "Nexa, la luz está encendida.",
+        "Nexa, decime la hora, Alexa.",
+        "Nexa, decime. La hora.",
+        "Dijo Nexa, decime la hora.",
+        "Alexa, decime la hora.",
+        "Decime la hora.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("not-direct-{i}");
+        h.capture_clip(text, multi_rate_clip(&h, &id, text)).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{text} {turn}");
+    }
+    assert!(h.queries.try_recv().is_err());
+    assert!(h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(sent(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_local_questions_require_an_uncontested_wake_at_the_higher_floor() -> Result {
+    let (mut h, ha) = setup_with_verifier(Mode::Healthy, true).await?;
+    let mut events = room_events(&mut h).await?;
+    for (i, text) in [
+        "Nexa, decime la hora",
+        "Nexa, ¿qué hora tenemos?",
+        "Nexa, ¿cómo está la luz?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for j in 0..7 {
+            let id = format!("blocked-{i}-{j}");
+            let mut clip = multi_rate_clip(&h, &id, text);
+            clip.wake_score = 0.98;
+            match j {
+                0 => clip.wake_score = 0.5999,
+                1 => clip.uncontested_wake = false,
+                2 => clip.ambiguous_source = true,
+                3 => clip.leading_speech_cut = true,
+                4 => clip.audio_start_bound_unix_ms = 0,
+                5 => clip.continues_segment = true,
+                _ => clip.follow_up_of = "previous".into(),
+            }
+            h.capture_clip(text, clip).await?;
+            let turn: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+            assert_eq!(turn["admitted"], false, "{text} {j} {turn}");
+        }
+    }
+    assert!(h.queries.try_recv().is_err());
+    assert!(h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(sent(&ha).await.is_empty());
+    Ok(())
+}
