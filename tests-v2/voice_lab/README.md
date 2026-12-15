@@ -168,3 +168,27 @@ Las pruebas rápidas usan solo pytest y la biblioteca estándar.
 ```sh
 python -m pytest tests-v2/voice_lab -q
 ```
+
+## Paridad de los detectores de revisión
+
+Para comprobar `oww-p12-v1` en Linux se necesitan ambos clasificadores en
+`$ASSETS/models/wakeword/`, el mismo `probe-12.onnx` en
+`$ASSETS/review-models/`, los dos extractores de características y los
+pesos exactos fijados en `nexa_ml.wake_replay`. Solo se usan entradas sintéticas
+registradas en la grilla de `corpus.py`. Trabajá en un checkout limpio y con
+una carpeta de resultados que todavía no exista.
+
+```sh
+python tests-v2/voice_lab/replay_parity.py "$LAB/tune" "$ASSETS" \
+  "$LAB/parity-tune" --ort "$ORT_DYLIB_PATH"
+```
+
+El comando verifica el banco y los pesos, genera `native.jsonl` con un test
+aislado de Rust y compara cada clip con el worker de CPU. Se procesa hasta
+12 s en bloques de 80 ms con 30 bloques de silencio previo y 10 al final.
+Cada detector arranca sin contexto del clip anterior. La prueba exige el mismo
+primer máximo, error absoluto de hasta 0,00001 y coincidencia al cruzar
+0,40 en el principal y 0,90 en el experimental. El informe `run.json`
+registra versiones, huellas, errores y duración. Un desacuerdo devuelve 2.
+Los umbrales sirven para detectar diferencias numéricas. Esta prueba no
+autoriza acciones ni estima la sensibilidad del sistema de sala.
