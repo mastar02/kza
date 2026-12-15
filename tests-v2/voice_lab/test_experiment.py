@@ -253,6 +253,7 @@ def cli(tmp_path, monkeypatch):
     ):
         monkeypatch.setenv("NEXA_LAB_" + key, "secret-input")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("CARGO_TARGET_DIR", "/tmp/shared-target")
     monkeypatch.setenv("ORT_DYLIB_PATH", str(state.assets / "ort.so"))
 
     def fake(argv, env):
@@ -265,6 +266,7 @@ def cli(tmp_path, monkeypatch):
         }
         state.calls.append((name, data, argv, env["CUDA_VISIBLE_DEVICES"]))
         assert "secret-input" not in data.values()
+        assert env["CARGO_TARGET_DIR"] == str(exp.ROOT / "target")
         assert env["HF_HUB_OFFLINE"] == env["TRANSFORMERS_OFFLINE"] == "1"
         if name == state.fail:
             return 17

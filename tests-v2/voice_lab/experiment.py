@@ -326,6 +326,9 @@ def environment():
         TRANSFORMERS_OFFLINE="1",
         HF_HUB_DISABLE_TELEMETRY="1",
         CARGO_NET_OFFLINE="true",
+        # A shared target directory can reuse stale generated protobuf
+        # bindings across detached worktrees, even on a clean checkout.
+        CARGO_TARGET_DIR=str(ROOT / "target"),
         CUDA_VISIBLE_DEVICES="",
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONPATH=str(ROOT / "workers/nexa-ml/src"),
