@@ -251,6 +251,36 @@ impl AudioClient for UdsAudio {
 #[derive(Debug)]
 pub struct UdsMl(pub MlServiceClient<Channel>);
 
+pub(crate) const ACTIVE_REVIEW_RPC: Duration = Duration::from_secs(2);
+
+fn transcribe_request(input: v1::TranscribeRequest) -> Request<v1::TranscribeRequest> {
+    let mut request = Request::new(input);
+    if request.get_ref().mode() == v1::SttMode::SignalTrial {
+        // The local timeout still includes transport time. Let the worker
+        // skip optional diagnostics before they could displace valid text.
+        request.set_timeout(ACTIVE_REVIEW_RPC);
+    }
+    request
+}
+
+#[test]
+fn only_signal_trials_advertise_the_short_review_budget_to_ml() {
+    use v1::SttMode::*;
+    for mode in [Unspecified, Command, Ambient, Review, SignalTrial] {
+        let input = v1::TranscribeRequest {
+            mode: mode.into(),
+            ..Default::default()
+        };
+        let request = transcribe_request(input.clone());
+        let header = request.metadata().get("grpc-timeout");
+        assert_eq!(
+            header.map(|v| v.as_bytes()),
+            (mode == SignalTrial).then_some("2000000u".as_bytes())
+        );
+        assert_eq!(request.into_inner(), input);
+    }
+}
+
 #[tonic::async_trait]
 impl MlClient for UdsMl {
     async fn transcribe(
@@ -259,7 +289,7 @@ impl MlClient for UdsMl {
     ) -> Result<v1::TranscribeResponse, Status> {
         self.0
             .clone()
-            .transcribe(request)
+            .transcribe(transcribe_request(request))
             .await
             .map(tonic::Response::into_inner)
     }

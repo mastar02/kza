@@ -35,7 +35,7 @@ use crate::{Brain, BrainClock, unsigned};
 const IDLE: Duration = Duration::from_secs(5);
 const MIN_GAP: Duration = Duration::from_secs(1);
 const MAX_PCM_BYTES: usize = 16_000 * 4 * 7;
-const ACTIVE_RPC: Duration = Duration::from_secs(2);
+const ACTIVE_RPC: Duration = crate::clients::ACTIVE_REVIEW_RPC;
 // Includes a lazy, local CPU model load. Only used when every pending
 // retention deadline is farther away than this budget.
 const COMPARISON_RPC: Duration = Duration::from_secs(18);
