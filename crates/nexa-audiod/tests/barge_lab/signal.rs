@@ -195,7 +195,9 @@ impl<'a> Mix<'a> {
                 }
                 let mut matches = self
                     .injected
-                    .chunks_exact(FRAME_SAMPLES)
+                    .as_chunks::<FRAME_SAMPLES>()
+                    .0
+                    .iter()
                     .enumerate()
                     .filter_map(|(i, block)| block.starts_with(chunk).then_some(i));
                 if let Some(index) = matches.next()
