@@ -52,6 +52,7 @@ pub enum Route {
     Compound(HouseholdIntent),
     Domotics(HomeCommand),
     HomeState(grammar::HomeStateQuery),
+    HomeClarification(grammar::HomeClarification),
     RoomRequired,
     Media(HomeCommand),
     Time(ClockQuery),
@@ -430,6 +431,22 @@ impl RouterEngine {
                 Some("non_immediate:deferred"),
                 false,
             )
+        } else if normalized_text.strip_prefix("nexus").is_some_and(|tail| {
+            // A similar name is neither a wake alias nor authority for the
+            // conversational model to reinterpret a complete device command.
+            let body = tail.trim_start_matches([' ', ',', '.', '!']);
+            body.len() != tail.len()
+                && matches!(
+                    grammar::parse_core(body, context.source_room),
+                    GrammarMatch::Command(_)
+                )
+        }) {
+            (
+                PathType::Rejected,
+                Route::Rejected,
+                Some("ambiguous_wake"),
+                false,
+            )
         } else if let Some(body) = normalized_text.strip_prefix(SPLIT_WAKE) {
             // Keep the ordinary gate above. Never ask a generative model to
             // guess a command, target or room from this English phrase.
@@ -512,6 +529,12 @@ impl RouterEngine {
                 GrammarMatch::Blocked(grammar::GrammarBlock::Information) => {
                     (PathType::SlowLlm, Route::SlowLlm, None, false)
                 }
+                GrammarMatch::Blocked(block @ grammar::GrammarBlock::Clarify(prompt)) => (
+                    PathType::FastDomotics,
+                    Route::HomeClarification(prompt),
+                    Some(block.code()),
+                    weak_wake,
+                ),
                 GrammarMatch::Blocked(block) => (
                     PathType::Rejected,
                     Route::Rejected,

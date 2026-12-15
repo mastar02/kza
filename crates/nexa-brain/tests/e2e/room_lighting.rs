@@ -441,13 +441,104 @@ async fn explicit_room_verbs_keep_the_order_of_both_effects() -> Result {
 }
 
 #[tokio::test]
+async fn learning_is_not_an_order_even_when_both_recognizers_agree() -> Result {
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    let mut events = room_events(&mut h).await?;
+    for (i, (text, whole)) in [
+        ("Nexa, aprende la luz", false),
+        ("Nexa, aprende el escritorio", true),
+        ("Nexa, aprendé la luz del escritorio.", false),
+        ("Nexa, aprender el escritorio.", true),
+        ("Nexa, a aprender la luz.", false),
+        ("Nexa, aprender a luz.", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (j, other) in ["", text].into_iter().enumerate() {
+            let id = format!("learning-{i}-{j}");
+            h.clock.advance(10);
+            h.capture_from("escritorio", &id, text, Kind::Command, 0.97, other)
+                .await?;
+            let turn: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+            assert_eq!(turn["admitted"], true, "{text} {turn}");
+            let expected = if whole {
+                "No hice cambios. Repetí mi nombre, decí «encendé» y nombrá la habitación."
+            } else {
+                "No entendí bien. Repetí mi nombre y el pedido."
+            };
+            let response = receive(&mut h.spoken).await?;
+            h.playback().await?;
+            assert_eq!(sent(&ha).await, Vec::<String>::new(), "{text} {turn}");
+            assert_eq!(response, expected, "{text} {turn}");
+            assert_eq!(turn["reason"], "weak_named_fragment");
+            assert!(turn["normalized"].is_null() && turn["transcript"].is_null());
+        }
+    }
+    h.capture_from(
+        "escritorio",
+        "no-window",
+        "prendé la luz",
+        Kind::FollowUp,
+        0.0,
+        "",
+    )
+    .await?;
+    wait_for_expired_followup(&mut h).await?;
+    assert!(h.queries.try_recv().is_err());
+    assert!(h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(sent(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_different_name_and_contradictory_verb_never_authorize_the_room() -> Result {
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    let mut events = room_events(&mut h).await?;
+    let near_name = "Nexus, prende la luz";
+    let learning = "Nexa, aprende la luz";
+    let command = "Nexa, prende la luz";
+    for (i, (text, score, other)) in [
+        (near_name, 0.72, ""),
+        (near_name, 0.99, ""),
+        (near_name, 0.99, near_name),
+        (near_name, 0.99, command),
+        (command, 0.99, near_name),
+        (learning, 0.99, command),
+        (command, 0.99, learning),
+        ("Nexa, no prendas la luz.", 0.99, command),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("ambiguous-{i}");
+        h.capture_from("escritorio", &id, text, Kind::Command, score, other)
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{text} {other} {turn}");
+        assert!(turn["normalized"].is_null() && turn["transcript"].is_null());
+    }
+    assert!(h.queries.try_recv().is_err());
+    assert!(h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(sent(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_single_period_after_the_name_keeps_the_explicit_room_and_order_of_effects() -> Result {
     verify_room_verbs("Nexa.").await
 }
 
 async fn verify_room_verbs(prefix: &str) -> Result {
     let (mut h, ha) = setup(Mode::Healthy).await?;
-    for (i, verb) in ["prendé", "encendé", "enciende"].into_iter().enumerate() {
+    for (i, verb) in ["prendé", "prende", "encendé", "enciende"]
+        .into_iter()
+        .enumerate()
+    {
         for (command, expected) in [
             (verb, "Luces encendidas y Cosmos activado en el escritorio."),
             (
@@ -478,7 +569,7 @@ async fn verify_room_verbs(prefix: &str) -> Result {
             "switch/turn_off",
             "light/turn_off"
         ]
-        .repeat(3)
+        .repeat(4)
     );
     Ok(())
 }

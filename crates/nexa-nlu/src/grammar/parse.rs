@@ -8,7 +8,8 @@ use super::light::light;
 use super::rooms::{has_multiple_targets, resolve_room};
 use super::slots::{bounded_percent, number};
 use super::{
-    CommandParts, Domain, GrammarBlock, GrammarMatch, HomeCommand, HvacMode, Operation, Slots,
+    CommandParts, Domain, GrammarBlock, GrammarMatch, HomeClarification, HomeCommand, HvacMode,
+    Operation, Slots,
 };
 
 pub(crate) fn parse_core(core: &str, source_room: Option<&str>) -> GrammarMatch {
@@ -39,23 +40,26 @@ pub(crate) fn parse_core(core: &str, source_room: Option<&str>) -> GrammarMatch 
     }
     let core = polite.unwrap_or(after_greeting);
     let core = core.strip_suffix(" ahora").unwrap_or(core);
-    let core = core
-        .strip_prefix("a ")
-        .filter(|tail| tail.starts_with("aprender ") || tail.starts_with("aprende "))
-        .unwrap_or(core);
+    // Both "aprendé" and a misheard "prendé" are plausible. Even two
+    // recognizers agreeing on the former cannot authorize an activation.
+    if let Some(("aprende" | "aprender", target)) =
+        core.strip_prefix("a ").unwrap_or(core).split_once(' ')
+    {
+        let target = trim_article(target.strip_prefix("a ").unwrap_or(target));
+        let noun = target.split_whitespace().next().unwrap_or_default();
+        let unclear = if super::canonical_room(target).is_some() {
+            HomeClarification::RoomVerb
+        } else if entity_at(noun) == Some(Domain::Light) || super::canonical_room(noun).is_some() {
+            HomeClarification::LightVerb
+        } else {
+            return GrammarMatch::Unclaimed;
+        };
+        return GrammarMatch::Blocked(GrammarBlock::Clarify(unclear));
+    }
     let (raw_head, rest) = core.split_once(' ').unwrap_or((core, ""));
     let head = raw_head.trim_end_matches(',');
     let verb = action(head);
-    // Whisper frequently elides "Nexa, prendé <room/light>" into "aprende/aprender [a] <room/light>".
-    let stt_prende_elision = matches!(head, "aprende" | "aprender");
-    let raw_rest = if stt_prende_elision {
-        rest.strip_prefix("a ").unwrap_or(rest)
-    } else if verb.is_some() {
-        rest
-    } else {
-        core
-    };
-    let rest = trim_article(raw_rest);
+    let rest = trim_article(if verb.is_some() { rest } else { core });
     let (noun, tail) = rest.split_once(' ').unwrap_or((rest, ""));
     let clitic_on_off = matches!(
         head,
@@ -102,23 +106,14 @@ pub(crate) fn parse_core(core: &str, source_room: Option<&str>) -> GrammarMatch 
                 .or_else(|| tail.strip_prefix("de las luces "))
                 .unwrap_or(tail),
         ),
-        Some(Domain::Light) if stt_prende_elision => (Some(Verb::On), Domain::Light, tail),
         Some(domain) => (verb, domain, tail),
         None if (clitic_on_off || clitic_level) && core.split_whitespace().count() <= 6 => {
             (verb, Domain::Light, if repeated_clitic { "" } else { rest })
         }
-        None if (matches!(verb, Some(Verb::On | Verb::Off)) || stt_prende_elision)
+        None if matches!(verb, Some(Verb::On | Verb::Off))
             && super::canonical_room(noun).is_some() =>
         {
-            (
-                if stt_prende_elision {
-                    Some(Verb::On)
-                } else {
-                    verb
-                },
-                Domain::Light,
-                rest,
-            )
+            (verb, Domain::Light, rest)
         }
         None => return GrammarMatch::Unclaimed,
     };

@@ -517,6 +517,11 @@ impl Brain {
                 && direct_command
                 && trusted
                 && utterance.wake_score >= 0.50);
+        // A near-match such as "aprende" may ask the speaker to repeat a
+        // directly addressed request. Never accept it as a device operation,
+        // conversational turn, recovery or continuation.
+        let clarify = matches!(routed.route, Route::HomeClarification(_));
+        let clarify_denied = clarify && !(direct_command && addressed && trusted && !multi_rate);
         let fragment = !multi_rate
             && !recovered
             && admitted
@@ -525,11 +530,15 @@ impl Brain {
                 || weak_named_fragment(&routed.route, &stt)
                 || (independent && addressed && super::reread::unclear_light(&routed, &stt)));
         let repeat = fragment && shadow_veto_ok && !ring_open;
-        if repeat {
+        if repeat || clarify {
             routed.decision.reason = Some(crate::events::WEAK_NAMED_FRAGMENT.into());
         }
-        let private_turn =
-            multi_rate || private_query || light_followup || repeat || implicit_split_request;
+        let private_turn = multi_rate
+            || private_query
+            || light_followup
+            || repeat
+            || clarify
+            || implicit_split_request;
         let restricted = recovered || private_turn || room_lighting.is_some();
         let followup_drop_reason = should_drop_unverified_followup(
             follow_up,
@@ -573,6 +582,8 @@ impl Brain {
             Some("unverified_multi_rate_wake")
         } else if color_denied {
             Some("unverified_light_color")
+        } else if clarify_denied {
+            Some("unverified_clarification")
         } else if fragment && !repeat {
             Some("fragment_vetoed")
         } else if room_denied && !repeat {
@@ -720,7 +731,7 @@ impl Brain {
             origin,
             // A conversational follow-up or a weak recognition can receive a
             // reply but cannot supply new authority to a generative model.
-            model_action_deadline_ms: (!multi_rate && direct_command && trusted)
+            model_action_deadline_ms: (!multi_rate && !clarify && direct_command && trusted)
                 .then(|| {
                     utterance
                         .captured_at_unix_ms
@@ -745,17 +756,10 @@ impl Brain {
                 .map(|_| ());
         }
         if prepared.repeat {
-            // Never turn "aprende" into a room operation. A different verb
-            // can help with this specific recognition error. Keep the notice
-            // literal, without a wake word, transcript or device name.
-            let prompt = if matches!(&prepared.routed.route, Route::Domotics(cmd) if self.is_room_lighting(cmd))
-                && words(&prepared.transcript).starts_with("nexa aprende ")
-            {
-                crate::events::ROOM_VERB_PROMPT
-            } else {
-                crate::events::REPEAT_PROMPT
-            };
-            return self.say(turn, conversation, prompt).await.map(|_| ());
+            return self
+                .say(turn, conversation, crate::events::REPEAT_PROMPT)
+                .await
+                .map(|_| ());
         }
         let mut confirmed_light = false;
         let routed = prepared.routed;
@@ -780,6 +784,11 @@ impl Brain {
                 text
             }
             Route::HomeState(query) => self.home_state_reply(query),
+            Route::HomeClarification(prompt) => match prompt {
+                nexa_nlu::grammar::HomeClarification::RoomVerb => crate::events::ROOM_VERB_PROMPT,
+                nexa_nlu::grammar::HomeClarification::LightVerb => crate::events::REPEAT_PROMPT,
+            }
+            .into(),
             Route::RoomRequired if prepared.private_turn => crate::events::ASK_ROOM_PROMPT.into(),
             Route::RoomRequired => {
                 "Repetí el pedido diciendo Nexa y el nombre de la habitación.".into()

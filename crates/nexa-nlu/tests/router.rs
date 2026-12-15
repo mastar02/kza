@@ -929,17 +929,46 @@ fn naming_a_room_alone_is_distinct_from_naming_its_light_or_a_setting() {
 }
 
 #[test]
+fn near_matches_ask_for_the_verb_but_never_supply_a_command() {
+    use nexa_nlu::grammar::{
+        GrammarBlock,
+        HomeClarification::{LightVerb, RoomVerb},
+    };
+    let router = RouterEngine::default();
+    let grammar = CommandGrammar::default();
+    for (phrase, prompt) in [
+        ("aprendé el escritorio", RoomVerb),
+        ("aprende la luz", LightVerb),
+        ("aprender el escritorio", RoomVerb),
+        ("a aprender el escritorio", RoomVerb),
+        ("aprender la luz", LightVerb),
+        ("aprender a luz", LightVerb),
+        ("Nexa, aprendé la luz del living", LightVerb),
+    ] {
+        assert_eq!(
+            grammar.parse(phrase, Some("escritorio")),
+            GrammarMatch::Blocked(GrammarBlock::Clarify(prompt)),
+            "{phrase}"
+        );
+        let turn = router.route(phrase, clear_wake());
+        assert_eq!(turn.route, Route::HomeClarification(prompt), "{phrase}");
+        assert!(router.inferred_home_command(phrase, "escritorio").is_none());
+    }
+    for phrase in [
+        "Nexus, prende la luz",
+        "Nexus, prendé el escritorio.",
+        "Nexus apagá la luz del living.",
+    ] {
+        assert_eq!(router.route(phrase, clear_wake()).route, Route::Rejected);
+    }
+}
+
+#[test]
 fn parses_room_as_light_shorthand_and_trailing_wake_word() {
     let router = RouterEngine::default();
     for (phrase, expected_op, expected_room) in [
         ("prendé el escritorio", Operation::On, "escritorio"),
         ("apagá el escritorio", Operation::Off, "escritorio"),
-        ("aprendé el escritorio", Operation::On, "escritorio"),
-        ("aprende la luz", Operation::On, "escritorio"),
-        ("aprender el escritorio", Operation::On, "escritorio"),
-        ("a aprender el escritorio", Operation::On, "escritorio"),
-        ("aprender la luz", Operation::On, "escritorio"),
-        ("aprender a luz", Operation::On, "escritorio"),
         ("Nexa, prendé la cocina, Nexa", Operation::On, "cocina"),
         ("Nexa, prendé la luz del baño", Operation::On, "bano"),
         ("Nexa, prendé la luz de la escalera", Operation::On, "hall"),

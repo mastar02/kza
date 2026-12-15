@@ -82,8 +82,17 @@ pub struct HomeCommand {
     pub slots: Slots,
 }
 
+/// A bounded request for clarification carries no device command. Callers
+/// parsing individual actions (including compounds) must treat it as blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeClarification {
+    RoomVerb,
+    LightVerb,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrammarBlock {
+    Clarify(HomeClarification),
     InvalidBrightness,
     InvalidTemperature,
     Negation,
@@ -102,6 +111,7 @@ pub enum GrammarBlock {
 impl GrammarBlock {
     pub fn code(self) -> &'static str {
         match self {
+            Self::Clarify(_) => "unclear_light_verb",
             Self::InvalidBrightness => "invalid_brightness_percentage",
             Self::InvalidTemperature => "invalid_temperature",
             Self::Negation => "non_immediate:negation",
