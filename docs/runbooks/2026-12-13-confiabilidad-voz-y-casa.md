@@ -1167,6 +1167,60 @@ lecturas de ambos canales y se pierden los máximos por ajuste y el
 desglose ampliado de descartes. El reinicio descarta las muestras en
 memoria. Ver [evidencia de 2.5.29](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2529).
 
+### Revisar un descarte por duración
+
+**Estado** `proposed` · 2026-12-15 · Nexa 2.5.30. El contador de finales
+incompletos no permitía comprobar si se agotó el tiempo con voz o ruido.
+Enviar el recorte como pedido normal, aun con una marca de diagnóstico,
+lo expondría a las rutas de respuesta. Alargar el turno retrasaría el
+cierre sin demostrar que conservamos una orden completa. Para comparar
+el mismo intervalo se usa un mensaje privado distinto del de ejecución.
+
+En **Casa → Actividad de voz**, si está habilitada la revisión privada,
+buscar **Audio incompleto** con la marca **Límite de duración**. Figura
+como intento descartado. No hubo transcripción en vivo ni conversación
+iniciada por este recorte. El tiempo de voz detectado por VAD no indica
+quién habló ni si la frase era una orden.
+
+1. Contrastar los finales incompletos de cada sala con las fichas. El
+   contador incluye casos que no deben conservarse. Solo se considera
+   la captura principal que agotó los cinco segundos posteriores al
+   disparo y acumuló al menos 240 ms de VAD. Con el audio anterior dura
+   entre 5,08 y 7 s. El último bloque de 40 ms se conserva. Excluir
+   continuaciones, seguimiento, interrupciones, pérdidas de continuidad
+   e indicios de inicio cortado. Si hay dudas sobre el permiso al inicio
+   del audio, descartar.
+2. Cotejar las lecturas locales, los máximos disponibles y la prueba de
+   señal sin ajustes, con normalización de pico y con pasaaltos de
+   100 Hz. En estos descartes solo hay un canal. No hay atribución de
+   hablante, selección de sala, inferencia de una acción ni simulación.
+   La falta de una lectura o una ficha no acredita silencio. No usar
+   otras conversaciones para completar un verbo que falta.
+3. No confundir estos intentos con los pedidos publicados. La vía privada
+   autenticada cifra la señal, limita las autorizaciones a menos de dos
+   segundos y comprueba origen y antigüedad. La ventana cifrada en memoria
+   dura como máximo 24 horas desde el inicio del audio. Estos descartes
+   no desplazan pedidos ya guardados y no pueden ocupar más de un octavo
+   del cupo de filas ni de bytes. Ante una cola llena o un permiso vencido
+   se puede perder el diagnóstico. El pedido en vivo no espera su envío.
+4. Con visitas, pausar y comprobar el borrado. Antes de reiniciar o
+   revertir, terminar los cotejos útiles dentro de KZA. El reinicio
+   destruye la ventana. Nunca exportar ni reproducir pedidos históricos
+   en la entrada de ejecución.
+
+La misma versión permite que falte el espacio detrás de una coma, punto
+o signo de exclamación ya admitido tras «Nexa» al conmutar luces o el
+conjunto del escritorio. No se reconstruyen palabras ausentes ni se
+habilita una variante del nombre. El detector secundario conserva sus
+requisitos propios. Un texto compacto en una prueba no demuestra la
+causa de un fallo acústico en la instalación.
+
+Ante una regresión con 2.5.30, comprobar la copia y la configuración
+privada de 2.5.29 y usar como `nexa`
+`/opt/nexa/deploy/install-release.sh --user rollback v2.5.29`. Verificar
+las siete unidades, el suscriptor y el progreso de las cuatro capturas.
+No se cambia Home Assistant. Ver [pruebas y límites](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2530).
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación
