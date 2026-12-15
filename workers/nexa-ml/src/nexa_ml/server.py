@@ -23,6 +23,8 @@ from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass, field
 
 import grpc
+import numpy as np
+from google.protobuf.unknown_fields import UnknownFieldSet
 
 from nexa_ml.audio import WHISPER_SAMPLE_RATE, decode_pcm_f32le
 from nexa_ml.embed_slot import EMBED_SLOT_ID
@@ -40,7 +42,7 @@ from nexa_ml.slot import (
 )
 from nexa_ml.speaker_slot import MIN_SPEAKER_SECONDS, SPEAKER_SLOT_ID
 from nexa_ml.tts_slot import TTS_SLOT_ID
-from nexa_ml.whisper_slot import COMMAND_SLOT_ID
+from nexa_ml.whisper_slot import COMMAND_SLOT_ID, SharedWhisperAmbient, TranscribeOptions
 
 logger = logging.getLogger(__name__)
 
@@ -50,12 +52,53 @@ MESSAGE_OVERHEAD_BYTES = 1024 * 1024
 STOP_GRACE_S = 5.0
 # sockaddr_un.sun_path: 104 bytes on Darwin/BSD, 108 on Linux (incl. NUL).
 MAX_SOCKET_PATH = 103 if sys.platform == "darwin" else 107
+_TRIAL_MAX_SECONDS = 7
+_TRIAL_MODEL = "whisper-v3-turbo"
+_TRIAL_OPTIONS = TranscribeOptions(
+    language="es", beam_size=5, vad_filter=False, initial_prompt=None, hotwords=None
+)
 
 _LEVEL_TO_PB = {
     HealthLevel.OK: common_pb2.HEALTH_STATE_OK,
     HealthLevel.DEGRADED: common_pb2.HEALTH_STATE_DEGRADED,
     HealthLevel.UNAVAILABLE: common_pb2.HEALTH_STATE_UNAVAILABLE,
 }
+
+
+def _trial_options(
+    runtime: MlRuntime, request: ml_pb2.TranscribeRequest, audio: np.ndarray
+) -> TranscribeOptions:
+    """Validate the exact signal_views recipe on the existing, low-priority lane."""
+    if (
+        request.language != _TRIAL_OPTIONS.language
+        or request.beam_size != _TRIAL_OPTIONS.beam_size
+        or request.initial_prompt
+        or request.hotwords
+        or len(UnknownFieldSet(request))
+        or audio.min() < -1
+        or audio.max() >= 1
+    ):
+        raise InvalidInputError("invalid signal trial input")
+    # The caller already applied the transform and rounded to S16. Never
+    # quantize, scale, filter or pad again in the worker.
+    scaled = audio * 32768
+    if not np.array_equal(scaled, np.rint(scaled)):
+        raise InvalidInputError("invalid signal trial PCM")
+    cfg = runtime.config
+    target = runtime.ambient
+    model = pathlib.Path(cfg.ambient_stt_model)
+    if (
+        not cfg.offline
+        or not isinstance(target, SharedWhisperAmbient)
+        or target.slot is not runtime.command.slot
+        or cfg.ambient_stt_device != "cuda:0"
+        or target.slot.device != cfg.ambient_stt_device
+        or cfg.ambient_stt_compute_type != "float16"
+        or target.slot.model_name != cfg.ambient_stt_model
+        or (model.name if model.is_absolute() else cfg.ambient_stt_model) != _TRIAL_MODEL
+    ):
+        raise SlotUnavailableError("signal trial unavailable")
+    return _TRIAL_OPTIONS
 
 
 def _role_name(value: int) -> str:
@@ -162,6 +205,10 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
         except Exception as exc:  # noqa: BLE001 - mapped to fixed status codes
             obs.status, detail = _error_status(exc)
             obs.error_kind = type(exc).__name__
+            if obs.mode == "signal_trial":
+                # Even a typed exception from a decoder must not echo private data.
+                detail = "signal trial failed"
+                obs.error_kind = obs.status.name.lower()
             if isinstance(exc, ResourceExhaustedError):
                 # ModelSlot chains OOMs from the native error. Capacity limits have no cause.
                 obs.error_kind = "model_oom" if exc.__cause__ is not None else "capacity_exhausted"
@@ -201,31 +248,37 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
 
         async with self._observe(context, "Transcribe") as obs:
             max_seconds = self._rt.config.max_audio_seconds
+            trial = request.mode == ml_pb2.STT_MODE_SIGNAL_TRIAL
             if request.mode == ml_pb2.STT_MODE_COMMAND:
                 obs.mode = "command"
                 obs.timing.slot = COMMAND_SLOT_ID
                 target = self._rt.command
                 template = target
-            elif request.mode == ml_pb2.STT_MODE_AMBIENT:
-                obs.mode = "ambient"
+            elif request.mode == ml_pb2.STT_MODE_AMBIENT or trial:
+                obs.mode = "signal_trial" if trial else "ambient"
                 obs.timing.slot = "stt-ambient-pool"
                 target = self._rt.ambient
                 template = target.template
+                if trial:
+                    max_seconds = min(max_seconds, _TRIAL_MAX_SECONDS)
             elif request.mode == ml_pb2.STT_MODE_REVIEW:
                 obs.mode = "review"
                 obs.timing.slot = REVIEW_SLOT_ID
                 target = template = self._rt.review
                 max_seconds = min(max_seconds, REVIEW_MAX_SECONDS)
             else:
-                raise InvalidInputError("mode must be COMMAND, AMBIENT or REVIEW")
+                raise InvalidInputError("mode must be COMMAND, AMBIENT, REVIEW or SIGNAL_TRIAL")
             audio = decode_pcm_f32le(request.pcm_f32le, request.sample_rate, max_seconds=max_seconds)
             obs.audio_ms = len(audio) * 1000 // WHISPER_SAMPLE_RATE
-            opts = template.options(
-                language=request.language,
-                beam_size=request.beam_size,
-                initial_prompt=request.initial_prompt,
-                hotwords=request.hotwords,
-            )
+            if trial:
+                opts = _trial_options(self._rt, request, audio)
+            else:
+                opts = template.options(
+                    language=request.language,
+                    beam_size=request.beam_size,
+                    initial_prompt=request.initial_prompt,
+                    hotwords=request.hotwords,
+                )
             replay = None
             if request.mode == ml_pb2.STT_MODE_REVIEW:
 
@@ -241,13 +294,18 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                     obs.replay_status, obs.replay_ms = replay.status, replay.elapsed_ms
             else:
                 result = await target.transcribe(audio, opts, timing=obs.timing)
+            model_id = result.model_id
+            if trial:
+                if model_id != self._rt.config.ambient_stt_model:
+                    raise SlotUnavailableError("signal trial model changed")
+                model_id = pathlib.Path(model_id).name
             response = ml_pb2.TranscribeResponse(
                 text=result.text,
                 compression_ratio=result.compression_ratio,
                 avg_logprob=result.avg_logprob,
                 no_speech_prob=result.no_speech_prob,
                 latency_ms=result.latency_ms,
-                model_id=result.model_id,
+                model_id=model_id,
             )
             if replay is not None and replay.result is not None:
                 try:
