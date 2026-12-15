@@ -29,7 +29,6 @@ async fn proposed_switch(
 
 #[tokio::test]
 async fn bare_light_never_reaches_the_model_or_opens_a_listening_window() -> Result {
-    let mut failures = Vec::new();
     for tied in [false, true] {
         for phrase in ["la luz", "luz", "la luz del escritorio"] {
             let (mut h, ha, llm, mut events) = proposed_switch(phrase).await?;
@@ -55,40 +54,25 @@ async fn bare_light_never_reaches_the_model_or_opens_a_listening_window() -> Res
             let turn: Value =
                 serde_json::from_str(&event(&mut events, Event::Turn, "noun").await?.payload_json)?;
             assert_eq!(turn["admitted"], true, "{text} {tied} {turn}");
-            let reply = receive(&mut h.spoken).await?;
+            assert_eq!(receive(&mut h.spoken).await?, REPEAT, "{text} {tied}");
             h.playback().await?;
-            let requests = llm
-                .received_requests()
-                .await
-                .ok_or("missing requests")?
-                .len();
-            let effects = posts(&ha).await?.len();
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
+            assert_eq!(turn["reason"], "weak_named_fragment");
+            assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+            h.capture_from("living", "after", "Prendé la luz", Kind::FollowUp, 0.0, "")
+                .await?;
+            wait_for_expired_followup(&mut h).await?;
             assert_eq!(h.tail.requests.lock().await.len(), 1);
-            if requests != 0 || effects != 0 || reply != REPEAT {
-                failures.push((phrase, tied, turn["path"].clone(), requests, effects, reply));
-            } else {
-                assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
-                assert_eq!(turn["reason"], "weak_named_fragment");
-                assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
-                h.capture_from("living", "after", "Prendé la luz", Kind::FollowUp, 0.0, "")
-                    .await?;
-                wait_for_expired_followup(&mut h).await?;
-                assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
-                assert!(posts(&ha).await?.is_empty());
-            }
+            assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
             h.stop().await?;
+            assert!(posts(&ha).await?.is_empty() && posts(&llm).await?.is_empty());
         }
     }
-    assert!(
-        failures.is_empty(),
-        "phrase/tie/path/model/effects/reply {failures:?}"
-    );
     Ok(())
 }
 
 #[tokio::test]
 async fn prior_weak_fragments_keep_their_local_prompt_but_no_other_weak_case_gains_one() -> Result {
-    let mut failures = Vec::new();
     for (phrase, avg_logprob, legacy) in [
         ("la luz", -0.84, true),
         ("luz", -1.12, true),
@@ -118,26 +102,20 @@ async fn prior_weak_fragments_keep_their_local_prompt_but_no_other_weak_case_gai
         .await?;
         let turn: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, "weak").await?.payload_json)?;
-        if turn["admitted"] == true {
-            let reply = receive(&mut h.spoken).await?;
+        assert_eq!(turn["admitted"], legacy, "{phrase} {avg_logprob} {turn}");
+        if legacy {
+            assert_eq!(receive(&mut h.spoken).await?, REPEAT);
             h.playback().await?;
-            if !legacy || reply != REPEAT {
-                failures.push((phrase, avg_logprob, reply, posts(&llm).await?.len()));
-            } else {
-                assert_eq!(turn["reason"], "weak_named_fragment");
-                assert_eq!(h.tail.requests.lock().await.len(), 1);
-                assert!(posts(&llm).await?.is_empty());
-            }
+            assert_eq!(turn["reason"], "weak_named_fragment");
+            assert_eq!(h.tail.requests.lock().await.len(), 1);
         } else {
-            assert!(!legacy, "{phrase} {turn}");
+            assert_eq!(turn["reason"], "unverified_clarification");
             assert!(h.tail.requests.lock().await.is_empty());
             assert!(h.spoken.try_recv().is_err());
-            assert!(posts(&llm).await?.is_empty());
         }
         h.stop().await?;
-        assert!(posts(&ha).await?.is_empty());
+        assert!(posts(&ha).await?.is_empty() && posts(&llm).await?.is_empty());
     }
-    assert!(failures.is_empty(), "phrase/score/reply/model {failures:?}");
     Ok(())
 }
 
@@ -188,21 +166,41 @@ async fn a_nominal_turn_cannot_ignore_a_different_or_quoted_reading_or_a_cut() -
 }
 
 #[tokio::test]
-async fn a_late_suffix_or_lost_audio_still_cancels_the_local_repeat() -> Result {
+async fn a_late_suffix_lost_audio_or_expiry_still_cancels_the_local_repeat() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     for (id, state, reason) in [
         ("quote", Tail::Continued, "speech_continued"),
         ("lost", Tail::Unspecified, "speech_tail_unavailable"),
+        ("expired", Tail::Quiet, "speech_tail_expired"),
     ] {
-        h.tail.answer(id, state).await;
+        let reply = h.tail.hold(id).await;
         h.utterance(id, "Nexa, la luz", Kind::Command).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while h.tail.requests.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(h.spoken.try_recv().is_err());
+        if state == Tail::Quiet {
+            h.clock.advance(10);
+        }
+        assert!(
+            reply
+                .send(Ok(v1::CommandTailResult {
+                    state: state.into()
+                }))
+                .is_ok()
+        );
         let turn: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
         assert_eq!(turn["admitted"], false, "{id}");
         assert_eq!(turn["reason"], reason, "{id}");
         assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        let calls = std::mem::take(&mut *h.tail.requests.lock().await);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].utterance_id, id);
     }
-    assert_eq!(h.tail.requests.lock().await.len(), 2);
     assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
     h.stop().await?;
     assert!(posts(&ha).await?.is_empty());

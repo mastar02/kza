@@ -39,6 +39,29 @@ pub(super) fn missing_room(turn: &RoutedTurn) -> bool {
     )
 }
 
+/// Match a complete nominal phrase in an already normalized transcript.
+/// Preserve punctuation: neither an echoed quote nor a question can stand
+/// in for a missing verb. A room qualifier is syntax only, never a target.
+pub(super) fn bare_light(text: &str) -> bool {
+    let Some(body) = text
+        .strip_prefix("nexa, ")
+        .or_else(|| text.strip_prefix("nexa "))
+    else {
+        return false;
+    };
+    let body = body.strip_suffix('.').unwrap_or(body);
+    let Some(tail) = ["la luz", "luz", "las luces", "luces"]
+        .iter()
+        .find_map(|noun| body.strip_prefix(noun))
+    else {
+        return false;
+    };
+    matches!(
+        tail,
+        "" | " del escritorio" | " del living" | " del hall" | " de la cocina"
+    )
+}
+
 /// Never turn a near-match into an imperative. A local prompt is safer than
 /// sending a low-confidence light fragment to the conversational model.
 pub(super) fn unclear_light(turn: &RoutedTurn, stt: &TranscribeResponse) -> bool {
@@ -152,6 +175,43 @@ impl Brain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_bare_light_must_be_the_entire_addressed_phrase() {
+        for t in [
+            "nexa luz",
+            "nexa, la luz.",
+            "nexa, las luces del living",
+            "nexa, luz del hall",
+            "nexa, luces de la cocina",
+            "nexa, la luz del escritorio",
+        ] {
+            assert!(bare_light(t), "{t}");
+        }
+        for t in [
+            "la luz",
+            "nesa, la luz",
+            "néxa, la luz",
+            "nexa, la luz alexa",
+            "nexa, siri, la luz",
+            "nexa, ¿la luz?",
+            "nexa, la luz?",
+            "nexa, no la luz",
+            "nexa, la luz, no",
+            "nexa, «la luz»",
+            "dijo nexa, la luz",
+            "nexa, la luz del pasillo",
+            "nexa, la luz del hall y del living",
+            "nexa, la luz al 40 por ciento",
+            "nexa, la luz amarilla",
+            "nexa, prendé la luz",
+            "nexa, la luz está encendida",
+            "nexa, qué es la luz",
+            "nexa, el escritorio",
+        ] {
+            assert!(!bare_light(t), "{t}");
+        }
+    }
+
     #[test]
     fn clipped_room_needs_both_hints() {
         assert!(clipped_room_request("predeles", "gritorio"));
