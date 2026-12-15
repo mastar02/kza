@@ -15,6 +15,46 @@ const RETENTION_WINDOW: Duration = Duration::from_secs(15);
 // outlive the other endpoint for a bounded time, without stopping capture.
 const RESERVE_WINDOW: Duration = Duration::from_millis(2_500);
 
+/// Each decision excludes exactly one room. The two highest levels from
+/// distinct rooms therefore suffice, including when merging open elections.
+/// Keep both through a retrigger: its own old level can still veto a later
+/// capture in another room, but can never veto the retrigger itself.
+#[derive(Debug, Clone, Default)]
+struct RoomMaxima {
+    first: Option<(f32, String)>,
+    second: Option<(f32, String)>,
+}
+
+impl RoomMaxima {
+    fn record(&mut self, room: &str, level: f32) {
+        if let Some((best, owner)) = &mut self.first
+            && owner == room
+        {
+            *best = best.max(level);
+            return;
+        }
+        if self.second.as_ref().is_none_or(|(v, _)| level > *v) {
+            self.second = Some((level, room.to_owned()));
+            if self.first.as_ref().is_none_or(|(v, _)| level > *v) {
+                std::mem::swap(&mut self.first, &mut self.second);
+            }
+        }
+    }
+
+    fn inherit(&mut self, prior: &Self) {
+        for (level, room) in prior.first.iter().chain(&prior.second) {
+            self.record(room, *level);
+        }
+    }
+
+    fn strongest_except(&self, room: &str) -> Option<&(f32, String)> {
+        self.first
+            .iter()
+            .chain(&self.second)
+            .find(|(_, r)| r != room)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Claim {
     id: u64,
@@ -27,13 +67,10 @@ struct Claim {
     wake_score: f32,
     won: bool,
     peers: u8,
-    // A yielding claim can finish before this one. Retain only the count
-    // and maximum of its normalized voice evidence until this election ends.
+    // Only direct observations count as evidence for localization.
     voiced_yields: u8,
-    strongest_yield: Option<(f32, String)>,
-    // If the stronger peer was rejected *first*, apply exactly the same
-    // restrictions. Store only the highest rejected peak and its room.
-    rejected_peer: Option<(f32, String)>,
+    yielded_voices: RoomMaxima,
+    rejected_peaks: RoomMaxima,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -49,7 +86,10 @@ impl Claim {
     /// a close call appear unambiguous.
     fn source<'a>(&self, active: impl Iterator<Item = &'a Self>) -> SourceEvidence {
         let mut voices = usize::from(self.voiced_yields);
-        let mut strongest = self.strongest_yield.as_ref().map_or(0., |(v, _)| *v);
+        let mut strongest = self
+            .yielded_voices
+            .strongest_except(&self.room_id)
+            .map_or(0., |(v, _)| *v);
         for other in active {
             if other.sustained_voice > 0. {
                 voices += 1;
@@ -70,7 +110,7 @@ impl Claim {
         if self.peers < 2 {
             return None;
         }
-        if let Some((level, room)) = &self.strongest_yield
+        if let Some((level, room)) = self.yielded_voices.strongest_except(&self.room_id)
             && *level > self.sustained_voice
         {
             return Some(room);
@@ -86,13 +126,7 @@ impl Claim {
     }
 
     fn note_blocker(&mut self, other: &Self) {
-        if self
-            .rejected_peer
-            .as_ref()
-            .is_none_or(|(peak, _)| *peak < other.peak_rms)
-        {
-            self.rejected_peer = Some((other.peak_rms, other.room_id.clone()));
-        }
+        self.rejected_peaks.record(&other.room_id, other.peak_rms);
     }
 }
 
@@ -354,32 +388,20 @@ impl WakeArbiter {
         // Keep the count of actual live peers separate for the lab group.
         let mut live = 0u8;
         let mut peers = 0u8;
-        let mut prior: Option<&(f32, String)> = None;
-        let mut blocker: Option<&(f32, String)> = None;
+        let mut yielded_voices = RoomMaxima::default();
+        let mut rejected_peaks = RoomMaxima::default();
         for claim in state.claims.iter_mut().filter(|claim| !claim.won) {
             claim.peers = claim.peers.saturating_add(1);
             live = live.saturating_add(1);
             peers = peers.max(claim.peers);
-            if let Some(voice) = claim.strongest_yield.as_ref()
-                && voice.1 != room_id
-                && prior.is_none_or(|p| voice.0 > p.0)
-            {
-                prior = Some(voice);
-            }
-            if let Some(peak) = claim.rejected_peer.as_ref()
-                && peak.1 != room_id
-                && blocker.is_none_or(|p| peak.0 > p.0)
-            {
-                blocker = Some(peak);
-            }
+            yielded_voices.inherit(&claim.yielded_voices);
+            rejected_peaks.inherit(&claim.rejected_peaks);
         }
-        let strongest_yield = prior.cloned();
-        let rejected_peer = blocker.cloned();
         state.claims.push(Claim {
             peers,
             voiced_yields: 0,
-            strongest_yield,
-            rejected_peer,
+            yielded_voices,
+            rejected_peaks,
             id,
             room_id: room_id.to_owned(),
             started_at: now,
@@ -537,7 +559,7 @@ impl WakeArbiter {
             (other.room_id, Some(other.id), eligible)
         } else if let Some(room) = current.voice_veto(contenders.clone()) {
             (room.to_owned(), None, false)
-        } else if let Some((peak, room)) = &current.rejected_peer
+        } else if let Some((peak, room)) = current.rejected_peaks.strongest_except(&current.room_id)
             && *peak >= current.peak_rms
         {
             (room.clone(), None, true)
@@ -575,13 +597,8 @@ impl WakeArbiter {
         {
             if current.sustained_voice > 0. {
                 peer.voiced_yields = peer.voiced_yields.saturating_add(1);
-                if peer
-                    .strongest_yield
-                    .as_ref()
-                    .is_none_or(|(v, _)| *v < current.sustained_voice)
-                {
-                    peer.strongest_yield = Some((current.sustained_voice, current.room_id.clone()));
-                }
+                peer.yielded_voices
+                    .record(&current.room_id, current.sustained_voice);
             } else if current.peers > 1 && peer.peers > 1 {
                 // Keep the same peak veto when the unmeasured endpoint
                 // completed first. This is never proof of NoSpeech.
