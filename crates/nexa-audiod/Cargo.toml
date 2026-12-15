@@ -10,6 +10,8 @@ workspace = true
 
 [features]
 default = []
+# Enables opt-in constructors for the synthetic comparison binaries only.
+voice-lab = []
 hardware = ["dep:alsa", "dep:rusb", "dep:tokio-serial", "dep:ort"]
 
 [dependencies]

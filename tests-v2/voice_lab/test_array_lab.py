@@ -174,17 +174,21 @@ def directory(monkeypatch):
         yield bank, root / "array.json"
 
 
+@pytest.mark.parametrize("group", [False, True])
 def test_cli_keeps_only_the_validated_report_and_rechecks_the_bank(
-    directory, monkeypatch
+    directory, monkeypatch, group
 ):
     bank, out = directory
     monkeypatch.setenv("NEXA_PRODUCTION", "unused")
     monkeypatch.setenv("HASS_TOKEN", "unused")
+    monkeypatch.setenv("NEXA_ARRAY_RECOVERY", "group" if not group else "pair")
     mutated = False
 
     def invoke(command, env):
         assert "--ignored" in command and "--offline" in command
-        assert "--features" not in command and "hardware" not in command
+        assert ("--features" in command) == group and "hardware" not in command
+        assert ("voice-lab" in command) == group
+        assert env["NEXA_ARRAY_RECOVERY"] == ("group" if group else "pair")
         assert "HASS_TOKEN" not in env and "NEXA_PRODUCTION" not in env
         plan = json.loads(Path(env["NEXA_ARRAY_PLAN"]).read_text())
         with Path(env["NEXA_ARRAY_RESULTS"]).open("x") as file:
@@ -195,10 +199,13 @@ def test_cli_keeps_only_the_validated_report_and_rechecks_the_bank(
 
     monkeypatch.setattr(exp, "invoke", invoke)
     args = [str(bank), str(out)]
+    if group:
+        args.append("--group-recovery")
     assert lab.main(args) == 0
     text = out.read_text()
     result = json.loads(text)
     assert result["bank"]["split"] == "tune"
+    assert result["recovery"] == ("experimental_group" if group else "pair")
     assert result["by_kind"]["source"]["selection"]["hits"] == 120
     assert not result["production_authorized_by_report"]
     for forbidden in ("pcm", "transcript", "Nexa,", str(bank), "unused"):
@@ -206,7 +213,7 @@ def test_cli_keeps_only_the_validated_report_and_rechecks_the_bank(
     assert lab.main(args) == 2 and out.read_text() == text
     mutated = True
     rejected = out.with_name("changed.json")
-    assert lab.main([str(bank), str(rejected)]) == 2
+    assert lab.main([str(bank), str(rejected), *args[2:]]) == 2
     assert not rejected.exists()
     assert set(out.parent.iterdir()) == {out, bank}
 

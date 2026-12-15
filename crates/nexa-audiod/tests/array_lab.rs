@@ -395,7 +395,12 @@ async fn replay(t: &Trial, profile: &Profile, sample: &Sample, pcm: &[f32]) -> V
         .await
         .unwrap()
         .into_inner();
-    let arbiter = WakeArbiter::default();
+    let arbiter = match std::env::var("NEXA_ARRAY_RECOVERY").as_deref() {
+        Ok("pair") | Err(_) => WakeArbiter::default(),
+        #[cfg(feature = "voice-lab")]
+        Ok("group") => WakeArbiter::synthetic_group(),
+        _ => panic!("unsupported synthetic recovery policy"),
+    };
     let mut signals = BTreeMap::new();
     let mut drivers = [0, 1, 2, 3].map(|role| {
         let input = synthesize(sample, pcm, profile, role, t.seed);

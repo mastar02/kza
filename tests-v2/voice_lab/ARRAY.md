@@ -34,6 +34,23 @@ el mismo `plan_sha256` y `bank.manifest_sha256` entre commits. Un fallo de
 validación o del ejecutor devuelve 2. El código 0 indica que hay una medición
 completa, incluso si se perdieron todos los pedidos.
 
+## Reserva experimental entre tres o cuatro salas
+
+El modo normal usa la [política operativa de dos salas](../../docs/runbooks/2026-12-13-confiabilidad-voz-y-casa.md#recuperación-entre-salas).
+Para comparar otra política repetí el comando con otra salida y
+`--group-recovery`. El plan y su SHA-256 deben coincidir. Solo esta opción
+del binario de pruebas pide la característica de Cargo `voice-lab` y
+construye el árbitro experimental. El servicio usa el constructor habitual
+incluso si están activas todas las características. No hay una opción de
+producción que lo cambie.
+
+En el ensayo, si un único competidor termina sin habla y los demás
+concuerdan en que hubo voz, se puede reservar una sola copia. La voz tiene
+que sostener al menos el doble de potencia relativa al umbral de su sala que
+cualquier otra. Una pérdida de trama o de micrófono, un segundo rechazo,
+una orden nueva o el vencimiento cancelan esa posibilidad. Una publicación
+recuperada en este ensayo nunca es un permiso para usar la sala del ganador.
+
 ## Condiciones de la simulación
 
 Los roles relativos 0 a 3 rotan por escritorio, living, cocina y hall. La señal

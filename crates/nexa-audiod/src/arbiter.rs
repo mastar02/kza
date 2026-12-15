@@ -145,6 +145,7 @@ pub(crate) struct PendingWake {
 #[derive(Debug, Clone, Default)]
 pub struct WakeArbiter {
     state: Arc<Mutex<State>>,
+    simulate_group: bool,
 }
 
 /// Outcome of arbitration when a room's post-wake endpoint finishes as `Complete`.
@@ -186,6 +187,17 @@ impl QuietProof {
 }
 
 impl WakeArbiter {
+    /// A lab can compare larger elections without changing the owner's
+    /// two-room recovery policy, even in builds with all features enabled.
+    #[cfg(any(test, feature = "voice-lab"))]
+    #[must_use]
+    pub fn synthetic_group() -> Self {
+        Self {
+            simulate_group: true,
+            ..Self::default()
+        }
+    }
+
     /// A primary that appeared and was withdrawn still counts. No data
     /// from any other microphone is returned to the caller.
     pub(crate) fn quiet_proof(&self, now: Instant, prefix: Duration) -> Option<QuietProof> {
@@ -257,7 +269,9 @@ impl WakeArbiter {
             wake_score: sanitize(wake_score),
             won: false,
         });
-        state.group = Group::start(&state.claims, peers);
+        if self.simulate_group {
+            state.group = Group::start(&state.claims, peers);
+        }
         WakeClaim {
             arbiter: self.clone(),
             id,
@@ -1106,11 +1120,27 @@ mod tests {
     }
 
     #[test]
+    fn deployment_never_rescues_a_three_room_election_even_with_a_clear_leader() {
+        let arb = WakeArbiter::default();
+        let t = Instant::now();
+        let leader = voiced(&arb, "hall", t, 0.08);
+        let impact = arb.begin("living", t, 0.92, 0.25);
+        let peer = voiced(&arb, "cocina", t, 0.02);
+        impact.reject_silence();
+        for claim in [peer, leader] {
+            assert!(matches!(
+                claim.finish_or_wait(0.02, t),
+                (ArbitrationOutcome::Yielded { .. }, None, false)
+            ));
+        }
+    }
+
+    #[test]
     fn group_releases_only_the_voice_leader_after_all_other_decisions_in_every_order() {
         for order in completion_orders() {
             for count in [3, 4] {
                 let t = Instant::now();
-                let arb = WakeArbiter::default();
+                let arb = WakeArbiter::synthetic_group();
                 let mut claims = [
                     Some(voiced(&arb, "escritorio", t, 0.09)),
                     Some(arb.begin("living", t, 0.92, 0.35)),
@@ -1160,7 +1190,7 @@ mod tests {
             "distant",
         ] {
             let t = Instant::now();
-            let arb = WakeArbiter::default();
+            let arb = WakeArbiter::synthetic_group();
             let leader = voiced(&arb, "hall", t, 0.08);
             let blocker = arb.begin("living", t, 0.94, 0.25);
             let other = voiced(
@@ -1212,7 +1242,7 @@ mod tests {
             "new",
         ] {
             let t = Instant::now();
-            let arb = WakeArbiter::default();
+            let arb = WakeArbiter::synthetic_group();
             let leader = voiced(&arb, "hall", t, 0.08);
             let blocker = arb.begin("living", t, 0.95, 0.25);
             let other = voiced(&arb, "escritorio", t, 0.025);

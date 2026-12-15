@@ -280,7 +280,7 @@ def score(plan, native):
     }
 
 
-def run(bank, output, full):
+def run(bank, output, full, group=False):
     require(not output.is_symlink() and not output.exists(), "existing_output")
     bank, output = exp.outside(bank), exp.outside(output)
     require(not output.is_relative_to(bank), "output_inside_bank")
@@ -300,8 +300,13 @@ def run(bank, output, full):
             NEXA_ARRAY_BANK=str(bank),
             NEXA_ARRAY_PLAN=str(config),
             NEXA_ARRAY_RESULTS=str(result),
+            NEXA_ARRAY_RECOVERY="group" if group else "pair",
         )
-        require(exp.invoke(CARGO, env) == 0, "array_runner_failed")
+        command = CARGO.copy()
+        if group:
+            pos = command.index("--test")
+            command[pos:pos] = ["--features", "voice-lab"]
+        require(exp.invoke(command, env) == 0, "array_runner_failed")
         require(
             corpus.digest(config) == fingerprint
             and result.is_file()
@@ -328,6 +333,7 @@ def run(bank, output, full):
         "rooms": ROOMS,
         "frame_ms": 80,
         "full": full,
+        "recovery": "experimental_group" if group else "pair",
         "wake": "forced",
         "vad": "synthetic_source_energy",
         "plan": plan,
@@ -346,10 +352,15 @@ def main(argv=None):
     parser.add_argument(
         "--full", action="store_true", help="Incluir las 51 órdenes near de tune."
     )
+    parser.add_argument(
+        "--group-recovery",
+        action="store_true",
+        help="Simular recuperación experimental entre tres o cuatro salas.",
+    )
     args = parser.parse_args(argv)
     previous = os.umask(0o077)
     try:
-        data = run(args.bank, args.report, args.full)
+        data = run(args.bank, args.report, args.full, args.group_recovery)
     except (
         exp.Invalid,
         KeyboardInterrupt,
