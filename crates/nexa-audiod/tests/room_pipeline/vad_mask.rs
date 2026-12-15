@@ -18,6 +18,7 @@ const ROOMS: [&str; 2] = ["living", "hall"];
 struct Track {
     samples: Vec<f32>,
     gap: usize,
+    threshold: f32,
     first: f32,
     second: f32,
 }
@@ -33,6 +34,7 @@ impl Track {
         Self {
             samples,
             gap,
+            threshold: 0.4,
             first,
             second: CLEAR,
         }
@@ -78,7 +80,8 @@ impl Trial {
 
 // Complete every onset before any trailing silence. A barrier one frame
 // beyond each endpoint removes worker scheduling from the selected order.
-// The multi-room trials are restricted to starts inside 1.5 s even in PCM.
+// Accelerated two-room runs measure overlapping live claims, not wall
+// clock expiry of a reserve. Both rooms finish only after these barriers.
 async fn run(tracks: &[Track], reverse: bool) -> Trial {
     let (_, service) = services();
     let (stop, shutdown) = watch::channel(false);
@@ -97,8 +100,14 @@ async fn run(tracks: &[Track], reverse: bool) -> Trial {
             second_at: track.second_at(),
             second: track.second,
         };
-        let worker = RoomPipeline::new(&room(ROOMS[i]), FrameSource(rx), Detector, scores, 0.4)
-            .with_arbiter(arbiter.clone());
+        let worker = RoomPipeline::new(
+            &room(ROOMS[i]),
+            FrameSource(rx),
+            Detector,
+            scores,
+            track.threshold,
+        )
+        .with_arbiter(arbiter.clone());
         let handle = tokio::spawn(worker.run(
             service.clone(),
             Arc::new(SharedShadow::new(SilentShadowStub)),
@@ -232,6 +241,7 @@ fn report(name: &str, tracks: &[Track], reverse: bool, trial: &Trial) {
         .collect();
     let row = json!({
         "case": name, "gap_ms": (tracks[0].second_at() - FIRST) * 80,
+        "thresholds": tracks.iter().map(|t| t.threshold).collect::<Vec<_>>(),
         "scores": tracks.iter().map(|t| [t.first,t.second]).collect::<Vec<_>>(),
         "peer_first": reverse, "counts": stats, "captures": captures
     });
@@ -455,6 +465,56 @@ async fn short_earlier_voice_is_not_a_silent_opening() {
             let trial = measure("earlier_voice", &[track], false).await;
             assert!(trial.clips.is_empty());
             assert_eq!(trial.counts[0].no_speech, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_renewed_peak_must_clear_both_the_local_floor_and_the_override() {
+    for gap in [31, 32] {
+        for (threshold, other, accepted) in
+            [(0.4, 0.85, true), (0.95, 0.9499, false), (0.95, 0.95, true)]
+        {
+            let mut track = Track::new(gap, 0.97, 0., 0, 0.046);
+            track.threshold = threshold;
+            track.second = other;
+            let trial = measure("configured_floor", std::slice::from_ref(&track), false).await;
+            if accepted {
+                let clip = trial.one();
+                assert_eq!(clip.wake_score, track.first);
+                intact(clip, &track);
+            } else {
+                assert!(trial.clips.is_empty());
+                assert_eq!(trial.counts[0].no_speech, 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_renewed_peak_cannot_win_a_tie_or_promote_an_overlapping_room_to_solo() {
+    // Equal sustained voices must still be ranked by original scores
+    // (0.41 vs 0.90), never by the stronger in-capture observation (0.99).
+    for gap in [31, 32] {
+        for (here, peer) in [(0.016, 0.06), (0.06, 0.016), (0.06, 0.06)] {
+            let mut tracks = [
+                Track::new(gap, 0.41, -0.30, 0, here),
+                Track::new(gap, 0., 0., 0, peer),
+            ];
+            tracks[0].second = 0.99;
+            tracks[1].second = 0.90;
+            for reverse in [false, true] {
+                let trial = measure("deadline_peer", &tracks, reverse).await;
+                let clip = trial.one();
+                let winner = usize::from(here <= peer);
+                assert_eq!(clip.room_id, ROOMS[winner]);
+                assert_eq!(clip.wake_score, [0.41, 0.90][winner]);
+                assert_eq!(clip.kind(), UtteranceKind::Command);
+                assert!(trial.counts.iter().all(|c| c.detected == 1));
+                assert!(!clip.uncontested_wake && clip.follow_up_of.is_empty());
+                assert_eq!(clip.ambiguous_source, here == peer);
+                intact(clip, &tracks[winner]);
+            }
         }
     }
 }
