@@ -11,6 +11,8 @@ mod private_review;
 #[path = "e2e/room_lighting.rs"]
 mod room_lighting;
 mod support;
+#[path = "e2e/voice_admission.rs"]
+mod voice_admission;
 
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 

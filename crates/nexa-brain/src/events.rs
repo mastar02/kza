@@ -47,11 +47,15 @@ pub(crate) struct VoiceCounts {
     pub queue_full: u64,
     pub expired_followups: u64,
     pub invalid: u64,
+    pub duplicate_captures: u64,
+    pub stale_captures: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AdmissionSkip {
     Invalid,
+    Duplicate,
+    Stale,
     ExpiredFollowup,
     QueueFull,
 }
@@ -246,6 +250,8 @@ impl Events {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = match reason {
             AdmissionSkip::Invalid => &mut history.counts.invalid,
+            AdmissionSkip::Duplicate => &mut history.counts.duplicate_captures,
+            AdmissionSkip::Stale => &mut history.counts.stale_captures,
             AdmissionSkip::ExpiredFollowup => &mut history.counts.expired_followups,
             AdmissionSkip::QueueFull => &mut history.counts.queue_full,
         };

@@ -28,7 +28,7 @@ pub(super) async fn get_health(
         .into(),
         uptime_ms: u64::try_from(control.0.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         detail: format!(
-            "ha={}; consecutive_failures={failures}; voice_stream={stream}; stream_losses={}; subscribe_failures={}; voice_admitted={}; voice_rejected={}; unverified_wake={}; voice_failed={}; queue_full={}; expired_followups={}; invalid_audio={}; multi_rate_admitted={}; multi_rate_rejected={}; multi_rate_disagreement={}",
+            "ha={}; consecutive_failures={failures}; voice_stream={stream}; stream_losses={}; subscribe_failures={}; voice_admitted={}; voice_rejected={}; unverified_wake={}; voice_failed={}; queue_full={}; expired_followups={}; invalid_audio={}; multi_rate_admitted={}; multi_rate_rejected={}; multi_rate_disagreement={}; duplicate_captures={}; stale_captures={}",
             if issue.is_empty() { "ok" } else { issue },
             calls.stream_losses,
             calls.subscribe_failures,
@@ -41,7 +41,9 @@ pub(super) async fn get_health(
             calls.invalid,
             calls.multi_rate_admitted,
             calls.multi_rate_rejected,
-            calls.multi_rate_disagreement
+            calls.multi_rate_disagreement,
+            calls.duplicate_captures,
+            calls.stale_captures
         ),
     })
 }

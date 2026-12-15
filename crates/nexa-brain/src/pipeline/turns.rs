@@ -36,6 +36,8 @@ const PRIVATE_LABEL_TIMEOUT: Duration = Duration::from_secs(2);
 // not monopolize every room's slots or execute an old instruction after recovery.
 const ROOM_ADMISSIONS: usize = 2;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
+const TURN_TIMEOUT: Duration = Duration::from_secs(75);
+const MAX_RECENT_CAPTURES: usize = 1024;
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
 const RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
@@ -130,7 +132,7 @@ fn enqueue_distillation(tx: &mpsc::Sender<ClosedSession>, session: ClosedSession
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ActiveTurns {
     zones: Arc<Mutex<HashMap<String, Lease>>>,
-    admission: Arc<Mutex<HashMap<String, AdmissionLane>>>,
+    admission: Arc<Mutex<AdmissionQueue>>,
     pub(super) followups: Arc<super::followup::FollowUps>,
 }
 
@@ -154,6 +156,14 @@ struct AdmissionLane {
     tail: Option<oneshot::Receiver<()>>,
 }
 
+#[derive(Debug, Default)]
+struct AdmissionQueue {
+    lanes: HashMap<String, AdmissionLane>,
+    // Opaque audiod recording IDs only. Shared by all rooms and retained
+    // through resubscription, even if the first turn failed or was cancelled.
+    recent: HashMap<String, Instant>,
+}
+
 struct Admission {
     generation: u64,
     received: tokio::time::Instant,
@@ -165,23 +175,39 @@ struct Admission {
 
 impl ActiveTurns {
     /// Reserve in capture order, before spawning. Never wait for another room or for TTS.
-    fn reserve(&self, zone: &str) -> Option<Admission> {
-        let mut lanes = self
+    fn reserve(&self, zone: &str, capture: &str) -> Result<Admission, AdmissionSkip> {
+        let mut queue = self
             .admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lane = lanes
+        let received = Instant::now();
+        queue
+            .recent
+            .retain(|_, at| received.duration_since(*at) < TURN_TIMEOUT);
+        if queue.recent.contains_key(capture) {
+            return Err(AdmissionSkip::Duplicate);
+        }
+        // Under overload, never evict a still-live ID to admit another action.
+        if queue.recent.len() >= MAX_RECENT_CAPTURES {
+            return Err(AdmissionSkip::QueueFull);
+        }
+        let lane = queue
+            .lanes
             .entry(zone.to_owned())
             .or_insert_with(|| AdmissionLane {
                 slots: Arc::new(Semaphore::new(ROOM_ADMISSIONS)),
                 tail: None,
             });
-        let slot = Arc::clone(&lane.slots).try_acquire_owned().ok()?;
+        let slot = Arc::clone(&lane.slots)
+            .try_acquire_owned()
+            .map_err(|_| AdmissionSkip::QueueFull)?;
         let (release, next) = oneshot::channel();
-        Some(Admission {
+        let previous = lane.tail.replace(next);
+        queue.recent.insert(capture.to_owned(), received);
+        Ok(Admission {
             generation: self.followups.generation(),
-            received: tokio::time::Instant::now(),
-            previous: lane.tail.replace(next),
+            received,
+            previous,
             _slot: slot,
             _release: release,
         })
@@ -225,6 +251,7 @@ impl ActiveTurns {
         self.admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lanes
             .values()
             .any(|lane| lane.slots.available_permits() < ROOM_ADMISSIONS)
     }
@@ -471,27 +498,47 @@ impl Brain {
                 | UtteranceKind::MultiRateWake
                 | UtteranceKind::FollowUp
         ) {
-            // Keep only in the separately authorized volatile review. This
-            // includes clips that admission must discard without running STT.
-            self.review.attempt(&utterance, self.now());
-            if utterance.kind() == UtteranceKind::FollowUp
+            // After the ID guard expires, the original capture can no longer
+            // be live. Do not retain or transcribe delayed or future audio.
+            let now_ms = self.now();
+            if utterance.captured_at_unix_ms == 0
+                || now_ms
+                    .checked_sub(utterance.captured_at_unix_ms)
+                    .is_none_or(|age| Duration::from_millis(age) >= TURN_TIMEOUT)
+            {
+                self.events.skipped(AdmissionSkip::Stale);
+                return;
+            }
+            let result = if utterance.kind() == UtteranceKind::FollowUp
                 && !self
                     .active
                     .followups
                     .active(&utterance, self.clock.monotonic())
             {
-                self.events.skipped(AdmissionSkip::ExpiredFollowup);
-                return;
+                Err(AdmissionSkip::ExpiredFollowup)
+            } else if jobs.len() >= self.config.rooms.rooms.len().saturating_mul(4) {
+                Err(AdmissionSkip::QueueFull)
+            } else {
+                self.active
+                    .reserve(&utterance.room_id, &utterance.utterance_id)
+            };
+            // Keep discarded attempts in the separately authorized volatile
+            // review, excluding known duplicates.
+            if !matches!(result, Err(AdmissionSkip::Duplicate)) {
+                self.review.attempt(&utterance, now_ms);
+                if !matches!(result, Err(AdmissionSkip::ExpiredFollowup)) {
+                    self.review.activity();
+                }
             }
-            self.review.activity();
-            let has_capacity = jobs.len() < self.config.rooms.rooms.len().saturating_mul(4);
-            let Some(admission) = has_capacity
-                .then(|| self.active.reserve(&utterance.room_id))
-                .flatten()
-            else {
-                self.events.skipped(AdmissionSkip::QueueFull);
-                tracing::warn!(room_id = %utterance.room_id, reason = "voice_queue_full", "Voice admission skipped");
-                return;
+            let admission = match result {
+                Ok(admission) => admission,
+                Err(reason) => {
+                    self.events.skipped(reason);
+                    if matches!(reason, AdmissionSkip::QueueFull) {
+                        tracing::warn!(room_id = %utterance.room_id, reason = "voice_queue_full", "Voice admission skipped");
+                    }
+                    return;
+                }
             };
             jobs.spawn(async move {
                 brain.command(utterance, admission).await;
@@ -747,7 +794,7 @@ impl Brain {
 
     async fn command(&self, utterance: AudioUtterance, mut admission: Admission) {
         let room = &utterance.room_id;
-        let deadline = admission.received + Duration::from_secs(75);
+        let deadline = admission.received + TURN_TIMEOUT;
         let admit_by = admission.received + ADMISSION_TIMEOUT;
         let prepare = async {
             if let Some(previous) = admission.previous.take() {
@@ -935,12 +982,15 @@ mod tests {
     async fn pending_admissions_are_ordered_and_bounded_by_room() -> Result<(), BrainError> {
         let active = ActiveTurns::default();
         assert!(!active.pending_admissions());
-        let first = active.reserve("living").ok_or("first")?;
+        let first = active.reserve("living", "one").map_err(|_| "first")?;
         assert!(active.pending_admissions());
         assert!(!active.busy("living"));
-        let mut second = active.reserve("living").ok_or("second")?;
-        assert!(active.reserve("living").is_none());
-        let other = active.reserve("hall").ok_or("other")?;
+        let mut second = active.reserve("living", "two").map_err(|_| "second")?;
+        assert!(matches!(
+            active.reserve("living", "three"),
+            Err(AdmissionSkip::QueueFull)
+        ));
+        let other = active.reserve("hall", "separate").map_err(|_| "other")?;
         assert!(other.previous.is_none());
         let mut wait = second.previous.take().ok_or("missing predecessor")?;
         assert!(matches!(
@@ -949,8 +999,13 @@ mod tests {
         ));
         drop(first);
         assert!(wait.await.is_err());
-        let mut third = active.reserve("living").ok_or("room did not recover")?;
-        assert!(active.reserve("living").is_none());
+        let mut third = active
+            .reserve("living", "three")
+            .map_err(|_| "room did not recover")?;
+        assert!(matches!(
+            active.reserve("living", "four"),
+            Err(AdmissionSkip::QueueFull)
+        ));
         drop(second);
         assert!(
             third
@@ -968,6 +1023,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_reservations_survive_disconnect_and_never_evict_live_ids()
+    -> Result<(), BrainError> {
+        let active = ActiveTurns::default();
+        let original = active.reserve("living", "one").map_err(|_| "original")?;
+        assert!(matches!(
+            active.reserve("hall", "one"),
+            Err(AdmissionSkip::Duplicate)
+        ));
+        drop(original);
+        active.followups.disconnect();
+        assert!(matches!(
+            active.reserve("living", "one"),
+            Err(AdmissionSkip::Duplicate)
+        ));
+        for i in 1..MAX_RECENT_CAPTURES {
+            drop(
+                active
+                    .reserve("living", &i.to_string())
+                    .map_err(|_| "premature limit")?,
+            );
+        }
+        assert!(matches!(
+            active.reserve("hall", "next"),
+            Err(AdmissionSkip::QueueFull)
+        ));
+        assert!(matches!(
+            active.reserve("hall", "one"),
+            Err(AdmissionSkip::Duplicate)
+        ));
+        active
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recent
+            .insert("one".into(), Instant::now() - TURN_TIMEOUT);
+        assert!(active.reserve("hall", "next").is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn saturated_command_queue_keeps_the_active_turn() -> Result<(), BrainError> {
         let dir = tempfile::tempdir_in("/tmp")?;
         let mut core =
@@ -975,7 +1070,7 @@ mod tests {
         core.paths.data_dir = dir.path().join("data");
         core.paths.runtime_dir = dir.path().join("run");
         core.paths.secrets_dir = dir.path().join("secrets");
-        let utterance = AudioUtterance {
+        let mut utterance = AudioUtterance {
             room_id: "living".into(),
             utterance_id: "incoming".into(),
             sample_rate: core.audio.capture_sample_rate,
@@ -1010,6 +1105,20 @@ mod tests {
         let mut ambient_rooms = HashMap::new();
         let (distill_tx, _distill_rx) = mpsc::channel(1);
         let mut jobs = JoinSet::new();
+        let now = brain.now();
+        for invalid in [0, now - 75_000, now + 60_000] {
+            utterance.captured_at_unix_ms = invalid;
+            brain.accept(
+                utterance.clone(),
+                &mut jobs,
+                &mut ambient_rooms,
+                &distill_tx,
+                false,
+            );
+        }
+        assert_eq!(brain.events.counts().stale_captures, 3);
+        assert!(jobs.is_empty());
+        utterance.captured_at_unix_ms = now;
         let capacity = brain.config.rooms.rooms.len() * 4;
         for _ in 0..capacity {
             jobs.spawn(std::future::pending());
