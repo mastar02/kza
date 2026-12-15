@@ -111,6 +111,22 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         ("alias", "Alexa, poné la luz amarilla", true, 0.9, false),
         ("weak", "Nexa, poné la luz amarilla", true, 0.59, false),
         (
+            "front-alias",
+            "Alexa, poné amarilla la luz",
+            true,
+            0.95,
+            false,
+        ),
+        ("front-no-name", "Poné amarilla la luz", true, 0.96, false),
+        (
+            "front-tie",
+            "Nexa, poné amarilla la luz",
+            false,
+            0.88,
+            false,
+        ),
+        ("front-low", "Nexa, poné amarilla la luz", true, 0.59, false),
+        (
             "weak-named",
             "Nexa, poné la luz amarilla del escritorio",
             false,
@@ -136,6 +152,21 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         // Local synthetic STT also returns these unpunctuated wake prefixes.
         ("plain", "Nexa pone la luz amarilla.", true, 0.65, true),
         ("plural", "Nexa pone las luces amarillas.", true, 0.65, true),
+        ("front", "Nexa, poné amarilla la luz.", true, 0.60, true),
+        (
+            "front-many",
+            "Nexa poné amarillas las luces.",
+            true,
+            0.68,
+            true,
+        ),
+        (
+            "front-room",
+            "Nexa, poneme amarilla la luz del escritorio, por favor.",
+            false,
+            0.50,
+            true,
+        ),
         (
             "explicit",
             "Nexa pone la luz del escritorio de color amarillo.",
@@ -258,6 +289,7 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
     use nexa_household::Clock;
     let local = "Nexa, poné la luz amarilla.";
     let named = "Nexa, poné la luz amarilla del escritorio.";
+    let front = "Nexa, poné amarilla la luz.";
     let black = "Nexa, poné la luz negra.";
     let temperature = "Nexa, poné la luz cálida.";
     for (id, text, solo, score, second, send) in [
@@ -282,6 +314,9 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
             true,
         ),
         ("extra-explicit", named, true, 0.55, named, true),
+        ("front-extra-ambiguous", front, false, 0.90, front, false),
+        ("front-extra-change", front, true, 0.90, local, false),
+        ("front-extra", front, true, 0.60, front, true),
     ] {
         h.clock.advance(60);
         yellow.store(false, Ordering::SeqCst);
