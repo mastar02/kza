@@ -1,5 +1,7 @@
 //! Voice review for an explicitly consenting household. All retained speech
 //! is sealed in a bounded volatile store. Never send a clip to an action API.
+mod comparison;
+mod preview;
 mod seal;
 
 use std::{
@@ -45,6 +47,7 @@ struct Segment {
     check: Check,
     interruptions: u8,
     changed: bool,
+    comparison: comparison::Comparison,
     session: Option<u64>,
     voice: Option<u8>,
     continuation: bool,
@@ -57,6 +60,16 @@ enum Check {
     Running,
     Failed,
     Done,
+}
+
+impl Check {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready | Self::Running => "pending",
+            Self::Done => "done",
+            Self::Failed => "unavailable",
+        }
+    }
 }
 
 // Encryption covers the short-lived centers between segments. They expire
@@ -310,7 +323,8 @@ impl Archive {
         {
             return None;
         }
-        let bytes = u.pcm_f32le.len() + 2 * MAX_TEXT + 1024;
+        // Reserve all three maximum-size transcripts before retaining PCM.
+        let bytes = u.pcm_f32le.len() + 3 * MAX_TEXT + 1024;
         if bytes > self.max_bytes {
             return None;
         }
@@ -337,6 +351,7 @@ impl Archive {
             check: Check::Ready,
             interruptions: 0,
             changed: false,
+            comparison: comparison::Comparison::new(),
             session: None,
             voice: None,
             continuation: false,
@@ -353,6 +368,7 @@ impl Archive {
                 self.cipher
                     .seal(index, room, Part::Heard, s.text.as_bytes())?,
             );
+            row.comparison.named = preview::named(s.text);
             self.label(&mut row, u, s)?;
         }
         while self.used + bytes > self.max_bytes || self.rows.len() >= MAX_ROWS {
@@ -361,6 +377,7 @@ impl Archive {
             self.evicted = self.evicted.saturating_add(1);
         }
         self.used += bytes;
+        self.match_attempts(&mut row);
         self.rows.push_back(row);
         Some(())
     }
@@ -384,6 +401,10 @@ impl Archive {
             row.heard = self
                 .cipher
                 .seal(row.index, row.room, Part::Heard, text.as_bytes());
+            if row.heard.is_some() {
+                row.comparison
+                    .compare_first(&self.cipher, row.index, room, text);
+            }
             // A queued first pass may finish after the idle comparison.
             if row.heard.is_some()
                 && let Some(alternate) = &row.alternative
@@ -459,12 +480,7 @@ impl Archive {
         };
         row.check = Check::Failed;
         let Some(result) = result else { return };
-        if !super::valid_comparison(result)
-            || !readable(&result.text)
-            || !(0.0..=0.7).contains(&result.no_speech_prob)
-            || !(-1.1..=0.0).contains(&result.avg_logprob)
-            || !(0.1..=2.4).contains(&result.compression_ratio)
-        {
+        if !comparison::usable(result) {
             return;
         }
         let Some(alternative) =
@@ -502,6 +518,10 @@ impl Archive {
             out.rechecked += u32::from(row.check == Check::Done);
             out.recheck_changed += u32::from(row.changed);
             out.recheck_failed += u32::from(row.check == Check::Failed);
+            out.comparison_completed += u32::from(row.comparison.check == Check::Done);
+            out.comparison_failed += u32::from(row.comparison.check == Check::Failed);
+            out.comparison_changed += u32::from(row.comparison.changed);
+            out.possible_wake_misses += u32::from(row.possible_miss());
         }
         out.archive_evicted = self.evicted;
         out.archive_skipped = self.skipped;
@@ -545,9 +565,10 @@ impl Archive {
                     Some(None)
                 }
             };
-            let (Some(text), Some(alternative)) = (
+            let (Some(text), Some(alternative), Some(third)) = (
                 read(&row.heard, Part::Heard),
                 read(&row.alternative, Part::Alternative),
+                read(&row.comparison.result, Part::Comparison),
             ) else {
                 // A single invalid tag must not expose unverified text or
                 // prevent reading other, independently authenticated rows.
@@ -561,11 +582,7 @@ impl Archive {
                 UtteranceKind::RecoveredCommand => "recovered",
                 _ => return None,
             };
-            let check = match row.check {
-                Check::Ready | Check::Running => "pending",
-                Check::Done => "done",
-                Check::Failed => "unavailable",
-            };
+            let check = row.check.label();
             let expires_at = row.until.min(
                 now.saturating_add(
                     row.deadline
@@ -579,6 +596,12 @@ impl Archive {
                 "duration_ms":row.duration_ms,"session":row.session,"voice":row.voice,
                 "continues":row.continuation,"interrupted":row.interrupted,"admitted":row.admitted,
                 "text":text,"alternative":alternative,
+                "evaluation":{
+                    "status":row.comparison.check.label(),
+                    "text":third,
+                    "changed":row.comparison.changed,
+                    "possible_miss":row.possible_miss(),
+                },
                 "check":check,"changed":row.changed,"expires_at":expires_at,
                 "older":last && candidates.peek().is_some(),
             }));

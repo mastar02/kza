@@ -1,0 +1,197 @@
+//! One optional, unprompted comparison on the very same PCM. No new audio
+//! store. A canceled native decoder can finish but its output loses authority
+//! even to update this archive on pause, expiry, erasure or replacement.
+use super::{
+    Archive, Check, Cipher, LIFETIME, Part, Sealed, Segment, SttMode, TranscribeRequest,
+    TranscribeResponse, Value, preview, readable,
+};
+use crate::pipeline::review::{valid_comparison, vault::fingerprint};
+
+pub(super) const MODEL: &str = "whisper-large-v3-int8-cpu";
+
+pub(super) fn usable(result: &TranscribeResponse) -> bool {
+    valid_comparison(result)
+        && readable(&result.text)
+        && (0.0..=0.7).contains(&result.no_speech_prob)
+        && (-1.1..=0.0).contains(&result.avg_logprob)
+        && (0.1..=2.4).contains(&result.compression_ratio)
+}
+
+pub(super) struct Comparison {
+    pub(super) result: Option<Sealed>,
+    pub(super) check: Check,
+    pub(super) changed: bool,
+    pub(super) named: bool,
+    matched_attempt: bool,
+    interruptions: u8,
+    busy: u8,
+}
+
+impl Comparison {
+    pub(super) fn new() -> Self {
+        Self {
+            result: None,
+            check: Check::Ready,
+            changed: false,
+            named: false,
+            matched_attempt: false,
+            interruptions: 0,
+            busy: 0,
+        }
+    }
+
+    pub(super) fn compare_first(&mut self, cipher: &Cipher, index: u64, room: usize, text: &str) {
+        if let Some(sealed) = &self.result
+            && let Some(other) = cipher.open(index, room, Part::Comparison, sealed)
+            && let Ok(value) = std::str::from_utf8(&other)
+        {
+            self.changed = fingerprint(text) != fingerprint(value);
+        }
+    }
+}
+
+impl Segment {
+    pub(super) fn possible_miss(&self) -> bool {
+        self.session.is_some() && self.comparison.named && !self.comparison.matched_attempt
+    }
+
+    // Compare intervals rather than arrival order. Use the same conservative
+    // pre-roll bound used to compute expiry and allow for delivery skew. This
+    // can suppress a nearby separate utterance. These are leads, not labels.
+    fn overlaps(&self, other: &Segment) -> bool {
+        let span = |r: &Segment| {
+            let start = r.until.saturating_sub(LIFETIME.as_millis() as u64);
+            let end = start.saturating_add(u64::from(r.duration_ms)).max(r.at);
+            (start, end.saturating_add(1_000))
+        };
+        let (a, b) = span(self);
+        let (c, d) = span(other);
+        c <= b && a <= d
+    }
+}
+
+impl Archive {
+    pub(super) fn match_attempts(&mut self, row: &mut Segment) {
+        // Both orders are possible across rooms. No cross-room voice or
+        // transcript matching, retained link, or inferred speaker identity.
+        for other in &mut self.rows {
+            if row.session.is_some() == other.session.is_some() || !row.overlaps(other) {
+                continue;
+            }
+            if row.session.is_some() {
+                row.comparison.matched_attempt = true;
+                break;
+            }
+            other.comparison.matched_attempt = true;
+        }
+    }
+
+    pub(in crate::pipeline::review) fn comparison(
+        &mut self,
+        finish_by: u64,
+    ) -> Option<(u64, TranscribeRequest)> {
+        let row = self
+            .rows
+            .iter_mut()
+            .filter(|r| {
+                r.until > finish_by
+                    && r.comparison.check == Check::Ready
+                    && matches!(r.check, Check::Failed | Check::Done)
+            })
+            .min_by_key(|r| (r.session.is_some(), r.comparison.interruptions, r.index))?;
+        row.comparison.check = Check::Failed;
+        let mut pcm = self
+            .cipher
+            .open(row.index, row.room, Part::Audio, &row.audio)?;
+        row.comparison.check = Check::Running;
+        Some((
+            row.index,
+            TranscribeRequest {
+                pcm_f32le: std::mem::take(&mut *pcm),
+                sample_rate: 16_000,
+                language: "es".into(),
+                mode: SttMode::Review.into(),
+                beam_size: 1,
+                ..Default::default()
+            },
+        ))
+    }
+
+    pub(in crate::pipeline::review) fn defer_comparison(&mut self, id: u64, busy: bool) {
+        if let Some(r) = self
+            .rows
+            .iter_mut()
+            .find(|r| r.index == id && r.comparison.check == Check::Running)
+        {
+            let c = &mut r.comparison;
+            c.interruptions = c.interruptions.saturating_add(1);
+            if busy {
+                c.busy = c.busy.saturating_add(1);
+            }
+            c.check = if c.busy > 2 {
+                Check::Failed
+            } else {
+                Check::Ready
+            };
+        }
+    }
+
+    pub(in crate::pipeline::review) fn finish_comparison(
+        &mut self,
+        id: u64,
+        response: Option<&TranscribeResponse>,
+    ) {
+        let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|r| r.index == id && r.comparison.check == Check::Running)
+        else {
+            return;
+        };
+        row.comparison.check = Check::Failed;
+        let Some(result) = response.filter(|r| r.model_id == MODEL && usable(r)) else {
+            return;
+        };
+        let Some(third) = self
+            .cipher
+            .seal(id, row.room, Part::Comparison, result.text.as_bytes())
+        else {
+            return;
+        };
+        row.comparison.changed = row
+            .heard
+            .as_ref()
+            .and_then(|s| self.cipher.open(id, row.room, Part::Heard, s))
+            .as_deref()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .is_some_and(|text| fingerprint(text) != fingerprint(&result.text));
+        row.comparison.named |= row.session.is_some() && preview::named(&result.text);
+        row.comparison.result = Some(third);
+        row.comparison.check = Check::Done;
+    }
+
+    /// The operator can ask for up to 72 interpretations. Do this work
+    /// outside the audio/consent mutex and recheck visibility before return.
+    pub(in crate::pipeline::review) fn preview(page: &mut Value, room: &str) -> Option<()> {
+        for row in page["rows"].as_array_mut()? {
+            let first = preview::guess(row["text"].as_str(), room);
+            let second = preview::guess(row["alternative"].as_str(), room);
+            let third = preview::guess(row["evaluation"]["text"].as_str(), room);
+            row["evaluation"]["first"] = first;
+            row["evaluation"]["second"] = second;
+            row["evaluation"]["third"] = third;
+        }
+        Some(())
+    }
+
+    pub(in crate::pipeline::review) fn visible(&self, page: &Value) -> bool {
+        let Some(rows) = page["rows"].as_array() else {
+            return false;
+        };
+        rows.iter().all(|r| {
+            r["index"]
+                .as_u64()
+                .is_some_and(|id| self.rows.iter().rev().any(|s| s.index == id))
+        })
+    }
+}

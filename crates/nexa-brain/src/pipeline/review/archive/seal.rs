@@ -13,6 +13,7 @@ pub(super) enum Part {
     Heard,
     Alternative,
     Centers,
+    Comparison,
 }
 
 pub(super) struct Cipher {

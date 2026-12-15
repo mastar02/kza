@@ -150,10 +150,21 @@ pub(super) async fn query_voice_captures(
                 P::AdminManage,
             ],
         )?;
-        let payload_json = control
-            .0
-            .review
-            .transcript_page(&request.query_json, control.0.now())?;
+        // Decoding and classifying a full private page must not occupy an
+        // async worker or create an unbounded backlog of plaintext pages.
+        static PAGES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let permit = PAGES
+            .try_acquire()
+            .map_err(|_| tonic::Status::resource_exhausted("private review busy"))?;
+        let brain = control.0.clone();
+        let payload_json = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            brain
+                .review
+                .transcript_page(&request.query_json, brain.now())
+        })
+        .await
+        .map_err(|_| tonic::Status::unavailable("private review unavailable"))??;
         return ok(v1::VoiceCaptureQueryResponse { payload_json });
     }
     ok(control.memory()?.query_captures(request).await?)

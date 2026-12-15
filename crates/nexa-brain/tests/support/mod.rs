@@ -219,6 +219,17 @@ impl MlService for Ml {
                 .ok_or_else(|| Status::unavailable("no synthetic command inference"));
         }
         let mut bytes = request.pcm_f32le;
+        let reviewing = request.mode == SttMode::Review as i32;
+        if reviewing
+            && (request.beam_size != 1
+                || request.language != "es"
+                || !request.hotwords.is_empty()
+                || !request.initial_prompt.is_empty())
+        {
+            return Err(Status::invalid_argument(
+                "unexpected private comparator settings",
+            ));
+        }
         while bytes.last() == Some(&0) {
             bytes.pop();
         }
@@ -233,6 +244,7 @@ impl MlService for Ml {
             return std::future::pending().await;
         }
         let (text, avg_logprob) = match text.as_str() {
+            "__private__" if reviewing => ("Nexa, apagá la luz".to_owned(), -0.12),
             "__private__" if prefix == 250 * 64 => ("Nexa, poné la luz amarilla".to_owned(), -0.20),
             "__private__" => ("Una frase sin nombre".to_owned(), -0.90),
             "__clipped_room__" => ("Nexa, predeles gritorio.".to_owned(), -0.713),
@@ -264,6 +276,11 @@ impl MlService for Ml {
             avg_logprob,
             no_speech_prob: 0.01,
             compression_ratio: 1.1,
+            model_id: if reviewing {
+                "whisper-large-v3-int8-cpu".into()
+            } else {
+                String::new()
+            },
             ..TranscribeResponse::default()
         }))
     }

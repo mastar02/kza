@@ -33,6 +33,9 @@ const IDLE: Duration = Duration::from_secs(5);
 const MIN_GAP: Duration = Duration::from_secs(1);
 const MAX_PCM_BYTES: usize = 16_000 * 4 * 7;
 const ACTIVE_RPC: Duration = Duration::from_secs(2);
+// Includes a lazy, local CPU model load. Only used when every pending
+// retention deadline is farther away than this budget.
+const COMPARISON_RPC: Duration = Duration::from_secs(18);
 
 struct State {
     generation: String,
@@ -514,6 +517,7 @@ impl Review {
     }
 
     pub(crate) fn transcript_page(&self, body: &str, now: u64) -> Result<String, Status> {
+        let started = Instant::now();
         let invalid = || Status::invalid_argument("invalid private transcript request");
         let q: PageRequest = serde_json::from_str(body).map_err(|_| invalid())?;
         if q.view != "private_review" || q.revision.is_empty() {
@@ -534,16 +538,36 @@ impl Review {
             .and_then(|w| w.archive.as_mut())
             .ok_or_else(|| Status::failed_precondition("private review paused"))?;
         archive.purge(now);
-        let page = archive
+        let mut page = archive
             .page(room, &q.room_id, q.before, now)
             .ok_or_else(|| Status::data_loss("private review unavailable"))?;
-        Ok(page.to_string())
+        drop(state);
+        archive::Archive::preview(&mut page, &q.room_id)
+            .ok_or_else(|| Status::data_loss("private review unavailable"))?;
+        let encoded = page.to_string();
+        let mut state = self.lock();
+        if !state.private || state.persistence_failed || state.generation != q.revision {
+            return Err(Status::failed_precondition("private review changed"));
+        }
+        let archive = state
+            .window
+            .as_mut()
+            .and_then(|w| w.archive.as_mut())
+            .ok_or_else(|| Status::failed_precondition("private review paused"))?;
+        let elapsed = started.elapsed();
+        archive.purge(now.saturating_add(elapsed.as_millis() as u64));
+        if elapsed >= Duration::from_secs(4) || !archive.visible(&page) {
+            return Err(Status::failed_precondition("private review changed"));
+        }
+        drop(state);
+        Ok(encoded)
     }
 }
 
 enum Purpose {
     Padding { profile: usize, expected: [u8; 32] },
     Transcript,
+    Comparison,
 }
 
 struct Work {
@@ -574,6 +598,9 @@ impl Review {
         after: Instant,
     ) -> (Duration, Option<(String, Work)>) {
         let mut state = self.lock();
+        if state.closing || state.persistence_failed || state.pending_changes != 0 {
+            return (MIN_GAP, None);
+        }
         let generation = state.generation.clone();
         let ready = (state.last_live + IDLE).max(after);
         let Some(window) = state.window.as_mut() else {
@@ -600,11 +627,23 @@ impl Review {
             return (wait, None);
         }
         let job = window.next(language).map(Work::from).or_else(|| {
-            let (id, input) = window.archive.as_mut()?.next(language)?;
+            let archive = window.archive.as_mut()?;
+            if let Some((id, input)) = archive.next(language) {
+                return Some(Work {
+                    id,
+                    input,
+                    purpose: Purpose::Transcript,
+                });
+            }
+            if expiry.saturating_duration_since(Instant::now()) <= COMPARISON_RPC {
+                return None;
+            }
+            let (id, input) =
+                archive.comparison(now.saturating_add(COMPARISON_RPC.as_millis() as u64))?;
             Some(Work {
                 id,
                 input,
-                purpose: Purpose::Transcript,
+                purpose: Purpose::Comparison,
             })
         });
         (wait, job.map(|job| (generation, job)))
@@ -643,6 +682,11 @@ impl Brain {
             };
             let Work { id, purpose, input } = job;
             after = Instant::now() + MIN_GAP;
+            let timeout = if matches!(purpose, Purpose::Comparison) {
+                COMPARISON_RPC
+            } else {
+                ACTIVE_RPC
+            };
             let result = tokio::select! {
                 biased;
                 _ = self.shutdown.cancelled()=>break,
@@ -652,12 +696,15 @@ impl Brain {
                         match purpose {
                             Purpose::Padding{profile,..}=>w.interrupted(id,profile),
                             Purpose::Transcript=>if let Some(archive)=w.archive.as_mut(){archive.interrupted(id)},
+                            Purpose::Comparison=>if let Some(archive)=w.archive.as_mut(){archive.defer_comparison(id,false)},
                         }
                     }
                     continue;
                 }
-                result = tokio::time::timeout(ACTIVE_RPC,self.ml.transcribe(input))=>result,
+                result = tokio::time::timeout(timeout,self.ml.transcribe(input))=>result,
             };
+            let busy =
+                matches!(&result, Ok(Err(status)) if status.code()==tonic::Code::ResourceExhausted);
             let response = result.ok().and_then(Result::ok).filter(valid_comparison);
             match purpose {
                 Purpose::Padding { profile, expected } => {
@@ -667,14 +714,22 @@ impl Brain {
                             .score(&generation, id, profile, matched, self.now());
                     }
                 }
-                Purpose::Transcript => {
+                Purpose::Transcript | Purpose::Comparison => {
                     let mut state = self.review.lock();
                     if state.generation == generation
                         && let Some(archive) =
                             state.window.as_mut().and_then(|w| w.archive.as_mut())
                     {
                         archive.purge(self.now());
-                        archive.finish(id, response.as_ref());
+                        if matches!(purpose, Purpose::Transcript) {
+                            archive.finish(id, response.as_ref());
+                        } else if busy {
+                            // A canceled native inference can still be winding down.
+                            archive.defer_comparison(id, true);
+                            after = Instant::now() + IDLE;
+                        } else {
+                            archive.finish_comparison(id, response.as_ref());
+                        }
                     }
                 }
             }
@@ -852,6 +907,59 @@ mod tests {
             conversation_consent_confirmed: true,
             ..request_state(true, revision)
         }
+    }
+
+    #[tokio::test]
+    async fn private_comparison_waits_for_idle_yields_to_pause_and_respects_both_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let review = Review::open(dir.path().join("policy"), vec!["living".into()], 10_000).await;
+        let clock: Arc<dyn BrainClock> = Arc::new(TestClock);
+        let prior = review.status(10_000).await;
+        let active = review
+            .configure(all_present(&prior.revision), clock.clone())
+            .await
+            .unwrap();
+        let u = AudioUtterance {
+            utterance_id: "synthetic".into(),
+            ..command()
+        };
+        review.attempt(&u, 12_000);
+        let after = Instant::now() - IDLE;
+        let next = |now, busy| review.schedule(now, "es", busy, after).1;
+        assert!(next(12_000, false).is_none());
+        review.lock().last_live = after;
+        assert!(next(12_000, true).is_none());
+        let (generation, work) = next(12_000, false).unwrap();
+        assert_eq!(work.input.mode(), SttMode::Ambient);
+        assert_eq!(generation, active.revision);
+        {
+            let mut state = review.lock();
+            state
+                .window
+                .as_mut()
+                .unwrap()
+                .archive
+                .as_mut()
+                .unwrap()
+                .finish(work.id, None);
+            state.pending_changes = 1;
+        }
+        assert!(next(12_000, false).is_none());
+        review.lock().pending_changes = 0;
+        let near_expiry =
+            u.audio_start_bound_unix_ms + (u64::from(vault::MAX_HOURS) * 3600 - 61) * 1000;
+        assert!(next(near_expiry, false).is_none());
+        let (_, candidate) = next(12_000, false).unwrap();
+        assert_eq!(candidate.input.mode(), SttMode::Review);
+        review
+            .configure(request_state(false, ""), clock)
+            .await
+            .unwrap();
+        assert!(next(12_000, false).is_none());
+        let paused = review.status(12_000).await;
+        assert_eq!(paused.saved_requests, 0);
+        assert_ne!(paused.revision, generation);
+        assert_eq!(paused.comparison_completed, 0);
     }
 
     #[tokio::test]

@@ -312,3 +312,140 @@ fn blank_or_unrenderable_output_is_never_a_completed_review() {
     assert!(readable("\u{feff}palabra"));
     assert!(!readable(&"á".repeat(MAX_TEXT)));
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn independent_decoder_uses_unmodified_pcm_and_cannot_admit_a_turn() {
+    let mut a = Archive::new().unwrap();
+    let u = clip(1, 12_000, K::Command);
+    assert!(a.insert(0, 1_000, &u, 14_000, None));
+    assert!(a.comparison(20_000).is_none());
+    let (id, _) = a.next("es").unwrap();
+    a.finish(id, None);
+    let (other, request) = a.comparison(20_000).unwrap();
+    assert_eq!(other, id);
+    assert_eq!(request.mode(), SttMode::Review);
+    assert_eq!(request.pcm_f32le, u.pcm_f32le);
+    assert_eq!(request.sample_rate, 16_000);
+    assert_eq!(request.language, "es");
+    assert_eq!(request.beam_size, 1);
+    assert!(request.hotwords.is_empty() && request.initial_prompt.is_empty());
+    a.defer_comparison(id, false);
+    assert_eq!(a.comparison(20_000).unwrap().0, id);
+    let mut answer = response("Nexa, poné la luz al 40 por ciento");
+    answer.model_id = comparison::MODEL.to_owned();
+    a.finish_comparison(id, Some(&answer));
+    assert!(a.comparison(20_000).is_none());
+    // The live text can arrive last. It must not be replaced by the comparison.
+    a.annotate(0, &u, "Nexa, apagá la luz", false);
+    let mut page = a.page(0, "living", 0, 15_000).unwrap();
+    Archive::preview(&mut page, "living").unwrap();
+    let row = &page["rows"][0];
+    assert_eq!(row["admitted"], false);
+    assert_eq!(row["text"], "Nexa, apagá la luz");
+    assert_eq!(row["evaluation"]["text"], answer.text);
+    assert_eq!(row["evaluation"]["changed"], true);
+    assert_eq!(row["evaluation"]["third"]["percent"], 40);
+    let mut status = CommandReviewStatus::default();
+    a.summarize(&mut status);
+    assert_eq!(
+        (
+            status.comparison_completed,
+            status.comparison_changed,
+            status.possible_wake_misses
+        ),
+        (1, 1, 0)
+    );
+    assert!(a.visible(&page));
+    a.forget(&u.utterance_id);
+    assert!(!a.visible(&page));
+    a.finish_comparison(id, Some(&answer));
+    assert_eq!(a.used, 0);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn only_unpaired_ambient_initial_names_are_possible_misses() {
+    for order in [false, true] {
+        for offset in [1_000, 15_000] {
+            let mut a = Archive::new().unwrap();
+            let talk = clip(1, 12_000, K::Ambient);
+            let command = clip(2, 12_000 + offset, K::Command);
+            let mut actions = [(&talk, 1), (&command, 0)];
+            if order {
+                actions.reverse();
+            }
+            for (u, room) in actions {
+                let speech = (room == 1).then(|| speech(&[0.1; 192]));
+                assert!(a.insert(room, 1_000, u, 30_000, speech));
+            }
+            while let Some((id, _)) = a.next("es") {
+                a.finish(id, Some(&response("Nexa, prendé la luz")));
+            }
+            let mut status = CommandReviewStatus::default();
+            a.summarize(&mut status);
+            assert_eq!(
+                status.possible_wake_misses, 0,
+                "a hinted recheck is not enough"
+            );
+            let mut answer = response("Nexa, prendé la luz");
+            answer.model_id = comparison::MODEL.to_owned();
+            while let Some((id, _)) = a.comparison(20_000) {
+                a.finish_comparison(id, Some(&answer));
+            }
+            let mut status = CommandReviewStatus::default();
+            a.summarize(&mut status);
+            assert_eq!(status.comparison_completed, 2);
+            assert_eq!(status.possible_wake_misses, u32::from(offset == 15_000));
+            let doc = a.page(1, "living", 0, 30_000).unwrap();
+            assert_eq!(
+                doc["rows"][0]["evaluation"]["possible_miss"],
+                offset == 15_000
+            );
+            assert!(doc["rows"][0]["admitted"].is_null());
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn comparison_rejects_bad_quality_wrong_engine_swapped_fields_and_stale_results() {
+    for case in 0..5 {
+        let mut a = Archive::new().unwrap();
+        let u = clip(1, 10_000, K::Command);
+        assert!(a.insert(0, 2_000, &u, 12_000, None));
+        let (id, _) = a.next("es").unwrap();
+        a.finish(id, Some(&response("segunda")));
+        assert_eq!(a.comparison(20_000).unwrap().0, id);
+        let mut answer = response("Nexa, encendé la luz");
+        answer.model_id = comparison::MODEL.to_owned();
+        match case {
+            0 => answer.no_speech_prob = 0.9,
+            1 => answer.model_id.clear(),
+            2 => a.purge(100_000_000),
+            3 => {
+                for _ in 0..2 {
+                    a.defer_comparison(id, true);
+                    assert_eq!(a.comparison(20_000).unwrap().0, id);
+                }
+                a.defer_comparison(id, true);
+                assert!(a.comparison(20_000).is_none());
+            }
+            _ => {}
+        }
+        a.finish_comparison(id, Some(&answer));
+        if case == 4 {
+            a.rows[0].comparison.result = a.rows[0].alternative.take();
+        }
+        let doc = a.page(0, "living", 0, 15_000).unwrap();
+        assert!(!doc.to_string().contains(&answer.text));
+        if case == 4 {
+            assert_eq!(a.unreadable, 1);
+        }
+        if matches!(case, 2 | 4) {
+            assert_eq!(a.used, 0);
+        } else {
+            assert_eq!(doc["rows"][0]["evaluation"]["status"], "unavailable");
+        }
+    }
+}

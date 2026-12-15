@@ -163,7 +163,7 @@ async fn local_speech_attempts_anonymous_conversations_and_guest_pause_across_ud
     let checked = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let current = status(&mut h).await?;
-            if current.rechecked == 3 {
+            if current.rechecked == 3 && current.comparison_completed == 3 {
                 break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(current);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -180,14 +180,28 @@ async fn local_speech_attempts_anonymous_conversations_and_guest_pause_across_ud
     );
     assert_eq!((checked.archive_sessions, checked.voice_uncertain), (1, 0));
     assert_eq!(checked.recheck_changed, 1);
+    assert_eq!(checked.comparison_changed, 1);
+    assert_eq!(checked.comparison_failed, 0);
+    assert_eq!(checked.possible_wake_misses, 0);
     for _ in 0..3 {
         assert_eq!(receive(&mut h.modes).await?, SttMode::Ambient);
+    }
+    for _ in 0..3 {
+        assert_eq!(receive(&mut h.modes).await?, SttMode::Review);
     }
     assert!(h.modes.try_recv().is_err());
     let live = page(&mut h, &active.revision, "living").await?;
     assert_eq!(live["rows"][0]["text"], "Una frase sin nombre");
     assert_eq!(live["rows"][0]["alternative"], "Nexa, poné la luz amarilla");
     assert_eq!(live["rows"][0]["admitted"], false);
+    let evaluation = &live["rows"][0]["evaluation"];
+    assert_eq!(evaluation["text"], "Nexa, apagá la luz");
+    assert_eq!(evaluation["status"], "done");
+    assert_eq!(evaluation["changed"], true);
+    assert_eq!(evaluation["first"]["named"], false);
+    assert_eq!(evaluation["second"]["intent"], "yellow");
+    assert_eq!(evaluation["third"]["intent"], "light_off");
+    assert_eq!(evaluation["third"]["target"], "living");
     let talk = page(&mut h, &active.revision, "escritorio").await?;
     assert_eq!(talk["rows"][0]["voice"], 1);
     assert_eq!(talk["rows"][0]["text"], "un tramo de prueba");
@@ -236,6 +250,9 @@ async fn local_speech_attempts_anonymous_conversations_and_guest_pause_across_ud
         .await?
         .into_inner();
     assert!(!paused.enabled && paused.private_mode && !paused.persistence_failed);
+    assert_eq!(paused.comparison_completed, 0);
+    assert_eq!(paused.comparison_changed, 0);
+    assert_eq!(paused.possible_wake_misses, 0);
     assert_eq!(
         (
             paused.saved_requests,
