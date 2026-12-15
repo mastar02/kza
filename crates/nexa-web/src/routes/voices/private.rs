@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod channel_cards;
 mod channels;
+mod signal_trials;
 
 use super::{
     BAD_UPSTREAM, INVALID, Result, Value, exact_fields, json, request_id, string, unsigned,

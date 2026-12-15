@@ -1,0 +1,37 @@
+{
+  "room_id": "fixture",
+  "index": 2,
+  "kind": "command",
+  "at_ms": 50000,
+  "duration_ms": 2000,
+  "expires_at": 100,
+  "session": null,
+  "voice": null,
+  "continues": false,
+  "interrupted": false,
+  "admitted": false,
+  "text": "Prueba sintética",
+  "alternative": null,
+  "check": "unavailable",
+  "changed": false,
+  "older": false,
+  "evaluation": {
+    "origin": "direct",
+    "status": "pending",
+    "text": null,
+    "changed": false,
+    "possible_miss": false,
+    "first": { "named": false, "intent": "unknown", "target": null, "percent": null },
+    "second": null,
+    "third": null
+  },
+  "signal_trials": {
+    "neutral": {
+      "status": "done",
+      "text": "Nexa, poné la luz del hall al 40 por ciento",
+      "guess": { "named": true, "intent": "brightness", "target": "hall", "percent": 40 }
+    },
+    "peak": { "status": "pending", "text": null, "guess": null },
+    "hp100": { "status": "unavailable", "text": null, "guess": null }
+  }
+}
