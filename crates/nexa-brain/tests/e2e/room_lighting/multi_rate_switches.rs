@@ -203,6 +203,8 @@ async fn neither_reader_can_authorize_indirect_nonlocal_or_incomplete_switches()
         "Nexa, por favor, prendeme la luz, no.",
         "Nexa, por favor, prendeme la luz, mejor no.",
         "Nexa, por favor, prendeme la luz del living.",
+        "Nexa, prendeme la luz del living.",
+        "Nexa, apagame la luz de la cocina.",
         "Nexa, por favor, prendeme la luz de la cocina.",
         "Nexa, por favor, prendeme la luz de la casa.",
         "Nexa, por favor, prendeme la luz del escritorio y la cocina.",
@@ -288,44 +290,45 @@ async fn polite_requests_never_override_locality_integrity_or_wake_floors() -> R
 
 #[tokio::test]
 async fn paired_switch_requires_the_requested_grant_and_a_unique_destination() -> Result {
-    // A unique default with the opposite grant, then a fully granted light
-    // shared with the living room. Both must fail before home dispatch.
-    for default in [LIGHT, "light.grupo_living"] {
-        let ha = MockServer::start().await;
-        let mut h = Harness::start(
-            |cfg| {
-                cfg.core.home_assistant.url = ha.uri();
-                cfg.core.llm.fast_router_url = format!("{}/fast/v1", ha.uri());
-                cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", ha.uri());
-                cfg.core.audio.multi_rate_wake = Some(nexa_config::MultiRateWake {
-                    room_id: "escritorio".into(),
-                    verifier_model: "stt/verifier".into(),
-                });
-                for room in &mut cfg.rooms.rooms {
-                    if room.room_id == "escritorio" {
-                        room.default_light = Some(default.into());
-                    }
-                }
+    // Keep catalog, group members and both STT readings identical to the
+    // positive control. Change one condition per negative case.
+    for (grant, shared) in [(true, false), (false, false), (true, true)] {
+        let (mut h, ha) = setup_with_policy(Mode::Healthy, true, 1, true, |cfg| {
+            // A Cosmos plan requires both grants and a unique group at load
+            // time. Single-light routing must enforce its own checks too.
+            cfg.ha_controls.room_lighting.remove("escritorio");
+            if !grant {
                 cfg.ha_controls
                     .entities
                     .insert(LIGHT.into(), vec!["turn_off".into()]);
-            },
-            true,
-        )
+            }
+            if shared {
+                let other = cfg
+                    .rooms
+                    .rooms
+                    .iter_mut()
+                    .find(|r| r.room_id == "living")
+                    .unwrap();
+                other.default_light = Some(LIGHT.into());
+            }
+        })
         .await?;
         let mut events = room_events(&mut h).await?;
         let mut clip = multi_rate_clip(&h, "restricted-light", OTHER);
         clip.wake_score = 0.995;
         h.capture_clip(ON, clip).await?;
-        verify_turn(&mut events, "restricted-light", false).await?;
+        let accepted = grant && !shared;
+        verify_turn(&mut events, "restricted-light", accepted).await?;
+        if accepted {
+            assert_eq!(
+                receive(&mut h.spoken).await?,
+                "Luz encendida en el escritorio."
+            );
+            h.playback().await?;
+        }
         assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
         h.stop().await?;
-        assert!(
-            ha.received_requests()
-                .await
-                .ok_or("recording disabled")?
-                .is_empty()
-        );
+        verify_posts(&ha, if accepted { &["turn_on"] } else { &[] }).await?;
     }
     Ok(())
 }

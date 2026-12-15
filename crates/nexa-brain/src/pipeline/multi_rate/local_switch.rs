@@ -1,5 +1,5 @@
-//! Only a veto on a pair of already typed local light commands. Never turn a
-//! string match into an action, a room shorthand or a follow-up permission.
+//! Admit an already typed local light command only when a second route
+//! independently agrees. A string match alone cannot grant permission.
 use crate::Brain;
 use nexa_nlu::{
     grammar::{Domain, Operation, Slots},

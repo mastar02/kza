@@ -50,6 +50,16 @@ async fn setup_fixture(
     refresh_s: u64,
     capture_model_posts: bool,
 ) -> Result<(Harness, MockServer)> {
+    setup_with_policy(mode, enabled, refresh_s, capture_model_posts, |_| {}).await
+}
+
+async fn setup_with_policy(
+    mode: Mode,
+    enabled: bool,
+    refresh_s: u64,
+    capture_model_posts: bool,
+    change: impl FnOnce(&mut nexa_config::LoadedBundle),
+) -> Result<(Harness, MockServer)> {
     let ha = MockServer::start().await;
     let second = (mode == Mode::PartiallyOff).then_some(STEADY);
     let lamp = Arc::new(AtomicBool::new(second.is_some()));
@@ -177,6 +187,7 @@ async fn setup_fixture(
                 cosmos_switch: EFFECT.into(),
             },
         );
+        change(cfg);
     })
     .await?;
     tokio::time::timeout(Duration::from_secs(4), async {
