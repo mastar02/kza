@@ -154,7 +154,10 @@ async fn drain(
     // Only a signal followed by both futures completing is a clean drain.
     // An early server return, worker failure or timeout leaves review paused.
     if let Some(result) = stopped {
-        return result;
+        result?;
+        // The unit uses Restart=on-failure. Even a clean transport EOF
+        // without a shutdown signal must not leave a stopped voice service.
+        return Err(io::Error::other("brain control server stopped unexpectedly").into());
     }
     match tokio::time::timeout(budget, async { tokio::join!(serve, jobs) }).await {
         Ok((result, ())) => {
@@ -220,7 +223,7 @@ mod shutdown_tests {
                 Duration::ZERO
             )
             .await
-            .is_ok()
+            .is_err()
         );
         assert!(
             drain(

@@ -138,7 +138,22 @@ impl BoundControl {
     }
 }
 
-const ACCEPT_RETRIES: usize = 3;
+// Allow a short resource burst to clear without tearing down voice state.
+// A sustained failure must still reach the service manager. Total 750 ms,
+// inside the two-second graceful drain budget.
+const ACCEPT_DELAYS_MS: [u64; 5] = [10, 30, 90, 220, 400];
+
+fn transient_accept(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+    ) || error.raw_os_error().is_some_and(|code| {
+        [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM]
+            .iter()
+            .any(|resource| resource.raw_os_error() == code)
+    })
+}
 
 fn connections<F>(
     mut accept: impl FnMut() -> F,
@@ -160,12 +175,11 @@ where
                         tracing::warn!("rejected brain socket peer");
                     }
                 }
-                Err(error) if retries < ACCEPT_RETRIES && matches!(
-                    error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
-                ) => {
+                Err(error) if retries < ACCEPT_DELAYS_MS.len() && transient_accept(&error) => {
+                    let delay = Duration::from_millis(ACCEPT_DELAYS_MS[retries]);
                     retries += 1;
                     tracing::debug!(%error, retries, "retrying brain socket accept");
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(delay).await;
                 }
                 Err(error) => {
                     let _ = failure.send(error);
@@ -254,6 +268,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_short_resource_burst_clears_before_the_service_is_restarted() {
+        use rustix::io::Errno;
+        let (failure, failed) = oneshot::channel();
+        let mut errors = [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM].into_iter();
+        let incoming = connections(
+            || {
+                ready(match errors.next() {
+                    Some(error) => Err(io::Error::from_raw_os_error(error.raw_os_error())),
+                    None => UnixStream::pair().map(|(socket, _)| socket),
+                })
+            },
+            failure,
+        );
+        let before = tokio::time::Instant::now();
+        let server = async {
+            tokio::pin!(incoming);
+            assert!(
+                incoming
+                    .next()
+                    .await
+                    .is_some_and(|accepted| accepted.is_ok())
+            );
+            Ok(())
+        };
+        supervise(server, failed).await.unwrap();
+        assert!(before.elapsed() >= Duration::from_millis(100));
+    }
+
+    #[tokio::test]
     async fn sustained_accept_failures_surface_even_if_connections_never_drain()
     -> Result<(), BrainError> {
         let (failure, failed) = oneshot::channel();
@@ -275,7 +318,7 @@ mod tests {
         else {
             panic!("reported successful shutdown on repeated accept failures");
         };
-        assert_eq!(calls, ACCEPT_RETRIES + 1);
+        assert_eq!(calls, ACCEPT_DELAYS_MS.len() + 1);
         assert_eq!(
             error.downcast_ref::<io::Error>().map(io::Error::kind),
             Some(io::ErrorKind::ConnectionAborted)
