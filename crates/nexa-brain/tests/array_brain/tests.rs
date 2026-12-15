@@ -196,7 +196,9 @@ async fn recovered_room_is_not_itself_proof_of_clarification_or_effect() -> Resu
                 json!([{"path":"light/turn_on","body":{"entity_id":"light.fixture_living"}}]),
                 "{result}"
             );
-            assert_eq!(result["final"]["hall"], false);
+            for id in ROOMS.into_iter().chain(["cosmos"]) {
+                assert_eq!(result["final"][id], id == "living", "{id}: {result}");
+            }
         } else {
             unchanged(&result, false)?;
         }
