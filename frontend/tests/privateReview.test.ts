@@ -200,6 +200,89 @@ describe('private comparison', () => {
   const read = (row: unknown) => privatePage([row], 'test-office', 'rev', 0)
   const compare = (e: unknown) => read({ ...compared, evaluation: e })
 
+  it('renders three isolated hypothetical outcomes without actions, requests or storage', async () => {
+    const page = read({ ...direct, alternative: 'Nexa, poné la luz amarilla en la cocina',
+      evaluation: { ...direct.evaluation, second: { ...second, intent: 'yellow', target: 'cocina' } } })
+    const target = document.createElement('div')
+    const load = vi.fn()
+    const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected request'))
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    try {
+      const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load, close() {} } })
+      try {
+        const readings = Array.from(target.querySelectorAll('.reading'), el => el.querySelector('.outcome')?.textContent)
+        expect(readings).toHaveLength(3)
+        expect(readings[0]).toContain('grupo de luces del escritorio y después se activaría Cosmos')
+        expect(readings[1]).toContain('la luz de la cocina en amarillo RGB #FFFF00')
+        expect(readings[2]).toContain('40 % de brillo. Cosmos seguiría igual')
+        for (const wording of ['Captura directa', 'Descartado', 'Casa ficticia', 'no predice la admisión',
+          'no verifica permisos', 'no ejecuta pedidos ni confirma cambios reales']) {
+          expect(target.textContent).toContain(wording)
+        }
+        expect(target.querySelector('article button, article a, article form, audio, video')).toBeNull()
+      } finally {
+        await unmount(view)
+      }
+      expect(target.textContent).toBe('')
+      expect(load).not.toHaveBeenCalled()
+      expect(request).not.toHaveBeenCalled()
+      expect(storage).not.toHaveBeenCalled()
+    } finally {
+      request.mockRestore()
+      storage.mockRestore()
+    }
+  })
+
+  it('keeps legacy rows, ambiguous captures, recovered attempts and possible misses inert even with high peaks', async () => {
+    const replay = { primary_peak: 1, probe_peak: 1, primary_ms: 80, probe_ms: 160 }
+    const page = privatePage([
+      { ...compared, index: 7, evaluation: { ...compared.evaluation, origin: 'ambient', replay } },
+      { ...direct, index: 6, evaluation: { ...direct.evaluation, origin: 'ambiguous', replay } },
+      { ...direct, index: 5, evaluation: { ...direct.evaluation, origin: 'secondary', replay } },
+      { ...direct, index: 4, evaluation: { ...direct.evaluation, origin: 'cut', replay } },
+      { ...direct, index: 3, kind: 'follow_up', evaluation: { ...direct.evaluation, origin: 'follow_up', replay } },
+      { ...direct, index: 2, kind: 'recovered', evaluation: { ...direct.evaluation, origin: 'recovered', replay } },
+      { ...direct, index: 1, evaluation: { ...compared.evaluation, first: direct.evaluation.first, possible_miss: false, replay } },
+    ], 'test-office', 'rev', 0)
+    const target = document.createElement('div')
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
+    try {
+      expect(target.querySelector('.outcome')).toBeNull()
+      for (const wording of ['Posible activación perdida', 'Captura ambigua', 'Captura secundaria', 'Inicio recortado',
+        'Seguimiento', 'Pedido recuperado', 'Origen sin informar']) expect(target.textContent).toContain(wording)
+      expect(target.querySelectorAll('article')).toHaveLength(7)
+      for (const header of target.querySelectorAll('article header')) expect(header.textContent).toContain('Sin simulación')
+    } finally {
+      await unmount(view)
+    }
+  })
+
+  it.each([
+    { primary: 0.40, probe: 0.90, first: 'Alcanza', second: 'Alcanza' },
+    { primary: 0.39999, probe: 0.89999, first: 'No alcanza', second: 'No alcanza' },
+    { primary: 0, probe: 1, first: 'No alcanza', second: 'Alcanza' },
+    { primary: 1, probe: 0, first: 'Alcanza', second: 'No alcanza' },
+  ])('compares unrounded laboratory peaks $primary and $probe separately', async sample => {
+    const replay = { primary_peak: sample.primary, probe_peak: sample.probe, primary_ms: 80, probe_ms: 160 }
+    const page = compare({ ...compared.evaluation, origin: 'ambient', replay })
+    const target = document.createElement('div')
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
+    try {
+      const [oww, p12] = target.querySelectorAll('details .detector')
+      expect(oww?.textContent).toContain('OWW')
+      expect(oww?.textContent).toContain(sample.first + ' la referencia de 0,40')
+      expect(p12?.textContent).toContain('P12')
+      expect(p12?.textContent).toContain(sample.second + ' la referencia de 0,90')
+      if (sample.primary === 0.39999) expect(oww?.textContent).toContain('Menos de 0,400')
+      if (sample.probe === 0.89999) expect(p12?.textContent).toContain('Menos de 0,900')
+      expect(target.textContent).toContain('referencias fijas de laboratorio')
+      expect(target.textContent).toContain('no demuestra que Nexa se activó en vivo')
+      expect(target.querySelector('.outcome')).toBeNull()
+    } finally {
+      await unmount(view)
+    }
+  })
+
   it('accepts only the public vocabulary and shows all room targets and brightness bounds', () => {
     for (const intent of [
       'unknown', 'blocked', 'clarify', 'time', 'temperature', 'light_state', 'climate_state',

@@ -1,12 +1,18 @@
 <script lang="ts">
-  import { describeGuess, voiceLabel, type Guess, type PrivatePage } from '../lib/privateReview'
+  import { describeGuess, describeOrigin, simulatedOutcome, voiceLabel, type PrivatePage, type PrivateRow } from '../lib/privateReview'
 
   let { page, busy, load, close }: {
     page: PrivatePage; busy: boolean; load: (before: number) => void; close: () => void
   } = $props()
   const score = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 3, maximumFractionDigits: 3 })
-  const peak = (value: number, end: number) =>
-    value === 0 ? 'Sin pico' : (value < 0.001 ? 'Menos de 0,001' : score.format(value)) + ' a los ' + end + ' ms'
+  const threshold = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  function peak(value: number, end: number, reference: number) {
+    if (value === 0) return 'Sin pico'
+    const rounded = score.format(value)
+    const label = value < 0.001 ? 'Menos de 0,001'
+      : value < reference && rounded === score.format(reference) ? 'Menos de ' + rounded : rounded
+    return label + ' a los ' + end + ' ms'
+  }
   const time = new Intl.DateTimeFormat('es-UY', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
   const groups = $derived.by(() => {
     const seen = new Set<number>()
@@ -18,13 +24,30 @@
   })
 </script>
 
-{#snippet reading(title: string, value: string | null, guess: Guess | null, changed: boolean, empty: string)}
+{#snippet detector(title: string, value: number, end: number, reference: number)}
+  <div class="detector">
+    <strong>{title}</strong>
+    <span>{peak(value, end, reference)}</span>
+    <span>{value >= reference ? 'Alcanza' : 'No alcanza'} la referencia de {threshold.format(reference)}</span>
+  </div>
+{/snippet}
+
+{#snippet reading(row: PrivateRow, slot: 'first' | 'second' | 'third', title: string, value: string | null, changed: boolean, empty: string)}
+  {@const guess = row.evaluation[slot]}
   <div class="reading">
     <strong>{title}</strong>
     {#if value !== null && guess}
       <p dir="auto">{value}</p>
       <small class="muted">{describeGuess(guess)}</small>
       {#if changed}<small class="change">Difiere de la original</small>{/if}
+      {#if row.evaluation.origin === 'direct'}
+        {@const outcome = simulatedOutcome(row, slot)}
+        {#if outcome}
+          <small class="outcome"><strong>Casa ficticia</strong>{outcome}</small>
+        {:else}
+          <small class="muted">Sin simulación para esta lectura.</small>
+        {/if}
+      {/if}
     {:else}
       <small class="muted">{empty}</small>
     {/if}
@@ -37,8 +60,9 @@
     <button onclick={close}>Ocultar transcripciones</button>
   </div>
   <p class="muted">Las voces se numeran desde 1 en cada charla. El ruido puede separar una misma voz o dejarla sin asignar.</p>
-  <p class="muted">La gramática local simula la intención y el destino de cada lectura. Esta comparación no verifica permisos,
-    no ejecuta pedidos ni confirma cambios en la casa. Un pedido admitido también puede fallar.</p>
+  <p class="muted">La gramática local estima la intención y el destino. Cada lectura de un pedido directo con «Nexa» al inicio
+    se compara por separado en una casa ficticia. La simulación no verifica permisos, no predice la admisión,
+    no ejecuta pedidos ni confirma cambios reales. Un pedido admitido también puede fallar.</p>
   <div class="button-row">
     {#if page.older}<button disabled={busy} onclick={() => load(page.older)}>Ver tramos anteriores</button>{/if}
     <button disabled={busy} onclick={() => load(0)}>Ver los más recientes</button>
@@ -54,6 +78,7 @@
         <strong>{voiceLabel(row)}</strong>
         <time datetime={new Date(row.at).toISOString()}>{time.format(row.at)}</time>
         <span>{(row.duration / 1000).toLocaleString('es-UY', { maximumFractionDigits: 1 })} s</span>
+        <span class="muted">{describeOrigin(row)}</span>
         {#if row.kind !== 'conversation'}
           <span class="pill">{row.admitted === null ? 'Sin decisión' : row.admitted ? 'Admitido' : 'Descartado'}</span>
         {:else if row.interrupted}
@@ -70,18 +95,22 @@
         {@const r = evaluation.replay}
         <details>
           <summary>Detección de «Nexa» en el mismo recorte</summary>
-          <p>Máximo del detector principal · {peak(r.primary_peak, r.primary_ms)}</p>
-          <p>Máximo del candidato P12 · {peak(r.probe_peak, r.probe_ms)}</p>
+          <div class="detectors">
+            {@render detector('Máximo del detector principal · OWW', r.primary_peak, r.primary_ms, 0.40)}
+            {@render detector('Máximo del candidato P12', r.probe_peak, r.probe_ms, 0.90)}
+          </div>
+          <p>Son referencias fijas de laboratorio. Se compara antes de redondear.
+            Alcanzar una referencia no demuestra que Nexa se activó en vivo.</p>
           <p>Ambos vuelven a empezar en silencio y reciben 800 ms de silencio al final.
             El tiempo indica el fin del primer bloque de 80 ms que alcanzó el máximo.
             Los puntajes tienen escalas distintas. Esta prueba local no activa pedidos.</p>
         </details>
       {/if}
       <div class="comparison">
-        {@render reading('Lectura original', row.text, evaluation.first, false, 'Sin transcripción inicial.')}
-        {@render reading('Segunda lectura · ajuste local', row.alternative, evaluation.second, row.changed,
+        {@render reading(row, 'first', 'Lectura original', row.text, false, 'Sin transcripción inicial.')}
+        {@render reading(row, 'second', 'Segunda lectura · ajuste local', row.alternative, row.changed,
           row.check === 'pending' ? 'Segunda lectura pendiente.' : 'Sin segunda lectura fiable.')}
-        {@render reading('Tercera lectura · Whisper large-v3 en CPU', evaluation.text, evaluation.third, evaluation.changed,
+        {@render reading(row, 'third', 'Tercera lectura · Whisper large-v3 en CPU', evaluation.text, evaluation.changed,
           evaluation.status === 'pending' ? 'Tercera lectura pendiente.' : 'Sin tercera lectura fiable.')}
       </div>
     </article>
@@ -100,6 +129,9 @@
   .reading { border-top: 1px solid var(--line); padding-top: .55rem; min-width: 0 }
   .reading strong, small { display: block; font-size: .84rem }
   .reading p { white-space: pre-wrap }
+  .outcome, .detector { background: var(--raised); border-radius: .4rem; padding: .5rem .65rem; line-height: 1.45 }
+  .detectors { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr)); gap: .5rem; margin-block: .55rem }
+  .detector { display: grid; gap: .2rem; font-size: .86rem }
   small { margin-top: .3rem }
   .change { color: var(--accent) }
   @container (max-width: 42rem) {
