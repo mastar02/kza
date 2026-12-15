@@ -23,6 +23,7 @@ use nexa_proto::{
     },
 };
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::time::{Instant, timeout_at};
 
 #[derive(Debug)]
 struct Options {
@@ -130,6 +131,7 @@ async fn run() -> Result<(), BrainError> {
         Some(()) = term.recv() => None,
         Some(()) = interrupt.recv() => None,
     };
+    let deadline = Instant::now() + Duration::from_secs(2);
     if notify.send("STOPPING=1").is_err() {
         tracing::warn!("systemd stop notification failed");
     }
@@ -139,7 +141,7 @@ async fn run() -> Result<(), BrainError> {
         serve,
         jobs,
         brain.finish_clean_shutdown(),
-        Duration::from_secs(2),
+        deadline,
     )
     .await
 }
@@ -149,7 +151,7 @@ async fn drain(
     serve: impl Future<Output = Result<(), BrainError>>,
     jobs: impl Future<Output = ()>,
     handoff: impl Future<Output = ()>,
-    budget: Duration,
+    deadline: Instant,
 ) -> Result<(), BrainError> {
     // Only a signal followed by both futures completing is a clean drain.
     // An early server return, worker failure or timeout leaves review paused.
@@ -159,17 +161,27 @@ async fn drain(
         // without a shutdown signal must not leave a stopped voice service.
         return Err(io::Error::other("brain control server stopped unexpectedly").into());
     }
-    match tokio::time::timeout(budget, async { tokio::join!(serve, jobs) }).await {
-        Ok((result, ())) => {
-            result?;
-            handoff.await;
-            Ok(())
-        }
-        Err(_) => {
-            tracing::warn!("brain shutdown grace period elapsed");
-            Ok(())
-        }
+    // Preserve a control failure even when its peer uses up the grace
+    // period. Let both drain while we still own the control socket.
+    let mut control_failure = None;
+    let control = async { control_failure = serve.await.err() };
+    let drained = timeout_at(deadline, async { tokio::join!(control, jobs) }).await;
+    if let Some(error) = control_failure {
+        return Err(error);
     }
+    // A last poll can return Ready even at or beyond the timer deadline.
+    if drained.is_err() || Instant::now() >= deadline {
+        tracing::warn!("brain shutdown grace period elapsed");
+        return Ok(());
+    }
+    // Once started, the blocking marker write cannot safely be cancelled.
+    // Time only a borrow, then keep the socket owner alive until it finishes.
+    tokio::pin!(handoff);
+    if timeout_at(deadline, handoff.as_mut()).await.is_err() {
+        tracing::warn!("waiting for private review handoff beyond drain deadline");
+        handoff.await;
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), BrainError> {
@@ -202,7 +214,7 @@ mod shutdown_tests {
             ready(Ok(())),
             ready(()),
             async { started = true },
-            Duration::ZERO,
+            Instant::now(),
         )
         .await;
         assert!(result.is_ok());
@@ -217,10 +229,31 @@ mod shutdown_tests {
             ready(Err(failure.into())),
             pending(),
             async { panic!("a failed server cannot authorize review") },
-            Duration::ZERO,
+            Instant::now(),
         )
         .await;
         assert!(result.is_err(), "Restart=on-failure must see the error");
+    }
+
+    #[tokio::test]
+    async fn an_in_progress_marker_write_is_still_joined_after_the_deadline() {
+        let (release, paused) = tokio::sync::oneshot::channel();
+        let (finished, mut receipt) = tokio::sync::oneshot::channel();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let handoff = async {
+            if paused.await.is_ok() {
+                let _ = finished.send(());
+            }
+        };
+        let mut draining = Box::pin(drain(None, ready(Ok(())), ready(()), handoff, deadline));
+        tokio::select! {
+            biased;
+            _ = &mut draining => panic!("released ownership during handoff"),
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+        assert!(release.send(()).is_ok());
+        assert!(draining.await.is_ok());
+        assert!(receipt.try_recv().is_ok());
     }
 
     #[tokio::test]
@@ -236,7 +269,7 @@ mod shutdown_tests {
                 pending(),
                 pending(),
                 handoff,
-                Duration::ZERO
+                Instant::now()
             )
             .await
             .is_err()
@@ -249,7 +282,7 @@ mod shutdown_tests {
                 async {
                     resumed += 1;
                 },
-                Duration::ZERO
+                Instant::now()
             )
             .await
             .is_err()
@@ -262,7 +295,7 @@ mod shutdown_tests {
                 async {
                     resumed += 1;
                 },
-                Duration::from_secs(1)
+                Instant::now() + Duration::from_secs(1)
             )
             .await
             .is_err()
@@ -275,7 +308,7 @@ mod shutdown_tests {
                 async {
                     resumed += 1;
                 },
-                Duration::ZERO
+                Instant::now()
             )
             .await
             .is_ok()
@@ -288,7 +321,7 @@ mod shutdown_tests {
                 async {
                     resumed += 1;
                 },
-                Duration::ZERO
+                Instant::now()
             )
             .await
             .is_ok()
@@ -302,7 +335,7 @@ mod shutdown_tests {
                 async {
                     resumed += 1;
                 },
-                Duration::from_secs(1)
+                Instant::now() + Duration::from_secs(1)
             )
             .await
             .is_ok()
