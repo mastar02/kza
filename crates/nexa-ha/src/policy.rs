@@ -10,6 +10,9 @@ use crate::{
     state::{EntityState, domain},
 };
 
+mod light_group;
+pub use light_group::LightGroupView;
+
 pub(crate) const MAX_EFFECTS: usize = 128;
 const MAX_GROUP_DEPTH: usize = 8;
 const MAX_REFERENCES: usize = MAX_EFFECTS * 4;

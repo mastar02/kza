@@ -24,6 +24,14 @@ async fn setup(mode: Mode) -> Result<(Harness, MockServer)> {
 }
 
 async fn setup_with_verifier(mode: Mode, enabled: bool) -> Result<(Harness, MockServer)> {
+    setup_with_refresh(mode, enabled, 1).await
+}
+
+async fn setup_with_refresh(
+    mode: Mode,
+    enabled: bool,
+    refresh_s: u64,
+) -> Result<(Harness, MockServer)> {
     let ha = MockServer::start().await;
     let lamp = Arc::new(AtomicBool::new(false));
     let effect = Arc::new(AtomicBool::new(false));
@@ -92,7 +100,7 @@ async fn setup_with_verifier(mode: Mode, enabled: bool) -> Result<(Harness, Mock
     }
     let mut h = Harness::start_with_sync(|cfg| {
         cfg.core.home_assistant.url = ha.uri();
-        cfg.core.home_assistant.full_refresh_interval_s = 1;
+        cfg.core.home_assistant.full_refresh_interval_s = refresh_s;
         cfg.core.audio.wake_threshold = 0.4;
         if enabled {
             cfg.core.audio.multi_rate_wake = Some(nexa_config::MultiRateWake {
@@ -797,6 +805,70 @@ fn multi_rate_clip(h: &Harness, id: &str, second: &str) -> v1::AudioUtterance {
         capture_epoch: 7,
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn a_group_state_question_immediately_after_each_confirmed_switch_uses_the_new_leaves()
+-> Result {
+    // No WS and no periodic refresh during the 20 switch/query pairs.
+    // The HA group and member are distinct keys with no HA timestamps.
+    let (mut h, ha) = setup_with_refresh(Mode::Healthy, true, 60).await?;
+    let mut events = room_events(&mut h).await?;
+    let mut expected_posts = Vec::new();
+    for i in 0..20 {
+        let (verb, state, adjective, post) = if i % 2 == 0 {
+            ("prendé", "on", "encendida", "light/turn_on")
+        } else {
+            ("apagá", "off", "apagada", "light/turn_off")
+        };
+        h.clock.advance(60);
+        let id = format!("switch-{i}");
+        let command = format!("Nexa, {verb} la luz del escritorio.");
+        h.capture_clip(&command, multi_rate_clip(&h, &id, &command))
+            .await?;
+        let reply = receive(&mut h.spoken).await?;
+        assert_eq!(reply, format!("Luz {adjective} en el escritorio."), "{id}");
+        h.playback().await?;
+        expected_posts.push(post);
+        h.clock.advance(1);
+        let query = format!("query-{i}");
+        h.capture_clip(
+            "Nexa, ¿cómo está la luz del escritorio?",
+            multi_rate_clip(&h, &query, "Nexa como esta la luz del escritorio"),
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &query).await?.payload_json)?;
+        assert_eq!(turn["reason"], "verified_multi_rate_query");
+        let spoken = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        let view = catalog(&mut h).await?;
+        let row = |id: &str| {
+            view.entities
+                .iter()
+                .find(|e| e.entity_id == id)
+                .map(|e| e.state.as_str())
+        };
+        assert_eq!(row(LAMP), Some(state), "{id} leaf");
+        assert_eq!(
+            row(LIGHT),
+            Some(state),
+            "{id} query={spoken} parent={:?} leaf={:?}",
+            row(LIGHT),
+            row(LAMP)
+        );
+        assert_eq!(spoken, format!("La luz está {adjective}."), "{id}");
+        assert_eq!(sent(&ha).await, expected_posts, "{id}");
+    }
+    assert!(
+        !ha.received_requests()
+            .await
+            .ok_or("trace")?
+            .iter()
+            .any(|r| { r.url.path() == format!("/api/states/{LIGHT}") })
+    );
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await
 }
 
 #[tokio::test]

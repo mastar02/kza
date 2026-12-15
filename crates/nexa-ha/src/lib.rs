@@ -17,7 +17,7 @@ pub use control::{
 };
 pub use operations::{Brightness, HvacMode, Operation, OperationError};
 pub use policy::{
-    ControlPolicy, ControlPolicyError, EffectIntent, MembershipSource, PlanError, ReviewedGroup,
-    authorize_action,
+    ControlPolicy, ControlPolicyError, EffectIntent, LightGroupView, MembershipSource, PlanError,
+    ReviewedGroup, authorize_action,
 };
 pub use state::{EntityState, RefreshFailure, StateFrame, StateReadError};

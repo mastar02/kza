@@ -2,7 +2,7 @@
 //! The LLM, schedules and raw HA entity lists never receive that capability.
 
 use super::{Brain, action_reply, confirmed_effect, hints};
-use nexa_ha::{EffectIntent, Operation, StateFrame};
+use nexa_ha::{EffectIntent, LightGroupView, Operation, StateFrame};
 use nexa_nlu::{
     grammar::{self, HomeCommand},
     normalize::{without_terminal_courtesy, words},
@@ -11,6 +11,38 @@ use nexa_nlu::{
 use nexa_proto::v1::{HomeActionReceipt, HomeCatalogSnapshot, HomeEntity};
 use tokio::time::Instant;
 use tonic::Status;
+
+/// Only the display state changes. Keep the parent's metadata, limits and
+/// grants. Never report its old dimmer/temperature after a member update.
+pub(super) fn project_group(
+    entities: &mut [HomeEntity],
+    index: &std::collections::HashMap<String, usize>,
+    parent: usize,
+    members: &[String],
+    view: LightGroupView,
+) {
+    let state = match view {
+        LightGroupView::Reported => return,
+        LightGroupView::Unknown => "unknown",
+        LightGroupView::On => "on",
+        LightGroupView::Off => "off",
+    };
+    let common = |read: fn(&HomeEntity) -> Option<u32>| {
+        if view != LightGroupView::On {
+            return None;
+        }
+        let mut values = members.iter().map(|id| read(&entities[*index.get(id)?]));
+        let first = values.next()??;
+        values.all(|v| v == Some(first)).then_some(first)
+    };
+    let brightness = common(|e| e.brightness_pct);
+    let color_temp = common(|e| e.color_temp_kelvin);
+    let group = &mut entities[parent];
+    group.state = state.into();
+    group.available = view != LightGroupView::Unknown;
+    group.brightness_pct = brightness;
+    group.color_temp_kelvin = color_temp;
+}
 
 fn location(room: &str) -> Option<&'static str> {
     hints::LOCATIONS
@@ -223,6 +255,42 @@ impl Brain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_keeps_only_common_values_and_never_changes_the_group_grants() {
+        let mut rows = vec![
+            HomeEntity {
+                brightness_pct: Some(95),
+                color_temp_kelvin: Some(6500),
+                capabilities: vec!["turn_on".into()],
+                ..Default::default()
+            },
+            HomeEntity {
+                brightness_pct: Some(40),
+                color_temp_kelvin: Some(3000),
+                ..Default::default()
+            },
+            HomeEntity {
+                brightness_pct: Some(40),
+                color_temp_kelvin: Some(4000),
+                ..Default::default()
+            },
+        ];
+        let members = ["light.a".into(), "light.b".into()];
+        let index = std::collections::HashMap::from([("light.a".into(), 1), ("light.b".into(), 2)]);
+        project_group(&mut rows, &index, 0, &members, LightGroupView::On);
+        assert_eq!(rows[0].brightness_pct, Some(40));
+        assert_eq!(rows[0].color_temp_kelvin, None);
+        assert_eq!(rows[0].capabilities, vec!["turn_on"]);
+        assert!(rows[0].available);
+        rows[2].brightness_pct = None;
+        project_group(&mut rows, &index, 0, &members, LightGroupView::On);
+        assert_eq!(rows[0].brightness_pct, None);
+        project_group(&mut rows, &index, 0, &members, LightGroupView::Unknown);
+        assert_eq!(rows[0].state, "unknown");
+        assert!(!rows[0].available);
+    }
+
     use crate::{
         Dependencies,
         clients::{UdsAudio, UdsMl, channel},

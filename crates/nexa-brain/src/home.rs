@@ -986,7 +986,7 @@ pub(crate) fn build_catalog_from_frame(
     let mut observed_count = 0usize;
     let mut max_reported_at = 0u64;
 
-    let rgb_policy = nexa_ha::ControlPolicy::new(controls.clone()).with_effects(
+    let catalog_policy = nexa_ha::ControlPolicy::new(controls.clone()).with_effects(
         HashMap::new(),
         nexa_ha::ControlPolicy::reviewed_groups(controls),
     );
@@ -1013,7 +1013,8 @@ pub(crate) fn build_catalog_from_frame(
                 .to_owned();
             let mut capabilities = controls.entities.get(&id).cloned().unwrap_or_default();
             capabilities.retain(|op| {
-                op != "rgb_color" || frame.is_some_and(|f| rgb_policy.offers_rgb(&id, f, instant))
+                op != "rgb_color"
+                    || frame.is_some_and(|f| catalog_policy.offers_rgb(&id, f, instant))
             });
 
             if room_id.is_empty() {
@@ -1106,6 +1107,16 @@ pub(crate) fn build_catalog_from_frame(
         .enumerate()
         .map(|(i, e)| (e.entity_id.clone(), i))
         .collect();
+
+    if let Some(frame) = frame.filter(|_| frame_fresh) {
+        for (id, members) in &controls.groups {
+            let Some(&index) = entity_index.get(id) else {
+                continue;
+            };
+            let view = catalog_policy.light_group_view(id, frame, instant);
+            room_lighting::project_group(&mut entities, &entity_index, index, members, view);
+        }
+    }
 
     let rooms = builders
         .into_iter()
