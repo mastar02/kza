@@ -73,3 +73,51 @@ denominador positivo, sin redondear. Informar también retención frente al
 margen. Exigir cero publicaciones múltiples o en silencio y cero elecciones
 claras en empate o al perder el origen. No se admite promoción ni se mide
 ninguna acción doméstica. Las etiquetas solo se usan al puntuar.
+
+## Reproducción en Linux
+
+El prerregistro está en `e81c5862ad99c8e2340ce6a395b907c8802a281e`.
+Usá el mismo entorno de Cargo offline, ORT CPU, pesos y banco `tune`
+que en el contraste anterior. El archivo de salida debe ser nuevo, en
+un directorio existente fuera de Git. Las variables `PRIMARY` y `PAIR`
+son las rutas a los dos informes completos originales de
+[ARRAY_WITNESS.md](ARRAY_WITNESS.md), con pines de prefijo `e4391665`
+y `7a90ae7e`. La cabeza `P12` necesita los dos modelos comunes junto
+al archivo, igual que en la matriz inicial.
+
+```sh
+S=tests-v2/voice_lab/array_persistence.py
+W="$L/rc29wit4/run.json"
+H=f514687079480da87ba14f3c87101f7a6aa0afd528173d5ad0c583981048d247
+OUT="$L/rc29persist1/run.json"
+mkdir -p "$(dirname "$OUT")"
+python "$S" "$L/tune" "$OUT" "$PRIMARY" "$PAIR" --full --witness "$W" "$H" \
+  --onnx "$MODELS" "$ORT" "$VAD_SHA" "$ORT_SHA" --p12 "$P12"
+```
+
+El lanzador pide el campo adicional `series` únicamente durante su propia
+invocación con `KZA_LAB_ARRAY_PERSISTENCE=strength-v1`. No exportes esa
+variable. La extensión de Rust requiere además el observador original.
+La salida conserva fuerzas binarias y disponibilidad de los cuadros
+sintéticos, en el mismo orden de publicaciones del informe fijado. No
+contiene PCM ni transcripciones. Para repetir el cómputo sin ejecutar
+Rust ni abrir modelos, pasá en `REPORT_SHA` la huella externa que el
+primer comando imprimió en `report_sha256`.
+
+```sh
+python "$S" "$L/tune" "$L/rc29persist1/recheck.json" "$PRIMARY" "$PAIR" \
+  --full --witness "$W" "$H" --reuse "$OUT" "$REPORT_SHA"
+```
+
+`summary.source` conserva por brazo los denominadores, pérdidas y errores
+claros. `summary.by_arm` desglosa los estados iniciales, posteriores al
+margen y finales. `paired` cuenta sus combinaciones en ese orden.
+`closed` deja intacta una duda anterior o una publicación ausente o
+múltiple. `unusable` veta por falta de señal válida. `few_votes` y
+`one_triple` registran respaldo insuficiente o concentrado en una sola
+terna. `persistent` conserva una elección clara previa.
+
+`summary.cost` usa microsegundos por decisión adicional, índices activos,
+votos y valores de los pares inspeccionados. Solo los tiempos pueden variar
+al repetir el cálculo. `candidate_for_independent_test` requiere todos los
+brazos conformes. Una refutación válida sigue siendo un ensayo medido.
