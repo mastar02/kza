@@ -195,13 +195,14 @@ fn unsuitable_origins_never_gain_an_implicit_request() {
             14 => u.sample_rate = 8000,
             _ => u.pcm_f32le.truncate(FRAME * 4 - 4),
         }
-        let _ = a.insert(
+        let inserted = a.insert(
             0,
             2000,
             &u,
             NOW,
             (u.kind() == K::Ambient).then_some(speech(&[])),
         );
+        assert_eq!(inserted, !matches!(case, 9..=11 | 14), "insert case {case}");
         for source in [&u, &clean] {
             assert!(a.other_request(0, source, NOW).is_none(), "case {case}");
         }
@@ -250,7 +251,8 @@ fn storage_limit_applies_before_transfer_including_text_and_cipher_tags() {
         let mut a = Archive::new().unwrap();
         insert(&mut a, &u);
         let original = a.used;
-        a.max_bytes = original + signal_trials::other_reservation(other.len()) - short;
+        a.max_bytes =
+            original + super::super::signal_trials::other_reservation(other.len()) - short;
         let request = a.other_request(0, &u, NOW);
         assert_eq!(request.is_some(), short == 0);
         assert_eq!((a.used, a.rows.len(), a.evicted), (original, 1, 0));

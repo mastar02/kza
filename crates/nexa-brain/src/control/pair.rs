@@ -35,7 +35,7 @@ fn unavailable() -> Status {
     Status::unavailable("private channel unavailable")
 }
 
-async fn check_peer<T>(request: &Request<T>, socket: &Path) -> Result<(), Status> {
+fn peer_pid<T>(request: &Request<T>) -> Result<i32, Status> {
     let peer = request
         .extensions()
         .get::<UdsConnectInfo>()
@@ -46,6 +46,11 @@ async fn check_peer<T>(request: &Request<T>, socket: &Path) -> Result<(), Status
     if peer.uid() != uid {
         return Err(unavailable());
     }
+    Ok(pid)
+}
+
+async fn check_peer(pid: i32, socket: &Path) -> Result<(), Status> {
+    let uid = rustix::process::geteuid().as_raw();
     let target = timeout(Duration::from_millis(400), UnixStream::connect(socket))
         .await
         .map_err(|_| unavailable())?
@@ -69,7 +74,7 @@ impl ReviewIngress for Ingress {
         if !brain.config.core.memory.ambient_enabled || !brain.review.pair_available() {
             return Err(unavailable());
         }
-        check_peer(&request, &self.audio).await?;
+        check_peer(peer_pid(&request)?, &self.audio).await?;
         let permit = Arc::clone(&self.capacity)
             .try_acquire_owned()
             .map_err(|_| unavailable())?;

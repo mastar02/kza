@@ -940,6 +940,7 @@ fn valid_comparison(response: &nexa_proto::v1::TranscribeResponse) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    mod paired;
     use super::*;
     use nexa_household::Clock;
     use std::os::unix::fs::{PermissionsExt, symlink};

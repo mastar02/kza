@@ -1,0 +1,204 @@
+//! Synthetic fixture only. No speech, capture service, recognition or action.
+use super::{Review, TestClock, all_present, command, request_state};
+use crate::pipeline::review::pair::Session;
+use nexa_proto::{
+    pair,
+    v1::{AmbientControlStatus, AudioUtterance, ChannelComparison, ReviewFetch, UtteranceKind},
+};
+use std::{sync::Arc, time::Duration};
+use zeroize::Zeroizing;
+
+async fn opened(private: bool) -> (tempfile::TempDir, Arc<Review>) {
+    let dir = tempfile::tempdir().unwrap();
+    let r = Review::open(
+        dir.path().join("consent"),
+        vec!["living".into(), "other".into()],
+        10_000,
+    )
+    .await;
+    assert!(!r.pair_available());
+    let revision = r.status(10_000).await.revision;
+    let config = if private {
+        all_present(&revision)
+    } else {
+        request_state(true, &revision)
+    };
+    r.configure(config, Arc::new(TestClock)).await.unwrap();
+    (dir, r)
+}
+
+fn turn() -> AudioUtterance {
+    let mut u = command();
+    u.utterance_id = "388a983c-ccfd-4844-a823-021ef5ee4403".into();
+    u.pcm_f32le = 0.0625f32.to_le_bytes().repeat(1280);
+    let energy = vec![2048 * 2048 * 1280u64, 1024 * 1024 * 1280u64];
+    u.channels = Some(ChannelComparison {
+        live_channel: Some(0),
+        voice_frames: 1,
+        background_frames: 0,
+        energy: energy.clone(),
+        voice_energy: energy,
+        background_energy: vec![0; 2],
+        clipped_samples: vec![0; 2],
+        zero_frames: vec![0; 2],
+    });
+    u
+}
+
+fn payload() -> Zeroizing<Vec<u8>> {
+    Zeroizing::new((-1024i16).to_le_bytes().repeat(1280))
+}
+
+async fn offered(review: &Arc<Review>, session: &mut Session) -> ReviewFetch {
+    let u = turn();
+    review.attempt(&u, 12_100);
+    let fetch = tokio::time::timeout(Duration::from_millis(100), session.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetch.capture_epoch, Some(0));
+    assert_eq!(fetch.live_channel, 0);
+    assert_eq!(fetch.samples, 1280);
+    assert_eq!(fetch.utterance_id, u.utterance_id);
+    let expected = ring::digest::digest(&ring::digest::SHA256, &u.pcm_f32le);
+    assert_eq!(fetch.active_sha256, expected.as_ref());
+    fetch
+}
+
+#[tokio::test]
+async fn only_an_active_private_session_receives_the_living_room_scope() {
+    let (_dir, legacy) = opened(false).await;
+    let clear = AmbientControlStatus::default();
+    assert!(legacy.pair_session(0, 10_001, clear).is_none());
+    let (_dir, r) = opened(true).await;
+    for bad in [
+        AmbientControlStatus {
+            paused: true,
+            ..clear
+        },
+        AmbientControlStatus {
+            revision: 1,
+            ..clear
+        },
+        AmbientControlStatus {
+            updated_at_unix_ms: 10_004,
+            ..clear
+        },
+    ] {
+        assert!(r.pair_session(0, 10_001, bad).is_none())
+    }
+    assert!(r.pair_session(0, 9_999, clear).is_none());
+    let mut session = r.pair_session(0, 10_001, clear).unwrap();
+    let grant = session.renew(&clear, 10_002).unwrap();
+    assert_eq!(grant.room_ids, ["living"]);
+    assert!(r.pair_session(0, 10_003, clear).is_none());
+    assert!(session.renew(&clear, 10_001).is_none());
+    let fetch = offered(&r, &mut session).await;
+    assert_eq!(grant.session, fetch.session);
+    let sealed = pair::seal(&fetch, payload()).unwrap();
+    assert!(session.accept(sealed.clone(), &clear, 12_101));
+    assert!(!session.accept(sealed, &clear, 12_102));
+    assert_eq!(r.status(12_104).await.saved_requests, 1);
+    drop(session);
+    assert!(r.pair_available());
+}
+
+#[tokio::test]
+async fn never_offer_stale_or_unscoped_samples_or_non_direct_attempts() {
+    for n in 0..9 {
+        let (_dir, r) = opened(true).await;
+        let mut session = r
+            .pair_session(0, 10_001, AmbientControlStatus::default())
+            .unwrap();
+        let mut u = turn();
+        match n {
+            0 => u.capture_epoch = 1,
+            1 => u.room_id = "other".into(),
+            2 => u.audio_start_bound_unix_ms = 10_001,
+            3 => u.leading_speech_cut = true,
+            4 => u.ambiguous_source = true,
+            5 => u.kind = UtteranceKind::MultiRateWake.into(),
+            6 => u.follow_up_of = "earlier".into(),
+            7 => u.channels = None,
+            _ => u.kind = UtteranceKind::FollowUp.into(),
+        }
+        r.attempt(&u, 12_100);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(4), session.next())
+                .await
+                .is_err(),
+            "{n}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn registration_of_a_pause_and_erasure_revoke_the_link_before_returning() {
+    let clear = AmbientControlStatus::default();
+    for erase in [false, true] {
+        let (_dir, r) = opened(true).await;
+        let mut session = r.pair_session(0, 10_001, clear).unwrap();
+        let fetch = offered(&r, &mut session).await;
+        let response = pair::seal(&fetch, payload()).unwrap();
+        if erase {
+            r.forget(&fetch.utterance_id);
+        } else {
+            let pending = r.register_change().unwrap();
+            assert!(!r.pair_available());
+            assert!(session.cancelled.is_cancelled());
+            drop(pending);
+        }
+        assert!(session.cancelled.is_cancelled());
+        assert!(session.renew(&clear, 12_102).is_none());
+        let mut next = r.pair_session(0, 12_105, clear).unwrap();
+        assert!(!session.accept(response.clone(), &clear, 12_105));
+        assert!(!next.accept(response, &clear, 12_105));
+        drop(session);
+        assert!(!next.cancelled.is_cancelled());
+        assert_ne!(next.renew(&clear, 12_106).unwrap().session, fetch.session);
+    }
+}
+
+#[tokio::test]
+async fn a_new_ambient_revision_a_pause_or_handoff_blocks_inflight_replies() {
+    let clear = AmbientControlStatus::default();
+    for case in 0..3 {
+        let (_dir, r) = opened(true).await;
+        let mut session = r.pair_session(0, 10_001, clear).unwrap();
+        let fetch = offered(&r, &mut session).await;
+        let response = pair::seal(&fetch, payload()).unwrap();
+        let mut state = clear;
+        match case {
+            0 => state.paused = true,
+            1 => {
+                state.revision = 1;
+                state.updated_at_unix_ms = 12_101;
+            }
+            _ => {
+                r.handoff_after_drain().await.unwrap();
+                assert!(session.cancelled.is_cancelled());
+            }
+        }
+        assert!(session.renew(&state, 12_102).is_none());
+        assert!(!session.accept(response, &state, 12_102));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn monotonic_deadline_and_bad_tags_are_terminal_even_if_wall_time_is_frozen() {
+    for delay in [true, false] {
+        let (_dir, r) = opened(true).await;
+        let clear = AmbientControlStatus::default();
+        let mut session = r.pair_session(0, 10_001, clear).unwrap();
+        let fetch = offered(&r, &mut session).await;
+        let mut response = pair::seal(&fetch, payload()).unwrap();
+        let good = response.clone();
+        if delay {
+            tokio::time::advance(Duration::from_secs(2)).await;
+        } else {
+            response.body[0] ^= 1;
+        }
+        assert!(!session.accept(response, &clear, 12_100));
+        assert!(!session.accept(good, &clear, 12_100));
+    }
+}
