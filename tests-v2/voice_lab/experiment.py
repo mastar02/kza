@@ -79,6 +79,10 @@ def args_for(argv):
     )
     p.add_argument("--compare", type=Path)
     p.add_argument(
+        "--consensus-sha256",
+        help="SHA-256 del manifiesto del banco separado de controles completos.",
+    )
+    p.add_argument(
         "--capture-change",
         action="append",
         choices=measure.CAPTURE_CHANGES,
@@ -214,8 +218,12 @@ def expected_grid(split, phrases, profiles):
     }
 
 
-def validate_bank(bank):
+def validate_bank(bank, consensus_sha256=None):
     """Check the registered synthetic phrase/voice/label and PCM before any replay."""
+    if consensus_sha256 is not None:
+        import consensus
+
+        return consensus.validate(bank, consensus_sha256)
     manifest = bank / "manifest.jsonl"
     require(not manifest.is_symlink(), "invalid_manifest")
     fingerprint = digest(manifest)
@@ -762,7 +770,11 @@ def preflight(a, run):
     if a.force is not None:
         run["forced_score"] = a.force
     run["stage"] = "bank"
-    cases, run["bank"] = validate_bank(a.bank)
+    require(
+        a.consensus_sha256 is None or (a.mode == "native" and a.engine in WHISPER),
+        "consensus_native_only",
+    )
+    cases, run["bank"] = validate_bank(a.bank, a.consensus_sha256)
     manifest = run["bank"]["manifest_sha256"]
     require(a.mode != "challenge" or run["bank"]["split"] == "guard", "guard_only")
     previous = None
@@ -1100,7 +1112,8 @@ def execute(a, run):
         report = score_trial(a, run, capture, reads, decisions, receipts)
     run["stage"] = "verify"
     require(
-        source() == run["source"] and validate_bank(a.bank)[1] == run["bank"],
+        source() == run["source"]
+        and validate_bank(a.bank, a.consensus_sha256)[1] == run["bank"],
         "inputs_changed",
     )
     require(stamps(artifact_files(a, run["decoder"])) == initial, "models_changed")
