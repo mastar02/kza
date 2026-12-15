@@ -167,6 +167,57 @@ def arguments(argv):
     return parser.parse_args(argv)
 
 
+def publish(work, output, reservation, report):
+    # Complete serialization and close the file before anything becomes visible.
+    data = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
+    with (work / "run.json").open("x", encoding="utf8") as handle:
+        handle.write(data)
+    if not os.path.samestat(reservation, output.lstat()):
+        raise OSError("lost output reservation")
+    # prepare() reserved an empty directory. POSIX rename replaces that directory
+    # atomically on this filesystem, without exposing individual JSONL files.
+    work.rename(output)
+
+
+def produce(args, output, staging):
+    reservation = output.lstat()
+    base = dict(
+        schema=SCHEMA,
+        scope="synthetic_pairs_only",
+        production_authorized_by_report=False,
+        physical_actions_measured=False,
+        continuous_session_measured=False,
+        service_latency_measured=False,
+        asr_measured=False,
+    )
+    work = staging / "results"
+    work.mkdir(mode=0o700)
+    phase = "evaluation"
+    try:
+        result = execute(args, work)
+        phase = "publication"
+        report = dict(**base, **result, state="complete")
+        publish(work, output, reservation, report)
+        return report
+    except Invalid:
+        reason, kind = "invalid_experiment", "Invalid"
+    except (TypeError, KeyError, IndexError, AttributeError, RuntimeError) as error:
+        reason, kind = "processing_error", type(error).__name__
+    except (ValueError, OverflowError, EOFError, wave.Error, struct.error) as error:
+        reason, kind = "invalid_data", type(error).__name__
+    except (OSError, subprocess.SubprocessError) as error:
+        reason, kind = "execution_error", type(error).__name__
+    # Discard all partial evidence. Exception messages and their arguments
+    # may contain paths, untrusted values or transcripts, even on Invalid.
+    report = dict(
+        **base, state="error", error=reason, error_kind=kind, error_stage=phase
+    )
+    failure = staging / "failure"
+    failure.mkdir(mode=0o700)
+    publish(failure, output, reservation, report)
+    return report
+
+
 def main(argv=None):
     args = arguments(argv)
     mask = os.umask(0o077)
@@ -179,41 +230,16 @@ def main(argv=None):
                 file=sys.stderr,
             )
             return 2
-        run = dict(
-            schema=SCHEMA,
-            scope="synthetic_pairs_only",
-            state="error",
-            production_authorized_by_report=False,
-            physical_actions_measured=False,
-            continuous_session_measured=False,
-            service_latency_measured=False,
-            asr_measured=False,
-        )
         try:
-            with tempfile.TemporaryDirectory(dir=output) as temp:
-                work = Path(temp)
-                result = execute(args, work)
-                for path in work.iterdir():
-                    path.rename(output / path.name)
-            run.update(result, state="complete")
-        except Invalid as error:
-            run["error"] = error.args[0]
-        except (
-            ValueError,
-            OSError,
-            TypeError,
-            KeyError,
-            IndexError,
-            AttributeError,
-            OverflowError,
-            EOFError,
-            wave.Error,
-            struct.error,
-            subprocess.SubprocessError,
-        ):
-            run["error"] = "invalid_or_missing_evidence"
-        with (output / "run.json").open("x", encoding="utf8") as handle:
-            json.dump(run, handle, indent=2, sort_keys=True, allow_nan=False)
+            with tempfile.TemporaryDirectory(
+                dir=output.parent, prefix=".paired-"
+            ) as temp:
+                run = produce(args, output, Path(temp))
+        except (OSError, TypeError, ValueError):
+            # A storage failure may also prevent a minimal report. Never fall
+            # back to writing into the reserved directory one file at a time.
+            print("No se pudo publicar el informe.", file=sys.stderr)
+            return 2
         print(run["state"], run.get("error", ""))
         return 0 if run["state"] == "complete" else 2
     finally:
