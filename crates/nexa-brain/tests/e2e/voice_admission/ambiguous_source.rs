@@ -1,0 +1,129 @@
+//! Compound admission must reject the whole plan before its first effect.
+use super::*;
+
+const ROOM_PROMPT: &str = "Repetí mi nombre y el pedido con la habitación.";
+
+fn tied(room: &str, id: &str, text: &str) -> v1::AudioUtterance {
+    v1::AudioUtterance {
+        utterance_id: id.into(),
+        room_id: room.into(),
+        kind: Kind::Command.into(),
+        wake_score: 0.98,
+        ambiguous_source: true,
+        parakeet_shadow_text: text.into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_permitted_climate_action_still_needs_a_spoken_destination() -> Result {
+    let (mut h, ha) = climate_setup().await?;
+    for (i, text) in [
+        "Nexa, prendé el aire",
+        "Nexa, prendé el aire en frío",
+        "Nexa, poné el aire a 22 grados",
+        "Nexa, poné el aire en modo frío y poné el aire a 22 grados",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.capture_clip(text, tied("living", &format!("climate-{i}"), text))
+            .await?;
+        assert_eq!(receive(&mut h.spoken).await?, ROOM_PROMPT, "{text}");
+        h.playback().await?;
+        assert!(posts(&ha).await?.is_empty(), "{text}");
+    }
+    let text = "Nexa, poné el aire del living a 22 grados";
+    h.capture_clip(text, tied("hall", "explicit-climate", text))
+        .await?;
+    assert_eq!(receive(&mut h.spoken).await?, "Mandé la orden.");
+    h.playback().await?;
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert_eq!(
+        posts(&ha).await?,
+        [
+            json!(["/api/services/climate/set_temperature", {"entity_id":"climate.aire_living","temperature":22.0}]),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_all_parts_before_a_named_light_or_a_reviewed_scene_can_run() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for (i, text) in [
+        "Nexa, prendé la luz del hall y apagá la luz",
+        "Nexa, prendé la luz y apagá la luz del hall",
+        "Nexa, activá la escena lectura",
+        "Nexa, prendé la luz del hall y activá la escena lectura",
+        "Nexa, poné un temporizador de 5 minutos y apagá la luz del living",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("part-{i}");
+        h.capture_clip(text, tied("living", &id, text)).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["reason"], "ask_explicit_room", "{text} {turn}");
+        assert_eq!(receive(&mut h.spoken).await?, ROOM_PROMPT, "{text}");
+        h.playback().await?;
+        assert!(posts(&ha).await?.is_empty(), "{text} {turn}");
+    }
+    let unnamed = "Nexa, activá una escena.";
+    h.capture_clip(unnamed, tied("living", "unnamed", unnamed))
+        .await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "¿Qué escena querés activar? Repetí mi nombre y decime la escena y la habitación."
+    );
+    h.playback().await?;
+    assert!(posts(&ha).await?.is_empty());
+
+    let scene = "Nexa, activá la escena lectura del living";
+    h.capture_clip(scene, tied("hall", "named", scene)).await?;
+    assert_eq!(receive(&mut h.spoken).await?, "Mandé la orden.");
+    h.playback().await?;
+    let both = "Nexa, prendé la luz del living y apagá la luz del hall";
+    h.capture_clip(both, tied("hall", "both", both)).await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Mandé la orden. Mandé la orden."
+    );
+    h.playback().await?;
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert_eq!(
+        posts(&ha).await?,
+        [
+            json!(["/api/services/light/turn_on",{"entity_id":LIVING,"brightness_pct":70}]),
+            json!(["/api/services/light/turn_on",{"entity_id":LIVING}]),
+            json!(["/api/services/light/turn_off",{"entity_id":HALL}]),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_implicit_target_cannot_suppress_a_security_refusal() -> Result {
+    let (mut h, ha, _) = setup().await?;
+    for (i, text) in [
+        "Nexa, prendé la luz y apagá la luz de la cocina y cerrá la puerta con llave",
+        "Nexa, cerrá la puerta con llave y prendé la luz y activá la escena lectura",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.capture_clip(text, tied("living", &format!("refusal-{i}"), text))
+            .await?;
+        let spoken = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        assert_eq!(spoken.matches("cerraduras").count(), 1, "{text} {spoken}");
+        assert!(spoken.contains("No hice cambios"), "{text} {spoken}");
+    }
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
+}

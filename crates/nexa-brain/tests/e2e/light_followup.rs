@@ -133,6 +133,52 @@ async fn prime(h: &mut Harness, events: &mut Events, id: &str) -> Result {
     completed(h, events, id, "Luz apagada en el escritorio.").await
 }
 
+#[tokio::test]
+async fn ambiguous_source_consumes_but_cannot_borrow_a_previous_switch_permit() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    for private in [true, false] {
+        private_review::private_mode(&mut h, private).await?;
+        let parent = format!("parent-{private}");
+        prime(&mut h, &mut events, &parent).await?;
+        h.clock.advance(1);
+        let id = format!("tied-{private}");
+        let text = "Prendé la luz";
+        h.capture_clip(
+            text,
+            v1::AudioUtterance {
+                room_id: "escritorio".into(),
+                utterance_id: id.clone(),
+                follow_up_of: parent,
+                kind: Kind::Command.into(),
+                wake_score: 0.98,
+                ambiguous_source: true,
+                parakeet_shadow_text: text.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{id} {turn}");
+        assert_eq!(turn["reason"], "unverified_light_followup", "{id} {turn}");
+        h.capture_from(
+            "escritorio",
+            &format!("after-{private}"),
+            text,
+            Kind::FollowUp,
+            0.0,
+            "",
+        )
+        .await?;
+        wait_for_expired_followup(&mut h).await?;
+        assert!(h.spoken.try_recv().is_err());
+        assert!(h.queries.try_recv().is_err());
+    }
+    h.stop().await?;
+    assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"; 2]);
+    Ok(())
+}
+
 async fn posts(ha: &MockServer) -> Vec<String> {
     ha.received_requests()
         .await

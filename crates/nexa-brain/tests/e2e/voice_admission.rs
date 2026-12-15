@@ -1,6 +1,8 @@
 //! Synthetic transcripts through the real voice and HA paths. No state stream:
 //! an HTTP success here is only an accepted request, never a confirmed effect.
 use super::*;
+#[path = "voice_admission/ambiguous_source.rs"]
+mod ambiguous_source;
 
 const LIVING: &str = "light.grupo_living";
 const HALL: &str = "light.pasillo";
@@ -381,8 +383,7 @@ async fn household_mutations_need_consistent_values_and_cannot_be_authorized_by_
     h.stop().await
 }
 
-#[tokio::test]
-async fn a_climate_mode_and_setpoint_keep_the_requested_order_even_when_ha_refuses_one() -> Result {
+async fn climate_setup() -> Result<(Harness, MockServer)> {
     let ha = MockServer::start().await;
     let id = "climate.aire_living";
     Mock::given(method("GET"))
@@ -419,7 +420,7 @@ async fn a_climate_mode_and_setpoint_keep_the_requested_order_even_when_ha_refus
             .mount(&ha)
             .await;
     }
-    let mut h = Harness::start(
+    let h = Harness::start(
         |cfg| {
             cfg.core.home_assistant.url = ha.uri();
             cfg.rooms
@@ -436,6 +437,18 @@ async fn a_climate_mode_and_setpoint_keep_the_requested_order_even_when_ha_refus
         true,
     )
     .await?;
+    Ok((h, ha))
+}
+
+#[tokio::test]
+async fn a_climate_mode_and_setpoint_keep_the_requested_order_even_when_ha_refuses_one() -> Result {
+    let (mut h, ha) = climate_setup().await?;
+    let id = "climate.aire_living";
+    let mode = "/api/services/climate/set_hvac_mode";
+    let setpoint = "/api/services/climate/set_temperature";
+    let cold = json!({"entity_id":id,"hvac_mode":"cool"});
+    let accepted = json!({"entity_id":id,"temperature":22.0});
+    let rejected = json!({"entity_id":id,"temperature":23.0});
     for (name, text, expected) in [
         (
             "mode-first",

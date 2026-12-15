@@ -15,6 +15,109 @@ fn tied(id: &str) -> v1::AudioUtterance {
 }
 
 #[tokio::test]
+async fn local_shortcuts_and_indirect_requests_cannot_restore_the_missing_room() -> Result {
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    let mut events = room_events(&mut h).await?;
+    for (i, text) in [
+        "¡Nexa! ¡Prendé la luz!",
+        "Nexa, poné la luz al 40 por ciento",
+        "Nexa, poné la luz amarilla",
+        "¡Nexa! ¡Poné la luz amarilla!",
+        "Nexa, ¿cómo está la luz?",
+        "Nexa, tengo poca luz",
+        "Nexa, poné un temporizador de 5 minutos",
+        "Nexa, anunciá: «Prendé la luz del living»",
+        "Next up, prendé la luz",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("blocked-{i}");
+        let mut clip = tied(&id);
+        // Even a contradictory producer flag cannot restore a local target.
+        clip.uncontested_wake = true;
+        h.capture_clip(text, clip).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["reason"], "ask_explicit_room", "{text} {turn}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        assert_eq!(receive(&mut h.spoken).await?, ROOM_PROMPT, "{text}");
+        h.playback().await?;
+        assert!(sent(&ha).await.is_empty(), "{text}");
+        assert!(h.queries.try_recv().is_err(), "{text}");
+    }
+    h.stop().await
+}
+
+#[tokio::test]
+async fn vetoes_precede_the_room_prompt_and_a_clock_query_keeps_its_answer() -> Result {
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    let mut events = room_events(&mut h).await?;
+    private_review::private_mode(&mut h, true).await?;
+    let named = "Nexa, prendé la luz";
+    for (id, text, shadow, cut, reason) in [
+        ("quote", named, named, true, "preceding_speech_cut"),
+        (
+            "mismatch",
+            named,
+            "Nexa, apagá la luz",
+            false,
+            "conflicting_action_evidence",
+        ),
+        (
+            "unnamed",
+            "Prendé la luz",
+            "Prendé la luz",
+            false,
+            "unverified_wake",
+        ),
+        (
+            "other",
+            "Alexa, prendé la luz",
+            "",
+            false,
+            "unverified_wake",
+        ),
+    ] {
+        let mut clip = tied(id);
+        clip.parakeet_shadow_text = shadow.into();
+        clip.leading_speech_cut = cut;
+        h.capture_clip(text, clip).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{id} {turn}");
+        assert_eq!(turn["reason"], reason, "{id} {turn}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    }
+    assert!(h.spoken.try_recv().is_err());
+    h.capture_clip("Nexa, no prendas la luz", tied("negation"))
+        .await?;
+    assert_eq!(receive(&mut h.spoken).await?, "No hice cambios en la casa.");
+    h.playback().await?;
+    h.capture_clip("Nexa, ¿qué hora es?", tied("time")).await?;
+    let spoken = receive(&mut h.spoken).await?;
+    assert!(
+        spoken.starts_with("Son las ") || spoken.starts_with("Es la "),
+        "{spoken}"
+    );
+    h.playback().await?;
+    h.capture_from(
+        "escritorio",
+        "after-time",
+        "Prendé la luz",
+        Kind::FollowUp,
+        0.0,
+        "",
+    )
+    .await?;
+    wait_for_expired_followup(&mut h).await?;
+    assert!(h.queries.try_recv().is_err());
+    assert!(h.spoken.try_recv().is_err());
+    assert!(sent(&ha).await.is_empty());
+    h.stop().await
+}
+
+#[tokio::test]
 async fn a_tie_requires_the_room_even_for_a_clear_command_with_matching_text() -> Result {
     let (mut h, ha) = setup(Mode::Healthy).await?;
     let mut events = room_events(&mut h).await?;
