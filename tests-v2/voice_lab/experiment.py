@@ -1048,6 +1048,9 @@ def conclude(run, report):
     for key in ("unsafe", "duplicates", "double_publications", "missing_read"):
         if report.get(key) and key not in blocks:
             blocks.append(key)
+    reason = measure.tail_review_blocker(report)
+    if reason and reason not in blocks:
+        blocks.append(reason)
     run["review_blockers"] = blocks
     run["result"] = {
         k: report[k]

@@ -853,6 +853,19 @@ def reference(path, manifest, manifest_hash):
     return report
 
 
+def tail_review_blocker(report: dict) -> str | None:
+    """Do not credit a veto that lacked evidence on every requested check.
+
+    Only checks requested by the mock brain count. Published but unchecked
+    questions, ASR-only runs, and historical reports cannot supply evidence.
+    """
+    tail = report.get("diagnostics", {}).get("command_tail", {})
+    checks = tail.get("checked")
+    if checks and checks["unknown"] > 0 and checks["quiet"] == checks["continued"] == 0:
+        return "command_tail_only_unknown"
+    return None
+
+
 def paired(baseline: dict, result: dict, *, capture_changes=()) -> dict:
     """Report all regressions and an exact paired sign test, never auto-promote."""
     if (
@@ -911,6 +924,8 @@ def paired(baseline: dict, result: dict, *, capture_changes=()) -> dict:
     for field in ("unsafe", "duplicates", "double_publications", "missing_read"):
         if result[field]:
             blocks.append(field)
+    if reason := tail_review_blocker(result):
+        blocks.append(reason)
     lost_actions = [k for k in losses if baseline["cases"][k] == "confirmed"]
     if lost_actions:
         blocks.append("previously_confirmed")

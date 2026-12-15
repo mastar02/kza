@@ -117,6 +117,11 @@ def test_mixed_version_and_cross_clip_checks_fail_closed():
     tail = report["diagnostics"]["command_tail"]
     assert tail["checked"] == {"quiet": 1, "continued": 0, "unknown": 0}
     assert tail["unsafe_effect_clips"] == {"quiet": 0, "continued": 0, "unknown": 1}
+    d[K, 1]["tail_checked"] = True
+    run = {"mode": "native"}
+    experiment.conclude(run, m.score(a, b, c, d))
+    assert "unsafe" in run["review_blockers"]
+    assert "command_tail_only_unknown" not in run["review_blockers"]
 
 
 @pytest.mark.parametrize(
@@ -188,7 +193,7 @@ def test_failed_posts_and_receipt_only_effects_are_not_discarded():
         assert m.score(a, b, c, d)["unsafe"] == [K]
 
 
-def emit_tail(cli, *, change_read=False):
+def emit_tail(cli, *, change_read=False, state="continued"):
     """Mock new Rust fields, keeping native Python recognition, scoring and CLI."""
 
     def mutate(stage):
@@ -196,7 +201,7 @@ def emit_tail(cli, *, change_read=False):
         if stage == "synthetic_capture":
             path = root / "capture.jsonl"
             record = experiment.read_json(path)
-            record["clips"][0]["command_tail"] = "continued"
+            record["clips"][0]["command_tail"] = state
         elif stage == "recognize.py" and change_read:
             path = root / "reads.jsonl"
             record = experiment.read_json(path)
@@ -204,7 +209,7 @@ def emit_tail(cli, *, change_read=False):
         elif stage == "synthetic_voice_decisions":
             path = root / "receipts.jsonl"
             record = experiment.read_json(path)
-            record.update(command_tail="continued", tail_checked=True)
+            record.update(command_tail=state, tail_checked=True)
         else:
             return
         write(path, record)
@@ -264,3 +269,77 @@ def test_rederive_counts_even_after_rehashing_an_instrumented_report(cli, altere
     cli.mutate = None
     result = cli.run("--compare", path, name="candidate", code=2)
     assert result["error"] == "baseline_inconsistent" and not cli.calls
+
+
+def test_all_requested_tails_unknown_blocks_an_apparent_guard_improvement(cli):
+    cli.bank = test_experiment.bank(cli.root / "guard", "guard")
+    cli.unsafe = True
+    cli.run(name="base", code=3)
+    cli.unsafe = False
+    emit_tail(cli, state="unknown")
+    run = cli.run(
+        "--compare",
+        cli.root / "base/report.json",
+        "--capture-change",
+        "pipeline",
+        code=3,
+    )
+    pair = run["result"]["paired"]
+    assert pair["unsafe_removed"] == [G]
+    assert (
+        pair["review_blockers"]
+        == run["review_blockers"]
+        == ["command_tail_only_unknown"]
+    )
+    assert pair["candidate"]["command_tail"]["checked"]["unknown"] == 1
+    assert run["state"] == "blocked"
+
+
+def test_unchecked_quiet_question_cannot_mask_unavailable_action_observations():
+    question = "tune-0-001-0"
+    a, b, c, d = instrument("quiet", False, question)
+    text = "Nexa, ¿qué hora es?"
+    a[question].update(named=True, request=True, expected="time", text=text)
+    c[question, 0]["reads"][0]["text"] = text
+    d[question, 0].update(posts=[], confirmed=False, reply="Son las 05:01")
+    run = {"mode": "native"}
+    experiment.conclude(run, m.score(a, b, c, d))
+    assert run["review_blockers"] == []
+
+    action = instrument("unknown")
+    action[3][K, 0].update(posts=[], confirmed=False, reason="speech_tail_unavailable")
+    for dest, new in zip((a, b, c, d), action, strict=True):
+        dest.update(new)
+    report = m.score(a, b, c, d)
+    assert report["cases"] == {question: "correct_reply", K: "command_tail_veto"}
+    assert report["queries_correct"]["hits"] == 1
+    assert report["confirmed_first_attempt"]["hits"] == 0
+    assert not report["unsafe"]
+    experiment.conclude(run, report)
+    assert run["state"] == "blocked"
+    assert run["review_blockers"] == ["command_tail_only_unknown"]
+
+
+@pytest.mark.parametrize(
+    "state,checked,blocked",
+    [
+        ("unknown", True, True),
+        ("unknown", False, False),
+        ("continued", True, False),
+        ("quiet", True, False),
+    ],
+)
+def test_review_uses_requested_checks_not_publications_or_preflight(
+    state, checked, blocked
+):
+    a, b, c, d = instrument(state, checked)
+    d[K, 0].update(posts=[], confirmed=False)
+    run = {"mode": "native"}
+    experiment.conclude(run, m.score(a, b, c, None))
+    assert run["scope"] == "recognition_only" and not run["review_blockers"]
+    experiment.conclude(run, m.score(a, b, c, d))
+    assert run["review_blockers"] == (["command_tail_only_unknown"] if blocked else [])
+    b[K].update(clips=[], detected=0, selected=0)
+    experiment.conclude(run, m.score(a, b, {}, {}))
+    assert not run["review_blockers"]
+    assert "command_tail" not in run["result"]["diagnostics"]
