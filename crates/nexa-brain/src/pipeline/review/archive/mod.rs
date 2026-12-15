@@ -528,6 +528,42 @@ impl Archive {
         }
     }
 
+    /// A missing or unreadable candidate never consumes both opportunities.
+    /// Select one job at most and recheck the longer deadline at use.
+    pub(super) fn next_work(
+        &mut self,
+        language: &str,
+        now: u64,
+        expiry: Instant,
+    ) -> Option<super::Work> {
+        use super::{COMPARISON_RPC, Purpose, Work};
+        let compare = |archive: &mut Self| {
+            if expiry.saturating_duration_since(Instant::now()) <= COMPARISON_RPC {
+                return None;
+            }
+            let (id, input) =
+                archive.comparison(now.saturating_add(COMPARISON_RPC.as_millis() as u64))?;
+            Some(Work {
+                id,
+                input,
+                purpose: Purpose::Comparison,
+            })
+        };
+        let read = |archive: &mut Self| {
+            let (id, input) = archive.next(language)?;
+            Some(Work {
+                id,
+                input,
+                purpose: Purpose::Transcript,
+            })
+        };
+        if self.prefer_request_comparison() {
+            compare(self).or_else(|| read(self))
+        } else {
+            read(self).or_else(|| compare(self))
+        }
+    }
+
     /// Drain pending attempts before long conversations. The ML worker
     /// handles all of these as low-priority ambient tasks, including requests.
     pub(super) fn next(&mut self, language: &str) -> Option<(u64, TranscribeRequest)> {

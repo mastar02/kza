@@ -315,6 +315,29 @@ fn blank_or_unrenderable_output_is_never_a_completed_review() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
+fn a_bad_request_cannot_consume_an_entire_idle_interval() {
+    let mut a = Archive::new().unwrap();
+    let request = clip(1, 12_000, K::Command);
+    assert!(a.insert(0, 1_000, &request, 14_000, None));
+    let (id, _) = a.next("es").unwrap();
+    a.finish(id, None);
+    for n in 2..=9 {
+        let u = clip(n, 13_000, K::Ambient);
+        assert!(a.insert(0, 1_000, &u, 14_000, Some(speech(&[]))));
+    }
+    // Replace the request's encrypted audio with an unrelated, valid blob.
+    // Opening it for this row must fail and release the same scheduling slot.
+    a.rows[0].audio = a.rows[1].heard.take().unwrap();
+    let expiry = a.rows[0].deadline;
+    let next = a.next_work("es", 14_000, expiry).unwrap();
+    assert_eq!(next.input.mode(), SttMode::Ambient);
+    assert_ne!(next.id, id);
+    assert!(next.input.hotwords.is_empty());
+    assert!(a.rows[0].comparison.check == Check::Failed);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
 fn private_decoder_requires_both_budgets_and_retires_repeated_interruptions() {
     let mut a = Archive::new().unwrap();
     let u = clip(1, 12_000, K::Command);

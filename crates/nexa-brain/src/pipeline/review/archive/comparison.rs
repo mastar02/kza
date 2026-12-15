@@ -124,7 +124,7 @@ impl Archive {
     // Keep short passes first unless their minimum spacing alone would
     // consume another whole idle interval. Only fresh requests may jump
     // that backlog. A busy decoder or an interrupted job loses priority.
-    pub(in crate::pipeline::review) fn prefer_request_comparison(&self) -> bool {
+    pub(super) fn prefer_request_comparison(&self) -> bool {
         let mut ready = false;
         let mut wait = std::time::Duration::ZERO;
         for row in &self.rows {

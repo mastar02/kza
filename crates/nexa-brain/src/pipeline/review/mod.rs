@@ -732,29 +732,10 @@ impl Review {
         if wait <= ACTIVE_RPC {
             return (wait, None);
         }
-        let job = window.next(language).map(Work::from).or_else(|| {
-            let archive = window.archive.as_mut()?;
-            let budget = || expiry.saturating_duration_since(Instant::now()) > COMPARISON_RPC;
-            if !(budget() && archive.prefer_request_comparison())
-                && let Some((id, input)) = archive.next(language)
-            {
-                return Some(Work {
-                    id,
-                    input,
-                    purpose: Purpose::Transcript,
-                });
-            }
-            if !budget() {
-                return None;
-            }
-            let (id, input) =
-                archive.comparison(now.saturating_add(COMPARISON_RPC.as_millis() as u64))?;
-            Some(Work {
-                id,
-                input,
-                purpose: Purpose::Comparison,
-            })
-        });
+        let job = window
+            .next(language)
+            .map(Work::from)
+            .or_else(|| window.archive.as_mut()?.next_work(language, now, expiry));
         (wait, job.map(|job| (generation, job)))
     }
 
