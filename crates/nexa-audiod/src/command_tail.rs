@@ -343,7 +343,8 @@ mod tests {
             (0.3499, 0.08, State::Quiet),
             (0.9, 0.00199, State::Quiet),
             (1.0, 0.1, State::Continued),
-            (0.0, 0.0, State::Quiet),
+            (0.0, 1.0 / 32768.0, State::Quiet),
+            (0.0, 0.0, State::Unspecified),
         ] {
             let request = begin(&capture);
             quiet(&capture, 22);

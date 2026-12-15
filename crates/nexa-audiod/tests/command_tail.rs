@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use nexa_audiod::arbiter::WakeArbiter;
-use nexa_audiod::capture_seal::{CaptureControl, CaptureState};
+use nexa_audiod::capture_seal::{CaptureControl, CaptureError, CaptureState};
 use nexa_audiod::dsp::FRAME_SAMPLES;
 use nexa_audiod::grpc::AudioService;
 use nexa_audiod::hw::{amp::Ma1260, simulation::Simulation};
@@ -31,6 +31,7 @@ use tower::service_fn;
 
 enum Input {
     Frame(f32),
+    RoomTone(u32),
     Gap,
     Disconnect,
 }
@@ -48,15 +49,20 @@ impl CaptureSource for Source {
         _: Arc<CaptureCounters>,
     ) -> Result<(), AudioError> {
         while let Some(input) = self.0.recv().await {
-            let level = match input {
-                Input::Frame(level) => level,
+            let block = match input {
+                Input::Frame(level) => [level; FRAME_SAMPLES],
+                // Low, nonzero synthetic PCM16 noise, never a wake or speech.
+                Input::RoomTone(mut seed) => std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 27) as f32 - 16.0) / 32768.0
+                }),
                 Input::Gap => {
                     sink.mark_discontinuity();
-                    0.0
+                    [0.0; FRAME_SAMPLES]
                 }
                 Input::Disconnect => return Err(AudioError::Unavailable),
             };
-            sink.push(&[level; FRAME_SAMPLES])
+            sink.push(&block)
                 .await
                 .map_err(|_| AudioError::Unavailable)?;
         }
@@ -121,6 +127,12 @@ async fn inspect(mut client: AudioServiceClient<Channel>, key: Query) -> State {
 async fn frames(tx: &mpsc::Sender<Input>, count: usize, sample: f32) {
     for _ in 0..count {
         tx.send(Input::Frame(sample)).await.unwrap();
+    }
+}
+
+async fn room_tone(tx: &mpsc::Sender<Input>, count: usize) {
+    for i in 0..count {
+        tx.send(Input::RoomTone(i as u32)).await.unwrap();
     }
 }
 
@@ -201,9 +213,21 @@ async fn lab() -> Lab {
     }
 }
 
-async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: State) {
-    let mut lab = lab().await;
-    let client = lab.client.clone();
+struct Turn {
+    command: AudioUtterance,
+    tx: mpsc::Sender<Input>,
+    stop: watch::Sender<bool>,
+    worker: tokio::task::JoinHandle<Result<(), CaptureError>>,
+}
+
+impl Turn {
+    async fn stop(self) {
+        self.stop.send_replace(true);
+        self.worker.await.unwrap().unwrap();
+    }
+}
+
+async fn command(lab: &mut Lab) -> Turn {
     let (stop, shutdown) = watch::channel(false);
     let (tx, rx) = mpsc::channel(64);
     let worker = tokio::spawn(
@@ -216,16 +240,29 @@ async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: St
     frames(&tx, 1, 0.8).await;
     frames(&tx, 5, 0.04).await;
     frames(&tx, 8, 0.0).await;
-    let u = lab.events.message().await.unwrap().unwrap();
-    assert_eq!(u.kind(), UtteranceKind::Command);
-    assert_eq!(u.pcm_f32le.len(), 14 * FRAME_SAMPLES * 4);
-    let key = query(&u);
+    let command = lab.events.message().await.unwrap().unwrap();
+    assert_eq!(command.kind(), UtteranceKind::Command);
+    assert_eq!(command.pcm_f32le.len(), 14 * FRAME_SAMPLES * 4);
+    Turn {
+        command,
+        tx,
+        stop,
+        worker,
+    }
+}
+
+async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: State) {
+    let mut lab = lab().await;
+    let client = lab.client.clone();
+    let turn = command(&mut lab).await;
+    let tx = &turn.tx;
+    let key = query(&turn.command);
     let send = async {
-        frames(&tx, quiet, 0.0).await;
+        room_tone(tx, quiet).await;
         if let Some(fault) = loss {
             tx.send(fault).await.unwrap();
         } else {
-            frames(&tx, voiced, 0.04).await;
+            frames(tx, voiced, 0.04).await;
         }
     };
     let (a, b, ()) = tokio::join!(
@@ -240,15 +277,14 @@ async fn exercise(quiet: usize, voiced: usize, loss: Option<Input>, expected: St
     );
     assert_eq!(inspect(client.clone(), key).await, expected);
     if voiced >= 3 {
-        frames(&tx, 8, 0.0).await;
+        frames(tx, 8, 0.0).await;
         let follow = lab.events.message().await.unwrap().unwrap();
         assert_eq!(follow.kind(), UtteranceKind::FollowUp);
-        assert_eq!(follow.follow_up_of, u.utterance_id);
-        frames(&tx, 24, 0.0).await;
+        assert_eq!(follow.follow_up_of, turn.command.utterance_id);
+        room_tone(tx, 24).await;
         assert_eq!(inspect(client, query(&follow)).await, State::Quiet);
     }
-    stop.send_replace(true);
-    worker.await.unwrap().unwrap();
+    turn.stop().await;
     lab.stop().await;
 }
 
@@ -260,6 +296,49 @@ async fn command_tail_uds_silence_and_late_phrases() {
             exercise(pause, 2, None, State::Continued).await;
         }
         exercise(23, 1, None, State::Unspecified).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn command_tail_uds_digital_blanks_cannot_prove_quiet() {
+    timeout(Duration::from_secs(8), async {
+        for (before, blank) in [(0, 24), (10, 14), (22, 2), (23, 1), (9, 1)] {
+            let mut lab = lab().await;
+            let turn = command(&mut lab).await;
+            room_tone(&turn.tx, before).await;
+            frames(&turn.tx, blank, 0.0).await;
+            room_tone(&turn.tx, 24 - before - blank).await;
+            assert_eq!(
+                inspect(lab.client.clone(), query(&turn.command)).await,
+                State::Unspecified,
+                "digital blank starting at {before} for {blank} frames"
+            );
+            turn.stop().await;
+            lab.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn command_tail_uds_digital_blank_does_not_hide_later_voice() {
+    timeout(Duration::from_secs(8), async {
+        for pause in [3, 11, 19, 22] {
+            let mut lab = lab().await;
+            let turn = command(&mut lab).await;
+            frames(&turn.tx, pause, 0.0).await;
+            frames(&turn.tx, 2, 0.04).await;
+            assert_eq!(
+                inspect(lab.client.clone(), query(&turn.command)).await,
+                State::Continued,
+                "speech after {pause} frames"
+            );
+            turn.stop().await;
+            lab.stop().await;
+        }
     })
     .await
     .unwrap();
