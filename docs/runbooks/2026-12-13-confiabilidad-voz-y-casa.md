@@ -445,7 +445,43 @@ Si hubo cambios posteriores, conciliarlos primero. Las pruebas de
 `tests/e2e/room_lighting.rs` y `tests/e2e/light_followup.rs` de
 `nexa-brain` aíslan estos casos de la casa real.
 
+### Color de las luces compatibles
+
+**Estado** `accepted` · 2026-12-14 · Nexa v2. El responsable de KZA
+eligió interpretar «amarilla» como amarillo RGB `[255, 255, 0]`. La misma
+palabra figuraba en dos reglas incompatibles. Para pedir blanco cálido
+usar «luz cálida». La temperatura y el color son controles diferentes.
+
+- Por voz, decir «Nexa, poné la luz amarilla» en la sala o «Nexa, poné
+  la luz amarilla del escritorio». Se puede agregar «al 40 por ciento».
+  Hace falta una orden directa, nombre al inicio, luz y color inequívocos
+  y evidencia suficiente. La sala implícita exige una activación sin
+  competencia de al menos 0,60. Con destino explícito se exige 0,50
+  además de los controles habituales. El permiso de repetir una orden
+  breve de encendido no se extiende al color.
+- En **Casa**, abrir la luz, elegir un color y enviar. El selector empieza
+  vacío. Para ofrecerlo y ejecutar se vuelven a comprobar el permiso
+  `rgb_color` y la compatibilidad real (`hs`, `xy`, `rgb`, `rgbw` o
+  `rgbww`). En un grupo se comprueba cada miembro. Un permiso exclusivo
+  de temperatura o brillo no alcanza. Tampoco se agrega la operación a
+  las escenas, programaciones, órdenes compuestas ni propuestas del modelo.
+- Si falta confirmación del color observar el recibo y el estado de la
+  lámpara. Algunas conversiones entre espacios de color dan tonos próximos.
+  Un envío aceptado no acredita que se haya visto el color. Una frase
+  incompleta o errónea no autoriza a encender como sustituto.
+
+En una reversión a 2.5.18 restaurar primero la copia previa de la política
+de controles de Nexa, después seleccionar la versión anterior. Comparar
+la configuración vigente antes de restaurar para conservar cambios ajenos.
+No hace falta cambiar Home Assistant. Evidencia reproducible en
+`nexa-brain/tests/e2e/light_color.rs`, `nexa-ha/src/policy.rs` y
+`tests-v2/e2e/specs/home.spec.ts`.
+
 ### Pregunta breve con activación acústica
+
+La excepción de solo lectura se mantiene. El alcance de conservación
+en la revisión privada se rige desde 2.5.19 por
+[Pedidos y conversaciones con voces anónimas](#pedidos-y-conversaciones-con-voces-anónimas).
 
 **Estado** `accepted` · 2026-12-14 · Nexa v2. Hasta la 2.5.15, si el
 reconocedor omitía el nombre, todas las consultas por esta vía requerían
@@ -503,6 +539,11 @@ verificación del nombre, una afirmación como «Está prendida la luz del
 escritorio» no recibe respuesta por esta vía. No se habilitan órdenes.
 
 ### Revisión local de pedidos y visitas
+
+Esta sección describe la modalidad anterior, limitada a pedidos. Con
+la confirmación adicional de [Pedidos y conversaciones con voces anónimas](#pedidos-y-conversaciones-con-voces-anónimas)
+quedan reemplazadas sus condiciones de conservación y reinicio. Se
+conservan aquí por compatibilidad y para interpretar registros anteriores.
 
 **Estado** `accepted` · 2026-12-14 · Nexa v2. Se autorizó reutilizar
 pedidos de las cuatro salas con consentimiento de quienes las usan,
@@ -592,6 +633,10 @@ se verifica desde su control de operación, nunca a partir de este documento.
 
 ### Análisis de conversaciones y patrones de voz
 
+Este análisis corresponde a los datos de la captura anterior. Para las
+nuevas conversaciones consentidas ver
+[Pedidos y conversaciones con voces anónimas](#pedidos-y-conversaciones-con-voces-anónimas).
+
 **Estado** `accepted` · 2026-12-14 · Nexa v2. Se pidió integrar al
 análisis cómo se separan las conversaciones y cómo se distingue la voz.
 La revisión acordada es anónima y acotada. No amplía el consentimiento
@@ -665,6 +710,81 @@ las pruebas de `voice::captures`, `routes::voices::analysis`,
 `frontend/tests/voiceAnalysis.test.ts` y `tests-v2/e2e/specs/obs.spec.ts`.
 Usar datos sintéticos. No incluir muestras, vistas previas ni identificadores
 reales en reportes o fixtures.
+
+### Pedidos y conversaciones con voces anónimas
+
+**Estado** `accepted` · 2026-12-14 · Nexa v2. Quienes usan las cuatro
+salas aceptaron conservar en KZA, cifrados y hasta 24 horas, los pedidos y
+las conversaciones para comparar el reconocimiento. Eligieron distinguir
+«Voz 1», «Voz 2» y así sucesivamente solo dentro de una charla. Esta
+decisión amplía el alcance de conservación únicamente con la nueva
+confirmación. Reemplaza en ese modo las restricciones previas a ciertos
+pedidos admitidos y al análisis de grupos antiguos. Mantiene intactas las
+reglas para actuar en la casa.
+
+**Operación**
+
+1. En **Acceso y sistema → Revisión de pedidos de voz** elegir
+   **Activar pedidos y conversaciones** con todos de acuerdo. Confirmar el
+   indicador **Pedidos y conversaciones**. La instalación requiere
+   permisos de administración, lectura y revisión de voces, lectura de
+   conversaciones y control de ambiente. Una aprobación vieja de pedidos
+   nunca se convierte sola. Al cambiar las salas hay que volver a confirmar.
+2. En **Observabilidad → Voces → Analizar conversaciones**, elegir una sala
+   y **Leer transcripciones privadas**. Las páginas muestran hasta 24 tramos
+   con la primera lectura disponible y, si se obtuvo, la alternativa. Los
+   cuatro permisos de lectura, revisión y administración se verifican de
+   nuevo al consultar. Al terminar, cerrar la vista. El panel no descarga
+   audio ni ofrece vincular estas voces a perfiles.
+3. Antes de recibir visitas usar **Casa → Pausar y borrar audios**. Comprobar
+   **Modo visitas**, sin errores de persistencia. La pausa borra la ventana
+   privada, descarta sus claves e interrumpe el análisis ambiental. La
+   pantalla en otro dispositivo puede tardar unos segundos en ocultarse.
+   Nexa sigue atendiendo pedidos en vivo. Los recibos y el historial
+   ordinario de pedidos admitidos son independientes. Para silenciar los
+   micrófonos usar **Captura**. Para reanudar, repetir el primer paso.
+
+**Alcance y límites**
+
+- Se usan los intentos detectados, incluso los rechazados, y los tramos con
+  habla que entrega la captura ambiental habilitada. No se reconstruyen
+  sonidos perdidos ni se garantiza una grabación sin cortes. Se filtran
+  ruido y medios detectados. El filtro puede equivocarse. Si falta el
+  inicio verificable, se cruzó una pausa o se cambió la captura, se descarta
+  el audio dudoso. El panel cuenta descartes, errores y lecturas diferentes.
+- Las etiquetas son estimaciones locales. Se reinician al cambiar de sala,
+  charla, captura, control o modelo, al interrumpirse la continuidad o
+  tras unos 45 segundos sin habla. Una voz puede quedar sin asignar por
+  brevedad, mezcla, incertidumbre o fallo del codificador. Se distinguen
+  hasta ocho por charla. Nunca usar esa cantidad como censo de personas.
+  El análisis evita identificar, alimentar perfiles o generar resúmenes
+  permanentes. Se descartaron guardar perfiles comunes y comparar entre
+  charlas.
+- La ventana usa cifrado autenticado en memoria, con un máximo de 8192
+  tramos o 768 MiB. Salen primero los más antiguos. Vence antes de 24 horas
+  desde el inicio más temprano verificable, incluso con retrocesos de reloj.
+  Al reiniciar desaparece el contenido. Solo un cierre ordenado y completo
+  permite retomar la revisión sin revalidarla. Un cierre abrupto deja en
+  pausa. En disco se conserva la preferencia, sin audio, textos ni claves.
+  Una versión previa desconoce el modo privado. Antes de volver a ella,
+  pausar y revisar por separado la captura ambiental y el uso de memoria.
+- Una segunda lectura local espera un período sin pedidos y cede el turno
+  a la voz en vivo. Nunca reproduce el audio ni repite acciones. Una
+  diferencia entre versiones no demuestra cuál es correcta. Se descartó
+  entrenar o reemplazar reglas automáticamente con hipótesis sin verificar.
+
+**Criterio operativo** Con la revisión privada o las visitas, abrir una
+charla libre requiere el nombre o una variante reconocida al principio.
+Una detección acústica fuerte puede coincidir con una charla de la sala.
+Esto reduce respuestas espurias y puede perder una pregunta si el texto
+omite el nombre. Los pedidos comprobables de casa, las consultas locales
+y los seguimientos válidos mantienen sus reglas. La comparación privada
+no equivale al historial de respuestas.
+
+Ver `pipeline::review::archive::tests`, `pipeline::review::speakers`,
+`shutdown_tests`, `nexa-brain/tests/e2e/private_review.rs` y
+`tests-v2/e2e/specs/private-review.spec.ts`. Validar la activación real
+con los indicadores del servicio.
 
 ## Cuando HA deniega el acceso
 
