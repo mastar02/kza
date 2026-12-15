@@ -1,5 +1,5 @@
 //! Private comparisons of one interval. No audio playback or action.
-use super::{Failure, Guess, Origin, Row, string_variant};
+use super::{Failure, Guess, Origin, Replay, Row, string_variant};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -22,6 +22,8 @@ struct Reading {
         skip_serializing_if = "Failure::missing"
     )]
     failure: Failure,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay: Option<Replay>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     text: Option<String>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -29,11 +31,12 @@ struct Reading {
 }
 
 // Only omission is backward compatible. Serde would otherwise also decode
-// positional arrays as structs, including the nested reading and guess.
+// positional arrays as structs, including the reading, guess and replay.
 pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Trials>, D::Error> {
     let fields = serde_json::Map::deserialize(d)?;
     if fields.values().any(|reading| {
         !reading.is_object()
+            || reading.get("replay").is_some_and(|r| !r.is_object())
             || !reading
                 .get("guess")
                 .is_some_and(|g| g.is_null() || g.is_object())
@@ -56,21 +59,27 @@ impl Trials {
                 matches!(row.evaluation.origin, Origin::Direct | Origin::Ambiguous)
                     && row.channels.is_some()
                     && row.duration_ms <= 87 * 80
-                    && other.valid()
+                    && other.valid(row.duration_ms)
             })
             && [&self.neutral, &self.peak, &self.hp100]
                 .into_iter()
-                .all(Reading::valid)
+                .all(|reading| reading.valid(row.duration_ms))
     }
 }
 
 impl Reading {
-    fn valid(&self) -> bool {
-        if !self.failure.valid(&self.status) {
+    fn valid(&self, duration_ms: u32) -> bool {
+        if !self.failure.valid(&self.status)
+            || self.replay.as_ref().is_some_and(|r| !r.valid(duration_ms))
+        {
             return false;
         }
         match (self.status.as_str(), &self.text, &self.guess) {
-            ("pending" | "unavailable", None, None) => true,
+            ("pending", None, None) => self.replay.is_none(),
+            ("unavailable", None, None) => {
+                // Legacy failures without a cause cannot prove a response.
+                self.replay.is_none() || (!self.failure.missing() && self.failure.permits_replay())
+            }
             ("done", Some(text), Some(guess)) => {
                 text.len() <= 512
                     && !text.trim().is_empty()
