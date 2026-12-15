@@ -153,41 +153,51 @@ async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
         assert_eq!(secondary.kind(), UtteranceKind::MultiRateWake);
         published.push(secondary);
     }
+    let false_wake = inferring || matches!(next, Next::FalseWake);
     if let Next::Additional { before_delivery } = next {
         if !before_delivery {
             begin_another_secondary(&sender).await;
         }
         frames(&sender, 11, 0.06).await;
         frames(&sender, 8, 0.001).await;
-        let result = tokio::time::timeout(Duration::from_millis(1800), stream.next()).await;
-        if let Ok(Some(u)) = result {
-            published.push(u.unwrap());
-        }
-        assert_quiet(&mut stream).await;
-        stop.send_replace(true);
-        worker.await.unwrap().unwrap();
-        return published;
-    }
-    let false_wake = inferring || matches!(next, Next::FalseWake);
-    if inferring {
-        resume.send(()).unwrap();
+        wait_for_frames(&service, (sent + 20 + 11 + 8) as u64).await;
     } else {
-        frames(&sender, 1, if false_wake { 0.0005 } else { 0.9 }).await;
+        if inferring {
+            resume.send(()).unwrap();
+        } else {
+            frames(&sender, 1, if false_wake { 0.0005 } else { 0.9 }).await;
+        }
+        frames(&sender, 6, if false_wake { 0. } else { 0.21 }).await;
+        if matches!(next, Next::Supersede) {
+            // Keep the ordinary wake open while the verifier completes.
+            wait_for_frames(&service, (sent + 7) as u64).await;
+            release.send(()).unwrap();
+        }
+        // A final frame past the no-speech timeout proves the endpoint
+        // has been handled, independently of how slowly the worker ran.
+        frames(&sender, 28, 0.).await;
+        wait_for_frames(&service, (sent + 35) as u64).await;
     }
-    frames(&sender, 6, if false_wake { 0. } else { 0.21 }).await;
-    if matches!(next, Next::Supersede) {
-        // Keep the ordinary wake open while the verifier completes.
-        wait_for_frames(&service, (sent + 7) as u64).await;
-        release.send(()).unwrap();
+    if !false_wake {
+        published.push(stream.next().await.unwrap().unwrap());
     }
-    // Let even the no-speech timeout elapse before checking for extras.
-    frames(&sender, 28, 0.).await;
-    wait_for_frames(&service, (sent + 35) as u64).await;
-    while let Ok(Some(result)) =
-        tokio::time::timeout(Duration::from_millis(80), stream.next()).await
-    {
-        published.push(result.unwrap());
-    }
+    // Each activation has a terminal disposition. An extra selection,
+    // even if still queued or dropped, cannot hide behind a short timeout.
+    let snapshot = service
+        .get_microphones(Request::new(Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    let wake = snapshot.microphones[0].wake.as_ref().unwrap();
+    assert_eq!(wake.detected, 2, "{next:?}");
+    assert_eq!(wake.no_speech, u64::from(false_wake), "{next:?}");
+    assert_eq!(wake.selected, 1 + u64::from(!false_wake), "{next:?}");
+    assert_eq!(wake.published, published.len() as u64, "{next:?}");
+    assert_eq!(
+        wake.dropped,
+        u64::from(matches!(next, Next::Supersede)),
+        "{next:?}"
+    );
     stop.send_replace(true);
     worker.await.unwrap().unwrap();
     published
