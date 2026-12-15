@@ -16,11 +16,12 @@ impl WakeEngine for FixedWake {
     }
 }
 
-async fn selects_clearer(
+async fn select_room(
     gains: [f32; 2],
     impact: Option<(usize, usize, f32)>,
     trigger_first: usize,
     finish_first: usize,
+    tied: bool,
 ) -> bool {
     let (_, service) = services();
     let (stop, shutdown) = watch::channel(false);
@@ -59,7 +60,7 @@ async fn selects_clearer(
         frames(tx, 16, 0.002 * gains[i]).await;
         // Equal background before gain, sustained voice 30x and 12x above
         // it. Only the more distant microphone also catches an impact.
-        let mut levels = [[0.060, 0.024][i]; 6];
+        let mut levels = [if tied { 0.06 } else { [0.060, 0.024][i] }; 6];
         if i == 1
             && let Some((offset, n, value)) = impact
         {
@@ -78,6 +79,19 @@ async fn selects_clearer(
     let clip = stream.next().await.unwrap().unwrap();
     assert_eq!(clip.kind(), UtteranceKind::Command);
     assert!(!clip.uncontested_wake && clip.follow_up_of.is_empty());
+    assert_eq!(clip.ambiguous_source, tied);
+    if tied {
+        // No ambient subscriber. Speech without another wake after a tie
+        // must not be promoted to an implicit local continuation.
+        for (tx, _) in &workers {
+            frames(tx, 8, 0.05).await;
+            frames(tx, 16, 0.002).await;
+        }
+        for room in names {
+            wait_for_input(&service, Some(room), 57).await;
+        }
+        assert_quiet(&mut stream).await;
+    }
     let snapshot = service
         .get_microphones(Request::new(Empty {}))
         .await
@@ -98,6 +112,19 @@ async fn selects_clearer(
 }
 
 #[tokio::test]
+async fn an_ambiguous_winner_never_opens_an_acoustic_continuation() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for first in 0..2 {
+            for finish in 0..2 {
+                select_room([1., 1.], None, first, finish, true).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn sustained_speech_beats_a_transient_across_gains_and_endpoint_orders() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut correct = 0;
@@ -114,7 +141,7 @@ async fn sustained_speech_beats_a_transient_across_gains_and_endpoint_orders() {
                 for trigger_first in 0..2 {
                     for finish_first in 0..2 {
                         count += 1;
-                        if selects_clearer(gains, impact, trigger_first, finish_first).await {
+                        if select_room(gains, impact, trigger_first, finish_first, false).await {
                             correct += 1;
                         } else {
                             first_error.get_or_insert((gains, impact, trigger_first, finish_first));
