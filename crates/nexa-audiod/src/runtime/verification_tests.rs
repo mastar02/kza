@@ -43,21 +43,38 @@ impl Log {
         )
     }
 
-    fn check(&self, expected: Value) {
+    fn fields(&self) -> Vec<Value> {
         let bytes = self.0.lock().unwrap();
         assert!(!std::str::from_utf8(&bytes).unwrap().contains(MARKER));
-        let observed = serde_json::Deserializer::from_slice(&bytes)
+        serde_json::Deserializer::from_slice(&bytes)
             .into_iter::<Value>()
             .map(Result::unwrap)
-            .filter(|event| event["fields"]["message"] == expected["message"])
             .map(|event| event["fields"].clone())
+            .collect()
+    }
+
+    fn check(&self, expected: Value) {
+        // The old diagnostic and the increment must be one event, even
+        // when unrelated events (e.g. the next publication) are present.
+        let observed = self
+            .fields()
+            .into_iter()
+            .filter(|event| {
+                event["message"] == expected["message"] || event.get("wake_dropped").is_some()
+            })
             .collect::<Vec<_>>();
-        // Ensure no clip ID, length, error payload or other context was attached.
         assert_eq!(observed, [expected]);
     }
 
+    fn dropped(&self, stage: &str, mut expected: Value) {
+        expected["room_id"] = json!(ROOM);
+        expected["wake_dropped"] = json!(true);
+        expected["stage"] = json!(stage);
+        self.check(expected);
+    }
+
     fn rejected(&self, reason: &str, cause: &str) {
-        self.check(json!({"room_id": ROOM, "message": "additional wake verification failed", "reason": reason, "cause": cause}));
+        self.dropped("secondary_verification", json!({"message": "additional wake verification failed", "reason": reason, "cause": cause}));
     }
 }
 
@@ -180,10 +197,13 @@ async fn closed_diagnostics_separate_disabled_empty_model_proof_and_worker_error
         assert_eq!(delivered.0.load(Ordering::Acquire), 0);
         match cause {
             "permit_closed" => log.rejected("unavailable_or_timeout", cause),
-            "quiet_proof_invalid" => log.check(json!({
-                "message": "verified clip superseded before publication",
-                "room_id": ROOM, "cause": cause
-            })),
+            "quiet_proof_invalid" => log.dropped(
+                "secondary_publication",
+                json!({
+                    "message": "verified clip superseded before publication",
+                    "cause": cause
+                }),
+            ),
             _ => log.rejected("no_verified_text", cause),
         }
     }
@@ -278,10 +298,89 @@ async fn replacement_publishes_only_the_primary_and_never_relabels_capture_closu
         }
         assert_eq!(delivered.0.load(Ordering::Acquire), 0);
         let cause = if close { "capture_closed" } else { "next_turn" };
-        log.check(json!({
+        let event = json!({
             "message": "additional wake verification cancelled",
             "room_id": ROOM, "cause": cause
-        }));
+        });
+        if close {
+            log.check(event);
+        } else {
+            log.dropped("secondary_verification", event);
+        }
+    }
+}
+
+#[tokio::test]
+async fn queue_closure_during_verification_counts_once_without_a_replacement() {
+    let log = Log::default();
+    let _guard = log.listen();
+    let (service, gate, _stop) = setup();
+    let epoch = gate.epoch().unwrap();
+    let shadow = SharedShadow::new(Reply::Error);
+    let _held = shadow.permit.try_acquire().unwrap();
+    let delivered = SecondaryDelivery::default();
+    let (send, pending) = mpsc::channel(1);
+    send.try_send(recording()).unwrap();
+    let publish = publish_utterances(&service, &shadow, pending, &delivered, gate, epoch, ROOM);
+    tokio::pin!(publish);
+    poll_pending(publish.as_mut()).await;
+    drop(send);
+    publish.await;
+    assert_eq!(counts(&service).await, (1, 0));
+    log.dropped(
+        "secondary_verification",
+        json!({
+            "message":"additional wake verification cancelled","cause":"queue_closed"
+        }),
+    );
+}
+
+#[tokio::test]
+async fn publication_drop_markers_only_count_command_kinds_in_the_registered_room() {
+    use UtteranceKind::{Ambient, Command, FollowUp, MultiRateWake, RecoveredCommand};
+    for kind in [Command, RecoveredCommand, MultiRateWake, Ambient, FollowUp] {
+        for closed in [true, false] {
+            let log = Log::default();
+            let _guard = log.listen();
+            let (service, gate, _stop) = setup();
+            let command = !matches!(kind, Ambient | FollowUp);
+            let item = AudioUtterance {
+                room_id: ROOM.into(),
+                utterance_id: if command {
+                    MARKER.into()
+                } else {
+                    String::new()
+                },
+                capture_epoch: gate.epoch().unwrap() + u64::from(closed),
+                kind: kind.into(),
+                parakeet_shadow_text: MARKER.into(),
+                ..Default::default()
+            };
+            assert!(!service.publish_utterance(item).unwrap());
+            assert_eq!(counts(&service).await, (u64::from(command), 0));
+            let health = service
+                .get_health(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(health.detail.contains("utterances_dropped=1;"));
+            if command {
+                let cause = if closed {
+                    "capture_epoch_closed"
+                } else {
+                    "no_subscribers"
+                };
+                log.dropped(
+                    "publication",
+                    json!({
+                        "message":"utterance publication skipped", "kind":kind.as_str_name(),
+                        "reason":cause, "cause":cause
+                    }),
+                );
+            } else {
+                assert!(log.fields().iter().all(|e| e.get("wake_dropped").is_none()));
+            }
+        }
     }
 }
 
