@@ -88,7 +88,7 @@ impl AlsaCapture {
         operation: fn(&XvfUsb, RecoveryPermit) -> Result<bool, AudioError>,
     ) -> Result<bool, AudioError> {
         if self.worker.is_some() {
-            return Err(AudioError::Rejected);
+            return Ok(false);
         }
         let expected = self.port.clone();
         let room = self.room.clone();
@@ -96,15 +96,18 @@ impl AlsaCapture {
             if !permit() {
                 return Ok(false);
             }
-            let (port, _) = sysfs::resolve(
+            let target = sysfs::resolve(
                 Path::new(SYSFS),
                 room.mic_usb_port.as_deref(),
                 room.mic_serial.as_deref(),
-            )?;
-            if expected.is_some_and(|old| port != old) {
-                return Err(AudioError::Rejected);
-            }
-            operation(&XvfUsb::new(port), permit)
+            )
+            .map_err(AudioError::from);
+            crate::hw::xvf::with_recovery_target(target, |(port, _)| {
+                if expected.is_some_and(|old| port != old) {
+                    return Ok(false);
+                }
+                operation(&XvfUsb::new(port), permit)
+            })
         })
         .await
         .map_err(|error| channel_error("join XVF recovery", error))?

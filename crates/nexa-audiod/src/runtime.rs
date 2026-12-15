@@ -124,6 +124,7 @@ pub struct RebootRateLimiter {
     window: Duration,
     history: VecDeque<Instant>,
     veto: RecoveryBackoff,
+    reported_limit: bool,
 }
 
 impl RebootRateLimiter {
@@ -134,6 +135,7 @@ impl RebootRateLimiter {
             window,
             history: VecDeque::with_capacity(limit),
             veto: RecoveryBackoff::default(),
+            reported_limit: false,
         }
     }
 
@@ -160,10 +162,17 @@ impl RebootRateLimiter {
         }
         if self.history.len() < self.limit {
             self.history.push_back(now);
+            self.reported_limit = false;
             true
         } else {
             false
         }
+    }
+
+    /// One warning per continuous period of exhausted hardware slots.
+    /// A short preflight cooldown alone is never a budget exhaustion.
+    fn report_limit_once(&mut self) -> bool {
+        self.history.len() >= self.limit && !std::mem::replace(&mut self.reported_limit, true)
     }
 
     /// The room supervisor serializes reset attempts. Release only its
@@ -743,9 +752,9 @@ where
                             } else if matches!(reboot, Ok(true)) {
                                 service.record_watchdog_reboot();
                             } else {
-                                tracing::info!(%room_id, "XVF3800 reboot withheld by capture or hardware mute guard");
+                                tracing::info!(%room_id, "XVF3800 reboot withheld before hardware action");
                             }
-                        } else {
+                        } else if reboot_limiter.report_limit_once() {
                             tracing::warn!(
                                 %room_id,
                                 consecutive_no_audio_failures,
@@ -775,7 +784,7 @@ where
                                 tracing::warn!(%room_id, error = %error.cause(), "XVF3800 USB recovery failed")
                             }
                         }
-                    } else {
+                    } else if reboot_limiter.report_limit_once() {
                         tracing::warn!(%room_id, "XVF3800 USB recovery rate limit reached");
                     }
                 }
@@ -2637,6 +2646,49 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
 #[cfg(test)]
 mod onset_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_device_retries_with_backoff_and_cannot_exhaust_reset_slots() {
+        use crate::hw::xvf::with_recovery_target;
+        let mut limiter = RebootRateLimiter::new(4, WATCHDOG_WINDOW);
+        let now = Instant::now();
+        for (step, delay) in [5, 10, 20, 40, 60, 60].into_iter().enumerate() {
+            assert!(limiter.try_acquire(now));
+            let missing = match step {
+                0 => std::io::Error::from(std::io::ErrorKind::NotFound).into(),
+                1 => AudioError::Rejected,
+                _ => AudioError::Unavailable,
+            };
+            let result = with_recovery_target(Err::<(), _>(missing), |_| panic!("missing device"));
+            assert!(!limiter.settle(&result));
+            assert!(!limiter.report_limit_once());
+            tokio::time::advance(Duration::from_secs(delay) - Duration::from_millis(1)).await;
+            assert!(!limiter.available(now));
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        for _ in 0..4 {
+            assert!(limiter.try_acquire(now));
+            // The same error AFTER opening may mean a completed reset
+            // disconnected the handle before returning an acknowledgement.
+            let attempted = with_recovery_target(Ok(()), |()| Err(AudioError::Unavailable));
+            assert!(limiter.settle(&attempted));
+        }
+        assert!(!limiter.try_acquire(now));
+    }
+
+    #[test]
+    fn warning_rearms_when_a_slot_expires_without_delaying_the_next_attempt() {
+        let mut limiter = RebootRateLimiter::new(1, WATCHDOG_WINDOW);
+        let start = Instant::now();
+        for at in [start, start + WATCHDOG_WINDOW] {
+            assert!(limiter.try_acquire(at));
+            assert!(limiter.settle(&Ok(true)));
+            assert!(!limiter.try_acquire(at));
+            assert!(limiter.report_limit_once());
+            assert!(!limiter.try_acquire(at + WATCHDOG_WINDOW - Duration::from_millis(1)));
+            assert!(!limiter.report_limit_once());
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_unconfirmed_write_counts_but_a_last_moment_veto_does_not() {

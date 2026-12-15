@@ -322,6 +322,50 @@ async fn transport_loss_after_silent_frames_counts_only_disconnected_sessions() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn persistent_start_failures_report_the_full_budget_once() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let entries = Log::default();
+    let sink = entries.clone();
+    let reporter = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || sink.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(reporter);
+    tokio::time::timeout(Duration::from_secs(240), async {
+        let rig = Rig::start(Simulation, Simulation);
+        for _ in 0..33 {
+            rig.tx.send(None).await.unwrap();
+        }
+        while rig.events.starts.load(Ordering::Relaxed) < 34 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 4);
+        rig.stop().await;
+    })
+    .await
+    .unwrap();
+    let bytes = entries.0.lock().unwrap();
+    let warnings = std::str::from_utf8(&bytes)
+        .unwrap()
+        .matches("watchdog reboot rate limit reached")
+        .count();
+    assert_eq!(warnings, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn vetoed_reboots_back_off_without_spending_the_hardware_budget() {
     tokio::time::timeout(Duration::from_secs(300), async {
         let rig = Rig::start(Simulation, Simulation);

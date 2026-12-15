@@ -5,6 +5,21 @@ use nexa_config::XvfTuning;
 #[cfg(any(test, all(target_os = "linux", feature = "hardware")))]
 mod recovery;
 
+/// Keep preflight failures separate from ambiguous results once an
+/// operation has started. Only use with an identity lookup or open.
+#[cfg(any(test, all(target_os = "linux", feature = "hardware")))]
+pub(crate) fn with_recovery_target<T>(
+    target: Result<T, crate::traits::AudioError>,
+    operation: impl FnOnce(T) -> Result<bool, crate::traits::AudioError>,
+) -> Result<bool, crate::traits::AudioError> {
+    let Ok(target) = target else {
+        // No firmware command or USB reset could have been sent. Retrying
+        // with backoff must not consume an hourly slot or start a fallback.
+        return Ok(false);
+    };
+    operation(target)
+}
+
 pub const INTERFACE: u8 = 3;
 const REQUEST: u8 = 0;
 const WRITE_VENDOR: u8 = 0x40;
@@ -182,12 +197,13 @@ mod native {
         /// Called only after the capture worker joined. The same verified USB handle
         /// serves the final probe and the device reset. Never reset the parent hub.
         pub(crate) fn reset_if_stalled(&self, permit: RecoveryPermit) -> Result<bool, AudioError> {
-            let handle = self.open()?;
-            recovery::reset_if_stalled(
-                |setup, data| Self::read_for_recovery(&handle, setup, data),
-                permit,
-                || handle.reset().map_err(usb_error),
-            )
+            super::with_recovery_target(self.open(), |handle| {
+                recovery::reset_if_stalled(
+                    |setup, data| Self::read_for_recovery(&handle, setup, data),
+                    permit,
+                    || handle.reset().map_err(usb_error),
+                )
+            })
         }
 
         pub(crate) fn apply(&self, tuning: &nexa_config::XvfTuning) -> Result<(), AudioError> {
@@ -243,13 +259,14 @@ mod native {
         /// Deliberately reboot only the device at this port. The next capture start
         /// resolves the re-enumerated device and reapplies room tuning.
         pub(crate) fn reboot(&self, permit: RecoveryPermit) -> Result<bool, AudioError> {
-            let handle = self.open()?;
-            let frame = reboot_frame();
-            recovery::guarded(
-                |setup, data| Self::read_for_recovery(&handle, setup, data).ok(),
-                permit,
-                || write(&handle, frame.setup, &frame.payload),
-            )
+            super::with_recovery_target(self.open(), |handle| {
+                let frame = reboot_frame();
+                recovery::guarded(
+                    |setup, data| Self::read_for_recovery(&handle, setup, data).ok(),
+                    permit,
+                    || write(&handle, frame.setup, &frame.payload),
+                )
+            })
         }
     }
 
