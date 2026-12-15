@@ -5,11 +5,15 @@ use nexa_proto::v1::AudioUtterance;
 struct Wake {
     view: SecondView,
     pause: Option<(Arc<Notify>, std::sync::mpsc::Receiver<()>)>,
+    second_recording: Arc<Notify>,
 }
 
 impl WakeEngine for Wake {
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
         let primary = self.view.wake_score(samples)?;
+        if samples[0] == 0.039 {
+            self.second_recording.notify_one();
+        }
         if samples[0] == 0.0005
             && let Some((started, wait)) = self.pause.take()
         {
@@ -54,6 +58,15 @@ enum Next {
     DuringVerification(usize),
     DuringInference,
     Supersede,
+    Additional { before_delivery: bool },
+}
+
+async fn begin_another_secondary(sender: &mpsc::Sender<Result<f32, AudioError>>) {
+    // The delayed detector opens eight frames after 0.3. The final
+    // marker proves capture has advanced into the second recording.
+    for (count, level) in [(10, 0.06), (1, 0.3), (8, 0.06), (1, 0.039)] {
+        frames(sender, count, level).await;
+    }
 }
 
 async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
@@ -68,7 +81,16 @@ async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
     let ready = Arc::new(Notify::new());
     let (release, wait) = std::sync::mpsc::channel();
     let inferring = matches!(next, Next::DuringInference);
-    let hold = inferring || matches!(next, Next::DuringVerification(_) | Next::Supersede);
+    let second_recording = Arc::new(Notify::new());
+    let before_delivery = matches!(
+        next,
+        Next::Additional {
+            before_delivery: true
+        }
+    );
+    let hold = inferring
+        || before_delivery
+        || matches!(next, Next::DuringVerification(_) | Next::Supersede);
     let paused = Arc::new(Notify::new());
     let (resume, inference) = std::sync::mpsc::channel();
     let worker = tokio::spawn(
@@ -79,6 +101,7 @@ async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
             Wake {
                 view: SecondView::default(),
                 pause: inferring.then_some((paused.clone(), inference)),
+                second_recording: second_recording.clone(),
             },
             0.4,
         )
@@ -99,12 +122,18 @@ async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
         (7, 0.04),
         (1, 0.037),
         (12, 0.04),
-        (gap, 0.001),
+        (8, 0.001),
+        (gap - 8, 0.0008),
     ] {
         frames(&sender, count, level).await;
         sent += count;
     }
     ready.notified().await;
+    if before_delivery {
+        begin_another_secondary(&sender).await;
+        second_recording.notified().await;
+        release.send(()).unwrap();
+    }
     if let Next::DuringVerification(count) = next {
         frames(&sender, count, 0.06).await;
         sent += count;
@@ -123,6 +152,21 @@ async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
         let secondary = stream.next().await.unwrap().unwrap();
         assert_eq!(secondary.kind(), UtteranceKind::MultiRateWake);
         published.push(secondary);
+    }
+    if let Next::Additional { before_delivery } = next {
+        if !before_delivery {
+            begin_another_secondary(&sender).await;
+        }
+        frames(&sender, 11, 0.06).await;
+        frames(&sender, 8, 0.001).await;
+        let result = tokio::time::timeout(Duration::from_millis(1800), stream.next()).await;
+        if let Ok(Some(u)) = result {
+            published.push(u.unwrap());
+        }
+        assert_quiet(&mut stream).await;
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+        return published;
     }
     let false_wake = inferring || matches!(next, Next::FalseWake);
     if inferring {
@@ -151,6 +195,10 @@ async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
 
 fn levels(utterance: &AudioUtterance) -> Vec<f32> {
     assert_eq!(utterance.kind(), UtteranceKind::Command);
+    frame_markers(utterance)
+}
+
+fn frame_markers(utterance: &AudioUtterance) -> Vec<f32> {
     utterance
         .pcm_f32le
         .as_chunks::<{ FRAME_SAMPLES * 4 }>()
@@ -158,6 +206,33 @@ fn levels(utterance: &AudioUtterance) -> Vec<f32> {
         .iter()
         .map(|chunk| f32::from_le_bytes(chunk[..4].try_into().unwrap()))
         .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn consecutive_verifiers_keep_the_quiet_proof_without_copying_previous_samples() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for gap in [8, 11, 12, 13, 15] {
+            for before_delivery in [false, true] {
+                let published = exercise(gap, Next::Additional { before_delivery }).await;
+                assert_eq!(
+                    published.len(),
+                    2,
+                    "gap={gap} before_delivery={before_delivery}"
+                );
+                let second = &published[1];
+                assert_eq!(second.kind(), UtteranceKind::MultiRateWake);
+                assert!(!second.leading_speech_cut);
+                let pcm = frame_markers(second);
+                let quiet = (gap - 8).min(6);
+                assert_eq!(&pcm[..quiet], vec![0.0008; quiet]);
+                assert_eq!(&pcm[quiet..quiet + 10], &[0.06; 10]);
+                assert_eq!(pcm[quiet + 10], 0.3);
+                assert_eq!(pcm[quiet + 19], 0.039);
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -180,7 +255,7 @@ async fn a_new_primary_keeps_only_samples_after_the_delivered_endpoint() {
             let published = exercise(gap, Next::Direct).await;
             assert_eq!(published.len(), 2);
             let pcm = levels(&published[1]);
-            assert_eq!(&pcm[..gap - 8], vec![0.001; gap - 8]);
+            assert_eq!(&pcm[..gap - 8], vec![0.0008; gap - 8]);
             assert_eq!(pcm[gap - 8], 0.9, "gap={gap} frames");
             assert!(!published[1].leading_speech_cut);
         }

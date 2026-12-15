@@ -985,7 +985,12 @@ fn recent_voice_level(history: &VecDeque<PrerollFrame>) -> f32 {
 /// wait until 1.44 s from onset, bounded to 800 ms. A secondary view must
 /// never become an ordinary command, a follow-up or a playback interruption.
 #[derive(Default)]
-struct SecondaryWake(Option<(u8, f32)>);
+struct SecondaryWake {
+    pending: Option<(u8, f32)>,
+    // A second verifier may start while the first is still running.
+    // Exclude its input only on this path. Primaries await delivery.
+    submitted_through: Option<u64>,
+}
 
 impl SecondaryWake {
     fn update(
@@ -996,21 +1001,42 @@ impl SecondaryWake {
         history: &VecDeque<PrerollFrame>,
     ) -> Option<f32> {
         let Some(score) = extra.filter(|s| available && (0.0..=1.).contains(s)) else {
-            self.0 = None;
+            self.pending = None;
             return None;
         };
-        match self.0.take() {
+        match self.pending.take() {
             Some((1, best)) => return Some(best.max(score)),
-            Some((frames, best)) => self.0 = Some((frames - 1, best.max(score))),
+            Some((frames, best)) => self.pending = Some((frames - 1, best.max(score))),
             None if score >= threshold.max(0.55) => {
-                let first = history.iter().position(|(_, v, _)| *v)?;
+                let first = history.iter().position(|(_, v, stamp)| {
+                    *v && self
+                        .submitted_through
+                        .is_none_or(|end| stamp.is_some_and(|s| s.index > end))
+                })?;
                 let elapsed = history.len() - first;
                 let delay = 18_usize.saturating_sub(elapsed).clamp(3, 10);
-                self.0 = Some((delay as u8, score));
+                self.pending = Some((delay as u8, score));
             }
             None => (),
         }
         None
+    }
+
+    /// The full 24-frame history must still prove an independent onset.
+    /// A previous verifier's trailing quiet may establish that gap, but
+    /// no submitted speech counts again and no earlier PCM is copied.
+    fn fresh_prefix_start(&self, history: &VecDeque<PrerollFrame>) -> Option<usize> {
+        let Some(end) = self.submitted_through else {
+            return Some(0);
+        };
+        let spent = history
+            .iter()
+            .take_while(|(_, _, stamp)| stamp.is_some_and(|s| s.index <= end))
+            .count();
+        history
+            .range(..spent)
+            .all(|(_, voiced, _)| !voiced)
+            .then_some(spent)
     }
 }
 
@@ -2270,6 +2296,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     service.record_wake(&room.room_id, WakeEvent::Selected);
                     if utterances.try_send(recording).is_err() {
                         service.drop_command(&room.room_id);
+                    } else {
+                        secondary.submitted_through = Some(ambient_clock.frame);
                     }
                 } else {
                     recording.log_endpoint(&room.room_id, decision, 0, false);
@@ -2284,13 +2312,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
             }
         } else if let Some((score, proof)) = alternate
+            && let Some(start) = secondary.fresh_prefix_start(&preroll)
             && guard.permits_secondary(now, score)
         {
             let mut rec = Recording::new(UtteranceKind::MultiRateWake, score);
-            rec.leading_speech_cut = prefix_guard.clipped_speech(preroll.len());
+            let kept = preroll.len() - start;
+            rec.leading_speech_cut = prefix_guard.clipped_speech(kept);
             rec.quiet_proof = Some(proof);
-            rec.onset_samples = (WAKE_LOOKBACK_FRAMES - WAKE_PREROLL_FRAMES) * FRAME_SAMPLES;
-            for (prior, _, stamp) in &preroll {
+            rec.onset_samples = kept.saturating_sub(WAKE_PREROLL_FRAMES) * FRAME_SAMPLES;
+            for (prior, _, stamp) in preroll.range(start..) {
                 rec.append_stamped(prior, *stamp);
             }
             rec.append_stamped(frame, origin);
@@ -2304,7 +2334,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let endpoint =
                 PostWakeEndpoint::with_preroll_speech(floor, voiced >= PREROLL_MIN_VOICED_FRAMES);
             tracing::info!(room_id=%room.room_id,score,threshold=wake_threshold.max(0.55),rms,
-                multi_rate=true,preroll_frames=preroll.len(),preroll_voiced_frames=voiced,"wake word detected");
+                multi_rate=true,preroll_frames=kept,preroll_voiced_frames=voiced,"wake word detected");
             service.record_wake(&room.room_id, WakeEvent::Detected);
             provisional = Some((endpoint, rec));
             capture_busy.store(true, Ordering::Release);
@@ -3397,6 +3427,25 @@ mod onset_tests {
         assert_eq!(recent_voice_level(&h), 0.04);
         h[21].1 = false;
         assert_eq!(recent_voice_level(&h), 0.);
+    }
+
+    #[test]
+    fn a_previous_verifier_can_supply_quiet_context_but_no_speech_or_priority() {
+        let mut history = onset_fixture(AmbientStamp::now(), 6);
+        let mut secondary = SecondaryWake::default();
+        assert_eq!(secondary.fresh_prefix_start(&history), Some(0));
+        secondary.submitted_through = Some(5);
+        assert_eq!(secondary.fresh_prefix_start(&history), Some(6));
+        secondary.submitted_through = Some(6);
+        assert_eq!(secondary.fresh_prefix_start(&history), None);
+        secondary.submitted_through = Some(23);
+        assert_eq!(secondary.update(true, Some(0.9), 0.4, &history), None);
+        assert!(secondary.pending.is_none());
+        // Older samples cannot reduce the wait for the primary detector.
+        history = onset_fixture(AmbientStamp::now(), 0);
+        secondary.submitted_through = Some(13);
+        assert_eq!(secondary.update(true, Some(0.9), 0.4, &history), None);
+        assert_eq!(secondary.pending, Some((8, 0.9)));
     }
 
     #[test]
