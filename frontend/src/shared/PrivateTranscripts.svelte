@@ -194,14 +194,15 @@
           <summary>Comparar ajustes de señal · Turbo local{#if trials.other_neutral} · Ambos canales{/if}</summary>
           <p>
             {#if trials.other_neutral}
-              Turbo local compara el mismo intervalo de ambos canales en español, sin pistas.
+              Turbo local compara el mismo intervalo de los dos canales del mismo micrófono seleccionado, en español y sin pistas.
+              Los canales no representan salas distintas ni indican la ubicación de quien habló.
               Las dos lecturas sin ajustes usan la misma preparación neutra.
               El pico y el filtro se prueban solo en el canal activo.
             {:else}
               Turbo local vuelve a transcribir las mismas muestras del canal activo en español, sin pistas.
             {/if}
             Los dos ajustes apuntan a un pico del 75 % con una ganancia de hasta ×4.
-            Esta {trials.other_neutral ? 'simulación' : 'comparación'} no ejecuta pedidos ni cambia la configuración del micrófono.
+            Esta comparación no ejecuta pedidos ni cambia la configuración del micrófono.
           </p>
           <dl class="comparison" class:paired={!!trials.other_neutral}>
             {#if trials.other_neutral && active !== undefined}

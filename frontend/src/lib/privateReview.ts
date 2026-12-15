@@ -6,7 +6,7 @@ const labels = {
 
 const origins = {
   direct: { kind: 'command', label: 'Captura directa' },
-  ambiguous: { kind: 'command', label: 'Captura ambigua' },
+  ambiguous: { kind: 'command', label: 'Captura ambigua · Sala incierta' },
   cut: { kind: 'command', label: 'Inicio recortado' },
   secondary: { kind: 'command', label: 'Captura secundaria' },
   ambient: { kind: 'conversation', label: 'Audio ambiental' },
@@ -128,7 +128,9 @@ function signalTrials(value: unknown, kind: PrivateRow['kind'], duration: number
   const paired = trials && Object.hasOwn(trials, 'other_neutral')
   // channelCard already enforced an integral number of 80 ms frames.
   if (paired) {
-    if (origin !== 'direct' || !channels || channels.frames > 87) throw new Error('Invalid paired signal trial')
+    if ((origin !== 'direct' && origin !== 'ambiguous') || !channels || channels.frames > 87) {
+      throw new Error('Invalid paired signal trial')
+    }
     keys.push('other_neutral')
   }
   if (kind !== 'command' || duration > 7000 || !trials || !exact(trials, keys)) {

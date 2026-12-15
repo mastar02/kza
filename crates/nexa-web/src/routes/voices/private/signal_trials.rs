@@ -44,9 +44,10 @@ impl Trials {
         row.kind == "command"
             && (1..=7000).contains(&row.duration_ms)
             && self.other_neutral.as_ref().is_none_or(|other| {
-                // The channel card already binds both sides to the same
-                // whole 80 ms frames (1280 samples each at 16 kHz).
-                matches!(row.evaluation.origin, Origin::Direct)
+                // The winning microphone can supply both channels even when
+                // the room is uncertain. The channel card binds both sides
+                // to the same whole 80 ms frames (1280 samples each at 16 kHz).
+                matches!(row.evaluation.origin, Origin::Direct | Origin::Ambiguous)
                     && row.channels.is_some()
                     && row.duration_ms <= 87 * 80
                     && other.valid()
@@ -107,24 +108,25 @@ mod tests {
     }
 
     #[test]
-    fn private_other_neutral_needs_a_paired_direct_command_with_complete_frames() {
+    fn private_other_neutral_accepts_a_paired_direct_command_with_complete_frames() {
+        check_pair("direct");
+    }
+
+    #[test]
+    fn private_other_neutral_accepts_a_paired_command_when_the_room_is_uncertain() {
+        check_pair("ambiguous");
+    }
+
+    #[test]
+    fn private_other_neutral_rejects_other_origins_and_non_commands() {
         let row = paired();
-        assert!(valid(&row));
-        assert!(page(json!({"rows":[row]}), "fixture", 0, 100).is_err());
-        assert!(page(json!({"rows":[row]}), "other", 0, 80).is_err());
-        let mut legacy = row.clone();
-        legacy.as_object_mut().unwrap().remove("channels");
-        reject(&legacy);
-        legacy["signal_trials"]
-            .as_object_mut()
-            .unwrap()
-            .remove("other_neutral");
-        assert!(valid(&legacy));
         for (kind, origin) in [
-            ("command", json!("ambiguous")),
             ("command", json!("cut")),
             ("command", json!("secondary")),
             ("command", json!({"direct":null})),
+            ("command", json!({"ambiguous":null})),
+            ("recovered", json!("ambiguous")),
+            ("follow_up", json!("ambiguous")),
             ("follow_up", json!("follow_up")),
             ("recovered", json!("recovered")),
             ("conversation", json!("ambient")),
@@ -141,6 +143,27 @@ mod tests {
         let mut r = row.clone();
         r["evaluation"].as_object_mut().unwrap().remove("origin");
         reject(&r);
+    }
+
+    fn check_pair(origin: &str) {
+        let mut row = paired();
+        row["evaluation"]["origin"] = json!(origin);
+        assert!(valid(&row));
+        assert!(page(json!({"rows":[row]}), "fixture", 0, 100).is_err());
+        assert!(page(json!({"rows":[row]}), "other", 0, 80).is_err());
+        let mut legacy = row.clone();
+        legacy.as_object_mut().unwrap().remove("channels");
+        reject(&legacy);
+        legacy["signal_trials"]
+            .as_object_mut()
+            .unwrap()
+            .remove("other_neutral");
+        assert!(valid(&legacy));
+        for key in ["peak", "hp100"] {
+            let mut r = row.clone();
+            r["signal_trials"]["other_neutral"] = row["signal_trials"][key].clone();
+            assert!(valid(&r));
+        }
         for (field, bad) in [
             ("frames", json!(24)),
             ("live_channel", json!(2)),
@@ -162,6 +185,10 @@ mod tests {
             r["duration_ms"] = json!(frames * 80 + 1);
             reject(&r);
         }
+        let mut r = row;
+        r["channels"]["frames"] = json!(88);
+        r["duration_ms"] = json!(88 * 80);
+        reject(&r);
     }
 
     #[test]
@@ -169,10 +196,6 @@ mod tests {
         let row = paired();
         let done = &row["signal_trials"]["neutral"];
         let mut r = row.clone();
-        for key in ["peak", "hp100"] {
-            r["signal_trials"]["other_neutral"] = row["signal_trials"][key].clone();
-            assert!(valid(&r));
-        }
         for bad in [
             Value::Null,
             json!({}),
