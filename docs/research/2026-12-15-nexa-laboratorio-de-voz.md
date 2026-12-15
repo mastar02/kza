@@ -861,7 +861,13 @@ al modelo se convirtieron en seis avisos locales de repetición. Con la
 sugerencia simulada de encendido, las dos versiones tuvieron cero acciones
 y no abrieron seguimiento. Las pruebas de baja confianza conservan los
 dos avisos legítimos. Con una negación o una discrepancia no se debe
-reconstruir una orden.
+reconstruir una orden. En una segunda serie dirigida se reprodujeron
+ocho avisos indebidos de la vía previa de baja confianza en `f7127ee7`.
+Había preguntas, citas, marcas de continuación y segundas lecturas
+formadas solo por puntuación. En `e766c299` se suprimieron los ocho
+sin consultar al modelo, accionar ni abrir seguimiento. Las marcas de
+continuación en un pedido directo prueban una entrada incoherente de
+laboratorio, ajena al flujo normal del capturador.
 
 Se cotejaron `bdfb2c8e` y `80fbc685` sobre las mismas lecturas y capturas
 ya vinculadas de habitual y H90, con los tres bancos y los tres perfiles
