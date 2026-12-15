@@ -57,17 +57,7 @@ impl Canceller {
         self.history.copy_within(N.., 0);
         let tail = &mut self.history[HISTORY - N..];
         if let Some(samples) = previous_output {
-            // Convert already committed 24 kHz speaker samples to 16 kHz.
-            // Half-sample interpolation uses neighbours in this packet only.
-            assert_eq!(samples.len(), N * 3 / 2);
-            for (i, pair) in tail.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let k = 3 * i;
-                pair[0] = samples[k];
-                pair[1] = (9. * (samples[k + 1] + samples[k + 2])
-                    - samples[k]
-                    - samples.get(k + 3).copied().unwrap_or(samples[k + 2]))
-                    / 16.;
-            }
+            resample(samples, tail);
             self.blocks = HISTORY / N;
         } else {
             self.blocks -= 1;
@@ -102,6 +92,20 @@ impl Canceller {
             }
         }
         true
+    }
+}
+
+// Convert already committed 24 kHz speaker samples to 16 kHz.
+// Half-sample interpolation uses neighbours in this packet only.
+pub(super) fn resample(samples: &[f32], tail: &mut [f32]) {
+    assert_eq!(samples.len(), N * 3 / 2);
+    for (i, pair) in tail.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let k = 3 * i;
+        pair[0] = samples[k];
+        pair[1] = (9. * (samples[k + 1] + samples[k + 2])
+            - samples[k]
+            - samples.get(k + 3).copied().unwrap_or(samples[k + 2]))
+            / 16.;
     }
 }
 
@@ -237,7 +241,7 @@ fn identify(mic: &[f32], history: &[f32], prior: Option<Fit>, power: f32) -> Opt
 
 // These fixtures deliberately use other delays, levels and a second random
 // source. Only the previous 24 kHz packet is supplied to the canceller.
-fn wave(mut state: u32) -> Vec<f32> {
+pub(super) fn wave(mut state: u32) -> Vec<f32> {
     let mut fast = 0.;
     let mut slow = 0.;
     (0..24 * N)
@@ -250,7 +254,7 @@ fn wave(mut state: u32) -> Vec<f32> {
         .collect()
 }
 
-fn speaker(wave: &[f32], n: usize) -> Vec<f32> {
+pub(super) fn speaker(wave: &[f32], n: usize) -> Vec<f32> {
     let mut data = Vec::with_capacity(3 * N / 2);
     for i in (n - 1) * N / 2..n * N / 2 {
         let a = wave[i * 2];

@@ -29,15 +29,61 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::StreamExt;
 use tonic::Request;
 
-#[path = "barge_lab/cancel.rs"]
-mod cancel;
 #[path = "barge_lab/comparison.rs"]
 mod comparison;
+#[path = "barge_lab/robust.rs"]
+mod robust;
+#[path = "barge_lab/cancel.rs"]
+mod sparse;
 use comparison::Route;
 #[path = "barge_lab/playback.rs"]
 mod playback;
 #[path = "barge_lab/signal.rs"]
 mod signal;
+
+// Pass owns and times one canceller per replay. Select its implementation
+// here, without feeding any trial metadata into either DSP implementation.
+tokio::task_local! {
+    static ROBUST: bool;
+}
+
+mod cancel {
+    use super::{ROBUST, robust, sparse};
+
+    pub(super) enum Canceller {
+        Sparse(sparse::Canceller),
+        Robust(robust::Canceller),
+    }
+
+    impl Canceller {
+        pub fn new() -> Self {
+            if ROBUST.try_with(|selected| *selected).unwrap_or(false) {
+                Self::Robust(robust::Canceller::new())
+            } else {
+                Self::Sparse(sparse::Canceller::new())
+            }
+        }
+
+        pub fn process(&mut self, mic: &mut [f32], previous_output: Option<&[f32]>) -> bool {
+            match self {
+                Self::Sparse(f) => f.process(mic, previous_output),
+                Self::Robust(f) => f.process(mic, previous_output),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn filter_choice_is_local_to_the_requested_replay() {
+    use cancel::Canceller;
+    assert!(matches!(Canceller::new(), Canceller::Sparse(_)));
+    ROBUST
+        .scope(true, async {
+            assert!(matches!(Canceller::new(), Canceller::Robust(_)));
+        })
+        .await;
+    assert!(matches!(Canceller::new(), Canceller::Sparse(_)));
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -301,6 +347,12 @@ async fn synthetic_playback_interruption() {
     }));
     let mut out = BufWriter::new(File::create_new(path("NEXA_BARGE_RESULTS")).unwrap());
     let compare = env::var("NEXA_BARGE_CANCEL").is_ok_and(|x| x == "1");
+    let robust = match env::var("NEXA_BARGE_FILTER").as_deref() {
+        Ok("robust") => true,
+        Ok("sparse") | Err(env::VarError::NotPresent) => false,
+        _ => panic!("unknown laboratory echo filter"),
+    };
+    assert!(compare || !robust);
     assert!(!plan.trials.is_empty());
     for (index, t) in plan.trials.iter().enumerate() {
         let mut tape = Vec::new();
@@ -314,13 +366,26 @@ async fn synthetic_playback_interruption() {
         .await;
         let mut row = json!({"index":index,"observed":observed});
         if compare {
-            let candidate = measure(&models, &plan, &signals, t, Route::Live(&tape)).await;
+            if robust {
+                row["echo_filter"] = json!("causal_multipath_v2");
+            }
+            let candidate = ROBUST
+                .scope(
+                    robust,
+                    measure(&models, &plan, &signals, t, Route::Live(&tape)),
+                )
+                .await;
             // Reuse the candidate observation only when both incoming PCM
             // and preceding speaker writes were identical for every frame.
             row["shadow"] = if candidate["cancel"]["same_input"].as_bool().unwrap() {
                 Value::Null
             } else {
-                measure(&models, &plan, &signals, t, Route::Shadow(&tape)).await
+                ROBUST
+                    .scope(
+                        robust,
+                        measure(&models, &plan, &signals, t, Route::Shadow(&tape)),
+                    )
+                    .await
             };
             row["candidate"] = candidate;
         }
