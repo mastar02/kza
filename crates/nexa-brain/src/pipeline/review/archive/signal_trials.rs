@@ -130,8 +130,9 @@ impl Series {
         {
             return None;
         }
+        // The first running capture epoch can be zero. Bind its value
+        // exactly, just like any later epoch.
         let other = if u.kind() == UtteranceKind::Command
-            && u.capture_epoch != 0
             && !u.room_id.trim().is_empty()
             && !u.utterance_id.trim().is_empty()
             && !u.leading_speech_cut

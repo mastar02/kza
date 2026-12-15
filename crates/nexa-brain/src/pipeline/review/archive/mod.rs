@@ -501,7 +501,6 @@ impl Archive {
             || u.continues_segment
             || !u.follow_up_of.is_empty()
             || u.utterance_id.trim().is_empty()
-            || u.capture_epoch == 0
             || u.room_id.trim().is_empty()
             || row.turn != fingerprint(&u.utterance_id)
             || start == 0

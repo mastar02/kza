@@ -157,6 +157,21 @@ fn only_the_latest_exact_direct_insert_can_request_once_even_in_rehearsal() {
 }
 
 #[test]
+fn first_running_epoch_zero_still_requires_an_exact_parent() {
+    let (mut u, other) = pair(1, 0, 2);
+    let mut a = Archive::new().unwrap();
+    u.capture_epoch = 0;
+    assert!(a.insert(0, 2000, &u, NOW, None));
+    let mut different_epoch = u.clone();
+    different_epoch.capture_epoch = 1;
+    assert!(a.other_request(0, &different_epoch, NOW).is_none());
+    assert!(!a.attach_other(0, 1, &other, NOW));
+    let request = a.other_request(0, &u, NOW).unwrap();
+    assert!(a.attach_other(0, request.index, &other, NOW));
+    assert!(!a.attach_other(0, request.index, &other, NOW));
+}
+
+#[test]
 fn unsuitable_origins_never_gain_an_implicit_request() {
     let (clean, pcm) = pair(1, 0, 2);
     for case in 0..16 {
@@ -171,7 +186,7 @@ fn unsuitable_origins_never_gain_an_implicit_request() {
             5 => u.continues_segment = true,
             6 => u.leading_speech_cut = true,
             7 => u.ambiguous_source = true,
-            8 => u.capture_epoch = 0,
+            8 => u.room_id.clear(),
             9 => u.utterance_id.clear(),
             10 => u.captured_at_unix_ms = 0,
             11 => u.audio_start_bound_unix_ms = 0,
