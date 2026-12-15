@@ -37,3 +37,186 @@ async fn a_weather_explanation_must_not_hide_a_subsequent_cancellation() -> Resu
     }
     h.stop().await
 }
+
+#[tokio::test]
+async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggestions() -> Result {
+    let cases = [
+        ("si escuchás esto, no hagas nada", "turn_on", 0.99),
+        ("no la prendas, dejala como está", "turn_on", 0.99),
+        ("apagá el escritorio, perdón, cancelá", "turn_off", 0.99),
+        ("quiero que nadie prenda el escritorio", "turn_on", 0.99),
+        ("repetí la frase apagá el escritorio", "turn_off", 0.99),
+        (
+            "¿podés por favor prender la luz? perdón, cancelá",
+            "turn_on",
+            0.99,
+        ),
+        ("¿podés por favor apagar la luz?", "turn_off", 0.99),
+    ];
+    let (mut h, ha, llm) = suggested_living_actions(&cases).await?;
+    for (n, (phrase, _, _)) in cases.iter().enumerate() {
+        h.clock.advance(12);
+        h.utterance(
+            &format!("advice-{n}"),
+            &format!("Nexa, {phrase}"),
+            Kind::Command,
+        )
+        .await?;
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        assert_eq!(
+            llm.received_requests()
+                .await
+                .ok_or("missing model requests")?
+                .len(),
+            n + 1,
+            "{phrase}"
+        );
+        if n + 1 == cases.len() {
+            assert_eq!(
+                posts(&ha).await?,
+                [json!(["/api/services/light/turn_off", {"entity_id": LIVING}])]
+            );
+            assert_eq!(reply, "Mandé la orden.");
+        } else {
+            assert!(posts(&ha).await?.is_empty(), "{phrase}");
+            assert!(reply.starts_with("No "), "{phrase}: {reply}");
+        }
+    }
+    h.stop().await
+}
+
+#[tokio::test]
+async fn a_past_climate_request_in_memory_is_never_current_authority() -> Result {
+    const ID: &str = "climate.aire_living";
+    const MEMORY: &str = "ANTERIOR: poné el aire del living a 22 grados";
+    let llm = MockServer::start().await;
+    let ha = MockServer::start().await;
+    for (endpoint, body) in [
+        (
+            format!("/api/states/{ID}"),
+            json!({
+                "entity_id": ID, "state":"off", "attributes": {
+                    "hvac_modes":["off","cool","heat"], "min_temp":16,
+                    "max_temp":30,"target_temp_step":0.5,"supported_features":1
+                }
+            }),
+        ),
+        (
+            "/api/config".into(),
+            json!({"unit_system":{"temperature":"°C"}}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&ha)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&ha)
+        .await;
+    let mut h = Harness::start_with_hits(
+        |cfg| {
+            cfg.core.home_assistant.url = ha.uri();
+            cfg.core.llm.fast_router_url = format!("{}/v1", llm.uri());
+            if let Some(living) = cfg
+                .rooms
+                .rooms
+                .iter_mut()
+                .find(|room| room.room_id == "living")
+            {
+                living.default_climate = Some(ID.into());
+            }
+            cfg.ha_controls
+                .entities
+                .insert(ID.into(), vec!["set_temperature".into()]);
+        },
+        true,
+        vec![v1::MemorySearchHit {
+            fact: Some(v1::MemoryFact {
+                content: MEMORY.into(),
+                confirmed: true,
+                ..Default::default()
+            }),
+            score: 0.99,
+        }],
+    )
+    .await?;
+
+    let suggestion =
+        json!({"entity_id":ID,"operation":"set_temperature","params":{"temperature":22}});
+    let cases = [
+        (
+            "explicame cómo encender el aire",
+            Value::Null,
+            "Podés usar el control remoto.",
+        ),
+        (
+            "¿quién prendió el escritorio?",
+            Value::Null,
+            "No sé quién fue.",
+        ),
+        (
+            "repetí la frase poné el aire a 22 grados",
+            suggestion.clone(),
+            "Listo.",
+        ),
+        (
+            "¿podés por favor poner el aire a 22 grados? perdón, cancelá",
+            suggestion.clone(),
+            "Listo.",
+        ),
+        (
+            "¿podés por favor poner el aire a 22 grados?",
+            suggestion,
+            "Listo.",
+        ),
+    ];
+    for (n, (phrase, action, reply)) in cases.iter().enumerate() {
+        let id = format!("context-{n}");
+        let decision = json!({"action":action,"confidence":0.99,"reply":reply});
+        let chunk = json!({"choices":[{"delta":{"content":decision.to_string()}}]});
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(wiremock::matchers::body_string_contains(MEMORY))
+            .and(wiremock::matchers::body_string_contains(format!(
+                "utterance: nexa, {phrase}"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
+            )
+            .expect(1)
+            .mount(&llm)
+            .await;
+        h.clock.advance(12);
+        h.utterance(&id, &format!("Nexa, {phrase}"), Kind::Command)
+            .await?;
+        let spoken = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        if n + 1 == cases.len() {
+            assert_eq!(
+                posts(&ha).await?,
+                [
+                    json!(["/api/services/climate/set_temperature", {"entity_id":ID,"temperature":22.0}])
+                ]
+            );
+            assert_eq!(spoken, "Mandé la orden.");
+            let calls = h.tail.requests.lock().await;
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].utterance_id, id);
+        } else {
+            assert!(posts(&ha).await?.is_empty(), "{phrase}");
+            assert!(h.tail.requests.lock().await.is_empty(), "{phrase}");
+            if action.is_null() {
+                assert_eq!(&spoken, reply);
+            } else {
+                assert!(spoken.starts_with("No "), "{phrase}: {spoken}");
+            }
+        }
+    }
+    h.stop().await
+}
