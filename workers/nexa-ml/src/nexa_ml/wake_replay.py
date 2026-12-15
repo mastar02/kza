@@ -210,6 +210,11 @@ class WakeReplay:
         self._models: _Models | None = None
         self._unavailable = False
 
+    @property
+    def warm(self) -> bool:
+        """Check under the review permit. A signal trial must never initialize sessions."""
+        return self._models is not None and not self._unavailable
+
     def evaluate(self, pcm: np.ndarray, *, stop: Stop = lambda: False) -> Peaks | None:
         """Return only the first maximum of each head. No transcript, VAD or action path."""
         if (
