@@ -451,6 +451,11 @@ impl Brain {
         utterance: &AudioUtterance,
         generation: u64,
     ) -> Result<Option<PreparedVoice>, Status> {
+        // The subscription branches before calling this method in rehearsal.
+        // A future direct caller must not claim a continuation or start a turn.
+        if self.config.core.audio.voice_evaluation_only {
+            return Ok(None);
+        }
         let room = &utterance.room_id;
         let conversation = &utterance.utterance_id;
         let recovered = utterance.kind() == UtteranceKind::RecoveredCommand;

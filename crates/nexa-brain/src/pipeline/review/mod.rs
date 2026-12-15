@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use nexa_llm::CancellationToken;
 use nexa_proto::v1::{
     AudioUtterance, CommandReviewStatus, SetCommandReviewRequest, SttMode, TranscribeRequest,
     UtteranceKind,
@@ -48,6 +49,30 @@ struct State {
     pending_changes: usize,
     closing: bool,
     failed_job: bool,
+    // Only boot-time rehearsal uses this child of the encrypted window.
+    // Revoke queued and running reads together, also on erasure within a window.
+    evaluation: Option<CancellationToken>,
+}
+
+impl State {
+    fn evaluation_window(&mut self) -> Option<CancellationToken> {
+        if !self.private || self.pending_changes != 0 || self.closing || self.persistence_failed {
+            return None;
+        }
+        let window = self.window.as_ref()?;
+        window.archive.as_ref()?;
+        Some(
+            self.evaluation
+                .get_or_insert_with(|| window.closed.child_token())
+                .clone(),
+        )
+    }
+
+    fn revoke_evaluation(&mut self) {
+        if let Some(token) = self.evaluation.take() {
+            token.cancel();
+        }
+    }
 }
 
 pub(crate) struct Review {
@@ -129,6 +154,7 @@ impl Review {
                 pending_changes: 0,
                 closing: false,
                 failed_job: false,
+                evaluation: None,
             }),
             transition: RwLock::new(()),
             change: Notify::new(),
@@ -187,6 +213,7 @@ impl Review {
         if state.closing {
             return Err(Status::unavailable("review shutting down"));
         }
+        state.revoke_evaluation();
         state.pending_changes += 1;
         Ok(Change(Arc::clone(self)))
     }
@@ -304,7 +331,9 @@ impl Review {
     }
 
     pub(crate) fn forget(&self, turn: &str) {
-        if let Some(w) = self.lock().window.as_mut() {
+        let mut state = self.lock();
+        state.revoke_evaluation();
+        if let Some(w) = state.window.as_mut() {
             w.forget(turn);
             self.change.notify_one();
         }
@@ -439,8 +468,13 @@ impl Review {
         }
     }
 
-    fn store(&self, u: &AudioUtterance, now: u64, ambient: Option<(&str, Speech<'_>)>) -> bool {
-        let mut state = self.lock();
+    fn store(
+        &self,
+        state: &mut State,
+        u: &AudioUtterance,
+        now: u64,
+        ambient: Option<(&str, Speech<'_>)>,
+    ) -> bool {
         if !state.private
             || state.persistence_failed
             || ambient
@@ -467,7 +501,23 @@ impl Review {
     }
 
     pub(super) fn attempt(&self, u: &AudioUtterance, now: u64) {
-        self.store(u, now, None);
+        self.store(&mut self.lock(), u, now, None);
+    }
+
+    pub(super) fn evaluation_window(&self) -> Option<CancellationToken> {
+        self.lock().evaluation_window()
+    }
+
+    /// Only a successful insert in this exact private window permits the
+    /// rehearsal's primary read. No authority to route or act is returned.
+    pub(super) fn evaluation_attempt(
+        &self,
+        u: &AudioUtterance,
+        now: u64,
+    ) -> Option<CancellationToken> {
+        let mut state = self.lock();
+        let closed = state.evaluation_window()?;
+        self.store(&mut state, u, now, None).then_some(closed)
     }
 
     pub(super) fn private_source_allowed(
@@ -501,11 +551,35 @@ impl Review {
         generation: &str,
         speech: Speech<'_>,
     ) -> bool {
-        self.store(u, now, Some((generation, speech)))
+        self.store(&mut self.lock(), u, now, Some((generation, speech)))
     }
 
     pub(super) fn annotate(&self, u: &AudioUtterance, text: &str, admitted: bool, now: u64) {
+        self.annotate_locked(&mut self.lock(), u, text, admitted, now);
+    }
+
+    pub(super) fn finish_evaluation(
+        &self,
+        closed: &CancellationToken,
+        u: &AudioUtterance,
+        text: &str,
+        now: u64,
+    ) {
         let mut state = self.lock();
+        // The same lock serializes a late answer against revoke and replacement.
+        if !closed.is_cancelled() {
+            self.annotate_locked(&mut state, u, text, false, now);
+        }
+    }
+
+    fn annotate_locked(
+        &self,
+        state: &mut State,
+        u: &AudioUtterance,
+        text: &str,
+        admitted: bool,
+        now: u64,
+    ) {
         if let Some(window) = state.window.as_mut()
             && let Some(archive) = window.archive.as_mut()
         {

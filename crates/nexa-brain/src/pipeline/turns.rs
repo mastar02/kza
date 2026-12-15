@@ -66,6 +66,7 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
 
 struct QueuedAmbient {
     utterance: AudioUtterance,
+    evaluation: Option<CancellationToken>,
     received: Instant,
     interrupted: bool,
 }
@@ -86,9 +87,17 @@ impl QueuedAmbient {
         if Instant::now() >= self.deadline() {
             return Ok("expired_in_queue");
         }
-        let status = tokio::time::timeout_at(self.deadline(), observe(self))
-            .await
-            .unwrap_or(Ok("timed_out"))?;
+        let observation = tokio::time::timeout_at(self.deadline(), observe(self));
+        let result = if let Some(closed) = &self.evaluation {
+            tokio::select! {
+                biased;
+                _ = closed.cancelled() => return Ok("private_paused"),
+                result = observation => result,
+            }
+        } else {
+            observation.await
+        };
+        let status = result.unwrap_or(Ok("timed_out"))?;
         if status == "observed" {
             *previous_epoch = Some(self.utterance.capture_epoch);
         }
@@ -104,9 +113,15 @@ struct AmbientRoom {
 impl AmbientRoom {
     // A full queue loses the incoming segment. Mark only the next arrival so
     // the segments already waiting in this room can still join in order.
-    fn enqueue(&mut self, utterance: AudioUtterance, received: Instant) -> Option<QueuedAmbient> {
+    fn enqueue(
+        &mut self,
+        utterance: AudioUtterance,
+        received: Instant,
+        evaluation: Option<CancellationToken>,
+    ) -> Option<QueuedAmbient> {
         let item = QueuedAmbient {
             utterance,
+            evaluation,
             received,
             interrupted: std::mem::take(&mut self.interrupted),
         };
@@ -332,19 +347,25 @@ impl Brain {
         let mut jobs = JoinSet::new();
         let mut ambient_rooms: HashMap<String, AmbientRoom> = HashMap::new();
         let (distill_tx, mut distill_rx) = mpsc::channel::<ClosedSession>(DISTILL_QUEUE_CAPACITY);
-        let distill_brain = Arc::clone(&self);
-        jobs.spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = distill_brain.shutdown.cancelled() => break,
-                    maybe = distill_rx.recv() => {
-                        let Some(session) = maybe else { break };
-                        distill_brain.distill_closed_session(session).await;
+        if self.config.core.audio.voice_evaluation_only {
+            // Private conversations stay in their volatile archive. Even a
+            // mistaken distillation enqueue cannot reach durable memory.
+            drop(distill_rx);
+        } else {
+            let distill_brain = Arc::clone(&self);
+            jobs.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = distill_brain.shutdown.cancelled() => break,
+                        maybe = distill_rx.recv() => {
+                            let Some(session) = maybe else { break };
+                            distill_brain.distill_closed_session(session).await;
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         let ambient_enabled = self.config.core.memory.ambient_enabled && self.memory.is_some();
         let mut delay = RECONNECT_DELAY;
         let mut attempts = 0_u64;
@@ -460,7 +481,7 @@ impl Brain {
                                 status = "failed_closed", code = ?error.code(), "Ambient observation"),
                         }
                     }
-                    _ = sweep.tick() => {
+                    _ = sweep.tick(), if !brain.config.core.audio.voice_evaluation_only => {
                         if let Some(closed) = brain.ambient.take_idle(&room_id, brain.now()) {
                             enqueue_distillation(&distill_tx, closed);
                         }
@@ -517,17 +538,30 @@ impl Brain {
             return;
         }
         let brain = Arc::clone(self);
+        let evaluation = self.config.core.audio.voice_evaluation_only;
         if utterance.kind() == UtteranceKind::Ambient {
-            if !ambient_enabled || self.review.ambient_path() == super::review::AmbientPath::Paused
-            {
+            if !ambient_enabled {
                 return;
             }
+            let window = if evaluation {
+                // Bind queued speech at receipt, not at the next available
+                // worker slot. Neither legacy nor guests have this window.
+                let Some(closed) = self.review.evaluation_window() else {
+                    return;
+                };
+                Some(closed)
+            } else {
+                if self.review.ambient_path() == super::review::AmbientPath::Paused {
+                    return;
+                }
+                None
+            };
             let received = Instant::now();
             let room_id = utterance.room_id.clone();
             let room = ambient_rooms.entry(room_id.clone()).or_insert_with(|| {
                 self.spawn_ambient_room_worker(room_id.clone(), distill_tx.clone(), jobs)
             });
-            if let Some(returned) = room.enqueue(utterance, received) {
+            if let Some(returned) = room.enqueue(utterance, received, window) {
                 *room = self.spawn_ambient_room_worker(room_id.clone(), distill_tx.clone(), jobs);
                 if room.tx.try_send(returned).is_err() {
                     tracing::warn!(%room_id, "ambient room worker queue unavailable");
@@ -547,7 +581,8 @@ impl Brain {
                 self.events.skipped(AdmissionSkip::Stale);
                 return;
             }
-            let skip = if utterance.kind() == UtteranceKind::FollowUp
+            let skip = if !evaluation
+                && utterance.kind() == UtteranceKind::FollowUp
                 && !self
                     .active
                     .followups
@@ -565,6 +600,31 @@ impl Brain {
                 utterance.captured_at_unix_ms,
                 skip,
             );
+            if evaluation {
+                // Consume the same capture IDs and room budget as normal turns.
+                // No review outcome, including a failed insert, can fall through.
+                if matches!(result, Err(AdmissionSkip::Duplicate)) {
+                    self.events.skipped(AdmissionSkip::Duplicate);
+                    return;
+                }
+                let closed = self.review.evaluation_attempt(&utterance, now_ms);
+                self.event(
+                    LiveEventKind::Turn,
+                    &utterance.room_id,
+                    &utterance.utterance_id,
+                    json!({"admitted":false, "reason":"voice_evaluation_only"}),
+                );
+                match (result, closed) {
+                    (Ok(admission), Some(closed)) => {
+                        jobs.spawn(async move {
+                            brain.evaluate_voice(utterance, admission, closed).await;
+                        });
+                    }
+                    (Err(reason), _) => self.events.skipped(reason),
+                    (Ok(_), None) => {}
+                }
+                return;
+            }
             // Keep discarded attempts in the separately authorized volatile
             // review, excluding known duplicates.
             if !matches!(result, Err(AdmissionSkip::Duplicate)) {
@@ -653,7 +713,10 @@ impl Brain {
         use super::review::{AmbientPath, Speech};
         let utterance = &item.utterance;
         let path = self.review.ambient_path();
-        if path == AmbientPath::Paused {
+        if path == AmbientPath::Paused
+            || (self.config.core.audio.voice_evaluation_only
+                && (!matches!(path, AmbientPath::Private(_)) || item.evaluation.is_none()))
+        {
             return Ok("private_paused");
         }
         let Some(memory) = &self.memory else {
@@ -835,6 +898,35 @@ impl Brain {
         Ok("observed")
     }
 
+    /// The primary local read uses normal command STT parameters. Only a
+    /// private page read may interpret its text through the pure preview.
+    async fn evaluate_voice(
+        &self,
+        utterance: AudioUtterance,
+        mut admission: Admission,
+        closed: CancellationToken,
+    ) {
+        let deadline = admission.received + ADMISSION_TIMEOUT;
+        let read = async {
+            if let Some(previous) = admission.previous.take() {
+                let _ = previous.await;
+            }
+            if closed.is_cancelled() || Instant::now() >= deadline {
+                return None;
+            }
+            self.transcribe(&utterance, SttMode::Command).await.ok()
+        };
+        let transcript = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => return,
+            _ = closed.cancelled() => return,
+            result = tokio::time::timeout_at(deadline, read) => result.ok().flatten(),
+        };
+        let text = transcript.as_ref().map_or("", |t| t.text.as_str());
+        self.review
+            .finish_evaluation(&closed, &utterance, text, self.now());
+    }
+
     async fn command(&self, utterance: AudioUtterance, mut admission: Admission) {
         let room = &utterance.room_id;
         let deadline = admission.received + TURN_TIMEOUT;
@@ -941,7 +1033,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                room.enqueue(queued, now - Duration::from_secs(age))
+                room.enqueue(queued, now - Duration::from_secs(age), None)
                     .is_none()
             );
         }
@@ -994,7 +1086,7 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..3 {
-            room.enqueue(utterance(), Instant::now());
+            room.enqueue(utterance(), Instant::now(), None);
         }
         let mut previous = Some(0);
         for _ in 0..2 {
@@ -1006,7 +1098,7 @@ mod tests {
                 .await?;
         }
         for _ in 0..2 {
-            room.enqueue(utterance(), Instant::now());
+            room.enqueue(utterance(), Instant::now(), None);
         }
         rx.try_recv()?
             .process(&mut previous, async |item| {
