@@ -188,6 +188,10 @@ message AudioUtterance {
   // Veto only. Sustained speech immediately before the retained prefix
   // may have introduced a quotation. False does not certify an instruction.
   bool leading_speech_cut = 21;
+  // Veto only. A winner can carry the best audio while several rooms
+  // remain acoustically plausible. Never default an action to this
+  // microphone in that case. False grants no additional authority.
+  bool ambiguous_source = 22;
 }
 
 // Simultaneous S16_LE statistics, not a second audio stream. Present only

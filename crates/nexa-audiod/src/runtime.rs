@@ -1256,6 +1256,7 @@ struct Recording {
     // Keep transcription context out of arbitration and earcon eligibility.
     onset_samples: usize,
     leading_speech_cut: bool,
+    ambiguous_source: bool,
     score: f32,
     quiet_proof: Option<crate::arbiter::QuietProof>,
     time: u64,
@@ -1279,6 +1280,7 @@ impl Recording {
             samples: Vec::new(),
             onset_samples: 0,
             leading_speech_cut: false,
+            ambiguous_source: false,
             score,
             quiet_proof: None,
             time: unix_ms(),
@@ -1389,6 +1391,7 @@ impl Recording {
             continues_segment: self.continues_segment,
             uncontested_wake: self.uncontested_wake,
             leading_speech_cut: self.leading_speech_cut,
+            ambiguous_source: self.ambiguous_source,
         }
     }
 
