@@ -19,13 +19,13 @@ use nexa_config::{Ma1260Connection, RoomDefinition, XvfTuning};
 use nexa_proto::v1::audio_service_client::AudioServiceClient;
 use nexa_proto::v1::audio_service_server::AudioServiceServer;
 use nexa_proto::v1::{
-    AudioUtterance, CommandTailState as State, Empty, SubscribeUtterancesRequest, UtteranceKind,
-    WaitForCommandTailRequest as Query,
+    AudioUtterance, CommandTailState as State, Empty, PlayAudioChunk, SubscribeUtterancesRequest,
+    UtteranceKind, WaitForCommandTailRequest as Query, ZoneState,
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
-use tokio_stream::wrappers::UnixListenerStream;
+use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::transport::{Channel, Endpoint, Server};
 use tower::service_fn;
 
@@ -167,6 +167,10 @@ impl Lab {
 }
 
 async fn lab() -> Lab {
+    lab_with_zones(true, []).await
+}
+
+async fn lab_with_zones(barge_in: bool, zones: impl IntoIterator<Item = ZoneState>) -> Lab {
     let mut capture = CaptureControl::restore(CaptureState::default(), true).unwrap();
     capture.acknowledge_resumed(0).unwrap();
     let service = Arc::new(
@@ -174,9 +178,10 @@ async fn lab() -> Lab {
             Arc::new(Mutex::new(capture)),
             Ma1260::new(Ma1260Connection::Simulation),
             Simulation,
-            [],
+            zones,
         )
-        .unwrap(),
+        .unwrap()
+        .with_barge_in(barge_in),
     );
     let temp = tempfile::Builder::new()
         .prefix("nexa-tail-")
@@ -335,6 +340,86 @@ async fn command_tail_uds_digital_blank_does_not_hide_later_voice() {
                 inspect(lab.client.clone(), query(&turn.command)).await,
                 State::Continued,
                 "speech after {pause} frames"
+            );
+            turn.stop().await;
+            lab.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn command_tail_uds_only_local_playback_can_mask_the_tail_without_matching_echo() {
+    timeout(Duration::from_secs(8), async {
+        for (room, barge_in, expected) in [
+            ("hall", true, State::Quiet),
+            ("living", false, State::Unspecified),
+            ("living", true, State::Unspecified),
+        ] {
+            let zones = [("living", 1), ("hall", 2)].map(|(id, n)| ZoneState {
+                zone_id: format!("zone_{id}"),
+                room_id: id.into(),
+                ma1260_zone: n,
+                ..Default::default()
+            });
+            let mut lab = lab_with_zones(barge_in, zones).await;
+            let turn = command(&mut lab).await;
+            // Keep an output stream open across a few microphone blocks.
+            // The speaker's tone is unrelated to the low-level room noise.
+            let packet = PlayAudioChunk {
+                playback_id: "synthetic-output".into(),
+                zone_id: format!("zone_{room}"),
+                barge_in_token: "synthetic".into(),
+                sample_rate: 24_000,
+                pcm_f32le: (0..960)
+                    .flat_map(|n| {
+                        let tone = if n % 12 < 6 { 0.05_f32 } else { -0.05 };
+                        tone.to_le_bytes()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let (chunks, stream) = mpsc::channel(2);
+            chunks.send(packet.clone()).await.unwrap();
+            let mut client = lab.client.clone();
+            let playback = tokio::spawn(async move {
+                client
+                    .play_audio_stream(ReceiverStream::new(stream))
+                    .await
+                    .unwrap()
+                    .into_inner()
+            });
+            loop {
+                assert!(!playback.is_finished());
+                let zones = lab
+                    .client
+                    .get_zones(Empty {})
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .zones;
+                if zones.iter().any(|z| z.speaking && z.room_id == room) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            room_tone(&turn.tx, 3).await;
+            lab.processed("living", 17).await;
+            chunks
+                .send(PlayAudioChunk {
+                    is_final: true,
+                    ..packet
+                })
+                .await
+                .unwrap();
+            assert!(playback.await.unwrap().completed);
+            room_tone(&turn.tx, 21).await;
+            lab.processed("living", 38).await;
+            assert_eq!(
+                inspect(lab.client.clone(), query(&turn.command)).await,
+                expected,
+                "speaker in {room}, barge-in {barge_in}"
             );
             turn.stop().await;
             lab.stop().await;
