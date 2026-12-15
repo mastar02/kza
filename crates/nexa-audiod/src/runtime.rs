@@ -2026,7 +2026,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         *received_frame = true;
         // A registry failure must continue to suppress ambient capture.
         let playback = service.playback_frame(&zone);
-        let playback_unknown = playback.is_err();
         let speaking = !matches!(playback, Ok(None));
         let playback = playback.ok().flatten();
         let follow_up_window_open =
@@ -2097,7 +2096,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let speaking = speaking || echo;
         let frame = without_echo(&frame, echo);
         let (rms, speech) = if echo { (0.0, 0.0) } else { (rms, speech) };
-        tails.frame(speech, rms, echo || playback_unknown);
+        // Output in this room can mask speech even without a correlated
+        // echo, including when barge-in has no playback reference.
+        tails.frame(speech, rms, speaking);
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
