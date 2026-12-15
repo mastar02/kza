@@ -86,7 +86,7 @@ impl Feed {
     }
 }
 
-fn sha(pcm: &[f32]) -> String {
+pub(super) fn sha(pcm: &[f32]) -> String {
     let mut hash = Hasher::new(&SHA256);
     let mut bytes = [0; FRAME_SAMPLES * 4];
     let (frames, rest) = pcm.as_chunks::<FRAME_SAMPLES>();
@@ -109,7 +109,7 @@ fn hex(hash: Hasher) -> String {
     encoded
 }
 
-struct Cache<V, W, T> {
+pub(super) struct Cache<V, W, T> {
     vad: V,
     wake: W,
     probe: Option<W>,
@@ -118,7 +118,21 @@ struct Cache<V, W, T> {
 }
 
 impl<V: VadEngine, W: WakeEngine, T: Write> Cache<V, W, T> {
-    fn resolve(&mut self, pcm: Arc<[f32]>) -> Feed {
+    pub(super) fn new(vad: V, wake: W, probe: Option<W>, writer: T) -> Self {
+        Self {
+            vad,
+            wake,
+            probe,
+            writer,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn flush(&mut self) {
+        self.writer.flush().unwrap();
+    }
+
+    pub(super) fn resolve(&mut self, pcm: Arc<[f32]>) -> Feed {
         let key = sha(&pcm);
         let trace = self.entries.entry(key.clone()).or_insert_with(|| {
             self.vad.reset();
@@ -201,7 +215,7 @@ pub(super) async fn arm_fence(
     notify.send(done).map_err(|_| AudioError::Unavailable)
 }
 
-async fn paired(inputs: &[Input; 4], trial: &Trial, p: &super::Profile) -> Value {
+pub(super) async fn paired(inputs: &[Input; 4], trial: &Trial, p: &super::Profile) -> Value {
     let mut arms = serde_json::Map::new();
     let hashes = inputs
         .each_ref()
@@ -257,13 +271,7 @@ pub(super) async fn run<W: WakeEngine>(
     mut observations: impl Write,
 ) {
     assert!(!plan.trials.is_empty());
-    let mut cache = Cache {
-        vad,
-        wake,
-        probe,
-        writer: traces,
-        entries: BTreeMap::new(),
-    };
+    let mut cache = Cache::new(vad, wake, probe, traces);
     let mut prior = None;
     let mut cached: Option<[Input; 4]> = None;
     for (index, t) in plan.trials.iter().enumerate() {
@@ -291,7 +299,7 @@ pub(super) async fn run<W: WakeEngine>(
         )
         .unwrap();
     }
-    cache.writer.flush().unwrap();
+    cache.flush();
     observations.flush().unwrap();
 }
 

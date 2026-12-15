@@ -30,6 +30,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::StreamExt;
 use tonic::Request;
 
+#[path = "array_lab/controls.rs"]
+mod controls;
+
 #[path = "array_lab/measured.rs"]
 mod measured;
 
@@ -64,6 +67,10 @@ impl Sample {
                 && id[7..10].iter().all(u8::is_ascii_digit)
                 && id.ends_with(b"-0")
         );
+        self.load_wave(bank)
+    }
+
+    fn load_wave(&self, bank: &Path) -> Vec<f32> {
         let file = bank.join(format!("{}.wav", self.id));
         assert!(file.is_file() && !file.is_symlink());
         let bytes = std::fs::read(file).unwrap();
@@ -573,4 +580,22 @@ async fn synthetic_array_onnx() {
     let observed = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
     let probe = env::var_os("NEXA_ARRAY_PROBE").map(|f| OpenWakeWord::open(Path::new(&f)).unwrap());
     measured::run(&plan, &pcm, vad, wake, probe, traces, observed).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware"))]
+#[tokio::test]
+#[ignore = "Synthetic two-source controls. Run tests-v2/voice_lab/array_controls.py"]
+async fn synthetic_array_controls() {
+    use nexa_audiod::hw::onnx::{OpenWakeWord, Silero, init_cpu};
+    let plan: controls::Plan =
+        serde_json::from_reader(File::open(path("NEXA_ARRAY_PLAN")).unwrap()).unwrap();
+    let pcm = plan.load(&path("NEXA_ARRAY_BANK"), &path("NEXA_ARRAY_GUARD"));
+    let models = path("NEXA_ARRAY_MODELS");
+    init_cpu().unwrap();
+    let vad = Silero::open(&models.join("vad/silero_vad.onnx")).unwrap();
+    let wake = OpenWakeWord::open(&models.join("wakeword/nexa.onnx")).unwrap();
+    let probe = OpenWakeWord::open(&path("NEXA_ARRAY_PROBE")).unwrap();
+    let traces = BufWriter::new(File::create_new(path("NEXA_ARRAY_TRACES")).unwrap());
+    let observed = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
+    controls::run(&plan, &pcm, (vad, wake, probe), traces, observed).await;
 }
