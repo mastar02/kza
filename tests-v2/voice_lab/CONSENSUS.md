@@ -110,7 +110,92 @@ Ambos comandos de evaluación devuelven 0 al completar sin bloqueo y 3 ante
 bloqueo revisable. El código 2 indica error y descarta la comparación.
 Con evidencia inválida o incompleta el informe lateral no publica cifras.
 Para probar el contrato con dobles sin motores ni servicios se usa
-`python -m pytest -q tests-v2/voice_lab/test_consensus.py`.
+`python -m pytest -q tests-v2/voice_lab/test_consensus*.py`.
+
+## Variante con ruido de fondo fuera de los tramos hablados
+
+La variante `room-tone-v1` sirve para distinguir un intervalo de bajo nivel de
+una pérdida de señal digital. En el banco original los espacios añadidos son
+ceros exactos. Una fila que contiene ceros puede activar correctamente el veto
+de señal ausente aunque la transcripción sea buena. Se conservan ambas
+condiciones para medirlas por separado, con la misma protección.
+
+Se mantienen los 468 identificadores y archivos, las posiciones en muestras,
+los pares, las voces, los textos y los resultados esperados de `consensus-v1`.
+La única transformación de audio reemplaza los ceros **fuera** de los
+intervalos semiabiertos `[start, end)` de `parts`. Cubre el tramo inicial, las
+pausas entre segmentos y toda la cola. Cada intervalo de Piper se copia
+byte a byte, incluidos sus propios silencios digitales. Una trama de 80 ms
+que incluya una sola muestra añadida ya tiene señal. Una trama íntegramente
+dentro de Piper podría seguir en cero y activar el veto.
+
+Para reproducir el piso se codifica en ASCII el prefijo
+`nexa/consensus/room-tone-v1/` seguido por `seed` en decimal sin relleno.
+SHAKE256 genera un byte por muestra del archivo completo, a 16 kHz, desde
+la posición cero. El byte `x` da el nivel PCM16LE `2 * (x & 15) - 15`.
+Los 16 valores son impares entre −15 y +15. El RMS teórico de este ruido
+blanco es √85 cuentas, aproximadamente −71 dBFS. La semilla del grupo alinea
+el piso en la misma posición absoluta de sus pares. Es un control sintético
+de bajo nivel. No reproduce acústica, eco, interferencias ni fallos de
+micrófonos reales.
+
+Las fuentes de `room-tone-v1` permiten generar un v1 nuevo con el procedimiento
+anterior o partir de la referencia congelada. En este último caso el lector
+admite la firma anterior de `consensus.py` únicamente para el par exacto de
+huellas de la tabla. Cada nueva síntesis registra sus propias fuentes y su
+entorno. Conservar su pin externo y su procedencia por separado.
+
+| Artefacto | SHA-256 |
+| --- | --- |
+| v1 original · `manifest.jsonl` | `28ca950307500086359e9c414d99386a2adfb85e19acb378a7eebc402abe7085` |
+| v1 original · `provenance.json` | `64d892235759e789b937e0d105213969c4e96cf4a1e1b0184da6e36c3d39f80e` |
+| v1 original · `consensus.py` | `29de08bc98d6e095b623afc8b6dac7c069b92f67b56076c4de982fcf9bc436d0` |
+| `room-tone-v1` · `manifest.jsonl` | `ee2228691aed8d46966bbc88b80d5a5b9414b80a9ff97496ab72f353a8aa640d` |
+| `room-tone-v1` · `provenance.json` | `9efae0f85651923e9bd2b6937ba332102e0a7f6a47884ff7371e94120c9630a6` |
+| `room-tone-v1` · `consensus.py` | `c676676aeca02de1c1ced1b707f888bf24b20c33d8f2496b097bafbe2a2f45f2` |
+| `room-tone-v1` · `consensus_room.py` | `8ca66c0ce904e7523f5b32d6c9a9c0d29888989fbcf9fda5aec6ea2023b5c331` |
+
+### Derivar y verificar
+
+En Mac o Linux basta Python y la biblioteca estándar. Usar un directorio de
+salida nuevo fuera de Git y un `PIN` del v1 original guardado previamente.
+Para la referencia congelada se usa el primer SHA-256 de la tabla. El
+comando valida el banco padre antes y después de leerlo, rechaza una segunda
+derivación y publica la ficha sólo al terminar de verificar la copia.
+
+```bash
+set -eu
+umask 077
+mkdir -m 700 "$LAB/room"
+python -B tests-v2/voice_lab/consensus_room.py \
+  "$LAB/consensus" "$LAB/room/consensus" --consensus-sha256 "$PIN" \
+  > "$LAB/room/pin.json"
+ROOM_PIN=$(python -B -c '
+import json, sys
+info = json.load(sys.stdin)
+if info["variant"] != "room-tone-v1" or info["parent_manifest_sha256"] != sys.argv[1]:
+    raise SystemExit("El banco no corresponde al origen indicado")
+print(info["manifest_sha256"])
+' "$PIN" < "$LAB/room/pin.json")
+```
+
+El campo `suite` conserva el formato `consensus-v1` que esperan los dos
+lectores. La ficha, el índice de corrida, el informe y cada fila distinguen
+`variant=room-tone-v1`. Cada fila vincula su WAV original y el derivado.
+La ficha vincula las fuentes de la transformación y ambas huellas del padre.
+En cada lectura se reconstruye el WAV original con sus ceros, luego el
+derivado, y se verifican los dos manifiestos canónicos completos. Así se
+puede mover el banco derivado sin rutas absolutas ni acceso al sintetizador.
+Las huellas guardadas fuera de los bancos son la referencia de confianza.
+Recalcularlas desde archivos dudosos impediría acreditar la procedencia.
+
+En Linux ejecutar los dos comandos de medición anteriores en un subshell
+con `LAB="$LAB/room"` y `PIN="$ROOM_PIN"`. Para comparar dos versiones del
+programa emplear el mismo banco y el mismo pin derivado en ambos lados.
+Para estudiar el cambio de señal, mantener fijo el programa y separar los
+dos informes por variante. Verificar el enlace `parent_manifest_sha256`
+antes de emparejar por identificador. Los WAV ya difieren y `--compare`
+requiere entradas idénticas.
 
 ## Comparar una segunda corrida con la primera
 
