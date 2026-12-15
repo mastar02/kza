@@ -54,6 +54,19 @@ message TranscribeResponse {
   float no_speech_prob = 4;
   uint32 latency_ms = 5;
   string model_id = 6;
+  // Optional private REVIEW diagnostic. Never evidence for live voice admission.
+  WakeReplay wake_replay = 7;
+}
+
+// Offline, same mono clip for both heads, with 30 silent 80 ms frames of
+// context and 10 at the end. Frame numbers are 1-based from the clip start
+// (excluding the leading context). Only the first maximum is reported.
+message WakeReplay {
+  string recipe = 1; // "oww-p12-v1", pins preprocessing and classifier hashes.
+  optional float primary_peak = 2;
+  optional float probe_peak = 3;
+  uint32 primary_frame = 4;
+  uint32 probe_frame = 5;
 }
 
 message SynthesizeRequest {

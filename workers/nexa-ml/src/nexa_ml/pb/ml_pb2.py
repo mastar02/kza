@@ -26,15 +26,15 @@ _sym_db = _symbol_database.Default()
 from nexa_ml.pb import common_pb2 as nexa_dot_v1_dot_common__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x10nexa/v1/ml.proto\x12\x07nexa.v1\x1a\x14nexa/v1/common.proto\"\x9b\x01\n\x0fModelSlotHealth\x12\x0f\n\x07slot_id\x18\x01 \x01(\t\x12\x12\n\nmodel_name\x18\x02 \x01(\t\x12\x0e\n\x06\x64\x65vice\x18\x03 \x01(\t\x12#\n\x05state\x18\x04 \x01(\x0e\x32\x14.nexa.v1.HealthState\x12\x10\n\x08vram_mib\x18\x05 \x01(\r\x12\x1c\n\x14\x63onsecutive_failures\x18\x06 \x01(\r\"c\n\x10MlHealthResponse\x12%\n\x04\x62\x61se\x18\x01 \x01(\x0b\x32\x17.nexa.v1.HealthResponse\x12(\n\x06models\x18\x02 \x03(\x0b\x32\x18.nexa.v1.ModelSlotHealth\"\xaa\x01\n\x11TranscribeRequest\x12\x11\n\tpcm_f32le\x18\x01 \x01(\x0c\x12\x13\n\x0bsample_rate\x18\x02 \x01(\r\x12\x10\n\x08language\x18\x03 \x01(\t\x12\x1e\n\x04mode\x18\x04 \x01(\x0e\x32\x10.nexa.v1.SttMode\x12\x16\n\x0einitial_prompt\x18\x05 \x01(\t\x12\x10\n\x08hotwords\x18\x06 \x01(\t\x12\x11\n\tbeam_size\x18\x07 \x01(\r\"\x90\x01\n\x12TranscribeResponse\x12\x0c\n\x04text\x18\x01 \x01(\t\x12\x19\n\x11\x63ompression_ratio\x18\x02 \x01(\x02\x12\x13\n\x0b\x61vg_logprob\x18\x03 \x01(\x02\x12\x16\n\x0eno_speech_prob\x18\x04 \x01(\x02\x12\x12\n\nlatency_ms\x18\x05 \x01(\r\x12\x10\n\x08model_id\x18\x06 \x01(\t\"R\n\x11SynthesizeRequest\x12\x0c\n\x04text\x18\x01 \x01(\t\x12\r\n\x05voice\x18\x02 \x01(\t\x12\x11\n\tlang_code\x18\x03 \x01(\t\x12\r\n\x05speed\x18\x04 \x01(\x02\"[\n\rTtsAudioChunk\x12\x10\n\x08sequence\x18\x01 \x01(\r\x12\x13\n\x0bsample_rate\x18\x02 \x01(\r\x12\x11\n\tpcm_f32le\x18\x03 \x01(\x0c\x12\x10\n\x08is_final\x18\x04 \x01(\x08\"=\n\x13\x45mbedSpeakerRequest\x12\x11\n\tpcm_f32le\x18\x01 \x01(\x0c\x12\x13\n\x0bsample_rate\x18\x02 \x01(\r\"Y\n\x18SpeakerEmbeddingResponse\x12\x0e\n\x06vector\x18\x01 \x03(\x02\x12\x19\n\x11\x65ncoder_model_key\x18\x02 \x01(\t\x12\x12\n\nlatency_ms\x18\x03 \x01(\r\"!\n\x10\x45mbedTextRequest\x12\r\n\x05texts\x18\x01 \x03(\t\"!\n\x0f\x45mbeddingVector\x12\x0e\n\x06values\x18\x01 \x03(\x02\"i\n\x16\x42\x61tchEmbeddingResponse\x12)\n\x07vectors\x18\x01 \x03(\x0b\x32\x18.nexa.v1.EmbeddingVector\x12\x10\n\x08model_id\x18\x02 \x01(\t\x12\x12\n\nlatency_ms\x18\x03 \x01(\r\"K\n\x12ReloadModelRequest\x12\x0f\n\x07slot_id\x18\x01 \x01(\t\x12$\n\x05\x61\x63tor\x18\x02 \x01(\x0b\x32\x15.nexa.v1.ActorContext*d\n\x07SttMode\x12\x18\n\x14STT_MODE_UNSPECIFIED\x10\x00\x12\x14\n\x10STT_MODE_COMMAND\x10\x01\x12\x14\n\x10STT_MODE_AMBIENT\x10\x02\x12\x13\n\x0fSTT_MODE_REVIEW\x10\x03\x32\xb3\x03\n\tMlService\x12\x36\n\tGetHealth\x12\x0e.nexa.v1.Empty\x1a\x19.nexa.v1.MlHealthResponse\x12\x45\n\nTranscribe\x12\x1a.nexa.v1.TranscribeRequest\x1a\x1b.nexa.v1.TranscribeResponse\x12H\n\x10SynthesizeStream\x12\x1a.nexa.v1.SynthesizeRequest\x1a\x16.nexa.v1.TtsAudioChunk0\x01\x12O\n\x0c\x45mbedSpeaker\x12\x1c.nexa.v1.EmbedSpeakerRequest\x1a!.nexa.v1.SpeakerEmbeddingResponse\x12G\n\tEmbedText\x12\x19.nexa.v1.EmbedTextRequest\x1a\x1f.nexa.v1.BatchEmbeddingResponse\x12\x43\n\x0bReloadModel\x12\x1b.nexa.v1.ReloadModelRequest\x1a\x17.nexa.v1.HealthResponseb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x10nexa/v1/ml.proto\x12\x07nexa.v1\x1a\x14nexa/v1/common.proto\"\x9b\x01\n\x0fModelSlotHealth\x12\x0f\n\x07slot_id\x18\x01 \x01(\t\x12\x12\n\nmodel_name\x18\x02 \x01(\t\x12\x0e\n\x06\x64\x65vice\x18\x03 \x01(\t\x12#\n\x05state\x18\x04 \x01(\x0e\x32\x14.nexa.v1.HealthState\x12\x10\n\x08vram_mib\x18\x05 \x01(\r\x12\x1c\n\x14\x63onsecutive_failures\x18\x06 \x01(\r\"c\n\x10MlHealthResponse\x12%\n\x04\x62\x61se\x18\x01 \x01(\x0b\x32\x17.nexa.v1.HealthResponse\x12(\n\x06models\x18\x02 \x03(\x0b\x32\x18.nexa.v1.ModelSlotHealth\"\xaa\x01\n\x11TranscribeRequest\x12\x11\n\tpcm_f32le\x18\x01 \x01(\x0c\x12\x13\n\x0bsample_rate\x18\x02 \x01(\r\x12\x10\n\x08language\x18\x03 \x01(\t\x12\x1e\n\x04mode\x18\x04 \x01(\x0e\x32\x10.nexa.v1.SttMode\x12\x16\n\x0einitial_prompt\x18\x05 \x01(\t\x12\x10\n\x08hotwords\x18\x06 \x01(\t\x12\x11\n\tbeam_size\x18\x07 \x01(\r\"\xba\x01\n\x12TranscribeResponse\x12\x0c\n\x04text\x18\x01 \x01(\t\x12\x19\n\x11\x63ompression_ratio\x18\x02 \x01(\x02\x12\x13\n\x0b\x61vg_logprob\x18\x03 \x01(\x02\x12\x16\n\x0eno_speech_prob\x18\x04 \x01(\x02\x12\x12\n\nlatency_ms\x18\x05 \x01(\r\x12\x10\n\x08model_id\x18\x06 \x01(\t\x12(\n\x0bwake_replay\x18\x07 \x01(\x0b\x32\x13.nexa.v1.WakeReplay\"\x9c\x01\n\nWakeReplay\x12\x0e\n\x06recipe\x18\x01 \x01(\t\x12\x19\n\x0cprimary_peak\x18\x02 \x01(\x02H\x00\x88\x01\x01\x12\x17\n\nprobe_peak\x18\x03 \x01(\x02H\x01\x88\x01\x01\x12\x15\n\rprimary_frame\x18\x04 \x01(\r\x12\x13\n\x0bprobe_frame\x18\x05 \x01(\rB\x0f\n\r_primary_peakB\r\n\x0b_probe_peak\"R\n\x11SynthesizeRequest\x12\x0c\n\x04text\x18\x01 \x01(\t\x12\r\n\x05voice\x18\x02 \x01(\t\x12\x11\n\tlang_code\x18\x03 \x01(\t\x12\r\n\x05speed\x18\x04 \x01(\x02\"[\n\rTtsAudioChunk\x12\x10\n\x08sequence\x18\x01 \x01(\r\x12\x13\n\x0bsample_rate\x18\x02 \x01(\r\x12\x11\n\tpcm_f32le\x18\x03 \x01(\x0c\x12\x10\n\x08is_final\x18\x04 \x01(\x08\"=\n\x13\x45mbedSpeakerRequest\x12\x11\n\tpcm_f32le\x18\x01 \x01(\x0c\x12\x13\n\x0bsample_rate\x18\x02 \x01(\r\"Y\n\x18SpeakerEmbeddingResponse\x12\x0e\n\x06vector\x18\x01 \x03(\x02\x12\x19\n\x11\x65ncoder_model_key\x18\x02 \x01(\t\x12\x12\n\nlatency_ms\x18\x03 \x01(\r\"!\n\x10\x45mbedTextRequest\x12\r\n\x05texts\x18\x01 \x03(\t\"!\n\x0f\x45mbeddingVector\x12\x0e\n\x06values\x18\x01 \x03(\x02\"i\n\x16\x42\x61tchEmbeddingResponse\x12)\n\x07vectors\x18\x01 \x03(\x0b\x32\x18.nexa.v1.EmbeddingVector\x12\x10\n\x08model_id\x18\x02 \x01(\t\x12\x12\n\nlatency_ms\x18\x03 \x01(\r\"K\n\x12ReloadModelRequest\x12\x0f\n\x07slot_id\x18\x01 \x01(\t\x12$\n\x05\x61\x63tor\x18\x02 \x01(\x0b\x32\x15.nexa.v1.ActorContext*d\n\x07SttMode\x12\x18\n\x14STT_MODE_UNSPECIFIED\x10\x00\x12\x14\n\x10STT_MODE_COMMAND\x10\x01\x12\x14\n\x10STT_MODE_AMBIENT\x10\x02\x12\x13\n\x0fSTT_MODE_REVIEW\x10\x03\x32\xb3\x03\n\tMlService\x12\x36\n\tGetHealth\x12\x0e.nexa.v1.Empty\x1a\x19.nexa.v1.MlHealthResponse\x12\x45\n\nTranscribe\x12\x1a.nexa.v1.TranscribeRequest\x1a\x1b.nexa.v1.TranscribeResponse\x12H\n\x10SynthesizeStream\x12\x1a.nexa.v1.SynthesizeRequest\x1a\x16.nexa.v1.TtsAudioChunk0\x01\x12O\n\x0c\x45mbedSpeaker\x12\x1c.nexa.v1.EmbedSpeakerRequest\x1a!.nexa.v1.SpeakerEmbeddingResponse\x12G\n\tEmbedText\x12\x19.nexa.v1.EmbedTextRequest\x1a\x1f.nexa.v1.BatchEmbeddingResponse\x12\x43\n\x0bReloadModel\x12\x1b.nexa.v1.ReloadModelRequest\x1a\x17.nexa.v1.HealthResponseb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'nexa.v1.ml_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_STTMODE']._serialized_start=1215
-  _globals['_STTMODE']._serialized_end=1315
+  _globals['_STTMODE']._serialized_start=1416
+  _globals['_STTMODE']._serialized_end=1516
   _globals['_MODELSLOTHEALTH']._serialized_start=52
   _globals['_MODELSLOTHEALTH']._serialized_end=207
   _globals['_MLHEALTHRESPONSE']._serialized_start=209
@@ -42,23 +42,25 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_TRANSCRIBEREQUEST']._serialized_start=311
   _globals['_TRANSCRIBEREQUEST']._serialized_end=481
   _globals['_TRANSCRIBERESPONSE']._serialized_start=484
-  _globals['_TRANSCRIBERESPONSE']._serialized_end=628
-  _globals['_SYNTHESIZEREQUEST']._serialized_start=630
-  _globals['_SYNTHESIZEREQUEST']._serialized_end=712
-  _globals['_TTSAUDIOCHUNK']._serialized_start=714
-  _globals['_TTSAUDIOCHUNK']._serialized_end=805
-  _globals['_EMBEDSPEAKERREQUEST']._serialized_start=807
-  _globals['_EMBEDSPEAKERREQUEST']._serialized_end=868
-  _globals['_SPEAKEREMBEDDINGRESPONSE']._serialized_start=870
-  _globals['_SPEAKEREMBEDDINGRESPONSE']._serialized_end=959
-  _globals['_EMBEDTEXTREQUEST']._serialized_start=961
-  _globals['_EMBEDTEXTREQUEST']._serialized_end=994
-  _globals['_EMBEDDINGVECTOR']._serialized_start=996
-  _globals['_EMBEDDINGVECTOR']._serialized_end=1029
-  _globals['_BATCHEMBEDDINGRESPONSE']._serialized_start=1031
-  _globals['_BATCHEMBEDDINGRESPONSE']._serialized_end=1136
-  _globals['_RELOADMODELREQUEST']._serialized_start=1138
-  _globals['_RELOADMODELREQUEST']._serialized_end=1213
-  _globals['_MLSERVICE']._serialized_start=1318
-  _globals['_MLSERVICE']._serialized_end=1753
+  _globals['_TRANSCRIBERESPONSE']._serialized_end=670
+  _globals['_WAKEREPLAY']._serialized_start=673
+  _globals['_WAKEREPLAY']._serialized_end=829
+  _globals['_SYNTHESIZEREQUEST']._serialized_start=831
+  _globals['_SYNTHESIZEREQUEST']._serialized_end=913
+  _globals['_TTSAUDIOCHUNK']._serialized_start=915
+  _globals['_TTSAUDIOCHUNK']._serialized_end=1006
+  _globals['_EMBEDSPEAKERREQUEST']._serialized_start=1008
+  _globals['_EMBEDSPEAKERREQUEST']._serialized_end=1069
+  _globals['_SPEAKEREMBEDDINGRESPONSE']._serialized_start=1071
+  _globals['_SPEAKEREMBEDDINGRESPONSE']._serialized_end=1160
+  _globals['_EMBEDTEXTREQUEST']._serialized_start=1162
+  _globals['_EMBEDTEXTREQUEST']._serialized_end=1195
+  _globals['_EMBEDDINGVECTOR']._serialized_start=1197
+  _globals['_EMBEDDINGVECTOR']._serialized_end=1230
+  _globals['_BATCHEMBEDDINGRESPONSE']._serialized_start=1232
+  _globals['_BATCHEMBEDDINGRESPONSE']._serialized_end=1337
+  _globals['_RELOADMODELREQUEST']._serialized_start=1339
+  _globals['_RELOADMODELREQUEST']._serialized_end=1414
+  _globals['_MLSERVICE']._serialized_start=1519
+  _globals['_MLSERVICE']._serialized_end=1954
 # @@protoc_insertion_point(module_scope)

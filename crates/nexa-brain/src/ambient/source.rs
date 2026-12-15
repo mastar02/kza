@@ -132,6 +132,7 @@ mod tests {
             compression_ratio: 1.2,
             latency_ms: 50,
             model_id: "whisper-v3-turbo".into(),
+            wake_replay: None,
         }
     }
 

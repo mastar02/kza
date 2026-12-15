@@ -63,20 +63,36 @@ class TranscribeRequest(_message.Message):
     def __init__(self, pcm_f32le: _Optional[bytes] = ..., sample_rate: _Optional[int] = ..., language: _Optional[str] = ..., mode: _Optional[_Union[SttMode, str]] = ..., initial_prompt: _Optional[str] = ..., hotwords: _Optional[str] = ..., beam_size: _Optional[int] = ...) -> None: ...
 
 class TranscribeResponse(_message.Message):
-    __slots__ = ("text", "compression_ratio", "avg_logprob", "no_speech_prob", "latency_ms", "model_id")
+    __slots__ = ("text", "compression_ratio", "avg_logprob", "no_speech_prob", "latency_ms", "model_id", "wake_replay")
     TEXT_FIELD_NUMBER: _ClassVar[int]
     COMPRESSION_RATIO_FIELD_NUMBER: _ClassVar[int]
     AVG_LOGPROB_FIELD_NUMBER: _ClassVar[int]
     NO_SPEECH_PROB_FIELD_NUMBER: _ClassVar[int]
     LATENCY_MS_FIELD_NUMBER: _ClassVar[int]
     MODEL_ID_FIELD_NUMBER: _ClassVar[int]
+    WAKE_REPLAY_FIELD_NUMBER: _ClassVar[int]
     text: str
     compression_ratio: float
     avg_logprob: float
     no_speech_prob: float
     latency_ms: int
     model_id: str
-    def __init__(self, text: _Optional[str] = ..., compression_ratio: _Optional[float] = ..., avg_logprob: _Optional[float] = ..., no_speech_prob: _Optional[float] = ..., latency_ms: _Optional[int] = ..., model_id: _Optional[str] = ...) -> None: ...
+    wake_replay: WakeReplay
+    def __init__(self, text: _Optional[str] = ..., compression_ratio: _Optional[float] = ..., avg_logprob: _Optional[float] = ..., no_speech_prob: _Optional[float] = ..., latency_ms: _Optional[int] = ..., model_id: _Optional[str] = ..., wake_replay: _Optional[_Union[WakeReplay, _Mapping]] = ...) -> None: ...
+
+class WakeReplay(_message.Message):
+    __slots__ = ("recipe", "primary_peak", "probe_peak", "primary_frame", "probe_frame")
+    RECIPE_FIELD_NUMBER: _ClassVar[int]
+    PRIMARY_PEAK_FIELD_NUMBER: _ClassVar[int]
+    PROBE_PEAK_FIELD_NUMBER: _ClassVar[int]
+    PRIMARY_FRAME_FIELD_NUMBER: _ClassVar[int]
+    PROBE_FRAME_FIELD_NUMBER: _ClassVar[int]
+    recipe: str
+    primary_peak: float
+    probe_peak: float
+    primary_frame: int
+    probe_frame: int
+    def __init__(self, recipe: _Optional[str] = ..., primary_peak: _Optional[float] = ..., probe_peak: _Optional[float] = ..., primary_frame: _Optional[int] = ..., probe_frame: _Optional[int] = ...) -> None: ...
 
 class SynthesizeRequest(_message.Message):
     __slots__ = ("text", "voice", "lang_code", "speed")
