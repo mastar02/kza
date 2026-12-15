@@ -1105,6 +1105,68 @@ y el aviso local para el fragmento nominal de alta confianza.
 
 Ver [resultados y límites](../research/2026-12-15-nexa-laboratorio-de-voz.md#comparar-canales-y-frases-seguidas).
 
+### Distinguir el descarte y medir el nombre por ajuste
+
+**Estado** `proposed` · 2026-12-15 · Nexa 2.5.29. Conservar separados
+el diagnóstico de cada recorte, los contadores de captura y la decisión
+en vivo. Una transcripción vacía puede coincidir con un máximo claro del
+detector. Un máximo alto también puede acompañar a palabras sin destinatario.
+
+En Casa, con revisión privada habilitada y sin visitas, abrir la ficha
+de un pedido y desplegar **Comparar ajustes de señal · Turbo local**.
+Si la carga lo permite, cada fila muestra dos máximos para el mismo
+intervalo. Comparar primero los dos canales sin ajustes y después el pico
+y el pasaaltos sobre el canal activo. Si no se conservó el otro canal
+no hay cuarta fila. El texto y los dos máximos se comprueban por separado.
+La falta de máximos no equivale a cero.
+
+- OWW es el detector principal y P12 es un candidato de laboratorio.
+  Se contrasta cada uno con su referencia fija, 0,40 y 0,90, en precisión
+  de 32 bits antes de redondear los números de pantalla. El tiempo es el
+  final del primer cuadro con el máximo, medido desde el inicio del recorte.
+  El reinicio en silencio y 800 ms de cola forman parte del experimento.
+  No confundir este tiempo con el primer cruce durante la escucha continua.
+- Para una fila pendiente, comprobar primero la cola de revisión y la
+  caducidad. Si falla la lectura, distinguir ausencia de texto, calidad,
+  almacenamiento, espera agotada, interrupción, falta de capacidad y error
+  de operación. El máximo solo puede acompañar a las tres primeras causas
+  y a las lecturas completas. Las fichas antiguas pueden omitir la causa.
+- Se usa Turbo y, solo si los modelos de CPU ya están cargados y el
+  trabajador está libre, se intenta la comprobación acústica. Dispone de
+  hasta 350 ms dentro de los dos segundos de la prueba y reserva 100 ms
+  para responder. Si no hay margen, el resultado de texto sigue su curso.
+  No se reserva la GPU para repetir el detector ni se cambia el plazo de
+  un pedido en vivo.
+- Para localizar caídas previas a la publicación, cotejar el incremento
+  `wake.dropped` de cada sala con los eventos `wake_dropped=true` de
+  `nexa-audiod` de la misma invocación. Agrupar por `room_id`, `stage`
+  y `cause`. No sumar a ese contador las tramas bloqueadas, la falta de
+  voz, los finales incompletos ni las cesiones a otra sala. Si no hay
+  contador de sala disponible se emite `wake_drop_unattributed=true`
+  sin el nombre de sala. Pueden faltar eventos si se filtra el registro.
+
+| Etapa | Qué verificar |
+| --- | --- |
+| `capture`, `provisional` | Discontinuidad, relevo por la captura principal, señal fuera de rango, reproducción, seguimiento o pérdida de la prueba de silencio. |
+| `arbitration`, `standby` | Vencimiento explícito de la elección o de la reserva. No interpretar una cesión como vencimiento. |
+| `secondary_enqueue`, `recovery_enqueue` | Cola llena o cerrada, distinguiendo el origen de la solicitud. |
+| `secondary_verification`, `secondary_publication` | Revisar el turno de verificación, su plazo y si se perdió la condición de silencio. |
+| `publication` | Cierre de la captura o falta de suscriptores. |
+
+El registro de descarte no contiene texto, identificadores de recorte
+ni errores libres. Describe incrementos ya contabilizados. Un proceso que
+muera antes de contabilizar un intento no deja necesariamente esa señal.
+Mantener los controles de continuidad, carga y salud del micrófono.
+
+Se mantiene la ventana cifrada, el borrado con visitas y la prohibición
+de actuar a partir de archivos o conversaciones. Antes de reiniciar,
+comprobar la ventana y todas las lecturas pendientes. Para volver desde
+`/opt/nexa` con el respaldo verificado, usar
+`deploy/install-release.sh --user rollback v2.5.28`. Se conservan las
+lecturas de ambos canales y se pierden los máximos por ajuste y el
+desglose ampliado de descartes. El reinicio descarta las muestras en
+memoria. Ver [evidencia de 2.5.29](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2529).
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación

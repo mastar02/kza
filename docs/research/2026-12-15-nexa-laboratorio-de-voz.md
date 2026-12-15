@@ -897,6 +897,190 @@ permanecen fuera del repositorio.
 | Recibos de referencia | `406738858768428db101a30140ff665f227f87c85a29e1c5f6add92513e8ffc7` |
 | Recibos con aviso local | `f9af8c0a891474aefda47f8e483e0125e3ecc7d9b533b9dfcaeb7dd1f2aace43` |
 
+## Mediciones de la candidata 2.5.29
+
+**Estado** `proposed` · 15 de diciembre. Mantener el canal, la ganancia,
+la detección, los permisos y los plazos de las órdenes. Las pruebas siguientes
+justifican [distinguir las lecturas y los descartes](../runbooks/2026-12-13-confiabilidad-voz-y-casa.md#distinguir-el-descarte-y-medir-el-nombre-por-ajuste).
+No justifican completar un verbo, habilitar un detector ni elegir una sala
+a partir de una grabación.
+
+### Dos canales del mismo micrófono
+
+**Observación de producción, 2.5.28.** Corte parcial de la ventana privada
+a las 22:49 UTC. De 67 tramos había 30 publicados por la vía de pedido,
+2 seguimientos y 35 ambientales. Las categorías describen la ruta de
+captura, sin etiqueta humana de acierto. En 54 se pudo comparar voz y
+fondo en ambos canales. La mediana de las diferencias pareadas favorecía
+al activo en 9,6 dB. En escritorio, 10,5 dB en 20 recortes medibles de 27.
+En siete tramos se detectaron muestras cerca del límite en el activo,
+70 muestras de 4.657.920 frente a ninguna en el otro. Ningún cuadro de
+estos intervalos fue completamente nulo. Se desconoce qué ocurrió en los
+intervalos sin capturar.
+
+De las 30 publicaciones, 20 tuvieron ficha de canal alternativo y 17
+dieron texto comparable con el canal activo sin ajustar. En diez cambió
+el texto normalizado y en tres la intención estimada, en ninguna el
+destino. En el canal activo hubo 24 comparaciones utilizables por ajuste.
+El ajuste de pico cambió siete textos, el pasaaltos cambió seis y cada
+uno cambió una intención. Las lecturas no permiten decidir qué texto era
+correcto. No se usaron para actuar ni se trasladaron fuera de KZA.
+
+### Reproducibilidad de los máximos y los filtros
+
+**Audio sintético y modelos locales.** Se seleccionaron 28 de 112
+recortes H90 de ajuste, uno cada cuatro, en orden. Se hizo una
+[comparación por socket Unix](../../tests-v2/voice_lab/SIGNAL_RPC.md)
+con el reconocedor de la candidata en `ff82d9bf`, por separado del
+cálculo directo de los dos detectores en CPU. Una lectura inicial para
+cargar el revisor quedó fuera de la medición. Las 112 llamadas en serie
+cubren señal original, ajuste de pico, pasaaltos con ajuste y una señal
+a la mitad de ganancia. La última es una simulación sin transcripción
+previa. Los 112 pares de máximos e índices de cuadro coincidieron, con
+diferencia máxima cero. Las 84 transcripciones archivadas mantuvieron su
+texto y puntajes dentro de la tolerancia de 0,0001. No hubo faltantes,
+referencias inválidas ni vencimientos. Se repitió tras añadir el rechazo
+directo de referencias inválidas en el comparador.
+
+| Tiempo en ms | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| Repetición directa en CPU | 82,70 | 95,41 | 100,10 |
+| Transcripción informada por el trabajador | 189 | 199 | 203 |
+| Llamada local completa | 276,63 | 296,04 | 304,45 |
+
+El [banco de filtros](../../tests-v2/voice_lab/WAKE_SIGNAL.md) llegó a
+1204 entradas con los 87 primeros cuadros como máximo. En 188 controles
+el final de voz quedó fuera de ese intervalo. Con la primaria, normalizar
+el pico ganó un cruce de pedido y perdió seis. El pasaaltos no ganó
+ninguno y perdió cinco. Con P12 cada ajuste ganó uno y no perdió ninguno,
+pero añadió cuatro y cinco cruces respectivamente en controles sin
+destinatario. Ningún ajuste pasa el criterio previo.
+
+### Sensibilidad al inicio del recorte
+
+El [contraste de origen](../../tests-v2/voice_lab/TIME_ORIGIN.md) añadió
+5 o 250 ms de silencio a cada uno de 977 recortes y conservó la lectura
+sin ajuste archivada. Son 1954 lecturas nuevas de Turbo en GPU. Las
+siguientes cifras cuentan pedidos cuyo primer recorte ganó o perdió el
+texto exacto. Las pérdidas no se compensan con ganancias.
+
+| Método | Ajuste, ganados / perdidos | Primera reserva, ganados / perdidos | Filas con veto en los controles de seguridad / confusores |
+| --- | ---: | ---: | ---: |
+| 5 ms | 7 / 3 | 11 / 5 | 6 / 9 |
+| 250 ms | 4 / 3 | 6 / 2 | 9 / 5 |
+| Dos de tres | 1 / 1 | 3 / 1 | 4 / 1 |
+
+En los apagados con lectura, los aciertos de texto completo para original,
+5 ms, 250 ms y voto fueron 12, 10, 11 y 11 de 24 en ajuste, y 6, 9,
+7 y 5 de 18 en primera reserva. Se descartaron las tres variantes.
+Se fijaron también las huellas completas de las referencias en `6f83e245`.
+Al releer los cuatro informes el resultado fue idéntico byte por byte.
+Falta aislar la variabilidad de una decodificación neutral contemporánea.
+
+### Evidencia de cuatro salas
+
+**Matriz de señales sintéticas.** La [competencia experimental](../../tests-v2/voice_lab/array_onnx.md)
+permite que P12 a 0,90 participe si la primaria local no alcanza 0,40
+en ese cuadro. En servicio el detector adicional de escritorio tiene
+otro recorrido y no reclama la sala. Se rotaron papeles y orden de llegada.
+Las 3264 filas por variante incluyen 2040 con origen conocido y 408
+de cada situación adicional de desconexión, empate o silencio. Se reutilizan
+51 grabaciones de ajuste en distintas condiciones. Cada recuento mide
+decisiones, sin independencia entre repeticiones.
+
+El [contraste simultáneo](../../tests-v2/voice_lab/ARRAY_WITNESS.md)
+conserva la elección inicial o la vuelve dudosa. Usa niveles respecto
+del piso de ruido sobre tres cuadros con voz y contrasta con los otros
+micrófonos dentro de dos cuadros. Se exigen las cuatro señales para
+otorgar confianza. La tabla muestra únicamente las 2040 filas de origen
+conocido. Las cifras restantes corresponden a ambigüedades o a falta de
+elección.
+
+| Detectores | Correctas claras antes y con margen | Erróneas claras iniciales | Tras veto por contradicción | Tras exigir margen |
+| --- | ---: | ---: | ---: | ---: |
+| Primaria | 672 | 200 | 16 | 0 |
+| P12 solo en escritorio | 986 | 828 | 16 | 2 |
+| P12 en las cuatro | 2000 | 32 | 0 | 0 |
+
+Los dos errores con margen corresponden al mismo impacto simulado en
+el micrófono equivocado y los dos órdenes de llegada. En la situación
+de empate, P12 solo en escritorio había dejado 264 elecciones únicas
+claras. El margen las volvió dudosas. Se rechazaron ambas reglas.
+Una sala ausente también deja dudosos aciertos que se habrían conservado.
+
+En [196 escenas de control y mezclas](../../tests-v2/voice_lab/array_controls.md)
+con ocho repeticiones por escena hubo 200, 318 y 372 publicaciones
+respectivamente, sin duplicados en las 4704 ejecuciones de la matriz.
+Con P12 en las cuatro salas cambió el resultado al invertir el orden
+en cuatro comparaciones. Una publicación no demuestra admisión ni acción.
+
+### Sesiones y reentregas
+
+El [banco de sesiones](../../tests-v2/voice_lab/SESSION_BRAIN.md) usa
+un estado por WAV, un reloj virtual y una casa simulada. Se compararon
+recortes aislados, una entrega por recorte y la reentrega del mismo
+identificador. El modelo local simulado fallaba o proponía encender o
+apagar. En la pasada acelerada se reprodujeron los 67, 90 y 82 aciertos
+de la medición anterior sobre 480 pedidos. Los tres perfiles dieron los
+mismos totales.
+
+En [la versión con reloj de captura](../../tests-v2/voice_lab/PACED_BRAIN.md),
+cada cuadro se publicó a 80 ms. Se generaron transcripciones nuevas para
+310, 440 y 376 publicaciones. En cada método hubo 325 posiciones de acción,
+155 de consulta y 240 de control. Los totales de una sola entrega en
+sesión fueron iguales entre perfiles. La WER global penaliza la falta
+de contacto íntegro único como eliminación de todas las palabras.
+
+| Método | Contactos íntegros | WER global / íntegra | Acciones | Consultas | Total | Controles admitidos |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Habitual | 194 | 62,54 / 11,33 % | 26 | 27 | 53 | 7 |
+| H90 | 289 | 47,69 / 15,30 % | 37 | 49 | 86 | 9 |
+| Subordinada | 240 | 55,09 / 12,37 % | 31 | 38 | 69 | 7 |
+
+Ningún método acreditó los dos pedidos de un mismo WAV en los 120 pares
+de pedidos con reloj. Hubo cero efectos sobre controles y cuatro recortes
+con efectos sin atribución inequívoca por método. La etiqueta de continuación
+se consultó al final del WAV. Con 7680 ms de separación fue desconocida
+para los 29 primeros pedidos completos habituales y los 45 H90.
+El registro de una decisión caduca a los ocho segundos. La cifra no mide
+la respuesta de una consulta durante el procesamiento en vivo.
+
+Al [recalcular los recibos](../../tests-v2/voice_lab/SESSION_BRAIN.md)
+con `e9295500`, se comprobaron el estado posterior de los planes simulados,
+las respuestas y los efectos de la reentrega. No cambiaron los aciertos.
+Se descartaron limpiamente 3009 de 3009 reentregas aceleradas y 3378 de
+3378 con reloj, sumando perfiles y métodos. Ninguna segunda entrega hizo
+otra lectura, consultó la cola de voz, habló, llamó al modelo ni envió
+otra acción. No se deduce que dos identificadores diferentes siempre
+se reconozcan como una única orden.
+
+### Regresión de las decisiones
+
+Se repitieron los 18 cruces de detector, banco y sugerencia simulada de
+2.5.28 con las mismas huellas de audio, recortes y transcripciones.
+En `97b9b7c5`, con cuatro entregas concurrentes, coincidieron las
+decisiones de los 2283 recibos correspondientes a 7224 casos contando
+las repeticiones. Se excluyeron solamente tiempos y concurrencia observada.
+Hubo 705 admisiones, 216 consultas al modelo simulado y 339 envíos al
+doble de la casa en cada versión. La nueva instrumentación no mejoró la
+ejecución de estos pedidos. La comparación no vuelve a capturar el audio.
+
+### Referencias reproducibles
+
+| Informe sintético | SHA-256 |
+| --- | --- |
+| Comparación por socket local | `f8629835b0eba7ea93b866ccaf1c49135d350f0aec7ed0fca915b80b2566059c` |
+| Contraste de origen, segunda verificación | `cae7ad87f74b4995ad5f6dabd93224dbd14a437121742a53ca38552e1bc2c16b` |
+| Competencia de tres variantes | `7a90ae7e2ea45acbab5c645a093bae486ed60e6c1aee6cf20833015eb51b64a0` |
+| Cuatro canales y margen | `f514687079480da87ba14f3c87101f7a6aa0afd528173d5ad0c583981048d247` |
+| Mezclas | `768f967f306e5ca768a3bacd7e0bbf181201259d57fbe961b1d9dcad6692475e` |
+| Sesiones aceleradas | `5aeed8c05d1fa839f1d4f2a6a6f47ad7268eacdca6179dcfaba2d203235e473b` |
+| Sesiones con reloj | `42de9000d7226b76097ccf8d4ddc6bc1fd0236809a69ccbdbd87e0d9350de04a` |
+| Recálculo acelerado | `92233b31ab65c9fc36fe8c18bf8e8ef1c3cd4c764831e6e4536970e18d5dd5f6` |
+| Recálculo con reloj | `47e72c4493f1f9263f720e23dc7b82549f11c299d10aa52a11f74ab8e9c3e4d6` |
+| Manifiesto de recibos de 2.5.28 | `e51a789b4368cb7568f53ef5d0447a0e05de5e22e8a57f1644f1877adb6e7399` |
+| Manifiesto de recibos de la candidata | `51bb8c845633f936ee8d39cb77f20200b2349daf6671d78bd48d5beb91ea52f8` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
