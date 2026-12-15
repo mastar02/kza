@@ -115,23 +115,53 @@ fn exact_round_trip_skips_both_engines_and_applies_policy_only_after_replay() {
 #[test]
 fn every_changed_inference_input_invalidates_the_key() {
     let bytes = Archive::encode(recorded());
-    let mutations: [fn(&mut Key); 10] = [
+    let rejects = |request: Key| {
+        assert!(std::panic::catch_unwind(|| Archive::decode(&bytes, &request, 1)).is_err());
+    };
+    let mutations: [fn(&mut Key); 7] = [
         |k| k.format.clear(),
         |k| k.manifest.clear(),
-        |k| k.adapter[2].clear(),
         |k| k.ort.clear(),
         |k| k.arch.clear(),
         |k| k.rate *= 2,
         |k| k.frame /= 2,
         |k| k.vad.clear(),
-        |k| k.primary[1].clear(),
-        |k| k.probe.as_mut().unwrap()[0].clear(),
     ];
     for mutate in mutations {
         let mut request = key();
         mutate(&mut request);
-        assert!(std::panic::catch_unwind(|| Archive::decode(&bytes, &request, 1)).is_err());
+        rejects(request);
     }
+    for index in 0..3 {
+        let mut adapter = key();
+        adapter.adapter[index].clear();
+        rejects(adapter);
+        let mut primary = key();
+        primary.primary[index].clear();
+        rejects(primary);
+        let mut probe = key();
+        probe.probe.as_mut().unwrap()[index].clear();
+        rejects(probe);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn never_replace_an_existing_output_or_read_through_a_cache_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("trace.json");
+    super::output(&path);
+    assert!(std::panic::catch_unwind(|| read_cache(&path)).is_err());
+    fs::write(&path, b"original").unwrap();
+    let link = path.with_file_name("alias");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(std::panic::catch_unwind(|| read_cache(&link)).is_err());
+    for occupied in [&path, &link] {
+        assert!(std::panic::catch_unwind(|| super::output(occupied)).is_err());
+    }
+    assert_eq!(read_cache(&path), b"original");
+    fs::remove_file(&path).unwrap();
+    assert!(std::panic::catch_unwind(|| super::output(&link)).is_err());
 }
 
 #[test]

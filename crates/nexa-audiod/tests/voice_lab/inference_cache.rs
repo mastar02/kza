@@ -63,10 +63,28 @@ fn input(path: &Path) -> Vec<u8> {
 fn output(path: &Path) {
     let parent = path.parent().unwrap();
     external(parent);
-    assert!(
-        parent.canonicalize().unwrap() == parent && path.symlink_metadata().is_err(),
-        "output exists or traverses a link"
+    assert_eq!(
+        parent
+            .canonicalize()
+            .expect("missing cache output directory"),
+        parent,
+        "use a canonical directory for cache output"
     );
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => panic!("cannot inspect cache output: {error}"),
+        Ok(_) => panic!("cache output already exists"),
+    }
+}
+
+fn read_cache(path: &Path) -> Vec<u8> {
+    external(path);
+    let metadata = path.symlink_metadata().expect("cannot inspect cache input");
+    assert!(
+        metadata.is_file() && metadata.len() <= 128 * 1024 * 1024,
+        "invalid cache file"
+    );
+    input(path)
 }
 
 fn publish(path: &Path, bytes: &[u8]) {
@@ -492,11 +510,7 @@ impl Cache {
             .find(|(hash, _)| *hash == request.manifest)
             .unwrap_or_else(|| panic!("unknown synthetic bank"));
         let (data, loaded) = if replay {
-            assert!(
-                !path.is_symlink() && path.metadata().unwrap().len() <= 128 * 1024 * 1024,
-                "invalid cache file"
-            );
-            let bytes = input(&path);
+            let bytes = read_cache(&path);
             (Archive::decode(&bytes, &request, count), Some(sha(&bytes)))
         } else {
             (
