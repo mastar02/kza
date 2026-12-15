@@ -43,6 +43,12 @@ fn load(name: &str) -> Result<String> {
     env::var(name).map_err(|_| "missing readcheck input")
 }
 
+fn sha256_text(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 fn validate_source(run: &Value) -> Result<()> {
     let git = run["source"]["git"].as_str().ok_or("missing revision")?;
     let opts = &run["decoder"];
@@ -54,10 +60,12 @@ fn validate_source(run: &Value) -> Result<()> {
         || run["bank"] != json!({"manifest_sha256":TUNE, "cases":348, "split":"tune"})
         || run["production_authorized_by_report"] != false
         || run["source"]["dirty"] != false
+        || !sha256_text(&run["source"]["runners"]["tests-v2/voice_lab/recognize.py"])
+        || run["concurrency"].as_u64().is_none_or(|k| k == 0)
         || git.len() != 40
         || !git.bytes().all(|b| b.is_ascii_hexdigit())
         || run.get("forced_score").is_some()
-        || !run["suggestion"].is_null()
+        || run.get("suggestion") != Some(&Value::Null)
         || opts["engine"] != "turbo"
         || opts["pad"] != 0
         || opts["vad"] != false
@@ -66,11 +74,7 @@ fn validate_source(run: &Value) -> Result<()> {
         || opts.get("prompt").is_some()
         || !["nemo-parakeet-tdt-0.6b-v3", "whisper-v3-turbo"]
             .iter()
-            .all(|&model| {
-                run["models"][model]["sha256"]
-                    .as_str()
-                    .is_some_and(|h| h.len() == 64)
-            })
+            .all(|&model| sha256_text(&run["models"][model]["sha256"]))
     {
         return Err("expected a clean native tune run with neutral Turbo and Parakeet");
     }
@@ -89,17 +93,17 @@ fn verify_clip(case: &Value, clip: &Value, index: usize, read: &Value, turn: &Va
         || ![read, turn]
             .iter()
             .all(|r| r["id"] == case["id"] && r["clip"] == index)
-        || ![
-            "kind",
-            "score",
-            "solo",
-            "rms",
-            "shadow",
-            "leading_speech_cut",
-            "command_tail",
-        ]
+        // The two historical runs predate command_tail. Its absence is
+        // permitted on both sides only and never counts as a tail proof.
+        || read.get("command_tail") != clip.get("command_tail")
+        || !["kind", "score", "solo", "rms", "shadow", "leading_speech_cut"]
         .iter()
-        .all(|&k| read.get(k) == clip.get(k))
+        .all(|&k| read[k] == clip[k])
+        || !read["score"].is_number()
+        || !read["rms"].is_number()
+        || !read["solo"].is_boolean()
+        || !read["shadow"].is_string()
+        || !read["leading_speech_cut"].is_boolean()
         || !matches!(read["kind"].as_u64(), Some(1 | 5))
         || !turn["admitted"].is_boolean()
         || !turn["posts"].is_array()
@@ -127,10 +131,48 @@ fn isolated_veto(turn: &Value) -> bool {
         && turn["confirmed"] == false
 }
 
+#[test]
+fn missing_provenance_and_matching_omissions_do_not_prove_a_clip() {
+    let hash = "a".repeat(64);
+    let mut run = json!({
+        "schema":"nexa-experiment-v2", "state":"complete", "mode":"native",
+        "scope":"synthetic_pipeline", "engine":"turbo", "suggestion":null,
+        "bank":{"manifest_sha256":TUNE,"cases":348,"split":"tune"},
+        "decoder":{"engine":"turbo","pad":0,"vad":false,"hints":false},
+        "source":{"dirty":false,"git":"1".repeat(40),
+          "runners":{"tests-v2/voice_lab/recognize.py":hash}},
+        "production_authorized_by_report":false, "concurrency":1,
+        "models":{"nemo-parakeet-tdt-0.6b-v3":{"sha256":hash},"whisper-v3-turbo":{"sha256":hash}}
+    });
+    assert!(validate_source(&run).is_ok());
+    run["concurrency"] = json!(0);
+    assert!(validate_source(&run).is_err());
+    run["concurrency"] = json!(1);
+    run["source"]["runners"] = json!({});
+    assert!(validate_source(&run).is_err());
+
+    let case = json!({"id":"synthetic","samples":1280,"sha256":hash});
+    let mut clip = json!({"kind":1,"score":0.95,"solo":true,"rms":0.1,
+        "shadow":"","leading_speech_cut":false,"start":0,"end":1280});
+    let mut read = json!({"id":"synthetic","clip":0,"schema":"nexa-synthetic-v1",
+        "samples":1280,"sha256":hash,"kind":1,"score":0.95,"solo":true,"rms":0.1,
+        "shadow":"","leading_speech_cut":false,"reads":[{"model_id":"whisper-v3-turbo"}]});
+    let turn = json!({"id":"synthetic","clip":0,"admitted":false,"posts":[]});
+    assert!(verify_clip(&case, &clip, 0, &read, &turn).is_ok());
+    for key in ["score", "solo", "rms", "shadow", "leading_speech_cut"] {
+        let old = clip[key].take();
+        read[key] = Value::Null;
+        assert!(verify_clip(&case, &clip, 0, &read, &turn).is_err(), "{key}");
+        clip[key] = old.clone();
+        read[key] = old;
+    }
+}
+
 fn evidence(read: &Value) -> bool {
     let first = &read["reads"][0];
-    // Bound the entire clip to <10 s even though synthetic capture_scripted
-    // subtracts up to 2 s of pre-roll. A live timestamp is not in the file.
+    // The pinned tune manifest uses 16 kHz. Bound the entire clip to
+    // <10 s even though capture_scripted subtracts up to 2 s of pre-roll.
+    // The receipts have no independent clock or sample-rate measurement.
     read["kind"] == 5
         && read["solo"] == true
         && read["leading_speech_cut"] == false
@@ -277,6 +319,8 @@ pub(super) fn measure() -> Result<Value> {
     let capture = file("capture.jsonl")?;
     let reads = file("reads.jsonl")?;
     let receipts = file("receipts.jsonl")?;
+    // The native Rust receipt stores the 32 raw bytes as a JSON array.
+    // Run manifests, above, use hexadecimal strings instead.
     let input = json!(digest(&SHA256, reads.as_bytes()).as_ref());
     let mut captures = capture.lines();
     let mut rows = reads.lines();
@@ -306,7 +350,7 @@ pub(super) fn measure() -> Result<Value> {
             let turn = parse(turns.next().ok_or("missing TURN")?)?;
             verify_clip(&case, clip, i, &read, &turn)?;
             if turn["input_sha256"] != input
-                || turn["suggestion"] != run["suggestion"]
+                || turn.get("suggestion") != run.get("suggestion")
                 || turn["concurrency"] != run["concurrency"]
             {
                 return Err("receipt not bound to original reads");

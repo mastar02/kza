@@ -106,16 +106,14 @@ fn question(router: &RouterEngine, text: &str) -> Option<Query> {
         {
             Some(Query::NamedLight)
         }
-        _ if marked_state_question(body, &state)
-            && (core.contains("la luz del escritorio")
-                || core.contains("la luz en el escritorio")) =>
+        _ if marked_state_question(body, &state) => match core
+            .strip_suffix(" la luz del escritorio")
+            .or_else(|| core.strip_suffix(" la luz en el escritorio"))?
         {
-            Some(if core.split_whitespace().any(|w| w == "apagada") {
-                Query::NamedLightOff
-            } else {
-                Query::NamedLightOn
-            })
-        }
+            "esta prendida" | "esta encendida" => Some(Query::NamedLightOn),
+            "esta apagada" => Some(Query::NamedLightOff),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -184,6 +182,9 @@ fn malformed_or_unaddressed_text_never_repairs_the_other_read() {
         "Nexa, cómo está la luz del living",
         "Nexa, cómo está la luz del escritorio y del living",
         "Nexa, está prendida la luz del escritorio",
+        "Nexa, ¿está rota la luz del escritorio?",
+        "Nexa, ¿está prendida la luz del escritorio o apagada?",
+        "Nexa, ¿está prendida la luz del escritorio y la del living?",
         "Nexa, qué brillo tiene la luz",
     ] {
         assert_eq!(question(&router, invalid), None, "{invalid}");
