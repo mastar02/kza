@@ -29,13 +29,27 @@ entre reinicios.
 
 ## 2. Despliegue atómico y rollback (< 60 s)
 
-En el checkout del commit a distribuir, preparar los cuatro binarios nativos en
-`target/release/` y la SPA en `frontend/dist/`. Empaquetar en una carpeta nueva
-o vacía:
+En el checkout limpio del commit a distribuir, completar las pruebas antes
+de la construcción definitiva. Una prueba de integración en modo release
+puede sustituir un binario en `target/release/` con otro juego de features.
+Construir para Linux como `yo` y empaquetar en una carpeta nueva o vacía.
 
 ```bash
+set -eu
+npm --prefix frontend run build
+cargo build --release --locked -p nexa-audiod -p nexa-brain -p nexa-memoryd -p nexa-web \
+  --features nexa-audiod/hardware
+target/release/nexa-audiod --help | grep -Fx 'nexa-audiod capture=linux-hardware'
+export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
 python3 deploy/nexa/package-release.py v2.0.0 /tmp/nexa-release-v2.0.0
 ```
+
+En Linux, el empaquetador comprueba sobre la copia del ejecutable la misma
+línea que informa `--help`. Rechaza un modo ausente, solo de simulación o
+con `voice-lab`, incluso con `--allow-dirty`. La comprobación no abre ALSA.
+No sustituye a la verificación de bibliotecas en destino, los hashes ni
+el seguimiento de las capturas reales. Para revertir a una versión previa
+usar su paquete validado, sin volver a empaquetar sus ejecutables antiguos.
 
 El manifiesto identifica el commit del checkout y la plataforma y arquitectura
 del host de empaquetado. El árbol debe estar limpio. Para pruebas locales,
