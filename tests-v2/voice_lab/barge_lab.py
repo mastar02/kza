@@ -56,7 +56,7 @@ CARGO = [
 ]
 
 
-def make_plan(cases, full, *, contrast=False, named_playback=False):
+def make_plan(cases, full, *, contrast=False, named_playback=False, acoustics="pair"):
     """Pair the same answer and timing with a voice and a noise-only microphone."""
     phrase = corpus.phrases("tune").index(
         ("Y continuamos el programa después de la pausa", "none")
@@ -127,6 +127,10 @@ def make_plan(cases, full, *, contrast=False, named_playback=False):
                     "invalid_named_negative",
                 )
                 trials.append({**t, "mode": mode, "reply": register(key)})
+    require(acoustics in ("pair", "diffuse", "moving"), "unknown_acoustics")
+    if acoustics != "pair":
+        for trial in trials:
+            trial["acoustics"] = acoustics
     return {"samples": samples, "trials": trials}
 
 
@@ -735,7 +739,11 @@ def run(a):
     cases, identity = exp.validate_bank(bank)
     require(identity["split"] == "tune", "tune_only")
     plan = make_plan(
-        cases, a.full, contrast=a.contrast, named_playback=a.named_playback
+        cases,
+        a.full,
+        contrast=a.contrast,
+        named_playback=a.named_playback,
+        acoustics=a.acoustics,
     )
     wake = (a.wake or a.models / "wakeword/nexa.onnx").absolute()
     files = {
@@ -793,6 +801,7 @@ def run(a):
         "bank": identity,
         "assets": assets,
         "threshold": a.threshold,
+        "acoustics": a.acoustics,
         "runner_sha256": {p.name: corpus.digest(p) for p in RUNNERS},
         "plan_sha256": fingerprint,
         "full": a.full,
@@ -816,6 +825,12 @@ def main(argv=None):
     parser.add_argument("--wake", type=Path)
     parser.add_argument("--threshold", type=float, default=0.4)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument(
+        "--acoustics",
+        choices=("pair", "diffuse", "moving"),
+        default="pair",
+        help="Dos trayectos, siete reflexiones o sala variable con deriva y compresión.",
+    )
     parser.add_argument(
         "--cancel-echo",
         action="store_true",

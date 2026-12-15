@@ -174,6 +174,19 @@ def test_cancel_rejects_mismatched_inputs_cost_and_inflated_coverage(bad):
         lab.score_cancellation(plan, rows)
 
 
+@pytest.mark.parametrize("profile", ["moving", "diffuse"])
+def test_stress_grid_changes_only_the_echo_path(profile):
+    args = dict(full=False, contrast=True, named_playback=True)
+    base = lab.make_plan(cases(), **args)
+    stress = lab.make_plan(cases(), **args, acoustics=profile)
+    assert len(stress["trials"]) == 264
+    for trial in stress["trials"]:
+        assert trial.pop("acoustics") == profile
+    assert stress == base
+    with pytest.raises(exp.Invalid, match="unknown_acoustics"):
+        lab.make_plan(cases(), **args, acoustics="other")
+
+
 def test_paired_grid_uses_other_voices_and_no_call_replies():
     plan = lab.make_plan(cases(), False)
     assert len(plan["trials"]) == 120

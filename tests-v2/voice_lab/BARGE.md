@@ -194,6 +194,28 @@ interrupción. El ensayo cubre retardos de al menos un bloque y caminos
 acústicos sintéticos estables. La adecuación a habitaciones, sonidos con muy
 poco retardo, cambios de volumen y ecos no lineales sigue pendiente de medir.
 
+### Cambiar la acústica sin ajustar el filtro
+
+El argumento `--acoustics` elige el recorrido simulado de la respuesta.
+El valor por defecto `pair` conserva byte a byte el plan anterior. Para
+poner a prueba la hipótesis de dos trayectos, repetir la misma ejecución
+con `--acoustics diffuse` y `--acoustics moving`, usando informes distintos.
+No se alteran el detector, la voz directa, los textos, los tiempos de
+inicio, los controles ni los límites de las muestras.
+
+- `diffuse` usa siete trayectos a 0, 73, 267, 516, 1021, 1711 y 2601
+  muestras después del retardo nominal. Los pesos son 1, −0,31, 0,26,
+  0,19, −0,13, 0,09 y 0,06.
+- `moving` agrega retardo fraccional inicial de 0,35 muestras, deriva de
+  90 ppm y compresión suave. A los 960 ms se desplazan los trayectos en
+  otras 121 muestras y se multiplica el nivel por 0,62.
+
+Estas respuestas son construcciones de prueba. Para validar los tiempos
+de los XVF3800 y el camino de salida real hace falta medirlos en la sala.
+El estimador solo ve la referencia emitida y el micrófono mezclado.
+Revisar interrupciones y publicaciones del parlante solo, incluso si la
+métrica de entrega de voz mejora.
+
 ### Dos comparaciones sobre la misma grilla
 
 El informe `nexa-synthetic-barge-v3` mantiene los resultados originales en la

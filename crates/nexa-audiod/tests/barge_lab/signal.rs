@@ -25,6 +25,61 @@ enum Mode {
     Invocation,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Acoustics {
+    #[default]
+    Pair,
+    Diffuse,
+    Moving,
+}
+
+impl Acoustics {
+    /// Stress the two-path estimator with a different, hidden impulse
+    /// response. All taps are causal and index only emitted speaker samples.
+    fn echo(self, elapsed: usize, gain: f32, reflected: impl Fn(usize) -> f32) -> f32 {
+        if self == Self::Pair {
+            return gain * (reflected(0) + 0.14 * reflected(13 * 16));
+        }
+        if gain == 0. {
+            return 0.;
+        }
+        let mut shift = 0;
+        let mut fraction = 0.;
+        let mut scale = gain;
+        if self == Self::Moving {
+            // Smooth relative clock drift (90 ppm) and a discrete change
+            // of path after 960 ms of playback, independent of the speaker.
+            let offset = 0.35 + elapsed as f32 * 0.00009;
+            shift = offset as usize;
+            fraction = offset.fract();
+            if elapsed >= 960 * 16 {
+                shift += 121;
+                scale *= 0.62;
+            }
+        }
+        let mut mixed = 0.;
+        for (tap, amplitude) in [
+            (0, 1.),
+            (73, -0.31),
+            (267, 0.26),
+            (516, 0.19),
+            (1021, -0.13),
+            (1711, 0.09),
+            (2601, 0.06),
+        ] {
+            let at = shift + tap;
+            let sample = reflected(at);
+            mixed += amplitude * (sample + fraction * (reflected(at + 1) - sample));
+        }
+        if self == Self::Moving {
+            // Mild speaker compression, applied only to the echo branch.
+            mixed = (mixed * 3.).tanh() / 3.;
+        }
+        scale * mixed
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Trial {
@@ -36,6 +91,8 @@ pub(super) struct Trial {
     pub delay_ms: usize,
     #[serde(default)]
     mode: Mode,
+    #[serde(default)]
+    acoustics: Acoustics,
 }
 
 pub(super) struct Signal {
@@ -203,7 +260,10 @@ impl<'a> Mix<'a> {
                     .filter(|&k| k >= start && k < stop)
                     .map_or(0., |k| self.answer[(k - start) % self.answer.len()])
             };
-            let echo = gain * (reflected(delay) + 0.14 * reflected(delay + 13 * 16));
+            let echo = self
+                .trial
+                .acoustics
+                .echo(i.saturating_sub(start), gain, |tap| reflected(delay + tap));
             frame.push((self.dry.pcm[at] + echo).clamp(-1., 1.));
         }
         self.injected.extend_from_slice(&frame);
@@ -339,8 +399,50 @@ fn fixture() -> ([Sample; 2], [Signal; 2], Trial) {
             gain: 200,
             delay_ms: 80,
             mode: Mode::Ordinary,
+            acoustics: Acoustics::Pair,
         },
     )
+}
+
+#[test]
+fn off_grid_echo_is_causal_and_distorted_playback_never_changes_the_source() {
+    let (samples, mut signals, mut trial) = fixture();
+    signals[1].pcm.fill(0.);
+    signals[1].pcm[samples[1].onset] = 0.5;
+    trial.acoustics = Acoustics::Diffuse;
+    let mut diffuse = Mix::new(&samples, &signals, &trial);
+    let at = diffuse.first;
+    let stop = at + 1;
+    assert!(diffuse.input(at, stop).iter().all(|&v| v == 0.));
+    let echo = diffuse.input(at + 1, stop);
+    assert_eq!(echo[0], 0.1);
+    assert!((echo[73] + 0.031).abs() < 1e-6);
+    assert_eq!(echo.iter().filter(|&&x| x != 0.).count(), 5);
+    assert_eq!(
+        diffuse
+            .input(at + 2, stop)
+            .iter()
+            .filter(|&&x| x != 0.)
+            .count(),
+        1
+    );
+    assert_eq!(
+        diffuse
+            .input(at + 3, stop)
+            .iter()
+            .filter(|&&x| x != 0.)
+            .count(),
+        1
+    );
+    assert!(diffuse.input(at + 4, stop).iter().all(|&v| v == 0.));
+    for profile in [Acoustics::Diffuse, Acoustics::Moving] {
+        assert_eq!(profile.echo(20_000, 0., |_| 1.), 0.);
+        assert_eq!(profile.echo(20_000, 1., |_| 0.), 0.);
+    }
+    let moving = Acoustics::Moving;
+    assert!(moving.echo(400, 1., |_| 1.) < 0.34);
+    assert!(moving.echo(20_000, 1., |_| 1.) < 0.21);
+    assert!(moving.echo(20_000, 1., |tap| if tap < 121 { 1. } else { 0. }) == 0.);
 }
 
 #[test]
