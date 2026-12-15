@@ -118,3 +118,65 @@ Los bancos son sintéticos y ya se exploraron.
   No inferir causalidad en habla real ni precisión de ejecución. La
   herramienta no contacta servicios, no interpreta órdenes y nunca
   autoriza promoción, cambio de permisos ni acción física.
+
+## Ejecución reproducible
+
+El prerregistro quedó en `4c25615bbef24fe350fb75715e6d7521346a92e7`.
+El lector comprueba la huella de la sección anterior, las revisiones de
+las herramientas heredadas y los archivos originales por banco. Ejecutar
+en Linux, en el checkout limpio de esta implementación, con el entorno
+de [PHASE_REPEAT](PHASE_REPEAT.md) más NumPy y ONNX Runtime CPU de
+[CTC_CROPS](CTC_CROPS.md). Los dos archivos de IPA se esperan en
+`$L/assets/ipa`. El perfil de Turbo se carga exclusivamente en GPU 0.
+`L` es el directorio de los ensayos sintéticos fuera de Git. Elegir un
+`OUT` nuevo. Conservar el SHA-256 del informe al cerrar el ensayo.
+
+```bash
+set -euo pipefail
+umask 077
+S=tests-v2/voice_lab
+ARGS=(
+  --assets "$L/assets"
+  --repeat "$L/rc30p01/run.json"
+  --tune "$L/tune" "$L/h90-native-tune/run.json"
+  01929f9cedbfa9c95574c4aeed6dd0ab7cd1fa4e1a3a3533911997ef3df9d84c
+  --guard "$L/guard" "$L/h90-native-guard/run.json"
+  6b5e44be361a52c330707f33fcb55324a970bd8f8eec889715f8d4626a537bf7
+  --holdout "$L/holdout" "$L/h90-native-holdout/run.json"
+  f513f5973a49a53df23c7b532a327d426ce553ed8db82ef7074dd68b43a519dc
+  --controls "$L/ctc-controls" "$L/rc24cn-plain/run.json"
+  86322556d02f3aa3192a16180c94d884c42e3c66dd51be52ad6f528c837c3a62
+)
+CUDA_VISIBLE_DEVICES=0 python -B "$S/word_gap.py" "$OUT" "${ARGS[@]}"
+sha256sum "$OUT/run.json"
+```
+
+Para auditar, fijar `PIN` al SHA-256 registrado al producir el informe.
+Usar las mismas rutas, revisión y versiones. El segundo lector comprueba
+el inventario e integridad de ambos modelos y recalcula en CPU la decisión
+IPA para **cada** entrada, incluso cuando no hubo ningún corte aceptado.
+No vuelve a cargar Turbo ni vuelve a medir tiempos o recursos. Recalcula
+las huellas de las señales, las métricas y el descarte a partir de las
+lecturas fijadas. Una discrepancia implica salida distinta de cero.
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -B "$S/word_gap_recheck.py" \
+  "$OUT/run.json" "$PIN" "${ARGS[@]}"
+```
+
+En `run.json`, cada entrada de `splits` contiene `coverage.groups` con
+los motivos de abstención. `coverage.placement` resume solo las posiciones
+aceptadas. `plausible_centers` cuenta candidatos que pasaron el umbral de
+energía, sin inferir que sean equiprobables. Las coordenadas de `boundary`
+en cada JSONL parten de cero. `marks` y `vowel_end` son índices CTC.
+`at` y `search` se expresan en muestras originales. En las lecturas
+heredadas, `inherited` es verdadero y los tiempos son nulos.
+
+Cada contraste de `paired` va de la base a la candidata. El acierto
+conjunto se mide en `groups.requests.named_verb_object_exact` y el texto
+completo en `groups.requests.exact_text`. Los grupos se solapan.
+Los indicios de cita incluyen vocablos como «dije», «frase» y «tele».
+El veto adicional de error por palabra se aplica por pedido ante cualquier
+aumento de la distancia de edición. La clave `eligibility` describe
+exclusivamente si el resultado merece otra prueba. Una abstención total
+produce 977 lecturas, más dos calentamientos, y no cumple el criterio.
