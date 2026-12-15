@@ -1032,6 +1032,33 @@ Mantener el bloqueo de ensayo durante la revisión de una regresión de
 acciones, comprobar el manifiesto de destino y relevar de nuevo las cuatro
 salas. No reutilizar ningún audio anterior para comprobar acciones.
 
+### Cancelaciones y pedidos de aclaración
+
+**Estado** `proposed` · 2026-12-15 · Nexa 2.5.26. Una explicación
+meteorológica opcional solo puede omitirse si cierra el pedido de luz.
+«Nexa, apagá la luz del living, hace frío» conserva la orden. Una
+rectificación posterior, por ejemplo «perdón, cancelá», ya no se descarta
+junto con la explicación. Confirmar ambos casos con el servidor simulado
+de `voice_admission::cancel_guard`, nunca contra dispositivos reales.
+
+El control de continuación también cubre preguntas de aclaración de sala,
+avisos por fragmentos débiles y fragmentos nominales breves del hogar que
+podrían iniciar una cita. Si aparece más voz o falta la observación, el
+turno se descarta antes de responder. La comprobación hecha solo para
+responder no autoriza una propuesta del modelo. Una consulta como
+«¿qué es la luz?» o «¿cómo está la luz del escritorio?» puede seguir su
+camino habitual sin esa espera. Una frase corta ambigua todavía puede
+quedar en silencio si no hay evidencia suficiente.
+
+Al comparar candidatos, distinguir una respuesta a una frase de control
+de una acción sobre un dispositivo. Conservar ambos indicadores. Ver el
+[ensayo de continuaciones](../research/2026-12-15-nexa-laboratorio-de-voz.md#cancelaciones-y-continuaciones).
+Si hay una regresión, completar primero las comparaciones privadas y
+verificar el respaldo. Desde `/opt/nexa` usar
+`deploy/install-release.sh --user rollback v2.5.25`. Esa versión puede
+omitir una cancelación posterior a una explicación meteorológica. Usar
+el modo de ensayo al investigar ese supuesto.
+
 ### Ensayo de voz sin ejecución
 
 **Estado** `proposed` · 2026-12-15 · Nexa v2. En 2.5.24 se propone

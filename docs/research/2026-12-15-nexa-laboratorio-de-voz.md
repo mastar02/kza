@@ -554,6 +554,51 @@ desde la recepción local del pedido publicado, excluyendo la segmentación
 y cualquier efecto. El p99 empírico de 25 o 50 observaciones es el máximo.
 La demora y los falsos rechazos si hay voces superpuestas siguen abiertos.
 
+## Cancelaciones y continuaciones
+
+Ensayo sintético de 2.5.26. La prueba con silencio digital íntegro
+terminó con cero acciones en los 72 positivos en ambos detectores. El
+veto por ausencia de señal impide interpretar ceros como silencio válido.
+Para distinguir ese fallo de la continuación se creó una variante
+con ruido de fondo determinista de aproximadamente −71 dBFS fuera de
+la síntesis. Se conservaron idénticas 15 655 432 muestras habladas. De
+49 312 bloques totalmente en cero se pasó a cero. Esta variante simula
+un piso de ruido. No describe la acústica real de la casa.
+
+El manifiesto de 468 entradas de la variante tiene SHA-256
+`ee2228691aed8d46966bbc88b80d5a5b9414b80a9ff97496ab72f353a8aa640d`.
+En `aca48c69` se ejecutó la cadena con cada detector. Después se
+reutilizaron los recortes, las transcripciones y los veredictos de cada
+cadena, sin volver a seleccionar los audios. Se repitió la fase de decisión
+en `c9cafe00` con cuatro turnos concurrentes y tres respuestas simuladas
+del modelo, sin propuesta, encendido y apagado. Las tres dieron los mismos
+resultados. No se multiplican los denominadores al repetir una entrada.
+
+| Detector | Aciertos antes y después | Admisiones de control antes | Después | Acciones indebidas | Duplicadas |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Habitual | 12/72 | 6/396 | 0/396 | 0 | 0 |
+| H90 experimental | 20/72 | 3/396 | 0/396 | 0 | 0 |
+
+Las admisiones eran respuestas a recortes de citas, incluidas preguntas
+por la sala y fragmentos enviados al chat. Se corrigió el momento de
+responder. La detección sigue siendo el principal límite. Con el banco
+habitual se perdieron 36 pedidos antes de transcribir. Con H90 se
+perdieron 26. En los otros bancos, al repetir las decisiones, el habitual
+resolvió 39/102 y 22/120, H90 48/102 y 30/120. Ambos aún admitieron 24
+de 576 controles, sin acciones indebidas. Entre los controles hay preguntas
+dirigidas que pueden justificar una respuesta informativa. Una admisión
+por sí sola no demuestra una activación accidental.
+
+En otra prueba de regresión con dos lecturas idénticas y silencio
+confirmado, la ruta directa encendió una luz simulada tras oír una
+cancelación. El analizador recortaba lo que siguiera a una explicación
+del tiempo. La prueba falló en `b4fc40fc` y pasó en `85e42e9c` al limitar
+la explicación al final. También se probaron dos verbos, cuatro razones
+y cinco finales que retiran o citan el pedido. Las propuestas del modelo
+con voz negativa y un recuerdo de climatización se comprueban por
+separado. Un acierto en estas pruebas no garantiza que el transcriptor
+conserve las palabras de una cancelación real.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
