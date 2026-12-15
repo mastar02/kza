@@ -132,6 +132,12 @@ pub trait WakeEngine: Send {
     fn additional_score(&self) -> Option<f32> {
         None
     }
+
+    /// Independent synthetic trace. Never merged into the ordinary wake bank.
+    #[cfg(feature = "voice-lab")]
+    fn lab_probe_score(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// Run the single shared shadow recognizer off the real-time capture path.
