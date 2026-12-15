@@ -16,6 +16,9 @@ use tokio::sync::{Notify, oneshot};
 
 use super::{Input, Plan, Trial, replay, synthesize};
 
+#[path = "measured/witness.rs"]
+pub(super) mod witness;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Arm {
     Forced,

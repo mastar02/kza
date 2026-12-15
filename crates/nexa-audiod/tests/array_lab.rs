@@ -459,6 +459,7 @@ async fn replay(t: &Trial, profile: &Profile, inputs: [Input; 4]) -> Value {
     };
     let mut signals = BTreeMap::new();
     let measured = inputs[0].feed.is_some();
+    let witnesses = measured::witness::Streams::optional(&inputs, t.rotation);
     let frames = inputs.iter().map(|v| v.voiced.len()).max().unwrap();
     let mut iter = inputs.into_iter().enumerate();
     let mut drivers: [Driver; 4] = std::array::from_fn(|_| {
@@ -522,10 +523,14 @@ async fn replay(t: &Trial, profile: &Profile, inputs: [Input; 4]) -> Value {
             u.kind(),
             UtteranceKind::Command | UtteranceKind::RecoveredCommand
         ));
-        published.push(json!({
+        let mut event = json!({
             "room":u.room_id, "recovered":u.kind()==UtteranceKind::RecoveredCommand,
             "solo":u.uncontested_wake, "ambiguous":u.ambiguous_source
-        }));
+        });
+        if let Some(streams) = &witnesses {
+            event["witness"] = streams.observe(&u.room_id, &u.pcm_f32le);
+        }
+        published.push(event);
     }
     for d in &drivers {
         d.shutdown.send_replace(true);

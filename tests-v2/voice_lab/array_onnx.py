@@ -26,6 +26,7 @@ def source():
     files = [
         lab.RUST,
         lab.RUST.with_suffix("") / "measured.rs",
+        lab.RUST.with_suffix("") / "measured" / "witness.rs",
         crate / "Cargo.toml",
         *(crate / "src").rglob("*.rs"),
         *(
@@ -194,7 +195,7 @@ def analyze(plan, native, cache, reference=None):
     )
 
 
-def invoke(plan, models, ort, bank, group, tmp, extra=None):
+def invoke(plan, models, ort, bank, group, tmp, extra=None, *, witness=None):
     config = tmp / "plan.json"
     output = tmp / "observed.jsonl"
     trace_path = tmp / "trace.jsonl"
@@ -214,6 +215,9 @@ def invoke(plan, models, ort, bank, group, tmp, extra=None):
     )
     if extra:
         env["NEXA_ARRAY_PROBE"] = str(extra["head"])
+    if witness is not None:
+        require(extra and not group, "witness_needs_paired_probe")
+        env["NEXA_ARRAY_WITNESS"] = "sustained-v1"
     command = lab.CARGO.copy()
     pos = command.index("--test")
     command[pos:pos] = ["--features", "hardware,voice-lab" if group else "hardware"]
@@ -227,9 +231,10 @@ def invoke(plan, models, ort, bank, group, tmp, extra=None):
     with trace_path.open(encoding="utf8") as f:
         cache = traces((json.loads(line) for line in f), bool(extra))
     with output.open(encoding="utf8") as f:
+        rows = (json.loads(line) for line in f)
         result = analyze(
             plan,
-            (json.loads(line) for line in f),
+            rows if witness is None else map(witness, rows),
             cache,
             extra["reference"] if extra else None,
         )
