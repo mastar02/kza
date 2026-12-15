@@ -238,9 +238,17 @@ multi_rate_wake = { room_id = "escritorio", verifier_model = "stt/nemo-parakeet-
   la confianza de Whisper, la antigüedad y la gramática. El margen de
   silencio para Parakeet es de 320 ms por extremo. El verificador tiene
   1,8 s. Si falla, queda vacío o vence, se descarta el intento.
-- Solo pasan el encendido o apagado de la luz, el color con permiso RGB,
-  el conjunto explícito de la propia habitación, «¿cómo está la luz del
-  escritorio?» y «¿qué hora es?». Sin sala explícita se exige al menos 0,60
+- Para actuar solo pasan el encendido o apagado de la luz, el color con
+  permiso RGB y el conjunto explícito de la propia habitación. Para leer
+  se admiten «¿cómo está la luz del escritorio?» y «¿qué hora es?».
+  En la candidata 2.5.24 también se ensayan «decime la hora», «¿qué hora
+  tenés?», «¿cómo está la luz?» y «¿qué brillo tiene la luz?». Estas formas
+  nuevas exigen al menos 0,60, una activación sin competencia y un origen
+  inequívoco. Solo se consulta el estado de la luz local. Los dos motores
+  deben conservar la pregunta directa, sin citas ni otra cláusula. El
+  desencadenante acústico solo no permite usar estas variantes. Ver
+  `pipeline/multi_rate.rs` y las pruebas de consultas en `nexa-brain`.
+  Sin sala explícita se exige al menos 0,60
   y activación única para cambiar una luz. Un pedido de encendido o apagado
   local que no cumpla ese requisito pide la sala. El color ambiguo se descarta.
   La vía adicional no permite clima, escenas, programaciones, modelo
@@ -402,6 +410,16 @@ revertir, volver al paquete anterior completo con el instalador de KZA.
 Evitar mezclar un proceso de audio nuevo con un receptor que ignore el
 campo de sala incierta. Antes de reiniciar, terminar las comparaciones
 privadas útiles.
+
+**Extensión propuesta para 2.5.24** · 2026-12-15. Si al menos tres
+micrófonos compiten y el que tenía la mayor evidencia vuelve a activarse,
+descartar su máximo anterior podía ocultar también el de otra sala. Se
+conservan los dos valores más altos de salas distintas por categoría
+(voz sostenida que cedió y pico rechazado). Se excluye la sala propia al
+decidir. Los valores heredados permiten vetar una captura y nunca acreditan
+su ubicación. La memoria queda acotada a la elección activa, que puede
+alargarse si hay varios solapamientos seguidos. Se descartó guardar un
+historial de todas las capturas. Ver `arbiter::tests::retrigger`.
 
 ### Segunda orden de luz en la misma sala
 
@@ -565,6 +583,11 @@ usar «luz cálida». La temperatura y el color son controles diferentes.
   competencia de al menos 0,60. Con destino explícito se exige 0,50
   además de los controles habituales. El permiso de repetir una orden
   breve de encendido no se extiende al color.
+- **Variante propuesta para 2.5.24** · 2026-12-15. En una orden directa
+  se admite también «poné amarilla la luz» y «poné amarillas las luces».
+  Se aplica el mismo control RGB a ambas posiciones del adjetivo. Si
+  falta la capacidad o se mezclan colores, comprobar que no se haya
+  enviado una orden de encendido genérica. Ver `light_color.rs`.
 - En **Casa**, abrir la luz, elegir un color y enviar. El selector empieza
   vacío. Para ofrecerlo y ejecutar se vuelven a comprobar el permiso
   `rgb_color` y la compatibilidad real (`hs`, `xy`, `rgb`, `rgbw` o
@@ -912,6 +935,72 @@ recibos. Tramos ambientales, recuperados, secundarios, con recorte inicial,
 de seguimiento, de origen incierto o de versiones sin origen identificado
 quedan sin simulación. Los resultados desaparecen con la ventana privada.
 La pausa para visitas y el límite de 24 horas siguen vigentes.
+
+Las comparaciones locales ceden el turno al habla en vivo. En la candidata
+2.5.24, cuando el intervalo mínimo entre las segundas lecturas ambientales
+pendientes ya suma cinco segundos, la primera oportunidad de comparar un
+pedido con el tercer motor puede adelantarse a esa cola. Los segundos
+intentos de pedidos van primero. Si el tercer motor está ocupado o se
+interrumpe, el reintento pierde esa prioridad. Se respeta el presupuesto
+de caducidad más próximo en ambos relojes. Un resultado pendiente puede
+perderse al reiniciar.
+
+### Ensayo de voz sin ejecución
+
+**Estado** `proposed` · 2026-12-15 · Nexa v2. En 2.5.24 se propone
+observar pedidos de prueba con la captura de la instalación y sin encender
+dispositivos. Un interruptor fijo al arrancar evita que un cambio de
+consentimiento, una pausa o un fallo del archivo reactive la ejecución.
+Sustituir un único cliente de Home Assistant dejaría abiertas otras vías
+de salida, como temporizadores o respuestas habladas.
+
+1. Como operador de Nexa, avisar a los habitantes. Esperar que terminen
+   las lecturas privadas útiles y guardar una copia comprobada de la
+   configuración. Con el paquete compatible, bajo `[audio]` y antes de
+   cualquier subsección, usar `voice_evaluation_only = true`. Por defecto
+   está desactivado y la clave se omite. Aplicar el cambio mediante el
+   procedimiento de servicio de KZA.
+2. Comprobar la versión de Brain, la conexión con audio y el aviso
+   **Ensayo de voz activo** en la revisión de Casa o Acceso. Verificar
+   además que el estado administrativo de la revisión tenga
+   `voice_evaluation_only` explícitamente a `true`. Si el dato falta, está
+   desactualizado o hay procesos de versiones distintas, suspender el
+   ensayo. Nunca probar una acción para averiguar si está bloqueada.
+3. El bloqueo comprende los pedidos de voz de todas las salas. Ocurre
+   antes del enrutador y del modelo conversacional. Los controles
+   manuales, las tareas ya programadas y la interrupción acústica de una
+   reproducción son independientes. La prueba no requiere ningún cambio
+   en Home Assistant.
+4. Únicamente con consentimiento vigente y sin visitas, anotar sala,
+   hora, cantidad de pedidos y pausas esperadas. Separarlos al menos
+   12 segundos. Para cada intento buscar primero la actividad acústica,
+   la publicación y el turno con `admitted=false` y motivo
+   `voice_evaluation_only`. Los descartes previos al turno, incluidos
+   duplicados o audio vencido, pueden no producir ese evento.
+5. Solo un intento archivado en la ventana privada permite la lectura
+   inicial del ensayo. En la vista privada se distingue pendiente, con
+   texto, vacía, fallida, vencida, cancelada u omitida por falta de
+   capacidad. Borrar un pedido retira su fila y cancela las lecturas
+   iniciales pendientes en esa ventana. Las alternativas de las filas
+   vigentes pueden continuar al quedar libre el sistema. Una conversación
+   sin intento cercano puede orientar la búsqueda de un nombre perdido.
+   Un pedido anunciado que falta en ambos registros también cuenta como
+   omisión. La ausencia de respuesta hablada es esperada durante el ensayo.
+6. Al aparecer visitas, pausar y borrar audios. El bloqueo de ejecución
+   sigue activo aun en pausa. Para salir del ensayo confirmar que la tanda
+   terminó, agotar las comparaciones útiles y avisar antes de reactivar
+   la voz. Restaurar la configuración compatible comprobando cambios
+   intermedios. Reiniciar Brain con su servicio de usuario y verificar el
+   estado desactivado. Para volver a 2.5.23 quitar primero la clave nueva,
+   usar `deploy/install-release.sh --user rollback v2.5.23` desde la
+   instalación y comprobar el manifiesto, servicios y panel. El respaldo
+   no contiene los pedidos de la ventana efímera.
+
+Pruebas reproducibles en `nexa-brain/tests/e2e/voice_evaluation.rs`,
+`pipeline::review::tests`, `routes::voices::private::tests` y
+`frontend/tests/privateReview.test.ts`. Los resultados del panel representan
+una interpretación con gramática y casa simulada. Este modo no acredita
+admisión normal, ejecución de una acción ni audibilidad en un parlante.
 
 ### Recuperación del proceso de voz
 
