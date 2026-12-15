@@ -56,6 +56,18 @@ async fn direct_time_and_light_questions_stay_local_and_do_not_arm_a_followup() 
             false,
             0.82,
         ),
+        (
+            "Nexa, ¿está prendida la luz del escritorio?",
+            "nexa esta prendida la luz del escritorio",
+            false,
+            0.60,
+        ),
+        (
+            "Nexa, ¿la luz del escritorio está apagada?",
+            "Nexa, ¿la luz del escritorio está apagada?",
+            false,
+            0.91,
+        ),
         // Preserve the two established readings at the old floor.
         ("Nexa, ¿qué hora es?", "Nexa que hora es", true, 0.55),
         (
@@ -119,6 +131,47 @@ async fn direct_time_and_light_questions_stay_local_and_do_not_arm_a_followup() 
 }
 
 #[tokio::test]
+async fn current_weather_only_reads_the_configured_cache() -> Result {
+    let (mut h, ha) = setup_queries().await?;
+    let mut events = room_events(&mut h).await?;
+    for (id, original, verifier) in [
+        (
+            "now",
+            "Nexa, ¿qué temperatura hace?",
+            "Nexa que temperatura hace",
+        ),
+        (
+            "outside",
+            "Nexa, ¿qué temperatura hace afuera?",
+            "Nexa que temperatura hace afuera",
+        ),
+        (
+            "degrees",
+            "Nexa, ¿cuántos grados hace?",
+            "Nexa cuantos grados hace",
+        ),
+    ] {
+        let mut clip = multi_rate_clip(&h, id, verifier);
+        clip.wake_score = 0.60;
+        h.capture_clip(original, clip).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{id} {turn}");
+        assert_eq!(turn["reason"], "verified_multi_rate_query");
+        assert_eq!(turn["path"], "PATH_TYPE_FAST_WEATHER");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        assert_eq!(reply, "Hay 21 grados, soleado, 55 por ciento de humedad.");
+    }
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert!(sent(&ha).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn neither_reader_can_turn_a_quote_or_an_indirect_request_into_a_query() -> Result {
     let (mut h, ha) = setup_queries().await?;
     let mut events = room_events(&mut h).await?;
@@ -137,6 +190,22 @@ async fn neither_reader_can_turn_a_quote_or_an_indirect_request_into_a_query() -
         ("Nexa, ¿qué hora tenemos?", "Nesa, ¿qué hora tenemos?"),
         ("Nexa, ¿cómo está la luz?", ""),
         ("¿Cómo está la luz?", "Nexa cómo está la luz"),
+        (
+            "Nexa, ¿qué temperatura hace?",
+            "Nexa, qué temperatura hace mañana",
+        ),
+        (
+            "Nexa, ¿qué temperatura hace?",
+            "Nexa, «qué temperatura hace»",
+        ),
+        (
+            "Nexa, ¿está prendida la luz del escritorio?",
+            "Nexa apaga la luz del escritorio",
+        ),
+        (
+            "Nexa, está prendida la luz del escritorio.",
+            "Nexa, ¿está prendida la luz del escritorio?",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -160,6 +229,14 @@ async fn neither_reader_can_turn_a_quote_or_an_indirect_request_into_a_query() -
         "Nexa, ¿cómo está la luz? ¡Apagala!",
         "Nexa, ¿cómo está el aire?",
         "Nexa, la luz está encendida.",
+        "Nexa, está prendida la luz del escritorio.",
+        "Nexa, ¿está prendida la luz de la cocina?",
+        "Nexa, ¿está apagado el aire del escritorio?",
+        "Nexa, ¿qué temperatura hace mañana?",
+        "Nexa, ¿qué temperatura hace en casa?",
+        "Nexa, ¿qué temperatura hace en la cocina?",
+        "Nexa, ¿qué temperatura hace? Apagá la luz.",
+        "Nexa, poné la temperatura a 21 grados.",
         "Nexa, decime la hora, Alexa.",
         "Nexa, decime. La hora.",
         "Dijo Nexa, decime la hora.",
@@ -190,6 +267,8 @@ async fn new_local_questions_require_an_uncontested_wake_at_the_higher_floor() -
         "Nexa, decime la hora",
         "Nexa, ¿qué hora tenemos?",
         "Nexa, ¿cómo está la luz?",
+        "Nexa, ¿está prendida la luz del escritorio?",
+        "Nexa, ¿qué temperatura hace?",
     ]
     .into_iter()
     .enumerate()

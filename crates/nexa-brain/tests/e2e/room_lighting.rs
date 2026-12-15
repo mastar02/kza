@@ -84,6 +84,12 @@ async fn setup_fixture(
                 json!({"entity_id":LAMP,"state":state(&lamp),"attributes":{}}),
                 json!({"entity_id":EFFECT,"state":status,"attributes":{}}),
             ];
+            if capture_model_posts {
+                rows.push(json!({
+                    "entity_id":"weather.fixture","state":"sunny",
+                    "attributes":{"temperature":21,"humidity":55}
+                }));
+            }
             if let Some(id) = second {
                 rows.push(json!({"entity_id":id,"state":"off","attributes":{}}));
             }
@@ -131,6 +137,7 @@ async fn setup_fixture(
     let mut h = Harness::start_with_sync(|cfg| {
         cfg.core.home_assistant.url = ha.uri();
         if capture_model_posts {
+            cfg.core.home_assistant.weather_entity = "weather.fixture".into();
             cfg.core.llm.fast_router_url = format!("{}/fast/v1", ha.uri());
             cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", ha.uri());
         }
