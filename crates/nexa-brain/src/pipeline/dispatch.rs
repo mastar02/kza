@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use nexa_nlu::{
     gate::{GateContext, SttConfidence},
+    grammar::HomeCommand,
     household::HouseholdIntent,
     normalize::words,
     router_engine::{Route, RouteContext, RoutedTurn},
@@ -213,6 +214,65 @@ pub(super) struct PreparedVoice {
 }
 
 impl Brain {
+    /// A second recognizer can veto a device request, never grant it.
+    /// Compare complete parsed effects rather than token sets: punctuation
+    /// can turn a command into a question, and voseo can vary by engine.
+    fn conflicting_action_evidence(
+        &self,
+        utterance: &AudioUtterance,
+        primary: &str,
+        route: &Route,
+        context: RouteContext<'_>,
+    ) -> bool {
+        let shadow = utterance.parakeet_shadow_text.as_str();
+        if shadow.trim().is_empty()
+            || shadow == primary
+            || utterance.kind() == UtteranceKind::MultiRateWake
+            || !(matches!(route, Route::Domotics(_))
+                || matches!(route, Route::Compound(intent) if intent.parts.iter().any(|part| part.command.is_some())))
+        {
+            return false;
+        }
+        let mut other = self.router.route(shadow, context);
+        if utterance.kind() == UtteranceKind::RecoveredCommand
+            && !self.router.restrict_recovered_home(&mut other)
+        {
+            return true;
+        }
+        if let Route::Domotics(command) = route
+            && command.slots.rgb_color.is_some()
+        {
+            return super::split_light::direct_color(utterance, &other).as_ref() != Some(command);
+        }
+        let room = &utterance.room_id;
+        let same = |left: &HomeCommand, right: &HomeCommand| {
+            left == right
+                || (left.domain == right.domain
+                    && left.room == right.room
+                    && left.room_only == right.room_only
+                    && self
+                        .resolve_voice_action(left, room)
+                        .zip(self.resolve_voice_action(right, room))
+                        .is_some_and(|(a, b)| a == b))
+        };
+        match (route, &other.route) {
+            (Route::Domotics(a), Route::Domotics(b)) => !same(a, b),
+            (Route::Compound(a), Route::Compound(b)) => {
+                a.parts.len() != b.parts.len()
+                    || a.parts.iter().zip(&b.parts).any(|(a, b)| {
+                        a.security_refusal != b.security_refusal
+                            || a.intent != b.intent
+                            || match (&a.command, &b.command) {
+                                (Some(a), Some(b)) => !same(a, b),
+                                (None, None) => false,
+                                _ => true,
+                            }
+                    })
+            }
+            _ => true,
+        }
+    }
+
     /// Decide whether an utterance deserves a turn before interrupting any current one.
     pub(super) async fn prepare_voice(
         &self,
@@ -264,26 +324,24 @@ impl Brain {
             .call(move |db| Ok(!db.ringing_timers(&ring_room)?.is_empty()))
             .await
             .map_err(crate::tasks::household_status)?;
-        let mut routed = self.router.route(
-            &stt.text,
-            RouteContext {
-                gate: GateContext {
-                    confidence: SttConfidence {
-                        no_speech_prob: Some(stt.no_speech_prob),
-                        avg_logprob: Some(stt.avg_logprob),
-                        compression_ratio: Some(stt.compression_ratio),
-                    },
-                    stt_vetoed: !valid_confidence,
-                    ring_stop_open: ring_open,
-                    ..GateContext::default()
+        let context = RouteContext {
+            gate: GateContext {
+                confidence: SttConfidence {
+                    no_speech_prob: Some(stt.no_speech_prob),
+                    avg_logprob: Some(stt.avg_logprob),
+                    compression_ratio: Some(stt.compression_ratio),
                 },
-                acoustic_wake: wake,
-                source_room: (!recovered).then_some(room),
-                wake_score: utterance.wake_score,
-                rms: utterance.rms,
-                ..RouteContext::default()
+                stt_vetoed: !valid_confidence,
+                ring_stop_open: ring_open,
+                ..GateContext::default()
             },
-        );
+            acoustic_wake: wake,
+            source_room: (!recovered).then_some(room),
+            wake_score: utterance.wake_score,
+            rms: utterance.rms,
+            ..RouteContext::default()
+        };
+        let mut routed = self.router.route(&stt.text, context);
         let shadow = words(&utterance.parakeet_shadow_text);
         let corroborated = !shadow.is_empty() && shadow == words(&stt.text);
         let shadow_veto_ok = shadow.is_empty() || corroborated;
@@ -532,6 +590,8 @@ impl Brain {
             Some(drop_reason)
         } else if low_confidence_llm {
             Some("low_confidence_llm")
+        } else if self.conflicting_action_evidence(utterance, &stt.text, &routed.route, context) {
+            Some("conflicting_action_evidence")
         } else {
             None
         };

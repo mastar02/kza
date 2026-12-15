@@ -112,3 +112,88 @@ async fn one_capture_is_consumed_once_even_if_resent_from_another_room() -> Resu
     assert_eq!(posts(&ha).await?, [expected.clone(), expected]);
     h.stop().await
 }
+
+#[tokio::test]
+async fn contradictory_transcripts_never_send_or_authorize_a_followup() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let primary = "Nexa, prendé la luz.";
+    let dim = "Nexa, poné la luz al 40 por ciento";
+    let both = "Nexa, prendé la luz del living y apagá la luz del hall";
+    for (i, (text, other)) in [
+        (primary, "Nexa, apagá la luz."),
+        (primary, "Nexa, no prendas la luz."),
+        (primary, "Nexa, prendé la luz del hall."),
+        (primary, "Nexa, encendé el aire en frío."),
+        (primary, "Nexa, ¿prendé la luz?"),
+        (primary, "Nexa, «prendé la luz»."),
+        (primary, "Nexa, prendé la luz mañana."),
+        (primary, "Nexa, prendé la luz al 40%."),
+        (dim, "Nexa, poné la luz al 70 por ciento."),
+        (
+            both,
+            "Nexa, prendé la luz del living y prendé la luz del hall.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("conflicting-{i}");
+        h.capture_from("living", &id, text, Kind::Command, 0.94, other)
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{text} / {other}: {turn}");
+        assert_eq!(
+            turn["reason"], "conflicting_action_evidence",
+            "{text} / {other}: {turn}"
+        );
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        assert!(posts(&ha).await?.is_empty());
+    }
+    h.capture_from(
+        "living",
+        "not-armed",
+        "Prendé la luz",
+        Kind::FollowUp,
+        0.0,
+        "",
+    )
+    .await?;
+    wait_for_expired_followup(&mut h).await?;
+    assert!(h.queries.try_recv().is_err());
+    assert!(h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn equivalent_light_transcripts_preserve_authorized_direct_actions() -> Result {
+    let (mut h, ha, _) = setup().await?;
+    for (i, other) in [
+        "Nexa prende la luz",
+        "Nexa, encendé la luz del living.",
+        "Nexa, prendé las luces de la sala.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.capture_from(
+            "living",
+            &format!("same-{i}"),
+            "Nexa, prendé la luz.",
+            Kind::Command,
+            0.78,
+            other,
+        )
+        .await?;
+        assert_eq!(receive(&mut h.spoken).await?, "Mandé la orden.", "{other}");
+        h.playback().await?;
+    }
+    h.stop().await?;
+    assert_eq!(
+        posts(&ha).await?,
+        vec![json!(["/api/services/light/turn_on", {"entity_id": LIVING}]); 3]
+    );
+    Ok(())
+}
