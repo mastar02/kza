@@ -64,3 +64,53 @@ correcciones pueden sonar como un mandato. Una palabra como *apagada*
 incluye fonemas de *apagá*. Tampoco se infiere destino, autorizaciones ni
 quién habla. Las reservas sintéticas y las voces reutilizadas de tune en
 los controles no estiman tasas del hogar. No se consulta el banco blind.
+
+## Ejecución local
+
+Usar un checkout limpio, Python con NumPy y ONNX Runtime, y las entradas
+externas de [CTC_CROPS.md](CTC_CROPS.md). En `$ASSETS/ipa` se validan las
+mismas huellas SHA-256. No se carga Turbo ni se descarga ningún archivo.
+
+| Archivo | SHA-256 |
+| --- | --- |
+| model_quantized.onnx | `4a37c09cf848075f9d35e7b9e28418615a1514066009000b5bca9e338313c7bf` |
+| vocab.json | `d732ab2456c0c017930001dc9af0b41b3b93d25b2eb9740bf9d925508d7d87d0` |
+
+Usar tres corridas nativas v2 de la misma versión, pesos, captura y receta
+Turbo FP16, haz 5, sin pistas ni VAD. Se comprueba la relectura de 320 ms
+del contrato y se ignora su texto. Fijar previamente los tres SHA-256 de
+`run.json` y el de `manifest.json` de los controles. Elegir una salida nueva
+fuera de Git y de las entradas. La opción de hilos de CPU admite 1, 2 o 4.
+
+```sh
+python tests-v2/voice_lab/verb_ctc.py "$L" "$ASSETS" "$D/verb-ipa" \
+  --tune "$TUNE/run.json" "$TUNE_SHA" \
+  --guard "$GUARD/run.json" "$GUARD_SHA" \
+  --holdout "$HOLDOUT/run.json" "$HOLDOUT_SHA" \
+  --controls "$CONTROLS" "$CONTROLS_SHA" --threads 2
+```
+
+La única salida es `run.json`. Revisar `status`, `fit.selected`, `cutoff`
+y `blocked` antes de interpretar las cifras. El bloqueo se refiere al
+criterio experimental sobre WAV íntegros del punto 5. No incorpora el
+impacto de recortes ni habilita uso en casa. El código de salida 0 significa
+que la medición terminó, incluso si se bloqueó la hipótesis. Un error de
+integridad devuelve 2 y descarta los resultados.
+
+- `reports.full_*` cubre la grilla completa. `native_*` distingue
+  `unpublished_wav`, `all_clips`, `first_clip` y `marked_cut`. El corte
+  anotado solo define un subgrupo. Los tiempos p50, p95 y p99 en ms
+  incluyen IPA y los verificadores sobre cada entrada ya leída.
+- `lexical` y `conservative` muestran `family_matrix` (familia literal del
+  texto de referencia → familia estimada), `polarity_matrix` (objetivo →
+  dirección), `exact_target` y `outcomes`. Los controles de nombre quedan
+  como `probe`. Las tablas son dispersas y omiten conteos nulos.
+- `turbo_to_ipa` distingue `both` y `none` de Turbo. En
+  `by_target_turbo_to_ipa`, por ejemplo, `off/on->off` cuenta ocasiones en
+  que Turbo dio el contrario e IPA coincidió con la referencia.
+  `no_by_reference_turbo_to_ipa` sigue el mismo orden con 1 para presencia
+  y 0 para ausencia. `no_evidence` separa prefijos parciales o eliminados.
+  El par con Turbo solo existe en recortes que tienen lectura nativa.
+- Cada bloque conserva la huella de la secuencia PCM. El informe incluye
+  las versiones, huellas de entradas, artefactos y fuentes. No se guardan
+  audios, transcripciones, puntajes individuales ni decisiones de casa.
