@@ -110,6 +110,32 @@ impl Group {
             && self.completed + 1 == candidate.peers
             && Self::clear_lead(candidate.sustained_voice, self.strongest)
     }
+
+    /// An unvoiced impact can be louder than the normalized leader yet
+    /// quieter in absolute units than a third microphone with more gain.
+    /// Compare the voiced rooms together before choosing the single blocker.
+    fn preferred<'a>(&self, current: &Claim, state: &'a State) -> Option<&'a Claim> {
+        if let Some(held) = &state.reserve {
+            return (held.candidate.peers > 1 && held.blocked_by != Some(current.id))
+                .then_some(&held.candidate);
+        }
+        if self.silent || current.sustained_voice == 0. {
+            return None;
+        }
+        let active = state.claims.iter().filter(|c| !c.won);
+        let impact = active.clone().find(|c| c.sustained_voice == 0.)?;
+        let leader = active.max_by(|a, b| a.sustained_voice.total_cmp(&b.sustained_voice))?;
+        if impact.peak_rms < leader.peak_rms
+            || !self.can_hold(leader, Some(impact.id), &state.claims)
+        {
+            return None;
+        }
+        Some(if current.id == leader.id {
+            impact
+        } else {
+            leader
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -120,6 +146,13 @@ enum Exit {
 }
 
 impl State {
+    fn cancel_group(&mut self) {
+        self.group = None;
+        if self.reserve.as_ref().is_some_and(|r| r.candidate.peers > 1) {
+            self.reserve = None;
+        }
+    }
+
     fn note_activity(&mut self, now: Instant) {
         self.last_activity = Some(self.last_activity.map_or(now, |t| t.max(now)));
     }
@@ -310,7 +343,7 @@ impl WakeArbiter {
             if !group.silent && exit == Exit::NoSpeech && withdrawn.sustained_voice == 0. {
                 group.silent = true;
             } else {
-                state.group = None;
+                state.cancel_group();
             }
         }
         if invalid_endpoint && !withdrawn.won {
@@ -361,7 +394,15 @@ impl WakeArbiter {
         state.claims[index].completed_at = Some(now);
         let current = state.claims[index].clone();
 
-        let mut contenders = state
+        if state
+            .reserve
+            .as_ref()
+            .is_some_and(|r| r.candidate.peers > 1 && r.blocked_by == Some(id))
+        {
+            // The suspected transient completed an actual endpoint.
+            state.cancel_group();
+        }
+        let contenders = state
             .claims
             .iter()
             .filter(|other| other.id != current.id && other.room_id != current.room_id)
@@ -377,22 +418,21 @@ impl WakeArbiter {
                 claim.peak_rms
             }
         };
-        let better = contenders
-            .find(|other| {
-                if other.won {
-                    return true;
-                }
-                match level(other).total_cmp(&level(&current)) {
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Less => false,
-                    std::cmp::Ordering::Equal => {
-                        match other.wake_score.total_cmp(&current.wake_score) {
-                            std::cmp::Ordering::Greater => true,
-                            std::cmp::Ordering::Less => false,
-                            std::cmp::Ordering::Equal => other.id < current.id,
-                        }
-                    }
-                }
+        let rank = |a: &Claim, b: &Claim| {
+            a.won
+                .cmp(&b.won)
+                .then_with(|| level(a).total_cmp(&level(b)))
+                .then_with(|| a.wake_score.total_cmp(&b.wake_score))
+                .then_with(|| b.id.cmp(&a.id))
+        };
+        let better = state
+            .group
+            .as_ref()
+            .and_then(|g| g.preferred(&current, &state))
+            .or_else(|| {
+                contenders
+                    .max_by(|a, b| rank(a, b))
+                    .filter(|best| rank(best, &current).is_gt())
             })
             .cloned();
 
@@ -432,7 +472,7 @@ impl WakeArbiter {
                 group.completed += 1;
                 group.strongest = group.strongest.max(current.sustained_voice);
             } else {
-                state.group = None;
+                state.cancel_group();
             }
         }
         state.claims.remove(index);
@@ -1176,6 +1216,64 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn group_never_loses_its_normalized_leader_to_absolute_gain_while_waiting() {
+        for begin in completion_orders() {
+            for order in completion_orders() {
+                for impact in [0.04, 0.06] {
+                    let t = Instant::now();
+                    let arb = WakeArbiter::synthetic_group();
+                    let mut claims: [Option<WakeClaim>; 3] = [None, None, None];
+                    for n in begin.into_iter().filter(|&v| v < 3) {
+                        let level = [0.03, 0.05, impact][n];
+                        let room = ["hall", "cocina", "living"][n];
+                        let c = arb.begin(room, t, 0.9, level);
+                        if n != 2 {
+                            for _ in 0..3 {
+                                c.observe_frame(level, 0.9, [0.0075, 0.025][n]);
+                            }
+                        }
+                        claims[n] = Some(c);
+                    }
+                    let mut held = None;
+                    for n in order.into_iter().filter(|&v| v < 3) {
+                        let c = claims[n].take().unwrap();
+                        if n == 2 {
+                            c.reject_silence();
+                        } else {
+                            let (out, deferred, _) = c.finish_or_wait(0.01, t);
+                            assert!(
+                                matches!(out, ArbitrationOutcome::Yielded { .. }),
+                                "{begin:?} {order:?} {impact}"
+                            );
+                            assert_eq!(deferred.is_some(), n == 0, "{begin:?} {order:?} {impact}");
+                            if deferred.is_some() {
+                                held = deferred;
+                            }
+                        }
+                    }
+                    assert_eq!(held.unwrap().poll(t, false), Some(ArbitrationOutcome::Won));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loss_of_a_third_microphone_immediately_cancels_while_the_blocker_is_active() {
+        let t = Instant::now();
+        let arb = WakeArbiter::synthetic_group();
+        let leader = voiced(&arb, "hall", t, 0.08);
+        let blocker = arb.begin("living", t, 0.95, 0.25);
+        let other = voiced(&arb, "escritorio", t, 0.025);
+        let held = leader.finish_or_wait(0.03, t).1.unwrap();
+        drop(other);
+        assert!(matches!(
+            held.poll(t, false),
+            Some(ArbitrationOutcome::Yielded { .. })
+        ));
+        blocker.reject_silence();
     }
 
     #[test]

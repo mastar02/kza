@@ -960,14 +960,21 @@ fn wake_preroll_start(history: &VecDeque<PrerollFrame>, speaking: bool, floor: f
 /// Different microphone triggers can straddle the same stressed syllable.
 fn voice_lead(
     history: &VecDeque<PrerollFrame>,
+    start: usize,
+    strong: [bool; 2],
     at: Option<FrameOrigin>,
     threshold: f32,
 ) -> [f32; 2] {
     let mut result = [0.; 2];
     let Some(mut next) = at else { return result };
-    for ((pcm, voiced, older), slot) in history.iter().rev().zip(result.iter_mut().rev()) {
+    for ((pcm, voiced, older), (slot, confirmed)) in history
+        .range(start..)
+        .rev()
+        .zip(result.iter_mut().zip(strong).rev())
+    {
         let Some(prev) = older else { break };
         if !voiced
+            || !confirmed
             || prev.index.checked_add(1) != Some(next.index)
             || !next.bound.accepts(prev.bound)
         {
@@ -1816,6 +1823,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut secondary = SecondaryWake::default();
     let mut provisional: Option<(PostWakeEndpoint, Recording)> = None;
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
+    // Pre-roll accepts a softer onset than room ranking. Keep the last
+    // two strict VAD decisions, synchronized with the retained frames.
+    let mut strong_lead = [false; 2];
     let mut prefix_guard = PrefixGuard::default();
     let mut interrupted = InterruptedSpeech::default();
     let mut echo_tail = crate::echo::EchoTail::default();
@@ -2314,7 +2324,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             ambient_history = AmbientHistory::default();
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
             let lead = if !speaking && interruption_frames == 0 && !recording.leading_speech_cut {
-                voice_lead(&preroll, origin, endpoint.level_threshold())
+                voice_lead(
+                    &preroll,
+                    start,
+                    strong_lead,
+                    origin,
+                    endpoint.level_threshold(),
+                )
             } else {
                 [0.; 2]
             };
@@ -2440,6 +2456,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // Require real Silero VAD speech for pre-roll voicing so non-speech clatter
             // (e.g. dishes/water in cocina) never sets preroll_voiced=true.
             let frame_voiced = (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech);
+            strong_lead = [strong_lead[1], (0.5..=1.0).contains(&speech)];
             prefix_guard.push(frame_voiced, rms);
             preroll.push_back((*frame, frame_voiced, origin));
         }
@@ -2884,11 +2901,21 @@ mod onset_tests {
             ([0.125; FRAME_SAMPLES], true, at(2)),
             ([0.25; FRAME_SAMPLES], true, at(3)),
         ]);
-        let lead = |h: &VecDeque<_>| voice_lead(h, at(4), 0.0625);
+        let lead = |h: &VecDeque<_>| voice_lead(h, 0, [true; 2], at(4), 0.0625);
         assert_eq!(lead(&history), [2., 4.]);
-        assert_eq!(voice_lead(&history, None, 0.0625), [0.; 2]);
-        assert_eq!(voice_lead(&history, at(5), 0.0625), [0.; 2]);
-        assert_eq!(voice_lead(&history, at(4), 0.5), [0.; 2]);
+        assert_eq!(voice_lead(&history, 3, [true; 2], at(4), 0.0625), [0.; 2]);
+        assert_eq!(voice_lead(&history, 2, [true; 2], at(4), 0.0625), [0., 4.]);
+        assert_eq!(
+            voice_lead(&history, 0, [true, false], at(4), 0.0625),
+            [0.; 2]
+        );
+        assert_eq!(
+            voice_lead(&history, 0, [false, true], at(4), 0.0625),
+            [0., 4.]
+        );
+        assert_eq!(voice_lead(&history, 0, [true; 2], None, 0.0625), [0.; 2]);
+        assert_eq!(voice_lead(&history, 0, [true; 2], at(5), 0.0625), [0.; 2]);
+        assert_eq!(voice_lead(&history, 0, [true; 2], at(4), 0.5), [0.; 2]);
         history[1].1 = false;
         assert_eq!(lead(&history), [0., 4.]);
         history[1].1 = true;
