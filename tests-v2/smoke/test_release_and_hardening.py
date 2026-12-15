@@ -179,7 +179,11 @@ def package(inputs, version="v1", *extra, ok=True):
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux production package")
-@pytest.mark.parametrize("backend", [b"", b"simulation-only", b"voice-lab", b"linux-hardware-extra"])
+@pytest.mark.parametrize("backend", [
+    b"", b"simulation-only", b"voice-lab", b"linux-hardware-extra",
+    b"linux-hardware\nnexa-audiod capture=voice-lab",
+    b"simulation-only\nnexa-audiod capture=linux-hardware",
+])
 def test_packager_refuses_missing_or_nonproduction_capture(inputs, backend):
     binary = inputs / "bin/nexa-audiod"
     shutil.copy("/usr/bin/true", binary)

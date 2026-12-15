@@ -30,6 +30,16 @@ const GRPC_SHUTDOWN_GRACE: Duration = Duration::from_millis(300);
 const WORKER_THREADS: usize = 4;
 const MAX_BLOCKING_THREADS: usize = 16;
 
+// Also read by the Linux release packager. Keep an entire line in the
+// linked executable so a later Cargo invocation cannot silently swap modes.
+const CAPTURE_MODE: &str = if cfg!(feature = "voice-lab") {
+    "nexa-audiod capture=voice-lab\n"
+} else if cfg!(all(target_os = "linux", feature = "hardware")) {
+    "nexa-audiod capture=linux-hardware\n"
+} else {
+    "nexa-audiod capture=simulation-only\n"
+};
+
 type DaemonResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Debug)]
@@ -79,6 +89,7 @@ fn invalid(message: &str) -> io::Error {
 fn main() -> DaemonResult<()> {
     let Some(options) = Options::parse()? else {
         println!("Usage: nexa-audiod [--config-dir DIR] [--simulation] [--socket PATH]");
+        print!("{CAPTURE_MODE}");
         return Ok(());
     };
     tracing_subscriber::fmt()
