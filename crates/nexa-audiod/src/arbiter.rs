@@ -797,6 +797,7 @@ fn prune(claims: &mut Vec<Claim>, now: Instant) {
 mod tests {
     use super::*;
 
+    mod localization;
     mod retrigger;
 
     #[test]
