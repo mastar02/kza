@@ -70,11 +70,14 @@ class FakeWhisperFactory:
         self.label = label
         self.loads = 0
         self.fail = False
+        self.load_hook: Callable[[], None] | None = None
         self.hook: Callable[[], None] | None = None
         self.models: list[FakeWhisperModel] = []
 
     def __call__(self) -> FakeWhisperModel:
         self.loads += 1
+        if self.load_hook is not None:
+            self.load_hook()
         if self.fail:
             raise RuntimeError("simulated load failure")
         model = FakeWhisperModel(self.label, lambda: self.hook() if self.hook else None)
@@ -175,6 +178,7 @@ class FakeSentenceTransformer:
 @dataclass
 class Fakes:
     command: FakeWhisperFactory = field(default_factory=lambda: FakeWhisperFactory("cmd"))
+    review: FakeWhisperFactory = field(default_factory=lambda: FakeWhisperFactory("review"))
     ambient: list[FakeWhisperFactory] = field(default_factory=list)
     tts_results: int = 3
     tts_gates: list[threading.Event] = field(default_factory=list)
@@ -192,6 +196,7 @@ class Fakes:
 
         return ModelLoaders(
             command_stt=self.command,
+            review_stt=self.review,
             ambient_stt=lambda i: self.ambient[i],
             tts=tts,
             speaker=lambda: self.ecapa,

@@ -37,6 +37,7 @@ to blobs. The worker reuses these files across restarts with network access disa
 | `runtime.py` | Slot composition root (DI of model loaders), startup loads, health, reload routing |
 | `slot.py` | `ModelSlot`: one model, own `ThreadPoolExecutor(1)` (or `to_thread` for CPU), drain → unload → `del`+`gc` → recreate |
 | `whisper_slot.py` | `stt-command` (shared with AMBIENT in production) or a separate AMBIENT pool `stt-ambient-{0..N-1}`. VAD defaults to off for COMMAND and on for AMBIENT. |
+| `review.py` | Private comparisons on a dedicated CPU worker, excluded from startup, health and reload |
 | `tts_slot.py` | Kokoro-82M, one `TtsAudioChunk` per `KPipeline` Result, stop at next Result on cancel |
 | `speaker_slot.py` | Single ECAPA-TDNN, raw 192-d vector only (voice ≠ person ≠ account ≠ role) |
 | `embed_slot.py` | BGE-M3 on CPU, 1024-d, `asyncio.to_thread` |
@@ -44,6 +45,7 @@ to blobs. The worker reuses these files across restarts with network access disa
 | `pb/` | Generated stubs — regenerate with `scripts/gen_pb.py`, never edit |
 
 ## Contracts
+- **Private review.** `STT_MODE_REVIEW` accepts up to 12 s of original PCM, Spanish, beam 1 and no hints. It disables VAD and returns `whisper-large-v3-int8-cpu`. The first request loads only `<models_dir>/whisper-large-v3` offline with four CPU threads. Review uses `ml.models_dir` if set and otherwise `paths.models_dir`. A failed load stays unavailable until restart. Concurrent reviews fail immediately. Cancellation returns control to the caller while the one native operation drains. Shutdown unloads the model on its own thread.
 - **Shared Whisper queue.** `ml.max_pending` bounds running and waiting commands together. Ambient requests have a separate waiting limit of the same size. Commands take priority when the model becomes idle, with FIFO order within each mode. A cancelled waiter frees its place. A running inference keeps the slot until its native thread finishes. Reload rejects both queues with `UNAVAILABLE`.
 - **Socket ownership:** the worker holds an exclusive lock on a private `0700` directory beside the public socket. gRPC binds to `.ml.sock/s` and the worker publishes a `0600` hard link as `ml.sock`. Shutdown withdraws only that link. The empty lock directory stays available for the next process. Reserve three additional bytes for the private Unix socket path.
 - **Slot ids** (`GetHealth.models[].slot_id`, `ReloadModel.slot_id`): `stt-command`, `stt-ambient-<i>`, `tts`, `speaker`, `embed`.

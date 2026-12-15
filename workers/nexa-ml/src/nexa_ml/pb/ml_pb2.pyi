@@ -14,9 +14,11 @@ class SttMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     STT_MODE_UNSPECIFIED: _ClassVar[SttMode]
     STT_MODE_COMMAND: _ClassVar[SttMode]
     STT_MODE_AMBIENT: _ClassVar[SttMode]
+    STT_MODE_REVIEW: _ClassVar[SttMode]
 STT_MODE_UNSPECIFIED: SttMode
 STT_MODE_COMMAND: SttMode
 STT_MODE_AMBIENT: SttMode
+STT_MODE_REVIEW: SttMode
 
 class ModelSlotHealth(_message.Message):
     __slots__ = ("slot_id", "model_name", "device", "state", "vram_mib", "consecutive_failures")

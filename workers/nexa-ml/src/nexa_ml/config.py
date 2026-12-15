@@ -69,6 +69,7 @@ class MlConfig:
         embeddings_device: Embedding device (CPU by policy).
         embed_max_texts: Maximum texts per ``EmbedText`` call.
         models_dir: Optional local model root (download/cache dir); ``None`` uses library defaults.
+        paths_models_dir: Shared ``paths.models_dir`` for offline review only.
         offline: Force Hugging Face offline mode (the unit enforces ``IPAddressDeny=any``).
         max_pending: Maximum queued+running requests per slot before ``RESOURCE_EXHAUSTED``.
         startup_timeout_s: Budget for initial model loads before ``READY=1``.
@@ -97,6 +98,7 @@ class MlConfig:
     embeddings_device: str = "cpu"
     embed_max_texts: int = 64
     models_dir: str | None = None
+    paths_models_dir: str | None = None
     offline: bool = True
     max_pending: int = 8
     startup_timeout_s: float = 110.0
@@ -174,8 +176,11 @@ def parse_ml_section(document: dict[str, object]) -> MlConfig:
     if not isinstance(section, dict):
         raise ConfigError("[ml] must be a table")
     hints = typing.get_type_hints(MlConfig)
-    known = {f.name for f in dataclasses.fields(MlConfig)}
+    known = {f.name for f in dataclasses.fields(MlConfig)} - {"paths_models_dir"}
     values: dict[str, object] = {}
+    paths = document.get("paths")
+    if isinstance(paths, dict) and isinstance(paths.get("models_dir"), str):
+        values["paths_models_dir"] = paths["models_dir"]
     for key, value in section.items():
         if key not in known:
             logger.warning("Ignoring unknown ml config key %s", key)

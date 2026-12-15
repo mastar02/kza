@@ -29,6 +29,7 @@ from nexa_ml.embed_slot import EMBED_SLOT_ID
 from nexa_ml.notify import SdNotifier
 from nexa_ml.observability import InferenceTiming
 from nexa_ml.pb import common_pb2, ml_pb2, ml_pb2_grpc
+from nexa_ml.review import REVIEW_MAX_SECONDS, REVIEW_SLOT_ID
 from nexa_ml.runtime import HealthLevel, MlRuntime
 from nexa_ml.slot import (
     InvalidInputError,
@@ -192,9 +193,10 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
     async def Transcribe(
         self, request: ml_pb2.TranscribeRequest, context: grpc.aio.ServicerContext
     ) -> ml_pb2.TranscribeResponse:  # noqa: N802
-        """Route COMMAND to the turbo slot and AMBIENT to the large-v3 pool."""
+        """Route live speech and isolated private comparisons by mode."""
 
         async with self._observe(context, "Transcribe") as obs:
+            max_seconds = self._rt.config.max_audio_seconds
             if request.mode == ml_pb2.STT_MODE_COMMAND:
                 obs.mode = "command"
                 obs.timing.slot = COMMAND_SLOT_ID
@@ -205,11 +207,14 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 obs.timing.slot = "stt-ambient-pool"
                 target = self._rt.ambient
                 template = target.template
+            elif request.mode == ml_pb2.STT_MODE_REVIEW:
+                obs.mode = "review"
+                obs.timing.slot = REVIEW_SLOT_ID
+                target = template = self._rt.review
+                max_seconds = min(max_seconds, REVIEW_MAX_SECONDS)
             else:
-                raise InvalidInputError("mode must be COMMAND or AMBIENT")
-            audio = decode_pcm_f32le(
-                request.pcm_f32le, request.sample_rate, max_seconds=self._rt.config.max_audio_seconds
-            )
+                raise InvalidInputError("mode must be COMMAND, AMBIENT or REVIEW")
+            audio = decode_pcm_f32le(request.pcm_f32le, request.sample_rate, max_seconds=max_seconds)
             obs.audio_ms = len(audio) * 1000 // WHISPER_SAMPLE_RATE
             opts = template.options(
                 language=request.language,
@@ -467,12 +472,14 @@ async def serve(
         await stop.wait()
     finally:
         notifier.notify("STOPPING=1")
+        runtime.review.close()
         for task in (watchdog, loading):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await server.stop(STOP_GRACE_S)
         runtime.close()
+        await runtime.review.wait_closed()
         for sig in (signal.SIGTERM, signal.SIGINT):
             with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
                 loop.remove_signal_handler(sig)

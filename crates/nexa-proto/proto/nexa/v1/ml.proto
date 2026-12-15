@@ -19,6 +19,8 @@ enum SttMode {
   STT_MODE_UNSPECIFIED = 0;
   STT_MODE_COMMAND = 1;
   STT_MODE_AMBIENT = 2;
+  // Private comparison only. Original PCM up to 12 s, Spanish, beam 1, no hints.
+  STT_MODE_REVIEW = 3;
 }
 
 message ModelSlotHealth {

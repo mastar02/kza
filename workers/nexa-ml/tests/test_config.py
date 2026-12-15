@@ -11,6 +11,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 def test_repo_nexa_toml_parses() -> None:
     cfg = load_config(REPO_ROOT / "config" / "nexa" / "nexa.toml")
+    assert cfg.paths_models_dir == "/opt/nexa/models"
+    assert cfg.models_dir is None
     assert cfg.command_stt_model == "whisper-v3-turbo"
     assert cfg.command_stt_device == "cuda:0"
     assert cfg.ambient_stt_model == "whisper-v3-turbo"

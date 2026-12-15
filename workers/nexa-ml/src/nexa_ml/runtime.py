@@ -11,6 +11,7 @@ from nexa_ml import __version__
 from nexa_ml.config import MlConfig
 from nexa_ml.embed_slot import EMBED_SLOT_ID, EmbedSlot, sentence_transformer_loader
 from nexa_ml.offline import enforce_offline_env
+from nexa_ml.review import ReviewWhisper, review_loader
 from nexa_ml.slot import ExecutorKind, InvalidInputError, ModelSlot, SlotSnapshot, SlotState
 from nexa_ml.speaker_slot import SPEAKER_SLOT_ID, SpeakerSlot, ecapa_loader
 from nexa_ml.tts_slot import TTS_SLOT_ID, TtsSlot, kokoro_loader
@@ -48,6 +49,7 @@ class ModelLoaders:
     tts: Callable[[], Any]
     speaker: Callable[[], Any]
     embed: Callable[[], Any]
+    review_stt: Callable[[], Any]
 
 
 def real_loaders(config: MlConfig) -> ModelLoaders:
@@ -80,6 +82,7 @@ def real_loaders(config: MlConfig) -> ModelLoaders:
             offline=offline,
         ),
         ambient_stt=ambient,
+        review_stt=review_loader(md or config.paths_models_dir, offline=offline),
         tts=kokoro_loader(
             config.tts_model, config.tts_device, config.tts_lang_code, models_dir=md, offline=offline
         ),
@@ -103,6 +106,7 @@ class MlRuntime:
         self, config: MlConfig, loaders: ModelLoaders, clock: Callable[[], float] = time.monotonic
     ) -> None:
         self.config = config
+        self.review = ReviewWhisper(loaders.review_stt)
         self._clock = clock
         self._started = clock()
         mp = config.max_pending
@@ -246,5 +250,6 @@ class MlRuntime:
 
     def close(self) -> None:
         """Release every slot (best effort)."""
+        self.review.close()
         for slot in self._slots.values():
             slot.close()
