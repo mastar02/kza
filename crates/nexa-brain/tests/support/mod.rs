@@ -289,6 +289,8 @@ impl MlService for Ml {
                 "Nexa, prendé la luz"
             } else if request.pcm_f32le == 0.5_f32.to_le_bytes().repeat(1280) {
                 "Nexa, apagá la luz"
+            // HP100 starts at round(4096 * 4 / (1 + tan(pi * 100 / 16000))).
+            // Keep the fixture independent from the production DSP.
             } else if request.pcm_f32le.ends_with(&0_f32.to_le_bytes())
                 && request
                     .pcm_f32le

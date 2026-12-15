@@ -318,7 +318,12 @@ async fn synthetic_signal_trials_stay_on_the_authorized_page_and_never_grant_a_t
     let result = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let page = rows(&mut h, &revision).await?;
-            if page[0]["signal_trials"]["hp100"]["status"] != "pending" {
+            if ["neutral", "peak", "hp100"].iter().all(|key| {
+                matches!(
+                    page[0]["signal_trials"][key]["status"].as_str(),
+                    Some("done" | "unavailable")
+                )
+            }) {
                 break Result::<Value>::Ok(page);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
