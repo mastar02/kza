@@ -24,6 +24,54 @@ fn bytes() -> Vec<u8> {
 }
 
 #[test]
+fn the_web_and_browser_fixture_is_a_reachable_brain_projection() {
+    let mut fixture: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../frontend/tests/privateIncomplete.json"
+    )))
+    .unwrap();
+    let mut a = Archive::new().unwrap();
+    // Place the first row in a different room to exercise a nonzero cursor.
+    assert!(a.insert_incomplete(1, SINCE, &meta(1), &bytes(), NOW));
+    let (id, _) = a.next("es").unwrap();
+    a.forget(&meta(1).utterance_id);
+    assert_eq!(id, 1);
+    let now = 55_000;
+    let observation = ReviewIncomplete {
+        captured_at_unix_ms: 50_000,
+        audio_start_bound_unix_ms: 49_900,
+        issued_at_unix_ms: now,
+        ..meta(2)
+    };
+    assert!(a.insert_incomplete(0, SINCE, &observation, &bytes(), now));
+    let (id, _) = a.next("es").unwrap();
+    a.finish(id, Ok(&response("Nexa, apagá la luz del hall")));
+    let (_, _) = a.comparison(now).unwrap();
+    a.finish_comparison(
+        id,
+        Ok(&TranscribeResponse {
+            model_id: comparison::MODEL.to_owned(),
+            ..response("Nexa, prendé la luz del hall")
+        }),
+    );
+    let (id, token, _) = trials::take(&mut a);
+    a.finish_signal(
+        id,
+        token,
+        Ok(&trials::result("Nexa, poné la luz amarilla del hall")),
+    );
+    let (id, token, _) = trials::take(&mut a);
+    a.finish_signal(id, token, Err(Failure::Quality));
+    let mut page = a.page(0, "fixture", 0, now).unwrap();
+    Archive::preview(&mut page, "fixture").unwrap();
+    // The fixture uses a shorter lifetime to exercise page expiration.
+    let row = &page["rows"][0];
+    assert!(row["expires_at"].as_u64().unwrap() > fixture["expires_at"].as_u64().unwrap());
+    fixture["expires_at"] = row["expires_at"].clone();
+    assert_eq!(*row, fixture);
+}
+
+#[test]
 fn neither_rejected_observations_nor_their_hypotheses_suppress_ambient_misses() {
     for first in [true, false] {
         let mut a = Archive::new().unwrap();

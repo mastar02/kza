@@ -32,7 +32,7 @@
       "text": "Nexa, poné la luz amarilla del hall",
       "guess": { "named": true, "intent": "yellow", "target": "hall", "percent": null }
     },
-    "peak": { "status": "pending", "text": null, "guess": null },
-    "hp100": { "status": "unavailable", "failure": "quality", "text": null, "guess": null }
+    "peak": { "status": "unavailable", "failure": "quality", "text": null, "guess": null },
+    "hp100": { "status": "pending", "text": null, "guess": null }
   }
 }
