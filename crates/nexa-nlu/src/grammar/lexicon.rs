@@ -37,9 +37,9 @@ pub(crate) enum Verb {
 pub(crate) fn action(word: &str) -> Option<Verb> {
     Some(match word {
         "prende" | "prenda" | "prendan" | "prender" | "prendela" | "prendelo" | "prenderla"
-        | "prenderlo" | "prendeme" | "encende" | "encender" | "enciende" | "encienda"
-        | "encendela" | "encendelo" | "encenderla" | "encenderlo" | "activa" | "activar"
-        | "active" | "ilumina" => Verb::On,
+        | "prenderlo" | "prendeme" | "encende" | "encendeme" | "encender" | "enciende"
+        | "encienda" | "encendela" | "encendelo" | "encenderla" | "encenderlo" | "activa"
+        | "activar" | "active" | "ilumina" => Verb::On,
         "apaga" | "apagar" | "apague" | "apaguen" | "apagala" | "apagalo" | "apagarla"
         | "apagarlo" | "apagame" | "corta" | "corte" | "desactiva" | "desactivar" | "desactive" => {
             Verb::Off

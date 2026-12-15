@@ -441,6 +441,59 @@ async fn explicit_room_verbs_keep_the_order_of_both_effects() -> Result {
 }
 
 #[tokio::test]
+async fn polite_room_and_light_instructions_preserve_the_intended_scope_and_order() -> Result {
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    for (i, (text, expected)) in [
+        (
+            "Nexa, prendé el escritorio, por favor.",
+            "Luces encendidas y Cosmos activado en el escritorio.",
+        ),
+        (
+            "Nexa, apagame el escritorio, porfa!",
+            "Cosmos detenido y luces apagadas en el escritorio.",
+        ),
+        (
+            "Nexa, encendeme la luz, por favor.",
+            "Luz encendida en el escritorio.",
+        ),
+        (
+            "Nexa, apagame la luz, porfa.",
+            "Luz apagada en el escritorio.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.clock.advance(10);
+        h.capture_from(
+            "escritorio",
+            &format!("polite-{i}"),
+            text,
+            Kind::Command,
+            0.81,
+            "",
+        )
+        .await?;
+        assert_eq!(receive(&mut h.spoken).await?, expected, "{text}");
+        h.playback().await?;
+    }
+    assert!(h.queries.try_recv().is_err());
+    h.stop().await?;
+    assert_eq!(
+        sent(&ha).await,
+        [
+            "light/turn_on",
+            "switch/turn_on",
+            "switch/turn_off",
+            "light/turn_off",
+            "light/turn_on",
+            "light/turn_off"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn learning_is_not_an_order_even_when_both_recognizers_agree() -> Result {
     let (mut h, ha) = setup(Mode::Healthy).await?;
     let mut events = room_events(&mut h).await?;

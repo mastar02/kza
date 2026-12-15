@@ -100,6 +100,13 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
             false,
         ),
         ("disputed", "Nexa, poné la luz amarilla", false, 0.9, false),
+        (
+            "polite-disputed",
+            "Nexa, poneme la luz amarilla, por favor.",
+            false,
+            0.92,
+            false,
+        ),
         ("black", "Nexa, poné la luz negra", true, 0.9, false),
         ("alias", "Alexa, poné la luz amarilla", true, 0.9, false),
         ("weak", "Nexa, poné la luz amarilla", true, 0.59, false),
@@ -119,6 +126,13 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         ),
         ("no-change", "Nexa, poné la luz amarilla", true, 0.78, true),
         ("bare", "Nexa, poné la luz amarilla", true, 0.60, true),
+        (
+            "polite",
+            "Nexa, poneme la luz amarilla, por favor.",
+            true,
+            0.65,
+            true,
+        ),
         // Local synthetic STT also returns these unpunctuated wake prefixes.
         ("plain", "Nexa pone la luz amarilla.", true, 0.65, true),
         ("plural", "Nexa pone las luces amarillas.", true, 0.65, true),

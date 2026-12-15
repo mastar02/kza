@@ -75,6 +75,23 @@ pub(crate) fn strip_head(text: &str, wakes: &[String]) -> String {
     strip_normalized_head(&normalize_utterance(text), wakes)
 }
 
+/// Strip a single courtesy suffix in normalized speech. Keep questions,
+/// extra clauses and punctuation preceding a separate sentence intact.
+/// The independent device checks use the same rule on the original body.
+pub fn without_terminal_courtesy(text: &str) -> &str {
+    let end = text.strip_suffix(['.', '!']).unwrap_or(text);
+    let Some(tail) = end
+        .strip_suffix("por favor")
+        .or_else(|| end.strip_suffix("porfa"))
+    else {
+        return text;
+    };
+    tail.strip_suffix(", ")
+        .or_else(|| tail.strip_suffix([' ', ',']))
+        .filter(|body| body.ends_with(|c: char| c.is_alphanumeric() || c == '%'))
+        .unwrap_or(text)
+}
+
 pub(crate) fn strip_normalized_head(mut text: &str, wakes: &[String]) -> String {
     for _ in 0..6 {
         let core = text.trim_start_matches(['¿', '¡', ' ']);
@@ -107,13 +124,7 @@ pub(crate) fn strip_normalized_head(mut text: &str, wakes: &[String]) -> String 
             None => break,
         }
     }
-    if let Some(tail) = text
-        .strip_suffix("por favor")
-        .or_else(|| text.strip_suffix("porfa"))
-        && tail.ends_with([' ', ','])
-    {
-        text = tail.trim_end_matches([' ', ',']);
-    }
+    text = without_terminal_courtesy(text);
     let folded_end = fold(text);
     if let Some(wake) = wakes
         .iter()

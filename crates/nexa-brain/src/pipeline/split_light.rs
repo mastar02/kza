@@ -5,7 +5,7 @@
 //! direct request only after verification.
 use nexa_nlu::{
     grammar::{self, CommandGrammar, Domain, GrammarMatch, HomeCommand, Operation},
-    normalize::fold,
+    normalize::{fold, without_terminal_courtesy},
     router_engine::{Route, RoutedTurn},
 };
 use nexa_proto::v1::AudioUtterance;
@@ -55,6 +55,7 @@ pub(super) fn direct_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<Home
     let body = ["nexa ", "nexa, ", "nexa! ", "¡nexa! ", "nexa. "]
         .iter()
         .find_map(|prefix| text.strip_prefix(prefix))?;
+    let body = without_terminal_courtesy(body);
     let body = body.strip_prefix('¡').unwrap_or(body);
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
     let folded = fold(body);

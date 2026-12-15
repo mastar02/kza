@@ -946,6 +946,55 @@ fn naming_a_room_alone_is_distinct_from_naming_its_light_or_a_setting() {
 }
 
 #[test]
+fn rioplatense_courtesy_preserves_the_complete_imperative_only() {
+    let router = RouterEngine::default();
+    for (plain, polite) in [
+        ("Nexa, prendé la luz", "Nexa, prendeme la luz, por favor."),
+        ("Nexa, encendé la luz", "Nexa, encendeme la luz."),
+        ("Nexa, apagá la luz", "Nexa, apagame la luz porfa!"),
+        (
+            "Nexa, prendé el escritorio",
+            "Nexa, prendé el escritorio, por favor.",
+        ),
+        (
+            "Nexa, poné la luz amarilla",
+            "Nexa, poneme la luz amarilla, porfa.",
+        ),
+        (
+            "Nexa, poné la luz al 40 por ciento",
+            "Nexa, poné la luz al 40 por ciento, por favor.",
+        ),
+    ] {
+        let direct = router.route(plain, clear_wake());
+        assert!(
+            matches!(direct.route, Route::Domotics(_)),
+            "{plain}: {direct:?}"
+        );
+        let actual = router.route(polite, clear_wake());
+        assert_eq!(actual.route, direct.route, "{polite}: {actual:?}");
+    }
+    for text in [
+        "Nexa, no me prendas la luz, por favor.",
+        "Nexa, no encendeme la luz porfa.",
+        "Nexa, ¿prendé la luz, por favor?",
+        "Nexa, ¿apagame la luz, porfa.",
+        "Nexa, «prendé la luz», por favor.",
+        "Nexa, dijo prendé la luz, por favor.",
+        "Nexa, prendé la luz. Por favor.",
+        "Nexa, poné la luz al 120%, por favor.",
+        "Nexa, aprendé la luz, por favor.",
+        "Nexa, encendeme la luz mañana, porfa.",
+        "Nexa, prendé la luz, por favor, no.",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert!(
+            !matches!(turn.route, Route::Domotics(_) | Route::Compound(_)),
+            "{text}: {turn:?}"
+        );
+    }
+}
+
+#[test]
 fn near_matches_ask_for_the_verb_but_never_supply_a_command() {
     use nexa_nlu::grammar::{
         GrammarBlock,

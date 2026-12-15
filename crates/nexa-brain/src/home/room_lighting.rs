@@ -5,7 +5,7 @@ use super::{Brain, action_reply, confirmed_effect, hints};
 use nexa_ha::{EffectIntent, Operation, StateFrame};
 use nexa_nlu::{
     grammar::{self, HomeCommand},
-    normalize::words,
+    normalize::{without_terminal_courtesy, words},
     router_engine::{Route, RoutedTurn},
 };
 use nexa_proto::v1::{HomeActionReceipt, HomeCatalogSnapshot, HomeEntity};
@@ -61,8 +61,21 @@ impl Brain {
         else {
             return Some(false);
         };
+        // Courtesy is only for a direct ordinary "Nexa" address. Keep the
+        // split and exclaimed wake exceptions on their original grammar.
+        let ordinary =
+            text.starts_with("nexa, ") || text.starts_with("nexa. ") || text.starts_with("nexa ");
+        let body = if ordinary {
+            without_terminal_courtesy(body)
+        } else {
+            body
+        };
         let op = match cmd.operation {
+            grammar::Operation::On if ordinary => {
+                &["prende", "prendeme", "encende", "encendeme", "enciende"][..]
+            }
             grammar::Operation::On => &["prende", "encende", "enciende"][..],
+            grammar::Operation::Off if ordinary => &["apaga", "apagame"][..],
             grammar::Operation::Off => &["apaga"][..],
             _ => return Some(false),
         };
@@ -302,6 +315,14 @@ mod tests {
             "nexa. prende el living. despues apaga el aire.",
             "nexa. prende el escritorio.",
             "nexa. aprende el living.",
+            "nexa, aprendé el living, por favor.",
+            "nexa, ¿prendeme el living, por favor?",
+            "nexa, no prendeme el living, por favor.",
+            "nexa, prendeme el living. por favor.",
+            "nexa, prendeme el living, por favor, y la cocina.",
+            "next up, prendeme el living.",
+            "next up, prende el living, por favor.",
+            "¡nexa! prendeme el living, por favor.",
         ] {
             turn.decision.normalized_text = text.into();
             assert_eq!(brain.room_lighting_utterance(&turn), Some(false), "{text}");
