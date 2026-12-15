@@ -21,6 +21,9 @@ enum SttMode {
   STT_MODE_AMBIENT = 2;
   // Private comparison only. Original PCM up to 12 s, Spanish, beam 1, no hints.
   STT_MODE_REVIEW = 3;
+  // Private signal comparison on shared Turbo at AMBIENT priority, without VAD.
+  // Mono S16/32768 as F32LE, 16 kHz, <=7 s. Explicit "es", beam 5, no hints.
+  STT_MODE_SIGNAL_TRIAL = 4;
 }
 
 message ModelSlotHealth {
