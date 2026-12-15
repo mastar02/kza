@@ -17,6 +17,7 @@ use crate::barge_in::Evidence;
 use crate::capture_seal::{
     CaptureError, CaptureTransition, SharedCapture, change_capture, running_epoch,
 };
+use crate::channel_comparison;
 use crate::dsp::{FRAME_SAMPLES, NoiseFloorTracker, SAMPLE_RATE, frame_duration, frame_rms};
 use crate::endpoint::{EndpointDecision, EndpointTelemetry, PostWakeEndpoint};
 use crate::grpc::{AmbientDemand, AudioService, WakeEvent};
@@ -514,7 +515,7 @@ where
 
             let started = Instant::now();
             self.processor.had_signal = false;
-            let (producer, consumer) = capture_ring_with_frames(CAPTURE_RING_FRAMES);
+            let (producer, mut consumer) = capture_ring_with_frames(CAPTURE_RING_FRAMES);
             let (utterances, pending) = mpsc::channel(1);
             let capture_busy = Arc::new(AtomicBool::new(false));
             let (beam_tx, beam_rx) = watch::channel(None);
@@ -580,6 +581,7 @@ where
                 let mut capture_gate = room_gate.clone();
                 // The source may fill the ring before process_frames gets its first poll.
                 let ambient_clock = AmbientClock::new(service.ambient_demand());
+                consumer.compare_during(ambient_clock.generation);
                 let capture_run = async {
                     let result = tokio::select! {
                         biased;
@@ -812,6 +814,7 @@ async fn poll_dsp(
 struct FrameOrigin {
     index: u64,
     bound: AmbientStamp,
+    channels: Option<channel_comparison::Frame>,
 }
 
 type PrerollFrame = ([f32; FRAME_SAMPLES], bool, Option<FrameOrigin>);
@@ -1094,6 +1097,7 @@ struct Recording {
     quiet_proof: Option<crate::arbiter::QuietProof>,
     time: u64,
     sample_span: Option<(AmbientStamp, FrameOrigin)>,
+    channels: Option<channel_comparison::Totals>,
     endpoint: Option<EndpointTelemetry>,
     uncontested_wake: bool,
     doa_azimuth_rad: f32,
@@ -1115,6 +1119,7 @@ impl Recording {
             quiet_proof: None,
             time: unix_ms(),
             sample_span: None,
+            channels: Some(channel_comparison::Totals::default()),
             endpoint: None,
             uncontested_wake: false,
             doa_azimuth_rad: 0.0,
@@ -1127,7 +1132,12 @@ impl Recording {
 
     // Track the whole capture, including the prefix excluded from RMS. A
     // missing stamp, even on a later trimmed tail, rules out review.
-    fn append_stamped(&mut self, samples: &[f32], origin: Option<FrameOrigin>) {
+    fn append_stamped(&mut self, samples: &[f32], mut origin: Option<FrameOrigin>) {
+        // Keep only segment totals once the frame leaves rolling history.
+        let frame = origin.as_mut().and_then(|stamp| stamp.channels.take());
+        self.channels = self
+            .channels
+            .and_then(|total| total.append(frame?, samples.len()));
         self.sample_span = origin.and_then(|next| match self.sample_span {
             None if self.samples.is_empty() => Some((next.bound, next)),
             Some((first, last))
@@ -1175,10 +1185,15 @@ impl Recording {
         epoch: u64,
         text: String,
         latency_ms: u32,
+        generation: Option<u64>,
     ) -> AudioUtterance {
+        let start = self.audio_start_bound(AmbientStamp::now());
         AudioUtterance {
-            channels: None,
-            audio_start_bound_unix_ms: self.audio_start_bound(AmbientStamp::now()),
+            channels: self
+                .channels
+                .filter(|totals| start != 0 && Some(totals.generation) == generation)
+                .and_then(|totals| totals.report(self.samples.len())),
+            audio_start_bound_unix_ms: start,
             utterance_id: self.id.to_string(),
             follow_up_of: match self.kind {
                 UtteranceKind::Command | UtteranceKind::FollowUp => self
@@ -1429,6 +1444,7 @@ impl AmbientHistory {
 
 struct NonWakeSegment {
     recording: Recording,
+    channels_at_last_voice: Option<channel_comparison::Totals>,
     voiced: usize,
     total_frames: usize,
     quiet: usize,
@@ -1453,6 +1469,7 @@ impl NonWakeSegment {
         }
         Self {
             recording,
+            channels_at_last_voice: None,
             voiced: 0,
             total_frames: 0,
             quiet: 0,
@@ -1477,6 +1494,7 @@ impl NonWakeSegment {
         if speaking {
             self.voiced += 1;
             self.quiet = 0;
+            self.channels_at_last_voice = self.recording.channels;
             if self.recording.kind == UtteranceKind::Ambient
                 && let Some(angle) = auto_beam_rad
                 && angle.is_finite()
@@ -1507,6 +1525,10 @@ impl NonWakeSegment {
         };
         let samples = &mut self.recording.samples;
         samples.truncate(samples.len() - self.quiet * FRAME_SAMPLES);
+        // Exclude exactly the trimmed tail, never repair a gap in evidence.
+        if self.recording.channels.is_some() {
+            self.recording.channels = self.channels_at_last_voice;
+        }
         if self.voiced < minimum {
             return None;
         }
@@ -1623,7 +1645,28 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             Ok(()) = ambient_clock.demand.changed() => {
                 let next = ambient_clock.demand.borrow_and_update().generation();
                 if next != ambient_clock.generation {
+                    // Keep the original mono command and pre-roll. Retire
+                    // comparison data immediately, including a reserved turn.
+                    consumer.compare_during(next);
+                    for stamp in preroll.iter_mut().filter_map(|(_, _, s)| s.as_mut())
+                        .chain(interrupted.frames.iter_mut().filter_map(|(_, s)| s.as_mut()))
+                    {
+                        stamp.channels = None;
+                    }
+                    if let Some((_, clip, _)) = &mut current {
+                        clip.channels = None;
+                    }
+                    if let Some((_, clip)) = &mut standby {
+                        clip.channels = None;
+                    }
+                    if let Some((_, clip)) = &mut provisional {
+                        clip.channels = None;
+                    }
                     non_wake.take_if(|segment| segment.recording.kind == UtteranceKind::Ambient);
+                    if let Some(segment) = &mut non_wake {
+                        segment.channels_at_last_voice = None;
+                        segment.recording.channels = None;
+                    }
                     ambient_history = AmbientHistory::default();
                     ambient_clock.generation = next;
                     ambient_clock.reset(&consumer, filled);
@@ -1681,6 +1724,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         filled = 0;
         frame_deadline = None;
+        let channels = consumer.take_channels(ambient_clock.generation);
 
         let rms = frame_rms(&frame);
         if !rms.is_finite() {
@@ -1759,6 +1803,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let (speech, score, extra, playback, echo, tail) = tokio::select! {
             biased;
             _ = gate.closed(epoch) => {
+                consumer.compare_during(None);
                 drop((current, standby, non_wake, provisional));
                 inference_job.await.map_err(|error| unavailable("join room inference worker", error))??;
                 return Ok(ProcessExit::Stopped);
@@ -1779,6 +1824,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let origin = frame_stamp.map(|bound| FrameOrigin {
             index: ambient_clock.frame,
             bound,
+            channels: channels.and_then(|frame| frame.classify(speech, echo)),
         });
         let monitored = playback.as_ref().filter(|p| p.reference.is_some());
         // Count frames before capture, not phrases. Retain short-circuit
@@ -2223,12 +2269,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         } else if let Some(generation) = ambient_clock.generation {
             let utterance_id = recording.id;
             let duration_ms = frame_duration(recording.samples.len()).as_millis();
-            let utterance = recording.into_utterance(&room.room_id, epoch, String::new(), 0);
+            let utterance =
+                recording.into_utterance(&room.room_id, epoch, String::new(), 0, Some(generation));
             let room_closed = gate.room_closed.borrow();
             if *room_closed || *gate.shutdown.borrow() {
                 return Ok(ProcessExit::Stopped);
             }
-            match service.publish_ambient(generation, utterance) {
+            match service.publish_for_demand(Some(generation), utterance) {
                 Ok(true) => {
                     if capped {
                         ambient_after = now + AMBIENT_CAP_COOLDOWN;
@@ -2361,12 +2408,13 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             }
             recording.uncontested_wake = true;
         }
-        let utterance = recording.into_utterance(room_id, epoch, text, latency_ms);
+        let generation = recording.channels.map(|total| total.generation);
+        let utterance = recording.into_utterance(room_id, epoch, text, latency_ms, generation);
         let room_closed = gate.room_closed.borrow();
         // The service checks the epoch and sends under the committed ingress gate.
         if !*room_closed
             && !*gate.shutdown.borrow()
-            && let Err(error) = service.publish_utterance(utterance)
+            && let Err(error) = service.publish_for_demand(generation, utterance)
         {
             tracing::warn!(room_id, %utterance_id, %error, "utterance publication failed");
         }
@@ -2461,6 +2509,7 @@ mod onset_tests {
         let frame = [0.01; FRAME_SAMPLES];
         let origin = |index| {
             Some(FrameOrigin {
+                channels: None,
                 index,
                 bound: later(start, index * 80),
             })
@@ -2527,6 +2576,7 @@ mod onset_tests {
                     let mut bound = later(start, index as u64 * 80);
                     bound.source_bound_ms -= 120;
                     (index != missing).then_some(FrameOrigin {
+                        channels: None,
                         index: index as u64,
                         bound,
                     })
@@ -2585,7 +2635,14 @@ mod onset_tests {
             assert!(producer.try_push(&frame).is_ok());
             assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
             let stamp = clock.finish_frame(&consumer, later(start, index * 80));
-            recording.append_stamped(&frame, stamp.map(|bound| FrameOrigin { index, bound }));
+            recording.append_stamped(
+                &frame,
+                stamp.map(|bound| FrameOrigin {
+                    channels: None,
+                    index,
+                    bound,
+                }),
+            );
             if index == 2 {
                 assert_eq!(
                     recording.audio_start_bound(later(start, 160)),
@@ -2616,7 +2673,14 @@ mod onset_tests {
                     now.unix_ms += 1000;
                 }
                 let stamp = clock.finish_frame(&consumer, now);
-                recording.append_stamped(&frame, stamp.map(|bound| FrameOrigin { index, bound }));
+                recording.append_stamped(
+                    &frame,
+                    stamp.map(|bound| FrameOrigin {
+                        channels: None,
+                        index,
+                        bound,
+                    }),
+                );
             }
             assert_eq!(recording.samples, vec![0.02; 5 * FRAME_SAMPLES]);
             assert_eq!(
@@ -2636,6 +2700,7 @@ mod onset_tests {
             recording.append_stamped(
                 &frame,
                 Some(FrameOrigin {
+                    channels: None,
                     index,
                     bound: start,
                 }),
@@ -2650,6 +2715,7 @@ mod onset_tests {
         recording.append_stamped(
             &frame,
             Some(FrameOrigin {
+                channels: None,
                 index: 4,
                 bound: now,
             }),
@@ -2965,6 +3031,7 @@ mod onset_tests {
                     [if i < first { 0. } else { 0.04 }; FRAME_SAMPLES],
                     i >= first,
                     Some(FrameOrigin {
+                        channels: None,
                         index: i as u64,
                         bound: later(start, i as u64 * 80),
                     }),
@@ -3001,6 +3068,7 @@ mod onset_tests {
             r.append_stamped(
                 &[0.04; FRAME_SAMPLES][..n],
                 Some(FrameOrigin {
+                    channels: None,
                     index,
                     bound: later(start, index * 80),
                 }),
@@ -3104,6 +3172,7 @@ mod onset_tests {
             assert_eq!(r.audio_start_bound(later(start, 2020)), 0);
             assert_eq!(r.samples.len(), 24 * FRAME_SAMPLES);
             history[loss].2 = Some(FrameOrigin {
+                channels: None,
                 index: 1000,
                 bound: later(start, loss as u64 * 80),
             });
@@ -3111,6 +3180,7 @@ mod onset_tests {
             let mut skew = later(start, loss as u64 * 80);
             skew.unix_ms += 200;
             history[loss].2 = Some(FrameOrigin {
+                channels: None,
                 index: loss as u64,
                 bound: skew,
             });
@@ -3181,6 +3251,7 @@ mod onset_tests {
                     }; FRAME_SAMPLES],
                     i >= 2,
                     Some(FrameOrigin {
+                        channels: None,
                         index: i as u64,
                         bound: later(stamp, i as u64 * 80),
                     }),

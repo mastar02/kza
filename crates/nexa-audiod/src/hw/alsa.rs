@@ -321,6 +321,7 @@ fn capture_loop(
     let mut last_overrun_log: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
+        let comparison = producer.comparison_generation();
         producer.set_source_bound(
             margin_ms.map_or(0, |ms| crate::runtime::unix_ms().saturating_sub(ms)),
         );
@@ -334,7 +335,17 @@ fn capture_loop(
                 {
                     *dst = f32::from(frame[mic_channel]) / 32_768.0;
                 }
-                match producer.try_push(&mono[..count]) {
+                let pushed = if channels == 2 {
+                    producer.try_push_stereo(
+                        &mono[..count],
+                        &interleaved[..count * 2],
+                        mic_channel,
+                        comparison,
+                    )
+                } else {
+                    producer.try_push(&mono[..count])
+                };
+                match pushed {
                     Ok(()) => overrun_since = None,
                     Err(PushError::Closed) => return Ok(()),
                     Err(PushError::Full) => {

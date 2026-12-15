@@ -5,6 +5,7 @@ pub mod arbiter;
 pub mod barge_in;
 pub mod capture_seal;
 pub mod capture_store;
+mod channel_comparison;
 pub mod dsp;
 mod echo;
 pub mod endpoint;

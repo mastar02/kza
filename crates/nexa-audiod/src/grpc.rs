@@ -351,14 +351,18 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         self.ambient_demand.subscribe()
     }
 
-    pub(crate) fn publish_ambient(
+    pub(crate) fn publish_for_demand(
         &self,
-        generation: u64,
-        utterance: AudioUtterance,
+        generation: Option<u64>,
+        mut utterance: AudioUtterance,
     ) -> Result<bool, Status> {
         let demand = self.ambient_demand.borrow();
-        if demand.generation() != Some(generation) {
-            return Ok(false);
+        if generation.is_none() || demand.generation() != generation {
+            if utterance.kind() == UtteranceKind::Ambient {
+                return Ok(false);
+            }
+            // An expired comparison must not suppress the command.
+            utterance.channels = None;
         }
         self.publish_utterance(utterance)
     }
@@ -1036,8 +1040,8 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         request: Request<SubscribeUtterancesRequest>,
     ) -> Result<Response<Self::SubscribeUtterancesStream>, Status> {
         let commands = BroadcastStream::new(self.utterances.subscribe());
-        let stream: Pin<Box<dyn Stream<Item = _> + Send>> = if request.into_inner().include_ambient
-        {
+        let include_ambient = request.into_inner().include_ambient;
+        let stream: Pin<Box<dyn Stream<Item = _> + Send>> = if include_ambient {
             let ambient = BroadcastStream::new(self.ambient_utterances.subscribe());
             self.ambient_demand.send_modify(|demand| {
                 if demand.subscribers == 0 {
@@ -1056,8 +1060,13 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let capture = self.capture_status.clone();
         let diagnostics = Arc::clone(&self.diagnostics);
         let stream = stream.filter_map(move |result| match result {
-            Ok(utterance) => (running_epoch(&capture.borrow()) == Some(utterance.capture_epoch))
-                .then_some(Ok(utterance)),
+            Ok(mut utterance) => {
+                if !include_ambient {
+                    utterance.channels = None;
+                }
+                (running_epoch(&capture.borrow()) == Some(utterance.capture_epoch))
+                    .then_some(Ok(utterance))
+            }
             Err(BroadcastStreamRecvError::Lagged(missed)) => {
                 diagnostics.utterances_lagged.fetch_add(missed, Relaxed);
                 tracing::warn!(missed, "utterance subscriber fell behind");

@@ -1,0 +1,421 @@
+//! Transient totals from the same interleaved read as the live mono PCM.
+//! No second PCM queue. Missing evidence invalidates diagnostics, never audio.
+
+use nexa_proto::v1::ChannelComparison;
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::dsp::FRAME_SAMPLES;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Frame {
+    generation: u64,
+    live: u8,
+    energy: [u64; 2],
+    clipped: [u16; 2],
+    voice: bool,
+    background: bool,
+}
+
+impl Frame {
+    fn add(&mut self, mono: &[f32], stereo: &[[i16; 2]], generation: u64, live: usize) -> bool {
+        if self.generation != generation || usize::from(self.live) != live {
+            return false;
+        }
+        for (transmitted, pair) in mono.iter().zip(stereo) {
+            // A delayed or misaligned channel must not describe the live clip.
+            if transmitted.to_bits() != (f32::from(pair[live]) / 32768.).to_bits() {
+                return false;
+            }
+            for (i, sample) in pair.iter().enumerate() {
+                let value = u64::from(sample.unsigned_abs());
+                self.energy[i] += value * value;
+                self.clipped[i] += u16::from(value >= 32_441);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn classify(mut self, vad: f32, echo: bool) -> Option<Self> {
+        if echo || !(0.0..=1.0).contains(&vad) {
+            return None;
+        }
+        self.voice = vad >= 0.5;
+        self.background = vad < 0.2;
+        Some(self)
+    }
+}
+
+#[derive(Debug)]
+struct Completed {
+    end: u64,
+    frame: Frame,
+}
+
+#[derive(Debug)]
+pub(crate) struct Writer {
+    ready: Producer<Completed>,
+    next: u64,
+    anchor: u64,
+    partial: Option<Frame>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Reader {
+    ready: Consumer<Completed>,
+    pub(crate) consumed: u64,
+}
+
+pub(crate) fn queue(capacity: usize) -> (Writer, Reader) {
+    // Include the frame the consumer has just removed for inference.
+    let (tx, rx) = RingBuffer::new(capacity + 1);
+    (
+        Writer {
+            ready: tx,
+            next: 0,
+            anchor: 0,
+            partial: None,
+        },
+        Reader {
+            ready: rx,
+            consumed: 0,
+        },
+    )
+}
+
+impl Writer {
+    pub(crate) fn skip(&mut self, samples: usize) {
+        if samples != 0 {
+            self.next += samples as u64;
+            self.partial = None;
+        }
+    }
+
+    /// Only called after reserving space for the mono samples. Publish
+    /// complete totals before the corresponding mono write becomes visible.
+    pub(crate) fn record(
+        &mut self,
+        mono: &[f32],
+        raw: &[i16],
+        live: usize,
+        generation: u64,
+        anchor: u64,
+    ) {
+        let (pairs, tail) = raw.as_chunks::<2>();
+        if live > 1
+            || !tail.is_empty()
+            || pairs.len() != mono.len()
+            || anchor > self.next
+            || self.ready.is_full()
+        {
+            self.skip(mono.len());
+            return;
+        }
+        // After a confirmed sample gap the consumer may resume on a different
+        // boundary. Never complete a frame with pre-gap samples.
+        if self.anchor != anchor {
+            self.anchor = anchor;
+            self.partial = None;
+        }
+        let mut begin = 0;
+        while begin < mono.len() {
+            let offset = ((self.next - anchor) % FRAME_SAMPLES as u64) as usize;
+            if offset == 0 {
+                self.partial = Some(Frame {
+                    generation,
+                    live: live as u8,
+                    ..Frame::default()
+                });
+            }
+            let count = (FRAME_SAMPLES - offset).min(mono.len() - begin);
+            let end = begin + count;
+            if let Some(frame) = &mut self.partial
+                && !frame.add(&mono[begin..end], &pairs[begin..end], generation, live)
+            {
+                self.partial = None;
+            }
+            self.next += count as u64;
+            if offset + count == FRAME_SAMPLES
+                && let Some(frame) = self.partial.take()
+            {
+                // Full queue: drop just this measurement. Its missing end index
+                // cannot shift the next measurement onto the wrong frame.
+                let _ = self.ready.push(Completed {
+                    end: self.next,
+                    frame,
+                });
+            }
+            begin = end;
+        }
+    }
+}
+
+impl Reader {
+    pub(crate) fn discard_queued(&mut self) {
+        let count = self.ready.slots();
+        if count != 0
+            && let Ok(chunk) = self.ready.read_chunk(count)
+        {
+            chunk.commit_all();
+        }
+    }
+
+    pub(crate) fn take(&mut self, generation: Option<u64>) -> Option<Frame> {
+        while self
+            .ready
+            .peek()
+            .is_ok_and(|item| item.end <= self.consumed)
+        {
+            let item = self.ready.pop().ok()?;
+            if item.end == self.consumed && Some(item.frame.generation) == generation {
+                return Some(item.frame);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Totals {
+    pub(crate) generation: u64,
+    live: u8,
+    frames: u32,
+    voice_frames: u32,
+    background_frames: u32,
+    energy: [u64; 2],
+    voice_energy: [u64; 2],
+    background_energy: [u64; 2],
+    clipped_samples: [u32; 2],
+    zero_frames: [u32; 2],
+}
+
+impl Totals {
+    pub(crate) fn append(mut self, frame: Frame, samples: usize) -> Option<Self> {
+        if self.frames == 0 {
+            self.generation = frame.generation;
+            self.live = frame.live;
+        }
+        if samples != FRAME_SAMPLES
+            || frame.live != self.live
+            || frame.generation != self.generation
+        {
+            return None;
+        }
+        self.frames += 1;
+        self.voice_frames += u32::from(frame.voice);
+        self.background_frames += u32::from(frame.background);
+        for i in 0..2 {
+            self.energy[i] += frame.energy[i];
+            self.clipped_samples[i] += u32::from(frame.clipped[i]);
+            self.zero_frames[i] += u32::from(frame.energy[i] == 0);
+            if frame.voice {
+                self.voice_energy[i] += frame.energy[i];
+            } else if frame.background {
+                self.background_energy[i] += frame.energy[i];
+            }
+        }
+        Some(self)
+    }
+
+    pub(crate) fn report(self, samples: usize) -> Option<ChannelComparison> {
+        if self.frames == 0 || samples != self.frames as usize * FRAME_SAMPLES {
+            return None;
+        }
+        Some(ChannelComparison {
+            live_channel: Some(u32::from(self.live)),
+            voice_frames: self.voice_frames,
+            background_frames: self.background_frames,
+            energy: self.energy.to_vec(),
+            voice_energy: self.voice_energy.to_vec(),
+            background_energy: self.background_energy.to_vec(),
+            clipped_samples: self.clipped_samples.to_vec(),
+            zero_frames: self.zero_frames.to_vec(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ring::{PushError, capture_ring, capture_ring_with_frames};
+    use std::time::Instant;
+
+    #[test]
+    fn stereo_demand_changes_misalignment_and_bad_vad_only_veto_the_totals() {
+        let (mut tx, mut rx) = capture_ring();
+        let mut out = [0.; FRAME_SAMPLES];
+        let live = [32_440. / 32768.; FRAME_SAMPLES];
+        let raw = [32_440, -32_441].repeat(FRAME_SAMPLES);
+        let mut mismatched = raw.clone();
+        mismatched[2 * FRAME_SAMPLES - 2] = 0;
+        assert!(tx.comparison_generation().is_none());
+        rx.compare_during(Some(5));
+        for (before, pair, active) in [
+            (None, raw.as_slice(), 0),
+            (Some(4), &raw, 0),
+            (Some(5), &mismatched, 0),
+            (Some(5), &raw[1..], 0),
+            (Some(5), &raw, 1),
+            (Some(5), &raw, 2),
+        ] {
+            assert!(tx.try_push_stereo(&live, pair, active, before).is_ok());
+            assert_eq!(rx.try_read(&mut out), FRAME_SAMPLES);
+            assert_eq!(out, live);
+            assert!(rx.take_channels(Some(5)).is_none());
+        }
+        for (i, generation) in [5, 6].into_iter().enumerate() {
+            rx.compare_during(Some(generation));
+            let n = FRAME_SAMPLES / 2;
+            assert!(
+                tx.try_push_stereo(&live[..n], &raw[..n * 2], 0, Some(generation))
+                    .is_ok()
+            );
+            assert_eq!(rx.try_read(&mut out[i * n..]), n);
+        }
+        assert!(rx.take_channels(Some(6)).is_none());
+        assert!(tx.try_push_stereo(&live, &raw, 0, Some(6)).is_ok());
+        assert_eq!(rx.try_read(&mut out), FRAME_SAMPLES);
+        let Some(frame) = rx.take_channels(Some(6)) else {
+            panic!("lost fresh totals")
+        };
+        assert_eq!(frame.clipped, [0, FRAME_SAMPLES as u16]);
+        assert!(frame.classify(0.7, true).is_none());
+        assert!(frame.classify(f32::NAN, false).is_none());
+        let Some(mid) = frame.classify(0.2, false) else {
+            panic!("lost mid-VAD totals")
+        };
+        assert!(!mid.voice && !mid.background);
+        assert!(Totals::default().append(mid, 640).is_none());
+        let Some(total) = Totals::default().append(mid, FRAME_SAMPLES) else {
+            panic!("lost complete frame")
+        };
+        assert!(total.report(640).is_none());
+        assert!(
+            total
+                .append(Frame { live: 1, ..mid }, FRAME_SAMPLES)
+                .is_none()
+        );
+        assert!(
+            total
+                .append(
+                    Frame {
+                        generation: 7,
+                        ..mid
+                    },
+                    FRAME_SAMPLES
+                )
+                .is_none()
+        );
+        // Drop even completed measurements not yet matched to PCM.
+        assert!(tx.try_push_stereo(&live, &raw, 0, Some(6)).is_ok());
+        rx.compare_during(None);
+        assert_eq!(rx.try_read(&mut out), FRAME_SAMPLES);
+        assert!(rx.take_channels(Some(6)).is_none());
+        assert!(tx.comparison_generation().is_none());
+        assert!(tx.try_push_stereo(&live, &raw, 0, Some(6)).is_ok());
+        assert_eq!(rx.try_read(&mut out), FRAME_SAMPLES);
+        assert!(rx.take_channels(Some(6)).is_none());
+    }
+
+    #[test]
+    fn stereo_xrun_with_partial_queue_reanchors_the_next_frame() {
+        let (mut tx, mut rx) = capture_ring_with_frames(2);
+        rx.compare_during(Some(1));
+        let mono = [1. / 32768.; FRAME_SAMPLES];
+        let mut out = [0.; FRAME_SAMPLES];
+        let lost = [1, i16::MAX].repeat(FRAME_SAMPLES);
+        assert!(tx.try_push_stereo(&mono, &lost, 0, Some(1)).is_ok());
+        assert_eq!(rx.try_read(&mut out[..311]), 311);
+        tx.mark_discontinuity();
+        assert!(
+            tx.try_push_stereo(&mono[..77], &lost[..154], 0, Some(1))
+                .is_ok()
+        );
+        assert_eq!(
+            rx.discard_if_discontinuous(),
+            Ok(Some(FRAME_SAMPLES - 311 + 77))
+        );
+        assert!(rx.take_channels(Some(1)).is_none());
+        let clean = [1, -3].repeat(FRAME_SAMPLES);
+        for n in [319, 320, 641] {
+            assert!(
+                tx.try_push_stereo(&mono[..n], &clean[..n * 2], 0, Some(1))
+                    .is_ok()
+            );
+        }
+        assert_eq!(rx.try_read(&mut out), FRAME_SAMPLES);
+        assert_eq!(out, mono);
+        let Some(frame) = rx.take_channels(Some(1)) else {
+            panic!("lost aligned frame")
+        };
+        assert_eq!(
+            frame.energy,
+            [FRAME_SAMPLES as u64, 9 * FRAME_SAMPLES as u64]
+        );
+        assert_eq!(frame.clipped, [0, 0]);
+    }
+
+    #[test]
+    fn stereo_overflow_never_blocks_pcm_or_shifts_future_totals() {
+        let (mut tx, mut rx) = capture_ring();
+        rx.compare_during(Some(1));
+        let mono = [1. / 32768.; FRAME_SAMPLES];
+        let mut out = [0.; FRAME_SAMPLES];
+        for i in 1..=4 {
+            let raw = [1, i].repeat(FRAME_SAMPLES);
+            assert!(tx.try_push_stereo(&mono, &raw, 0, Some(1)).is_ok());
+            assert_eq!(
+                tx.try_push_stereo(&mono, &raw, 0, Some(1)),
+                Err(PushError::Full)
+            );
+            assert_eq!(rx.try_read(&mut out), FRAME_SAMPLES);
+            assert_eq!(out, mono);
+            if i == 3 {
+                assert!(rx.take_channels(Some(1)).is_none());
+            }
+        }
+        let Some(frame) = rx.take_channels(Some(1)) else {
+            panic!("lost recovery")
+        };
+        assert_eq!(frame.energy[1], 16 * FRAME_SAMPLES as u64);
+    }
+
+    #[test]
+    fn stereo_full_queue_cost_and_exact_delivery() {
+        const BURSTS: usize = 32;
+        const CAPACITY: usize = 24;
+        for size in [320, FRAME_SAMPLES] {
+            let data = [1, -7].repeat(size);
+            let mono = vec![1. / 32768.; size];
+            let mut out = [0.; FRAME_SAMPLES];
+            for demand in [None, Some(1)] {
+                let (mut tx, mut rx) = capture_ring_with_frames(CAPACITY);
+                rx.compare_during(demand);
+                let mut compared = 0;
+                let start = Instant::now();
+                for _ in 0..BURSTS {
+                    for _ in 0..CAPACITY * FRAME_SAMPLES / size {
+                        let before = tx.comparison_generation();
+                        assert!(tx.try_push_stereo(&mono, &data, 0, before).is_ok());
+                    }
+                    for _ in 0..CAPACITY {
+                        assert_eq!(rx.try_read(&mut out), FRAME_SAMPLES);
+                        std::hint::black_box(&out);
+                        if let Some(frame) = rx.take_channels(demand) {
+                            assert_eq!(frame.energy[1], 49 * FRAME_SAMPLES as u64);
+                            compared += 1;
+                        }
+                    }
+                }
+                let duration = start.elapsed();
+                assert_eq!(compared, usize::from(demand.is_some()) * BURSTS * CAPACITY);
+                eprintln!(
+                    "synthetic block={size} enabled={} frames={} ns_per_frame={} queue_bytes={}",
+                    demand.is_some(),
+                    BURSTS * CAPACITY,
+                    duration.as_nanos() / (BURSTS * CAPACITY) as u128,
+                    std::mem::size_of::<Completed>() * (CAPACITY + 1)
+                );
+            }
+        }
+    }
+}

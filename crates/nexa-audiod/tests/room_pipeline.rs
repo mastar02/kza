@@ -20,6 +20,8 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio_stream::StreamExt;
 use tonic::Request;
 
+#[path = "room_pipeline/channels.rs"]
+mod channels;
 #[path = "room_pipeline/discontinuity.rs"]
 mod discontinuity;
 #[path = "room_pipeline/recovery.rs"]

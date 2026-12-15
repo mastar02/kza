@@ -10,6 +10,7 @@ use futures_util::task::AtomicWaker;
 use rtrb::{Consumer, Producer, RingBuffer};
 use thiserror::Error;
 
+use crate::channel_comparison;
 use crate::dsp::FRAME_SAMPLES;
 
 #[derive(Debug, Default)]
@@ -20,11 +21,14 @@ struct Signal {
     producer_closed: AtomicBool,
     discontinuity: AtomicBool,
     source_bound_ms: AtomicU64,
+    comparison_generation: AtomicU64,
+    frame_anchor: AtomicU64,
 }
 
 #[derive(Debug)]
 pub struct CaptureProducer {
     ring: Producer<f32>,
+    channels: channel_comparison::Writer,
     capacity: usize,
     signal: Arc<Signal>,
 }
@@ -32,6 +36,7 @@ pub struct CaptureProducer {
 #[derive(Debug)]
 pub struct CaptureConsumer {
     ring: Consumer<f32>,
+    channels: channel_comparison::Reader,
     signal: Arc<Signal>,
 }
 
@@ -55,6 +60,7 @@ pub fn capture_ring_with_frames(frames: usize) -> (CaptureProducer, CaptureConsu
     assert!(frames >= 1, "capture ring requires at least 1 frame");
     let capacity = FRAME_SAMPLES * frames;
     let (producer, consumer) = RingBuffer::new(capacity);
+    let (measure, measurements) = channel_comparison::queue(frames);
     let signal = Arc::new(Signal {
         // No upstream buffering for synthetic sources. Hardware publishes
         // its own bound before starting capture and before each read.
@@ -64,11 +70,13 @@ pub fn capture_ring_with_frames(frames: usize) -> (CaptureProducer, CaptureConsu
     (
         CaptureProducer {
             ring: producer,
+            channels: measure,
             capacity,
             signal: Arc::clone(&signal),
         },
         CaptureConsumer {
             ring: consumer,
+            channels: measurements,
             signal,
         },
     )
@@ -120,12 +128,59 @@ impl CaptureProducer {
 
     /// Enqueue the entire block, or return immediately without writing if it does not fit.
     pub fn try_push(&mut self, samples: &[f32]) -> Result<(), PushError> {
+        self.try_push_block(samples, None)
+    }
+
+    /// Snapshot before the device read. This is demand, never authorization
+    /// to retain or act on anything. Zero deliberately means no comparison.
+    pub fn comparison_generation(&self) -> Option<u64> {
+        let generation = self.signal.comparison_generation.load(Ordering::Acquire);
+        (generation != 0).then_some(generation)
+    }
+
+    /// Enqueue exactly the live mono PCM. Sum the original borrowed stereo
+    /// pairs only when the same ambient demand spans the read.
+    pub fn try_push_stereo(
+        &mut self,
+        mono: &[f32],
+        stereo: &[i16],
+        active: usize,
+        before: Option<u64>,
+    ) -> Result<(), PushError> {
+        let side = before
+            .filter(|_| before == self.comparison_generation())
+            .map(|generation| (stereo, active, generation));
+        self.try_push_block(mono, side)
+    }
+
+    fn try_push_block(
+        &mut self,
+        samples: &[f32],
+        side: Option<(&[i16], usize, u64)>,
+    ) -> Result<(), PushError> {
         if self.ring.is_abandoned() || self.signal.consumer_closed.load(Ordering::Acquire) {
             return Err(PushError::Closed);
+        }
+        if let Some((stereo, active, generation)) = side {
+            // Single producer: once this much space exists no competing
+            // writer can take it. A full mono queue must not advance totals.
+            if self.ring.slots() < samples.len() {
+                return Err(PushError::Full);
+            }
+            self.channels.record(
+                samples,
+                stereo,
+                active,
+                generation,
+                self.signal.frame_anchor.load(Ordering::Acquire),
+            );
         }
         self.ring
             .push_entire_slice(samples)
             .map_err(|_| PushError::Full)?;
+        if side.is_none() {
+            self.channels.skip(samples.len());
+        }
         if !samples.is_empty() {
             self.signal.readable.wake();
         }
@@ -141,6 +196,25 @@ impl Drop for CaptureProducer {
 }
 
 impl CaptureConsumer {
+    pub(crate) fn compare_during(&mut self, generation: Option<u64>) {
+        self.signal
+            .comparison_generation
+            .store(0, Ordering::Release);
+        self.channels.discard_queued();
+        if let Some(next) = generation {
+            self.signal
+                .comparison_generation
+                .store(next, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn take_channels(
+        &mut self,
+        generation: Option<u64>,
+    ) -> Option<channel_comparison::Frame> {
+        self.channels.take(generation)
+    }
+
     pub(crate) fn source_bound(&self) -> u64 {
         self.signal.source_bound_ms.load(Ordering::Acquire)
     }
@@ -163,8 +237,13 @@ impl CaptureConsumer {
         let pending = self.pending_samples();
         if pending != 0 {
             self.ring.read_chunk(pending)?.commit_all();
+            self.channels.consumed += pending as u64;
             self.signal.writable.wake();
         }
+        self.channels.take(None);
+        self.signal
+            .frame_anchor
+            .store(self.channels.consumed, Ordering::Release);
         Ok(Some(pending))
     }
 
@@ -172,6 +251,7 @@ impl CaptureConsumer {
     pub fn try_read(&mut self, samples: &mut [f32]) -> usize {
         let count = self.ring.pop_partial_slice(samples).0.len();
         if count != 0 {
+            self.channels.consumed += count as u64;
             self.signal.writable.wake();
         }
         count
@@ -232,6 +312,7 @@ impl CaptureConsumer {
         first.copy_from_slice(head);
         last.copy_from_slice(tail);
         chunk.commit_all();
+        self.channels.consumed += count as u64;
         self.signal.writable.wake();
         (count, same)
     }
@@ -239,6 +320,7 @@ impl CaptureConsumer {
 
 impl Drop for CaptureConsumer {
     fn drop(&mut self) {
+        self.compare_during(None);
         self.signal.consumer_closed.store(true, Ordering::Release);
         self.signal.writable.wake();
     }
