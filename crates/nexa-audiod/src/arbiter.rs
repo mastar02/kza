@@ -355,22 +355,31 @@ impl WakeArbiter {
         let mut live = 0u8;
         let mut peers = 0u8;
         let mut prior: Option<&(f32, String)> = None;
+        let mut blocker: Option<&(f32, String)> = None;
         for claim in state.claims.iter_mut().filter(|claim| !claim.won) {
             claim.peers = claim.peers.saturating_add(1);
             live = live.saturating_add(1);
             peers = peers.max(claim.peers);
             if let Some(voice) = claim.strongest_yield.as_ref()
+                && voice.1 != room_id
                 && prior.is_none_or(|p| voice.0 > p.0)
             {
                 prior = Some(voice);
             }
+            if let Some(peak) = claim.rejected_peer.as_ref()
+                && peak.1 != room_id
+                && blocker.is_none_or(|p| peak.0 > p.0)
+            {
+                blocker = Some(peak);
+            }
         }
         let strongest_yield = prior.cloned();
+        let rejected_peer = blocker.cloned();
         state.claims.push(Claim {
             peers,
             voiced_yields: 0,
             strongest_yield,
-            rejected_peer: None,
+            rejected_peer,
             id,
             room_id: room_id.to_owned(),
             started_at: now,
