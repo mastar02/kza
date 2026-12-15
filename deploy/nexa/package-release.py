@@ -58,12 +58,14 @@ def check_capture_mode(path):
     This is a build consistency check, not proof of integrity or device health.
     Development Mach-O packages do not target the Linux capture host.
     """
-    if platform.system() != "Linux":
-        return
     data = path.read_bytes()
-    if (not data.startswith(b"\x7fELF")
+    elf = data.startswith(b"\x7fELF")
+    if not elf and platform.system() != "Linux":
+        return
+    if (not elf
             or b"nexa-audiod capture=linux-hardware\n" not in data
             or b"nexa-audiod capture=simulation-only\n" in data
+            or b"use --simulation or build the daemon on Linux with --features hardware" in data
             or b"nexa-audiod capture=voice-lab\n" in data):
         raise ValueError("nexa-audiod requires a Linux --features hardware build without voice-lab")
 
