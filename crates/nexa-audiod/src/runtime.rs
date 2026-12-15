@@ -21,6 +21,7 @@ use crate::channel_comparison;
 use crate::dsp::{FRAME_SAMPLES, NoiseFloorTracker, SAMPLE_RATE, frame_duration, frame_rms};
 use crate::endpoint::{EndpointDecision, EndpointTelemetry, PostWakeEndpoint};
 use crate::grpc::{AmbientDemand, AudioService, WakeEvent};
+use crate::prefix_guard::PrefixGuard;
 use crate::ring::{CaptureConsumer, capture_ring_with_frames};
 use crate::signal_watchdog::{FrozenSignal, RUN_FRAMES, SignalWatchdog};
 use crate::traits::{
@@ -1093,6 +1094,7 @@ struct Recording {
     samples: Vec<f32>,
     // Keep transcription context out of arbitration and earcon eligibility.
     onset_samples: usize,
+    leading_speech_cut: bool,
     score: f32,
     quiet_proof: Option<crate::arbiter::QuietProof>,
     time: u64,
@@ -1115,6 +1117,7 @@ impl Recording {
             kind,
             samples: Vec::new(),
             onset_samples: 0,
+            leading_speech_cut: false,
             score,
             quiet_proof: None,
             time: unix_ms(),
@@ -1223,6 +1226,7 @@ impl Recording {
             speech_ratio: self.speech_ratio,
             continues_segment: self.continues_segment,
             uncontested_wake: self.uncontested_wake,
+            leading_speech_cut: self.leading_speech_cut,
         }
     }
 
@@ -1618,6 +1622,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut secondary = SecondaryWake::default();
     let mut provisional: Option<(PostWakeEndpoint, Recording)> = None;
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
+    let mut prefix_guard = PrefixGuard::default();
     let mut interrupted = InterruptedSpeech::default();
     let mut echo_tail = crate::echo::EchoTail::default();
     let mut near_wake_logged_at: Option<Instant> = None;
@@ -1702,6 +1707,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             continuation = None;
             non_wake = None;
             preroll.clear();
+            prefix_guard = PrefixGuard::default();
             interrupted.clear();
             if let Err(error) = service.reset_barge_in_after_loss(&zone, epoch) {
                 tracing::warn!(room_id = %room.room_id, %error, "barge-in reset failed");
@@ -2066,12 +2072,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             );
             let mut recording = Recording::new(UtteranceKind::Command, score);
             let interruption_frames = interrupted.prepend(&mut recording, preroll.len() - start);
+            recording.leading_speech_cut = !speaking
+                && interruption_frames == 0
+                && prefix_guard.clipped_speech(preroll.len() - start);
+            prefix_guard = PrefixGuard::default();
             tracing::info!(
                 room_id = %room.room_id,
                 score,
                 threshold = *wake_threshold,
                 rms,
                 interruption_frames,
+                leading_speech_cut = recording.leading_speech_cut,
                 voiced_level,
                 floor,
                 level_threshold = endpoint.level_threshold(),
@@ -2135,6 +2146,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             && guard.permits_secondary(now, score)
         {
             let mut rec = Recording::new(UtteranceKind::MultiRateWake, score);
+            rec.leading_speech_cut = prefix_guard.clipped_speech(preroll.len());
             rec.quiet_proof = Some(proof);
             rec.onset_samples = (WAKE_LOOKBACK_FRAMES - WAKE_PREROLL_FRAMES) * FRAME_SAMPLES;
             for (prior, _, stamp) in &preroll {
@@ -2179,6 +2191,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         if speaking {
             preroll.clear();
+            prefix_guard = PrefixGuard::default();
         } else {
             if preroll.len() == WAKE_LOOKBACK_FRAMES {
                 preroll.pop_front();
@@ -2186,6 +2199,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // Require real Silero VAD speech for pre-roll voicing so non-speech clatter
             // (e.g. dishes/water in cocina) never sets preroll_voiced=true.
             let frame_voiced = (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech);
+            prefix_guard.push(frame_voiced, rms);
             preroll.push_back((*frame, frame_voiced, origin));
         }
         if secondary_frame {

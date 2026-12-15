@@ -58,6 +58,8 @@ struct Clip {
     rms: f32,
     samples: usize,
     shadow: String,
+    #[serde(default)]
+    leading_speech_cut: bool,
     reads: Vec<Read>,
 }
 
@@ -372,6 +374,7 @@ async fn observe(h: &mut Harness, row: &Clip) -> Result<Value> {
         uncontested_wake: row.solo,
         rms: row.rms,
         parakeet_shadow_text: row.shadow.clone(),
+        leading_speech_cut: row.leading_speech_cut,
         ..Default::default()
     };
     let started = Instant::now();

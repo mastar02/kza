@@ -185,6 +185,9 @@ message AudioUtterance {
   // Optional transient diagnostics for this exact mono clip. Never a source
   // of authority or a reason to select a different microphone or channel.
   ChannelComparison channels = 20;
+  // Veto only. Sustained speech immediately before the retained prefix
+  // may have introduced a quotation. False does not certify an instruction.
+  bool leading_speech_cut = 21;
 }
 
 // Simultaneous S16_LE statistics, not a second audio stream. Present only

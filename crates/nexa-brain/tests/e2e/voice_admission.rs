@@ -85,6 +85,49 @@ async fn posts(ha: &MockServer) -> Result<Vec<Value>> {
 }
 
 #[tokio::test]
+async fn clipped_intro_vetoes_exact_agreement_before_any_admission() -> Result {
+    let (mut h, ha, mut events) = setup().await?;
+    let id = "truncated-quote";
+    let text = "Nexa, encendé la luz";
+    h.capture_scripted(
+        v1::AudioUtterance {
+            utterance_id: id.into(),
+            room_id: "living".into(),
+            capture_epoch: 1,
+            kind: Kind::Command.into(),
+            rms: 0.08,
+            uncontested_wake: true,
+            wake_score: 0.98,
+            leading_speech_cut: true,
+            parakeet_shadow_text: text.into(),
+            ..Default::default()
+        },
+        32_000,
+        vec![v1::TranscribeResponse {
+            text: text.into(),
+            avg_logprob: -0.10,
+            no_speech_prob: 0.001,
+            compression_ratio: 1.2,
+            ..Default::default()
+        }],
+    )
+    .await?;
+    let routed: Value =
+        serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+    assert_eq!(routed["admitted"], false);
+    assert_eq!(routed["reason"], "preceding_speech_cut");
+    assert!(routed["transcript"].is_null() && routed["normalized"].is_null());
+    h.utterance("after-quote", "Apagá la luz", Kind::FollowUp)
+        .await?;
+    wait_for_expired_followup(&mut h).await?;
+    assert!(h.queries.try_recv().is_err());
+    assert!(h.spoken.try_recv().is_err());
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_capture_is_consumed_once_even_if_resent_from_another_room() -> Result {
     let (mut h, ha, mut events) = setup().await?;
     let request = "Nexa, prendé la luz";

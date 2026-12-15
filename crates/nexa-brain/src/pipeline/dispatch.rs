@@ -599,7 +599,12 @@ impl Brain {
             && self.active.followups.generation() != generation;
         let missing_initial_name =
             private_unnamed && !light_followup && !read_only_route(&routed.route);
-        let silent_drop_reason = if stale_context {
+        // A cropped quotation can match a command in both engines. No
+        // transcript, confidence, timer, or pending follow-up can restore
+        // the missing context. Keep only the existing private evaluation.
+        let silent_drop_reason = if utterance.leading_speech_cut {
+            Some("preceding_speech_cut")
+        } else if stale_context {
             Some("stale_voice_stream")
         } else if multi_rate_denied {
             Some("unverified_multi_rate_wake")

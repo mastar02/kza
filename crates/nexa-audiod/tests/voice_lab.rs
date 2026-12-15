@@ -220,6 +220,7 @@ impl Lab {
                     clips.push(json!({
                         "start":start, "end":start+samples.len(), "kind":u.kind,
                         "score":u.wake_score, "rms":u.rms, "solo":u.uncontested_wake,
+                        "leading_speech_cut":u.leading_speech_cut,
                         "shadow":u.parakeet_shadow_text, "shadow_ms":u.parakeet_latency_ms,
                     }));
                 }

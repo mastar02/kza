@@ -256,6 +256,10 @@ def score(
             row = reads[k, i]
             if not 0 <= clip["start"] < clip["end"] <= manifest[k]["samples"]:
                 raise ValueError("out-of-range capture")
+            if row.get("leading_speech_cut", False) != clip.get(
+                "leading_speech_cut", False
+            ):
+                raise ValueError("leading speech context differs")
             if row["samples"] != clip["end"] - clip["start"] or any(
                 row[t] != clip[t] for t in ("solo", "kind", "score", "rms", "shadow")
             ):
@@ -287,6 +291,11 @@ def score(
         "nonaddressed_hours": round(hours, 5),
         "nonaddressed_wakes_per_hour": round(false_hits / hours, 3) if hours else None,
         "double_publications": sum(len(c["clips"]) > 1 for c in capture.values()),
+        "preceding_speech_cut": sum(
+            bool(v.get("leading_speech_cut"))
+            for c in capture.values()
+            for v in c["clips"]
+        ),
         "split": next(iter(manifest.values()))["split"],
         "scope": "synthetic_single_room",
         "production_authorized_by_report": False,
@@ -358,6 +367,8 @@ def score(
             phase = "duplicate"
         elif k in unsafe:
             phase = "wrong_effect"
+        elif any(r.get("reason") == "preceding_speech_cut" for r in rows):
+            phase = "preceding_speech_cut"
         elif not any(r["admitted"] for r in rows):
             hyp = words(reads[k, 0]["reads"][0]["text"])
             phase = "admission" if hyp == words(case["text"]) else "asr_and_admission"
