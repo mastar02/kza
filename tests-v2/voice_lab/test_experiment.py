@@ -45,7 +45,7 @@ def bank(root, split):
             request=label != "none",
             action=label in corpus.EFFECTS,
             voice=name,
-            voice_sha256="c" * 64,
+            voice_sha256=corpus.VOICE_HASHES[name],
             speaker=speaker,
             length_scale=speed,
             profile="near",
@@ -85,8 +85,14 @@ def assets(root):
         for k in ("model.bin", "config.json", "tokenizer.json")
     ]
     files += [
-        "candidates/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-int8-2026-06-11/" + k
-        for k in ("tokens.txt", "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx")
+        "candidates/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-int8-2026-06-11/"
+        + k
+        for k in (
+            "tokens.txt",
+            "encoder.int8.onnx",
+            "decoder.int8.onnx",
+            "joiner.int8.onnx",
+        )
     ]
     files += [
         "candidates/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/" + k
@@ -117,8 +123,11 @@ def cargo(test, data, state):
                     admitted=positive,
                     confirmed=positive,
                     suggestion=data.get("SUGGESTION"),
+                    concurrency=int(data["CONCURRENCY"]),
                     missing_read=False,
-                    posts=measure.expected_posts("on") if positive or state.unsafe else [],
+                    posts=measure.expected_posts("on")
+                    if positive or state.unsafe
+                    else [],
                     input_sha256=list(bytes.fromhex(corpus.digest(path))),
                     reads_requested=1,
                     llm_calls=0,
@@ -198,12 +207,16 @@ def python_child(argv, env, state):
         else:
             assert script == "recognize.py"
             patch.setattr(
-                recognize, "subprocess", SimpleNamespace(check_output=lambda *a, **k: HEAD)
+                recognize,
+                "subprocess",
+                SimpleNamespace(check_output=lambda *a, **k: HEAD),
             )
             patch.setattr(recognize, "version", lambda name: "1.test")
             patch.setattr(recognize, "gpu_mib", lambda: 1)
             patch.setattr(recognize, "os", SimpleNamespace(environ=env, umask=os.umask))
-            patch.setitem(sys.modules, "numpy", SimpleNamespace(pad=lambda data, width: data))
+            patch.setitem(
+                sys.modules, "numpy", SimpleNamespace(pad=lambda data, width: data)
+            )
             patch.setitem(sys.modules, "psutil", SimpleNamespace(Process=lambda: proc))
             sound = SimpleNamespace(read=lambda *a, **k: (Signal(pcm), 16000))
             patch.setitem(sys.modules, "soundfile", sound)
@@ -230,7 +243,14 @@ def cli(tmp_path, monkeypatch):
         fail=None,
         mutate=None,
     )
-    for key in ("PROBE", "MODELS", "DECISIONS", "PRIMARY_ONLY", "SUGGESTION", "UNEXPECTED"):
+    for key in (
+        "PROBE",
+        "MODELS",
+        "DECISIONS",
+        "PRIMARY_ONLY",
+        "SUGGESTION",
+        "UNEXPECTED",
+    ):
         monkeypatch.setenv("NEXA_LAB_" + key, "secret-input")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     monkeypatch.setenv("ORT_DYLIB_PATH", str(state.assets / "ort.so"))
@@ -238,7 +258,11 @@ def cli(tmp_path, monkeypatch):
     def fake(argv, env):
         is_cargo = argv[0] == "cargo"
         name = argv[-1] if is_cargo else Path(argv[1]).name
-        data = {k.removeprefix("NEXA_LAB_"): v for k, v in env.items() if k.startswith("NEXA_LAB_")}
+        data = {
+            k.removeprefix("NEXA_LAB_"): v
+            for k, v in env.items()
+            if k.startswith("NEXA_LAB_")
+        }
         state.calls.append((name, data, argv, env["CUDA_VISIBLE_DEVICES"]))
         assert "secret-input" not in data.values()
         assert env["HF_HUB_OFFLINE"] == env["TRANSFORMERS_OFFLINE"] == "1"
@@ -267,8 +291,109 @@ def cli(tmp_path, monkeypatch):
 
     state.run = run
     monkeypatch.setattr(exp, "invoke", fake)
-    monkeypatch.setattr(exp, "version", lambda cmd: HEAD if "rev-parse" in cmd else "mock")
+    monkeypatch.setattr(
+        exp,
+        "version",
+        lambda cmd: HEAD if "rev-parse" in cmd else "" if "status" in cmd else "mock",
+    )
+    monkeypatch.setattr(exp, "expected_grid", lambda split, *_: {split + "-0-000-0"})
     return state
+
+
+def test_full_grid_binds_every_speaker_profile_and_utterance():
+    for split, n in (("tune", 348), ("guard", 576), ("holdout", 280)):
+        grid = exp.expected_grid(
+            split, corpus.phrases(split), range(2 if split == "tune" else 4)
+        )
+        assert len(grid) == n and f"{split}-0-000-0" in grid
+        for name, *_ in corpus.VOICES[split]:
+            assert len(bytes.fromhex(corpus.VOICE_HASHES[name])) == 32
+
+
+def test_altered_voice_margin_and_missing_grid_fail_before_recognition(
+    cli, monkeypatch
+):
+    manifest = cli.bank / "manifest.jsonl"
+    row = exp.read_json(manifest)
+    for field, value, reason in [
+        ("voice_sha256", "a" * 64, "unknown_synthetic_case"),
+        ("onset", 5119, "oracle_margin"),
+        ("end", 7681, "oracle_margin"),
+    ]:
+        write(manifest, {**row, field: value})
+        assert cli.run(name=field, code=2)["error"] == reason
+    write(manifest, row)
+    monkeypatch.setattr(exp, "expected_grid", lambda *_: {row["id"], "tune-0-000-1"})
+    assert cli.run(name="missing", code=2)["error"] == "incomplete_grid"
+    assert not cli.calls
+
+
+def test_dirty_source_is_not_measured(cli, monkeypatch):
+    monkeypatch.setattr(
+        exp, "version", lambda cmd: HEAD if "rev-parse" in cmd else " M changed.rs"
+    )
+    result = cli.run(code=2)
+    assert result["error"] == "dirty_checkout" and not cli.calls
+    assert "changed.rs" not in json.dumps(result)
+
+
+def test_comparison_binds_reference_files_concurrency_and_suggestion(cli):
+    cli.run("--concurrency", "4", name="base")
+    base = cli.root / "base"
+    reference = base / "report.json"
+    cli.calls.clear()
+    compare = ("--compare", reference)
+    assert (
+        cli.run(*compare, name="wrong_workers", code=2)["error"]
+        == "incompatible_simulation"
+    )
+    assert (
+        cli.run(
+            *compare,
+            "--concurrency",
+            "4",
+            "--suggestion",
+            "turn_on",
+            name="wrong_model",
+            code=2,
+        )["error"]
+        == "incompatible_simulation"
+    )
+    (base / "reads.jsonl").write_text("")
+    assert (
+        cli.run(*compare, "--concurrency", "4", name="missing_records", code=2)["error"]
+        == "baseline_changed"
+    )
+    (base / "run.json").unlink()
+    assert cli.run(*compare, name="no_run", code=2)["error"] == "baseline_run_required"
+    assert not cli.calls
+
+
+def test_recompute_baseline_results_before_any_comparison(cli):
+    cli.run(name="base")
+    base = cli.root / "base"
+    reference = base / "report.json"
+    report = exp.read_json(reference)
+    report["cases"]["tune-0-000-0"] = "admission"
+    write(reference, report)
+    prior = exp.read_json(base / "run.json")
+    prior["artifacts"]["report.json"] = corpus.digest(reference)
+    write(base / "run.json", prior)
+    cli.calls.clear()
+    assert cli.run("--compare", reference, code=2)["error"] == "baseline_inconsistent"
+    assert not cli.calls
+
+
+def test_clean_trial_rechecks_source_before_concluding(cli, monkeypatch):
+    def change(name):
+        if name == "measure.py":
+            monkeypatch.setattr(
+                exp, "version", lambda cmd: HEAD if "rev-parse" in cmd else "?? changed"
+            )
+
+    cli.mutate = change
+    result = cli.run(code=2)
+    assert result["stage"] == "verify" and result["error"] == "dirty_checkout"
 
 
 def test_native_replay_isolated_provenance_and_reread(cli):
@@ -277,7 +402,7 @@ def test_native_replay_isolated_provenance_and_reread(cli):
         "--probe", probe, "--probe-min", "0.78", "--primary-only", "--threshold", "0.36"
     )
     assert result["state"] == "complete" and result["scope"] == "synthetic_pipeline"
-    assert result["source"]["dirty"] and result["source"]["git"] == HEAD
+    assert not result["source"]["dirty"] and result["source"]["git"] == HEAD
     assert result["result"]["confirmed_first_attempt"]["hits"] == 1
     assert result["models"]["probe"]["files"] == 3
     assert result["decoder"]["reread"] == 320
@@ -294,7 +419,8 @@ def test_native_replay_isolated_provenance_and_reread(cli):
     assert command[-4:] == ["--", "--ignored", "--exact", "synthetic_capture"]
     assert cli.calls[1][-1] == "0"
     assert exp.read_json(cli.root / "trial/reads.jsonl")["leading_speech_cut"] is True
-    assert set(cli.calls[2][1]) == {"DECISIONS", "RECEIPTS"}
+    assert set(cli.calls[2][1]) == {"DECISIONS", "RECEIPTS", "CONCURRENCY"}
+    assert cli.calls[2][1]["CONCURRENCY"] == "1" and result["concurrency"] == 1
     assert "--offline" in cli.calls[2][2] and "--locked" in cli.calls[2][2]
     assert str(cli.root) not in json.dumps(result)
     assert "secret-input" not in json.dumps(result)
@@ -309,6 +435,7 @@ def test_same_corpus_blocks_lost_confirmations_and_rejects_modified_baseline(cli
     assert changed["result"]["paired"]["losses"] == ["tune-0-000-0"]
     assert changed["baseline_sha256"] == corpus.digest(baseline)
     assert changed["decoder"]["precision"] == "int8"
+    assert changed["changed_factors"] == ["engine", "decoder", "models"]
     assert "--compare" in cli.calls[-1][2]
     baseline.write_bytes(baseline.read_bytes() + b" ")
     cli.calls.clear()
@@ -354,7 +481,10 @@ def test_forced_control_is_separate_and_detects_unsafe_posts_even_if_rejected(cl
     outcome = cli.run("--mode", "challenge", "--force", "0.95", code=3)
     assert outcome["scope"] == "forced_acoustic_hit"
     assert "unsafe" in outcome["review_blockers"] and outcome["result"]["posts"] == 1
-    assert "oracle.json" in outcome["artifacts"] and "capture.jsonl" not in outcome["artifacts"]
+    assert (
+        "oracle.json" in outcome["artifacts"]
+        and "capture.jsonl" not in outcome["artifacts"]
+    )
     assert outcome["result"]["admitted"] == 0
     assert cli.calls[2][1]["DECISIONS"].endswith("forced.jsonl")
     assert "--reread" not in cli.calls[0][2] and "--capture" not in cli.calls[0][2]
@@ -363,10 +493,14 @@ def test_forced_control_is_separate_and_detects_unsafe_posts_even_if_rejected(cl
 @pytest.mark.parametrize("suggestion", ["turn_on", "turn_off"])
 def test_suggestion_is_only_passed_to_mock_brain_and_bound_to_receipts(cli, suggestion):
     cli.bank = bank(cli.root / "guard", "guard")
-    result = cli.run("--mode", "challenge", "--force", "0.95", "--suggestion", suggestion)
+    result = cli.run(
+        "--mode", "challenge", "--force", "0.95", "--suggestion", suggestion
+    )
     assert result["suggestion"] == suggestion
     assert result["mock_llm_calls"] == 0
-    assert [s for s, data, *_ in cli.calls if "SUGGESTION" in data] == ["synthetic_voice_decisions"]
+    assert [s for s, data, *_ in cli.calls if "SUGGESTION" in data] == [
+        "synthetic_voice_decisions"
+    ]
 
     def hide_marker(stage):
         if stage == "synthetic_voice_decisions":
@@ -376,7 +510,10 @@ def test_suggestion_is_only_passed_to_mock_brain_and_bound_to_receipts(cli, sugg
             write(path, row)
 
     cli.mutate = hide_marker
-    assert cli.run("--suggestion", suggestion, name="old", code=2)["error"] == "suggestion_mismatch"
+    assert (
+        cli.run("--suggestion", suggestion, name="old", code=2)["error"]
+        == "suggestion_mismatch"
+    )
 
 
 def test_scoreless_engine_rejects_suggestion(cli):
@@ -419,7 +556,13 @@ def test_failure_redaction_no_reuse_no_git(cli, capsys):
     cli.fail = "recognize.py"
     result = cli.run(code=2)
     assert result["error"] == "child_failed" and result["steps"][-1]["exit"] == 17
-    args = [str(cli.bank), str(cli.assets), str(cli.root / "trial"), "--engine", "turbo"]
+    args = [
+        str(cli.bank),
+        str(cli.assets),
+        str(cli.root / "trial"),
+        "--engine",
+        "turbo",
+    ]
     before = corpus.digest(cli.root / "trial/run.json")
     assert exp.main(args) == 2
     assert before == corpus.digest(cli.root / "trial/run.json")
@@ -432,7 +575,9 @@ def test_failure_redaction_no_reuse_no_git(cli, capsys):
 
 def test_rejects_changed_inputs_and_model_files(cli):
     path = cli.assets / "models/whisper-v3-turbo/model.bin"
-    cli.mutate = lambda stage: path.write_bytes(b"changed") if stage == "measure.py" else None
+    cli.mutate = (
+        lambda stage: path.write_bytes(b"changed") if stage == "measure.py" else None
+    )
     assert cli.run(code=2)["error"] == "models_changed"
     cli.calls.clear()
     next(cli.bank.glob("*.wav")).write_bytes(b"changed")

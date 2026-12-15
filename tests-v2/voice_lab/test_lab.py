@@ -175,6 +175,17 @@ def test_doubled_publication_and_control_effect_survive_rejection():
     assert result["cases"][G] == "unintended_action"
     assert result["nonaddressed_wakes"] == 1
     assert result["asr"]["wer_pct"] is None
+    assert result["asr"]["wer_including_misses_pct"] is None
+    assert result["asr"]["requests"] == 0
+
+
+def test_undetected_request_counts_as_deletions_only_for_end_to_end_wer():
+    a, *_ = trial()
+    asr = m.transcripts(a, {})
+    assert asr["wer_pct"] is None
+    assert asr["wer_including_misses_pct"] == 100
+    assert asr["no_read"] == asr["requests"] == 1
+    assert asr["initial_nexa_all"]["hits"] == 0
 
 
 def test_missing_inputs_drift_and_invalid_labels_are_rejected(tmp_path):
@@ -228,7 +239,10 @@ def test_paired_report_cannot_hide_losses_with_a_net_improvement():
         unsafe=["a"],
     )
     report = m.paired(base, other)
-    assert report["wins"] == ["b", "c"] and report["losses"] == ["a"]
+    assert report["wins"] == ["b", "c"] and report["losses"] == ["a", "q"]
+    assert report["lost_actions"] == ["a"]
+    assert report["paired_p_descriptive"] == 1.0
+    assert "no_net_gain" in report["review_blockers"]
     assert report["lost_replies"] == ["q"]
     assert {"unsafe", "previously_confirmed", "previously_answered"} <= set(
         report["review_blockers"]
@@ -236,6 +250,15 @@ def test_paired_report_cannot_hide_losses_with_a_net_improvement():
     assert not report["production_authorized_by_report"]
     with pytest.raises(ValueError):
         m.paired(base, dict(other, manifest="different"))
+
+
+def test_query_only_improvement_is_a_paired_win():
+    base = m.score(*trial())
+    base.update(manifest="same", cases={"q": "wake"})
+    other = dict(base, cases={"q": "correct_reply"})
+    report = m.paired(base, other)
+    assert report["wins"] == ["q"] and not report["losses"]
+    assert "no_net_gain" not in report["review_blockers"]
 
 
 def test_query_must_complete_locally_without_any_post():

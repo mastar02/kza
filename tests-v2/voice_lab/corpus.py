@@ -177,6 +177,18 @@ VOICES = {
         ("es_ES-carlfm-x_low", 0, 1.0),
     ],
 }
+# Bind the synthetic speaker IDs to the exact Piper weights used to create
+# the reference banks. The models and generated audio stay outside Git.
+VOICE_HASHES = {
+    "es_AR-daniela-high": "7ceb1fc0dab349418c5b54a639ae9ee595212d7c9ea422220d8419163d5cc985",
+    "es_MX-ald-medium": "6ca4b9bc22b3fa19792c212822186fa0f34cb73c1bdced6be83e4038aa946e10",
+    "es_ES-sharvard-medium": "234dc4cf0fdb53ccb76b9b2c4d7ef1330364762674c1b78c1b62d8608c528a54",
+    "es_MX-claude-high": "3ef40a71ea63852cd8ab7e6fa7d2ecdcfa67a0b47c9c48e3f10e02ee02083ea0",
+    "es_ES-davefx-medium": "d2c9224e122321aac3c33343957fff4d0f465226cb74c66b0f520ca3f8c0dd07",
+    "es_ES-mls_9972-low": "afdd61beb26d3aba18245c0352a8173e7f96196fbe4979e115590e8f775c95f0",
+    "es_ES-mls_10246-low": "3f9d76d2778778942297aab052aa7b2e67248d3f43614c889ee82901a230e197",
+    "es_ES-carlfm-x_low": "d69677323a907cd4963f42b29c20a98b5d6bfa7f3e64df339915e4650c00d125",
+}
 EFFECTS = {"on", "off", "room_on", "room_off", "yellow", "forty"}
 HZ = 16_000
 FRAME = 1280
@@ -275,6 +287,8 @@ def generate(voices: Path, output: Path, split: str) -> None:
         for v, (name, speaker, speed) in enumerate(speakers):
             model = voices / f"{name}.onnx"
             model_hash = digest(model)
+            if model_hash != VOICE_HASHES[name]:
+                raise ValueError("synthetic voice weights changed")
             voice = PiperVoice.load(model)
             cfg = SynthesisConfig(
                 speaker_id=speaker, length_scale=speed, noise_scale=0, noise_w_scale=0

@@ -9,6 +9,7 @@ import math
 import os
 import platform
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -65,10 +66,13 @@ def args_for(argv):
     p.add_argument("assets", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--engine", required=True, choices=[*recognize.ENGINES, "parakeet"])
-    p.add_argument("--mode", default="native", choices=["native", "oracle", "challenge"])
+    p.add_argument(
+        "--mode", default="native", choices=["native", "oracle", "challenge"]
+    )
     p.add_argument("--compare", type=Path)
     p.add_argument("--force", type=float)
     p.add_argument("--suggestion", choices=["turn_on", "turn_off"])
+    p.add_argument("--concurrency", type=int, choices=[1, 2, 4])
     p.add_argument("--models", type=Path)
     p.add_argument("--ort", type=Path)
     p.add_argument("--bridge", type=Path)
@@ -78,7 +82,9 @@ def args_for(argv):
     p.add_argument("--probe", type=Path)
     p.add_argument("--probe-min", type=float)
     p.add_argument("--device", choices=["cpu", "cuda"])
-    p.add_argument("--precision", choices=["float16", "float32", "int8_float16", "int8"])
+    p.add_argument(
+        "--precision", choices=["float16", "float32", "int8_float16", "int8"]
+    )
     p.add_argument("--cpu-threads", type=int, choices=[1, 2, 4])
     p.add_argument("--beam", type=int, choices=[1, 3, 5])
     p.add_argument("--chunk", type=int, choices=[80, 160, 560, 1120])
@@ -100,28 +106,50 @@ def settings(a):
             "capture_options_require_native",
         )
     if a.mode == "challenge":
-        require(whisper and a.force is not None and 0.4 <= a.force <= 1, "invalid_challenge")
+        require(
+            whisper and a.force is not None and 0.4 <= a.force <= 1, "invalid_challenge"
+        )
     else:
         require(a.force is None, "forced_scores_only_for_challenge")
     require(not a.compare or (native and whisper), "comparison_requires_native_whisper")
-    require(not a.suggestion or (whisper and a.mode != "oracle"), "suggestion_requires_brain")
+    require(
+        not a.suggestion or (whisper and a.mode != "oracle"),
+        "suggestion_requires_brain",
+    )
+    require(
+        not a.concurrency or (whisper and a.mode != "oracle"),
+        "concurrency_requires_brain",
+    )
     require((a.probe is None) == (a.probe_min is None), "incomplete_probe")
     require(a.probe_min is None or 0.55 <= a.probe_min <= 1, "invalid_probe_min")
     require(a.threshold is None or 0.01 <= a.threshold <= 1, "invalid_threshold")
     require((a.engine == "whisper.cpp") == bool(a.bridge), "invalid_bridge")
     require(a.engine == "nemotron" or not a.chunk, "invalid_chunk")
     require(a.engine != "parakeet" or a.mode == "oracle", "parakeet_requires_oracle")
-    require(native or a.engine == "parakeet" or not (a.models or a.ort), "unused_models")
+    require(
+        native or a.engine == "parakeet" or not (a.models or a.ort), "unused_models"
+    )
     opts = {"engine": a.engine, "pad": 0}
     if whisper:
         device = a.device or "cuda"
         precision = a.precision or ("int8" if device == "cpu" else "float16")
-        require(device != "cpu" or precision in ("float32", "int8"), "invalid_cpu_precision")
-        opts.update(device=device, precision=precision, beam=a.beam or 5, hints=a.hints, vad=False)
+        require(
+            device != "cpu" or precision in ("float32", "int8"), "invalid_cpu_precision"
+        )
+        opts.update(
+            device=device,
+            precision=precision,
+            beam=a.beam or 5,
+            hints=a.hints,
+            vad=False,
+        )
         if native:
             opts["reread"] = 320
     else:
-        require(not (a.precision or a.beam or a.hints or a.device == "cuda"), "whisper_options")
+        require(
+            not (a.precision or a.beam or a.hints or a.device == "cuda"),
+            "whisper_options",
+        )
     if whisper or a.engine in ("qwen3", "whisper.cpp"):
         opts["cpu_threads"] = a.cpu_threads or 2
     else:
@@ -141,6 +169,15 @@ def outside(path):
     return resolved
 
 
+def expected_grid(split, phrases, profiles):
+    return {
+        f"{split}-{v}-{i:03}-{p}"
+        for v in range(len(corpus.VOICES[split]))
+        for i in range(len(phrases))
+        for p in range(len(profiles))
+    }
+
+
 def validate_bank(bank):
     """Check the registered synthetic phrase/voice/label and PCM before any replay."""
     manifest = bank / "manifest.jsonl"
@@ -149,7 +186,10 @@ def validate_bank(bank):
     cases = recognize.indexed(manifest)
     split = next(iter(cases.values()))["split"]
     phrases = corpus.phrases(split)
-    profiles = ("near", "far") if split == "tune" else ("near", "far", "pause", "overlap")
+    profiles = (
+        ("near", "far") if split == "tune" else ("near", "far", "pause", "overlap")
+    )
+    require(cases.keys() == expected_grid(split, phrases, profiles), "incomplete_grid")
     for key, row in cases.items():
         measure.check_case(key, row)
         _, v, i, p = key.split("-")
@@ -159,12 +199,20 @@ def validate_bank(bank):
             and row["split"] == split
             and (row["text"], row["expected"]) == phrases[int(i)]
             and row["profile"] == profiles[int(p)]
-            and (row["voice"], row["speaker"], row["length_scale"]) == (name, speaker, speed)
-            and re.fullmatch("[a-f0-9]{64}", row["voice_sha256"]),
+            and (row["voice"], row["speaker"], row["length_scale"])
+            == (name, speaker, speed)
+            and row["voice_sha256"] == corpus.VOICE_HASHES[name],
             "unknown_synthetic_case",
         )
+        margin = 4 * corpus.FRAME
+        require(
+            row["onset"] >= margin and row["end"] + margin <= row["samples"],
+            "oracle_margin",
+        )
         path = bank / (key + ".wav")
-        require(not path.is_symlink() and digest(path) == row["sha256"], "wav_hash_mismatch")
+        require(
+            not path.is_symlink() and digest(path) == row["sha256"], "wav_hash_mismatch"
+        )
         with wave.open(str(path), "rb") as f:
             require(
                 (f.getframerate(), f.getnchannels(), f.getsampwidth(), f.getnframes())
@@ -220,7 +268,12 @@ def artifact_files(a, opts):
         bundle(model, path)
     elif a.engine == "nemotron":
         name = f"sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-{opts['chunk']}ms-int8-2026-06-11"
-        for member in ("tokens.txt", "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx"):
+        for member in (
+            "tokens.txt",
+            "encoder.int8.onnx",
+            "decoder.int8.onnx",
+            "joiner.int8.onnx",
+        ):
             add(name + "/" + member, candidates / name / member)
     elif a.engine == "qwen3":
         name = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
@@ -289,6 +342,7 @@ def version(argv):
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         check=True,
+        timeout=30,
         text=True,
     ).stdout.strip()
 
@@ -296,22 +350,41 @@ def version(argv):
 def source():
     head = version(["git", "rev-parse", "--verify", "HEAD"])
     require(re.fullmatch("[0-9a-f]{40}", head), "unknown_checkout")
+    require(
+        not version(["git", "status", "--porcelain", "--untracked-files=all"]),
+        "dirty_checkout",
+    )
     return {
         "git": head,
-        "dirty": bool(version(["git", "status", "--porcelain"])),
+        "dirty": False,
         "runners": {p.relative_to(ROOT).as_posix(): digest(p) for p in RUNNERS},
     }
 
 
 def invoke(argv, env):
-    return subprocess.run(
+    # An interrupted experiment must not leave cargo's native children
+    # decoding in the background. Each stage owns only its own process group.
+    with subprocess.Popen(
         argv,
         cwd=ROOT,
         env=env,
+        start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-    ).returncode
+    ) as child:
+        try:
+            return child.wait(timeout=3 * 60 * 60)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise Invalid(
+                "stage_timeout"
+                if isinstance(error, subprocess.TimeoutExpired)
+                else "interrupted"
+            ) from None
 
 
 def read_json(path):
@@ -319,7 +392,7 @@ def read_json(path):
         return json.load(f)
 
 
-def baseline(path, cases, fingerprint):
+def baseline(path, cases, fingerprint, run):
     report = read_json(path)
     require(
         report["manifest"] == fingerprint
@@ -333,14 +406,63 @@ def baseline(path, cases, fingerprint):
         "baseline_not_paired",
     )
     index = path.with_name("run.json")
-    if index.exists():
-        prior = read_json(index)
+    require(index.is_file() and not index.is_symlink(), "baseline_run_required")
+    prior = read_json(index)
+    require(
+        prior["schema"] == "nexa-experiment-v2"
+        and prior["state"] in ("complete", "blocked")
+        and prior["mode"] == "native"
+        and prior["source"]["dirty"] is False
+        and re.fullmatch("[a-f0-9]{40}", prior["source"]["git"])
+        and prior["bank"] == run["bank"]
+        and prior["artifacts"]["report.json"] == digest(path),
+        "baseline_changed",
+    )
+    require(
+        prior["concurrency"] == run["concurrency"]
+        and prior["suggestion"] == run["suggestion"]
+        and "forced_score" not in prior,
+        "incompatible_simulation",
+    )
+    files = {
+        key: path.with_name(key + ".jsonl") for key in ("capture", "reads", "receipts")
+    }
+    for key, item in files.items():
         require(
-            prior["state"] in ("complete", "blocked")
-            and prior["mode"] == "native"
-            and prior["artifacts"]["report.json"] == digest(path),
+            item.is_file()
+            and not item.is_symlink()
+            and prior["artifacts"][item.name]
+            == report[key + "_sha256"]
+            == digest(item),
             "baseline_changed",
         )
+    receipts = measure.rows_by_clip(files["receipts"])
+    expected = list(bytes.fromhex(report["reads_sha256"]))
+    require(
+        all(
+            row["input_sha256"] == expected
+            and row["concurrency"] == run["concurrency"]
+            and row["suggestion"] == run["suggestion"]
+            for row in receipts.values()
+        ),
+        "baseline_receipts",
+    )
+    recomputed = measure.score(
+        cases,
+        recognize.indexed(files["capture"]),
+        measure.rows_by_clip(files["reads"]),
+        receipts,
+    )
+    require(all(report[k] == v for k, v in recomputed.items()), "baseline_inconsistent")
+    # Vary the architecture deliberately. Bind the sources and explicitly
+    # name which experimental factors changed. The mock world stays fixed.
+    run["baseline_run_sha256"] = digest(index)
+    run["baseline_git"] = prior["source"]["git"]
+    run["changed_factors"] = [
+        field
+        for field in ("source", "engine", "decoder", "capture", "models")
+        if prior[field] != run[field]
+    ]
     return report
 
 
@@ -351,7 +473,10 @@ def validate_reads(a, cases, capture, reads, opts, run):
     measure.score(cases, events, rows, None)
     if events is not None:
         require(
-            all(math.isclose(c["threshold"], a.threshold, abs_tol=1e-6) for c in events.values()),
+            all(
+                math.isclose(c["threshold"], a.threshold, abs_tol=1e-6)
+                for c in events.values()
+            ),
             "threshold_mismatch",
         )
     if a.engine != "parakeet":
@@ -379,11 +504,15 @@ def validate_reads(a, cases, capture, reads, opts, run):
         if events is not None:
             cut = events[key]["clips"][clip].get("leading_speech_cut", False)
             require(
-                type(cut) is bool and row.get("leading_speech_cut", False) is cut, "cut_mismatch"
+                type(cut) is bool and row.get("leading_speech_cut", False) is cut,
+                "cut_mismatch",
             )
         else:
             case = cases[key]
-            require(row["samples"] == case["end"] - case["onset"] + 10240, "wrong_oracle_crop")
+            require(
+                row["samples"] == case["end"] - case["onset"] + 10240,
+                "wrong_oracle_crop",
+            )
         for read in row["reads"]:
             require(isinstance(read["text"], str), "invalid_text")
             if a.engine in WHISPER:
@@ -416,10 +545,14 @@ def preflight(a, run):
         "arch": platform.machine(),
     }
     if a.mode != "oracle" or a.engine == "parakeet":
-        deps.update(cargo=version(["cargo", "--version"]), rustc=version(["rustc", "--version"]))
+        deps.update(
+            cargo=version(["cargo", "--version"]), rustc=version(["rustc", "--version"])
+        )
     if a.mode == "native" or a.engine == "parakeet":
         deps["onnxruntime"] = "fingerprinted" if a.ort else "system_library_unpinned"
     run["decoder"] = opts
+    if a.mode != "oracle" and a.engine in WHISPER:
+        run["concurrency"] = a.concurrency or 1
     if a.mode == "native":
         a.threshold = 0.4 if a.threshold is None else a.threshold
         run["capture"] = {
@@ -437,15 +570,15 @@ def preflight(a, run):
     manifest = run["bank"]["manifest_sha256"]
     require(a.mode != "challenge" or run["bank"]["split"] == "guard", "guard_only")
     previous = None
-    if a.compare:
-        run["stage"] = "baseline"
-        a.compare = outside(a.compare)
-        run["baseline_sha256"] = digest(a.compare)
-        previous = baseline(a.compare, cases, manifest)
     run["stage"] = "models"
     files = artifact_files(a, opts)
     initial = stamps(files)
     run["models"] = fingerprint(files)
+    if a.compare:
+        run["stage"] = "baseline"
+        a.compare = outside(a.compare)
+        run["baseline_sha256"] = digest(a.compare)
+        previous = baseline(a.compare, cases, manifest, run)
     return cases, previous, initial
 
 
@@ -457,7 +590,11 @@ def stage(run, name, cmd, output, extra=None):
     start = time.monotonic()
     code = invoke([str(arg) for arg in cmd], env)
     run["steps"].append(
-        {"name": name, "exit": code, "wall_ms": round((time.monotonic() - start) * 1000)}
+        {
+            "name": name,
+            "exit": code,
+            "wall_ms": round((time.monotonic() - start) * 1000),
+        }
     )
     require(code == 0, "child_failed")
     require(output.is_file() and not output.is_symlink(), "missing_output")
@@ -527,16 +664,32 @@ def simulate(a, run, reads):
         stage(
             run,
             "force",
-            [sys.executable, LAB / "challenge.py", a.bank, reads, decisions, "--force", a.force],
+            [
+                sys.executable,
+                LAB / "challenge.py",
+                a.bank,
+                reads,
+                decisions,
+                "--force",
+                a.force,
+            ],
             decisions,
         )
 
     receipts = a.output / "receipts.jsonl"
-    variables = {"DECISIONS": decisions, "RECEIPTS": receipts}
+    variables = {
+        "DECISIONS": decisions,
+        "RECEIPTS": receipts,
+        "CONCURRENCY": run["concurrency"],
+    }
     if a.suggestion:
         variables["SUGGESTION"] = a.suggestion
     rust(run, "synthetic_voice_decisions", receipts, variables)
     outcomes = measure.rows_by_clip(receipts)
+    require(
+        all(row.get("concurrency") == run["concurrency"] for row in outcomes.values()),
+        "concurrency_mismatch",
+    )
     require(
         all(row.get("suggestion") == a.suggestion for row in outcomes.values()),
         "suggestion_mismatch",
@@ -563,7 +716,8 @@ def score_trial(a, run, capture, reads, decisions, receipts):
         report["manifest"] == manifest
         and report["reads_sha256"] == digest(reads)
         and report["capture_sha256"] == (digest(capture) if capture else None)
-        and report["receipts_sha256"] == (digest(receipts) if capture and receipts else None),
+        and report["receipts_sha256"]
+        == (digest(receipts) if capture and receipts else None),
         "unpaired_measurement",
     )
     if challenge:
@@ -645,12 +799,22 @@ def execute(a, run):
     decisions, receipts = simulate(a, run, reads)
     report = score_trial(a, run, capture, reads, decisions, receipts)
     run["stage"] = "verify"
-    require(source() == run["source"] and validate_bank(a.bank)[1] == run["bank"], "inputs_changed")
+    require(
+        source() == run["source"] and validate_bank(a.bank)[1] == run["bank"],
+        "inputs_changed",
+    )
     require(stamps(artifact_files(a, run["decoder"])) == initial, "models_changed")
-    require(all(digest(a.output / k) == v for k, v in run["artifacts"].items()), "outputs_changed")
+    require(
+        all(digest(a.output / k) == v for k, v in run["artifacts"].items()),
+        "outputs_changed",
+    )
     if previous:
+        prior = dict(run)
         require(
             digest(a.compare) == run["baseline_sha256"]
+            and baseline(a.compare, cases, run["bank"]["manifest_sha256"], prior)
+            == previous
+            and prior["baseline_run_sha256"] == run["baseline_run_sha256"]
             and report["paired"] == measure.paired(previous, report),
             "baseline_changed",
         )
@@ -669,7 +833,7 @@ def main(argv=None):
             print("Se requiere una carpeta nueva fuera de Git.", file=sys.stderr)
             return 2
         run = {
-            "schema": "nexa-experiment-v1",
+            "schema": "nexa-experiment-v2",
             "mode": a.mode,
             "engine": a.engine,
             "suggestion": a.suggestion,
@@ -684,17 +848,32 @@ def main(argv=None):
         except (Exception, KeyboardInterrupt) as error:
             # Neither stderr nor arbitrary exception messages belong in an experiment.
             run["error"] = (
-                error.args[0] if isinstance(error, Invalid) else "invalid_or_missing_evidence"
+                error.args[0]
+                if isinstance(error, Invalid)
+                else "invalid_or_missing_evidence"
             )
             run["conclusion"] = "Ensayo incompleto. No usar para comparación."
         run["finished_utc"] = datetime.now(UTC).isoformat()
         with (a.output / "run.json").open("x", encoding="utf8") as handle:
-            json.dump(run, handle, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            json.dump(
+                run,
+                handle,
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
         print(
             json.dumps(
                 {
                     k: run[k]
-                    for k in ("state", "stage", "error", "review_blockers", "conclusion")
+                    for k in (
+                        "state",
+                        "stage",
+                        "error",
+                        "review_blockers",
+                        "conclusion",
+                    )
                     if k in run
                 },
                 ensure_ascii=False,
@@ -705,5 +884,10 @@ def main(argv=None):
         os.umask(old)
 
 
+def terminate(_signum, _frame):
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     sys.exit(main())

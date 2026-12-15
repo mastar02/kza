@@ -128,8 +128,21 @@ Cada carpeta contiene `run.json` con revisión Git, indicador de cambios locales
 huellas de los ejecutores y modelos, dependencias, opciones efectivas, tiempos,
 hashes de archivos y conclusión. `report.json` contiene las métricas del ensayo.
 En captura nativa con Whisper, `--compare` pasa la referencia a `measure.py` y
-requiere el mismo manifiesto y conjunto de casos. Si existe un `run.json`
-contiguo, también verifica el estado y el hash de la referencia.
+requiere el mismo manifiesto y el conjunto completo de voces, frases y perfiles.
+Ejecutá el ensayo en un checkout limpio. El protocolo `nexa-experiment-v2`
+exige que `run.json` acompañe a la referencia. Comprueba sus hashes, vuelve
+a calcular las métricas con las capturas, lecturas y recibos originales y
+registra los factores distintos en `changed_factors`. Mantiene iguales la
+sugerencia del modelo simulado y la concurrencia. Para una referencia antigua,
+repetí el ensayo con ese código y el mismo laboratorio. `measure.py` permite
+analizar datos parciales por separado, sin validar su procedencia.
+
+La simulación de decisiones usa una orden por vez. Para medir presión sobre
+recursos usá `--concurrency 2` o `--concurrency 4`. La latencia de varias
+simulaciones en paralelo incluye su competencia por CPU. Cada caso de decisión
+tiene un límite de 30 s y cada proceso del ensayo un límite de tres horas.
+Si la ejecución se interrumpe, conservá los archivos parciales sólo para
+diagnóstico.
 
 | Salida | Interpretación |
 | --- | --- |
@@ -141,7 +154,10 @@ Una referencia con bloqueos sigue siendo útil para comparar regresiones.
 Se señalan efectos inesperados, duplicados, doble publicación y lecturas
 faltantes. La comparación pareada incluye pérdidas de órdenes o respuestas
 antes correctas y exige ganancia neta. Los intervalos y la prueba pareada son
-descriptivos. Las voces sintéticas compartidas limitan su independencia. Los
+descriptivos e incluyen respuestas y acciones. Las voces sintéticas compartidas
+limitan su independencia. La tasa `wer_pct` usa sólo pedidos transcritos.
+`wer_including_misses_pct` cuenta cada palabra de un pedido sin lectura como
+una eliminación. Informá ambas y `no_read` al comparar detectores. Los
 tiempos del proceso incluyen preparación y compilación cuando corresponde.
 Las latencias de reconocimiento y del simulador se informan por separado.
 Ningún resultado habilita una publicación automática ni acredita desempeño

@@ -577,24 +577,30 @@ async fn synthetic_voice_decisions() -> Result {
         Err(env::VarError::NotPresent) => None,
         _ => return Err("unknown fixture suggestion".into()),
     };
+    let concurrency = match env::var("NEXA_LAB_CONCURRENCY").as_deref() {
+        Ok("1") | Err(env::VarError::NotPresent) => 1,
+        Ok("2") => 2,
+        Ok("4") => 4,
+        _ => return Err("invalid fixture concurrency".into()),
+    };
     let mut runs = stream::iter(rows)
-        .map(|r| run_clip(r, suggestion))
-        .buffered(4);
-    let mut output = Vec::new();
-    while let Some(row) = runs.next().await {
-        let mut row = row?;
-        // A reused clip ID is not evidence that the ASR outputs matched.
-        row["input_sha256"] = json!(input_hash.as_ref());
-        serde_json::to_writer(&mut output, &row)?;
-        output.push(b'\n');
-    }
+        .map(|r| timeout(Duration::from_secs(30), run_clip(r, suggestion)))
+        .buffered(concurrency);
     let mut file = tokio::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(path)
         .await?;
-    file.write_all(&output).await?;
+    while let Some(row) = runs.next().await {
+        let mut row = row??;
+        // A reused clip ID is not evidence that the ASR outputs matched.
+        row["input_sha256"] = json!(input_hash.as_ref());
+        row["concurrency"] = json!(concurrency);
+        let mut output = serde_json::to_vec(&row)?;
+        output.push(b'\n');
+        file.write_all(&output).await?;
+    }
     file.flush().await?;
     Ok(())
 }

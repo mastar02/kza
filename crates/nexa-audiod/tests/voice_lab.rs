@@ -330,8 +330,13 @@ fn synthetic_parakeet() {
     const MARGIN: usize = 4 * FRAME_SAMPLES;
     let mut n = 0;
     for (row, pcm) in cases(root) {
-        let start = row["onset"].as_u64().unwrap() as usize - MARGIN;
-        let end = row["end"].as_u64().unwrap() as usize + MARGIN;
+        let start = (row["onset"].as_u64().unwrap() as usize)
+            .checked_sub(MARGIN)
+            .expect("oracle requires a full leading margin");
+        let end = (row["end"].as_u64().unwrap() as usize)
+            .checked_add(MARGIN)
+            .filter(|&n| n <= pcm.len())
+            .expect("oracle requires a full trailing margin");
         let before = Instant::now();
         let text = model.transcribe(&pcm[start..end]).unwrap();
         let result = json!({"id":row["id"],"schema":row["schema"],"clip":0,"sha256":row["sha256"],

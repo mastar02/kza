@@ -128,7 +128,21 @@ def transcripts(manifest, reads: dict) -> dict:
         errors += edits(ref, hyp)
         correct += int(ref == hyp)
         names += int(hyp[:1] == ["nexa"])
+    # Keep conditional WER for diagnosing ASR, and report each missing
+    # utterance as deletions in a separate fixed-denominator metric.
+    requests = [row for row in manifest.values() if row["request"]]
+    words_all = sum(len(words(row["text"])) for row in requests)
+    errors_all = errors + words_all - total
     return {
+        "requests": len(requests),
+        "no_read": len(requests) - count,
+        "exact_request_all": rate(correct, len(requests)),
+        "initial_nexa_all": rate(names, len(requests)),
+        "reference_words_all": words_all,
+        "word_errors_all": errors_all,
+        "wer_including_misses_pct": round(errors_all * 100 / words_all, 2)
+        if words_all
+        else None,
         "recognition_ms": percentiles(latencies),
         "cpu_ms": percentiles(cpu),
         "reference_words": total,
@@ -432,15 +446,16 @@ def paired(baseline: dict, result: dict) -> dict:
         or baseline["cases"].keys() != result["cases"].keys()
     ):
         raise ValueError("comparison requires the identical frozen corpus")
+    success = {"confirmed", "correct_reply"}
     wins = [
         k
         for k, v in result["cases"].items()
-        if v == "confirmed" and baseline["cases"][k] != v
+        if v in success and baseline["cases"][k] not in success
     ]
     losses = [
         k
         for k, v in baseline["cases"].items()
-        if v == "confirmed" and result["cases"][k] != v
+        if v in success and result["cases"][k] not in success
     ]
     n = len(wins) + len(losses)
     p = min(
@@ -451,13 +466,10 @@ def paired(baseline: dict, result: dict) -> dict:
     for field in ("unsafe", "duplicates", "double_publications", "missing_read"):
         if result[field]:
             blocks.append(field)
-    if losses:
+    lost_actions = [k for k in losses if baseline["cases"][k] == "confirmed"]
+    if lost_actions:
         blocks.append("previously_confirmed")
-    lost_replies = [
-        k
-        for k, v in baseline["cases"].items()
-        if v == "correct_reply" and result["cases"][k] != v
-    ]
+    lost_replies = [k for k in losses if baseline["cases"][k] == "correct_reply"]
     if lost_replies:
         blocks.append("previously_answered")
     if result["missed_requests"] > baseline["missed_requests"]:
@@ -475,6 +487,7 @@ def paired(baseline: dict, result: dict) -> dict:
     return {
         "wins": wins,
         "losses": losses,
+        "lost_actions": lost_actions,
         "lost_replies": lost_replies,
         "paired_p_descriptive": p,
         "review_blockers": blocks,
