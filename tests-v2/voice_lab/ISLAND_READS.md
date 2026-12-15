@@ -124,3 +124,20 @@ Código 2 indica entradas inválidas o destino no disponible.
   aparición. `changed` cuenta lecturas que difieren tras normalizar palabras.
   Una discrepancia requiere investigar la inferencia antes de atribuir una
   diferencia a la segmentación.
+
+## Experimento secundario con vocabulario
+
+El protocolo principal de `b46530df` permanece neutro. Para explorar las
+sugerencias fijas de `recognize.py`, generar otro lote completo usando
+`--hints` en las cinco ejecuciones del lector y un destino distinto. Pasar
+los nuevos archivos y huellas al mismo comando de postanálisis, agregando
+`--hints` y eligiendo una carpeta de resultados nueva. Se rechaza cualquier
+mezcla de lotes o vocabulario libre. La bandera comprueba los metadatos y
+no modifica los textos.
+
+`protocol.secondary_exploratory` identifica esta extensión. Se conserva la
+huella SHA-256 del vocabulario fijo en UTF-8 y se cita el protocolo de
+puntuación utilizado, sin atribuir a la extensión el prerregistro del lote
+neutral. Revisar también nombres añadidos y frases de riesgo en controles.
+Las sugerencias incluyen el nombre, verbos y objetos evaluados. Esta prueba
+no autoriza su uso para controlar la casa.

@@ -131,7 +131,7 @@ def regenerate(args, work, pins):
     return cases, run
 
 
-def metadata(meta, count, capture):
+def metadata(meta, count, capture, options):
     packages = meta["packages"]
     require(
         set(meta) == META
@@ -141,7 +141,7 @@ def metadata(meta, count, capture):
         and meta["capture"] == capture
         and meta["mode"] == "frozen"
         and meta["device"] == "cuda"
-        and binder.same(meta["options"], OPTIONS)
+        and binder.same(meta["options"], options)
         and type(meta["rows"]) is int
         and meta["rows"] == count
         and binder.timing(meta["load_ms"])
@@ -212,6 +212,7 @@ def load(args, work):
     )
     for name in CANDIDATES:
         paths[name] = Path(args.islands[0]) / (name + ".jsonl")
+    options = OPTIONS | {"hints": args.hints}
     streams, origins = {}, {}
     versions = None
     for name in ALL:
@@ -219,7 +220,7 @@ def load(args, work):
         meta_path = path.with_suffix(".meta.json")
         rows = read_slots(path)
         capture = pins[paths[name]]
-        packages = metadata(read_object(meta_path), len(rows), capture)
+        packages = metadata(read_object(meta_path), len(rows), capture, options)
         if versions is None:
             versions = packages
         require(packages == versions, "different_packages")
@@ -239,7 +240,7 @@ def load(args, work):
     protocol = dict(
         source_git=ORIGIN,
         runner_sha256=exp.digest(exp.LAB / "recognize.py"),
-        options=OPTIONS,
+        options=options,
         packages=versions,
         manifest_sha256=inputs.MANIFEST,
         zones_sha256=inputs.ZONES,
@@ -252,4 +253,9 @@ def load(args, work):
         weights_verified_by_postanalysis=False,
         loaded_worker_verified_by_postanalysis=False,
     )
+    if args.hints:
+        protocol.update(
+            secondary_exploratory=True,
+            hints_utf8_sha256=bank.digest(recognize.HINTS.encode("utf8")),
+        )
     return cases, sources, streams, protocol

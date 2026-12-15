@@ -310,3 +310,25 @@ def test_reject_alias_or_output_inside_inputs(signed):
     assert lab.main(copy) == 2 and not Path(copy[0]).exists()
     signed[0] = str(Path(signed[signed.index("--islands") + 1]) / "post")
     assert lab.main(signed) == 2 and not Path(signed[0]).exists()
+
+
+@pytest.mark.parametrize("count", [0, 4, 5])
+def test_explicit_secondary_hints_requires_all_five_fixed_vocabularies(signed, count):
+    signed.append("--hints")
+    for name in lab.ALL[:count]:
+        i = signed.index("--reads-" + name) + 1
+        path = Path(signed[i]).with_suffix(".meta.json")
+        meta = exp.read_json(path)
+        meta["options"]["hints"] = True
+        fake.write(path, meta)
+        signed[i + 2] = exp.digest(path)
+    if count != len(lab.ALL):
+        return rejected(signed, "bad_asr_metadata")
+    assert lab.main(signed) == 0
+    protocol = exp.read_json(Path(signed[0]) / "run.json")["protocol"]
+    assert protocol["options"] == inputs.OPTIONS | {"hints": True}
+    assert inputs.OPTIONS["hints"] is False
+    assert "preregistration" not in protocol
+    assert protocol["borrowed_scoring_protocol"] == lab.PREREGISTRATION
+    assert protocol["secondary_exploratory"] is True
+    assert protocol["hints_utf8_sha256"] == inputs.bank.digest(recognize.HINTS.encode())

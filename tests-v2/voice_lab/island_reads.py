@@ -37,7 +37,10 @@ def source():
 def execute(args, work):
     before = source()
     cases, sources, streams, protocol = inputs.load(args, work)
-    protocol.update(preregistration=PREREGISTRATION)
+    if args.hints:
+        protocol.update(borrowed_scoring_protocol=PREREGISTRATION)
+    else:
+        protocol.update(preregistration=PREREGISTRATION)
     rows = [score.row(c, sources, streams) for c in cases.values()]
     result = dict(
         overall=score.summary(rows),
@@ -60,6 +63,11 @@ def execute(args, work):
 def arguments(argv):
     parser = exp.Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--hints",
+        action="store_true",
+        help="Análisis secundario. Exige las cinco lecturas con --hints del lector original.",
+    )
     for split in ("tune", "guard"):
         parser.add_argument("--" + split, type=Path, required=True)
     for item in ("bank", "cache", "islands"):
