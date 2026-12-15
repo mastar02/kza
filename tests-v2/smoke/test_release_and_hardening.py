@@ -48,6 +48,10 @@ def test_service_units():
         assert unit["Unit"]["PartOf"] == "nexa.target"
         assert s["NoNewPrivileges"] == s["PrivateTmp"] == "yes"
         assert s["ProtectSystem"] == "strict"
+        # Audio and private results cross several processes. A system-wide
+        # core handler can be a pipe, so also exclude process mappings.
+        assert s["MemorySwapMax"] == s["LimitCORE"] == "0"
+        assert s["CoredumpFilter"] == "0x0"
         for key in ("StartLimitIntervalSec", "StartLimitBurst"):
             assert unit["Unit"][key] and key not in s
         assert all(key not in section for section in unit.values()
