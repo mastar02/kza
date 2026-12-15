@@ -571,5 +571,6 @@ async fn synthetic_array_onnx() {
     let wake = OpenWakeWord::open(&models.join("wakeword/nexa.onnx")).unwrap();
     let traces = BufWriter::new(File::create_new(path("NEXA_ARRAY_TRACES")).unwrap());
     let observed = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
-    measured::run(&plan, &pcm, vad, wake, traces, observed).await;
+    let probe = env::var_os("NEXA_ARRAY_PROBE").map(|f| OpenWakeWord::open(Path::new(&f)).unwrap());
+    measured::run(&plan, &pcm, vad, wake, probe, traces, observed).await;
 }

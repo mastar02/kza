@@ -20,17 +20,19 @@ pub(super) enum Arm {
     Forced,
     Silero,
     Primary,
+    Hypothetical,
 }
 
 pub(super) struct Trace {
     hash: String,
     vad: Vec<f32>,
     primary: Vec<f32>,
+    probe: Vec<f32>,
 }
 
 #[derive(Clone)]
 pub(super) struct Feed {
-    pub(super) arm: Arm,
+    arm: Arm,
     trace: Arc<Trace>,
     pcm: Arc<[f32]>,
 }
@@ -55,9 +57,32 @@ impl Feed {
 
     pub(super) fn wake(&self, index: usize, forced: f32) -> f32 {
         match self.arm {
+            Arm::Forced | Arm::Silero => forced,
             Arm::Primary => self.trace.primary[index],
-            _ => forced,
+            Arm::Hypothetical => {
+                let primary = self.trace.primary[index];
+                let probe = self.trace.probe[index];
+                // Test-only counterfactual. An ordinary crossing always keeps
+                // its exact score even if the local P12 score is higher.
+                if primary < 0.40 && probe >= 0.90 {
+                    probe
+                } else {
+                    primary
+                }
+            }
         }
+    }
+
+    // Independent postprocessing reconstructs this exact sequence from both
+    // raw heads. It cannot silently swap a physical room with its relative role.
+    fn paired_hash(&self) -> String {
+        assert!(matches!(self.arm, Arm::Primary | Arm::Hypothetical));
+        let mut hash = Hasher::new(&SHA256);
+        for (n, vad) in self.trace.vad.iter().enumerate() {
+            hash.update(&vad.to_le_bytes());
+            hash.update(&self.wake(n, 0.0).to_le_bytes());
+        }
+        hex(hash)
     }
 }
 
@@ -72,6 +97,10 @@ fn sha(pcm: &[f32]) -> String {
         }
         hash.update(&bytes);
     }
+    hex(hash)
+}
+
+fn hex(hash: Hasher) -> String {
     let mut encoded = String::with_capacity(64);
     for x in hash.finish().as_ref() {
         use std::fmt::Write as _;
@@ -83,6 +112,7 @@ fn sha(pcm: &[f32]) -> String {
 struct Cache<V, W, T> {
     vad: V,
     wake: W,
+    probe: Option<W>,
     writer: T,
     entries: BTreeMap<String, Arc<Trace>>,
 }
@@ -90,29 +120,41 @@ struct Cache<V, W, T> {
 impl<V: VadEngine, W: WakeEngine, T: Write> Cache<V, W, T> {
     fn resolve(&mut self, pcm: Arc<[f32]>) -> Feed {
         let key = sha(&pcm);
-        let trace =
-            self.entries.entry(key.clone()).or_insert_with(|| {
-                self.vad.reset();
-                self.wake.reset();
-                let mut trace = Trace {
-                    hash: key,
-                    vad: vec![],
-                    primary: vec![],
-                };
-                for frame in pcm.as_chunks::<FRAME_SAMPLES>().0 {
-                    let v = self.vad.speech_probability(frame).unwrap();
-                    let p = self.wake.wake_score(frame).unwrap();
-                    assert!((0.0..=1.0).contains(&v) && (0.0..=1.0).contains(&p));
-                    assert!(self.wake.additional_score().is_none());
-                    trace.vad.push(v);
-                    trace.primary.push(p);
+        let trace = self.entries.entry(key.clone()).or_insert_with(|| {
+            self.vad.reset();
+            self.wake.reset();
+            if let Some(probe) = self.probe.as_mut() {
+                probe.reset();
+            }
+            let mut trace = Trace {
+                hash: key,
+                vad: vec![],
+                primary: vec![],
+                probe: vec![],
+            };
+            for frame in pcm.as_chunks::<FRAME_SAMPLES>().0 {
+                let v = self.vad.speech_probability(frame).unwrap();
+                let p = self.wake.wake_score(frame).unwrap();
+                assert!((0.0..=1.0).contains(&v) && (0.0..=1.0).contains(&p));
+                assert!(self.wake.additional_score().is_none());
+                trace.vad.push(v);
+                trace.primary.push(p);
+                if let Some(probe) = self.probe.as_mut() {
+                    let q = probe.wake_score(frame).unwrap();
+                    assert!((0.0..=1.0).contains(&q) && probe.additional_score().is_none());
+                    trace.probe.push(q);
                 }
-                let bits = |s: &[f32]| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-                writeln!(self.writer, "{}", json!({
+            }
+            let bits = |s: &[f32]| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let mut row = json!({
                 "pcm_sha256":trace.hash,"vad":bits(&trace.vad),"primary":bits(&trace.primary),
-            })).unwrap();
-                Arc::new(trace)
             });
+            if !trace.probe.is_empty() {
+                row["probe"] = json!(bits(&trace.probe));
+            }
+            writeln!(self.writer, "{row}").unwrap();
+            Arc::new(trace)
+        });
         Feed {
             trace: trace.clone(),
             pcm,
@@ -164,29 +206,53 @@ async fn paired(inputs: &[Input; 4], trial: &Trial, p: &super::Profile) -> Value
     let hashes = inputs
         .each_ref()
         .map(|v| &v.feed.as_ref().unwrap().trace.hash);
-    for (name, arm) in [
-        ("forced", Arm::Forced),
-        ("silero", Arm::Silero),
-        ("primary", Arm::Primary),
-    ] {
+    let hypothetical = !inputs[0].feed.as_ref().unwrap().trace.probe.is_empty();
+    let conditions = if hypothetical {
+        [
+            ("primary", Arm::Primary),
+            ("desk_p12", Arm::Hypothetical),
+            ("all_p12", Arm::Hypothetical),
+        ]
+    } else {
+        [
+            ("forced", Arm::Forced),
+            ("silero", Arm::Silero),
+            ("primary", Arm::Primary),
+        ]
+    };
+    for (name, arm) in conditions {
         let mut views = inputs.clone();
-        for v in &mut views {
-            v.feed.as_mut().unwrap().arm = arm;
+        for (role, v) in views.iter_mut().enumerate() {
+            let room = super::ROOMS[(trial.rotation + role) % 4];
+            v.feed.as_mut().unwrap().arm = if name == "desk_p12" && room != "escritorio" {
+                Arm::Primary
+            } else {
+                arm
+            };
         }
-        let result =
+        let paired = hypothetical.then(|| {
+            views
+                .each_ref()
+                .map(|v| v.feed.as_ref().unwrap().paired_hash())
+        });
+        let mut result =
             tokio::time::timeout(std::time::Duration::from_secs(15), replay(trial, p, views))
                 .await
                 .unwrap();
+        if let Some(sha) = paired {
+            result["scores_sha256"] = json!(sha);
+        }
         arms.insert(name.into(), result);
     }
     json!({"pcm":hashes,"arms":arms})
 }
 
-pub(super) async fn run(
+pub(super) async fn run<W: WakeEngine>(
     plan: &Plan,
     sources: &[Vec<f32>],
     vad: impl VadEngine,
-    wake: impl WakeEngine,
+    wake: W,
+    probe: Option<W>,
     traces: impl Write,
     mut observations: impl Write,
 ) {
@@ -194,6 +260,7 @@ pub(super) async fn run(
     let mut cache = Cache {
         vad,
         wake,
+        probe,
         writer: traces,
         entries: BTreeMap::new(),
     };
@@ -263,6 +330,7 @@ mod tests {
         let mut cache = Cache {
             vad: MarkerVad(0),
             wake: MarkerWake(0, 2),
+            probe: None,
             writer: vec![],
             entries: BTreeMap::new(),
         };
@@ -334,6 +402,7 @@ mod tests {
             &sources,
             MarkerVad(0),
             MarkerWake(0, at),
+            None,
             &mut traces,
             &mut out,
         )
@@ -383,6 +452,80 @@ mod tests {
                 if loss.is_none() {
                     assert!(measured["publications"].as_array().unwrap().is_empty());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn simultaneous_probe_never_replaces_a_local_primary_score() {
+        let low = f32::from_bits(0.9_f32.to_bits() - 1);
+        let ordinary = f32::from_bits(0.4_f32.to_bits() - 1);
+        let trace = Trace {
+            hash: String::new(),
+            vad: vec![0.8; 4],
+            primary: vec![0.4, 0.68, ordinary, 0.32],
+            probe: vec![0.99, 0.90, 0.90, low],
+        };
+        let view = Feed {
+            arm: Arm::Hypothetical,
+            trace: Arc::new(trace),
+            pcm: Arc::new([]),
+        };
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| view.wake(i, 1.)),
+            [0.40, 0.68, 0.90, 0.32]
+        );
+        let mut base = view.clone();
+        base.arm = Arm::Primary;
+        assert_ne!(base.paired_hash(), view.paired_hash());
+    }
+
+    struct High(usize, bool);
+    impl WakeEngine for High {
+        fn reset(&mut self) {
+            self.0 = 0;
+        }
+        fn wake_score(&mut self, _: &[f32]) -> Result<f32, AudioError> {
+            self.0 += 1;
+            Ok(if self.0 == 36 && self.1 { 0.92 } else { 0.01 })
+        }
+    }
+
+    #[tokio::test]
+    async fn hypothetical_probe_equips_physical_desk_after_role_rotation() {
+        let (mut plan, sources) = fixture(None);
+        for t in &mut plan.trials {
+            t.rotation = 3;
+        }
+        let mut out = vec![];
+        let mut traces = vec![];
+        run(
+            &plan,
+            &sources,
+            MarkerVad(0),
+            High(0, false),
+            Some(High(0, true)),
+            &mut traces,
+            &mut out,
+        )
+        .await;
+        assert_eq!(std::str::from_utf8(&traces).unwrap().lines().count(), 4);
+        for line in std::str::from_utf8(&out).unwrap().lines() {
+            let arms = serde_json::from_str::<Value>(line).unwrap()["observed"]["arms"].clone();
+            let ordinary = &arms["primary"];
+            let desk = &arms["desk_p12"];
+            let all = &arms["all_p12"];
+            assert!(ordinary["publications"].as_array().unwrap().is_empty());
+            assert_eq!(desk["publications"][0]["room"], "escritorio");
+            for role in 0..4 {
+                let room = ROOMS[(role + 3) % 4];
+                assert_eq!(
+                    desk["counts"][room]["detected"],
+                    usize::from(room == "escritorio")
+                );
+                assert_eq!(all["counts"][room]["detected"], 1);
+                let expected = if room == "escritorio" { all } else { ordinary };
+                assert_eq!(desk["scores_sha256"][role], expected["scores_sha256"][role]);
             }
         }
     }
