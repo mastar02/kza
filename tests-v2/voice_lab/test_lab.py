@@ -68,6 +68,9 @@ def receipt(key=K):
         decision_ms=10,
         observation_ms=22,
         reads_requested=1,
+        concurrency=1,
+        max_in_flight=1,
+        suggestion=None,
         missing_read=False,
         playback="completed",
     )
@@ -154,7 +157,7 @@ def test_exact_post_order_destination_and_receipt_are_separate_gates():
     result = m.score(a, b, c, d)
     assert not result["confirmed_first_attempt"]["hits"]
     assert result["exact_ordered_posts"]["hits"] == 1
-    d[K, 0].update(confirmed=True, missing_read=True)
+    d[K, 0].update(confirmed=True, missing_read=True, reads_requested=2)
     assert m.score(a, b, c, d)["missing_read"] == [K]
     assert not m.score(a, b, c, d)["confirmed_first_attempt"]["hits"]
 
@@ -186,6 +189,73 @@ def test_undetected_request_counts_as_deletions_only_for_end_to_end_wer():
     assert asr["wer_including_misses_pct"] == 100
     assert asr["no_read"] == asr["requests"] == 1
     assert asr["initial_nexa_all"]["hits"] == 0
+
+
+def test_long_partial_hypothesis_counts_every_omitted_word():
+    a, _, c, _ = trial()
+    text = "Nexa, por favor prendé la luz del escritorio y después ponela al cuarenta por ciento"
+    a[K]["text"] = text
+    read = c[K, 0]["reads"][0]
+    read["text"] = "Nexa, por favor prendé la luz"
+    partial = m.transcripts(a, c)
+    assert partial["word_errors"] == len(m.words(text)) - len(m.words(read["text"]))
+    assert not partial["exact_request"]["hits"]
+    read["text"] = text
+    assert m.transcripts(a, c)["exact_request"]["hits"] == 1
+
+
+def test_reread_estimate_charges_requested_read_only_and_exposes_omissions():
+    a, b, c, d = trial()
+    c[K, 0]["reads"] *= 2
+    c[K, 0]["reread_ms"] = 350
+    first = m.score(a, b, c, d)["diagnostics"]
+    assert first["serial_asr_plus_mock_dispatch_ms"]["p95"] == 42
+    assert first["reread_requested"] == m.rate(0, 1)
+    d[K, 0]["reads_requested"] = 2
+    result = m.score(a, b, c, d)
+    assert not result["single_read_asr_plus_mock_dispatch_ms"]["n"]
+    both = result["diagnostics"]
+    assert both["serial_asr_plus_mock_dispatch_ms"]["p95"] == 392
+    assert both["reread_requested"] == m.rate(1, 1)
+    c[K, 0]["reread_ms"] = -1
+    with pytest.raises(ValueError):
+        m.score(a, b, c, d)
+    c[K, 0]["reads"].pop()
+    d[K, 0]["missing_read"] = True
+    missed = m.score(a, b, c, d)["diagnostics"]
+    assert missed["serial_asr_plus_mock_dispatch_ms"]["n"] == 0
+    assert missed["reread_requested"] == m.rate(1, 1)
+    d[K, 0].update(missing_read=False, reads_requested=0)
+    assert m.score(a, b, c, d)["diagnostics"]["no_read_requested"] == 1
+
+
+def test_overlap_bound_is_measured_separately_from_requested_workers():
+    rows = {
+        i: dict(receipt(), concurrency=4, max_in_flight=n)
+        for i, n in enumerate([1, 2, 2])
+    }
+    assert m.mock_load(rows) == dict(
+        concurrency=4, suggestion=None, max_in_flight=2, scope="mock_brain_only"
+    )
+    for peaks in ([1, 1, 1], [1, 2, 1], [1, 2, 4], [1, True, 2]):
+        with pytest.raises(ValueError):
+            m.mock_load(
+                {i: dict(rows[i], max_in_flight=x) for i, x in enumerate(peaks)}
+            )
+    assert m.mock_load({}, (4, None))["max_in_flight"] is None
+
+
+def test_wake_score_drift_is_visible_even_when_the_waveform_crop_matches():
+    a, b, c, d = trial()
+    first = m.score(a, b, c, d)
+    b[K]["clips"][0]["score"] = c[K, 0]["score"] = 0.5
+    second = m.score(a, b, c, d)
+    paired = m.paired(
+        dict(first, manifest="same", capture_sha256="a" * 64),
+        dict(second, manifest="same", capture_sha256="b" * 64),
+    )
+    assert paired["same_asr_input"] and not paired["same_capture_content"]
+    assert "capture_drift" in paired["review_blockers"]
 
 
 def test_missing_inputs_drift_and_invalid_labels_are_rejected(tmp_path):
@@ -226,6 +296,7 @@ def test_paired_report_cannot_hide_losses_with_a_net_improvement():
     base = m.score(*trial())
     base.update(
         manifest="same",
+        capture_sha256="a" * 64,
         cases={"a": "confirmed", "b": "wake", "c": "wake", "q": "correct_reply"},
     )
     other = dict(
@@ -254,7 +325,7 @@ def test_paired_report_cannot_hide_losses_with_a_net_improvement():
 
 def test_query_only_improvement_is_a_paired_win():
     base = m.score(*trial())
-    base.update(manifest="same", cases={"q": "wake"})
+    base.update(manifest="same", capture_sha256="a" * 64, cases={"q": "wake"})
     other = dict(base, cases={"q": "correct_reply"})
     report = m.paired(base, other)
     assert report["wins"] == ["q"] and not report["losses"]

@@ -23,11 +23,21 @@ con `$ASSETS/models`, podés omitir `--models`.
 - La ruta nativa y Parakeet requieren Linux y dependencias de compilación de
   `nexa-audiod` con `hardware`. La simulación requiere `nexa-brain`. Cargo se
   ejecuta con `--locked --offline` y selecciona un único test ignorado por
-  nombre exacto en cada etapa. Prepará la caché antes del ensayo. Podés definir
-  `CARGO_TARGET_DIR` y `CARGO_BUILD_JOBS` para controlar la compilación.
-- Para identificar el ONNX Runtime de Rust por SHA-256, pasá `--ort` o exportá
-  `ORT_DYLIB_PATH` con la ruta de la biblioteca local. Si se usa la búsqueda
-  del sistema, el informe indica `system_library_unpinned`.
+  nombre exacto en cada etapa. Prepará la caché antes del ensayo. El laboratorio
+  fija `CARGO_TARGET_DIR` en `target/` del worktree actual para aislar los
+  artefactos generados. Podés ajustar `CARGO_BUILD_JOBS`.
+- Para captura nativa o Parakeet se exige `--ort` o `ORT_DYLIB_PATH` con la
+  ruta de la biblioteca local. El informe registra su SHA-256 y compara las
+  dependencias, incluidas las versiones de los paquetes del reconocedor.
+- Con `--compare`, declará cambios de código que afecten a los recortes con
+  `--capture-change segmentation` u otra opción de `--help`. El laboratorio
+  detecta cambios de parámetros y modelos de captura. Las diferencias sin
+  explicación generan el bloqueo `capture_drift`. Los tiempos de cómputo
+  quedan fuera de la comparación de contenido.
+- `max_in_flight` cuenta decisiones simultáneas del cerebro simulado. El ASR
+  corre en serie. `serial_asr_plus_mock_dispatch_ms` estima el costo por clip
+  con las lecturas solicitadas, incluidas las relecturas. La latencia real
+  del sistema completo requiere medición independiente.
 - La captura usa Silero, OpenWakeWord y Parakeet. El clasificador principal
   predeterminado es `wakeword/nexa.onnx`. Cada clasificador, incluido
   `--probe`, requiere `melspectrogram.onnx` y `embedding_model.onnx` al lado.

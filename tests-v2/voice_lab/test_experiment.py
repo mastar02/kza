@@ -124,6 +124,7 @@ def cargo(test, data, state):
                     confirmed=positive,
                     suggestion=data.get("SUGGESTION"),
                     concurrency=int(data["CONCURRENCY"]),
+                    max_in_flight=1,
                     missing_read=False,
                     posts=measure.expected_posts("on")
                     if positive or state.unsafe
@@ -154,7 +155,7 @@ def cargo(test, data, state):
                     trace=[[0.5, 0.0, 2.0]] * 10,
                     clips=[
                         dict(
-                            start=0,
+                            start=state.crop_start,
                             end=12800,
                             kind=1,
                             score=0.6,
@@ -211,7 +212,7 @@ def python_child(argv, env, state):
                 "subprocess",
                 SimpleNamespace(check_output=lambda *a, **k: HEAD),
             )
-            patch.setattr(recognize, "version", lambda name: "1.test")
+            patch.setattr(recognize, "version", lambda name: state.package_version)
             patch.setattr(recognize, "gpu_mib", lambda: 1)
             patch.setattr(recognize, "os", SimpleNamespace(environ=env, umask=os.umask))
             patch.setitem(
@@ -239,6 +240,8 @@ def cli(tmp_path, monkeypatch):
         reject=False,
         unsafe=False,
         silent=False,
+        crop_start=0,
+        package_version="1.test",
         no_confidence=False,
         fail=None,
         mutate=None,
@@ -455,6 +458,237 @@ def test_recovered_confirmation_is_a_gain_but_never_a_release(cli):
     assert result["result"]["paired"]["production_authorized_by_report"] is False
 
 
+def test_capture_drift_blocks_decoder_only_but_allows_labelled_architectures(cli):
+    cli.reject = True
+    cli.run(name="base")
+    compare = ("--compare", cli.root / "base/report.json", "--beam", 1)
+    cli.reject = False
+    cli.crop_start = 1280
+    unexpected = cli.run(*compare, code=3)
+    assert unexpected["review_blockers"] == ["capture_drift"]
+    assert unexpected["changed_factors"] == ["decoder"]
+    assert not unexpected["same_capture_content"] and not unexpected["same_asr_input"]
+    assert "entradas al ASR fueron distintas" in unexpected["conclusion"]
+    for name, flags, expected in (
+        ("algorithm", ["--capture-change", "segmentation"], ["segmentation"]),
+        ("threshold", ["--threshold", 0.3], ["capture"]),
+    ):
+        result = cli.run(*compare, *flags, name=name)
+        assert result["review_blockers"] == []
+        assert result["capture_changes"] == expected
+        assert result["result"]["paired"]["capture_changes"] == expected
+        assert not result["same_capture"] and not result["same_asr_input"]
+    (cli.assets / "models/wakeword/nexa.onnx").write_bytes(b"detector B")
+    changed = cli.run(*compare, name="new_detector")
+    assert changed["capture_changes"] == ["wake"]
+    assert not changed["same_asr_input"]
+
+
+def test_file_timings_do_not_masquerade_as_capture_drift(cli):
+    cli.reject = True
+    cli.run(name="base")
+    cli.reject = False
+
+    def retime(stage):
+        if stage == "synthetic_capture":
+            path = cli.root / "trial/capture.jsonl"
+            record = exp.read_json(path)
+            record["max_wake_ms"] = record["trace"][0][2] = 42.5
+            record["clips"][0]["shadow_ms"] = 300
+            write(path, record)
+
+    cli.mutate = retime
+    result = cli.run("--compare", cli.root / "base/report.json")
+    assert not result["same_capture"]
+    assert result["same_capture_content"] and result["same_asr_input"]
+    assert result["changed_factors"] == []
+
+
+@pytest.mark.parametrize("which", ["packages", "ort"])
+def test_runtime_and_asr_dependency_changes_are_factors(cli, which):
+    cli.reject = True
+    cli.run(name="base")
+    cli.reject = False
+    if which == "packages":
+        cli.package_version = "2.test"
+    else:
+        (cli.assets / "ort.so").write_bytes(b"runtime B")
+    result = cli.run("--compare", cli.root / "base/report.json")
+    assert result["changed_factors"] == (
+        ["dependencies"] if which == "packages" else ["models", "dependencies"]
+    )
+    assert result["same_capture"] and result["same_asr_input"]
+    assert not result["capture_changes"]
+
+
+@pytest.mark.parametrize("engine,mode", [("turbo", "native"), ("parakeet", "oracle")])
+def test_no_unknown_ort_library(cli, monkeypatch, engine, mode):
+    monkeypatch.delenv("ORT_DYLIB_PATH")
+    assert (
+        cli.run("--mode", mode, engine=engine, code=2)["error"]
+        == "ort_library_required"
+    )
+    assert not cli.calls
+    explicit = cli.run(
+        "--mode", mode, "--ort", cli.assets / "ort.so", engine=engine, name="explicit"
+    )
+    assert explicit["models"]["onnxruntime"]["sha256"] == corpus.digest(
+        cli.assets / "ort.so"
+    )
+
+
+def test_parakeet_matches_native_precisions_without_mixing_incomplete_pairs(cli):
+    root = cli.assets / "models/stt" / exp.PARAKEET
+    args = SimpleNamespace(
+        mode="oracle",
+        engine="parakeet",
+        models=cli.assets / "models",
+        assets=cli.assets,
+        ort=cli.assets / "ort.so",
+    )
+    names = ("encoder-model", "decoder_joint-model")
+    for count in range(3):
+        files = set(exp.artifact_files(args, {}).values())
+        suffix = ".onnx" if count == 2 else ".int8.onnx"
+        assert {p for p in files if "-model" in p.name} == {
+            root / (n + suffix) for n in names
+        }
+        if count < 2:
+            (root / (names[count] + ".onnx")).write_bytes(b"fp32")
+
+
+def test_legacy_v2_recomputes_diagnostics_without_faking_overlap(cli):
+    cli.reject = True
+    cli.run(name="base")
+    base = cli.root / "base"
+    prior = exp.read_json(base / "run.json")
+    report = exp.read_json(base / "report.json")
+    receipt = exp.read_json(base / "receipts.jsonl")
+    del (
+        receipt["max_in_flight"],
+        report["diagnostics"],
+        prior["mock"],
+        prior["result"]["diagnostics"],
+    )
+    write(base / "receipts.jsonl", receipt)
+    prior["artifacts"]["receipts.jsonl"] = report["receipts_sha256"] = corpus.digest(
+        base / "receipts.jsonl"
+    )
+    write(base / "report.json", report)
+    prior["artifacts"]["report.json"] = corpus.digest(base / "report.json")
+    write(base / "run.json", prior)
+    cli.reject = False
+    trial = cli.run("--compare", base / "report.json")
+    comparison = trial["result"]["paired"]
+    assert comparison["same_asr_input"] and comparison["same_capture"]
+    assert comparison["baseline"]["mock"]["max_in_flight"] is None
+    assert comparison["candidate"]["mock"]["max_in_flight"] == 1
+    assert comparison["baseline"]["serial_asr_plus_mock_dispatch_ms"]["n"] == 1
+
+
+@pytest.mark.parametrize(
+    "field,value", [("concurrency", 2), ("suggestion", "turn_on"), ("input_sha256", [])]
+)
+def test_standalone_measure_rejects_mispaired_receipts(cli, monkeypatch, field, value):
+    cli.run(name="base")
+    cli.run()
+    folder = cli.root / "trial"
+    receipt = exp.read_json(folder / "receipts.jsonl")
+    receipt[field] = value
+    write(folder / "receipts.jsonl", receipt)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        list(
+            map(
+                str,
+                [
+                    "measure.py",
+                    cli.bank,
+                    folder / "reads.jsonl",
+                    "--capture",
+                    folder / "capture.jsonl",
+                    "--receipts",
+                    folder / "receipts.jsonl",
+                    "--compare",
+                    cli.root / "base/report.json",
+                ],
+            )
+        ),
+    )
+    with pytest.raises(ValueError):
+        measure.main()
+
+
+def test_standalone_measure_rescores_reference_before_pairing(cli):
+    cli.run()
+    path = cli.root / "trial/report.json"
+    source = cli.bank / "manifest.jsonl"
+    cases = recognize.indexed(source)
+    digest = corpus.digest(source)
+    assert measure.reference(path, cases, digest)["cases"] == {
+        "tune-0-000-0": "confirmed"
+    }
+    report = exp.read_json(path)
+    for field, value in (
+        ("scope", "oracle"),
+        ("capture_sha256", "f" * 64),
+        ("cases", {}),
+    ):
+        write(path, dict(report, **{field: value}))
+        with pytest.raises(ValueError):
+            measure.reference(path, cases, digest)
+
+
+def test_standalone_pairing_binds_metadata_to_the_exact_crop(cli):
+    cli.crop_start = 1280
+    cli.run()
+    folder = cli.root / "trial"
+    source = cli.bank / "manifest.jsonl"
+    capture = folder / "capture.jsonl"
+    trial = exp.read_json(capture)
+    # Shifting both boundaries leaves the ASR row's sample count unchanged.
+    trial["clips"][0].update(start=0, end=11520)
+    write(capture, trial)
+    args = (
+        recognize.indexed(source),
+        corpus.digest(source),
+        capture,
+        folder / "reads.jsonl",
+        folder / "receipts.jsonl",
+    )
+    with pytest.raises(ValueError, match="another capture"):
+        measure.evidence(*args, comparing=True)
+    (folder / "reads.meta.json").unlink()
+    with pytest.raises(ValueError, match="recognition metadata"):
+        measure.evidence(*args, comparing=True)
+
+
+def test_zero_hit_pairs_recover_settings_without_reporting_fake_overlap(cli):
+    cli.silent = True
+    cli.bank = bank(cli.root / "guard", "guard")
+    opts = ("--concurrency", 4, "--suggestion", "turn_on")
+    cli.run(*opts, name="base")
+    report = cli.run(*opts, "--compare", cli.root / "base/report.json", code=3)
+    assert report["review_blockers"] == ["no_net_gain"]
+    for trial in ("baseline", "candidate"):
+        mock = report["result"]["paired"][trial]["mock"]
+        assert mock["concurrency"] == 4 and mock["suggestion"] == "turn_on"
+        assert mock["max_in_flight"] is None
+
+
+def test_no_measurement_without_overlap_witness_on_new_runs(cli):
+    def remove_counter(stage):
+        if stage == "synthetic_voice_decisions":
+            path = cli.root / "trial/receipts.jsonl"
+            receipt = exp.read_json(path)
+            del receipt["max_in_flight"]
+            write(path, receipt)
+
+    cli.mutate = remove_counter
+    assert cli.run(code=2)["error"] == "invalid_mock_overlap"
+
+
 @pytest.mark.parametrize(
     ("engine", "mode"),
     [
@@ -529,6 +763,7 @@ def test_scoreless_engine_rejects_suggestion(cli):
         ("--mode", "challenge", "--force", "0.99"),
         ("--mode", "oracle", "--primary-only"),
         ("--probe-min", "0.7"),
+        ("--capture-change", "segmentation"),
         ("--probe", "absent"),
         ("--threshold", "nan"),
         ("--force", "0.9"),

@@ -70,6 +70,13 @@ def args_for(argv):
         "--mode", default="native", choices=["native", "oracle", "challenge"]
     )
     p.add_argument("--compare", type=Path)
+    p.add_argument(
+        "--capture-change",
+        action="append",
+        choices=measure.CAPTURE_CHANGES,
+        default=[],
+        help="Cambio intencional de implementación en captura al comparar arquitecturas.",
+    )
     p.add_argument("--force", type=float)
     p.add_argument("--suggestion", choices=["turn_on", "turn_off"])
     p.add_argument("--concurrency", type=int, choices=[1, 2, 4])
@@ -112,6 +119,7 @@ def settings(a):
     else:
         require(a.force is None, "forced_scores_only_for_challenge")
     require(not a.compare or (native and whisper), "comparison_requires_native_whisper")
+    require(not a.capture_change or a.compare, "capture_change_requires_comparison")
     require(
         not a.suggestion or (whisper and a.mode != "oracle"),
         "suggestion_requires_brain",
@@ -450,13 +458,10 @@ def baseline(path, cases, fingerprint, run):
         ),
         "baseline_receipts",
     )
-    recomputed = measure.score(
-        cases,
-        recognize.indexed(files["capture"]),
-        measure.rows_by_clip(files["reads"]),
-        receipts,
-    )
-    require(all(report[k] == v for k, v in recomputed.items()), "baseline_inconsistent")
+    try:
+        report = measure.reference(path, cases, fingerprint)
+    except ValueError:
+        raise Invalid("baseline_inconsistent") from None
     # Vary the architecture deliberately. Bind the sources and explicitly
     # name which experimental factors changed. The mock world stays fixed.
     run["baseline_run_sha256"] = digest(index)
@@ -466,6 +471,19 @@ def baseline(path, cases, fingerprint, run):
         for field in ("source", "engine", "decoder", "capture", "models")
         if prior[field] != run[field]
     ]
+    # Decoder packages become available only on final verification.
+    if "packages" in run["dependencies"] and (
+        prior["dependencies"] != run["dependencies"]
+        or prior["models"].get("onnxruntime") != run["models"]["onnxruntime"]
+    ):
+        run["changed_factors"].append("dependencies")
+    changes = set(run["declared_capture_changes"])
+    if prior["capture"] != run["capture"]:
+        changes.add("capture")
+    for role in ("wake", "probe", "vad", PARAKEET):
+        if prior["models"].get(role) != run["models"].get(role):
+            changes.add("parakeet" if role == PARAKEET else role)
+    run["capture_changes"] = sorted(changes)
     return report
 
 
@@ -541,6 +559,7 @@ def preflight(a, run):
     if a.mode == "native" or a.engine == "parakeet":
         if not a.ort and os.environ.get("ORT_DYLIB_PATH"):
             a.ort = Path(os.environ["ORT_DYLIB_PATH"])
+        require(a.ort is not None, "ort_library_required")
     run["source"] = source()
     deps = run["dependencies"] = {
         "python": platform.python_version(),
@@ -552,7 +571,7 @@ def preflight(a, run):
             cargo=version(["cargo", "--version"]), rustc=version(["rustc", "--version"])
         )
     if a.mode == "native" or a.engine == "parakeet":
-        deps["onnxruntime"] = "fingerprinted" if a.ort else "system_library_unpinned"
+        deps["onnxruntime"] = "fingerprinted"
     run["decoder"] = opts
     if a.mode != "oracle" and a.engine in WHISPER:
         run["concurrency"] = a.concurrency or 1
@@ -579,6 +598,7 @@ def preflight(a, run):
     run["models"] = fingerprint(files)
     if a.compare:
         run["stage"] = "baseline"
+        run["declared_capture_changes"] = sorted(set(a.capture_change))
         a.compare = outside(a.compare)
         run["baseline_sha256"] = digest(a.compare)
         previous = baseline(a.compare, cases, manifest, run)
@@ -694,9 +714,18 @@ def simulate(a, run, reads):
         "concurrency_mismatch",
     )
     require(
-        all(row.get("suggestion") == a.suggestion for row in outcomes.values()),
+        all(
+            "suggestion" in row and row["suggestion"] == a.suggestion
+            for row in outcomes.values()
+        ),
         "suggestion_mismatch",
     )
+    try:
+        run["mock"] = measure.mock_load(
+            outcomes, (run["concurrency"], a.suggestion), require_peak=True
+        )
+    except ValueError:
+        raise Invalid("invalid_mock_overlap") from None
     run["mock_llm_calls"] = sum(row["llm_calls"] for row in outcomes.values())
     return decisions, receipts
 
@@ -710,9 +739,13 @@ def score_trial(a, run, capture, reads, decisions, receipts):
     if capture:
         cmd.extend(["--capture", capture])
         if receipts:
-            cmd.extend(["--receipts", receipts])
+            cmd.extend(["--receipts", receipts, "--concurrency", run["concurrency"]])
+            if a.suggestion:
+                cmd.extend(["--suggestion", a.suggestion])
     if a.compare:
         cmd.extend(["--compare", a.compare])
+        for change in run["capture_changes"]:
+            cmd.extend(["--capture-change", change])
     stage(run, "measure", cmd, measurement)
     report = read_json(measurement)
     require(
@@ -772,6 +805,7 @@ def conclude(run, report):
             "nonaddressed_wakes",
             "admitted",
             "posts",
+            "diagnostics",
             "paired",
         )
         if k in report
@@ -792,6 +826,13 @@ def conclude(run, report):
         )
     if blocks:
         conclusion = "Revisar los bloqueos antes de considerar el cambio."
+    if "paired" in report:
+        for key in ("same_capture", "same_capture_content", "same_asr_input"):
+            run[key] = report["paired"][key]
+        if not run["same_asr_input"]:
+            conclusion += " Las entradas al ASR fueron distintas. Comparación de la cadena completa."
+        elif not run["same_capture_content"]:
+            conclusion += " Los recortes coinciden, pero cambiaron datos del detector."
     run["conclusion"] = conclusion
     run["stage"] = "finished"
 
@@ -818,9 +859,13 @@ def execute(a, run):
             and baseline(a.compare, cases, run["bank"]["manifest_sha256"], prior)
             == previous
             and prior["baseline_run_sha256"] == run["baseline_run_sha256"]
-            and report["paired"] == measure.paired(previous, report),
+            and report["paired"]
+            == measure.paired(
+                previous, report, capture_changes=prior["capture_changes"]
+            ),
             "baseline_changed",
         )
+        run["changed_factors"] = prior["changed_factors"]
     conclude(run, report)
 
 

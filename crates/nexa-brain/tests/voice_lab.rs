@@ -16,7 +16,10 @@ mod support;
 use std::{
     collections::HashSet,
     env,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -376,7 +379,31 @@ async fn prepare(h: &mut Harness) -> Result {
     Ok(())
 }
 
-async fn observe(h: &mut Harness, row: &Clip) -> Result<Value> {
+/// Measure overlap from scripted capture to TURN, excluding harness setup,
+/// playback grace and teardown. This says nothing about simultaneous ASR.
+#[derive(Default)]
+struct Dispatches {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+struct InFlight<'a>(&'a Dispatches);
+
+impl Dispatches {
+    fn enter(&self) -> InFlight<'_> {
+        let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak.fetch_max(active, Ordering::Relaxed);
+        InFlight(self)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn observe(h: &mut Harness, row: &Clip, dispatches: &Dispatches) -> Result<Value> {
     prepare(h).await?;
     let mut events = h
         .client
@@ -409,11 +436,13 @@ async fn observe(h: &mut Harness, row: &Clip) -> Result<Value> {
         leading_speech_cut: row.leading_speech_cut,
         ..Default::default()
     };
+    let in_flight = dispatches.enter();
     let started = Instant::now();
     h.capture_scripted(clip, row.samples, reads).await?;
     let turn: Value =
         serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
     let decision_ms = started.elapsed().as_millis();
+    drop(in_flight);
     let admitted = turn["admitted"].as_bool().unwrap_or(false);
     let mut requested = 0;
     while let Ok(mode) = h.modes.try_recv() {
@@ -471,10 +500,14 @@ async fn observe(h: &mut Harness, row: &Clip) -> Result<Value> {
     }))
 }
 
-async fn run_clip(row: Clip, suggestion: Option<Suggestion>) -> Result<Value> {
+async fn run_clip(
+    row: Clip,
+    suggestion: Option<Suggestion>,
+    dispatches: &Dispatches,
+) -> Result<Value> {
     let server = mock_home(suggestion).await;
     let mut h = Harness::start_with_sync(|cfg| configure(cfg, &server)).await?;
-    let result = observe(&mut h, &row).await;
+    let result = observe(&mut h, &row, dispatches).await;
     h.stop().await?;
     let mut outcome = result?;
     let mut posts = Vec::new();
@@ -521,6 +554,7 @@ async fn run_clip(row: Clip, suggestion: Option<Suggestion>) -> Result<Value> {
 
 #[tokio::test]
 async fn adversarial_model_runs_but_never_invents_its_own_authority() -> Result {
+    let dispatches = Dispatches::default();
     let run = |text: &str, proposed| {
         let c = Clip {
             schema: "nexa-synthetic-v1".into(),
@@ -540,7 +574,7 @@ async fn adversarial_model_runs_but_never_invents_its_own_authority() -> Result 
                 compression_ratio: 1.0,
             }],
         };
-        run_clip(c, Some(proposed))
+        run_clip(c, Some(proposed), &dispatches)
     };
     let allowed = run("Nexa, tengo poca luz acá", Suggestion::On).await?;
     assert_eq!(allowed["llm_calls"], 1);
@@ -564,6 +598,22 @@ async fn adversarial_model_runs_but_never_invents_its_own_authority() -> Result 
 }
 
 #[tokio::test]
+async fn dispatch_peak_counts_only_simultaneous_decisions() {
+    for limit in [1, 2, 4] {
+        let dispatches = Dispatches::default();
+        let mut runs = stream::iter(0..8)
+            .map(|_| async {
+                let _active = dispatches.enter();
+                tokio::task::yield_now().await;
+            })
+            .buffered(limit);
+        while runs.next().await.is_some() {}
+        assert_eq!(dispatches.active.load(Ordering::Relaxed), 0);
+        assert_eq!(dispatches.peak.load(Ordering::Relaxed), limit);
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires synthetic JSONL paths, never production inputs"]
 async fn synthetic_voice_decisions() -> Result {
     let input = env::var_os("NEXA_LAB_DECISIONS").ok_or("missing NEXA_LAB_DECISIONS")?;
@@ -583,8 +633,14 @@ async fn synthetic_voice_decisions() -> Result {
         Ok("4") => 4,
         _ => return Err("invalid fixture concurrency".into()),
     };
+    let dispatches = Dispatches::default();
     let mut runs = stream::iter(rows)
-        .map(|r| timeout(Duration::from_secs(30), run_clip(r, suggestion)))
+        .map(|r| {
+            timeout(
+                Duration::from_secs(30),
+                run_clip(r, suggestion, &dispatches),
+            )
+        })
         .buffered(concurrency);
     let mut file = tokio::fs::OpenOptions::new()
         .create_new(true)
@@ -597,6 +653,8 @@ async fn synthetic_voice_decisions() -> Result {
         // A reused clip ID is not evidence that the ASR outputs matched.
         row["input_sha256"] = json!(input_hash.as_ref());
         row["concurrency"] = json!(concurrency);
+        // Running high-water mark. The final row carries the maximum of the run.
+        row["max_in_flight"] = json!(dispatches.peak.load(Ordering::Relaxed));
         let mut output = serde_json::to_vec(&row)?;
         output.push(b'\n');
         file.write_all(&output).await?;

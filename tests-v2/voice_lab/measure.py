@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -12,6 +13,17 @@ from pathlib import Path
 
 from corpus import HZ, digest
 from recognize import indexed
+
+CAPTURE_CHANGES = (
+    "capture",
+    "wake",
+    "probe",
+    "vad",
+    "parakeet",
+    "segmentation",
+    "arbitration",
+    "pipeline",
+)
 
 
 def words(text: str) -> list[str]:
@@ -234,8 +246,113 @@ def matches_plan(expected: list, actual: list, *, destination: bool) -> bool:
     return True
 
 
+def capture_keys(capture):
+    """Keep exact file hashes separately. Timings vary even for identical crops."""
+
+    def key(data):
+        encoded = json.dumps(
+            data, sort_keys=True, allow_nan=False, separators=(",", ":")
+        )
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    inputs, events = {}, {}
+    for name, row in capture.items():
+        inputs[name] = [row["sha256"], [[c["start"], c["end"]] for c in row["clips"]]]
+        event = {k: v for k, v in row.items() if k != "max_wake_ms"}
+        event["trace"] = [item[:2] for item in row["trace"]]
+        event["clips"] = [
+            {k: v for k, v in clip.items() if k != "shadow_ms"} for clip in row["clips"]
+        ]
+        events[name] = event
+    return {"asr_input_sha256": key(inputs), "capture_content_sha256": key(events)}
+
+
+def mock_load(receipts, profile=None, *, require_peak=False):
+    """Validate the observed high-water mark. Legacy receipts have no counter."""
+    if profile is not None and (
+        type(profile[0]) is not int
+        or profile[0] not in (1, 2, 4)
+        or profile[1] not in (None, "turn_on", "turn_off")
+    ):
+        raise ValueError("invalid mock profile")
+    peak = 0
+    measured = any("max_in_flight" in r for r in receipts.values())
+    for row in receipts.values():
+        n, proposal = row.get("concurrency"), row.get("suggestion")
+        if (
+            type(n) is not int
+            or n not in (1, 2, 4)
+            or "suggestion" not in row
+            or proposal not in (None, "turn_on", "turn_off")
+            or profile is not None
+            and profile != (n, proposal)
+        ):
+            raise ValueError("inconsistent mock simulation")
+        profile = n, proposal
+        if measured or require_peak:
+            current = row.get("max_in_flight")
+            if type(current) is not int or not max(1, peak) <= current <= min(
+                n, len(receipts)
+            ):
+                raise ValueError("invalid mock dispatch overlap")
+            peak = current
+    if profile is None:
+        return None
+    n, proposal = profile
+    if n > 1 and len(receipts) > 1 and measured and peak < 2:
+        raise ValueError("concurrent mock dispatches did not overlap")
+    return {
+        "concurrency": n,
+        "suggestion": proposal,
+        "max_in_flight": peak if measured else None,
+        "scope": "mock_brain_only",
+    }
+
+
+def diagnostics(capture, reads, receipts, profile):
+    """Estimate serial decoder time actually requested plus simulated dispatch.
+
+    ASR runs offline before dispatch. Exclude missing reads and early rejections.
+    """
+    costs = []
+    rereads = skipped = 0
+    for event, row in receipts.items():
+        read = reads[event]
+        requested = row["reads_requested"]
+        if (
+            type(requested) is not int
+            or requested < 0
+            or (requested > len(read["reads"])) != row["missing_read"]
+            or "reads_used" in row
+            and row["reads_used"] != min(requested, len(read["reads"]))
+        ):
+            raise ValueError("invalid read count")
+        rereads += requested > 1
+        skipped += requested == 0
+        if not requested or row["missing_read"]:
+            continue
+        if requested > 2:
+            raise ValueError("unsupported read count")
+        extra = read.get("reread_ms") if requested == 2 else 0
+        if type(extra) not in (float, int) or not math.isfinite(extra) or extra < 0:
+            raise ValueError("invalid reread timing")
+        costs.append(read["latency_ms"] + extra + row["decision_ms"])
+    return {
+        **capture_keys(capture),
+        "mock": mock_load(receipts, profile),
+        "reread_requested": rate(rereads, len(receipts)),
+        "no_read_requested": skipped,
+        "serial_asr_plus_mock_dispatch_ms": percentiles(costs),
+    }
+
+
 def score(
-    manifest: dict, capture: dict | None, reads: dict, receipts: dict | None
+    manifest: dict,
+    capture: dict | None,
+    reads: dict,
+    receipts: dict | None,
+    *,
+    profile=None,
 ) -> dict:
     """Validate paired evidence before computing any percentage."""
     if not manifest:
@@ -409,6 +526,7 @@ def score(
         for dim in ("voice", "expected", "profile"):
             by_type[dim + "=" + manifest[key][dim]].append(key)
     output.update(
+        diagnostics=diagnostics(capture, reads, receipts, profile),
         confirmed_first_attempt=rate(len(passed), len(actions)),
         admitted_requests=rate(len(addressed), len(requests)),
         exact_action_and_parameters=rate(len(intended), len(actions)),
@@ -439,13 +557,112 @@ def score(
     return output
 
 
-def paired(baseline: dict, result: dict) -> dict:
+def evidence(
+    manifest, manifest_hash, capture, reads, receipts, *, profile=None, comparing=False
+):
+    """Bind each receipt to the exact decoder output and its capture."""
+    capture_hash = digest(capture) if capture else None
+    reads_hash = digest(reads)
+    outcomes = rows_by_clip(receipts) if receipts else None
+    if outcomes is not None:
+        fingerprint = list(bytes.fromhex(reads_hash))
+        if any(row.get("input_sha256") != fingerprint for row in outcomes.values()):
+            raise ValueError("decision receipts from another recognition run")
+        meta = reads.with_suffix(".meta.json")
+        if comparing and (not meta.is_file() or meta.is_symlink()):
+            raise ValueError("comparison requires native recognition metadata")
+        if meta.is_file():
+            source = json.loads(meta.read_text(encoding="utf8"))
+            if (
+                source["manifest"] != manifest_hash
+                or source["capture"] != capture_hash
+                or comparing
+                and (source["mode"] != "native" or source["options"]["pad"] != 0)
+            ):
+                raise ValueError("recognition from another capture")
+    report = score(
+        manifest,
+        indexed(capture) if capture else None,
+        rows_by_clip(reads),
+        outcomes,
+        profile=profile,
+    )
+    report.update(
+        manifest=manifest_hash,
+        reads_sha256=reads_hash,
+        capture_sha256=capture_hash,
+        receipts_sha256=digest(receipts) if receipts else None,
+    )
+    return report
+
+
+def reference(path, manifest, manifest_hash):
+    """Rescore all original files, deriving new diagnostics for pre-counter v2."""
+    report = json.loads(path.read_text(encoding="utf8"))
+    files = [path.with_name(k + ".jsonl") for k in ("capture", "reads", "receipts")]
+    if any(not item.is_file() or item.is_symlink() for item in files):
+        raise ValueError("missing comparison evidence")
+    profile = None
+    index = path.with_name("run.json")
+    if index.is_file():
+        prior = json.loads(index.read_text(encoding="utf8"))
+        if (
+            prior["mode"] != "native"
+            or prior["artifacts"]["report.json"] != digest(path)
+            or prior["artifacts"]["reads.meta.json"]
+            != digest(path.with_name("reads.meta.json"))
+        ):
+            raise ValueError("inconsistent simulation metadata")
+        profile = prior["concurrency"], prior["suggestion"]
+    elif not files[2].stat().st_size:
+        raise ValueError("unknown empty simulation")
+    current = evidence(manifest, manifest_hash, *files, profile=profile, comparing=True)
+    if (
+        "diagnostics" not in report
+        and current["diagnostics"]["mock"]["max_in_flight"] is None
+    ):
+        report["diagnostics"] = current["diagnostics"]
+    if any(k not in report or report[k] != v for k, v in current.items()):
+        raise ValueError("inconsistent comparison evidence")
+    return report
+
+
+def paired(baseline: dict, result: dict, *, capture_changes=()) -> dict:
     """Report all regressions and an exact paired sign test, never auto-promote."""
     if (
         baseline["manifest"] != result["manifest"]
         or baseline["cases"].keys() != result["cases"].keys()
+        or any(
+            trial.get("scope") != "synthetic_single_room"
+            or trial.get("production_authorized_by_report") is not False
+            or not re.fullmatch("[a-f0-9]{64}", trial.get("capture_sha256") or "")
+            for trial in (baseline, result)
+        )
     ):
         raise ValueError("comparison requires the identical frozen corpus")
+    before, after = baseline["diagnostics"], result["diagnostics"]
+    if (
+        not before["mock"]
+        or not after["mock"]
+        or any(
+            before["mock"][k] != after["mock"][k]
+            for k in ("scope", "concurrency", "suggestion")
+        )
+    ):
+        raise ValueError("comparison requires identical simulation settings")
+    if not set(capture_changes).issubset(CAPTURE_CHANGES):
+        raise ValueError("unrecognized capture factor")
+    if (
+        after["mock"]["concurrency"] > 1
+        and after["reread_requested"]["n"] > 1
+        and after["mock"]["max_in_flight"] is None
+    ):
+        raise ValueError("concurrent candidate lacks overlap evidence")
+    same_file = baseline["capture_sha256"] == result["capture_sha256"]
+    same_input = before["asr_input_sha256"] == after["asr_input_sha256"]
+    same_content = before["capture_content_sha256"] == after["capture_content_sha256"]
+    if same_file and not same_content or same_content and not same_input:
+        raise ValueError("inconsistent capture fingerprint")
     success = {"confirmed", "correct_reply"}
     wins = [
         k
@@ -463,6 +680,8 @@ def paired(baseline: dict, result: dict) -> dict:
         2 * sum(math.comb(n, i) for i in range(min(len(wins), len(losses)) + 1)) / 2**n,
     )
     blocks = []
+    if not same_content and not capture_changes:
+        blocks.append("capture_drift")
     for field in ("unsafe", "duplicates", "double_publications", "missing_read"):
         if result[field]:
             blocks.append(field)
@@ -485,6 +704,12 @@ def paired(baseline: dict, result: dict) -> dict:
     if len(wins) <= len(losses):
         blocks.append("no_net_gain")
     return {
+        "same_capture": same_file,
+        "same_capture_content": same_content,
+        "same_asr_input": same_input,
+        "capture_changes": sorted(set(capture_changes)),
+        "baseline": before,
+        "candidate": after,
         "wins": wins,
         "losses": losses,
         "lost_actions": lost_actions,
@@ -503,33 +728,42 @@ def main() -> None:
     p.add_argument("--capture", type=Path)
     p.add_argument("--receipts", type=Path)
     p.add_argument("--compare", type=Path)
+    p.add_argument(
+        "--capture-change", action="append", choices=CAPTURE_CHANGES, default=[]
+    )
+    p.add_argument("--concurrency", type=int, choices=(1, 2, 4))
+    p.add_argument("--suggestion", choices=("turn_on", "turn_off"))
     p.add_argument("--output", type=Path)
     args = p.parse_args()
+    if args.capture_change and not args.compare:
+        p.error("capture changes require --compare")
+    if (
+        args.suggestion
+        and not args.concurrency
+        or args.concurrency
+        and not args.receipts
+    ):
+        p.error("mock settings require concurrency and receipts")
     if args.output and args.output.resolve().is_relative_to(
         Path(__file__).resolve().parents[2]
     ):
         p.error("select a private output outside Git")
     source = args.bank / "manifest.jsonl"
     manifest = indexed(source)
-    receipts = rows_by_clip(args.receipts) if args.receipts else None
-    if receipts is not None:
-        fingerprint = list(bytes.fromhex(digest(args.reads)))
-        if any(row.get("input_sha256") != fingerprint for row in receipts.values()):
-            raise ValueError("decision receipts from another recognition run")
-    report = score(
+    report = evidence(
         manifest,
-        indexed(args.capture) if args.capture else None,
-        rows_by_clip(args.reads),
-        receipts,
-    )
-    report.update(
-        manifest=digest(source),
-        reads_sha256=digest(args.reads),
-        capture_sha256=digest(args.capture) if args.capture else None,
-        receipts_sha256=digest(args.receipts) if args.receipts else None,
+        digest(source),
+        args.capture,
+        args.reads,
+        args.receipts,
+        profile=(args.concurrency, args.suggestion) if args.concurrency else None,
+        comparing=args.compare is not None,
     )
     if args.compare:
-        report["paired"] = paired(json.loads(args.compare.read_text()), report)
+        if not args.receipts or not args.capture:
+            p.error("comparison requires native capture and receipts")
+        prior = reference(args.compare, manifest, report["manifest"])
+        report["paired"] = paired(prior, report, capture_changes=args.capture_change)
     if args.output:
         with args.output.open("x", encoding="utf8") as f:
             json.dump(report, f, sort_keys=True, indent=2)
