@@ -12,6 +12,8 @@
 
 #[path = "voice_lab/courtesy.rs"]
 mod courtesy;
+#[path = "voice_lab/local_controls.rs"]
+mod local_controls;
 #[path = "voice_lab/session.rs"]
 mod session;
 #[allow(dead_code)]
