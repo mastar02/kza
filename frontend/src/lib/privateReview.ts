@@ -57,6 +57,10 @@ export type Replay = { primary_peak: number; probe_peak: number; primary_ms: num
 const levelKeys = ['samples', 'peak_abs', 'rms_floor', 'bias_abs', 'zeros', 'zero_run', 'repeat_frames',
   'near_full', 'rails', 'x2_limit', 'x4_limit'] as const
 const windowKeys = ['blocks', 'quiet', 'strong', 'near_full', 'gap_runs', 'gap_blocks', 'max_gap'] as const
+const phaseKeys = ['blocks', 'both_quiet', 'live_quiet_other_strong', 'other_quiet_live_strong',
+  'live_gap', 'other_gap'] as const
+type PairPhase = Record<typeof phaseKeys[number], number>
+type PairWindows = { aligned: PairPhase; shifted: PairPhase }
 export type ClipWindows = Record<typeof windowKeys[number], number>
 export type ClipLevels = Record<typeof levelKeys[number], number> & { windows?: ClipWindows }
 type ReplayFailure = 'empty' | 'quality' | 'storage'
@@ -69,7 +73,8 @@ export type SignalReading =
   | (SignalResult & { replay?: never; levels?: never })
   | (Extract<SignalResult, { status: 'done' }> & SignalReplay)
   | ({ status: 'unavailable'; text: null; guess: null; failure: ReplayFailure } & SignalReplay)
-type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading> & { other_neutral?: SignalReading }
+type OtherReading = SignalReading & { paired_windows?: PairWindows }
+type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading> & { other_neutral?: OtherReading }
 type DbPair = [number | null, number | null]
 type ChannelLevels = { voice: DbPair; background: DbPair }
 type ChannelCard = {
@@ -209,6 +214,41 @@ function signalResult(value: unknown): SignalResult {
   throw new Error('Invalid private signal reading')
 }
 
+function pairPhase(value: unknown, blocks: number): PairPhase {
+  const r = record(value)
+  const bad = () => new Error('Invalid private paired phase')
+  if (!r || !hasCounts(r, phaseKeys)) throw bad()
+  const { both_quiet: qq, live_quiet_other_strong: qs, other_quiet_live_strong: sq,
+    live_gap: ga, other_gap: gb } = r
+  // Disjoint categories and their subsets are all bounded by 87 × 4 blocks.
+  if (r.blocks !== blocks || qq + qs + sq > blocks || ga > qs || gb > sq ||
+      ga + gb > Math.max(0, blocks - 4)) throw bad()
+  return { ...r }
+}
+
+function otherReading(value: unknown, duration: number, neutral: SignalReading): OtherReading {
+  const raw = record(value)
+  if (!raw || !Object.hasOwn(raw, 'paired_windows')) return signalReading(value, duration)
+  const { paired_windows, ...reading } = raw
+  const other = signalReading(reading, duration)
+  const pair = record(paired_windows)
+  const a = neutral.levels?.windows, b = other.levels?.windows
+  const bad = () => new Error('Invalid private paired windows')
+  if (!neutral.replay || !other.replay || !a || !b || !pair || !exact(pair, ['aligned', 'shifted'])) throw bad()
+  // Each neutral W20 measurement already covers this exact whole-frame crop.
+  // Only aligned partitions the same samples. A supported gap center needs
+  // the opposite channel strong for that block and two blocks on either side.
+  const aligned = pairPhase(pair.aligned, a.blocks)
+  const shifted = pairPhase(pair.shifted, a.blocks - 1)
+  const { blocks: n, both_quiet: qq, live_quiet_other_strong: qs, other_quiet_live_strong: sq,
+    live_gap: ga, other_gap: gb } = aligned
+  if (qq + qs > a.quiet || qq + sq > b.quiet || qs > b.strong || sq > a.strong ||
+      qq < a.quiet + b.quiet - n || qs < a.quiet + b.strong - n || sq < b.quiet + a.strong - n ||
+      ga > a.gap_blocks || gb > b.gap_blocks ||
+      (ga > 0 && b.strong < ga + 4) || (gb > 0 && a.strong < gb + 4)) throw bad()
+  return { ...other, paired_windows: { aligned, shifted } }
+}
+
 function signalTrials(value: unknown, row: PrivateRow): SignalTrials {
   const { kind, duration, channels, evaluation: { origin } } = row
   const trials = record(value)
@@ -219,7 +259,7 @@ function signalTrials(value: unknown, row: PrivateRow): SignalTrials {
   const ambient = kind === 'conversation' && origin === 'ambient' && !row.continues && !row.interrupted &&
     channels && channels.frames >= 10 && channels.frames <= 87
   if (paired) {
-    if ((origin !== 'direct' && origin !== 'ambiguous') || !channels || channels.frames > 87) {
+    if (kind !== 'command' || (origin !== 'direct' && origin !== 'ambiguous') || !channels || channels.frames > 87) {
       throw new Error('Invalid paired signal trial')
     }
     keys.push('other_neutral')
@@ -227,11 +267,12 @@ function signalTrials(value: unknown, row: PrivateRow): SignalTrials {
   if ((kind !== 'command' && kind !== 'incomplete' && !ambient) || duration > 7000 || !trials || !exact(trials, keys)) {
     throw new Error('Invalid private signal comparison')
   }
+  const neutral = signalReading(trials.neutral, duration)
   return {
-    neutral: signalReading(trials.neutral, duration),
+    neutral,
     peak: signalReading(trials.peak, duration),
     hp100: signalReading(trials.hp100, duration),
-    ...(paired ? { other_neutral: signalReading(trials.other_neutral, duration) } : {}),
+    ...(paired ? { other_neutral: otherReading(trials.other_neutral, duration, neutral) } : {}),
   }
 }
 
@@ -497,7 +538,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
   const rows = items.map((item, i): PrivateRow => {
     const row = record(item)
     if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'windows') ||
-        Object.hasOwn(row, 'other_neutral') ||
+        Object.hasOwn(row, 'other_neutral') || Object.hasOwn(row, 'paired_windows') ||
         Object.hasOwn(row, 'vad_voice_ms') || row.room_id !== room || !positive(row.index) || row.index >= cursor ||
         !positive(row.at_ms) || !positive(row.duration_ms) || row.duration_ms > 12000 ||
         !positive(row.expires_at) || row.expires_at > Math.floor(row.at_ms / 1000) + 86400 ||
