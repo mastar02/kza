@@ -38,6 +38,11 @@ fn reported_settings_have_no_automatic_or_model_route_after_accent_loss() {
             "la luz amarilla",
             "el brillo al 35%",
             "el aire a 22 grados",
+            "lámparas al 40%",
+            "persiana de la cocina al 40%",
+            "termostato a 23 grados",
+            "extractor al 60 por ciento",
+            "ayer la radio al 50%",
         ] {
             for text in [
                 format!("Nexa, {verb} {object}."),
