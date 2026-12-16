@@ -1,6 +1,7 @@
 //! Synthetic fixture only. No speech, capture service, recognition or action.
 mod incomplete;
 mod paired_windows;
+mod quality;
 use super::{Review, TestClock, all_present, command, request_state};
 use crate::pipeline::review::pair::Session;
 use nexa_proto::{

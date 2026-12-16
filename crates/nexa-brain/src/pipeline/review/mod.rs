@@ -499,6 +499,17 @@ struct PageRequest {
     room_id: String,
     revision: String,
     before: u64,
+    #[serde(default, deserialize_with = "explicit_quality_request")]
+    quality_reasons: bool,
+}
+
+fn explicit_quality_request<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    match <bool as serde::Deserialize>::deserialize(d)? {
+        true => Ok(true),
+        false => Err(serde::de::Error::custom(
+            "invalid private transcript request",
+        )),
+    }
 }
 
 impl Review {
@@ -672,7 +683,12 @@ impl Review {
         let started = Instant::now();
         let invalid = || Status::invalid_argument("invalid private transcript request");
         let q: PageRequest = serde_json::from_str(body).map_err(|_| invalid())?;
-        if q.view != "private_review" || q.revision.is_empty() {
+        // Serde also permits positional struct decoding. This capability
+        // requires the explicit field name in a private request object.
+        if q.view != "private_review"
+            || q.revision.is_empty()
+            || (q.quality_reasons && !body.trim_start().starts_with('{'))
+        {
             return Err(invalid());
         }
         let room = self
@@ -691,7 +707,7 @@ impl Review {
             .ok_or_else(|| Status::failed_precondition("private review paused"))?;
         archive.purge(now);
         let mut page = archive
-            .page(room, &q.room_id, q.before, now)
+            .private_page(room, &q.room_id, q.before, now, q.quality_reasons)
             .ok_or_else(|| Status::data_loss("private review unavailable"))?;
         drop(state);
         archive::Archive::preview(&mut page, &q.room_id)

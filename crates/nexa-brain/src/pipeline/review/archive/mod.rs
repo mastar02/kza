@@ -900,14 +900,26 @@ impl Archive {
         out.archive_seconds = (duration / 1000) as u32;
     }
 
-    /// Page by immutable, window-relative sequence. Never serve keys,
-    /// voice vectors, raw IDs, confidence fingerprints or audio.
+    #[cfg(test)]
     pub(super) fn page(
         &mut self,
         room: usize,
         room_id: &str,
         before: u64,
         now: u64,
+    ) -> Option<Value> {
+        self.private_page(room, room_id, before, now, false)
+    }
+
+    /// Page by immutable, window-relative sequence. Never serve keys,
+    /// voice vectors, raw IDs, confidence fingerprints or audio.
+    pub(super) fn private_page(
+        &mut self,
+        room: usize,
+        room_id: &str,
+        before: u64,
+        now: u64,
+        quality_reasons: bool,
     ) -> Option<Value> {
         let mut rows = Vec::new();
         let mut unreadable = HashSet::new();
@@ -993,16 +1005,26 @@ impl Archive {
                 item["evaluation"]["primary_status"] = json!(status);
             }
             if let Check::Failed(cause) = row.check {
-                item["evaluation"]["second_failure"] = json!(cause);
+                cause.project(
+                    &mut item["evaluation"],
+                    "second_failure",
+                    "second_quality",
+                    quality_reasons,
+                );
             }
             if let Check::Failed(cause) = row.comparison.check {
-                item["evaluation"]["third_failure"] = json!(cause);
+                cause.project(
+                    &mut item["evaluation"],
+                    "third_failure",
+                    "third_quality",
+                    quality_reasons,
+                );
             }
             if let Some(pair) = &row.channels {
                 item["channels"] = pair.card();
             }
             if let Some(series) = &row.signals {
-                item["signal_trials"] = series.card(&self.cipher, row);
+                item["signal_trials"] = series.card(&self.cipher, row, quality_reasons);
             }
             rows.push(item);
             if last {

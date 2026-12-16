@@ -91,6 +91,55 @@ pub(in crate::pipeline::review) enum Failure {
     Busy,
     Operation,
     Storage,
+    #[serde(rename = "quality")]
+    NoSpeech,
+    #[serde(rename = "quality")]
+    Logprob,
+    #[serde(rename = "quality")]
+    NoSpeechLogprob,
+    #[serde(rename = "quality")]
+    Compression,
+    #[serde(rename = "quality")]
+    NoSpeechCompression,
+    #[serde(rename = "quality")]
+    LogprobCompression,
+    #[serde(rename = "quality")]
+    AllFilters,
+}
+
+// Unit variants keep the existing one-byte state, including inside every
+// signal view. Never retain the rejected scores or text.
+const _: () = assert!(size_of::<Failure>() == 1 && size_of::<Check>() == 1);
+
+impl Failure {
+    // RC1. One-based codes. Bits 1/2/4 describe the three interval checks.
+    // 8 is exclusive: malformed reply, preparation or extra signal checks.
+    const QUALITY_CODES: [Self; 8] = [
+        Self::NoSpeech,
+        Self::Logprob,
+        Self::NoSpeechLogprob,
+        Self::Compression,
+        Self::NoSpeechCompression,
+        Self::LogprobCompression,
+        Self::AllFilters,
+        Self::Quality,
+    ];
+
+    fn filters(r: &TranscribeResponse) -> Option<Self> {
+        let speech = !(0.0..=0.7).contains(&r.no_speech_prob);
+        let logprob = !(-1.1..=0.0).contains(&r.avg_logprob);
+        let compression = !(0.1..=2.4).contains(&r.compression_ratio);
+        let mask =
+            usize::from(speech) | (usize::from(logprob) << 1) | (usize::from(compression) << 2);
+        mask.checked_sub(1).map(|i| Self::QUALITY_CODES[i])
+    }
+
+    pub(super) fn project(self, item: &mut Value, label: &str, code: &str, requested: bool) {
+        item[label] = serde_json::json!(self);
+        if requested && let Some(i) = Self::QUALITY_CODES.iter().position(|&cause| cause == self) {
+            item[code] = Value::from(i + 1);
+        }
+    }
 }
 
 pub(in crate::pipeline::review) fn classify(
@@ -120,14 +169,10 @@ impl Check {
             Err(cause) => cause,
             Ok(r) if !valid_comparison(r) => Failure::Quality,
             Ok(r) if !readable(&r.text) => Failure::Empty,
-            Ok(r)
-                if (0.0..=0.7).contains(&r.no_speech_prob)
-                    && (-1.1..=0.0).contains(&r.avg_logprob)
-                    && (0.1..=2.4).contains(&r.compression_ratio) =>
-            {
-                return Some(r);
-            }
-            Ok(_) => Failure::Quality,
+            Ok(r) => match Failure::filters(r) {
+                Some(cause) => cause,
+                None => return Some(r),
+            },
         };
         *self = Self::Failed(cause);
         None

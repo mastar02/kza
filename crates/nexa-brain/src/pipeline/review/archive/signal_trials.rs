@@ -251,7 +251,7 @@ impl Series {
         self.views[OTHER] = Some(View::new());
     }
 
-    pub(super) fn card(&self, cipher: &Cipher, row: &Segment) -> Value {
+    pub(super) fn card(&self, cipher: &Cipher, row: &Segment, quality_reasons: bool) -> Value {
         let mut card = json!({});
         for (view, (_, part, label)) in self.views.iter().zip(PROFILES) {
             let Some(view) = view else { continue };
@@ -269,7 +269,7 @@ impl Series {
             };
             card[label] = json!({"status":check.label(), "text":text, "guess":null});
             if let Check::Failed(cause) = check {
-                card[label]["failure"] = json!(cause);
+                cause.project(&mut card[label], "failure", "quality", quality_reasons);
             }
             if let Some(replay) = &view.replay {
                 card[label]["replay"] = json!(replay);
