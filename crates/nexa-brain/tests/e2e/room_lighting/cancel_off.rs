@@ -6,6 +6,8 @@
 
 #[path = "cancel_off/receipt.rs"]
 mod receipt;
+#[path = "cancel_off/reminders.rs"]
+mod reminders;
 
 use super::*;
 use nexa_brain::clients::{AudioClient, StreamOf, UdsAudio};
@@ -61,6 +63,7 @@ struct Trial {
     posts: Vec<String>,
     checks: Vec<String>,
     pending_at_c: bool,
+    recorded: Option<bool>,
 }
 
 async fn probe(text: &str, cut: bool) -> Result<Trial> {
@@ -183,6 +186,7 @@ async fn probe_switch(pending: &str, text: &str, cut: bool, shadow: &str) -> Res
         assert_ne!(receive(&mut h.spoken).await?, "Listo.");
         let _ = event(&mut events, Event::Tts, "c").await?;
     }
+    let recorded = reminders::observe(text, cut, &mut h, &mut events).await?;
     let checks = h
         .tail
         .requests
@@ -201,6 +205,7 @@ async fn probe_switch(pending: &str, text: &str, cut: bool, shadow: &str) -> Res
         posts,
         checks,
         pending_at_c,
+        recorded,
     })
 }
 

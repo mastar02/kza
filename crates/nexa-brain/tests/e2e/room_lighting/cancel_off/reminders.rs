@@ -1,0 +1,116 @@
+//! CW2. A cancels slowly. B has its own Quiet and permission to send.
+//! C is an independent acoustic command. The existing clock, prohibition
+//! and opposite-switch controls use the same fixture and cancellation gate.
+
+use super::*;
+
+const QUERY: &str = "Nexa, qué recordatorios tengo";
+const UNNAMED: &str = "Qué recordatorios tengo";
+const CANCEL: &str = "Nexa, cancelá el recordatorio de agua";
+
+// The events stream is parked immediately after C's admission. The second
+// stream observes B's terminal playback independently. Neither the answer
+// to C nor the cancellation of B's speech proves that B sent a request.
+pub(super) async fn observe(
+    text: &str,
+    cut: bool,
+    h: &mut Harness,
+    events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
+) -> Result<Option<bool>> {
+    let reply = match (text, cut) {
+        (QUERY, false) => "No hay recordatorios compartidos pendientes.",
+        (CANCEL, false) => "No encontré ese recordatorio compartido.",
+        (QUERY, true) | (UNNAMED, false) => {
+            assert_eq!(
+                receive(&mut h.spoken).await?,
+                "Luz apagada en el escritorio."
+            );
+            assert!(h.spoken.try_recv().is_err());
+            return Ok(None);
+        }
+        _ => return Ok(None),
+    };
+    assert_eq!(receive(&mut h.spoken).await?, reply);
+    // Bound a missing receipt on the failing implementation. Preserve the
+    // POST list and finish the harness before asserting the missing effect.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut recorded = false;
+    let mut completed = false;
+    while !completed || (text == QUERY && !recorded) {
+        let Ok(next) = tokio::time::timeout_at(deadline, events.message()).await else {
+            break;
+        };
+        let event = next?.ok_or("events ended")?;
+        let row: Value = serde_json::from_str(&event.payload_json)?;
+        match (
+            event.conversation_id.as_str(),
+            event.kind(),
+            row["status"].as_str(),
+        ) {
+            ("b", Event::Turn, Some("action_recorded")) => {
+                assert!(!recorded, "duplicate B receipt");
+                recorded = true;
+            }
+            ("c", Event::Tts, Some("completed")) => completed = true,
+            _ => {}
+        }
+    }
+    assert!(completed, "missing reminder playback");
+    assert!(h.spoken.try_recv().is_err());
+    Ok(Some(recorded))
+}
+
+fn autonomous(trial: &Trial) {
+    assert!(trial.pending_at_c, "B was already sent");
+    assert_eq!(trial.later["kind"], Kind::Command.as_str_name());
+    assert_eq!(trial.later["admitted"], true);
+    assert_eq!(trial.later["path"], "PATH_TYPE_FAST_HOUSEHOLD");
+    assert!(trial.later["wake_gate"].is_null());
+    assert_eq!(trial.playback["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn named_reminder_query_keeps_the_admitted_off() -> Result {
+    let trial = probe(QUERY, false).await?;
+    autonomous(&trial);
+    assert_eq!(trial.checks, ["b"]);
+    assert_eq!(
+        trial.posts,
+        ["light/turn_off"],
+        "B receipt: {:?}",
+        trial.recorded
+    );
+    assert_eq!(trial.recorded, Some(true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reminder_query_cannot_borrow_the_pending_light_authority() -> Result {
+    // Even two matching transcripts do not supply a missing name or prefix.
+    for (text, cut) in [(UNNAMED, false), (QUERY, true)] {
+        let trial = probe_switch(OFF, text, cut, text).await?;
+        assert!(trial.pending_at_c);
+        assert_eq!(trial.later["admitted"], false);
+        if cut {
+            assert_eq!(trial.later["reason"], "preceding_speech_cut");
+        } else {
+            assert_eq!(trial.later["wake_gate"], "missing_initial_name");
+        }
+        assert_eq!(trial.playback["status"], "completed");
+        assert_eq!(trial.checks, ["b"]);
+        assert_eq!(trial.posts, ["light/turn_off"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_reminder_is_a_mutation_even_with_an_empty_list() -> Result {
+    // Same family and route as QUERY, but a distinct operation with its
+    // own tail check. The empty fixture needs no task creation or grants.
+    let trial = probe(CANCEL, false).await?;
+    autonomous(&trial);
+    assert_eq!(trial.checks, ["b", "c"]);
+    assert!(trial.posts.is_empty());
+    assert_eq!(trial.recorded, Some(false));
+    Ok(())
+}
