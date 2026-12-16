@@ -22,7 +22,7 @@ use super::{
 
 const WAVES: usize = 360;
 const MANIFEST: &str = "5930dbdbfdc5f50a59f46c4714118ee02ec8456f81a00785e71203ab90fa0dfb";
-const SCORES: &str = "5993dd541b13ab696db18cf366fa00f1ccc54da513bf1bc412b5fdf6af87217c";
+const SCORES: &str = "8d3c6d722fb28a0cbff61ab7c48af5078a4dff10f26a8e16cc813a24dc4d89bb";
 
 pub(super) enum Observer<'a> {
     Follows(&'a mut Follows),
@@ -294,10 +294,10 @@ async fn synthetic_ambient() {
         0o700
     );
     let manifest = pinned(&root.join("manifest.jsonl"), MANIFEST);
-    drop(pinned(&path("NEXA_LAB_CACHE_READ"), SCORES));
     let primary = models.join("wakeword/nexa.onnx");
     let mut cache = Cache::open(&root, &models, &primary, true, None, &out).unwrap();
     assert!(cache.paced_pairs_only());
+    assert_eq!(cache.loaded_sha256(), Some(SCORES));
     let lab = conventional(&models, &primary);
     for (index, (row, samples)) in cases_from(root, manifest.as_slice()).enumerate() {
         let id = row["id"].as_str().unwrap();

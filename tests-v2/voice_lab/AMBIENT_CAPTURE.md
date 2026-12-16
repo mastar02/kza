@@ -15,7 +15,8 @@ de manifiesto y la [caché](INFERENCE_CACHE.md) completa. Se fijan las siguiente
 | Insumo | SHA-256 |
 | --- | --- |
 | `manifest.jsonl` | `5930dbdbfdc5f50a59f46c4714118ee02ec8456f81a00785e71203ab90fa0dfb` |
-| `scores.json` | `5993dd541b13ab696db18cf366fa00f1ccc54da513bf1bc412b5fdf6af87217c` |
+| `scores.json` de PC3 | `5993dd541b13ab696db18cf366fa00f1ccc54da513bf1bc412b5fdf6af87217c` |
+| `scores.json` nuevo de PC4-A | `8d3c6d722fb28a0cbff61ab7c48af5078a4dff10f26a8e16cc813a24dc4d89bb` |
 | `zones.jsonl` para el análisis posterior | `c1293dcf5475c0d15cd4d586874ca9485a8a7d3fae0ae2b96c3fed1000b23d53` |
 
 Cada proceso valida las 360 ondas y consume sus cursores de VAD y wake
@@ -37,6 +38,25 @@ insumos, política y tamaño de partición. Exigir cada índice de lote una
 sola vez y exactamente una observación de cada onda. No comparar tiempos
 de pared entre distribuciones como si fueran latencias del servicio.
 
+## Corrección de compatibilidad del 16 de diciembre
+
+El intento de usar la caché de PC3 falló en la clave de inferencia antes
+de la primera onda. No se sustituyeron las huellas en la caché. Con
+`7202b03c` se repitió la inferencia sobre el mismo banco, con el mismo
+motor y los mismos modelos. El primer contraste no admitía el cambio en
+el tercer adaptador. En `9b87b778..7202b03c` cambian `hw/onnx/mod.rs`,
+`hw/onnx/wake.rs` y `wake_bank.rs`, este último para delegar la observación
+privada en la primaria. Se exigen las seis huellas de código exactas en
+el [análisis complementario](AMBIENT_CONTRAST.md).
+
+Las 69.284 tramas de las 360 ondas conservaron muestras, VAD, detector
+principal, banco y sonda bit a bit. Los tiempos de inferencia cambiaron
+en todas. Sumaron 342.531,815 ms en PC3 y 357.316,230 ms en la nueva
+adquisición. Verificar por separado el tiempo de cada banco. Esta
+comprobación no acredita un comportamiento idéntico del servicio
+completo. PC4-A comprueba la huella de los mismos bytes ya decodificados
+por el lector y solo acepta el segundo archivo para las doce tandas.
+
 ## Ejecución en Linux
 
 Entorno privado de laboratorio fuera de Git, sin otras variables
@@ -50,9 +70,9 @@ umask 077
 i=0
 export NEXA_LAB_BANK="$L/rc27pairs1"
 export NEXA_LAB_MODELS="$L/assets/models"
-export NEXA_LAB_CACHE_READ="$L/rc27flow1/scores.json"
+export NEXA_LAB_CACHE_READ="$L/rc44pc4cache1/scores.json"
 export ORT_DYLIB_PATH="$lib"
-export NEXA_LAB_CAPTURE="$D/pc4-$i.jsonl"
+export NEXA_LAB_CAPTURE="$D/$(printf '%02d' "$i").jsonl"
 export NEXA_LAB_AMBIENT_BATCH="$i/12"
 cargo test --locked --offline -p nexa-audiod --features hardware,voice-lab \
   --test voice_lab -- --ignored --exact ambient::synthetic_ambient --nocapture
