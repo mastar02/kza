@@ -73,6 +73,69 @@ async fn bounds_follow_their_own_variant_and_only_extend_the_ac4_projection() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn asymmetric_voice_bounds_survive_both_channel_tickets_and_the_json_projection() {
+    let mut a = Archive::new().unwrap();
+    let mut u = paired(1, K::Command);
+    // Only frames 5..=17 clear the RMS floor. Both outer voice endpoints
+    // must be weak, even though the two mocked VAD replies differ.
+    let samples = (1..=25).flat_map(|n| {
+        std::iter::repeat_n(if (5..=17).contains(&n) { 2048_i16 } else { 96 }, FRAME)
+    });
+    u.pcm_f32le = samples
+        .clone()
+        .flat_map(|v| (f32::from(v) / 32768.).to_le_bytes())
+        .collect();
+    let other: Vec<_> = samples.flat_map(|v| (-v).to_le_bytes()).collect();
+    let channels = u.channels.as_mut().unwrap();
+    let weak = 96_u64.pow(2) * 1280;
+    let loud = 2048_u64.pow(2) * 1280;
+    channels.voice_energy.fill(13 * loud + 2 * weak);
+    channels.background_energy.fill(10 * weak);
+    channels.energy.fill(13 * loud + 12 * weak);
+    insert(&mut a, &u);
+    let request = a.other_request(0, &u, NOW).unwrap();
+    assert!(a.attach_other(0, request.index, &other, NOW));
+
+    // Both readings have two outer voiced blocks and two strong runs of
+    // lengths 2 and 1. Swapping endpoints or tickets must change the JSON.
+    for (first, last, start, end) in [(2, 23, 5, 13), (3, 21, 7, 17)] {
+        let (id, mut ticket, mut input) = take(&mut a);
+        assert!(input.include_trial_voice && ticket.prepare(&mut input));
+        let mut response = with_replay("Control sintético", 1);
+        response.wake_replay.as_mut().unwrap().trial_voice = Some(TrialVoice {
+            recipe: "silero80-v1".into(),
+            frames: Some(25),
+            voiced: Some(5),
+            strong: Some(3),
+            longest: Some(2),
+            bounds: Some(TrialVoiceBounds {
+                first: Some(first),
+                last: Some(last),
+                first_strong: Some(start),
+                last_strong: Some(end),
+            }),
+        });
+        a.finish_signal(id, ticket, Ok(&response));
+    }
+    let mut page = private(&mut a, Detail::VoiceBounds);
+    let views = &mut page["rows"][0]["signal_trials"];
+    for (profile, expected) in [
+        (
+            "neutral",
+            json!({"first":2,"last":23,"first_strong":5,"last_strong":13}),
+        ),
+        (
+            "other_neutral",
+            json!({"first":3,"last":21,"first_strong":7,"last_strong":17}),
+        ),
+    ] {
+        let activity = views[profile]["trial_voice"].as_object_mut().unwrap();
+        assert_eq!(activity.remove("bounds"), Some(expected), "{profile}");
+    }
+    assert_eq!(page, private(&mut a, Detail::TurnSignals));
+}
+
+#[tokio::test(start_paused = true)]
 async fn bounds_cannot_cross_an_interruption_a_wrong_model_or_a_bad_frame_count() {
     let mut a = Archive::new().unwrap();
     insert(&mut a, &paired(1, K::MultiRateWake));

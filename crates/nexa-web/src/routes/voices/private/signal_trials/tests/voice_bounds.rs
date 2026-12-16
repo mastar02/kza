@@ -43,16 +43,21 @@ fn optional_for_every_eligible_origin_and_profile_but_never_sent_to_an_old_panel
     cut["evaluation"]["origin"] = json!("cut");
     let mut secondary = sample();
     secondary["evaluation"]["origin"] = json!("secondary");
-    for base in [
-        paired(),
-        ambiguous,
-        cut,
-        secondary,
-        incomplete(),
-        ambient(20),
-        turn("recovered", 1),
-        turn("follow_up", 87),
+    for (origin, base) in [
+        ("direct", paired()),
+        ("ambiguous", ambiguous),
+        ("cut", cut),
+        ("secondary", secondary),
+        ("incomplete", incomplete()),
+        ("ambient", ambient(20)),
+        ("recovered", turn("recovered", 1)),
+        ("follow_up", turn("follow_up", 87)),
     ] {
+        assert_eq!(base["evaluation"]["origin"], origin);
+        let has_other = matches!(origin, "direct" | "ambiguous");
+        let trials = base["signal_trials"].as_object().unwrap();
+        assert_eq!(trials.len(), if has_other { 4 } else { 3 });
+        assert_eq!(trials.contains_key("other_neutral"), has_other);
         let ms = u32::try_from(base["duration_ms"].as_u64().unwrap()).unwrap();
         let frames = ms / 80;
         let mut row = measured(base, ms, constant(ms * 16, 197));
@@ -65,6 +70,10 @@ fn optional_for_every_eligible_origin_and_profile_but_never_sent_to_an_old_panel
         for panel in [Panel::TurnSignals, Panel::VoiceBounds] {
             assert_eq!(project(&row, panel), Some(json!({"rows":[row]})));
         }
+        // TrialVoice already rejects recovered and follow-up trials without
+        // bounds. Use TurnSignals as the discriminating control for those rows.
+        let is_turn = matches!(origin, "recovered" | "follow_up");
+        assert_eq!(project(&row, Panel::TrialVoice).is_some(), !is_turn);
         for key in row["signal_trials"].as_object().unwrap().keys() {
             let mut detailed = row.clone();
             detailed["signal_trials"][key]["trial_voice"]["bounds"] = bounds([frames; 4]);
@@ -73,7 +82,7 @@ fn optional_for_every_eligible_origin_and_profile_but_never_sent_to_an_old_panel
                 Some(json!({"rows":[detailed]}))
             );
             for old in [Panel::TrialVoice, Panel::TurnSignals] {
-                assert!(project(&detailed, old).is_none(), "{old:?} {key}");
+                assert!(project(&detailed, old).is_none(), "{old:?} {origin} {key}");
             }
             for required in ["levels", "replay"] {
                 let mut bad = detailed.clone();
@@ -145,10 +154,10 @@ fn filtered_text_can_leave_valid_bounds_but_a_bad_second_row_rejects_the_entire_
 
 #[test]
 fn only_complete_named_endpoints_on_the_correct_object_are_accepted() {
-    let mut row = measured(sample(), 400, constant(6400, 197));
-    let edges = bounds([1, 5, 2, 4]);
+    let mut row = measured(paired(), 2000, constant(32000, 197));
+    let edges = bounds([1, 8, 2, 4]);
     row["signal_trials"]["neutral"]["trial_voice"] = json!({
-        "frames":5,"voiced":4,"strong":2,"longest":1,"bounds":edges
+        "frames":25,"voiced":4,"strong":2,"longest":1,"bounds":edges
     });
     assert_eq!(
         project(&row, Panel::VoiceBounds),
@@ -157,14 +166,17 @@ fn only_complete_named_endpoints_on_the_correct_object_are_accepted() {
     for path in [
         "",
         "/evaluation",
+        "/channels",
         "/signal_trials",
+        "/signal_trials/other_neutral",
         "/signal_trials/neutral",
         "/signal_trials/neutral/levels",
         "/signal_trials/neutral/guess",
         "/signal_trials/neutral/replay",
     ] {
         let mut bad = row.clone();
-        bad.pointer_mut(path).unwrap()["bounds"] = edges.clone();
+        let object = bad.pointer_mut(path).unwrap().as_object_mut().unwrap();
+        assert!(object.insert("bounds".to_owned(), edges.clone()).is_none());
         reject(&bad);
     }
     let path = "/signal_trials/neutral/trial_voice/bounds";
@@ -173,7 +185,7 @@ fn only_complete_named_endpoints_on_the_correct_object_are_accepted() {
         json!(true),
         json!("1"),
         json!({}),
-        json!([1, 5, 2, 4]),
+        json!([1, 8, 2, 4]),
     ] {
         let mut changed = row.clone();
         *changed.pointer_mut(path).unwrap() = bad;
@@ -208,6 +220,16 @@ fn only_complete_named_endpoints_on_the_correct_object_are_accepted() {
         }
     }
     let raw = json!({"rows":[row]}).to_string();
+    assert!(projection(raw.clone()).is_ok());
+    let ordinary = json!({"rows":[row],"nested":[{"other":{"blocks":null}}]});
+    assert_eq!(
+        page_for_panel(ordinary, "fixture", 0, 80, Panel::VoiceBounds).ok(),
+        Some(json!({"rows":[row]}))
+    );
+    // evaluation also contains a "first". Duplicate only the bounds member
+    // or one of its actual keys, regardless of the serializer's key order.
+    let section = format!(r#""bounds":{edges}"#);
+    let (prefix, suffix) = raw.split_once(&section).unwrap();
     for key in [
         "voice_bounds",
         "bounds",
@@ -217,10 +239,12 @@ fn only_complete_named_endpoints_on_the_correct_object_are_accepted() {
         "last_strong",
     ] {
         let bad = json!({"rows":[row],"nested":[{"other":{(key):null}}]});
-        assert!(page_for_panel(bad, "fixture", 0, 80, Panel::VoiceBounds).is_err());
+        reject_page(bad);
         if key != "voice_bounds" {
             let field = format!("\"{key}\":");
-            assert!(projection(raw.replacen(&field, &format!("{field}null,{field}"), 1)).is_err());
+            let duplicate = section.replacen(&field, &format!("{field}null,{field}"), 1);
+            assert_ne!(duplicate, section);
+            assert!(projection(format!("{prefix}{duplicate}{suffix}")).is_err());
         }
     }
 }
