@@ -75,17 +75,7 @@ async fn status(h: &mut Harness) -> Result<v1::CommandReviewStatus> {
 }
 
 async fn rows(h: &mut Harness, revision: &str) -> Result<Value> {
-    let page = h
-        .client
-        .query_voice_captures(v1::VoiceCaptureQueryRequest {
-            actor: Some(reviewer()),
-            query_json:
-                json!({"view":"private_review","revision":revision,"room_id":"living","before":0})
-                    .to_string(),
-        })
-        .await?
-        .into_inner();
-    Ok(serde_json::from_str::<Value>(&page.payload_json)?["rows"].take())
+    Ok(private_review::page(h, revision, "living").await?["rows"].take())
 }
 
 async fn rejected(events: &mut Events, id: &str) -> Result {
@@ -360,7 +350,7 @@ async fn synthetic_signal_trials_stay_on_the_authorized_page_and_never_grant_a_t
     }
     assert!(h.tail.requests.lock().await.is_empty());
     private_review::private_mode(&mut h, false).await?;
-    assert!(rows(&mut h, &revision).await.is_err());
+    private_review::assert_closed(&mut h, &revision).await;
     assert_eq!(status(&mut h).await?.saved_requests, 0);
     quiet(h, ha, llm, events).await
 }
@@ -437,7 +427,7 @@ async fn pausing_cancels_pending_reads_and_reconnect_cannot_redeliver() -> Resul
     }
     assert!(h.modes.try_recv().is_err());
     private_review::private_mode(&mut h, false).await?;
-    assert!(rows(&mut h, &revision).await.is_err());
+    private_review::assert_closed(&mut h, &revision).await;
     h.utterance("guest", "Nexa, prendé la luz", Kind::Command)
         .await?;
     rejected(&mut events, "guest").await?;

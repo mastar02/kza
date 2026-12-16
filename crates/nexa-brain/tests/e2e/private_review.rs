@@ -50,12 +50,33 @@ fn query(revision: &str, room: &str) -> v1::VoiceCaptureQueryRequest {
     }
 }
 
-async fn page(h: &mut Harness, revision: &str, room: &str) -> Result<Value> {
-    let doc = h
-        .client
-        .query_voice_captures(query(revision, room))
-        .await?
-        .into_inner();
+// Parallel UDS fixtures have independent Brain instances in one process.
+// Respect the two global workers in control/memory.rs. Coordinate the
+// readers, never retry a denial or alter the service's resource limit.
+async fn fetch(
+    h: &mut Harness,
+    request: v1::VoiceCaptureQueryRequest,
+) -> std::result::Result<v1::VoiceCaptureQueryResponse, Box<tonic::Status>> {
+    static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _slot = READERS
+        .acquire()
+        .await
+        .map_err(|_| tonic::Status::internal("test readers closed"))?;
+    Ok(h.client.query_voice_captures(request).await?.into_inner())
+}
+
+pub(super) async fn assert_closed(h: &mut Harness, revision: &str) {
+    assert_eq!(
+        fetch(h, query(revision, "living"))
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some(Code::FailedPrecondition)
+    );
+}
+
+pub(super) async fn page(h: &mut Harness, revision: &str, room: &str) -> Result<Value> {
+    let doc = fetch(h, query(revision, room)).await?;
     Ok(serde_json::from_str(&doc.payload_json)?)
 }
 
@@ -128,23 +149,28 @@ async fn local_speech_attempts_anonymous_conversations_and_guest_pause_across_ud
     assert!(still_active.enabled && still_active.revision == active.revision);
     h.clock.advance(3);
     let request = query(&active.revision, "living");
-    assert!(
-        h.client
-            .query_voice_captures(v1::VoiceCaptureQueryRequest {
+    assert_eq!(
+        fetch(
+            &mut h,
+            v1::VoiceCaptureQueryRequest {
                 actor: Some(actor(
                     Role::Operator,
                     &[P::VoicesRead, P::VoicesReview, P::AdminManage]
                 )),
                 ..request.clone()
-            })
-            .await
-            .is_err()
+            }
+        )
+        .await
+        .err()
+        .map(|e| e.code()),
+        Some(Code::PermissionDenied)
     );
-    assert!(
-        h.client
-            .query_voice_captures(query(&active.revision, "unknown"))
+    assert_eq!(
+        fetch(&mut h, query(&active.revision, "unknown"))
             .await
-            .is_err()
+            .err()
+            .map(|e| e.code()),
+        Some(Code::InvalidArgument)
     );
     let denied = v1::AudioUtterance {
         room_id: "living".into(),
@@ -278,7 +304,10 @@ async fn local_speech_attempts_anonymous_conversations_and_guest_pause_across_ud
         ),
         (0, 0, 0)
     );
-    assert!(h.client.query_voice_captures(request).await.is_err());
+    assert_eq!(
+        fetch(&mut h, request).await.err().map(|e| e.code()),
+        Some(Code::FailedPrecondition)
+    );
     assert!(h.client.set_command_review(enable.clone()).await.is_err());
     assert!(
         h.client

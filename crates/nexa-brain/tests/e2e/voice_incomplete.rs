@@ -104,6 +104,15 @@ async fn a_hard_endpoint_can_only_create_a_private_row_even_when_live_voice_is_e
     );
     assert_eq!(row["signal_trials"]["peak"]["guess"]["intent"], "light_off");
     assert!(row["signal_trials"]["neutral"]["guess"]["target"].is_null());
+    for name in ["neutral", "peak", "hp100"] {
+        let levels = &row["signal_trials"][name]["levels"];
+        assert_eq!(levels["samples"], 7 * 16_000);
+        assert_eq!(levels["rails"], 0);
+        assert_eq!(
+            levels["repeat_frames"],
+            if name == "hp100" { 0 } else { 86 }
+        );
+    }
     assert!(!done.to_string().contains(&msg.utterance_id));
     assert!(h.tail.requests.lock().await.is_empty());
     let status_before = status(&mut h).await?;
@@ -116,7 +125,7 @@ async fn a_hard_endpoint_can_only_create_a_private_row_even_when_live_voice_is_e
         (1, 0, 0)
     );
     private_review::private_mode(&mut h, false).await?;
-    assert!(rows(&mut h, &revision).await.is_err());
+    private_review::assert_closed(&mut h, &revision).await;
     assert_eq!(status(&mut h).await?.saved_requests, 0);
     quiet(h, ha, llm, events).await
 }

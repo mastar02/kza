@@ -7,6 +7,7 @@ use super::{
     comparison::Replay,
     fingerprint, readable,
     signal_dsp::{self, Profile},
+    signal_levels::Levels,
 };
 use nexa_proto::v1::{
     AudioUtterance, SttMode, TranscribeRequest, TranscribeResponse, UtteranceKind,
@@ -33,6 +34,7 @@ struct View {
     text: Option<Sealed>,
     // Included in size_of::<Series>(); no new store or additional PCM.
     replay: Option<Replay>,
+    levels: Option<Levels>,
 }
 
 impl View {
@@ -42,6 +44,7 @@ impl View {
             attempts: 0,
             text: None,
             replay: None,
+            levels: None,
         }
     }
 }
@@ -109,12 +112,14 @@ pub(in crate::pipeline::review) struct Ticket {
     id: u64,
     slot: usize,
     attempt: u8,
+    levels: Option<Levels>,
 }
 
 impl Ticket {
     /// Do the two DSP passes outside the consent lock. Drop the decrypted
     /// source before transferring ownership of the single result to ML.
-    pub(in crate::pipeline::review) fn prepare(self, input: &mut TranscribeRequest) -> bool {
+    pub(in crate::pipeline::review) fn prepare(&mut self, input: &mut TranscribeRequest) -> bool {
+        self.levels = None;
         let pcm = Zeroizing::new(std::mem::take(&mut input.pcm_f32le));
         if input.sample_rate != 16_000 || input.mode() != SttMode::SignalTrial {
             return false;
@@ -122,6 +127,9 @@ impl Ticket {
         let Some(rendered) = signal_dsp::render(&pcm, PROFILES[self.slot].0) else {
             return false;
         };
+        // Measure after filtering and before the model sees the signal.
+        // A missing observation never changes the submitted samples.
+        self.levels = Levels::measure(&rendered);
         input.pcm_f32le = rendered;
         true
     }
@@ -223,6 +231,9 @@ impl Series {
             }
             if let Some(replay) = &view.replay {
                 card[label]["replay"] = json!(replay);
+                if let Some(levels) = &view.levels {
+                    card[label]["levels"] = json!(levels);
+                }
             }
         }
         card
@@ -298,6 +309,7 @@ impl Archive {
                 id: row.index,
                 slot,
                 attempt: view.attempts,
+                levels: None,
             }),
             input: TranscribeRequest {
                 pcm_f32le: std::mem::take(&mut *pcm),
@@ -354,6 +366,11 @@ impl Archive {
             .filter(|r| r.model_id == MODEL && super::super::valid_comparison(r))
             .and_then(|r| r.wake_replay.as_ref())
             .and_then(|r| Replay::checked(r, row.duration_ms));
+        // Only a current, completed attempt with an authenticated source,
+        // a valid detector replay and matching duration can expose levels.
+        view.levels = t.levels.filter(|stats| {
+            view.replay.is_some() && row.duration_ms.checked_mul(16) == Some(stats.samples)
+        });
         if let Some(result) = view.check.accept(response) {
             view.check = if result.model_id != MODEL
                 || result.text.len() > MAX_TEXT

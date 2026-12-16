@@ -44,7 +44,7 @@ fn requested() -> (Archive, AudioUtterance, Vec<u8>, u64) {
 }
 
 fn finish_active(a: &mut Archive) {
-    let (id, ticket, mut request) = take(a);
+    let (id, mut ticket, mut request) = take(a);
     assert!(ticket.prepare(&mut request));
     a.finish_signal(id, ticket, Ok(&result("Control sintético")));
 }
@@ -74,7 +74,7 @@ fn signal_replay_stays_on_the_right_view_and_never_supplies_a_missing_intent() {
         .into_iter()
         .enumerate()
     {
-        let (id, ticket, mut req) = take(&mut a);
+        let (id, mut ticket, mut req) = take(&mut a);
         assert!(ticket.prepare(&mut req));
         let n = i as u32 + 1;
         let mut reply = with_replay(if i == 1 { " " } else { "Nexa, apagá la luz" }, n);
@@ -96,6 +96,21 @@ fn signal_replay_stays_on_the_right_view_and_never_supplies_a_missing_intent() {
             .remove("signal_trials")
             .unwrap();
         let v = &views[name];
+        // Computed independently from this S16 pair with signal_views.py
+        // in the lab. A rejected text may still have a valid signal.
+        let [peak, rms, dc, zeros, run, repeated, near, rails, x2, x4] = [
+            [2048, 2048, 2048, 0, 0, 1, 0, 0, 0, 0],
+            [32768, 1114, 12, 2557, 2554, 0, 2, 1, 3, 3],
+            [8192, 8192, 8192, 0, 0, 1, 0, 0, 0, 2560],
+            [8034, 577, 81, 2313, 2313, 0, 0, 0, 0, 0],
+        ][i];
+        assert_eq!(
+            v["levels"],
+            json!({"samples":2560,"peak_abs":peak,"rms_floor":rms,"bias_abs":dc,
+                "zeros":zeros,"zero_run":run,"repeat_frames":repeated,"near_full":near,
+                "rails":rails,"x2_limit":x2,"x4_limit":x4}),
+            "{name}"
+        );
         assert_eq!(
             v["replay"],
             json!({"primary_peak":0.0,"probe_peak":1.0,"primary_ms":80*n,"probe_ms":960})
@@ -124,10 +139,17 @@ fn signal_replay_stays_on_the_right_view_and_never_supplies_a_missing_intent() {
 fn signal_replay_invalid_fields_do_not_suppress_text_or_leak_through_retries() {
     for n in 0..7 {
         let (mut a, _, _, _) = requested();
-        let (id, ticket, _) = take(&mut a);
+        let (id, mut ticket, mut req) = take(&mut a);
+        assert!(ticket.prepare(&mut req));
         a.finish_signal(id, ticket, Err(Failure::Interrupted));
-        let (_, next, _) = take(&mut a);
+        let (_, mut next, mut req) = take(&mut a);
+        assert!(next.prepare(&mut req));
         a.finish_signal(id, ticket, Ok(&with_replay("Tardía", 1)));
+        assert!(
+            page(&mut a)["rows"][0]["signal_trials"]["neutral"]
+                .get("levels")
+                .is_none()
+        );
         let mut reply = with_replay("Nexa, apagá la luz", 1);
         let pair = reply.wake_replay.as_mut().unwrap();
         match n {
@@ -143,6 +165,7 @@ fn signal_replay_invalid_fields_do_not_suppress_text_or_leak_through_retries() {
         let p = page(&mut a);
         let view = &p["rows"][0]["signal_trials"]["neutral"];
         assert!(view.get("replay").is_none());
+        assert!(view.get("levels").is_none());
         assert_eq!(view["status"], if n >= 5 { "unavailable" } else { "done" });
     }
 }
@@ -150,7 +173,8 @@ fn signal_replay_invalid_fields_do_not_suppress_text_or_leak_through_retries() {
 #[test]
 fn signal_replay_disappears_after_erasure_and_keeps_no_result_for_a_late_response() {
     let (mut a, u, _, _) = requested();
-    let (id, ticket, _) = take(&mut a);
+    let (id, mut ticket, mut request) = take(&mut a);
+    assert!(ticket.prepare(&mut request));
     let doc = page(&mut a);
     a.forget(&u.utterance_id);
     a.finish_signal(id, ticket, Ok(&with_replay("Tardía", 1)));
@@ -188,11 +212,11 @@ fn both_directions_are_neutral_same_crop_readings_on_the_one_unmodified_row() {
             views["other_neutral"],
             json!({"status":"pending","text":null,"guess":null})
         );
-        let (id, ticket, mut request) = take(&mut a);
+        let (id, mut ticket, mut request) = take(&mut a);
         assert!(ticket.prepare(&mut request));
         assert_eq!(request.pcm_f32le, u.pcm_f32le);
         a.finish_signal(id, ticket, Ok(&result("Original")));
-        let (_, token, mut input) = take(&mut a);
+        let (_, mut token, mut input) = take(&mut a);
         assert!(token.prepare(&mut input));
         let expected: Vec<u8> = other
             .as_chunks::<2>()
@@ -294,7 +318,7 @@ fn a_tied_location_keeps_its_label_and_cannot_supply_an_implicit_room() {
     let request = a.other_request(0, &u, NOW).unwrap();
     assert!(a.attach_other(0, request.index, &other, NOW));
     for _ in 0..4 {
-        let (id, ticket, mut input) = take(&mut a);
+        let (id, mut ticket, mut input) = take(&mut a);
         assert!(ticket.prepare(&mut input));
         a.finish_signal(id, ticket, Ok(&result("Nexa, apagá la luz")));
     }

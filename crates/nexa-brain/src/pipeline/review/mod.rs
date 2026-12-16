@@ -842,16 +842,16 @@ impl Brain {
             };
             let Work {
                 id,
-                purpose,
+                mut purpose,
                 mut input,
             } = job;
             after = Instant::now() + MIN_GAP;
-            if let Purpose::Signal(ticket) = purpose {
+            if let Purpose::Signal(ticket) = &mut purpose {
                 let failure = if !ticket.prepare(&mut input) {
                     Some(archive::Failure::Quality)
                 } else if !self
                     .review
-                    .signal_current(&generation, id, ticket, self.now())
+                    .signal_current(&generation, id, *ticket, self.now())
                 {
                     input.pcm_f32le.zeroize();
                     Some(archive::Failure::Interrupted)
@@ -860,7 +860,7 @@ impl Brain {
                 };
                 if let Some(reason) = failure {
                     self.review
-                        .finish_signal(&generation, id, ticket, Err(reason), self.now());
+                        .finish_signal(&generation, id, *ticket, Err(reason), self.now());
                     continue;
                 }
             }

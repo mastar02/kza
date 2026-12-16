@@ -241,10 +241,38 @@ async fn paired_neutrals(frames: u32, live: usize, ambiguous: bool) -> Result {
     }
     assert_eq!(trials["other_neutral"]["text"], "Nexa, apagá el escritorio");
     assert_eq!(trials["other_neutral"]["guess"]["intent"], "room_off");
-    assert_eq!(
-        trials["other_neutral"].as_object().map(|v| v.len()),
-        Some(3)
-    );
+    if frames == 1 {
+        assert!(
+            trials
+                .as_object()
+                .is_some_and(|t| t
+                    .values()
+                    .all(|v| v.as_object().is_some_and(|f| f.len() == 3
+                        && !f.contains_key("levels")
+                        && !f.contains_key("replay"))))
+        );
+    } else {
+        for (name, peak) in [
+            ("neutral", 4096),
+            ("other_neutral", 12288),
+            ("peak", 16384),
+            ("hp100", 16068),
+        ] {
+            let view = &trials[name];
+            assert_eq!(view.as_object().map(|v| v.len()), Some(5));
+            let stats = &view["levels"];
+            assert_eq!(stats["samples"], frames * 1280);
+            assert_eq!(stats["peak_abs"], peak);
+            assert_eq!(stats["rails"], 0);
+            assert_eq!(
+                stats["repeat_frames"],
+                if name == "hp100" { 0 } else { frames - 1 }
+            );
+        }
+        assert_eq!(trials["other_neutral"]["levels"]["x4_limit"], frames * 640);
+        assert_eq!(trials["neutral"]["levels"]["x4_limit"], 0);
+        assert_eq!(trials["peak"]["levels"]["x2_limit"], frames * 1280);
+    }
     // A reviewer lacking conversation access must not get the fourth text.
     let denied = h
         .client
@@ -262,7 +290,7 @@ async fn paired_neutrals(frames: u32, live: usize, ambiguous: bool) -> Result {
     assert_eq!(denied.err().map(|s| s.code()), Some(Code::PermissionDenied));
     assert!(h.tail.requests.lock().await.is_empty());
     private_review::private_mode(&mut h, false).await?;
-    assert!(rows(&mut h, &revision).await.is_err());
+    private_review::assert_closed(&mut h, &revision).await;
     assert_eq!(status(&mut h).await?.saved_requests, 0);
     quiet(h, ha, llm, events).await
 }
@@ -404,7 +432,7 @@ async fn paired_visitors_close_an_idle_stream_and_pending_bytes_never_cross_wind
     // No outgoing message, clock change or further RPC to prompt revocation.
     old.closed().await?;
     denied(&h, BOOT).await?;
-    assert!(rows(&mut h, &before).await.is_err());
+    private_review::assert_closed(&mut h, &before).await;
     assert_eq!(status(&mut h).await?.saved_requests, 0);
 
     h.clock.advance(1);
@@ -428,7 +456,7 @@ async fn paired_visitors_close_an_idle_stream_and_pending_bytes_never_cross_wind
     let page = rows(&mut h, &after).await?;
     assert_eq!(page.as_array().map(Vec::len), Some(1));
     assert!(page[0]["signal_trials"].get("other_neutral").is_none());
-    assert!(rows(&mut h, &before).await.is_err());
+    private_review::assert_closed(&mut h, &before).await;
     assert!(h.tail.requests.lock().await.is_empty());
     private_review::private_mode(&mut h, false).await?;
     quiet(h, ha, llm, events).await
