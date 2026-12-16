@@ -1167,6 +1167,48 @@ lecturas de ambos canales y se pierden los máximos por ajuste y el
 desglose ampliado de descartes. El reinicio descarta las muestras en
 memoria. Ver [evidencia de 2.5.29](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2529).
 
+### Evaluar niveles de cada recorte y exposición a rechazos
+
+Desde la candidata 2.5.32, si la revisión privada ya está autorizada,
+abrir **Observabilidad → Voces → Analizar conversaciones**, elegir sala
+y **Leer transcripciones privadas**. En un pedido con ensayos de señal se puede seguir esta secuencia.
+
+1. Abrir **Niveles del recorte**. Comparar primero el canal activo y el
+   otro sin ajustes en el mismo intervalo. Anotar si hay tramas en cero o
+   repetidas, picos en los extremos o un desplazamiento sostenido. El RMS
+   incluye las pausas y el fondo. El pico puede deberse a un solo golpe.
+2. En **Ceros, repeticiones y límites** revisar la duración de la serie
+   de ceros más larga y las muestras en los extremos exactos. Un bloque
+   repetido equivale a 80 ms idénticos al anterior y no nulos. Un tono
+   estable puede repetirlos. Confirmar recurrencia en varios recortes
+   y contrastar con los contadores del dispositivo antes de atribuir
+   una avería. Las filas ×2 y ×4 predicen el límite digital sin AGC ni
+   limitador. No ordenan modificar el equipo.
+3. En **Comparar ajustes de señal** contrastar las lecturas y el cruce
+   del detector con las mismas vistas. Un texto diferente o un cruce
+   aislado no certifica que faltara una orden. El ensayo puede devolver
+   niveles sin texto. Si no hay medición, no suponer que hubo silencio.
+   El cálculo, el reconocimiento y la comparación se hacen dentro de KZA.
+   No hay reproducción por parlantes ni descarga de PCM.
+4. Cerrar la vista al terminar. Antes de recibir visitas usar **Pausar
+   y borrar audios**. No copiar transcripciones ni identificadores al
+   informe. Conservar solo los recuentos técnicos agregados. El reinicio
+   elimina la ventana cifrada, aunque todavía no hayan transcurrido 24 h.
+
+Si dejan de entrar pedidos después de varios rechazos, consultar la
+[exposición a las protecciones de ruido](../../tests-v2/voice_lab/VOICE_HEALTH.md#exposición-a-las-protecciones-de-ruido)
+entre dos muestras válidas de la misma sesión. Para cada sala contrastar
+la fracción de tramas con voz en `strict` y `cooldown` y cuántas de ellas
+cruzaron el umbral primario pero quedaron bloqueadas. Las distribuciones
+deben sumar el total y se excluyen los intervalos con reinicios o lecturas
+incompletas. En una versión anterior estos datos pueden faltar. No sumar
+los vetos a la cantidad de pedidos ni desactivar la protección por ese
+solo indicador.
+
+El [registro de ensayos](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2532)
+separa las observaciones de la instalación de las mezclas sintéticas y
+de los cambios en una casa simulada.
+
 ### Revisar un descarte por duración
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.30. El contador de finales

@@ -1244,6 +1244,213 @@ fue 240 / 320 / 320 ms en p50, p95 y p99. El procesamiento desde la
 inyección en ráfaga al recibo llevó 292 / 411 / 476 µs. Ese último dato
 no es la latencia desde el inicio de la voz ni mide el amplificador.
 
+## Mediciones de la candidata 2.5.32
+
+16 de diciembre de 2026 UTC. Los ensayos de esta sección se hicieron
+con entradas sintéticas excepto donde se identifica la ventana de la
+instalación. Los resultados de laboratorio tienen estado `proposed`.
+No modifican el permiso de actuar, el consentimiento ni la caducidad.
+
+### Señal de la instalación con 2.5.31
+
+A las 01:48 UTC habían terminado las dos pasadas de revisión de 440
+tramos. Hubo 109 publicaciones iniciales, 45 continuaciones, 284 tramos
+ambientales y dos descartes por duración. Correspondían 66 a cocina,
+13 a escritorio, 118 a hall y 243 a living. La segunda lectura terminó
+con texto en 378 y sin él en 62. La comparación terminó con texto en
+348 y sin él en 92. No apareció el nombre literal al comienzo de las
+lecturas disponibles. No hay un guion independiente para este período.
+Los recortes sin nombre transcrito no permiten contar falsas activaciones
+ni saber cuántas órdenes se perdieron.
+
+En los 438 pares se usó el canal 0. Para los 353 con al menos tres tramas
+de voz y tres de fondo se calculó, en cada canal, la diferencia de niveles
+entre ambos grupos. Se usaron las mismas tramas VAD. La ventaja del activo
+sobre el alternativo en esa diferencia fue de 2 / 10 / 16 dB en los
+percentiles 10 / 50 / 90. En 314 ganó al menos 3 dB, en 36 la distancia
+fue menor y en tres ganó el otro por al menos 3 dB. Entre las 24.552.960
+muestras por canal, 1.389 del activo y 469 del otro alcanzaron el 99 %
+de escala en 54 y 18 recortes respectivamente. No hubo tramas completas
+en cero digital. Esta separación no mide inteligibilidad ni cercanía.
+
+| Alternativa frente al activo sin ajustes | Pares evaluados por el detector | Cruces de 0,40 en la referencia | Ganados | Perdidos | Textos normalizados distintos entre dos válidos |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pico | 110 | 73 | 3 | 1 | 27/95 |
+| Pasaaltos de 100 Hz | 110 | 73 | 3 | 1 | 32/97 |
+| Otro canal | 53 | 17 | 3 | 17 | 35/48 |
+
+Los conjuntos se solapan. El recálculo se inicia sin el estado previo
+del detector. Una diferencia de texto no dice qué lectura era correcta.
+El canal alternativo se conserva solo para comparar. No se alteraron
+firmware, ganancias ni asignaciones físicas.
+
+### Margen de señal y colas de revisión
+
+En las [mezclas sintéticas de nivel](../../tests-v2/voice_lab/MIC_LEVELS.md)
+se usaron 388 ondas, tres fondos por caso y una única cuantización en cada
+variante. Frente a la misma mezcla a 0 dB, el detector primario ganó un
+pedido y perdió cinco al aplicar +6 dB. Aparecieron dos activaciones nuevas
+sin nombre y seis en otros controles con nombre. Hubo 119 aumentos de
+saturación. Con −6 dB ganó dos pedidos y perdió uno, con un cruce nuevo
+en controles con nombre. La sonda P12 también perdió un pedido en cada
+sentido. Ningún ajuste satisfizo el criterio previo.
+
+La [medición por recorte](../../tests-v2/voice_lab/CLIP_LEVELS.md)
+se verificó contra una referencia independiente, incluso en el extremo
+negativo de S16, cambios de bloque, último bloque parcial, error del motor
+y pausa durante el análisis. Una medición opcional ocupa 48 bytes dentro
+de la reserva de cada vista. En Linux con Brain optimizado a nivel 3,
+siete segundos a 16 kHz y 201 repeticiones por señal, el mayor p99 entre
+silencio, constante, alternancia y ruido fue 0,520 ms, redondeado hacia
+arriba. No incluye cifrado, filtros ni transcripción.
+
+Con llegadas continuas podía postergarse indefinidamente el trabajo
+ambiental o una segunda vista de una grabación anterior. La revisión
+ofrece turno al tramo de fondo o diagnóstico elegible más antiguo tras
+dos lecturas publicadas. En el ensayo de señal reserva una oportunidad
+para otra vista tras tres originales. La voz en vivo mantiene prioridad
+en ML. Se verificaron llegadas sostenidas, interrupción, purga y cambio
+de consentimiento. La cuota de atención no garantiza completar una
+entrada antes de que venza.
+
+### Efecto de los rechazos anteriores
+
+La [prueba de presión](../../tests-v2/voice_lab/GUARD_PRESSURE.md)
+parte de una sala nueva por onda y aplica cero, tres o nueve rechazos
+inmediatamente antes de la primera trama. El estado puede cambiar durante
+la señal. Las columnas cuentan ondas que llegaron al detector.
+
+| Estado inicial y piso | Pedidos de ajuste | Pedidos de primera reserva | Sin nombre en los controles |
+| --- | ---: | ---: | ---: |
+| Normal, 0,40 | 62/102 | 70/120 | 22/288 |
+| Estricto, 0,45 | 59/102 | 70/120 | 22/288 |
+| Enfriamiento, 0,85 | 23/102 | 36/120 | 10/288 |
+
+Un período de enfriamiento puede suprimir un pedido claro. También frena
+cruces no dirigidos. Primero hay que medir su frecuencia en cada sala.
+Se añadieron contadores de exposición y de intersección de voz y veto
+sin cambiar los criterios. Al repetir las 1.204 entradas en los tres
+estados, se conservaron las decisiones de captura previas. Las tramas bloqueadas
+no equivalen a órdenes perdidas.
+
+### Detección y lectura sobre los mismos cortes
+
+El [clasificador no lineal](../../tests-v2/voice_lab/WAKE_NONLINEAR.md)
+se entrenó con 1.548 señales sintéticas y se comprobó la exportación ONNX
+en 100.620 ventanas. En ajuste pasó de 98 a 100 pedidos detectados de 102
+frente a P12, pero también de cero a dos activaciones en 234 entradas sin
+invocación. La mediana del retardo adicional fue de 160 ms. Se detuvo el
+ensayo sin abrir la reserva de este contraste. No se instalaron los pesos.
+
+Con [Whisper Large v3 sobre los cortes de H90](../../tests-v2/voice_lab/LARGE_PAIR.md)
+mejoró la transcripción media. Cada par usa exactamente la misma entrada
+neutral. La WER global incluye los pedidos que no se entregaron.
+
+| Banco y motor | Texto exacto en pedidos entregados | Nombre inicial | WER en entregados | WER global |
+| --- | ---: | ---: | ---: | ---: |
+| Ajuste, Turbo | 61/98 | 79/98 | 14,54 % | 17,82 % |
+| Ajuste, Large | 63/98 | 81/98 | 13,75 % | 17,05 % |
+| Primera reserva, Turbo | 39/91 | 47/91 | 11,87 % | 33,38 % |
+| Primera reserva, Large | 43/91 | 52/91 | 10,51 % | 32,35 % |
+
+Large no recuperó ningún apagado completo con corroboración en 24 y 18
+oportunidades respectivamente. Hubo vetos en los cuatro bancos. En los
+152 recortes de la primera reserva, incluyendo controles y repeticiones,
+su tiempo p50 / p95 / p99 fue 287 / 327 / 332 ms. Se mantiene Turbo.
+El [contraste CTC con frases rivales](../../tests-v2/voice_lab/RIVAL_CTC.md)
+vetó cuatro negativos adicionales pero perdió objetivos de encendido y
+apagado tanto en ajuste como en la primera reserva. No se usa para
+inventar un verbo o para descartar un pedido en producción.
+
+### Pedidos locales directos
+
+En la vía multivelocidad de escritorio se ensayaron pedidos de la forma
+«Nexa, quiero que apagues la luz». Se exigen las dos lecturas literales
+completas, nombres al comienzo, palabras coincidentes, polaridad idéntica,
+sala sin disputa, comienzo conservado y los filtros de calidad y de final
+de frase. Ambas rutas deben estar sin asignar. La resolución y los permisos
+son los de la luz local y no se activa Cosmos. El subjuntivo aislado no se
+agregó a la gramática general.
+
+El [banco independiente](../../tests-v2/voice_lab/DIRECT_WISHES.md)
+contiene 540 ondas. Los negativos incluyen citas, conversaciones,
+cancelaciones, otras voces y contextos con un verbo casi idéntico. Se
+midió la confirmación de la única operación correcta en una casa simulada.
+Se cuentan las ondas perdidas. H90 es una alternativa experimental.
+
+| Captura y banco | Deseos publicados | Deseos confirmados antes → después | Imperativos confirmados, sin cambio | Negativos con efecto |
+| --- | ---: | ---: | ---: | ---: |
+| Actual, ajuste | 46/72 | 0 → 5 | 12/36 | 0/216 |
+| Actual, reserva | 29/48 | 0 → 1 | 5/24 | 0/144 |
+| H90, ajuste | 70/72 | 0 → 30 | 22/36 | 0/216 |
+| H90, reserva | 48/48 | 0 → 12 | 8/24 | 0/144 |
+
+Hubo 20 y 13 admisiones de controles sin efecto en cada captura. Una
+admisión no garantiza que una instrucción sea correcta. En la regresión
+de 2.5.31, entre 2.283 recibos de 7.224 casos ponderados, cambiaron seis,
+correspondientes a las mismas dos ondas de H90 en tres configuraciones
+de propuesta simulada. Para la captura instalada el conjunto histórico
+se mantuvo igual. En particular, entre los apagados de luz siguieron
+confirmándose solo 4/12 en ajuste y 4/16 en la primera reserva.
+
+### Dos pedidos y el momento de confirmar el silencio
+
+Se contrastaron [dos momentos de lectura de la cola](../../tests-v2/voice_lab/SESSION_TAIL.md)
+en 360 entradas de dos posiciones, con estado de casa por onda. En un
+brazo se consulta al terminar todo el WAV y en otro con el resultado
+registrado a los 250 ms previstos de cada entrega. La lectura tardía
+puede ocurrir cuando la evidencia del primer pedido ya venció. Se conservó
+la misma captura y no hubo inversiones entre silencio y continuación.
+
+| Método | Acciones correctas, tardía → 250 ms sobre 325 | Consultas correctas sobre 155 | Ambos pedidos correctos sobre 120 pares |
+| --- | ---: | ---: | ---: |
+| Actual | 26 → 45 | 27 | 0 → 4 |
+| H90 | 37 → 55 | 49 | 0 → 2 |
+| Subordinado | 31 → 51 | 38 | 0 → 4 |
+
+Los tres perfiles del modelo simulado dieron las mismas cuentas. En todos
+los métodos aparecieron cuatro efectos con cobertura parcial, uno con
+contacto múltiple y cuatro sin atribución inequívoca. Las categorías se
+solapan. No se infiere un segundo envío a partir de que dos recortes
+toquen la misma frase. Se rechazó promover estos métodos para pedidos
+seguidos. En los [cuatro inicios parciales](../../tests-v2/voice_lab/RISE_FRAME.md)
+faltaban 60 ms. Eso da una hipótesis de recorte que requiere contrastar
+señal, texto y resultado por separado.
+
+### Origen de sala y orden de entrega
+
+Se aislaron la [elección de sala](../../tests-v2/voice_lab/ARRAY_DECISIONS.md)
+y los reconocedores. Se fijaron textos y se comparó la decisión de Brain
+con y sin exigir que persista la ventaja de nivel de la sala ganadora.
+En 23.040 elecciones y seis guiones por política, los 138.240 resultados
+ponderados por brazo pasaron de 28.090 a 28.026 confirmaciones correctas.
+Los cambios de sala incorrectos bajaron de 3.088 a cero y los envíos
+prohibidos por el guion de 3.324 a cero. Las aclaraciones subieron de
+6.000 a 12.476. Se deduplicaron las entradas antes de pasarlas al doble
+de casa. Es un ensayo contrafactual, sin reconocimiento de voz.
+
+Al [variar los desfases](../../tests-v2/voice_lab/DELAY_WITNESS.md)
+se vio que el veto por sí solo no hace la elección estable. Con 30
+grabaciones y 6.960 configuraciones por método hubo diferencias al
+invertir el orden de procesamiento. Tras el veto, 84 pares discrepaban
+en la vía primaria, ocho con P12 en escritorio y 128 con P12 en todas
+las salas. De los 84, doce correspondían a la fuente y 72 a empates.
+El resto de las diferencias apareció en controles. No se cambió el
+árbitro de producción.
+
+### Huellas de la medición
+
+| Informe | SHA-256 |
+| --- | --- |
+| Mezclas de nivel | `c1e4705857792395e9e8056c757ed33aa628be86eeaab6470c908a13f4159080` |
+| Comparación de Large | `f6cb390035129e5a814a17cced1da8f4ae927764e795773dc0371684733df377` |
+| Contrastes CTC | `69f0f228006bf73eb9f1de17c34c3b0e58e6d1a9035bd03778269d29cf257c2e` |
+| Deseos, captura actual en reserva | `d72ac01f16b071fd9211e5a60386ffd4554389c3fb8136ad0fc07ae813f07b88` |
+| Deseos, H90 en reserva | `c0dd462149b672136b4af5bb78f641f2fbbcaf49082d6cfa6fab297fa333c88a` |
+| Sesiones y final de voz | `82ea5bf4c776a59bea625da3c5ad48ef6202fe23d35a8e79020af4308334bd9d` |
+| Lecturas fijas con cuatro salas | `d585e30a2f310178a36972f038f0dafe7900b41ee2791200a73135bae5c45247` |
+| Vetos al variar los desfases | `64c94eec449b939346fba1f8576c202ef27db82ffae29cb466dde7f01260a30a` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
