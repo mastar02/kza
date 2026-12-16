@@ -83,3 +83,21 @@ cargo test --offline --locked -p nexa-audiod --lib prefix_guard::causes:: \
 Ejecutar también el filtro `prefix_guard::` para conservar los controles
 previos. Repetir un fallo con el mismo filtro y los índices de su mensaje.
 No ajustar el detector con estos ejemplos.
+
+## Extensión de control de recibos
+
+Tras el contraste principal, fijamos dos controles de la primitiva antes
+de ejecutarlos. Se compara una limpieza completa posterior al cierre
+con un recibo tardío del mismo cierre. Por cada secuencia ternaria de
+0 a 7 cuadros conservados tras la limpieza se varían todos sus prefijos
+posibles y 0, 1, 14, 60 o 72 cuadros ya descartados. Los 123.020 casos
+deben preservar el veto ordinario y dejar vacía la cola del recibo viejo.
+
+Si se acumulan dos recibos completos, se compara retirar sólo el más
+reciente con retirar primero el anterior y luego el reciente. Se interponen
+24 cuadros entre el primer cierre y un segundo disparo, con 13 cuadros
+posteriores. El segundo cierre termina en cada una de las 6.561 colas
+ternarias de ocho cuadros. Añadir 0, 7, 31, 52 o 53 cuadros de silencio y
+conservar hasta 24. Los 32.805 resultados deben ser idénticos en ambas
+rutas. Estos controles prueban la contabilidad por cuadros, sin ejecutar
+arbitraje real ni afirmar que todas las secuencias superen el verificador.
