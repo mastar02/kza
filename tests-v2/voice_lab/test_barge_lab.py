@@ -30,6 +30,24 @@ def cases():
     return data
 
 
+@pytest.mark.parametrize("room", ["pair", "diffuse", "moving"])
+def test_local_off_changes_only_the_request(room):
+    options = dict(contrast=True, named_playback=True, acoustics=room)
+    original = lab.make_plan(cases(), False, **options)
+    local = lab.make_plan(cases(), False, local_off=True, **options)
+    assert local["trials"] == original["trials"]
+    assert len(local["trials"]) == 264
+    sources = {t["source"] for t in local["trials"]}
+    assert {local["samples"][i]["id"] for i in sources} == {
+        f"tune-{voice}-001-{j}" for voice in range(3) for j in range(2)
+    }
+    for i, sample in enumerate(local["samples"]):
+        if i not in sources:
+            assert sample == original["samples"][i]
+    with pytest.raises(exp.Invalid, match="conflicting_grid"):
+        lab.make_plan(cases(), True, local_off=True)
+
+
 def native(plan):
     for i, t in enumerate(plan["trials"]):
         sample = plan["samples"][t["source"]]
@@ -450,6 +468,7 @@ def test_malformed_results_never_reach_the_summary(change):
     "options",
     [
         [],
+        ["--local-off", "--contrast", "--named-playback"],
         ["--contrast", "--named-playback"],
         ["--contrast", "--named-playback", "--cancel-echo"],
         *[
@@ -511,6 +530,11 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
         assert report["assets"]["wake"]["files"] == 3
         assert not report["production_authorized_by_report"]
         assert report["groups"]["all"]["user"]["trials"] == 60
+        assert report.get("local_off", False) == ("--local-off" in options)
+        if "--local-off" in options:
+            assert report["plan"] == lab.make_plan(
+                cases(), False, contrast=True, named_playback=True, local_off=True
+            )
         if "--cancel-echo" in options:
             assert report["schema"] == "nexa-synthetic-barge-v3"
             assert report["cancel_echo"]["trials"] == 264

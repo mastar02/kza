@@ -63,8 +63,21 @@ CARGO = [
 ]
 
 
-def make_plan(cases, full, *, contrast=False, named_playback=False, acoustics="pair"):
+def make_plan(
+    cases,
+    full,
+    *,
+    contrast=False,
+    named_playback=False,
+    acoustics="pair",
+    local_off=False,
+):
     """Pair the same answer and timing with a voice and a noise-only microphone."""
+    require(not (full and local_off), "conflicting_grid")
+    choices = SHORT
+    if local_off:
+        item = corpus.phrases("tune").index(("Nexa, apagá la luz", "off"))
+        choices = (item,) * len(SHORT)
     phrase = corpus.phrases("tune").index(
         ("Y continuamos el programa después de la pausa", "none")
     )
@@ -88,7 +101,7 @@ def make_plan(cases, full, *, contrast=False, named_playback=False, acoustics="p
             )
         return ids[key]
 
-    for voice, pick in enumerate(SHORT):
+    for voice, pick in enumerate(choices):
         answer = f"tune-{(voice + 1) % len(SHORT)}-{phrase:03}-0"
         require(
             not cases[answer]["request"] and not cases[answer]["named"],
@@ -760,6 +773,7 @@ def run(a):
         contrast=a.contrast,
         named_playback=a.named_playback,
         acoustics=a.acoustics,
+        local_off=a.local_off,
     )
     wake = (a.wake or a.models / "wakeword/nexa.onnx").absolute()
     files = {
@@ -826,6 +840,7 @@ def run(a):
         "runner_sha256": {p.name: corpus.digest(p) for p in RUNNERS},
         "plan_sha256": fingerprint,
         "full": a.full,
+        **({"local_off": True} if a.local_off else {}),
         "models": "silero_oww_primary_cpu",
         "frame_ms": 80,
         "plan": plan,
@@ -845,7 +860,13 @@ def main(argv=None):
     parser.add_argument("--ort", type=Path, required=True)
     parser.add_argument("--wake", type=Path)
     parser.add_argument("--threshold", type=float, default=0.4)
-    parser.add_argument("--full", action="store_true")
+    grid = parser.add_mutually_exclusive_group()
+    grid.add_argument("--full", action="store_true")
+    grid.add_argument(
+        "--local-off",
+        action="store_true",
+        help="Probar el mismo apagado local en las tres voces y las dos distancias.",
+    )
     parser.add_argument(
         "--acoustics",
         choices=("pair", "diffuse", "moving"),

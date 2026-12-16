@@ -33,6 +33,40 @@ y el final de frase de producción. La transcripción y la continuación están
 desactivadas. El cliente gRPC generado se conecta directamente al servicio en
 memoria. No abre puertos, sockets de usuario, ALSA, USB ni Home Assistant.
 
+## Interrupción para el apagado local
+
+### BM1 · Prerregistro del 16 de diciembre de 2026 UTC
+
+Los índices de la grilla breve no incluyen el apagado de la luz local.
+El grupo completo diluye ese caso entre otras 16 expresiones. Agregar
+`--local-off` como alternativa excluyente de `--full`. Exigir el texto
+literal de ajuste «Nexa, apagá la luz» y la etiqueta `off` para todas las
+voces, sin seleccionar las que ya daban detección. Mantener inalterados
+el resto del plan, los modelos y el simulador. La grilla breve original
+sin las nuevas opciones conserva su plan bit a bit.
+
+Repetir en CPU con el modelo primario (0,40) y con P12 aislado (0,90).
+Usar `--contrast --named-playback` en cada caso y las tres condiciones
+`--acoustics pair`, `diffuse` y `moving`. No activar un filtro adicional
+en el contraste de referencia. El identificador del modelo se determina
+por el SHA-256 de sus pesos. P12 sustituye a la cabeza del ensayo sólo
+en el laboratorio. Esto no representa H90 ni la configuración del hogar.
+
+Cada plan usa seis ondas fuente, dos inicios y cinco condiciones de eco,
+con control de reproducción sin hablante, las referencias sin reproducción
+y 120 controles adicionales con nombre. Contrastar los 12 casos sin
+reproducción con los 12 sin eco, y cada condición de eco con los mismos
+12 sin eco. No sumar réplicas idénticas de las referencias entre salas
+simuladas. Registrar interrupción durante el pedido, entrega única,
+ambas con control limpio, demora de interrupción desde el inicio anotado,
+sustitución de muestras por el veto de eco y falsas interrupciones.
+
+Distinguir un cruce de umbral de la activación y de la entrega al lector.
+Una ventaja en el número de interrupciones pierde interés si desaparece
+el inicio o el único recorte. No se mide la acción doméstica. Un efecto
+adverso en controles, pérdida en una condición o ausencia de contraste
+con voz real impiden usar BM1 como criterio suficiente de promoción.
+
 ## Grilla y mezcla
 
 El programa valida todos los registros del banco antes y después de ejecutar
