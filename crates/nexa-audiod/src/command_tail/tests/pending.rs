@@ -440,6 +440,46 @@ async fn pc7b_mismatched_epoch_or_inactive_source_cannot_register() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pc7c_invalid_replacement_cannot_evict_a_live_tail() {
+    for which in 0..6 {
+        let lab = Lab::new();
+        let room = open(&lab, ROOM);
+        let mut meter = attach(&lab, &room);
+        let request = begin(&room);
+        check(&mut meter, 1, 1, true);
+        let (close, closed) = watch::channel(false);
+        let (stop, shutdown) = watch::channel(false);
+        match which {
+            0 => {
+                close.send_replace(true);
+            }
+            1 => {
+                stop.send_replace(true);
+            }
+            2 => drop(close),
+            3 => drop(stop),
+            4 => {
+                close.send_replace(true);
+                close.send_replace(false);
+            }
+            _ => {
+                stop.send_replace(true);
+                stop.send_replace(false);
+            }
+        }
+        assert!(
+            lab.tails
+                .open_metered(ROOM, EPOCH, &lab.status, closed, shutdown)
+                .is_none()
+        );
+        quiet(&room, usize::from(FRAMES));
+        assert_eq!(lab.wait(&request).await, State::Quiet);
+        check(&mut meter, 2, 0, true);
+        check(&mut meter, 3, 0, false);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn pc7b_capture_sender_closed_during_read_invalidates_attachments() {
     let lab = Lab::new();
     let Some(monitor) = lab.tails.open_metered(
