@@ -258,7 +258,8 @@ describe('clip levels in private transcripts', () => {
 // The receipt and permission checks are real. Only network and window
 // notifications are replaced, so the release barrier is exercised as well.
 describe('private measurements are retired with the page', () => {
-  async function openReader(delay?: Promise<void>) {
+  type Stage = 'capture' | 'confirmation'
+  async function openReader(delay?: { stage: Stage; wait: Promise<void>; held: () => void }) {
     const review = { enabled: true, private_mode: true, persistence_failed: false, revision: 'test' }
     const reads: { revision: string; rate_replay: boolean; quality_reasons: boolean }[] = []
     const target = document.createElement('div')
@@ -284,11 +285,21 @@ describe('private measurements are retired with the page', () => {
     const receive = (value: object) => live.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(value) }))
     const connection_id = crypto.randomUUID()
     const channels = ['voices:captures', 'voices:profiles', 'voices:review']
+    const event_id = crypto.randomUUID()
+    const receipt = { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() }
+    const retire = () => receive({ type: 'rest_retire', channel: 'voices:captures',
+      payload: { event_ids: [event_id], receipts: [{ event_id, ...receipt }] } })
+    function deliver(stage: Stage, response: Response) {
+      if (reads.length !== 1 || delay?.stage !== stage) return response
+      // Release the original reply even if AbortSignal fired during transit.
+      delay.held()
+      return delay.wait.then(() => response)
+    }
     const who = identity(['home:read', 'voices:read', 'voices:review', 'admin:manage', 'conversations:read'], 'operator')
     const fetcher = transport((path, options) => {
       if (path === '/api/admin/auth/whoami') return who()
       if (path === '/api/home/catalog') return json({ rooms: [{ room_id: 'fixture', name: 'Prueba' }] })
-      if (path === '/api/admin/command-review') return json(review)
+      if (path === '/api/admin/command-review') return deliver('confirmation', json(review))
       if (path === '/api/voices/profiles') return json({ connection_id, channel: 'voices:profiles', snapshot: null })
       if (path !== '/api/voices/captures/query') throw new Error('Unexpected path')
       const channel = 'voices:captures'
@@ -297,8 +308,9 @@ describe('private measurements are retired with the page', () => {
       reads.push(request)
       const now = Date.now()
       const response = json({ connection_id, channel, snapshot: {
-        channel, event_id: crypto.randomUUID(), observed_at: now / 1000, expires_at: Math.floor(now / 1000) + 120,
-        receipt: { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() },
+        channel, observed_at: now / 1000, expires_at: Math.floor(now / 1000) + 120,
+        event_id: reads.length === 1 ? event_id : crypto.randomUUID(),
+        receipt: reads.length === 1 ? receipt : { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() },
         rows: request.revision === 'renewed' ? [{
           ...sample, at_ms: now, expires_at: Math.floor(now / 1000) + 60,
           text: 'Nueva lectura sintética.', signal_trials: undefined,
@@ -312,9 +324,7 @@ describe('private measurements are retired with the page', () => {
           signal_trials: { ...sample.signal_trials, peak: { ...sample.signal_trials.neutral, text: 'Otra prueba.' } },
         }],
       } })
-      // Simulate an already issued reply, including a transport that cannot
-      // withdraw the bytes once the local AbortSignal has fired.
-      return delay && reads.length === 1 ? delay.then(() => response) : response
+      return deliver('capture', response)
     })
     const session = new Session(fetcher)
     await session.start()
@@ -337,7 +347,7 @@ describe('private measurements are retired with the page', () => {
       room.value = 'fixture'
       room.dispatchEvent(new Event('change', { bubbles: true }))
       await vi.waitFor(() => expect(target.textContent).toContain('Limpiar vista'))
-      return { target, room, review, reads, pause, visibleOnAck, fetcher, subscribed, dispose }
+      return { target, room, review, reads, pause, retire, visibleOnAck, fetcher, subscribed, dispose }
     } catch (error) {
       await dispose()
       throw error
@@ -398,10 +408,17 @@ describe('private measurements are retired with the page', () => {
     } finally { await dispose() }
   })
 
-  it.each(['pagehide', 'clear', 'pause', 'remote pause', 'remote renewal'])(
-    'never mounts a delayed private response after %s, even when reopening the same room', async reason => {
+  it.each([
+    ['capture', 'pagehide'], ['capture', 'clear'], ['capture', 'pause'],
+    ['capture', 'remote pause'], ['capture', 'remote renewal'],
+    ['confirmation', 'pagehide'], ['confirmation', 'pause'], ['confirmation', 'retire'],
+    ['confirmation', 'expiry'], ['confirmation', 'expiry before timer'],
+  ] as const)('never mounts a stale %s after %s, even when reopening the same room',
+    async (stage, reason) => {
       const delay = deferred<void>()
-      const { target, room, review, reads, pause, fetcher, dispose } = await openReader(delay.promise)
+      const held = vi.fn()
+      const { target, room, review, reads, pause, retire, visibleOnAck, fetcher, dispose } =
+        await openReader({ stage, wait: delay.promise, held })
       const toggle = target.querySelector<HTMLButtonElement>('.button-row button')!
       const exposed = vi.fn()
       const sensitive = '.review-text, .rate-replay, .quality-note, audio, video'
@@ -414,12 +431,18 @@ describe('private measurements are retired with the page', () => {
       observer.observe(target, { childList: true, subtree: true })
       try {
         clickButton(target, 'Leer transcripciones privadas')
-        await vi.waitFor(() => expect(reads).toHaveLength(1))
+        await vi.waitFor(() => expect(held).toHaveBeenCalledOnce())
         expect(reads[0]).toMatchObject({ revision: 'test', rate_replay: true, quality_reasons: true })
         expect(toggle.disabled).toBe(true)
         if (reason === 'pagehide') window.dispatchEvent(new Event('pagehide'))
         else if (reason === 'clear') clickButton(target, 'Limpiar vista')
-        else {
+        else if (reason === 'retire') retire()
+        else if (reason === 'expiry' || reason === 'expiry before timer') {
+          // The wall clock can cross the earliest row deadline before the
+          // scheduled timer runs, e.g. while a page resumes.
+          vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000)
+          if (reason === 'expiry') window.dispatchEvent(new Event('focus'))
+        } else {
           // A separate device changes the revision without a local broadcast.
           review.enabled = reason === 'remote renewal'
           review.revision = review.enabled ? 'renewed' : 'paused'
@@ -429,6 +452,7 @@ describe('private measurements are retired with the page', () => {
         await vi.waitFor(() => expect(toggle.disabled).toBe(false))
         await tick()
         expect(exposed).not.toHaveBeenCalled()
+        if (reason === 'retire') expect(visibleOnAck).toEqual([false])
         expect(target.textContent).not.toContain('Otra prueba.')
         expect(reads).toHaveLength(1)
         observer.disconnect()
