@@ -5,6 +5,10 @@ use super::*;
 const PRIMARY: &str = "Nexa, poné la luz al 40% en el living";
 
 async fn attempts(private: bool, shadow: &str) -> Result<(Value, Vec<Value>)> {
+    dispatch(private, PRIMARY, shadow).await
+}
+
+async fn dispatch(private: bool, primary: &str, shadow: &str) -> Result<(Value, Vec<Value>)> {
     // Fresh home per pair. The default is legacy. Turning private review
     // off explicitly would still select a protected, paused review.
     let (mut h, ha, _model) = suggested_living_actions(&[]).await?;
@@ -14,7 +18,7 @@ async fn attempts(private: bool, shadow: &str) -> Result<(Value, Vec<Value>)> {
     let mut events = room_events(&mut h).await?;
     h.tail.answer(ID, Tail::Quiet).await;
     h.capture_clip(
-        PRIMARY,
+        primary,
         v1::AudioUtterance {
             room_id: "living".into(),
             parakeet_shadow_text: shadow.into(),
@@ -74,4 +78,114 @@ async fn a_matching_level_must_not_erase_a_question_or_another_addressee() -> Re
     }
     assert!(failures.is_empty(), "{failures:?}");
     Ok(())
+}
+
+// This matrix deliberately excludes PRIMARY. Both grammars existed before
+// the trailing-room rule. Compare attempted services, never inferred state
+// changes (the shared living-room fixture always reports an OFF lamp).
+async fn ordinary_matrix(
+    action: &str,
+    imperative: &str,
+    indicative: &str,
+    information: &str,
+    expected: Value,
+) -> Result {
+    let clean = format!("Nexa, {imperative}");
+    let question = format!("¿Nexa {indicative}?");
+    let mixed = format!("{question}!");
+    let cases: &[(&str, &str, &str, bool)] = &[
+        ("plain", &clean, "", true),
+        ("exclamation", &format!("{clean}!"), "", true),
+        ("identical", &clean, &clean, true),
+        ("equivalent", &clean, &format!("Nexa {indicative}."), true),
+        ("information", information, "", false),
+        ("question", &question, "", false),
+        (
+            "question_no_open",
+            &format!("Nexa {indicative}?"),
+            "",
+            false,
+        ),
+        ("question_exclamation", &mixed, "", false),
+        (
+            "question_exclamation_no_open",
+            &format!("Nexa {indicative}?!"),
+            "",
+            false,
+        ),
+        (
+            "exclamation_question",
+            &format!("¡Nexa {indicative}!?"),
+            "",
+            false,
+        ),
+        (
+            "question_body",
+            &format!("Nexa, ¿{indicative}?!"),
+            "",
+            false,
+        ),
+        ("shadow_question", &clean, &question, false),
+        ("shadow_question_exclamation", &clean, &mixed, false),
+        (
+            "shadow_recipient",
+            &clean,
+            &format!("Alexa, {imperative}"),
+            false,
+        ),
+        (
+            "shadow_recipient_end",
+            &clean,
+            &format!("{clean}, Alexa"),
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (private, mode) in [(false, "legacy"), (true, "private")] {
+        for &(case, primary, shadow, send) in cases {
+            let (turn, posts) = dispatch(private, primary, shadow).await?;
+            let ok = if send {
+                posts.as_slice() == std::slice::from_ref(&expected)
+            } else {
+                posts.is_empty()
+            };
+            eprintln!(
+                "ordinary_39 {}",
+                json!({"action":action,"mode":mode,"case":case,"expected_send":send,
+                    "admitted":turn["admitted"],"path":turn["path"],"reason":turn["reason"],
+                    "posts":posts,"ok":ok})
+            );
+            if !ok {
+                failures.push((mode, case, posts));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{action}: {failures:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_room_first_brightness() -> Result {
+    ordinary_matrix(
+        "brightness",
+        "poné la luz en el living al 40%",
+        "pone la luz en el living al 40%",
+        "Nexa, ¿qué brillo tiene la luz del living?",
+        json!(["/api/services/light/turn_on", {
+            "entity_id":"light.grupo_living", "brightness_pct":40
+        }]),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn ordinary_lamp_off() -> Result {
+    ordinary_matrix(
+        "off",
+        "apagá la luz del living",
+        "apaga la luz del living",
+        "Nexa, ¿está apagada la luz del living?",
+        json!(["/api/services/light/turn_off", {"entity_id":"light.grupo_living"}]),
+    )
+    .await
 }
