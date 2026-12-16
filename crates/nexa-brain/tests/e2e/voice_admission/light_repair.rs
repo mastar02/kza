@@ -3,6 +3,9 @@
 use super::*;
 use v1::CommandTailState as Tail;
 
+#[path = "verb_clarification.rs"]
+mod cv1;
+
 const REPEAT: &str = "No entendí bien. Repetí mi nombre y el pedido.";
 
 async fn proposed_switch(
