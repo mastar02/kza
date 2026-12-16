@@ -628,15 +628,24 @@ _FLOOR = (
 )
 _HF4_FLOOR = dict.fromkeys(range(1, len(_FLOOR) + 1), 0)
 _HF5_FLOOR = {**_HF4_FLOOR, 8: 2}
-_FLOOR_WIRES = {"hf4": _HF4_FLOOR, "hf5": _HF5_FLOOR, "hf6": {**_HF5_FLOOR, 9: 2}}
+_HF6_FLOOR = {**_HF5_FLOOR, 9: 2}
+_FLOOR_WIRES = {
+    "hf4": _HF4_FLOOR,
+    "hf5": _HF5_FLOOR,
+    "hf6": _HF6_FLOOR,
+    "hf9": {**_HF6_FLOOR, 10: 2},
+}
 _PEER_VOICE = ("opportunities", "assessed", "speech_like")
-_HF5_PEER = dict.fromkeys(range(1, len(_PEER_VOICE) + 1), 0)
+_SOFT_PAIRS = ("soft_frames", "soft_peer_raised", "soft_peer_strong")
+_PEER_WIRES = dict.fromkeys((1, 2, 3), 0)
 
 
-def _coverage_version(starts, floor, peer_voice, early_voice):
-    modes = (starts, floor, peer_voice, early_voice)
+def _coverage_version(starts, floor, peer_voice, early_voice, soft):
+    modes = (starts, floor, peer_voice, early_voice, soft)
     if any(type(flag) is not bool for flag in modes) or sum(modes) > 1:
         raise ValueError()
+    if soft:
+        return "hf9"
     if early_voice:
         return "hf6"
     if peer_voice:
@@ -661,16 +670,13 @@ def starts_block(data, primary_frames):
     return dict(zip(_STARTS, counts, strict=True))
 
 
-def _peer_counts(data, lower, upper):
-    row = singular(fields(data, _HF5_PEER))
-    counts = [number(row.get(tag, 0)) for tag in _HF5_PEER]
-    opportunities, assessed, speech_like = counts
-    if (
-        not lower <= opportunities <= upper
-        or not speech_like <= assessed <= opportunities
-    ):
+def _peer_counts(data, lower, upper, names=_PEER_VOICE):
+    row = singular(fields(data, _PEER_WIRES))
+    counts = [number(row.get(tag, 0)) for tag in _PEER_WIRES]
+    total, subset, included = counts
+    if not lower <= total <= upper or not included <= subset <= total:
         raise ValueError()
-    return dict(zip(_PEER_VOICE, counts, strict=True))
+    return dict(zip(names, counts, strict=True))
 
 
 def _floor_counts(data, n, version):
@@ -689,7 +695,7 @@ def _floor_counts(data, n, version):
     ):
         raise ValueError()
     result = {"measured_frames": n, **dict(zip(_FLOOR, counts, strict=True))}
-    if version in ("hf5", "hf6"):
+    if version in ("hf5", "hf6", "hf9"):
         if 8 not in row:
             raise ValueError()
         # Each run of s sustained frames contributes ceil(s / 25) opportunities.
@@ -697,7 +703,7 @@ def _floor_counts(data, n, version):
         lower = max(runs, (sustained + 24) // 25)
         upper = runs + (sustained - runs) // 25
         result.update(_peer_counts(row[8], lower, upper))
-    if version == "hf6":
+    if version in ("hf6", "hf9"):
         if 9 not in row:
             raise ValueError()
         # Every run reaching 75 has already crossed both 25 and 50.
@@ -706,13 +712,19 @@ def _floor_counts(data, n, version):
         remaining = low - sustained - 74 * runs
         early = _peer_counts(row[9], required, required + remaining // 25)
         result.update(("early_" + key, value) for key, value in early.items())
+    if version == "hf9":
+        # A measured zero still needs a complete pair. Missing observations
+        # and frames already counted at the digital floor cannot be soft.
+        if 10 not in row or not paired:
+            raise ValueError()
+        result.update(_peer_counts(row[10], 0, paired - low, _SOFT_PAIRS))
     return result
 
 
 def coverage_block(
-    data, *, starts=False, floor=False, peer_voice=False, early_voice=False
+    data, *, starts=False, floor=False, peer_voice=False, early_voice=False, soft=False
 ):
-    version = _coverage_version(starts, floor, peer_voice, early_voice)
+    version = _coverage_version(starts, floor, peer_voice, early_voice, soft)
     floor = version in _FLOOR_WIRES
     wires = _HF4_COVERAGE if floor else _PC2_COVERAGE if starts else None
     row = singular(fields(data, wires))
@@ -744,9 +756,15 @@ def coverage_block(
 
 
 def coverage_snapshot(
-    channel, *, starts=False, floor=False, peer_voice=False, early_voice=False
+    channel,
+    *,
+    starts=False,
+    floor=False,
+    peer_voice=False,
+    early_voice=False,
+    soft=False,
 ):
-    version = _coverage_version(starts, floor, peer_voice, early_voice)
+    version = _coverage_version(starts, floor, peer_voice, early_voice, soft)
     strict = version != "pc1"
     has_floor = version in _FLOOR_WIRES
     call = channel.unary_unary("/nexa.v1.AudioService/GetMicrophones")
@@ -791,6 +809,7 @@ def coverage_snapshot(
                 floor=floor,
                 peer_voice=peer_voice,
                 early_voice=early_voice,
+                soft=soft,
             )
             if has_floor and block["measured_frames"] > number(data.get(6, 0)):
                 raise ValueError()
@@ -802,9 +821,16 @@ def coverage_snapshot(
 
 
 def private_coverage(
-    connect, *, starts=False, floor=False, peer_voice=False, early_voice=False
+    connect,
+    *,
+    starts=False,
+    floor=False,
+    peer_voice=False,
+    early_voice=False,
+    soft=False,
 ):
     try:
+        _coverage_version(starts, floor, peer_voice, early_voice, soft)
         with connect("audio") as audio:
             result = coverage_snapshot(
                 audio,
@@ -812,6 +838,7 @@ def private_coverage(
                 floor=floor,
                 peer_voice=peer_voice,
                 early_voice=early_voice,
+                soft=soft,
             )
     except Exception:
         # RPC failures and malformed payloads must not disclose their content.
@@ -831,10 +858,7 @@ def local_channel(grpc, path):
 
 
 if __name__ == "__main__":
-    if (
-        sys.argv[1:2] in (["private-peer-voice"], ["private-early-voice"])
-        and len(sys.argv) != 2
-    ):
+    if len(sys.argv) != 2 and any(arg.startswith("private-") for arg in sys.argv[1:]):
         raise SystemExit(2)
     try:
         import grpc
@@ -843,6 +867,7 @@ if __name__ == "__main__":
             ["private-floor"],
             ["private-peer-voice"],
             ["private-early-voice"],
+            ["private-soft"],
         ):
             raise SystemExit(1) from None
         raise
@@ -862,6 +887,8 @@ if __name__ == "__main__":
         raise SystemExit(private_coverage(client, peer_voice=True))
     if sys.argv[1:] == ["private-early-voice"]:
         raise SystemExit(private_coverage(client, early_voice=True))
+    if sys.argv[1:] == ["private-soft"]:
+        raise SystemExit(private_coverage(client, soft=True))
     if sys.argv[1:] == ["human"]:
         with client("audio") as channel:
             print(datetime.now(timezone.utc).isoformat(timespec="seconds"))

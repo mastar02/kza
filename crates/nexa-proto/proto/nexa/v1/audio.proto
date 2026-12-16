@@ -133,7 +133,7 @@ message PrivateWakeCoverage {
   uint64 censored_both = 10;
   // Only under pc2, never on the original pc1 projection.
   PrivateWakeStarts starts = 11;
-  // Only with hf4, hf5 or hf6, never returned with starts or on a public projection.
+  // Only with hf4, hf5, hf6 or hf9, never returned with starts or on a public projection.
   PrivateChannelFloor channel_floor = 12;
 }
 
@@ -147,8 +147,16 @@ message PrivateChannelFloor {
   uint64 peer_raised = 5;    // Among sustained, peer RMS >= 0.004.
   uint64 peer_strong = 6;    // Subset of peer_raised, RMS >= 0.012.
   uint64 runs = 7;           // Number of 75th frames within this grant.
-  PrivatePeerVoice peer_voice = 8; // hf5 and hf6. Low frames 75, 100, 125, ... per run.
-  PrivatePeerVoice early_voice = 9; // hf6 only. Low frames 25 and 50 per run.
+  PrivatePeerVoice peer_voice = 8; // hf5, hf6 and hf9. Low frames 75, 100, 125, ... per run.
+  PrivatePeerVoice early_voice = 9; // hf6 and hf9. Low frames 25 and 50 per run.
+  PrivateSoftPairs soft = 10; // hf9 only. Disjoint from low_frames.
+}
+
+// Simultaneous 80 ms pairs, without inference or speech attribution.
+message PrivateSoftPairs {
+  uint64 frames = 1;      // Live RMS <= 0.004 but at least one sample beyond +/-1 S16 LSB.
+  uint64 peer_raised = 2; // Among these frames, peer RMS >= 0.004.
+  uint64 peer_strong = 3; // Subset of peer_raised, RMS >= 0.012.
 }
 
 // Aggregates on the paired channel. No speaker or command attribution.

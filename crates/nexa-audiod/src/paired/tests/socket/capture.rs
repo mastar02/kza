@@ -243,6 +243,20 @@ async fn run(trial: Trial) {
         let mut full = coverage::view(&service, Some(witness.connect_info()), &["hf6"])
             .await
             .unwrap();
+        let mut soft = coverage::view(&service, Some(witness.connect_info()), &["hf9"])
+            .await
+            .unwrap();
+        // Of 750 measured frames one lost stereo and 300 were at floor.
+        // All 449 others have one 2 LSB sample and a 512 LSB peer.
+        assert_eq!(
+            soft.channel_floor.as_mut().unwrap().soft.take(),
+            Some(nexa_proto::v1::PrivateSoftPairs {
+                frames: 449,
+                peer_raised: 449,
+                peer_strong: 449,
+            })
+        );
+        assert_eq!(soft, full);
         let early = full
             .channel_floor
             .as_mut()

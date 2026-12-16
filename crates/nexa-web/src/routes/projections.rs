@@ -639,6 +639,10 @@ mod reliability_tests {
             "channel_floor",
             "peer_voice",
             "early_voice",
+            "soft",
+            "soft_frames",
+            "soft_peer_raised",
+            "soft_peer_strong",
             "opportunities",
             "assessed",
             "speech_like",
@@ -679,6 +683,7 @@ mod reliability_tests {
             peer_strong: 19,
             peer_voice: None,
             early_voice: None,
+            soft: None,
             runs: 2,
         };
         let hf4 = PrivateWakeCoverage {
@@ -708,6 +713,18 @@ mod reliability_tests {
             }),
             ..pc1
         };
+        let hf9 = PrivateWakeCoverage {
+            channel_floor: hf6.channel_floor.map(|counts| PrivateChannelFloor {
+                soft: Some(nexa_proto::v1::PrivateSoftPairs {
+                    frames: 210,
+                    peer_raised: 150,
+                    peer_strong: 94,
+                }),
+                ..counts
+            }),
+            ..pc1
+        };
+        assert!(hf9.channel_floor.is_some());
         // Even an upstream response with both extensions must stay private.
         let with_starts = |counts: PrivateWakeCoverage| PrivateWakeCoverage {
             starts: pc2.starts,
@@ -719,9 +736,11 @@ mod reliability_tests {
             hf4,
             hf5,
             hf6,
+            hf9,
             with_starts(hf4),
             with_starts(hf5),
             with_starts(hf6),
+            with_starts(hf9),
         ] {
             row.private_coverage = Some(counts);
             assert_eq!(public(row.clone())?, ordinary);

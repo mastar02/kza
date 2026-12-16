@@ -33,20 +33,33 @@ pub(crate) enum Floor {
 }
 
 impl Frame {
+    const FULL: u64 = FRAME_SAMPLES as u64 * 32_768 * 32_768;
+
     /// The writer has verified each S16 sample against the active input.
-    /// Compare energy directly: 0.004 = 1/250 and 0.012 = 3/250.
     pub(crate) fn floor(self, active_low: bool) -> Floor {
-        if !active_low {
-            return Floor::Above;
+        if active_low {
+            self.peer_floor()
+        } else {
+            Floor::Above
         }
+    }
+
+    /// HF9 is restricted to frames outside the instantaneous digital floor.
+    /// A sparse outlier can exceed one LSB even when the frame RMS does not.
+    pub(crate) fn soft_peer(self, level: Floor) -> Option<Floor> {
+        (level == Floor::Above && self.energy[usize::from(self.live)] * 250 * 250 <= Self::FULL)
+            .then(|| self.peer_floor())
+    }
+
+    // Compare energy directly: 0.004 = 1/250 and 0.012 = 3/250.
+    fn peer_floor(self) -> Floor {
+        const _: () = assert!(Frame::FULL <= u64::MAX / (250 * 250));
         let energy = self.energy[1 - usize::from(self.live)];
-        const FULL: u64 = FRAME_SAMPLES as u64 * 32_768 * 32_768;
-        const _: () = assert!(FULL <= u64::MAX / (250 * 250));
         if energy <= FRAME_SAMPLES as u64 {
             Floor::QuietPeer
-        } else if energy * 250 * 250 >= 9 * FULL {
+        } else if energy * 250 * 250 >= 9 * Self::FULL {
             Floor::StrongPeer
-        } else if energy * 250 * 250 >= FULL {
+        } else if energy * 250 * 250 >= Self::FULL {
             Floor::RaisedPeer
         } else {
             Floor::IntermediatePeer
