@@ -184,7 +184,7 @@ async fn ts48_wire_no_spare_budget_hides_only_the_new_trials() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn voice_bounds_require_explicit_contiguous_capabilities_and_live_consent() {
+async fn voice_bounds_require_explicit_contiguous_capabilities_and_no_pending_change() {
     let (_dir, r) = opened(true).await;
     let mut body = exchange()["request"].take();
     let rev = r.status(AT).await.revision;
@@ -237,6 +237,54 @@ async fn voice_bounds_require_explicit_contiguous_capabilities_and_live_consent(
     assert!(r.transcript_page(&wire, AT).is_ok());
     let _changing = r.register_change().unwrap();
     denied(&wire, tonic::Code::FailedPrecondition);
+}
+
+#[tokio::test(start_paused = true)]
+async fn voice_bounds_are_revoked_on_pause_and_do_not_follow_a_new_consent_revision() {
+    let (_dir, r) = opened(true).await;
+    stage_turn(&r, UtteranceKind::RecoveredCommand, true);
+    let mut body = exchange()["request"].take();
+    body["voice_bounds"] = json!(true);
+    body["revision"] = json!(r.status(AT).await.revision);
+    let prior = body.to_string();
+    let read = |s: &str| r.transcript_page(s, AT);
+    let denied = |s: &str| assert_eq!(read(s).unwrap_err().code(), tonic::Code::FailedPrecondition);
+    let visible: Value = serde_json::from_str(&read(&prior).unwrap()).unwrap();
+    assert_eq!(
+        visible["rows"][0]["signal_trials"]["neutral"]["trial_voice"]["bounds"],
+        json!({"first":1,"last":1,"first_strong":1,"last_strong":1})
+    );
+
+    // Guest mode keeps the private policy but removes the entire review window.
+    let paused = r
+        .configure(request_state(false, ""), Arc::new(TestClock))
+        .await
+        .unwrap();
+    assert!(paused.private_mode && !paused.enabled);
+    assert_eq!(paused.saved_requests, 0);
+    denied(&prior);
+    body["revision"] = json!(paused.revision);
+    let guest = body.to_string();
+    denied(&guest);
+
+    let reopened = r
+        .configure(all_present(&paused.revision), Arc::new(TestClock))
+        .await
+        .unwrap();
+    assert!(reopened.enabled && reopened.private_mode);
+    body["revision"] = json!(reopened.revision);
+    let current = body.to_string();
+    assert_eq!(
+        serde_json::from_str::<Value>(&read(&current).unwrap()).unwrap(),
+        json!({"rows":[]})
+    );
+    stage_turn(&r, UtteranceKind::FollowUp, true);
+    let fresh: Value = serde_json::from_str(&read(&current).unwrap()).unwrap();
+    assert_eq!(fresh["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(fresh["rows"][0]["kind"], "follow_up");
+    assert_eq!(fresh["rows"][0]["index"], visible["rows"][0]["index"]);
+    denied(&prior);
+    denied(&guest);
 }
 
 #[tokio::test(start_paused = true)]
