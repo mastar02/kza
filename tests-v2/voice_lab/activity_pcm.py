@@ -13,6 +13,8 @@ INDICES = "84a1ec74fbd54dc16b3c84d1e64dbc38daf4e122ea17c5a55fa6afebff519ccd"
 SIZES = {"ks2": (79, 141, 164), "lq1": (113, 186, 213), "ma1": (337, 510, 598)}
 LEVELS = ("native", "quiet")
 PROFILES = ("neutral", "peak", "hp100")
+ROW_FIELDS = frozenset(("suite", "whole", *q.FIELDS, *q.ARMS))
+CLIP_FIELDS = frozenset(("index", "kind", "complete", "turbo", "shadow"))
 
 
 def _units(pcm, *, publication):
@@ -34,6 +36,34 @@ def _units(pcm, *, publication):
     return signal.pcm_units(pcm)
 
 
+def checked_clips(row, arm):
+    """After SC2 checks ordinals, require one occurrence per interval and arm.
+
+    A second cut on one waveform is valid. A second copy of the same cut in
+    that arm could mask an omitted shared cut without changing either total.
+    Kind and shadow are local to each arm, not part of interval identity.
+    """
+    require(type(row) is dict and row.keys() == ROW_FIELDS, "ac5_row")
+    require(type(row[arm]) is list, "ac5_slots")
+    seen = set()
+    for clip in row[arm]:
+        require(
+            type(clip) is dict
+            and clip.keys() == CLIP_FIELDS
+            and type(clip["kind"]) is int
+            and clip["kind"] in (1, 5)
+            and type(clip["complete"]) is bool
+            and type(clip["turbo"]) is type(clip["shadow"]) is str
+            and type(clip["index"]) is int,
+            "ac5_clip",
+        )
+        i = clip["index"]
+        require(row["whole"] < i, "ac5_interval")
+        require(i not in seen, "ac5_duplicate")
+        seen.add(i)
+    return row[arm]
+
+
 def _publications(data):
     selected = {}
     pos = 0
@@ -46,22 +76,10 @@ def _publications(data):
         for arm, expected in (("cur", cur), ("h90", h90)):
             n = 0
             for row in rows:
-                require(type(row[arm]) is list, "ac5_slots")
-                for clip in row[arm]:
-                    require(
-                        type(clip) is dict
-                        and clip.keys()
-                        == {"index", "kind", "complete", "turbo", "shadow"}
-                        and type(clip["kind"]) is int
-                        and clip["kind"] in (1, 5)
-                        and type(clip["complete"]) is bool
-                        and type(clip["turbo"]) is type(clip["shadow"]) is str
-                        and type(clip["index"]) is int,
-                        "ac5_clip",
-                    )
+                for clip in checked_clips(row, arm):
                     i = clip["index"]
                     require(
-                        row["whole"] < i < len(data.pcm)
+                        i < len(data.pcm)
                         and data.pcm[i].size < data.pcm[row["whole"]].size,
                         "ac5_interval",
                     )
