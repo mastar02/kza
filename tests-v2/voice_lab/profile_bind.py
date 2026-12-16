@@ -9,7 +9,6 @@ import aux_tempo
 import bridge_reserves
 import endpoint_reads as ep
 import factor_reads as fa
-import ma1_report
 import q17_inputs as q
 import spanish_adapter_inputs as sc
 import transition_report as tr
@@ -30,6 +29,27 @@ PAIR = ("reads", "cpu_ms", "latency_ms", "reread_ms", "reread_padding_ms")
 
 def _suite(suite):
     require(type(suite) is str and suite in ac.SIZES, "ac7_suite")
+    require(
+        q.ARMS == tr.ARMS
+        and tuple(aux_tempo.FIXTURES) == tuple(q.SIZES)
+        and all(type(v) is tuple and len(v) == 2 for v in aux_tempo.FIXTURES.values())
+        and q._contract() == q.PIN,
+        "ac7_contract",
+    )
+
+
+def _unpack(history):
+    require(type(history) is tuple and len(history) == 3, "ac7_tuple")
+    return history
+
+
+def _encoded(value):
+    # Only classify malformed input while serializing the supplied evidence.
+    # An internal failure of Q17 or the binder must remain distinguishable.
+    try:
+        return encode(value)
+    except (TypeError, ValueError, RecursionError):
+        raise Invalid("ac7_evidence") from None
 
 
 def historical(root: Path, suite: str):
@@ -37,16 +57,15 @@ def historical(root: Path, suite: str):
     _suite(suite)
     sc._root(root)
     if suite == "ma1":
-        fixture = ma1_report._fixture()
+        fixture, _ = sc._fixture()
     else:
-        require(q._contract() == q.PIN, "ac7_contract")
         fixture = replace(
             aux_tempo.FIXTURES[suite][0],
             inputs=partial(bridge_reserves.historical_inputs, suite=suite),
         )
     require(fixture.bank == suite, "ac7_fixture")
-    history = tr._frozen(root, fixture)
-    require(sha(encode(history[1])) == EVENTS[suite], "ac7_events")
+    history = _unpack(tr._frozen(root, fixture))
+    require(sha(_encoded(history[1])) == EVENTS[suite], "ac7_events")
     return history
 
 
@@ -55,7 +74,7 @@ def _observations(data, observations):
     selected = ac.inventory(data)
     require(
         type(observations) is dict
-        and all(type(i) is int for i in observations)
+        and all(type(i) is int and 0 <= i < len(data.pcm) for i in observations)
         and observations.keys() == selected.keys(),
         "ac7_indices",
     )
@@ -69,24 +88,26 @@ def _observations(data, observations):
             require(
                 type(entry) is dict and entry.keys() == {"obs", "timing"}, "ac7_cell"
             )
-            fa._cell(entry["obs"], entry["timing"])
+            try:
+                fa._cell(entry["obs"], entry["timing"])
+            except UnicodeEncodeError:
+                raise Invalid("ac7_evidence") from None
             require(0 <= entry["obs"]["no_speech_prob"] <= 1, "ac7_probability")
         require(profiles["neutral"]["obs"]["text"] == text, "ac7_reference")
 
 
 def _source(data, suite, historical_tuple):
-    require(type(historical_tuple) is tuple and len(historical_tuple) == 3, "ac7_tuple")
-    cases, events, columns = historical_tuple
+    cases, events, columns = _unpack(historical_tuple)
     rows = [row for row in data.rows if row["suite"] == suite]
     bank = data.meta["banks"][suite]
     require(
         type(cases) is type(events) is type(columns) is dict
         and len(cases) == len(rows) == sc.SIZES[suite]
         and list(cases) == [r["id"] for r in rows]
-        and sha(b"".join(map(encode, cases.values()))) == bank["manifest_sha256"]
+        and sha(b"".join(map(_encoded, cases.values()))) == bank["manifest_sha256"]
         and tuple(events) == tuple(columns) == q.ARMS
         and all(type(stream) is list for stream in events.values())
-        and sha(encode(events)) == EVENTS[suite]
+        and sha(_encoded(events)) == EVENTS[suite]
         and all(type(raw) is bytes for raw in columns.values())
         and {a: sha(raw) for a, raw in columns.items()} == bank["columns_sha256"],
         "ac7_source",
@@ -99,6 +120,7 @@ def _wave(data, row, case, events, slots):
     # Rebuild first appearances locally, then translate back to the global
     # SC2 ordinals. Keep at most one wave's temporary interval copies.
     base = row["whole"]
+    require(type(base) is int and 0 <= base < len(data.pcm), "ac7_ordinal")
     wave = data.pcm[base]
     wav = to_wave(pcm_units(wave).astype("<i2").tobytes())
     require(sha(wav) == case["sha256"], "ac7_wave")
@@ -144,36 +166,40 @@ def _render(profile, case, wave, events, slots, row, observations):
 
 
 def rebind(data, suite, historical_tuple, observations) -> dict:
-    """The caller authenticates AC5 variant observations and their reverse pass."""
+    """Bind one bank after checking the full AC5 inventory and its column seals.
+
+    The caller authenticates both AC7 passes against AC5. Check neutral
+    scores here for this suite only. Neutral keeps TR1 timings byte for byte.
+    As in boundary_reads.decode, the adjusted columns carry first-read costs
+    and keep the historical reread. Compare costs only in the AC7 inference
+    report, where all three profiles were timed together.
+    """
     _suite(suite)
-    try:
-        _observations(data, observations)
-        rows, cases, events, slots, columns = _source(data, suite, historical_tuple)
-        result = {p: {a: bytearray() for a in q.ARMS} for p in ac.PROFILES}
-        unique = dict.fromkeys(ac.PROFILES, 0)
-        for row in rows:
-            key = row["id"]
-            group = {a: events[a][key] for a in q.ARMS}
-            wave = _wave(data, row, cases[key], group, slots)
-            for profile, output in result.items():
-                bindings, count = _render(
-                    profile, cases[key], wave, group, slots, row, observations
-                )
-                unique[profile] += count
-                for arm, deliveries in bindings.items():
-                    for delivery in deliveries:
-                        output[arm].extend(encode(delivery))
-        cur, h90, distinct = ac.SIZES[suite]
-        require(
-            (len(slots["cur"]), len(slots["h90"])) == (cur, h90)
-            and all(n == distinct for n in unique.values()),
-            "ac7_population",
-        )
-        content = {
-            p: {a: bytes(raw) for a, raw in outputs.items()}
-            for p, outputs in result.items()
-        }
-        require(content["neutral"] == columns, "ac7_binding")
-        return content
-    except sc.ERRORS + (RecursionError,):
-        raise Invalid("ac7_evidence") from None
+    _observations(data, observations)
+    rows, cases, events, slots, columns = _source(data, suite, historical_tuple)
+    result = {p: {a: bytearray() for a in q.ARMS} for p in ac.PROFILES}
+    unique = dict.fromkeys(ac.PROFILES, 0)
+    for row in rows:
+        key = row["id"]
+        group = {a: events[a][key] for a in q.ARMS}
+        wave = _wave(data, row, cases[key], group, slots)
+        for profile, output in result.items():
+            bindings, count = _render(
+                profile, cases[key], wave, group, slots, row, observations
+            )
+            unique[profile] += count
+            for arm, deliveries in bindings.items():
+                for delivery in deliveries:
+                    output[arm].extend(encode(delivery))
+    cur, h90, distinct = ac.SIZES[suite]
+    require(
+        (len(slots["cur"]), len(slots["h90"])) == (cur, h90)
+        and all(n == distinct for n in unique.values()),
+        "ac7_population",
+    )
+    content = {
+        p: {a: bytes(raw) for a, raw in outputs.items()}
+        for p, outputs in result.items()
+    }
+    require(content["neutral"] == columns, "ac7_binding")
+    return content
