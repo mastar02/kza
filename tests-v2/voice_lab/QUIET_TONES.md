@@ -95,3 +95,49 @@ idéntica de mediciones antes de seguir. Aun con resultado favorable, faltaría
 contrastar pedidos y controles independientes y aperturas nativas en sombra.
 No se estima la frecuencia de fallos reales, la eficacia en una habitación,
 ni la sensibilidad al habla. Ningún resultado habilita una acción.
+
+## Reproducción y lectura
+
+Ejecutar en Bash dos veces desde el mismo árbol limpio. Usar el Python de
+laboratorio en `PY` y el directorio externo de activos en `L`. Se validan
+los cinco pesos ya instalados. No se abre ningún banco de voz.
+
+```bash
+set -euo pipefail
+umask 077
+export PYTHONPATH="$L/rc38-ort124/site"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+runner=tests-v2/voice_lab/quiet_tones.py
+for trial in 1 2; do
+    output="$L/rc38qd5r$trial.json"
+    args=(--assets "$L/assets" --report "$output")
+    nice -n 10 "$PY" -B "$runner" "${args[@]}"
+    pin=$(sha256sum "$output" | cut -d' ' -f1)
+    nice -n 10 "$PY" -B "$runner" "${args[@]}" --verify "$pin"
+done
+cmp "$L/rc38qd5r1.json" "$L/rc38qd5r2.json"
+```
+
+Cada salida se crea de forma exclusiva. Guardar los SHA256 externos y
+cotejarlos con los impresos. La verificación posterior requiere el mismo
+checkout, pesos, intérprete, arquitectura, NumPy y el sello original.
+Regenera las señales y la puntuación completa sin ONNX. La identidad de
+la biblioteca ORT queda respaldada por el sello de ejecución original.
+Repetir el motor implica volver a ejecutar el generador con otro destino.
+
+En `rows` quedan los parámetros sintéticos, huellas, `trace` y `events`.
+Las trazas son hexadecimal f32 little endian. Silero incluye los 88 cuadros.
+Las cabezas omiten sus primeros 15 y 11 cuadros sin estimación. La posición
+de cada observación se conserva al verificar. No se guarda PCM ni vectores.
+
+- `overall` y `groups` agrupan ondas y cuadros. `eligible` es el número de
+  posiciones de señal en la máscara, incluidas las anteriores al primer
+  puntaje. `any_high` cuenta ondas con al menos un alto dentro de la máscara.
+  `first_qualified` cuenta ondas cuyo primer alto absoluto estaba dentro.
+  `rises` respeta el estado del cuadro anterior incluso fuera de la máscara.
+- En `AB`, `AC` y `BC` el lado izquierdo se escribe primero. `left_only`
+  y `right_only` cuentan ondas. El sufijo `_frames` distingue cuadros.
+  Los adelantos exigen que ambos tengan algún alto dentro de la máscara.
+- `criterion.synthetic_pattern` comprueba la hipótesis con los testigos
+  registrados. `blocked_by_new_crossing` sólo vigila nuevas ondas altas.
+  La ausencia de ambos indicadores también es un resultado negativo.
