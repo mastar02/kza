@@ -8,6 +8,7 @@ import re
 import sys
 import time
 import wave
+from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 
@@ -35,6 +36,8 @@ PINS = {
     EARLIER: "b20e554471c186ecd73ccc5b1324313c6241b33d33731d5e3f3fa8c774de9205",
     NAMES
     + "/manifest.json": "38983081721c13b084cd6492dda8d7ff9251b50d0e3e135aae32be53bafc922c",
+    NAMES
+    + "/run.json": "2f14d0d8dd525aae7cdd45d8771d2eb5d004c6ebd5355f87be5d2a7b0172c456",
     HF
     + "/manifest.json": "cadc9492e9891a40a5838af03d57ea81cf983348545aa686d65f6c58232b81da",
 }
@@ -108,6 +111,33 @@ def _hf2(root):
     return manifest["waves"]
 
 
+def _add_bank(paths, root, bank, rows):
+    folder = root / bank
+    metadata = {"manifest.json", "run.json"} if bank == NAMES else {"manifest.json"}
+    require(
+        folder.resolve() == folder
+        and {p.name for p in folder.iterdir()}
+        == metadata | {key + ".wav" for key in rows},
+        "inventory",
+    )
+    for name in metadata:
+        path = folder / name
+        require(
+            path.is_file()
+            and not path.is_symlink()
+            and exp.digest(path) == PINS[bank + "/" + name],
+            "metadata_changed",
+        )
+    for key, pin in rows.items():
+        path = folder / (key + ".wav")
+        require(key not in paths, "duplicate_inventory_key")
+        require(
+            path.is_file() and not path.is_symlink() and exp.digest(path) == pin,
+            "wave_changed",
+        )
+        paths[key] = path
+
+
 def _inventory(root):
     assets = root / "assets"
     front, pins, _ = wake.fixed_inputs(assets, False)
@@ -123,24 +153,14 @@ def _inventory(root):
     controls = names.load_bank(root / NAMES, PINS[NAMES + "/manifest.json"])
     entries = _hf2(root)
     paths = {**front, **phonetic, **{k: root / k for k in PINS}}
+    require(
+        len(paths) == len(front) + len(phonetic) + len(PINS), "duplicate_inventory_key"
+    )
     for bank, rows in (
         (NAMES, controls),
         (HF, {k: v["sha256"] for k, v in entries.items()}),
     ):
-        folder = root / bank
-        require(
-            folder.resolve() == folder
-            and {p.stem for p in folder.glob("*.wav")} == set(rows)
-            and (bank != HF or len(list(folder.iterdir())) == len(rows) + 1),
-            "inventory",
-        )
-        for key, pin in rows.items():
-            path = folder / (key + ".wav")
-            require(
-                path.is_file() and not path.is_symlink() and exp.digest(path) == pin,
-                "wave_changed",
-            )
-            paths[key] = path
+        _add_bank(paths, root, bank, rows)
     return (
         dict(source=_source(), p12=pins, ipa=ipa.PINS, references=PINS),
         exp.stamps(paths),
@@ -284,8 +304,15 @@ def run(root: Path, out: Path):
     data = encode(_evaluate(root, _inventory(root)))
     out.mkdir(mode=0o700)
     path = out / "report.json"
-    hf.bankio.publish(path, data)
-    require(exp.digest(path) == sha(data), "publication")
+    try:
+        hf.bankio.publish(path, data)
+        require(exp.digest(path) == sha(data), "publication")
+    except BaseException:
+        # Remove only the newly-created empty directory. Never unlink
+        # another writer's file or a report that needs investigation.
+        with suppress(OSError):
+            out.rmdir()
+        raise
     return sha(data)
 
 

@@ -355,3 +355,50 @@ def test_wrong_earlier_ipa_never_qualifies(campaign):
     with pytest.raises(Invalid, match="ipa_reference_drift"):
         lab.run(root, out)
     assert not out.exists()
+
+
+@pytest.mark.parametrize("bank", [lab.NAMES, lab.HF])
+def test_closed_bank_inventory_checks_extra_files_metadata_and_collisions(
+    tmp_path, monkeypatch, bank
+):
+    root = tmp_path.resolve()
+    folder = root / bank
+    folder.mkdir(parents=True)
+    for name in (
+        ["manifest.json", "run.json"] if bank == lab.NAMES else ["manifest.json"]
+    ):
+        (folder / name).write_bytes(b"{}")
+        monkeypatch.setitem(lab.PINS, bank + "/" + name, lab.sha(b"{}"))
+    wave = folder / "one.wav"
+    wave.write_bytes(b"test")
+    rows = {"one": lab.sha(b"test")}
+    paths = {}
+    lab._add_bank(paths, root, bank, rows)
+    assert paths == {"one": wave}
+    with pytest.raises(Invalid, match="duplicate_inventory_key"):
+        lab._add_bank(paths, root, bank, rows)
+    extra = folder / "extra"
+    extra.mkdir()
+    with pytest.raises(Invalid, match="inventory"):
+        lab._add_bank({}, root, bank, rows)
+    extra.rmdir()
+    (folder / name).write_bytes(b"changed")
+    with pytest.raises(Invalid, match="metadata_changed"):
+        lab._add_bank({}, root, bank, rows)
+
+
+@pytest.mark.parametrize("occupied", [False, True])
+def test_publication_failure_removes_only_empty_output(campaign, monkeypatch, occupied):
+    root, out, _ = campaign
+
+    def fail(path, data):
+        if occupied:
+            path.write_bytes(b"other")
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(lab.hf.bankio, "publish", fail)
+    with pytest.raises(OSError, match="interrupted"):
+        lab.run(root, out)
+    assert out.exists() == occupied
+    if occupied:
+        assert (out / "report.json").read_bytes() == b"other"

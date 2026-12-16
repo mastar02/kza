@@ -116,7 +116,12 @@ comprobar repetibilidad de inferencia se necesita otra corrida.
   `earliest_late` y los recuentos de exposición en cualquier instante
   `p12`, `ipa` y `joint`. Una confirmación sobre la onda entera HF2
   siempre sería tardía por su cola de al menos 40 cuadros. Tampoco
-  convierte un disparo prematuro en una detección oportuna.
+  convierte un disparo prematuro en una detección oportuna. `joint`
+  clasifica el primer cruce original si la verificación posterior lo
+  conserva. `earliest` clasifica el instante más temprano de disponibilidad
+  del resultado conjunto, suponiendo inferencia de coste cero. Un cruce
+  prematuro puede tener verificación tardía. Identificarlo requiere leer
+  ambos campos y no cuenta como acierto a tiempo.
 * `summary.controls` mantiene el desglose por contexto y recorte de
   `name_controls`. `summary.hf2_pairs` contrasta el cruce oportuno y la
   exposición a un rival con el mismo cuerpo en 192 parejas por voz,
