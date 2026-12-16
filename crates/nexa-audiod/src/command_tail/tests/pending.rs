@@ -378,7 +378,7 @@ async fn pc7b_clone_before_running_covers_capacity_and_close() {
         lab.wait(&key(PER_ROOM as u128 + 1)).await,
         State::Unspecified
     );
-    quiet(&room, FRAMES);
+    quiet(&room, usize::from(FRAMES));
     check(&mut meter, 3, 0, true);
     check(&mut meter, 4, 0, false);
     lab.room.send_replace(true);
