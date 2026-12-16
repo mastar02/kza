@@ -27,6 +27,22 @@ def test_preserves_utterance_and_rate():
     assert convert(stub(n=480)).shape == (320,)
 
 
+def test_spanish_opening_mark_does_not_excuse_unknown_speech_symbols():
+    def render(phones):
+        text = "¿ensayo?"
+        return sm.signal(
+            stub(text=text, phones=phones),
+            text,
+            set("abc?"),
+            lambda a, b, c: np.zeros((len(a) * b + c - 1) // c, dtype=np.float32),
+        )
+
+    assert render("¿abc?").shape == (321,)
+    for phones in ("¿", "¿¿abc?", "¿abcd?", "abc?", "¿¡abc?"):
+        with pytest.raises(Invalid, match="ks_phones"):
+            render(phones)
+
+
 @pytest.mark.parametrize(
     "case",
     [
