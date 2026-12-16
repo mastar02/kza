@@ -93,6 +93,7 @@ impl Archive {
         let audio = self.cipher.seal(index, room, Part::Audio, pcm)?;
         self.rows.push_back(Segment {
             index,
+            resume_after: 0,
             turn,
             room,
             at,

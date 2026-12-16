@@ -231,8 +231,9 @@ impl Archive {
                 } else {
                     (!r.request(), r.session.is_some())
                 };
-                (r.comparison.interruptions, rank, r.index)
+                (rank, r.idle_position(r.comparison.interruptions))
             })?;
+        row.resume_after = 0;
         row.comparison.check = Check::Failed(Failure::Storage);
         let mut pcm = self
             .cipher
@@ -274,6 +275,7 @@ impl Archive {
             } else if c.interruptions >= 4 {
                 Check::Failed(Failure::Interrupted)
             } else {
+                r.resume_after = self.count.saturating_add(1);
                 Check::Ready
             };
         }

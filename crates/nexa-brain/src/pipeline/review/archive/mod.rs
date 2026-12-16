@@ -54,6 +54,9 @@ enum Source {
 
 struct Segment {
     index: u64,
+    // Only the current idle pass can be deferred. This position never
+    // changes the immutable index used for authentication or projection.
+    resume_after: u64,
     turn: [u8; 32],
     room: usize,
     at: u64,
@@ -80,6 +83,14 @@ struct Segment {
     voice: Option<u8>,
     continuation: bool,
     interrupted: bool,
+}
+
+impl Segment {
+    // Yield to queued work and one new admission, not to every future
+    // arrival. Equal positions favor the less interrupted candidate.
+    fn idle_position(&self, interruptions: u8) -> (u64, u8, u64) {
+        (self.resume_after.max(self.index), interruptions, self.index)
+    }
 }
 
 // Rehearsal only. Never retain a model error or RPC details.
@@ -448,6 +459,7 @@ impl Archive {
             Instant::now().checked_add(Duration::from_millis(until.checked_sub(now)?))?;
         let mut row = Segment {
             index,
+            resume_after: 0,
             turn: fingerprint(&u.utterance_id),
             room,
             at: u.captured_at_unix_ms,
@@ -756,7 +768,13 @@ impl Archive {
             .rows
             .iter_mut()
             .filter(|r| r.check == Check::Ready)
-            .min_by_key(|r| (r.request() != prefer_published, r.interruptions, r.index))?;
+            .min_by_key(|r| {
+                (
+                    r.request() != prefer_published,
+                    r.idle_position(r.interruptions),
+                )
+            })?;
+        row.resume_after = 0;
         row.check = Check::Failed(Failure::Storage);
         let pcm = self
             .cipher
@@ -795,8 +813,9 @@ impl Archive {
             && r.check == Check::Running
         {
             // Barge-in and fresh speech are priority changes, not failed
-            // transcriptions. Yield to uninterrupted clips until it is quiet.
+            // transcriptions. Requeue only the interrupted pass.
             r.interruptions = r.interruptions.saturating_add(1);
+            r.resume_after = self.count.saturating_add(1);
             r.check = Check::Ready;
         }
     }
