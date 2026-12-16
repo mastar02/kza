@@ -7,6 +7,7 @@ import json
 import pytest
 
 import stable_rank as rank
+import stable_rank_compare as direct
 
 ROOMS = rank.SLOTS
 TRACE = {"first_frame": 9, "scores_sha256": "s"}
@@ -266,3 +267,87 @@ def test_the_first_producer_is_invalid_for_the_second_recipe(tmp_path, capsys):
     assert rank.main(["--producer", first, "a", "b", "c", str(out)]) == 2
     assert capsys.readouterr().err.strip() == "wrong_native_producer"
     assert not out.exists()
+
+
+def comparison_input(base, version, raw):
+    path = base / f"candidate_{version}.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in raw))
+    producer, files, reader = direct.RECIPES[version - 1]
+    archive = base / f"audit_{version}"
+    archive.mkdir()
+    record = {
+        "schema": f"nexa-synthetic-stable-rank-v{version}",
+        "expected_producer_git": producer,
+        "expected_native_sources_sha256": files,
+        "source": {
+            "dirty": False,
+            "git": str(version) * 40,
+            "runners": {"tests-v2/voice_lab/stable_rank.py": reader},
+        },
+        "inputs": direct.PINS,
+        "baseline_sha256": rank.REFERENCE,
+        "trials_per_arm": len(raw),
+        "synthetic_recordings": 30,
+        "synthetic_only": True,
+        "production_authorized_by_report": False,
+        "rollout_eligible": False,
+        "state": "complete",
+        "blockers": [],
+        "arms": {
+            a: {k: {"totals": {"n": len(raw)}} for k in rank.OPERATIONS}
+            for a in rank.ARMS
+        },
+        "candidate_sha256": rank.exp.digest(path),
+    }
+    receipt = archive / "run.json"
+    receipt.write_text(json.dumps(record))
+    return str(archive), rank.exp.digest(receipt), str(path)
+
+
+def test_policy_comparison_binds_distinct_readers_even_for_identical_rows(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(rank.exp, "source", lambda: {"runners": {}})
+    monkeypatch.setattr(direct, "N", 2)
+    raw = rows(view(1), view(1))
+    one = comparison_input(tmp_path, 1, raw)
+    two = comparison_input(tmp_path, 2, raw)
+    output = tmp_path / "report"
+    assert direct.main([*two, *one, str(output)]) == 2
+    assert direct.main([*one, *two[:2], one[2], str(output)]) == 2
+    assert not output.exists()
+    assert direct.main([*one, *two, str(output)]) == 0
+    result = json.loads((output / "run.json").read_text())
+    assert result["checked_elections"] == 6
+    assert result["state"] == "equal_on_matrix"
+    assert not result["rollout_eligible"]
+    assert direct.main([*one, *two, str(output)]) == 2
+
+
+def test_identical_summary_cannot_hide_changed_witness_or_counter(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(rank.exp, "source", lambda: {"runners": {}})
+    monkeypatch.setattr(direct, "N", 2)
+    raw = rows(view(1), view(1))
+    one = comparison_input(tmp_path, 1, raw)
+    raw[1]["observed"]["arms"]["primary"]["counts"][ROOMS[2]]["detected"] += 1
+    raw[0]["observed"]["arms"]["desk_p12"]["publications"][0]["witness"]["start"] += 1
+    two = comparison_input(tmp_path, 2, raw)
+    output = tmp_path / "report"
+    assert direct.main([*one, *two, str(output)]) == 3
+    data = json.loads((output / "run.json").read_text())
+    changes = data["arms_changed"]
+    assert changes["primary"] == [{"row": 1, "fields": ["counts"]}]
+    assert changes["desk_p12"] == [{"row": 0, "fields": ["publications"]}]
+    assert changes["all_p12"] == []
+
+
+def test_comparison_invalid_for_truncated_rows_or_a_change_in_inputs():
+    a = rows(view(1), view(1))
+    b = deepcopy(a)
+    with pytest.raises(rank.exp.Invalid, match="incomplete_comparison"):
+        direct.compare(a, b, 3)
+    b[1]["observed"]["arms"]["desk_p12"]["scores_sha256"][0] = "j"
+    with pytest.raises(rank.exp.Invalid, match="different_input"):
+        direct.compare(a, b, 2)

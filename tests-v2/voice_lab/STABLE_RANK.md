@@ -248,3 +248,19 @@ localizar la fila, sin modificar el criterio. No inferir equivalencia
 general de dos políticas ante la coincidencia de este banco. La diferencia
 de incertidumbre del control adverso deliberadamente queda fuera de la
 matriz congelada.
+
+Con los dos informes cerrados y las dos huellas externas de `audit/run.json`,
+el contraste directo relee los dos archivos de observaciones. Cada archivo
+debe corresponder a su propio informe y productor. No hacer una copia de una
+corrida para representar la otra.
+
+```bash
+nice -n 10 python tests-v2/voice_lab/stable_rank_compare.py \
+  "$D/audit" "$R" "$D/delayed_stable_rank.jsonl" \
+  "$D2/audit" "$R2" "$D2/delayed_stable_rank.jsonl" \
+  "$D2/policies"
+```
+
+`equal_on_matrix` solo significa igualdad de resultados en esa matriz,
+con ambos contrastes completos. El resultado del control de desconexión
+con un ganador posterior debe constatarse en las pruebas Rust respectivas.
