@@ -182,25 +182,31 @@ impl Archive {
         }
     }
 
-    // Keep short passes first unless their minimum spacing alone would
-    // consume another whole idle interval. Only fresh requests may jump
-    // that backlog. A busy decoder or an interrupted job loses priority.
-    pub(super) fn prefer_request_comparison(&self) -> bool {
+    // A queue replenished one clip at a time may never empty or grow.
+    // Count both queued and already dispatched short passes separately.
+    // Only a published request can jump a large backlog immediately.
+    // After a whole idle interval of actual short jobs, allow a fresh
+    // comparison even if another published request is already waiting.
+    pub(super) fn prefer_comparison(&self, finish_by: u64, deadline: Instant) -> bool {
+        use super::super::{IDLE, MIN_GAP};
+        let eligible =
+            |row: &Segment| row.fresh_comparison() && row.comparison_fits(finish_by, deadline);
+        if MIN_GAP * u32::from(self.order.transcripts_since_comparison) >= IDLE {
+            return self.rows.iter().any(eligible);
+        }
         let mut ready = false;
         let mut wait = std::time::Duration::ZERO;
         for row in &self.rows {
-            if !row.request() {
-                if row.check == Check::Ready {
-                    wait += super::super::MIN_GAP;
-                }
-                continue;
-            }
             if row.check == Check::Ready {
-                return false;
+                if row.request() {
+                    return false;
+                }
+                wait += MIN_GAP;
+            } else if row.request() && eligible(row) {
+                ready = true;
             }
-            ready |= row.fresh_comparison();
         }
-        ready && wait >= super::super::IDLE
+        ready && wait >= IDLE
     }
 
     pub(in crate::pipeline::review) fn comparison(
@@ -208,6 +214,9 @@ impl Archive {
         finish_by: u64,
     ) -> Option<(u64, TranscribeRequest)> {
         let deadline = Instant::now() + COMPARISON_RPC;
+        // Normally prefer published clips, then diagnostics. After two
+        // such comparisons give the oldest non-published clip a turn.
+        let rotate = self.order.foreground_comparisons >= 2;
         let row = self
             .rows
             .iter_mut()
@@ -216,12 +225,24 @@ impl Archive {
                     && r.comparison.check == Check::Ready
                     && matches!(r.check, Check::Failed(_) | Check::Done)
             })
-            .min_by_key(|r| (!r.request(), r.comparison.interruptions, r.index))?;
+            .min_by_key(|r| {
+                let rank = if rotate {
+                    (r.request(), false)
+                } else {
+                    (!r.request(), r.session.is_some())
+                };
+                (r.comparison.interruptions, rank, r.index)
+            })?;
         row.comparison.check = Check::Failed(Failure::Storage);
         let mut pcm = self
             .cipher
             .open(row.index, row.room, Part::Audio, &row.audio)?;
         row.comparison.check = Check::Running;
+        self.order.transcripts_since_comparison = 0;
+        self.order.foreground_comparisons = super::streak(
+            self.order.foreground_comparisons,
+            row.request() || (!rotate && row.incomplete()),
+        );
         Some((
             row.index,
             TranscribeRequest {

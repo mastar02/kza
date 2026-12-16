@@ -68,7 +68,7 @@ fn pending_signal_trials_progress_during_a_conversation_backlog() {
     let mut a = Archive::new().unwrap();
     insert(&mut a, &paired(1, K::Command));
     // insert() completed both primary review jobs through next_work().
-    assert_eq!(a.passes_since_signal, 2);
+    assert_eq!(a.order.passes_since_signal, 2);
     let expiry = a.rows[0].deadline;
     for n in 2..=18 {
         let u = clip(n, 13_000, K::Ambient);
