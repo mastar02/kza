@@ -228,11 +228,7 @@ async fn run(measure: bool) {
     if measure {
         coverage::silence(&service, &feed, 420).await;
         assert!(meter.count() > 200 && meter.count() < 749);
-        assert!(
-            coverage::view(&service, Some(&witness), "pc1")
-                .await
-                .is_none()
-        );
+        coverage::verify_absent(&service, &witness).await;
         let _third = renew().await;
         coverage::silence(&service, &feed, 120).await;
         // An independent primary trigger on an otherwise silent input.
@@ -252,11 +248,7 @@ async fn run(measure: bool) {
         });
         req.extensions_mut().insert(witness.connect_info());
         let _replacement = service.subscribe_utterances(req).await.unwrap();
-        assert!(
-            coverage::view(&service, Some(&witness), "pc1")
-                .await
-                .is_none()
-        );
+        coverage::verify_absent(&service, &witness).await;
         coverage::silence(&service, &feed, 3).await;
         let before = meter.count();
         coverage::silence(&service, &feed, 60).await;

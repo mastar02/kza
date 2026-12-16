@@ -973,9 +973,8 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         // the owner's Unix peer credentials and a live review grant.
         let choices = request.metadata().get_all("x-nexa-probe-coverage");
         let mut modes = choices.iter();
-        let mode = modes.next();
-        let include_starts = mode.is_some_and(|v| v == "pc2");
-        if (include_starts || mode.is_some_and(|v| v == "pc1"))
+        let mode = modes.next().and_then(|v| v.to_str().ok());
+        if let Some(mode @ ("pc1" | "pc2" | "hf4")) = mode
             && modes.next().is_none()
             && request
                 .extensions()
@@ -989,8 +988,14 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
             for mic in &mut snapshot.microphones {
                 if !mic.stale && mic.state() == MicCaptureState::Receiving {
                     mic.private_coverage = hub.coverage(&mic.room_id, epoch, generation);
-                    if !include_starts && let Some(counts) = &mut mic.private_coverage {
-                        counts.starts = None;
+                    if let Some(counts) = &mut mic.private_coverage {
+                        // Only project the requested extension of the shared block.
+                        if mode != "pc2" {
+                            counts.starts = None;
+                        }
+                        if mode != "hf4" {
+                            counts.channel_floor = None;
+                        }
                     }
                 }
             }
