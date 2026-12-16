@@ -1006,6 +1006,7 @@ fn valid_comparison(response: &nexa_proto::v1::TranscribeResponse) -> bool {
 mod tests {
     mod fairness;
     mod paired;
+    mod rw3;
     use super::*;
     use nexa_household::Clock;
     use std::os::unix::fs::{PermissionsExt, symlink};
