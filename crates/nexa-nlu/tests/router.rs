@@ -1298,6 +1298,13 @@ fn a_polite_clock_question_requires_a_complete_addressed_surface() {
         "Nexa, por favor, ¿qué hora tenemos?",
         "Nexa porfa ¿qué hora es?",
         "Nexa, por favor ¿qué horas son?",
+        "Nexa, ¿tenés hora, por casualidad?",
+        "Nexa, ¿qué hora es exactamente?",
+        "Nexa, porfa… ¿me das la hora de ahora?",
+        "Nexa, ¿me hacés la gauchada de decirme la hora?",
+        "Nexa qué hora es en este instante",
+        "Nexa, si sos tan amable, decime la hora.",
+        "Nexa, ¿podés decirme qué hora es? Gracias.",
     ] {
         let turn = router.route(phrase, clear_wake());
         assert_eq!(turn.route, Route::SlowLlm);
@@ -1315,6 +1322,17 @@ fn a_polite_clock_question_requires_a_complete_addressed_surface() {
         "Nexa, por favor, «¿qué hora tenemos?»",
         "Nexa, por favor, ¿qué hora tenemos",
         "Nexa, porfa, preguntá qué hora es",
+        "Nexa, ¿qué hora es exactamente en Roma?",
+        "Nexa, tenés hora, por casualidad.",
+        "Nexa, ¿podés decirme qué hora es? Gracias. Cancelá.",
+        "Nexa, ¿podés decirme qué hora es? Gracias a la maestra.",
+        "Nexa, ¿tenés hora, por casualidad? No.",
+        "Nexa, si sos tan amable, decime la hora de París.",
+        "Nexa, porfa… «¿me das la hora de ahora?»",
+        "Nexa, ¿me hacés la gauchada de decirme la hora y apagar la luz?",
+        "Nexa qué hora es en este instante en la capital",
+        "Nexa, ¿qué hora es exactamente? Después apagá la luz.",
+        "Nexa, si sos tan amable, ¿cómo está la luz de la cocina?",
     ] {
         let turn = router.route(text, clear_wake());
         assert!(router.requested_local_read(&turn, "").is_none(), "{text}");
