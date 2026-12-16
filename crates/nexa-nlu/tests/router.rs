@@ -1234,6 +1234,84 @@ fn clock_reports_and_quoted_requests_cannot_start_a_live_turn() {
 }
 
 #[test]
+fn reference_guards_scope_prohibitions_to_their_objects() {
+    use nexa_nlu::grammar::{GrammarBlock, InferredActionLimit};
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, que nadie apague todo.",
+        "Nexa, que nadie apague mi lámpara.",
+        "Nexa, está prohibido apagar ahora la luz.",
+        "Nexa, que nadie apague todas las luces.",
+        "Nexa, que nadie encienda todavía su ventilador.",
+        "Nexa, bajo ningún concepto prendás hoy tus luces.",
+        "Nexa, por nada del mundo enciendas todas mis lámparas.",
+        "Nexa, que nadie apague automáticamente nuestra luz.",
+        "Nexa, está prohibido encender después esa lámpara.",
+        "Nexa, que nadie apague ahora mismo ese ventilador.",
+        "Nexa, que nadie la prenda.",
+        "Nexa, en ningún caso me las prendas.",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{text}");
+        assert_eq!(
+            turn.acceptance.reason,
+            GateReason::NonImmediate(GrammarBlock::Negation),
+            "{text}"
+        );
+        assert!(!turn.acceptance.accept);
+        assert!(!router.rejected_light_switch(&turn));
+        assert!(router.requested_local_read(&turn, "").is_none());
+        assert_eq!(
+            router.inferred_action_limit(text),
+            InferredActionLimit::Block,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn reference_guards_do_not_confuse_garments_schedules_or_examples_with_commands() {
+    use nexa_nlu::grammar::InferredActionLimit;
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, ojo con la prenda roja.",
+        "Nexa, ojo con las prendas.",
+        "Nexa, ojo con apagar todo el fuego.",
+        "Nexa, ojo con apagar inmediatamente la fogata.",
+        "Nexa, traducí «¿a qué hora es la función?» al inglés.",
+        "Nexa, traducí «¿para qué hora es la reserva?» al inglés.",
+        "Nexa, traducí «¿hasta qué hora es la feria?» al inglés.",
+        "Nexa, por ejemplo hoy es lunes, ¿qué hora es?",
+        "Nexa por ejemplo hoy es lunes que hora es",
+        "Nexa, hoy por ejemplo es viernes, ¿qué hora tenemos?",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert_eq!(turn.route, Route::SlowLlm, "{text}");
+        assert!(router.requested_local_read(&turn, "").is_none());
+        assert_eq!(
+            router.inferred_action_limit(text),
+            InferredActionLimit::Block,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn reference_guards_still_veto_reports_after_an_aside() {
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, mi frase favorita era decime la hora.",
+        "Nexa, por ejemplo, ayer me preguntaste qué hora es.",
+        "Nexa, por ejemplo, la frase de la clase fue qué hora tenemos.",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{text}");
+        assert!(!turn.acceptance.accept);
+        assert!(router.requested_local_read(&turn, "").is_none());
+    }
+}
+
+#[test]
 fn reference_guards_leave_conversation_and_literal_messages_alone() {
     let router = RouterEngine::default();
     for text in [
