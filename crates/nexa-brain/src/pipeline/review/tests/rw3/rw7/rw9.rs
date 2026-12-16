@@ -204,14 +204,23 @@ fn block(extra: bool) -> Block {
     }
 }
 
-async fn measure(plan: &Block, mut emit: impl FnMut(Value)) -> Result<report::Totals, BrainError> {
+async fn measure(plan: &Block, emit: impl FnMut(Value)) -> Result<report::Totals, BrainError> {
+    measure_costs(plan, [4300, 5000], [290, 400], emit).await
+}
+
+async fn measure_costs(
+    plan: &Block,
+    cpu_ms: [u64; 2],
+    signal_ms: [u64; 2],
+    mut emit: impl FnMut(Value),
+) -> Result<report::Totals, BrainError> {
     let mut totals = report::Totals::default();
     for &(shape, period) in &plan.schedules {
         let (clips, cutoff) = (plan.build)(shape, period);
-        for cpu in [4300, 5000] {
-            for signal in [290, 400] {
+        for cpu in cpu_ms {
+            for signal in signal_ms {
                 let arm = |b| run(b, simulate(clips.clone(), cutoff, cpu, signal, true));
-                let reverse = signal == 400;
+                let reverse = signal == signal_ms[1];
                 let first = arm(reverse).await;
                 let second = arm(!reverse).await;
                 let ((a, baseline), (b, redirects)) = if reverse {

@@ -2,6 +2,8 @@
 //! No use of the future arrival schedule, worker costs or room identity.
 use super::*;
 
+mod rw11;
+
 tokio::task_local! {
     static SINGLE: ();
 }
@@ -105,11 +107,15 @@ struct Global {
 impl Global {
     fn include(&mut self, plan: &Block, summary: &mut Value) {
         let report = &summary["totals"];
+        // The producer checks the count too. Reconcile its receipt locally
+        // before aggregating the observed number, not the plan's forecast.
+        let measured = usize::try_from(report["pairs"].as_u64().unwrap()).unwrap();
+        assert_eq!(measured, plan.pairs, "reported pair count");
         let drops = [0_usize, 1].map(|i| report["cpu_dropped"][i].as_u64().unwrap());
         let shifts = report["redirected"].as_u64().unwrap();
         let vetoes = report["vetoed"].as_u64().unwrap();
         self.vetoed += vetoes;
-        self.pairs += plan.pairs;
+        self.pairs += measured;
         for (total, n) in self.cpu_dropped.iter_mut().zip(drops) {
             *total += n;
         }
@@ -146,8 +152,19 @@ fn rw10_a_control_gain_cannot_hide_a_veto_or_a_tie_in_the_original_curve() {
     assert!(outcomes.reject(true, true));
 }
 
+async fn purge_under_single() -> Result<bool, BrainError> {
+    // with() fails outside this experiment. Keep both nested scopes in
+    // force when exercising the rejected-append path, not just the grid.
+    AMBIENT_ONLY
+        .scope((), async {
+            SINGLE.with(|_| ());
+            controls::rejected().await
+        })
+        .await
+}
+
 async fn study() -> Result<(), BrainError> {
-    let interrupted = AMBIENT_ONLY.scope((), controls::rejected()).await?;
+    let interrupted = purge_under_single().await?;
     let mut all = Global::default();
     let mut reduced_52 = false;
     let control = Block {
