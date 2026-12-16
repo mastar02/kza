@@ -73,3 +73,38 @@ invalida la ejecución. No guardar PCM, vectores ni secuencias de puntajes.
 Las realizaciones reescaladas están correlacionadas. Ni la presencia ni la
 ausencia de cruces estima falsos positivos por hora en una casa. La prueba
 no evalúa VAD, ASR, admisión ni acciones y no cambia permisos ni producción.
+
+## Ejecución y lectura
+
+Desde un checkout limpio, con la raíz absoluta del laboratorio fuera de
+Git y los cuatro modelos de `wake_signal.runtime` ya verificados, ejecutar
+
+```sh
+python -B tests-v2/voice_lab/quiet_floor.py --assets "$L/assets" --output "$L/rc37qf1.json"
+```
+
+El archivo de salida debe ser nuevo y quedar fuera de los modelos. Se
+publica completo con modo 0600. Las pruebas puras se ejecutan desde la
+misma raíz sin cargar modelos.
+
+```sh
+python -B -m pytest -p no:cacheprovider -q tests-v2/voice_lab/test_quiet_floor.py
+```
+
+- `criterion.nonzero` aplica el criterio principal. `difference` es la
+  cantidad de fondos exclusivos del primario menos la de P12. Un empate
+  puede incluir cruces. Consultar `paired_scenes` para distinguirlo.
+- `overall`, `by_family` y `by_level` incluyen la fase completa `full`,
+  el calentamiento `warmup` y la fase `steady`. `paired_frames` incluye
+  solo cuadros en que ambas cabezas tenían ventana suficiente. En cada
+  cabeza `pending_frames` indica cuántos cuadros quedaron sin puntaje.
+  El campo `carry_in` cuenta escenas con rachas iniciadas en la fase previa.
+- `scenes` conserva las métricas por combinación, el primer índice de
+  cada máximo y la verificación del prefijo. Las huellas de los puntajes
+  cubren los float32 little-endian en orden desde la primera ventana
+  completa de cada cabeza. `measurements_sha256` cubre el arreglo de
+  escenas en JSON compacto con claves ordenadas, sin los tiempos.
+- En `timings`, `continuous_s` mide el recorrido de los minutos.
+  `check_s` incluye la comprobación independiente, con `replay_s` como
+  subconjunto. La primera llamada a `WakeReplay` incluye su carga diferida
+  y se indica también en `first_replay_s`. No sumar estos subconjuntos.
