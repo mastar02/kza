@@ -33,6 +33,8 @@ enum Policy {
     AllPr3,
     AllPr4,
     DeskPr4,
+    AllPr6r,
+    AllPr6d,
 }
 
 const POLICIES: [Policy; 4] = [
@@ -44,7 +46,11 @@ const POLICIES: [Policy; 4] = [
 
 impl Policy {
     fn tempo(self, room: usize) -> bool {
-        room == 0 || matches!(self, Self::AllPr3 | Self::AllPr4)
+        room == 0
+            || matches!(
+                self,
+                Self::AllPr3 | Self::AllPr4 | Self::AllPr6r | Self::AllPr6d
+            )
     }
 
     fn arbiter(self) -> WakeArbiter {
@@ -52,6 +58,8 @@ impl Policy {
             Self::Desk => WakeArbiter::default(),
             Self::AllPr3 => WakeArbiter::synthetic_secondary(),
             Self::DeskPr4 | Self::AllPr4 => WakeArbiter::synthetic_room_veto(),
+            Self::AllPr6r => WakeArbiter::synthetic_room_contrast(false),
+            Self::AllPr6d => WakeArbiter::synthetic_room_contrast(true),
         }
     }
 }
@@ -180,13 +188,37 @@ impl<'a> Channels<'a> {
         }
         let calls = calls.lock().unwrap();
         let publications = approval::published(&self.inputs, &calls, &rooms, &received);
-        json!({"arm":policy,"order":order,"rooms":rooms,"calls":*calls,"published":publications})
+        let mut row = json!({"arm":policy,"order":order,"rooms":rooms,"calls":*calls,"published":publications});
+        let observations = watch.0.lock().unwrap();
+        if matches!(policy, Policy::AllPr6r | Policy::AllPr6d) {
+            row["vetoes"] = json!(observations.vetoes);
+        } else {
+            assert!(observations.vetoes.is_empty());
+        }
+        row
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "PR5-B. Use tests-v2/voice_lab/array_tempo_matrix.py on sealed PR5-A"]
 async fn synthetic_array_tempo_matrix() {
+    replay_matrix(|_| POLICIES).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "PR6. Use tests-v2/voice_lab/array_contrast.py on sealed PR5-A and PR5-B"]
+async fn synthetic_array_contrast() {
+    replay_matrix(|reverse| {
+        let mut arms = [Policy::AllPr6r, Policy::AllPr6d];
+        if reverse {
+            arms.reverse();
+        }
+        arms
+    })
+    .await;
+}
+
+async fn replay_matrix<const N: usize>(policies: impl Fn(bool) -> [Policy; N]) {
     let root = path("NEXA_TEMPO_ROOT");
     assert_eq!(root.canonicalize().unwrap(), root);
     assert!(!root.ancestors().any(|p| p.join(".git").exists()));
@@ -225,7 +257,7 @@ async fn synthetic_array_tempo_matrix() {
                 if reverse {
                     order.reverse();
                 }
-                for policy in POLICIES {
+                for policy in policies(reverse) {
                     let mut row =
                         tokio::time::timeout(Duration::from_secs(8), channels.trial(policy, order))
                             .await
@@ -261,4 +293,22 @@ async fn short_trace_with_four_unfinished_primaries_reports_four_pending_endpoin
             assert_eq!(evidence["opens"][0]["tempo"], false);
         }
     }
+}
+
+#[test]
+fn contrast_observes_missing_evidence_and_leaves_pr4_untouched() {
+    let watch = witness::Watch::default();
+    let _scope =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(watch.clone()));
+    let t = Instant::now();
+    for p in [Policy::AllPr4, Policy::AllPr6r, Policy::AllPr6d] {
+        assert!((0..4).all(|room| p.tempo(room)));
+        let a = p.arbiter();
+        let _ = a.begin(ROOMS[2], t, 0.8, 0.05).finish(0.04, t);
+    }
+    let expected = json!({"room":2,"tempo":false,"input":"","reference":false,"relative":false,"allowed":false});
+    let v = watch.0.lock().unwrap();
+    assert_eq!(v.vetoes, [expected.clone(), expected]);
+    assert_eq!(json!(Policy::AllPr6r), "all_pr6r");
+    assert_eq!(json!(Policy::AllPr6d), "all_pr6d");
 }

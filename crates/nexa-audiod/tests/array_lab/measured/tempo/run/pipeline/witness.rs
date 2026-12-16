@@ -14,6 +14,10 @@ struct Fields {
     tempo: bool,
     stage: String,
     cause: String,
+    pr6_input: String,
+    pr6_reference: Option<bool>,
+    pr6_relative: Option<bool>,
+    pr6_allowed: Option<bool>,
 }
 
 impl Visit for Fields {
@@ -21,6 +25,9 @@ impl Visit for Fields {
         match field.name() {
             "wake_dropped" => self.dropped = value,
             "multi_rate" => self.tempo = value,
+            "pr6_reference" => self.pr6_reference = Some(value),
+            "pr6_relative" => self.pr6_relative = Some(value),
+            "pr6_allowed" => self.pr6_allowed = Some(value),
             _ => (),
         }
     }
@@ -37,6 +44,7 @@ impl Visit for Fields {
             "message" => &mut self.message,
             "stage" => &mut self.stage,
             "cause" => &mut self.cause,
+            "pr6_input" => &mut self.pr6_input,
             _ => return,
         };
         value.clone_into(dst);
@@ -71,6 +79,7 @@ struct Room {
 #[derive(Default)]
 pub(super) struct Observations {
     pub frame: usize,
+    pub(super) vetoes: Vec<Value>,
     rooms: [Room; 4],
 }
 
@@ -81,6 +90,18 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Watch {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
         let mut fields = Fields::default();
         event.record(&mut fields);
+        if fields.message == "synthetic room veto" {
+            let mut all = self.0.lock().unwrap();
+            all.vetoes.push(json!({
+                "room":slot(&fields.room),
+                "tempo":fields.tempo,
+                "input":fields.pr6_input,
+                "reference":fields.pr6_reference.unwrap(),
+                "relative":fields.pr6_relative.unwrap(),
+                "allowed":fields.pr6_allowed.unwrap(),
+            }));
+            return;
+        }
         if !fields.dropped && fields.message != "wake word detected" {
             return;
         }
