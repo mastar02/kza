@@ -55,6 +55,60 @@ struct TrialVoice {
     voiced: u32,
     strong: u32,
     longest: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bounds: Option<TrialVoiceBounds>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TrialVoiceBounds {
+    first: u32,
+    last: u32,
+    first_strong: u32,
+    last_strong: u32,
+}
+
+impl TrialVoiceBounds {
+    // Inclusive one-based endpoints. Only an empty set uses two zeroes.
+    fn interval(first: u32, last: u32, count: u32, frames: u32) -> bool {
+        if count == 0 {
+            return first == 0 && last == 0;
+        }
+        first > 0
+            && first <= last
+            && last <= frames
+            && last - first + 1 >= count
+            && (first == last) == (count == 1)
+    }
+
+    // TrialVoice has already bounded every count by 87. Validate both
+    // intervals before subtracting endpoints supplied by the upstream.
+    fn valid(&self, voice: &TrialVoice) -> bool {
+        if !Self::interval(self.first, self.last, voice.voiced, voice.frames)
+            || !Self::interval(
+                self.first_strong,
+                self.last_strong,
+                voice.strong,
+                voice.frames,
+            )
+        {
+            return false;
+        }
+        if voice.strong == 0 {
+            return true;
+        }
+        // Each distinct outer endpoint consumes a non-strong voice vote.
+        let outer =
+            u32::from(self.first < self.first_strong) + u32::from(self.last_strong < self.last);
+        let width = self.last_strong - self.first_strong + 1;
+        self.first <= self.first_strong
+            && self.last_strong <= self.last
+            && voice.strong + outer <= voice.voiced
+            // Gaps in the strong span separate runs. Without a gap there
+            // must be exactly one run, and conversely.
+            && voice.strong <= voice.longest * (width - voice.strong + 1)
+            && (voice.longest == voice.strong) == (width == voice.strong)
+    }
 }
 
 impl TrialVoice {
@@ -71,6 +125,7 @@ impl TrialVoice {
             // Each non-strong frame can separate at most two runs.
             && self.strong <= self.longest * (self.frames - self.strong + 1)
             && (self.strong == 0 || (levels.peak_abs >= 197 && self.strong <= nonzero))
+            && self.bounds.as_ref().is_none_or(|bounds| bounds.valid(self))
     }
 }
 
@@ -176,7 +231,9 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
     if fields.iter().any(|(name, reading)| {
         !reading.is_object()
             || reading.get("replay").is_some_and(|r| !r.is_object())
-            || reading.get("trial_voice").is_some_and(|v| !v.is_object())
+            || reading
+                .get("trial_voice")
+                .is_some_and(|v| !v.is_object() || v.get("bounds").is_some_and(|b| !b.is_object()))
             || reading.get("paired_windows").is_some_and(|pair| {
                 name != "other_neutral"
                     || !pair.is_object()
@@ -231,7 +288,7 @@ impl Trials {
             // These turns have only the live channel. A channel card
             // alone neither opts in the reader nor establishes origin.
             ("recovered", Origin::Recovered) | ("follow_up", Origin::FollowUp) => {
-                panel == Panel::TurnSignals
+                panel.supports_turn_signals()
                     && row.channels.is_some()
                     && (80..=6960).contains(&row.duration_ms)
                     && row.duration_ms.is_multiple_of(80)
@@ -283,6 +340,7 @@ impl Reading {
                 .is_some_and(|levels| self.replay.is_none() || !levels.valid(duration_ms))
             || self.trial_voice.as_ref().is_some_and(|voice| {
                 !panel.supports_trial_voice()
+                    || (voice.bounds.is_some() && panel != Panel::VoiceBounds)
                     || self
                         .levels
                         .as_ref()
@@ -319,6 +377,7 @@ mod tests {
     mod paired_windows;
     mod trial_voice;
     mod turn_signals;
+    mod voice_bounds;
     mod windows;
 
     fn sample() -> Value {
@@ -489,7 +548,19 @@ mod tests {
             row["signal_trials"]["other_neutral"]["channel_timing"] =
                 json!({"strong_at_zero":0,"confident_halves":0,"contrast":null});
         }
-        for panel in [super::Panel::TrialVoice, super::Panel::TurnSignals] {
+        for panel in [
+            super::Panel::TrialVoice,
+            super::Panel::TurnSignals,
+            super::Panel::VoiceBounds,
+        ] {
+            if panel == super::Panel::VoiceBounds {
+                for row in full["rows"].as_array_mut().unwrap() {
+                    for trial in row["signal_trials"].as_object_mut().unwrap().values_mut() {
+                        trial["trial_voice"]["bounds"] =
+                            json!({"first":1,"last":25,"first_strong":1,"last_strong":25});
+                    }
+                }
+            }
             let projected = super::super::page_for_panel(full.clone(), &room, 0, 80, panel)
                 .ok()
                 .unwrap();

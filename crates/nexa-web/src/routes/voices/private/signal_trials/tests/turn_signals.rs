@@ -20,7 +20,7 @@ const PRIOR: [Panel; 8] = [
     Panel::TrialVoice,
 ];
 
-fn turn(kind: &str, frames: u32) -> Value {
+pub(super) fn turn(kind: &str, frames: u32) -> Value {
     let mut row = ambient(frames);
     row["kind"] = json!(kind);
     row["evaluation"]["origin"] = json!(kind);
