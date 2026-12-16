@@ -8,7 +8,7 @@ pub(super) fn verify(
     arrivals: &[Instant],
 ) -> Vec<Option<String>> {
     for pair in calls.windows(2) {
-        assert!(pair[1].start >= pair[0].start + MIN_GAP);
+        assert!(pair[1].start >= pair[0].start + rw5::minimum());
         assert!(pair[1].start >= pair[0].end);
     }
     for c in calls {

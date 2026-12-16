@@ -756,6 +756,8 @@ impl Review {
         }
         let generation = state.generation.clone();
         let ready = (state.last_live + IDLE).max(after);
+        #[cfg(test)]
+        let ready = tests::rw3::rw5::ready(&state, after, ready);
         let Some(window) = state.window.as_mut() else {
             return (Duration::from_secs(86_400), None);
         };
@@ -1011,7 +1013,7 @@ fn valid_comparison(response: &nexa_proto::v1::TranscribeResponse) -> bool {
 mod tests {
     mod fairness;
     mod paired;
-    mod rw3;
+    pub(super) mod rw3;
     use super::*;
     use nexa_household::Clock;
     use std::os::unix::fs::{PermissionsExt, symlink};
