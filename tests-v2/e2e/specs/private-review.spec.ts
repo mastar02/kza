@@ -268,6 +268,85 @@ test('Compara palabras por lectura y borra la tabla al cerrar la revisión', asy
   expect(extra).toEqual([])
 })
 
+test('Detalla filtros de calidad por lectura y retira la página ante un motivo inválido', async ({ page }) => {
+  test.setTimeout(30_000)
+  await startPrivate(page)
+  await page.goto('/obs')
+  const { read, display } = await openRoom(page)
+  const marker = 'Lectura de referencia sintética.'
+  let reads = 0
+  await page.route('**' + captures, async route => {
+    const body = route.request().postDataJSON()
+    if (body?.view !== 'private_review') return route.continue()
+    expect(body).toMatchObject({ rate_replay: true, quality_reasons: true })
+    reads++
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    const json = await response.json()
+    const { room_id, index, at_ms, expires_at } = json.snapshot.rows[0]
+    const replay = { primary_peak: 0.45, probe_peak: 0.26, primary_ms: 80, probe_ms: 160 }
+    const failed = (quality: number) => ({ status: 'unavailable', failure: 'quality', text: null, guess: null,
+      ...(reads === 1 ? { quality } : {}) })
+    const reasons = reads === 1 ? { second_quality: 3, third_quality: 7 } : reads === 2 ? {} : { third_quality: 9 }
+    json.snapshot.rows = [{
+      room_id, index, at_ms, expires_at, duration_ms: 2000, kind: 'command', session: null, voice: null,
+      admitted: false, older: false, continues: false, interrupted: false, text: marker, alternative: null,
+      changed: false, check: 'unavailable',
+      evaluation: { origin: 'direct', status: 'unavailable', text: null, changed: false, possible_miss: false,
+        first: { named: false, intent: 'unknown', target: null, percent: null }, second: null, third: null,
+        second_failure: 'quality', third_failure: 'quality', replay, ...reasons },
+      channels: { live_channel: 1, frames: 25, voice_frames: 12, background_frames: 8,
+        power_ratio_db: [8, 7], clipped_samples: [0, 0], zero_frames: [0, 0] },
+      signal_trials: { neutral: failed(1), other_neutral: { ...failed(2), replay }, peak: failed(4), hp100: failed(8) },
+    }]
+    await route.fulfill({ response, json })
+  })
+  await read.click()
+  const base = display.locator('.reading')
+  const signals = display.locator('.signal-trials')
+  const summary = signals.locator(':scope > summary')
+  const hints = display.locator('.quality-note')
+  await expect(base.first()).toContainText(marker)
+  await expect(base.first().locator('.quality-note')).toHaveCount(0)
+  await expect(hints).toHaveCount(6)
+  await expect(signals.locator('.quality-note').first()).toBeHidden()
+  const extra = watchExtraRequests(page)
+  await page.setViewportSize({ width: 375, height: 840 })
+  await summary.press('Enter')
+  const criteria = ['Probabilidad de ausencia de voz · 0 a 0,7', 'Confianza media en escala logarítmica · −1,1 a 0',
+    'Compresión del texto · 0,1 a 2,4', 'formato o la preparación']
+  for (const [i, code] of [3, 7, 1, 2, 4, 8].entries()) {
+    await expect(hints.nth(i)).toBeVisible()
+    const text = await hints.nth(i).innerText()
+    for (const [bit, label] of criteria.entries()) expect(text.includes(label)).toBe(!!(code & (1 << bit)))
+    expect(text.includes('no confirma que faltara voz')).toBe(!!(code & 1))
+    expect(text).not.toContain(marker)
+  }
+  await expect(signals.locator('.detector')).toHaveCount(2)
+  await expect(display.getByText(marker, { exact: true })).toHaveCount(1)
+  for (const width of [375, 1366]) {
+    await page.setViewportSize({ width, height: 840 })
+    expect(await hints.evaluateAll(notes => notes.every(node =>
+      [node, ...node.querySelectorAll('strong, span')].every(el => {
+        const bounds = el.getBoundingClientRect()
+        return bounds.left >= 0 && bounds.right <= innerWidth && el.scrollWidth <= el.clientWidth
+      })))).toBe(true)
+  }
+  await summary.press('Space')
+  await expect(signals.locator('.quality-note').first()).toBeHidden()
+  expect(reads).toBe(1)
+  expect(extra).toEqual([])
+  const refresh = display.getByRole('button', { name: 'Ver los más recientes' })
+  await refresh.click()
+  await expect(base.nth(1)).toContainText('El resultado no pasó el filtro de calidad.')
+  await expect(hints).toHaveCount(0)
+  await refresh.click()
+  await expect(page.getByRole('alert')).toBeVisible()
+  await expect(display).toHaveCount(0)
+  await expect(page.getByText(marker, { exact: true })).toHaveCount(0)
+  expect(reads).toBe(3)
+})
+
 test('Compara máximos por ajuste y canal sin otra lectura ni desbordes', async ({ page }) => {
   test.setTimeout(30_000)
   await startPrivate(page)
