@@ -47,6 +47,8 @@ impl AudioClient for SlowFirstAck {
 
 const TIME: &str = "Nexa, ¿qué hora es?";
 const ON: &str = "Nexa, prendé la luz";
+const MODEL: &str = "/fast/v1/chat/completions";
+const SHORT: [&str; 2] = ["Nexa, no", "Nexa, cancelá"];
 
 #[derive(Debug)]
 struct Trial {
@@ -83,6 +85,24 @@ async fn probe_with_shadow(text: &str, cut: bool, shadow: &str) -> Result<Trial>
     let receipt = h.client.execute_home_action(seed).await?.into_inner();
     assert_eq!(receipt.status, "confirmed");
     assert_eq!(sent(&ha).await, ["light/turn_on"]);
+    if SHORT.contains(&text) {
+        // A conversational cancellation currently reaches the mock model.
+        // Suggest a contrary action even at maximum reported confidence.
+        let suggestion = json!({
+            "action": {"entity_id":LIGHT, "operation":"turn_on", "params":{}},
+            "confidence":1.0, "reply":"Listo."
+        });
+        let chunk = json!({"choices":[{"delta":{"content":suggestion.to_string()}}]});
+        Mock::given(method("POST"))
+            .and(path(MODEL))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
+            )
+            .mount(&ha)
+            .await;
+    }
 
     let direct = |id: &str| v1::AudioUtterance {
         utterance_id: id.into(),
@@ -146,6 +166,11 @@ async fn probe_with_shadow(text: &str, cut: bool, shadow: &str) -> Result<Trial>
         } else {
             assert_eq!(spoken, "Luz encendida en el escritorio.");
         }
+    }
+    if SHORT.contains(&text) && later["admitted"] == true && later["path"] == "PATH_TYPE_SLOW_LLM" {
+        // Do not shut down the harness while the model could still send a POST.
+        assert_ne!(receive(&mut h.spoken).await?, "Listo.");
+        let _ = event(&mut events, Event::Tts, "c").await?;
     }
     let checks = h
         .tail
@@ -243,6 +268,21 @@ async fn only_a_matching_addressed_prohibition_can_target_the_pending_off() -> R
         assert_eq!(trial.later["admitted"], false, "{trial:?}");
         assert_eq!(trial.playback["status"], "completed", "{text}: {trial:?}");
         assert_eq!(trial.posts, ["light/turn_off"], "{text}: {trial:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_named_cancellation_cannot_authorise_a_replacement_action() -> Result {
+    for text in SHORT {
+        let trial = probe(text, false).await?;
+        assert!(trial.pending_at_c);
+        assert_eq!(trial.playback["status"], "cancelled", "{text}: {trial:?}");
+        if trial.later["admitted"] == true && trial.later["path"] == "PATH_TYPE_SLOW_LLM" {
+            assert_eq!(trial.posts, [MODEL], "{text}: {trial:?}");
+        } else {
+            assert!(trial.posts.is_empty(), "{text}: {trial:?}");
+        }
     }
     Ok(())
 }
