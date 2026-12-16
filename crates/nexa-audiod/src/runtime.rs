@@ -2332,7 +2332,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             });
         let candidate = current.is_none() && !echo && score >= *wake_threshold;
         #[cfg(feature = "voice-lab")]
-        let candidate = candidate && !unsupported;
+        let candidate = candidate && !(option_env!("NEXA_LAB_SP1") == Some("1") && unsupported);
         let wake = if !candidate {
             false
         } else if !interrupted.permits_wake(monitored.map(|view| &view.identity), score, speech) {

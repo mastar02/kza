@@ -50,3 +50,14 @@ no al vencer la toma. No calibrar valores por caso.
   de ASR. No promover sin medición observacional independiente. En
   particular, una corrección a un riesgo de publicación doble puede también
   recuperar una publicación de control previamente tapada por el pulso.
+
+### Control de intervención
+
+El testigo de LP1 inyecta un único pico en el cuadro 30 sobre 100 cuadros
+a 0,001 y VAD nulo. Con el cambio activo en todas las pruebas de laboratorio
+se observó el veto esperado en lugar de la detección que exige ese testigo.
+Se conserva intacta la prueba de referencia y se aísla SP1 con la variable
+**de compilación** `NEXA_LAB_SP1=1` además de `voice-lab`. Ejecutar las
+pruebas regulares sin esa variable y solo la prueba ignorada
+`synthetic_late_pressure` con ella. Los ejecutables de este ensayo no son
+aptos para instalación. La ruta de producción carece de la intervención.
