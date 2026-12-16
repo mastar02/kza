@@ -6,6 +6,7 @@ const OFF: &str = "Nexa, apagad la luz.";
 const ON: &str = "Nexa encended las luces";
 const FORMS: [(&str, bool); 3] = [(OFF, false), (ON, true), ("Nexa prended la luz", true)];
 const MODEL: &str = "/fast/v1/chat/completions";
+const DENIED: &str = "No puedo ejecutar esa acción por voz.";
 
 fn counts(posts: &[String]) -> (usize, usize) {
     let models = posts
@@ -201,6 +202,43 @@ async fn seed_lamp(h: &mut Harness, ha: &MockServer) -> Result {
     Ok(())
 }
 
+// No new requests can start after shutdown. Drain both channels there so a
+// delayed synthesis, a second playback or an orphan frame cannot go unnoticed.
+// Admitted trials have already consumed exactly one playback, but no text.
+async fn finish(mut h: Harness, admitted: bool, label: &str) -> Result<String> {
+    let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
+    let mut played = std::mem::replace(&mut h.played, tokio::sync::mpsc::unbounded_channel().1);
+    h.stop().await?;
+    let reply = if admitted {
+        spoken.try_recv()?
+    } else {
+        String::new()
+    };
+    assert!(
+        spoken.try_recv().is_err() && played.try_recv().is_err(),
+        "{label}"
+    );
+    Ok(reply)
+}
+
+async fn routing(h: &mut Harness) -> Result<Value> {
+    let snapshot = h
+        .client
+        .list_conversations(v1::ListConversationsRequest {
+            actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+            room_id: "escritorio".into(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let rows: Vec<Value> = serde_json::from_str(&snapshot.payload_json)?;
+    let row = rows
+        .iter()
+        .find(|row| row["conversation_id"] == ID)
+        .ok_or("missing turn")?;
+    Ok(row["routing"].clone())
+}
+
 async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
     let (requested, opposite) = if on {
         ("turn_on", "turn_off")
@@ -210,9 +248,13 @@ async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
     // Keep the secondary configuration fixed across a 2x2 cross of packet
     // kind and verifier text. It is independent of the ordinary shadow.
     let dual = case.starts_with("dual_");
+    // Cosmos requires both grants and a unique default at load time.
+    // Pair both exceptions with a positive control under the same policy.
+    let lamp_only = matches!(case, "no_grant" | "shared" | "lamp_reference");
     let (mut h, ha) = setup_with_policy(Mode::Healthy, dual, 1, true, |cfg| {
-        // A two-device plan would require both grants at load time.
-        cfg.ha_controls.room_lighting.remove("escritorio");
+        if lamp_only {
+            cfg.ha_controls.room_lighting.remove("escritorio");
+        }
         if case == "no_grant" {
             cfg.ha_controls
                 .entities
@@ -241,6 +283,10 @@ async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
     );
     assert!(h.config.ha_controls.allows(LIGHT, opposite));
     assert!(h.config.ha_controls.allows(LAMP, requested));
+    assert_eq!(
+        h.config.ha_controls.lighting_for("escritorio").is_some(),
+        !lamp_only
+    );
     assert_eq!(
         h.config
             .rooms
@@ -275,22 +321,41 @@ async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
                 u.parakeet_shadow_text = text.into();
             }
         }
-        "dual_primary_empty" | "no_grant" | "shared" | "verifier_failed" | "reference" => (),
+        "dual_primary_empty" | "no_grant" | "shared" | "verifier_failed" | "reference"
+        | "lamp_reference" => (),
         _ => unreachable!(),
     }
     h.tail.answer(ID, Tail::Quiet).await;
     h.capture_scripted(u, 48_000, vec![read]).await?;
     let verdict = turn(&mut events, ID).await?;
-    if verdict["admitted"] == true {
+    let admitted = verdict["admitted"] == true;
+    if admitted {
         h.playback().await?;
     }
+    if case == "no_grant" {
+        // Recognizing an imperative is distinct from authorizing the action.
+        let route = routing(&mut h).await?;
+        assert_eq!(
+            route["executed_status"], "PermissionDenied",
+            "{text} {route}"
+        );
+        assert_eq!(route["executed_operation"], requested);
+        assert_eq!(route["executed_entity"], LIGHT);
+    }
+    if !lamp_only {
+        let hit = matches!(case, "reference" | "dual_primary_empty");
+        check_lighting(&mut h, if hit { on } else { !on }, false, text).await?;
+    }
     let tails = h.tail.requests.lock().await.len();
-    let reply = h.spoken.try_recv().unwrap_or_default();
     let mut receipts = history(&mut h).await?;
     receipts.retain(|r| r.request_id != "seed");
     drop(events);
-    h.stop().await?;
-    let posts = sent(&ha).await.into_iter().skip(usize::from(!on)).collect();
+    let reply = finish(h, admitted, case).await?;
+    let posts: Vec<_> = sent(&ha).await.into_iter().skip(usize::from(!on)).collect();
+    assert!(
+        !posts.iter().any(|p| p.starts_with("/cloud/v1/")),
+        "{text} {case} {posts:?}"
+    );
     Ok(Trial {
         turn: verdict,
         tails,
@@ -300,11 +365,42 @@ async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
     })
 }
 
+fn check_veto(trial: &Trial, text: &str, case: &str) {
+    trial.no_action(&format!("{text} {case}"));
+    if case == "no_grant" {
+        assert_eq!(trial.turn["admitted"], true);
+        assert_eq!(trial.turn["path"], "PATH_TYPE_FAST_DOMOTICS");
+        assert_eq!(trial.turn["reason"], "local_light_courtesy");
+        assert_eq!(trial.reply, "No pude enviar la orden.");
+        assert!(trial.posts.is_empty());
+    } else if trial.turn["admitted"] == true {
+        // A conversational fallback is safe. Its local model is an unmounted
+        // endpoint in these trials, so it cannot provide an actionable answer.
+        assert_eq!(
+            trial.turn["path"], "PATH_TYPE_SLOW_LLM",
+            "{text} {case} {trial:?}"
+        );
+        assert!(trial.turn["reason"].is_null(), "{text} {case} {trial:?}");
+        assert!(!trial.posts.is_empty() && trial.posts.iter().all(|p| p == MODEL));
+        assert_eq!(
+            trial.reply, "No pude responder en este momento.",
+            "{text} {case}"
+        );
+    } else {
+        assert!(trial.turn["reason"].is_string());
+        assert!(
+            trial.posts.is_empty() && trial.reply.is_empty(),
+            "{text} {case} {trial:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_single_read_needs_confidence_a_unique_grant_and_no_configured_verifier() -> Result {
     for (text, on) in FORMS {
         for case in [
             "reference",
+            "lamp_reference",
             "weak",
             "silence",
             "compression",
@@ -315,10 +411,11 @@ async fn a_single_read_needs_confidence_a_unique_grant_and_no_configured_verifie
             "verifier_matched",
         ] {
             let trial = scripted_trial(text, on, case).await?;
-            if case == "reference" {
+            if matches!(case, "reference" | "lamp_reference") {
                 assert!(trial.confirmed(false, on), "{text} {trial:?}");
+                assert_eq!(trial.turn["reason"], "local_light_courtesy");
             } else {
-                trial.no_action(&format!("{text} {case}"));
+                check_veto(&trial, text, case);
             }
         }
     }
@@ -342,15 +439,13 @@ async fn enabling_secondary_detection_never_turns_a_plural_into_a_paired_switch(
             );
             if case == "dual_primary_empty" {
                 assert!(trial.confirmed(false, on), "{text} {trial:?}");
+                assert_eq!(trial.turn["reason"], "local_light_courtesy");
             } else {
-                trial.no_action(&format!("{text} {case}"));
+                check_veto(&trial, text, case);
             }
             if gate.is_some() {
                 assert_eq!(trial.turn["admitted"], false, "{text} {case}");
-                assert!(
-                    trial.posts.is_empty() && trial.reply.is_empty(),
-                    "{text} {case} {trial:?}"
-                );
+                assert_eq!(trial.turn["reason"], "unverified_multi_rate_wake");
             }
         }
     }
@@ -358,18 +453,6 @@ async fn enabling_secondary_detection_never_turns_a_plural_into_a_paired_switch(
 }
 
 async fn local_denial(h: &mut Harness, events: &mut Events, text: &str) -> Result {
-    let reply = receive(&mut h.spoken).await?;
-    // An answer generated by this specific double ("Listo.") would falsely
-    // claim success. Accept only the local router's explicit denials.
-    assert!(
-        matches!(
-            reply.as_str(),
-            "No puedo ejecutar esa acción por voz."
-                | "No hice cambios en la casa."
-                | "No pude verificar el estado. No hice cambios."
-        ),
-        "{text} {reply:?}"
-    );
     let frames = h.playback().await?;
     assert!(frames.iter().any(|chunk| !chunk.pcm_f32le.is_empty()));
     assert!(
@@ -384,6 +467,14 @@ async fn local_denial(h: &mut Harness, events: &mut Events, text: &str) -> Resul
             state
         );
     }
+    // These are rejected OFF proposals, not requests to read device state.
+    // Require the actual denial in history, separately from the mock's text.
+    let route = routing(h).await?;
+    assert_eq!(route["executed_status"], "denied_action", "{text} {route}");
+    assert_eq!(route["executed_entity"], LIGHT);
+    assert_eq!(route["executed_operation"], "turn_off");
+    assert_eq!(route["reply"], DENIED);
+    assert_eq!(route["playback_status"], "completed");
     Ok(())
 }
 
@@ -440,15 +531,10 @@ async fn an_actionable_model_reply_never_completes_the_verb_or_restores_a_veto()
         assert_eq!(receipts[0].request_id, "seed");
         check_lighting(&mut h, true, false, text).await?;
         drop(events);
-        // Keep collecting through shutdown to catch an extra or late reply,
-        // including in the two cases that never start playback.
-        let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
-        let mut played = std::mem::replace(&mut h.played, tokio::sync::mpsc::unbounded_channel().1);
-        h.stop().await?;
-        assert!(
-            spoken.try_recv().is_err() && played.try_recv().is_err(),
-            "{text}"
-        );
+        let reply = finish(h, silent.is_none(), text).await?;
+        if silent.is_none() {
+            assert_eq!(reply, DENIED, "{text} {verdict}");
+        }
         // Exact inventory excludes the cloud gateway, Cosmos and retries.
         assert_eq!(sent(&ha).await, expected, "{text} {verdict}");
     }
