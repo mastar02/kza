@@ -80,3 +80,37 @@ selladas no prueba el origen de una inferencia de GPU ni reproduce tiempos.
 Un diagnóstico en esta grilla nunca autoriza actuar con un verbo ausente,
 grabar audio fuera de consentimiento, obtener una voz de referencia
 personal o atribuir la acción a un dispositivo particular.
+
+## Reproducción
+
+Protocolo del clasificador en `eb0cb81e`, del generador en `d61f91e9`
+y de la medición en `89f95d95`. Trabajar con el mismo commit limpio y
+entorno de laboratorio en las tres etapas. En Linux como usuario de
+desarrollo, `L` es la raíz local de los cuatro bancos sintéticos con
+las rutas y pesos de [DT1](DECODER_TIME.md). Crear antes `BANK` y obtener
+`BANK_SHA` de [VP1-D](POLARITY_CORPUS.md). Conservar por separado cada
+SHA-256 impreso. Usar destinos nuevos, absolutos y externos a Git.
+
+```bash
+set -euo pipefail
+umask 077
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+P=tests-v2/voice_lab/polarity_probe.py
+BASE=("$L" "$BANK" "$BANK_SHA" "$L/vp1-enc")
+python -B "$P" check "${BASE[@]}"
+CUDA_VISIBLE_DEVICES=0 python -B "$P" extract "${BASE[@]}"
+FEAT_SHA=$(sha256sum "$L/vp1-enc/run.json" | cut -c1-64)
+PAIR=("${BASE[@]}" "$FEAT_SHA" "$L/vp1-eval")
+python -B "$P" score "${PAIR[@]}"
+SCORE_SHA=$(sha256sum "$L/vp1-eval/run.json" | cut -c1-64)
+python -B "$P" verify "${PAIR[@]}" "$SCORE_SHA"
+```
+
+Solo `extract` inicia una inferencia de GPU. No correr otra campaña
+de GPU en paralelo. Para una auditoría posterior usar los valores originales
+de `BANK_SHA`, `FEAT_SHA` y `SCORE_SHA`. El informe de características
+incluye el índice de reutilización de PCM idénticos y el resumen de costes
+de las extracciones únicas. El de puntuaciones se vuelve a calcular
+en CPU. Los resultados y las características se mantienen fuera de Git.
+Las pruebas del estimador requieren el entorno de ML con la versión fijada
+de scikit-learn.
