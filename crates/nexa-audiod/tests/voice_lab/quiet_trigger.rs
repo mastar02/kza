@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use nexa_audiod::dsp::{FRAME_SAMPLES, frame_rms};
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
 
 use super::{RawWake, cases, cases_from, env};
 
@@ -51,11 +52,20 @@ fn allowed(key: &OsStr) -> bool {
         )
 }
 
+fn absent(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn external(path: &Path) {
+    // A pinned file cannot contain .git. Start at its parent to avoid
+    // conflating ENOTDIR with proof that the marker is absent.
+    let mut dirs = path.ancestors().skip(usize::from(path.is_file()));
     assert!(
         path.is_absolute()
-            && path.canonicalize().unwrap() == path
-            && !path.ancestors().any(|p| p.join(".git").exists()),
+            && path
+                .canonicalize()
+                .is_ok_and(|p| p.as_os_str() == path.as_os_str())
+            && dirs.all(|p| absent(&p.join(".git"))),
         "QD10 requires canonical paths outside Git"
     );
 }
@@ -85,11 +95,31 @@ fn inputs(root: &Path, models: &Path) -> Vec<u8> {
     manifest
 }
 
+fn new_destinations(capture: &Path) -> PathBuf {
+    let Some((parent, name)) = capture.parent().zip(capture.file_name()) else {
+        panic!("QD10 requires a canonical capture filename");
+    };
+    external(parent);
+    // Path equality alone ignores repeated separators and a trailing slash.
+    assert!(
+        parent.is_dir() && parent.join(name).as_os_str() == capture.as_os_str(),
+        "QD10 requires a canonical capture filename"
+    );
+    let mut filename = capture.as_os_str().to_owned();
+    filename.push(".qd10.jsonl");
+    let report = PathBuf::from(filename);
+    for path in [capture, &report] {
+        assert!(absent(path), "QD10 requires new output files");
+    }
+    report
+}
+
 pub(super) struct Trial {
     manifest: Vec<u8>,
     root: PathBuf,
     models: PathBuf,
-    out: PathBuf,
+    capture: PathBuf,
+    rows: NamedTempFile,
     records: Vec<u8>,
     next: usize,
 }
@@ -111,39 +141,48 @@ impl Trial {
                 && env::vars_os().all(|(k, _)| allowed(&k)),
             "QD10 requires qd10, only primary at 0.40 and no other laboratory options"
         );
-        let mut filename = capture.as_os_str().to_owned();
-        filename.push(".qd10.jsonl");
-        let out = PathBuf::from(filename);
-        external(capture.parent().unwrap());
-        for path in [capture, &out] {
-            assert!(
-                matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
-                "QD10 requires new output files"
-            );
-        }
+        new_destinations(capture);
         Some(Self {
             manifest: inputs(root, models),
             root: root.to_owned(),
             models: models.to_owned(),
-            out,
+            capture: capture.to_owned(),
+            rows: NamedTempFile::new_in(capture.parent().unwrap()).unwrap(),
             records: Vec::new(),
             next: 0,
         })
     }
 
-    pub(super) fn complete(&mut self, cursor: Cursor, result: &Value) {
+    pub(super) fn complete(&mut self, cursor: Cursor, row: &Value, result: &Value) {
         assert!(self.next < WAVES);
-        writeln!(self.records, "{}", cursor.finish(self.next, result)).unwrap();
+        let record = cursor.finish(self.next, row, result);
+        writeln!(self.records, "{record}").unwrap();
+        writeln!(self.rows, "{result}").unwrap();
         self.next += 1;
     }
 
     pub(super) fn finish(self, n: usize) {
         assert_eq!((n, self.next), (WAVES, WAVES), "incomplete QD10 bank");
         inputs(&self.root, &self.models);
-        let mut temp = tempfile::NamedTempFile::new_in(self.out.parent().unwrap()).unwrap();
+        self.publish();
+    }
+
+    fn publish(self) {
+        self.persist_pair(|| {}).unwrap();
+    }
+
+    fn persist_pair(self, between: impl FnOnce()) -> Result<fs::File, tempfile::PersistError> {
+        let report = new_destinations(&self.capture);
+        let mut temp = NamedTempFile::new_in(report.parent().unwrap()).unwrap();
         temp.write_all(&self.records).unwrap();
         temp.as_file().sync_all().unwrap();
-        temp.persist_noclobber(self.out).unwrap();
+        self.rows.as_file().sync_all().unwrap();
+        // A late collision may leave this report beside another writer's
+        // capture. Never unlink either name on failure. Only pin both files
+        // after a successful run. QD10-S checks both external digests.
+        temp.persist_noclobber(report)?;
+        between();
+        self.rows.persist_noclobber(self.capture)
     }
 }
 
@@ -173,8 +212,8 @@ enum Step {
 }
 
 struct State {
-    // Same Arc as Pcm. Validate the two model inputs against the manifest's
-    // WAV at this index. No second copy or per-frame report.
+    // Same Arc as Pcm, decoded by cases_from after verifying the WAV digest.
+    // Check each pair of model inputs against this buffer without copying it.
     pcm: Arc<[f32]>,
     step: Step,
     run: u8,
@@ -200,7 +239,10 @@ pub(super) struct Cursor(Arc<Mutex<State>>);
 
 impl Cursor {
     pub(super) fn new(pcm: Arc<[f32]>) -> Self {
-        assert!(!pcm.is_empty() && pcm.len().is_multiple_of(FRAME_SAMPLES));
+        assert!(
+            !pcm.is_empty() && pcm.len().is_multiple_of(FRAME_SAMPLES),
+            "QD10 requires nonempty whole frames"
+        );
         Self(Arc::new(Mutex::new(State {
             pcm,
             step: Step::Start,
@@ -264,7 +306,7 @@ impl Cursor {
         if hide { 0.0 } else { raw.primary }
     }
 
-    fn finish(self, index: usize, result: &Value) -> Value {
+    fn finish(self, index: usize, row: &Value, result: &Value) -> Value {
         let s = Arc::try_unwrap(self.0)
             .unwrap_or_else(|_| panic!("active QD10 worker"))
             .into_inner()
@@ -282,13 +324,21 @@ impl Cursor {
             trace
                 .iter()
                 .filter(|r| r[0].as_f64().unwrap() as f32 >= GATE)
-                .count()
+                .count(),
+            "QD10 trace crossing mismatch"
         );
         assert_eq!(s.raw, s.masked + s.valid);
         assert!(s.masked <= s.low26 && s.low26 <= s.frames);
+        // cases_from has validated the manifest strings and WAV contents.
+        for key in ["id", "sha256"] {
+            assert!(
+                row[key].is_string() && row[key] == result[key],
+                "QD10 capture identity mismatch"
+            );
+        }
         json!({
             "schema": "nexa-synthetic-quiet-trigger-v1",
-            "index": index, "id": result["id"], "sha256": result["sha256"],
+            "index": index, "id": row["id"], "sha256": row["sha256"],
             "frames": s.frames, "low26": s.low26, "raw": s.raw, "masked": s.masked,
             "valid": s.valid
         })

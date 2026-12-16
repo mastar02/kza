@@ -58,6 +58,7 @@ fn run(data: &[Frame], active: bool) -> (Vec<f32>, Option<Value>) {
     let record = low.map(|c| {
         c.finish(
             12,
+            &json!({"id":"tune-0", "sha256":"wave"}),
             &json!({
                 "id":"tune-0", "sha256":"wave", "frames":data.len(), "trace":trace,
                 "shadow":"synthetic-sentinel"
@@ -123,11 +124,27 @@ fn controls_include_digital_silence_and_never_create_a_crossing() {
 
 #[test]
 fn malformed_missing_reordered_or_restarted_inference_is_fatal() {
-    for bad in 0..17 {
-        let result = catch_unwind(|| {
+    for len in [0, FRAME_SAMPLES - 1] {
+        rejected("nonempty whole frames", || {
+            Cursor::new(Arc::from(vec![0.; len]));
+        });
+    }
+    for bad in 0..22 {
+        let reason = match bad {
+            0 => "unexpected QD10 wake reset",
+            1 => "unexpected QD10 reset",
+            2 | 6 | 7 | 17 => "invalid QD10 VAD",
+            3 | 4 | 13 | 15 => "QD10 frame mismatch",
+            5 | 14 => "unexpected QD10 wake",
+            12 => "incomplete QD10 inference",
+            16 => "QD10 trace crossing mismatch",
+            _ => "invalid QD10 wake",
+        };
+        rejected(reason, || {
             let frame = [0.; FRAME_SAMPLES];
             let other = [0.1; FRAME_SAMPLES];
             let c = Cursor::new(Arc::from(frame));
+            let row = json!({"id":"tune-0","sha256":"wave"});
             let mut raw = RawWake {
                 primary: GATE,
                 bank: None,
@@ -145,6 +162,7 @@ fn malformed_missing_reordered_or_restarted_inference_is_fatal() {
                 4 => c.vad(&frame[..10], 0.),
                 5 => (),
                 6 => c.vad(&frame, 1.1),
+                17 => c.vad(&frame, -0.1),
                 _ => c.vad(&frame, 0.),
             }
             match bad {
@@ -153,8 +171,16 @@ fn malformed_missing_reordered_or_restarted_inference_is_fatal() {
                 9 => raw.probe = Some(0.),
                 10 => raw.primary = -0.1,
                 11 => raw.native_ms = f32::INFINITY,
+                18 => raw.primary = 1.1,
+                19 => raw.primary = f32::NAN,
+                20 => raw.native_ms = -1.,
+                21 => raw.native_ms = f32::NAN,
                 12 => {
-                    c.finish(0, &json!({"trace":[],"frames":0}));
+                    c.finish(
+                        0,
+                        &row,
+                        &json!({"id":"tune-0","sha256":"wave","trace":[],"frames":0}),
+                    );
                     return;
                 }
                 _ => (),
@@ -166,12 +192,15 @@ fn malformed_missing_reordered_or_restarted_inference_is_fatal() {
                 }
                 15 => c.vad(&frame, 0.),
                 16 => {
-                    c.finish(0, &json!({"trace":[[0.0]],"frames":1}));
+                    c.finish(
+                        0,
+                        &row,
+                        &json!({"id":"tune-0","sha256":"wave","trace":[[0.0]],"frames":1}),
+                    );
                 }
                 _ => (),
             };
         });
-        assert!(result.is_err(), "bad observation {bad}");
     }
 }
 
@@ -184,6 +213,7 @@ fn options_are_exclusive_and_fail_before_loading_models_or_creating_files() {
         ("QUIET_TRIGGER", ""),
         ("PRIMARY_ONLY", "0"),
         ("THRESHOLD", "0.401"),
+        ("THRESHOLD", "0.4"),
         ("WAKE", "alternate"),
         ("CACHE_READ", "unused"),
         ("CACHE_WRITE", "unused"),
@@ -238,6 +268,7 @@ fn correct_flags_still_require_the_exact_bank_and_two_new_files() {
         );
     };
     for entry in [
+        "ambient::synthetic_ambient",
         "synthetic_activity",
         "synthetic_replay_reference",
         "synthetic_verifier_phase",
@@ -245,6 +276,12 @@ fn correct_flags_still_require_the_exact_bank_and_two_new_files() {
     ] {
         reject(entry, "QD10 requires synthetic_capture");
     }
+    let absent = command(&root, "synthetic_capture")
+        .env_remove("NEXA_LAB_THRESHOLD")
+        .output()
+        .unwrap();
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("QD10 requires qd10"));
     fs::write(root.join("manifest.jsonl"), b"synthetic sentinel").unwrap();
     reject("synthetic_capture", "unexpected QD10 input");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
@@ -255,4 +292,190 @@ fn correct_flags_still_require_the_exact_bank_and_two_new_files() {
         assert_eq!(fs::read(&path).unwrap(), b"previous");
         fs::remove_file(path).unwrap();
     }
+}
+
+fn rejected(reason: &str, run: impl FnOnce() + std::panic::UnwindSafe) {
+    let panic = catch_unwind(run).unwrap_err();
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap();
+    assert!(message.contains(reason), "{message}");
+}
+
+#[test]
+fn only_literal_canonical_new_output_paths_are_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let capture = root.join("capture.jsonl");
+    assert_eq!(
+        new_destinations(&capture),
+        root.join("capture.jsonl.qd10.jsonl")
+    );
+    std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
+    for path in [
+        PathBuf::from("/"),
+        PathBuf::from("capture.jsonl"),
+        PathBuf::from(format!("{}/", capture.display())),
+        PathBuf::from(format!("{}//capture.jsonl", root.display())),
+        root.join("alias/capture.jsonl"),
+    ] {
+        rejected("canonical", || {
+            new_destinations(&path);
+        });
+    }
+    std::os::unix::fs::symlink("missing", &capture).unwrap();
+    rejected("new output files", || {
+        new_destinations(&capture);
+    });
+    fs::create_dir(root.join(".git")).unwrap();
+    rejected("outside Git", || {
+        new_destinations(&root.join("other"));
+    });
+}
+
+#[test]
+fn even_a_dangling_git_marker_invalidates_both_inputs_and_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let input = nested.join("input");
+    fs::File::create_new(&input).unwrap();
+    external(&input);
+    std::os::unix::fs::symlink("missing", root.join(".git")).unwrap();
+    rejected("outside Git", || external(&input));
+    rejected("outside Git", || {
+        new_destinations(&nested.join("capture.jsonl"));
+    });
+}
+
+fn sample(index: usize) -> (Cursor, Value, Value) {
+    let frame = [0.; FRAME_SAMPLES];
+    let c = Cursor::new(Arc::from(frame));
+    c.reset_vad();
+    c.reset_wake();
+    c.vad(&frame, 0.);
+    let score = c.wake(
+        &frame,
+        RawWake {
+            primary: GATE,
+            bank: None,
+            probe: None,
+            native_ms: 1.,
+        },
+    );
+    let row = json!({"id":format!("tune-{index}"),"sha256":"a".repeat(64)});
+    let result = json!({"id":row["id"],"sha256":row["sha256"],"frames":1,"trace":[[score,0.,1.]]});
+    (c, row, result)
+}
+
+#[test]
+fn identity_is_required_and_checked_against_the_current_row() {
+    for key in ["id", "sha256"] {
+        for bad in [
+            None,
+            Some(Value::Null),
+            Some(json!(12)),
+            Some(json!("different")),
+        ] {
+            let (c, row, mut result) = sample(0);
+            result.as_object_mut().unwrap().remove(key);
+            if let Some(value) = bad {
+                result[key] = value;
+            }
+            rejected("QD10 capture identity mismatch", || {
+                c.finish(0, &row, &result);
+            });
+        }
+    }
+    let (c, row, result) = sample(0);
+    let _active = c.clone();
+    rejected("active QD10 worker", || {
+        c.finish(0, &row, &result);
+    });
+}
+
+// Only the staging and publication code is exercised here. No real manifest,
+// assets or inference are used to manufacture a passing end-to-end run.
+fn stage(root: &Path, n: usize) -> Trial {
+    let mut trial = Trial {
+        manifest: Vec::new(),
+        root: root.to_owned(),
+        models: root.to_owned(),
+        capture: root.join("capture.jsonl"),
+        rows: NamedTempFile::new_in(root).unwrap(),
+        records: Vec::new(),
+        next: 0,
+    };
+    for index in 0..n {
+        let (c, row, result) = sample(index);
+        trial.complete(c, &row, &result);
+    }
+    new_destinations(&trial.capture);
+    trial
+}
+
+#[test]
+fn incomplete_bank_or_final_pin_failure_exposes_neither_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("manifest.jsonl"), b"changed").unwrap();
+    for (n, reason) in [
+        (1, "incomplete QD10 bank"),
+        (WAVES, "unexpected QD10 input"),
+    ] {
+        let trial = stage(&root, n);
+        rejected(reason, || trial.finish(n));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn publication_preserves_jsonl_bytes_and_never_replaces_a_late_arrival() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let capture = root.join("capture.jsonl");
+    let side = new_destinations(&capture);
+    for path in [&capture, &side] {
+        let trial = stage(&root, 1);
+        fs::write(path, b"previous").unwrap();
+        rejected("new output files", || trial.publish());
+        assert_eq!(fs::read(path).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_file(path).unwrap();
+    }
+    stage(&root, 1).publish();
+    let (_, row, result) = sample(0);
+    let record = json!({
+        "schema":"nexa-synthetic-quiet-trigger-v1","index":0,"id":row["id"],"sha256":row["sha256"],
+        "frames":1,"low26":0,"raw":1,"masked":0,"valid":1
+    });
+    assert_eq!(fs::read_to_string(capture).unwrap(), format!("{result}\n"));
+    assert_eq!(fs::read_to_string(side).unwrap(), format!("{record}\n"));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+}
+
+#[test]
+fn a_collision_after_the_report_fails_without_overwriting_or_rolling_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let trial = stage(&root, 1);
+    let capture = trial.capture.clone();
+    let side = new_destinations(&capture);
+    let records = trial.records.clone();
+    let collision = trial
+        .persist_pair(|| {
+            // The preflight has succeeded and the first final name exists.
+            assert_eq!(fs::read(&side).unwrap(), records);
+            let mut other = fs::File::create_new(&capture).unwrap();
+            other.write_all(b"other writer").unwrap();
+        })
+        .unwrap_err();
+    assert_eq!(collision.error.kind(), std::io::ErrorKind::AlreadyExists);
+    drop(collision);
+    assert_eq!(fs::read(&capture).unwrap(), b"other writer");
+    assert_eq!(fs::read(&side).unwrap(), records);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 }
