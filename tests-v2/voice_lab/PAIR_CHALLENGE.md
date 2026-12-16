@@ -165,7 +165,7 @@ incluidas las 288 huellas de WAV. Ninguna verificación escribe en el banco.
 
 Para una captura nativa de referencia usar un entorno sin otras variables
 `NEXA_LAB_*`. El ensayo existente comprueba la geometría de cada WAV y
-su SHA-256. QC1 queda fuera de las cachés registradas de inferencia.
+su SHA-256. Esta primera ejecución no requiere caché.
 
 ```bash
 ORT_DYLIB_PATH="$L/assets/lib/libonnxruntime.so" \
@@ -184,3 +184,22 @@ en el banco. El ASR, los recibos y la evaluación de efectos corresponden
 a las herramientas del laboratorio. La captura acelerada consulta el fin
 de frase al cerrar cada WAV. Requiere una medición distinta para saber
 qué evidencia estaba disponible a los 250 ms en vivo.
+
+## Reutilización de la misma inferencia
+
+En `db521d65` se generaron los 288 WAV con Piper en Linux. Una segunda
+síntesis completa coincidió bit a bit. Se registró en la prueba
+`hardware,voice-lab` únicamente este manifiesto de 288 entradas.
+
+- SHA-256 de `manifest.jsonl` `9d7a376bf9e82b86b55bd4c3fd0dfa3c9a8e245e7b48fdea71b88ad1b0ef952a`
+- SHA-256 de `run.json` de generación `23ce353ddc3d05f900110713f21e133c68a759b289bfec1e2b56fcb50800ad11`
+
+Para comparar las tres capturas, usar el [protocolo de caché](INFERENCE_CACHE.md)
+con `NEXA_LAB_BANK="$B"`. Escribir una única vez con banco, umbral 0,40,
+P12 a 0,90 y sin demoras. Conservar la huella externa y leer en tres
+pasadas independientes. Para la habitual retirar la sonda y su mínimo.
+Para H90 mantener ambos parámetros. Para la subordinada agregar
+`NEXA_LAB_PROBE_SUBORDINATE=1` a H90. Comprobar la huella de la caché
+antes y después, las tres trazas comunes y los recortes habituales.
+El verificador Parakeet se vuelve a ejecutar. La etiqueta de transporte
+`tune` no habilita el uso de QC1 como banco de ajuste ordinario.
