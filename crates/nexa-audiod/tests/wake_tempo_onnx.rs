@@ -244,7 +244,9 @@ fn run(slot: usize, clip: &Clip, engines: &mut [Meter; 3]) -> Value {
         let [original, a, b] = engines;
         let mut bank = WakeBank::new(original, Some([a, b]));
         bank.reset();
-        for frame in input.chunks_exact(FRAME) {
+        let (blocks, tail) = input.as_chunks::<FRAME>();
+        assert!(tail.is_empty());
+        for frame in blocks {
             bank.wake_score(frame).unwrap();
             assert!(bank.additional_score().is_some());
         }
