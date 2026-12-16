@@ -7,6 +7,8 @@ use prost::Message;
 mod audit;
 #[path = "session/observe.rs"]
 mod observe;
+#[path = "session/onset.rs"]
+mod onset;
 #[path = "session/tests.rs"]
 mod tests;
 
@@ -54,6 +56,9 @@ impl Slot {
 }
 
 fn sessions(raw: &str, policy: &str) -> Result<Vec<Vec<Slot>>> {
+    if policy == "onset" {
+        return onset::sessions(raw);
+    }
     if !matches!(policy, "current" | "h90" | "subordinate") {
         return Err("session requires a native policy".into());
     }
