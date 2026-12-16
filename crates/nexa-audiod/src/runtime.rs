@@ -2038,6 +2038,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut interrupted = InterruptedSpeech::default();
     let mut echo_tail = crate::echo::EchoTail::default();
     let mut near_wake_logged_at: Option<Instant> = None;
+    let mut missing_arrivals = 0_u64;
     // A new capture epoch starts with an empty diagnostic window.
     let mut recent_scores = crate::wake_peak::RecentScores::new();
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
@@ -2163,7 +2164,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         frame_deadline = None;
         // Retain the decision clock for all existing deadlines. If a source
         // gap broke alignment, the frame is at least here before inference.
-        let arrived = consumer.take_arrival().unwrap_or_else(Instant::now);
+        let arrived = consumer.take_arrival().unwrap_or_else(|| {
+            let available = Instant::now();
+            missing_arrivals = missing_arrivals.saturating_add(1);
+            if missing_arrivals.is_power_of_two() {
+                tracing::warn!(room_id = %room.room_id, missing_arrivals,
+                    "missing capture arrival, using read completion for duplicate check");
+            }
+            available
+        });
         let channels = consumer.take_channels(ambient_clock.generation);
 
         let rms = frame_rms(&frame);

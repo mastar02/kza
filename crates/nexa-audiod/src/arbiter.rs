@@ -1005,6 +1005,7 @@ fn prune(claims: &mut Vec<Claim>, now: Instant) {
 mod tests {
     use super::*;
 
+    mod arrival;
     mod localization;
     mod range_matrix;
     mod retrigger;
