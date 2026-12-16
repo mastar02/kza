@@ -17,6 +17,7 @@ fn replay() -> TranscribeResponse {
         compression_ratio: 1.0,
         no_speech_prob: 0.03,
         wake_replay: Some(WakeReplay {
+            rates: None,
             recipe: "oww-p12-v1".into(),
             primary_peak: Some(0.0),
             probe_peak: Some(1.0),

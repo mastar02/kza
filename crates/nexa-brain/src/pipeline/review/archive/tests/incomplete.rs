@@ -156,6 +156,7 @@ fn a_published_request_has_priority_and_only_it_uses_command_hints() {
         assert_eq!(input.pcm_f32le.len(), bytes().len());
         let reply = TranscribeResponse {
             wake_replay: Some(nexa_proto::v1::WakeReplay {
+                rates: None,
                 recipe: "oww-p12-v1".into(),
                 primary_peak: Some(0.0),
                 probe_peak: Some(0.99),

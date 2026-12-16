@@ -335,6 +335,7 @@ impl MlService for Ml {
                 model_id: "whisper-v3-turbo".into(),
                 // Keep the shortest fixture on the pre-replay contract.
                 wake_replay: (samples > 1280).then_some(nexa_proto::v1::WakeReplay {
+                    rates: None,
                     recipe: "oww-p12-v1".into(),
                     primary_peak: Some(0.5),
                     probe_peak: Some(0.0),

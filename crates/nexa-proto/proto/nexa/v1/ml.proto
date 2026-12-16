@@ -48,6 +48,8 @@ message TranscribeRequest {
   string initial_prompt = 5;
   string hotwords = 6;
   uint32 beam_size = 7;
+  // Opt in only for a private STT_MODE_REVIEW comparison. Never a live wake.
+  bool include_wake_rates = 8;
 }
 
 message TranscribeResponse {
@@ -70,6 +72,19 @@ message WakeReplay {
   optional float probe_peak = 3;
   uint32 primary_frame = 4;
   uint32 probe_frame = 5;
+  // Optional, independent of the validity of the base pair and transcription.
+  WakeRates rates = 6;
+}
+
+// First maxima at 11/10 and 12/10, measured on the source clip with
+// 30 leading and 10 trailing silent blocks. Frames are one-based in
+// EACH VIEW after excluding its 33 or 36 emitted context blocks.
+message WakeRates {
+  string recipe = 1; // "oww-tempo-v1", same classifier as primary
+  optional float peak_11 = 2;
+  uint32 frame_11 = 3;
+  optional float peak_12 = 4;
+  uint32 frame_12 = 5;
 }
 
 message SynthesizeRequest {

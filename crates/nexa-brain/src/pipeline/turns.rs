@@ -668,6 +668,7 @@ impl Brain {
         let response = self
             .ml
             .transcribe(TranscribeRequest {
+                include_wake_rates: false,
                 pcm_f32le: utterance.pcm_f32le.clone(),
                 sample_rate: utterance.sample_rate,
                 language: self.config.core.nlu.language.clone(),
