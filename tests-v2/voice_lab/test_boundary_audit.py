@@ -87,6 +87,16 @@ def test_pcm_signed_scale_and_clip():
             audit.check_pcm(other, dict(case, sha256=sha(other)), [])
 
 
+@pytest.mark.parametrize("start,end", [(False, 4), (0, True), (0, 5), (-4, 4), (0, 0)])
+def test_pcm_rejects_clamped_slice_even_if_digest_matches(start, end):
+    body = to_wave(bytes(8))
+    case = dict(sha256=sha(body), samples=4)
+    pcm = struct.pack("<4f", 0.0, 0.0, 0.0, 0.0)
+    clip = dict(start=start, end=end, pcm=sha(pcm[4 * start : 4 * end]))
+    with pytest.raises(Invalid, match="ea2_pcm"):
+        audit.check_pcm(body, case, [clip])
+
+
 def test_boundary_veto_cannot_add_or_release_or_replace():
     def arm(tail, end=3):
         return dict(clip=dict(tail=tail, end=end) if tail else None)
