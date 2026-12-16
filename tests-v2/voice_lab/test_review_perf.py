@@ -95,12 +95,23 @@ def test_fixed_grid_interleaves_extremes_and_uses_an_independent_warmup():
     ]
     assert inp.RUNS == THREADS
     assert inp.indices(0) == list(range(16)) == inp.indices(7)[::-1]
-    assert sha((inp.exp.LAB / "REVIEW_PERF.md").read_bytes()) == inp.PROTOCOL
     with pytest.raises(Invalid):
         inp.select(rows[:-1])
     rows[0]["pcm_sha256"] = rows[-1]["pcm_sha256"]
     with pytest.raises(Invalid):
         inp.select(rows)
+
+
+def test_protocol_is_present_and_a_changed_copy_blocks_preflight(monkeypatch, tmp_path):
+    protocol = inp.exp.LAB / "REVIEW_PERF.md"
+    assert protocol.is_file() and not protocol.is_symlink()
+    original = protocol.read_bytes()
+    assert sha(original) == inp.PROTOCOL
+    (tmp_path / protocol.name).write_bytes(original + b"changed")
+    monkeypatch.setattr(inp.exp, "LAB", tmp_path)
+    monkeypatch.setattr(inp.exp, "source", lambda: pytest.fail("checked Git first"))
+    with pytest.raises(Invalid, match="^rw6_protocol$"):
+        inp.software()
 
 
 def test_repeat_order_and_each_contemporaneous_control(blocks):
@@ -196,21 +207,40 @@ def test_budget_cpu_and_tail_boundaries():
     assert set(score.limits(x, base, True)) == {"median", "budget", "cores"}
 
 
+@pytest.mark.parametrize("ordinal", range(len(THREADS)))
 def test_child_loader_uses_checked_local_options_and_never_emits_text(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, ordinal
 ):
+    monkeypatch.syspath_prepend(str(inp.WORKER))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    from nexa_ml import review, whisper_slot
+
+    # Both control runs must actually call the production loader. Keep its
+    # offline and bundle checks intact, replacing only the native constructor.
+    models = tmp_path / "assets/models"
+    root = models / "whisper-large-v3"
+    root.mkdir(parents=True)
+    for filename in inp.MEMBERS:
+        (root / filename).touch()
+    control = review.review_loader
+    delegated = []
+    loaded = []
     seen = []
     released = []
 
+    def track(models_dir, *, offline):
+        load = control(models_dir, offline=offline)
+
+        def run():
+            delegated.append((models_dir, offline))
+            return load()
+
+        return run
+
     def loader(name, **kwargs):
-        assert name == str(tmp_path / "assets/models/whisper-large-v3")
-        assert kwargs == dict(
-            device="cpu",
-            compute_type="int8",
-            cpu_threads=6,
-            num_workers=1,
-            local_files_only=True,
-        )
+        loaded.append((name, kwargs))
         return Obj(
             model=Obj(
                 device="cpu",
@@ -220,7 +250,7 @@ def test_child_loader_uses_checked_local_options_and_never_emits_text(
         )
 
     def fake_review(model, pcm, options, name):
-        assert options == ("es", 1, False, None, None)
+        assert options == whisper_slot.TranscribeOptions("es", 1, False, None, None)
         seen.append(int(pcm[0] * 32))
         return Obj(
             text=SECRET,
@@ -231,25 +261,8 @@ def test_child_loader_uses_checked_local_options_and_never_emits_text(
             no_speech_prob=0.1,
         )
 
-    def mod(name, **opts):
-        return Obj(
-            __file__=inp.WORKER / "nexa_ml" / (name + ".py"), __name__=name, **opts
-        )
-
-    offline = mod("offline", assert_offline_effective=lambda: None)
-    review = mod(
-        "review",
-        ReviewWhisper=Obj(options=lambda **kw: ("es", 1, False, None, None)),
-        REVIEW_MODEL_ID="whisper-large-v3-int8-cpu",
-    )
-    slot = mod(
-        "whisper_slot",
-        TranscribeOptions=lambda *args: args,
-        transcribe_blocking=fake_review,
-    )
-    monkeypatch.setitem(
-        sys.modules, "nexa_ml", Obj(offline=offline, review=review, whisper_slot=slot)
-    )
+    monkeypatch.setattr(review, "review_loader", track)
+    monkeypatch.setattr(whisper_slot, "transcribe_blocking", fake_review)
     monkeypatch.setitem(sys.modules, "faster_whisper", Obj(WhisperModel=loader))
     monkeypatch.setitem(
         sys.modules, "psutil", Obj(Process=lambda: Obj(nice=lambda: 13))
@@ -261,7 +274,7 @@ def test_child_loader_uses_checked_local_options_and_never_emits_text(
         "sys",
         Obj(
             platform="linux",
-            argv=["", str(tmp_path), "5", PIN],
+            argv=["", str(tmp_path), str(ordinal), PIN],
             stdout=Obj(buffer=output),
         ),
     )
@@ -277,9 +290,21 @@ def test_child_loader_uses_checked_local_options_and_never_emits_text(
     )
     monkeypatch.setattr(app, "measure", lambda _, fn: (fn(), usage(10)))
     app.worker()
-    assert (
-        seen == list(range(16, -1, -1)) and released == [True] and adjustments == [0, 0]
-    )
+    assert delegated == ([(str(models), True)] if ordinal in (0, 7) else [])
+    assert loaded == [
+        (
+            str(root),
+            dict(
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=THREADS[ordinal],
+                num_workers=1,
+                local_files_only=True,
+            ),
+        )
+    ]
+    assert seen == [16, *(range(16) if ordinal < 4 else reversed(range(16)))]
+    assert released == [True] and adjustments == [0, 0]
     assert SECRET.encode() not in output.getvalue()
     assert app.parse(output.getvalue())["warmup"]["text_sha256"] == sha(SECRET.encode())
 
