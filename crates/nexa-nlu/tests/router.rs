@@ -1714,6 +1714,10 @@ fn model_proposals_require_whole_utterance_evidence_for_the_exact_command()
         "Nexa, prendé el escritorio",
         "Nexa, apagá el escritorio",
         "Nexa, ¿podés encenderme la luz? Apagala",
+        "Nexa, prendé la luz. Por favor.",
+        "Nexa, apagá la luz. Por favor.",
+        "Nexa, ¿podés encender la luz. Por favor?",
+        "Nexa, ¿podés encender la luz? Por favor.",
         "Nexa, ¿podés encenderme la luz, hace frío y apagá el aire?",
         "Nexa, ¿podés encenderme la luz del living y de la cocina?",
         "Nexa, ¿podés prenderme la luz mañana?",
@@ -1729,6 +1733,8 @@ fn model_proposals_require_whole_utterance_evidence_for_the_exact_command()
     }
     for phrase in [
         "Nexa, ¿podés por favor encender la luz?",
+        "Nexa, ¿podés encender la luz, por favor?",
+        "Nexa, encendé la luz, por favor.",
         "Luna, ¿podrías prenderme la luz?",
         "Luna, ¿puedes encenderme la luz por favor?",
     ] {

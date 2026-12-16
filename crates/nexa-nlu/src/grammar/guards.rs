@@ -272,13 +272,16 @@ pub(crate) fn inferred_home_command(
         .find_map(|lead| folded.strip_prefix(lead))
         .unwrap_or(&folded);
     let body = body.strip_prefix("por favor ").unwrap_or(body);
-    // Keep a decimal separator in temperatures, never cross a clause boundary.
-    // Check *before* removing the suffix. Otherwise "luz. por favor"
-    // becomes "luz." and the parser can erase the remaining full stop.
-    if body.contains(['?', '¿', '!', ':', ';']) || body.contains(", ") || body.contains(". ") {
+    // Check the full stop *before* removing the suffix. Otherwise
+    // "luz. por favor" becomes "luz." and the parser can erase it.
+    if body.contains(". ") {
         return None;
     }
     let body = body.strip_suffix(" por favor").unwrap_or(body);
+    // Preserve the existing handling of courtesy commas and decimals.
+    if body.contains(['?', '¿', '!', ':', ';']) || body.contains(", ") {
+        return None;
+    }
     let (verb, rest) = body.split_once(' ').unwrap_or((body, ""));
     let verb = match verb {
         "encenderme" => "encender",
