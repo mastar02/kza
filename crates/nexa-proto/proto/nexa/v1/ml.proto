@@ -74,6 +74,18 @@ message WakeReplay {
   uint32 probe_frame = 5;
   // Optional, independent of the validity of the base pair and transcription.
   WakeRates rates = 6;
+  // Private SIGNAL_TRIAL only. A cold measurement over this exact rendering.
+  TrialVoice trial_voice = 7;
+}
+
+// Only complete 80 ms frames from the original crop. No padding, frame
+// sequence, model state, speaker identifiers or live admission evidence.
+message TrialVoice {
+  string recipe = 1; // "silero80-v1"
+  optional uint32 frames = 2;
+  optional uint32 voiced = 3; // Silero >= 0.50
+  optional uint32 strong = 4; // voiced and RMS >= 0.006
+  optional uint32 longest = 5; // longest contiguous run of strong frames
 }
 
 // First maxima at 11/10 and 12/10, measured on the source clip with

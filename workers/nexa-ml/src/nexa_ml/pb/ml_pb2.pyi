@@ -85,20 +85,36 @@ class TranscribeResponse(_message.Message):
     def __init__(self, text: _Optional[str] = ..., compression_ratio: _Optional[float] = ..., avg_logprob: _Optional[float] = ..., no_speech_prob: _Optional[float] = ..., latency_ms: _Optional[int] = ..., model_id: _Optional[str] = ..., wake_replay: _Optional[_Union[WakeReplay, _Mapping]] = ...) -> None: ...
 
 class WakeReplay(_message.Message):
-    __slots__ = ("recipe", "primary_peak", "probe_peak", "primary_frame", "probe_frame", "rates")
+    __slots__ = ("recipe", "primary_peak", "probe_peak", "primary_frame", "probe_frame", "rates", "trial_voice")
     RECIPE_FIELD_NUMBER: _ClassVar[int]
     PRIMARY_PEAK_FIELD_NUMBER: _ClassVar[int]
     PROBE_PEAK_FIELD_NUMBER: _ClassVar[int]
     PRIMARY_FRAME_FIELD_NUMBER: _ClassVar[int]
     PROBE_FRAME_FIELD_NUMBER: _ClassVar[int]
     RATES_FIELD_NUMBER: _ClassVar[int]
+    TRIAL_VOICE_FIELD_NUMBER: _ClassVar[int]
     recipe: str
     primary_peak: float
     probe_peak: float
     primary_frame: int
     probe_frame: int
     rates: WakeRates
-    def __init__(self, recipe: _Optional[str] = ..., primary_peak: _Optional[float] = ..., probe_peak: _Optional[float] = ..., primary_frame: _Optional[int] = ..., probe_frame: _Optional[int] = ..., rates: _Optional[_Union[WakeRates, _Mapping]] = ...) -> None: ...
+    trial_voice: TrialVoice
+    def __init__(self, recipe: _Optional[str] = ..., primary_peak: _Optional[float] = ..., probe_peak: _Optional[float] = ..., primary_frame: _Optional[int] = ..., probe_frame: _Optional[int] = ..., rates: _Optional[_Union[WakeRates, _Mapping]] = ..., trial_voice: _Optional[_Union[TrialVoice, _Mapping]] = ...) -> None: ...
+
+class TrialVoice(_message.Message):
+    __slots__ = ("recipe", "frames", "voiced", "strong", "longest")
+    RECIPE_FIELD_NUMBER: _ClassVar[int]
+    FRAMES_FIELD_NUMBER: _ClassVar[int]
+    VOICED_FIELD_NUMBER: _ClassVar[int]
+    STRONG_FIELD_NUMBER: _ClassVar[int]
+    LONGEST_FIELD_NUMBER: _ClassVar[int]
+    recipe: str
+    frames: int
+    voiced: int
+    strong: int
+    longest: int
+    def __init__(self, recipe: _Optional[str] = ..., frames: _Optional[int] = ..., voiced: _Optional[int] = ..., strong: _Optional[int] = ..., longest: _Optional[int] = ...) -> None: ...
 
 class WakeRates(_message.Message):
     __slots__ = ("recipe", "peak_11", "frame_11", "peak_12", "frame_12")

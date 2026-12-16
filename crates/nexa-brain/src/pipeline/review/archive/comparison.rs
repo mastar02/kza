@@ -16,8 +16,10 @@ pub(super) const MODEL: &str = "whisper-large-v3-int8-cpu";
 pub(super) struct Replay {
     primary_peak: f32,
     probe_peak: f32,
-    primary_ms: u32,
-    probe_ms: u32,
+    // At most 160 frames, including the tail. Use the saved space
+    // for four private activity counters without growing a view.
+    primary_ms: u16,
+    probe_ms: u16,
 }
 
 impl Replay {
@@ -36,8 +38,8 @@ impl Replay {
         Some(Self {
             primary_peak,
             probe_peak,
-            primary_ms: r.primary_frame * 80,
-            probe_ms: r.probe_frame * 80,
+            primary_ms: u16::try_from(r.primary_frame * 80).ok()?,
+            probe_ms: u16::try_from(r.probe_frame * 80).ok()?,
         })
     }
 }
