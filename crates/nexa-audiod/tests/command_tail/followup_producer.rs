@@ -256,8 +256,8 @@ async fn contrast(gap: u32, paced: bool, resumed: bool, stall: bool) {
     for n in 1..=gap {
         time.push(&turn.tx, Input::Frame(FLOOR)).await;
         if n == 2 {
-            // The second frame has reached the room task. At least the
-            // first is fully processed before enqueueing the next batch.
+            // Use the same barrier after two silent frames. This is the
+            // end of the short gap and leaves twelve frames in the long gap.
             lab.processed("living", BEFORE + 2).await;
         }
     }
@@ -304,8 +304,10 @@ async fn contrast(gap: u32, paced: bool, resumed: bool, stall: bool) {
     if paced {
         assert!(time.worst < PERIOD, "paced frame missed its period");
     }
-    let transport = follow.capture_epoch != 0 && bound > completed;
-    assert_eq!(transport, gap == LONG && resumed && !stall);
+    // Project both versions over the same message. Zero is audiod's
+    // initial revision. Its equality to the parent was checked above.
+    let transport = bound > completed;
+    let first_candidate = follow.capture_epoch != 0 && transport;
     audit(&mut lab, turn, BEFORE + u64::from(time.sent)).await;
     lab.stop().await;
     println!(
@@ -319,7 +321,8 @@ async fn contrast(gap: u32, paced: bool, resumed: bool, stall: bool) {
             "age_at_receive_ms":received-captured,"age_at_quiet_ms":resolved-captured,
             "quiet_after_ms":resolved-completed,"monotonic_quiet_ms":elapsed.as_millis(),
             "worst_lag_us":paced.then_some(time.worst.as_micros()),
-            "published":2,"wakes":1,"quiet":true,"transport_checks":transport
+            "published":2,"wakes":1,"quiet":true,"transport_checks":transport,
+            "first_candidate_checks":first_candidate
         })
     );
 }

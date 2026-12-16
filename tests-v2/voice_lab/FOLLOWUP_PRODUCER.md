@@ -2,7 +2,8 @@
 
 Estado propuesto. Ensayo de productor para audiod
 `afa2d1ce26723f7778f6ddc84dabd721c67386b6` frente a las condiciones
-de Brain `b8beb2f0243477c332b4904f91cf97f7910fe20b` en
+de Brain `b8beb2f0243477c332b4904f91cf97f7910fe20b` y
+`cf741513a732b507fb17a668282eb1c24831e11f` en
 `followup.rs` y `command_tail.rs`. Solo se comparan hechos del
 transporte. No se inyectan textos ni órdenes en Brain, no se llama a
 Home Assistant y no hay grabación, reconocimiento ni reproducción reales.
@@ -59,8 +60,9 @@ Luego se contrastan estas condiciones independientes.
 La continuación temprana no debe demostrar un inicio estrictamente
 posterior al recibo. Para la tardía se exige en la simulación una
 cota distinta de cero, posterior al recibo y no posterior a la captura.
-Con revisión 0 la candidata de Brain rechaza el vocativo incluso con
-una cota posterior. El control de tiempo también debe quedar fuera.
+Con revisión 0 la primera candidata de Brain rechazaba el vocativo incluso
+con una cota posterior. La segunda conserva la revisión inicial de audiod
+si coincide con la del padre. El control de tiempo debe quedar fuera de ambas.
 El límite después del recibo es estricto de ocho segundos en los dos
 relojes y la cola no extiende la edad de captura de diez segundos.
 También rigen la ventana y las demás reglas de Brain. Este ensayo
@@ -89,8 +91,10 @@ cargo clippy --locked --offline -p nexa-audiod --test command_tail -- -D warning
 Se esperan seis filas `nexa.of5p.v1`, tres aceleradas, dos temporizadas y
 una con demora intencional. `bound_ms` es el adelanto o atraso firmado
 respecto al recibo, nulo cuando la cota del mensaje es cero.
-`transport_checks` indica compatibilidad de las marcas y de la cola con
-los controles temporales y de identidad del vocativo de luz. No concede
-un permiso. Se parametriza la ventana de audiod en 30 s, como el valor
+`transport_checks` resume la compatibilidad de las marcas y de la cola
+con la segunda candidata. `first_candidate_checks` agrega el requisito
+de revisión positiva que tenía la primera. Ambos campos derivan de los
+mismos datos y ninguna proyección comprueba la aceptación de un pedido
+en Brain. Se parametriza la ventana de audiod en 30 s, como el valor
 declarado en `config/nexa/nexa.toml` de esta revisión. El productor no
 conoce la ventana reducida de Brain ni sabe si la acción previa se confirmó.
