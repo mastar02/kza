@@ -204,7 +204,7 @@ def run(root, out, verify=None):
     require(len(raw) <= tape.LIMIT, "ac7_size")
     ac5.close_inputs(
         root,
-        *dataset[:2],
+        dataset[0],
         {k: v for k, v in provenance.items() if k not in ("ac7", "ac5_seal")},
         stamps,
     )

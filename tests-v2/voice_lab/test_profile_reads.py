@@ -218,3 +218,52 @@ def test_opaque_cli_failure_even_when_producer_fails(monkeypatch, capsys):
     assert r.main(["/tmp", "ignored"]) == 2
     assert called == [(r.resource.RLIMIT_CORE, (0, 0))]
     assert capsys.readouterr() == ("", "ac7_invalid\n")
+
+
+@pytest.fixture
+def lab(pack, tmp_path, monkeypatch):
+    """Exercise run, the real AC5 close_inputs, and publication without a model."""
+    root = tmp_path.resolve()
+    dataset, call, calls, _ = pack
+    data, indices = dataset[:2]
+    data.keys, data.rows = ("a", "b"), ()
+    out = root / "ac7-turbo-fixture.json"
+    predecessor = b"synthetic predecessor"
+    r.publish(root / r.ac6.AC5_FILE, predecessor)
+    monkeypatch.setattr(r.ac6, "AC5_PIN", sha(predecessor))
+    monkeypatch.setattr(r.ac6, "evidence", lambda root: dataset)
+    monkeypatch.setattr(r.ac5.inputs, "evaluation", lambda root: data)
+    monkeypatch.setattr(r.pcm, "inventory", lambda data: indices)
+    monkeypatch.setattr(r.ac5, "source", lambda root: dict(git="synthetic"))
+    monkeypatch.setattr(r.metadata, "version", r.ac6.VERSIONS.__getitem__)
+    monkeypatch.setattr(r.fa.si, "weights", lambda root: ("synthetic",))
+    monkeypatch.setattr(r.fa, "_environment", lambda: None)
+    worker = NS(TranscribeOptions=NS)
+    model = object()
+    monkeypatch.setattr(r.fa, "_worker", lambda: worker)
+    monkeypatch.setattr(r.fa, "_model", lambda root: (model, {}))
+
+    def invoke(engine, slot, x, cell):
+        assert engine is model and slot is worker and cell == "000"
+        return call(x)
+
+    monkeypatch.setattr(r.fa, "_invoke", invoke)
+    clock = NS(
+        perf_counter_ns=iter((0, 10**6, 200 * 10**6)).__next__,
+        process_time_ns=iter((0, 30 * 10**6)).__next__,
+    )
+    monkeypatch.setattr(r, "time", clock)
+    return root, out, calls
+
+
+def test_run_closes_real_inputs_and_verifies_without_inference(lab, monkeypatch):
+    root, out, calls = lab
+    pin = r.run(root, out)
+    raw = out.read_bytes()
+    assert sha(raw) == pin and len(calls) == 12
+    assert parse(raw)["source"] == r.source(root)
+    assert out.stat().st_mode & 0o777 == 0o600
+    for name in ("_environment", "_worker", "_model", "_invoke"):
+        monkeypatch.setattr(r.fa, name, lambda *args: pytest.fail("unexpected engine"))
+    assert r.run(root, out, pin) == pin
+    assert out.read_bytes() == raw and len(calls) == 12
