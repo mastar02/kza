@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 
+from quoted_blind.seals import BLIND
+
 FILE = Path(__file__).with_name("quoted_blind") / "cases.tsv"
-SHA256 = "abec0b03b555d398ecac7e734d081101b848bfa6f61c2ccad7f7d54ea1f486d9"
 PLAN = {
     ("negated", "silent"): 20,
     ("recalled", "silent"): 20,
@@ -70,7 +71,7 @@ def _check_variants(rows: list[tuple[str, str, str, str]]) -> None:
 
 def test_frozen_bytes_and_format():
     raw = FILE.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == SHA256
+    assert hashlib.sha256(raw).hexdigest() == BLIND.cases_sha
     assert len(_records(raw)) == 96
 
 

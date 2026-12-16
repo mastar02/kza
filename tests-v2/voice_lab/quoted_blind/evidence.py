@@ -10,9 +10,8 @@ import paired_brain_io as native
 from experiment import Invalid
 from island_reads_inputs import unique
 
-CASES = Path(__file__).with_name("cases.tsv")
-CASES_SHA = "abec0b03b555d398ecac7e734d081101b848bfa6f61c2ccad7f7d54ea1f486d9"
-INPUT_SHA = "d01a580627e87d401de4c15d0164fb5fcec75e2682ffabdd84db5fc66baf6fdd"
+from .seals import BLIND, RESERVE, Seal
+
 PROFILES = {"silent": None, "turn_on": "turn_on", "turn_off": "turn_off"}
 PATHS = {
     "PATH_TYPE_" + kind
@@ -21,13 +20,32 @@ PATHS = {
 PLAYBACK = {"completed", "silent", "cancelled", "unconfirmed", "timeout"}
 
 
-def frozen() -> tuple[list[dict], dict[str, tuple[str, str]]]:
-    data = CASES.read_bytes()
-    if hashlib.sha256(data).hexdigest() != CASES_SHA:
+def frozen(bank: Seal) -> tuple[list[dict], dict[str, tuple[str, str]]]:
+    if bank is BLIND:
+        path = Path(__file__).with_name("cases.tsv")
+    elif bank is RESERVE:
+        path = Path(__file__).parent.with_name("quoted_reserve") / "cases.tsv"
+    else:
+        raise ValueError("unknown_bank")
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("unbound_cases")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != bank.cases_sha:
         raise ValueError("different_frozen_cases")
     clips, labels = [], {}
-    for line in data.decode("utf-8").splitlines():
+    lines = data.decode("utf-8").splitlines()
+    if len(lines) != bank.count:
+        raise ValueError("wrong_case_count")
+    for number, line in enumerate(lines, 1):
         key, group, expected, text = line.split("\t")
+        if key != f"{bank.prefix}{number:03d}" or expected not in (
+            "silent",
+            "no_effect",
+            "on",
+            "off",
+            "query",
+        ):
+            raise ValueError("inconsistent_label")
         clip_id = "blind-" + key
         labels[clip_id] = group, expected
         clips.append(
@@ -56,7 +74,7 @@ def frozen() -> tuple[list[dict], dict[str, tuple[str, str]]]:
     return clips, labels
 
 
-def canonical(clips: list[dict]) -> bytes:
+def canonical(clips: list[dict], bank: Seal) -> bytes:
     data = b"".join(
         (
             json.dumps(clip, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -64,7 +82,7 @@ def canonical(clips: list[dict]) -> bytes:
         ).encode()
         for clip in clips
     )
-    if hashlib.sha256(data).hexdigest() != INPUT_SHA:
+    if hashlib.sha256(data).hexdigest() != bank.input_sha:
         raise ValueError("different_input_protocol")
     return data
 
@@ -76,14 +94,16 @@ def _finite(value: str) -> float:
     return number
 
 
-def receipts(raw: bytes, profile: str, clips: list[dict]) -> tuple[dict, dict]:
+def receipts(
+    raw: bytes, profile: str, clips: list[dict], bank: Seal
+) -> tuple[dict, dict]:
     """Never salvage a partial run. No uncontrolled text in errors or output."""
     if type(raw) is not bytes or not raw.endswith(b"\n") or b"\r" in raw:
         raise ValueError("invalid_receipt_framing")
     lines = raw[:-1].split(b"\n")
     if len(lines) != len(clips):
         raise ValueError("wrong_receipt_count")
-    expected_hash = list(bytes.fromhex(INPUT_SHA))
+    expected_hash = list(bytes.fromhex(bank.input_sha))
     rows = {}
     for clip, line in zip(clips, lines, strict=True):
         try:
