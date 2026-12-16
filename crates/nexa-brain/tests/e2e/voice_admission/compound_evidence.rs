@@ -214,3 +214,46 @@ async fn questions_without_a_device_plan_keep_their_routes() -> Result {
     assert!(posts(&ha).await?.is_empty());
     h.stop().await
 }
+
+#[tokio::test]
+async fn spaced_address_and_ellipsis_are_still_pauses_before_an_explicit_plan() -> Result {
+    for name in ["Nexa…", "Nexa ...", "Nexa …", "Nexa ?", "¿Nexa ?"] {
+        let text = format!("{name} Apagá la luz del hall y prendé la luz.");
+        let (turn, sent) = attempt(&text, ORDER).await?;
+        assert_eq!(turn["path"], "PATH_TYPE_COMPOUND", "{text}: {turn}");
+        assert_eq!(
+            sent,
+            [
+                json!(["/api/services/light/turn_off", {"entity_id": HALL}]),
+                json!(["/api/services/light/turn_on", {"entity_id": LIVING}]),
+            ],
+            "{text}: {turn}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn address_pauses_never_cancel_a_question_about_the_plan() -> Result {
+    for text in [
+        "¿Nexa … apaga la luz del hall y prende la luz",
+        "¿Nexa ... apaga la luz del hall y prende la luz?",
+        "Nexa ? ¿Apaga la luz del hall y prende la luz?",
+        "¿Nexa ? Apaga la luz del hall y ¿prende la luz?",
+        "Nexa… ¿apaga la luz del hall y prende la luz?",
+    ] {
+        no_dispatch(ORDER, text).await?;
+        no_dispatch(text, ORDER).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn quotation_variants_mark_the_complete_second_clause_even_after_an_ellipsis() -> Result {
+    for (open, close) in [('‚', '‛'), ('＂', '＂'), ('「', '」'), ('❝', '❞')] {
+        let quoted = format!("Nexa… apagá la luz del hall y {open}prendé la luz{close}.");
+        no_dispatch(ORDER, &quoted).await?;
+        no_dispatch(&quoted, ORDER).await?;
+    }
+    Ok(())
+}
