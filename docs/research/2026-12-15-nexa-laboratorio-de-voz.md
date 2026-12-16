@@ -2642,6 +2642,209 @@ quieta. A la vez aparecieron 45 y 32 controles adicionales con cola
 quieta. Ninguna de esas extensiones se habilita en producción.
 
 
+### Decisión y alcance del recorte
+
+[EA2-D](../../tests-v2/voice_lab/BOUNDARY_DECISIONS.md) vinculó por
+intervalo 3.872 pares de lecturas de Turbo con los recibos de la casa
+simulada. El segundo intento de lectura usa 320 ms adicionales de
+silencio. El banco se recorrió con el generador en silencio, proponiendo
+encender y proponiendo apagar. Los recuentos siguientes coinciden entre
+los tres perfiles. No sumar un caso tres veces.
+
+| Método | Primer resultado local íntegro / 648 | Acciones / 432 | Consultas / 216 | Apagado local / 108 | Controles admitidos / 648 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A, B y C, cada uno | 76 | 34 | 42 | 7 | 10 |
+| D | 83 | 37 | 46 | 7 | 16 |
+| E | 88 | 38 | 50 | 7 | 18 |
+| F | 96 | 38 | 58 | 8 | 10 |
+| G, proyección | 92 | 38 | 54 | 8 | 10 |
+
+Para [proyectar G](../../tests-v2/voice_lab/BOUNDARY_PROJECT.md) se
+exigió coincidencia de la entrega completa con B o F. Coincidieron con
+ambos 1.091 casos, solo con B 66 y solo con F 139. Se usó B en los empates,
+sin discrepancias en los indicadores de desenlace. No se volvió a ejecutar
+el lector ni la casa para G. En los controles hubo admisiones con consulta
+al modelo y respuesta. No hubo efectos domésticos en esos controles. El
+beneficio de esperar más para el apagado local quedó en una sola posición
+de 108, con más tramos incompletos sin aviso de continuación.
+
+Con apertura acústica natural, las mismas tres políticas B, F y G sobre
+el banco histórico dieron los siguientes resultados de primer intento.
+Cada denominador conserva las ondas sin publicación.
+
+| Grupo | B | F | G | Acierto con recorte íntegro B / F / G |
+| --- | ---: | ---: | ---: | --- |
+| Ajuste, habitual | 39/102 | 39/102 | 39/102 | 38 / 38 / 38 |
+| Ajuste, H90 | 48/102 | 48/102 | 48/102 | 47 / 47 / 47 |
+| Primera reserva, habitual | 22/120 | 22/120 | 22/120 | 20 / 20 / 20 |
+| Primera reserva, H90 | 32/120 | 32/120 | 32/120 | 30 / 30 / 30 |
+
+En ajuste con la primaria, F ganó una consulta de hora y perdió una
+orden de encender la luz del escritorio. En los 576 controles de guardia
+se conservaron las 23 admisiones, 19 llamadas al modelo y 26 respuestas
+sin efecto doméstico, aunque H90 entregó 185 recortes frente a 120. En
+los 160 controles de la primera reserva hubo doce admisiones, ocho
+llamadas al modelo y catorce respuestas, sin efectos. Tres efectos de
+pedidos correctos se basaron en intervalos más cortos que la anotación
+original. La coincidencia del resultado no demuestra que un inicio
+incompleto sea seguro.
+
+### Silencio, voz y órdenes siguientes
+
+El [ensayo de tonos seguidos de voz](../../tests-v2/voice_lab/QUIET_FOLLOW.md)
+comparó el mismo pedido después de un tono que activa la primaria, su
+versión desplazada 37 Hz y el fondo solo. Cuatro testigos, diez frases
+y cinco separaciones formaron 200 tríos. Se añadieron cuatro tríos sin
+habla. La grilla suma 612 entradas, 561 ondas distintas y 136.683 cuadros.
+La primera reproducción usó el capturador previo a LP3. En QD8 se repitió
+con el de 2.5.38. Coincidieron los 612 WAV, todas las observaciones de
+actividad y los indicadores de las 204 comparaciones.
+
+| Distancia desde el primer cruce hasta el inicio anotado | Primeros recortes íntegros y aptos tras el tono / 20 | Ganados frente a ambos controles | Perdidos frente a ambos |
+| --- | ---: | ---: | ---: |
+| 28 cuadros | 20 | 8 | 0 |
+| 31 cuadros | 8 | 8 | 12 |
+| 32 cuadros | 8 | 8 | 12 |
+| 35 cuadros | 16 | 4 | 0 |
+| 48 cuadros | 12 | 0 | 0 |
+
+Las 24 pérdidas empezaron tarde y sin marca de inicio perdido. En 19 se
+perdió parte de la voz según el propio umbral de actividad. Ocho pérdidas
+proceden de un único «Nexa, apagá la luz» con ocho colocaciones del tono.
+Los otros dos pedidos que perdieron el inicio también se repitieron ocho
+veces. En la fase de controles de voz, el tono añadió 16 publicaciones,
+cuatro íntegras y aptas según el límite geométrico. Los tonos sin habla
+no produjeron entregas. Ganar un recorte por una apertura anterior ajena
+a la invocación puede ser un riesgo. El recuento de 28 ganados y 24
+perdidos no debe resumirse como cuatro éxitos.
+
+### Apagado de la luz durante una respuesta
+
+KO1 inyectó transcripciones en Brain con la lámpara encendida en un doble
+de Casa. Las seis combinaciones de «apaga» y «apagá» con una o dos lecturas
+dieron una sola petición de apagado confirmada para la lámpara local.
+No se modificó Cosmos ni se consultó al modelo en esos seis casos. La
+misma frase en una nueva activación primaria después de preguntar la hora
+funcionó tanto tras terminar la respuesta como después del recibo de
+interrupción. Mientras se reproducía, una activación secundaria concordante
+se rechazó por `busy_recovery`. Después de la respuesta, un seguimiento
+sin nueva activación dio `unverified_followup`. Se mantuvieron las
+restricciones de turno. KO1 comprueba hipótesis de silencio a partir de
+texto. No identifica qué sucedió en un micrófono de la casa.
+
+[BM1](../../tests-v2/voice_lab/BARGE.md) repitió la misma frase en tres
+voces y dos distancias, con dos tiempos de inicio. P12 sustituye a la
+primaria solo en este ensayo. Cada grilla incluye 12 casos sin reproducción,
+60 con respuesta y voz, los 72 controles correspondientes y 120 controles
+adicionales con el nombre pronunciado por el propio sistema.
+
+Sin reproducción se entregaron 6 de 12 con la primaria y 12 de 12 con
+P12. Con respuesta sin eco se interrumpieron los doce, con 6 y 11
+entregas respectivamente. La tabla incluye esos doce casos y otras
+48 mezclas con eco. Se mide el tiempo en el audio desde el inicio
+anotado, solo en los ensayos interrumpidos.
+
+| Trayecto simulado | Interrupciones / 60 con cada detector | p50 / p95 / p99 ms | Interrupción más entrega única y control limpio, primaria / P12 |
+| --- | ---: | --- | --- |
+| Dos reflexiones | 42 | 480 / 1120 / 1200 | 7 / 17 |
+| Siete reflexiones | 45 | 480 / 1180 / 1260 | 7 / 18 |
+| Movimiento y deriva | 48 | 300 / 1020 / 1340 | 8 / 23 |
+
+Con movimiento, las menciones del nombre en reproducción sin usuario
+provocaron dos interrupciones de 60 en cada detector. No hubo publicación
+en esos controles. Las referencias sin eco se repiten entre grillas.
+Estos son resultados acústicos sintéticos. Las entregas no acreditan la
+transcripción ni la ejecución de la orden.
+
+
+### Lectores y modelos para el nombre
+
+[FA1](../../tests-v2/voice_lab/FACTOR_READS.md) comparó los ocho cruces
+de tres opciones de Turbo sobre los mismos 1.230 intervalos de voz de
+SI1. Se probaron 250 ms de silencio en cada extremo, el VAD interno de
+Faster Whisper y una pista fija de vocabulario. Las 9.840 lecturas usaron
+GPU 0, FP16, haz cinco y español. Las 1.230 lecturas sin intervención
+reprodujeron la referencia. El proceso alcanzó 2.252 MiB de memoria de
+GPU en los sondeos. El mayor registro de temperatura fue de 77 °C.
+
+| Primer recorte de voz | Sin cambios | Solo vocabulario | Los tres cambios |
+| --- | ---: | ---: | ---: |
+| Texto exacto de ajuste / 102 | 57 | 78 | 80 |
+| Texto exacto de primera reserva / 120 | 51 | 102 | 100 |
+| Nombre y sentido del apagado local en ajuste / 6 | 1 | 2 | 2 |
+| Nombre y sentido del apagado local en primera reserva / 8 | 3 | 5 | 5 |
+| Controles de guardia expuestos en algún recorte / 576 | 48 | 71 | 77 |
+| Controles de primera reserva expuestos en algún recorte / 160 | 27 | 48 | 48 |
+
+La exposición léxica exige nombre inicial y un verbo de conmutación sin
+negación. No implica autorización. Con las tres opciones aparecieron 31
+controles expuestos de guardia y desaparecieron dos. El aumento de textos
+exactos no justifica inducir el nombre en una conversación privada.
+Se conserva la lectura primaria sin pistas.
+
+[SC1](../../tests-v2/voice_lab/SPANISH_POSTERIOR.md) comparó evidencia
+de prefijos CTC de un FastConformer español cuantizado con la lectura
+neutral de Turbo. Se verificaron también el frontend y la decodificación
+sin búsqueda contra Sherpa. Hubo 343 diferencias tras normalizar el texto
+entre los dos recorridos de CTC, de modo que no se puede asignar todo
+el cambio al método para puntuar prefijos. En las 56 conmutaciones de
+primera reserva, el criterio de 0,01 y margen de tres frente al rival
+identificó nombre y sentido en 16 frente a 27 de Turbo, con cinco aciertos
+ganados y 16 perdidos. Ambos acertaron tres de ocho apagados locales.
+Hubo 15 propuestas de CTC en 576 controles frente a 48 de Turbo.
+
+[SC2](../../tests-v2/voice_lab/ADAPT_GRID.md) usó representaciones
+intermedias del modelo español en una ventana de veinte cuadros. Se
+separaron voces y plantillas en el entrenamiento sobre 1.548 señales
+sintéticas. Se preservó el umbral elegido en ajuste para medir la
+transferencia a otros bancos.
+
+| Detecciones oportunas | P12 | Adaptado | Unión | Intersección |
+| --- | ---: | ---: | ---: | ---: |
+| Ajuste / 102 | 98 | 89 | 101 | 86 |
+| Primera reserva / 120 | 90 | 63 | 90 | 63 |
+| HF2 / 192 | 100 | 40 | 100 | 40 |
+
+La unión perdió la ventaja en las dos validaciones y aumentó la exposición
+a menciones sin orden y a controles fonéticos. No se modifica el detector.
+
+[SV1](../../tests-v2/voice_lab/SHADOW_MATRIX.md) mantuvo fijos el recorte
+y la lectura de Turbo, cambiando únicamente el verificador de H90. Las
+dos ejecuciones reprodujeron 12.123 comprobantes de la casa simulada.
+Hubo 8.466 turnos silenciosos y 3.657 completos. Los resultados siguientes
+emplean la propuesta de silencio. Las latencias pertenecen a la lectura
+del verificador sobre 202 recortes, sin contar cola ni el resto del turno.
+
+| Verificador | p50 / p95 / p99 ms | Primer acierto de ajuste | Primera reserva | Apagados locales en ajuste y primera reserva |
+| --- | --- | ---: | ---: | --- |
+| Parakeet | 610 / 1051 / 1256 | 48/102 | 32/120 | 2/6 y 3/8 |
+| Cohere Nano | 190 / 308 / 387 | 53/102 | 34/120 | 2/6 y 3/8 |
+
+Nano ganó seis pedidos y perdió uno en ajuste. En la primera reserva ganó
+dos y no perdió ninguno. El cambio también añadió exposición en once
+controles de guardia según la [definición de SV1](../../tests-v2/voice_lab/SHADOW_SCORE.md),
+que incluye coincidencias léxicas incluso sin respuesta. Las admisiones
+en guardia siguieron en 23 y no hubo efectos en esos controles. Se
+mantiene el verificador actual.
+
+### Una reserva de voces sin usar para elegir variantes
+
+[KS1](../../tests-v2/voice_lab/SPEAKER_RESERVE.md) contiene 216 señales
+sintéticas generadas localmente con tres voces de Kokoro, 24 textos y
+tres perfiles. La frase «Nexa, apagá la luz» es una referencia común a
+bancos anteriores. Cambian la voz y el motor. Los otros 23 textos se
+separaron de los ya ensayados. El frontal español puede pronunciar la
+z con distinción y no representa el habla de Uruguay.
+
+El primer intento se detuvo tras seis WAV por el signo «¿». El modelo
+recibe el guion completo y omite ese signo al convertir a identificadores.
+Se conservó el texto y se distinguió ese caso de un fonema desconocido.
+Se invalidó la ejecución parcial. Dos generaciones nuevas en CPU dieron
+los mismos bytes, incluido el manifiesto. Se reabren y verifican los
+216 WAV antes de certificar cada generación. La generación no ejecuta
+ningún reconocedor ni mide calidad.
+
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
