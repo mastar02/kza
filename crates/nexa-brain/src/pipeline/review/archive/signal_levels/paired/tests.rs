@@ -111,7 +111,9 @@ fn crop(start: usize, quiet: i16) -> Vec<i16> {
 
 #[test]
 fn same_levels_and_frame_powers_can_hide_opposite_timing() {
-    let levels = |samples| to_value(Levels::measure(&encode(samples)).unwrap()).unwrap();
+    fn levels(samples: &[i16]) -> serde_json::Value {
+        to_value(Levels::measure(&encode(samples)).unwrap()).unwrap()
+    }
     for q in [0, 16] {
         let live = crop(0, q);
         let stats = levels(&live);
@@ -212,7 +214,9 @@ fn exact_integer_power_limits_and_either_comparable_border() {
     let mut a = vec![512; 2560];
     let mut b = vec![1024; 2560];
     a[960..1280].fill(32);
-    let supported = |a, b| compare(a, b).aligned.live_gap;
+    fn supported(a: &[i16], b: &[i16]) -> u16 {
+        compare(a, b).aligned.live_gap
+    }
     assert_eq!(supported(&a, &b), 1);
     // One energy unit above the quiet limit.
     a[960..964].copy_from_slice(&[0, 0, 64, 1]);
