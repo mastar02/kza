@@ -24,18 +24,23 @@ pub(super) enum Panel {
     Legacy,
     Ambient,
     Windows,
+    Paired,
 }
 
-// Remove both opt-ins before the exact private query is authorized and sent.
+// Remove all opt-ins before the exact private query is authorized and sent.
 pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
     let fields = body.as_object_mut().ok_or(INVALID)?;
     match (
         fields.remove("ambient_signals"),
         fields.remove("signal_windows"),
+        fields.remove("paired_windows"),
     ) {
-        (None, None) => Ok(Panel::Legacy),
-        (Some(Value::Bool(true)), None) => Ok(Panel::Ambient),
-        (Some(Value::Bool(true)), Some(Value::Bool(true))) => Ok(Panel::Windows),
+        (None, None, None) => Ok(Panel::Legacy),
+        (Some(Value::Bool(true)), None, None) => Ok(Panel::Ambient),
+        (Some(Value::Bool(true)), Some(Value::Bool(true)), None) => Ok(Panel::Windows),
+        (Some(Value::Bool(true)), Some(Value::Bool(true)), Some(Value::Bool(true))) => {
+            Ok(Panel::Paired)
+        }
         _ => Err(INVALID),
     }
 }
@@ -402,7 +407,7 @@ impl Row {
 
 #[cfg(test)]
 fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Value> {
-    page_for_panel(doc, room, before, now, Panel::Windows)
+    page_for_panel(doc, room, before, now, Panel::Paired)
 }
 
 pub(super) fn page_for_panel(
@@ -412,7 +417,14 @@ pub(super) fn page_for_panel(
     now: u64,
     panel: Panel,
 ) -> Result<Value> {
-    let raw = doc.get("rows").ok_or(BAD_UPSTREAM)?;
+    let fields = doc.as_object().ok_or(BAD_UPSTREAM)?;
+    if fields.iter().any(|(key, value)| {
+        key != "rows"
+            && (super::PAIR_KEYS.contains(&key.as_str()) || super::contains_private_key(value, &[]))
+    }) {
+        return Err(BAD_UPSTREAM);
+    }
+    let raw = fields.get("rows").ok_or(BAD_UPSTREAM)?;
     if raw.as_array().is_none_or(|items| items.len() > PAGE) {
         return Err(BAD_UPSTREAM);
     }
@@ -465,12 +477,15 @@ pub(super) fn page_for_panel(
     }
     // Never hide malformed, expired or unrecognized upstream data by
     // stripping a field before validation.
-    if panel != Panel::Windows {
+    if panel != Panel::Paired {
         for row in &mut rows {
             if panel == Panel::Legacy && row.kind == "conversation" {
                 row.signal_trials = None;
             } else if let Some(trials) = &mut row.signal_trials {
-                trials.remove_windows();
+                trials.remove_paired_windows();
+                if panel != Panel::Windows {
+                    trials.remove_windows();
+                }
             }
         }
     }
@@ -529,6 +544,45 @@ mod tests {
     }
 
     #[test]
+    fn paired_windows_requires_all_three_private_capabilities_and_stays_off_the_rpc() {
+        let bare = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
+        let mut full = bare.clone();
+        for key in ["ambient_signals", "signal_windows", "paired_windows"] {
+            full[key] = json!(true);
+        }
+        for key in ["ambient_signals", "signal_windows", "paired_windows"] {
+            for bad in [
+                Value::Null,
+                json!(false),
+                json!(1),
+                json!("true"),
+                json!({}),
+                json!([true]),
+            ] {
+                let mut invalid = full.clone();
+                invalid[key] = bad;
+                assert!(take_panel(&mut invalid).is_err());
+            }
+        }
+        for missing in ["ambient_signals", "signal_windows"] {
+            let mut invalid = full.clone();
+            invalid.as_object_mut().unwrap().remove(missing);
+            assert!(take_panel(&mut invalid).is_err());
+        }
+        let mut lone = bare.clone();
+        lone["paired_windows"] = json!(true);
+        assert!(take_panel(&mut lone).is_err());
+        let mut nested = full.clone();
+        nested["room_id"] = json!({"paired_windows":true});
+        assert_eq!(take_panel(&mut nested).ok(), Some(Panel::Paired));
+        assert!(query(&nested).is_err());
+        assert!(query(&full).is_err());
+        assert_eq!(take_panel(&mut full).ok(), Some(Panel::Paired));
+        assert_eq!(full, bare);
+        assert!(query(&full).is_ok());
+    }
+
+    #[test]
     fn private_read_requires_every_grant_post_data_and_same_current_session() {
         use super::super::StatusCode;
         use Permission::{AdminManage, ConversationsRead, VoicesRead, VoicesReview};
@@ -544,9 +598,9 @@ mod tests {
             ..Default::default()
         };
         let mut req = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0,
-                             "ambient_signals":true, "signal_windows":true});
+                             "ambient_signals":true, "signal_windows":true,"paired_windows":true});
         assert!(authorize_query(&actor, false, &req).is_err());
-        assert_eq!(take_panel(&mut req).ok(), Some(Panel::Windows));
+        assert_eq!(take_panel(&mut req).ok(), Some(Panel::Paired));
         assert!(authorize_query(&actor, false, &req).is_ok());
         assert_eq!(
             authorize_query(&actor, true, &req).err().map(|e| e.0),
