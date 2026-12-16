@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import hashlib
+from itertools import combinations_with_replacement, product
 import json
 
 import pytest
@@ -351,3 +352,42 @@ def test_comparison_invalid_for_truncated_rows_or_a_change_in_inputs():
     b[1]["observed"]["arms"]["desk_p12"]["scores_sha256"][0] = "j"
     with pytest.raises(rank.exp.Invalid, match="different_input"):
         direct.compare(a, b, 2)
+
+
+def test_three_claim_model_has_no_cycle_in_the_final_tiebreak():
+    """Model only. The native test separately exercises real begin and finish."""
+
+    def cycle(starts, slots, voice, enabled):
+        # IDs are in increasing registration order. A -1 start predates any
+        # simulated barrier. Earlier fields (win, level and score) are equal.
+        decisions = []
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            simultaneous = starts[a] >= 0 and starts[a] == starts[b]
+            voiced = voice[a] > 0 and voice[a] == voice[b]
+            if enabled and simultaneous and voiced and slots[a] != slots[b]:
+                decisions.append(slots[a] < slots[b])
+            else:
+                decisions.append(a < b)
+        return all(decisions) or not any(decisions)
+
+    # A fabricated, peak-only comparison with unequal sustained strengths
+    # would cycle if slot priority were applied in that branch.
+    case = ((0, 0, 0), (1, 2, 0), (2, 1, 2))
+    assert cycle(*case, True)
+    assert not cycle(*case, False)
+    checked = 0
+    for starts in combinations_with_replacement((-1, 0, 1, 2), 3):
+        for slots in product(range(4), repeat=3):
+            for identical in (True, False):
+                for sustained in (True, False):
+                    # Tied sustained levels imply equal voices. When levels
+                    # mean peaks, the sustained voices can differ freely.
+                    voices = (
+                        ((v, v, v) for v in range(3))
+                        if sustained
+                        else product(range(3), repeat=3)
+                    )
+                    for voice in voices:
+                        assert not cycle(starts, slots, voice, identical and sustained)
+                        checked += 1
+    assert checked == 76_800

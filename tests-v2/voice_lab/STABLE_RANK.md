@@ -264,3 +264,22 @@ nice -n 10 python tests-v2/voice_lab/stable_rank_compare.py \
 `equal_on_matrix` solo significa igualdad de resultados en esa matriz,
 con ambos contrastes completos. El resultado del control de desconexión
 con un ganador posterior debe constatarse en las pruebas Rust respectivas.
+
+### Comprobación combinatoria auxiliar
+
+En el modelo `test_three_claim_model_has_no_cycle_in_the_final_tiebreak`
+se fijan igual ganador previo, nivel y puntuación. Las altas son
+monótonas por cuadro y las altas anteriores a la primera marca van
+primero. La condición de identidad del PCM es global para los
+participantes activos. Se prueban las 20 ternas de cuadros, 64 ternas de
+índices (también repetidos), dos valores de identidad y 30 combinaciones
+de voz. Tres corresponden a igual nivel de voz y 27 al caso de picos
+iguales que pueden tener voces diferentes. No se observaron ciclos en
+las 76.800 ternas de la segunda regla.
+
+El control con índices `(1, 2, 0)` en orden de alta y voces `(2, 1, 2)`
+produce el ciclo si se fuerza el desempate de una comparación de picos.
+Con tres reclamantes vivos y voz positiva, el árbitro compara la voz
+sostenida. Este contraejemplo forzado no demuestra que esa rama fuera
+alcanzable. La comprobación combinatoria es independiente del ensayo de
+las 216 combinaciones con objetos Rust reales y de la matriz acústica.
