@@ -22,6 +22,7 @@ enum Signal {
     Compressed,
     Recovered,
     MultiRate,
+    UnconfiguredMultiRate,
     Configured,
     Attempted,
     WeakWake,
@@ -80,6 +81,12 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
             if signal == Signal::Configured {
                 cfg.core.audio.parakeet_model = "mock-verifier".into();
             }
+            if signal == Signal::MultiRate {
+                cfg.core.audio.multi_rate_wake = Some(nexa_config::MultiRateWake {
+                    room_id: "living".into(),
+                    verifier_model: "stt/verifier".into(),
+                });
+            }
             for (room, entity) in [("living", LIVING), ("hall", HALL)] {
                 if let Some(r) = cfg.rooms.rooms.iter_mut().find(|r| r.room_id == room) {
                     let target = if signal == Signal::SharedLamp {
@@ -98,7 +105,12 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
     )
     .await?;
     if signal != Signal::Legacy {
-        private_review::private_mode(&mut h, signal != Signal::Guest).await?;
+        // A pause is only a guest session after consent. Turning off
+        // review in a fresh legacy harness would leave it in legacy mode.
+        private_review::private_mode(&mut h, true).await?;
+        if signal == Signal::Guest {
+            private_review::private_mode(&mut h, false).await?;
+        }
     }
     let mut events = h
         .client
@@ -119,7 +131,7 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
     h.tail.answer(id, tail).await;
     let kind = match signal {
         Signal::Recovered => Kind::RecoveredCommand,
-        Signal::MultiRate => Kind::MultiRateWake,
+        Signal::MultiRate | Signal::UnconfiguredMultiRate => Kind::MultiRateWake,
         _ => Kind::Command,
     };
     h.capture_scripted(
@@ -167,10 +179,41 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
     .await?;
     let turn: Value =
         serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
-    if turn["admitted"].as_bool().ok_or("missing verdict")? {
+    let admitted = turn["admitted"].as_bool().ok_or("missing verdict")?;
+    if signal == Signal::UnconfiguredMultiRate {
+        assert!(
+            h.modes.try_recv().is_err(),
+            "misconfigured capture reached STT"
+        );
+    }
+    if admitted {
         h.playback().await?;
     }
     if matches!(signal, Signal::Guest | Signal::Legacy) {
+        // A safe initial event does not imply a safe history. The two
+        // receipts and the spoken reply can patch it before playback.
+        let history = h
+            .client
+            .list_conversations(v1::ListConversationsRequest {
+                actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let rows: Vec<Value> = serde_json::from_str(&history.payload_json)?;
+        assert_eq!(rows.len(), usize::from(admitted), "{signal:?}: {rows:?}");
+        if let Some(row) = rows.first() {
+            assert_eq!(row["conversation_id"], id);
+            let routing = &row["routing"];
+            redacted(routing);
+            assert!(routing.get("reply").is_none(), "{routing}");
+            let actions = routing["actions"].as_array().ok_or("missing receipts")?;
+            assert_eq!(actions.len(), 2);
+            assert!(
+                actions.iter().all(|a| a["status"] == "accepted"),
+                "{routing}"
+            );
+        }
         // The scripted fixture does not infer the parent. Supply its exact
         // ID and epoch so a mismatched parent cannot hide an open window.
         h.capture_clip(
@@ -204,9 +247,9 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
     })
 }
 
-fn redacted(got: &Observation) {
+fn redacted(turn: &Value) {
     for key in ["transcript", "normalized"] {
-        assert_eq!(got.turn.get(key), Some(&Value::Null), "{got:?}");
+        assert_eq!(turn.get(key), Some(&Value::Null), "{turn}");
     }
 }
 
@@ -215,7 +258,7 @@ async fn two_lamps(text: &str, shadow: &str, reverse: bool) -> Result {
     assert_eq!(got.turn["path"], "PATH_TYPE_COMPOUND", "{text}: {got:?}");
     assert_eq!(got.turn["admitted"], true, "{text}: {got:?}");
     if text != ORDER {
-        redacted(&got);
+        redacted(&got.turn);
     }
     let mut expected = [
         json!(["/api/services/light/turn_off", {"entity_id":HALL}]),
@@ -248,7 +291,20 @@ async fn no_effect(primary: &str, shadow: &str, signal: Signal) -> Result<Observ
     // Non-modal inputs can still be rejected by the old grammar, be
     // clarified locally, or go to chat. A denied device plan is silent.
     if got.turn["admitted"] == false {
-        redacted(&got);
+        if signal == Signal::UnconfiguredMultiRate {
+            // This is a transport rejection before STT and has no text
+            // fields at all. A configured verifier must reach dispatch.
+            assert_eq!(
+                got.turn,
+                json!({
+                    "kind": Kind::MultiRateWake.as_str_name(),
+                    "admitted": false,
+                    "reason": "multi_rate_not_configured",
+                })
+            );
+        } else {
+            redacted(&got.turn);
+        }
         assert!(
             got.answer.is_none(),
             "{primary} / {shadow} {signal:?}: {got:?}"
@@ -267,7 +323,7 @@ async fn no_effect(primary: &str, shadow: &str, signal: Signal) -> Result<Observ
 async fn guest_and_legacy_modes_never_bypass_verification_or_grant_followup() -> Result {
     for signal in [Signal::Guest, Signal::Legacy] {
         let got = exercise(REQUEST, REQUEST, signal).await?;
-        redacted(&got);
+        redacted(&got.turn);
         assert_eq!(
             got.turn["path"], "PATH_TYPE_COMPOUND",
             "{signal:?}: {got:?}"
@@ -483,6 +539,16 @@ async fn unlike_an_ordinary_plan_the_new_modal_requires_a_complete_pair_of_readi
         (Signal::Configured, ""),
         (Signal::Attempted, ""),
         (Signal::Attempted, "   "),
+        // These independently parse to the same device effects. Neither
+        // reading contains the exact words of the primary.
+        (
+            Signal::Clear,
+            "Nexa, ¿podés apagar la luz del hall y encender la luz?",
+        ),
+        (
+            Signal::Clear,
+            "Nexa, ¿podrías apagar la luz del hall y prender la luz?",
+        ),
         (Signal::WeakWake, REQUEST),
         (Signal::WeakReading, REQUEST),
         (Signal::Segmented, REQUEST),
@@ -509,8 +575,13 @@ async fn the_modal_cannot_bypass_the_stop_or_quality_checks() -> Result {
         (Signal::Compressed, "high_compression"),
         (Signal::Recovered, "unverified_recovery"),
         (Signal::MultiRate, "unverified_multi_rate_wake"),
+        (Signal::UnconfiguredMultiRate, "multi_rate_not_configured"),
     ] {
         let got = no_effect(REQUEST, REQUEST, signal).await?;
+        assert_eq!(got.turn["admitted"], false, "{signal:?}: {got:?}");
+        if signal == Signal::MultiRate {
+            assert_eq!(got.turn["path"], "PATH_TYPE_COMPOUND", "{got:?}");
+        }
         assert_eq!(got.turn["reason"], reason, "{signal:?}: {got:?}");
         assert_eq!(
             (got.tails, got.model_requests),
