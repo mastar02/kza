@@ -73,3 +73,72 @@ b38b4ecb55fa5004e91de46b14593b72f7ee3e5f3b322f9a572be5bc6f2a0ef5
    con 1.24.3 hay un residuo sin explicar. Si falta el segundo motor, la
    causa queda abierta. Ninguna conclusión de autorización, exactitud de
    ASR, comportamiento en hogares ni despliegue se desprende del ensayo.
+
+## Receta de reproducción
+
+Usar Bash desde el mismo árbol limpio de laboratorio. `L` es el directorio
+externo de activos. `D` contiene las ondas y los tres ficheros sellados de
+QD3. Ajustar sólo las rutas si se guardaron con otro nombre. Usar la misma
+máquina y el mismo intérprete, con dos entornos aislados que difieran sólo
+en la distribución ORT. `PY132` y `PY124` designan los ejecutables de esos
+entornos. No cambiar la biblioteca de Rust ni los servicios. Se comprueba
+la huella de `$L/assets/lib/libonnxruntime.so` incluso al verificar.
+
+```bash
+set -euo pipefail
+umask 077
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+runner=tests-v2/voice_lab/quiet_parity.py
+inputs=(--assets "$L/assets" --bank "$L/tune" --dir "$D/waves"
+        --activity "$D/activity.jsonl" --capture "$D/capture.jsonl"
+        --qd2 "$L/rc37qd2r1-first.json" --qd3 "$D/qd3.json")
+O=$(mktemp -d "$L/qd4.XXXXXXXX")
+new="$O/ort-132.json"
+nice -n 10 "$PY132" -B "$runner" run "${inputs[@]}" --report "$new"
+SN=$(sha256sum "$new" | cut -d' ' -f1)
+"$PY132" -B "$runner" run "${inputs[@]}" --report "$new" --verify "$SN"
+```
+
+Si se dispone de ORT 1.24.3 para el mismo Python y NumPy, ejecutar también
+este bloque conservando las variables anteriores.
+
+```bash
+old="$O/ort-124.json"
+nice -n 10 "$PY124" -B "$runner" run "${inputs[@]}" --report "$old"
+SO=$(sha256sum "$old" | cut -d' ' -f1)
+"$PY132" -B "$runner" run "${inputs[@]}" --report "$old" --verify "$SO"
+pair=(compare "${inputs[@]}" --new "$new" "$SN" --old "$old" "$SO" --report "$O/pair.json")
+"$PY132" -B "$runner" "${pair[@]}"
+SP=$(sha256sum "$O/pair.json" | cut -d' ' -f1)
+"$PY132" -B "$runner" "${pair[@]}" --verify "$SP"
+```
+
+Comparar las huellas de los ficheros con las emitidas y guardarlas aparte.
+Para repetir una auditoría, usar las huellas originales. `--verify` y
+`compare` verifican las entradas y reconstruyen toda la puntuación desde
+las trazas sin ejecutar ONNX. Una repetición del motor requiere otra
+ejecución de `run` con un destino nuevo. Comparar `measurements_sha256`.
+El resultado contiene puntajes sintéticos exactos en hexadecimal float32
+LE por ID. De P12, mel y representaciones intermedias sólo quedan huellas.
+Los puntajes de Rust se vuelven a leer de la captura sellada.
+
+### Lectura
+
+- `python_vs_rust` usa Python a la izquierda y Rust a la derecha.
+  En el contraste entre versiones `new_vs_old` la izquierda es 1.32.0.
+  `frames.left_only` cuenta cuadros altos exclusivos. `waves.left_only`
+  cuenta ondas con uno o más altos de ese lado y ninguno del otro.
+  `changed` identifica diferencias de umbral con índices físicos desde 1,
+  incluido el calentamiento. En `late`, el primero es el primer alto de
+  la banda. Los flancos tienen en cuenta el cuadro anterior a la banda.
+- `python_stages.first_difference` localiza la primera frontera distinta
+  por onda entre las dos corridas Python. Una diferencia en la entrada
+  de mel invalida el contraste. La salida de la representación alimenta
+  al clasificador mediante ventanas fijas. Las huellas se toman durante
+  la misma inferencia. El cotejo con QD2 comprueba el resultado de ese
+  recorrido instrumentado en 1.32.0.
+- La versión, arquitectura y huella del módulo binario de Python quedan
+  documentadas. La identidad del equipo y el uso de la biblioteca al
+  generar la traza Rust corresponden al registro de lanzamiento. El
+  ensayo no aísla una instrucción de CPU concreta ni compara activaciones
+  físicas de micrófonos.
