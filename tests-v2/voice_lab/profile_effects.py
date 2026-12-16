@@ -1,6 +1,8 @@
 """AC7. Paired TR1 house scores on already authenticated synthetic AC5 inputs.
 
-The caller authenticates _frozen, the AC5 observations and the second pass.
+Requires the runner's _frozen cases, exact source intervals, neutral column
+and per-profile AC5/AC7 bindings. A clip receipt alone contains neither its
+absolute coordinates nor proof of which signal transform produced its text.
 Keep all 24 house conditions separate. 'waves' counts a source at most once;
 'totals' counts its actual publications/contacts. Deltas use the same wave,
 and control exposure is also checked at each publication. No action interface.
@@ -25,6 +27,7 @@ from experiment import Invalid, require
 from hybrid_run import encode, sha
 
 PROFILES = ac5.PROFILES
+CANDIDATES = ("peak", "hp100")
 ARMS = diff.ARMS
 PRIMARY = ("cur", "on_off", "silent")
 PINS = {
@@ -38,13 +41,17 @@ FILES = {
     for arm in ARMS
     for mode in proof.MODES
 }
-RISKS = (*diff.RISKS, "unverified_contact", "wrong_destination")
+# TR1 reports all contacts. Admissions, model calls and spoken answers on
+# controls veto a candidate if new. Attempts and changes always veto it.
+EXTRA_RISKS = ("unverified_contact", "wrong_destination")
+RISKS = (*diff.RISKS, *EXTRA_RISKS)
 EXPOSURES = contact.CONTACT | {"control_query_answer"}
 
 
 def _groups(suite, cases):
     # All three full scorers reopen their recipe files. Reauthenticate their
     # *serialized* grids instead, then use the common TR1 evidence path below.
+    require(type(suite) is str and suite in PINS, "ac7_suite")
     n, _, repeats = sc.GRID[suite]
     require(
         type(cases) is dict
@@ -82,6 +89,7 @@ def _slots(raw, keys):
 
 def _fixed(row):
     # No tolerance for changes to the second decode, even its timing.
+    require(type(row.get("reads")) is list and len(row["reads"]) == 2, "ac7_reads")
     fixed = {k: v for k, v in row.items() if k not in ("reads", "cpu_ms", "latency_ms")}
     return encode([fixed, row["reads"][1], row["reads"][0]["model_id"]])
 
@@ -176,8 +184,7 @@ def _total(keys, column):
                 *ba9.TRACK,
                 *tr.RISKS,
                 "detected",
-                "wrong_destination",
-                "unverified_contact",
+                *EXTRA_RISKS,
             ),
             0,
         )
@@ -226,7 +233,7 @@ def _condition(cases, groups, native, columns, profiles, receipts, arm, initial,
         for p, (column, _) in evidence.items()
     }
     paired, increases, blockers = {}, {}, {}
-    for p in PROFILES[1:]:
+    for p in CANDIDATES:
         paired[p], increases[p], blockers[p] = _paired(
             groups, evidence["neutral"], evidence[p]
         )
@@ -239,10 +246,16 @@ def _condition(cases, groups, native, columns, profiles, receipts, arm, initial,
 
 
 def _summarize(suite, cases, events, profiles, receipts):
+    require(
+        len(PROFILES) == 3
+        and set(PROFILES) == {"neutral", *CANDIDATES}
+        and ARMS == ("cur", "h90"),
+        "ac7_protocol",
+    )
     groups = _groups(suite, cases)
     inputs = _inputs(suite, cases, events, profiles, receipts)
     arms = {}
-    blocked = {p: set() for p in PROFILES[1:]}
+    blocked = {p: set() for p in CANDIDATES}
     for arm, (native, columns) in inputs.items():
         states = {}
         for initial in tr.INITIALS:
