@@ -205,6 +205,26 @@ impl Series {
         Some(Self::new(other))
     }
 
+    pub(super) fn for_turn(row: &Segment) -> Option<Box<Self>> {
+        let pair = row.channels.as_ref()?;
+        if !matches!(
+            (row.kind, row.origin),
+            (
+                super::Source::Published(UtteranceKind::RecoveredCommand),
+                "recovered"
+            ) | (
+                super::Source::Published(UtteranceKind::FollowUp),
+                "follow_up"
+            )
+        ) || !(80..=6960).contains(&row.duration_ms)
+            || !row.duration_ms.is_multiple_of(80)
+            || pair.samples() != row.duration_ms * 16
+        {
+            return None;
+        }
+        Some(Self::new(Attachment::Disabled))
+    }
+
     pub(super) fn for_conversation(u: &AudioUtterance, row: &Segment) -> Option<Box<Self>> {
         row.channels.as_ref()?;
         // first_read never replaces a conversation's sealed text. Share
@@ -293,7 +313,7 @@ impl Series {
                 card[label]["replay"] = json!(replay);
                 if let Some(levels) = &view.levels {
                     card[label]["levels"] = json!(levels);
-                    if detail == super::Detail::TrialVoice
+                    if detail >= super::Detail::TrialVoice
                         && let Some(voice) = &view.voice
                     {
                         card[label]["trial_voice"] = json!(voice);
@@ -309,10 +329,7 @@ impl Series {
             let (windows, timing) = measurement.parts();
             let other = &mut card[PROFILES[OTHER].2];
             other["paired_windows"] = json!(windows);
-            if matches!(
-                detail,
-                super::Detail::ChannelTiming | super::Detail::TrialVoice
-            ) {
+            if detail >= super::Detail::ChannelTiming {
                 other["channel_timing"] = json!(timing);
             }
         }

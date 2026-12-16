@@ -39,12 +39,14 @@ const MAX_PCM_BYTES: usize = 12 * 16_000 * 4;
 const MAX_PAGE: usize = 24;
 
 /// Requested fields on one private page, independent of access checks.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Each level requires the full prefix of preceding capabilities.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Detail {
     Basic,
     Quality,
     ChannelTiming,
     TrialVoice,
+    TurnSignals,
 }
 
 // Internal correlation only. The caller additionally binds the authorization
@@ -560,7 +562,15 @@ impl Archive {
             self.used = self.used.saturating_sub(removed.bytes);
             self.evicted = self.evicted.saturating_add(1);
         }
-        self.used += bytes;
+        // Reserve optional turn trials only from the space left after
+        // ordinary admission. Never evict another row to enable them.
+        if self.used + row.bytes + signal_trials::RESERVATION <= self.max_bytes
+            && let Some(series) = signal_trials::Series::for_turn(&row)
+        {
+            row.signals = Some(series);
+            row.bytes += signal_trials::RESERVATION;
+        }
+        self.used += row.bytes;
         self.match_attempts(&mut row);
         self.rows.push_back(row);
         Some(())
@@ -1056,7 +1066,13 @@ impl Archive {
             if let Some(pair) = &row.channels {
                 item["channels"] = pair.card();
             }
-            if let Some(series) = &row.signals {
+            let turn = matches!(
+                row.kind,
+                Source::Published(UtteranceKind::RecoveredCommand | UtteranceKind::FollowUp)
+            );
+            if let Some(series) = &row.signals
+                && (!turn || (detail == Detail::TurnSignals && row.origin == kind))
+            {
                 item["signal_trials"] = series.card(&self.cipher, row, detail);
             }
             rows.push(item);

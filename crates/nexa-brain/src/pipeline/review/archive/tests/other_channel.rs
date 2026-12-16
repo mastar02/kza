@@ -3,6 +3,7 @@
 
 mod paired_windows;
 mod quality;
+mod turn_signals;
 
 use super::signal_trials::{insert, page, result, take};
 use super::*;
