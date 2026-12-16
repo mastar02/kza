@@ -38,7 +38,7 @@ const MAX_PCM_BYTES: usize = 16_000 * 4 * 7;
 const ACTIVE_RPC: Duration = crate::clients::ACTIVE_REVIEW_RPC;
 // Includes a lazy, local CPU model load. Only used when every pending
 // retention deadline is farther away than this budget.
-const COMPARISON_RPC: Duration = Duration::from_secs(18);
+const COMPARISON_RPC: Duration = crate::clients::PRIVATE_COMPARISON_RPC;
 
 struct State {
     generation: String,

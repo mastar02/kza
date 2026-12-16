@@ -252,19 +252,22 @@ impl AudioClient for UdsAudio {
 pub struct UdsMl(pub MlServiceClient<Channel>);
 
 pub(crate) const ACTIVE_REVIEW_RPC: Duration = Duration::from_secs(2);
+pub(crate) const PRIVATE_COMPARISON_RPC: Duration = Duration::from_secs(18);
 
 fn transcribe_request(input: v1::TranscribeRequest) -> Request<v1::TranscribeRequest> {
     let mut request = Request::new(input);
-    if request.get_ref().mode() == v1::SttMode::SignalTrial {
-        // The local timeout still includes transport time. Let the worker
-        // skip optional diagnostics before they could displace valid text.
-        request.set_timeout(ACTIVE_REVIEW_RPC);
+    // The local timeout still includes transport time. Let the worker
+    // skip optional diagnostics before they could displace valid text.
+    match request.get_ref().mode() {
+        v1::SttMode::SignalTrial => request.set_timeout(ACTIVE_REVIEW_RPC),
+        v1::SttMode::Review => request.set_timeout(PRIVATE_COMPARISON_RPC),
+        _ => {}
     }
     request
 }
 
 #[test]
-fn only_signal_trials_advertise_the_short_review_budget_to_ml() {
+fn only_private_comparisons_advertise_their_own_budget_to_ml() {
     use v1::SttMode::*;
     for mode in [Unspecified, Command, Ambient, Review, SignalTrial] {
         let input = v1::TranscribeRequest {
@@ -273,10 +276,12 @@ fn only_signal_trials_advertise_the_short_review_budget_to_ml() {
         };
         let request = transcribe_request(input.clone());
         let header = request.metadata().get("grpc-timeout");
-        assert_eq!(
-            header.map(|v| v.as_bytes()),
-            (mode == SignalTrial).then_some("2000000u".as_bytes())
-        );
+        let expected = match mode {
+            Review => Some("18000000u".as_bytes()),
+            SignalTrial => Some("2000000u".as_bytes()),
+            Unspecified | Command | Ambient => None,
+        };
+        assert_eq!(header.map(|v| v.as_bytes()), expected, "{mode:?}");
         assert_eq!(request.into_inner(), input);
     }
 }
