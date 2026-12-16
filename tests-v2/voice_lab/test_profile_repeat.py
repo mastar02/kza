@@ -41,7 +41,11 @@ def _reverse(files):
     return reverse
 
 
-def _reject(a, b):
+def _reject(a, b, reason="ac7_repeat_drift"):
+    # Check the actual invariant as well as the deliberately opaque API.
+    with pytest.raises(repeat.ERRORS) as cause:
+        repeat._compare(a, b)
+    assert cause.value.args == (reason,)
     with pytest.raises(Invalid, match="^ac7_repeat$"):
         repeat.compare(a, b)
 
@@ -58,11 +62,18 @@ def test_scored_passes_equal_except_clocks_and_overlap_with_no_pooling(
         raise AssertionError("unexpected file access")
 
     with monkeypatch.context() as m:
-        m.setattr("builtins.open", fail)
-        m.setattr("pathlib.Path.open", fail)
+        for function in (
+            "builtins.open",
+            "pathlib.Path.open",
+            "io.open",
+            "io.FileIO",
+            "os.open",
+        ):
+            m.setattr(function, fail)
         result = repeat.compare(forward, reverse)
     assert (forward, reverse) == anchor
     assert result["suite"] == "ks2" and result["conditions"] == 72
+    assert result["distinct_input_sha256"] == {"cur": 3, "h90": 3}
     assert result["synthetic_only"] is True
     assert result["production_authorized_by_report"] is False
     raw = encode(result)
@@ -72,7 +83,10 @@ def test_scored_passes_equal_except_clocks_and_overlap_with_no_pooling(
         b"blind-",
         b"light.",
         b"posts",
-        b"input_sha256",
+        b'"input_sha256":',
+        encode(
+            json.loads(forward["neutral"][FIRST].splitlines()[0])["input_sha256"]
+        ).strip(),
         b"reply",
     ):
         assert private not in raw
@@ -114,7 +128,7 @@ def test_nearest_rank_is_not_interpolated_or_clipped(batch):
         encode(
             dict(
                 row,
-                id=f"blind-{i}",
+                id=f"blind-0-{799-i:03d}-0",
                 decision_ms=i,
                 observation_ms=30000 if i == 99 else i,
                 max_in_flight=4,
@@ -140,7 +154,7 @@ def test_digest_includes_input_sha_even_for_otherwise_identical_decisions(batch)
                 for line in raw.splitlines()
             )
     _reject(a, b)
-    x, y = repeat.compare(a, a), repeat.compare(b, b)
+    x, y = repeat.compare(a, deepcopy(a)), repeat.compare(b, deepcopy(b))
     assert x["semantic_sha256"] != y["semantic_sha256"]
     assert (
         x["profiles"]["peak"][FIRST]["semantic_sha256"]
@@ -150,8 +164,8 @@ def test_digest_includes_input_sha_even_for_otherwise_identical_decisions(batch)
 
 
 def _swap_two_singletons(rows):
-    # Both slots have the same high-water mark. This reversal alone must
-    # fail comparison, even though each individual file remains well formed.
+    # A reordered file still has contiguous ordinals and a valid high-water
+    # mark. Only the fixed grid order can catch a uniform swap in both passes.
     assert rows[5]["clip"] == rows[8]["clip"] == 0
     assert rows[5]["max_in_flight"] == rows[8]["max_in_flight"]
     rows[5], rows[8] = rows[8], rows[5]
@@ -171,7 +185,6 @@ def test_semantic_changes_typed_values_nested_clocks_and_post_order(batch):
         lambda rows: rows[0]["receipts"][0]["effects"][0].update(operation="turn_on"),
         lambda rows: rows[3]["posts"].reverse(),
         lambda rows: rows[3]["receipts"][0]["effects"].reverse(),
-        _swap_two_singletons,
         lambda rows: rows.pop(),
     ):
         candidate["neutral"][FIRST] = _rewrite(raw, change)
@@ -186,66 +199,117 @@ def test_semantic_changes_typed_values_nested_clocks_and_post_order(batch):
 def test_invalid_volatile_evidence_and_corrupt_json_rejected_even_if_identical(batch):
     x = deepcopy(batch[-1])
     raw = x["neutral"][FIRST]
-    for change in (
-        lambda r: r.pop("decision_ms"),
-        lambda r: r.update(decision_ms=-1),
-        lambda r: r.update(decision_ms=True),
-        lambda r: r.update(observation_ms=3.0),
-        lambda r: r.update(observation_ms=False),
-        lambda r: r.update(observation_ms=0),
-        lambda r: r.update(observation_ms=30001),
-        lambda r: r.update(max_in_flight=True),
-        lambda r: r.update(max_in_flight=0),
-        lambda r: r.update(max_in_flight=5),
-        lambda r: r.update(max_in_flight=4),  # decreases on row 2
-        lambda r: r.update(concurrency=2),
-        lambda r: r.update(suggestion="turn_off"),
-        lambda r: r.update(clip=False),
-        lambda r: r.update(clip=1),
-        lambda r: r.update(input_sha256=[False] * 32),
-        lambda r: r.update(input_sha256=[7] * 32),
+
+    def check(body, reason):
+        x["neutral"][FIRST] = body
+        _reject(batch[-1], x, reason)
+        _reject(x, deepcopy(x), reason)
+
+    for reason, change in (
+        ("tr1_keys", lambda r: r.pop("decision_ms")),
+        ("tr1_keys", lambda r: r.pop("max_in_flight")),
+        ("ac7_repeat_clock", lambda r: r.update(decision_ms=-1)),
+        ("ac7_repeat_clock", lambda r: r.update(decision_ms=True)),
+        ("ac7_repeat_clock", lambda r: r.update(observation_ms=3.0)),
+        ("ac7_repeat_clock", lambda r: r.update(observation_ms=False)),
+        ("ac7_repeat_clock", lambda r: r.update(observation_ms=0)),
+        ("ac7_repeat_clock", lambda r: r.update(observation_ms=30001)),
+        ("invalid mock dispatch overlap", lambda r: r.update(max_in_flight=True)),
+        ("invalid mock dispatch overlap", lambda r: r.update(max_in_flight=0)),
+        ("invalid mock dispatch overlap", lambda r: r.update(max_in_flight=5)),
+        ("invalid mock dispatch overlap", lambda r: r.update(max_in_flight=4)),
+        ("inconsistent mock simulation", lambda r: r.update(concurrency=2)),
+        ("inconsistent mock simulation", lambda r: r.update(suggestion="turn_off")),
+        ("ac7_repeat_order", lambda r: r.update(clip=False)),
+        ("ac7_repeat_order", lambda r: r.update(clip=1)),
+        ("ac7_repeat_order", lambda r: r.update(id="")),
+        ("ac7_repeat_order", lambda r: r.update(id="not-a-bank-slot")),
+        ("ac7_repeat_order", lambda r: r.update(id="blind-" + "7" * 91)),
+        ("ac7_repeat_order", lambda r: r.update(id=42)),
+        ("ac7_repeat_input", lambda r: r.update(input_sha256=[False] * 32)),
+        ("ac7_repeat_input", lambda r: r.update(input_sha256=[7] * 32)),
+        ("ac7_repeat_input", lambda r: r.update(input_sha256=[0] * 31)),
+        ("ac7_repeat_input", lambda r: r.update(input_sha256=[0] * 31 + [256])),
+        ("ac7_repeat_input", lambda r: r.update(input_sha256=[-1] * 32)),
     ):
-        x["neutral"][FIRST] = _rewrite(raw, lambda rows: change(rows[0]))
-        _reject(batch[-1], x)
-        _reject(x, x)
-    for malformed in (
-        b"",
-        raw[:-1],
-        bytearray(raw),
-        raw + b"\n",
-        raw.replace(b'"decision_ms":1', b'"decision_ms":NaN', 1),
-        raw.replace(b'"observation_ms":3', b'"observation_ms":1e999', 1),
-        raw.replace(b'"clip":0', b'"clip":0,"clip":0', 1),
-        raw.replace(b'"light_on":false', b'"light_on":false,"light_on":false', 1),
-        _rewrite(raw, lambda rows: rows.__setitem__(1, rows[0])),
+        check(_rewrite(raw, lambda rows: change(rows[0])), reason)
+    for reason, malformed in (
+        ("ac7_repeat_file", b""),
+        ("ac7_repeat_file", raw[:-1]),
+        ("ac7_repeat_file", raw + b"\n"),
+        ("ac7_repeat_file", bytearray(raw)),
+        ("ac7_repeat_file", b"\n" * 511),
+        ("nonfinite", raw.replace(b'"decision_ms":1', b'"decision_ms":NaN', 1)),
+        ("nonfinite", raw.replace(b'"observation_ms":3', b'"observation_ms":1e999', 1)),
+        ("duplicate_key", raw.replace(b'"clip":0', b'"clip":0,"clip":0', 1)),
+        (
+            "duplicate_key",
+            raw.replace(b'"light_on":false', b'"light_on":false,"light_on":false', 1),
+        ),
+        ("ac7_repeat_order", _rewrite(raw, lambda rows: rows.__setitem__(1, rows[0]))),
+        (
+            "ac7_repeat_order",
+            _rewrite(raw, lambda rows: rows[2].update(id=rows[0]["id"], clip=1)),
+        ),
     ):
-        x["neutral"][FIRST] = malformed
-        _reject(x, x)
+        check(malformed, reason)
+
+    def serial(rows):
+        for r in rows:
+            r["max_in_flight"] = 1
+
+    check(_rewrite(raw, serial), "concurrent mock dispatches did not overlap")
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(repeat.proof, "MAX", len(raw))
+        check(raw[:-1] + b" \n", "ac7_repeat_file")
 
 
 def test_common_omissions_slot_shuffles_and_mixed_inputs_are_not_a_repeat(batch):
-    for change in (
-        lambda x: x.pop("hp100"),
-        lambda x: x.update(other=x["neutral"]),
-        lambda x: x["peak"].pop(LAST),
-        lambda x: x["neutral"].update(other=x["peak"][FIRST]),
-        lambda x: x["neutral"].update({FIRST: x["neutral"]["on_on-cur-silent.jsonl"]}),
-        lambda x: x["neutral"].update({FIRST: x["peak"][FIRST]}),
-        lambda x: x["neutral"].update(
-            {
-                FIRST: _rewrite(
-                    x["neutral"][FIRST],
-                    _swap_two_singletons,
-                )
-            }
+    _reject(batch[-1], batch[-1], "ac7_repeat_alias")
+    for bad in (None, [], dict(batch[-1], neutral=[])):
+        _reject(bad, batch[-1], "tr1_keys")
+        _reject(batch[-1], bad, "tr1_keys")
+    for reason, change in (
+        ("tr1_keys", lambda x: x.pop("hp100")),
+        ("tr1_keys", lambda x: x.update(other=x["neutral"])),
+        ("tr1_keys", lambda x: x["peak"].pop(LAST)),
+        ("tr1_keys", lambda x: x["neutral"].update(other=x["peak"][FIRST])),
+        (
+            "mixed_tr1_initial",
+            lambda x: x["neutral"].update(
+                {FIRST: x["neutral"]["on_on-cur-silent.jsonl"]}
+            ),
         ),
+        ("ac7_repeat_input", lambda x: x["neutral"].update({FIRST: x["peak"][FIRST]})),
     ):
         x = deepcopy(batch[-1])
         change(x)
-        _reject(x, x)
+        _reject(x, deepcopy(x), reason)
+    for reason, change in (
+        ("ac7_repeat_population", lambda rows: rows.pop()),
+        ("ac7_repeat_order", _swap_two_singletons),
+    ):
+        x = deepcopy(batch[-1])
+        for files in x.values():
+            for name, raw in files.items():
+                if "-cur-" in name:
+                    files[name] = _rewrite(raw, change)
+        _reject(x, deepcopy(x), reason)
+
+
+def test_repeated_column_is_visible_even_if_both_passes_reuse_it(batch):
+    # Content identity here includes timers. Only the calling runner can
+    # distinguish accidental reuse from coincident complete inputs.
     x = deepcopy(batch[-1])
-    for files in x.values():
-        for name, raw in files.items():
-            if "-cur-" in name:
-                files[name] = _rewrite(raw, lambda rows: rows.pop())
-    _reject(x, x)
+    for name, body in x["neutral"].items():
+        if "-cur-" in name:
+            x["peak"][name] = body
+    assert repeat.compare(x, deepcopy(x))["distinct_input_sha256"] == {
+        "cur": 2,
+        "h90": 3,
+    }
+    x["peak"] = deepcopy(x["neutral"])
+    assert repeat.compare(x, deepcopy(x))["distinct_input_sha256"] == {
+        "cur": 2,
+        "h90": 2,
+    }

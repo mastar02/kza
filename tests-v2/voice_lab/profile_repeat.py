@@ -1,11 +1,15 @@
 """AC7-D. Compare two already scored TR1 house matrices, without file access.
 
-The runner authenticates each pass and reverses its condition schedule. A
-mapping cannot establish launch order. Rust's buffered stream emits each
+The caller first authenticates each pass and runs profile_effects.summarize
+on each. Only that chain proves synthetic provenance, the actual suite,
+absolute slot order, profile assignments and the two launch schedules.
+The suite field is a consistency check by counts. The buffered stream emits each
 condition's receipts in the original clip order, even at concurrency four.
 Only three top-level observations are volatile. In particular the SHA of the
 input, order of POSTs and nested observations are part of the comparison.
 """
+
+import re
 
 import activity_pcm as ac5
 import boundary_proof as proof
@@ -22,6 +26,9 @@ from profile_effects import ARMS, FILES, PROFILES
 TIMES = ("decision_ms", "observation_ms")
 VOLATILE = {*TIMES, "max_in_flight"}
 FIELDS = io.RECEIPT | {"transition"}
+# All three fixed grids enumerate zero-padded, ascending blind IDs. This
+# necessary shape/order check does not authenticate their actual membership.
+BLIND = re.compile(r"blind-[0-9]{1,2}-[0-9]{3}-[0-3]")
 
 
 def _rows(raw, initial, mode):
@@ -36,16 +43,17 @@ def _rows(raw, initial, mode):
     previous, ordinal = None, -1
     pin = None
     for line in raw[:-1].split(b"\n"):
+        require(line, "ac7_repeat_file")
         r = parse(line)
         diff._keys(r, FIELDS)
         key, i = r["id"], r["clip"]
         ordinal = ordinal + 1 if key == previous else 0
         require(
             type(key) is str
-            and 0 < len(key) <= 96
+            and BLIND.fullmatch(key)
+            and (previous is None or previous <= key)
             and type(i) is int
-            and i == ordinal
-            and (key, i) not in rows,
+            and i == ordinal,
             "ac7_repeat_order",
         )
         previous = key
@@ -78,11 +86,15 @@ def _rows(raw, initial, mode):
 
 
 def _compare(forward, reverse):
+    # Reject passing a single matrix twice accidentally. Two independently
+    # obtained matrices may, of course, have exactly the same contents.
+    require(forward is not reverse, "ac7_repeat_alias")
     for matrix in (forward, reverse):
         diff._keys(matrix, PROFILES)
         for files in matrix.values():
             diff._keys(files, FILES)
     profiles, digests, order = {}, {}, {}
+    inputs = {a: set() for a in ARMS}
     for p in PROFILES:
         profiles[p], digests[p] = {}, {}
         for arm in ARMS:
@@ -94,17 +106,18 @@ def _compare(forward, reverse):
                     _, _, right, b = _rows(reverse[p][name], initial, mode)
                     # Compare canonical bytes directly, not Python values
                     # (True == 1 == 1.0) or just a digest of the receipt.
-                    require(
-                        left == right
-                        and order.setdefault(arm, slots) == slots
-                        and (anchor is None or anchor == pin),
-                        "ac7_repeat_drift",
-                    )
+                    require(left == right, "ac7_repeat_drift")
+                    require(order.setdefault(arm, slots) == slots, "ac7_repeat_order")
+                    require(anchor is None or anchor == pin, "ac7_repeat_input")
                     anchor = pin
                     digest = digests[p][name] = sha(left)
                     profiles[p][name] = dict(
                         n=len(slots), semantic_sha256=digest, forward=a, reverse=b
                     )
+            # A coincident column could also result from legitimate identical
+            # readings. The count includes input timings, never infer effects.
+            inputs[arm].add(bytes(anchor))
+        require(profiles[p].keys() == FILES, "ac7_repeat_inventory")
     # A common truncation cannot be detected by pairwise comparison alone.
     sizes = tuple(len(order[a]) for a in ARMS)
     suites = [k for k, expected in ac5.SIZES.items() if sizes == expected[:2]]
@@ -114,7 +127,8 @@ def _compare(forward, reverse):
         synthetic_only=True,
         production_authorized_by_report=False,
         suite=suites[0],
-        conditions=len(PROFILES) * len(FILES),
+        conditions=sum(map(len, profiles.values())),
+        distinct_input_sha256={arm: len(pins) for arm, pins in inputs.items()},
         semantic_sha256=sha(encode(digests)),
         profiles=profiles,
     )
