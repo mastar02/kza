@@ -1,6 +1,7 @@
 """MA1-T. Pair only the registered Brain revisions on one sealed synthetic bank."""
 
 import re
+from pathlib import Path
 
 import experiment as exp
 import ma1_reserve
@@ -8,8 +9,9 @@ import ma1_score
 import transition_report as tr
 from experiment import require
 
-# Leave disabled until the supervised capture and neutral reads are sealed.
 # None of these identities may be supplied by a report or by a CLI option.
+READER = "7a9143f811a0f040c51d2b98a8585d8cb17c7806bf5344b33fac574f0d947aa8"
+READ_PLAN = "3d81dc9d23cf0ebe821190e4d6d2d5227e30140bf43a188cc0d458eda301a4c2"
 CAPTURE_PIN = ""
 PRODUCER = ""
 SEAL = ""
@@ -27,10 +29,21 @@ def _fixture():
         and tr.PIN.fullmatch(SEAL),
         "ma1_unsealed",
     )
+    require(
+        exp.digest(exp.LAB / "MAC_TRANSFER.md") == ma1_reserve.PROTOCOL
+        and exp.digest(exp.LAB / "MA1_READS.md") == READ_PLAN,
+        "ma1_protocol",
+    )
+    expected = exp.LAB / "ma1_reads.py"
+    require(
+        not expected.is_symlink() and exp.digest(expected) == READER, "ma1_reader_code"
+    )
     import ma1_reads as mr
 
     require(
-        type(getattr(mr, "MANIFEST", None)) is str
+        type(getattr(mr, "__file__", None)) is str
+        and Path(mr.__file__) == expected
+        and type(getattr(mr, "MANIFEST", None)) is str
         and tr.PIN.fullmatch(mr.MANIFEST)
         and callable(getattr(mr, "_inputs", None)),
         "ma1_reader",
@@ -54,13 +67,19 @@ def source():
         name: exp.digest(exp.LAB / name)
         for name in (
             "MAC_TRANSFER.md",
+            "MA1_READS.md",
             "ma1_report.py",
             "ma1_reads.py",
             "ma1_reserve.py",
             "ma1_score.py",
         )
     }
-    require(local["MAC_TRANSFER.md"] == ma1_reserve.PROTOCOL, "ma1_protocol")
+    require(
+        local["MAC_TRANSFER.md"] == ma1_reserve.PROTOCOL
+        and local["MA1_READS.md"] == READ_PLAN,
+        "ma1_protocol",
+    )
+    require(local["ma1_reads.py"] == READER, "ma1_reader_code")
     return dict(base, ma1=local)
 
 

@@ -132,21 +132,13 @@ def lab(monkeypatch, grid):
             assert len(payload) <= limit
             return payload
 
-        mr = SimpleNamespace(MANIFEST=manifest, _inputs=inputs)
+        mr = SimpleNamespace(
+            MANIFEST=manifest,
+            _inputs=inputs,
+            __file__=str(report.exp.LAB / "ma1_reads.py"),
+        )
         monkeypatch.setitem(sys.modules, "ma1_reads", mr)
         monkeypatch.setattr(tr.reads, "read", read_wave)
-        # There need not be a reader in this checkout yet. Everything else
-        # in MA1 and TR1 is hashed by the real provenance functions.
-        digest = report.exp.digest
-
-        def source(path):
-            return (
-                sha(b"synthetic reader")
-                if path == report.exp.LAB / "ma1_reads.py"
-                else digest(path)
-            )
-
-        monkeypatch.setattr(report.exp, "digest", source)
         monkeypatch.setattr(
             report.exp, "source", lambda: dict(git="e" * 40, dirty=False)
         )
@@ -209,6 +201,7 @@ def test_real_grid_tr1_pairing_source_private_output_and_reverification(lab, cap
         name: report.exp.digest(report.exp.LAB / name)
         for name in (
             "MAC_TRANSFER.md",
+            "MA1_READS.md",
             "ma1_reads.py",
             "ma1_score.py",
             "ma1_reserve.py",
@@ -297,6 +290,8 @@ def test_bank_reader_and_capture_identity_are_not_cli_selectable(lab, monkeypatc
         ({"source": {"git": "a" * 40}}, "tr1_origin"),
         ({"manifest": "c" * 64}, "tr1_origin"),
         ({"synthetic_only": False}, "tr1_origin"),
+        ({"synthetic_only": 1}, "tr1_origin"),
+        ({"production_authorized_by_report": 0}, "tr1_origin"),
         ({"production_authorized_by_report": True}, "tr1_origin"),
         ({"capture": {"label": "rc47ma1b2", "seal": CAPTURE[1]}}, "tr1_capture"),
         ({"signals": 639}, "tr1_population"),
@@ -339,7 +334,15 @@ def test_changed_protocol_digest_is_rejected_before_inputs(lab, monkeypatch):
         return old(path)
 
     monkeypatch.setattr(report.exp, "digest", different)
+    monkeypatch.setitem(sys.modules, "ma1_reads", None)
     with pytest.raises(Invalid, match="^ma1_protocol$"):
+        report.run(lab.root, lab.label, lab.homes)
+    assert not lab.out.exists()
+
+
+def test_reject_loaded_module_from_another_tree(lab, monkeypatch):
+    monkeypatch.setattr(lab.mr, "__file__", str(lab.root / "ma1_reads.py"))
+    with pytest.raises(Invalid, match="^ma1_reader$"):
         report.run(lab.root, lab.label, lab.homes)
     assert not lab.out.exists()
 
@@ -352,7 +355,7 @@ def test_reader_code_drift_at_close_leaves_no_report(lab, monkeypatch):
         nonlocal checks
         if path.name == "ma1_reads.py":
             checks += 1
-            if checks > 1:
+            if checks > 2:
                 return sha(b"different synthetic reader")
         return old(path)
 
@@ -361,6 +364,6 @@ def test_reader_code_drift_at_close_leaves_no_report(lab, monkeypatch):
     monkeypatch.setattr(report.exp, "digest", changed)
     monkeypatch.setattr(report.ma1_score, "summarize", lambda *a, **kw: {})
     monkeypatch.setattr(report.ma1_score, "compare", lambda reports: {})
-    with pytest.raises(Invalid, match="^tr1_drift$"):
+    with pytest.raises(Invalid, match="^ma1_reader_code$"):
         report.run(lab.root, lab.label, lab.homes)
-    assert checks == 2 and not lab.out.exists()
+    assert checks == 3 and not lab.out.exists()
