@@ -1570,7 +1570,7 @@ pub(crate) struct AmbientStamp {
     pub(crate) at: Instant,
     pub(crate) unix_ms: u64,
     // Lower bound for review consent, independent of wake and speech onset.
-    source_bound_ms: u64,
+    pub(crate) source_bound_ms: u64,
 }
 
 impl AmbientStamp {
@@ -1683,7 +1683,6 @@ impl AmbientClock {
                 span: self.span,
                 number,
                 bound: *bound,
-                since: bound.source_bound_ms,
             },
             epoch,
             generation,

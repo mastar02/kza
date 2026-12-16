@@ -215,7 +215,12 @@ async fn run(options: Options) -> DaemonResult<()> {
             {
                 // Independently installed. The ordinary offline comparison
                 // uses a different path and never opts a room in here.
-                primary.enable_private_meter(&root.join("review-models/pc1.onnx"));
+                let opt_in = root.join("review-models/pc1.onnx");
+                if !matches!(opt_in.try_exists(), Ok(false))
+                    && !primary.enable_private_meter(&opt_in)
+                {
+                    tracing::warn!("optional diagnostic model unavailable at startup");
+                }
             }
             let extra = if shadow.additional_only()
                 && audio

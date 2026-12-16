@@ -68,3 +68,48 @@ como si estuvieran emparejadas.
    estabilidad de cuatro salas, CPU, memoria, reinicios y cobertura. Revertir
    ante alteraciones de privacidad, errores de captura o regresión.
    No ascender P12 al camino de acciones por estos resultados.
+
+### Cómo leer los bordes de la medición
+
+La revisión de los cortes se hizo antes de observar la instalación.
+Para llevar la cuenta de grupos truncados hay tres campos adicionales.
+El primero cuenta los que mostraron únicamente cruces de OWW, el segundo
+los que mostraron únicamente P12 y el tercero los que mostraron ambos.
+Un borde izquierdo con menos de doce cuadros quietos o una interrupción
+antes de completar los doce finales excluye el grupo de los tres totales
+completos. Si faltan los dos bordes se cuenta una vez. La parte ausente
+queda desconocida. Los grupos abiertos al cerrar un bloque todavía no se
+suman. El cierre podrá verse recién en el siguiente bloque completo.
+La revocación, el nuevo período y la pérdida de la fuente descartan lo
+pendiente junto con los totales de ese período.
+
+La voz del usuario dentro de un primer pedido sí es medible. En el lazo
+de captura, `speaking` indica reproducción activa o error al consultar la
+salida. La coincidencia con la referencia o sus dos bloques residuales
+también impide la medición. Se excluyen la ventana de continuación y sus
+segmentos. Una respuesta de Nexa puede interrumpir la observación después
+de un disparo. Por eso los grupos con bordes completos y los censurados se
+informan por separado. La exposición y los cruces por trama se conservan
+aun cuando sea imposible delimitar el grupo. Las exclusiones pueden estar
+correlacionadas con la decisión primaria.
+
+La ventana en memoria vence a las seis horas o antes si cambia la
+generación, fuente física o concesión. Solo una renovación **continua**
+puede conservar el acumulado. Un hueco de dos segundos exige una nueva
+conexión aunque el PID del cerebro y su suscripción no hayan cambiado.
+El reloj de la fuente nace con su registro. La renovación usa una
+referencia débil independiente para la sonda y el GET. Ninguno de los dos
+puede ocupar el lugar de un recorte rechazado ni bloquear la entrega.
+La cabecera `x-nexa-probe-coverage: pc1` funciona únicamente en el socket
+local con credenciales de par del mismo UID efectivo y con concesión viva.
+Otros procesos de ese usuario de servicio comparten ese límite de acceso.
+
+La carga requiere un recurso independiente `review-models/pc1.onnx` de
+4.837 bytes con SHA-256
+`9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184`.
+Mantener solo `probe-12.onnx` no activa PC1. La ausencia del opt-in es
+normal. Una instalación inválida detectada al inicio deja una advertencia
+genérica sin rutas, salas ni datos. Una inferencia fallida retira esa
+cabeza. Una vista vacía puede deberse a falta de concesión, cobertura
+insuficiente, contención, incompatibilidad de geometría o fallo. Nunca se
+interpreta como cero cruces.

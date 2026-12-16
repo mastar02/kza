@@ -114,6 +114,11 @@ message PrivateWakeCoverage {
   uint64 primary_alone = 5;
   uint64 probe_alone = 6;
   uint64 together = 7;
+  // Truncated groups, by the crossings actually seen. Never infer
+  // absence in the missing part. These are disjoint from fields 5-7.
+  uint64 censored_primary = 8;
+  uint64 censored_probe = 9;
+  uint64 censored_both = 10;
 }
 
 message MicrophonesSnapshot {

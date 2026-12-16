@@ -8,7 +8,6 @@ fn point(number: u64) -> Position {
     Position {
         span: 1,
         number,
-        since: bound.unix_ms,
         bound,
     }
 }
@@ -48,6 +47,9 @@ fn partial_blocks_are_hidden_and_groups_may_straddle_the_boundary() {
             primary_alone: 2,
             probe_alone: 1,
             together: 0,
+            censored_primary: 0,
+            censored_probe: 0,
+            censored_both: 1,
         }
     );
     for i in BLOCK + 1..2 * BLOCK {
@@ -98,6 +100,19 @@ fn groups_require_twelve_clear_frames_on_each_side_in_both_orders() {
                         (count(1), count(2), count(3)),
                         "{first} {gap} {end} {a}/{b}"
                     );
+                    // Cut the capture at the indicated right boundary.
+                    // The complete and censored sets must partition all
+                    // groups, even when both edges truncate the same one.
+                    m.advance(5, point(j + end + 2), Some((false, false)));
+                    let t = m.totals;
+                    let all = if gap >= 12 { [a, b] } else { [a | b, 0] };
+                    let missing =
+                        |bit| all.iter().filter(|&&x| x == bit).count() as u64 - count(bit);
+                    assert_eq!(
+                        (t.censored_primary, t.censored_probe, t.censored_both),
+                        (missing(1), missing(2), missing(3)),
+                        "edges {first} {gap} {end} {a}/{b}"
+                    );
                 }
             }
         }
@@ -131,6 +146,7 @@ fn discontinuity_censors_pending_groups_and_requires_all_new_context() {
         assert_eq!(m.group, 0);
         assert_eq!(m.totals.measured_frames, 768);
         assert_eq!(m.totals.primary_alone, 0);
+        assert_eq!(m.totals.censored_primary, 1);
     }
 }
 

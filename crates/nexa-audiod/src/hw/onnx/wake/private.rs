@@ -52,12 +52,13 @@ fn read_head(path: &Path) -> Option<DiagnosticHead> {
 
 impl OpenWakeWord {
     /// Installation alone never grants permission to use a window.
-    pub fn enable_private_meter(&mut self, path: &Path) {
+    pub fn enable_private_meter(&mut self, path: &Path) -> bool {
         self.private = if self.window == 16 {
             read_head(path)
         } else {
             None
         };
+        self.private.is_some()
     }
 
     pub(super) fn private_crossing(&mut self) -> Option<bool> {

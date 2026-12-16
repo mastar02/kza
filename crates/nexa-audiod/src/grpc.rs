@@ -51,6 +51,14 @@ pub(crate) struct AmbientDemand {
 }
 
 impl AmbientDemand {
+    #[cfg(test)]
+    pub(crate) fn for_test(generation: u64) -> Self {
+        Self {
+            subscribers: 1,
+            generation,
+        }
+    }
+
     pub(crate) fn generation(self) -> Option<u64> {
         (self.subscribers != 0).then_some(self.generation)
     }

@@ -595,6 +595,31 @@ mod reliability_tests {
     }
 
     #[test]
+    fn private_wake_totals_never_reach_the_web_projection() {
+        let mut row = MicrophoneRoomStatus {
+            room_id: "living".into(),
+            state: MicCaptureState::Receiving as i32,
+            frame_age_ms: Some(15),
+            wake: Some(WakeCounters::default()),
+            ..Default::default()
+        };
+        let ordinary = microphone(row.clone());
+        row.private_coverage = Some(nexa_proto::v1::PrivateWakeCoverage {
+            measured_frames: 750,
+            primary_frames: 121,
+            probe_frames: 211,
+            both_frames: 11,
+            primary_alone: 4,
+            probe_alone: 7,
+            together: 2,
+            censored_primary: 3,
+            censored_probe: 1,
+            censored_both: 4,
+        });
+        assert_eq!(microphone(row), ordinary);
+    }
+
+    #[test]
     fn microphone_freshness_and_output_health_are_independent() -> Result<()> {
         let data = microphones(MicrophonesSnapshot {
             observed_at_unix_ms: 1_800_000_000_000,
