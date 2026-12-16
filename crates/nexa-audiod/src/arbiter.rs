@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "voice-lab")]
+mod room_veto_lab;
+#[cfg(feature = "voice-lab")]
+mod secondary_lab;
+#[cfg(feature = "voice-lab")]
 mod synthetic_rank;
 
 const OVERLAP_WINDOW: Duration = Duration::from_millis(1_500);
@@ -148,6 +152,8 @@ pub(crate) struct SourceEvidence {
 // Only counts and voice/tie flags leave the election for diagnostics.
 // No microphone identifiers, acoustic scores or raw levels in this trace.
 struct SourceTrace {
+    #[cfg(feature = "voice-lab")]
+    lab_veto: bool,
     peers: usize,
     voiced: usize,
     unvoiced: usize,
@@ -176,6 +182,12 @@ impl SourceTrace {
             "voice_tie"
         } else {
             "narrow_lead"
+        };
+        #[cfg(feature = "voice-lab")]
+        let cause = if self.lab_veto {
+            "lab_room_veto"
+        } else {
+            cause
         };
         // A retrigger can raise the number of competing claims beyond
         // three. Four is an overflow bucket, not a fourth peer location.
@@ -232,6 +244,8 @@ impl Claim {
             (alone, ambiguous)
         };
         let trace = SourceTrace {
+            #[cfg(feature = "voice-lab")]
+            lab_veto: false,
             peers: usize::from(self.peers),
             voiced: voices,
             unvoiced,
@@ -271,6 +285,10 @@ impl Claim {
 
 #[derive(Debug, Default)]
 struct State {
+    #[cfg(feature = "voice-lab")]
+    scene: Option<room_veto_lab::Scene>,
+    #[cfg(feature = "voice-lab")]
+    secondary: Option<secondary_lab::Election>,
     #[cfg(feature = "voice-lab")]
     audit: Option<synthetic_rank::Audit>,
     #[cfg(feature = "voice-lab")]
@@ -442,6 +460,8 @@ pub struct WakeClaim {
 /// as a claim, cannot cancel a reserve and cannot make a primary yield.
 #[derive(Debug)]
 pub(crate) struct QuietProof {
+    #[cfg(feature = "voice-lab")]
+    entry: Option<u64>,
     arbiter: WakeArbiter,
     generation: u64,
     started: Instant,
@@ -487,6 +507,8 @@ impl WakeArbiter {
             return None;
         }
         Some(QuietProof {
+            #[cfg(feature = "voice-lab")]
+            entry: None,
             arbiter: self.clone(),
             generation: state.next_id,
             started: now,
@@ -771,6 +793,18 @@ impl WakeArbiter {
             (room.clone(), None, true)
         } else {
             let (source, trace) = current.source(contenders);
+            #[cfg(feature = "voice-lab")]
+            let restricted = state.scene.as_ref().map_or(source, |s| {
+                s.restrict(&current.room_id, current.capture.trigger, source)
+            });
+            #[cfg(feature = "voice-lab")]
+            let (source, trace) = (
+                restricted,
+                SourceTrace {
+                    lab_veto: source != restricted,
+                    ..trace
+                },
+            );
             state.reserve = None;
             state.group = None;
             state.claims[index].won = true;
