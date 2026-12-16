@@ -228,7 +228,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cv1_requires_a_single_internal_consonant_change_and_a_complete_phrase() {
+    fn cv1b_requires_one_final_stem_change_and_a_complete_phrase() {
         for verb in [
             "apalame",
             "apaladme",
@@ -238,8 +238,8 @@ mod tests {
             "encentedme",
             "enciénteme",
             "apabame",
-            "plendéme",
-            "preldeme",
+            "apáname",
+            "prénseme",
         ] {
             for name in ["nexa, ", "nexa "] {
                 for noun in ["la luz", "las luces"] {
@@ -255,8 +255,14 @@ mod tests {
     }
 
     #[test]
-    fn cv1_keeps_existing_verbs_other_words_and_invalid_surfaces_out() {
+    fn cv1b_keeps_existing_verbs_other_words_and_invalid_surfaces_out() {
         for verb in [
+            "plendéme",
+            "preldeme",
+            "entendeme",
+            "entendedme",
+            "entiéndeme",
+            "amagame",
             "apagame",
             "apágame",
             "apagáme",
@@ -322,6 +328,34 @@ mod tests {
             "nexa, cómo está la luz",
         ] {
             assert!(!uncertain_light_verb(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn cv1b_counts_normalized_letters_and_allows_at_most_one_acute() {
+        use nexa_nlu::normalize::normalize_utterance;
+        for verb in [
+            "Encéntedme",
+            "Enciénteme",
+            "ENCIÉNTEME",
+            "encie\u{301}nteme",
+        ] {
+            let normalized = normalize_utterance(verb);
+            assert_eq!(normalized.chars().count(), 10);
+            assert_eq!(normalized.len(), 11);
+            assert!(uncertain_light_verb(&format!("nexa, {normalized} la luz")));
+        }
+        for verb in [
+            "apáláme",
+            "préntéme",
+            "enciéntéme",
+            "encentedmee",
+            "énciendeme",
+        ] {
+            assert!(
+                !uncertain_light_verb(&format!("nexa, {verb} la luz")),
+                "{verb}"
+            );
         }
     }
 

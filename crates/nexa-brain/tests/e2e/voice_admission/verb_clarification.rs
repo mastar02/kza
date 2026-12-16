@@ -260,6 +260,38 @@ async fn a_deferred_fragment_keeps_the_original_veto() -> Result {
 }
 
 #[tokio::test]
+async fn cv1b_preserves_chat_for_real_verbs_in_the_wider_neighborhood() -> Result {
+    let mut calls = Vec::new();
+    for phrase in [
+        "entendeme la luz",
+        "entendéme la luz por favor.",
+        "entendedme las luces",
+        "entiéndeme la luz",
+        "amagame las luces",
+    ] {
+        let (mut h, ha, llm, mut events) = proposed_switch(phrase).await?;
+        h.capture_scripted(capture(), 32_000, vec![reading(phrase)])
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, "cv1").await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{phrase} {turn}");
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        h.stop().await?;
+        let n = posts(&llm).await?.len();
+        if n != 0 {
+            assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM", "{phrase} {turn}");
+            assert_ne!(reply, REPEAT, "{phrase}");
+        }
+        calls.push(n);
+        assert!(posts(&ha).await?.is_empty(), "{phrase}");
+    }
+    eprintln!("CV1b model calls for five false friends: {calls:?}");
+    assert_eq!(calls, [1; 5]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn ordinary_uses_of_light_still_reach_conversation_without_acting() -> Result {
     for phrase in [
         "explicame la luz",

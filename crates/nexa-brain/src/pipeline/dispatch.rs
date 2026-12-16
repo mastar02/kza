@@ -1526,6 +1526,7 @@ mod tests {
         ];
         let mut seen = BTreeSet::new();
         let mut candidates = 0;
+        let mut remaining = 0;
         let grammar = CommandGrammar::default();
         let router = RouterEngine::default();
         let context = RouteContext {
@@ -1543,15 +1544,19 @@ mod tests {
                     }
                     let mut word = seed.to_owned();
                     word.replace_range(i..=i, &new.to_string());
-                    let expected = positions.contains(&i) && !"aeiou".contains(new);
+                    let original = positions.contains(&i) && !"aeiou".contains(new);
+                    let expected = original && positions.last() == Some(&i);
                     let singular = format!("nexa, {word} la luz por favor.");
                     assert_eq!(uncertain_light_verb(&singular), expected, "{singular}");
-                    if !expected {
+                    // Keep checking the original CV1 set, including any
+                    // words that the narrower CV1b restores to chat.
+                    if !original {
                         continue;
                     }
                     assert!(seen.insert(word.clone()), "{word}");
+                    remaining += usize::from(expected);
                     for text in [singular, format!("nexa {word} las luces")] {
-                        assert!(uncertain_light_verb(&text), "{text}");
+                        assert_eq!(uncertain_light_verb(&text), expected, "{text}");
                         let turn = router.route(&text, context);
                         assert!(!requests_effect(&turn.route), "{text}");
                         assert!(
@@ -1573,14 +1578,17 @@ mod tests {
                         if matches!(turn.route, Route::SlowLlm) && turn.acceptance.accept {
                             assert!(router.home_state_query(&turn, "living").is_none(), "{text}");
                             assert!(router.requested_local_read(&turn, "").is_none(), "{text}");
-                            candidates += 1;
+                            candidates += usize::from(expected);
                         }
                     }
                 }
             }
         }
         assert_eq!(seen.len(), 440);
-        eprintln!("CV1 eligible chats before evidence gates: {candidates}/880");
+        assert_eq!(remaining, 140);
+        eprintln!(
+            "CV1b words {remaining}/440, eligible chats before evidence gates {candidates}/880"
+        );
     }
 
     #[test]
