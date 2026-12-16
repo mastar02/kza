@@ -291,6 +291,50 @@ describe('clip levels in private transcripts', () => {
     }
   })
 
+  it.each(['recovered', 'follow_up'])('presents %s times and measurements without a simulated room or effect', async kind => {
+    const control = { ...trial, text: '<em>Ensayo sintético</em>', levels: { ...active, samples: 33280 },
+      trial_voice: { frames: 26, voiced: 18, strong: 15, longest: 7 } }
+    const live = kind === 'recovered' ? 0 : 1
+    const page = privatePage([{ ...sample, kind, duration_ms: 2080, admitted: true,
+      text: trial.text, channels: { ...wire.channels, live_channel: live, frames: 26 },
+      evaluation: { ...sample.evaluation, origin: kind, first: trial.guess },
+      signal_trials: { neutral: control, peak: control, hp100: sample.signal_trials.hp100 } }],
+      'fixture', 'revision', 0)
+    const target = document.createElement('div')
+    const load = vi.fn()
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load, close() {} } })
+    try {
+      const header = target.querySelector('article header')!.textContent
+      expect(header).toContain(kind === 'recovered' ? 'Captura recuperada' : 'Seguimiento')
+      expect(header).toContain('Sin simulación')
+      expect(header).toContain('Registro · ')
+      expect(header).toContain('Duración · 2,08 s')
+      expect(header).toContain('Admitido')
+      const trials = target.querySelector('article .signal-trials')!
+      expect(trials.querySelectorAll('dt')).toHaveLength(3)
+      expect(trials.textContent).toContain('Canal ' + live + ' activo · Sin ajustes')
+      expect(trials.textContent).toContain('desde el inicio del recorte')
+      expect(trials.textContent).toContain('ubicación')
+      expect(trials.textContent).toContain('no ejecuta pedidos')
+      expect(trials.textContent).toContain(control.text)
+      expect(trials.querySelectorAll('.detector')).toHaveLength(4)
+      const box = await openLevels(target)
+      expect(box.querySelector('caption')?.textContent).toContain('2.080 ms')
+      expect((await openVoice(box)).textContent).toContain('560 ms · 7 bloques')
+      expect(target.querySelector('.outcome, .signal-pairs, .text-pairs, .ambient-signals, article em, audio, video')).toBeNull()
+      expect(target.querySelector('article a, article form, article button, .channel-timing')).toBeNull()
+      const label = kind === 'recovered' ? 'Capturas recuperadas' : 'Seguimientos'
+      const buttons = target.querySelectorAll<HTMLButtonElement>('.signal-guide button')
+      expect([...buttons].map(b => b.textContent)).toEqual([label + ' · 1 tramo'])
+      buttons[0]!.click()
+      expect(target.querySelector('.signal-step')?.textContent).toContain('Tramo 1 · ' + label)
+      expect(load).not.toHaveBeenCalled()
+    } finally {
+      await unmount(view)
+    }
+    expect(target.textContent).toBe('')
+  })
+
   it('keeps missing measurements separate from silence on a partial block after failed recognition', async () => {
     const n = incomplete.duration_ms * 16
     const failed = { ...missing, levels: { ...near, samples: n, peak_abs: 32768, zero_run: 1 },
@@ -326,7 +370,8 @@ describe('private measurements are retired with the page', () => {
   async function openReader(delay?: { stage: Stage; wait: Promise<void>; held: () => void }) {
     const review = { enabled: true, private_mode: true, persistence_failed: false, revision: 'test' }
     const reads: {
-      revision: string; rate_replay: boolean; quality_reasons: boolean; channel_timing: boolean; trial_voice: boolean
+      revision: string; rate_replay: boolean; quality_reasons: boolean; channel_timing: boolean
+      trial_voice: boolean; turn_signals: boolean
     }[] = []
     const target = document.createElement('div')
     const live = new EventTarget()
@@ -382,7 +427,11 @@ describe('private measurements are retired with the page', () => {
         rows: request.revision === 'renewed' ? [{
           ...sample, at_ms: now, expires_at: Math.floor(now / 1000) + 60,
           text: 'Nueva lectura sintética.', signal_trials: undefined,
-        }] : [{ ...paired, at_ms: now, expires_at: Math.floor(now / 1000) + 60,
+        }] : [{
+          ...sample, index: 3, at_ms: now, expires_at: Math.floor(now / 1000) + 60,
+          kind: 'recovered', channels: wire.channels, evaluation: { ...sample.evaluation, origin: 'recovered' },
+          signal_trials: { ...sample.signal_trials, neutral: { ...trial, text: 'Recuperada sintética.' } },
+        }, { ...paired, at_ms: now, expires_at: Math.floor(now / 1000) + 60,
           signal_trials: { ...paired.signal_trials, other_neutral: {
             ...paired.signal_trials.other_neutral, quality: 8,
             trial_voice: { frames: 25, voiced: 18, strong: 15, longest: 7 },
@@ -436,15 +485,16 @@ describe('private measurements are retired with the page', () => {
       const requests = fetcher.mock.calls.length
       const flagged = fetcher.mock.calls.flatMap(([path, options]) => {
         const body = JSON.parse(String(options?.body ?? '{}'))
-        return ['ambient_signals', 'signal_windows', 'paired_windows', 'rate_replay', 'quality_reasons', 'channel_timing', 'trial_voice']
+        return ['ambient_signals', 'signal_windows', 'paired_windows', 'rate_replay', 'quality_reasons', 'channel_timing', 'trial_voice', 'turn_signals']
           .some(key => key in body)
           ? [{ path, method: options?.method, body }] : []
       })
       expect(flagged).toEqual([{ path: '/api/voices/captures/query', method: 'POST', body: {
         view: 'private_review', room_id: 'fixture', revision: 'test', before: 0,
         ambient_signals: true, signal_windows: true, paired_windows: true, rate_replay: true,
-        quality_reasons: true, channel_timing: true, trial_voice: true,
+        quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true,
       } }])
+      expect(target.textContent).toContain('Recuperada sintética.')
       const details = await openLevels(target)
       expect(details.textContent).toContain('32.000 muestras')
       expect((await openVoice(details)).textContent).toContain('560 ms · 7 bloques')
@@ -478,6 +528,7 @@ describe('private measurements are retired with the page', () => {
       expect(target.textContent).not.toContain('Rechazo de calidad')
       expect(target.textContent).not.toContain('duración ×1,1')
       expect(target.textContent).not.toContain('Otra prueba.')
+      expect(target.textContent).not.toContain('Recuperada sintética.')
       expect(target.textContent).not.toContain('32.000 muestras')
       expect(target.textContent).not.toContain('560 ms · 7 bloques')
       expect(target.textContent).not.toContain('180 ms · 9 bloques')
@@ -517,7 +568,7 @@ describe('private measurements are retired with the page', () => {
         clickButton(target, 'Leer transcripciones privadas')
         await vi.waitFor(() => expect(held).toHaveBeenCalledOnce())
         expect(reads[0]).toMatchObject({ revision: 'test', rate_replay: true,
-          quality_reasons: true, channel_timing: true, trial_voice: true })
+          quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true })
         expect(toggle.disabled).toBe(true)
         if (reason === 'pagehide') window.dispatchEvent(new Event('pagehide'))
         else if (reason === 'clear') clickButton(target, 'Limpiar vista')
@@ -553,6 +604,7 @@ describe('private measurements are retired with the page', () => {
         clickButton(target, 'Leer transcripciones privadas')
         await vi.waitFor(() => expect(target.textContent).toContain('Nueva lectura sintética.'))
         expect(reads.map(r => r.revision)).toEqual(['test', 'renewed'])
+        expect(target.textContent).not.toContain('Recuperada sintética.')
         expect(target.textContent).not.toContain('Otra prueba.')
         expect(target.textContent).not.toContain(trial.text)
         expect(target.querySelector('.rate-replay, .quality-note, .trial-voice, .channel-timing, .paired-guide, audio, video')).toBeNull()

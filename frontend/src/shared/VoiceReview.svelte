@@ -210,7 +210,7 @@
         permissions: privatePermissions, method: 'POST', verifyIdentity: true,
         body: { view: 'private_review', room_id: target, revision, before,
           ambient_signals: true, signal_windows: true, paired_windows: true, rate_replay: true,
-          quality_reasons: true, channel_timing: true, trial_voice: true },
+          quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true },
       }, items => {
         if (epoch !== generation || !canReadPrivate || document.hidden) throw new Error('Review closed')
         return privatePage(items, target, revision, before)

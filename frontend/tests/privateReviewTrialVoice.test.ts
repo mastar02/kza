@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { privatePage, simulatedOutcome } from '../src/lib/privateReview'
 import { signalGuide } from '../src/lib/privateSignalGuide'
+import { signalPairs, textPairsWithoutReplay } from '../src/lib/privateSignalPairs'
 import incomplete from './privateIncomplete.json'
 import wire from './privateReviewWire.json'
 import sample from './privateSignalTrials.json'
@@ -16,6 +17,87 @@ const entry = (neutral: unknown, duration_ms = 2000) =>
   ({ ...sample, duration_ms, signal_trials: { ...sample.signal_trials, neutral } })
 const decode = (trial_voice: unknown) => read(entry({ ...full, trial_voice })).signal_trials!.neutral.trial_voice
 const profiles = ['neutral', 'other_neutral', 'peak', 'hp100'] as const
+
+const turnKinds = ['recovered', 'follow_up'] as const
+function turn(kind: typeof turnKinds[number], frames = activity.frames) {
+  const measured = { ...full, levels: { ...levels, samples: frames * 1280 },
+    trial_voice: { frames, voiced: 1, strong: 1, longest: 1 } }
+  return { ...sample, kind, duration_ms: frames * 80, text: done.text,
+    channels: { ...wire.channels, frames, voice_frames: 1, background_frames: 0,
+      power_ratio_db: [null, null], zero_frames: [0, 0], clipped_samples: [1, 0] },
+    evaluation: { ...sample.evaluation, origin: kind, first: done.guess },
+    signal_trials: { neutral: measured, peak: { ...measured, text: 'Pico sintético' },
+      hp100: { ...done, text: 'Filtro sintético' } } }
+}
+
+describe('private turn signal trials', () => {
+  it.each(turnKinds)('reads only whole active-channel frames for %s and never simulates a result', kind => {
+    for (const frames of [1, 9, 25, 87]) {
+      const item = turn(kind, frames)
+      const source = { ...item, alternative: done.text, check: 'done',
+        evaluation: { ...item.evaluation, status: 'done', text: done.text, second: done.guess, third: done.guess } }
+      for (const admitted of [true, false, null]) {
+        const row = read({ ...source, admitted })
+        expect(row.admitted).toBe(admitted)
+        expect(row.signal_trials).toEqual(source.signal_trials)
+        expect(row.signal_trials?.neutral.trial_voice?.frames).toBe(frames)
+        for (const slot of ['first', 'second', 'third'] as const) expect(simulatedOutcome(row, slot)).toBeNull()
+      }
+      expect(() => read({ ...source, duration_ms: frames * 80 - 1 })).toThrow()
+      expect(() => read({ ...source, duration_ms: frames * 80 + 1 })).toThrow()
+    }
+    const { channels: _, signal_trials: __, ...previous } = turn(kind)
+    const { origin: ___, ...older } = previous.evaluation
+    expect(read(previous).signal_trials).toBeUndefined()
+    expect(read({ ...previous, evaluation: older }).channels).toBeUndefined()
+    expect(read({ ...turn(kind), signal_trials: sample.signal_trials }).signal_trials).toEqual(sample.signal_trials)
+  })
+
+  it.each(turnKinds)('rejects an entire page if %s has missing, crossed or injected evidence', kind => {
+    const row = turn(kind)
+    const { evaluation, channels, signal_trials: trials } = row
+    const { origin: _, ...unknown } = evaluation
+    const invalid = [
+      turn(kind, 0), turn(kind, 88), { ...row, evaluation: unknown }, { ...row, turn_signals: true },
+      ...['direct', 'ambient', 'secondary', kind === 'recovered' ? 'follow_up' : 'recovered', null]
+        .map(origin => ({ ...row, evaluation: { ...evaluation, origin } })),
+      ...[undefined, null, { ...channels, frames: 24 }, { ...channels, live_channel: 2 },
+        { ...channels, zero_frames: [0, 26] }].map(channels => ({ ...row, channels })),
+      { ...row, continues: true }, { ...row, interrupted: true }, { ...row, session: 1 },
+      { ...row, room_id: 'other' }, { ...row, expires_at: 86451 },
+      { ...row, evaluation: { ...evaluation, possible_miss: true } },
+      { ...row, evaluation: { ...evaluation, primary_status: 'ok' }, admitted: true },
+      { ...row, other_neutral: full }, { ...row, signal_trials: { ...trials, other_neutral: full } },
+      { ...row, signal_trials: { ...trials, other_neutral: null } },
+      { ...row, signal_trials: { ...trials, neutral: { ...full, pcm: 'data' } } },
+      { ...row, signal_trials: { ...trials, peak: { ...full, trial_voice: { ...activity, frames: 24 } } } },
+      { ...row, signal_trials: { ...trials, hp100: { ...done, guess: { ...done.guess, execute: true } } } },
+    ]
+    for (const key of Object.keys(trials)) {
+      const partial = { ...trials }
+      Reflect.deleteProperty(partial, key)
+      invalid.push({ ...row, signal_trials: partial })
+    }
+    for (const bad of invalid) {
+      expect(() => privatePage([sample, { ...bad, index: 1 }], 'fixture', 'revision', 0)).toThrow()
+    }
+  })
+
+  it('keeps both comparison populations and the jump positions stable on mixed pages', () => {
+    const recovered = turn('recovered')
+    const direct = { ...recovered, kind: 'command', evaluation: { ...recovered.evaluation, origin: 'direct' } }
+    const rows = privatePage([{ ...turn('follow_up'), index: 3 }, direct, { ...recovered, index: 1 }],
+      'fixture', 'revision', 0).rows
+    expect(signalPairs(rows)).toMatchObject({ paired: 1, different: 1, comparisons: [
+      { key: 'peak', available: 1, differences: [{ position: 1 }] }, { key: 'hp100', available: 1 },
+    ] })
+    expect(textPairsWithoutReplay(rows)).toMatchObject({ paired: 1, different: 1, comparisons: [
+      { key: 'hp100', positions: [1] },
+    ] })
+    expect(signalGuide(rows)).toMatchObject({ requests: [{ position: 1 }], ambient: [],
+      recovered: [{ position: 0 }], follow_up: [{ position: 2 }], comparison: { measured: 0 } })
+  })
+})
 
 describe('private trial activity', () => {
   it.each(profiles)('only accepts %s activity with valid replay and levels, regardless of text', key => {
