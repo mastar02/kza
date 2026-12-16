@@ -4,6 +4,8 @@ use super::*;
 
 const ON: &str = "Nexa, por favor, préndeme la luz.";
 const OTHER: &str = "Nexa, por favor, prendeme la luz.";
+const ASK_ON: &str = "Nexa, podés prender la luz.";
+const ASK_OFF: &str = "Nexa, podés apagar la luz.";
 
 async fn verify_turn(
     events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
@@ -261,11 +263,13 @@ async fn polite_requests_never_override_locality_integrity_or_wake_floors() -> R
         ON,
         "Nexa, apagame las luces.",
         "Nexa, prendeme la luz del escritorio porfa.",
+        ASK_ON,
+        ASK_OFF,
     ]
     .into_iter()
     .enumerate()
     {
-        for j in 0..9 {
+        for j in 0..12 {
             let id = format!("weak-{i}-{j}");
             let mut clip = multi_rate_clip(&h, &id, text);
             match j {
@@ -277,7 +281,10 @@ async fn polite_requests_never_override_locality_integrity_or_wake_floors() -> R
                 5 => clip.continues_segment = true,
                 6 => clip.follow_up_of = "previous".into(),
                 7 => clip.parakeet_shadow_text.clear(),
-                _ => clip.room_id = "living".into(),
+                8 => clip.room_id = "living".into(),
+                9 => clip.audio_start_bound_unix_ms -= 2_000,
+                10 => h.tail.answer(&id, v1::CommandTailState::Continued).await,
+                _ => h.tail.answer(&id, v1::CommandTailState::Unspecified).await,
             }
             h.capture_clip(text, clip).await?;
             verify_turn(&mut events, &id, false).await?;
@@ -290,6 +297,25 @@ async fn polite_requests_never_override_locality_integrity_or_wake_floors() -> R
 
 #[tokio::test]
 async fn paired_switch_requires_the_requested_grant_and_a_unique_destination() -> Result {
+    verify_switch_policy(ON, OTHER, true).await
+}
+
+#[tokio::test]
+async fn pol2_requires_the_requested_grant_and_a_unique_destination() -> Result {
+    verify_switch_policy(ASK_ON, "Nexa, ¿podes prender la luz?", true).await
+}
+
+#[tokio::test]
+async fn pol2_off_cannot_use_the_on_grant_or_a_shared_group() -> Result {
+    verify_switch_policy(ASK_OFF, "Nexa, podes apagar la luz.", false).await
+}
+
+async fn verify_switch_policy(primary: &str, second: &str, on: bool) -> Result {
+    let (requested, opposite, reply) = if on {
+        ("turn_on", "turn_off", "Luz encendida en el escritorio.")
+    } else {
+        ("turn_off", "turn_on", "Luz apagada en el escritorio.")
+    };
     // Keep catalog, group members and both STT readings identical to the
     // positive control. Change one condition per negative case.
     for (grant, shared) in [(true, false), (false, false), (true, true)] {
@@ -300,35 +326,58 @@ async fn paired_switch_requires_the_requested_grant_and_a_unique_destination() -
             if !grant {
                 cfg.ha_controls
                     .entities
-                    .insert(LIGHT.into(), vec!["turn_off".into()]);
+                    .insert(LIGHT.into(), vec![opposite.into()]);
             }
-            if shared {
-                let other = cfg
-                    .rooms
-                    .rooms
-                    .iter_mut()
-                    .find(|r| r.room_id == "living")
-                    .unwrap();
+            if shared
+                && let Some(other) = cfg.rooms.rooms.iter_mut().find(|r| r.room_id == "living")
+            {
                 other.default_light = Some(LIGHT.into());
             }
         })
         .await?;
+        let mut owners = h
+            .config
+            .rooms
+            .rooms
+            .iter()
+            .filter(|r| r.default_light.as_deref() == Some(LIGHT))
+            .map(|r| r.room_id.as_str())
+            .collect::<Vec<_>>();
+        owners.sort_unstable();
+        let expected_owners: &[&str] = if shared {
+            &["escritorio", "living"]
+        } else {
+            &["escritorio"]
+        };
+        assert_eq!(owners, expected_owners);
+        let policy = &h.config.ha_controls;
+        assert_eq!(policy.allows(LIGHT, requested), grant);
+        assert!(policy.allows(LIGHT, opposite));
+        assert!(policy.allows(LAMP, requested));
+
+        let mut expected = Vec::new();
+        if !on {
+            // Seed by explicit entity, without assuming any voice destination.
+            let mut seed = panel("seed", "turn_on");
+            seed.entity_id = LIGHT.into();
+            let receipt = h.client.execute_home_action(seed).await?.into_inner();
+            assert_eq!(receipt.status, "confirmed");
+            expected.push("turn_on");
+        }
         let mut events = room_events(&mut h).await?;
-        let mut clip = multi_rate_clip(&h, "restricted-light", OTHER);
+        let mut clip = multi_rate_clip(&h, "restricted-light", second);
         clip.wake_score = 0.995;
-        h.capture_clip(ON, clip).await?;
+        h.capture_clip(primary, clip).await?;
         let accepted = grant && !shared;
         verify_turn(&mut events, "restricted-light", accepted).await?;
         if accepted {
-            assert_eq!(
-                receive(&mut h.spoken).await?,
-                "Luz encendida en el escritorio."
-            );
+            assert_eq!(receive(&mut h.spoken).await?, reply);
             h.playback().await?;
+            expected.push(requested);
         }
         assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
         h.stop().await?;
-        verify_posts(&ha, if accepted { &["turn_on"] } else { &[] }).await?;
+        verify_posts(&ha, &expected).await?;
     }
     Ok(())
 }
@@ -347,4 +396,181 @@ async fn paired_switch_cannot_bypass_changed_group_membership_at_preflight() -> 
     assert!(h.queries.try_recv().is_err());
     h.stop().await?;
     verify_posts(&ha, &[]).await
+}
+
+async fn lit_fixture() -> Result<(Harness, MockServer, tonic::Streaming<v1::LiveRuntimeEvent>)> {
+    let (mut h, ha) = setup_fixture(Mode::Healthy, true, 1, true).await?;
+    let mut events = room_events(&mut h).await?;
+    h.capture_clip(ON, multi_rate_clip(&h, "seed", OTHER))
+        .await?;
+    verify_turn(&mut events, "seed", true).await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Luz encendida en el escritorio."
+    );
+    h.playback().await?;
+    h.clock.advance(12);
+    verify_lamp(&mut h, true).await?;
+    Ok((h, ha, events))
+}
+
+async fn verify_lamp(h: &mut Harness, on: bool) -> Result {
+    let view = catalog(h).await?;
+    let row = |id: &str| {
+        view.entities
+            .iter()
+            .find(|e| e.entity_id == id)
+            .map(|e| e.state.as_str())
+    };
+    assert_eq!(row(LAMP), Some(if on { "on" } else { "off" }));
+    // The room is mixed exactly when the lamp is on and Cosmos stays off.
+    assert_eq!(row(ROOM), Some(if on { "mixed" } else { "off" }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pol2_paired_request_at_ks2_confidence_switches_off_only_the_lit_lamp() -> Result {
+    let (mut h, ha, mut events) = lit_fixture().await?;
+    let mut clip = multi_rate_clip(&h, "ks2", "Nexa, podes apagar la luz.");
+    clip.wake_score = 0.98;
+    clip.rms = 0.08;
+    h.capture_scripted(
+        clip,
+        48_000,
+        vec![v1::TranscribeResponse {
+            text: ASK_OFF.into(),
+            avg_logprob: -0.468,
+            no_speech_prob: 0.0,
+            compression_ratio: 1.2,
+            ..Default::default()
+        }],
+    )
+    .await?;
+    verify_turn(&mut events, "ks2", true).await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Luz apagada en el escritorio."
+    );
+    h.playback().await?;
+    verify_lamp(&mut h, false).await?;
+    assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+    h.stop().await?;
+    verify_posts(&ha, &["turn_on", "turn_off"]).await
+}
+
+#[tokio::test]
+async fn pol2_both_surfaces_preserve_infinitive_number_and_direction() -> Result {
+    let (mut h, ha) = setup_fixture(Mode::Healthy, true, 1, true).await?;
+    let mut events = room_events(&mut h).await?;
+    for (index, (primary, shadow)) in [
+        ("Nexa, ¿podés prender la luz?", "Nexa podes prender la luz"),
+        ("Nexa, podes apagar la luz.", "Nexa, ¿podés apagar la luz?"),
+        (
+            "Nexa, puedes encender las luces?",
+            "Nexa, puedes encender las luces.",
+        ),
+        (
+            "Nexa, ¿podrías apagar las luces?",
+            "Nexa podrías apagar las luces",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.clock.advance(12);
+        let id = format!("modal-{index}");
+        let mut clip = multi_rate_clip(&h, &id, shadow);
+        clip.wake_score = 0.60;
+        h.capture_clip(primary, clip).await?;
+        verify_turn(&mut events, &id, true).await?;
+        let on = index % 2 == 0;
+        let response = if on {
+            "Luz encendida en el escritorio."
+        } else {
+            "Luz apagada en el escritorio."
+        };
+        assert_eq!(receive(&mut h.spoken).await?, response, "{id}");
+        h.playback().await?;
+        verify_lamp(&mut h, on).await?;
+    }
+    assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+    h.stop().await?;
+    verify_posts(&ha, &["turn_on", "turn_off", "turn_on", "turn_off"]).await
+}
+
+#[tokio::test]
+async fn pol2_neither_reader_can_erase_context_or_consent_for_the_other() -> Result {
+    let (mut h, ha, mut events) = lit_fixture().await?;
+    for (i, different) in [
+        ASK_ON,
+        "Nexa, puedes apagar la luz.",
+        "Nexa, podés apagar las luces.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (side, (primary, shadow)) in [(ASK_OFF, different), (different, ASK_OFF)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("disagree-{i}-{side}");
+            h.capture_clip(primary, multi_rate_clip(&h, &id, shadow))
+                .await?;
+            verify_turn(&mut events, &id, false).await?;
+        }
+    }
+    for (i, bad) in [
+        // The first cases have the same folded words as the valid request.
+        "Nexa, «podés apagar la luz».",
+        "Nexa, “podés apagar la luz”",
+        "Nexa, podés 'apagar la luz'.",
+        "Nexa, podés. Apagar la luz.",
+        "Nexa, podés apagar, la luz.",
+        "Nexa, ¿podés apagar la luz.",
+        "Nexa, podés apagar la luz??",
+        "Nexa, podés apagár la luz.",
+        "Nexa, apagá la luz?",
+        "Nexa, ¿apagá la luz?",
+        "Nexa, ¿podés apagá la luz?",
+        "Nexa, ¿podés apagarme la luz?",
+        "Nexa, ¿podés no apagar la luz?",
+        "Nexa, ¿no podés apagar la luz?",
+        "Nexa, podés apagar la luz, mejor no.",
+        "Nexa, podés apagar la luz cuando te avise.",
+        "Nexa, podés decirle a Ana que apague la luz.",
+        "Nexa, Ana, ¿podés apagar la luz?",
+        "Nexa, ¿podés apagar la luz, Ana?",
+        "Nexa, ¿podés apagar la luz del escritorio?",
+        "Nexa, podés apagar la luz del living.",
+        "Nexa, podés apagar la luz acá.",
+        "Nexa, podés apagar el escritorio.",
+        "Nexa, podés apagar Cosmos.",
+        "Nexa, podés apagar la lámpara.",
+        "Nexa, podés apagar la luz y prender las luces.",
+        "Nexa, podés apagar la luz al cuarenta por ciento.",
+        "Nexa, podés apagar la luz por favor.",
+        "Nexa, podés apagar la.",
+        "Nexa, ¿podría apagar la luz?",
+        "Nexa, ¿podré apagar la luz?",
+        "Dijo Nexa, podés apagar la luz.",
+        "Alexa, podés apagar la luz.",
+        "Podés apagar la luz.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (side, (primary, shadow)) in [(bad, ASK_OFF), (ASK_OFF, bad), (bad, bad)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("modal-veto-{i}-{side}");
+            h.capture_clip(primary, multi_rate_clip(&h, &id, shadow))
+                .await?;
+            verify_turn(&mut events, &id, false).await?;
+        }
+    }
+    verify_lamp(&mut h, true).await?;
+    assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+    h.stop().await?;
+    verify_posts(&ha, &["turn_on"]).await
 }
