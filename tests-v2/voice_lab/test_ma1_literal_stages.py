@@ -68,7 +68,9 @@ def sealed(tmp_path, monkeypatch, experiment):
     )
 
 
-def test_full_matrix_and_paired_counts_without_repetition_or_disclosure(sealed, capsys):
+def test_full_matrix_and_paired_counts_without_repetition_or_disclosure(
+    sealed, capsys, monkeypatch
+):
     assert lab.main(sealed.args) == 0
     raw = sealed.out.read_bytes()
     assert capsys.readouterr() == (sha(raw) + "\n", "")
@@ -104,7 +106,19 @@ def test_full_matrix_and_paired_counts_without_repetition_or_disclosure(sealed, 
     assert requests["h90_vs_cur"]["first_full_hit"] == dict(
         both=1, gained=2, lost=1, neither=12
     )
-    assert requests["h90_vs_cur"]["first_form"]["unpublished"]["literal"] == 2
+    # A cur-only publication must not be cancelled by two h90-only ones.
+    assert requests["h90_vs_cur"]["first_form"] == dict(
+        unpublished=dict(unpublished=12, literal=2),
+        literal=dict(unpublished=1, literal=1),
+    )
+    assert requests["h90_capture"] == dict(frames_increased=4, waves_increased=2)
+    assert controls["h90_capture"] == dict(frames_increased=2, waves_increased=1)
+    assert requests["cur"]["capture_totals"]["detected"] == 2
+    assert requests["h90"]["capture_totals"]["detected"] == 4
+    assert requests["h90"]["capture_totals"]["no_speech"] == 1
+    assert requests["h90"]["first"]["reread_used_form"] == dict(literal=2)
+    assert requests["h90"]["first"]["reread_unused_form"] == dict(literal=1)
+    assert requests["h90"]["first"]["shadow_form"] == dict(absent=1, literal=1, other=1)
     assert requests["h90"]["first"]["shadow_delivery"] == dict(
         primary_without_text=1, secondary_with_text=2
     )
@@ -128,7 +142,10 @@ def test_full_matrix_and_paired_counts_without_repetition_or_disclosure(sealed, 
         )
     )
     identity = sealed.out.stat().st_ino
-    assert lab.main([*sealed.args, "--verify", sha(raw)]) == 0
+    # Reversing traversal cannot invert a directed comparison or change bytes.
+    with monkeypatch.context() as check:
+        check.setattr(lab.tr, "ARMS", ("h90", "cur"))
+        assert lab.main([*sealed.args, "--verify", sha(raw)]) == 0
     assert capsys.readouterr() == (sha(raw) + "\n", "")
     with pytest.raises(Invalid, match="^ba12_exists$"):
         lab.run(sealed.root, LABEL)
@@ -244,3 +261,110 @@ def test_verify_checks_rebuilt_bytes_and_cli_never_echoes_payload(
     monkeypatch.setattr(lab, "DEPENDENCIES", "0" * 64)
     with pytest.raises(Invalid, match="^ba12_dependencies$"):
         lab.source()
+
+
+@pytest.mark.parametrize(
+    "key,stage,shadow,form,delivery",
+    [
+        (
+            synthetic.KEPT,
+            "secondary_gate",
+            "Nexa, no apagues la luz",
+            "other",
+            "secondary_with_text",
+        ),
+        (
+            synthetic.CONTROL,
+            "control_attempt_or_change",
+            "",
+            "absent",
+            "secondary_without_text",
+        ),
+    ],
+)
+def test_only_slot_zero_supplies_words_but_later_effect_stays_visible(
+    key, stage, shadow, form, delivery
+):
+    cases, events = synthetic._template()
+    reads, receipts = {}, {}
+    batch = cases, events, reads, receipts
+    trial(batch, key, "on_off", "none", secondary=True)
+    trial(batch, key, "on_off", "off", start=60 * synthetic.F, end=83 * synthetic.F)
+    reads[key, 0]["reads"][0]["text"] = "Nexa, paga la luz"
+    reads[key, 0]["reads"][1]["text"] = "Nexa, apagad la luz"
+    reads[key, 0]["shadow"] = events[key]["clips"][0]["shadow"] = shadow
+    reads[key, 1]["reads"][0]["text"] = "Nexa, apagá la luz"
+    reads[key, 1]["reads"][1]["text"] = ""
+    packed = lab.ma.summarize(*batch, initial="on_off", profile=(4, None))
+    index = {key: lab.ma._unpack(packed["cases"][key], cases[key])}
+    obs = lab._observe(cases[key], events[key], reads, (receipts, index))
+    assert (obs.stage, obs.lexical) == (stage, "no_switch_verb")
+    assert obs.details["primary_used_form"] == "rival"
+    assert obs.details["reread_used_form"] == "plural"
+    assert obs.details["shadow_form"] == form
+    assert obs.details["shadow_delivery"] == delivery
+    assert obs.details["gate"] == "tokens_disagree"
+    assert "reread_used_differs_from_used_primary" in obs.markers
+    assert not {"primary_used_literal_verb", "first_post"} & obs.markers
+    assert "first_full_hit" not in obs.waves
+    assert {"later_attempt_or_change", "effect", "changed"} <= obs.waves
+    assert obs.totals["publications"] == 2 and obs.totals["reads"] == 3
+    assert obs.totals["posts"] == obs.totals["effects"] == 1
+
+    # Slot one is not a lexical input. It must still be bound by the reader.
+    reads[key, 1]["shadow"] = CANARY
+    with pytest.raises(Invalid, match="^ba9_shadow$"):
+        lab.bridge.bind(
+            cases,
+            {a: list(events.values()) for a in lab.tr.ARMS},
+            {a: b"".join(map(encode, reads.values())) for a in lab.tr.ARMS},
+        )
+
+
+def test_verify_missing_output_is_a_closed_error_without_publication(tmp_path, capsys):
+    root = tmp_path.resolve()
+    pin = "0" * 64
+    with pytest.raises(Invalid, match="^ba12_private$"):
+        lab.run(root, LABEL, pin)
+    assert lab.main([str(root), LABEL, "--verify", pin]) == 2
+    assert capsys.readouterr() == ("ba12_private\n", "")
+    assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("mode", [0o750, 0o701])
+def test_root_privacy_for_publication_and_verification(tmp_path, monkeypatch, mode):
+    # No permission requirements on ancestors outside this experiment.
+    parent = tmp_path.resolve()
+    parent.chmod(0o755)
+    root = parent / "lab"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(lab, "source", lambda: {})
+    monkeypatch.setattr(lab, "payload", lambda *_: b"{}\n")
+    pin = lab.run(root, LABEL)
+    path = root / (LABEL + ".json")
+    original = path.stat().st_ino
+    root.chmod(mode)
+    with pytest.raises(Invalid, match="^ba12_private$"):
+        lab.run(root, LABEL, pin)
+    with pytest.raises(Invalid, match="^ba12_private$"):
+        lab.run(root, "ba12-new")
+    assert list(root.iterdir()) == [path]
+    assert path.stat().st_ino == original and sha(path.read_bytes()) == pin
+    root.chmod(0o700)
+    path.chmod(0o640)
+    with pytest.raises(Invalid, match="^ba12_private$"):
+        lab.run(root, LABEL, pin)
+
+
+def test_publication_rechecks_directory_after_scoring(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+
+    def compute(path, _origin):
+        path.chmod(0o750)
+        return b"{}\n"
+
+    monkeypatch.setattr(lab, "source", lambda: {})
+    monkeypatch.setattr(lab, "payload", compute)
+    with pytest.raises(Invalid, match="^ba12_private$"):
+        lab.run(root, LABEL)
+    assert not list(root.iterdir())
