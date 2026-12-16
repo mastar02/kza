@@ -317,7 +317,7 @@ fn retry_is_bounded_and_both_deadlines_apply() {
     let (id, ticket, _) = trial::take(&mut a);
     a.rows[0].deadline = Instant::now();
     assert!(!a.signal_current(id, ticket, NOW));
-    a.purge(NOW);
+    assert!(a.purge(NOW));
     a.finish_signal(id, ticket, Ok(&trial::result("late")));
     assert!(!a.visible(&page) && a.used == 0 && a.rows.is_empty());
 }

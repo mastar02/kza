@@ -227,11 +227,29 @@ impl Archive {
     }
 
     #[cfg(test)]
+    pub(super) fn rw7_running(&self, now: u64) -> bool {
+        // The vault checks row and label deadlines. Also honor the civil
+        // label cutoff and the forgotten-ID retention checked in purge().
+        self.rows
+            .iter()
+            .any(|r| r.comparison.check == Check::Running)
+            && self
+                .talks
+                .values()
+                .all(|t| now.saturating_sub(t.last_at) < 60_000)
+            && self.erased.iter().all(|(until, _)| *until > Instant::now())
+    }
+
+    #[cfg(test)]
     pub(super) fn cap_at_current_usage(&mut self) {
         self.max_bytes = self.used;
     }
 
-    pub(super) fn purge(&mut self, now: u64) {
+    /// A caller outside the review worker must interrupt an in-flight
+    /// read if a wall-clock jump removed audio during this operation.
+    #[must_use = "interrupt a concurrent read if any audio expired"]
+    pub(super) fn purge(&mut self, now: u64) -> bool {
+        let before = self.rows.len();
         let clock = Instant::now();
         self.talks
             .retain(|_, t| t.fresh_until > clock && now.saturating_sub(t.last_at) < 60_000);
@@ -243,6 +261,7 @@ impl Archive {
             }
             keep
         });
+        self.rows.len() != before
     }
 
     pub(super) fn forget(&mut self, id: &str) {
@@ -400,7 +419,9 @@ impl Archive {
         speech: Option<Speech<'_>>,
         primary_status: Option<PrimaryStatus>,
     ) -> bool {
-        self.purge(now);
+        // Review::store holds the lock and checks the row count on failure.
+        // A successful insert interrupts through the live activity path.
+        let _ = self.purge(now);
         let key = fingerprint(&u.utterance_id);
         if self.erased.iter().any(|(_, hash)| *hash == key)
             || self.rows.iter().any(|row| row.turn == key)
@@ -609,7 +630,9 @@ impl Archive {
         pcm_s16le: &[u8],
         now: u64,
     ) -> bool {
-        self.purge(now);
+        // Session::accept checks for removal even when the attachment
+        // fails. Only that caller has access to the consumer's notifier.
+        let _ = self.purge(now);
         let Some(row) = self.rows.iter_mut().rev().find(|r| r.index == index) else {
             return false;
         };

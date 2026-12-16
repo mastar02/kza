@@ -94,16 +94,20 @@ impl Vault {
             .map(LessSafeKey::new)
     }
 
-    pub fn purge(&mut self, unix_ms: u64) {
-        if let Some(archive) = &mut self.archive {
-            archive.purge(unix_ms);
-        }
+    #[must_use = "interrupt a concurrent read if any audio expired"]
+    pub fn purge(&mut self, unix_ms: u64) -> bool {
+        let removed = self
+            .archive
+            .as_mut()
+            .is_some_and(|archive| archive.purge(unix_ms));
+        let before = self.clips.len();
         let now = Instant::now();
         // New admissions already require an age below ten seconds.
         self.erased
             .retain(|(at, _)| now.duration_since(*at) < Duration::from_secs(10));
         self.clips
             .retain(|clip| clip.expires > now && clip.expires_unix_ms > unix_ms);
+        removed || self.clips.len() != before
     }
 
     pub fn forget(&mut self, id: &str) {
@@ -152,6 +156,13 @@ impl Vault {
             retried: [false; 2],
         });
         Some(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn rw9_no_padding(&self) -> bool {
+        self.clips.len() < LIMIT
+            && self.erased.is_empty()
+            && self.clips.iter().all(|c| !c.trials.contains(&None))
     }
 
     // A wall-clock step can move a different clip to the front, even when
@@ -297,10 +308,12 @@ mod tests {
             assert_eq!(&trial.input.pcm_f32le[offset..], &pcm);
         }
         v.clips[0].expires = Instant::now();
-        v.purge(50_000);
+        assert!(v.purge(50_000));
         assert_eq!(v.clips.len(), LIMIT - 1);
-        v.purge(50_000 + 24 * 3600 * 1000);
+        assert!(!v.purge(50_000));
+        assert!(v.purge(50_000 + 24 * 3600 * 1000));
         assert!(v.clips.is_empty());
+        assert!(!v.purge(50_000 + 24 * 3600 * 1000));
     }
 
     #[test]
@@ -356,7 +369,7 @@ mod tests {
             v.summarize(&mut status);
             assert_eq!(status.preferred_padding_ms, if i == 3 { 160 } else { 320 });
         }
-        v.purge(1000 + LIFETIME.as_millis() as u64);
+        assert!(v.purge(1000 + LIFETIME.as_millis() as u64));
         let mut status = CommandReviewStatus::default();
         v.summarize(&mut status);
         assert_eq!(status.preferred_padding_ms, 320);

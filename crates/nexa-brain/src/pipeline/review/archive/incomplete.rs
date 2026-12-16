@@ -27,7 +27,9 @@ impl Archive {
         pcm: &[u8],
         now: u64,
     ) -> bool {
-        self.purge(now);
+        // Session::accept_incomplete compares the counts under this lock
+        // including an eviction or a rejected insert, then wakes the worker.
+        let _ = self.purge(now);
         if self.try_incomplete(room, since, msg, pcm, now).is_some() {
             return true;
         }

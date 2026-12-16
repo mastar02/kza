@@ -88,6 +88,12 @@ pub(super) fn pulse(review: &Review, tick: u64) {
     }
 }
 
+// Use the same paired rows and rolling pressure windows without
+// activating the RW5 release policy or applying its grid-level criteria.
+pub(super) fn paired_pressure(a: &Run, b: &Run) -> Value {
+    report::Totals::default().compare(a, b, false)
+}
+
 fn check(run: &Run, candidate: bool, live: bool) -> usize {
     let mut advanced = Vec::new();
     for w in run.calls.windows(2) {

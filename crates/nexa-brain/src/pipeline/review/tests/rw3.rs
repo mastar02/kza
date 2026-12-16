@@ -2,6 +2,7 @@
 mod metrics;
 mod rw4;
 pub(in crate::pipeline::review) mod rw5;
+pub(in crate::pipeline::review) mod rw7;
 use super::{all_present, pair::Session, *};
 use crate::{
     BrainError, Dependencies,
@@ -209,7 +210,7 @@ impl Clock for Virtual {
     }
 }
 
-async fn open(dir: &std::path::Path, lane: Arc<Lane>) -> Result<Arc<Brain>, BrainError> {
+async fn open(dir: &std::path::Path, lane: Arc<dyn MlClient>) -> Result<Arc<Brain>, BrainError> {
     let mut core = NexaConfig::from_toml_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../config/nexa/nexa.toml"

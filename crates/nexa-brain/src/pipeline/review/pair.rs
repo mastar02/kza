@@ -273,7 +273,10 @@ impl Session {
         let Some(archive) = state.window.as_mut().and_then(|w| w.archive.as_mut()) else {
             return false;
         };
+        let retained = archive.retained_rows();
         if !archive.attach_other(receipt.room, receipt.ticket, &pcm, now) {
+            self.owner
+                .interrupt_expired(archive.retained_rows() < retained);
             return false;
         }
         self.owner.change.notify_one();

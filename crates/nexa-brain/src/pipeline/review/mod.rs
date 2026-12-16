@@ -208,6 +208,16 @@ impl Review {
         })
     }
 
+    // The consumer checks both clocks before issuing a read and creates
+    // its notification before taking the state lock. Interrupt that read
+    // if *another* operation observes expiry, even one that then fails.
+    // Do not leave a permit that would cancel a future, unrelated read.
+    fn interrupt_expired(&self, removed_audio: bool) {
+        if removed_audio {
+            self.change.notify_waiters();
+        }
+    }
+
     fn snapshot(&self, now: u64) -> CommandReviewStatus {
         let mut state = self.lock();
         let mut result = CommandReviewStatus {
@@ -222,7 +232,7 @@ impl Review {
             ..Default::default()
         };
         if let Some(window) = state.window.as_mut() {
-            window.purge(now);
+            self.interrupt_expired(window.purge(now));
             window.summarize(&mut result);
         }
         result
@@ -423,7 +433,7 @@ impl Review {
         {
             return None;
         }
-        window.purge(now);
+        self.interrupt_expired(window.purge(now));
         let mut status = CommandReviewStatus::default();
         window.summarize(&mut status);
         let padding = status.preferred_padding_ms;
@@ -451,7 +461,7 @@ impl Review {
             window.skipped_boundary = window.skipped_boundary.saturating_add(1);
             return;
         }
-        window.purge(now);
+        self.interrupt_expired(window.purge(now));
         if window
             .save(&u.utterance_id, &u.pcm_f32le, text, now)
             .is_none()
@@ -544,9 +554,12 @@ impl Review {
         let Some(window) = state.window.as_mut() else {
             return false;
         };
+        #[cfg(test)]
+        let before = tests::rw3::rw7::before(window, &capture, now);
         let Some(archive) = window.archive.as_mut() else {
             return false;
         };
+        let retained = archive.retained_rows();
         let saved = match capture {
             Capture::Attempt => archive.insert(room, window.since_ms, u, now, None),
             Capture::Rehearsal { scheduled } => {
@@ -564,7 +577,14 @@ impl Review {
             {
                 link.offer(archive, room, u, now);
             }
+            #[cfg(test)]
+            if tests::rw3::rw7::deferred(window, before, now) {
+                self.incomplete_ready.notify_one();
+                return true;
+            }
             self.change.notify_one();
+        } else {
+            self.interrupt_expired(archive.retained_rows() < retained);
         }
         saved
     }
@@ -674,7 +694,7 @@ impl Review {
             && let Some(window) = state.window.as_mut()
             && let Some(archive) = window.archive.as_mut()
         {
-            archive.purge(now);
+            self.interrupt_expired(archive.purge(now));
             if let Some(room) = self.scope.iter().position(|id| id == &u.room_id) {
                 write(archive, room);
             }
@@ -715,7 +735,7 @@ impl Review {
             .as_mut()
             .and_then(|w| w.archive.as_mut())
             .ok_or_else(|| Status::failed_precondition("private review paused"))?;
-        archive.purge(now);
+        self.interrupt_expired(archive.purge(now));
         let mut page = archive
             .private_page(room, &q.room_id, q.before, now, detail)
             .ok_or_else(|| Status::data_loss("private review unavailable"))?;
@@ -733,7 +753,7 @@ impl Review {
             .and_then(|w| w.archive.as_mut())
             .ok_or_else(|| Status::failed_precondition("private review paused"))?;
         let elapsed = started.elapsed();
-        archive.purge(now.saturating_add(elapsed.as_millis() as u64));
+        self.interrupt_expired(archive.purge(now.saturating_add(elapsed.as_millis() as u64)));
         if elapsed >= Duration::from_secs(4) || !archive.visible(&page) {
             return Err(Status::failed_precondition("private review changed"));
         }
@@ -787,7 +807,9 @@ impl Review {
         let Some(window) = state.window.as_mut() else {
             return (Duration::from_secs(86_400), None);
         };
-        window.purge(now);
+        // No RPC is in flight while the single consumer is choosing work.
+        // Notifying here would interrupt the job we are about to select.
+        let _ = window.purge(now);
         let Some(expiry) = window.next_expiry(now) else {
             return (Duration::from_secs(86_400), None);
         };
@@ -885,7 +907,8 @@ impl Review {
         if state.generation == generation
             && let Some(a) = state.window.as_mut().and_then(|w| w.archive.as_mut())
         {
-            a.purge(now);
+            // The RPC has ended. finish_signal checks the remaining ticket.
+            let _ = a.purge(now);
             let result = if allowed {
                 result
             } else {
@@ -900,7 +923,8 @@ impl Review {
         if generation == state.generation
             && let Some(window) = state.window.as_mut()
         {
-            window.purge(now);
+            // The RPC has ended. score only updates a surviving clip.
+            let _ = window.purge(now);
             window.score(id, profile, matched);
         }
     }
@@ -1010,7 +1034,9 @@ impl Brain {
                         && let Some(archive) =
                             state.window.as_mut().and_then(|w| w.archive.as_mut())
                     {
-                        archive.purge(self.now());
+                        // Even if the RPC completed just before a removal,
+                        // neither finish method can recreate the missing row.
+                        let _ = archive.purge(self.now());
                         if matches!(purpose, Purpose::Transcript) {
                             archive.finish(id, response);
                         } else if matches!(response, Err(archive::Failure::Busy)) {

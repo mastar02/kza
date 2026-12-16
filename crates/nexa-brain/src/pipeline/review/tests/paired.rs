@@ -106,6 +106,36 @@ async fn only_an_active_private_session_receives_the_living_room_scope() {
 }
 
 #[tokio::test]
+async fn failed_attachment_interrupts_only_current_waiters_when_audio_expired() {
+    use futures_util::FutureExt;
+
+    let (_dir, r) = opened(true).await;
+    let clear = AmbientControlStatus::default();
+    let mut session = r.pair_session(0, 10_001, clear).unwrap();
+    session.renew(&clear, 10_002).unwrap();
+    let request = offered(&r, &mut session).await;
+    let reply = pair::seal(&request, payload()).unwrap();
+    assert!(r.change.notified().now_or_never().is_some());
+    // The reviewed row expires after the worker took the lock but even
+    // before it first polled its notification. No future job should pay.
+    let interrupted = r.change.notified();
+    assert!(!session.accept(reply, &clear, 100_000_000));
+    assert!(interrupted.now_or_never().is_some());
+    assert!(r.change.notified().now_or_never().is_none());
+    assert_eq!(
+        r.lock()
+            .window
+            .as_ref()
+            .unwrap()
+            .archive
+            .as_ref()
+            .unwrap()
+            .retained_rows(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn never_offer_stale_or_unscoped_samples_or_non_winning_attempts() {
     for n in 0..9 {
         let (_dir, r) = opened(true).await;

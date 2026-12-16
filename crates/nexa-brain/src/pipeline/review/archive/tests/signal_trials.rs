@@ -301,7 +301,7 @@ fn both_expiries_apply_and_a_retry_cannot_complete_an_older_slot() {
         unavailable("interrupted")
     );
     let (_, next, _) = take(&mut a);
-    a.purge(end);
+    assert!(a.purge(end));
     a.finish_signal(id, next, Ok(&result("late")));
     assert!(!a.visible(&p) && a.used == 0 && a.rows.is_empty());
 }

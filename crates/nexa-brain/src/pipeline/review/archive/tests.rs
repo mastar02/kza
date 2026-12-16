@@ -3,6 +3,8 @@ mod channel_cards;
 mod fairness;
 mod incomplete;
 mod other_channel;
+mod rw10;
+mod rw9;
 mod signal_trials;
 mod wake_rates;
 
@@ -117,7 +119,7 @@ fn grouping_is_per_room_epoch_model_control_and_conversation() {
     ] {
         assert!(!page.to_string().contains(secret), "{secret}");
     }
-    a.purge(127_000);
+    assert!(!a.purge(127_000));
     assert!(a.talks.is_empty());
     assert_eq!(a.rows.len(), 9);
 }
@@ -146,7 +148,7 @@ fn first_sample_and_both_deadlines_bound_every_kind_even_with_a_clock_rewind() {
         assert_eq!((a.skipped, a.unverified, a.boundary), (6, 3, 2));
         let end = 40_001 + LIFETIME.as_millis() as u64;
         assert!(a.rows[0].until < 40_001 + 86_400_000);
-        a.purge(end - 1);
+        assert!(!a.purge(end - 1));
         assert!(
             a.page(0, "fixture", 0, end - 1).unwrap()["rows"]
                 .as_array()
@@ -154,12 +156,12 @@ fn first_sample_and_both_deadlines_bound_every_kind_even_with_a_clock_rewind() {
                 .is_empty()
         );
         assert_eq!(a.rows.len(), 1);
-        a.purge(end);
+        assert!(a.purge(end));
         assert!(a.rows.is_empty() && a.talks.is_empty());
         assert_eq!(a.used, 0);
         assert!(a.insert(0, 40_000, &u, 51_000, speech_if_ambient()));
         a.rows[0].deadline = Instant::now();
-        a.purge(49_000);
+        assert!(a.purge(49_000));
         assert!(a.rows.is_empty());
         assert_eq!(a.used, 0);
     }
@@ -614,7 +616,7 @@ fn comparison_rejects_bad_quality_wrong_engine_swapped_fields_and_stale_results(
         match case {
             0 => answer.no_speech_prob = 0.9,
             1 => answer.model_id.clear(),
-            2 => a.purge(100_000_000),
+            2 => assert!(a.purge(100_000_000)),
             3 => {
                 for _ in 0..2 {
                     a.defer_comparison(id, true);
@@ -696,7 +698,7 @@ fn empty_readings_and_retryable_interruptions_remain_distinct() {
     let mut totals = CommandReviewStatus::default();
     a.summarize(&mut totals);
     assert_eq!((totals.recheck_failed, totals.comparison_failed), (1, 1));
-    a.purge(100_000_000);
+    assert!(a.purge(100_000_000));
     assert_eq!(a.used, 0);
     assert!(!a.visible(&doc));
 }
@@ -791,6 +793,6 @@ fn paired_stats_purge_with_the_private_row_and_never_replace_mono_authority() {
     assert!(!page.to_string().contains("energy"));
     a.forget(&u.utterance_id);
     assert_eq!(totals(&a).unwrap().segments, 1);
-    a.purge(100_000_000);
+    assert!(a.purge(100_000_000));
     assert!(totals(&a).is_none());
 }

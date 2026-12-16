@@ -263,6 +263,6 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
     assert_eq!(rows[MAX_PAGE - 1]["older"], true);
     let size = page.to_string().len();
     assert!((MAX_PAGE * 3 * MAX_TEXT * 6..2 * 1024 * 1024).contains(&size));
-    a.purge(100_000_000);
+    assert!(a.purge(100_000_000));
     assert!(!a.visible(&page));
 }
