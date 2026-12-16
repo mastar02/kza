@@ -185,3 +185,104 @@ fn an_end_only_overlap_is_lost_if_the_winner_retires_before_the_last_frame() {
         assert_eq!(result, expected.map_or(ArbitrationOutcome::Won, lost_to));
     }
 }
+
+// A loud trigger in hall is followed by 32 silent frames. Its last frame
+// arrived at 2560 ms but took another tick to process. At 2640 ms a fresh
+// wake with no voiced prefix starts in escritorio. Only the order of the
+// hall rejection and that wake under the arbiter mutex changes.
+fn silent_bridge(reject_first: bool, fourth_room: bool) -> ArbitrationOutcome {
+    use crate::endpoint::{EndpointDecision, PostWakeEndpoint};
+    let arb = WakeArbiter::default();
+    let t = Instant::now();
+    let tick = Duration::from_millis(80);
+    let begin = |room, ms, peak, vad| {
+        let claim = arb.begin(room, at(t, ms), 0.76, peak);
+        let endpoint = PostWakeEndpoint::new(0.005);
+        claim.observe_frame(peak, vad, endpoint.level_threshold());
+        (claim, endpoint)
+    };
+    let frame = |(claim, endpoint): &mut (WakeClaim, PostWakeEndpoint), level, expected| {
+        let (rms, vad) = if level > 0. {
+            (level, 0.94)
+        } else {
+            (0.001, 0.02)
+        };
+        claim.observe_frame(rms, vad, endpoint.level_threshold());
+        assert_eq!(endpoint.observe(rms, Some(vad), tick), expected);
+    };
+    let mut hall = begin("hall", 0, 0.16, 0.02);
+    for _ in 1..=16 {
+        frame(&mut hall, 0., EndpointDecision::Listening);
+    }
+    let mut bridge = begin("living", 1280, 0.008, 0.02);
+    for _ in 17..=31 {
+        frame(&mut hall, 0., EndpointDecision::Listening);
+        frame(&mut bridge, 0., EndpointDecision::Listening);
+    }
+    frame(&mut bridge, 0., EndpointDecision::Listening);
+    let retire = || {
+        frame(&mut hall, 0., EndpointDecision::NoSpeech);
+        assert!(hall.1.telemetry().peak_vad < 0.2);
+        hall.0.reject_silence();
+    };
+    let mut leader = if reject_first {
+        retire();
+        begin("escritorio", 2640, 0.08, 0.94)
+    } else {
+        let leader = begin("escritorio", 2640, 0.08, 0.94);
+        retire();
+        leader
+    };
+    frame(&mut bridge, 0., EndpointDecision::Listening);
+    let mut peer = fourth_room.then(|| begin("cocina", 2720, 0.02, 0.94));
+    for n in 1..=15 {
+        if n < 15 {
+            frame(&mut bridge, 0., EndpointDecision::Listening);
+        } else {
+            frame(&mut bridge, 0., EndpointDecision::NoSpeech);
+        }
+        frame(
+            &mut leader,
+            if n <= 8 { 0.08 } else { 0. },
+            EndpointDecision::Listening,
+        );
+        if n > 1
+            && let Some(peer) = &mut peer
+        {
+            frame(
+                peer,
+                if n <= 9 { 0.02 } else { 0. },
+                EndpointDecision::Listening,
+            );
+        }
+    }
+    bridge.0.reject_silence(); // 3840 ms, before either decision.
+    if let Some(peer) = &mut peer {
+        frame(peer, 0., EndpointDecision::Listening);
+    }
+    frame(&mut leader, 0., EndpointDecision::Complete);
+    let (outcome, hold, source) = leader.0.finish_capture(0.06, at(t, 3920), true);
+    assert!(hold.is_none());
+    if outcome == ArbitrationOutcome::Won {
+        assert!(!source.alone && source.ambiguous);
+        if let Some(mut peer) = peer {
+            frame(&mut peer, 0., EndpointDecision::Complete);
+            assert_eq!(resolve(peer.0, at(t, 4000).into()), lost_to("escritorio"));
+        }
+    }
+    outcome
+}
+
+#[test]
+fn a_retired_silent_peak_cannot_veto_a_disjoint_wake_through_a_live_peer() {
+    let results = [false, true].map(|fourth_room| {
+        [false, true].map(|reject_first| silent_bridge(reject_first, fourth_room))
+    });
+    assert!(
+        results
+            .iter()
+            .flatten()
+            .all(|outcome| *outcome == ArbitrationOutcome::Won),
+        "three/four rooms, rejection last/first: {results:?}"
+    );
+}
