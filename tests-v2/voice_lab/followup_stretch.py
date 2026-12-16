@@ -131,7 +131,7 @@ def _render(session, config, recipe, part, base, text, arm):
 
 
 def _synthesize(inputs):
-    from piper_tts import PiperVoice
+    from piper_tts import PiperConfig
     from importlib.metadata import version
 
     cases, paths, reference, durations = inputs
@@ -143,7 +143,10 @@ def _synthesize(inputs):
     waves, lengths = {}, {}
     for v, recipe in enumerate(corpus.VOICES["tune"]):
         name = recipe[0] + ".onnx"
-        config = PiperVoice.load(paths[name]).config
+        config_name = name + ".json"
+        config_data = read(paths[config_name], ph.LIMIT)
+        require(sha(config_data) == reference["voices"][config_name], "of10_config")
+        config = PiperConfig.from_dict(parse(config_data))
         session = _model(read(paths[name], 512 << 20), reference["voices"][name])
         parts = reference["receipt"]["observed"][str(v)]["parts"]
         for key, case in cases.items():
@@ -211,13 +214,18 @@ def _report(cases, waves, lengths):
         tail = max(end, case["end"])
         stop = min(len(original), len(pcm))
         require(
-            np.array_equal(pcm[:onset], original[:onset])
+            0 < onset < tail < stop
+            and (arm == "original" or end > case["end"])
+            and np.array_equal(pcm[:onset], original[:onset])
             and np.array_equal(pcm[tail:stop], original[tail:stop]),
             "of10_noise",
         )
         rows.append(row)
     require(
-        len(set(waves)) == len(rows) == 48 and set(lengths) == set(waves), "of10_size"
+        len(set(waves)) == len(rows) == 48
+        and set(lengths) == set(waves)
+        and len({r["sha256"] for r in rows}) == 48,
+        "of10_size",
     )
     table = b"".join(map(encode, rows))
     report = dict(
