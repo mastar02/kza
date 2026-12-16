@@ -64,3 +64,54 @@ fuera del caso demostrado o una dependencia del orden. Separar diferencias
 antes y después del veto externo de persistencia. Las rotaciones no son
 nuevas voces y los cuadros sincronizados del simulador no demuestran
 sincronía de hardware. Estos casos ya se observaron, no son una prueba ciega.
+
+## Contraste fijado tras la reproducción
+
+**Propuesto, antes de programar el candidato.** El ensayo mínimo rojo de
+`1eee7fa472f9fa3dacc3dfb21e607ab7edf63d05` reprodujo las tres diferencias.
+El observador de `1bd713ae474791986062e362e6b5df97e1f97a10` reprodujo 12
+filas sin alterar señales, contadores, publicaciones ni el observador
+anterior. El SHA-256 de su registro sintético fue
+`a524e1e2be05417911a4dba520d3310442d81e21ca4f928329009d90bd6ec4a2`.
+
+- En ganancia sincronizada, cuadro 58, el rol 0 tiene voz 1,135 y cierra
+  con RMS 0,02211. El rol 1 no tiene voz sostenida y su pico 0,0052
+  sube a 0,03698 al cerrar. Si cede primero, ese valor impide seleccionar
+  después al rol 0. Los otros dos micrófonos terminan en el cuadro 61.
+- En la desconexión de la muestra 20, cuadro 39, el rol 0 se retira sin
+  pares o con dos pares. El rol 1 contabiliza dos o tres pares al cerrar
+  en el cuadro 64. No hubo rechazo de habla.
+- En el empate de la muestra 20 los cuatro terminan en el cuadro 64, con
+  la misma voz 17,714, pico 0,08942 y RMS final 0,04397.
+
+### Política bajo prueba
+
+Activar únicamente con el constructor explícito del laboratorio. Mantener
+el orden de los cuatro controladores y todas las observaciones. El cuadro
+es una barrera del simulador. No redondear el reloj real.
+
+1. Guardar íntegro el veto original. Para un par ya medido con voz en
+   una elección de tres o más micrófonos, probar dentro del mismo cuadro
+   de cierre el pico en vivo de un perdedor simultáneo sin voz, cuando
+   ambos se activaron en el mismo cuadro. No adelantar la contribución
+   extra del RMS final que el otro orden aún desconoce. El pico en vivo
+   y todo veto anterior siguen siendo vinculantes. La selección así
+   conservada queda ambigua. Caducar la vista temporal en cada barrera,
+   incluso vacía, y ante alta, baja, rechazo o cancelación. Comprobar que
+   el veto completo vuelve a regir fuera de esa ventana.
+2. Recordar hasta la siguiente barrera qué micrófono se retiró por fallo.
+   Una nueva alta de otra sala afectada durante ese mismo cuadro no puede
+   certificar la ubicación. Este dato solo puede añadir incertidumbre.
+3. En igualdad exacta de voz positiva, confianza y cuadro de alta,
+   con PCM idéntico entre los cuatro canales hasta ese cuadro de decisión,
+   usar el índice fijo de entrada del simulador para seleccionar una
+   única grabación ambigua. El índice es independiente del orden de
+   entrega y de la rotación de roles. No elegir por nombre de sala.
+
+Aplicar las reglas sin conocer etiqueta, muestra, rol de origen, perfil ni
+desenlace de referencia. En la comparación verificar por fila los mismos
+PCM, decisiones acústicas, detecciones y canales. Rechazar cambios salvo
+la conservación íntegra de la otra entrega ambigua en una pérdida
+demostrada, el veto de claridad por desconexión simultánea o la permutación
+de dos grabaciones idénticas y ambiguas. Ninguna de estas variantes habilita
+una orden ni establece que existan barreras de cuadros en casa.
