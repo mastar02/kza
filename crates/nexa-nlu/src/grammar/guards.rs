@@ -96,11 +96,14 @@ fn prohibited_switch(folded: &str) -> bool {
     })
 }
 
-// "A qué hora es la función" asks about a schedule.
+// A preposition can turn a clock phrase into a question about a schedule.
 fn clock_question(folded: &str) -> bool {
-    CLOCK_QUESTION
-        .find_iter(folded)
-        .any(|q| folded[..q.start()].split_whitespace().next_back() != Some("a"))
+    CLOCK_QUESTION.find_iter(folded).any(|q| {
+        !matches!(
+            folded[..q.start()].split_whitespace().next_back(),
+            Some("a" | "para" | "hasta" | "desde" | "sobre" | "de" | "entre")
+        )
+    })
 }
 
 /// Determine why speech cannot authorize an immediate action.
@@ -150,7 +153,9 @@ pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
 fn recalled_question(folded: &str) -> bool {
     RECALLED_QUESTION.is_match(folded)
         || (folded.contains("hora")
-            && (REPORTED_CLOCK.is_match(folded)
+            && (REPORTED_CLOCK
+                .captures_iter(folded)
+                .any(|m| m.name("aside").is_none())
                 || (SPOKEN_QUOTATION.is_match(folded) && clock_question(folded))))
 }
 
@@ -222,6 +227,11 @@ pub(crate) fn inferred_action_limit(text: &str, wakes: &[String]) -> InferredAct
     };
     if text.contains(['"', '«', '»', '“', '”', '‘', '’', '\''])
         || speech_context(&core, &folded).is_some()
+        // Warnings and clock examples can be conversational. Keep them
+        // outside model-suggested appliance actions even without punctuation.
+        || crate::normalize::has_phrase(&folded, "ojo con")
+        || (crate::normalize::has_phrase(&folded, "por ejemplo")
+            && folded.split_whitespace().any(|word| matches!(word, "hora" | "horas")))
         || has_deferral_time(&folded)
         || folded.split_whitespace().any(|w| {
             matches!(
@@ -353,10 +363,13 @@ regex_patterns! {
     DEFERRAL => r"\b(?:manana|mas tarde|despues|luego|en (?:\w+ ){1,5}(?:segundos?|minutos?|horas?)|a las? (?:[0-9]+|una?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce))\b";
     NEGATION => r"\b(?:no|nunca|jamas|tampoco|ni se (?:te|le|les) ocurra) \w+";
     SWITCH_PROHIBITION => concat!(
-        r"\b(?:que (?:a )?nadie(?: se le ocurra)?|por nada del mundo|bajo ningun concepto|",
-        r"en ningun caso|de ninguna manera|prohibido|ojo con) (?:(?:me|se) )?(?:(?P<clitic>las?|los?) )?",
+        // After "ojo con" the article in "la prenda" introduces a noun.
+        // Other prohibitions allow a clitic, as in "que nadie la prenda".
+        r"\b(?:(?:que (?:a )?nadie(?: se le ocurra)?|por nada del mundo|bajo ningun concepto|",
+        r"en ningun caso|de ninguna manera|prohibido) (?:(?:me|se) )?(?:(?P<clitic>las?|los?) )?|ojo con )",
         r"(?:apag(?:ar|ue[ns]?)|prend(?:er|a[ns]?)|encend(?:er|as)|encienda[ns]?)\b",
-        r"(?: (?:(?:el|las?|los|es[oa]s?) )?(?P<target>\w+))?"
+        r"(?: (?:ahora(?: mismo)?|ya|aun|hoy|todavia|manana|luego|despues|enseguida|[a-z]{2,}mente|tod[oa]s?)\b){0,2}",
+        r"(?: (?:el|las?|los|est?(?:e|[oa]s?)|mis?|tus?|sus?|nuestr[oa]s?)\b)?(?: (?P<target>\w+))?"
     );
     QUOTATION => r#"["«“‘']([^"«»“”‘’']+)["»”’']"#;
     CLOCK_QUESTION => concat!(
@@ -369,7 +382,8 @@ regex_patterns! {
         r"(?:fue|era|habia sido) \w"
     );
     REPORTED_CLOCK => concat!(
-        r"\b(?:dije|dijo|dijiste|dijeron|dijimos|dicho|decia|decian|",
+        // Consume the aside as one unit. A later reporting verb still counts.
+        r"(?P<aside>\bpor ejemplo\b)|\b(?:dije|dijo|dijiste|dijeron|dijimos|dicho|decia|decian|",
         r"pregunte|pregunto|preguntaste|preguntaron|preguntamos|preguntado|",
         r"(?:ejemplo|frase)(?: \w+){0,4} (?:es|era|fue|dice|decia)|",
         r"me acord(?:e|aba) de|me acuerdo de|(?:tuve|tuvo|tuviste|tuvieron) que contestar)",
