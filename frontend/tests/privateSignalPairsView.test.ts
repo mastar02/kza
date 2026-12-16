@@ -1,0 +1,125 @@
+import { mount, tick, unmount } from 'svelte'
+import { fromStore, writable } from 'svelte/store'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { privatePage, type PrivatePage } from '../src/lib/privateReview'
+import PrivateTranscripts from '../src/shared/PrivateTranscripts.svelte'
+import sample from './privateSignalTrials.json'
+import wire from './privateReviewWire.json'
+import incomplete from './privateIncomplete.json'
+
+const { neutral: done, peak: pending, hp100: unavailable } = sample.signal_trials
+const replay = { primary_peak: 0.40, probe_peak: 1, primary_ms: 80, probe_ms: 80 }
+const levels = { samples: 32000, peak_abs: 0, rms_floor: 0, bias_abs: 0, zeros: 32000, zero_run: 32000,
+  repeat_frames: 0, near_full: 0, rails: 0, x2_limit: 0, x4_limit: 0 }
+const active = { ...done, replay }
+const other = { ...unavailable, failure: 'quality', replay: { ...replay, primary_peak: 0 }, levels }
+const changed = { ...active, text: 'Muestra de contraste.' }
+const pair = { ...sample, channels: wire.channels,
+  signal_trials: { neutral: active, other_neutral: other, peak: changed, hp100: pending } }
+const cap = { ...incomplete, signal_trials: { neutral: active, peak: changed, hp100: unavailable } }
+const page = (...items: object[]) => privatePage(items.map((item, i) => ({ ...item, index: i + 730 })).reverse(),
+  'fixture', 'hidden-fixture-revision', 0)
+const dispose: (() => Promise<void>)[] = []
+afterEach(async () => {
+  for (const clean of dispose.splice(0)) await clean()
+  vi.restoreAllMocks()
+})
+
+function render(initial: PrivatePage) {
+  const target = document.createElement('div')
+  document.body.append(target)
+  const input = writable(initial)
+  const current = fromStore(input)
+  const load = vi.fn()
+  const view = mount(PrivateTranscripts, {
+    target, props: { get page() { return current.current }, busy: false, load, close() {} },
+  })
+  dispose.push(async () => {
+    await unmount(view)
+    expect(target.textContent).toBe('')
+    target.remove()
+  })
+  return { target, input, load }
+}
+
+async function open(target: HTMLElement) {
+  const box = target.querySelector<HTMLDetailsElement>('details.signal-pairs')!
+  expect(box.open).toBe(false)
+  expect(box.querySelector('table, button')).toBeNull()
+  box.querySelector('summary')!.click()
+  await vi.waitFor(() => expect(box.querySelector('table')).not.toBeNull())
+  return box
+}
+
+describe('page-local signal comparisons', () => {
+  it('hides legacy or one-sided trials and shows only counts and differences when a pair exists', async () => {
+    const { target, input } = render(page(sample, { ...sample, signal_trials: { ...sample.signal_trials, neutral: active } }))
+    expect(target.querySelector('.signal-pairs')).toBeNull()
+    input.set(page(sample, pair, cap))
+    await tick()
+    const box = await open(target)
+    expect(box.querySelector('summary')?.textContent).toContain('Diferencias en 2 de 2')
+    expect(box.querySelectorAll('table')).toHaveLength(2)
+    const cards = box.querySelectorAll('.pair')
+    expect(cards).toHaveLength(3)
+    expect(cards[0]?.querySelector('caption')?.textContent).toContain('1 de 1')
+    expect(cards[0]?.textContent).toContain('Sin pares con dos textos')
+    expect(cards[1]?.querySelector('caption')?.textContent).toContain('2 de 3')
+    expect(cards[1]?.textContent).toContain('Textos distintos · 2 de 2')
+    expect(cards[2]?.textContent).toContain('Pares con ambos ensayos · 0 de 3')
+    expect(cards[2]?.querySelector('table, button')).toBeNull()
+    expect([...cards[0]!.querySelectorAll('tbody tr')].map(tr => [...tr.querySelectorAll('td')].map(td => td.textContent)))
+      .toEqual([['1 de 1', '0 de 1'], ['1 de 1', '0 de 1'], ['Sin datos', '0 de 1'], ['Sin datos', '1 de 1']])
+    expect(box.innerHTML).not.toMatch(/Nexa|Muestra de contraste|Prueba sintética|fixture|730|731|732|data-index/)
+    expect(box.querySelector('a, [id], audio, video, input, form, .outcome')).toBeNull()
+    expect(target.querySelectorAll('article')).toHaveLength(3)
+    box.querySelector('summary')!.click()
+    await vi.waitFor(() => expect(box.querySelector('table, button, .grid')).toBeNull())
+  })
+
+  it('jumps by position without moving or filtering cards, copying text, persisting or requesting anything', async () => {
+    const { target, load } = render(page(sample, pair, cap))
+    const url = location.href
+    const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected request'))
+    const writes = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const box = await open(target)
+    const matches = box.querySelectorAll<HTMLDetailsElement>('.jumps')
+    const rows = [...target.querySelectorAll('article')]
+    expect(matches).toHaveLength(2)
+    matches[1]!.querySelector('summary')!.click()
+    const jumps = matches[1]!.querySelectorAll('button')
+    expect(jumps).toHaveLength(2)
+    expect(jumps[1]?.textContent).toContain('Tramo 3')
+    jumps[1]!.click()
+    const destination = rows[2]?.querySelector('details.signal-trials > summary')
+    expect(document.activeElement).toBe(destination)
+    expect(rows[2]?.querySelector('details.signal-trials[open]')).not.toBeNull()
+    expect(rows[1]?.querySelector('details[open]')).toBeNull()
+    expect(rows[2]?.textContent).toContain(changed.text)
+    expect(target.querySelector('article button, article a, article .outcome')).toBeNull()
+    destination!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(document.activeElement).toBe(box.querySelector('summary'))
+    expect([...target.querySelectorAll('article')]).toEqual(rows)
+    expect(target.querySelector('article[hidden]')).toBeNull()
+    expect(request).not.toHaveBeenCalled()
+    expect(load).not.toHaveBeenCalled()
+    expect(writes).not.toHaveBeenCalled()
+    expect(location.href).toBe(url)
+  })
+
+  it('discards expanded pairs and their jumps when replacing the page even at the same positions', async () => {
+    const { target, input } = render(page(pair))
+    const prior = await open(target)
+    expect(prior.querySelector('button')).not.toBeNull()
+    input.set(page({ ...sample, signal_trials: { neutral: active, peak: active, hp100: active } }))
+    await tick()
+    expect(prior.isConnected).toBe(false)
+    const next = await open(target)
+    expect(next.querySelector('summary')?.textContent).toContain('Diferencias en 0 de 1')
+    expect(next.textContent).not.toContain('Canal alternativo')
+    expect(next.querySelector('button')).toBeNull()
+    input.set(page())
+    await tick()
+    expect(target.querySelector('.signal-pairs, article')).toBeNull()
+  })
+})

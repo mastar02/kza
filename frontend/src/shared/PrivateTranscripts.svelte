@@ -1,5 +1,7 @@
 <script lang="ts">
   import PrivateSignalLevels from './PrivateSignalLevels.svelte'
+  import PrivateSignalPairs from './PrivateSignalPairs.svelte'
+  import { primaryReference } from '../lib/privateSignalPairs'
   import { describeGuess, describeMissing, describeMissingSignal, describeOrigin, describePrimary, simulatedOutcome,
     voiceLabel, type PrivatePage, type PrivateRow, type Replay, type SignalReading } from '../lib/privateReview'
 
@@ -11,7 +13,6 @@
   const decibels = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   const percentage = new Intl.NumberFormat('es-UY', { style: 'percent', maximumFractionDigits: 4 })
   // Match the detector's single-precision comparison before display rounding.
-  const primaryReference = Math.fround(0.40)
   const probeReference = Math.fround(0.90)
   const adjustments = [
     ['peak', 'Pico objetivo del 75 %'],
@@ -42,6 +43,19 @@
       return { row, first }
     })
   })
+  let review: HTMLElement
+  function jump(position: number) {
+    const article = review.querySelectorAll(':scope > article')[position]
+    const detail = article?.querySelector<HTMLDetailsElement>('.signal-trials')
+    if (detail) {
+      detail.open = true
+      detail.querySelector('summary')?.focus()
+    }
+  }
+  function returnToPairs(event: KeyboardEvent) {
+    if (event.key !== 'Escape') return
+    review.querySelector<HTMLElement>('.signal-pairs[open] > summary')?.focus()
+  }
 </script>
 
 {#snippet signal(label: string, trial: SignalReading, repeated?: string)}
@@ -116,7 +130,7 @@
   </div>
 {/snippet}
 
-<section aria-label="Transcripciones privadas" class="review-text">
+<section aria-label="Transcripciones privadas" class="review-text" bind:this={review}>
   <div class="heading-row">
     <h4>Transcripciones privadas</h4>
     <button onclick={close}>Ocultar transcripciones</button>
@@ -130,6 +144,9 @@
     {#if page.older}<button disabled={busy} onclick={() => load(page.older)}>Ver tramos anteriores</button>{/if}
     <button disabled={busy} onclick={() => load(0)}>Ver los más recientes</button>
   </div>
+  {#key page}
+    <PrivateSignalPairs rows={page.rows} {jump} />
+  {/key}
   {#each groups as entry (entry.row.index)}
     {@const row = entry.row}
     {@const evaluation = row.evaluation}
@@ -212,8 +229,8 @@
         {@const trials = row.signal_trials}
         {@const active = row.channels?.live_channel}
         <PrivateSignalLevels {trials} {active} />
-        <details>
-          <summary>Comparar ajustes de señal · Turbo local{#if trials.other_neutral} · Ambos canales{/if}</summary>
+        <details class="signal-trials">
+          <summary onkeydown={returnToPairs}>Comparar ajustes de señal · Turbo local{#if trials.other_neutral} · Ambos canales{/if}</summary>
           <p>
             {#if trials.other_neutral}
               Turbo local compara el mismo intervalo de los dos canales del mismo micrófono seleccionado, en español y sin pistas.
