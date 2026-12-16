@@ -297,15 +297,25 @@ async fn polite_requests_never_override_locality_integrity_or_wake_floors() -> R
 
 #[tokio::test]
 async fn paired_switch_requires_the_requested_grant_and_a_unique_destination() -> Result {
-    verify_switch_policy(ON, OTHER).await
+    verify_switch_policy(ON, OTHER, true).await
 }
 
 #[tokio::test]
 async fn pol2_requires_the_requested_grant_and_a_unique_destination() -> Result {
-    verify_switch_policy(ASK_ON, "Nexa, ¿podes prender la luz?").await
+    verify_switch_policy(ASK_ON, "Nexa, ¿podes prender la luz?", true).await
 }
 
-async fn verify_switch_policy(primary: &str, second: &str) -> Result {
+#[tokio::test]
+async fn pol2_off_cannot_use_the_on_grant_or_a_shared_group() -> Result {
+    verify_switch_policy(ASK_OFF, "Nexa, podes apagar la luz.", false).await
+}
+
+async fn verify_switch_policy(primary: &str, second: &str, on: bool) -> Result {
+    let (requested, opposite, reply) = if on {
+        ("turn_on", "turn_off", "Luz encendida en el escritorio.")
+    } else {
+        ("turn_off", "turn_on", "Luz apagada en el escritorio.")
+    };
     // Keep catalog, group members and both STT readings identical to the
     // positive control. Change one condition per negative case.
     for (grant, shared) in [(true, false), (false, false), (true, true)] {
@@ -316,19 +326,44 @@ async fn verify_switch_policy(primary: &str, second: &str) -> Result {
             if !grant {
                 cfg.ha_controls
                     .entities
-                    .insert(LIGHT.into(), vec!["turn_off".into()]);
+                    .insert(LIGHT.into(), vec![opposite.into()]);
             }
-            if shared {
-                let other = cfg
-                    .rooms
-                    .rooms
-                    .iter_mut()
-                    .find(|r| r.room_id == "living")
-                    .unwrap();
+            if shared
+                && let Some(other) = cfg.rooms.rooms.iter_mut().find(|r| r.room_id == "living")
+            {
                 other.default_light = Some(LIGHT.into());
             }
         })
         .await?;
+        let mut owners = h
+            .config
+            .rooms
+            .rooms
+            .iter()
+            .filter(|r| r.default_light.as_deref() == Some(LIGHT))
+            .map(|r| r.room_id.as_str())
+            .collect::<Vec<_>>();
+        owners.sort_unstable();
+        let expected_owners: &[&str] = if shared {
+            &["escritorio", "living"]
+        } else {
+            &["escritorio"]
+        };
+        assert_eq!(owners, expected_owners);
+        let policy = &h.config.ha_controls;
+        assert_eq!(policy.allows(LIGHT, requested), grant);
+        assert!(policy.allows(LIGHT, opposite));
+        assert!(policy.allows(LAMP, requested));
+
+        let mut expected = Vec::new();
+        if !on {
+            // Seed by explicit entity, without assuming any voice destination.
+            let mut seed = panel("seed", "turn_on");
+            seed.entity_id = LIGHT.into();
+            let receipt = h.client.execute_home_action(seed).await?.into_inner();
+            assert_eq!(receipt.status, "confirmed");
+            expected.push("turn_on");
+        }
         let mut events = room_events(&mut h).await?;
         let mut clip = multi_rate_clip(&h, "restricted-light", second);
         clip.wake_score = 0.995;
@@ -336,15 +371,13 @@ async fn verify_switch_policy(primary: &str, second: &str) -> Result {
         let accepted = grant && !shared;
         verify_turn(&mut events, "restricted-light", accepted).await?;
         if accepted {
-            assert_eq!(
-                receive(&mut h.spoken).await?,
-                "Luz encendida en el escritorio."
-            );
+            assert_eq!(receive(&mut h.spoken).await?, reply);
             h.playback().await?;
+            expected.push(requested);
         }
         assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
         h.stop().await?;
-        verify_posts(&ha, if accepted { &["turn_on"] } else { &[] }).await?;
+        verify_posts(&ha, &expected).await?;
     }
     Ok(())
 }
