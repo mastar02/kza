@@ -27,17 +27,25 @@ pub(super) enum Panel {
     Paired,
     Rates,
     Quality,
+    Timing,
 }
 
 impl Panel {
+    fn supports_quality(self) -> bool {
+        matches!(self, Self::Quality | Self::Timing)
+    }
+
     /// The four original capabilities only affect the Web projection.
-    /// Only forward the new capability after authorizing the exact base query.
+    /// Forward negotiated extensions only after authorizing the base query.
     pub(super) fn rpc(self, query: &Value) -> String {
-        if self != Self::Quality {
+        if !self.supports_quality() {
             return query.to_string();
         }
         let mut body = query.clone();
         body["quality_reasons"] = json!(true);
+        if self == Self::Timing {
+            body["channel_timing"] = json!(true);
+        }
         body.to_string()
     }
 }
@@ -53,6 +61,7 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
         ("paired_windows", Panel::Paired),
         ("rate_replay", Panel::Rates),
         ("quality_reasons", Panel::Quality),
+        ("channel_timing", Panel::Timing),
     ] {
         match fields.remove(name) {
             None => complete = false,
@@ -281,7 +290,7 @@ impl Failure {
 
     fn valid(&self, status: &str, quality: Option<u8>, panel: Panel) -> bool {
         (self.missing() || status == "unavailable")
-            && (quality.is_none() || (panel == Panel::Quality && matches!(self, Self::Quality)))
+            && (quality.is_none() || (panel.supports_quality() && matches!(self, Self::Quality)))
     }
 
     // A replay requires a third model response. Text may still be absent,
@@ -562,7 +571,7 @@ pub(super) fn page_for_panel(
     }
     // Never hide malformed, expired or unrecognized upstream data by
     // stripping a field before validation.
-    if !matches!(panel, Panel::Rates | Panel::Quality) {
+    if panel != Panel::Rates && !panel.supports_quality() {
         for row in &mut rows {
             row.evaluation.rate_replay = None;
             if panel == Panel::Paired {

@@ -33,7 +33,7 @@ pub(super) fn empty(n: u32) -> Value {
     json!({"aligned":phase(n, [0; 5]), "shifted":phase(n - 1, [0; 5])})
 }
 
-fn row(frames: u32) -> Value {
+pub(super) fn row(frames: u32) -> Value {
     let n = 4 * frames;
     let mut levels = constant(1280 * frames, 1024);
     levels["windows"] = counts(n, 0, n, 0, [0; 3]);

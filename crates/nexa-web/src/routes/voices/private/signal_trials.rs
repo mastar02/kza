@@ -36,6 +36,8 @@ struct Reading {
     levels: Option<Levels>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paired_windows: Option<paired_windows::Pair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel_timing: Option<paired_windows::Timing>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     text: Option<String>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -150,6 +152,13 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
                     || !pair["aligned"].is_object()
                     || !pair["shifted"].is_object()
             })
+            || reading.get("channel_timing").is_some_and(|timing| {
+                name != "other_neutral"
+                    || !timing.is_object()
+                    || !timing
+                        .get("contrast")
+                        .is_some_and(|v| v.is_null() || v.is_object())
+            })
             || reading
                 .get("levels")
                 .is_some_and(|l| !l.is_object() || l.get("windows").is_some_and(|w| !w.is_object()))
@@ -218,6 +227,9 @@ impl Trials {
                         .paired_windows
                         .as_ref()
                         .is_none_or(|pair| pair.valid(&self.neutral, other))
+                    && other.channel_timing.as_ref().is_none_or(|timing| {
+                        panel == Panel::Timing && timing.valid(&self.neutral, other)
+                    })
             })
     }
 }
@@ -256,6 +268,7 @@ mod tests {
     use super::super::{Value, json, page};
 
     mod ambient;
+    mod channel_timing;
     mod levels;
     mod paired_windows;
     mod windows;
