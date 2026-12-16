@@ -27,6 +27,7 @@ MARKER = "ac4d_never_echo_this_exception"
         "omp",
         "openblas",
         "invalid",
+        "record",
         "unknown",
         "failure",
         "interrupt",
@@ -83,6 +84,9 @@ def test_cli_restores_private_environment_and_emits_only_codes(
             raise Invalid(MARKER)
         if case == "invalid":
             raise Invalid("ac4d_report")
+        if case == "record":
+            # Exercise the actual producer of this public code.
+            bench.score.summarize({"load_ns": MARKER}, [])
         if case == "failure":
             raise OSError(MARKER)
         if case == "interrupt":
@@ -113,6 +117,7 @@ def test_cli_restores_private_environment_and_emits_only_codes(
         if case != "bad_args":
             assert err.strip() == {
                 "invalid": "ac4d_report",
+                "record": "ac4d_record",
                 "unknown": "ac4d_invalid",
                 "interrupt": "ac4d_incomplete",
                 "failure": "ac4d_incomplete",
@@ -143,6 +148,21 @@ def test_bad_json_is_a_closed_verification_error(tmp_path, bad, monkeypatch):
     )
     with pytest.raises(Invalid, match="^ac4d_json$"):
         bench.run(path.parent, path, bench.sha(bad))
+
+
+def test_invalid_reference_hashes_fail_before_loading_the_bank(tmp_path, monkeypatch):
+    # Keep an otherwise valid envelope so every rejection tests the hash field.
+    envelope = dict(**bench._contract(), origin={}, observations={}, summary={})
+    valid = dict(envelope, reference_sha256="a" * 64)
+    assert bench._decode(bench.encode(valid)) == valid
+    monkeypatch.setattr(inputs, "load", lambda *_: pytest.fail("opened the bank"))
+    path = tmp_path.resolve() / "trial.json"
+    for value in (123, True, None, [MARKER], {"marker": MARKER}, "a" * 63, "G" * 64):
+        raw = bench.encode(dict(envelope, reference_sha256=value))
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        with pytest.raises(Invalid, match="^ac4d_json$"):
+            bench.run(path.parent, path, bench.sha(raw))
 
 
 @pytest.mark.parametrize(
