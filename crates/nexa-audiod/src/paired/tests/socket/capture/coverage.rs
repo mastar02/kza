@@ -34,7 +34,7 @@ impl WakeEngine for Crossings {
 
 type Service = AudioService<Ma1260, Simulation>;
 
-async fn frames(service: &Service) -> u64 {
+pub(super) async fn frames(service: &Service) -> u64 {
     let snapshot = service
         .get_microphones(Request::new(Empty {}))
         .await
@@ -54,7 +54,7 @@ pub(super) async fn silence(service: &Service, feed: &mpsc::Sender<f32>, count: 
     }
 }
 
-async fn view(
+pub(super) async fn view(
     service: &Service,
     peer: Option<UdsConnectInfo>,
     headers: &[&str],
