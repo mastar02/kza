@@ -690,15 +690,7 @@ impl RouterEngine {
                 weak_wake,
             )
         } else {
-            let mut parsed = grammar::parse_core(&core, context.source_room);
-            if parsed == GrammarMatch::Blocked(grammar::GrammarBlock::InvalidBrightness)
-                && !weak_wake
-                && acceptance.would_reject.is_empty()
-                && let Some(cmd) = brightness::located(&normalized_text, &core, context)
-            {
-                parsed = GrammarMatch::Command(cmd);
-            }
-            match parsed {
+            match grammar::parse_core(&core, context.source_room) {
                 GrammarMatch::Command(cmd) if cmd.domain == Domain::MediaPlayer => {
                     (PathType::FastHousehold, Route::Media(cmd), None, weak_wake)
                 }

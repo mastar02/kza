@@ -31,7 +31,9 @@ fn direct() -> RouteContext<'static> {
 
 fn same_command(router: &RouterEngine, phrase: &str, usual: &str, room: &str, percent: u8) {
     let expected = router.route(usual, direct());
-    let got = router.route(phrase, direct());
+    let mut got = router.route(phrase, direct());
+    assert_eq!(got.route, Route::Rejected, "{phrase}");
+    router.resolve_located_brightness(&mut got, direct());
     assert_eq!(got.route, expected.route, "{phrase} {:?}", got.decision);
     assert_eq!(got.decision.path, expected.decision.path);
     assert_eq!(got.decision.normalized_text, normalize_utterance(phrase));
@@ -134,12 +136,19 @@ fn no_new_parse_for_intermediate_consumers_or_missing_evidence() {
             8 => ctx.wake_score = f32::NAN,
             _ => ctx.gate.confidence.compression_ratio = Some(f32::NAN),
         }
-        assert_eq!(router.route(REQUEST, ctx).route, Route::Rejected, "{index}");
+        let mut turn = router.route(REQUEST, ctx);
+        router.resolve_located_brightness(&mut turn, ctx);
+        assert_eq!(turn.route, Route::Rejected, "{index}");
+        router.resolve_located_brightness(&mut turn, direct());
+        if ctx.gate.confidence != direct().gate.confidence {
+            assert_eq!(turn.route, Route::Rejected, "borrowed score {index}");
+        }
     }
 }
 
 fn no_action(router: &RouterEngine, phrase: &str) {
-    let got = router.route(phrase, direct());
+    let mut got = router.route(phrase, direct());
+    router.resolve_located_brightness(&mut got, direct());
     let mut shadow = direct();
     shadow.gate.confidence = SttConfidence::default();
     assert_eq!(got.route, router.route(phrase, shadow).route, "{phrase}");
