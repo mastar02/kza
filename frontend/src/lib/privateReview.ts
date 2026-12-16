@@ -194,6 +194,18 @@ function signalReading(value: unknown, duration: number): SignalReading {
   throw new Error('Invalid private signal replay')
 }
 
+// RegExp.input can retain a rejected private reading after a successful
+// match. Iterate Unicode code points so valid surrogate pairs stay intact.
+function hasInvalidSignalCharacter(text: string) {
+  for (const symbol of text) {
+    const point = symbol.codePointAt(0)!
+    const control = point <= 0x1f || (point >= 0x7f && point <= 0x9f)
+    const unpaired = point >= 0xd800 && point <= 0xdfff
+    if (control || unpaired || point === 0xfeff) return true
+  }
+  return false
+}
+
 function signalResult(value: unknown): SignalResult {
   const r = record(value)
   if (r?.status === 'unavailable' && r.text === null && r.guess === null &&
@@ -207,7 +219,7 @@ function signalResult(value: unknown): SignalResult {
   }
   // TextEncoder would silently replace unpaired UTF-16 surrogates.
   if (status === 'done' && typeof text === 'string' && text.length <= 512 && text.trim() &&
-      !/[\p{Cc}\p{Cs}\uFEFF]/u.test(text) && encoder.encode(text).length <= 512) {
+      !hasInvalidSignalCharacter(text) && encoder.encode(text).length <= 512) {
     const interpretation = guess(r.guess, text)
     if (interpretation) return { status, text, guess: interpretation }
   }
