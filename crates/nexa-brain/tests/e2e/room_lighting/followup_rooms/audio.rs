@@ -109,10 +109,13 @@ impl Clip {
             && (1..=1.0_f32.to_bits()).contains(&self.rms_bits)
             && (1..=1.0_f32.to_bits()).contains(&self.speech_ratio_bits)
             && self.tail == "quiet"
-            && self.bound_ms.is_none_or(|ms| ms <= self.captured_ms)
+            && self.bound_ms.is_none_or(|ms| (-20_000..=self.captured_ms).contains(&ms))
             && (0..=self.received_ms).contains(&self.captured_ms)
             && (self.received_ms..=20_000).contains(&self.resolved_ms)
             && self.monotonic_resolved_ms <= 20_000
+            // Either clock may straddle a millisecond. Reject a wall
+            // jump larger than one frame before evaluating any row.
+            && self.resolved_ms.unsigned_abs().abs_diff(self.monotonic_resolved_ms) <= 80
     }
 
     fn message(&self, reply: i64) -> Result<v1::AudioUtterance> {
@@ -177,6 +180,9 @@ fn parse(bytes: &[u8]) -> Result<Vec<Row>> {
         {
             return Err("inconsistent OF6 input".into());
         }
+        // Every relative timestamp has to bind even at the smallest
+        // supported origin. The actual harness clock starts much later.
+        row.clip.message(20_001)?;
         rows.push(row);
     }
     if rows.len() != 3 * ITEMS.len() * ARMS.len() {
@@ -362,6 +368,15 @@ fn of6_binding_preserves_clock_bounds_and_read_order() -> Result {
         assert_eq!(u.follow_up_of, "prime");
     }
     row.clip.bound_ms = Some(241);
+    assert!(!row.clip.valid(2));
+    row.clip.bound_ms = Some(-20_001);
+    assert!(!row.clip.valid(2));
+    row.clip.bound_ms = Some(-20_000);
+    assert!(row.clip.valid(2));
+    assert_eq!(row.clip.message(20_001)?.audio_start_bound_unix_ms, 1);
+    row.clip.monotonic_resolved_ms = 3_960;
+    assert!(row.clip.valid(2));
+    row.clip.monotonic_resolved_ms = 3_961;
     assert!(!row.clip.valid(2));
     assert!(
         input
