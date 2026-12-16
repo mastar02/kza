@@ -5,6 +5,7 @@ from collections import Counter
 import measure
 import pair_challenge_plan as plan
 import paired_brain_score as action
+from experiment import require
 
 LOCAL = {
     "PATH_TYPE_FAST_TIME": "time",
@@ -45,6 +46,7 @@ def coverage(zone, clip):
     if zone is None:
         return dict(state="absent", samples=0, covered=0)
     start, end = zone
+    require(0 <= start < end, "invalid_zone")
     count = max(0, min(end, clip["end"]) - max(start, clip["start"]))
     return dict(
         state="complete" if count == end - start else "partial" if count else "missed",
@@ -296,6 +298,8 @@ def observe(case, cap, arm, profile, canonical):
             correct = True
         if (
             phase == "correct_reply"
+            # measure.score requires completed playback, no model call
+            # and the exact fixture answer before issuing this phase.
             and "attempted" not in flags
             and LOCAL.get(rows[0]["path"]) == case["expected"]
         ):

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import Counter
 
 import bridge_proof
-import experiment as exp
 import pair_safety_inputs as inputs
 from pair_safety_inputs import METHODS, PROFILES
 from pair_safety_observe import capture, closed, observe
@@ -350,7 +349,8 @@ def _blockers(profile, method, proof):
     return sorted(reasons)
 
 
-def _run(bank, methods):
+def report(bank, methods):
+    """Score authenticated in-memory QC1 evidence, without reading files or running Brain."""
     reports, bridges = inputs.validate(bank, methods)
     proof = bridge_proof.summarize(list(bridges.values()))
     waves = {
@@ -383,19 +383,3 @@ def _run(bank, methods):
         },
         waves=waves,
     )
-
-
-def report(bank, methods):
-    """Score authenticated in-memory QC1 evidence, without reading files or running Brain."""
-    try:
-        return _run(bank, methods)
-    except (
-        KeyError,
-        AttributeError,
-        TypeError,
-        ValueError,
-        IndexError,
-        OverflowError,
-        RecursionError,
-    ):
-        raise exp.Invalid("invalid_qcs_evidence") from None

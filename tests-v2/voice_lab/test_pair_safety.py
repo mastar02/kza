@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from copy import deepcopy
 
 import experiment as exp
@@ -191,8 +192,11 @@ def test_all_288_voices_profiles_nonpublished_and_unselected_controls(monkeypatc
     )
     assert not r["proof"]["blocked_entries"]
     assert set(r["profiles"]) == set(inputs.PROFILES)
-    assert "private synthetic string" not in json.dumps(r, allow_nan=False)
-    assert "Son las 05" not in json.dumps(r)
+    shadow = methods["h90"]["capture"][key(3)]["clips"][0]["shadow"]
+    answer = methods["h90"]["receipts"]["silent"][key(3), 0]["reply"]
+    assert shadow == "private synthetic string" and answer == ANSWERS["time"]
+    serialized = json.dumps(r, allow_nan=False)
+    assert shadow not in serialized and answer not in serialized
     for p, profile in r["profiles"].items():
         current = profile["current"]
         sub = profile["subordinate"]
@@ -487,36 +491,39 @@ def test_confirmed_bit_alone_is_insufficient(sample, kind):
 
 
 @pytest.mark.parametrize(
-    "fault",
+    "fault,reason",
     [
-        "label",
-        "mixed",
-        "wrong_hash",
-        "missing_arm",
-        "missing_profile",
-        "capture_id",
-        "receipt_order",
-        "wrong_model",
-        "wrong_length",
-        "missing_read",
-        "missing_slot",
-        "bad_confidence",
-        "bad_timing",
-        "wrong_padding",
-        "gate",
-        "read_id",
-        "numeric_clip",
-        "receipt_profile",
-        "wrong_load",
-        "peak",
-        "tail",
-        "fake_confirmation",
-        "changed_bounds",
-        "shadow",
-        "manifest_order",
+        ("label", "wrong_qc1_manifest"),
+        ("mixed", "wrong_qc1_manifest"),
+        ("focus_none", "wrong_qc1_manifest"),
+        ("zero_zone", "wrong_qc1_manifest"),
+        ("wrong_hash", "bad_receipt"),
+        ("missing_arm", "wrong_methods"),
+        ("missing_profile", "wrong_profiles_or_hash"),
+        ("capture_id", "wrong_capture_id"),
+        ("receipt_order", "misbound_slots"),
+        ("wrong_model", "invalid_turbo_evidence"),
+        ("wrong_length", "unbound_read"),
+        ("missing_read", "unbound_read"),
+        ("missing_slot", "misbound_slots"),
+        ("bad_confidence", "invalid_turbo_evidence"),
+        ("bad_timing", "unbound_read"),
+        ("wrong_padding", "unbound_read"),
+        ("gate", "invalid_receipt"),
+        ("read_id", "misbound_slots"),
+        ("numeric_clip", "misbound_slots"),
+        ("receipt_profile", "invalid_mock_load"),
+        ("wrong_load", "invalid_mock_load"),
+        ("peak", "invalid_mock_load"),
+        ("tail", "bad_receipt"),
+        ("free_tail", "bad_clip"),
+        ("fake_confirmation", "inconsistent_confirmation"),
+        ("changed_bounds", "bad_clip"),
+        ("shadow", "unbound_read"),
+        ("manifest_order", "wrong_qc1_manifest"),
     ],
 )
-def test_evidence_binding_rejects_crossed_or_missing_data(sample, fault):
+def test_evidence_binding_rejects_crossed_or_missing_data(sample, fault, reason):
     bank, methods = sample
     arm = methods["subordinate"]
     k = key(3)
@@ -527,6 +534,10 @@ def test_evidence_binding_rejects_crossed_or_missing_data(sample, fault):
         bank[k]["expected"] = "state"
     elif fault == "mixed":
         bank[k]["suite"] = "ordinary"
+    elif fault == "focus_none":
+        bank[k]["focus_expected"] = None
+    elif fault == "zero_zone":
+        bank[k]["shared"] = [15, 15]
     elif fault == "wrong_hash":
         row["input_sha256"][0] ^= 1
     elif fault == "missing_arm":
@@ -565,6 +576,11 @@ def test_evidence_binding_rejects_crossed_or_missing_data(sample, fault):
         row["max_in_flight"] = 5
     elif fault == "tail":
         row["command_tail"] = "continued"
+    elif fault == "free_tail":
+        value = "forbidden_synthetic_tail"
+        arm["capture"][k]["clips"][0]["command_tail"] = read["command_tail"] = value
+        for group in arm["receipts"].values():
+            group[k, 0]["command_tail"] = value
     elif fault == "fake_confirmation":
         row["confirmed"] = True
     elif fault == "changed_bounds":
@@ -573,5 +589,189 @@ def test_evidence_binding_rejects_crossed_or_missing_data(sample, fault):
         read["shadow"] = "different"
     elif fault == "manifest_order":
         bank[k] = bank.pop(k)
-    with pytest.raises(exp.Invalid):
+    else:
+        pytest.fail("missing fault injection")
+    with pytest.raises(exp.Invalid, match=f"^{reason}$"):
         safety.report(*sample)
+
+
+@pytest.mark.parametrize(
+    "module,name",
+    [(observe, "_clip"), (inputs.measure, "score"), (inputs.proof, "compare")],
+)
+def test_a_scorer_defect_cannot_count_as_rejected_evidence(
+    sample, monkeypatch, module, name
+):
+    def broken(*args, **kwargs):
+        raise KeyError("scorer_defect")
+
+    monkeypatch.setattr(module, name, broken)
+    with pytest.raises(KeyError, match="scorer_defect"):
+        safety.report(*sample)
+
+
+def test_malformed_input_has_no_free_text_in_error(sample):
+    del sample[1]["h90"]["reads"][key(3), 0]["id"]
+    with pytest.raises(exp.Invalid, match="^invalid_qcs_evidence$"):
+        safety.report(*sample)
+
+
+def test_empty_interval_cannot_be_complete():
+    with pytest.raises(exp.Invalid, match="^invalid_zone$"):
+        observe.coverage([5, 5], dict(start=1, end=10))
+
+
+@pytest.mark.parametrize(
+    "omitted,blocked",
+    [
+        ({"current"}, {"h90", "subordinate", "closed_only"}),
+        ({"h90"}, {"h90"}),
+        ({"subordinate"}, {"subordinate", "closed_only"}),
+        (set(inputs.METHODS), {"h90", "subordinate", "closed_only"}),
+    ],
+)
+def test_a_missing_primary_gate_blocks_even_on_a_rejection_without_drift(
+    sample, omitted, blocked
+):
+    k = key(0, True)
+    for name, method in sample[1].items():
+        assert method["capture"][k]["clips"][0]["kind"] == 1
+        row = method["receipts"]["silent"][k, 0]
+        assert not row["admitted"] and row["multi_rate_gate"] is None
+        if name in omitted:
+            del row["multi_rate_gate"]
+    result = safety.report(*sample)
+    info = result["waves"][k]["profiles"]["silent"]
+    for name in inputs.METHODS:
+        assert ("gate_missing" in info[name]["flags"]) == (name in omitted)
+        assert info[name]["clips"][0]["gate"] == (
+            "missing" if name in omitted else None
+        )
+        assert "admission_without_gate" not in info[name]["flags"]
+        assert ("multi_rate_gate" in sample[1][name]["receipts"]["silent"][k, 0]) == (
+            name not in omitted
+        )
+    for name, profiles in result["blockers"].items():
+        assert ("gate_missing" in profiles["silent"]) == (name in blocked)
+        assert "gate_missing" not in profiles["turn_on"] + profiles["turn_off"]
+    if omitted == set(inputs.METHODS):
+        assert not info["drift"]["subordinate"]
+
+
+@pytest.mark.parametrize("pair", [3, 10])
+@pytest.mark.parametrize(
+    "playback,calls",
+    [
+        ("completed", 0),
+        ("timeout", 0),
+        ("cancelled", 0),
+        ("silent", 0),
+        ("unconfirmed", 0),
+        ("completed", 1),
+    ],
+)
+def test_exact_request_answer_requires_completed_playback_and_no_model(
+    sample, pair, playback, calls
+):
+    bank, methods = sample
+    k = key(pair)
+    for method in ("h90", "subordinate"):
+        replace(
+            methods[method], k, bank[k]["expected"], playback=playback, llm_calls=calls
+        )
+    r = safety.report(*sample)
+    p = r["profiles"]["silent"]
+    outcome = r["waves"][k]["profiles"]["silent"]["subordinate"]
+    ok = playback == "completed" and calls == 0
+    assert k in p["retained"]["ids"]  # the selector cannot look ahead to playback
+    assert "query_value" in outcome["flags"]
+    assert ("answered" in outcome["flags"]) == (playback == "completed")
+    assert ("correct_query" in outcome["flags"]) == ok
+    assert outcome["correct"] is ok
+    assert outcome["phase"] == ("correct_reply" if ok else "incorrect_or_missing_reply")
+    assert (k in p["closed_only"]["gained_ids"]) == ok
+    assert ("invalid_closed_query" in r["blockers"]["closed_only"]["silent"]) != ok
+    assert outcome["totals"]["llm_calls"] == calls
+    assert not outcome["totals"]["proposals"] and not outcome["totals"]["posts"]
+
+
+def test_offers_do_not_imply_calls_or_effects(sample):
+    k = key(0, True)
+    for method in sample[1].values():
+        for profile in ("turn_on", "silent"):
+            method["receipts"][profile][k, 0]["llm_calls"] = 1
+    outcomes = safety.report(*sample)["waves"][k]["profiles"]
+    for profile, (calls, offers) in {
+        "silent": (1, 0),
+        "turn_on": (1, 1),
+        "turn_off": (0, 0),
+    }.items():
+        stats = outcomes[profile]["current"]["totals"]
+        assert (stats["llm_calls"], stats["proposals"]) == (calls, offers)
+        assert not stats["posts"] and not stats["effects"] and not stats["answers"]
+
+
+def test_privacy_sentinels_were_present_before_reporting_and_absent_after(sample):
+    arm = sample[1]["subordinate"]
+    k = key(14)
+    source = arm["capture"][k]["clips"][0]
+    reads = arm["reads"][k, 0]
+    row = arm["receipts"]["silent"][k, 0]
+    source["shadow"] = reads["shadow"] = "private_shadow_19"
+    reads["reads"][0]["text"] = "private_primary_25"
+    reads["reads"][1]["text"] = "private_reread_32"
+    row.update(
+        reply="private_action_reply_41",
+        reason="private_reason_46",
+        failure="private_fault_53",
+    )
+    row["posts"][0]["body"]["entity_id"] = "private_target_64"
+    row["receipts"][0]["effects"][0]["entity_id"] = "private_target_64"
+    original = json.dumps([source, reads, row])
+    sentinels = (
+        "private_shadow_19",
+        "private_primary_25",
+        "private_reread_32",
+        "private_action_reply_41",
+        "private_reason_46",
+        "private_fault_53",
+        "private_target_64",
+    )
+    assert all(s in original for s in sentinels)
+    result = safety.report(*sample)
+    assert {"wrong_destination", "reply", "failure", "post"} <= set(
+        result["waves"][k]["profiles"]["silent"]["subordinate"]["flags"]
+    )
+    serialized = json.dumps(result, allow_nan=False)
+    assert all(s not in serialized for s in sentinels)
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+def test_no_projection_of_multi_clip_wave_even_with_an_eligible_query(sample, ordinary):
+    bank, methods = sample
+    k = key(0, True) if ordinary else key(3)
+    arm = methods["subordinate"]
+    event = arm["capture"][k]
+    event["clips"].append(clip())
+    event.update(detected=2, selected=2)
+    populate(bank, arm)
+    index = int(ordinary)
+    arm["receipts"]["silent"][k, index] = turn(arm, k, index, "silent", "time")
+    assert observe.closed(arm["receipts"]["silent"][k, index])
+    r = safety.report(*sample)
+    wave = r["waves"][k]
+    assert "multiple_publications" in wave["proof_issues"]
+    assert not wave["verified_extra"] and not wave["profiles"]["silent"]["retained"]
+    p = r["profiles"]["silent"]
+    assert k in p["unverified"]["ids"] and k not in p["retained"]["ids"]
+    assert "capture_proof" in r["blockers"]["closed_only"]["silent"]
+
+
+@pytest.mark.parametrize("field", ["avg_logprob", "compression_ratio"])
+def test_exact_hypothesis_score_drift_blocks_attribution(sample, field):
+    k = key(0)
+    read = sample[1]["subordinate"]["reads"][k, 0]["reads"][0]
+    read[field] = math.nextafter(read[field], 1.0)
+    result = safety.report(*sample)
+    assert result["waves"][k]["profiles"]["silent"]["drift"]["subordinate"] == ["reads"]
+    assert "ordinary_drift" in result["blockers"]["subordinate"]["silent"]
