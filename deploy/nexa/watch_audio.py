@@ -335,6 +335,10 @@ WAKE = (
     "detected silent incomplete yielded selected published dropped recovered "
     "guard_frames playback_frames"
 ).split()
+GUARD = (
+    "normal strict cooldown strict_blocked cooldown_blocked "
+    "strict_blocked_voice cooldown_blocked_voice normal_voice strict_voice cooldown_voice"
+).split()
 ROOMS = (b"escritorio", b"cocina", b"living", b"hall")
 
 
@@ -391,6 +395,29 @@ def service_info(entries, service, wanted):
     )
 
 
+def guard_projection(wake, total):
+    # Only newer audio services emit tags 11..20. Absent scalar values on
+    # the wire mean zero only once a processed frame establishes coverage.
+    if not any(tag in wake for tag in range(11, 21)):
+        return None
+    g = {name: number(wake.get(i, 0)) for i, name in enumerate(GUARD, 11)}
+    if (
+        not (g["normal"] or g["strict"] or g["cooldown"])
+        or min((1 << 64) - 1, g["strict_blocked"] + g["cooldown_blocked"]) != total
+        or g["normal_voice"] > g["normal"]
+    ):
+        raise ValueError()
+    for state in ("strict", "cooldown"):
+        blocked = g[state + "_blocked"]
+        voiced = g[state + "_voice"]
+        joint = g[state + "_blocked_voice"]
+        if joint > min(blocked, voiced) or max(blocked, voiced) > g[state]:
+            raise ValueError()
+        if g[state] < (1 << 64) - 1 and blocked + voiced - joint > g[state]:
+            raise ValueError()
+    return g
+
+
 def room_metrics(raw):
     status = singular(fields(raw))
     room = status[1]
@@ -401,6 +428,9 @@ def room_metrics(raw):
         raise ValueError()
     wake = singular(fields(status[16]))
     data = {name: number(wake.get(key, 0)) for key, name in enumerate(WAKE, 1)}
+    exposure = guard_projection(wake, data["guard_frames"])
+    if exposure is not None:
+        data["guard"] = exposure
     data.update(
         state=number(status.get(4, 0), 5),
         frames=number(status.get(6, 0)),

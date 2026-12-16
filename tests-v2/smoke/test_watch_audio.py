@@ -46,7 +46,7 @@ def health(service, ms=200, state=1, omit=None, extra=b""):
     return field(1, service) + field(3, state) + field(4, ms) + field(5, detail + extra)
 
 
-def mic(room=b"escritorio", rms=0.02, state=2, age=30, more=b""):
+def mic(room=b"escritorio", rms=0.02, state=2, age=30, more=b"", wake_extra=b""):
     data = (
         field(1, room)
         + field(2, b"private_do_not_return")
@@ -59,7 +59,7 @@ def mic(room=b"escritorio", rms=0.02, state=2, age=30, more=b""):
     data += (
         field(11, 1)
         + field(14, 1)
-        + field(16, field(1, 25) + field(7, 3) + field(10, 7))
+        + field(16, field(1, 25) + field(7, 3) + field(10, 7) + wake_extra)
     )
     data += field(17, b"private_do_not_return")
     return field(3, data + more)
@@ -73,6 +73,44 @@ def observe(rooms, before=None, after=None, brain=None):
         lambda: watch.fields(rooms),
         lambda: watch.fields(brain or health(b"nexa-brain")),
     )
+
+
+def test_guard_extension_uses_numeric_tags_only_and_old_rooms_stay_unknown():
+    values = [1810, 522, 269, 9, 12, 6, 5, 420, 85, 70]
+    extra = field(9, 21) + b"".join(field(n, v) for n, v in enumerate(values, 11))
+    extra += field(21, b"private_do_not_return")
+    data = observe(mic(wake_extra=extra) + mic(b"hall") + field(5, 1))
+    assert "guard" not in data["rooms"]["hall"]
+    assert data["rooms"]["escritorio"]["guard"] == {
+        "normal": 1810,
+        "strict": 522,
+        "cooldown": 269,
+        "strict_blocked": 9,
+        "cooldown_blocked": 12,
+        "strict_blocked_voice": 6,
+        "cooldown_blocked_voice": 5,
+        "normal_voice": 420,
+        "strict_voice": 85,
+        "cooldown_voice": 70,
+    }
+    assert "private_do_not_return" not in json.dumps(data)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        field(11, 10) + field(11, 20),
+        field(13, b"private_do_not_return"),
+        field(12, 3) + field(14, 1),
+        field(9, 2) + field(13, 1) + field(15, 2),
+        field(12, 1) + field(16, 1),
+        field(13, 5) + field(20, 6),
+        field(9, 1) + field(13, 5) + field(15, 1) + field(17, 1),
+    ],
+)
+def test_guard_invalid_projection_cannot_be_reported_as_a_healthy_snapshot(invalid):
+    with pytest.raises(ValueError):
+        observe(mic(wake_extra=invalid) + field(5, 1))
 
 
 def test_projects_only_expected_typed_fields_and_preserves_missing_rooms():
