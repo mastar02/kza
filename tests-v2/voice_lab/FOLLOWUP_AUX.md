@@ -72,3 +72,53 @@ Brain ni se concede ninguna autorización.
    el procesamiento completo de cada adaptador sin aislar arquitectura,
    cuantización, normalización interna ni hardware. No inferir impacto
    real de latencia, ejecución, permisos ni control de vivienda.
+
+## CLI y lectura del informe
+
+Ejecutar en un checkout limpio del comparador con ambos commits históricos
+presentes en Git. Usar el entorno local de SM1 y EA13. La ruta absoluta
+`$L` apunta al directorio externo del laboratorio. Correr cada motor en
+un proceso separado, de forma secuencial.
+
+```bash
+set -eu
+export CUDA_VISIBLE_DEVICES=''
+p=tests-v2/voice_lab/followup_aux.py
+for engine in nano cohere canary
+do
+    out="$L/of6-aux-$engine-rc43of6c1"
+    (
+        unset PYTHONPATH
+        if test "$engine" = nano
+        then
+            export PYTHONPATH="$L/asr37-native/runtime"
+        fi
+        seal=$(nice -n 10 python -B "$p" "$L" "$out" --engine "$engine")
+        printf '%s %s\n' "$engine" "$seal"
+        python -B "$p" "$L" "$out" --engine "$engine" --verify "$seal"
+    )
+done
+```
+
+`--verify` recibe el SHA-256 externo de `report.json`. Comprueba también los
+pesos de Turbo y del candidato, el entorno archivado y las dependencias de
+OF6 sin importar Sherpa ni ejecutar inferencia. `load_verified(root, out,
+name, seal)` devuelve las dos columnas de bytes por orden y el informe.
+El programa contrasta los archivos preexistentes del laboratorio contra
+la revisión del lector, salvo la prueba `test_followup_audio.py`. Comprueba
+el Git original de OF6 y reproduce su informe con las mismas fuentes.
+También exige el mismo árbol de audiod y productor de prueba que OF6.
+Conservar el checkout del comparador para toda verificación posterior.
+
+Cada columna `forward.jsonl` y `reverse.jsonl` contiene sólo los 36
+intervalos sintéticos con su identidad, texto y tiempos. El informe incluye
+`analysis.slots` para localizar cada posición por índice `interval` dentro de
+`analysis.interval_metrics`. En `analysis.groups`, `delivered` pondera las seis
+posiciones de entrega, `distinct` las desduplica y `reference` separa los
+originales. Los contadores `added` y `removed` comparan con cada lectura
+Turbo. En `risk`, un aumento representa exposición. `request_exact` incluye
+el apagado sin nombre en contexto, `named_request_exact` sólo los pedidos
+con vocativo. `no_missing_action` usa exclusivamente la lista de verbos
+de encendido y apagado de `followup_aux_score.ACTIONS`. No interpreta
+sinónimos, destinatarios, causas de error ni intención. `analysis.blockers`
+enumera los criterios que desaconsejan seguir con el candidato.
