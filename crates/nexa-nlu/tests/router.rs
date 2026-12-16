@@ -1101,6 +1101,71 @@ fn negative_switch_forms_never_enter_the_positive_action_lexicon() {
 }
 
 #[test]
+fn punctuation_does_not_make_a_disconnected_prohibition_immediate() {
+    use nexa_nlu::grammar::GrammarBlock;
+    let router = RouterEngine::default();
+    for phrase in [
+        "Nexa, no apagues. El escritorio.",
+        "Nexa no apagues, el escritorio.",
+        "Nexa, no pagues. El escritorio.",
+        "Nexa, no encendás. La cocina.",
+        "Nexa, nunca prendas, el living",
+        "Nexa, no me los apagues.",
+        "Nexa, no la. Prendas.",
+    ] {
+        let turn = router.route(phrase, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{phrase}");
+        assert_eq!(
+            turn.acceptance.reason,
+            GateReason::NonImmediate(GrammarBlock::Negation),
+            "{phrase}"
+        );
+        assert!(router.inferred_home_command(phrase, "living").is_none());
+        if phrase.contains("pagues.") && !phrase.contains("apagues") {
+            assert!(!router.rejected_light_switch(&turn));
+        }
+    }
+    for phrase in [
+        "Nexa, la pregunta de ayer fue ¿qué hora es?",
+        "Nexa, mi consulta de anoche era qué hora tenés.",
+        "Nexa, la pregunta anterior fue: ¿cómo está la luz del hall?",
+        "Nexa, su pregunta era qué hora era",
+    ] {
+        let turn = router.route(phrase, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{phrase}");
+        assert_eq!(
+            turn.acceptance.reason,
+            GateReason::NonImmediate(GrammarBlock::ReportedSpeech),
+            "{phrase}"
+        );
+        assert!(!router.rejected_light_switch(&turn));
+        assert!(router.inferred_home_command(phrase, "living").is_none());
+    }
+}
+
+#[test]
+fn unrelated_negations_and_live_questions_keep_their_routes() {
+    let router = RouterEngine::default();
+    for phrase in [
+        "Nexa, no pagues la factura.",
+        "Nexa, no me gustó el escritorio.",
+        "Nexa, no me hables de la cocina.",
+        "Nexa, mi consulta es cómo cocinar boniatos",
+        "Nexa, la pregunta de ayer me gustó",
+    ] {
+        let turn = router.route(phrase, clear_wake());
+        assert_eq!(turn.route, Route::SlowLlm, "{phrase}");
+        assert!(router.inferred_home_command(phrase, "living").is_none());
+    }
+    for phrase in ["Nexa, ¿qué hora es?", "Nexa, decime la hora"] {
+        assert!(
+            matches!(router.route(phrase, clear_wake()).route, Route::Time(_)),
+            "{phrase}"
+        );
+    }
+}
+
+#[test]
 fn rioplatense_courtesy_preserves_the_complete_imperative_only() {
     let router = RouterEngine::default();
     for (plain, polite) in [
