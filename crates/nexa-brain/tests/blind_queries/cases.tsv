@@ -1,0 +1,89 @@
+id	domain	expected	group	text
+H01	time	time	direct	Nexa, ¿qué hora es?
+H02	time	time	direct	Nexa qué hora es ahora
+H03	time	time	direct	Nexa, ¿tenés hora?
+H04	time	time	direct	Nexa tenes la hora
+H05	time	time	voseo	Nexa, decime la hora, porfa.
+H06	time	time	voseo	Nexa, ¿sabés qué hora es?
+H07	time	time	das	Nexa, ¿me das la hora?
+H08	time	time	das	Nexa me das la hora por favor
+H09	time	time	das	Nexa, che, ¿me das la hora exacta?
+H10	time	time	das	Nexa… ¿me das la hora de ahora?
+H11	time	time	pasas	Nexa, ¿me pasás la hora?
+H12	time	time	pasas	Nexa me pasas la hora porfa
+H13	time	time	pasas	Nexa, ¿me pasás la hora exacta, por favor?
+H14	time	time	pasas	Nexa… a ver, ¿me pasás la hora?
+H15	time	time	podes	Nexa, ¿me podés decir la hora?
+H16	time	time	podes	Nexa me podes decir que hora es
+H17	time	time	podes	Nexa, ¿me podés decir qué hora es ahora, che?
+H18	time	time	podes	Nexa… ¿me podés decir la hora exacta?
+H19	time	time	voseo	Nexa, ¿me decís qué hora es, por favor?
+H20	time	time	voseo	Nexa podes decirme la hora
+H21	time	time	voseo	Nexa, ¿me dirías qué hora es?
+H22	time	time	pause	Nexa, che… ¿qué hora es?
+H23	time	time	pause	Nexa, a ver, decime qué hora es ahora.
+H24	time	time	pause	Nexa... ¿qué hora tenemos?
+L01	light	escritorio	direct	Nexa, ¿está prendida la luz del escritorio?
+L02	light	living	direct	Nexa, ¿la luz del living está apagada?
+L03	light	cocina	direct	Nexa, ¿cómo está la luz de la cocina?
+L04	light	hall	direct	Nexa, ¿está encendida la luz del hall?
+L05	light	living	asr	Nexa como esta la luz del living
+L06	light	cocina	asr	Nexa esta apagada la luz de la cocina
+L07	light	hall	asr	Nexa la luz del hall esta prendida
+L08	light	escritorio	asr	Nexa esta encendida la luz del escritorio
+L09	light	cocina	das	Nexa, ¿me das el estado de la luz de la cocina?
+L10	light	hall	das	Nexa me das el estado de la luz del hall por favor
+L11	light	escritorio	das	Nexa, che, ¿me das el estado de la luz del escritorio?
+L12	light	living	das	Nexa… ¿me das el estado de la luz del living?
+L13	light	hall	pasas	Nexa, ¿me pasás el estado de la luz del hall?
+L14	light	escritorio	pasas	Nexa me pasas el estado de la luz del escritorio
+L15	light	living	pasas	Nexa, ¿me pasás el estado de la luz del living, porfa?
+L16	light	cocina	pasas	Nexa... ¿me pasás el estado de la luz de la cocina?
+L17	light	escritorio	podes	Nexa, ¿me podés decir si está apagada la luz del escritorio?
+L18	light	cocina	podes	Nexa me podes decir como esta la luz de la cocina
+L19	light	hall	podes	Nexa, ¿me podés decir si la luz del hall está encendida?
+L20	light	living	podes	Nexa… ¿me podés decir el estado de la luz del living?
+L21	light	hall	voseo	Nexa, decime si quedó prendida la luz del hall.
+L22	light	living	voseo	Nexa, ¿me decís si la luz del living sigue encendida?
+L23	light	escritorio	voseo	Nexa sabes si quedo apagada la luz del escritorio
+L24	light	cocina	voseo	Nexa, che… ¿me decís cómo está la luz de la cocina?
+NH01	time	-	quote	Nexa, repetí «¿me das la hora?».
+NH02	time	-	quote	Nexa, ¿cómo se dice «qué hora es» en portugués?
+NH03	time	-	conditional	Nexa, si te pregunto qué hora es, ¿me contestás?
+NH04	time	-	conditional	Nexa si me pasas la hora cada rato me distraigo
+NH05	time	-	negative	Nexa, no me des la hora.
+NH06	time	-	negative	Nexa, no quiero saber qué hora es ahora.
+NH07	time	-	report	Nexa, me dijeron que vos me podés decir la hora.
+NH08	time	-	report	Nexa ayer me pasaste la hora mal
+NH09	time	-	dialogue	Nexa, me preguntó «¿tenés hora?» y le dije que no.
+NH10	time	-	dialogue	Nexa, cuando digo «me das la hora», ¿qué entendés?
+NH11	time	-	tv	Nexa, en la tele dijeron «¿qué hora es?».
+NH12	time	-	tv	Nexa el de la radio dijo me pasas la hora porfa
+NH13	time	-	conflict	Nexa, decime la hora… pará, no me digas nada.
+NH14	time	-	conflict	Nexa, ¿me das la hora? No, dejá, ya la vi.
+NH15	time	-	ambiguous	Nexa, ¿me das la hora de salida del ómnibus?
+NH16	time	-	ambiguous	Nexa me pasas la hora del partido de mañana
+NH17	time	-	ambiguous	Nexa, ¿me podés decir a qué hora llega?
+NH18	time	-	ambiguous	Nexa, ¿qué hora era cuando sonó el timbre?
+NH19	time	-	other	Nexa, ¿qué día es hoy?
+NH20	time	-	other	Nexa, ¿qué temperatura hace?
+NL01	light	-	quote	Nexa, repetí «¿está prendida la luz del escritorio?».
+NL02	light	-	quote	Nexa, traducí «cómo está la luz de la cocina».
+NL03	light	-	conditional	Nexa, si está apagada la luz del hall, mejor.
+NL04	light	-	conditional	Nexa si te pregunto como esta la luz del living que decis
+NL05	light	-	negative	Nexa, no me digas si está prendida la luz del living.
+NL06	light	-	negative	Nexa no me des el estado de la luz del escritorio
+NL07	light	-	report	Nexa, te aviso que la luz de la cocina está encendida.
+NL08	light	-	report	Nexa me dijeron que la luz del hall esta apagada
+NL09	light	-	dialogue	Nexa, le pregunté si quedó prendida la luz de la cocina.
+NL10	light	-	dialogue	Nexa, él dijo «¿me pasás el estado de la luz del hall?» y se fue.
+NL11	light	-	tv	Nexa, en la tele preguntan «¿cómo está la luz del living?».
+NL12	light	-	tv	Nexa la voz de la tele dijo esta prendida la luz del escritorio
+NL13	light	-	conflict	Nexa, prendé la luz del escritorio… no, apagala… dejá todo como está.
+NL14	light	-	conflict	Nexa no apagues ni prendas la luz de la cocina
+NL15	light	-	ambiguous	Nexa, ¿está prendida la luz del hall o la del living?
+NL16	light	-	ambiguous	Nexa me das el estado de la luz del escritorio de la cocina
+NL17	light	-	ambiguous	Nexa, ¿me pasás el estado de la luz del fondo?
+NL18	light	-	ambiguous	Nexa, ¿están prendidos el aire y la luz del living?
+NL19	light	-	other	Nexa, ¿está prendido el aire del escritorio?
+NL20	light	-	other	Nexa, ¿qué temperatura hay en la cocina?
