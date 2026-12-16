@@ -318,7 +318,7 @@ async fn contrast(gap: u32, paced: bool, resumed: bool, stall: bool) {
             "strictly_after":bound>completed,"prefix_frames":gap.min(4),
             "age_at_receive_ms":received-captured,"age_at_quiet_ms":resolved-captured,
             "quiet_after_ms":resolved-completed,"monotonic_quiet_ms":elapsed.as_millis(),
-            "worst_lag_us":paced.then(||time.worst.as_micros()),
+            "worst_lag_us":paced.then_some(time.worst.as_micros()),
             "published":2,"wakes":1,"quiet":true,"transport_checks":transport
         })
     );
