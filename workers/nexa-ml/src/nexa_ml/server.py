@@ -142,10 +142,20 @@ def _write_replay(
         raise ValueError
     response.wake_replay.CopyFrom(ml_pb2.WakeReplay(**asdict(base)))
     if include_voice:
-        if replay.voice is not None and _valid_activity(replay.voice, samples):
-            response.wake_replay.trial_voice.CopyFrom(
-                ml_pb2.TrialVoice(recipe="silero80-v1", **asdict(replay.voice))
+        voice = replay.voice
+        if voice is not None and _valid_activity(voice, samples):
+            # Do not serialize an unvalidated optional object. Preserve
+            # valid aggregate counts if the worker lacks boundary evidence.
+            result = ml_pb2.TrialVoice(
+                recipe="silero80-v1",
+                frames=voice.frames,
+                voiced=voice.voiced,
+                strong=voice.strong,
+                longest=voice.longest,
             )
+            if voice.bounds is not None and voice.valid_bounds():
+                result.bounds.CopyFrom(ml_pb2.TrialVoiceBounds(**asdict(voice.bounds)))
+            response.wake_replay.trial_voice.CopyFrom(result)
         return
 
     # Publish the complete pair atomically. A missing field on an older worker

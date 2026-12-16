@@ -26,11 +26,54 @@ _Stop = Callable[[], bool]
 
 
 @dataclass(frozen=True, slots=True)
+class Bounds:
+    """Inclusive frame indices in the crop, or zeroes for an empty class."""
+
+    first: int
+    last: int
+    first_strong: int
+    last_strong: int
+
+
+@dataclass(frozen=True, slots=True)
 class Activity:
     frames: int
     voiced: int
     strong: int
     longest: int
+    bounds: Bounds | None = None
+
+    def valid_bounds(self) -> bool:
+        """Check the endpoints against already validated frame and run counts."""
+        b = self.bounds
+        if type(b) is not Bounds:
+            return False
+        for start, end, count in (
+            (b.first, b.last, self.voiced),
+            (b.first_strong, b.last_strong, self.strong),
+        ):
+            if type(start) is not int or type(end) is not int:
+                return False
+            if not count:
+                if start or end:
+                    return False
+            elif not (
+                1 <= start <= end <= self.frames
+                and end - start + 1 >= count
+                and (start == end) == (count == 1)
+            ):
+                return False
+        if not self.strong:
+            return True
+        # Both outside endpoints, if present, must be weak positives.
+        outer = int(b.first < b.first_strong) + int(b.last > b.last_strong)
+        width = b.last_strong - b.first_strong + 1
+        return (
+            b.first <= b.first_strong <= b.last_strong <= b.last
+            and self.voiced - self.strong >= outer
+            and self.strong <= self.longest * (width - self.strong + 1)
+            and (self.longest == self.strong) == (width == self.strong)
+        )
 
 
 def _check(stop: _Stop) -> None:
@@ -165,6 +208,7 @@ def _measure(session: Any, scalar: bool, pcm: np.ndarray, stop: _Stop) -> Activi
     inputs = {"input": audio, "state": state, "sr": rate}
     frames = pcm.size // _FRAME
     pos = voiced = strong = run = longest = 0
+    first = last = first_strong = last_strong = 0
     try:
         for end in range(_FRAME, frames * _FRAME + 1, _FRAME):
             peak = 0.0
@@ -177,17 +221,21 @@ def _measure(session: Any, scalar: bool, pcm: np.ndarray, stop: _Stop) -> Activi
                 pos += _CHUNK
             if peak >= 0.5:
                 voiced += 1
+                last = end // _FRAME
+                first = first or last
                 # dsp::frame_rms uses all 1280 samples. The sum of squared
                 # S16 units fits exactly in f64 regardless of reduction order.
                 frame = pcm[end - _FRAME : end]
                 energy = np.einsum("i,i->", frame, frame, dtype=np.float64)
                 if np.float32(math.sqrt(float(energy) / _FRAME)) >= np.float32(0.006):
                     strong += 1
+                    last_strong = last
+                    first_strong = first_strong or last
                     run += 1
                     longest = max(longest, run)
                     continue
             run = 0
-        return Activity(frames, voiced, strong, longest)
+        return Activity(frames, voiced, strong, longest, Bounds(first, last, first_strong, last_strong))
     finally:
         audio.fill(0)
         state.fill(0)

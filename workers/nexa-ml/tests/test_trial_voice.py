@@ -98,9 +98,10 @@ def test_chunk_history_rate_cold_restart_and_no_input_alias(ort, shape):
         ort.calls.clear()
         ort.scores = [0.5, 0.1, below, 0.0, below, 0.1, 0.9]
         result = lane.evaluate(pcm, stop=live)
-        assert result == tv.Activity(3, 2, 2, 1)
-        assert [f.name for f in fields(result)] == ["frames", "voiced", "strong", "longest"]
-        assert all(type(v) is int for v in astuple(result))
+        assert result == tv.Activity(3, 2, 2, 1, tv.Bounds(1, 3, 1, 3))
+        assert [f.name for f in fields(result)] == ["frames", "voiced", "strong", "longest", "bounds"]
+        assert [f.name for f in fields(result.bounds)] == ["first", "last", "first_strong", "last_strong"]
+        assert all(type(v) is int for v in (*astuple(result)[:-1], *astuple(result.bounds)))
         with pytest.raises(FrozenInstanceError):
             result.frames = 0
         assert len(ort.calls) == 7
@@ -132,10 +133,12 @@ def test_floor_and_odd_frame_pending_samples_are_used_only_for_energy(ort):
     lane = tv.TrialVoice(ort.root)
     pcm = np.zeros(FRAME, np.float32)
     pcm[1024:] = 0.125
-    assert lane.evaluate(pcm, stop=live) == tv.Activity(1, 1, 1, 1)
+    assert lane.evaluate(pcm, stop=live) == tv.Activity(1, 1, 1, 1, tv.Bounds(1, 1, 1, 1))
     assert len(ort.calls) == 2 and all(not c[1].any() for c in ort.calls)
     ort.calls.clear()
-    assert lane.evaluate(np.zeros(112_000, np.float32), stop=live) == tv.Activity(87, 87, 0, 0)
+    assert lane.evaluate(np.zeros(112_000, np.float32), stop=live) == tv.Activity(
+        87, 87, 0, 0, tv.Bounds(1, 87, 0, 0)
+    )
     assert len(ort.calls) == 217
     ort.assert_cleared()
 
@@ -150,7 +153,7 @@ def test_f32_rounding_of_rms_counts_exact_threshold_and_both_kinds_of_break(ort)
     pcm = np.concatenate([high, high, low, high, high, high, high, high])
     # 2,3,2,3,2,3,2,3 windows. A low VAD in the seventh frame breaks the second run.
     ort.scores = [0.5] * 15 + [0.4] * 2 + [0.5, 0.0, 0.0]
-    assert tv.TrialVoice(ort.root).evaluate(pcm, stop=live) == tv.Activity(8, 7, 6, 3)
+    assert tv.TrialVoice(ort.root).evaluate(pcm, stop=live) == tv.Activity(8, 7, 6, 3, tv.Bounds(1, 8, 1, 8))
     assert not ort.scores
     ort.assert_cleared()
 
@@ -176,7 +179,7 @@ def test_all_s16_codes_and_rejection_before_load_including_invalid_tail(ort):
         assert lane.evaluate(item, stop=live) is None
     assert not ort.loads and ort.telemetry
     pcm = np.arange(-32768, 32768, dtype=np.float32) / 32768
-    assert lane.evaluate(pcm, stop=live) == tv.Activity(51, 51, 51, 51)
+    assert lane.evaluate(pcm, stop=live) == tv.Activity(51, 51, 51, 51, tv.Bounds(1, 51, 1, 51))
     ort.assert_cleared()
 
 
@@ -211,7 +214,9 @@ def test_only_local_verified_bytes(ort, mode, monkeypatch):
 
 def test_session_gets_the_verified_bytes_despite_replacement(ort, monkeypatch):
     monkeypatch.setattr(ort, "disable_telemetry_events", lambda: ort.file.write_bytes(DATA[::-1]))
-    assert tv.TrialVoice(ort.root).evaluate(signal(), stop=live) == tv.Activity(1, 1, 1, 1)
+    assert tv.TrialVoice(ort.root).evaluate(signal(), stop=live) == tv.Activity(
+        1, 1, 1, 1, tv.Bounds(1, 1, 1, 1)
+    )
     assert ort.loads[0][0] == DATA
 
 
@@ -266,7 +271,7 @@ def test_bad_last_call_aborts_all_and_never_logs_or_carries_state(ort, mode, cap
     ort.assert_cleared()
     assert not caplog.records and not any(capsys.readouterr())
     ort.alter = None
-    assert lane.evaluate(pcm, stop=live) == tv.Activity(2, 2, 2, 2)
+    assert lane.evaluate(pcm, stop=live) == tv.Activity(2, 2, 2, 2, tv.Bounds(1, 2, 1, 2))
     assert not ort.calls[5][2].any()
     ort.assert_cleared()
 
@@ -280,7 +285,7 @@ def test_cancel_at_each_load_and_run_boundary_even_after_last_inference(ort):
         never += 1
         return False
 
-    assert tv.TrialVoice(ort.root).evaluate(pcm, stop=count) == tv.Activity(2, 2, 2, 2)
+    assert tv.TrialVoice(ort.root).evaluate(pcm, stop=count) == tv.Activity(2, 2, 2, 2, tv.Bounds(1, 2, 1, 2))
     assert never >= 2 * 5 + 2
     for target in range(1, never + 1):
         lane = tv.TrialVoice(ort.root)
@@ -294,7 +299,7 @@ def test_cancel_at_each_load_and_run_boundary_even_after_last_inference(ort):
         assert lane.evaluate(pcm, stop=stop) is None
         assert checks == target
         ort.assert_cleared()
-        assert lane.evaluate(pcm, stop=live) == tv.Activity(2, 2, 2, 2)
+        assert lane.evaluate(pcm, stop=live) == tv.Activity(2, 2, 2, 2, tv.Bounds(1, 2, 1, 2))
     assert np.all(pcm == 0.125)
     ort.assert_cleared()
 
@@ -309,7 +314,7 @@ def test_stop_error_and_cancel_after_construction_do_not_publish(ort, caplog, ca
     assert not ort.loads
     assert lane.evaluate(signal(), stop=lambda: bool(ort.loads)) is None
     assert lane._session is None and len(ort.loads) == 1 and not ort.calls
-    assert lane.evaluate(signal(), stop=live) == tv.Activity(1, 1, 1, 1)
+    assert lane.evaluate(signal(), stop=live) == tv.Activity(1, 1, 1, 1, tv.Bounds(1, 1, 1, 1))
     assert not caplog.records and not any(capsys.readouterr())
 
 
@@ -335,7 +340,13 @@ def test_seeded_parity_against_chunk_end_indices_and_integer_energy(ort):
         voiced = peaks >= np.float32(0.5)
         strong = voiced & (levels >= np.float32(0.006))
         longest = max(map(len, "".join("1" if x else "0" for x in strong).split("0")))
-        expected = tv.Activity(frames, int(voiced.sum()), int(strong.sum()), longest)
+
+        def bounds(mask):
+            indices = np.flatnonzero(mask) + 1
+            return (int(indices[0]), int(indices[-1])) if indices.size else (0, 0)
+
+        edges = tv.Bounds(*bounds(voiced), *bounds(strong))
+        expected = tv.Activity(frames, int(voiced.sum()), int(strong.sum()), longest, edges)
         assert lane.evaluate(raw.astype(np.float32) / 32768, stop=live) == expected
         assert not ort.scores and len(ort.calls) == frames * FRAME // 512
         ort.assert_cleared()

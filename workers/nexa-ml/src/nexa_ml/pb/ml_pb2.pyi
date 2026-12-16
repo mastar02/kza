@@ -105,18 +105,32 @@ class WakeReplay(_message.Message):
     def __init__(self, recipe: _Optional[str] = ..., primary_peak: _Optional[float] = ..., probe_peak: _Optional[float] = ..., primary_frame: _Optional[int] = ..., probe_frame: _Optional[int] = ..., rates: _Optional[_Union[WakeRates, _Mapping]] = ..., trial_voice: _Optional[_Union[TrialVoice, _Mapping]] = ...) -> None: ...
 
 class TrialVoice(_message.Message):
-    __slots__ = ("recipe", "frames", "voiced", "strong", "longest")
+    __slots__ = ("recipe", "frames", "voiced", "strong", "longest", "bounds")
     RECIPE_FIELD_NUMBER: _ClassVar[int]
     FRAMES_FIELD_NUMBER: _ClassVar[int]
     VOICED_FIELD_NUMBER: _ClassVar[int]
     STRONG_FIELD_NUMBER: _ClassVar[int]
     LONGEST_FIELD_NUMBER: _ClassVar[int]
+    BOUNDS_FIELD_NUMBER: _ClassVar[int]
     recipe: str
     frames: int
     voiced: int
     strong: int
     longest: int
-    def __init__(self, recipe: _Optional[str] = ..., frames: _Optional[int] = ..., voiced: _Optional[int] = ..., strong: _Optional[int] = ..., longest: _Optional[int] = ...) -> None: ...
+    bounds: TrialVoiceBounds
+    def __init__(self, recipe: _Optional[str] = ..., frames: _Optional[int] = ..., voiced: _Optional[int] = ..., strong: _Optional[int] = ..., longest: _Optional[int] = ..., bounds: _Optional[_Union[TrialVoiceBounds, _Mapping]] = ...) -> None: ...
+
+class TrialVoiceBounds(_message.Message):
+    __slots__ = ("first", "last", "first_strong", "last_strong")
+    FIRST_FIELD_NUMBER: _ClassVar[int]
+    LAST_FIELD_NUMBER: _ClassVar[int]
+    FIRST_STRONG_FIELD_NUMBER: _ClassVar[int]
+    LAST_STRONG_FIELD_NUMBER: _ClassVar[int]
+    first: int
+    last: int
+    first_strong: int
+    last_strong: int
+    def __init__(self, first: _Optional[int] = ..., last: _Optional[int] = ..., first_strong: _Optional[int] = ..., last_strong: _Optional[int] = ...) -> None: ...
 
 class WakeRates(_message.Message):
     __slots__ = ("recipe", "peak_11", "frame_11", "peak_12", "frame_12")
