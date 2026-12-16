@@ -11,10 +11,16 @@ const empty = { names: 0, first: false, verbs: [], both: false, negations: [], r
 describe('bounded word markers for one private reading', () => {
   it('does not leave the reading in legacy global RegExp state', () => {
     const text = 'Nexa, apagá la luz. CentinelaSintética.'
-    const result = read(text)
-    const exposed = String(Reflect.get(RegExp, 'input'))
-    expect(result?.verbs).toEqual(['Apagar'])
-    expect(exposed.includes('centinelasintética')).toBe(false)
+    const previous = Reflect.get(RegExp, 'input')
+    try {
+      Reflect.set(RegExp, 'input', 'synthetic-baseline')
+      const result = read(text)
+      const after = Reflect.get(RegExp, 'input')
+      expect(after).toBe('synthetic-baseline')
+      expect(result?.verbs).toEqual(['Apagar'])
+    } finally {
+      Reflect.set(RegExp, 'input', previous)
+    }
   })
 
   it('leaves older clients with the ordinary private view', () => {
@@ -65,11 +71,20 @@ describe('bounded word markers for one private reading', () => {
   })
 
   it.each([
+    ['apagad', 'Apagar'], ['ENCENDED', 'Encender'], ['prended', 'Prender'],
     ['apagá', 'Apagar'], ['apagame', 'Apagar'], ['apagues', 'Apagar'], ['APÁGALA', 'Apagar'],
     ['prendeme', 'Prender'], ['prendé', 'Prender'], ['prendas', 'Prender'], ['prender', 'Prender'],
     ['encendé', 'Encender'], ['encendeme', 'Encender'], ['enciendas', 'Encender'], ['enciende', 'Encender'],
   ])('maps %s to its family without inferring a room', (form, label) => {
     expect(read(form)).toEqual({ ...empty, verbs: [label] })
+  })
+
+  it('recognizes entire plural imperatives without matching payment, prefixes or suffixes', () => {
+    expect(read('Pagá, pagad, pagar, pagado, apagado, aprendED, encendedla, apagadlo, prendedor')).toEqual(empty)
+    expect(read('Nexa, no encended ni apagad las luces.')).toEqual({
+      ...empty, first: true, names: 1, verbs: ['Encender', 'Apagar'], both: true,
+      negations: ['«no»', '«ni»'], references: ['Luz'],
+    })
   })
 
   it.each([

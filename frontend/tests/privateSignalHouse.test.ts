@@ -181,6 +181,45 @@ describe('hypothetical signal trials within one direct crop', () => {
     ] as const) expect(simulatedOutcome(inspect(trial), 'other_neutral')).toContain(result)
   })
 
+  it.each([
+    'Nexa', 'Nexa?', '¿Nexa?', '¿Nexa? …', 'Nexa, ¿podés?', 'Nexa, podés', 'Nexa, ¿podrías, por favor?',
+    'Nexa ¿podés? ¿Apagamos la luz?', 'Nexa ¿podés? Apagá la luz.', 'Nexa, ¿podés ¿apagar la luz?',
+    '¿Nexa? ¿Apagá la luz?', '¿Nexa, apagá la luz?', 'Nexa, ¿podés decirme cuáles luces apagar?',
+    'Nexa, ¿podés decirme cuánta luz apagar?', 'Nexa, ¿podés decirme cuántas luces apagar?',
+    'Nexa, ¿podés decirme quiénes van a apagar la luz?', 'Nexa, podés decirme cuáles luces apagar',
+    'Nexa, cuántas luces apagar', 'Nexa, que nadie apague la luz',
+    'Nexa, quiero que nadie apague la luz', 'Nexa, por nada del mundo apagá la luz',
+    'Nexa, ¿podés no apagar la luz?', 'Nexa, ¿podés repetir «apagá la luz»?',
+    '¿Nexa? Jamás apagues las luces.', '¿Nexa? “Apagá la luz”', 'Nexa, prended la luz.',
+    'Nexa, encended las luces.', 'Nexa, apagad y prended la luz.',
+    'Nexa, pagá la luz', 'Nexa, pagad la luz', 'Nexa, ¿podés pagar la luz?',
+  ])('a name or a polite opening alone cannot support a switch (%#)', text => {
+    expect(simulatedOutcome(inspect(done(text, 'light_off', 'living')), 'other_neutral')).toBeNull()
+  })
+
+  it('separates a question on the name from the actual body without deriving an effect', () => {
+    for (const [trial, result] of [
+      [done('¿Nexa? Apagá la luz', 'light_off', 'living'), 'Se apagaría la luz del living.'],
+      [done('¿NEXA? ¿Podés prender la luz?!', 'light_on', 'living'), outcomes[3]],
+      [done('¿Nexa? Poné la luz amarilla', 'yellow', 'living'), '#FFFF00'],
+      [done('¿Nexa? La luz al 40 %', 'brightness', 'living', 40), '40 % de brillo'],
+      [done('Nexa, apagad las luces.', 'light_off', 'living'), 'Se apagaría la luz del living.'],
+      [done('Nexa, encended las luces.', 'light_on', 'living'), outcomes[3]],
+      [done('Nexa, ¿podés poner la luz al 40 %?', 'brightness', 'living', 40), '40 % de brillo'],
+      [done('Nexa, ¿podés apagar la luz?', 'clarify', null), 'aclaración'],
+      [done('Nexa, apagad la luz.', 'blocked', null), 'Sin cambios'],
+    ] as const) expect(simulatedOutcome(inspect(trial), 'other_neutral')).toContain(result)
+    for (const trial of [
+      done('Nexa, apagad la luz.', 'light_on', 'living'),
+      done('Nexa, apagad la luz.', 'unknown', null),
+      done('Nexa, apagad la luz.', 'brightness', 'living', 40),
+      done('Nexa, encended las luces.', 'yellow', 'living'),
+      done('Nexa, prended las luces.', 'light_on', null),
+      done('¿Nexa? Apagá la luz', 'unknown', 'living'),
+      done('Nexa?', 'yellow', 'living'), done('Nexa, ¿podés?', 'brightness', 'living', 40),
+    ]) expect(simulatedOutcome(inspect(trial), 'other_neutral')).toBeNull()
+  })
+
   it('keeps all three principal projections independent of the additional signal veto', () => {
     const text = 'Nexa, apagá la luz'
     const yellow = done(text, 'yellow', 'living')
@@ -198,10 +237,18 @@ describe('hypothetical signal trials within one direct crop', () => {
 
   it('keeps conflicting questions out of legacy regular expression state', () => {
     const text = 'Nexa, ¿podés explicarme cómo apagar la luz de CentinelaSintética?'
-    const result = simulatedOutcome(inspect(done(text, 'light_off', 'living')), 'other_neutral')
-    const exposed = String(Reflect.get(RegExp, 'input')).toLowerCase()
-    expect(result).toBeNull()
-    expect(exposed.includes('centinela')).toBe(false)
+    const item = inspect(done(text, 'light_off', 'living'))
+    const previous = Reflect.get(RegExp, 'input')
+    try {
+      // Seed after validation. Even an assertion can run another regex.
+      Reflect.set(RegExp, 'input', 'synthetic-baseline')
+      const result = simulatedOutcome(item, 'other_neutral')
+      const after = Reflect.get(RegExp, 'input')
+      expect(after).toBe('synthetic-baseline')
+      expect(result).toBeNull()
+    } finally {
+      Reflect.set(RegExp, 'input', previous)
+    }
   })
 
   it('refuses missing channels, absent slots and every non-direct origin', () => {
