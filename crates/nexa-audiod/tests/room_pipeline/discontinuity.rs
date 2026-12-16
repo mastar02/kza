@@ -142,6 +142,64 @@ async fn continuous_xruns_cannot_extend_the_frame_deadline_or_prime_the_reopened
     .unwrap();
 }
 
+#[tokio::test]
+async fn signal_faults_break_on_a_partial_frame_gap_without_losing_totals() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_, service) = services();
+        let (tx, rx) = mpsc::channel(4);
+        let (stop, shutdown) = watch::channel(false);
+        let resets = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::spawn(
+            RoomPipeline::new(
+                &room("living"),
+                Chunks(rx),
+                CountReset(resets.clone()),
+                CountReset(resets.clone()),
+                0.4,
+            )
+            .run(
+                service.clone(),
+                Arc::new(SharedShadow::new(SilentShadowStub)),
+                shutdown,
+            ),
+        );
+        // No XVF watchdog on this source. Track both zero and exact repeats.
+        for run in 1..=2 {
+            for _ in 0..5 {
+                tx.send((false, vec![0.; 15 * FRAME_SAMPLES]))
+                    .await
+                    .unwrap();
+            }
+            wait_for_frames(&service, run * 75).await;
+            let mic = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .microphones
+                .remove(0);
+            let faults = mic.signal_faults.unwrap();
+            assert_eq!(mic.frames_captured, run * 75);
+            assert_eq!(
+                (faults.frozen, faults.near_zero, faults.clipping),
+                (run, run, 0)
+            );
+            assert_eq!(mic.recoveries, 0);
+            if run == 1 {
+                tx.send((false, vec![0.; FRAME_SAMPLES / 2])).await.unwrap();
+                tx.send((true, vec![0.; FRAME_SAMPLES])).await.unwrap();
+                while resets.load(Ordering::Relaxed) < 4 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 async fn cut_and_recover(follow_up: bool) {
     let (_, service) = services();
     let (tx, rx) = mpsc::channel(4);

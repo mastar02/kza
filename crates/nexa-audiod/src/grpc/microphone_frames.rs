@@ -3,7 +3,7 @@
 
 use super::{MicCaptureState, MicrophonesSnapshot, Mutex, Status, WakeCounters, lock};
 use crate::ambient_guard::GuardState;
-use nexa_proto::v1::WakePeak;
+use nexa_proto::v1::{MicrophoneRoomStatus, WakePeak};
 
 struct Observation {
     state: GuardState,
@@ -72,14 +72,13 @@ impl<'a> MicrophoneFrames<'a> {
     #[allow(clippy::result_large_err)] // Same error as the tonic snapshot lock.
     pub(crate) fn capture(
         &mut self,
-        rms: f32,
-        frames_captured: u64,
-        last_frame_unix_ms: u64,
+        room: &MicrophoneRoomStatus,
         peak: Option<WakePeak>,
     ) -> Result<(), Status> {
+        debug_assert_eq!(self.room_id, room.room_id);
         let pending = self.pending.take();
         let mut snapshot = lock(self.snapshot)?;
-        snapshot.observed_at_unix_ms = last_frame_unix_ms;
+        snapshot.observed_at_unix_ms = room.last_frame_unix_ms;
         snapshot.stale = false;
         if let Some(current) = snapshot
             .microphones
@@ -87,9 +86,11 @@ impl<'a> MicrophoneFrames<'a> {
             .find(|status| status.room_id == self.room_id)
         {
             current.state = MicCaptureState::Receiving as i32;
-            current.last_rms = rms;
-            current.frames_captured = frames_captured;
-            current.last_frame_unix_ms = last_frame_unix_ms;
+            current.last_rms = room.last_rms;
+            // Publish denominator and overlapping fault counts atomically.
+            current.frames_captured = room.frames_captured;
+            current.signal_faults = room.signal_faults;
+            current.last_frame_unix_ms = room.last_frame_unix_ms;
             current.wake_peak = peak;
             if let Some(frame) = pending {
                 frame.record(current.wake.get_or_insert_default(), false);
@@ -136,7 +137,6 @@ impl Drop for MicrophoneFrames<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexa_proto::v1::MicrophoneRoomStatus;
 
     #[test]
     fn guard_observations_are_per_room_and_only_include_valid_same_frame_voice() {

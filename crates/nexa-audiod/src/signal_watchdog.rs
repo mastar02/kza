@@ -2,6 +2,7 @@
 
 use crate::dsp::{FRAME_SAMPLES, SAMPLE_RATE};
 use crate::traits::DspProbe;
+use nexa_proto::v1::SignalFaultFrames;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant};
@@ -31,6 +32,7 @@ impl FrozenSignal {
 pub(crate) struct SignalWatchdog {
     identical: usize,
     clipped: usize,
+    near_zero: usize,
     repetition: repetition::Repetition,
 }
 
@@ -112,14 +114,35 @@ impl FreezeCheck {
 }
 
 impl SignalWatchdog {
-    /// `same` is the bitwise result over *all* pieces of one frame.
-    /// Eligible to recover only while the fault persists. An active turn
-    /// can safely defer recovery without queuing up a stale reboot.
-    pub(crate) fn observe(
+    /// The room owns the totals alongside frames_captured. Only the streaks
+    /// are local to this stream and discarded on lost PCM or a new epoch.
+    pub(crate) fn capture(
         &mut self,
         frame: &[f32; FRAME_SAMPLES],
         same: bool,
+        totals: &mut SignalFaultFrames,
+        monitor_xvf: bool,
     ) -> Option<FrozenSignal> {
+        let frozen = if monitor_xvf {
+            self.observe(frame, same)
+        } else {
+            self.measure(frame, same);
+            None
+        };
+        for (count, run) in [
+            (&mut totals.clipping, self.clipped),
+            (&mut totals.frozen, self.identical),
+            (&mut totals.near_zero, self.near_zero),
+        ] {
+            if run >= RUN_FRAMES {
+                *count = count.saturating_add(1);
+            }
+        }
+        frozen
+    }
+
+    /// `same` is the bitwise result over *all* pieces of one frame.
+    fn measure(&mut self, frame: &[f32; FRAME_SAMPLES], same: bool) -> usize {
         self.identical = if same {
             self.identical.saturating_add(1)
         } else {
@@ -128,15 +151,31 @@ impl SignalWatchdog {
         // At least 1% near the rails in every frame. Diagnostic only:
         // neither clipping nor a low RMS is a reason to restart capture.
         let near_rails = frame.iter().filter(|s| s.abs() >= 0.99).count();
-        // A periodic digital source can be genuine. This observer has no
-        // return channel to the clipping counters or recovery decision.
-        self.repetition.observe(frame, same || near_rails > 0);
         self.clipped = if near_rails >= FRAME_SAMPLES.div_ceil(100) {
             self.clipped.saturating_add(1)
         } else {
             0
         };
 
+        self.near_zero = if near_rails == 0 && frame.iter().all(|s| s.abs() <= 1. / 32_768.) {
+            self.near_zero.saturating_add(1)
+        } else {
+            0
+        };
+        near_rails
+    }
+
+    /// Eligible to recover only while the fault persists. An active turn
+    /// can safely defer recovery without queuing up a stale reboot.
+    pub(crate) fn observe(
+        &mut self,
+        frame: &[f32; FRAME_SAMPLES],
+        same: bool,
+    ) -> Option<FrozenSignal> {
+        let near_rails = self.measure(frame, same);
+        // A periodic digital source can be genuine. This observer has no
+        // return channel to the clipping counters or recovery decision.
+        self.repetition.observe(frame, same || near_rails > 0);
         if self.identical < RUN_FRAMES {
             return None;
         }
@@ -242,6 +281,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn signal_faults_count_from_frame_75_with_independent_inclusive_bounds() {
+        assert_eq!(RUN_FRAMES, 75);
+        let mut totals = SignalFaultFrames::default();
+        let mut watch = SignalWatchdog::default();
+        let mut frame = [1. / 32_768.; FRAME_SAMPLES];
+        for n in 1_u64..=76 {
+            frame[0] = -frame[0];
+            assert_eq!(watch.capture(&frame, false, &mut totals, true), None);
+            assert_eq!(totals.near_zero, n.saturating_sub(74));
+        }
+        // One sample above a signed LSB breaks the whole near-zero run.
+        frame[FRAME_SAMPLES - 1] = -2. / 32_768.;
+        watch.capture(&frame, false, &mut totals, true);
+        frame[FRAME_SAMPLES - 1] = 0.;
+        for _ in 0..74 {
+            frame[0] = -frame[0];
+            watch.capture(&frame, false, &mut totals, true);
+        }
+        assert_eq!(totals.near_zero, 2);
+        frame[..12].fill(-0.99);
+        frame[12] = 0.99_f32.next_down();
+        for n in 0..75 {
+            frame[13] = if n % 2 == 0 { 0. } else { 0.2 };
+            watch.capture(&frame, false, &mut totals, true);
+        }
+        assert_eq!(totals.clipping, 0);
+        frame[12] = 0.99;
+        for n in 1_u64..=76 {
+            // Passive diagnostics also cover a source without XVF recovery.
+            assert_eq!(watch.capture(&frame, n > 1, &mut totals, false), None);
+            assert_eq!(totals.clipping, n.saturating_sub(74));
+            assert_eq!(totals.frozen, totals.clipping);
+        }
+        assert_eq!(totals.near_zero, 2);
+    }
+
+    #[test]
+    fn signal_faults_saturate_even_when_two_conditions_hold() {
+        let mut watch = SignalWatchdog::default();
+        let mut totals = SignalFaultFrames {
+            frozen: u64::MAX - 1,
+            near_zero: u64::MAX - 1,
+            clipping: u64::MAX - 1,
+        };
+        for value in [0., -1.] {
+            for i in 0..=RUN_FRAMES {
+                watch.capture(&[value; FRAME_SAMPLES], i > 0, &mut totals, true);
+            }
+        }
+        assert_eq!(
+            [totals.frozen, totals.near_zero, totals.clipping],
+            [u64::MAX; 3]
+        );
+    }
+
     /// Same full queue and input with the previous zero-only check and
     /// the new supervisor. Timings are diagnostic, never a CI threshold.
     #[tokio::test]
@@ -254,6 +349,8 @@ mod tests {
             ("last", 0.002, Some(LAST)),
             ("clipping", 0.999, Some(LAST)),
             ("dc", 0.002, None),
+            ("near_zero", 1. / 32_768., Some(LAST)),
+            ("silence", 0., None),
         ] {
             for enabled in [false, true] {
                 let (mut tx, mut rx) = capture_ring_with_frames(QUEUE);
@@ -261,6 +358,7 @@ mod tests {
                 let mut frame = [0.; FRAME_SAMPLES];
                 let mut watch = SignalWatchdog::default();
                 let mut alerts = (0, 0);
+                let mut totals = SignalFaultFrames::default();
                 let started = Instant::now();
                 for _ in 0..BURSTS {
                     for _ in 0..QUEUE {
@@ -274,7 +372,7 @@ mod tests {
                         let (n, same) = rx.read_comparing(&mut frame, enabled).await;
                         assert_eq!(n, FRAME_SAMPLES);
                         if enabled {
-                            black_box(watch.observe(&frame, same));
+                            black_box(watch.capture(&frame, same, &mut totals, true));
                             alerts.0 += usize::from(watch.freeze_started());
                             alerts.1 += usize::from(watch.clipping_started());
                         } else {
@@ -283,6 +381,19 @@ mod tests {
                     }
                 }
                 let elapsed = started.elapsed();
+                let counted = (BURSTS * QUEUE + 1 - RUN_FRAMES) as u64;
+                assert_eq!(
+                    totals.frozen,
+                    u64::from(enabled && varying.is_none()) * counted
+                );
+                assert_eq!(
+                    totals.clipping,
+                    u64::from(enabled && peak >= 0.99) * counted
+                );
+                assert_eq!(
+                    totals.near_zero,
+                    u64::from(enabled && peak <= 1. / 32_768.) * counted
+                );
                 assert_eq!(alerts.0, usize::from(enabled && varying.is_none()));
                 assert_eq!(alerts.1, usize::from(enabled && peak >= 0.99));
                 eprintln!(

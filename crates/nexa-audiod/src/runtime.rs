@@ -539,6 +539,7 @@ where
                     usb_port: room.mic_usb_port.clone().unwrap_or_default(),
                     state: MicCaptureState::Waiting as i32,
                     wake: Some(Default::default()),
+                    signal_faults: Some(Default::default()),
                     ..Default::default()
                 },
                 inference: Arc::new(Mutex::new((vad, wake))),
@@ -2209,10 +2210,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         room.last_rms = rms;
         room.frames_captured = room.frames_captured.saturating_add(1);
         room.last_frame_unix_ms = unix_ms();
+        compare = true;
+        let frozen = watchdog.capture(
+            &frame,
+            same,
+            room.signal_faults.get_or_insert_default(),
+            freeze_check.is_some(),
+        );
         if let Err(error) = frame_stats.capture(
-            rms,
-            room.frames_captured,
-            room.last_frame_unix_ms,
+            room,
             // Publish the last completed inference with the next frame.
             // Capture health must not wait on the model.
             recent_scores.peak(Instant::now(), *wake_threshold),
@@ -2241,8 +2247,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             Ordering::Release,
         );
         if let Some(check) = &mut freeze_check {
-            compare = true;
-            let frozen = watchdog.observe(&frame, same);
             if watchdog.clipping_started() {
                 service.record_clipping_run();
                 tracing::warn!(room_id = %room.room_id, frames = RUN_FRAMES,

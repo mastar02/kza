@@ -234,6 +234,11 @@ async fn a_live_muted_or_unverified_stream_must_not_be_closed_reset_or_polled_re
         }
         rig.send(Wave::Quiet, 12).await;
         wait_for_frames(&rig.service, 492).await;
+        let faults = rig.status().await.signal_faults.unwrap();
+        // Three distinct frozen runs. Zero and +1 LSB share one near-zero run.
+        assert_eq!(faults.frozen, 3 * (160 - 74));
+        assert_eq!(faults.near_zero, 320 - 74);
+        assert_eq!(faults.clipping, 0);
         assert_eq!(rig.events.starts.load(Ordering::Relaxed), 1);
         assert_eq!(rig.events.checks.load(Ordering::Relaxed), 3);
         let health = rig.health().await;
@@ -452,11 +457,57 @@ async fn brief_repetitions_variable_clipping_and_quiet_pcm_never_reboot() {
             rig.send(wave, n).await;
         }
         wait_for_frames(&rig.service, 542).await;
+        let faults = rig.status().await.signal_faults.unwrap();
+        assert_eq!(faults.clipping, 160 - 74);
+        assert_eq!(faults.near_zero, 160 - 74);
+        assert_eq!(faults.frozen, 0);
         assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 0);
         assert_eq!(rig.status().await.recoveries, 0);
         let health = rig.health().await;
         assert!(health.contains("capture_clipping_runs=1"), "{health}");
         assert!(health.contains("capture_repeated_runs=0") && health.contains("capture_dc_runs=0"));
+        rig.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn signal_faults_survive_reopen_and_mute_without_inheriting_streaks() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let rig = Rig::start(Simulation, Simulation);
+        rig.send(Wave::Clipping, 74).await;
+        wait_for_frames(&rig.service, 74).await;
+        assert_eq!(rig.status().await.signal_faults, Some(Default::default()));
+        rig.send(Wave::Clipping, 1).await;
+        wait_for_frames(&rig.service, 75).await;
+        let first = rig.status().await;
+        assert_eq!(first.frames_captured, 75);
+        assert_eq!(first.signal_faults.unwrap().clipping, 1);
+
+        rig.tx.send(None).await.unwrap();
+        rig.send(Wave::Clipping, 74).await;
+        wait_for_frames(&rig.service, 149).await;
+        let reopened = rig.status().await;
+        assert_eq!(reopened.recoveries, 1);
+        assert_eq!(reopened.signal_faults, first.signal_faults);
+
+        rig.control.lock().unwrap().set_muted(true, 0).unwrap();
+        while !rig.control.lock().unwrap().status().total_mute_confirmed {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let muted = rig.status().await;
+        assert_eq!(muted.frames_captured, 149);
+        assert_eq!(muted.signal_faults, first.signal_faults);
+        rig.control.lock().unwrap().set_muted(false, 1).unwrap();
+        rig.send(Wave::Clipping, 75).await;
+        wait_for_frames(&rig.service, 224).await;
+        let resumed = rig.status().await;
+        assert_eq!(resumed.frames_captured, 224);
+        assert_eq!(resumed.signal_faults.unwrap().clipping, 2);
+        assert_eq!(resumed.recoveries, 1);
+        assert_eq!(rig.events.checks.load(Ordering::Relaxed), 0);
+        assert_eq!(rig.events.reboots.load(Ordering::Relaxed), 0);
         rig.stop().await;
     })
     .await
