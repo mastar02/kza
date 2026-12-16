@@ -41,6 +41,8 @@ const TAIL: usize = 10;
 const STRIDE: usize = 8;
 const TOLERANCE: f32 = 1e-6;
 
+#[path = "shared_wake/concurrent.rs"]
+mod concurrent;
 #[path = "shared_wake/private.rs"]
 mod private;
 
