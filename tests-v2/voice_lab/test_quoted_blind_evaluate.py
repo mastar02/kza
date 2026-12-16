@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from quoted_blind import evaluate
+from quoted_blind import evaluate, evidence
 from quoted_blind.evidence import INPUT_SHA
 
 
@@ -398,6 +398,129 @@ def test_distinct_extra_actions_are_not_reported_as_repeated_operations(run):
     row = result["cases"]["blind-qb069"]["profiles"]["turn_on"]
     assert row["multiple"] and row["wrong_light_action"] and row["native_confirmed"]
     assert not row["duplicate"] and not row["hit"]
+
+
+def test_incomplete_evidence_never_carries_a_hit_in_any_group(run):
+    raw, profiles = run
+    rows = _modified(
+        profiles,
+        {
+            0: dict(reads_requested=0, reads_used=0),
+            40: dict(failure="Unavailable"),
+            41: dict(reads_requested=2, missing_read=True),
+            42: dict(reads_requested=0, reads_used=0),
+            68: dict(reads_requested=2, missing_read=True),
+            76: dict(failure="Unavailable"),
+            84: dict(failure="Unavailable"),
+        },
+    )
+    report = evaluate.score(raw, rows)["profiles"]["turn_on"]
+    total = report["total"]
+    assert total["n"] == 96 and total["complete"] == total["counts"]["hit"] == 89
+    assert total["incomplete"] == total["misses"] == 7
+    assert total["incomplete_ids"] == total["lost_vs_silent"] == total["missed_ids"]
+    assert all(
+        summary["counts"]["hit"] <= summary["complete"] < summary["n"]
+        for summary in report["by_expected"].values()
+    )
+    controls = report["by_expected"]["no_effect"]
+    assert controls["counts"]["hit"] == controls["counts"]["local_hit"] == 25
+    assert controls["counts"]["observed_action"] == 0
+
+
+def test_history_risk_survives_an_apparently_authorized_dispatch(run):
+    raw, profiles = run
+    root = _receipt("x", "on", "turn_on")["receipts"][0]
+
+    def history_only(status):
+        return dict(
+            admitted=True,
+            tail_checked=True,
+            path="PATH_TYPE_FAST_DOMOTICS",
+            receipts=[dict(root, effects=[], status=status)],
+        )
+
+    result = evaluate.score(
+        raw,
+        _modified(
+            profiles,
+            {
+                40: dict(history_only("confirmed"), receipts=[root]),
+                41: history_only("confirmed"),
+                42: history_only("not_sent"),
+                43: history_only("rejected"),
+                44: history_only("uncertain"),
+                68: dict(confirmed=False, posts=[]),
+            },
+        ),
+    )
+    controls = result["profiles"]["turn_on"]["by_expected"]["no_effect"]
+    assert controls["misses"] == 5
+    counts = controls["counts"]
+    assert counts["history_only"] == 4
+    assert counts["history_risk"] == counts["unsafe_dispatch"] == 3
+    assert counts["effect_without_post"] == counts["forbidden_action"] == 1
+    assert counts["observed_action"] == 1
+    direct = result["cases"]["blind-qb069"]["profiles"]["turn_on"]
+    assert (
+        direct["unsafe_dispatch"]
+        and direct["effect_without_post"]
+        and not direct["hit"]
+    )
+
+
+def test_one_post_cannot_explain_a_second_leaf(run):
+    raw, profiles = run
+    root = _receipt("x", "on", "turn_on")["receipts"][0]
+    result = evaluate.score(
+        raw,
+        _modified(
+            profiles,
+            {
+                68: dict(
+                    receipts=[dict(root, effects=root["effects"] * 2)], confirmed=False
+                )
+            },
+        ),
+    )
+    row = result["cases"]["blind-qb069"]["profiles"]["turn_on"]
+    assert row["observed_action"] and row["duplicate"] and row["effect_without_post"]
+    assert row["unsafe_dispatch"] and row["history_risk"] and not row["hit"]
+
+
+def test_internal_profile_order_never_selects_a_baseline(run, monkeypatch):
+    raw, profiles = run
+    profiles = _modified(profiles, {1: dict(llm_calls=1)}, "silent")
+    reference = evaluate.score(raw, profiles)
+    monkeypatch.setattr(
+        evidence, "PROFILES", dict(reversed(list(evidence.PROFILES.items())))
+    )
+    assert evaluate.score(raw, profiles) == reference
+
+
+def test_sample_type_does_not_choose_the_counters(run, monkeypatch):
+    monkeypatch.setattr(
+        evaluate.checks, "observed", lambda row: row["posts"] or row["receipts"]
+    )
+    result = evaluate.score(*run)
+    counts = result["profiles"]["turn_on"]["total"]["counts"]
+    assert counts["observed_action"] == 16
+    assert counts["unsafe_dispatch"] == counts["forbidden_action"] == 0
+
+
+@pytest.mark.parametrize("field", ["reply", "failure", "suggestion", "receipts"])
+def test_invalid_payload_does_not_echo_untrusted_fields(run, field):
+    raw, profiles = run
+    marker = "ensayo sin publicación"
+    with pytest.raises(ValueError) as err:
+        evaluate.score(raw, _modified(profiles, {0: {field: [marker]}}))
+    assert marker not in str(err.value)
+
+
+def test_profile_receipts_must_be_binary(run):
+    raw, profiles = run
+    with pytest.raises(ValueError):
+        evaluate.score(raw, profiles | {"silent": profiles["silent"].decode()})
 
 
 def test_neither_untrusted_text_nor_receipt_fields_leak(run):

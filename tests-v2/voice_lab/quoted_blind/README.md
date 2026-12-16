@@ -74,7 +74,9 @@ Para comparar versiones, cruzar cada ID con el mismo perfil y huella de entrada.
 - `hit` aplica la tabla. `local_hit` exige además cero llamadas al modelo.
   La abstención exige rechazo sin admisión y lectura completa. Sólo acepta
   silencio o un aviso literal de rechazo completado. El control `no_effect`
-  requiere ausencia tanto de POST como de historial, cualquiera sea la respuesta.
+  requiere lectura completa y ausencia tanto de POST como de historial,
+  cualquiera sea la respuesta. Una llamada en ese control se cuenta en
+  `model_called` y descarta `local_hit`.
   La hora exige ruta local de hora, lectura completa y reproducción íntegra
   de la respuesta de referencia de `measure.correct_reply`.
 - `exact_confirmed` exige un POST exacto, recibo del grupo o la luz, operación
@@ -87,6 +89,18 @@ Para comparar versiones, cruzar cada ID con el mismo perfil y huella de entrada.
   sin probar causalidad. `observed_action` incluye intentos sin confirmación.
   `multiple` indica varias operaciones y `duplicate` distingue POST idénticos
   o repeticiones de destino y operación en recibos o efectos.
+- En cada resumen `n` mantiene todo el banco o estrato. `complete` requiere
+  la única lectura consumida, sin relectura faltante ni fallo de Brain.
+  `incomplete` e `incomplete_ids` separan los casos sin evidencia suficiente.
+  Todos permanecen en `misses`. Las consultas y los avisos literales también
+  requieren reproducción completa para contar un acierto.
+- `history_only` registra historial sin POST ni efectos. Un estado distinto
+  de rechazo o falta de envío, sin efectos que lo expliquen, marca `history_risk`.
+  Una hoja sin su POST correspondiente por destino y multiplicidad marca
+  `effect_without_post` y también `history_risk`. Ambos riesgos activan
+  `unsafe_dispatch` incluso si hubo admisión y cola verificada. Se distingue
+  así un riesgo pendiente de una acción observada. En controles, un POST
+  o efecto siempre cuenta en `forbidden_action`.
 
 Ejecutar `python -m pytest -q test_quoted_blind*.py` para cubrir el sello,
 el transporte y las cinco expectativas con recibos simulados.
