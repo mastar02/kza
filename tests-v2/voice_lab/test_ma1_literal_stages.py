@@ -111,6 +111,16 @@ def test_full_matrix_and_paired_counts_without_repetition_or_disclosure(
         unpublished=dict(unpublished=12, literal=2),
         literal=dict(unpublished=1, literal=1),
     )
+    for voice, profile, outcome in (
+        ("0", "normal", "gained"),
+        ("1", "far", "gained"),
+        ("2", "brisk", "lost"),
+        ("3", "pause", "both"),
+    ):
+        cell = requests["by_voice"][voice]["h90_vs_cur"]["first_form"]
+        assert cell == requests["by_profile"][profile]["h90_vs_cur"]["first_form"]
+        pair = requests["by_voice"][voice]["h90_vs_cur"]["published"]
+        assert pair[outcome] == 1 and pair["neither"] == 3
     assert requests["h90_capture"] == dict(frames_increased=4, waves_increased=2)
     assert controls["h90_capture"] == dict(frames_increased=2, waves_increased=1)
     assert requests["cur"]["capture_totals"]["detected"] == 2
@@ -142,11 +152,12 @@ def test_full_matrix_and_paired_counts_without_repetition_or_disclosure(
         )
     )
     identity = sealed.out.stat().st_ino
+    assert lab.main([*sealed.args, "--verify", sha(raw)]) == 0
+    assert capsys.readouterr() == (sha(raw) + "\n", "")
     # Reversing traversal cannot invert a directed comparison or change bytes.
     with monkeypatch.context() as check:
         check.setattr(lab.tr, "ARMS", ("h90", "cur"))
-        assert lab.main([*sealed.args, "--verify", sha(raw)]) == 0
-    assert capsys.readouterr() == (sha(raw) + "\n", "")
+        assert lab.run(sealed.root, LABEL, sha(raw)) == sha(raw)
     with pytest.raises(Invalid, match="^ba12_exists$"):
         lab.run(sealed.root, LABEL)
     assert sealed.out.stat().st_ino == identity and sealed.out.read_bytes() == raw
