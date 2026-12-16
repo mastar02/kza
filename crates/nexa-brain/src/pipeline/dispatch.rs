@@ -393,6 +393,7 @@ pub(super) struct PreparedVoice {
     transcript: String,
     admitted: bool,
     pub(super) replace: bool,
+    pub(super) reserved: Option<Turn>,
     private_turn: bool,
     notice: Option<&'static str>,
     light: Option<Arc<LightTurn>>,
@@ -1105,6 +1106,18 @@ impl Brain {
                 window.quiet_generation = Some(generation);
             }
         }
+        // Another room may have started an announcement here while we
+        // waited for Quiet. Claim the idle speaker before reporting an
+        // admission. A restricted turn must never displace its owner.
+        let mut reserved = None;
+        if admitted_route && restricted {
+            if let Some((turn, _)) = self.active.start(room, &self.shutdown, false) {
+                reserved = Some(turn);
+            } else {
+                silent_drop_reason = Some("busy_recovery");
+                admitted_route = false;
+            }
+        }
         let now_ms = self.now();
         self.review
             .annotate(utterance, &stt.text, admitted_route, now_ms);
@@ -1278,6 +1291,7 @@ impl Brain {
             transcript: stt.text,
             admitted,
             replace: admitted_route && !restricted,
+            reserved,
             private_turn,
             notice,
             light,
