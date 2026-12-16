@@ -53,6 +53,27 @@ def test_bad_samples(value):
         convert(stub(), lambda *_: np.full(321, value, dtype=np.float32))
 
 
+def test_voice_data_drift_changes_stamp(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    voice = tmp_path / "espeakng_loader" / "lang" / "es"
+    voice.parent.mkdir(parents=True)
+    cache = tmp_path / "kokoro" / "__pycache__" / "model.pyc"
+    cache.parent.mkdir(parents=True)
+    cache.write_bytes(b"x")
+    voice.write_bytes(b"a")
+    dist = SimpleNamespace(
+        files=[Path("espeakng_loader/lang/es"), Path("kokoro/__pycache__/model.pyc")],
+        locate_file=lambda f: tmp_path / f,
+    )
+    monkeypatch.setattr(sm.metadata, "distribution", lambda _: dist)
+    first = sm.front_end()
+    cache.write_bytes(b"y")
+    assert first == sm.front_end()
+    voice.write_bytes(b"b")
+    assert first != sm.front_end()
+
+
 def test_pins_before_import(tmp_path):
     (tmp_path / "config.json").write_bytes(b"{}")
     with pytest.raises(Invalid, match="ks_model_pin"):

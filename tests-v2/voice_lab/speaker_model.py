@@ -33,11 +33,31 @@ PACKAGES = {
     "numpy": "2.5.5",
     "scipy": "1.18.1",
 }
-ADAPTER = {
-    "kokoro/pipeline.py": "09da32aab781f7a163cbf9f6e379d53db40957cbbab50bc26a21c8440c0eabd6",
-    "kokoro/model.py": "301c55350a068c4ed3b4cbd1209d2afb848bebca72db5657405e47e9dfb604db",
-    "misaki/espeak.py": "ebc39e807eeae7b99322109d8477aa16b605427f9cc852a4b1f6f72c45806a09",
-}
+ADAPTER = "83fd31ab50bdbc1b76bfa3bab17767240d78450c4cd5c513c8f237ff6f35f34c"
+
+
+def front_end():
+    # Include the packaged synthesizer, phonemizer and the native eSpeak
+    # runtime and lexicons. Exclude interpreter caches and installer records.
+    files = {}
+    for package, root in (
+        ("kokoro", "kokoro"),
+        ("misaki", "misaki"),
+        ("phonemizer-fork", "phonemizer"),
+        ("espeakng-loader", "espeakng_loader"),
+    ):
+        dist = metadata.distribution(package)
+        for entry in dist.files or ():
+            if (
+                entry.parts[0] != root
+                or "__pycache__" in entry.parts
+                or entry.suffix == ".pyc"
+            ):
+                continue
+            path = Path(dist.locate_file(entry))
+            if path.is_file():
+                files[str(entry)] = exp.digest(path)
+    return sha(encode(files))
 
 
 def preflight(folder):
@@ -69,9 +89,7 @@ def preflight(folder):
     )
     for package, version in PACKAGES.items():
         require(metadata.version(package) == version, "ks_packages")
-    for name, pin in ADAPTER.items():
-        p = Path(metadata.distribution(name.split("/")[0]).locate_file(name))
-        require(exp.digest(p) == pin, "ks_implementation")
+    require(front_end() == ADAPTER, "ks_implementation")
 
 
 def signal(result, text, vocab, resample):
