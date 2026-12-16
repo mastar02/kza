@@ -4515,6 +4515,317 @@ referencia obsoleta del comparador externo.
 | BA7-P, proyección de cortesías | `30428efc5d5b6f69df05e4c4f3fbe1c136866c187886d653faadfa6412382071` |
 | Regresión, inventario de 18 combinaciones | `330f0afa65000a3612748621615cb64ef2b0459cebc094bc6d3fef9029487493` |
 
+## Mediciones de la candidata 2.5.46
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC. El ensayo separa
+las observaciones en casa, las mediciones de señal sin etiquetas y las
+pruebas con órdenes esperadas y dispositivos simulados. Ningún recorte
+de la casa pasó por un ejecutor del laboratorio.
+
+### Cierre de la observación de 2.5.42
+
+Los primeros 970 sondeos de la serie larga cubrieron 9.690,081 s hasta
+antes de la actualización directa a 2.5.45. En todos había un oyente,
+conexión de Brain, señal y progreso de las cuatro salas entre lecturas.
+No aumentaron los contadores de desborde, pérdida de flujo, descarte de
+entregas, fallo de captura ni duplicación. Estos sondeos cada diez segundos
+no descartan interrupciones más cortas. El desglose es el aumento entre
+el primer y el último sondeo. No incluye la escucha previa al primero.
+
+| Sala | Cuadros | Máxima edad en ms | Activaciones | Sin voz | Incompletas | Cedidas | Publicadas |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Escritorio | 121.124 | 96 | 2 | 2 | 0 | 0 | 0 |
+| Living | 121.123 | 99 | 140 | 64 | 28 | 5 | 43 |
+| Cocina | 121.125 | 80 | 218 | 174 | 10 | 7 | 27 |
+| Hall | 121.125 | 83 | 182 | 144 | 2 | 5 | 31 |
+
+El receptor rechazó las 101 entregas, 67 por invocación sin verificar.
+En las lecturas disponibles de los 101 tramos no se observó el nombre
+inicial normalizado ni uno de los verbos de conmutación buscados.
+58 tramos tenían como máximo tres cuadros marcados con voz.
+En 29 se indicó habla anterior recortada y en 18 hubo origen ambiguo.
+No hay etiquetas de intención humana para calcular detección, falsos
+positivos por hora, WER ni éxito de apagados en esa ventana. Tampoco
+se puede vincular ninguno de ellos al episodio de 2.5.24.
+
+La revisión local cifrada terminó sin pendientes antes del corte de
+las 19:57 UTC. En 558 segmentos hubo 101 entregas de pedido, 25 de
+continuación, dos incompletas y 430 ambientales. La segunda lectura fue
+utilizable en 499, vacía en 41 y descartada por calidad en 18. En la
+tercera hubo 417 utilizables, cinco interrupciones y 136 descartes de
+calidad, 106 de ellos solamente por probabilidad de ausencia de voz.
+Las observaciones ambientales y de continuación quedaron aisladas de
+las acciones. De las 430 ambientales, 22 cruzaron el umbral principal
+al reiniciar el detector y otras 87 cruzaron en uno de los ritmos
+alternativos. No hay evidencia para convertir esos cruces en pedidos.
+
+### Canal, margen digital y voz en las mismas muestras
+
+Las cuatro placas XVF3800 seguían en 2.0.6 con canal activo 0, salidas
+`[8,0]` y `[7,3]`, ASR a 1 y AGC activo con límite 16. La consulta de
+las 19:49 UTC encontró ganancias instantáneas de 1,40, 1,33, 16 y
+6,29 en living, hall, cocina y escritorio. No son medidas simultáneas
+con los recortes. No permiten asignarles una causa.
+
+Se obtuvieron niveles de ambos canales en 556 tramos. Exigir tres
+cuadros de voz y tres de fondo dejó 431 comparables. Para evitar
+comparar poblaciones distintas se calcula la diferencia en cada tramo
+antes de tomar la mediana. En 408 el contraste de potencia de voz con
+el fondo fue al menos 3 dB mayor en la salida activa. Hubo tres casos
+en sentido contrario y 20 con menor diferencia absoluta. El contraste
+del otro canal menos el del activo tuvo mediana −10,7 dB. Las etiquetas
+de voz proceden del canal activo y pueden favorecerlo.
+
+| Canal activo sin ajuste | Tramos con niveles | Algún extremo de S16 | Alcanzaría el límite con ×2 | Con ×4 |
+| --- | ---: | ---: | ---: | ---: |
+| Cocina | 51 | 5 | 18 | 30 |
+| Living | 318 | 33 | 139 | 239 |
+| Hall | 56 | 13 | 23 | 39 |
+| Total | 425 | 51 | 180 | 308 |
+
+En escritorio no hubo recortes elegibles para esta tabla. En el canal
+activo se observaron 2.167 muestras en los extremos sobre 22.584.320.
+En 16 de 425 tramos representaron al menos una de cada mil muestras.
+Los extremos describen la muestra digital final. No permiten localizar
+el origen de un posible recorte de amplitud. El cálculo de ×2 y ×4
+mantiene la señal fija, sin predecir cómo reaccionaría el AGC físico.
+
+Las 1.337 preparaciones de los 425 tramos dieron 1.294 lecturas y 43
+rechazos por calidad. En 1.336 hubo repetición del detector y medidas
+de nivel. En una no hubo turno de CPU para el detector.
+
+| Comparación frente a la salida activa neutral | Textos comparables | Cambió el texto | Cambió la intención hipotética | Pares con detector | Cruces ganados / perdidos |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Otra salida neutral | 59 | 35 | 9 | 62 | 2 / 22 |
+| Pico ajustado | 405 | 98 | 11 | 424 | 8 / 4 |
+| Pasaaltos a 100 Hz | 405 | 117 | 8 | 425 | 8 / 4 |
+
+Hubo bloques con nivel muy bajo en la salida activa y alto en la
+alternativa en 20 de los 62 pares. En 18 ocurrió en ambas fases.
+Se contaron 400 de 12.540 bloques sin desplazar y 395 de 12.478 con
+desplazamiento de 10 ms. Las fases se solapan. No hubo el contraste
+inverso ni huecos digitales interiores según el criterio de 20 ms.
+La otra salida puede tener más señal en ciertos instantes y peor
+contraste en el intervalo completo. Se conservan ganancia y canal.
+Comparar textos o cruces sin etiqueta no identifica la lectura correcta.
+
+| RPC local en 2.5.42 | Terminadas | p50 / p95 / p99 en ms | Intentos cancelados |
+| --- | ---: | ---: | ---: |
+| Pedido | 101 | 202 / 309 / 454 | 0 |
+| Ambiental | 1.004 | 214 / 353 / 810 | 26 |
+| Revisión en CPU | 553 | 4.587 / 6.375 / 7.016 | 151 |
+| Preparación de señal | 1.337 | 283 / 380 / 531 | 9 |
+
+Los tiempos de RPC excluyen la captura y la ejecución doméstica.
+Los reintentos y los fragmentos ambientales no equivalen a nuevos
+pedidos. Los 15 segundos de la transición de 2.5.42 a 2.5.45
+se midieron aparte. En 43 sondeos sucesivos después del cambio avanzaron
+525 cuadros por sala. La edad máxima fue 64 ms. Se comprobó el primer
+bloque privado de 750 cuadros de cada sala después del calentamiento.
+
+### La orden ya entendida que nunca llegaba a la lámpara
+
+BT1 reproduce una carrera entre dos salas. Una orden recuperada
+necesita esperar el final de la voz. Mientras espera, un anuncio
+desde otra sala puede ocupar su parlante. En `a3f14a26` fallaron dos
+de trece pruebas. El registro decía admitida pero no había envío.
+El contraste incluye «Nexa, apaga la luz» con la detección secundaria
+ya verificada. No permite atribuir esa causa a un pedido real sin
+la misma secuencia de eventos.
+
+La preparación restringida reserva la sala libre antes de marcar
+la admisión. Si el aviso ya ganó, devuelve `busy_recovery` sin
+desalojarlo ni publicar una admisión. Un retorno temprano, un error
+o una cancelación liberan la reserva. Se probaron la exclusión,
+la liberación y un nuevo ocupante que aún conserva su turno al
+destruir el anterior. Siguen vigentes las comprobaciones de frase
+terminada y de permiso.
+
+CW2 reproduce otra pérdida. Hay una respuesta de hora en curso.
+Entra un apagado claro que ya fue admitido y aún espera el acuse
+de cancelación del audio anterior. Antes de enviarlo entra una
+consulta explícita de recordatorios. Esa lectura podía reemplazar
+el apagado completo. Ahora se distingue una pregunta independiente
+de una corrección o de una frase ambigua. Se puede retirar el audio
+pendiente y conservar el envío autorizado una sola vez.
+
+La excepción se limita a «Nexa, qué recordatorios tengo», con
+«pendientes» opcional, admisión propia, fuente inequívoca, orden
+directa e íntegra. Si hay verificación debe acompañar la pregunta.
+Una sombra vacía sólo cuenta como ausencia si el verificador ordinario
+está desactivado y no informa latencia. Una consulta que no obtiene
+la corroboración requerida lleva el motivo `reminder_shadow_veto`
+cuando no hay otro más específico. No adquiere autoridad para cancelar
+el envío. Se conserva el retiro por una prohibición inequívoca y
+dirigida al asistente.
+
+Una pregunta admitida seguida de un desistimiento reconocido, como
+«no, dejala así», no conserva un envío pendiente ni lee la lista.
+Responde «Entendido.» sin abrir una continuación y deja la marca
+`withdrawn_reminder_read`. La prueba incluye fecha, sombra, segunda
+lectura vacía y la distinción entre una pregunta retirada y otra
+rechazada. No cubre todas las formas conversacionales. La verificación
+dirigida final pasó 18 casos, 19 pruebas unitarias y una selección de
+173 pruebas de extremo a extremo, con cuatro omitidas. Se solapan.
+
+### Actividad de voz en cada variante del recorte
+
+[AC4](../../tests-v2/voice_lab/TRIAL_VOICE.md) incorpora cuatro
+contadores opcionales para distinguir un cambio de energía de un
+cambio de actividad. Sólo se solicitan para la evaluación privada de
+señal. No activan Nexa, no otorgan autorización y no se usan para
+escoger una sala. Se reinician el contexto y el estado de Silero por
+variante. A 16 kHz se cuentan de 1 a 87 cuadros completos de 80 ms,
+los que alcanzan probabilidad 0,50, cuántos de esos también alcanzan
+RMS 0,006 y la racha máxima de estos últimos. Se conserva el cursor
+entre cuadros, sin completar con ceros el final. Brain descarta
+cuentas incompletas, imposibles o inconsistentes con el PCM. No se
+conserva la serie de probabilidades ni un identificador de hablante.
+
+La tarea usa CPU y hasta 80 ms dentro de los 350 ms de repetición.
+No abre otro presupuesto de cola. La ausencia del dato opcional es
+distinta de cero cuadros con voz. En el ensayo aislado hubo 7.344
+mediciones, 6.120 contrastes con Rust y 3.672 en orden inverso. No
+hubo diferencias. El mayor p99 de los cortes fue 24,57 ms.
+
+[AC4-D](../../tests-v2/voice_lab/TRIAL_VOICE_RPC.md) mide el efecto
+sobre la RPC completa en GPU 0 con Turbo y ambas lecturas del detector.
+Se descartó la primera descripción del calendario porque la alternancia
+incluía el perfil además del recorte. En el protocolo corregido hay
+56 pares AB y 56 BA, 14 de cada orden por perfil. Las dos repeticiones
+pasaron 112 de 112 pares con el mismo resultado de base y actividad
+esperada. Cada una incluye además dos RPC iniciales separadas. Los
+tiempos siguientes corresponden sólo a los pares calientes.
+
+| Serie sintética en ms | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| `9877f206` sin actividad | 275,97 | 293,05 | 304,11 |
+| Con actividad | 286,62 | 306,28 | 317,59 |
+| Diferencia de cada par | 11,08 | 16,35 | 17,48 |
+| `83f0ee2c` sin actividad | 283,05 | 304,07 | 307,00 |
+| Con actividad | 293,72 | 322,04 | 324,96 |
+| Diferencia de cada par | 10,09 | 26,71 | 36,25 |
+
+En la última serie el mayor incremento fue 37,68 ms y la mediana
+de la diferencia del tiempo informado por STT fue cero. La mayor
+muestra de memoria del proceso en GPU fue 2.252 MiB. El muestreo
+no mide el pico continuo. La medición en serie no demuestra el coste
+bajo concurrencia ni la latencia de respuesta al usuario.
+
+### Ensayo de supresión después de nivel bajo
+
+[QD10](../../tests-v2/voice_lab/QUIET_TRIGGER.md) conserva los mismos
+modelos y oculta al consumidor los puntajes de primaria de al menos
+0,40 desde el cuadro consecutivo 26 con RMS ≤ 0,004 y VAD < 0,20.
+Se ejecutaron ambas máquinas de captura sobre 612 señales, 561
+distintas, con 136.683 cuadros. Se cubrieron dos nuevas ejecuciones
+completas con `2d0238da`. La comparación de trazas excluye los costes
+de inferencia. Se validan primero ambas salidas y el banco. La
+publicación del informe y la de la captura son dos operaciones. Para
+usar una corrida hay que exigir éxito, volver a comprobar ambos
+archivos y cotejar el inventario. Un archivo suelto no acredita éxito.
+
+| Pedidos con tono, 100 señales sintéticas | Referencia | Supresión |
+| --- | ---: | ---: |
+| Inicios | 148 | 60 |
+| Descartes sin voz | 58 | 0 |
+| Entregas | 88 | 60 |
+| Primera entrega íntegra | 64 | 60 |
+| Primer acierto completo en casa simulada | 14 | 0 |
+
+La diferencia de cuatro entregas íntegras oculta 28 pérdidas y
+24 ganancias. Los catorce aciertos perdidos eran encendidos locales.
+[QD11](../../tests-v2/voice_lab/QUIET_STAGES.md) desglosa los 20
+apagados locales. Las primeras entregas íntegras pasan de 12 a 20,
+pero siguen faltando el nombre y el verbo. Ni la lectura neutra ni
+la que agrega margen recuperan la orden. Se descarta la supresión.
+Bajar los descartes sin voz habría empeorado el resultado doméstico.
+
+### Cuánto ayuda la detección secundaria en el apagado
+
+En [BA8](../../tests-v2/voice_lab/BRIDGE_CONTINUOUS.md) se repitieron
+360 secuencias continuas. De 54 recortes adicionales con P12, el
+criterio de BA7 conserva 15 íntegros. La cobertura de la primera
+posición sube de 82 a 88 sobre 240 pedidos y la segunda de 98 a 107
+sobre 240. No añade contactos con controles ni duplicados. En los
+30 apagados literales queda en 14. La cobertura no equivale a una
+acción ejecutada. Persisten exposiciones y dos duplicaciones de
+cobertura en la segunda posición que ya tenía la referencia.
+
+[BA9](../../tests-v2/voice_lab/BRIDGE_RESERVES.md) contrasta los
+recibos sintéticos de KS2 y LQ1. La columna emparejada exige que se
+pueda atribuir el cambio sin ambigüedad. Los valores son primeros
+aciertos íntegros de apagado local en el escenario con la lámpara
+encendida, Cosmos detenido y el doble del modelo silencioso.
+
+| Banco | Conjunto | Primaria | Con P12 a 0,90 | Selección BA7 |
+| --- | ---: | ---: | ---: | ---: |
+| KS2 | 27 | 15 | 24 | sin estimar |
+| KS2 emparejado | 24 | 12 | 21 | 21 |
+| LQ1 | 48 | 5 | 10 | sin estimar |
+| LQ1 emparejado | 41 | 5 | 10 | 9 |
+
+Hubo una admisión de control en LQ1 que ya estaba presente, sin
+efecto en las doce combinaciones de estado y modelo. Existen casos
+sin atribución y pérdidas de BA7 frente a P12. La tabla no habilita
+activar ninguno de los dos en la instalación.
+
+[BA10](../../tests-v2/voice_lab/LITERAL_STAGES.md) separa sólo «Nexa,
+apagá la luz» en el mismo escenario. En KS2 hubo 6 aciertos entre 9.
+Las tres faltas de detección de primaria pasaron a tres rechazos por
+discrepancia con la secundaria. En dos de los tres la sombra tenía
+la lectura literal. LQ1 dio 0 de 12 en ambos brazos. Hubo tres sin
+detección, una ventana parcial, cuatro vetos de seguridad, dos de la
+secundaria y dos admisiones sin envío. En las seis faltas de detección
+de primaria no constó cruce ni descarte previo que las explicara.
+La segunda versión del diagnóstico recuperó todos los campos
+anteriores y agregó ese detalle de ausencias. Se usaron los recibos
+sellados, sin repetir inferencia ni abrir la casa real.
+
+### Integración y referencias de 2.5.46
+
+Árbol de código `83f0ee2c`, cuenta `yo`. La revisión incluyó otra
+familia de modelo y la distinción entre pregunta retirada y veto de
+la segunda lectura. Se reprodujo el caso con dobles, se corrigió la
+clasificación y se volvió a probar el árbol integrado. Los totales
+de las suites se solapan.
+
+| Verificación | Pasaron | Omitidas |
+| --- | ---: | ---: |
+| Nextest del espacio de trabajo | 1.374 | 44 |
+| Nextest de audio con soporte de hardware | 473 | 20 |
+| Nextest de Web en modo de prueba | 111 | 0 |
+| Laboratorio Rust del servicio de audio | 62 | 6 |
+| Simulador Rust de micrófonos | 43 | 12 |
+| Smoke, laboratorio y migración | 8.428 | 10 |
+| Laboratorio Python separado | 8.165 | 10 |
+| Trabajador ML sin GPU | 475 | 1 |
+| Vitest | 286 | 0 |
+| Chromium | 45 | 0 |
+
+En 100 interrupciones sintéticas optimizadas se requirieron
+240 / 320 / 320 ms de señal en p50 / p95 / p99. En ejecución
+acelerada el comprobante llegó en 313 / 651 / 797 µs. No se midió
+la salida física. En 18 combinaciones de banco, detector y modelo
+se verificaron 7.224 casos, los 2.283 comprobantes, 705 admisiones,
+345 solicitudes al simulador y 210 llamadas al doble del modelo sin
+diferencias respecto de 2.5.45. Esa regresión no reproduce la carrera
+entre un aviso y una orden ni sustituye las pruebas dirigidas.
+
+| Insumo o resultado | SHA-256 |
+| --- | --- |
+| AC4, paridad y tiempos de CPU | `cecd351458af303197c78791874d25580e88c0f7f086d56bdf5aa51acdbe7bc2` |
+| AC4-D corregido | `01f1976adda8a308f26f95c5ee4ee27060299488f04f37b24a482de8ec274890` |
+| AC4-D en el código integrado | `572544a0e56c4e795d53fce061b4adc4f720bcc708f5c832d3d5c6c3fb971bc3` |
+| QD10, puntuación del contraste | `4475c4e47377356cc1104515c4a965c4d4ea8dedb089b6866dc085aaf9e84ac9` |
+| QD10, nueva primera ejecución | `4c8a72bb9c236045a6b402707aab381c4c7f466032c686a435ac31f292506d14` |
+| QD10, nueva segunda ejecución | `1d83639c5392a531324d2690ef63b0b4887dff25fc0e2f3c8870820c67ec5dc6` |
+| QD11, etapas del intento | `7050afed4509ae515db8cee6e8b86c85fc2395321c47609bc54c59b4d0f96b62` |
+| BA8, secuencias | `a8449452e290ba12cf7ce0ef6656539ae01995fe165b5c691118443280d3d4ff` |
+| BA9, otras dos reservas | `4d79d8c7797e0171d9ee4a45339af535e717f487ab1d01228b89844ca2659b22` |
+| BA10, apagado literal y ausencias | `3e53c0252c493f51f1434f0d6daa1daaf779c7901823f5085ca3eac6c8f65bce` |
+| Regresión, 18 combinaciones | `744e8ca07e3ca3f10b90306b8c5c054d15e4514d7b4bc63d30d1b3358358ae07` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

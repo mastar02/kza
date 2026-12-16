@@ -1938,6 +1938,43 @@ Reproducir los casos de caducidad en el entorno de desarrollo con
 Para evaluar un cambio del orden de espera, separar el resultado por
 sala y etapa. [Ensayos y límites de 2.5.45](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2545).
 
+### Una orden admitida sin envío y una consulta durante la respuesta
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.46.
+
+1. En el diagnóstico de la sala separar detección acústica, entrega,
+   admisión, reserva del turno, intento de envío y recibo confirmado.
+   Una entrega o un texto correcto por sí solos no acreditan ejecución.
+   Si hay un anuncio concurrente mientras se espera el final de frase,
+   comprobar `busy_recovery`. El hablante atendido conserva el turno.
+   No reproducir el pedido ni solicitar otra acción para comprobarlo.
+2. Si entra una pregunta durante el acuse de cancelación del parlante,
+   verificar por separado qué audio se descartó y si quedó un envío
+   autorizado. Una lectura explícita de recordatorios completa e
+   independiente puede conservar el envío. `reminder_shadow_veto`
+   identifica falta de corroboración de la consulta. Un rechazo así
+   no demuestra que se haya cancelado un apagado. En cambio,
+   `withdrawn_reminder_read` indica una consulta admitida y retirada.
+   Revisar la respuesta neutra, la ausencia de lectura de la lista y
+   el cierre de la continuación. Usar dispositivos simulados.
+3. En la revisión privada sólo durante la vigencia autorizada, comparar
+   el mismo recorte y sus variantes. Si hay actividad disponible,
+   leer `frames`, `voiced`, `strong` y `longest` como cuadros de
+   80 ms. Revisar también los niveles, el desfase entre canales, los
+   cruces del detector y la integridad del inicio. Un canal más fuerte
+   puede contener ruido. Una racha de voz no prueba presencia del nombre,
+   intención ni autorización.
+4. Un campo ausente indica que no se obtuvo un resultado verificable
+   para esa variante. Comprobar prioridad del pedido en vivo, presión
+   de la cola y presupuesto de la repetición. No imputar ceros, ampliar
+   el plazo privado ni reactivar la escucha si hay visitas. Antes de
+   detener Brain, agotar el trabajo de comparación y de señal pendiente
+   y comprobar el resumen local. El cambio de proceso pierde la clave.
+
+Repetir BT1 y CW2 con los dobles de `nexa-brain`. Para el coste de la
+actividad usar [el protocolo de RPC sintética](../../tests-v2/voice_lab/TRIAL_VOICE_RPC.md)
+y [las mediciones de 2.5.46](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2546).
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación
