@@ -7,6 +7,8 @@ mod ambiguous_source;
 mod cancel_guard;
 #[path = "voice_admission/command_tail.rs"]
 mod command_tail;
+#[path = "voice_admission/compound_evidence.rs"]
+mod compound_evidence;
 #[path = "voice_admission/light_repair.rs"]
 mod light_repair;
 

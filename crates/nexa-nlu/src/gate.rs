@@ -342,6 +342,16 @@ impl CommandAcceptanceGate {
         {
             return (Some(NonImmediate(reason)), false);
         }
+        // A parsed compound can lose punctuation at either edge of
+        // each clause, including when the verb is carried over. Check
+        // the original evidence before accepting any appliance effect.
+        if let Some(intent) = evidence.claim
+            && intent.family == HouseholdFamily::Compound
+            && intent.parts.iter().any(|part| part.command.is_some())
+            && let Some(reason) = compound_punctuation(text, core)
+        {
+            return (Some(NonImmediate(reason)), false);
+        }
         let masked_noise = masked.as_deref().map(words);
         let noise_text = masked_noise.as_deref().unwrap_or(&normalized);
         for &phrase in NOISE {
@@ -409,6 +419,43 @@ impl CommandAcceptanceGate {
                 })
             })
     }
+}
+
+fn compound_punctuation(text: &str, core: &str) -> Option<GrammarBlock> {
+    // Keep even an unmatched Unicode quotation mark, plus backticks
+    // and ornamental quotes outside that Unicode property.
+    if re!(r"[\p{Quotation_Mark}`❛-❞]").is_match(text) {
+        return Some(GrammarBlock::ReportedSpeech);
+    }
+    if !text.contains(['¿', '?']) {
+        return None;
+    }
+    // "¿Nexa? Apagá ..." questions only the address. Keep an opening
+    // mark before the name significant in "¿Nexa apaga ...?" even
+    // when the final mark is missing from the transcript.
+    let normalized = crate::normalize::normalize_utterance(text);
+    let spoken = normalized.strip_prefix('¿').unwrap_or(&normalized);
+    let after_call = spoken
+        .strip_prefix("nexa")
+        .and_then(|rest| rest.trim_start().strip_prefix('?'));
+    let body = match after_call {
+        Some(rest) if !rest.contains(['¿', '?']) => return None,
+        // strip_normalized_head handles "Nexa ?" but not "¿Nexa ?".
+        Some(rest) if normalized.starts_with('¿') => rest.trim_start(),
+        _ => core,
+    };
+    // Preserve a single polite request. A question inside the body
+    // ("¿podés? ...") cannot supply politeness to another clause.
+    let body = body
+        .strip_prefix('¿')
+        .unwrap_or(body)
+        .trim_end_matches(['!', '.']);
+    let body = body.strip_suffix('?').unwrap_or(body);
+    let polite = matches!(
+        words(body).split_whitespace().next(),
+        Some("podes" | "podrias" | "puedes" | "podras")
+    );
+    (!polite || body.contains(['¿', '?'])).then_some(GrammarBlock::Information)
 }
 
 fn exempt_claim(intent: &HouseholdIntent, reason: GrammarBlock) -> bool {
