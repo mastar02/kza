@@ -56,7 +56,7 @@ fn query(revision: &str, room: &str) -> v1::VoiceCaptureQueryRequest {
 async fn fetch(
     h: &mut Harness,
     request: v1::VoiceCaptureQueryRequest,
-) -> std::result::Result<v1::VoiceCaptureQueryResponse, tonic::Status> {
+) -> std::result::Result<v1::VoiceCaptureQueryResponse, Box<tonic::Status>> {
     static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let _slot = READERS
         .acquire()
