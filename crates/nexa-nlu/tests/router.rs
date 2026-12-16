@@ -1176,12 +1176,213 @@ fn reported_clock_phrases_do_not_request_the_present_time() {
 }
 
 #[test]
+fn indirect_prohibitions_only_veto_a_switch() {
+    use nexa_nlu::grammar::{GrammarBlock, InferredActionLimit};
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, que nadie me encienda la lámpara del hall.",
+        "Nexa, que nadie apague el escritorio.",
+        "Nexa, que a nadie se le ocurra prender el aire.",
+        "Nexa, por nada del mundo la apagués.",
+        "Nexa, bajo ningun concepto prendas la luz.",
+        "Nexa, está prohibido encender el ventilador.",
+        "Nexa, ojo con apagar la luz del living.",
+        "Nexa, en ningún caso me las apagues.",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{text}");
+        assert_eq!(
+            turn.acceptance.reason,
+            GateReason::NonImmediate(GrammarBlock::Negation),
+            "{text}"
+        );
+        assert!(!turn.acceptance.accept);
+        assert!(!router.rejected_light_switch(&turn));
+        assert!(router.requested_local_read(&turn, "").is_none());
+        assert_eq!(
+            router.inferred_action_limit(text),
+            InferredActionLimit::Block
+        );
+    }
+}
+
+#[test]
+fn clock_reports_and_quoted_requests_cannot_start_a_live_turn() {
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, te pregunté qué hora tenías en el reloj.",
+        "Nexa, le pedí la hora a una vecina.",
+        "Nexa, pedí la hora al llegar.",
+        "Nexa, ya te había pedido que me dijeras la hora.",
+        "Nexa, lo de la hora se lo pregunté a Pedro.",
+        "Nexa, mi pregunta sobre la hora fue el martes.",
+        "Nexa, el ejemplo de la clase era este. ¿Qué hora tenemos?",
+        "Nexa, entre comillas, decime la hora.",
+        "Nexa, la nota termina con «¿me dirías la hora?»",
+        "Nexa, “¿qué hora es exactamente?” figuraba en la tarjeta.",
+        "Nexa, “¿tenés hora?” fue lo primero que escuché.",
+        "Nexa, «¿me podés dar la hora?» era la última línea.",
+        "Nexa, \"¿me pasás la hora?\" es el título del cuento.",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{text}");
+        assert!(!turn.acceptance.accept);
+        assert!(router.requested_local_read(&turn, "").is_none());
+        assert!(router.inferred_home_command(text, "living").is_none());
+        assert!(!router.rejected_light_switch(&turn));
+    }
+}
+
+#[test]
+fn reference_guards_scope_prohibitions_to_their_objects() {
+    use nexa_nlu::grammar::{GrammarBlock, InferredActionLimit};
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, que nadie apague todo.",
+        "Nexa, que nadie apague mi lámpara.",
+        "Nexa, está prohibido apagar ahora la luz.",
+        "Nexa, que nadie apague todas las luces.",
+        "Nexa, que nadie encienda todavía su ventilador.",
+        "Nexa, bajo ningún concepto prendás hoy tus luces.",
+        "Nexa, por nada del mundo enciendas todas mis lámparas.",
+        "Nexa, que nadie apague automáticamente nuestra luz.",
+        "Nexa, está prohibido encender después esa lámpara.",
+        "Nexa, que nadie apague ahora mismo ese ventilador.",
+        "Nexa, que nadie la prenda.",
+        "Nexa, en ningún caso me las prendas.",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{text}");
+        assert_eq!(
+            turn.acceptance.reason,
+            GateReason::NonImmediate(GrammarBlock::Negation),
+            "{text}"
+        );
+        assert!(!turn.acceptance.accept);
+        assert!(!router.rejected_light_switch(&turn));
+        assert!(router.requested_local_read(&turn, "").is_none());
+        assert_eq!(
+            router.inferred_action_limit(text),
+            InferredActionLimit::Block,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn reference_guards_do_not_confuse_garments_schedules_or_examples_with_commands() {
+    use nexa_nlu::grammar::InferredActionLimit;
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, ojo con la prenda roja.",
+        "Nexa, ojo con las prendas.",
+        "Nexa, ojo con apagar todo el fuego.",
+        "Nexa, ojo con apagar inmediatamente la fogata.",
+        "Nexa, traducí «¿a qué hora es la función?» al inglés.",
+        "Nexa, traducí «¿para qué hora es la reserva?» al inglés.",
+        "Nexa, traducí «¿hasta qué hora es la feria?» al inglés.",
+        "Nexa, por ejemplo hoy es lunes, ¿qué hora es?",
+        "Nexa por ejemplo hoy es lunes que hora es",
+        "Nexa, hoy por ejemplo es viernes, ¿qué hora tenemos?",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert_eq!(turn.route, Route::SlowLlm, "{text}");
+        assert!(router.requested_local_read(&turn, "").is_none());
+        assert_eq!(
+            router.inferred_action_limit(text),
+            InferredActionLimit::Block,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn reference_guards_still_veto_reports_after_an_aside() {
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, mi frase favorita era decime la hora.",
+        "Nexa, por ejemplo, ayer me preguntaste qué hora es.",
+        "Nexa, por ejemplo, la frase de la clase fue qué hora tenemos.",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{text}");
+        assert!(!turn.acceptance.accept);
+        assert!(router.requested_local_read(&turn, "").is_none());
+    }
+}
+
+#[test]
+fn reference_guards_leave_conversation_and_literal_messages_alone() {
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, por nada del mundo me pierdo el partido.",
+        "Nexa, está prohibido estacionar frente a la cocina.",
+        "Nexa, está prohibido prender fuego en la playa.",
+        "Nexa, ojo con apagar el fuego con agua.",
+        "Nexa, te pedí un café a la hora del almuerzo.",
+        "Nexa, que nadie se olvide del mate.",
+        "Nexa, ¿de qué trata «La hora de los hornos»?",
+        "Nexa, traducí «¿a qué hora es la función?» al inglés.",
+        "Nexa, en el cuaderno anoté «el recreo» a la hora del almuerzo.",
+        "Nexa, me pediste una receta de tortas fritas.",
+        "Nexa, ¿a qué hora termina la película?",
+    ] {
+        assert_eq!(
+            router.route(text, clear_wake()).route,
+            Route::SlowLlm,
+            "{text}"
+        );
+    }
+    for text in [
+        "Nexa, ¿qué hora tenemos?",
+        "Nexa, ¿me dirías la hora?",
+        "Nexa, ¿sabés la hora?",
+    ] {
+        assert_eq!(
+            router.route(text, clear_wake()).route,
+            Route::Time(ClockQuery::Time),
+            "{text}"
+        );
+    }
+    for (text, family, literal) in [
+        (
+            "Nexa, anunciá en la sala: «Está prohibido prender la luz. ¿Qué hora es?»",
+            HouseholdFamily::Intercom,
+            "Está prohibido prender la luz. ¿Qué hora es?",
+        ),
+        (
+            "Nexa, recordame mañana que le pedí la hora a Juan.",
+            HouseholdFamily::Reminder,
+            "le pedí la hora a juan",
+        ),
+        (
+            "Nexa, recordame mañana que ensaye «¿qué hora es?»",
+            HouseholdFamily::Reminder,
+            "ensaye qué hora es",
+        ),
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert!(
+            matches!(turn.route, Route::Household(i) if i.family == family && i.complement.contains(literal)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn a_polite_clock_question_requires_a_complete_addressed_surface() {
     let router = RouterEngine::default();
     for phrase in [
         "Nexa, por favor, ¿qué hora tenemos?",
         "Nexa porfa ¿qué hora es?",
         "Nexa, por favor ¿qué horas son?",
+        "Nexa, ¿tenés hora, por casualidad?",
+        "Nexa, ¿qué hora es exactamente?",
+        "Nexa, porfa… ¿me das la hora de ahora?",
+        "Nexa, ¿me hacés la gauchada de decirme la hora?",
+        "Nexa qué hora es en este instante",
+        "Nexa, si sos tan amable, decime la hora.",
+        "Nexa, ¿podés decirme qué hora es? Gracias.",
     ] {
         let turn = router.route(phrase, clear_wake());
         assert_eq!(turn.route, Route::SlowLlm);
@@ -1199,6 +1400,17 @@ fn a_polite_clock_question_requires_a_complete_addressed_surface() {
         "Nexa, por favor, «¿qué hora tenemos?»",
         "Nexa, por favor, ¿qué hora tenemos",
         "Nexa, porfa, preguntá qué hora es",
+        "Nexa, ¿qué hora es exactamente en Roma?",
+        "Nexa, tenés hora, por casualidad.",
+        "Nexa, ¿podés decirme qué hora es? Gracias. Cancelá.",
+        "Nexa, ¿podés decirme qué hora es? Gracias a la maestra.",
+        "Nexa, ¿tenés hora, por casualidad? No.",
+        "Nexa, si sos tan amable, decime la hora de París.",
+        "Nexa, porfa… «¿me das la hora de ahora?»",
+        "Nexa, ¿me hacés la gauchada de decirme la hora y apagar la luz?",
+        "Nexa qué hora es en este instante en la capital",
+        "Nexa, ¿qué hora es exactamente? Después apagá la luz.",
+        "Nexa, si sos tan amable, ¿cómo está la luz de la cocina?",
     ] {
         let turn = router.route(text, clear_wake());
         assert!(router.requested_local_read(&turn, "").is_none(), "{text}");

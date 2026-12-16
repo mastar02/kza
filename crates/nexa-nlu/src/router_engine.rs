@@ -168,6 +168,66 @@ fn explicitly_scoped_home(body: &str) -> Option<HomeCommand> {
     scoped.then_some(cmd)
 }
 
+/// Courtesy and a reference to the present are meaningful for the local
+/// clock only. Never pass the shortened text on to the device parser.
+fn current_time_request(raw: &str) -> bool {
+    let body = [
+        "porfa… ",
+        "por favor… ",
+        "por favor, ",
+        "porfa, ",
+        "por favor ",
+        "porfa ",
+        "si sos tan amable, ",
+    ]
+    .into_iter()
+    .find_map(|head| raw.strip_prefix(head))
+    .unwrap_or(raw);
+    let body = body
+        .strip_suffix(" gracias.")
+        .or_else(|| body.strip_suffix(" gracias"))
+        .filter(|s| s.ends_with('?'))
+        .unwrap_or(body);
+    let question = body.ends_with('?');
+    if body.starts_with('¿') && !question {
+        return false;
+    }
+    let body = body.strip_prefix('¿').unwrap_or(body);
+    let plain = fold(without_terminal_courtesy(
+        body.strip_suffix(['?', '.']).unwrap_or(body),
+    ));
+    let core = plain.as_str();
+    if question
+        && matches!(
+            core,
+            "tenes hora, por casualidad"
+                | "tenes hora por casualidad"
+                | "tenes la hora, por casualidad"
+                | "tenes la hora por casualidad"
+                | "me haces la gauchada de decirme la hora"
+                | "me harias la gauchada de decirme la hora"
+                | "me haces el favor de decirme la hora"
+                | "podes decirme que hora es"
+                | "me podes decir que hora es"
+                | "me podrias decir que hora es"
+                | "podrias decirme que hora es"
+        )
+    {
+        return true;
+    }
+    matches!(
+        core,
+        "decime la hora"
+            | "decime que hora es"
+            | "me das la hora de ahora"
+            | "me pasas la hora de ahora"
+            | "que hora es exactamente"
+            | "que hora es justo ahora"
+            | "que hora es en este instante"
+            | "que hora es en este momento"
+    )
+}
+
 impl RouterEngine {
     /// Prepare the rule tables before the first transcript arrives.
     pub fn new(mut settings: RouterSettings) -> Self {
@@ -251,6 +311,9 @@ impl RouterEngine {
         let raw = text
             .strip_prefix("nexa, ")
             .or_else(|| text.strip_prefix("nexa "))?;
+        if current_time_request(raw) {
+            return Some((PathType::FastTime, Route::Time(ClockQuery::Time)));
+        }
         let body = ["por favor, ", "por favor ", "porfa, ", "porfa "]
             .into_iter()
             .find_map(|head| raw.strip_prefix(head))

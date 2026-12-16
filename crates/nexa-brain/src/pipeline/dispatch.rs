@@ -681,8 +681,8 @@ impl Brain {
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
             routed.decision.reason = Some("exclaimed_light_switch".into());
         }
-        // Keep the narrow, separately punctuated courtesy local. Require
-        // the same tail, stream and exclusive room checks as other effects.
+        // A deictic light request needs a unique source and all ordinary
+        // effect checks, even when an ASR pause separates the courtesy.
         let courtesy = if independent && addressed && trusted && !ambiguous_source {
             self.courteous_light(utterance, &routed)
         } else {
@@ -690,6 +690,7 @@ impl Brain {
         };
         let local_courtesy = courtesy.is_some();
         if let Some(command) = courtesy {
+            routed.earcon_eligible = false;
             routed.route = Route::Domotics(command);
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
             routed.decision.reason = Some("local_light_courtesy".into());

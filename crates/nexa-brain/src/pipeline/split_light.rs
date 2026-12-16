@@ -145,16 +145,64 @@ pub(super) fn has_color_action(route: &Route) -> bool {
     }
 }
 
+/// Resolve a complete, literal local request. Only "de acá" and "de aquí"
+/// can account for an unknown room. Never strip an arbitrary preposition,
+/// sentence, second courtesy or condition to find a plausible operation.
+fn local_request(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
+    let favor = ["haceme el favor de ", "hace el favor de "]
+        .into_iter()
+        .find_map(|prefix| body.strip_prefix(prefix));
+    let lead = ["porfa, ", "por favor, ", "porfa ", "por favor "]
+        .into_iter()
+        .find_map(|prefix| body.strip_prefix(prefix));
+    let end = [
+        ". por favor",
+        ". porfa",
+        ", te lo pido por favor",
+        " te lo pido por favor",
+        ", por favor y gracias",
+        " por favor y gracias",
+        ", dale",
+    ]
+    .into_iter()
+    .find_map(|suffix| body.strip_suffix(suffix));
+    // Short inline courtesies are already handled by the ordinary grammar.
+    // Here they are only relevant if the room is identified by "here".
+    let request = favor
+        .or(lead)
+        .or(end)
+        .unwrap_or_else(|| without_terminal_courtesy(body));
+    let here = request
+        .strip_suffix(" de aca")
+        .or_else(|| request.strip_suffix(" de aqui"));
+    if here.is_none() && (unknown_room || (favor.is_none() && end.is_none())) {
+        return None;
+    }
+    let core = here.unwrap_or(request);
+    let (verb, noun) = core.split_once(' ')?;
+    if !matches!(noun, "la luz" | "las luces") {
+        return None;
+    }
+    let operation = match (favor.is_some(), verb) {
+        (false, "apaga" | "apagame") | (true, "apagar") => Operation::Off,
+        (false, "prende" | "prendeme" | "encende" | "encendeme" | "enciende")
+        | (true, "prender" | "encender") => Operation::On,
+        _ => return None,
+    };
+    Some((core, operation))
+}
+
 impl Brain {
-    /// An isolated courtesy can follow ONE complete local imperative in
-    /// the same direct capture. Never search between sentences, strip an
-    /// arbitrary second clause or rely on the model for an operation.
+    /// A single switch in the uniquely identified room, independently
+    /// resolved by both the surface check and the ordinary device grammar.
     pub(super) fn courteous_light(
         &self,
         u: &AudioUtterance,
         turn: &RoutedTurn,
     ) -> Option<HomeCommand> {
-        if !matches!(turn.route, Route::SlowLlm)
+        let unknown_room = matches!(turn.route, Route::Rejected)
+            && turn.decision.reason.as_deref() == Some(grammar::GrammarBlock::UnknownRoom.code());
+        if (!matches!(turn.route, Route::SlowLlm) && !unknown_room)
             || !u.uncontested_wake
             || !(LOCAL_FLOOR..=1.0).contains(&u.wake_score)
             || u.continues_segment
@@ -168,19 +216,8 @@ impl Brain {
             .iter()
             .find_map(|prefix| text.strip_prefix(prefix))?;
         let body = body.strip_suffix(['.', '!']).unwrap_or(body);
-        let instruction = body
-            .strip_suffix(". por favor")
-            .or_else(|| body.strip_suffix(". porfa"))?;
-        let normalized = fold(instruction);
-        let (verb, noun) = normalized.split_once(' ')?;
-        if !matches!(noun, "la luz" | "las luces") {
-            return None;
-        }
-        let operation = match verb {
-            "apaga" | "apagame" => Operation::Off,
-            "prende" | "prendeme" | "encende" | "encendeme" | "enciende" => Operation::On,
-            _ => return None,
-        };
+        let normalized = fold(body);
+        let (instruction, operation) = local_request(&normalized, unknown_room)?;
         let room = u.room_id.as_str();
         let GrammarMatch::Command(command) =
             CommandGrammar::default().parse(instruction, Some(room))
