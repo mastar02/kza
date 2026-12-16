@@ -17,6 +17,7 @@ enum Stage {
 pub(super) struct Context {
     phase: Stage,
     last: Option<FrameOrigin>,
+    quiet_penultimate: bool,
     saved: Vec<(Zeroizing<Box<[f32]>>, FrameOrigin)>,
 }
 impl Context {
@@ -26,6 +27,7 @@ impl Context {
 
     fn forget(&mut self) {
         self.saved.clear();
+        self.quiet_penultimate = false;
         self.last = None;
         self.phase = Stage::Idle;
     }
@@ -45,7 +47,7 @@ impl Context {
         if let Stage::Waiting(n) = &mut self.phase {
             *n += 1;
             // The frame carrying the new score is not in its pre-roll.
-            if *n > WAKE_PREROLL_FRAMES - KEEP + 1 {
+            if *n > WAKE_PREROLL_FRAMES {
                 self.forget();
             }
         }
@@ -79,6 +81,9 @@ impl Context {
             return;
         }
         if n > EXPIRES - KEEP {
+            if n == EXPIRES - 1 {
+                self.quiet_penultimate = speech < 0.5 && rms <= 0.004;
+            }
             self.saved
                 .push((Zeroizing::new(Box::from(frame.as_slice())), stamp));
         }
@@ -108,22 +113,24 @@ impl Context {
             self.forget();
             return 0;
         }
+        let extra = WAKE_PREROLL_FRAMES.saturating_sub(kept).min(KEEP);
         let added = match self.phase {
             Stage::Waiting(n)
                 if kept + 1 == n
-                    && kept + KEEP <= WAKE_PREROLL_FRAMES
+                    && (extra == KEEP || (extra == 1 && self.quiet_penultimate))
                     && voiced >= 3
                     && self.saved.len() == KEEP =>
             {
-                for (pcm, origin) in &self.saved {
+                for (pcm, origin) in &self.saved[KEEP - extra..] {
                     rec.append_stamped(pcm, Some(*origin));
                 }
-                KEEP
+                extra
             }
             _ => 0,
         };
         self.saved.clear();
-        self.phase = if low && kept >= WAKE_PREROLL_FRAMES && voiced == 0 {
+        self.quiet_penultimate = false;
+        self.phase = if low && kept == WAKE_PREROLL_FRAMES && voiced == 0 {
             Stage::Listening(0)
         } else {
             Stage::Idle
@@ -175,9 +182,11 @@ mod tests {
         let mut b = Recording::new(UtteranceKind::Command, 0.9);
         let added = h.claim(&mut b, kept, voiced, eligible, false);
         if added > 0 {
-            assert_eq!(b.samples.len(), KEEP * FRAME_SAMPLES);
-            assert_eq!(b.samples[0], 31. / 64.);
-            assert_eq!(b.samples[FRAME_SAMPLES], 0.50);
+            assert_eq!(b.samples.len(), added * FRAME_SAMPLES);
+            if added == KEEP {
+                assert_eq!(b.samples[0], 31. / 64.);
+            }
+            assert_eq!(b.samples[(added - 1) * FRAME_SAMPLES], 0.50);
             assert_eq!(b.sample_span.unwrap().1.index, 42);
         }
         assert!(h.saved.is_empty());
@@ -208,7 +217,7 @@ mod tests {
     #[test]
     fn never_extends_age_or_restores_a_trimmed_or_unvoiced_prefix() {
         for (count, kept, clean, voiced) in [
-            (14, 14, true, 9),
+            (15, 15, true, 9),
             (6, 5, true, 5),
             (9, 9, false, 7),
             (10, 10, true, 2),
@@ -221,5 +230,11 @@ mod tests {
         let mut h = prepared(31, true, 0);
         h.frame(None);
         assert_eq!(claim(&mut h, 8, 8, true, 5), 0);
+    }
+
+    #[test]
+    fn keeps_only_the_last_frame_if_only_one_fits_and_the_previous_was_quiet() {
+        assert_eq!(claim(&mut prepared(31, true, 0), 14, 14, true, 9), 0);
+        assert_eq!(claim(&mut prepared(32, true, 0), 14, 14, true, 9), 1);
     }
 }

@@ -2782,7 +2782,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     &mut recording,
                     preroll.len() - start,
                     preroll_voiced_frames,
-                    interruption_frames == 0 && start == 0 && continuous_prefix(&preroll, 0),
+                    interruption_frames == 0 && continuous_prefix(&preroll, start),
                     quiet_level(false, speech, rms) && rms > 0.0,
                 );
                 recording.onset_samples += extra_frames * FRAME_SAMPLES;
