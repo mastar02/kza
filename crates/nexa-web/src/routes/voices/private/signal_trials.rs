@@ -1,5 +1,5 @@
 //! Private comparisons of one interval. No audio playback or action.
-use super::{Failure, Guess, Origin, Replay, Row, string_variant};
+use super::{Failure, Guess, Origin, Panel, Replay, Row, quality_code, string_variant};
 use serde::{Deserialize, Serialize};
 
 mod paired_windows;
@@ -24,6 +24,12 @@ struct Reading {
         skip_serializing_if = "Failure::missing"
     )]
     failure: Failure,
+    #[serde(
+        default,
+        deserialize_with = "quality_code",
+        skip_serializing_if = "Option::is_none"
+    )]
+    quality: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replay: Option<Replay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,7 +185,7 @@ impl Trials {
         }
     }
 
-    pub(super) fn valid(&self, row: &Row) -> bool {
+    pub(super) fn valid(&self, row: &Row, panel: Panel) -> bool {
         let eligible = match row.kind.as_str() {
             "command" | "incomplete" => (1..=7000).contains(&row.duration_ms),
             // The card must match this exact interval. It never certifies
@@ -198,7 +204,7 @@ impl Trials {
         eligible
             && [&self.neutral, &self.peak, &self.hp100]
                 .into_iter()
-                .all(|reading| reading.valid(row.duration_ms))
+                .all(|reading| reading.valid(row.duration_ms, panel))
             && self.other_neutral.as_ref().is_none_or(|other| {
                 // The winning microphone can supply both channels even when
                 // the room is uncertain. The channel card binds both sides
@@ -207,7 +213,7 @@ impl Trials {
                     && matches!(row.evaluation.origin, Origin::Direct | Origin::Ambiguous)
                     && row.channels.is_some()
                     && row.duration_ms <= 87 * 80
-                    && other.valid(row.duration_ms)
+                    && other.valid(row.duration_ms, panel)
                     && other
                         .paired_windows
                         .as_ref()
@@ -217,8 +223,8 @@ impl Trials {
 }
 
 impl Reading {
-    fn valid(&self, duration_ms: u32) -> bool {
-        if !self.failure.valid(&self.status)
+    fn valid(&self, duration_ms: u32, panel: Panel) -> bool {
+        if !self.failure.valid(&self.status, self.quality, panel)
             || self.replay.as_ref().is_some_and(|r| !r.valid(duration_ms))
             || self
                 .levels

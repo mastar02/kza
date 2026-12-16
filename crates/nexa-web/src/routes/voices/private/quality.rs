@@ -1,0 +1,202 @@
+//! RC1. Reject unrequested, out-of-context and malformed indicators before projection.
+use super::{Panel, Value, json, page_for_panel, query, take_panel};
+
+const CAPABILITIES: [&str; 5] = [
+    "ambient_signals",
+    "signal_windows",
+    "paired_windows",
+    "rate_replay",
+    "quality_reasons",
+];
+const PANELS: [Panel; 6] = [
+    Panel::Legacy,
+    Panel::Ambient,
+    Panel::Windows,
+    Panel::Paired,
+    Panel::Rates,
+    Panel::Quality,
+];
+const VIEWS: [&str; 4] = ["neutral", "peak", "hp100", "other_neutral"];
+
+#[test]
+fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
+    let bare = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
+    for mask in 0u32..32 {
+        let mut body = bare.clone();
+        for (i, key) in CAPABILITIES.iter().enumerate() {
+            if (mask >> i) & 1 != 0 {
+                body[*key] = json!(true);
+            }
+        }
+        let Ok(panel) = take_panel(&mut body) else {
+            assert!(!(mask + 1).is_power_of_two());
+            continue;
+        };
+        assert!((mask + 1).is_power_of_two());
+        assert_eq!(panel, PANELS[mask.count_ones() as usize]);
+        assert_eq!(body, bare);
+        assert!(query(&body).is_ok());
+        let mut expected = bare.clone();
+        if mask == 31 {
+            expected["quality_reasons"] = json!(true);
+        }
+        assert_eq!(panel.rpc(&body), expected.to_string());
+    }
+    let mut complete = bare.clone();
+    for k in CAPABILITIES {
+        complete[k] = json!(true);
+    }
+    for value in [
+        Value::Null,
+        json!(0),
+        json!(1),
+        json!(false),
+        json!("true"),
+        json!({}),
+        json!([true]),
+    ] {
+        complete["quality_reasons"] = value;
+        assert!(take_panel(&mut complete.clone()).is_err());
+    }
+    let mut unknown = bare;
+    unknown["second_quality"] = json!(1);
+    assert!(take_panel(&mut unknown).is_ok());
+    assert!(query(&unknown).is_err());
+}
+
+#[allow(clippy::unwrap_used)]
+fn row() -> Value {
+    let mut row: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../frontend/tests/privateSignalTrials.json"
+    )))
+    .unwrap();
+    let channel: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../frontend/tests/privateReviewWire.json"
+    )))
+    .unwrap();
+    row["channels"] = channel["channels"].clone();
+    row["evaluation"]["status"] = json!("unavailable");
+    for key in ["second_failure", "third_failure"] {
+        row["evaluation"][key] = json!("quality");
+    }
+    for key in VIEWS {
+        row["signal_trials"][key] =
+            json!({"status":"unavailable","failure":"quality","text":null,"guess":null});
+    }
+    row
+}
+
+fn with_code(value: &Value) -> Value {
+    let mut r = row();
+    for key in ["second_quality", "third_quality"] {
+        r["evaluation"][key] = value.clone();
+    }
+    for view in VIEWS {
+        r["signal_trials"][view]["quality"] = value.clone();
+    }
+    r
+}
+
+fn project(r: &Value, panel: Panel) -> Option<Value> {
+    page_for_panel(json!({"rows":[r]}), "fixture", 0, 80, panel).ok()
+}
+
+fn reject(r: &Value) {
+    for panel in PANELS {
+        assert!(project(r, panel).is_none(), "{panel:?}");
+    }
+}
+
+#[test]
+fn quality_indicators_are_optional_and_only_exposed_to_the_asking_client() {
+    let r = row();
+    for panel in PANELS {
+        assert_eq!(project(&r, panel), Some(json!({"rows":[r]})));
+    }
+    for n in 1..=8 {
+        let r = with_code(&json!(n));
+        let doc = json!({"rows":[r]});
+        for panel in PANELS {
+            assert_eq!(
+                project(&r, panel),
+                (panel == Panel::Quality).then_some(doc.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn quality_never_crosses_readers_or_swallows_an_invalid_failure() {
+    for key in ["second", "third"] {
+        for failure in [
+            "busy",
+            "operation",
+            "storage",
+            "empty",
+            "interrupted",
+            "timeout",
+        ] {
+            let mut r = with_code(&json!(3));
+            r["evaluation"][format!("{key}_failure")] = json!(failure);
+            reject(&r);
+        }
+        let mut r = with_code(&json!(1));
+        if key == "second" {
+            r["check"] = json!("pending");
+        } else {
+            r["evaluation"]["status"] = json!("pending");
+        }
+        reject(&r);
+    }
+    for view in VIEWS {
+        let mut r = with_code(&json!(7));
+        r["signal_trials"][view]["failure"] = json!("storage");
+        reject(&r);
+        r["signal_trials"][view] =
+            json!({"status":"unavailable","quality":7,"text":null,"guess":null});
+        reject(&r);
+    }
+}
+
+#[test]
+fn quality_rejects_missing_filter_type_nonintegers_and_unrelated_contexts() {
+    for v in [
+        Value::Null,
+        json!(false),
+        json!("1"),
+        json!(-1),
+        json!(0),
+        json!(1.5),
+        json!(1.0),
+        json!(9),
+        json!(256),
+        json!([]),
+        json!({"1":null}),
+    ] {
+        for key in ["second_quality", "third_quality"] {
+            let mut r = row();
+            r["evaluation"][key] = v.clone();
+            reject(&r);
+        }
+        for view in VIEWS {
+            let mut r = row();
+            r["signal_trials"][view]["quality"] = v.clone();
+            reject(&r);
+        }
+    }
+    for k in [
+        "quality_reasons",
+        "quality",
+        "second_quality",
+        "third_quality",
+    ] {
+        let mut r = row();
+        r[k] = json!(1);
+        reject(&r);
+        let mut doc = json!({"rows":[],"extra":[{}]});
+        doc["extra"][0][k] = json!(1);
+        assert!(page_for_panel(doc, "fixture", 0, 80, Panel::Quality).is_err());
+    }
+}

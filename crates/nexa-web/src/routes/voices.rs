@@ -185,7 +185,7 @@ pub(super) async fn execute(
                     private::authorize_query(&original, !fields.query.is_empty(), &raw_query)?;
                 let response = brain
                     .query_voice_captures(VoiceCaptureQueryRequest {
-                        query_json: raw_query.to_string(),
+                        query_json: panel.rpc(&raw_query),
                         actor: actor(),
                     })
                     .await?;
@@ -330,6 +330,10 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
 // Protect the measurements as well as their enclosing keys. Ordinary
 // projections may include arbitrary nested fields from an upstream service.
 const PRIVATE_KEYS: &[&str] = &[
+    "quality_reasons",
+    "second_quality",
+    "third_quality",
+    "quality",
     "rate_replay",
     "peak_11",
     "frame_11",
@@ -436,6 +440,10 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
         json!({"room":{"signal_windows":true}}),
         json!({"cursor":[{"signal_windows":true}]}),
         json!({"rate_replay":true}),
+        json!({"quality_reasons":true}),
+        json!({"filter":[{"third_quality":1}]}),
+        json!({"filter":{"second_quality":1}}),
+        json!({"room_id":{"quality":1}}),
         json!({"room_id":{"rate_replay":null}}),
         json!({"cursor":[{"peak_11":0.5}]}),
         json!({"paired_windows":true}),
@@ -470,6 +478,10 @@ fn only_private_capture_pages_can_project_signal_levels() {
         );
     }
     for field in [
+        "quality_reasons",
+        "quality",
+        "second_quality",
+        "third_quality",
         "signal_trials",
         "levels",
         "windows",
