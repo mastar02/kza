@@ -1,5 +1,8 @@
 //! OF5-S. See tests-v2/voice_lab/FOLLOWUP_ROOMS.md for the frozen grid.
 //! Each row owns its state, playback, capture stream and HA receipt history.
+#[path = "followup_rooms/explicit.rs"]
+mod explicit;
+
 use super::*;
 use nexa_household::Clock;
 
