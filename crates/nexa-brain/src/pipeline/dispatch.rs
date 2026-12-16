@@ -144,6 +144,8 @@ fn reminder_question(raw: &str) -> bool {
     let Some(body) = text.strip_prefix('¿').unwrap_or(&text).strip_prefix("nexa") else {
         return false;
     };
+    // Avoid treating a quoted speaker label ("Nexa: ...") as
+    // independent evidence to keep an unsent switch alive.
     let body = body.trim_start_matches([' ', ',', '.', '!', '…']);
     let body = body
         .strip_prefix('¿')
@@ -154,6 +156,26 @@ fn reminder_question(raw: &str) -> bool {
         body.strip_prefix("qué ")
             .or_else(|| body.strip_prefix("que ")),
         Some("recordatorios tengo" | "recordatorios tengo pendientes")
+    )
+}
+
+fn reminder_read(route: &Route) -> bool {
+    matches!(route, Route::Household(i)
+        if i.family == HouseholdFamily::Reminder && i.operation == HouseholdOperation::Query)
+}
+
+// The household grammar can accept a question followed by arbitrary
+// text. Never read out the list after an explicit change of mind.
+// Match the entire question and withdrawal, not a reminder's title.
+fn withdrawn_reminder_read(raw: &str) -> bool {
+    let normalized = words(raw);
+    let Some(rest) = normalized.strip_prefix("nexa que recordatorios tengo ") else {
+        return false;
+    };
+    let tail = rest.strip_prefix("pendientes ").unwrap_or(rest);
+    matches!(
+        tail.strip_prefix("no ").unwrap_or(tail),
+        "no" | "mejor no" | "dejala asi" | "dejalo asi" | "olvidalo" | "cancela eso"
     )
 }
 
@@ -434,9 +456,8 @@ pub(super) struct PreparedVoice {
 }
 
 impl PreparedVoice {
-    fn independent_reminder_read(&self, u: &AudioUtterance) -> bool {
-        matches!(&self.routed.route, Route::Household(i)
-            if i.family == HouseholdFamily::Reminder && i.operation == HouseholdOperation::Query)
+    fn independent_reminder_read(&self, u: &AudioUtterance, ordinary_shadow: bool) -> bool {
+        reminder_read(&self.routed.route)
             && matches!(self.origin, VoiceOrigin::Command)
             && u.kind() == UtteranceKind::Command
             && u.uncontested_wake
@@ -444,9 +465,9 @@ impl PreparedVoice {
             && !u.continues_segment
             && !u.leading_speech_cut
             && reminder_question(&self.transcript)
-            // Ordinary captures need not have a shadow. A supplied
-            // reading must independently be the complete question.
-            && (u.parakeet_shadow_text.is_empty()
+            // An empty reading is absence only when the ordinary
+            // verifier is disabled and no processing was reported.
+            && ((!ordinary_shadow && u.parakeet_latency_ms == 0 && u.parakeet_shadow_text.is_empty())
                 || reminder_question(&u.parakeet_shadow_text))
     }
 
@@ -461,7 +482,9 @@ impl PreparedVoice {
             return Arrival::Other;
         }
         let stamp = Stamp::of(u, generation);
-        if read_only_route(&self.routed.route) || self.independent_reminder_read(u) {
+        let ordinary_shadow = !brain.config.core.audio.parakeet_model.trim().is_empty();
+        if read_only_route(&self.routed.route) || self.independent_reminder_read(u, ordinary_shadow)
+        {
             return Arrival::Read(stamp);
         }
         if self.light.is_some()
@@ -1166,6 +1189,21 @@ impl Brain {
             // the right to propose an operation.
             window.quiet_generation = Some(generation);
         }
+        // This is still a replacement. Do not reclassify it as a read,
+        // salvage an older operation or open another listening window.
+        let withdrawn = admitted_route
+            && !restricted
+            && notice.is_none()
+            && reminder_read(&routed.route)
+            && (withdrawn_reminder_read(&stt.text)
+                || withdrawn_reminder_read(&utterance.parakeet_shadow_text));
+        let private_turn = private_turn || withdrawn;
+        let notice = if withdrawn {
+            routed.decision.reason = Some("withdrawn_reminder_read".into());
+            Some("Entendido.")
+        } else {
+            notice
+        };
         let now_ms = self.now();
         self.review
             .annotate(utterance, &stt.text, admitted_route, now_ms);
@@ -1286,6 +1324,7 @@ impl Brain {
                 || restricted
                 || compound_clarification
                 || private_unnamed
+                || withdrawn
                 || split
                 || private_ring)
         {
@@ -1702,6 +1741,8 @@ mod tests {
             "Qué recordatorios tengo",
             "Alexa, qué recordatorios tengo",
             "Nexa, «qué recordatorios tengo»",
+            "Nexa: qué recordatorios tengo",
+            "Nexa: «qué recordatorios tengo»",
             "Nexa, que recordatorios tengo. No, dejala así",
             "Nexa, qué recordatorios tengo y prendé la luz",
             "Nexa, qué recordatorios tengo para cancelar",
@@ -1709,6 +1750,31 @@ mod tests {
             "Nexa, cancelá el recordatorio de agua",
         ] {
             assert!(!reminder_question(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn reminder_withdrawal_is_neither_a_title_nor_a_mutation() {
+        for suffix in [
+            "no",
+            "mejor no",
+            "no, dejala así",
+            "No. Dejalo así.",
+            "no cancelá eso",
+            "olvidalo",
+        ] {
+            assert!(withdrawn_reminder_read(&format!(
+                "Nexa, ¿qué recordatorios tengo pendientes? {suffix}"
+            )));
+        }
+        for text in [
+            "Nexa, qué recordatorios tengo para hoy",
+            "Nexa, qué recordatorios tengo de la obra Mejor no",
+            "Nexa, cancelá el recordatorio de agua",
+            "Nexa, creá un recordatorio para hoy. No, dejalo así",
+            "Nexa, qué recordatorios tengo pendientes",
+        ] {
+            assert!(!withdrawn_reminder_read(text), "{text}");
         }
     }
 
@@ -1737,12 +1803,20 @@ mod tests {
             uncontested_wake: true,
             ..Default::default()
         };
-        assert!(prepared.independent_reminder_read(&direct));
-        assert!(prepared.independent_reminder_read(&AudioUtterance {
-            parakeet_shadow_text: "Nexa, ¿qué recordatorios tengo?".into(),
-            ..direct.clone()
-        }));
+        assert!(prepared.independent_reminder_read(&direct, false));
+        assert!(!prepared.independent_reminder_read(&direct, true));
+        assert!(prepared.independent_reminder_read(
+            &AudioUtterance {
+                parakeet_shadow_text: "Nexa, ¿qué recordatorios tengo?".into(),
+                ..direct.clone()
+            },
+            true
+        ));
         for denied in [
+            AudioUtterance {
+                parakeet_latency_ms: 1,
+                ..direct.clone()
+            },
             AudioUtterance {
                 parakeet_shadow_text: "   ".into(),
                 ..direct.clone()
@@ -1776,16 +1850,17 @@ mod tests {
                 ..direct.clone()
             },
         ] {
-            assert!(!prepared.independent_reminder_read(&denied));
+            assert!(!prepared.independent_reminder_read(&denied, false));
+            assert!(!prepared.independent_reminder_read(&denied, true));
         }
         prepared.origin = VoiceOrigin::Model(1.0);
-        assert!(!prepared.independent_reminder_read(&direct));
+        assert!(!prepared.independent_reminder_read(&direct, false));
         prepared.origin = VoiceOrigin::Command;
         prepared.transcript = format!("{text}. No, dejala así");
-        assert!(!prepared.independent_reminder_read(&direct));
+        assert!(!prepared.independent_reminder_read(&direct, false));
         prepared.transcript = text.into();
         prepared.routed = router.route("Nexa, cancelá el recordatorio de agua", context);
-        assert!(!prepared.independent_reminder_read(&direct));
+        assert!(!prepared.independent_reminder_read(&direct, false));
     }
 
     #[test]
