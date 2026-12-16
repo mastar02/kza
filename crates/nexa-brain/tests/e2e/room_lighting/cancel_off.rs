@@ -1,7 +1,7 @@
 //! A slow CancelPlayback reply for A can overlap two queued, independent
-//! captures. B is a valid OFF with a quiet tail. C asks for the time (or is
-//! cut and rejected). The bug is B being reported as admitted, then cancelled
-//! before it submits anything, even when C never asks to undo or replace B.
+//! captures. B is a local switch command with a quiet tail. C can be a new
+//! question or a withdrawal. B vanishes on a question and is still sent
+//! on a matching explicit prohibition.
 //! This probe never resends B or treats cancelling speech as a permission.
 
 use super::*;
@@ -46,6 +46,7 @@ impl AudioClient for SlowFirstAck {
 }
 
 const TIME: &str = "Nexa, ¿qué hora es?";
+const OFF: &str = "Nexa, apagá la luz";
 const ON: &str = "Nexa, prendé la luz";
 const MODEL: &str = "/fast/v1/chat/completions";
 const SHORT: [&str; 2] = ["Nexa, no", "Nexa, cancelá"];
@@ -60,10 +61,10 @@ struct Trial {
 }
 
 async fn probe(text: &str, cut: bool) -> Result<Trial> {
-    probe_with_shadow(text, cut, "").await
+    probe_switch(OFF, text, cut, "").await
 }
 
-async fn probe_with_shadow(text: &str, cut: bool, shadow: &str) -> Result<Trial> {
+async fn probe_switch(pending: &str, text: &str, cut: bool, shadow: &str) -> Result<Trial> {
     let (release, hold) = oneshot::channel();
     let (mut h, ha) = setup_with_audio(
         Mode::Healthy,
@@ -80,11 +81,18 @@ async fn probe_with_shadow(text: &str, cut: bool, shadow: &str) -> Result<Trial>
     )
     .await?;
     private_review::private_mode(&mut h, true).await?;
-    let mut seed = panel("seed", "turn_on");
-    seed.entity_id = LIGHT.into();
-    let receipt = h.client.execute_home_action(seed).await?.into_inner();
-    assert_eq!(receipt.status, "confirmed");
-    assert_eq!(sent(&ha).await, ["light/turn_on"]);
+    // Healthy starts with the entire group off. Only an OFF needs a seed.
+    let seed = if pending == OFF {
+        let mut seed = panel("seed", "turn_on");
+        seed.entity_id = LIGHT.into();
+        let receipt = h.client.execute_home_action(seed).await?.into_inner();
+        assert_eq!(receipt.status, "confirmed");
+        vec!["light/turn_on"]
+    } else {
+        assert_eq!(pending, ON);
+        Vec::new()
+    };
+    assert_eq!(sent(&ha).await, seed);
     if SHORT.contains(&text) {
         // A conversational cancellation currently reaches the mock model.
         // Suggest a contrary action even at maximum reported confidence.
@@ -127,7 +135,7 @@ async fn probe_with_shadow(text: &str, cut: bool, shadow: &str) -> Result<Trial>
     // result for B. Only the first cancellation acknowledgement is gated.
     h.clock.advance(4);
     h.tail.answer("b", v1::CommandTailState::Quiet).await;
-    h.capture_clip("Nexa, apagá la luz", direct("b")).await?;
+    h.capture_clip(pending, direct("b")).await?;
     h.clock.advance(4);
     let mut next = direct("c");
     next.leading_speech_cut = cut;
@@ -135,14 +143,14 @@ async fn probe_with_shadow(text: &str, cut: bool, shadow: &str) -> Result<Trial>
     h.capture_clip(text, next).await?;
     h.clock.advance(2);
     let first = event(&mut events, Event::Turn, "b").await?;
-    let off: Value = serde_json::from_str(&first.payload_json)?;
-    assert_eq!(off["admitted"], true, "{off}");
-    assert_eq!(off["path"], "PATH_TYPE_FAST_DOMOTICS");
+    let switch: Value = serde_json::from_str(&first.payload_json)?;
+    assert_eq!(switch["admitted"], true, "{switch}");
+    assert_eq!(switch["path"], "PATH_TYPE_FAST_DOMOTICS");
     let cancel = receive(&mut h.cancelled).await?;
     assert_eq!(cancel.barge_in_token, audio.barge_in_token);
     let second = event(&mut events, Event::Turn, "c").await?;
     let later: Value = serde_json::from_str(&second.payload_json)?;
-    let pending_at_c = sent(&ha).await == ["light/turn_on"];
+    let pending_at_c = sent(&ha).await == seed;
     assert!(
         release.send(()).is_ok(),
         "CancelPlayback deadline hit before the probe"
@@ -183,7 +191,7 @@ async fn probe_with_shadow(text: &str, cut: bool, shadow: &str) -> Result<Trial>
     drop((events, outcome));
     h.stop().await?;
     // Omit only the verified panel seed. Keep model requests visible too.
-    let posts = sent(&ha).await.into_iter().skip(1).collect();
+    let posts = sent(&ha).await.into_iter().skip(seed.len()).collect();
     Ok(Trial {
         later,
         playback,
@@ -227,17 +235,10 @@ async fn opposite_request_supersedes_the_pending_off() -> Result {
 // Unlike an unrelated clock query, a fresh prohibition can explicitly
 // withdraw the exact pending switch. It cannot authorise another action,
 // undo a POST or grant another turn. Both recognisers agree on C.
-#[tokio::test]
-#[ignore = "Product probe: a verified prohibition is dropped as busy while OFF is still pending"]
-async fn a_named_prohibition_vetoes_only_the_unsent_local_off() -> Result {
+async fn expect_withdrawn(pending: &str, phrases: &[&str]) -> Result {
     let mut sent_after_prohibition = Vec::new();
-    for text in [
-        "Nexa, no apagues la luz",
-        "Nexa, no apagues la luz del escritorio.",
-        "Nexa, todavía no apagues la luz",
-        "Nexa, no apagues las luces",
-    ] {
-        let trial = probe_with_shadow(text, false, text).await?;
+    for &text in phrases {
+        let trial = probe_switch(pending, text, false, text).await?;
         assert!(trial.pending_at_c, "already sent before C: {trial:?}");
         assert_eq!(trial.later["admitted"], false, "{trial:?}");
         if !trial.posts.is_empty() {
@@ -249,6 +250,34 @@ async fn a_named_prohibition_vetoes_only_the_unsent_local_off() -> Result {
         "{sent_after_prohibition:?}"
     );
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Product probe: a verified prohibition is dropped as busy while OFF is still pending"]
+async fn a_named_prohibition_vetoes_only_the_unsent_local_off() -> Result {
+    expect_withdrawn(
+        OFF,
+        &[
+            "Nexa, no apagues la luz",
+            "Nexa, no apagues la luz del escritorio.",
+            "Nexa, todavía no apagues la luz",
+            "Nexa, no apagues las luces",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "Product probe: an explicit prohibition also fails to stop a pending ON"]
+async fn a_named_prohibition_also_vetoes_a_matching_unsent_on() -> Result {
+    expect_withdrawn(
+        ON,
+        &[
+            "Nexa, no prendas la luz",
+            "Nexa, no enciendas la luz del escritorio.",
+        ],
+    )
+    .await
 }
 
 // These are not a verified withdrawal of B. Unaddressed audio cannot
@@ -263,7 +292,7 @@ async fn only_a_matching_addressed_prohibition_can_target_the_pending_off() -> R
         ("Nexa, no apagues la luz del living", true),
     ] {
         let shadow = if corroborated { text } else { "" };
-        let trial = probe_with_shadow(text, false, shadow).await?;
+        let trial = probe_switch(OFF, text, false, shadow).await?;
         assert!(trial.pending_at_c);
         assert_eq!(trial.later["admitted"], false, "{trial:?}");
         assert_eq!(trial.playback["status"], "completed", "{text}: {trial:?}");
