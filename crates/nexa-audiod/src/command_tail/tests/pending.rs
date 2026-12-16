@@ -336,3 +336,66 @@ async fn interval_oracle_counts_one_lifetime_per_accepted_start_only() {
     assert_eq!(false_free[1], 0);
     println!("pc7 cases={cases} intervals={intervals} false_free={false_free:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn pc7b_same_epoch_from_another_source_cannot_prove_free() {
+    let lab = Lab::new();
+    let foreign = Lab::new();
+    let room = lab.open();
+    // Try the wrong channel first. The first observer must not choose the
+    // capture authority of this room, even with identical initial status.
+    let mut wrong = Meter::attach(&room, foreign.status.subscribe());
+    let mut own = attach(&lab, &room);
+    check(&mut own, 1, 0, false);
+    lab.status
+        .send_modify(|s| s.phase = CapturePhase::Muting as i32);
+    assert_eq!(own.observe(2, Instant::now), None);
+    if let Some(meter) = &mut wrong {
+        assert_eq!(meter.observe(1, Instant::now), None);
+    }
+    assert!(wrong.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pc7b_clone_before_running_covers_capacity_and_close() {
+    let lab = Lab::new();
+    lab.status
+        .send_modify(|s| s.phase = CapturePhase::Muting as i32);
+    let early = lab.status.subscribe();
+    let observer = early.clone();
+    lab.status
+        .send_modify(|s| s.phase = CapturePhase::Running as i32);
+    let room = lab.open();
+    let Some(mut meter) = Meter::attach(&room, observer) else {
+        panic!("same source, running before this registration")
+    };
+    check(&mut meter, 1, 0, false);
+    for id in 1..=PER_ROOM + 1 {
+        room.begin(Uuid::from_u128(id as u128));
+    }
+    check(&mut meter, 2, PER_ROOM as u32, true);
+    assert_eq!(
+        lab.wait(&key(PER_ROOM as u128 + 1)).await,
+        State::Unspecified
+    );
+    quiet(&room, FRAMES);
+    check(&mut meter, 3, 0, true);
+    check(&mut meter, 4, 0, false);
+    lab.room.send_replace(true);
+    assert_eq!(meter.observe(5, Instant::now), None);
+    assert!(Meter::attach(&room, early).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pc7b_fresh_subscription_cannot_hide_a_pause_since_room_open() {
+    let lab = Lab::new();
+    let room = lab.open();
+    lab.status
+        .send_modify(|s| s.phase = CapturePhase::Muting as i32);
+    lab.status
+        .send_modify(|s| s.phase = CapturePhase::Running as i32);
+    assert!(Meter::attach(&room, lab.status.subscribe()).is_none());
+    let next = lab.open();
+    let mut meter = attach(&lab, &next);
+    check(&mut meter, 1, 0, false);
+}
