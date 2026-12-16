@@ -52,3 +52,56 @@ coincidió bit a bit. No abrir la reserva ciega ni datos de la casa.
    generadores de mezclas siguen siendo compartidos. No permite inferir
    cuál es el micrófono adecuado de una sala ni autoriza cambios de
    captura, permisos o acciones.
+
+## Reproducción
+
+Registro previo `a3cca02a6137fd28521d076494c13082ca18f31a`. Ejecutar desde
+la raíz limpia del checkout de desarrollo Linux, con Cargo offline y la
+misma versión de NumPy que en MM1. `L` contiene los bancos, los activos y
+la salida de MM1 fijada arriba. Usar un directorio nuevo `PARITY` fuera
+de esos insumos y de Git.
+
+```bash
+set -euo pipefail
+umask 077
+cargo test --locked --offline -j1 -p nexa-audiod --features hardware,voice-lab --test mic_masks
+RUNNER=tests-v2/voice_lab/mic_masks_parity.py
+ARGS=("$PARITY" --lab "$L" --mm1 "$L/rc33masks1" --ort "$L/assets/lib/libonnxruntime.so")
+CUDA_VISIBLE_DEVICES='' python -B "$RUNNER" "${ARGS[@]}"
+```
+
+Conservar en `PIN` la huella `sha256` del único archivo publicado,
+`run.json`. Para leer el resultado y comprobar de nuevo los insumos,
+las mezclas, los enteros S16 y las huellas esperadas sin recompilar ni
+ejecutar inferencia, usar el mismo checkout.
+
+```bash
+python -B "$RUNNER" "${ARGS[@]}" --verify "$PIN"
+```
+
+El driver identifica en la salida JSON de `cargo test --no-run` el
+ejecutable de este test con ambas funciones opcionales, verifica su
+procedencia y comprueba que su huella siga igual al terminar. El proceso
+Rust verifica las huellas originales de MM1 y cada vector S16 antes
+de inferir. Reutiliza el módulo `review/archive/channels.rs` sin modificarlo
+y las constantes de capacidad de su módulo padre. Clasifica cada bloque
+sin eco y acumula las energías con implementación independiente.
+
+En cada banco la serie respeta el orden de filas de MM1. Las vistas
+siguen A, B, C y A160. Los pares siguen A/B, A/C, B/C y A160/B. Para
+cada par se usa la máscara del primer lado, luego la del segundo y
+finalmente la ventana. Se informan cinco huellas SHA-256 sobre los
+siguientes bytes consecutivos, con todos los números en little endian.
+
+- `pcm` incluye el SHA-256 hexadecimal ASCII de los enteros S16 por
+  vista y el conteo u32 de muestras que exigieron saturación.
+- `probabilities` incluye los 87 valores F32 por vista y `classes`
+  las etiquetas ASCII V, B y U por vista y de la ventana tras cada fila.
+- `ratios` incluye cuatro i32 por comparación, dos conteos de bloques
+  y dos razones en décimas. `ranks` contiene dos i32 por comparación,
+  la diferencia en décimas y el resultado (1 primero, −1 segundo,
+  0 empate, −2 ausente). Una razón o diferencia ausente usa el mínimo
+  i32.
+- Los conteos `near_vad`, `near_cut` y `available` contabilizan bloques
+  cerca de un límite de probabilidad, comparaciones cerca de 3 dB y
+  comparaciones con cobertura respectivamente.

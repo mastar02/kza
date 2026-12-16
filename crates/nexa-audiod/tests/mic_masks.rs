@@ -108,7 +108,9 @@ impl Channel {
     fn new(samples: &[i16]) -> Self {
         assert!(samples.len().is_multiple_of(FRAME_SAMPLES));
         let energy: Vec<u64> = samples
-            .chunks_exact(FRAME_SAMPLES)
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+            .iter()
             .map(|block| {
                 block
                     .iter()
@@ -157,7 +159,7 @@ impl Channel {
         witness.pcm.update(pin.as_bytes());
         witness.pcm.update(&clipped.to_le_bytes());
         vad.reset();
-        for frame in channel.mono.chunks_exact(FRAME_SAMPLES) {
+        for frame in channel.mono.as_chunks::<FRAME_SAMPLES>().0 {
             let p = vad.speech_probability(frame).unwrap();
             assert!((0.0..=1.0).contains(&p));
             witness.probabilities.update(&p.to_le_bytes());
@@ -228,16 +230,16 @@ fn project(pair: [&Channel; 2], live: usize, mask: &[u8]) -> [i32; 6] {
             .as_f64()
             .map_or(NONE, |v| (10. * v).round() as i32)
     });
-    let delta = if voice >= 3 && background >= 3 && x != NONE && y != NONE {
-        x - y
+    let (delta, rank) = if voice >= 3 && background >= 3 && x != NONE && y != NONE {
+        let difference = x - y;
+        let preference = match difference {
+            30.. => 1,
+            ..=-30 => -1,
+            _ => 0,
+        };
+        (difference, preference)
     } else {
-        NONE
-    };
-    let rank = match delta {
-        NONE => -2,
-        30.. => 1,
-        ..=-30 => -1,
-        _ => 0,
+        (NONE, -2)
     };
     [voice as i32, background as i32, x, y, delta, rank]
 }
