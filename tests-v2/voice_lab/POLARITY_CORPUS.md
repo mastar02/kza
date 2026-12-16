@@ -125,3 +125,61 @@ acústica. Mantener fuera de las entradas de inferencia el texto, la clase,
 el destino, la voz, la plantilla, el ambiente, el ID y el orden de lectura.
 Conservar juntas las variantes de un mismo trío al separar plantillas y
 excluir voces completas al validar generalización a otro hablante.
+
+## Ejecución reproducible
+
+El prerregistro es `d61f91e9422e9bfdafdb49e43541c0a4cd039a40`. Ejecutar
+como `yo`, con el Python local del laboratorio y un destino inexistente.
+No se requiere GPU. El generador verifica los modelos por nombre y huella
+antes y después de usarlos. En una ejecución válida, el último renglón
+es `complete 2160` seguido de la huella de `run.json`. Guardarla aparte.
+
+```sh
+umask 077
+VP1=tests-v2/voice_lab/polarity_corpus.py
+BANK="$L/rc34vp1-training"
+python -B "$VP1" generate "$L/assets/voices" "$BANK"
+```
+
+Asignar a `RUN_SHA` la huella guardada por separado. La comprobación no
+abre las voces ni usa el sintetizador. Debe terminar en `verified 2160`
+con la misma huella y código cero. Un error devuelve código 2. La etapa
+de síntesis identifica voz, plantilla y clase sin volcar textos.
+
+```sh
+python -B "$VP1" verify "$BANK" "$RUN_SHA"
+```
+
+### Formato y API
+
+El directorio contiene únicamente `run.json` y los 2160 archivos
+`<id>.s16le`, sin cabecera WAV. `inventory.cells` resume cada cruce de
+voz, perfil, clase y pausa. `duration_ms` da los límites y percentiles
+por clase y perfil. El control de separación compara 360 textos contra
+296 referencias normalizadas distintas. La huella de las plantillas es
+`64e9b53c79b109fca83d216eaee4a595eb2450d6c5308d59681d8a1207e68ea0`.
+Los nombres rivales aparecen con ambas direcciones. En citas, rivales y
+peticiones sin destinatario, la orientación de la petición incluida se
+equilibra también por género gramatical del complemento.
+
+Desde otro módulo del mismo laboratorio se usa la siguiente interfaz.
+
+```python
+from pathlib import Path
+from polarity_corpus import verified
+
+clips = verified(Path(bank), run_sha)
+for identifier, label, voice, phrase, pcm in clips:
+    assert label in {"on", "off", "reject"} and voice in (0, 1, 2)
+    assert isinstance(pcm, bytes) and 25_600 <= len(pcm) <= 224_000
+```
+
+Devuelve una lista en orden de ID opaco, independiente del orden de
+generación. La comprobación íntegra ocurre antes de entregar el primer
+elemento. El máximo teórico de los búferes de PCM es 461,43 MiB, además
+de metadatos y estructuras de Python. `phrase` agrupa todas las versiones
+de una plantilla, por ejemplo `d03-f07`. Usar la misma conversión e
+inferencia en todas las filas. Si hace falta una vista numérica, usar
+`numpy.frombuffer(pcm, dtype="<i2").astype("float32") / 32768`.
+El verificador comprueba los datos contra la huella confiable recibida
+por separado. No reconstruye la síntesis ni certifica su naturalidad.
