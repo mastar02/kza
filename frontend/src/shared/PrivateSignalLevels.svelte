@@ -4,6 +4,14 @@
   const number = new Intl.NumberFormat('es-UY', { maximumFractionDigits: 4 })
   const db = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   const percent = new Intl.NumberFormat('es-UY', { style: 'percent', maximumFractionDigits: 4 })
+  const pairedRows = [
+    ['blocks', 'Bloques completos'],
+    ['both_quiet', 'Ambos tenues'],
+    ['live_quiet_other_strong', 'Activo tenue y alternativo fuerte'],
+    ['other_quiet_live_strong', 'Alternativo tenue y activo fuerte'],
+    ['live_gap', 'En racha del activo'],
+    ['other_gap', 'En racha del alternativo'],
+  ] as const
 
   // A zero integer RMS can describe a weak, nonzero signal. Exact digital
   // silence requires a zero peak. Avoid displaying -0.0 below full scale.
@@ -32,6 +40,8 @@
   } = $props()
   let open = $state(false)
   let windowsOpen = $state(false)
+  let pairedOpen = $state(false)
+  const paired = $derived(trials.other_neutral?.paired_windows)
   const views = $derived([
     { label: active === undefined ? 'Canal activo' : 'Canal ' + active + ' activo', levels: trials.neutral.levels },
     ...(trials.other_neutral && active !== undefined
@@ -52,7 +62,12 @@
 {/snippet}
 
 {#if measured.length}
-  <details class="signal-levels" bind:open ontoggle={event => { if (!event.currentTarget.open) windowsOpen = false }}>
+  <details class="signal-levels" bind:open ontoggle={event => {
+    if (!event.currentTarget.open) {
+      windowsOpen = false
+      pairedOpen = false
+    }
+  }}>
     <summary>Niveles del recorte · {measured.length} de {views.length} variantes</summary>
     {#if open}
       {@const samples = measured[0]!.levels.samples}
@@ -119,9 +134,34 @@
               <p>Una racha interna reúne bloques tenues seguidos con un bloque fuerte justo antes y otro justo después.
                 Un nivel intermedio interrumpe la racha. Una pausa natural o la reducción de ruido también pueden producirla.</p>
               <p class="muted">Incluso con cero rachas pueden pasar inadvertidas variaciones breves o débiles.
-                Los recuentos no indican si ocurrieron al mismo tiempo en ambos canales, ni permiten identificar palabras,
+                Los recuentos por variante no indican si ocurrieron al mismo tiempo en ambos canales, ni permiten identificar palabras,
                 personas o fallas de USB.</p>
             {/if}
+          {/if}
+        </details>
+      {/if}
+      {#if paired && active !== undefined}
+        <details class="technical paired-windows" bind:open={pairedOpen}>
+          <summary>Los dos canales al mismo tiempo</summary>
+          {#if pairedOpen}
+            <table>
+              <caption>Bloques de 20 ms del canal {active} activo y el canal {1 - active} alternativo</caption>
+              <thead><tr><th scope="col">Bloques</th><th scope="col">Desde el inicio</th><th scope="col">Desde los 10 ms</th></tr></thead>
+              <tbody>
+                {#each pairedRows as [key, label]}
+                  <tr>
+                    <th scope="row">{label}</th>
+                    <td>{number.format(paired.aligned[key])}</td>
+                    <td>{number.format(paired.shifted[key])}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+            <p>Leé las columnas por separado. Sumarlas contaría dos veces el mismo audio.</p>
+            <p class="muted">Las dos últimas filas cuentan bloques tenues entre tramos fuertes del mismo canal.
+              El otro canal se mantiene fuerte durante 100 ms y ambos tienen niveles similares en al menos un borde.
+              El ruido y el procesamiento pueden influir. Un cero tampoco garantiza continuidad.
+              Una caída de 20 ms puede quedar repartida entre bloques y pasar inadvertida en ambas columnas.</p>
           {/if}
         </details>
       {/if}

@@ -1,6 +1,8 @@
 //! Signal-only fixtures. No requests, wall-clock sleeps or real microphones.
 #![allow(clippy::unwrap_used)]
 
+mod paired_windows;
+
 use super::signal_trials::{insert, page, result, take};
 use super::*;
 use nexa_proto::v1::ChannelComparison;

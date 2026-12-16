@@ -1,13 +1,15 @@
 //! Same-crop comparisons for verified private captures. An optional
 //! opposite channel remains sealed only until its neutral pass terminates.
 //! Never feed a result into a live turn.
+mod paired;
+
 use super::super::{ACTIVE_RPC, Purpose, Work};
 use super::{
     Archive, Check, Cipher, Failure, Part, Sealed, Segment, channels,
     comparison::Replay,
     fingerprint, readable,
     signal_dsp::{self, Profile},
-    signal_levels::Levels,
+    signal_levels::{Levels, PairWindows},
 };
 use nexa_proto::v1::{
     AudioUtterance, SttMode, TranscribeRequest, TranscribeResponse, UtteranceKind,
@@ -51,6 +53,9 @@ impl View {
 
 enum Attachment {
     Disabled,
+    // Occupy the slot of the released ciphertext. No extra view, PCM,
+    // transcript or reservation (the eligible room alone is 32 bytes).
+    Measured(PairWindows),
     Eligible {
         epoch: u64,
         room: [u8; 32],
@@ -64,6 +69,9 @@ enum Attachment {
         pcm_bytes: usize,
     },
 }
+
+// Bound the slot to the existing 40-byte payload plus its aligned tag.
+const _: () = assert!(size_of::<Attachment>() <= 48);
 
 impl Attachment {
     fn release(&mut self, used: &mut usize, bytes: &mut usize, keep_text: bool) {
@@ -113,6 +121,14 @@ pub(in crate::pipeline::review) struct Ticket {
     slot: usize,
     attempt: u8,
     levels: Option<Levels>,
+    pair: Option<PairWindows>,
+}
+
+fn replay(r: &TranscribeResponse, duration: u32) -> Option<Replay> {
+    if r.model_id != MODEL || !super::super::valid_comparison(r) {
+        return None;
+    }
+    Replay::checked(r.wake_replay.as_ref()?, duration)
 }
 
 impl Ticket {
@@ -120,6 +136,7 @@ impl Ticket {
     /// source before transferring ownership of the single result to ML.
     pub(in crate::pipeline::review) fn prepare(&mut self, input: &mut TranscribeRequest) -> bool {
         self.levels = None;
+        self.pair = None;
         let pcm = Zeroizing::new(std::mem::take(&mut input.pcm_f32le));
         if input.sample_rate != 16_000 || input.mode() != SttMode::SignalTrial {
             return false;
@@ -261,6 +278,11 @@ impl Series {
                 }
             }
         }
+        if let Attachment::Measured(windows) = &self.other
+            && paired::samples(row).is_some_and(|n| self.both_measured(n))
+        {
+            card[PROFILES[OTHER].2]["paired_windows"] = json!(windows);
+        }
         card
     }
 }
@@ -358,6 +380,7 @@ impl Archive {
                 slot,
                 attempt: view.attempts,
                 levels: None,
+                pair: None,
             }),
             input: TranscribeRequest {
                 pcm_f32le: std::mem::take(&mut *pcm),
@@ -392,6 +415,7 @@ impl Archive {
         let Some(row) = self.rows.iter_mut().find(|r| r.index == id) else {
             return;
         };
+        let samples = paired::samples(row);
         let Some(views) = row.signals.as_mut() else {
             return;
         };
@@ -409,11 +433,7 @@ impl Archive {
         }
         // A valid acoustic measurement may outlive a rejected transcription.
         // Keep both independent, only for this accepted attempt and model.
-        view.replay = response
-            .ok()
-            .filter(|r| r.model_id == MODEL && super::super::valid_comparison(r))
-            .and_then(|r| r.wake_replay.as_ref())
-            .and_then(|r| Replay::checked(r, row.duration_ms));
+        view.replay = response.ok().and_then(|r| replay(r, row.duration_ms));
         // Only a current, completed attempt with an authenticated source,
         // a valid detector replay and matching duration can expose levels.
         view.levels = t.levels.filter(|stats| {
@@ -441,9 +461,18 @@ impl Archive {
             };
         }
         if t.slot == OTHER {
+            let keep_text = view.text.is_some();
+            let measured = t.pair.filter(|_| {
+                matches!(views.other, Attachment::Sealed { .. })
+                    && samples.is_some_and(|n| views.both_measured(n))
+                    && row.deadline > Instant::now()
+            });
             views
                 .other
-                .release(&mut self.used, &mut row.bytes, view.text.is_some());
+                .release(&mut self.used, &mut row.bytes, keep_text);
+            if let Some(windows) = measured {
+                views.other = Attachment::Measured(windows);
+            }
         }
     }
 }

@@ -1,6 +1,9 @@
 //! Aggregate digital levels. No raw samples, time series or fingerprints
 //! leave this pass. It runs on the private review worker, off the live path.
 
+mod paired;
+
+pub(super) use paired::PairWindows;
 use serde::Serialize;
 
 const FRAME_BYTES: usize = 1_280 * 4;

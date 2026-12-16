@@ -36,14 +36,25 @@ const windowed = {
     peak: { ...trial, levels: { ...near, windows: { ...windows, near_full: 1 } } },
   },
 }
+const paired = {
+  ...windowed, signal_trials: {
+    ...windowed.signal_trials,
+    other_neutral: { ...missing, levels: { ...active, windows }, paired_windows: {
+      aligned: { blocks: 100, both_quiet: 2, live_quiet_other_strong: 11, other_quiet_live_strong: 12,
+        live_gap: 4, other_gap: 2 },
+      shifted: { blocks: 99, both_quiet: 1, live_quiet_other_strong: 13, other_quiet_live_strong: 14,
+        live_gap: 3, other_gap: 1 },
+    } },
+  },
+}
 
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
-async function openLevels(root: HTMLElement) {
-  const box = root.querySelector<HTMLDetailsElement>('details.signal-levels')!
+async function openLevels(root: HTMLElement, index = 0) {
+  const box = root.querySelectorAll<HTMLDetailsElement>('details.signal-levels')[index]!
   expect(box.open).toBe(false)
   expect(box.querySelector('table')).toBeNull()
   box.querySelector('summary')!.click()
@@ -57,6 +68,15 @@ async function openWindows(box: HTMLElement) {
   expect(detail.querySelector('dl, p')).toBeNull()
   detail.querySelector('summary')!.click()
   await vi.waitFor(() => expect(detail.querySelector('p')).not.toBeNull())
+  return detail
+}
+
+async function openPair(box: HTMLElement) {
+  const detail = box.querySelector<HTMLDetailsElement>('details.paired-windows')!
+  expect(detail.open).toBe(false)
+  expect(detail.querySelector('table, p')).toBeNull()
+  detail.querySelector('summary')!.click()
+  await vi.waitFor(() => expect(detail.querySelector('table')).not.toBeNull())
   return detail
 }
 
@@ -122,6 +142,7 @@ describe('clip levels in private transcripts', () => {
     const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load, close() {} } })
     try {
       const levels = await openLevels(target)
+      expect(levels.querySelector('.paired-windows')).toBeNull()
       const detail = await openWindows(levels)
       expect(detail.querySelector('summary')?.textContent).toContain('20 ms · 3 de 4 variantes')
       expect(detail.textContent).toContain('100 bloques completos')
@@ -151,6 +172,44 @@ describe('clip levels in private transcripts', () => {
     } finally {
       await unmount(view)
     }
+  })
+
+  it.each([0, 1])('keeps simultaneous blocks separate for each crop with channel %i active', async live => {
+    const page = privatePage([{ ...paired, channels: { ...wire.channels, live_channel: live } },
+      { ...windowed, index: 1 }], 'fixture', 'revision', 0)
+    const target = document.createElement('div')
+    const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected request'))
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
+    try {
+      expect((await openLevels(target)).querySelector('.paired-windows')).toBeNull()
+      const levels = await openLevels(target, 1)
+      const detail = await openPair(levels)
+      expect(target.querySelectorAll('.paired-windows')).toHaveLength(1)
+      expect(detail.querySelector('caption')?.textContent)
+        .toContain('canal ' + live + ' activo y el canal ' + (1 - live) + ' alternativo')
+      expect([...detail.querySelectorAll('th[scope="col"]')].map(c => c.textContent))
+        .toEqual(['Bloques', 'Desde el inicio', 'Desde los 10 ms'])
+      expect([...detail.querySelectorAll('th[scope="row"]')].map(c => c.textContent)).toEqual([
+        'Bloques completos', 'Ambos tenues', 'Activo tenue y alternativo fuerte', 'Alternativo tenue y activo fuerte',
+        'En racha del activo', 'En racha del alternativo',
+      ])
+      expect([...detail.querySelectorAll('td')].map(c => c.textContent))
+        .toEqual(['100', '99', '2', '1', '11', '13', '12', '14', '4', '3', '2', '1'])
+      expect(detail.textContent).toContain('por separado')
+      expect(detail.textContent).not.toMatch(/199|NaN|Infinity|Nexa|USB/)
+      expect(detail.querySelector('audio, video, input, form, a, button')).toBeNull()
+      detail.querySelector('summary')!.click()
+      await vi.waitFor(() => expect(detail.querySelector('table, p')).toBeNull())
+      await openPair(levels)
+      levels.querySelector('summary')!.click()
+      await vi.waitFor(() => expect(levels.querySelector('.paired-windows')).toBeNull())
+      expect(request).not.toHaveBeenCalled()
+      expect(storage).not.toHaveBeenCalled()
+    } finally {
+      await unmount(view)
+    }
+    expect(target.textContent).toBe('')
   })
 
   it.each([19, 21])('reports the unmeasured tail of a %i ms clip without dividing by zero', async duration_ms => {
@@ -237,7 +296,7 @@ describe('private measurements are retired with the page', () => {
       return json({ connection_id, channel, snapshot: {
         channel, event_id: crypto.randomUUID(), observed_at: now / 1000, expires_at: Math.floor(now / 1000) + 120,
         receipt: { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() },
-        rows: [{ ...windowed, at_ms: now, expires_at: Math.floor(now / 1000) + 60 }, {
+        rows: [{ ...paired, at_ms: now, expires_at: Math.floor(now / 1000) + 60 }, {
           ...sample, index: 1, at_ms: now, expires_at: Math.floor(now / 1000) + 90,
           signal_trials: { ...sample.signal_trials, peak: { ...sample.signal_trials.neutral, text: 'Otra prueba.' } },
         }],
@@ -264,15 +323,18 @@ describe('private measurements are retired with the page', () => {
       const requests = fetcher.mock.calls.length
       const flagged = fetcher.mock.calls.flatMap(([path, options]) => {
         const body = JSON.parse(String(options?.body ?? '{}'))
-        return 'ambient_signals' in body || 'signal_windows' in body ? [{ path, method: options?.method, body }] : []
+        return 'ambient_signals' in body || 'signal_windows' in body || 'paired_windows' in body
+          ? [{ path, method: options?.method, body }] : []
       })
       expect(flagged).toEqual([{ path: '/api/voices/captures/query', method: 'POST', body: {
-        view: 'private_review', room_id: 'fixture', revision: 'test', before: 0, ambient_signals: true, signal_windows: true,
+        view: 'private_review', room_id: 'fixture', revision: 'test', before: 0,
+        ambient_signals: true, signal_windows: true, paired_windows: true,
       } }])
       const details = await openLevels(target)
       expect(details.textContent).toContain('32.000 muestras')
       const detail = await openWindows(details)
       expect(detail.textContent).toContain('180 ms · 9 bloques')
+      expect((await openPair(details)).textContent).toContain('Desde los 10 ms')
       const text = target.querySelector<HTMLDetailsElement>('details.text-pairs')!
       expect(text).not.toBeNull()
       text.querySelector('summary')!.click()
@@ -293,6 +355,7 @@ describe('private measurements are retired with the page', () => {
       expect(target.textContent).not.toContain('Otra prueba.')
       expect(target.textContent).not.toContain('32.000 muestras')
       expect(target.textContent).not.toContain('180 ms · 9 bloques')
+      expect(target.textContent).not.toContain('Desde los 10 ms')
       expect(target.textContent).not.toContain(trial.text)
       expect(fetcher).toHaveBeenCalledTimes(requests)
     } finally {
