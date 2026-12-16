@@ -40,9 +40,13 @@ REPORT = "report.json"
 
 
 def _key():
+    return _cache_key(MANIFEST)
+
+
+def _cache_key(manifest):
     return dict(
         format=binder.CACHE,
-        manifest=MANIFEST,
+        manifest=manifest,
         adapter=[exp.digest(exp.ROOT / p) for p in binder.ADAPTERS],
         ort=ep.ORT,
         arch="x86_64",
@@ -56,36 +60,51 @@ def _key():
 
 
 def _capture(root, capture):
+    return _bound_capture(
+        root,
+        capture,
+        pattern=r"rc40ks2a[1-9][0-9]{0,3}",
+        producer=PRODUCER,
+        inputs=INPUTS,
+        files=FILES,
+        timers=TIMERS,
+    )
+
+
+def _bound_capture(root, capture, *, pattern, producer, inputs, files, timers):
     label, pin = capture
     require(
-        re.fullmatch(r"rc40ks2a[1-9][0-9]{0,3}", label)
-        and re.fullmatch(ep.DIGEST, pin),
+        re.fullmatch(pattern, label) and re.fullmatch(ep.DIGEST, pin),
         "ks2_capture",
     )
     path = root / label
     require(exp.outside(path) == path and path.is_dir(), "ks2_folder")
     names = {p.name for p in path.iterdir()}
-    required = FILES | {"output.pins"}
+    required = files | {"output.pins"}
     require(
-        required <= names <= required | TIMERS
-        and all(stat.S_ISREG((path / name).lstat().st_mode) for name in names & TIMERS),
+        required <= names <= required | timers
+        and all(stat.S_ISREG((path / name).lstat().st_mode) for name in names & timers),
         "ks2_inventory",
     )
-    pins = ep.inventory(path, pin, FILES)
-    data = {name: read(path / name, ep.LIMIT) for name in FILES}
+    pins = ep.inventory(path, pin, files)
+    data = {name: read(path / name, ep.LIMIT) for name in files}
     require(
         all(sha(body) == pins[k] for k, body in data.items())
-        and data["commit"] == (PRODUCER + "\n").encode()
-        and pins["inputs.sha"] == INPUTS,
+        and data["commit"] == (producer + "\n").encode()
+        and pins["inputs.sha"] == inputs,
         "ks2_binding",
     )
-    return data, dict(label=label, commit=PRODUCER, seal=pin, files=pins)
+    return data, dict(label=label, commit=producer, seal=pin, files=pins)
 
 
 def _streams(cases, data, pins, key):
+    return _native_streams(cases, data, pins, key, "ks1")
+
+
+def _native_streams(cases, data, pins, key, suite):
     events = {}
     for arm in ep.MODES:
-        name = arm + "-ks1.jsonl"
+        name = f"{arm}-{suite}.jsonl"
         rows = [parse(line) for line in data[name].splitlines()]
         ep.trace.trace._capture(rows, cases)
         side = parse(data[name + ".cache.json"])
@@ -105,7 +124,7 @@ def _streams(cases, data, pins, key):
             side,
             key if writer else dict(key, probe=None),
             key,
-            pins[SCORES],
+            pins[suite + ".scores.json"],
             pins[name],
             rows,
             writer,
@@ -118,7 +137,7 @@ def _check_frames(bank, events, waves):
     for record, cur, h90 in zip(waves, events["cur"], events["h90"], strict=True):
         wav = read(bank / (cur["id"] + ".wav"), 2**20)
         require(sha(wav) == cur["sha256"], "ks2_wav")
-        raw = wav[44:]  # KS1 verified the canonical header and full frame count.
+        raw = wav[44:]  # The bank verified the canonical header and frame count.
         ticks, _ = native.signal(record, cur, raw)
         # signal() binds VAD, both heads, native timing and every PCM frame
         # to cur. H90 sees max(bank, P12 if P12 >= 0.90_f32 else 0).
@@ -305,32 +324,58 @@ def _commit(parent, out, columns, body):
     return identity
 
 
+def _recheck(root, bank, capture):
+    ks.verify(root, bank, MANIFEST)
+    return _context(_capture(root, capture)[1])
+
+
 def _run(root, out, capture, seal):
+    with _destination(root, out, seal, r"ks2-[a-z0-9-]{1,48}") as parent:
+        return _evaluate(root, out, capture, seal, parent)
+
+
+def _evaluate(root, out, capture, seal, parent):
+    return _paired_reads(
+        root,
+        out,
+        capture,
+        seal,
+        parent,
+        inputs=_inputs,
+        context=_context,
+        recheck=_recheck,
+    )
+
+
+@contextmanager
+def _destination(root, out, seal, pattern):
     require(
         root == exp.outside(root)
         and root.is_dir()
         and out.parent == root
         and not out.is_symlink()
         and out == exp.outside(out)
-        and re.fullmatch(r"ks2-[a-z0-9-]{1,48}", out.name),
+        and re.fullmatch(pattern, out.name),
         "ks2_path",
     )
     if seal is not None:
-        return _evaluate(root, out, capture, seal, None)
+        yield None
+        return
     with _directory(root) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(not os.path.lexists(out), "ks2_exists")
-        return _evaluate(root, out, capture, seal, parent)
+        yield parent
 
 
-def _evaluate(root, out, capture, seal, parent):
+def _paired_reads(root, out, capture, seal, parent, *, inputs, context, recheck):
+    """Generate or replay a sealed pair using the calling suite's fixed checks."""
     new = seal is None
     if not new:
         identity = _inventory(out)
         body = read(out / REPORT, 2**20)
         require(sha(body) == seal, "ks2_report")
-    bank, cases, events, meta = _inputs(root, capture)
-    initial = _context(meta)
+    bank, cases, events, meta = inputs(root, capture)
+    initial = context(meta)
     stamps = br.si.weights(root)
     if new:
         columns, telemetry = _decode(root, bank, cases, events)
@@ -358,10 +403,8 @@ def _evaluate(root, out, capture, seal, parent):
     )
     _, totals = ep.compare(cases, events, bank, inputs=columns)
     ep.validate(body, initial, totals, files)
-    ks.verify(root, bank, MANIFEST)
     require(
-        _context(_capture(root, capture)[1]) == initial
-        and br.si.weights(root) == stamps,
+        recheck(root, bank, capture) == initial and br.si.weights(root) == stamps,
         "ks2_drift",
     )
     if new:
