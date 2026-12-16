@@ -99,3 +99,49 @@ por separado los primeros cruces ya en el tramo convergido. No contar cada
 combinación como evidencia independiente ni ajustar filtros, modelos o plazos.
 Repetir la pasada con huellas idénticas antes de investigar aperturas nativas.
 Ninguna medición concede autoridad ni acredita una apertura o una acción.
+
+## Ejecución y lectura
+
+En Bash usar el mismo entorno de QD5, en un árbol limpio. `L` apunta al
+laboratorio externo y `PY` al Python de laboratorio. Se comprueban pesos,
+módulo ORT, versión de NumPy y fuentes comunes. Se exige el archivo completo
+QD5 con la huella prerregistrada, aunque exista un resumen de resultados.
+
+```bash
+set -euo pipefail
+umask 077
+export PYTHONPATH="$L/rc38-ort124/site"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+runner=tests-v2/voice_lab/quiet_onsets.py
+for trial in 1 2; do
+    output="$L/rc38qd6r$trial.json"
+    args=(--assets "$L/assets" --qd5 "$L/rc38qd5r1.json" --report "$output")
+    nice -n 10 "$PY" -B "$runner" "${args[@]}"
+    pin=$(sha256sum "$output" | cut -d' ' -f1)
+    nice -n 10 "$PY" -B "$runner" "${args[@]}" --verify "$pin"
+done
+cmp "$L/rc38qd6r1.json" "$L/rc38qd6r2.json"
+```
+
+La salida usa creación exclusiva. Cotejar los sellos impresos con los
+externos y conservarlos para una auditoría posterior. `--verify` regenera
+la señal y repite todo el análisis sobre las trazas selladas sin ONNX.
+Los pesos y el informe original siguen siendo necesarios. No se guarda PCM.
+
+- En `rows[].events`, `first` y `freeze_at` son posiciones absolutas desde 1.
+  Las listas de altos y flancos usan posiciones locales +1 a +72.
+  `rises_after32` exige los 32 cuadros anteriores por debajo del umbral,
+  independientemente del VAD. `rms_f32le` y las series de `trace` son
+  f32 hexadecimales LE. Se omiten 15 y 11 posiciones iniciales sin puntaje
+  en las series de primaria y P12 respectivamente. `first_level` describe
+  el primer alto absoluto de la primaria y la longitud de la racha baja.
+- `groups` distingue `background`, `long` y las 132 transiciones de cada tipo.
+  En `long` y `background`, el corte 64/65 sólo fija una referencia temporal.
+  Un contador de posiciones con sufijo `_waves` cuenta ondas con alguna
+  posición. `settled` restringe los testigos al primer alto posterior o
+  igual al límite de convergencia de la primaria desde el tono puro.
+- En `criteria`, `witnesses` conserva los testigos incluso sobre silencio.
+  Para decidir `warm_pattern` se excluye ese fondo **antes** de contar
+  frecuencias distintas. Una coincidencia en `shift` apoya la extensión a
+  esas frecuencias nuevas. Cada variante de un origen se repite en seis
+  condiciones con la misma fase. Los fondos comunes se reutilizan.
