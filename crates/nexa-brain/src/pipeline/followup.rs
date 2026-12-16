@@ -111,7 +111,6 @@ impl Previous {
             || u.ambiguous_source
             || u.continues_segment
             || u.leading_speech_cut
-            || u.capture_epoch == 0
             || u.audio_start_bound_unix_ms <= permit.started_ms
             || u.audio_start_bound_unix_ms > permit.captured_ms
         {
@@ -238,6 +237,9 @@ impl FollowUps {
 // Keep this syntax narrower than the unnamed continuation. A room, a
 // group and other devices require their normal independent authorization.
 fn named_light_body(text: &str) -> Option<&str> {
+    if text.chars().any(char::is_control) {
+        return None;
+    }
     let text = text.trim();
     let text = text.strip_prefix('¡').unwrap_or(text);
     let (name, rest) = text.split_once(char::is_whitespace)?;
@@ -250,17 +252,12 @@ fn named_light_body(text: &str) -> Option<&str> {
     }
     let body = rest.trim_start();
     let plain = body.strip_suffix(['.', '!']).unwrap_or(body);
-    let mut it = plain.split_whitespace();
-    if !matches!(
-        fold(it.next()?).as_str(),
-        "apaga" | "encende" | "enciende" | "prende"
-    ) {
-        return None;
-    }
-    let (article, noun) = (it.next()?, it.next()?);
-    (it.next().is_none()
-        && ((article.eq_ignore_ascii_case("la") && noun.eq_ignore_ascii_case("luz"))
-            || (article.eq_ignore_ascii_case("las") && noun.eq_ignore_ascii_case("luces"))))
+    let normalized = nexa_nlu::normalize::normalize_utterance(plain);
+    let (action, target) = normalized.split_once(' ')?;
+    (matches!(
+        action,
+        "apaga" | "apagá" | "encende" | "encendé" | "enciende" | "prende" | "prendé"
+    ) && matches!(target, "la luz" | "las luces"))
     .then_some(body)
 }
 
@@ -417,6 +414,105 @@ mod tests {
                 later.follow_up_of.clone_from(&parent.utterance_id);
                 assert!(!windows.active(&later, now));
             }
+        }
+    }
+
+    #[test]
+    fn literal_address_is_optional_syntax_only_on_a_complete_switch() {
+        for (text, expected) in [
+            ("Nexa, apagá la luz", Operation::Off),
+            ("nexa apaga las luces.", Operation::Off),
+            ("¡NEXA,   ENCENDÉ LA LUZ!", Operation::On),
+            ("Nexa, Enciende la luz.", Operation::On),
+            ("Nexa prendé la luz", Operation::On),
+        ] {
+            let body = named_light_body(text);
+            assert_eq!(
+                body.and_then(|s| short_switch(s, "escritorio")),
+                Some(expected),
+                "{text}"
+            );
+        }
+        for text in [
+            "Nexa, ¿apagá la luz?",
+            "Nexa, apaga la luz?",
+            "¿Nexa apaga la luz",
+            "«Nexa, apaga la luz»",
+            "Nexa, “apaga la luz”",
+            "Nexa, no apagues la luz",
+            "Nexa, prendé la luz, no",
+            "no, Nexa, apaga la luz",
+            "dijo Nexa, apaga la luz",
+            "AneXa, apagá la luz",
+            "Néxa apagá la luz",
+            "Ne´xa apaga la luz",
+            "Nexa, ¡Siri, apaga la luz!",
+            "Nexa Nexa apaga la luz",
+            "Nexa. Apaga la luz",
+            "Nexa, apaga la luz del living",
+            "Nexa prendé el escritorio",
+            "Nexa prendé la luz y el aire",
+            "Nexa, apagá la luz del escritorio",
+            "Nexa, prende la luz al 20",
+            "Nexa, prendéla",
+            "Nexa, apága la luz",
+            "Nexa, apaga la lúz",
+            "Nexa,\napagá la luz",
+            "Nexa? apagá la luz",
+            "Nexa, apaga la luz...",
+            "Nexa, enciende la luz amarilla",
+            "Nexa, apagar la luz",
+        ] {
+            assert_eq!(named_light_body(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn named_continuation_requires_a_known_lower_bound_after_the_reply_and_native_flags() {
+        let text = "Nexa, apagá la luz";
+        let previous = Previous::Light(Some(LightPermit {
+            started: Duration::ZERO,
+            expires: LIGHT_WINDOW,
+            started_ms: 1000,
+            captured_ms: 4100,
+        }));
+        // Revision zero is a valid running epoch. claim() separately checks
+        // equality with the parent and consumes the sole permission.
+        let u = AudioUtterance {
+            kind: UtteranceKind::FollowUp.into(),
+            captured_at_unix_ms: 4100,
+            audio_start_bound_unix_ms: 1001,
+            ..Default::default()
+        };
+        assert_eq!(previous.addressed_light(&u, text), Some("apagá la luz"));
+        for lost in [
+            Previous::None,
+            Previous::Light(None),
+            Previous::General {
+                expires: LIGHT_WINDOW,
+            },
+        ] {
+            assert_eq!(lost.addressed_light(&u, text), None);
+        }
+        let changes: [fn(&mut AudioUtterance); 13] = [
+            |x| x.audio_start_bound_unix_ms = 0,
+            |x| x.audio_start_bound_unix_ms = 1000,
+            |x| x.audio_start_bound_unix_ms = 4101,
+            |x| x.kind = UtteranceKind::Command.into(),
+            |x| x.kind = UtteranceKind::Ambient.into(),
+            |x| x.kind = UtteranceKind::MultiRateWake.into(),
+            |x| x.uncontested_wake = true,
+            |x| x.ambiguous_source = true,
+            |x| x.continues_segment = true,
+            |x| x.leading_speech_cut = true,
+            |x| x.wake_score = 0.9,
+            |x| x.wake_score = f32::NAN,
+            |x| x.parakeet_shadow_text = "Nexa, ¿apagá la luz?".into(),
+        ];
+        for change in changes {
+            let mut altered = u.clone();
+            change(&mut altered);
+            assert_eq!(previous.addressed_light(&altered, text), None);
         }
     }
 

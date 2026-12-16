@@ -90,17 +90,26 @@ async fn literal_local_off_is_a_complete_first_request() -> Result {
 // window. This is not an independent wake or a proposed general permission.
 #[tokio::test]
 async fn a_named_off_after_a_confirmed_local_on_uses_the_same_single_permit() -> Result {
-    for (text, delay, cut, expected) in [
-        (VOSEO, 3, true, false),
-        (VOSEO, 8, false, false),
-        ("Apagá la luz", 3, false, true),
-        (VOSEO, 3, false, true),
+    for (text, delay, cut, shadow, epoch, expected) in [
+        (VOSEO, 3, true, "", 7, false),
+        (VOSEO, 8, false, "", 7, false),
+        (VOSEO, 1, false, "", 7, false), // The clip can overlap the previous reply.
+        (VOSEO, 3, false, "Nexa, prendé la luz", 7, false),
+        (VOSEO, 3, false, "Nexa, ¿apagá la luz?", 7, false),
+        ("Nexa, apagá el escritorio", 3, false, "", 7, false),
+        ("Nexa, apagá la luz del living", 3, false, "", 7, false),
+        ("Nexa, apagá la luz y el aire", 3, false, "", 7, false),
+        ("Apagá la luz", 3, false, "", 7, true),
+        (VOSEO, 3, false, "", 7, true),
+        (PLAIN, 3, false, VOSEO, 0, true),
+        ("NEXA APAGÁ LA LUZ.", 3, false, "", 7, true),
     ] {
         let (mut h, ha) = setup_fixture(Mode::Healthy, true, 1, true).await?;
         private_review::private_mode(&mut h, true).await?;
         let mut events = room_events(&mut h).await?;
-        h.capture_clip("Nexa, prendé la luz", primary(&h, "first", ""))
-            .await?;
+        let mut first = primary(&h, "first", "");
+        first.capture_epoch = epoch;
+        h.capture_clip("Nexa, prendé la luz", first).await?;
         assert_eq!(turn(&mut events, "first").await?["admitted"], true);
         assert_eq!(
             receive(&mut h.spoken).await?,
@@ -115,7 +124,8 @@ async fn a_named_off_after_a_confirmed_local_on_uses_the_same_single_permit() ->
             );
         }
         h.clock.advance(delay);
-        let mut clip = primary(&h, "second", "");
+        let mut clip = primary(&h, "second", shadow);
+        clip.capture_epoch = epoch;
         clip.kind = Kind::FollowUp.into();
         clip.uncontested_wake = false;
         clip.wake_score = 0.0;
@@ -138,7 +148,7 @@ async fn a_named_off_after_a_confirmed_local_on_uses_the_same_single_permit() ->
         let requests = sent(&ha).await;
         assert_eq!(
             row["admitted"], expected,
-            "{text:?} delay={delay} cut={cut}: {row}, tail checks={checks}, POST={requests:?}"
+            "{text:?} delay={delay} cut={cut} shadow={shadow:?} epoch={epoch}: {row}, tail checks={checks}, POST={requests:?}"
         );
         let mut plan = vec!["light/turn_on"];
         if expected {
