@@ -252,3 +252,98 @@ fn the_full_veto_survives_later_frames_rejections_and_cancellation() {
         assert!(hold.is_none());
     }
 }
+
+#[test]
+fn a_third_voice_cannot_make_a_cycle_or_inherit_a_losers_tie() {
+    let triples: Vec<_> = completion_orders()
+        .into_iter()
+        .filter(|order| order[3] == 3)
+        .collect();
+    assert_eq!(triples.len(), 6);
+    assert!(triples.contains(&[1, 2, 0, 3]));
+    for starts in &triples {
+        for &ends in &triples {
+            for identical in [true, false] {
+                for (third, strongest) in [(0.03, 2), (0.05, 3), (0.08, 1)] {
+                    let arb = candidate();
+                    arb.synthetic_rank_frame(0, true);
+                    let t = Instant::now();
+                    let mut claims = [const { None }; 4];
+                    // Equal peaks and wake scores. After three voiced frames
+                    // only the sustained levels can distinguish these signals.
+                    for &i in &starts[..3] {
+                        let c = arb.begin(ROOMS[i], t, 0.74, 0.11);
+                        let level = if i == 2 { third } else { 0.05 };
+                        for _ in 0..3 {
+                            c.observe_frame(level, 0.88, 0.01);
+                        }
+                        claims[i] = Some(c);
+                    }
+                    arb.synthetic_rank_frame(1, identical);
+                    let actual = finish(claims, ends, [0.01; 4], t + Duration::from_millis(960));
+                    let expected = if strongest == 1 {
+                        (
+                            2,
+                            SourceEvidence {
+                                alone: false,
+                                ambiguous: false,
+                            },
+                        )
+                    } else if identical {
+                        (0, AMBIGUOUS)
+                    } else {
+                        let first = starts.iter().find(|&&slot| slot < strongest).unwrap();
+                        (*first, AMBIGUOUS)
+                    };
+                    assert_eq!(
+                        actual,
+                        [expected],
+                        "{starts:?} {ends:?} identical={identical} third={third}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn later_leader(drop_first: bool, order: [usize; 4]) -> Vec<(usize, SourceEvidence)> {
+    let arb = candidate();
+    let t = Instant::now();
+    arb.synthetic_rank_frame(0, false);
+    let mut lost = Some(voiced(&arb, ROOMS[0], t, 0.12));
+    arb.synthetic_rank_frame(1, false);
+    if drop_first {
+        drop(lost.take());
+    }
+    let weak = t + Duration::from_millis(80);
+    let first = voiced(&arb, ROOMS[1], weak, 0.02);
+    let second = voiced(&arb, ROOMS[2], weak, 0.03);
+    drop(lost);
+    arb.synthetic_rank_frame(2, false);
+    let leader = voiced(&arb, ROOMS[3], weak + Duration::from_millis(80), 0.08);
+    let at = t + Duration::from_millis(1040);
+    let result = finish(
+        [None, Some(first), Some(second), Some(leader)],
+        order,
+        [0.01; 4],
+        at,
+    );
+    // The last overlapping claimant has completed. A new, independent
+    // command must not inherit a stale disconnect or an ambiguous tie.
+    arb.synthetic_rank_frame(3, false);
+    let later = at + OVERLAP_WINDOW + Duration::from_millis(1);
+    let fresh = voiced(&arb, ROOMS[0], later, 0.04);
+    let (verdict, hold, evidence) = fresh.finish_capture(0.01, later, true);
+    assert_eq!(verdict, ArbitrationOutcome::Won);
+    assert!(hold.is_none() && evidence.alone && !evidence.ambiguous);
+    result
+}
+
+#[test]
+fn a_later_stronger_winner_must_keep_the_same_frame_disconnect_uncertainty() {
+    for order in completion_orders().into_iter().filter(|o| o[3] == 0) {
+        let known = later_leader(false, order);
+        assert_eq!(known, [(3, AMBIGUOUS)]);
+        assert_eq!(later_leader(true, order), known, "{order:?}");
+    }
+}
