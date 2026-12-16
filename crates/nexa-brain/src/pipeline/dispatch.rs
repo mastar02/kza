@@ -1508,6 +1508,82 @@ mod tests {
     use nexa_nlu::router_engine::RouterEngine;
 
     #[test]
+    fn cv1_exhausts_the_ascii_neighborhood_against_direct_and_inferred_commands() {
+        use crate::pipeline::reread::uncertain_light_verb;
+        use nexa_nlu::grammar::{CommandGrammar, GrammarMatch, InferredActionLimit};
+        use std::collections::BTreeSet;
+
+        // Independently enumerate every one-letter substitution, including
+        // vowels, inflections and the initial. Positions are zero-based.
+        let seeds: [(&str, &[usize]); 7] = [
+            ("apagame", &[1, 3]),
+            ("apagadme", &[1, 3]),
+            ("prendeme", &[1, 3, 4]),
+            ("prendedme", &[1, 3, 4]),
+            ("encendeme", &[1, 2, 4, 5]),
+            ("encendedme", &[1, 2, 4, 5]),
+            ("enciendeme", &[1, 2, 5, 6]),
+        ];
+        let mut seen = BTreeSet::new();
+        let mut candidates = 0;
+        let grammar = CommandGrammar::default();
+        let router = RouterEngine::default();
+        let context = RouteContext {
+            acoustic_wake: true,
+            source_room: Some("living"),
+            wake_score: 0.98,
+            rms: 0.08,
+            ..Default::default()
+        };
+        for (seed, positions) in seeds {
+            for (i, old) in seed.char_indices() {
+                for new in 'a'..='z' {
+                    if new == old {
+                        continue;
+                    }
+                    let mut word = seed.to_owned();
+                    word.replace_range(i..=i, &new.to_string());
+                    let expected = positions.contains(&i) && !"aeiou".contains(new);
+                    let singular = format!("nexa, {word} la luz por favor.");
+                    assert_eq!(uncertain_light_verb(&singular), expected, "{singular}");
+                    if !expected {
+                        continue;
+                    }
+                    assert!(seen.insert(word.clone()), "{word}");
+                    for text in [singular, format!("nexa {word} las luces")] {
+                        assert!(uncertain_light_verb(&text), "{text}");
+                        let turn = router.route(&text, context);
+                        assert!(!requests_effect(&turn.route), "{text}");
+                        assert!(
+                            !matches!(
+                                grammar.parse(&text, context.source_room),
+                                GrammarMatch::Command(_)
+                            ),
+                            "{text}"
+                        );
+                        assert_ne!(
+                            router.inferred_action_limit(&text),
+                            InferredActionLimit::LocalLightOn,
+                            "{text}"
+                        );
+                        assert!(
+                            router.inferred_home_command(&text, "living").is_none(),
+                            "{text}"
+                        );
+                        if matches!(turn.route, Route::SlowLlm) && turn.acceptance.accept {
+                            assert!(router.home_state_query(&turn, "living").is_none(), "{text}");
+                            assert!(router.requested_local_read(&turn, "").is_none(), "{text}");
+                            candidates += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), 440);
+        eprintln!("CV1 eligible chats before evidence gates: {candidates}/880");
+    }
+
+    #[test]
     fn model_deadline_alone_never_authorizes_an_effect() {
         let mut window = ModelActionWindow {
             deadline_ms: 100,
