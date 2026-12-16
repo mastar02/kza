@@ -628,14 +628,17 @@ _FLOOR = (
 )
 _HF4_FLOOR = dict.fromkeys(range(1, len(_FLOOR) + 1), 0)
 _HF5_FLOOR = {**_HF4_FLOOR, 8: 2}
+_FLOOR_WIRES = {"hf4": _HF4_FLOOR, "hf5": _HF5_FLOOR, "hf6": {**_HF5_FLOOR, 9: 2}}
 _PEER_VOICE = ("opportunities", "assessed", "speech_like")
 _HF5_PEER = dict.fromkeys(range(1, len(_PEER_VOICE) + 1), 0)
 
 
-def _coverage_version(starts, floor, peer_voice):
-    modes = (starts, floor, peer_voice)
+def _coverage_version(starts, floor, peer_voice, early_voice):
+    modes = (starts, floor, peer_voice, early_voice)
     if any(type(flag) is not bool for flag in modes) or sum(modes) > 1:
         raise ValueError()
+    if early_voice:
+        return "hf6"
     if peer_voice:
         return "hf5"
     return "hf4" if floor else "pc2" if starts else "pc1"
@@ -658,14 +661,10 @@ def starts_block(data, primary_frames):
     return dict(zip(_STARTS, counts, strict=True))
 
 
-def _peer_counts(data, sustained, runs):
+def _peer_counts(data, lower, upper):
     row = singular(fields(data, _HF5_PEER))
     counts = [number(row.get(tag, 0)) for tag in _HF5_PEER]
     opportunities, assessed, speech_like = counts
-    # Each run of s sustained frames contributes ceil(s / 25) opportunities.
-    # The first in every run costs one frame, all additional ones cost 25.
-    lower = max(runs, (sustained + 24) // 25)
-    upper = runs + (sustained - runs) // 25
     if (
         not lower <= opportunities <= upper
         or not speech_like <= assessed <= opportunities
@@ -674,8 +673,8 @@ def _peer_counts(data, sustained, runs):
     return dict(zip(_PEER_VOICE, counts, strict=True))
 
 
-def _floor_counts(data, n, *, peer_voice):
-    row = singular(fields(data, _HF5_FLOOR if peer_voice else _HF4_FLOOR))
+def _floor_counts(data, n, version):
+    row = singular(fields(data, _FLOOR_WIRES[version]))
     counts = [number(row.get(tag, 0)) for tag in _HF4_FLOOR]
     paired, low, sustained, quiet, raised, strong, runs = counts
     # Every sustained run consumes 74 earlier low frames. Discontinuities
@@ -690,15 +689,31 @@ def _floor_counts(data, n, *, peer_voice):
     ):
         raise ValueError()
     result = {"measured_frames": n, **dict(zip(_FLOOR, counts, strict=True))}
-    if peer_voice:
+    if version in ("hf5", "hf6"):
         if 8 not in row:
             raise ValueError()
-        result.update(_peer_counts(row[8], sustained, runs))
+        # Each run of s sustained frames contributes ceil(s / 25) opportunities.
+        # The first in every run costs one frame, all additional ones cost 25.
+        lower = max(runs, (sustained + 24) // 25)
+        upper = runs + (sustained - runs) // 25
+        result.update(_peer_counts(row[8], lower, upper))
+    if version == "hf6":
+        if 9 not in row:
+            raise ValueError()
+        # Every run reaching 75 has already crossed both 25 and 50.
+        # Only other, shorter runs can supply additional complete windows.
+        required = 2 * runs
+        remaining = low - sustained - 74 * runs
+        early = _peer_counts(row[9], required, required + remaining // 25)
+        result.update(("early_" + key, value) for key, value in early.items())
     return result
 
 
-def coverage_block(data, *, starts=False, floor=False, peer_voice=False):
-    floor = _coverage_version(starts, floor, peer_voice) in ("hf4", "hf5")
+def coverage_block(
+    data, *, starts=False, floor=False, peer_voice=False, early_voice=False
+):
+    version = _coverage_version(starts, floor, peer_voice, early_voice)
+    floor = version in _FLOOR_WIRES
     wires = _HF4_COVERAGE if floor else _PC2_COVERAGE if starts else None
     row = singular(fields(data, wires))
     if (starts and 11 not in row) or (floor and 12 not in row):
@@ -721,17 +736,19 @@ def coverage_block(data, *, starts=False, floor=False, peer_voice=False):
     ):
         raise ValueError()
     if floor:
-        return _floor_counts(paired, n, peer_voice=peer_voice)
+        return _floor_counts(paired, n, version)
     result = dict(zip(_COVERAGE, counts, strict=True))
     if starts:
         result["starts"] = starts_block(outcomes, p)
     return result
 
 
-def coverage_snapshot(channel, *, starts=False, floor=False, peer_voice=False):
-    version = _coverage_version(starts, floor, peer_voice)
+def coverage_snapshot(
+    channel, *, starts=False, floor=False, peer_voice=False, early_voice=False
+):
+    version = _coverage_version(starts, floor, peer_voice, early_voice)
     strict = version != "pc1"
-    has_floor = version in ("hf4", "hf5")
+    has_floor = version in _FLOOR_WIRES
     call = channel.unary_unary("/nexa.v1.AudioService/GetMicrophones")
     payload = call(
         b"",
@@ -769,7 +786,11 @@ def coverage_snapshot(channel, *, starts=False, floor=False, peer_voice=False):
             ):
                 raise ValueError()
             block = coverage_block(
-                data[18], starts=starts, floor=floor, peer_voice=peer_voice
+                data[18],
+                starts=starts,
+                floor=floor,
+                peer_voice=peer_voice,
+                early_voice=early_voice,
             )
             if has_floor and block["measured_frames"] > number(data.get(6, 0)):
                 raise ValueError()
@@ -780,11 +801,17 @@ def coverage_snapshot(channel, *, starts=False, floor=False, peer_voice=False):
     return {name.decode("ascii"): rooms[name] for name in ROOMS}
 
 
-def private_coverage(connect, *, starts=False, floor=False, peer_voice=False):
+def private_coverage(
+    connect, *, starts=False, floor=False, peer_voice=False, early_voice=False
+):
     try:
         with connect("audio") as audio:
             result = coverage_snapshot(
-                audio, starts=starts, floor=floor, peer_voice=peer_voice
+                audio,
+                starts=starts,
+                floor=floor,
+                peer_voice=peer_voice,
+                early_voice=early_voice,
             )
     except Exception:
         # RPC failures and malformed payloads must not disclose their content.
@@ -804,12 +831,19 @@ def local_channel(grpc, path):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["private-peer-voice"] and len(sys.argv) != 2:
+    if (
+        sys.argv[1:2] in (["private-peer-voice"], ["private-early-voice"])
+        and len(sys.argv) != 2
+    ):
         raise SystemExit(2)
     try:
         import grpc
     except Exception:
-        if sys.argv[1:] in (["private-floor"], ["private-peer-voice"]):
+        if sys.argv[1:] in (
+            ["private-floor"],
+            ["private-peer-voice"],
+            ["private-early-voice"],
+        ):
             raise SystemExit(1) from None
         raise
 
@@ -826,6 +860,8 @@ if __name__ == "__main__":
         raise SystemExit(private_coverage(client, floor=True))
     if sys.argv[1:] == ["private-peer-voice"]:
         raise SystemExit(private_coverage(client, peer_voice=True))
+    if sys.argv[1:] == ["private-early-voice"]:
+        raise SystemExit(private_coverage(client, early_voice=True))
     if sys.argv[1:] == ["human"]:
         with client("audio") as channel:
             print(datetime.now(timezone.utc).isoformat(timespec="seconds"))
