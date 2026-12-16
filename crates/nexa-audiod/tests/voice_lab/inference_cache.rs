@@ -721,6 +721,11 @@ impl Cache {
         self.guard_rejections
     }
 
+    /// Digest of the same bytes that passed the decoder and adapter checks.
+    pub(super) fn loaded_sha256(&self) -> Option<&str> {
+        self.loaded.as_deref()
+    }
+
     pub(super) fn paced_pairs_only(&self) -> bool {
         self.loaded.is_some()
             && self.follows.is_none()

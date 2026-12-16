@@ -41,6 +41,10 @@ use tonic::Request;
 mod inference_cache;
 
 #[cfg(feature = "voice-lab")]
+#[path = "voice_lab/ambient.rs"]
+mod ambient;
+
+#[cfg(feature = "voice-lab")]
 #[path = "voice_lab/delayed_probe.rs"]
 mod delayed_probe;
 
@@ -312,7 +316,7 @@ impl Lab {
         clock: Option<cadence::Cadence>,
         #[cfg(feature = "voice-lab")] mut readings: Option<&mut early_tail::Readings>,
         #[cfg(feature = "voice-lab")] cursor: Option<inference_cache::Cursor>,
-        #[cfg(feature = "voice-lab")] mut follows: Option<&mut inference_cache::Follows>,
+        #[cfg(feature = "voice-lab")] mut observer: Option<ambient::Observer<'_>>,
         #[cfg(feature = "voice-lab")] rearm: Option<Arc<LabProbeRearm>>,
     ) -> Value {
         let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
@@ -326,8 +330,12 @@ impl Lab {
             )
             .unwrap(),
         );
+        #[cfg(feature = "voice-lab")]
+        let include_ambient = observer.as_ref().is_some_and(ambient::Observer::ambient);
+        #[cfg(not(feature = "voice-lab"))]
+        let include_ambient = false;
         let mut events = service
-            .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+            .subscribe_utterances(Request::new(SubscribeUtterancesRequest { include_ambient }))
             .await
             .unwrap()
             .into_inner();
@@ -405,11 +413,14 @@ impl Lab {
                     #[cfg(feature = "voice-lab")]
                     let received = readings.as_ref().map(|_| Instant::now());
                     #[cfg(feature = "voice-lab")]
-                    if let Some(log) = follows.as_deref_mut() {
+                    if let Some(log) = observer.as_mut() {
                         log.observe(&u, &pcm, false);
                     }
-                    if u.kind() == UtteranceKind::FollowUp { continue; }
-                    assert!(matches!(u.kind(), UtteranceKind::Command | UtteranceKind::MultiRateWake));
+                    if u.kind() == UtteranceKind::FollowUp || (include_ambient && u.kind() == UtteranceKind::Ambient) {
+                        continue;
+                    }
+                    assert!(matches!(u.kind(), UtteranceKind::Command | UtteranceKind::MultiRateWake)
+                        || (include_ambient && u.kind() == UtteranceKind::RecoveredCommand));
                     assert!(u.pcm_f32le.len().is_multiple_of(4));
                     endpoints.push(WaitForCommandTailRequest {
                         utterance_id: u.utterance_id,
@@ -419,6 +430,12 @@ impl Lab {
                     #[cfg(feature = "voice-lab")]
                     if let Some(log) = readings.as_deref_mut() {
                         log.observe(received.unwrap(), &service, endpoints.last().unwrap());
+                    }
+                    // PC4-A has already bound the exact delivery to the WAV.
+                    // Keep the ordinary publication count and tail calls, not the text.
+                    if include_ambient {
+                        clips.push(json!({}));
+                        continue;
                     }
                     let samples: Vec<_> = u.pcm_f32le.as_chunks::<4>().0.iter()
                         .map(|b| f32::from_le_bytes(*b)).collect();
@@ -457,7 +474,15 @@ impl Lab {
         // Observe anything already published after the normal snapshot.
         // Neither extend the live window nor change the ordinary counters.
         #[cfg(feature = "voice-lab")]
-        if let Some(log) = follows {
+        if let Some(mut log) = observer {
+            if let ambient::Observer::All(capture) = &mut log {
+                let health = service
+                    .get_health(Request::new(Empty {}))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                capture.seal(&health.detail);
+            }
             drop(service);
             while let Some(event) = events.next().await {
                 log.observe(&event.unwrap(), &pcm, true);
@@ -866,7 +891,7 @@ async fn synthetic_capture() {
             clock.clone(),
             readings.as_mut(),
             cursor.clone(),
-            follows.as_mut(),
+            follows.as_mut().map(ambient::Observer::Follows),
             rearm.clone(),
         );
         #[cfg(not(feature = "voice-lab"))]
