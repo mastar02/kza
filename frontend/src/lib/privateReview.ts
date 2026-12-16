@@ -56,7 +56,9 @@ export type Guess = {
 export type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
 const levelKeys = ['samples', 'peak_abs', 'rms_floor', 'bias_abs', 'zeros', 'zero_run', 'repeat_frames',
   'near_full', 'rails', 'x2_limit', 'x4_limit'] as const
-export type ClipLevels = Record<typeof levelKeys[number], number>
+const windowKeys = ['blocks', 'quiet', 'strong', 'near_full', 'gap_runs', 'gap_blocks', 'max_gap'] as const
+export type ClipWindows = Record<typeof windowKeys[number], number>
+export type ClipLevels = Record<typeof levelKeys[number], number> & { windows?: ClipWindows }
 type ReplayFailure = 'empty' | 'quality' | 'storage'
 type SignalResult =
   | { status: 'done'; text: string; guess: Guess }
@@ -129,14 +131,34 @@ function permitsReplay(failure: keyof typeof failures): failure is ReplayFailure
   return failure === 'empty' || failure === 'quality' || failure === 'storage'
 }
 
-function hasLevelFields(value: Record<string, unknown>): value is ClipLevels {
-  return exact(value, levelKeys) && levelKeys.every(key => count(value[key]) && !Object.is(value[key], -0))
+function hasCounts<K extends string>(value: Record<string, unknown>, keys: readonly K[]): value is Record<K, number> {
+  return exact(value, keys) && keys.every(key => count(value[key]) && !Object.is(value[key], -0))
+}
+
+function clipWindows(value: unknown, levels: ClipLevels): ClipWindows {
+  const bad = () => new Error('Invalid private clip windows')
+  const r = record(value)
+  if (!r || !hasCounts(r, windowKeys)) throw bad()
+  const { blocks, quiet, strong, near_full: near, gap_runs: runs, gap_blocks: gaps, max_gap: longest } = r
+  const { samples, near_full: nearSamples, peak_abs: peak, zeros } = levels
+  // near_full counts samples in the parent and complete 20 ms windows here.
+  // Bound the counts before multiplying. Even the longest clip has at most 350 windows.
+  if (blocks !== Math.floor(samples / 320) || quiet + strong > blocks || near > strong ||
+      near > nearSamples || nearSamples > 320 * near + samples % 320 ||
+      strong > samples - zeros || (peak <= 32 && quiet !== blocks) || (peak < 512 && strong !== 0) ||
+      runs > gaps || gaps > quiet || (runs === 0
+        ? gaps !== 0 || longest !== 0
+        : runs + 1 > strong || longest < 1 || longest > gaps ||
+          longest + runs - 1 > gaps || gaps > longest * runs)) throw bad()
+  return { ...r }
 }
 
 function clipLevels(value: unknown, duration: number): ClipLevels {
   const bad = () => new Error('Invalid private clip levels')
-  const r = record(value)
-  if (!r || !hasLevelFields(r)) throw bad()
+  const input = record(value)
+  if (!input) throw bad()
+  const { windows, ...r } = input
+  if (!hasCounts(r, levelKeys)) throw bad()
   const { samples, peak_abs: peak, rms_floor: rms, bias_abs: bias, zeros, zero_run: run,
     repeat_frames: repeats, near_full: near, rails, x2_limit: x2, x4_limit: x4 } = r
   // S16 mono at 16 kHz. Only complete 80 ms blocks participate in repeats.
@@ -150,7 +172,7 @@ function clipLevels(value: unknown, duration: number): ClipLevels {
       (rails > 0 && peak < 32767) || (peak === 32768 && rails === 0) ||
       repeats > Math.max(0, Math.floor(samples / 1280) - 1) ||
       (repeats > 0 && nonzero < repeats + 1)) throw bad()
-  return { ...r }
+  return Object.hasOwn(input, 'windows') ? { ...r, windows: clipWindows(windows, r) } : r
 }
 
 function signalReading(value: unknown, duration: number): SignalReading {
@@ -474,7 +496,8 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
   let older = 0
   const rows = items.map((item, i): PrivateRow => {
     const row = record(item)
-    if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'other_neutral') ||
+    if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'windows') ||
+        Object.hasOwn(row, 'other_neutral') ||
         Object.hasOwn(row, 'vad_voice_ms') || row.room_id !== room || !positive(row.index) || row.index >= cursor ||
         !positive(row.at_ms) || !positive(row.duration_ms) || row.duration_ms > 12000 ||
         !positive(row.expires_at) || row.expires_at > Math.floor(row.at_ms / 1000) + 86400 ||

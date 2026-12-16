@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { privatePage, type ClipLevels } from '../src/lib/privateReview'
+import { privatePage, type ClipLevels, type ClipWindows } from '../src/lib/privateReview'
 import sample from './privateSignalTrials.json'
 import wire from './privateReviewWire.json'
 import incomplete from './privateIncomplete.json'
@@ -112,5 +112,121 @@ describe('private signal levels', () => {
       { ...levels, x2_limit: 2, x4_limit: 1 }, { ...levels, zeros: 1, zero_run: 1 },
       { ...constant(8192), x4_limit: 0 }, { ...constant(8191), x4_limit: 1 },
     ]) expect(() => project(invalid)).toThrow()
+  })
+})
+
+const windows: ClipWindows = {
+  blocks: 100, quiet: 24, strong: 60, near_full: 0, gap_runs: 3, gap_blocks: 14, max_gap: 8,
+}
+const mixed = { ...constant(1024), rms_floor: 700, bias_abs: 0, repeat_frames: 0 }
+const decode = (value: unknown, parent: ClipLevels = mixed) =>
+  project({ ...parent, windows: value }, parent.samples / 16)?.windows
+const noGaps = { gap_runs: 0, gap_blocks: 0, max_gap: 0 }
+
+describe('private 20 ms level windows', () => {
+  it.each(profiles)('copies optional counts for %s only inside validated replay levels', key => {
+    const parse = (reading: object) => read({ ...sample, channels: wire.channels,
+      signal_trials: { ...sample.signal_trials, [key]: reading } }).signal_trials![key]
+    const extended = { ...measured, levels: { ...mixed, windows } }
+    expect(parse(measured)).toEqual(measured)
+    expect(parse(extended)).toEqual(extended)
+    expect(parse(extended)?.levels?.windows).not.toBe(windows)
+    const failed = { ...missing, failure: 'quality', replay, levels: extended.levels }
+    expect(parse(failed)).toEqual(failed)
+    for (const reading of [{ ...measured, windows }, { ...done, levels: extended.levels },
+      { ...pending, replay, levels: extended.levels }, { ...measured, replay: { ...replay, windows } },
+      { ...extended, levels: { ...mixed, samples: 1, windows } }]) expect(() => parse(reading)).toThrow()
+  })
+
+  it('keeps ambient and incomplete windows diagnostic and limited to the active channel', () => {
+    const ambient = { ...item({ ...mixed, windows }), channels: wire.channels, kind: 'conversation',
+      session: 1, admitted: null, evaluation: { ...sample.evaluation, origin: 'ambient' } }
+    const partial = { ...incomplete, signal_trials: { ...incomplete.signal_trials,
+      neutral: { ...measured, levels: { ...constant(0, incomplete.duration_ms), windows: {
+        ...noGaps, blocks: 254, quiet: 254, strong: 0, near_full: 0,
+      } } },
+    } }
+    for (const source of [ambient, partial]) {
+      const row = read(source)
+      expect(row.admitted).toBe(source.admitted)
+      expect(row.signal_trials?.neutral.levels?.windows?.blocks).toBe(source.duration_ms / 20)
+      expect(() => read({ ...source, signal_trials: { ...source.signal_trials,
+        other_neutral: source.signal_trials.neutral } })).toThrow()
+    }
+    for (const cut of [{ interrupted: true }, { continues: true }]) expect(() => read({ ...ambient, ...cut })).toThrow()
+  })
+
+  it('validates the complete page and rejects misplaced fields or a single bad window', () => {
+    const entry = item({ ...mixed, windows })
+    const full = Array.from({ length: 24 }, (_, i) => ({ ...entry, index: 24 - i, older: i === 23 }))
+    const page = privatePage(full, 'fixture', 'rev', 0)
+    expect(page.older).toBe(1)
+    expect(page.rows).toHaveLength(24)
+    expect(page.rows.every(r => r.signal_trials?.neutral.levels?.windows?.blocks === 100)).toBe(true)
+    const invalid = { ...item({ ...mixed, windows: { ...windows, max_gap: 1 } }), index: 1 }
+    expect(() => privatePage([...full.slice(0, -1), invalid], 'fixture', 'rev', 0)).toThrow()
+    for (const row of [{ ...sample, windows }, { ...sample, channels: { ...wire.channels, windows } },
+      { ...sample, evaluation: { ...sample.evaluation, windows } },
+      { ...sample, signal_trials: { ...sample.signal_trials, windows } }]) expect(() => read(row)).toThrow()
+  })
+
+  it('rejects non-integers, overflow, partial records and fields carrying any extra data', () => {
+    for (const value of [null, undefined, true, [], Object.values(windows), {}, { ...windows, offsets: [] }]) {
+      expect(() => decode(value)).toThrow()
+    }
+    for (const key of Object.keys(windows)) {
+      const partial = { ...windows }
+      Reflect.deleteProperty(partial, key)
+      expect(() => decode(partial)).toThrow()
+      for (const value of [-1, -0, 0.1, '0', NaN, Infinity, 0xffff_ffff, 2 ** 32, 2 ** 53, false, null, [1]]) {
+        expect(() => decode({ ...windows, [key]: value })).toThrow()
+      }
+    }
+  })
+
+  it('accepts exact boundaries, digital silence, negative rails and sub-block clips', () => {
+    for (const ms of [1, 19, 20, 21, 39, 40, 79, 80, 81, 5080, 6960, 7000]) {
+      const blocks = Math.floor(ms / 20)
+      for (const peak of [0, 1, 32, 33, 511, 512, 32440, 32441, 32767, 32768]) {
+        const w = { ...noGaps, blocks, quiet: peak <= 32 ? blocks : 0,
+          strong: peak >= 512 ? blocks : 0, near_full: peak >= 32441 ? blocks : 0 }
+        expect(decode(w, constant(peak, ms))).toEqual(w)
+      }
+      const bad = { ...noGaps, blocks: blocks + 1, quiet: 0, strong: 0, near_full: 0 }
+      expect(() => decode(bad, constant(33, ms))).toThrow()
+    }
+    const quiet = { ...noGaps, blocks: 100, quiet: 99, strong: 0, near_full: 0 }
+    expect(() => decode(quiet, constant(32))).toThrow()
+    expect(() => decode({ ...quiet, strong: 1 }, constant(511))).toThrow()
+    const sparse = { ...mixed, zeros: mixed.samples - 1, zero_run: mixed.samples - 1,
+      peak_abs: 10000, rms_floor: 55, x4_limit: 1 }
+    expect(decode({ ...quiet, strong: 1 }, sparse)?.strong).toBe(1)
+    expect(() => decode({ ...quiet, quiet: 98, strong: 2 }, sparse)).toThrow()
+  })
+
+  it('bounds near-full samples by the matching windows and only the uncounted tail', () => {
+    // 41 ms = two whole windows and 16 samples.
+    const check = (near: number, samples: number, strong = 2) =>
+      decode({ ...noGaps, blocks: 2, quiet: 0, strong, near_full: near },
+        { ...constant(32768, 41), rails: 1, near_full: samples })
+    expect(check(0, 16)?.near_full).toBe(0)
+    expect(check(1, 336)?.near_full).toBe(1)
+    expect(check(2, 2)?.near_full).toBe(2)
+    for (const invalid of [() => check(0, 17), () => check(1, 337), () => check(2, 1), () => check(2, 2, 1)]) {
+      expect(invalid).toThrow()
+    }
+  })
+
+  it('permits shared strong endpoints and both inclusive gap bounds', () => {
+    const edge = { ...windows, strong: 5, gap_runs: 4, max_gap: 5 }
+    for (const gap_blocks of [8, 20]) expect(decode({ ...edge, gap_blocks })?.gap_blocks).toBe(gap_blocks)
+    expect(decode({ ...windows, ...noGaps })?.gap_runs).toBe(0)
+    const long = { blocks: 350, quiet: 174, strong: 175, near_full: 0, gap_runs: 174, gap_blocks: 174, max_gap: 1 }
+    expect(decode(long, { ...mixed, samples: 112000 })).toEqual(long)
+    for (const change of [
+      { gap_blocks: 7 }, { gap_blocks: 21 }, { strong: 4 }, { strong: 77 },
+      { quiet: 13 }, { gap_runs: 15 }, { max_gap: 15 }, { max_gap: 0 },
+      { gap_runs: 0 }, { gap_runs: 0, max_gap: 0 }, { gap_runs: 0, gap_blocks: 0 },
+    ]) expect(() => decode({ ...edge, ...change })).toThrow()
   })
 })
