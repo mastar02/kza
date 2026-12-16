@@ -85,6 +85,24 @@ fn ambiguous_prohibition(folded: &str) -> bool {
     super::canonical_room(target).is_some()
 }
 
+// A prohibition can omit its object. With an explicit noun, require a
+// device or room to keep "prohibido prender fuego" conversational.
+fn prohibited_switch(folded: &str) -> bool {
+    SWITCH_PROHIBITION.captures_iter(folded).any(|m| {
+        m.name("clitic").is_some()
+            || m.name("target").is_none_or(|noun| {
+                entity_at(noun.as_str()).is_some() || super::canonical_room(noun.as_str()).is_some()
+            })
+    })
+}
+
+// "A qué hora es la función" asks about a schedule.
+fn clock_question(folded: &str) -> bool {
+    CLOCK_QUESTION
+        .find_iter(folded)
+        .any(|q| folded[..q.start()].split_whitespace().next_back() != Some("a"))
+}
+
 /// Determine why speech cannot authorize an immediate action.
 pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
     let folded = words(core);
@@ -97,6 +115,15 @@ pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
     {
         return Some(GrammarBlock::InvalidBrightness);
     }
+    // Require the clock request inside the quotation itself. Titles and
+    // other quoted words elsewhere in a live question are not evidence.
+    if folded.contains("hora")
+        && QUOTATION
+            .captures_iter(core)
+            .any(|q| clock_question(&words(&q[1])))
+    {
+        return Some(GrammarBlock::ReportedSpeech);
+    }
     // A remembered question can be about the clock, with no appliance
     // token. Do not mistake the quoted question for a live request.
     if !has_device
@@ -106,7 +133,7 @@ pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
         && !ambiguous_prohibition(&folded)
         && !recalled_question(&folded)
     {
-        return None;
+        return prohibited_switch(&folded).then_some(GrammarBlock::Negation);
     }
     if let Some(reason) = speech_context(core, &folded) {
         return Some(reason);
@@ -118,14 +145,19 @@ pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
 }
 
 // A clock mention with reported speech can contain an intact time query.
-// The reporting marker must precede the clock phrase. Do not use a date,
-// "hora", or a past-tense word alone to exclude a current question.
+// A reporting verb normally precedes it. An explicit topic ("lo de la
+// hora") can also precede the verb. A date or "hora" alone never suffices.
 fn recalled_question(folded: &str) -> bool {
     RECALLED_QUESTION.is_match(folded)
-        || (folded.contains("hora") && REPORTED_CLOCK.is_match(folded))
+        || (folded.contains("hora")
+            && (REPORTED_CLOCK.is_match(folded)
+                || (SPOKEN_QUOTATION.is_match(folded) && clock_question(folded))))
 }
 
 fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
+    if prohibited_switch(folded) {
+        return Some(GrammarBlock::Negation);
+    }
     let checks = [
         (GrammarBlock::Negation, &*NEGATION),
         (GrammarBlock::Conditional, &*CONDITIONAL),
@@ -320,16 +352,31 @@ regex_patterns! {
     );
     DEFERRAL => r"\b(?:manana|mas tarde|despues|luego|en (?:\w+ ){1,5}(?:segundos?|minutos?|horas?)|a las? (?:[0-9]+|una?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce))\b";
     NEGATION => r"\b(?:no|nunca|jamas|tampoco|ni se (?:te|le|les) ocurra) \w+";
+    SWITCH_PROHIBITION => concat!(
+        r"\b(?:que (?:a )?nadie(?: se le ocurra)?|por nada del mundo|bajo ningun concepto|",
+        r"en ningun caso|de ninguna manera|prohibido|ojo con) (?:(?:me|se) )?(?:(?P<clitic>las?|los?) )?",
+        r"(?:apag(?:ar|ue[ns]?)|prend(?:er|a[ns]?)|encend(?:er|as)|encienda[ns]?)\b",
+        r"(?: (?:(?:el|las?|los|es[oa]s?) )?(?P<target>\w+))?"
+    );
+    QUOTATION => r#"["«“‘']([^"«»“”‘’']+)["»”’']"#;
+    CLOCK_QUESTION => concat!(
+        r"\b(?:que horas? (?:es|son|era|eran|tenes|tenemos|tenias)|(?:tenes|tienes) hora|",
+        r"(?:decime|dime|(?:dar|decir|pasar)(?:me)?|sabes|me (?:das|pasas|decis|dirias|darias)) la hora)\b"
+    );
     RECALLED_QUESTION => concat!(
         r"^(?:la|mi|tu|su|nuestra) (?:pregunta|consulta) ",
-        r"(?:(?:anterior|original|del? (?:\w+ ){0,2}\w+) )?",
+        r"(?:(?:anterior|original|(?:por|sobre) la hora|del? (?:\w+ ){0,2}\w+) )?",
         r"(?:fue|era|habia sido) \w"
     );
     REPORTED_CLOCK => concat!(
         r"\b(?:dije|dijo|dijiste|dijeron|dijimos|dicho|decia|decian|",
         r"pregunte|pregunto|preguntaste|preguntaron|preguntamos|preguntado|",
+        r"(?:ejemplo|frase)(?: \w+){0,4} (?:es|era|fue|dice|decia)|",
         r"me acord(?:e|aba) de|me acuerdo de|(?:tuve|tuvo|tuviste|tuvieron) que contestar)",
-        r"(?: \w+){0,12} (?:que horas? (?:es|son|era|eran|tenes|tenemos)|la hora)\b"
+        r"(?: \w+){0,12} (?:que horas? (?:es|son|era|eran|tenes|tenemos|tenias)|(?:tenes|tienes) hora|la hora)\b",
+        r"|\b(?:pedi|pediste|pidio|pidieron|(?:he|has|ha|hemos|han|habia[ns]?|habiamos) pedido) ",
+        r"(?:que (?:\w+ ){1,2})?la hora\b",
+        r"|\blo de la hora (?:\w+ ){0,4}(?:pregunte|preguntaste|preguntaron|preguntado|pedi|pedido)\b"
     );
     CONDITIONAL => r"\b(?:ojala|si|cuando|aunque|en caso de que) \w+";
     REPORTED_SPEECH => r"\b(?:dije|dijo|dijiste|dijeron|coment[oé]|comentaste|comentaron|pregunt[oé]|preguntaste|preguntaron|avis[oé]|explic[oé])\b";
