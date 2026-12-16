@@ -26,6 +26,7 @@ async fn turn_signals_only_use_the_active_crop_and_preserve_origin_and_rejection
         insert(&mut a, &u);
         let original = projected(&mut a, Detail::TrialVoice);
         assert_eq!(original["kind"], origin);
+        assert_eq!(original.get("admitted"), Some(&Value::Null));
         assert_eq!(original["evaluation"]["origin"], origin);
         assert!(original.get("signal_trials").is_none());
         let bytes = a.used;
@@ -142,6 +143,7 @@ fn turn_signals_require_a_valid_full_pair_and_correct_origin() {
                         .is_none()
                 );
             } else {
+                // insert() has already completed both earlier passes.
                 assert!(a.next_work("es", NOW, a.rows[0].deadline).is_none());
             }
         }

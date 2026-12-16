@@ -564,7 +564,12 @@ impl Archive {
         }
         // Reserve optional turn trials only from the space left after
         // ordinary admission. Never evict another row to enable them.
-        if self.used + row.bytes + signal_trials::RESERVATION <= self.max_bytes
+        if row.signals.is_none()
+            && self
+                .max_bytes
+                .checked_sub(self.used)
+                .and_then(|free| free.checked_sub(row.bytes))
+                .is_some_and(|free| signal_trials::RESERVATION <= free)
             && let Some(series) = signal_trials::Series::for_turn(&row)
         {
             row.signals = Some(series);

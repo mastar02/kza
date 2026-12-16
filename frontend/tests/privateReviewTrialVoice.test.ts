@@ -51,6 +51,10 @@ describe('private turn signal trials', () => {
     expect(read(previous).signal_trials).toBeUndefined()
     expect(read({ ...previous, evaluation: older }).channels).toBeUndefined()
     expect(read({ ...turn(kind), signal_trials: sample.signal_trials }).signal_trials).toEqual(sample.signal_trials)
+    // Isolate channel duration from the sample field of a completed trial.
+    for (const duration_ms of [1999, 2001]) {
+      expect(() => read({ ...turn(kind), duration_ms, signal_trials: sample.signal_trials })).toThrow()
+    }
   })
 
   it.each(turnKinds)('rejects an entire page if %s has missing, crossed or injected evidence', kind => {
@@ -64,12 +68,16 @@ describe('private turn signal trials', () => {
       ...[undefined, null, { ...channels, frames: 24 }, { ...channels, live_channel: 2 },
         { ...channels, zero_frames: [0, 26] }].map(channels => ({ ...row, channels })),
       { ...row, continues: true }, { ...row, interrupted: true }, { ...row, session: 1 },
+      ...[undefined, 0, 'false'].map(admitted => ({ ...row, admitted })),
+      { ...row, admitted: null, evaluation: { ...evaluation, primary_status: 'ok' } },
       { ...row, room_id: 'other' }, { ...row, expires_at: 86451 },
       { ...row, evaluation: { ...evaluation, possible_miss: true } },
       { ...row, evaluation: { ...evaluation, primary_status: 'ok' }, admitted: true },
       { ...row, other_neutral: full }, { ...row, signal_trials: { ...trials, other_neutral: full } },
       { ...row, signal_trials: { ...trials, other_neutral: null } },
       { ...row, signal_trials: { ...trials, neutral: { ...full, pcm: 'data' } } },
+      { ...row, signal_trials: { ...trials, peak: { ...full,
+        channel_timing: { strong_at_zero: 0, confident_halves: 0, contrast: null } } } },
       { ...row, signal_trials: { ...trials, peak: { ...full, trial_voice: { ...activity, frames: 24 } } } },
       { ...row, signal_trials: { ...trials, hp100: { ...done, guess: { ...done.guess, execute: true } } } },
     ]

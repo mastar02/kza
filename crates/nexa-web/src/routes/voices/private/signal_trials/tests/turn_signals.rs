@@ -79,6 +79,16 @@ fn turns_require_a_matching_origin_and_one_to_eighty_seven_whole_frames() {
             reject(&turn(kind, frames));
         }
         let row = turn(kind, 25);
+        // An ordinary segment can be viewed before Brain annotates it.
+        // A rehearsal explicitly starts with false, never an implicit grant.
+        let mut pending = row.clone();
+        pending["admitted"] = Value::Null;
+        assert_eq!(
+            project(&pending, Panel::TurnSignals),
+            Some(json!({"rows":[pending]}))
+        );
+        pending["evaluation"]["primary_status"] = json!("pending");
+        reject(&pending);
         for origin in [
             "recovered",
             "follow_up",
@@ -118,6 +128,8 @@ fn turns_require_a_matching_origin_and_one_to_eighty_seven_whole_frames() {
             ("/channels/frames", json!(24)),
             ("/channels/voice_frames", json!(26)),
             ("/channels/zero_frames", json!([0, 26])),
+            ("/admitted", json!(1)),
+            ("/admitted", json!("false")),
             ("/continues", json!(true)),
             ("/interrupted", json!(true)),
             ("/evaluation/first", json!([false, "unknown", null, null])),
@@ -184,7 +196,8 @@ fn each_turn_binds_exactly_three_live_readings_to_their_own_evidence() {
         bad["signal_trials"]["neutral"]["guess"]["execute"] = json!(true);
         reject(&bad);
         bad = row;
-        bad["signal_trials"]["hp100"]["channel_timing"] = json!({});
+        bad["signal_trials"]["hp100"]["channel_timing"] =
+            json!({"strong_at_zero":0,"confident_halves":0,"contrast":null});
         reject(&bad);
     }
 }
