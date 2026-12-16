@@ -429,3 +429,139 @@ def test_repeated_creation_cannot_reopen_inference(toy, capsys, monkeypatch):
     monkeypatch.setattr(s, "_decode", must_not_run)
     assert invoke(toy, capsys) == (2, "KS2 rejected\n")
     assert invoke(toy, capsys, "--seal", output.strip()) == (0, output)
+
+
+def test_writer_reserves_before_inference_and_keeps_verification_free(
+    toy, monkeypatch, capsys
+):
+    decode = s._decode
+
+    def contend(*args):
+        assert not toy.out.exists()
+        with monkeypatch.context() as extra:
+            extra.setattr(s, "_inputs", must_not_run)
+            with pytest.raises(BlockingIOError):
+                s._run(toy.root, toy.out, toy.binding, None)
+        return decode(*args)
+
+    monkeypatch.setattr(s, "_decode", contend)
+    status, output = invoke(toy, capsys)
+    assert status == 0 and len(toy.calls) == 6
+    with s._directory(toy.root) as parent:
+        s.fcntl.flock(parent, s.fcntl.LOCK_EX | s.fcntl.LOCK_NB)
+        assert invoke(toy, capsys, "--seal", output.strip()) == (0, output)
+
+
+@pytest.mark.parametrize("stop", [1, 2, 3, 4, 5])
+def test_interrupt_at_each_sync_leaves_absence_or_a_complete_sealable_output(
+    toy, capsys, monkeypatch, stop
+):
+    sync = s.os.fsync
+    steps = []
+
+    def interrupt(fd):
+        steps.append(s.os.fstat(fd))
+        assert toy.out.exists() == (len(steps) == 5)
+        if len(steps) == stop:
+            raise KeyboardInterrupt
+        sync(fd)
+
+    with monkeypatch.context() as extra:
+        extra.setattr(s.os, "fsync", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            s._run(toy.root, toy.out, toy.binding, None)
+    assert len(steps) == stop
+    assert not list(toy.root.glob(".ks2-*"))
+    if stop < 5:
+        assert not toy.out.exists()
+        assert invoke(toy, capsys)[0] == 0
+    else:
+        assert all(s.stat.S_ISREG(x.st_mode) for x in steps[:3])
+        assert all(s.stat.S_ISDIR(x.st_mode) for x in steps[3:])
+        assert s.os.path.samestat(steps[3], toy.out.stat())
+        assert s.os.path.samestat(steps[4], toy.root.stat())
+    seal = sha((toy.out / s.REPORT).read_bytes())
+    assert invoke(toy, capsys, "--seal", seal) == (0, seal + "\n")
+
+
+@pytest.mark.parametrize("kind", ["empty", "occupied", "file", "dangling", "link"])
+def test_no_replace_even_if_foreign_target_arrives_at_the_rename(
+    toy, capsys, monkeypatch, kind
+):
+    install = s._install
+    other = toy.root / "other"
+    other.mkdir()
+    target = toy.out
+    observed = []
+
+    def race(parent, source, destination, node):
+        assert not target.exists()
+        assert {p.name for p in (toy.root / source).iterdir()} == s.OUTPUTS | {s.REPORT}
+        if kind in {"empty", "occupied"}:
+            target.mkdir()
+            if kind == "occupied":
+                (target / "keep").write_bytes(b"keep")
+        elif kind == "file":
+            target.write_bytes(b"keep")
+        else:
+            target.symlink_to(other if kind == "link" else other / "missing")
+        observed.append(target.lstat())
+        install(parent, source, destination, node)
+
+    monkeypatch.setattr(s, "_install", race)
+    with pytest.raises(Invalid, match="^ks2_install$"):
+        s._run(toy.root, target, toy.binding, None)
+    assert s.os.path.samestat(target.lstat(), observed[0])
+    assert not list(other.iterdir()) and not list(toy.root.glob(".ks2-*"))
+    if kind == "occupied":
+        assert (target / "keep").read_bytes() == b"keep"
+    elif kind == "file":
+        assert target.read_bytes() == b"keep"
+    elif kind == "empty":
+        assert not list(target.iterdir())
+    monkeypatch.setattr(s, "_decode", must_not_run)
+    assert invoke(toy, capsys) == (2, "KS2 rejected\n")
+
+
+def test_substituted_staging_directory_is_neither_published_nor_deleted(
+    toy, monkeypatch
+):
+    install = s._install
+    foreign = toy.root / "foreign"
+    foreign.mkdir()
+    (foreign / "cur.jsonl").write_bytes(b"keep")
+
+    def swap(parent, source, destination, node):
+        stage = toy.root / source
+        stage.rename(toy.root / "moved")
+        stage.symlink_to(foreign)
+        install(parent, source, destination, node)
+
+    monkeypatch.setattr(s, "_install", swap)
+    with pytest.raises(Invalid, match="^ks2_stage$"):
+        s._run(toy.root, toy.out, toy.binding, None)
+    assert not s.os.path.lexists(toy.out)
+    assert (foreign / "cur.jsonl").read_bytes() == b"keep"
+    assert next(toy.root.glob(".ks2-*")).is_symlink()
+
+
+def test_prepublication_drift_never_exposes_output_and_a_stale_partial_is_ignored(
+    toy, monkeypatch, capsys
+):
+    orphan = toy.root / ".ks2-previous"
+    orphan.mkdir(mode=0o700)
+    (orphan / "cur.jsonl").write_bytes(b"untouched")
+    check = s._check_output
+
+    def corrupt(stage, *args):
+        assert not toy.out.exists()
+        (stage / "cur.jsonl").write_bytes(b"changed")
+        check(stage, *args)
+
+    with monkeypatch.context() as extra:
+        extra.setattr(s, "_check_output", corrupt)
+        with pytest.raises(Invalid, match="^ks2_columns$"):
+            s._run(toy.root, toy.out, toy.binding, None)
+    assert not toy.out.exists() and list(toy.root.glob(".ks2-*")) == [orphan]
+    assert invoke(toy, capsys)[0] == 0
+    assert (orphan / "cur.jsonl").read_bytes() == b"untouched"

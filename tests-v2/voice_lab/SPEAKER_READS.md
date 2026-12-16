@@ -42,10 +42,26 @@ Cada publicación conserva su índice, tipo, testigo, corte y cola. Las
 ondas sin publicación permanecen en el manifiesto y las dos capturas.
 Se aplica el presupuesto de FA1 al cargar, cada diez parejas y al final.
 
-El directorio nuevo 0700 contiene `cur.jsonl`, `h90.jsonl` y al final
-`report.json`, todos privados 0600. Conservar el SHA-256 del informe
-impreso por el comando como `SEAL`. Un fallo de escritura puede dejar
-un parcial. No reutilizar ese directorio.
+Antes de cargar Turbo, el productor toma un bloqueo consultivo
+`flock` exclusivo y sin espera sobre la raíz `L`. Se admite un productor
+KS2 por raíz, incluso entre etiquetas distintas. Una segunda generación
+simultánea falla antes de inferir. La lectura con `--seal` queda libre.
+
+En una raíz local de confianza, el productor prepara `cur.jsonl`,
+`h90.jsonl` y `report.json` en un directorio hermano privado 0700.
+Sincroniza los tres archivos 0600 y el directorio, comprueba el contenido
+y publica el conjunto en una sola operación. El renombrado exclusivo
+requiere `renameat2` con `RENAME_NOREPLACE` en Linux o `renameatx_np` con
+`RENAME_EXCL` en macOS. Si falta soporte o aparece otro destino, incluso
+un directorio vacío, la publicación falla sin reemplazarlo.
+
+Tras sincronizar la raíz y comprobar el resultado, conservar como
+`SEAL` el SHA-256 impreso. Una terminación abrupta previa a la publicación
+puede dejar un temporal oculto `.ks2-*`. Se ignora al reintentar. Tras el
+renombrado puede quedar un conjunto completo sin sello impreso. Si faltó
+sincronizar la raíz, su persistencia ante un fallo de energía es incierta.
+En ausencia de un sello externo confiable, conservar esa evidencia y
+generar otra etiqueta. Nunca se completa ni se reemplaza un destino previo.
 
 ```sh
 "$PY" -B tests-v2/voice_lab/speaker_reads.py "$L" "$OUT" \

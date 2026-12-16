@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
+import ctypes
+import fcntl
+import os
 from pathlib import Path
 import re
 import stat
@@ -19,7 +22,6 @@ import speaker_reserve as ks
 from boundary_audit import read
 from experiment import require
 from flow_pairs_inputs import unique
-from fresh_bank import publish
 from hybrid_run import encode, sha
 from name_cover import native_score
 from phase_repeat_inputs import parse
@@ -202,9 +204,9 @@ def _decode(root, bank, cases, events):
     return columns, dict(**totals, load=load, samples=samples)
 
 
-def _inventory(out, sealed):
+def _inventory(out):
     identity = ks._directory(out)
-    expected = OUTPUTS | ({REPORT} if sealed else set())
+    expected = OUTPUTS | {REPORT}
     require({p.name for p in out.iterdir()} == expected, "ks2_outputs")
     for name in expected:
         info = (out / name).lstat()
@@ -224,21 +226,107 @@ def _column(out, arm):
     return read(path, ep.LIMIT) if path.lstat().st_size else b""
 
 
+def _check_output(out, identity, columns, body):
+    require(
+        _inventory(out) == identity
+        and all(_column(out, arm) == v for arm, v in columns.items()),
+        "ks2_columns",
+    )
+    require(
+        read(out / REPORT, 2**20) == body and _inventory(out) == identity,
+        "ks2_final",
+    )
+
+
+@contextmanager
+def _directory(path, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _install(parent, source, destination, node):
+    # os.rename may silently replace an empty directory. Never fall back to it.
+    libc = ctypes.CDLL(None)
+    if sys.platform == "linux":
+        rename, exclusive = libc.renameat2, 1  # RENAME_NOREPLACE
+    elif sys.platform == "darwin":
+        rename, exclusive = libc.renameatx_np, 4  # RENAME_EXCL
+    else:
+        raise exp.Invalid("ks2_unsupported")
+    arg = (ctypes.c_int, ctypes.c_char_p)
+    rename.argtypes = (*arg, *arg, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    current = os.stat(source, dir_fd=parent, follow_symlinks=False)
+    require(os.path.samestat(current, node), "ks2_stage")
+    require(
+        rename(parent, os.fsencode(source), parent, os.fsencode(destination), exclusive)
+        == 0,
+        "ks2_install",
+    )
+
+
+def _commit(parent, out, columns, body):
+    stage = out.with_name(".ks2-" + os.urandom(16).hex())
+    os.mkdir(stage.name, 0o700, dir_fd=parent)
+    files = {arm + ".jsonl": columns[arm] for arm in ep.MODES}
+    files[REPORT] = body
+    created = {}
+    with _directory(stage.name, parent) as fd:
+        node = os.fstat(fd)
+        identity = (node.st_dev, node.st_ino)
+        try:
+            require(ks._directory(stage) == identity, "ks2_stage")
+            for name, raw in files.items():
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                with os.fdopen(os.open(name, flags, 0o600, dir_fd=fd), "wb") as f:
+                    created[name] = os.fstat(f.fileno())
+                    require(f.write(raw) == len(raw), "ks2_partial")
+                    f.flush()
+                    os.fsync(f.fileno())
+            os.fsync(fd)
+            _check_output(stage, identity, columns, body)
+            _install(parent, stage.name, out.name, node)
+            os.fsync(parent)
+        except BaseException:
+            # A signal can arrive *after* rename. Only touch our original
+            # staging entry and files, never the destination or another tree.
+            with suppress(OSError):
+                current = os.stat(stage.name, dir_fd=parent, follow_symlinks=False)
+                if os.path.samestat(current, node):
+                    for name, stamp in created.items():
+                        item = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if os.path.samestat(item, stamp):
+                            os.unlink(name, dir_fd=fd)
+                    os.rmdir(stage.name, dir_fd=parent)
+            raise
+    return identity
+
+
 def _run(root, out, capture, seal):
     require(
         root == exp.outside(root)
         and root.is_dir()
         and out.parent == root
-        and out == exp.outside(out)
         and not out.is_symlink()
+        and out == exp.outside(out)
         and re.fullmatch(r"ks2-[a-z0-9-]{1,48}", out.name),
         "ks2_path",
     )
+    if seal is not None:
+        return _evaluate(root, out, capture, seal, None)
+    with _directory(root) as parent:
+        fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(not os.path.lexists(out), "ks2_exists")
+        return _evaluate(root, out, capture, seal, parent)
+
+
+def _evaluate(root, out, capture, seal, parent):
     new = seal is None
-    if new:
-        require(not out.exists(), "ks2_exists")
-    else:
-        identity = _inventory(out, True)
+    if not new:
+        identity = _inventory(out)
         body = read(out / REPORT, 2**20)
         require(sha(body) == seal, "ks2_report")
     bank, cases, events, meta = _inputs(root, capture)
@@ -255,6 +343,7 @@ def _run(root, out, capture, seal):
     files = {arm: sha(v) for arm, v in columns.items()}
     require(
         len(body) <= 2**20
+        and columns.keys() == set(ep.MODES)
         and encode(report) == body
         and report["files"] == files
         and all(
@@ -276,21 +365,8 @@ def _run(root, out, capture, seal):
         "ks2_drift",
     )
     if new:
-        out.mkdir(mode=0o700)
-        identity = ks._directory(out)
-        for arm, raw in columns.items():
-            publish(out / (arm + ".jsonl"), raw)
-    require(
-        _inventory(out, not new) == identity
-        and all(_column(out, arm) == v for arm, v in columns.items()),
-        "ks2_columns",
-    )
-    if new:
-        publish(out / REPORT, body)
-    require(
-        _inventory(out, True) == identity and read(out / REPORT, 2**20) == body,
-        "ks2_final",
-    )
+        identity = _commit(parent, out, columns, body)
+    _check_output(out, identity, columns, body)
     return cases, events, columns, report
 
 
