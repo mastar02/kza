@@ -13,6 +13,7 @@ import paired_brain_io as proof
 import pytest
 import session_receipts
 import test_experiment as fake
+import test_island_reads_cli as readings
 import test_session_tail as fixture
 import test_paired_brain as old
 import test_session_brain as sessions
@@ -22,7 +23,14 @@ pair, setup, base, signed = fixture.pair, fixture.setup, fixture.base, fixture.s
 
 
 @pytest.fixture
-def inputs(signed, tmp_path, monkeypatch):
+def phrase(monkeypatch, request):
+    text = getattr(request, "param", readings.ASR)
+    monkeypatch.setattr(readings, "ASR", text)
+    return text
+
+
+@pytest.fixture
+def inputs(phrase, signed, tmp_path, monkeypatch):
     return replay(signed, tmp_path, monkeypatch)
 
 
@@ -45,7 +53,15 @@ def command(args):
     return argv + ["--tail", *args.tail] if args.tail else argv
 
 
-def test_verified_replay_without_running_models(inputs):
+@pytest.mark.parametrize(
+    "phrase", [readings.ASR, "testigo sintético sin orden"], indirect=True
+)
+def test_verified_replay_without_running_models(inputs, phrase, capsys):
+    assert any(
+        r["reads"][0]["text"] == phrase
+        for r in proof.lines(inputs.brain / "current.decisions.jsonl")
+    )
+    capsys.readouterr()
     result = cli.run(inputs)
     report = exp.read_json(inputs.output / "run.json")
     assert result["cases_sha256"] == exp.digest(inputs.output / "cases.jsonl")
@@ -58,9 +74,15 @@ def test_verified_replay_without_running_models(inputs):
     )
     assert not report["rollout_eligible"]
     assert not report["asr_measured"] and not report["physical_actions_measured"]
-    assert "Nexa," not in (inputs.output / "cases.jsonl").read_text()
+    output = (inputs.output / "cases.jsonl").read_text() + json.dumps(
+        report, ensure_ascii=False
+    )
+    assert "Nexa," not in output and phrase not in output
+    assert "Son las 05:01." not in output
     assert str(inputs.output.parent) not in json.dumps(report)
     assert cli.main(command(inputs)) == 2
+    out, err = capsys.readouterr()
+    assert phrase not in out + err
 
 
 def test_base_only_and_clean_console(inputs, capsys):
@@ -264,6 +286,15 @@ def test_obstacle_is_not_repaired_by_matching_plan(options, stage, gate):
     assert change["second_whole_changed_prior_state"] == int(
         options.get("mismatch", False)
     )
+
+
+def test_prior_state_change_requires_two_hashes():
+    whole = _diagnose("off", [(0, 42000), (44800, 84000)], ["on", "off"])
+    absent = _diagnose("off", [(0, 42000)], ["on"])
+    assert whole["positions"]["second"]["before_sha256"]
+    assert absent["positions"]["second"]["before_sha256"] is None
+    for a, b in ((whole, absent), (absent, whole), (absent, absent)):
+        assert score.transitions([a], [b])["second_whole_changed_prior_state"] == 0
 
 
 @pytest.mark.parametrize(

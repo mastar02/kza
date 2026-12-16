@@ -421,7 +421,9 @@ def transitions(early, late):
         out[name] = _cross((a["stage"], b["stage"]) for a, b in rows)
     seconds = [(a["positions"]["second"], b["positions"]["second"]) for a, b in pairs]
     out["second_whole_changed_prior_state"] = sum(
-        a["before_sha256"] is not None and a["before_sha256"] != b["before_sha256"]
+        a["before_sha256"] is not None
+        and b["before_sha256"] is not None
+        and a["before_sha256"] != b["before_sha256"]
         for a, b in seconds
     )
     return out

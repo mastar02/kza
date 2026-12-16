@@ -139,10 +139,17 @@ SESSION_TAIL. No se deben restar totales de poblaciones distintas.
   ubicar una negación en una parte específica del recorte.
 - `late_to_250` cruza obstáculos del mismo WAV. `second_whole_changed_prior_state`
   indica un cambio de estado anterior al turno de la segunda posición cuando
-  su contacto es íntegro único. El orden de publicación puede diferir del
+  su contacto es íntegro único y hay dos huellas previas presentes y distintas.
+  Un estado sin huella en cualquiera de los brazos no cuenta como cambio.
+  El orden de publicación puede diferir del
   orden de las posiciones. No se atribuye el cambio automáticamente a la
   primera posición.
 
-Los archivos de diagnóstico contienen solo identificadores sintéticos,
-huellas, códigos cerrados, geometría y conteos. No contienen audio,
-transcripciones, nombres libres, respuestas ni identificadores de recibos.
+Los archivos de diagnóstico conservan identificadores sintéticos, códigos
+cerrados, geometría, conteos y huellas SHA256. El protocolo vincula las
+entradas, los archivos de decisiones y la comparación opcional. Cada recorte
+incluye las huellas de su entrada PCM y del recibo sintético completo.
+En los efectos también se conservan huellas del cuerpo sintético tocado,
+del paquete de entrada, del plan y de los estados anterior y posterior.
+Permiten verificar coincidencias entre ensayos. Los resultados no incluyen
+audio, transcripciones, texto libre, respuestas ni los recibos íntegros.
