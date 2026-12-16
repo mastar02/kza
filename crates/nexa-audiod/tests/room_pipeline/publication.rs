@@ -74,6 +74,14 @@ async fn begin_another_secondary(sender: &mpsc::Sender<Result<f32, AudioError>>)
 }
 
 async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
+    exercise_tail(next, Detector, &[(8, 0.001), (gap - 8, 0.0008)]).await
+}
+
+async fn exercise_tail(
+    next: Next,
+    vad: impl VadEngine + 'static,
+    tail: &[(usize, f32)],
+) -> Vec<AudioUtterance> {
     let (_, service) = services();
     let (stop, shutdown) = watch::channel(false);
     let (sender, receiver) = mpsc::channel(128);
@@ -101,7 +109,7 @@ async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
         RoomPipeline::new(
             &room("escritorio"),
             FrameSource(receiver),
-            Detector,
+            vad,
             Wake {
                 view: SecondView::default(),
                 pause: inferring.then_some((paused.clone(), inference)),
@@ -126,9 +134,10 @@ async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
         (7, 0.04),
         (1, 0.037),
         (12, 0.04),
-        (8, 0.001),
-        (gap - 8, 0.0008),
-    ] {
+    ]
+    .into_iter()
+    .chain(tail.iter().copied())
+    {
         frames(&sender, count, level).await;
         sent += count;
     }
@@ -315,6 +324,90 @@ async fn a_primary_before_delivery_keeps_its_history_and_supersedes_the_verifier
         assert_eq!(&pcm[..7], &[0.04; 7]);
         assert_eq!(pcm[15], 0.9);
         assert!(published[0].leading_speech_cut);
+    })
+    .await
+    .unwrap();
+}
+
+const PREFIX: f32 = 0.012;
+
+struct PrefixVad;
+impl VadEngine for PrefixVad {
+    fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        if samples[0] == PREFIX {
+            // Audible for the prefix guard. Below the endpoint's VAD and
+            // strong-level thresholds after the previous 0.04 peak.
+            Ok(0.4)
+        } else {
+            Detector.speech_probability(samples)
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_clause_after_delivery_keeps_its_veto_until_the_quiet_limit() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for next in [
+            Next::Direct,
+            Next::Additional {
+                before_delivery: false,
+            },
+        ] {
+            for (voice, gap, cut) in [(0, 15, false), (4, 15, true), (4, 31, true), (4, 32, false)]
+            {
+                let turns = exercise_tail(
+                    next,
+                    PrefixVad,
+                    &[(8, 0.001), (voice, PREFIX), (gap, 0.0008)],
+                )
+                .await;
+                assert_eq!(turns.len(), 2);
+                assert!(!frame_markers(&turns[0]).contains(&PREFIX));
+                assert!(!frame_markers(&turns[1]).contains(&PREFIX));
+                assert_eq!(
+                    turns[1].leading_speech_cut, cut,
+                    "{next:?} voice={voice} gap={gap}"
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+// Characterization of the current boundary. The marker represents a possible
+// introduction to the next wake. It carries no lexical or ASR assumption.
+#[tokio::test(start_paused = true)]
+async fn a_clause_straddling_the_previous_endpoint_can_lose_its_veto() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for next in [
+            Next::Direct,
+            Next::Additional {
+                before_delivery: false,
+            },
+        ] {
+            let mut observed = Vec::new();
+            for leading in 0..=4 {
+                let turns = exercise_tail(
+                    next,
+                    PrefixVad,
+                    &[(8 - leading, 0.001), (4, PREFIX), (15, 0.0008)],
+                )
+                .await;
+                assert_eq!(turns.len(), 2);
+                let prior = frame_markers(&turns[0]);
+                assert!(!frame_markers(&turns[1]).contains(&PREFIX));
+                observed.push((
+                    prior.iter().rev().take_while(|&&v| v == PREFIX).count(),
+                    turns[1].leading_speech_cut,
+                ));
+            }
+            assert_eq!(
+                observed,
+                [(0, true), (1, false), (2, false), (3, false), (4, false)],
+                "{next:?}"
+            );
+        }
     })
     .await
     .unwrap();
