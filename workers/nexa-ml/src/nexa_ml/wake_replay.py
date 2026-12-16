@@ -6,8 +6,8 @@ import hashlib
 import math
 import os
 import stat
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,16 @@ class Peaks:
     recipe: str = RECIPE
 
 
+@dataclass(frozen=True, slots=True)
+class RatePeaks:
+    """Lab only. First maxima, indexed from one after each view's warm-up."""
+
+    peak_11: float
+    frame_11: int
+    peak_12: float
+    frame_12: int
+
+
 class _Stopped(Exception):
     """Cancellation is not a loader failure."""
 
@@ -45,6 +55,61 @@ class _Stopped(Exception):
 def _check(stop: Stop) -> None:
     if stop():
         raise _Stopped
+
+
+def _clip_shape(pcm: np.ndarray) -> bool:
+    return (
+        isinstance(pcm, np.ndarray)
+        and pcm.ndim == 1
+        and pcm.dtype == np.float32
+        and 0 < pcm.size <= 12 * 16000
+    )
+
+
+def _count(samples: int, rate: int) -> int:
+    # Pad in the source clock. WakeBank retains, but does not score, a final partial frame.
+    return (_LEAD + (samples + _FRAME - 1) // _FRAME + _TAIL) * rate // 10
+
+
+@contextmanager
+def _rate_frames(pcm: np.ndarray, rate: int, stop: Stop) -> Iterator[np.ndarray]:
+    """Complete, unquantized frames as emitted by audiod's wake_bank::View."""
+    _check(stop)
+    if type(rate) is not int or rate not in (11, 12) or not _clip_shape(pcm) or not np.isfinite(pcm).all():
+        raise ValueError
+    # Ten source frames yield exactly 'rate' frames. The ten-frame tail fits
+    # the final group, even when the last sample lies on an exact boundary.
+    width = 10 * _FRAME
+    source = np.zeros(1 + width, np.float32)
+    frames = np.zeros((_count(pcm.size, rate), _FRAME), np.float32)
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            for offset in range(0, pcm.size + 1, width):
+                _check(stop)
+                block = pcm[offset : offset + width]
+                source.fill(0)
+                if offset:
+                    source[0] = pcm[offset - 1]
+                source[1 : 1 + block.size] = block
+                first = _LEAD * rate // 10 + offset // width * rate
+                out = frames[first : first + rate].reshape(_FRAME, rate)
+                # One column per step in a group of ten samples. Preserve the
+                # four f32 operations, including division after multiplication.
+                for step in range(1, rate):
+                    pos, rem = divmod(step * 10, rate)
+                    left, right = source[pos:-1:10], source[pos + 1 :: 10]
+                    dst = out[:, step - 1]
+                    np.subtract(right, left, out=dst)
+                    np.multiply(dst, np.float32(rem), out=dst)
+                    np.divide(dst, np.float32(rate), out=dst)
+                    np.add(left, dst, out=dst)
+                out[:, -1] = source[10::10]
+        source.fill(0)
+        _check(stop)
+        yield frames
+    finally:
+        source.fill(0)
+        frames.fill(0)
 
 
 def _verified(path: Path) -> bytes:
@@ -94,9 +159,9 @@ class _Head:
             raise ValueError
         return cls(session, node.name, window)
 
-    def peak(self, vectors: np.ndarray, stop: Stop) -> tuple[float, int]:
+    def peak(self, vectors: np.ndarray, stop: Stop, *, lead: int = _LEAD) -> tuple[float, int]:
         best, frame = -1.0, 0
-        for end in range(_LEAD + 1, len(vectors) + 1):
+        for end in range(lead + 1, len(vectors) + 1):
             _check(stop)
             score = 0.0
             if end >= self.window:
@@ -108,7 +173,7 @@ class _Head:
                 if not math.isfinite(score) or not 0.0 <= score <= 1.0:
                     raise ValueError
             if score > best:
-                best, frame = score, end - _LEAD
+                best, frame = score, end - lead
         return best, frame
 
 
@@ -149,10 +214,11 @@ class _Models:
             _Head.open(load("probe-12.onnx")),
         )
 
-    def evaluate(self, pcm: np.ndarray, stop: Stop) -> Peaks:
+    @contextmanager
+    def _features(self, pcm: np.ndarray, stop: Stop, rate: int) -> Iterator[np.ndarray]:
         """Use the exact streaming windows and step boundaries of audiod."""
         _check(stop)
-        count = _LEAD + (pcm.size + _FRAME - 1) // _FRAME + _TAIL
+        count = _count(pcm.size, rate)
         with ExitStack() as cleanup:
 
             def scratch(x: np.ndarray) -> np.ndarray:
@@ -162,9 +228,15 @@ class _Models:
 
             # A fresh history per clip, exactly as the native detector's reset.
             x = scratch(np.zeros(480 + count * _FRAME, dtype=np.float32))
-            start = 480 + _LEAD * _FRAME
-            signal = x[start : start + pcm.size]
-            np.clip(pcm, -1, 1, out=signal)
+            if rate == 10:
+                start = 480 + _LEAD * _FRAME
+                signal = x[start : start + pcm.size]
+                np.clip(pcm, -1, 1, out=signal)
+            else:
+                signal = x[480:].reshape(count, _FRAME)
+                with _rate_frames(pcm, rate, stop) as frames:
+                    np.clip(frames, -1, 1, out=signal)
+                del frames
             signal *= 32767
             np.trunc(signal, out=signal)
             # A single spectrogram for the full clip changes low-level peaks.
@@ -196,10 +268,18 @@ class _Models:
                 finally:
                     if vector.flags.writeable:
                         vector.fill(0)
+            yield vectors
+
+    def evaluate(self, pcm: np.ndarray, stop: Stop) -> Peaks:
+        with self._features(pcm, stop, 10) as vectors:
             primary, pi = self.primary.peak(vectors, stop)
             probe, qi = self.probe.peak(vectors, stop)
             _check(stop)
             return Peaks(primary, probe, pi, qi)
+
+    def rate_peak(self, pcm: np.ndarray, rate: int, stop: Stop) -> tuple[float, int]:
+        with self._features(pcm, stop, rate) as vectors:
+            return self.primary.peak(vectors, stop, lead=_LEAD * rate // 10)
 
 
 class WakeReplay:
@@ -217,13 +297,7 @@ class WakeReplay:
 
     def evaluate(self, pcm: np.ndarray, *, stop: Stop = lambda: False) -> Peaks | None:
         """Return only the first maximum of each head. No transcript, VAD or action path."""
-        if (
-            self._unavailable
-            or not isinstance(pcm, np.ndarray)
-            or pcm.ndim != 1
-            or pcm.dtype != np.float32
-            or not 0 < pcm.size <= 12 * 16000
-        ):
+        if self._unavailable or not _clip_shape(pcm):
             return None
         try:
             _check(stop)
@@ -237,3 +311,22 @@ class WakeReplay:
         except Exception:  # noqa: BLE001 - optional, never propagate native errors or input details
             self._unavailable = self._models is None
             return None
+
+    def evaluate_with_rates(
+        self, pcm: np.ndarray, *, stop: Stop = lambda: False
+    ) -> tuple[Peaks | None, RatePeaks | None]:
+        """Lab opt-in. Pass one absolute deadline via stop for all three views.
+
+        Cancellation during either optional replay preserves only the base.
+        The synchronous caller must collect the result even when stop is set.
+        """
+        base = self.evaluate(pcm, stop=stop)
+        if base is None or self._models is None:
+            return None, None
+        try:
+            a = self._models.rate_peak(pcm, 11, stop)
+            b = self._models.rate_peak(pcm, 12, stop)
+            _check(stop)
+            return base, RatePeaks(*a, *b)
+        except Exception:  # noqa: BLE001 - keep the completed base on cancellation or native failure
+            return base, None
