@@ -85,3 +85,37 @@ Una fuente de ruido con envolvente común puede pasar el contraste.
 Un retardo variable, un desfase entre tics o un procesamiento no lineal
 pueden impedir decidir. Ningún conteo se aplica a datos personales ni
 justifica integrar el diagnóstico en producto.
+
+## Reproducción y alcance de las pruebas
+
+Protocolo original en `91bba90b01a8186b2ff2b31f8ebb5d176e625cfd`.
+El único enlace desde PW1 es un módulo privado `#[cfg(test)]`. Las
+pruebas construyen ambas señales localmente y no reciben entradas. Para
+ejecutarlas en Linux desde la raíz del proyecto, en la cuenta de desarrollo
+y con las dependencias del proyecto ya presentes, usar
+
+```sh
+cargo test --locked --offline -p nexa-brain --lib channel_envelope:: -- --test-threads=1
+cargo test --locked --offline --release -p nexa-brain --lib channel_envelope::tests::envelope_cost -- --ignored --nocapture --test-threads=1
+```
+
+La grilla central incluye 25 retardos por cuatro condiciones de nivel,
+polaridad o perturbación y dos sentidos de entrada. Son 200 evaluaciones
+de una misma envolvente construida, con dependencia entre ellas. El
+control de huecos compara también los dos conteos de PW1 con los de las
+fuentes conocidas antes de aplicar el retardo. En 87 cuadros, el soporte
+interior de 84 cuadros contiene 336 bloques en fase y 335 desplazados.
+
+En el control sintético de ±100 ms con una pausa común de 40 ms, a
+desfase cero se obtuvieron dos bloques de indicio en cada canal en la
+primera fase y uno por canal en la segunda. Tras alinear, cero en ambos.
+Con una sola caída se conservaron respectivamente dos y uno en el lado
+afectado. Es un contraejemplo de construcción a interpretar el indicio de
+PW1 como prueba de una pérdida. No estima la frecuencia ni el retardo en
+equipos físicos.
+
+Como controles complementarios al protocolo, una copia desplazada 5 ms
+produjo abstención en esta envolvente. Dos secuencias con signos aleatorios
+independientes y la misma modulación de amplitud permitieron identificar
+su desplazamiento de 40 ms. La concordancia mide tiempo de la envolvente
+y puede existir sin habla. No sirve como verificador de voz.

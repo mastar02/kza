@@ -152,4 +152,6 @@ impl Run {
 }
 
 #[cfg(test)]
+mod channel_envelope;
+#[cfg(test)]
 mod tests;
