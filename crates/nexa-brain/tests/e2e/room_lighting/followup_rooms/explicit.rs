@@ -3,6 +3,9 @@
 //! neither a home effect nor a model call. Every model URL is a local double.
 use super::*;
 
+#[path = "explicit/veto.rs"]
+mod veto;
+
 const REFERENCE: &[&str] = &["implicit", "bare", "bare_echo"];
 const CANDIDATE: &[&str] = &["named", "named_flat", "named_echo", "named7"];
 const CONTROLS: &[&str] = &[
