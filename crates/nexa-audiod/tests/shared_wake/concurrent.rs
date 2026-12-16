@@ -48,6 +48,7 @@ fn inputs(root: &Path) -> [Vec<f32>; LANES] {
             let n = (87 * FRAME_SAMPLES).min(COUNT * FRAME_SAMPLES - pcm.len());
             assert!(case.samples >= n && n > 0);
             let from = LEAD * FRAME_SAMPLES;
+            assert_eq!(frames.len(), from + case.samples);
             pcm.extend_from_slice(&frames[from..from + n]);
         }
         assert_eq!(pcm.len(), COUNT * FRAME_SAMPLES);
@@ -112,7 +113,7 @@ fn run(models: &Path, pcm: &[Vec<f32>; LANES], pc1: bool, stop: Instant) -> Roun
     let ready = pcm.each_ref().map(|samples| {
         let mut engine = OpenWakeWord::open(&models.join("nexa.onnx")).unwrap();
         if pc1 {
-            engine.enable_private_meter(&models.join("probe-12.onnx"));
+            assert!(engine.enable_private_meter(&models.join("probe-12.onnx")));
         }
         let trace = Trace {
             warmup: warm(&mut engine),
@@ -133,10 +134,16 @@ fn run(models: &Path, pcm: &[Vec<f32>; LANES], pc1: bool, stop: Instant) -> Roun
                     let start = Instant::now();
                     let primary = engine.wake_score(frame).unwrap();
                     let mid = Instant::now();
-                    let extra = pc1.then(|| {
-                        let crossed = engine.lab_private_crossing().unwrap();
-                        (ns(mid.elapsed()), crossed)
-                    });
+                    let crossed = pc1.then(|| engine.lab_private_crossing().unwrap());
+                    let end = Instant::now();
+                    // Lag, primary and incremental work use one sequence of
+                    // monotonic samples. Do not charge the absent head in A.
+                    let extra = crossed.map(|bit| (ns(end - mid), bit));
+                    let completed = if pc1 { end } else { mid };
+                    assert_eq!(
+                        ns(completed - due),
+                        ns(start - due) + ns(mid - start) + extra.map_or(0, |(elapsed, _)| elapsed)
+                    );
                     assert!(start >= due && start < stop && (0.0..=1.0).contains(&primary));
                     trace.steps.push(Step {
                         lag: ns(start - due),
