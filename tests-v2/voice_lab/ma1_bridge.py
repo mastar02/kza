@@ -16,7 +16,10 @@ from hybrid_run import encode, sha
 from transition_score import INITIALS
 
 RUNS = {"before": "rc47ma1tr1", "after": "rc47ma1tr2"}
-PINS = {"before": "", "after": ""}
+PINS = {
+    "before": "9c94785324e8ba9da0b954abb6d466f28188c45bf1a1eb79c7874dd29e940556",
+    "after": "abde48490e8118079fbe98219101942932c84bd69cd1497e5f9eb34598b62e2d",
+}
 PROTOCOL = "f4764e3a69e0d6ef087d648554f9c8d698b15ce82fa700a456a04f59b0d849b7"
 FROZEN = {
     **ba9.FROZEN,
