@@ -67,7 +67,25 @@ pub(crate) fn negative_light_switch(core: &str) -> bool {
             && super::rooms::resolve_room(scope, None, Domain::Light, noun).is_ok())
 }
 
-/// Determine why speech with device evidence cannot authorize an immediate action.
+// A negation with an ambiguous verb and an exact room may refer to money
+// or to a switch. Veto only. Never turn "pagues" into a lighting verb, even
+// for a reply, or strip punctuation for the positive command grammar.
+fn ambiguous_prohibition(folded: &str) -> bool {
+    let Some(("no" | "nunca" | "jamas" | "tampoco", body)) = folded.split_once(' ') else {
+        return false;
+    };
+    let body = body.strip_prefix("me ").unwrap_or(body);
+    let Some(("pagues" | "pague", target)) = body.split_once(' ') else {
+        return false;
+    };
+    let target = target
+        .strip_prefix("el ")
+        .or_else(|| target.strip_prefix("la "))
+        .unwrap_or(target);
+    super::canonical_room(target).is_some()
+}
+
+/// Determine why speech cannot authorize an immediate action.
 pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
     let folded = words(core);
     let has_device = folded.split_whitespace().any(|w| entity_at(w).is_some());
@@ -79,7 +97,15 @@ pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
     {
         return Some(GrammarBlock::InvalidBrightness);
     }
-    if !has_device && !has_action && !negative_light_switch(core) {
+    // A remembered question can be about the clock, with no appliance
+    // token. Do not mistake the quoted question for a live request.
+    if !has_device
+        && !has_action
+        && !negative_light_switch(core)
+        && !negative_light_switch(&folded)
+        && !ambiguous_prohibition(&folded)
+        && !RECALLED_QUESTION.is_match(&folded)
+    {
         return None;
     }
     if let Some(reason) = speech_context(core, &folded) {
@@ -108,7 +134,7 @@ fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
     }
     // ASR often removes the quotation marks but keeps the spoken marker,
     // sometimes as a separate sentence following a complete command.
-    if SPOKEN_QUOTATION.is_match(folded) {
+    if SPOKEN_QUOTATION.is_match(folded) || RECALLED_QUESTION.is_match(folded) {
         return Some(GrammarBlock::ReportedSpeech);
     }
     if PAST_ACTION.is_match(core)
@@ -281,6 +307,11 @@ regex_patterns! {
     );
     DEFERRAL => r"\b(?:manana|mas tarde|despues|luego|en (?:\w+ ){1,5}(?:segundos?|minutos?|horas?)|a las? (?:[0-9]+|una?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce))\b";
     NEGATION => r"\b(?:no|nunca|jamas|tampoco) \w+";
+    RECALLED_QUESTION => concat!(
+        r"^(?:la|mi|tu|su|nuestra) (?:pregunta|consulta) ",
+        r"(?:(?:anterior|original|de (?:ayer|anoche|antes|hoy|recien)) )?",
+        r"(?:fue|era|habia sido) \w"
+    );
     CONDITIONAL => r"\b(?:ojala|si|cuando|aunque|en caso de que) \w+";
     REPORTED_SPEECH => r"\b(?:dije|dijo|dijiste|dijeron|coment[oé]|comentaste|comentaron|pregunt[oé]|preguntaste|preguntaron|avis[oé]|explic[oé])\b";
     SPOKEN_QUOTATION => concat!(
