@@ -18,13 +18,14 @@ import sherpa_diagnostics as diagnostics
 import sherpa_matrix as sm
 import solo_literal as lit
 import solo_literal_score as literal
+import solo_pair_score as pair
 from experiment import require
 from solo_island import encoded
 from verifier_io import checked, save, sha
 
 SI2 = "ff00c621160d4b8cef98cc6ebac088af2beac4658c5280066f8e77cb295681a5"
 SM1 = "2dfcfa61a5edf07e403957c4321aa86ed23e275e526170bfd2752a53b227a085"
-FILES = ("SOLO_NANO.md", "solo_nano.py")
+FILES = ("SOLO_NANO.md", "solo_nano.py", "SOLO_PAIR.md", "solo_pair_score.py")
 GROUPS = {"tune": 533, "guard": 906, "holdout": 552}
 METHODS = ("cur", "h90", "speech")
 
@@ -199,7 +200,8 @@ def benchmark(recognizer, root, folder, matrix, out, split, si1, si2, nano):
     rows, elapsed = decode(recognizer, root / split, cases, views, reference)
     require(list(rows) == list(originals), "si3_grid")
     texts = {key: row["text"] for key, row in rows.items()}
-    _, new_proof = lit.classify(root, texts)
+    new_labels, new_proof = lit.classify(root, texts)
+    scores = pair.summarize(*args, labels, texts, new_labels)
     body = b"".join(map(encoded, rows.values()))
     save(out / (split + ".jsonl"), body)
     print("completed", split, len(rows), flush=True)
@@ -208,6 +210,7 @@ def benchmark(recognizer, root, folder, matrix, out, split, si1, si2, nano):
         total_ms=elapsed,
         turbo=proof,
         nano=new_proof,
+        scores=scores,
         stable_sha256=identity(rows.values()),
         timing={
             m: timing([r for (mode, _), r in rows.items() if mode == m])
@@ -298,6 +301,9 @@ def main(argv=None):
     try:
         report, status = diagnostics.monitored(
             run, args.root, args.islands, args.literal, args.matrix, args.output
+        )
+        require(
+            type(status.get("errors")) is int and status["errors"] == 0, "si3_native"
         )
         report["native_diagnostics"] = status
         raw = encoded(report)

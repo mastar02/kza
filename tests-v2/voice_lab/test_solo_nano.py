@@ -126,3 +126,69 @@ def test_native_error_stops_report(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert not captured.out and captured.err == "si3_failed\n"
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("error", [True, 1, -1, None, "0"])
+def test_nonzero_native_diagnostic_cannot_publish(tmp_path, monkeypatch, error):
+    monkeypatch.setattr(
+        subject.diagnostics,
+        "monitored",
+        lambda *_: ({}, {"errors": error}),
+    )
+    args = [
+        s
+        for name in ("root", "islands", "literal", "matrix", "output")
+        for s in ("--" + name, str(tmp_path))
+    ]
+    assert subject.main(args) == 1
+    assert not list(tmp_path.iterdir())
+
+
+def test_independent_crops_are_not_cached_or_reordered(tmp_path, monkeypatch):
+    np = pytest.importorskip("numpy")
+    signal = np.arange(6, dtype=np.float32)
+    monkeypatch.setattr(subject, "waveform", lambda *_: signal)
+    calls = []
+
+    def observe(recognizer, pcm, pin):
+        assert not pcm.flags.writeable
+        assert pin == subject.recognize.pcm_digest(pcm)
+        calls.append(int(pcm[0]))
+        return dict(text="ok", latency_ms=0.2, cpu_ms=0.15)
+
+    monkeypatch.setattr(subject.sm, "observe", observe)
+
+    def make(start, i):
+        return SimpleNamespace(
+            start=start, end=start + 3, row=dict(id="one", clip=i, samples=3)
+        )
+
+    views = {
+        mode: {"one": [make(n, 0)], "two": []}
+        for mode, n in zip(subject.METHODS, [2, 0, 0], strict=True)
+    }
+    views["speech"]["one"].append(make(3, 1))
+    cases = {"one": {"sha256": "h"}, "two": {}}
+    ref = dict(
+        id="one",
+        clip=0,
+        sha256="h",
+        samples=3,
+        reads=[dict(text="ok")],
+        pcm_f32le_sha256=subject.recognize.pcm_digest(signal[:3]),
+    )
+    rows, _ = subject.decode(None, tmp_path, cases, views, [ref])
+    assert list(rows) == [
+        ("cur", ("one", 0)),
+        ("h90", ("one", 0)),
+        ("speech", ("one", 0)),
+        ("speech", ("one", 1)),
+    ]
+    assert calls == [2, 0, 0, 3]
+    with pytest.raises(Invalid):
+        subject.decode(None, tmp_path, cases, views, [ref, ref])
+    with pytest.raises(Invalid):
+        subject.decode(
+            None, tmp_path, cases, views, [dict(ref, reads=[dict(text="different")])]
+        )
+    assert all((subject.exp.LAB / name).is_file() for name in subject.FILES)
