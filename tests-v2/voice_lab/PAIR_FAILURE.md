@@ -196,3 +196,59 @@ La publicación y los puntajes acústicos son anteriores a la casa simulada.
   alto no distingue rechazo, captura ocupada, fin de frase, cola ni verificador.
   Tampoco una ausencia de altos demuestra ausencia de voz o fallo del micrófono.
   No se modifican umbrales, ventanas ni reglas de adjudicación.
+
+
+### Ejecución e interpretación del cruce
+
+`AUDIT` apunta a `rc32pf1`, `BANK` a `rc27pairs1`, `SCORES` a
+`rc27flow1/scores.json` y `CAP` al directorio de capturas de
+`rc28fclock1`, incluido `h90.jsonl.cache.json`. `CROSS` debe ser nuevo
+y estar separado de las fuentes. Todas las rutas de datos quedan fuera de Git.
+
+```sh
+python -B tests-v2/voice_lab/pair_failure_peaks.py \
+  "$AUDIT" "$BANK" "$SCORES" "$CROSS" \
+  --current "$CAP/current.jsonl" --h90 "$CAP/h90.jsonl" \
+  --subordinate "$CAP/subordinate.jsonl"
+```
+
+En `run.json`, `protocol` fija el informe, los casos, el banco, el manifiesto,
+las zonas, las capturas, el archivo de inferencia y el auxiliar de H90.
+El SHA256 esperado de inferencia es
+`5993dd541b13ab696db18cf366fa00f1ccc54da513bf1bc412b5fdf6af87217c`.
+Se reconstruyen las entradas del decodificador y se verifica la relación de
+cada traza con su onda y su archivo de inferencia. El lector utiliza los
+recibos ya verificados por el primer informe, sin abrir los archivos de
+decisiones de ASR ni reproducir sesiones. Los códigos de salida son los del
+lector principal.
+
+- Consultar `groups.requests.overall` y `groups.requests.by_gap`.
+  Los grupos `control_first` y `control_last` conservan las posiciones
+  físicas, una de las cuales contiene un control. No sumar esas posiciones
+  con los pedidos. `joint_high` cruza la primera posición con la segunda
+  una sola vez por WAV.
+- Bajo `methods.<método>.<posición>`, `high_to_geometry` cruza las categorías
+  de señal con el estado de la publicación. `ordinary_only` indica primaria
+  o banco altos sin P12 alta. `both` indica evidencia de ambos canales
+  ordinario y P12 en el intervalo, incluso en cuadros diferentes.
+  `probe_only` indica solo P12 alta, `none` indica ausencia de altos
+  y `unobserved` indica falta de cuadros completos. `rise_to_geometry`
+  aplica la misma clasificación a las subidas observadas. Un primer cuadro
+  alto sin cuadro anterior observable no cuenta como subida.
+- `absent_edge_by_after` se limita a posiciones ausentes sin altos interiores
+  observables y con al menos un cuadro interior. Cruza los bordes con el
+  intervalo posterior. `high_to_contact_edge` y `high_to_effect_edge` cuentan
+  contactos y contactos con efecto, respectivamente. El borde `whole` solo
+  significa que ese contacto cubre el cuerpo, incluso si otro recorte lo toca
+  o si ese mismo contacto toca otra posición. La unidad es el contacto y
+  dos posiciones pueden compartir una publicación. No sumar como acciones.
+- En cada método, `absent_second_by_first_geometry` cruza la señal del segundo
+  cuerpo sin publicación con la geometría de la primera posición.
+  `shared_clip` y `unlocated_outcome` cuentan ondas con un recorte mixto y
+  ondas con contadores de captura sin localización, respectivamente.
+- `cases.jsonl` conserva una fila por WAV, incluidos controles. `signals`
+  contiene los conteos y desplazamientos en muestras relativos a cada inicio.
+  `methods.<método>.positions.<posición>.contacts` conserva el ordinal
+  que permite enlazar la fila de `rc32pf1` con el mismo WAV y método,
+  perfil `silent`, brazo `paced`. Las cuentas de efecto se refieren siempre
+  al doble de la casa. Ningún pico justifica cambiar la autorización.

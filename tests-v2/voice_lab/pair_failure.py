@@ -191,6 +191,11 @@ def run(args):
     paths = [args.output, args.brain, args.bank]
     if args.tail:
         paths.append(Path(args.tail[0]))
+    return publish(paths, lambda work: _evaluate(args, work))
+
+
+def publish(paths, evaluate):
+    """Reserve the first path and publish only after checking all inputs."""
     roots = [exp.outside(p) for p in paths]
     require(
         not any(p.is_symlink() for p in paths)
@@ -211,7 +216,7 @@ def run(args):
         ) as scratch:
             work = Path(scratch) / "result"
             work.mkdir(mode=0o700)
-            report = _evaluate(args, work)
+            report = evaluate(work)
             paired_brain.publish(work, dest, reservation, report)
     finally:
         if os.path.samestat(reservation, dest.lstat()):
@@ -228,10 +233,13 @@ def main(argv=None):
     for name in ("brain", "bank", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--tail", nargs=2, metavar=("DIRECTORY", "RUN_SHA256"))
-    args = parser.parse_args(argv)
+    return execute_cli(run, parser.parse_args(argv))
+
+
+def execute_cli(reader, args):
     mask = os.umask(0o077)
     try:
-        message = run(args)
+        message = reader(args)
     except Exception:
         print("No se pudo verificar la evidencia sintética.", file=sys.stderr)
         return 2
