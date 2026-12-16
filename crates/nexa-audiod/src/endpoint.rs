@@ -70,16 +70,6 @@ enum LateOnset {
     Confirming,
 }
 
-// EA2-G only. A plain constructor (including either secondary lane)
-// cannot request a delay. Only the primary can supply an onset witness.
-#[cfg(feature = "voice-lab")]
-#[derive(Debug, PartialEq, Eq)]
-enum LabGrace {
-    Off,
-    Candidate,
-    Granted,
-}
-
 /// One post-wake capture. Starts from the room's pre-wake noise floor and can adapt
 /// downward if hardware AGC ducks the post-wake room floor after the wake word.
 #[derive(Debug)]
@@ -103,8 +93,6 @@ pub struct PostWakeEndpoint {
     last_strong_level_voice: Duration,
     #[cfg(feature = "voice-lab")]
     lab_settle: Duration,
-    #[cfg(feature = "voice-lab")]
-    lab_grace: LabGrace,
     frames: Vec<ObservedFrame>,
     quiet_below_floor: Vec<f32>,
     decision: EndpointDecision,
@@ -145,8 +133,6 @@ impl PostWakeEndpoint {
             last_strong_level_voice: Duration::ZERO,
             #[cfg(feature = "voice-lab")]
             lab_settle: Duration::ZERO,
-            #[cfg(feature = "voice-lab")]
-            lab_grace: LabGrace::Off,
             frames: Vec::with_capacity(64),
             quiet_below_floor: Vec::with_capacity(64),
             decision: EndpointDecision::Listening,
@@ -167,23 +153,6 @@ impl PostWakeEndpoint {
         assert!(matches!(ms, 0 | 720 | 800 | 880));
         self.lab_settle = Duration::from_millis(ms);
         self
-    }
-
-    #[cfg(feature = "voice-lab")]
-    #[must_use]
-    pub(crate) fn with_lab_short_prefix(mut self, eligible: bool) -> Self {
-        debug_assert!(self.frames.is_empty());
-        if eligible && self.lab_settle.is_zero() {
-            self.lab_grace = LabGrace::Candidate;
-        }
-        self
-    }
-
-    #[cfg(feature = "voice-lab")]
-    pub(crate) fn exclude_lab_short(&mut self) {
-        if self.lab_grace == LabGrace::Candidate {
-            self.lab_grace = LabGrace::Off;
-        }
     }
 
     #[must_use]
@@ -332,22 +301,6 @@ impl PostWakeEndpoint {
             && quiet
             && has_speech_evidence
         {
-            // EA2-G. Test the post-wake level duration after AGC replay
-            // and only at the first ordinary close. Once granted the
-            // deadline is still F's absolute deadline, even if voice returns.
-            #[cfg(feature = "voice-lab")]
-            if self.lab_settle.is_zero() {
-                if self.lab_grace == LabGrace::Candidate
-                    && self.elapsed <= Duration::from_millis(1120)
-                    && self.level_voice <= Duration::from_millis(320)
-                {
-                    self.lab_grace = LabGrace::Granted;
-                }
-                if self.lab_grace == LabGrace::Granted && self.elapsed < Duration::from_millis(1600)
-                {
-                    return EndpointDecision::Listening;
-                }
-            }
             self.decision = EndpointDecision::Complete;
         } else if self.preroll_voiced
             && self.voice < PREROLL_MIN_POST_VOICE
@@ -877,208 +830,5 @@ mod settling_tests {
         assert_eq!(blocks(&mut e, 9, 0.001, 0.02), Listening);
         assert_eq!(e.check_stall(MAX_CAPTURE), Listening);
         assert_eq!(e.check_stall(MAX_CAPTURE + STALL_MARGIN), IncompleteAtMax);
-    }
-}
-
-#[cfg(all(test, feature = "voice-lab"))]
-mod grace_tests {
-    use super::EndpointDecision::{Complete, IncompleteAtMax, Listening, NoSpeech};
-    use super::*;
-
-    const FRAME: Duration = Duration::from_millis(80);
-
-    fn frames(e: &mut PostWakeEndpoint, n: usize, voiced: bool) -> EndpointDecision {
-        let (rms, vad) = if voiced { (0.04, 0.9) } else { (0.001, 0.01) };
-        let mut result = Listening;
-        for _ in 0..n {
-            assert_eq!(result, Listening, "closed before the last frame");
-            result = e.observe(rms, Some(vad), FRAME);
-        }
-        result
-    }
-
-    fn short_word() -> PostWakeEndpoint {
-        let mut e = PostWakeEndpoint::new(0.001).with_lab_short_prefix(true);
-        assert_eq!(frames(&mut e, 3, true), Listening);
-        e
-    }
-
-    #[test]
-    fn only_a_proven_primary_can_delay_the_close() {
-        for mut e in [
-            PostWakeEndpoint::new(0.001),
-            PostWakeEndpoint::new(0.001).with_lab_short_prefix(false),
-            PostWakeEndpoint::with_preroll_speech(0.001, true),
-        ] {
-            assert_eq!(frames(&mut e, 3, true), Listening);
-            assert_eq!(frames(&mut e, 10, false), Complete);
-        }
-        let mut lost = short_word();
-        assert_eq!(frames(&mut lost, 9, false), Listening);
-        lost.exclude_lab_short();
-        assert_eq!(frames(&mut lost, 1, false), Complete);
-    }
-
-    #[test]
-    fn four_level_frames_qualify_five_do_not_and_vad_alone_is_not_level() {
-        for loud in [4, 5] {
-            let mut e = PostWakeEndpoint::new(0.001).with_lab_short_prefix(true);
-            assert_eq!(frames(&mut e, loud, true), Listening);
-            if loud == 4 {
-                assert_eq!(e.observe(0.001, Some(0.9), FRAME), Listening);
-            }
-            assert_eq!(e.telemetry().vad_voice_ms, 400);
-            assert_eq!(e.level_voice, FRAME * loud as u32);
-            if loud == 4 {
-                assert_eq!(frames(&mut e, 8, false), Listening);
-                assert_eq!(frames(&mut e, 7, false), Complete);
-            } else {
-                assert_eq!(frames(&mut e, 8, false), Complete);
-            }
-        }
-    }
-
-    #[test]
-    fn inclusive_first_close_has_a_single_absolute_deadline() {
-        for at in [1000, 1040, 1120] {
-            let mut e = short_word();
-            let quiet = |e: &mut PostWakeEndpoint, ms| {
-                e.observe(0.001, Some(0.01), Duration::from_millis(ms))
-            };
-            assert_eq!(quiet(&mut e, at - 240), Listening);
-            // A second eligible close must not push the deadline forward.
-            assert_eq!(quiet(&mut e, 1120 - at), Listening);
-            assert_eq!(quiet(&mut e, 479), Listening);
-            assert_eq!(quiet(&mut e, 1), Complete);
-            assert_eq!(e.remaining(), Duration::from_millis(3400));
-            assert_eq!(frames(&mut e, 1, true), Complete);
-            assert_eq!(e.telemetry().voice_ms, 240);
-        }
-    }
-
-    #[test]
-    fn first_later_close_and_other_settling_trials_are_unchanged() {
-        for at in [1121, 1200, 1599] {
-            let mut e = short_word();
-            // Even a quiet observation 1 ms before MIN_LISTEN cannot arm F.
-            assert_eq!(
-                e.observe(0.001, Some(0.01), Duration::from_millis(759)),
-                Listening
-            );
-            assert_eq!(
-                e.observe(0.001, Some(0.01), Duration::from_millis(at - 999)),
-                Complete
-            );
-        }
-        for (ms, blocks) in [(800, 10), (880, 11)] {
-            let mut e = PostWakeEndpoint::new(0.001)
-                .with_lab_settle_ms(ms)
-                .with_lab_short_prefix(true);
-            assert_eq!(frames(&mut e, 3, true), Listening);
-            assert_eq!(frames(&mut e, blocks, false), Complete);
-        }
-    }
-
-    #[test]
-    fn return_after_960_ms_or_on_the_deadline_still_needs_a_quiet_end() {
-        for (first, gap) in [(3, 12), (6, 12), (3, 16)] {
-            let mut e = PostWakeEndpoint::new(0.001).with_lab_short_prefix(true);
-            // Preserve F's six VAD frames at the upper timing boundary,
-            // but only four with level evidence for the G candidate.
-            for _ in 4..first {
-                assert_eq!(e.observe(0.001, Some(0.9), FRAME), Listening);
-            }
-            assert_eq!(frames(&mut e, first.min(4), true), Listening);
-            assert_eq!(frames(&mut e, gap, false), Listening);
-            assert_eq!(frames(&mut e, 4, true), Listening);
-            assert_eq!(frames(&mut e, 8, false), Complete);
-            assert_eq!(e.telemetry().vad_voice_ms, (first + 4) as u64 * 80);
-            assert_eq!(e.elapsed, FRAME * (first + gap + 4 + 8) as u32);
-        }
-    }
-
-    #[test]
-    fn ordinary_minimum_is_required_and_prefix_alone_uses_its_original_clock() {
-        let mut fast =
-            PostWakeEndpoint::with_preroll_speech(0.001, true).with_lab_short_prefix(true);
-        assert_eq!(frames(&mut fast, 15, false), Complete);
-        let mut tail =
-            PostWakeEndpoint::with_preroll_speech(0.001, true).with_lab_short_prefix(true);
-        assert_eq!(frames(&mut tail, 1, true), Listening);
-        assert_eq!(frames(&mut tail, 19, false), Complete);
-        let mut short = PostWakeEndpoint::new(0.001).with_lab_short_prefix(true);
-        assert_eq!(frames(&mut short, 2, true), Listening);
-        assert_eq!(frames(&mut short, 30, false), NoSpeech);
-    }
-
-    #[test]
-    fn level_without_speech_evidence_cannot_arm_a_hold() {
-        let mut e = PostWakeEndpoint::new(0.001).with_lab_short_prefix(true);
-        assert_eq!(e.observe(0.04, Some(0.01), MIN_VOICE), Listening);
-        assert_eq!(frames(&mut e, 11, false), Listening);
-        // First admissible evidence at 1200 ms, below the voiced threshold.
-        assert_eq!(e.observe(0.001, Some(0.25), FRAME), Complete);
-    }
-
-    #[test]
-    fn agc_replay_during_grace_cannot_reset_the_clock_or_count_vad_twice() {
-        let mut e = PostWakeEndpoint::new(0.005).with_lab_short_prefix(true);
-        assert_eq!(frames(&mut e, 3, true), Listening);
-        for _ in 0..10 {
-            assert_eq!(e.observe(0.005, Some(0.01), FRAME), Listening);
-        }
-        let before = e.level_threshold();
-        assert_eq!(frames(&mut e, 7, false), Complete);
-        assert!(e.level_threshold() < before);
-        assert_eq!(e.telemetry().vad_voice_ms, 240);
-        assert_eq!(e.elapsed, Duration::from_millis(1600));
-    }
-
-    #[test]
-    fn a_gap_cannot_supply_the_missing_silence_or_transfer_the_hold() {
-        let mut e = short_word();
-        assert_eq!(frames(&mut e, 10, false), Listening);
-        assert_eq!(e.check_stall(Duration::from_millis(5999)), Listening);
-        assert_eq!(e.elapsed, Duration::from_millis(1040));
-        assert_eq!(e.check_stall(Duration::from_secs(6)), IncompleteAtMax);
-        assert_eq!(frames(&mut e, 1, false), IncompleteAtMax);
-        let mut fresh = PostWakeEndpoint::new(0.001).with_lab_short_prefix(true);
-        assert_eq!(frames(&mut fresh, 7, true), Listening);
-        assert_eq!(frames(&mut fresh, 8, false), Complete);
-    }
-
-    #[test]
-    fn interruption_keeps_priority_over_positive_evidence() {
-        let mut e = PostWakeEndpoint::new(0.001).with_late_onset_allowed(true);
-        for _ in 0..30 {
-            assert_eq!(
-                e.observe_primary(0.001, Some(0.01), FRAME, true, || panic!()),
-                Listening
-            );
-        }
-        assert_eq!(
-            e.observe_primary(0.04, Some(0.9), FRAME, true, || true),
-            Listening
-        );
-        assert_eq!(
-            e.observe_primary(0.04, Some(0.9), FRAME, true, || panic!()),
-            Listening
-        );
-        assert_eq!(
-            e.observe_primary(0.04, Some(0.9), FRAME, false, || panic!()),
-            NoSpeech
-        );
-        assert_eq!(e.telemetry().voice_ms, 240);
-    }
-
-    #[test]
-    fn returning_voice_at_the_cap_stays_incomplete_and_consumes_only_40_ms() {
-        let mut e = short_word();
-        assert_eq!(frames(&mut e, 10, false), Listening);
-        assert_eq!(frames(&mut e, 49, true), Listening);
-        assert_eq!(e.remaining(), Duration::from_millis(40));
-        assert_eq!(frames(&mut e, 1, true), IncompleteAtMax);
-        assert_eq!(e.elapsed, MAX_CAPTURE);
-        assert_eq!(e.telemetry().voice_ms, 240 + 49 * 80 + 40);
     }
 }
