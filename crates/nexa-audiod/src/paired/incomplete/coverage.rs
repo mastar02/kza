@@ -156,7 +156,7 @@ impl Meter {
     }
 
     #[cfg(test)]
-    fn advance(&mut self, generation: u64, p: Position, pair: Option<(bool, bool)>) {
+    pub(super) fn advance(&mut self, generation: u64, p: Position, pair: Option<(bool, bool)>) {
         self.observe(generation, p, pair, PrimaryStep::Idle, false);
     }
 
