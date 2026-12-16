@@ -2041,6 +2041,222 @@ y avanzando entre observaciones. Un inicio primario terminó sin voz.
 A esa hora la ventana privada estaba vacía. Ninguna de estas cifras
 permite atribuir una tasa real de aceptación o de apagados.
 
+## Mediciones de la candidata 2.5.36
+
+**Propuesto, 16 de diciembre de 2026 UTC.** Delimitar por separado
+la entrada del cuadro de voz, la decisión del detector y la entrega
+de un único recorte. Las pruebas con sala, iluminación e interrupción
+usan dobles y señales sintéticas. Ninguna acción se envió a la casa
+real durante estos ensayos.
+
+### Atrasos de captura y entrega a dos salas
+
+Un primer ensayo introdujo 14 cuadros de 80 ms de demora antes del
+cierre de un fragmento ambiental. Con 24 posiciones en el anillo,
+quedó margen para los 1.120 ms. Sin embargo, al consumir lo acumulado,
+la espera de 500 ms desde la publicación seguía afectando cuadros
+que en la señal ya eran posteriores. La referencia entregó seis de
+siete cuadros marcados del nuevo comienzo. Cinco repeticiones del
+cambio conservaron los siete. Se acredita también el transcurso de
+siete cuadros de la misma secuencia continua. Una discontinuidad no
+concede ese crédito. El permiso de revisión y sus plazos se mantienen.
+
+En el segundo ensayo, dos micrófonos recibieron la misma voz. Demorar
+la inferencia de uno 19 cuadros (1.520 ms) produjo dos entregas
+independientes, ambas con indicación de sala única. Con 18 cuadros
+(1.440 ms) se obtuvo una. Dos señales independientes a 1.520 ms sí
+requerían dos entregas. Estos resultados describen publicaciones de
+audio, previas a la interpretación y a cualquier orden de la casa.
+
+Se ensayó marcar al terminar de leer el cuadro. Si la demora se produce
+en un cuadro anterior, el disparo ya está en el anillo cuando se lee.
+La marca de lectura sola volvió a fallar. Por eso el productor informa
+el instante monótono de llegada de la última muestra de cada cuadro
+completo con su posición. Al anillo auxiliar se le suma una plaza para
+un consumidor que acaba de liberar espacio. El productor nunca espera
+por esa marca. Si falta, hay aviso de frecuencia acotada y se usa la
+lectura anterior a la inferencia.
+
+El arbitraje conserva su reloj de decisión. La evidencia adicional
+solo puede impedir que se entregue la misma voz en otra sala. Cubre
+inicios separados por un máximo de 1.500 ms o intervalos con contacto, incluido el prefijo
+de voz que efectivamente sigue en memoria. Mantener ese prefijo separado
+del instante de disparo evitó unir dos conversaciones por un silencio
+del verificador. En un caso adicional, la segunda detección llegó
+durante el silencio y conservaba los siete cuadros de la primera voz.
+La protección basada solo en el disparo permitía duplicar la entrega.
+
+Los cinco escenarios de `capture_rival` pasaron tres veces, incluida la
+señal independiente y la demora en el cuadro anterior. Se comprobaron
+524.288 combinaciones de máscara y sufijo y 4.900 pares de intervalos.
+Queda una pérdida conservadora con varias salas cuando una voz tardía
+sigue vetando una selección nueva. Esta entrega no autoriza elegir otra
+sala en esa situación. Tampoco garantiza unicidad ante disparos de una
+misma sala, particiones largas o reinicios entre servicios.
+
+### Niveles simultáneos del mismo intervalo
+
+[PW1](../../tests-v2/voice_lab/PAIRED_WINDOWS.md) mide dos fases de una
+misma pareja de canales neutros durante la revisión privada. El cálculo
+es posterior a las lecturas. Verifica el intervalo y las condiciones de
+acceso antes y después de trabajar con ambas señales. Aprovecha el lugar
+que deja libre el adjunto cifrado. No agrega una solicitud de audio a la
+ruta de voz ni publica marcas, posiciones, texto o sonido en telemetría.
+
+En el control de copias con desfase, ninguno de los 1.281 desplazamientos
+ensayados entre −640 y +640 muestras produjo la señal de caída unilateral.
+Se ensayó también un descenso de amplitud de 1.024 a 16 en 320 posiciones
+respecto del bloque. Se cuenta una posición detectable por cualquiera
+de las dos fases. Las fases se superponen y no se suman.
+
+| Duración artificial | Posiciones con caída observada |
+| ---: | ---: |
+| 19 ms | 0/320 |
+| 20 ms | 2/320 |
+| 25 ms | 162/320 |
+| 30 ms | 320/320 |
+| 40 ms | 320/320 |
+
+En 201 repeticiones de 111.360 muestras por canal (6,96 s) se midieron
+0,203 / 0,241 / 0,266 ms de apertura en p50 / p95 / p99. El p99 del
+cálculo llegó a 0,232 ms en la peor de cuatro señales. Cada par de
+fases ocupa 24 bytes. Estas cifras corresponden a tareas aisladas con
+binarios optimizados. El ruido real puede ocultar una caída o mantener
+fuerte el otro canal por un motivo ajeno al habla. No hay garantía de
+continuidad al contar cero ni diagnóstico de avería al contar un bloque.
+
+### Cobertura del detector y distractores nuevos
+
+En [HF1](../../tests-v2/voice_lab/HYBRID_WAKE.md) se repitió el ensayo
+de 40.469 cuadros. P12 pasó de 98 a 102 pedidos sobre 102 al agregar
+una segunda condición de LM1, sin adelanto indebido ni nuevas detecciones
+en 234 señales sin invocación. Ambos activaron las 12 menciones iniciales
+sin orden. Entre los 98 comunes, la diferencia p50 / p95 / p99 fue cero.
+La unión sin corroboración introdujo dos activaciones sin nombre. La
+condición simétrica perdió un pedido y demoró la mediana en 320 ms.
+
+Para comprobar esa mejora se fijaron [otras frases y escenas](../../tests-v2/voice_lab/FRESH_WAKE.md)
+y [una evaluación nueva](../../tests-v2/voice_lab/FRESH_SCORE.md). Se
+generaron dos veces las mismas 512 ondas, con cuatro voces, cuatro
+perfiles y controles fonéticos emparejados. Se reutilizaron voces de
+Piper ya conocidas. La televisión se simuló con otra voz sintética.
+Las dos pasadas de 64.473
+cuadros dieron informes idénticos. Cada una usó un hilo de CPU, 72,80
+y 73,05 segundos de pared y como máximo 82.088 KiB residentes.
+
+| Perfil sintético | Pedidos oportunos con P12 | Con el complemento |
+| --- | ---: | ---: |
+| Rápido | 38/48 | 38/48 |
+| Habitación tranquila | 36/48 | 36/48 |
+| Pausa y eco | 25/48 | 25/48 |
+| Mezcla con televisión | 1/48 | 1/48 |
+| Total | 100/192 | 100/192 |
+
+LM1 aislado detectó 15 de 192. Los cruces en controles fonéticos
+pasaron de 38 a 39 sobre 192. Ambos métodos coincidieron en 43 de
+64 nombres iniciales sin orden y en una de 64 menciones. Los perfiles
+combinan condiciones y no aíslan por sí solos el efecto causal de cada
+ruido. El complemento no recuperó un solo pedido de este contraste.
+Se descarta la promoción y se mantiene cerrada la siguiente reserva.
+
+### Tiempo continuo, segunda orden y verificador
+
+[RA1](../../tests-v2/voice_lab/REARM_PROOF.md) también se ejecutó con
+un cuadro cada 80 ms sobre los 360 pares. Se excluyó la primera corrida
+por una opción de informe incompatible y se volvieron a medir los tres
+brazos. En 239 pares se preparó la segunda oportunidad. Frente a la
+ruta subordinada, se agregaron 14 entregas, once segundos pedidos y
+tres contactos con controles. Frente a la ruta habitual se agregaron
+31 y 26 pedidos en primera y segunda posición, con cuatro y quince
+exposiciones nuevas respectivamente y 18 mezclas nuevas. Una entrega
+no verificada y los contactos con controles impiden promoverlo.
+
+En [VP2](../../tests-v2/voice_lab/VERIFIER_PHASE.md) se conservaron los
+202 recortes de tipo 5 de H90 y se desplazó el silencio exterior de
+Parakeet. Se midieron 808 lecturas y 4.041 recibos del simulador. La
+referencia con 320 ms a cada lado se repitió. Con 280 ms al inicio y
+360 al final se pasó de 48 a 49 aciertos en 102 pedidos de ajuste.
+Se ganaron dos encendidos de sala y se perdió una consulta horaria.
+El control 240/400 no obtuvo ganancia neta. En la primera reserva se
+mantuvieron 32/120. Los apagados de lámpara local quedaron en 6/12
+y 4/16. En cinco controles se reforzó un acuerdo sin cambiar admisión,
+consulta al modelo, respuesta o efecto. Ninguna lectura llegó a
+1.800 ms. Se conserva la configuración actual del verificador.
+
+### Pedidos locales y otras lecturas
+
+En la tercera serie de lenguaje, ya usada para ajuste, el total pasó
+de 98 a 103 aciertos sobre 144. Se resolvieron cinco de 24 pedidos
+locales de luz y tres de 24 de hora. Los contactos con el modelo
+bajaron de ocho a cinco. Hubo 17 y 19 solicitudes respectivamente
+sin invocación verificada. Se conservaron los rechazos correspondientes.
+En las dos primeras series se mantuvieron 96/96 y 118/120. Cada prueba
+se ejecutó sin propuesta de modelo y con encendido o apagado forzado por
+el doble del modelo. No se observaron acciones prohibidas, despachos
+inseguros o duplicados. El conjunto acústico QC1 conservó 1.707 recibos.
+La ruta habitual acertó 22 de 108 acciones y seis de 36 consultas.
+Se observaron seis avisos ante controles, sin envíos a la casa simulada.
+
+El laboratorio incorpora el [protocolo SM1](../../tests-v2/voice_lab/SHERPA_MATRIX.md).
+No incluir resultados de `nano` de esta revisión. La edición publicada
+2.0.4 de sherpa-onnx, anterior al soporte de esa exportación, devolvió
+texto vacío en las 826 lecturas con voz y repeticiones. Se observaron
+826 errores en el eje 4 de la memoria del decodificador. La carga con
+silencio y el código de salida del proceso no detectaron la falla.
+La comparación completa requiere un adaptador compatible y control
+independiente de los diagnósticos nativos. Los modelos de laboratorio
+permanecen fuera del paquete de producción.
+
+### Integración de 2.5.36 y referencias
+
+Candidata `7a624d07` sobre `b9afd3e8`. El primer recorrido completo
+falló en dos pruebas privadas que exigían cinco campos por lectura.
+Se actualizó el contrato del canal alternativo en la consulta interna
+y se comprobaron los valores exactos de ambas fases, su ausencia en
+el resto de las lecturas, las exclusiones por acceso y la proyección
+Web. Las seis pruebas de pareja pasaron. En Linux se completaron
+1.159 pruebas Nextest del conjunto, 413 con captura de hardware,
+90 de Web en modo de pruebas y 41 de laboratorio de audio. Se omitieron
+28, 18, cero y cinco respectivamente en esas corridas. Se ejecutaron
+por separado el control de activos ONNX, los cinco contrastes entre
+salas y el atraso del cierre ambiental con y sin soporte de hardware.
+
+También pasaron Clippy, 4.184 pruebas Python con seis omitidas,
+incluidas 4.053 de voz, 301 de ML sin GPU con una omitida, 189 en Vitest,
+41 en Chromium y los tres controles opcionales de integración y tres de
+reserva. En 100 interrupciones simuladas, el recibo requirió 240 / 320 /
+320 ms de señal en p50 / p95 / p99. La prueba en ráfaga no mide el
+tiempo hasta el silencio físico de los parlantes.
+
+Con capturas y transcripciones fijas, se compararon 7.224 combinaciones,
+2.283 recibos, 705 admisiones, 345 envíos simulados y 210 llamadas al
+modelo simulado. No cambiaron las decisiones frente a 2.5.35. La
+comparación mantiene fijas las entradas y no mide por sí sola el cambio
+en el arbitraje real.
+
+Huellas SHA-256 para reproducir y cotejar en el almacenamiento de ensayos
+de desarrollo, separado del árbol Git y de los datos privados de voz.
+
+| Ensayo | Evidencia |
+| --- | --- |
+| Integración, inventario de resultados | `7c342619778c4ed2fe71a176e05eda1cb9f3662f6202b4261f24b94933bcd1ee` |
+| Texto 1 | `668bee9c770855b3f4c82b902f3d8ffa67cfae0194fce682b834e92255590261` |
+| Texto 2 | `44186735c2fb4d0ce60765e7a604671f091eec2d44e91551f678360e2212c534` |
+| Texto 3 | `11fc1f1af9bcd39aca04dc29d3796735e9542140342cfec9c012eb82f7ecebf1` |
+| QC1, informe | `234431f448e04ebc1955ce74b9ff0fcd0db8af431efe3d480b0eece30fcf7964` |
+| HF1, inventario | `2322ae028062b43b652f2f7c4e24f90a98b8854f9545f7c4c18a5541631d3a67` |
+| HF2, manifiesto de ondas | `cadc9492e9891a40a5838af03d57ea81cf983348545aa686d65f6c58232b81da` |
+| HF2, inventario de evaluación | `36f3de2fe39e5165a42f4526dfc3feb3b82074f932bef5f64b32901cd23ac72f` |
+| RA1 a 80 ms, informe | `dedc6042a7e6e7d1438a8a89cc41828325f997e02b622050a394f74e463cd9b3` |
+| VP2, inventario de lecturas | `17ae4ab870531f7e7b8d28144155d1fc221ee2b9cdd9f595fa58097566a1ee6d` |
+| VP2, inventario de evaluación | `67ffe66cecfbb3497af131e9d8ac3f2530d4c06fdd9f64e9a902bc20fa67eddd` |
+
+En la observación de 2.5.35 hasta las 07:48 UTC respondieron 460 de 460
+sondeos, con cuatro salas conectadas y avance de captura. Se procesó
+en KZA el único recorte completo disponible, con cuatro mediciones sobre
+el mismo intervalo. No se obtuvo evidencia suficiente para cambiar de
+canal o estimar una tasa de acierto en la casa.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

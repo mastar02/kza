@@ -1447,6 +1447,58 @@ y el estado de la revisión privada. Recargar el panel. La versión previa
 conserva la vista de niveles sin las rachas y no recupera recortes
 anteriores al reinicio. No hace falta cambiar Home Assistant ni modelos.
 
+### Comparar caídas simultáneas y distinguir copias entre salas
+
+**Propuesto en 2.5.36, 16 de diciembre de 2026 UTC.** Antes de tocar el
+XVF3800, comprobar que la revisión privada sigue autorizada, sin visitas,
+y que las lecturas pendientes terminaron. Usar solo la pantalla local
+de KZA. Ningún paso de diagnóstico requiere volver a hablar, reproducir
+grabaciones ni hacer una acción real.
+
+1. En **Niveles del recorte** abrir **Los dos canales al mismo tiempo**.
+   Verificar los números del canal activo y del alternativo. Cuando falta
+   un canal, no se autorizó, venció, faltó memoria o no pudo medirse, el
+   panel puede no tener pareja. Una comparación ausente queda sin evaluar.
+2. Leer primero **Desde el inicio** y repetir con **Desde los 10 ms**.
+   Cada columna usa bloques de 20 ms y desplaza el origen. Sumarlas
+   duplica casi todo el audio. Comparar los bloques tenues a la vez y los
+   que son tenues solo en uno mientras el otro sigue fuerte.
+3. Prestar atención a las dos últimas filas. Cuentan bloques tenues
+   interiores donde ambos canales tienen potencia parecida en algún
+   borde fuerte y el opuesto es fuerte a lo largo de 100 ms. Verificar
+   si la misma dirección se repite entre recortes. Un cero admite
+   pérdidas cortas o falta de contexto. Un valor positivo puede deberse
+   al ruido, a la acústica o al procesamiento.
+4. Dentro de cada fila, contrastar ambas lecturas neutras y las variantes
+   digitales del activo. Revisar por separado nombre, verbo, negación
+   y destino. No inferir que conviene cambiar el canal por uno o dos
+   ejemplos. Revisar los contadores de captura y la salud USB antes de
+   atribuir un defecto al micrófono. Conservar la pausa con borrado para
+   visitas y el máximo de 24 horas.
+
+El panel privado pide `paired_windows` junto a `ambient_signals` y
+`signal_windows`. Las tres opciones pertenecen a la capa Web. La
+respuesta interna autorizada puede incluir los contadores en
+`signal_trials.other_neutral.paired_windows`. Web valida la respuesta
+antes de quitar las extensiones que el cliente omitió. Las consultas
+ordinarias quedan excluidas. [PW1](../../tests-v2/voice_lab/PAIRED_WINDOWS.md)
+especifica las dos fases, los umbrales y los límites.
+
+**Dos micrófonos.** Para una segunda entrega cercana en otra sala,
+distinguir el instante de entrada del cuadro y el de la decisión. Una
+demora del detector puede separar las decisiones aunque ambas lleven
+el mismo comienzo. En 2.5.36 la evidencia de llegada puede impedir
+esa entrega tardía. No vuelve más confiable una sala ni autoriza una
+acción. Correlacionar los avisos de marcas faltantes con pérdidas del
+anillo antes de concluir que se trataba de dos pedidos distintos.
+
+**Reversión.** Antes del corte agotar las comparaciones autorizadas.
+Verificar el respaldo y el modo de captura de 2.5.35, reinstalar la
+versión anterior mediante el instalador y comprobar las siete unidades,
+la captura en las cuatro salas y la revisión privada. Recargar el panel.
+2.5.35 conserva los niveles por separado y pierde la protección adicional
+ante entregas tardías. Volver de versión no restaura memoria borrada.
+
 ### Comprobar el modo de captura antes de promover
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.31. El paquete de 2.5.30
