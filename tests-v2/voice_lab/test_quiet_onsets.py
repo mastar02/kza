@@ -193,7 +193,12 @@ def test_one_pass_across_boundary_even_for_silero():
 
     vad, stream = Continuous(), Front()
     pcm = q.mixture(FADE, q.backgrounds()).astype("<f4") / 32768
-    observed = q.decode(q.infer_one(pcm, (vad, stream, heads())))
+    bits = q.t.vad.silero(Continuous(), pcm)
+    assert len(bits) == 136
+    assert all(type(x) is int and x == 0x3E99999A for x in bits)
+    trace = q.infer_one(pcm, (vad, stream, heads()))
+    assert trace["vad"] == "9a99993e" * 136
+    observed = q.decode(trace)
     assert vad.calls == 340 and stream.calls == [136]
     assert np.all(observed["vad"] == np.float32(0.3))
 
