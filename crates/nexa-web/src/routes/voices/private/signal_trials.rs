@@ -386,6 +386,10 @@ mod tests {
         row["evaluation"]["status"] = json!("done");
         row["evaluation"]["text"] = text;
         row["evaluation"]["replay"] = replay();
+        row["evaluation"]["rate_replay"] = json!({
+            "peak_11":0.550000011920929,"frame_11":38,
+            "peak_12":0.5499999523162842,"frame_12":42
+        });
         let mut trial = row["signal_trials"]["neutral"].clone();
         trial["text"] = json!("\"".repeat(512));
         trial["replay"] = replay();

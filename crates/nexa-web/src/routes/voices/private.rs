@@ -25,6 +25,7 @@ pub(super) enum Panel {
     Ambient,
     Windows,
     Paired,
+    Rates,
 }
 
 // Remove all opt-ins before the exact private query is authorized and sent.
@@ -34,12 +35,17 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
         fields.remove("ambient_signals"),
         fields.remove("signal_windows"),
         fields.remove("paired_windows"),
+        fields.remove("rate_replay"),
     ) {
-        (None, None, None) => Ok(Panel::Legacy),
-        (Some(Value::Bool(true)), None, None) => Ok(Panel::Ambient),
-        (Some(Value::Bool(true)), Some(Value::Bool(true)), None) => Ok(Panel::Windows),
-        (Some(Value::Bool(true)), Some(Value::Bool(true)), Some(Value::Bool(true))) => {
-            Ok(Panel::Paired)
+        (None, None, None, None) => Ok(Panel::Legacy),
+        (Some(Value::Bool(true)), None, None, None) => Ok(Panel::Ambient),
+        (Some(Value::Bool(true)), Some(Value::Bool(true)), None, None) => Ok(Panel::Windows),
+        (Some(Value::Bool(true)), Some(Value::Bool(true)), Some(Value::Bool(true)), rate) => {
+            match rate {
+                None => Ok(Panel::Paired),
+                Some(Value::Bool(true)) => Ok(Panel::Rates),
+                _ => Err(INVALID),
+            }
         }
         _ => Err(INVALID),
     }
@@ -139,6 +145,30 @@ impl Replay {
             && [self.primary_ms, self.probe_ms].into_iter().all(|ms| {
                 ms > 0 && ms.is_multiple_of(80) && ms / 80 <= duration_ms.div_ceil(80) + 10
             })
+    }
+}
+
+// Indices are one-based in the emitted view, after its own silent prefix.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RateReplay {
+    peak_11: f64,
+    frame_11: u32,
+    peak_12: f64,
+    frame_12: u32,
+}
+
+impl RateReplay {
+    fn valid(&self, duration_ms: u32) -> bool {
+        let source = duration_ms.div_ceil(80) + 10;
+        [
+            (self.peak_11, self.frame_11, 11),
+            (self.peak_12, self.frame_12, 12),
+        ]
+        .into_iter()
+        .all(|(peak, frame, rate)| {
+            (0.0..=1.0).contains(&peak) && (1..=source * rate / 10).contains(&frame)
+        })
     }
 }
 
@@ -283,6 +313,8 @@ struct Evaluation {
     possible_miss: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replay: Option<Replay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rate_replay: Option<RateReplay>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     first: Option<Guess>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -310,6 +342,10 @@ impl Evaluation {
                     && self.third_failure.permits_replay()
                     && replay.valid(row.duration_ms)
             })
+            && self
+                .rate_replay
+                .as_ref()
+                .is_none_or(|rates| self.replay.is_some() && rates.valid(row.duration_ms))
             && [
                 (&self.first, &row.text),
                 (&self.second, &row.alternative),
@@ -364,6 +400,13 @@ impl Row {
         let Some(evaluation) = raw.get("evaluation").and_then(Value::as_object) else {
             return false;
         };
+        // A rate pair and its required base must both be named objects.
+        // Neither serde's positional structs nor explicit null denote omission.
+        if evaluation.get("rate_replay").is_some_and(|rates| {
+            !rates.is_object() || !evaluation.get("replay").is_some_and(Value::is_object)
+        }) {
+            return false;
+        }
         if self.kind != "incomplete" {
             if evaluation.contains_key("vad_voice_ms") {
                 return false;
@@ -407,7 +450,7 @@ impl Row {
 
 #[cfg(test)]
 fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Value> {
-    page_for_panel(doc, room, before, now, Panel::Paired)
+    page_for_panel(doc, room, before, now, Panel::Rates)
 }
 
 pub(super) fn page_for_panel(
@@ -420,7 +463,8 @@ pub(super) fn page_for_panel(
     let fields = doc.as_object().ok_or(BAD_UPSTREAM)?;
     if fields.iter().any(|(key, value)| {
         key != "rows"
-            && (super::PAIR_KEYS.contains(&key.as_str()) || super::contains_private_key(value, &[]))
+            && (super::PRIVATE_KEYS.contains(&key.as_str())
+                || super::contains_private_key(value, &[]))
     }) {
         return Err(BAD_UPSTREAM);
     }
@@ -477,8 +521,12 @@ pub(super) fn page_for_panel(
     }
     // Never hide malformed, expired or unrecognized upstream data by
     // stripping a field before validation.
-    if panel != Panel::Paired {
+    if panel != Panel::Rates {
         for row in &mut rows {
+            row.evaluation.rate_replay = None;
+            if panel == Panel::Paired {
+                continue;
+            }
             if panel == Panel::Legacy && row.kind == "conversation" {
                 row.signal_trials = None;
             } else if let Some(trials) = &mut row.signal_trials {
@@ -494,6 +542,8 @@ pub(super) fn page_for_panel(
 
 #[cfg(test)]
 mod incomplete;
+#[cfg(test)]
+mod rate_replay;
 
 #[cfg(test)]
 mod tests {
