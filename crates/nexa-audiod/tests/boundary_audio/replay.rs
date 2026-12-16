@@ -249,7 +249,11 @@ fn room() -> RoomDefinition {
     }
 }
 
-pub(super) async fn arm(wave: &Signal, pulse_end: Option<usize>) -> Option<Clip> {
+pub(super) async fn arm(
+    wave: &Signal,
+    pulse_end: Option<usize>,
+    settle_ms: Option<u64>,
+) -> Option<Clip> {
     let frames = wave.vad.len();
     assert_eq!(wave.pcm.len(), frames * FRAME_SAMPLES);
     if let Some(at) = pulse_end {
@@ -288,6 +292,10 @@ pub(super) async fn arm(wave: &Signal, pulse_end: Option<usize>) -> Option<Clip>
         0.40,
     )
     .with_follow_up_window(Duration::ZERO);
+    let pipe = match settle_ms {
+        Some(ms) => pipe.with_lab_settle_ms(ms),
+        None => pipe,
+    };
 
     let worker = pipe.run(
         service.clone(),
