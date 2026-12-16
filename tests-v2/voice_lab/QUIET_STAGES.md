@@ -64,3 +64,65 @@ Las etapas son una descomposición descriptiva, no el orden interno de
 ejecución ni causas demostradas. Una transcripción exacta puede no ser
 admisible y una inexacta puede haber dado el resultado esperado. Un margen
 distinto cambia el recorte, sin aislar la causa acústica del error.
+
+## Ejecución y lectura
+
+Usar la misma raíz absoluta de QD10, el entorno de lectura original sin
+conexión y el checkout limpio de este análisis. Se validan los archivos
+de modelo, las versiones y los WAV sintéticos que exige el lector original.
+No cargar pesos para inferir, volver a transcribir ni ejecutar Brain.
+
+```sh
+cmd=(python -B tests-v2/voice_lab/quiet_stages.py "$L" "$L/qd11e-rc45qd10.json")
+pin=$("${cmd[@]}") && "${cmd[@]}" --verify "$pin"
+```
+
+Los argumentos opcionales `--arm` repetido, `--reads DIR SHA256` y
+`--house DIR SHA256` sólo admiten los valores y el orden originales,
+fijados en `ARMS`, `READS` y `HOUSE`. Los dos informes anteriores se abren
+en `qd10s-rc45qd10c1.json` y `rc45qd10p1.json`. La salida debe ser un
+archivo nuevo `qd11e-<etiqueta>.json` bajo la misma raíz fuera de Git.
+La verificación recalcula y compara todos los bytes en el mismo commit.
+Sólo se imprime el sello o un código de error.
+
+El JSON guarda sellos, revisión, protocolo y dos tablas de agregados.
+`signals.tone.off_here` y `house.silent.tone.off_here` son dos cortes
+del apagado local. Sustituir `tone` por `shift` o `floor` y `silent` por
+`turn_on` o `turn_off` sin sumar familias ni perfiles. Cada familia
+contiene los grupos `request`, `control`, `empty` y sus clases anidadas
+en la población, expuestas en el mismo nivel. Las clases de pedido son
+`on_here`, `off_here`, `room_on`, `room_off` y `time`. Las de control son
+`negation`, `quote`, `cancel`, `rival` y `unnamed`.
+
+- `n` es el número de ondas del corte. `a`, `b`, `gained` y `lost` cuentan
+  cada marca como máximo una vez por onda. Las dos últimas indican
+  presencia exclusiva en B o en A respectivamente, incluso para riesgos.
+  Una marca ausente del contador vale cero. Una entrega ausente sólo lleva
+  `missing`. Una lectura sin palabras lleva `neutral.empty` o `reread.empty`.
+- `frames.a`, `frames.b` y `frames.delta` son histogramas de `before`,
+  `after` y `duration`, con claves decimales exactas. Cada suma es el
+  número de observaciones disponibles para ese eje. `paired` compara
+  identidades sólo cuando ambas ramas entregaron. `both_full` restringe a
+  dos primeras entregas íntegras. `full_exact_lost` añade la condición
+  de neutral exacta en A y distinta en B.
+- `neutral.name` exige Nexa inicial, `neutral.name_anywhere` sólo presencia.
+  `direction` y `opposite` requieren un único verbo en el léxico de QD9.
+  `contains_opposite` también lo registra cuando hay varios verbos.
+  `target` exige todos los sustantivos de referencia entre luz, escritorio
+  y hora. `extra_target` conserva menciones añadidas de ese mismo conjunto.
+  `negative` sólo incluye el inventario de negaciones de QD9. No detecta
+  toda cancelación ni toda cita. Los mismos indicadores se calculan para
+  `reread`. `reread.gained_exact` y `reread.lost_exact` comparan contra la
+  neutral **dentro** de la rama.
+- `neutral_stages` y `reread_stages` particionan los pedidos en transiciones
+  A a B. `missing` indica falta de entrega, `outside` sin intersección,
+  `partial` cobertura incompleta. Después se evalúa la lectura.
+  `other_words` denota una diferencia residual con la referencia.
+  `exact_match` requiere cobertura íntegra y palabras exactas.
+- `house` conserva las marcas QD9 por perfil. `first_full_hit_loss`
+  particiona `lost.first_full_hit`, `second_on_loss` distingue relectura
+  utilizada exacta, utilizada distinta o no utilizada. Si hay pérdidas,
+  `on_loss` muestra los indicadores y márgenes de esas mismas ondas. Un
+  `result` residual indica que esos indicadores no explican la diferencia.
+  Las marcas de cualquier entrega, como `effect`, `control_effect` y
+  `duplicate`, conservan exposiciones posteriores.
