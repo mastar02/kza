@@ -343,12 +343,73 @@ fn even_a_dangling_git_marker_invalidates_both_inputs_and_outputs() {
     fs::create_dir(&nested).unwrap();
     let input = nested.join("input");
     fs::File::create_new(&input).unwrap();
+    let direct = root.join("capture.jsonl");
+    let child = nested.join("capture.jsonl");
     external(&input);
+    external(&root);
+    assert_eq!(
+        new_destinations(&direct),
+        root.join("capture.jsonl.qd10.jsonl")
+    );
+    assert_eq!(
+        new_destinations(&child),
+        nested.join("capture.jsonl.qd10.jsonl")
+    );
     std::os::unix::fs::symlink("missing", root.join(".git")).unwrap();
     rejected("outside Git", || external(&input));
-    rejected("outside Git", || {
-        new_destinations(&nested.join("capture.jsonl"));
-    });
+    rejected("outside Git", || external(&root));
+    for path in [&direct, &child] {
+        rejected("outside Git", || {
+            new_destinations(path);
+        });
+    }
+}
+
+#[test]
+fn the_capture_name_must_not_create_a_git_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in [".git", ".GIT", ".GiT"] {
+        rejected("Git marker", || {
+            new_destinations(&root.join(name));
+        });
+    }
+    assert_eq!(
+        new_destinations(&root.join(".git.jsonl")),
+        root.join(".git.jsonl.qd10.jsonl")
+    );
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+fn only_not_found_proves_absence() {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let marker = root.join(".git");
+    assert!(absent(&marker));
+    fs::File::create_new(&marker).unwrap();
+    let invalid = marker.join("child");
+    assert_eq!(
+        invalid.symlink_metadata().unwrap_err().kind(),
+        ErrorKind::NotADirectory
+    );
+    assert!(!absent(&invalid));
+
+    // The same marker is inaccessible without directory search permission,
+    // or still visible to a privileged runner. Neither proves absence.
+    let original = fs::metadata(&root).unwrap().permissions();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o600)).unwrap();
+    let probe = marker.symlink_metadata();
+    let missing = absent(&marker);
+    fs::set_permissions(&root, original).unwrap();
+    match probe {
+        Err(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied),
+        Ok(metadata) => assert!(metadata.is_file()),
+    }
+    assert!(!missing);
 }
 
 fn sample(index: usize) -> (Cursor, Value, Value) {
@@ -455,6 +516,49 @@ fn publication_preserves_jsonl_bytes_and_never_replaces_a_late_arrival() {
     assert_eq!(fs::read_to_string(capture).unwrap(), format!("{result}\n"));
     assert_eq!(fs::read_to_string(side).unwrap(), format!("{record}\n"));
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+}
+
+#[test]
+fn a_dangling_arrival_at_either_name_aborts_before_publishing_the_report() {
+    for is_report in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let trial = stage(&root, 1);
+        let capture = trial.capture.clone();
+        let side = new_destinations(&capture);
+        let arrival = if is_report { &side } else { &capture };
+        let target = root.join("missing");
+        std::os::unix::fs::symlink(&target, arrival).unwrap();
+        // The final preflight must reject this before either persist, not
+        // merely fail when attempting to create the capture.
+        rejected("new output files", || trial.publish());
+        assert_eq!(fs::read_link(arrival).unwrap(), target);
+        assert!(absent(&target));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn a_dangling_capture_after_the_report_is_never_followed_or_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let trial = stage(&root, 1);
+    let capture = trial.capture.clone();
+    let side = new_destinations(&capture);
+    let records = trial.records.clone();
+    let target = root.join("missing");
+    let collision = trial
+        .persist_pair(|| {
+            assert_eq!(fs::read(&side).unwrap(), records);
+            std::os::unix::fs::symlink(&target, &capture).unwrap();
+        })
+        .unwrap_err();
+    assert_eq!(collision.error.kind(), std::io::ErrorKind::AlreadyExists);
+    drop(collision);
+    assert_eq!(fs::read_link(capture).unwrap(), target);
+    assert!(absent(&target));
+    assert_eq!(fs::read(side).unwrap(), records);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
 }
 
 #[test]
