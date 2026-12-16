@@ -127,7 +127,17 @@ async fn trial_voice_is_opt_in_for_one_attempt_and_never_admits_text() {
     let mut extended: Value = serde_json::from_str(&wire).unwrap();
     extended["turn_signals"] = json!(true);
     assert_eq!(read(&extended.to_string()).unwrap(), encoded);
+    extended["voice_bounds"] = json!(true);
+    let mut enhanced: Value = serde_json::from_str(&read(&extended.to_string()).unwrap()).unwrap();
     let mut doc: Value = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(
+        enhanced["rows"][0]["signal_trials"]["other_neutral"]["trial_voice"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bounds"),
+        Some(json!({"first":1,"last":1,"first_strong":1,"last_strong":1}))
+    );
+    assert_eq!(enhanced, doc);
     let other = &mut doc["rows"][0]["signal_trials"]["other_neutral"];
     assert!(other["text"].is_null());
     assert!(other["channel_timing"].is_object());

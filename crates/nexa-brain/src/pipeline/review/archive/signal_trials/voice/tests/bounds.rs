@@ -114,14 +114,25 @@ fn voice_bounds_whole_frames_only_through_the_87th_and_true_empty_sets() {
         bounds: Some(measured([1, 87, 1, 87])),
         ..trial()
     };
-    let read = |v| Activity::checked(v, &stats).unwrap().card(true);
-    assert_eq!(read(&v)["bounds"]["last_strong"], 87);
+    assert_eq!(
+        Activity::checked(&v, &stats).unwrap().card(true)["bounds"]["last_strong"],
+        87
+    );
     v.bounds = Some(measured([1, 88, 1, 87]));
-    assert!(read(&v).get("bounds").is_none());
+    assert!(
+        Activity::checked(&v, &stats)
+            .unwrap()
+            .card(true)
+            .get("bounds")
+            .is_none()
+    );
     v.strong = Some(0);
     v.longest = Some(0);
     v.bounds = Some(measured([1, 87, 0, 0]));
-    assert_eq!(read(&v)["bounds"]["first_strong"], 0);
+    assert_eq!(
+        Activity::checked(&v, &stats).unwrap().card(true)["bounds"]["first_strong"],
+        0
+    );
     v.voiced = Some(0);
     v.bounds = Some(measured([0; 4]));
     let quiet = Activity::checked(&v, &levels(0, 112_000)).unwrap();
