@@ -133,7 +133,7 @@ message PrivateWakeCoverage {
   uint64 censored_both = 10;
   // Only under pc2, never on the original pc1 projection.
   PrivateWakeStarts starts = 11;
-  // Only with hf4, never returned with starts or on a public projection.
+  // Only with hf4 or hf5, never returned with starts or on a public projection.
   PrivateChannelFloor channel_floor = 12;
 }
 
@@ -147,6 +147,14 @@ message PrivateChannelFloor {
   uint64 peer_raised = 5;    // Among sustained, peer RMS >= 0.004.
   uint64 peer_strong = 6;    // Subset of peer_raised, RMS >= 0.012.
   uint64 runs = 7;           // Number of 75th frames within this grant.
+  PrivatePeerVoice peer_voice = 8; // Only with hf5.
+}
+
+// Aggregates on the paired channel. No speaker or command attribution.
+message PrivatePeerVoice {
+  uint64 opportunities = 1; // Low frames 75, 100, 125, ... per run, even if unavailable.
+  uint64 assessed = 2;      // Completed evaluations on the last 25 valid frames of that run.
+  uint64 speech_like = 3;   // Assessed with >=3 consecutive 80 ms frames at Silero peak >=0.50.
 }
 
 // Actual primary starts with 15 continuous observations. The quiet subset

@@ -1,6 +1,7 @@
 //! CPU-only ONNX Runtime adapters. Model artifacts are supplied by the installation.
 
 mod parakeet;
+pub(crate) mod peer;
 mod wake;
 
 use std::path::Path;
@@ -91,7 +92,10 @@ pub struct Silero {
 impl Silero {
     /// Open the Silero v5+ streaming export with input/state/sr and output/stateN.
     pub fn open(path: &Path) -> Result<Self, AudioError> {
-        let model = session(path)?;
+        Self::from_session(session(path)?)
+    }
+
+    fn from_session(model: Session) -> Result<Self, AudioError> {
         input(&model, "input")?;
         input(&model, "state")?;
         let rate = input(&model, "sr")?

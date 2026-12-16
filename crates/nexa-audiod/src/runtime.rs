@@ -768,6 +768,9 @@ where
                 let ((), capture_res, processing_res, ()) =
                     tokio::join!(dsp_poller, capture_run, processing, publish);
                 close_room.send_replace(true);
+                if let Some(source) = &registration {
+                    source.drain_peer().await;
+                }
                 (capture_res, processing_res)
             } else {
                 drop((producer, consumer, utterances, pending));
@@ -2364,7 +2367,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     bit,
                     step,
                     quiet_level(occupied, speech, rms),
-                    channels.map(|pair| pair.floor(active_low)),
+                    channels
+                        .zip(registration)
+                        .map(|(frame, source)| (frame.floor(active_low), frame, source)),
                 );
             }
         };

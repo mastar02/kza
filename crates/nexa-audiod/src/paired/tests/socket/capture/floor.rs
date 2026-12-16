@@ -24,7 +24,8 @@ impl CaptureSource for Stereo {
     ) -> Result<(), AudioError> {
         let live = usize::from(self.0);
         while let Some(input) = self.1.recv().await {
-            let before = producer.stereo_snapshot(None);
+            // The synthetic producer has no buffered driver samples.
+            let before = producer.stereo_snapshot(Some(0));
             let (last, peer) = input.unwrap_or((1, 512));
             // Only the last sample can exceed the floor. The first stays
             // zero, so neither synthetic detector sees activity.
@@ -93,6 +94,7 @@ pub(super) async fn verify(service: &AudioService<Ma1260, Simulation>, socket: &
                 peer_quiet: 2,
                 peer_raised: 2,
                 peer_strong: 1,
+                peer_voice: None,
                 runs: 1,
             }),
             ..common

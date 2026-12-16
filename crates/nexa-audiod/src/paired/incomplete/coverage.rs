@@ -2,12 +2,13 @@
 //! these values to a recording, a detector decision or a public snapshot.
 use super::super::{Hub, Witness};
 use super::{AmbientStamp, Arc, Duration, Mutex, Permit, Registration, Weak, watch};
-use crate::channel_comparison::Floor;
+use crate::channel_comparison::{Floor, Frame, Totals};
 use crate::grpc::AmbientDemand;
 use crate::runtime::PrimaryStep;
 use nexa_proto::v1::{CaptureControlStatus, PrivateWakeCoverage};
 
 mod floor;
+mod peer;
 mod starts;
 
 #[cfg(test)]
@@ -182,8 +183,8 @@ impl Meter {
         pair: Option<(bool, bool)>,
         step: PrimaryStep,
         low: bool,
-        floor: Option<Floor>,
-    ) {
+        floor: Option<(Floor, Option<Frame>)>,
+    ) -> Option<Totals> {
         if !self.current(generation, p.bound) {
             *self = Self {
                 start: Some((generation, p.bound)),
@@ -200,7 +201,7 @@ impl Meter {
         self.last = Some(p);
         if self.warm < WARM {
             self.warm += 1;
-            return;
+            return None;
         }
         let Some((primary, probe)) = pair else {
             self.floor.observe(None);
@@ -208,7 +209,7 @@ impl Meter {
             self.starts.interrupt();
             self.quiet = 0;
             self.warm = 0;
-            return;
+            return None;
         };
         let t = &mut self.totals;
         let add = |n: &mut u64, matched| *n = n.saturating_add(u64::from(matched));
@@ -217,7 +218,7 @@ impl Meter {
         add(&mut t.probe_frames, probe);
         add(&mut t.both_frames, primary && probe);
         self.starts.observe(primary, step, low);
-        self.floor.observe(floor);
+        let interval = self.floor.interval(floor);
         let bits = u8::from(primary) | (u8::from(probe) << 1);
         if bits != 0 {
             if self.group == 0 {
@@ -238,6 +239,7 @@ impl Meter {
                 ..self.totals
             });
         }
+        interval
     }
 }
 
@@ -283,7 +285,7 @@ impl PrivateProbe {
         probe: Option<bool>,
         step: PrimaryStep,
         low: bool,
-        floor: Option<Floor>,
+        floor: Option<(Floor, Frame, &Registration)>,
     ) {
         let Some(actual) = stamp else { return };
         let expected = self.position.bound;
@@ -298,7 +300,13 @@ impl PrivateProbe {
             return;
         };
         let pair = probe.filter(|_| self.ready).map(|p| (primary >= 0.40, p));
-        meter.measure(self.generation, self.position, pair, step, low, floor);
+        let observation =
+            floor.map(|(level, frame, source)| (level, source.hub.peer.is_some().then_some(frame)));
+        let interval = meter.measure(self.generation, self.position, pair, step, low, observation);
+        drop(meter);
+        if let (Some(totals), Some((_, _, source))) = (interval, floor) {
+            source.try_peer(self, totals);
+        }
     }
 }
 

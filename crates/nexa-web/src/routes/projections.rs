@@ -614,7 +614,9 @@ mod reliability_tests {
 
     #[test]
     fn private_wake_totals_never_reach_the_web_projection() -> Result<()> {
-        use nexa_proto::v1::{PrivateChannelFloor, PrivateWakeCoverage, PrivateWakeStarts};
+        use nexa_proto::v1::{
+            PrivateChannelFloor, PrivatePeerVoice, PrivateWakeCoverage, PrivateWakeStarts,
+        };
 
         let public = |microphone| {
             microphones(MicrophonesSnapshot {
@@ -631,7 +633,15 @@ mod reliability_tests {
         };
         let ordinary = public(row.clone())?;
         let mic = &ordinary["microphones"][0];
-        for key in ["private_coverage", "starts", "channel_floor"] {
+        for key in [
+            "private_coverage",
+            "starts",
+            "channel_floor",
+            "peer_voice",
+            "opportunities",
+            "assessed",
+            "speech_like",
+        ] {
             assert!(mic.get(key).is_none());
             assert!(mic["voice"].get(key).is_none());
             assert!(mic["voice"]["wake"].get(key).is_none());
@@ -659,24 +669,37 @@ mod reliability_tests {
             }),
             ..pc1
         };
+        let floor = PrivateChannelFloor {
+            paired_frames: 730,
+            low_frames: 230,
+            sustained: 82,
+            peer_quiet: 33,
+            peer_raised: 25,
+            peer_strong: 19,
+            peer_voice: None,
+            runs: 2,
+        };
         let hf4 = PrivateWakeCoverage {
+            channel_floor: Some(floor),
+            ..pc1
+        };
+        let hf5 = PrivateWakeCoverage {
             channel_floor: Some(PrivateChannelFloor {
-                paired_frames: 730,
-                low_frames: 230,
-                sustained: 82,
-                peer_quiet: 33,
-                peer_raised: 25,
-                peer_strong: 19,
-                runs: 2,
+                peer_voice: Some(PrivatePeerVoice {
+                    opportunities: 5,
+                    assessed: 4,
+                    speech_like: 3,
+                }),
+                ..floor
             }),
             ..pc1
         };
         // Even an upstream response with both extensions must stay private.
-        let both = PrivateWakeCoverage {
+        let with_starts = |counts: PrivateWakeCoverage| PrivateWakeCoverage {
             starts: pc2.starts,
-            ..hf4
+            ..counts
         };
-        for counts in [pc1, pc2, hf4, both] {
+        for counts in [pc1, pc2, hf4, hf5, with_starts(hf4), with_starts(hf5)] {
             row.private_coverage = Some(counts);
             assert_eq!(public(row.clone())?, ordinary);
         }

@@ -196,6 +196,12 @@ impl OtherRing {
         NonZeroU64::new(self.0.incarnation.load(Ordering::Acquire))
     }
 
+    pub(crate) fn still_current(&self, totals: &Totals) -> bool {
+        totals
+            .other
+            .is_some_and(|last| self.incarnation() == Some(last.incarnation))
+    }
+
     /// A changed frame boundary must be visible even if the lock is busy.
     /// Zero is terminal on exhaustion. Counters used by AEAD never reset here.
     pub(crate) fn invalidate(&self) {
@@ -349,6 +355,15 @@ impl OtherRing {
     /// Recheck the same key and origin at every block and once on exit.
     /// Never hold the lock across allocation or across the whole clip.
     pub(crate) fn read(&self, totals: Totals, lease: u64) -> Option<Zeroizing<Vec<u8>>> {
+        self.read_while(totals, lease, &|| true)
+    }
+
+    pub(crate) fn read_while(
+        &self,
+        totals: Totals,
+        lease: u64,
+        valid: &dyn Fn() -> bool,
+    ) -> Option<Zeroizing<Vec<u8>>> {
         let last = totals.other?;
         if lease == 0
             || !(1..=MAX_CLIP).contains(&totals.frames)
@@ -363,6 +378,9 @@ impl OtherRing {
         out.resize(length, 0);
         let mut earliest = None;
         for (i, dst) in out.as_chunks_mut::<BYTES>().0.iter_mut().enumerate() {
+            if !valid() {
+                return None;
+            }
             let mut state = self.0.state.try_lock().ok()?;
             let now = state.current()?.monotonic;
             if state.lease != lease || self.incarnation()? != last.incarnation {
