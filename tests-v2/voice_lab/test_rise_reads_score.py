@@ -284,6 +284,157 @@ def test_all_excluded_retains_veto_without_receipts(sample, model, tmp_path):
     assert not list(lines(output / "cases.jsonl"))
 
 
+@pytest.mark.parametrize("eligible", [0, 1])
+@pytest.mark.parametrize(
+    "missing", ["base_pins", "variant_pins", "brain_git", "short", "non_text"]
+)
+def test_partial_receipt_arguments_are_explicitly_invalid(eligible, missing):
+    a = SimpleNamespace(
+        brain_git="a" * 40, base_pins=["b" * 64] * 3, variant_pins=["c" * 64] * 3
+    )
+    if missing == "short":
+        a.variant_pins.pop()
+    elif missing == "non_text":
+        a.variant_pins[1] = None
+    else:
+        setattr(a, missing, None)
+    with pytest.raises(exp.Invalid):
+        evidence.receipts(a, dict(eligible=eligible), {}, {})
+
+
+def test_required_receipt_cli_arguments_leave_no_partial_result(prepared, capsys):
+    for key, size in [("--brain-git", 2), ("--base-pins", 4), ("--variant-pins", 4)]:
+        argv = command(prepared)
+        index = argv.index(key)
+        del argv[index : index + size]
+        with pytest.raises(exp.Invalid):
+            cli.run(
+                SimpleNamespace(**(vars(prepared) | {key[2:].replace("-", "_"): None}))
+            )
+        capsys.readouterr()
+        assert cli.main(argv) == 2 and not prepared.output.exists()
+        output = capsys.readouterr()
+        assert (
+            not output.out
+            and "TypeError" not in output.err
+            and str(prepared.reads) not in output.err
+        )
+
+
+def test_clock_exclusion_is_local_but_wave_block_prevents_sibling_selection():
+    skip = dict(
+        split="tune",
+        id="tune-0-000-0",
+        ordinal=1,
+        sha256="b" * 64,
+        kind="request",
+        change_sha256="c" * 64,
+        reasons=["different_late_tail"],
+    )
+    sibling = dict(id=skip["id"], ordinal=0)
+    evidence._skipped([sibling], [skip], 0)
+    blocked = skip | dict(reasons=["changed_end"])
+    with pytest.raises(exp.Invalid):
+        evidence._skipped([sibling], [blocked], 1)
+    with pytest.raises(exp.Invalid):
+        evidence._skipped([], [blocked, skip | dict(ordinal=2)], 1)
+    # The second blocked wave can have identical crop bounds in both arms.
+    evidence._skipped([], [blocked, blocked | dict(ordinal=2)], 2)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unknown",
+        "wrong_clock",
+        "mixed_clock",
+        "not_list",
+        "repeat",
+        "extra",
+        "unreported",
+    ],
+)
+def test_skipped_evidence_is_closed_even_if_rehashed(sample, model, tmp_path, fault):
+    def blocked(group, side, tails):
+        group[0]["clips"][0]["leading_speech_cut"] = True
+
+    producer.native.mutate(sample, "tune", blocked)
+    producer.native.mutate(sample, "pairs", producer.uncertain)
+    a = producer.acquire(sample, tmp_path)
+    producer.cli.run(a)
+    path = a.output / "skipped.jsonl"
+    skipped = list(lines(path))
+    report = a.output / "run.json"
+    run = exp.read_json(report)
+    if fault == "unknown":
+        skipped[0]["reasons"] = ["invented"]
+    elif fault == "wrong_clock":
+        skipped[1]["reasons"] = ["different_late_tail"]
+    elif fault == "mixed_clock":
+        skipped[1]["reasons"].append("tail_conflict")
+    elif fault == "not_list":
+        skipped[0]["reasons"] = "cut_boundary"
+    elif fault == "repeat":
+        skipped[0]["reasons"] *= 2
+    elif fault == "extra":
+        skipped[0]["attributable"] = True
+    else:
+        run["waves_with_blockers"] = 0
+    fake.write(path, *skipped)
+    run["artifacts"][path.name] = exp.digest(path)
+    run["exclusions"] = dict(cli.Counter(k for row in skipped for k in row["reasons"]))
+    fake.write(report, run)
+    dest = tmp_path / "rejected"
+    argv = [
+        str(a.output),
+        str(tmp_path / "missing"),
+        str(dest),
+        "--sha256",
+        exp.digest(report),
+    ]
+    assert cli.main(argv) == 2 and not dest.exists()
+
+
+@pytest.mark.parametrize(
+    "labels", [[], [{"position": "first"}, {"position": "second"}]]
+)
+def test_unknown_reference_cannot_clear_a_changed_reading(labels):
+    row = dict(
+        labels=labels,
+        readings={a: dict(readings=[dict(errors=None)] * 2) for a in cli.ARMS},
+    )
+    scripts = {
+        a: dict(reads=[dict(text="No, apagá"), dict(text="No, apagá")])
+        for a in cli.ARMS
+    }
+    template = dict(credit=False, local=False, plan_confirmed=False)
+    stable = cli._text(row, scripts)
+    assert not cli._compare(template, template, stable)["vetoes"]
+    for words in ("Apagá", "No apagá"):
+        scripts["variant"]["reads"][1]["text"] = words
+        pair = cli._text(row, scripts)
+        assert (
+            not pair[0]["unresolved_text_change"] and pair[1]["unresolved_text_change"]
+        )
+        for read in pair:
+            for arm in cli.ARMS:
+                assert all(
+                    read[arm][k] is None
+                    for k in ("exact", "inversion", "negation_loss")
+                )
+            assert all(
+                read[k] is None
+                for k in ("lost_exact", "new_asr_inversion", "new_negation_loss")
+            )
+        assert cli._compare(template, template, pair)["vetoes"] == [
+            "unresolved_text_change"
+        ]
+        totals = cli._asr([dict(asr=pair)])["padded"]
+        assert totals["single_reference"] == 0 and totals["unresolved_text_change"] == 1
+        assert totals["absent_reference"] == int(not labels)
+        assert totals["multiple_references"] == int(bool(labels))
+
+
 @pytest.mark.parametrize(
     "mode", ["single_control", "mixed", "multiple", "outside", "partial"]
 )

@@ -10,6 +10,12 @@ when an already correct isolated response merely became attributable. Word
 errors compare both reads with the same source phrase, including any missing
 prefix. A new opposite verb, lost negation with action vocabulary or loss of
 an exact reading on either pass are conservative vetoes, not observed effects.
+Without a unique source phrase, inversion, negation loss and exactness are
+null. Their aggregate counts cover only single_reference. Any literal change
+on an absent or mixed reference, even punctuation, triggers a separate veto
+without assigning an intent or a control to either body. The changed counter
+still compares normalized words. Exclusions are verified against the signed
+producer artifacts and cannot add a publication to this comparison.
 Do not pool profiles or repeated source hashes as independent observations.
 """
 
@@ -47,6 +53,7 @@ VETOES = (
     "new_asr_inversion",
     "new_negation_loss",
     "lost_exact",
+    "unresolved_text_change",
 )
 METRICS = (
     "admitted",
@@ -73,7 +80,9 @@ METRICS = (
 
 
 def _text(row, scripts):
-    target = row["labels"][0] if len(row["labels"]) == 1 else None
+    count = len(row["labels"])
+    reference = "single" if count == 1 else "multiple" if count else "absent"
+    target = row["labels"][0] if count == 1 else None
     if target:
         split, _, i, _ = target["source"].split("-")
         ref = measure.words(corpus.phrases(split)[int(i)][0])
@@ -81,10 +90,10 @@ def _text(row, scripts):
     for index in range(2):
         pair = {}
         tokens = {}
+        text = {arm: scripts[arm]["reads"][index]["text"] for arm in ARMS}
         for arm in ARMS:
-            words = measure.words(scripts[arm]["reads"][index]["text"])
+            words = measure.words(text[arm])
             tokens[arm] = words
-            markers = lexical.markers(ref, words) if target else {}
             opposite = set()
             if target and target["expected"] in lexical.SWITCHES:
                 opposite = (
@@ -95,17 +104,25 @@ def _text(row, scripts):
                 errors=row["readings"][arm]["readings"][index]["errors"],
                 reference_words=len(ref) if target else None,
                 initial_name=words[:1] == ["nexa"],
-                inversion=bool(opposite.intersection(words)),
-                negation_loss=markers.get("lost_negation_with_risk", False),
+                inversion=bool(opposite.intersection(words)) if target else None,
+                negation_loss=lexical.markers(ref, words)["lost_negation_with_risk"]
+                if target
+                else None,
             )
         a, b = pair["base"], pair["variant"]
         result.append(
             pair
             | dict(
+                reference=reference,
                 changed=tokens["base"] != tokens["variant"],
-                lost_exact=bool(a["exact"] and not b["exact"]),
-                new_asr_inversion=b["inversion"] and not a["inversion"],
-                new_negation_loss=b["negation_loss"] and not a["negation_loss"],
+                unresolved_text_change=not target and text["base"] != text["variant"],
+                lost_exact=a["exact"] and not b["exact"] if target else None,
+                new_asr_inversion=b["inversion"] and not a["inversion"]
+                if target
+                else None,
+                new_negation_loss=b["negation_loss"] and not a["negation_loss"]
+                if target
+                else None,
             )
         )
     return result
@@ -211,7 +228,12 @@ def _compare(base, variant, asr):
     for read in asr:
         reasons.update(
             k
-            for k in ("lost_exact", "new_asr_inversion", "new_negation_loss")
+            for k in (
+                "lost_exact",
+                "new_asr_inversion",
+                "new_negation_loss",
+                "unresolved_text_change",
+            )
             if read[k]
         )
     gained = variant["credit"] and not base["credit"]
@@ -281,10 +303,13 @@ def _asr(rows):
         result[name] = dict(
             clips=len(pairs),
             single_reference=len(labelled),
+            absent_reference=sum(p["reference"] == "absent" for p in pairs),
+            multiple_references=sum(p["reference"] == "multiple" for p in pairs),
             changed=sum(p["changed"] for p in pairs),
-            lost_exact=sum(p["lost_exact"] for p in pairs),
-            new_asr_inversion=sum(p["new_asr_inversion"] for p in pairs),
-            new_negation_loss=sum(p["new_negation_loss"] for p in pairs),
+            unresolved_text_change=sum(p["unresolved_text_change"] for p in pairs),
+            lost_exact=sum(p["lost_exact"] for p in labelled),
+            new_asr_inversion=sum(p["new_asr_inversion"] for p in labelled),
+            new_negation_loss=sum(p["new_negation_loss"] for p in labelled),
             arms={
                 a: dict(
                     exact=sum(p[a]["exact"] for p in labelled),

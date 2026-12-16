@@ -20,6 +20,26 @@ from rise_reads_inputs import ARMS, SPLITS
 PROFILES = wire.RECEIPTS
 CONCURRENCY = 4
 SHA = inputs.native.audit.SHA
+# Reasons emitted by rise_compare_score.compare on the *whole wave*.
+BLOCKERS = {
+    *("counter_" + k for k in inputs.geometry.score.COUNTERS),
+    *("changed_" + k for k in inputs.geometry.score.IDENTITY),
+    "added_clip",
+    "lost_clip",
+    "changed_end",
+    "unexpected_start",
+    "nonprimary_extension",
+    "cut_boundary",
+    "cut_removed",
+    "ambiguous_location",
+    "tail_conflict",
+    "new_mix",
+    "opposite_early",
+    "opposite_late",
+    "lost_whole",
+    "new_control_contact",
+    "new_duplicate",
+}
 
 
 def source():
@@ -241,21 +261,70 @@ def _extension(row):
     )
 
 
+def _skipped(rows, skips, blocked):
+    # A clock-only exclusion belongs to one ordinal. A geometric blocker
+    # excludes every changed ordinal in that wave. Additional blocked waves
+    # can have no change in their crop bounds, so this is a lower bound.
+    eligible = {row["id"] for row in rows}
+    reasons_by_wave = {}
+    blocked_ids = set()
+    for row in skips:
+        key, _ = _identity(row)
+        paired = row["split"] == "pairs"
+        reasons = row.get("reasons")
+        require(
+            set(row)
+            == set("split id ordinal sha256 kind change_sha256 reasons".split())
+            | ({"pair", "gap_frames"} if paired else set())
+            and type(reasons) is list
+            and reasons
+            and all(type(r) is str for r in reasons)
+            and reasons == sorted(set(reasons))
+            and reasons == reasons_by_wave.setdefault(key, reasons),
+            "invalid_exclusion",
+        )
+        if paired:
+            _, _, number, gap = key.split("-")
+            bank = inputs.native.pairs.bank
+            require(
+                row["kind"] in ("requests", "control_first", "control_last")
+                and same(row["pair"], int(number))
+                and int(number) < bank.PAIRS
+                and int(gap) < len(bank.GAPS)
+                and same(row["gap_frames"], bank.GAPS[int(gap)]),
+                "invalid_excluded_pair",
+            )
+        else:
+            require(
+                row["kind"] in ("request", "control")
+                and not set(reasons).intersection(
+                    ("new_mix", "tail_conflict", "opposite_early")
+                ),
+                "invalid_excluded_wave",
+            )
+        if reasons == ["different_early_tail" if paired else "different_late_tail"]:
+            continue
+        require(
+            set(reasons) <= BLOCKERS and key not in eligible, "inconsistent_wave_block"
+        )
+        blocked_ids.add(key)
+    require(len(blocked_ids) <= blocked, "missing_wave_block")
+
+
 def reads(args, pins):
     run = _report(args, pins)
     rows = list(lines(args.reads / "cases.jsonl"))
     skips = list(lines(args.reads / "skipped.jsonl"))
     blocked = run["waves_with_blockers"]
+    require(type(blocked) is int and blocked >= 0, "invalid_block_count")
+    _skipped(rows, skips, blocked)
     require(
         same(run["eligible"], len(rows))
         and same(run["excluded"], len(skips))
         and same(run["changes"], len(rows) + len(skips))
         and len({_identity(r) for r in rows + skips}) == run["changes"]
         and run["asr_measured"] is bool(rows)
-        and type(blocked) is int
-        and blocked >= 0
         and run["geometry_veto"] is bool(blocked or skips)
-        and all(r["reasons"] for r in skips)
         and same(
             run["exclusions"], dict(Counter(k for r in skips for k in r["reasons"]))
         )
@@ -296,12 +365,20 @@ def reads(args, pins):
 
 def receipts(args, run, scripts, pins):
     files = {}
-    if not run["eligible"] and args.base_pins is None and args.variant_pins is None:
+    git = getattr(args, "brain_git", None)
+    arms = {a: getattr(args, a + "_pins", None) for a in ARMS}
+    if not run["eligible"] and git is None and all(v is None for v in arms.values()):
         return {}, {}, {}, False
-    require(wire.GIT.fullmatch(args.brain_git), "missing_brain_commit")
-    for arm in ARMS:
-        for profile, digest in zip(PROFILES, getattr(args, arm + "_pins"), strict=True):
-            require(SHA.fullmatch(digest), "invalid_receipt_pin")
+    require(type(git) is str and wire.GIT.fullmatch(git), "missing_brain_commit")
+    for arm, digests in arms.items():
+        require(
+            isinstance(digests, (list, tuple)) and len(digests) == len(PROFILES),
+            "incomplete_receipt_pins",
+        )
+        for profile, digest in zip(PROFILES, digests, strict=True):
+            require(
+                type(digest) is str and SHA.fullmatch(digest), "invalid_receipt_pin"
+            )
             files[f"{arm}.{profile}.receipts.jsonl"] = digest
     inputs.native.files.merge_pins(
         pins, ((args.receipts / name, pin) for name, pin in files.items())
