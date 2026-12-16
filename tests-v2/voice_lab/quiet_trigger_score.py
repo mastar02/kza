@@ -53,12 +53,16 @@ def check_row(index, case, a, b, frames, recorded):
     )
     row, valid = recount(index, case["id"], case["sha256"], a["trace"], frames)
     require(encode(row) == encode(recorded), "qd10_counter")
-    require(b["detected"] + b["guard"] <= len(valid), "qd10_balance")
+    require(
+        a["detected"] + a["guard"] <= row["raw"]
+        and b["detected"] + b["guard"] <= len(valid),
+        "qd10_balance",
+    )
     for clip in b["clips"]:
         start = clip["start"] // geometry.FRAME
         stop = (clip["end"] + geometry.FRAME - 1) // geometry.FRAME
         require(
-            any(valid.get(i) == clip["score"] for i in range(start, stop)),
+            any(i in valid and valid[i] == clip["score"] for i in range(start, stop)),
             "qd10_trigger",
         )
     if not row["masked"]:

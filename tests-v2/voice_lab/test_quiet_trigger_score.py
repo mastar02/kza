@@ -101,6 +101,10 @@ def test_cannot_justify_clip_with_suppressed_crossing():
     args[2]["clips"][0].update(start=25 * F, end=26 * F + F // 2)
     with pytest.raises(Invalid, match="trigger"):
         score.check_row(0, *args)
+    args[2]["clips"][0]["score"] = None
+    with pytest.raises(Invalid, match="trigger"):
+        score.check_row(0, *args)
+    args[2]["clips"][0]["score"] = GATE
     args[2]["clips"][0].update(end=27 * F + F // 2)
     assert score.check_row(0, *args) == args[-1]
     args[2]["detected"] = 4
@@ -142,20 +146,20 @@ def test_preflight_rejects_no_rows_and_mixed_commits(tmp_path):
         )
 
 
-def grid():
+def grid(mask=True):
     cases, events, activity, side = {}, {"a": {}, "b": {}}, {}, {}
     for arm in ("tone", "shift", "floor"):
         for j in range(204):
             index = len(cases)
             key = f"example-{index}"
-            c, a, b, frames, w = observation()
+            c, a, b, frames, w = observation(mask)
             group = "request" if j < 100 else "control" if j < 200 else "empty"
             cases[key] = dict(
                 c, id=key, group=group, expected="off" if j < 20 else "none", arm=arm
             )
             activity[key] = {"activity": frames}
             side[key] = dict(w, id=key, index=index)
-            if arm == "tone":
+            if mask and arm == "tone":
                 a["no_speech"] = 1
             events["a"][key], events["b"][key] = a, b
     return cases, events, activity, side
@@ -166,6 +170,8 @@ def test_total_clocks_positions_vetoes_and_subgroups(monkeypatch):
     with pytest.raises(Invalid, match="contrast"):
         score.summarize(cases, events, activity, side)
     monkeypatch.setattr(score, "CLOCK", 54 * 612)
+    with pytest.raises(Invalid, match="contrast"):
+        score.summarize(*grid(False))
     report = score.summarize(cases, events, activity, side)
     assert not report["capture_vetoes"]
     assert report["groups"]["tone/local_off"]["less_no_speech"] == 20
@@ -180,3 +186,48 @@ def test_total_clocks_positions_vetoes_and_subgroups(monkeypatch):
     cases["example-1"]["expected"] = "on"
     with pytest.raises(Invalid, match="count"):
         score.summarize(cases, events, activity, side)
+
+
+def test_baseline_cannot_claim_extra_detections():
+    args = observation()
+    args[1].update(detected=5, guard=2)
+    with pytest.raises(Invalid, match="balance"):
+        score.check_row(0, *args)
+
+
+def test_pinned_sidecar_publication_and_offline_verification(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    out = root / "qd10s-example.json"
+    b = root / "rc45qd10r2"
+    b.mkdir()
+    directory = root / "rc45qd10r1"
+    directory.mkdir()
+    data = b"{}\n"
+    side = b / "capture.jsonl.qd10.jsonl"
+    side.write_bytes(data)
+    (directory / "activity.jsonl").write_bytes(data)
+    pin = score.sha(data)
+    arms = [("a", directory.name, "a" * 40, pin), ("b", b.name, "a" * 40, pin)]
+    # Bind real source files while exercising only the IO envelope.
+    monkeypatch.setattr(score.exp, "source", lambda: {"git": "a" * 40, "dirty": False})
+    monkeypatch.setattr(
+        score.reads, "inventory", lambda root, rows: {"b": {"label": b.name}}
+    )
+    monkeypatch.setattr(
+        score.reads, "load", lambda root, inventory: ({}, {}, directory / "waves", {})
+    )
+    monkeypatch.setattr(score.reads, "ACTIVITY", pin)
+    monkeypatch.setattr(score.replay, "indexed", lambda raw, cases: {})
+    monkeypatch.setattr(score, "summarize", lambda *args: {"total": {"cases": 0}})
+    digest = score.run(root, out, arms, pin)
+    assert (
+        digest == score.sha(out.read_bytes()) == score.run(root, out, arms, pin, digest)
+    )
+    with pytest.raises(Invalid, match="exists"):
+        score.run(root, out, arms, pin)
+    side.write_bytes(b"mutated")
+    with pytest.raises(Invalid, match="side"):
+        score.run(root, out, arms, pin, digest)
+    out.write_bytes(b"other")
+    with pytest.raises(Invalid, match="pin"):
+        score.run(root, out, arms, pin, digest)
