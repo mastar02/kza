@@ -100,6 +100,8 @@ describe('private WER against one declared phrase', () => {
     const maximum = 'a '.repeat(2048)
     expect(score(maximum)).toEqual({ substitutions: 4, missing: 0, added: 2044, rate: 512 })
     expect(score(maximum + 'a')).toBeNull()
+    expect(compare(maximum + 'a')?.rows[0]).toEqual({ slot: 'first', errors: null, reason: 'length' })
+    expect(compare('… … …')?.rows[0]).toEqual({ slot: 'first', errors: null, reason: 'wordless' })
   })
 
   it('returns only counts and slot names without populating legacy RegExp state', () => {

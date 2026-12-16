@@ -84,6 +84,25 @@ async function openReference(parent: HTMLElement) {
 }
 
 describe('private declared reference', () => {
+  it('distinguishes a transcription consisting of punctuation from a missing reading', async () => {
+    const { target } = render(page({ ...single, text: '¿…?' }))
+    const { detail, choose } = await openReference(target)
+    await choose('light-off')
+    const cells = [...detail.querySelectorAll('tbody td:first-of-type')].map(td => td.textContent)
+    expect(cells).toEqual(['Sin palabras', 'Sin lectura', 'Sin lectura'])
+    expect(detail.querySelector('tbody')!.textContent).not.toContain('%')
+  })
+
+  it('explains absent word segmentation without rendering a score or a phrase selector', async () => {
+    const fixture = page(single, { ...base, text: null, evaluation: { ...base.evaluation, first: null } })
+    vi.stubGlobal('Intl', Object.defineProperty(Object.create(Intl), 'Segmenter', { value: undefined }))
+    const { target } = render(fixture)
+    const rows = target.querySelectorAll('article')
+    expect(rows[0]!.textContent).toContain('El navegador no permite separar palabras')
+    expect(rows[1]!.textContent).not.toContain('El navegador no permite separar palabras')
+    expect(target.querySelector('.private-words, .private-reference')).toBeNull()
+  })
+
   it('requires a local explicit choice and never sends, stores or repeats a reading', async () => {
     const { target, load } = render(page(complete))
     const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected request'))

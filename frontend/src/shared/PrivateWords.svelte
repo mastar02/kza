@@ -1,7 +1,7 @@
 <script lang="ts">
   import PrivateReference from './PrivateReference.svelte'
   import type { PrivateRow } from '../lib/privateReview'
-  import { wordMarkers, wordSlots } from '../lib/privateWords'
+  import { lacksSegmenter, wordMarkers, wordSlots } from '../lib/privateWords'
 
   let { row }: { row: PrivateRow } = $props()
   let open = $state(false)
@@ -71,6 +71,8 @@
   </details>
 {:else if slots.length === 1}
   {@render reference()}
+{:else if lacksSegmenter(row)}
+  <p class="muted">El navegador no permite separar palabras. No se puede calcular la tasa de error para este tramo.</p>
 {/if}
 
 <style>

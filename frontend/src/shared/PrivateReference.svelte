@@ -37,7 +37,7 @@
           <tr><th scope="col">Lectura</th><th scope="col">WER</th><th scope="col">Errores por tipo</th></tr>
         </thead>
         <tbody>
-          {#each comparison.rows as { slot, errors }}
+          {#each comparison.rows as { slot, errors, reason }}
             <tr>
               <th scope="row">{labels[slot]}</th>
               {#if errors}
@@ -48,7 +48,8 @@
                   <span>Añadidas {errors.added}</span>
                 </td>
               {:else}
-                <td colspan="2" class="muted">Sin lectura</td>
+                <td colspan="2" class="muted">{reason === 'length' ? 'Lectura demasiado larga'
+                  : reason === 'wordless' ? 'Sin palabras' : 'Sin lectura'}</td>
               {/if}
             </tr>
           {/each}

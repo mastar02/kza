@@ -21,6 +21,10 @@ export function wordSlots(row: PrivateRow) {
   return slots.filter(slot => reading(row, slot)?.trim())
 }
 
+export function lacksSegmenter(row: PrivateRow) {
+  return typeof Intl.Segmenter !== 'function' && slots.some(slot => reading(row, slot)?.trim())
+}
+
 // Expand the finite vocabulary, never stem or partially match the input.
 // In «apagámelas» the indirect pronoun precedes the direct object.
 function withPronouns(base: string) {
@@ -131,7 +135,11 @@ export function compareReference(row: PrivateRow, id: string) {
   const rows = slots.flatMap(slot => {
     if (slot !== 'first' && slot !== 'second' && slot !== 'third' && !row.signal_trials?.[slot]) return []
     const text = reading(row, slot)
-    return [{ slot, errors: text ? distance(reference, text, segmenter) : null }]
+    const errors = text ? distance(reference, text, segmenter) : null
+    // Empty, missing and rejected readings have no observed words. A
+    // punctuation-only result was observed and should remain distinguishable.
+    const reason = text?.trim() && !errors ? (text.length > 4096 ? 'length' : 'wordless') : undefined
+    return [{ slot, errors, ...(reason ? { reason } : {}) }]
   })
   return { words: reference.length, rows }
 }
