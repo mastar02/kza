@@ -15,7 +15,7 @@ pub(super) struct Switch<'a> {
 
 // The caller checked the exact address and word agreement. Check punctuation
 // and inflection here, before token folding could erase a quote or a question.
-pub(super) fn parse<'a>(input: &'a str, room: &str) -> Option<Switch<'a>> {
+pub(super) fn phrasing(input: &str) -> (&str, bool) {
     let text = input.strip_prefix('¡').unwrap_or(input);
     let text = text.strip_suffix(['.', '!']).unwrap_or(text);
     let polite = ["por favor, ", "por favor ", "porfa, ", "porfa "]
@@ -26,15 +26,18 @@ pub(super) fn parse<'a>(input: &'a str, room: &str) -> Option<Switch<'a>> {
                 .into_iter()
                 .find_map(|suffix| text.strip_suffix(suffix))
         });
-    let (verb, noun) = polite.unwrap_or(text).split_once(' ')?;
+    (polite.unwrap_or(text), polite.is_some())
+}
+
+pub(super) fn parse<'a>(input: &'a str, room: &str) -> Option<Switch<'a>> {
+    let (text, polite) = phrasing(input);
+    let (verb, noun) = text.split_once(' ')?;
     let operation = match verb {
         "prendeme" | "préndeme" | "encendeme" | "encéndeme" => Operation::On,
         "apagame" | "apágame" => Operation::Off,
         // Bare short imperatives stay on their existing path.
-        "prende" | "prendé" | "encende" | "encendé" | "enciende" if polite.is_some() => {
-            Operation::On
-        }
-        "apaga" | "apagá" if polite.is_some() => Operation::Off,
+        "prende" | "prendé" | "encende" | "encendé" | "enciende" if polite => Operation::On,
+        "apaga" | "apagá" if polite => Operation::Off,
         _ => return None,
     };
     let tail = noun

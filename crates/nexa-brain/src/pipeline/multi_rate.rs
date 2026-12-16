@@ -1,5 +1,5 @@
-//! A second acoustic view is a distinct, restricted live command. It cannot
-//! borrow permissions from a listener, a conversation or a prior response.
+//! Two acoustic readings can corroborate a restricted live request.
+//! Each turn needs its own authorization, independent of prior responses.
 use crate::Brain;
 use nexa_nlu::{
     grammar::{Domain, HomeStateQuery, Slots},
@@ -9,6 +9,7 @@ use nexa_nlu::{
 };
 use nexa_proto::v1::{AudioUtterance, PathType, TranscribeResponse};
 
+mod direct_wish;
 mod local_switch;
 
 fn body(text: &str) -> Option<&str> {
@@ -154,6 +155,11 @@ impl Brain {
                 turn.decision.path = PathType::FastDomotics;
                 return true;
             }
+        }
+        if let Some(command) = self.paired_light_wish(u, stt, turn, primary, second) {
+            turn.route = Route::Domotics(command);
+            turn.decision.path = PathType::FastDomotics;
+            return true;
         }
         if let Some(switch) = local_switch::parse(primary, room) {
             return self.paired_local_switch(u, turn, second, switch);
