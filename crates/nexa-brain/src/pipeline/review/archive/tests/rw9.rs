@@ -125,6 +125,12 @@ fn rw9_other_room_vetoes_until_every_stage_is_terminal() -> Result<(), &'static 
     assert!(!a.rw9_ambient_only(NOW, false));
     a.annotate(2, &v, "ensayo", true);
     assert!(a.rw9_ambient_only(NOW, false));
+    let mut tail = clip(5, NOW, K::Ambient);
+    tail.continues_segment = true;
+    assert!(a.insert(0, 1000, &tail, NOW, Some(speech(&[]))));
+    assert!(a.rows.back().is_some_and(|row| row.continuation));
+    assert!(a.rw9_ambient_only(NOW, false));
+    assert!(!a.rw9_ambient_only(NOW, true));
     let bad = Speech {
         interrupted: true,
         ..speech(&[])
@@ -145,12 +151,8 @@ fn rw9_rejects_quota_and_civil_label_deadline() -> Result<(), &'static str> {
     let limit = 13_000 + (MINUTE - COMPARISON_RPC).as_millis() as u64;
     assert!(a.rw9_ambient_only(limit - 1, true));
     assert!(!a.rw9_ambient_only(limit, true));
+    assert!(a.rw9_ambient_only(NOW, true));
     a.cap_at_current_usage();
-    let bad = Speech {
-        interrupted: true,
-        ..speech(&[])
-    };
-    assert!(a.insert(1, 1000, &clip(4, 13_000, K::Ambient), NOW, Some(bad)));
     assert!(!a.rw9_ambient_only(NOW, true));
     Ok(())
 }
