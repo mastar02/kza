@@ -281,7 +281,7 @@ describe('private measurements are retired with the page', () => {
         const type = JSON.parse(data).type
         frames.push(type)
         if (type === 'live_ack') visibleOnAck.push(!!target.querySelector(
-          '.signal-levels, .text-pairs, .signal-pairs, .rate-replay, .signal-guide, .signal-step, .quality-note, .channel-timing'))
+          '.signal-levels, .text-pairs, .signal-pairs, .rate-replay, .signal-guide, .paired-guide, .signal-step, .quality-note, .channel-timing'))
       }
     })
     const receive = (value: object) => live.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(value) }))
@@ -395,7 +395,8 @@ describe('private measurements are retired with the page', () => {
       expect(text.querySelector('details.jumps[open] button')).not.toBeNull()
       expect(target.textContent).toContain(trial.text)
       target.querySelector<HTMLElement>('.signal-guide > summary')!.click()
-      target.querySelector<HTMLButtonElement>('.signal-guide button')!.click()
+      await vi.waitFor(() => expect(target.querySelector('.paired-guide')?.textContent).toContain('sin estimación en 1'))
+      target.querySelector<HTMLButtonElement>('.paired-guide button')!.click()
       expect(target.querySelector('.signal-step')?.textContent).toContain('racha tenue')
       expect(subscribed).toContain('nexa-review-pause')
       if (reason === 'pause') pause.onmessage!()
@@ -407,7 +408,7 @@ describe('private measurements are retired with the page', () => {
       else window.dispatchEvent(new Event('pagehide'))
       await vi.waitFor(() => expect(visibleOnAck).toEqual([false]))
       expect(target.querySelector('.review-text, .signal-levels, .text-pairs, .signal-pairs, .rate-replay, audio, video')).toBeNull()
-      expect(target.querySelector('.signal-guide, .signal-step, .quality-note, .channel-timing')).toBeNull()
+      expect(target.querySelector('.signal-guide, .paired-guide, .signal-step, .quality-note, .channel-timing')).toBeNull()
       expect(target.textContent).not.toContain('Rechazo de calidad')
       expect(target.textContent).not.toContain('duración ×1,1')
       expect(target.textContent).not.toContain('Otra prueba.')
@@ -415,6 +416,7 @@ describe('private measurements are retired with the page', () => {
       expect(target.textContent).not.toContain('180 ms · 9 bloques')
       expect(target.textContent).not.toContain('Desde los 10 ms')
       expect(target.textContent).not.toContain('Desfase entre canales')
+      expect(target.textContent).not.toContain('sin estimación en 1')
       expect(target.textContent).not.toContain(trial.text)
       expect(fetcher).toHaveBeenCalledTimes(requests)
     } finally { await dispose() }
@@ -436,7 +438,7 @@ describe('private measurements are retired with the page', () => {
         await openReader({ stage, wait, held })
       const toggle = target.querySelector<HTMLButtonElement>('.button-row button')!
       const exposed = vi.fn()
-      const sensitive = '.review-text, .rate-replay, .quality-note, .channel-timing, audio, video'
+      const sensitive = '.review-text, .rate-replay, .quality-note, .channel-timing, .paired-guide, audio, video'
       const observer = new MutationObserver(records => {
         // Also catch a page that was attached and then synchronously removed.
         for (const change of records) for (const node of change.addedNodes) {
@@ -485,7 +487,7 @@ describe('private measurements are retired with the page', () => {
         expect(reads.map(r => r.revision)).toEqual(['test', 'renewed'])
         expect(target.textContent).not.toContain('Otra prueba.')
         expect(target.textContent).not.toContain(trial.text)
-        expect(target.querySelector('.rate-replay, .quality-note, .channel-timing, audio, video')).toBeNull()
+        expect(target.querySelector('.rate-replay, .quality-note, .channel-timing, .paired-guide, audio, video')).toBeNull()
         expect(fetcher.mock.calls.some(([path]) => String(path).startsWith('/api/voices/captures/') &&
           path !== '/api/voices/captures/query')).toBe(false)
       } finally {

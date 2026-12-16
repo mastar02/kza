@@ -52,12 +52,22 @@
   let jumpSource: SignalSection = 'signal'
   const routes = $derived(signalGuide(page.rows))
   const paths = ['requests', 'ambient'] as const
-  const labels = { requests: 'Pedidos y audios incompletos', ambient: 'Conversaciones' }
+  const sides = ['liveQuiet', 'otherQuiet'] as const
+  const labels = {
+    requests: 'Pedidos y audios incompletos', ambient: 'Conversaciones',
+    liveQuiet: 'Activo tenue', otherQuiet: 'Alternativo tenue',
+  }
+  const comparisons = [
+    ['both', 'Tenue en ambas'], ['alignedOnly', 'Tenue solo en la de 0 ms'],
+    ['shiftedOnly', 'Tenue solo en la de 10 ms'], ['nearFull', 'Pico ≥ 99 % de la escala'],
+  ] as const
+  let guideOpen = $state(false)
   let cursor = $state<{ route: SignalRoute; index: number }>()
   const step = $derived(cursor && routes[cursor.route][cursor.index])
   $effect.pre(() => {
     // Positions and open comparisons belong to exactly one private page.
     void page
+    guideOpen = false
     cursor = undefined
     jumpSource = 'signal'
   })
@@ -210,21 +220,54 @@
     <button disabled={busy} onclick={() => load(0)}>Ver los más recientes</button>
   </div>
   {#key page}
-    {#if routes.requests.length || routes.ambient.length}
-      <details class="signal-guide" ontoggle={event => { if (!event.currentTarget.open) cursor = undefined }}>
-        <summary>Recorrer indicios de señal de esta página</summary>
-        <p>Se recorre cada tramo señalado una vez y en el orden de la página.
-          Revisá los canales, los niveles sin ajustes y el ensayo OWW cuando estén disponibles.</p>
-        <p class="muted">Se omiten las mediciones ausentes. Un indicio puede deberse a una pausa, al ruido o al procesamiento.
-          Por sí solo no confirma una falla, una voz ni una activación.</p>
-        <div class="button-row">
-          {#each paths as path}
-            {@const total = routes[path].length}
-            {#if total}
-              <button type="button" onclick={() => visit(path, 0)}>{labels[path]} · {total} {total === 1 ? 'tramo' : 'tramos'}</button>
-            {/if}
-          {/each}
-        </div>
+    {@const stats = routes.comparison}
+    {@const canVisit = routes.requests.length || routes.ambient.length}
+    {#if canVisit || stats.measured}
+      <details class="signal-guide" ontoggle={event => {
+        guideOpen = event.currentTarget.open
+        if (!guideOpen) cursor = undefined
+      }}>
+        <summary>{canVisit ? 'Recorrer indicios de señal de esta página' : 'Comparar canales de esta página'}</summary>
+        {#if canVisit}
+          <p>Cada recorrido visita los tramos señalados una vez, en el orden de la página.
+            Revisá los canales, los niveles sin ajustes y el ensayo OWW cuando estén disponibles.</p>
+          <div class="button-row">
+            {#each paths as path}
+              {@const total = routes[path].length}
+              {#if total}
+                <button type="button" onclick={() => visit(path, 0)}>{labels[path]} · {total} {total === 1 ? 'tramo' : 'tramos'}</button>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+        <p class="muted">Se comparan solo los datos disponibles. Un indicio por sí solo no confirma una falla, una voz ni una activación.</p>
+        {#if guideOpen && stats.measured}
+          <div class="paired-guide">
+            <p>Se cuenta el recorte si un canal está tenue y el otro fuerte en el mismo bloque de 20 ms.
+              Las cuadrículas empiezan a los 0 y 10 ms. Pueden marcar momentos distintos del mismo recorte.</p>
+            <table>
+              <caption>Recortes de pedidos con ambos canales medidos · {stats.measured}</caption>
+              <thead><tr><th scope="col">Recortes</th><th scope="col">Activo</th><th scope="col">Alternativo</th></tr></thead>
+              <tbody>
+                {#each comparisons as [field, label]}
+                  <tr><th scope="row">{label}</th>{#each sides as side}<td>{stats[side][field]}</td>{/each}</tr>
+                {/each}
+              </tbody>
+            </table>
+            <p class="muted">Los picos se cuentan por separado. Un recorte puede figurar en ambas columnas.
+              La tabla usa todo el recorte sin ajustar el desfase.</p>
+            <p>Desfase · 0 ms en {stats.atZero} · distinto de cero en {stats.nonzero}
+              · sin estimación en {stats.abstained} · sin datos en {stats.missing}</p>
+            <div class="button-row">
+              {#each sides as side}
+                {@const total = routes[side].length}
+                {#if total}
+                  <button type="button" onclick={() => visit(side, 0)}>{labels[side]} · {total} {total === 1 ? 'recorte' : 'recortes'}</button>
+                {/if}
+              {/each}
+            </div>
+          </div>
+        {/if}
       </details>
     {/if}
     <PrivateSignalPairs rows={page.rows} {jump} />
@@ -391,6 +434,8 @@
   .signal-guide, .signal-step { margin-block: .65rem; overflow-wrap: anywhere; font-size: .88rem }
   .signal-guide summary { cursor: pointer; padding-block: .55rem; min-block-size: 2.6rem; color: var(--accent); font-size: 1rem }
   .signal-guide button { min-inline-size: 0; text-align: start }
+  .paired-guide { margin-block-start: .7rem }
+  .paired-guide caption { text-align: start; font-weight: 600 }
   .signal-step { padding: .6rem .8rem; border-inline-start: 3px solid var(--accent); background: var(--raised); border-radius: .4rem }
   .signal-step p { scroll-margin-block: 6rem; margin-block: 0 .6rem }
   .signal-step span { display: block; margin-block-start: .25rem }
