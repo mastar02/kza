@@ -18,6 +18,8 @@ use nexa_audiod::hw::amp::Ma1260;
 use nexa_audiod::hw::onnx::{OpenWakeWord, Parakeet, Silero, init_cpu};
 use nexa_audiod::hw::simulation::Simulation;
 use nexa_audiod::ring::CaptureProducer;
+#[cfg(feature = "voice-lab")]
+use nexa_audiod::runtime::LabProbeRearm;
 use nexa_audiod::runtime::{RoomPipeline, SharedShadow};
 use nexa_audiod::traits::{
     AudioError, CaptureCounters, CaptureSource, ShadowStt, VadEngine, WakeEngine,
@@ -307,6 +309,7 @@ impl Lab {
         #[cfg(feature = "voice-lab")] mut readings: Option<&mut early_tail::Readings>,
         #[cfg(feature = "voice-lab")] cursor: Option<inference_cache::Cursor>,
         #[cfg(feature = "voice-lab")] mut follows: Option<&mut inference_cache::Follows>,
+        #[cfg(feature = "voice-lab")] rearm: Option<Arc<LabProbeRearm>>,
     ) -> Value {
         let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
         control.acknowledge_resumed(0).unwrap();
@@ -353,6 +356,11 @@ impl Lab {
         let pipe = pipe
             .with_lab_settle_ms(self.settle_ms)
             .with_lab_guard_rejections(self.guard_rejections);
+        #[cfg(feature = "voice-lab")]
+        let pipe = match rearm {
+            Some(report) => pipe.with_lab_probe_rearm(report),
+            None => pipe,
+        };
         let worker = tokio::spawn(pipe.run(service.clone(), self.verifier.clone(), shutdown));
         let frames = pcm.len() / FRAME_SAMPLES;
         let mut clips = Vec::new();
@@ -718,10 +726,11 @@ async fn synthetic_capture() {
         minimum
     });
     let subordinate = env::var_os("NEXA_LAB_PROBE_SUBORDINATE");
+    let rearm_trial = env::var_os("NEXA_LAB_PROBE_REARM");
     let guard_trial = env::var_os("NEXA_LAB_GUARD_REJECTIONS");
     #[cfg(not(feature = "voice-lab"))]
     assert!(
-        subordinate.is_none(),
+        subordinate.is_none() && rearm_trial.is_none(),
         "subordinate probe requires voice-lab"
     );
     #[cfg(feature = "voice-lab")]
@@ -747,6 +756,14 @@ async fn synthetic_capture() {
     #[cfg(feature = "voice-lab")]
     if input.subordinate() {
         cache.as_ref().unwrap().require_subordinate_heads();
+    }
+    #[cfg(feature = "voice-lab")]
+    if let Some(flag) = rearm_trial {
+        assert!(guard_trial.is_none() && env::var_os("NEXA_LAB_TAIL_REPORT").is_none());
+        cache
+            .as_mut()
+            .unwrap_or_else(|| panic!("RA1 requires a read cache"))
+            .configure_rearm(&flag, input.subordinate());
     }
     #[cfg(not(feature = "voice-lab"))]
     assert!(
@@ -820,6 +837,8 @@ async fn synthetic_capture() {
         #[cfg(feature = "voice-lab")]
         let mut follows = cache.as_ref().and_then(inference_cache::Cache::follows);
         #[cfg(feature = "voice-lab")]
+        let rearm = cache.as_ref().and_then(inference_cache::Cache::rearm);
+        #[cfg(feature = "voice-lab")]
         let mut readings = report.as_ref().map(|_| early_tail::Readings::default());
         #[cfg(feature = "voice-lab")]
         let replay = lab.replay(
@@ -828,6 +847,7 @@ async fn synthetic_capture() {
             readings.as_mut(),
             cursor.clone(),
             follows.as_mut(),
+            rearm.clone(),
         );
         #[cfg(not(feature = "voice-lab"))]
         let replay = lab.replay(pcm, clock);
@@ -847,7 +867,7 @@ async fn synthetic_capture() {
         n += 1;
         #[cfg(feature = "voice-lab")]
         if let Some(cache) = &mut cache {
-            cache.complete(cursor.unwrap(), &result, follows);
+            cache.complete(cursor.unwrap(), &result, follows, rearm);
             if let Some(clock) = clock {
                 cache.cadence(clock.report(id, frames));
                 if n % 12 == 0 {

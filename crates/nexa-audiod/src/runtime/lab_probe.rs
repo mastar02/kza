@@ -1,13 +1,18 @@
-//! One opportunity per synthetic stream. Run alongside the ordinary capture
+//! One opportunity by default. Run alongside the ordinary capture
 //! without taking a claim, changing its history or feeding it probe scores.
-//! Once vetoed, later evidence cannot re-arm this stream.
+//! Only the RA1 synthetic replay can request a second, independent attempt.
 use super::*;
 use crate::command_tail::{FRAMES, Monitor};
+
+mod rearm;
+pub use rearm::LabProbeRearm;
 
 const PROBE_MIN: f32 = 0.90;
 
 pub(super) struct Frame<'a> {
     pub available: bool,
+    pub primary: f32,
+    pub bank_pending: bool,
     pub bank: Option<f32>,
     pub score: Option<f32>,
     pub samples: &'a [f32; FRAME_SAMPLES],
@@ -33,22 +38,51 @@ enum Stage {
     Stopped,
 }
 
-pub(super) struct Probe(Stage);
+pub(super) struct Probe(Stage, Option<rearm::Wait>);
 
 impl Default for Probe {
     fn default() -> Self {
-        Self(Stage::Looking(SecondaryWake::default()))
+        Self::new(None)
     }
 }
 
 impl Probe {
+    pub(super) fn new(report: Option<Arc<LabProbeRearm>>) -> Self {
+        Self(
+            Stage::Looking(SecondaryWake::default()),
+            report.map(rearm::Wait::new),
+        )
+    }
+
+    pub(super) fn track(&self, rec: &mut Recording) {
+        if let Some(wait) = &self.1 {
+            wait.track(rec);
+        }
+    }
+
+    pub(super) fn enqueued(&self, frame: u64) {
+        if let Some(wait) = &self.1 {
+            wait.enqueued(frame);
+        }
+    }
+
+    /// Transport loss, frozen input and demand changes end the experiment.
     pub(super) fn veto(&mut self) {
         self.0 = Stage::Stopped;
+        self.1 = None;
     }
 
     /// Call after the shared tail observer and before primary/secondary routing.
     /// A missing or simultaneous frame takes precedence even at the last tick.
     pub(super) fn step(&mut self, f: Frame<'_>) -> Option<Recording> {
+        if let Some(wait) = &mut self.1 {
+            match wait.observe(&self.0, &f) {
+                rearm::Next::Abort => self.veto(),
+                rearm::Next::Stop => self.0 = Stage::Stopped,
+                rearm::Next::Keep => (),
+                rearm::Next::Arm => self.0 = Stage::Looking(SecondaryWake::default()),
+            }
+        }
         if matches!(self.0, Stage::Stopped) {
             return None;
         }
@@ -119,6 +153,7 @@ impl Probe {
                     }
                     let permit = Arc::new(());
                     rec.lab_permit = Some(Arc::downgrade(&permit));
+                    self.track(&mut rec);
                     self.0 = Stage::Submitted(permit);
                     return Some(*rec);
                 }
@@ -177,3 +212,6 @@ impl Frame<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod rearm_tests;

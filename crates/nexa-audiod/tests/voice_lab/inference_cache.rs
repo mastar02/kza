@@ -17,7 +17,7 @@ use ring::digest::{Context, SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::RawWake;
+use super::{LabProbeRearm, RawWake};
 
 const FORMAT: &str = "nexa-synthetic-inference-v1";
 // The ordinary cache accepts arbitrary heads. The subordinate and guard
@@ -28,6 +28,7 @@ const PAIRS: (&str, usize) = (
     "5930dbdbfdc5f50a59f46c4714118ee02ec8456f81a00785e71203ab90fa0dfb",
     360,
 );
+const PAIRS_CACHE: &str = "5993dd541b13ab696db18cf366fa00f1ccc54da513bf1bc412b5fdf6af87217c";
 const BANKS: [(&str, usize); 7] = [
     (
         "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
@@ -582,6 +583,7 @@ pub(super) struct Cache {
     guard_rejections: u8,
     cadence: Vec<Value>,
     follows: Option<Vec<Value>>,
+    rearms: Option<Vec<Value>>,
     path: PathBuf,
     report: PathBuf,
     assets: Assets,
@@ -595,6 +597,38 @@ pub(super) struct Cache {
     lookup_ms: f64,
     native_ms: f64,
     frames: usize,
+}
+
+fn require_rearm(flag: &std::ffi::OsStr, subordinate: bool, request: &Key, loaded: Option<&str>) {
+    assert!(
+        flag == "1"
+            && subordinate
+            && request.subordinate_heads()
+            && loaded.is_some_and(|pin| {
+                let source = (request.manifest.as_str(), pin);
+                source == (PAIRS.0, PAIRS_CACHE) || GUARD_CACHES.contains(&source)
+            }),
+        "RA1 requires explicit 1, subordinate mode and a registered H90 read cache"
+    );
+}
+
+fn rearm_event(id: &str, frames: usize, [armed, enqueued]: [Option<u64>; 2]) -> Value {
+    let end = frames as u64;
+    assert!(armed.is_none_or(|t| (27..=end).contains(&t)));
+    assert!(
+        enqueued
+            .is_none_or(|t| t <= end && armed.is_some_and(|start| t.saturating_sub(start) > 24))
+    );
+    json!({"id": id, "armed": armed, "enqueued": enqueued})
+}
+
+fn report_rearm(report: &mut Value, cases: Vec<Value>) {
+    assert_eq!(report["cases"], cases.len());
+    assert_eq!(report["policy"]["probe_subordinate"], true);
+    report["policy"]["probe_rearm"] = json!("ra1");
+    report["probe_rearm_report"] = json!({
+        "schema":"nexa-synthetic-rearm-v1","cases":cases
+    });
 }
 
 fn guard_pressure(
@@ -645,6 +679,15 @@ fn policy(
 }
 
 impl Cache {
+    pub(super) fn configure_rearm(&mut self, flag: &std::ffi::OsStr, subordinate: bool) {
+        require_rearm(flag, subordinate, &self.request, self.loaded.as_deref());
+        self.rearms = Some(Vec::with_capacity(self.count));
+    }
+
+    pub(super) fn rearm(&self) -> Option<Arc<LabProbeRearm>> {
+        self.rearms.as_ref().map(|_| Arc::default())
+    }
+
     pub(super) fn configure_guard_pressure(
         &mut self,
         flag: &std::ffi::OsStr,
@@ -759,6 +802,7 @@ impl Cache {
             processed: 0,
             cadence: Vec::new(),
             follows,
+            rearms: None,
             capture: Vec::new(),
             wall_ms: 0.,
             lookup_ms: 0.,
@@ -785,7 +829,13 @@ impl Cache {
         self.follows.as_ref().map(|_| Follows::default())
     }
 
-    pub(super) fn complete(&mut self, cursor: Cursor, result: &Value, follows: Option<Follows>) {
+    pub(super) fn complete(
+        &mut self,
+        cursor: Cursor,
+        result: &Value,
+        follows: Option<Follows>,
+        rearm: Option<Arc<LabProbeRearm>>,
+    ) {
         let (wave, ms, lookup_ms) = cursor.finish();
         assert_eq!(result["id"], wave.signal.id);
         assert_eq!(result["sha256"], wave.signal.wav);
@@ -802,6 +852,14 @@ impl Cache {
         assert_eq!(self.follows.is_some(), follows.is_some());
         if let (Some(reports), Some(log)) = (&mut self.follows, follows) {
             reports.push(log.finish(result));
+        }
+        assert_eq!(self.rearms.is_some(), rearm.is_some());
+        if let (Some(cases), Some(trial)) = (&mut self.rearms, rearm) {
+            cases.push(rearm_event(
+                &wave.signal.id,
+                wave.scores.len(),
+                trial.frames(),
+            ));
         }
         if self.loaded.is_none() {
             self.data.waves.push_back(wave);
@@ -852,6 +910,9 @@ impl Cache {
         if !self.cadence.is_empty() {
             assert_eq!(self.cadence.len(), self.count);
             report["source_clock"] = json!({"period_us":80_000,"cases":self.cadence});
+        }
+        if let Some(cases) = self.rearms {
+            report_rearm(&mut report, cases);
         }
         if let Some(cases) = self.follows {
             assert_eq!(cases.len(), self.count);

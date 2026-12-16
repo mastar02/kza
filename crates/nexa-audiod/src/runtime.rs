@@ -35,6 +35,8 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
+#[cfg(feature = "voice-lab")]
+pub use lab_probe::LabProbeRearm;
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
@@ -510,6 +512,8 @@ struct RoomProcessor<V, W> {
     lab_settle_ms: u64,
     #[cfg(feature = "voice-lab")]
     lab_guard_rejections: u8,
+    #[cfg(feature = "voice-lab")]
+    lab_rearm: Option<Arc<LabProbeRearm>>,
     follow_up_window: Duration,
     arbiter: WakeArbiter,
 }
@@ -539,6 +543,8 @@ where
                 lab_settle_ms: 0,
                 #[cfg(feature = "voice-lab")]
                 lab_guard_rejections: 0,
+                #[cfg(feature = "voice-lab")]
+                lab_rearm: None,
                 follow_up_window: FOLLOW_UP_WINDOW,
                 arbiter: WakeArbiter::default(),
             },
@@ -560,6 +566,15 @@ where
     pub fn with_lab_guard_rejections(mut self, count: u8) -> Self {
         assert!(matches!(count, 0 | 3 | 9));
         self.processor.lab_guard_rejections = count;
+        self
+    }
+
+    /// Opt into RA1 for a single synthetic stream. The harness authenticates
+    /// the replay cache before constructing the room.
+    #[cfg(feature = "voice-lab")]
+    #[must_use]
+    pub fn with_lab_probe_rearm(mut self, report: Arc<LabProbeRearm>) -> Self {
+        self.processor.lab_rearm = Some(report);
         self
     }
 
@@ -1360,6 +1375,8 @@ struct Recording {
     quiet_proof: Option<crate::arbiter::QuietProof>,
     #[cfg(feature = "voice-lab")]
     lab_permit: Option<std::sync::Weak<()>>,
+    #[cfg(feature = "voice-lab")]
+    lab_outstanding: Option<Arc<()>>,
     time: u64,
     sample_span: Option<(AmbientStamp, FrameOrigin)>,
     channels: Option<channel_comparison::Totals>,
@@ -1387,6 +1404,8 @@ impl Recording {
             quiet_proof: None,
             #[cfg(feature = "voice-lab")]
             lab_permit: None,
+            #[cfg(feature = "voice-lab")]
+            lab_outstanding: None,
             time: unix_ms(),
             sample_span: None,
             channels: Some(channel_comparison::Totals::default()),
@@ -1980,6 +1999,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         lab_settle_ms,
         #[cfg(feature = "voice-lab")]
         lab_guard_rejections,
+        #[cfg(feature = "voice-lab")]
+        lab_rearm,
         follow_up_window,
         arbiter,
     } = processor;
@@ -1998,7 +2019,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     seed_lab_guard(&mut guard, lab_guard_rejections);
     let mut secondary = SecondaryWake::default();
     #[cfg(feature = "voice-lab")]
-    let mut probe = lab_probe::Probe::default();
+    let mut probe = lab_probe::Probe::new(lab_rearm.take());
     let mut provisional: Option<(PostWakeEndpoint, Recording)> = None;
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
     // Pre-roll accepts a softer onset than room ranking. Keep the last
@@ -2340,6 +2361,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && *wake_threshold == 0.40
                 && *lab_settle_ms == 0,
             bank: extra,
+            primary: score,
+            bank_pending: secondary.pending.is_some(),
             score: lab_score,
             samples: frame,
             speech,
@@ -2355,7 +2378,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }) {
             service.record_wake(&room.room_id, WakeEvent::Detected);
             service.record_wake(&room.room_id, WakeEvent::Selected);
-            enqueue_optional(service, &utterances, recording, &room.room_id);
+            if enqueue_optional(service, &utterances, recording, &room.room_id) {
+                probe.enqueued(ambient_clock.frame);
+            }
         }
         if let Some(cause) = provisional.as_ref().and_then(|(_, rec)| {
             veto.or_else(|| match &rec.quiet_proof {
@@ -2631,6 +2656,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             #[cfg(feature = "voice-lab")]
             let endpoint = endpoint.with_lab_settle_ms(*lab_settle_ms);
             let mut recording = Recording::new(UtteranceKind::Command, score);
+            #[cfg(feature = "voice-lab")]
+            probe.track(&mut recording);
             let interruption_frames = interrupted.prepend(&mut recording, preroll.len() - start);
             if interruption_frames != 0 {
                 incomplete.exclude_through(ambient_clock.frame);
@@ -2725,6 +2752,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             && guard.permits_secondary(now, score)
         {
             let mut rec = Recording::new(UtteranceKind::MultiRateWake, score);
+            #[cfg(feature = "voice-lab")]
+            probe.track(&mut rec);
             let kept = preroll.len() - start;
             rec.secondary_prefix(
                 prefix_guard,
@@ -2879,6 +2908,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             };
             let mut recording = recording;
             recording.follow_up_of = Some(parent);
+            #[cfg(feature = "voice-lab")]
+            probe.track(&mut recording);
             tails.begin(recording.id);
             tokio::select! {
                 biased;
@@ -3066,6 +3097,9 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             .map(|(_, last)| last.index);
         let totals = recording.channels;
         let generation = totals.map(|total| total.generation);
+        // Keep the synthetic occupancy witness until publication completes.
+        #[cfg(feature = "voice-lab")]
+        let _outstanding = recording.lab_outstanding.take();
         let utterance = recording.into_utterance(room_id, epoch, text, latency_ms, generation);
         let room_closed = gate.room_closed.borrow();
         // The service checks the epoch and sends under the committed ingress gate.
