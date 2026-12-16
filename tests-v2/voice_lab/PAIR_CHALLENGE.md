@@ -129,3 +129,58 @@ promoción con efectos indebidos, duplicados o respuestas indebidas a
 consultas. Desglosar por familia, voz y perfil. Los 24 guiones con
 repeticiones de voz y ambiente impiden tratar las 288 ondas como muestras
 independientes o inferir una tasa por hora de la casa.
+
+## Reproducción en Linux
+
+Desde el checkout limpio de KZA usado para generar el banco, usar el
+entorno Python del laboratorio y una ruta real `L` fuera de Git. Preparar
+una salida hermana nueva. Mantener la huella inicial fuera del banco.
+
+```bash
+set -euC
+umask 077
+QC=tests-v2/voice_lab/pair_challenge.py
+B="$L/qc1-bank"
+R="$L/qc1-evidence"
+mkdir -m 700 "$R"
+python -B "$QC" --voices "$L/assets/voices" --bank "$B" > "$R/pins.json"
+PIN=$(python -B -c 'import json,sys; print(json.load(sys.stdin)["run_sha256"])' < "$R/pins.json")
+python -B "$QC" --bank "$B" --verify "$PIN"
+python -B "$QC" --bank "$B" --verify "$PIN" --voices "$L/assets/voices"
+```
+
+El JSON de salida contiene `suite`, `cases`, `manifest_sha256` y
+`run_sha256`. Al importar el módulo, `cases, meta = pair_challenge.validate(
+Path(bank), pin)` devuelve las filas en orden, indexadas por ID, y el
+recibo verificado con `manifest_sha256`. No usar como ancla una huella
+recalculada del directorio que se pretende verificar.
+
+Con `--verify` se comprueban el recibo, fuentes, inventario exacto,
+huellas de WAV, matriz, etiquetas, posiciones, intervalos comunes y
+coincidencia del ambiente fuera del contraste y sus reflexiones. Este
+paso sólo necesita las ondas congeladas, el código y NumPy. Agregar
+`--voices` exige además los mismos activos de Piper y versiones registradas,
+regenera el lote en memoria y compara la huella de todo el manifiesto
+incluidas las 288 huellas de WAV. Ninguna verificación escribe en el banco.
+
+Para una captura nativa de referencia usar un entorno sin otras variables
+`NEXA_LAB_*`. El ensayo existente comprueba la geometría de cada WAV y
+su SHA-256. QC1 queda fuera de las cachés registradas de inferencia.
+
+```bash
+ORT_DYLIB_PATH="$L/assets/lib/libonnxruntime.so" \
+NEXA_LAB_BANK="$B" NEXA_LAB_MODELS="$L/assets/models" \
+NEXA_LAB_CAPTURE="$R/reference.jsonl" NEXA_LAB_THRESHOLD=0.40 \
+cargo test --locked --offline -p nexa-audiod --features hardware \
+  --test voice_lab -- --ignored --exact synthetic_capture
+python -B "$QC" --bank "$B" --verify "$PIN"
+```
+
+Cada captura debe contener exactamente las 288 entradas en el mismo orden,
+con ID y huella iguales a las del manifiesto, incluidos los casos sin
+publicaciones. Para cada candidato guardar aparte sus parámetros, huellas
+de modelos, versión de los ejecutables y resultados. El generador termina
+en el banco. El ASR, los recibos y la evaluación de efectos corresponden
+a las herramientas del laboratorio. La captura acelerada consulta el fin
+de frase al cerrar cada WAV. Requiere una medición distinta para saber
+qué evidencia estaba disponible a los 250 ms en vivo.
