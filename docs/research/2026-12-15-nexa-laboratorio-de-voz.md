@@ -4870,9 +4870,10 @@ del detector fue 283 / 312 / 312 ms en p50 / p95 / p99.
 
 Sobre 248.320 muestras por canal sin valores próximos al límite, en
 21 de los 776 bloques alineados de 20 ms el canal activo estuvo débil
-y el otro fuerte. En la rejilla desplazada fueron 22 de 772. Se vieron
-dos huecos en el sentido activo y ninguno en el inverso. Sin corrección
-temporal de confianza. La primaria cruzó su referencia en 2 de 4
+y el otro fuerte. En la rejilla desplazada fueron 22 de 772. Hubo dos
+recortes con ese contraste de niveles y ninguno en sentido inverso.
+El recuento de recortes no mide huecos digitales. No se obtuvo una
+corrección temporal de confianza. La primaria cruzó su referencia en 2 de 4
 recortes neutros, 3 de 4 con filtro a 100 Hz, 3 de 4 al llevar el
 pico al objetivo y 1 de 4 en el canal alternativo. En cada variante
 cambió una lectura frente a la neutra en los cuatro pares. Hubo un
