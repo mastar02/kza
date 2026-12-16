@@ -86,3 +86,29 @@ prefijo, VAD, arbitraje, endpoint y una decisión posterior de silencio.
 El calentamiento es inobservable y una pérdida posterior sigue siendo
 posible. No se simula ese despacho. El contador no rearma la sonda,
 no evita vetos y no concede permisos.
+
+## Resultado sintético del 16 de diciembre
+
+Prerregistro `31ba8aa7`. La misma serie inventada de 32 + 750 cuadros
+dio seis grupos de P12 sola en el medidor PC2 existente. De esos seis,
+PC5-V separó un veto anterior del banco, una captura simultánea y una
+cola ocupada en el duodécimo cuadro posterior. Otra ventana carecía de
+testigo de cola libre. Quedaron dos aisladas, una de ellas primera en el
+tramo medido. Al omitir el testigo sin competencia conocida, el caso de
+control quedó en abstención. Son ejemplos construidos para distinguir las
+categorías. No estiman su frecuencia ni sustituyen los pares de PC3.
+
+Pasaron nueve pruebas específicas y las 25 del módulo de cobertura en Mac
+arm64 con Cargo sin red. Se probaron los cinco estados de veto o duda en
+cada desplazamiento de −13 a +13 cuadros, la interrupción en el último
+cuadro y una nueva concesión válida justo después de vencer la anterior.
+El estado del prototipo tiene una cota estática de 256 bytes y conserva
+solo el último testigo de renovación y continuidad, marcas y contadores.
+Las pruebas no miden latencia o coste de sincronización con el verificador.
+
+Es viable contar ventanas con vetos conocidos. La ruta observada carece
+de un testigo integral de la cola. Haría falta demostrar su cobertura
+antes de atribuir aislamiento en el servicio. Además, cualquier corte
+descarta el bloque completo y puede sesgar la muestra hacia tramos
+tranquilos. No hay una estimación de cobertura de la casa ni se propone
+habilitar capturas.

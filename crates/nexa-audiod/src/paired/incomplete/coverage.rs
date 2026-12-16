@@ -12,6 +12,8 @@ mod peer;
 mod starts;
 
 #[cfg(test)]
+mod private_probe_veto;
+#[cfg(test)]
 mod tests;
 
 #[derive(Clone)]
