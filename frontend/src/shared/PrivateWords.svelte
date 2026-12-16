@@ -48,8 +48,8 @@
         <p>Las lecturas por canal se hicieron sin ajustes. Pico y Pasaaltos se prueban en el canal activo.</p>
       {/if}
       <p>Inicio indica que «Nexa» es la primera palabra. Luego indica que aparece más adelante.
-        Solo se incluyen lecturas con texto. El guion indica que falta la coincidencia.</p>
-      <p class="muted">Se agrupan algunas formas de prender, encender y apagar.
+        Solo se incluyen lecturas con texto. El guion indica que no hubo coincidencias con este vocabulario limitado.</p>
+      <p class="muted">Se agrupan algunas formas de prender, encender y apagar, con y sin pronombres.
         Se buscan «no», «ni», «nunca», «jamás», «tampoco», «sin», luz, luces, sala y los nombres de las cuatro salas.
         Las citas también cuentan. Las negaciones se muestran sin asignarlas a un verbo.
         Estas palabras no verifican la lectura ni autorizan acciones.</p>

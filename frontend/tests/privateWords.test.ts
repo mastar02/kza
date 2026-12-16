@@ -60,6 +60,24 @@ describe('bounded word markers for one private reading', () => {
     expect(read(form)).toEqual({ ...empty, verbs: [label] })
   })
 
+  it.each([
+    ['apagálas', 'Apagar'], ['apagámela', 'Apagar'], ['apagamelo', 'Apagar'],
+    ['APAGÁMELAS', 'Apagar'], ['apagármelos', 'Apagar'], ['apagarlos', 'Apagar'],
+    ['prendelas', 'Prender'], ['prendémelas', 'Prender'], ['prendemelos', 'Prender'],
+    ['prenderlas', 'Prender'], ['prendérmelo', 'Prender'],
+    ['encendelos', 'Encender'], ['encendémelos', 'Encender'], ['encenderlas', 'Encender'],
+    ['enciéndemela', 'Encender'], ['encendérmelas', 'Encender'],
+  ])('accepts the complete object form %s without inventing a light or destination', (form, label) => {
+    expect(read('Nexa, ' + form)).toEqual({ ...empty, names: 1, first: true, verbs: [label] })
+  })
+
+  it('does not match embedded, split, reversed or repeated pronouns', () => {
+    for (const form of ['aprendelas', 'preapagámela', 'apagámelasX', 'encendelos2', 'prendemelalas',
+      'apagalamé', 'encendeme_me', 'apagámel os', 'prendémeLoMas', 'reencendelos']) {
+      expect(read(form)).toEqual(empty)
+    }
+  })
+
   it('keeps negations and both directions without attaching scope or retaining free text', () => {
     const markers = read('SecretoSintético «Nexa, no prendas ni apagues la luz». Nunca jamás. Tampoco sin encender las luces.')
     expect(markers).toEqual({

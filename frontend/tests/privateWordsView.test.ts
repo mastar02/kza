@@ -87,6 +87,7 @@ describe('private lexical comparison', () => {
     expect(rows[5]?.[1]).toContain('Ambos sentidos')
     expect(rows[5]?.[1]).toContain('«no» · «ni»')
     expect(rows[6]).toEqual(['—', '—', '—'])
+    expect(detail.textContent).toContain('no hubo coincidencias con este vocabulario limitado')
     expect(detail.textContent).toContain('Las citas también cuentan')
     expect(detail.innerHTML).not.toMatch(/MarcaSintética|fixture|test-revision|apagues|hora es|820|data-index/)
     expect(detail.querySelector('button, input, a, form, audio, video, [hidden], [id], [title]')).toBeNull()

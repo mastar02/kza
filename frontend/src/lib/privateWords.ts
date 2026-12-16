@@ -21,11 +21,17 @@ export function wordSlots(row: PrivateRow) {
   return slots.filter(slot => reading(row, slot)?.trim())
 }
 
+// Expand the finite vocabulary, never stem or partially match the input.
+// In «apagámelas» the indirect pronoun precedes the direct object.
+function withPronouns(base: string) {
+  return ['', 'me'].flatMap(person => ['', 'la', 'lo', 'las', 'los'].map(object => base + person + object))
+}
+
 const verbs = [
-  ['Prender', 'prender', 'prende', 'prendes', 'prendeme', 'prendela', 'prendelo', 'prenda', 'prendas', 'prendan'],
-  ['Encender', 'encender', 'encende', 'encendes', 'encendeme', 'encendela', 'encendelo', 'enciende',
-    'enciendes', 'enciendeme', 'enciendela', 'enciendelo', 'encienda', 'enciendas', 'enciendan'],
-  ['Apagar', 'apagar', 'apaga', 'apagas', 'apagame', 'apagala', 'apagalo', 'apague', 'apagues', 'apaguen'],
+  ['Prender', ...withPronouns('prende'), ...withPronouns('prender'), 'prendes', 'prenda', 'prendas', 'prendan'],
+  ['Encender', ...withPronouns('encende'), ...withPronouns('enciende'), ...withPronouns('encender'),
+    'encendes', 'enciendes', 'encienda', 'enciendas', 'enciendan'],
+  ['Apagar', ...withPronouns('apaga'), ...withPronouns('apagar'), 'apagas', 'apague', 'apagues', 'apaguen'],
 ] as const
 
 const references = [
