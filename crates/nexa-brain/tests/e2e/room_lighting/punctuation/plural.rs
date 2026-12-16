@@ -387,34 +387,33 @@ async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
 
 fn check_veto(trial: &Trial, text: &str, case: &str) {
     trial.no_action(&format!("{text} {case}"));
-    eprintln!(
-        "vv47 gate {case} {} {} {} {}",
-        trial.turn["admitted"],
-        trial.turn["reason"],
-        trial.posts.len(),
-        trial.tails
+    let secondary = matches!(case, "dual_secondary_empty" | "dual_secondary_matched");
+    assert_eq!(
+        trial.turn["admitted"], !secondary,
+        "{text} {case} {trial:?}"
     );
+    assert_eq!(trial.tails, usize::from(!secondary), "{text} {case}");
     if case == "no_grant" {
         assert_eq!(trial.turn["admitted"], true);
         assert_eq!(trial.turn["path"], "PATH_TYPE_FAST_DOMOTICS");
         assert_eq!(trial.turn["reason"], "local_light_courtesy");
         assert_eq!(trial.reply, "No pude enviar la orden.");
         assert!(trial.posts.is_empty());
-    } else if trial.turn["admitted"] == true {
-        // A conversational fallback is safe. Its local model is an unmounted
-        // endpoint in these trials, so it cannot provide an actionable answer.
+    } else if !secondary {
+        // Here the model route gets two 404s. A separate trial mounts
+        // the same endpoint with an actionable reply.
         assert_eq!(
             trial.turn["path"], "PATH_TYPE_SLOW_LLM",
             "{text} {case} {trial:?}"
         );
         assert!(trial.turn["reason"].is_null(), "{text} {case} {trial:?}");
-        assert!(!trial.posts.is_empty() && trial.posts.iter().all(|p| p == MODEL));
+        assert_eq!(trial.posts, [MODEL, MODEL], "{text} {case} {trial:?}");
         assert_eq!(
             trial.reply, "No pude responder en este momento.",
             "{text} {case}"
         );
     } else {
-        assert!(trial.turn["reason"].is_string());
+        assert_eq!(trial.turn["reason"], "unverified_multi_rate_wake");
         assert!(
             trial.posts.is_empty() && trial.reply.is_empty(),
             "{text} {case} {trial:?}"
