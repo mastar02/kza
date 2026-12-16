@@ -3,6 +3,7 @@
 //! inspect the tail before shutdown invalidates observations.
 use super::{FRAME_SAMPLES, Signal, sha};
 use nexa_audiod::capture_seal::{CaptureControl, CaptureState};
+use nexa_audiod::dsp::frame_rms;
 use nexa_audiod::grpc::AudioService;
 use nexa_audiod::hw::{amp::Ma1260, simulation::Simulation};
 use nexa_audiod::ring::CaptureProducer;
@@ -195,9 +196,11 @@ async fn tail(service: &Service, u: &AudioUtterance) -> &'static str {
 fn clip(pcm: &[f32], u: AudioUtterance, pulse_end: usize, tail: &'static str) -> Clip {
     assert_eq!(u.wake_score.to_bits(), 0.95f32.to_bits());
     assert_eq!(u.kind(), UtteranceKind::Command);
+    assert!(u.uncontested_wake && !u.ambiguous_source);
     assert_eq!(u.room_id, "escritorio");
     assert_eq!(u.sample_rate, 16000);
     assert!(u.follow_up_of.is_empty() && u.parakeet_shadow_text.is_empty());
+    assert_eq!(u.parakeet_latency_ms, 0);
     let (bytes, partial) = u.pcm_f32le.as_chunks::<4>();
     assert!(partial.is_empty() && !bytes.is_empty() && bytes.len() <= pcm.len());
     let mut matches = (0..=pcm.len() - bytes.len())
@@ -213,6 +216,11 @@ fn clip(pcm: &[f32], u: AudioUtterance, pulse_end: usize, tail: &'static str) ->
 
     let end = start + bytes.len();
     assert!(start + FRAME_SAMPLES <= pulse_end && pulse_end <= end);
+    // EA2 requires exactly the ordinary 15 prior frames plus the wake
+    // frame. A rescued prefix would be present in the PCM but excluded
+    // from Recording::decision_rms, invalidating the ASR adapter's RMS.
+    assert_eq!(start, pulse_end.saturating_sub(16 * FRAME_SAMPLES));
+    assert_eq!(u.rms.to_bits(), frame_rms(&pcm[start..end]).to_bits());
     Clip {
         start,
         end,
@@ -326,4 +334,38 @@ pub(super) async fn arm(wave: &Signal, pulse_end: Option<usize>) -> Option<Clip>
     drop(service);
     assert!(events.next().await.is_none());
     result
+}
+
+#[test]
+fn adapter_rejects_changed_authority_shadow_rms_or_prefix() {
+    let pcm = vec![0.05_f32; 20 * FRAME_SAMPLES];
+    let delivery = AudioUtterance {
+        room_id: "escritorio".into(),
+        kind: UtteranceKind::Command as i32,
+        sample_rate: 16000,
+        wake_score: 0.95,
+        uncontested_wake: true,
+        pcm_f32le: pcm.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        rms: frame_rms(&pcm),
+        ..Default::default()
+    };
+    let check = |u, frame: usize| clip(&pcm, u, frame * FRAME_SAMPLES, "unknown");
+    for frame in [15, 16] {
+        assert_eq!(check(delivery.clone(), frame).start, 0);
+    }
+    // Extra leading PCM is inadmissible even if its energy happens to
+    // match the level of the remaining samples exactly.
+    assert!(std::panic::catch_unwind(|| check(delivery.clone(), 17)).is_err());
+    let changes: [fn(&mut AudioUtterance); 5] = [
+        |u| u.uncontested_wake = false,
+        |u| u.ambiguous_source = true,
+        |u| u.parakeet_latency_ms = 1,
+        |u| u.parakeet_shadow_text.push('x'),
+        |u| u.rms = f32::from_bits(u.rms.to_bits() + 1),
+    ];
+    for change in changes {
+        let mut bad = delivery.clone();
+        change(&mut bad);
+        assert!(std::panic::catch_unwind(|| check(bad, 16)).is_err());
+    }
 }
