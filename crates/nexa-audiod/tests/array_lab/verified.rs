@@ -48,6 +48,7 @@ struct TrialResult {
 }
 
 struct Evidence {
+    election: bool,
     trace: Trace,
     calls: Calls,
     inputs: Arc<[Input; 4]>,
@@ -83,7 +84,7 @@ impl Evidence {
                     .filter(|(u, _)| u.room_id == m.room_id)
                     .count()
             );
-            let scores = observed.check(case, arm, room, &calls);
+            let scores = observed.check(case, arm, room, &calls, self.election);
             let row = json!({"scores":scores, "pcm":measured::sha(&self.inputs[room].pcm),
                 "detected":w.detected,"no_speech":w.no_speech,"incomplete":w.incomplete,
                 "yielded":w.yielded,"selected":w.selected,"recovered":w.recovered,
@@ -97,7 +98,7 @@ impl Evidence {
         let mut primary = Vec::new();
         let mut sent = Vec::new();
         for (u, at) in received {
-            let (clip, row) = observed.publication(&self.inputs, case, u, *at);
+            let (clip, row) = observed.publication(&self.inputs, case, u, *at, self.election);
             if u.kind() == UtteranceKind::MultiRateWake {
                 extra.push(clip);
             } else {
@@ -107,7 +108,12 @@ impl Evidence {
             }
             sent.push(row);
         }
-        calls.retain(|clip| case.accepts(clip.room) && !case.delayed);
+        calls.retain(|clip| {
+            case.accepts(clip.room) && !case.delayed && !observed.withheld(clip.room)
+        });
+        if self.election {
+            assert!(extra.len() <= 1);
+        }
         extra.sort();
         assert_eq!(extra, calls);
         let first = received.first().map(|(u, _)| slot(&u.room_id));
@@ -133,7 +139,13 @@ impl Evidence {
     }
 }
 
-async fn trial(case: Case, inputs: Arc<[Input; 4]>, arm: Arm, order: [usize; 4]) -> TrialResult {
+async fn trial(
+    case: Case,
+    inputs: Arc<[Input; 4]>,
+    arm: Arm,
+    order: [usize; 4],
+    election: bool,
+) -> TrialResult {
     let service = simulated_service();
     let mut events = service
         .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
@@ -146,8 +158,13 @@ async fn trial(case: Case, inputs: Arc<[Input; 4]>, arm: Arm, order: [usize; 4])
             tx.send((event.unwrap(), Instant::now())).unwrap();
         }
     });
-    let arbiter = WakeArbiter::default();
+    let arbiter = if election {
+        WakeArbiter::synthetic_secondary()
+    } else {
+        WakeArbiter::default()
+    };
     let witnesses = Evidence {
+        election,
         trace: Trace::default(),
         calls: Calls::default(),
         inputs,
@@ -320,6 +337,17 @@ impl Totals {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "PR2. Synthetic only. See tests-v2/voice_lab/ARRAY_VERIFIED.md"]
 async fn synthetic_array_verified() {
+    matrix(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "PR3. Opt-in secondary selection on deterministic synthetic inputs"]
+async fn synthetic_array_election() {
+    matrix(true).await;
+}
+
+async fn matrix(election: bool) {
+    let suite = if election { "PR3" } else { "PR2" };
     const ARMS: [Arm; 3] = [Arm::Primary, Arm::Desk, Arm::All];
     let mut totals = ARMS.map(|_| Totals::default());
     for case in grid() {
@@ -330,7 +358,7 @@ async fn synthetic_array_verified() {
             for (i, arm) in ARMS.into_iter().enumerate() {
                 let row = tokio::time::timeout(
                     Duration::from_secs(8),
-                    trial(case, inputs.clone(), arm, order),
+                    trial(case, inputs.clone(), arm, order, election),
                 )
                 .await
                 .unwrap();
@@ -342,7 +370,7 @@ async fn synthetic_array_verified() {
                     (false, false)
                 };
                 println!(
-                    "PR2 {}",
+                    "{suite} {}",
                     json!({"case":case.tag,"arm":arm.tag(),"reverse":reverse,
                     "result":row.details,"comparison":changes,"order_change":changed,
                     "first_order_change":first_changed})
@@ -358,7 +386,7 @@ async fn synthetic_array_verified() {
         .into_iter()
         .zip(totals.map(|t| t.summary()))
         .collect::<BTreeMap<_, _>>();
-    println!("PR2 {}", json!({"complete":true,"summary":summary}));
+    println!("{suite} {}", json!({"complete":true,"summary":summary}));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -369,7 +397,13 @@ async fn rejected_shadow_leaves_a_counted_drop_and_no_delivery() {
         .unwrap();
     let row = tokio::time::timeout(
         Duration::from_secs(5),
-        trial(case, Arc::new(case.inputs()), Arm::Desk, [0, 1, 2, 3]),
+        trial(
+            case,
+            Arc::new(case.inputs()),
+            Arm::Desk,
+            [0, 1, 2, 3],
+            false,
+        ),
     )
     .await
     .unwrap();

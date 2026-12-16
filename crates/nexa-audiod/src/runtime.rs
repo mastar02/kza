@@ -2815,6 +2815,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         // opens a continuation. Loss of the optional verifier is harmless.
         let mut secondary_frame = false;
         if let Some((mut endpoint, mut recording)) = provisional.take() {
+            #[cfg(feature = "voice-lab")]
+            if let Some(proof) = &recording.quiet_proof {
+                proof.extend_secondary(arrived);
+            }
             secondary_frame = true;
             let used = (endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000)
                 .min(frame.len());
@@ -2874,6 +2878,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 .count();
             let endpoint =
                 PostWakeEndpoint::with_preroll_speech(floor, voiced >= PREROLL_MIN_VOICED_FRAMES);
+            #[cfg(feature = "voice-lab")]
+            if let Some(proof) = &mut rec.quiet_proof {
+                let recent = preroll.len() - kept.min(WAKE_PREROLL_FRAMES);
+                proof.enter_secondary(
+                    arrived,
+                    endpoint.level_threshold(),
+                    preroll
+                        .range(recent..)
+                        .map(|(pcm, v, _)| if *v { frame_rms(pcm) } else { 0. }),
+                );
+            }
             #[cfg(feature = "voice-lab")]
             let endpoint = endpoint.with_lab_settle_ms(*lab_settle_ms);
             tracing::info!(room_id=%room.room_id,score,threshold=wake_threshold.max(0.55),rms,
@@ -3197,7 +3212,14 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 service.drop_command(room_id, cause);
                 continue;
             }
-            recording.uncontested_wake = true;
+            #[cfg(feature = "voice-lab")]
+            let Some(alone) = proof.secondary_publication(Instant::now()) else {
+                service.drop_command(room_id, WakeDrop::LabSecondaryYield);
+                continue;
+            };
+            #[cfg(not(feature = "voice-lab"))]
+            let alone = true;
+            recording.uncontested_wake = alone;
             // The verification worker publishes in order. If the earlier
             // turn failed, it cannot excuse an omitted introduction.
             recording.confirm_secondary_prefix(delivered);

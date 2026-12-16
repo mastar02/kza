@@ -199,7 +199,24 @@ impl Observed {
             && w.selected == w.published + dropped - prior
     }
 
-    pub(super) fn check(&self, case: Case, arm: Arm, room: usize, calls: &[Clip]) -> Value {
+    pub(super) fn withheld(&self, room: usize) -> bool {
+        let count = self
+            .drops
+            .iter()
+            .filter(|d| d.room == room && d.cause == "lab_secondary_yield")
+            .count();
+        assert!(count <= 1);
+        count == 1
+    }
+
+    pub(super) fn check(
+        &self,
+        case: Case,
+        arm: Arm,
+        room: usize,
+        calls: &[Clip],
+        election: bool,
+    ) -> Value {
         let enabled = case.extra(arm, room);
         let crossed = enabled.is_some_and(|s| s >= 0.55);
         let openings = self.opened.iter().filter(|o| o.room == room);
@@ -234,6 +251,9 @@ impl Observed {
                 ("provisional", "primary_threshold_met" | "quiet_proof_invalid") => veto = true,
                 ("secondary_verification", "empty_text") => assert!(!case.accepts(room)),
                 ("secondary_publication", "quiet_proof_invalid") => assert!(case.delayed),
+                ("secondary_publication", "lab_secondary_yield") => {
+                    assert!(election && case.accepts(room) && !case.delayed && calls == 1);
+                }
                 _ => panic!("unexpected drop: {} {}", d.stage, d.cause),
             }
         }
@@ -248,6 +268,7 @@ impl Observed {
         case: Case,
         u: &AudioUtterance,
         received: Instant,
+        election: bool,
     ) -> (Clip, Value) {
         let room = slot(&u.room_id);
         assert_eq!(u.sample_rate, 16_000);
@@ -258,7 +279,11 @@ impl Observed {
             _ => panic!("unexpected publication"),
         };
         if secondary {
-            assert!(case.accepts(room) && u.uncontested_wake && !u.ambiguous_source);
+            assert!(case.accepts(room) && !u.ambiguous_source && !self.withheld(room));
+            assert_eq!(
+                u.uncontested_wake,
+                !election || self.opened.iter().filter(|o| o.tempo).count() == 1
+            );
             assert_eq!(u.parakeet_shadow_text, "verified");
             assert_eq!(u.wake_score, case.peak);
         } else {

@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "voice-lab")]
+mod secondary_lab;
+#[cfg(feature = "voice-lab")]
 mod synthetic_rank;
 
 const OVERLAP_WINDOW: Duration = Duration::from_millis(1_500);
@@ -272,6 +274,8 @@ impl Claim {
 #[derive(Debug, Default)]
 struct State {
     #[cfg(feature = "voice-lab")]
+    secondary: Option<secondary_lab::Election>,
+    #[cfg(feature = "voice-lab")]
     audit: Option<synthetic_rank::Audit>,
     #[cfg(feature = "voice-lab")]
     trial: Option<synthetic_rank::Trial>,
@@ -442,6 +446,8 @@ pub struct WakeClaim {
 /// as a claim, cannot cancel a reserve and cannot make a primary yield.
 #[derive(Debug)]
 pub(crate) struct QuietProof {
+    #[cfg(feature = "voice-lab")]
+    entry: Option<u64>,
     arbiter: WakeArbiter,
     generation: u64,
     started: Instant,
@@ -487,6 +493,8 @@ impl WakeArbiter {
             return None;
         }
         Some(QuietProof {
+            #[cfg(feature = "voice-lab")]
+            entry: None,
             arbiter: self.clone(),
             generation: state.next_id,
             started: now,

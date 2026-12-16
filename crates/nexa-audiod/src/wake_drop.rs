@@ -107,6 +107,8 @@ pub(crate) enum WakeDrop {
     Verification(ShadowFailure),
     #[cfg(feature = "voice-lab")]
     LabPermitExpired,
+    #[cfg(feature = "voice-lab")]
+    LabSecondaryYield,
     InvalidProof,
     PlaybackActive,
     PlaybackState,
@@ -179,6 +181,13 @@ impl WakeDrop {
                 error.cause(),
                 reason = error.reason(),
                 "additional wake verification failed"
+            ),
+            #[cfg(feature = "voice-lab")]
+            Self::LabSecondaryYield => report!(
+                info,
+                "secondary_publication",
+                "lab_secondary_yield",
+                "lab wake withheld at the shared secondary election"
             ),
             #[cfg(feature = "voice-lab")]
             Self::LabPermitExpired => report!(
