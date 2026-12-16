@@ -206,33 +206,46 @@ impl Archive {
                 ready = true;
             }
         }
-        ready && wait >= IDLE
+        // A fresh command may be waiting behind a deferred read or a
+        // background rotation. Reserve early dispatch for the actual winner.
+        ready
+            && wait >= IDLE
+            && self
+                .comparison_candidate(finish_by, deadline)
+                .and_then(|i| self.rows.get(i))
+                .is_some_and(|r| r.request() && r.fresh_comparison())
     }
 
-    pub(in crate::pipeline::review) fn comparison(
-        &mut self,
-        finish_by: u64,
-    ) -> Option<(u64, TranscribeRequest)> {
-        let deadline = Instant::now() + COMPARISON_RPC;
+    fn comparison_candidate(&self, finish_by: u64, deadline: Instant) -> Option<usize> {
         // Normally prefer published clips, then diagnostics. After two
         // such comparisons give the oldest non-published clip a turn.
         let rotate = self.order.foreground_comparisons >= 2;
-        let row = self
-            .rows
-            .iter_mut()
-            .filter(|r| {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
                 r.comparison_fits(finish_by, deadline)
                     && r.comparison.check == Check::Ready
                     && matches!(r.check, Check::Failed(_) | Check::Done)
             })
-            .min_by_key(|r| {
+            .min_by_key(|(_, r)| {
                 let rank = if rotate {
                     (r.request(), false)
                 } else {
                     (!r.request(), r.session.is_some())
                 };
                 (rank, r.idle_position(r.comparison.interruptions))
-            })?;
+            })
+            .map(|(i, _)| i)
+    }
+
+    pub(in crate::pipeline::review) fn comparison(
+        &mut self,
+        finish_by: u64,
+    ) -> Option<(u64, TranscribeRequest)> {
+        let i = self.comparison_candidate(finish_by, Instant::now() + COMPARISON_RPC)?;
+        let rotate = self.order.foreground_comparisons >= 2;
+        let row = self.rows.get_mut(i)?;
         row.resume_after = 0;
         row.comparison.check = Check::Failed(Failure::Storage);
         let mut pcm = self
