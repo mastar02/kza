@@ -80,3 +80,54 @@ las ocho claves, cada una con sólo `text`, `compression_ratio`, `avg_logprob`
 y `no_speech_prob`. Los tiempos siguen la misma grilla en `meta["timings"]`.
 Los sellos autentican los resultados íntegros, incluidos los tiempos variables.
 El análisis de resultados queda separado del productor.
+
+## CLI reproducible
+
+Desde el checkout limpio, como `yo`, con `L` igual a la ruta absoluta de
+la raíz del laboratorio y el Python del entorno de laboratorio. La raíz y
+el destino deben estar fuera de Git, sin enlaces. El destino es un hijo
+directo nuevo cuyo nombre comienza con `fa1-`.
+
+```sh
+F=tests-v2/voice_lab/factor_reads.py
+O="$L/fa1-rc38fa1r1"
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+nice -n 10 python -B "$F" run "$L" "$O"
+```
+
+Cada línea de salida estándar da el banco y el SHA-256 del archivo
+`$O/<banco>.json` ya publicado. Conservar los sellos por separado. La API
+`run(root, out)` también devuelve el diccionario de sellos. La comprobación
+no acepta como prueba de integridad un sello leído del archivo a validar.
+Con los tres sellos externos en las variables indicadas se puede comprobar
+cada banco sin CUDA, en el mismo entorno y con las mismas fuentes, activos
+y entradas de SI1. En lectura se admite un commit posterior que conserve
+los scripts fijados y permita añadir el evaluador.
+
+```sh
+CUDA_VISIBLE_DEVICES= python -B "$F" verify "$L" "$O" tune "$SHA_TUNE"
+CUDA_VISIBLE_DEVICES= python -B "$F" verify "$L" "$O" guard "$SHA_GUARD"
+CUDA_VISIBLE_DEVICES= python -B "$F" verify "$L" "$O" holdout "$SHA_HOLDOUT"
+```
+
+Para una interrupción después de tune, repetir el comando de producción
+con `--resume "$SHA_TUNE"` al final. Si guard también quedó completo, usar
+`--resume "$SHA_TUNE" "$SHA_GUARD"`. Si el directorio quedó vacío, usar
+`--resume` solo. La API recibe esa lista en `resume=`. Conservar el mismo
+commit y entorno para reanudar. El archivo de un banco completo nunca se
+sobrescribe. Sin los sellos anteriores se requiere un nuevo destino.
+
+La huella de bytes de `silero_vad_v6.onnx` está anclada en
+`4cbf549b8326f60f80f2536d9eefeb450a9abe83365a098031c89719f1be17d2`.
+Las muestras de GPU en `meta["cost"]` son ternas de MiB libres, temperatura
+en °C y utilización porcentual en GPU 0. `loading` se registra sólo cuando
+se carga el motor. `gpu_samples` contiene una observación tras calentar,
+una cada 20 llamadas y otra al cierre. `process_gpu_mib` estima por separado
+la asignación del proceso cuando está disponible. Un valor ausente en esta
+serie opcional nunca sustituye el control de margen. `peak_rss_kib` es el
+máximo de RSS del proceso Linux hasta ese banco. Los tiempos por lectura
+son `wall_ms`, `cpu_ms` y `worker_ms`. Excluyen la preparación de la vista
+y las consultas de recursos. El tiempo total de la serie sí incluye las
+comprobaciones intermedias y excluye la carga y el calentamiento.
