@@ -51,6 +51,14 @@ pub(crate) struct AmbientDemand {
 }
 
 impl AmbientDemand {
+    #[cfg(test)]
+    pub(crate) fn for_test(generation: u64) -> Self {
+        Self {
+            subscribers: 1,
+            generation,
+        }
+    }
+
     pub(crate) fn generation(self) -> Option<u64> {
         (self.subscribers != 0).then_some(self.generation)
     }
@@ -552,6 +560,8 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             }
         }
         for mic in &mut snapshot.microphones {
+            // Never retain private counts between RPCs, even in fixtures.
+            mic.private_coverage = None;
             mic.frame_age_ms = now
                 .checked_sub(mic.last_frame_unix_ms)
                 .filter(|_| mic.last_frame_unix_ms != 0);
@@ -955,10 +965,32 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
 
     async fn get_microphones(
         &self,
-        _: Request<Empty>,
+        request: Request<Empty>,
     ) -> Result<Response<MicrophonesSnapshot>, Status> {
         let capture = *self.capture_status.borrow();
-        Ok(Response::new(self.microphone_snapshot(&capture)?))
+        let mut snapshot = self.microphone_snapshot(&capture)?;
+        // The opt-in header chooses the local metric. Access itself requires
+        // the owner's Unix peer credentials and a live review grant.
+        if request
+            .metadata()
+            .get("x-nexa-probe-coverage")
+            .is_some_and(|v| v == "pc1")
+            && request
+                .extensions()
+                .get::<tonic::transport::server::UdsConnectInfo>()
+                .and_then(|p| p.peer_cred.as_ref())
+                .is_some_and(|p| p.uid() == rustix::process::geteuid().as_raw())
+            && let Some(hub) = self.paired.as_ref()
+            && let Some(epoch) = running_epoch(&capture)
+            && let Some(generation) = self.ambient_demand.borrow().generation()
+        {
+            for mic in &mut snapshot.microphones {
+                if !mic.stale && mic.state() == MicCaptureState::Receiving {
+                    mic.private_coverage = hub.coverage(&mic.room_id, epoch, generation);
+                }
+            }
+        }
+        Ok(Response::new(snapshot))
     }
 
     async fn get_zones(&self, _: Request<Empty>) -> Result<Response<ZonesSnapshot>, Status> {

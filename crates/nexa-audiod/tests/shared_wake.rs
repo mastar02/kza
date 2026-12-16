@@ -41,6 +41,11 @@ const TAIL: usize = 10;
 const STRIDE: usize = 8;
 const TOLERANCE: f32 = 1e-6;
 
+#[path = "shared_wake/concurrent.rs"]
+mod concurrent;
+#[path = "shared_wake/private.rs"]
+mod private;
+
 fn sha(bytes: &[u8]) -> String {
     use std::fmt::Write;
     digest(&SHA256, bytes)

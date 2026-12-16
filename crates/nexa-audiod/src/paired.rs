@@ -6,9 +6,11 @@ mod incomplete;
 mod tests;
 mod transport;
 
-pub(crate) use incomplete::Rejected;
+pub use incomplete::PrivateProbe;
+pub(crate) use incomplete::{Position, Rejected};
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,18 +35,42 @@ const MAX_MS: u64 = 2_000;
 pub(crate) struct Hub {
     // Only a current ambient subscription from the same process which owns
     // brain.sock can witness a session. Ordinary subscribers prove nothing.
-    listeners: Arc<watch::Sender<BTreeMap<i32, u64>>>,
+    listeners: Arc<watch::Sender<BTreeMap<i32, Witness>>>,
     sources: Arc<Mutex<BTreeMap<String, Source>>>,
+    diagnostics: Arc<incomplete::Directory>,
+}
+
+/// Same PID may subscribe again before the old task exits. Use pointer
+/// identity to reject its predecessor even between grant renewals. The
+/// inference worker only reads the flag, never the subscriber map.
+#[derive(Clone, Debug)]
+struct Witness(Arc<AtomicBool>);
+
+impl PartialEq for Witness {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Witness {
+    fn revoke(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    fn live(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) struct Subscription {
     hub: Hub,
     pid: i32,
-    instance: u64,
+    instance: Witness,
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
+        self.instance.revoke();
         self.hub.listeners.send_if_modified(|map| {
             if map.get(&self.pid) == Some(&self.instance) {
                 map.remove(&self.pid);
@@ -70,13 +96,14 @@ impl Hub {
     }
 
     fn add(&self, pid: i32) -> Option<Subscription> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let instance = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let instance = Witness(Arc::new(AtomicBool::new(true)));
         let added = self.listeners.send_if_modified(|map| {
             if map.len() >= 8 && !map.contains_key(&pid) {
                 return false;
             }
-            map.insert(pid, instance);
+            if let Some(old) = map.insert(pid, instance.clone()) {
+                old.revoke();
+            }
             true
         });
         added.then(|| Subscription {
@@ -174,6 +201,7 @@ impl Hub {
         ) {
             old.ring.clear();
         }
+        self.diagnostics.replace(room, &reader);
         producer.set_other(ring);
         Some(Registration {
             hub: self.clone(),

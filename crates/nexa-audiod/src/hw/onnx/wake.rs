@@ -10,6 +10,8 @@ use super::{adapter, contract, float, session, single_output};
 use crate::dsp::FRAME_SAMPLES;
 use crate::traits::{AudioError, WakeEngine};
 
+mod private;
+
 const PCM_OVERLAP: usize = 480;
 const MEL_FRAMES: usize = 76;
 const MEL_BINS: usize = 32;
@@ -25,6 +27,7 @@ pub struct OpenWakeWord {
     overlap: [f32; PCM_OVERLAP],
     mel_history: VecDeque<f32>,
     embedding_history: VecDeque<f32>,
+    private: Option<DiagnosticHead>,
     #[cfg(feature = "voice-lab")]
     diagnostic: Option<DiagnosticHead>,
 }
@@ -59,6 +62,7 @@ impl OpenWakeWord {
             overlap: [0.0; PCM_OVERLAP],
             mel_history: VecDeque::new(),
             embedding_history: VecDeque::new(),
+            private: None,
             #[cfg(feature = "voice-lab")]
             diagnostic: None,
         };
@@ -67,17 +71,15 @@ impl OpenWakeWord {
     }
 }
 
-// Synthetic measurements only. This classifier owns no PCM, embeddings,
+// This classifier owns no PCM, embeddings,
 // threshold, score cache or wake-engine implementation. The primary's
 // history is authoritative, including warm-up, rejected frames and resets.
-#[cfg(feature = "voice-lab")]
 #[derive(Debug)]
 struct DiagnosticHead {
     classifier: Session,
     input: String,
 }
 
-#[cfg(feature = "voice-lab")]
 impl DiagnosticHead {
     const WINDOW: usize = 12;
 
@@ -141,6 +143,13 @@ impl OpenWakeWord {
 }
 
 impl WakeEngine for OpenWakeWord {
+    fn review_crossing(&mut self, permit: &crate::traits::PrivateProbe) -> Option<bool> {
+        if !permit.active() {
+            return None;
+        }
+        self.private_crossing()
+    }
+
     fn reset(&mut self) {
         self.overlap.fill(0.0);
         self.mel_history.clear();
@@ -166,6 +175,10 @@ impl WakeEngine for OpenWakeWord {
             || mel.len() > MEL_FRAMES * MEL_BINS
         {
             return Err(contract("wake mel features"));
+        }
+        if mel.len() != 8 * MEL_BINS {
+            // The bound on private warm-up assumes eight new rows per step.
+            self.private = None;
         }
         self.overlap
             .copy_from_slice(&pcm[pcm.len() - PCM_OVERLAP..]);

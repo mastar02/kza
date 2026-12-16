@@ -8,6 +8,8 @@ use crate::{
 use futures_util::{FutureExt, StreamExt};
 use std::pin::Pin;
 
+mod coverage;
+
 type Output = Pin<Box<dyn Stream<Item = ReviewFrame> + Send>>;
 
 struct Case {

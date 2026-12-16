@@ -1570,7 +1570,7 @@ pub(crate) struct AmbientStamp {
     pub(crate) at: Instant,
     pub(crate) unix_ms: u64,
     // Lower bound for review consent, independent of wake and speech onset.
-    source_bound_ms: u64,
+    pub(crate) source_bound_ms: u64,
 }
 
 impl AmbientStamp {
@@ -1601,7 +1601,7 @@ impl AmbientStamp {
         }
     }
 
-    fn accepts(self, earlier: Self) -> bool {
+    pub(crate) fn accepts(self, earlier: Self) -> bool {
         self.at.saturating_duration_since(earlier.at) <= FRAME_TIMEOUT && self.same_clock(earlier)
     }
 
@@ -1625,6 +1625,7 @@ impl AmbientStamp {
 /// A sample beyond a snapshot of the SPSC tail entered the ring after the
 /// snapshot's timestamp. The frame index is local to this ring, even on reopen.
 struct AmbientClock {
+    span: u64,
     demand: watch::Receiver<AmbientDemand>,
     generation: Option<u64>,
     frame: u64,
@@ -1637,6 +1638,7 @@ impl AmbientClock {
         let mut bounds = VecDeque::with_capacity(CAPTURE_RING_FRAMES + 2);
         bounds.push_back((0, AmbientStamp::now()));
         Self {
+            span: 0,
             demand,
             generation,
             frame: 0,
@@ -1645,6 +1647,7 @@ impl AmbientClock {
     }
 
     fn reset(&mut self, consumer: &CaptureConsumer, filled: usize) {
+        self.span = self.span.wrapping_add(1);
         self.bounds.clear();
         let stamp = AmbientStamp::now();
         self.mark(stamp, consumer, filled);
@@ -1660,6 +1663,31 @@ impl AmbientClock {
             self.bounds.pop_front();
         }
         self.bounds.push_back((through, stamp));
+    }
+
+    fn probe(
+        &self,
+        source: Option<&crate::paired::Registration>,
+        epoch: u64,
+    ) -> Option<crate::traits::PrivateProbe> {
+        let source = source?;
+        let generation = self.generation?;
+        let number = self.frame.checked_add(1)?;
+        let (_, bound) = self
+            .bounds
+            .iter()
+            .rev()
+            .find(|(through, _)| number > *through)?;
+        source.probe(
+            crate::paired::Position {
+                span: self.span,
+                number,
+                bound: *bound,
+            },
+            epoch,
+            generation,
+            &self.demand,
+        )
     }
 
     fn finish_frame(
@@ -2158,6 +2186,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
 
         let beam = BeamReading::take(&mut latest_azimuth);
+        // PC1 compares explicit-name opportunities. Do not include a
+        // continuation window, even before its first voiced frame.
+        let observation = if speaking
+            || follow_up_window_open
+            || follow_up_segment_active
+            || *wake_threshold != 0.40
+        {
+            None
+        } else {
+            ambient_clock.probe(registration, epoch)
+        };
         // Await an in-flight model call on seal before retiring the capture owner.
         let models = Arc::clone(inference);
         let mut inference_job = tokio::task::spawn_blocking(move || {
@@ -2170,9 +2209,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let extra = engines.1.additional_score();
             #[cfg(feature = "voice-lab")]
             let extra = (extra, engines.1.lab_probe_score());
-            Ok::<_, AudioError>((speech, score, extra, playback, echo, echo_tail))
+            let measured = observation.filter(|_| !echo).map(|permit| {
+                let bit = if permit.active() {
+                    engines.1.review_crossing(&permit)
+                } else {
+                    None
+                };
+                (permit, bit)
+            });
+            Ok::<_, AudioError>((speech, score, extra, playback, echo, echo_tail, measured))
         });
-        let (speech, score, extra, playback, echo, tail) = tokio::select! {
+        let (speech, score, extra, playback, echo, tail, measured) = tokio::select! {
             biased;
             _ = gate.closed(epoch) => {
                 consumer.compare_during(None);
@@ -2199,6 +2246,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let now = observed.at;
         frame_stats.observe(guard.observed_state(now), speech);
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
+        if let Some((permit, bit)) = measured {
+            permit.finish(frame_stamp, score, bit);
+        }
         if speaking || follow_up_window_open || follow_up_segment_active {
             incomplete.exclude_through(ambient_clock.frame);
         }

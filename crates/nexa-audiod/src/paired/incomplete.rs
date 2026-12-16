@@ -19,6 +19,10 @@ use std::{
 use tokio::sync::{mpsc, watch};
 use tokio_stream::Stream;
 
+mod coverage;
+pub(crate) use coverage::Position;
+pub use coverage::PrivateProbe;
+pub(super) use coverage::{Directory, Scope};
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +37,7 @@ pub(crate) struct Rejected<'a> {
 }
 
 pub(super) struct Sink {
+    pub(super) scope: Option<Scope>,
     tx: mpsc::Sender<Weak<Permit>>,
     renewed: Option<AmbientStamp>,
 }
@@ -105,10 +110,19 @@ pub(super) fn outgoing(
             }
         }
     });
-    (Sink { tx, renewed: None }, stream)
+    (
+        Sink {
+            scope: None,
+            tx,
+            renewed: None,
+        },
+        stream,
+    )
 }
 
 struct Permit {
+    scope: Option<Scope>,
+    coverage: Arc<Mutex<coverage::Meter>>,
     grant: Arc<ReviewGrant>,
     opened: AmbientStamp,
     received: AmbientStamp,
@@ -144,7 +158,7 @@ impl Drop for Owner {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Reader(Arc<Mutex<Weak<Permit>>>);
+pub(super) struct Reader(Arc<Mutex<Weak<Permit>>>, coverage::Tap);
 
 pub(super) struct Lane {
     reader: Reader,
@@ -195,6 +209,8 @@ impl Lane {
             .as_ref()
             .map_or(received, |bound| bound.0.opened);
         let next = Arc::new(Permit {
+            scope: sink.scope.clone(),
+            coverage: coverage::new_meter(self.previous.as_ref()),
             grant: Arc::clone(grant),
             opened,
             received,
@@ -205,6 +221,8 @@ impl Lane {
             tx: sink.tx.clone(),
         });
         *link = Arc::downgrade(&next);
+        drop(link);
+        reader.1.refresh(&next);
         self.current = Some(Owner(next));
     }
 }

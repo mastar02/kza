@@ -13,6 +13,8 @@ use nexa_proto::v1::{
 };
 use tokio_stream::StreamExt;
 
+mod coverage;
+
 struct Mic(mpsc::Receiver<f32>);
 
 impl CaptureSource for Mic {
@@ -71,7 +73,7 @@ fn service() -> Arc<AudioService<Ma1260, Simulation>> {
     )
 }
 
-async fn run() {
+async fn run(measure: bool) {
     let service = service();
     let hub = service.paired.as_ref().unwrap();
     let mut req = Request::new(SubscribeUtterancesRequest {
@@ -102,8 +104,9 @@ async fn run() {
             pp_min_nn: 0.4,
         },
     };
+    let meter = coverage::Crossings::default();
     let worker = tokio::spawn(
-        RoomPipeline::new(&room, Mic(samples), Detector, Detector, 0.4).run(
+        RoomPipeline::new(&room, Mic(samples), Detector, meter.clone(), 0.4).run(
             service.clone(),
             Arc::new(SharedShadow::new(Detector)),
             shutdown.clone(),
@@ -146,23 +149,20 @@ async fn run() {
         until(|| hub.sources.lock().unwrap()[ROOM].incomplete.latest() == Some(issued)).await;
         keys
     };
+    if measure {
+        coverage::silence(&service, &feed, 48).await;
+        assert_eq!(meter.count(), 0);
+    }
     let _first = renew().await;
     // Health advances *before* inference. Observing the second frame
     // proves the first post-grant ring boundary was already sampled
     // while at most two frames were in flight.
-    feed.send(0.).await.unwrap();
-    feed.send(0.).await.unwrap();
-    loop {
-        let snapshot = service
-            .get_microphones(Request::new(Empty {}))
-            .await
-            .unwrap()
-            .into_inner();
-        if snapshot.microphones[0].frames_captured >= 2 {
-            break;
-        }
-        sleep(Duration::from_millis(2)).await;
-    }
+    // Use a relative count. The private test already fed 48 frames
+    // before the grant. An absolute wait for two frames returns early
+    // and can let the whole pre-roll enter the ring before its boundary.
+    let renewed = unix_ms();
+    until(|| unix_ms() > renewed).await;
+    coverage::silence(&service, &feed, 2).await;
     for _ in 0..25 {
         feed.send(0.).await.unwrap();
     }
@@ -225,6 +225,39 @@ async fn run() {
             .await
             .is_err()
     );
+    if measure {
+        coverage::silence(&service, &feed, 420).await;
+        assert!(meter.count() > 200 && meter.count() < 749);
+        assert!(
+            coverage::view(&service, Some(&witness), "pc1")
+                .await
+                .is_none()
+        );
+        let _third = renew().await;
+        coverage::silence(&service, &feed, 420).await;
+        coverage::verify_views(&service, &witness).await;
+        assert!(
+            timeout(Duration::from_millis(40), public.next())
+                .await
+                .is_err()
+        );
+        // Replace only the exact peer. Another live subscription keeps
+        // ambient demand high, but cannot extend the previous grant.
+        let mut req = Request::new(SubscribeUtterancesRequest {
+            include_ambient: true,
+        });
+        req.extensions_mut().insert(witness.connect_info());
+        let _replacement = service.subscribe_utterances(req).await.unwrap();
+        assert!(
+            coverage::view(&service, Some(&witness), "pc1")
+                .await
+                .is_none()
+        );
+        coverage::silence(&service, &feed, 3).await;
+        let before = meter.count();
+        coverage::silence(&service, &feed, 60).await;
+        assert_eq!(meter.count(), before);
+    }
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     client.await.unwrap();
@@ -234,5 +267,10 @@ async fn run() {
 
 #[tokio::test]
 async fn a_rejected_primary_travels_only_on_the_private_socket() {
-    timeout(Duration::from_secs(5), run()).await.unwrap();
+    timeout(Duration::from_secs(5), run(false)).await.unwrap();
+}
+
+#[tokio::test]
+async fn private_meter_is_not_a_detector_or_a_public_or_durable_snapshot() {
+    timeout(Duration::from_secs(8), run(true)).await.unwrap();
 }

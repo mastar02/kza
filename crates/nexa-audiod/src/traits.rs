@@ -122,6 +122,8 @@ pub trait VadEngine: Send {
     fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError>;
 }
 
+pub use crate::paired::PrivateProbe;
+
 /// Keep model context local to the room providing the 16 kHz frames.
 pub trait WakeEngine: Send {
     fn reset(&mut self) {}
@@ -130,6 +132,12 @@ pub trait WakeEngine: Send {
 
     /// Optional extra evidence, never an unrestricted wake.
     fn additional_score(&self) -> Option<f32> {
+        None
+    }
+
+    /// A private comparison can report a crossing to its own meter.
+    /// Never an additional score, a fallback, or a request for capture.
+    fn review_crossing(&mut self, _permit: &PrivateProbe) -> Option<bool> {
         None
     }
 
