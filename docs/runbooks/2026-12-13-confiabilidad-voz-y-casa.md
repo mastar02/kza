@@ -1830,6 +1830,45 @@ manifiesto, el respaldo y las colas pendientes, y usar el instalador KZA
 con la versión anterior verificada 2.5.40. La 2.5.41 intermedia no se
 promovió. El reinicio pierde los recortes cifrados en memoria.
 
+### Desfase entre las dos salidas del XVF3800
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.43.
+La comparación mide cambios en el nivel de dos canales del mismo equipo.
+No determina cuál conserva palabras ni mide distancia al hablante.
+
+1. En la vista privada de la sala elegir el pedido, abrir **Comparar
+   ajustes de señal** y buscar **Los dos canales al mismo tiempo**.
+   Si falta **Desfase entre canales**, comprobar que haya medidas de
+   ambas salidas y una versión compatible del panel y el servidor.
+   Actualizar la página al cambiar la versión. Solo una solicitud
+   explícita de esa revisión puede recibir `channel_timing`.
+2. Si no se pudo estimar, conservar esa categoría. Se necesitan al menos
+   30 cuadros de 80 ms, sin picos cercanos al máximo, variación suficiente
+   y dos mitades con el mismo desfase en ambas direcciones. Un resultado
+   de cero es una estimación válida a pasos de 10 ms. El signo positivo
+   indica que el cambio de nivel apareció después en el canal alternativo.
+3. Leer juntas las dos columnas del tramo central. Se excluyen 120 ms
+   de cada borde del canal activo en ambos cálculos. La segunda columna
+   desplaza únicamente la referencia temporal del alternativo. Los bloques
+   de 20 ms se solapan. No sumar ambas columnas ni mezclar el recuento
+   con los bloques de todo el pedido o con la cantidad de picos.
+4. Revisar las palabras e indicios de cada lectura, incluso si los niveles
+   se parecen. La medida no cambia el audio ni permite repetir una acción.
+   Ante una pausa por visitas se retira la vista privada. No exportar ni
+   copiar los contenidos del panel a informes de diagnóstico.
+
+En una continuación confirmada de la misma lámpara se permite repetir
+literalmente su sala, por ejemplo «Nexa, apagá la luz del escritorio»
+en escritorio. Revisar la orden previa, la confirmación y el fin de la
+respuesta. La autorización sigue siendo de un solo uso. Una pregunta
+sobre el efecto, una retractación o un cambio de destino no concede ese
+permiso. Para comparar los resultados ver
+[el ensayo de seguimiento](../research/2026-12-15-nexa-laboratorio-de-voz.md#volver-a-nombrar-la-sala).
+Si se instala esta candidata sobre 2.5.42 y hay que retirarla, verificar
+el respaldo y su manifiesto, esperar la revisión privada pendiente y
+usar el instalador KZA con `--user rollback v2.5.42`. Todo reinicio de
+Brain descarta las muestras que queden en memoria.
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación

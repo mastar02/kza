@@ -3920,6 +3920,199 @@ recibo en p50 / p95 / p99. Falta medir el retardo audible del parlante.
 | PR7, ganancia y ruido | `6cdf89ab606d5f8f83765487d21a739e764784cbabe6525d0c21691e084be605` |
 | Comprobantes históricos | `c3c1fce92a41d21947c9629d0a51a877ec05a0fa95e5afad387c050b07cf3775` |
 
+## Mediciones de la candidata 2.5.43
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC. Base de servicio
+`aae68225`, 2.5.42. Esta prueba conserva la autorización del primer
+pedido. Examina por separado un segundo pedido dirigido a la misma luz,
+la pronunciación del verbo y la señal de los dos canales del XVF3800.
+Todo efecto de una prueba corresponde a una casa simulada.
+
+### Volver a nombrar la sala
+
+En [OF7](../../tests-v2/voice_lab/FOLLOWUP_ROOMS.md) se confirmó un
+cambio de luz y se presentó otra orden después de terminar la respuesta.
+Antes, mencionar de nuevo la ubicación de la misma lámpara invalidaba
+la continuación. También se enviaban al doble del modelo ocho preguntas
+con forma de conmutación. Tres de cinco pruebas de veto fallaron en
+`91d80751`. Se corrigió la comprobación de ubicación y se retuvieron
+las preguntas antes de consultar al modelo en `4f61f7c0`.
+
+| Segunda orden escrita en la casa simulada | Casos | Antes | Después |
+| --- | ---: | ---: | ---: |
+| Referencia de lámpara | 24 | 24 | 24 |
+| Nombre y ubicación de la misma lámpara | 32 | 0 | 32 |
+| Referencia con la configuración del grupo presente | 4 | 4 | 4 |
+| Lámpara explícita con esa configuración | 2 | 0 | 2 |
+| Controles con algún efecto | 198 | 0 | 0 |
+| Controles enviados al modelo | 198 | 8 | 0 |
+
+La última fila vuelve a contar los controles de la anterior. Hubo 260
+casos en total. Se conservan el permiso local de un solo uso, la
+correspondencia de fuente y reloj, la respuesta previa confirmada y
+la evidencia de fin de voz. Se exige un imperativo y un destino local
+válidos. Si hay verificador, también se comprueba la forma literal
+sin recortar caracteres de control. Se mantiene el acuerdo de palabras
+en la admisión. Una pregunta marcada o una cita no adquiere permiso
+por comenzar con el nombre. El cambio no extiende la continuación a
+un plan de sala, a Cosmos ni a otra zona de la casa.
+
+### Del parlante simulado a la siguiente frase
+
+[OF6](../../tests-v2/voice_lab/FOLLOWUP_PRODUCER.md) reprodujo doce
+ondas de Piper en dos relojes, con separaciones de 160, 560 y 1.120 ms.
+Las 72 capturas se entregaron con Silero nativo. En la repetición de
+`a39fe310` el ensayo duró 278,46 s. Se cotejaron 27 intervalos nativos
+distintos y doce de referencia. Las 144 lecturas de Turbo de
+[OF6-R](../../tests-v2/voice_lab/FOLLOWUP_AUDIO.md) conservaron texto y
+confianza. La segunda lectura antepone 320 ms de silencio.
+La tabla incluye los [recibos de Brain](../../tests-v2/voice_lab/FOLLOWUP_ROOMS.md)
+de un reloj. El otro dio exactamente las mismas decisiones.
+
+| Separación | Encender con nombre | Apagar con nombre | Apagar sin nombre | Efectos en negaciones |
+| --- | ---: | ---: | ---: | ---: |
+| 160 ms | 0/3 | 0/3 | 1/3 | 0/3 |
+| 560 ms | 2/3 | 1/3 | 1/3 | 0/3 |
+| 1.120 ms | 3/3 | 1/3 | 1/3 | 0/3 |
+
+Con 160 ms no se acreditó en ningún pedido positivo con nombre que
+el inicio del recorte siguiera a la respuesta confirmada. Relajar el
+reloj dejaría entrar audio anterior. Sumando ambas pasadas se acertaron
+20 de 54 pedidos, sin efectos en 18 controles ni llamadas al modelo.
+La cobertura de las muestras con energía no garantizó texto correcto.
+En [OF6-C](../../tests-v2/voice_lab/FOLLOWUP_AUX.md) Nano, Cohere y
+Canary también acertaron el apagado nombrado solo con la tercera voz
+en cada separación del recorrido acompasado.
+
+[OF8-P](../../tests-v2/voice_lab/FOLLOWUP_PHONES.md) reprodujo los doce
+WAV originales byte a byte. Piper recibió las dos vocales a ambos lados
+de la pausa y el acento final del verbo. [OF8-R](../../tests-v2/voice_lab/FOLLOWUP_PRONUNCIATION.md)
+comparó 48 entradas por dos órdenes de ejecución, con cuatro motores y
+la segunda lectura de Turbo. No cambió el texto entre las dos pasadas.
+Los cuatro lectores acertaron un apagado nombrado de tres con coma,
+uno de tres con 240 ms entre partes sintetizadas por separado y uno de
+tres al sintetizar solo la orden. Con punto tras el nombre todos
+acertaron cero de tres. Con la coma, Turbo acertó en cambio los tres
+encendidos y las tres negaciones. La puntuación es del guion del
+sintetizador. Esta prueba no indica que una persona deba cambiar el
+ritmo ni que el micrófono tenga un defecto.
+
+### Qué mide la comparación de canales
+
+En 2.5.42, a las 17:41 UTC, la ventana privada contenía 27 recortes
+y 75 ensayos de señal terminados, seis de ellos sin lectura disponible.
+En doce recortes se podían comparar los dos canales. Hubo 126 de 2.484
+bloques de 20 ms con el activo tenue y el otro fuerte, en seis de
+los doce. Al desplazar la cuadrícula 10 ms hubo 127 de 2.472 en cinco
+de los doce. No hubo huecos internos sostenidos según el detector.
+Se contaron aparte tres ensayos con muestras próximas al límite.
+Estas tres mediciones tienen distintos denominadores. No permiten
+inferir palabras perdidas ni elegir otro canal.
+
+AC2 aplica el [contraste de envolventes](../../tests-v2/voice_lab/CHANNEL_ENVELOPE.md)
+a un par todavía vigente solo cuando ya se midieron ambos canales.
+Añade hasta 14 bytes a los 24 de la medida de ventanas en el espacio
+del adjunto existente. No requiere una copia persistente de la señal.
+Se verificaron el signo del desfase y el borrado con adjuntos cifrados
+sintéticos. La vista privada se negocia por página. Se comprobó en
+Chromium con 375 y 1.366 píxeles de ancho, sin medida, sin estimación,
+con +100 y −120 ms, y al pausar la revisión.
+
+| Cálculo optimizado sobre 111.360 muestras, 201 pasadas | p50 ms | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: |
+| Con desfase | 1,779 | 1,863 | 1,902 |
+| Independientes | 1,463 | 1,494 | 1,742 |
+| Silencio | 0,454 | 0,461 | 0,467 |
+
+Son tiempos de cálculo de esa medida. Se mantiene el canal en vivo
+y no se aplica ninguna corrección a las muestras de reconocimiento.
+
+### El nombre, las fórmulas y el coste de verificación
+
+[BA3-R](../../tests-v2/voice_lab/P12_INCREMENT.md) evaluó 117 recortes
+adicionales de P12 en ambos órdenes. El verificador fonético redujo
+los aciertos adicionales de 19 a 18 y las exposiciones de control de
+60 a 51. Sus tiempos de inferencia p50 / p95 / p99 fueron 386 / 485 /
+550 ms y 390 / 485 / 510 ms. No hubo diferencias de decisión ni de
+puntuación entre las pasadas. En [BA3-C](../../tests-v2/voice_lab/P12_PHONETIC.md)
+se conservaron doce pedidos y bajaron de 151 a uno los controles
+positivos de 252 ante confusiones del nombre. En HF2, con otras voces
+y expresiones, el mismo filtro pasó de 100 a 60 detecciones oportunas
+sobre 192 pedidos y de 39 a siete controles positivos sobre 256.
+Se pierde cobertura incluso antes de decidir la acción.
+
+[BA4](../../tests-v2/voice_lab/BRIDGE_PREFLIGHT.md) y
+[BA5](../../tests-v2/voice_lab/BRIDGE_FORMULAS.md) proyectaron qué
+aportes se publicarían después de una comprobación literal. La
+comparación usa la propuesta silenciosa de la casa simulada y los
+mismos recibos. Se preservaron las 312 entregas ordinarias.
+
+| Vía adicional | Publicaciones extra | Controles extra publicados | Aciertos en ajuste | Aciertos en primera reserva |
+| --- | ---: | ---: | ---: | ---: |
+| Ninguna | 0 | 0 | 39/102 | 22/120 |
+| P12 sin prefiltro | 117 | 60 | 48/102 | 32/120 |
+| BA4 | 11 | 0 | 47/102 | 24/120 |
+| BA5 con fórmulas de grupo y ajustes | 13 | 0 | 48/102 | 24/120 |
+
+Los dos filtros todavía requieren revisar internamente los 60 controles
+adicionales observados y pierden aciertos. Se descartan. El contraste
+no mide la exposición de propuestas que nunca llegaron a publicarse.
+No se concede autoridad a P12.
+
+[RW6](../../tests-v2/voice_lab/REVIEW_PERF.md) midió dos órdenes de
+dieciséis recortes con el trabajador real de revisión en CPU e INT8.
+En la ejecución de control de `1f8cf739` la mediana con dos, cuatro,
+seis y ocho hilos fue de 6.847, 4.222, 3.526 y 3.133 ms respectivamente.
+Los cuatro hilos superaron el límite de mediana en la segunda pasada.
+Seis y ocho rebasaron los presupuestos de CPU. Dos aumentaron demoras.
+Se mantiene el ajuste actual de cuatro hilos. Es una decisión de
+presupuesto y no una certificación de latencia bajo carga compartida.
+
+### Integración y referencias de 2.5.43
+
+En Linux como `yo`, `rc43g1` se detuvo por un `expect` en la prueba de
+entrega final de Silero, corregido en `ba6bfe37`. Se integraron los
+ensayos restantes y se repitió el conjunto completo con `cc56aac2`.
+Las pruebas de dispositivos emplearon dobles. Los recuentos de suites
+diferentes se solapan.
+
+| Verificación | Pasaron | Omitidas |
+| --- | ---: | ---: |
+| Nextest del espacio de trabajo | 1.314 | 40 |
+| Nextest de audio con hardware habilitado en la compilación | 453 | 20 |
+| Nextest de Web en modo de prueba | 106 | 0 |
+| Laboratorio Rust del servicio de audio | 41 | 5 |
+| Smoke, laboratorio y migración | 7.708 | 10 |
+| Laboratorio Python por separado | 7.453 | 10 |
+| Trabajador ML | 417 | 1 |
+| Vitest | 273 | 0 |
+| Chromium | 45 | 0 |
+
+Pasaron las pruebas optativas del contrato entre etapas, las consultas
+de reserva, la cancelación, los pares privados, los filtros de acceso y
+las comprobaciones estáticas. En cien interrupciones sintéticas de la
+compilación optimizada se necesitaron 240 / 320 / 320 ms de señal en
+p50 / p95 / p99. La entrega acelerada hasta el comprobante tardó
+287 / 474 / 563 µs. Ninguna cifra mide el tiempo de parada del parlante
+real. La regresión de 7.224 casos conservó las decisiones de 2.5.42
+en 2.283 comprobantes, 705 admisiones, 345 solicitudes a la casa
+simulada y 210 llamadas al doble del modelo.
+
+| Insumo o resultado sintético | SHA-256 |
+| --- | --- |
+| OF5, 352 casos de seguimiento | `da8bad3a3fa5bee5e63d81ee55a91f8d63bcc7dd40e62c33e1e00f39ada95b17` |
+| OF6, segunda captura nativa | `8f2f167773cf59606c84ab9688034775043c4a914f4c816b2f64026ecea15198` |
+| OF6, recibos de la casa simulada | `adf2cbfed2543ce8d2029cc27d8be0365e4aa068f909f39212a2fdd8fdbd31ff` |
+| OF7, 260 casos con ubicación | `c02d0c0d943c3f395ac8ad7155cee4d502fae3418b2b164ee68fa6875f6aaa7f` |
+| OF8-P, ondas y fonemas | `194ce65df06f347e1f80ec031f02cf2534e42183b44d25e3e31c99d227375135` |
+| OF8-R, cruce de lectores | `5b9307da604b9e2e4471d76d6e9467a7e3e0d94e82eda21260908f8e7a3d024a` |
+| BA3-R, comprobación fonética | `8da0ad6f21ff95804e067d52624f5782d9b16856f7d3ceada618a3cb1fe9947f` |
+| BA3-C, nombres y HF2 | `aa4bf29f09ca8d612bb7b483a6df10cec2813a6ba83eed2c11f9a8b8fcdcac00` |
+| BA4, prefiltro | `544cad3d36d690169e8fc77e941a4c19991beb43955e4f311f988b471f8c11ad` |
+| BA5, fórmulas | `946fb40e0e9d66fb68b7038091fdf158ed5c19e17e0d891480861fe3a78a8885` |
+| RW6, trabajador local | `0e51cc5aa9f5c8403cdb59a7a5a480dce161ff77da47ac4f25502f38b2a46d92` |
+| Manifiesto de la regresión | `affbafeaac624fb92915f0636cb6fedd028a00d32e70824823ecdef29bbb4796` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
