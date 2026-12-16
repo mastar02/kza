@@ -61,3 +61,50 @@ en cualquier etapa, incluido el calentamiento, invalida la publicación.
    ambas columnas completas y sus huellas de orden e intervalos. No elegir la
    mejor repetición. Cualquier pérdida o nueva exposición en los controles,
    incluso con mejores totales, requiere descartar la sustitución.
+
+## Reproducción y archivo
+
+Prerregistro en `af1a90cc95c9d01062b18c2dab07e3374d79c2e1`. En Linux como
+`yo`, usar el entorno local ya verificado de SI3-R y el checkout limpio con
+los adaptadores originales de KS2 y LQ1. Las huellas de `hw/onnx/mod.rs`,
+`hw/onnx/wake.rs` y `wake_bank.rs` forman parte de ambas cachés. Un cambio
+posterior en cualquiera de ellos impide reutilizarlas desde esa revisión.
+
+```sh
+umask 077
+L=/home/yo/.local/state/nexa-reliability-20261215
+RUN=tests-v2/voice_lab/aux_tempo.py
+for suite in ks2 lq1
+do
+    OUT="$L/sv2-$suite-rc40sv2r1"
+    seal=$(CUDA_VISIBLE_DEVICES='' nice -n 10 python -B "$RUN" "$L" "$OUT" --suite "$suite") || exit 1
+    printf '%s %s\n' "$suite" "$seal"
+    python -B "$RUN" "$L" "$OUT" --suite "$suite" --verify "$seal" || exit 1
+done
+```
+
+Conservar ambos sellos externos. Para una réplica usar `rc40sv2r2` en
+directorios nuevos. El programa instala atómicamente solo `cur.jsonl`,
+`h90.jsonl` y `report.json` tras verificar también el diagnóstico nativo
+y volver a cotejar las fuentes. Al reabrir no se importa Sherpa ni se
+requiere volver a cargar pesos. Se necesitan los insumos sellados y el
+informe de SM1R. Un commit nuevo que solo integre un puntuador conserva
+el Git firmado del productor si las dependencias del lector son idénticas.
+
+`aux_tempo.load_verified(root, out, suite, seal)` acepta objetos `Path`,
+el nombre `ks2` o `lq1` y el SHA-256 hexadecimal de `report.json`. Devuelve
+el manifiesto por ID, los eventos proyectados por vía, los bytes de sus
+dos columnas y el informe. El simulador consume esos mismos bytes. El
+informe codificado con `hybrid_run.encode` contiene el origen en `baseline`,
+las huellas de salida en `files` y el Git productor en `source.git`.
+Para cada inferencia única `measurements` guarda una terna de huella,
+tiempo de pared y CPU en ms. La huella vincula identidad, ordinal,
+onda, extremos, PCM y texto. No se vuelcan textos en el informe.
+
+En `arms` una medición compartida se atribuye a cada vía que la utiliza.
+Para consumo global usar `unique_tempo` y `unique_timing`, sin sumar las
+vías. `unique_pairs` conserva el significado de EA13 e incluye también
+los intervalos sin intervención. `interval_order_sha256` incluye la
+hipótesis y el orden y excluye tiempos. Cero lecturas en una vía da
+cuentas cero y percentiles nulos. Las duraciones históricas de Parakeet
+tienen resolución entera en ms. Una lectura no vacía no acredita acierto.
