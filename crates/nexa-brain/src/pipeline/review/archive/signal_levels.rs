@@ -1,10 +1,54 @@
-//! Clip-wide digital levels. No raw samples, time series or fingerprints
+//! Aggregate digital levels. No raw samples, time series or fingerprints
 //! leave this pass. It runs on the private review worker, off the live path.
 
 use serde::Serialize;
 
 const FRAME_BYTES: usize = 1_280 * 4;
 const MAX_SAMPLES: usize = 7 * 16_000;
+const BLOCK_SAMPLES: usize = 320;
+const NEAR_FULL: u32 = 32_441;
+const QUIET_POWER: u64 = BLOCK_SAMPLES as u64 * 32 * 32;
+const STRONG_POWER: u64 = BLOCK_SAMPLES as u64 * 512 * 512;
+
+// Each counter and the unfinished gap are bounded by the 350 complete blocks.
+const _: () = assert!(MAX_SAMPLES / BLOCK_SAMPLES <= u16::MAX as usize);
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct Windows {
+    blocks: u16,
+    quiet: u16,
+    strong: u16,
+    near_full: u16,
+    gap_runs: u16,
+    gap_blocks: u16,
+    max_gap: u16,
+}
+
+impl Windows {
+    fn observe(&mut self, power: u64, near: bool, pending: &mut Option<u16>) {
+        self.blocks += 1;
+        self.near_full += u16::from(near);
+        // Only quiet blocks immediately following a strong block qualify.
+        // The next strong block can close one gap and start another.
+        if power <= QUIET_POWER {
+            self.quiet += 1;
+            if let Some(count) = pending {
+                *count += 1;
+            }
+        } else if power >= STRONG_POWER {
+            self.strong += 1;
+            if let Some(count) = pending.replace(0)
+                && count != 0
+            {
+                self.gap_runs += 1;
+                self.gap_blocks += count;
+                self.max_gap = self.max_gap.max(count);
+            }
+        } else {
+            *pending = None;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, Serialize)]
 pub(super) struct Levels {
@@ -19,6 +63,7 @@ pub(super) struct Levels {
     rails: u32,
     x2_limit: u32,
     x4_limit: u32,
+    windows: Windows,
 }
 
 impl Levels {
@@ -36,26 +81,37 @@ impl Levels {
         let mut sum = 0_i64;
         let mut power = 0_u64;
         let mut run = 0;
-        for &raw in values {
-            let x = (f32::from_le_bytes(raw) * 32_768.0) as i16;
-            if (f32::from(x) / 32_768.0).to_le_bytes() != raw {
-                return None;
+        let mut pending = None;
+        for block in values.chunks(BLOCK_SAMPLES) {
+            let before = power;
+            let near = stats.near_full;
+            for &raw in block {
+                let x = (f32::from_le_bytes(raw) * 32_768.0) as i16;
+                if (f32::from(x) / 32_768.0).to_le_bytes() != raw {
+                    return None;
+                }
+                let magnitude = u32::from(x.unsigned_abs());
+                sum += i64::from(x);
+                power += u64::from(magnitude * magnitude);
+                stats.peak_abs = stats.peak_abs.max(magnitude);
+                if x == 0 {
+                    stats.zeros += 1;
+                    run += 1;
+                    stats.zero_run = stats.zero_run.max(run);
+                } else {
+                    run = 0;
+                }
+                stats.near_full += u32::from(magnitude >= NEAR_FULL);
+                stats.rails += u32::from(matches!(x, i16::MIN | i16::MAX));
+                stats.x2_limit += u32::from(magnitude >= 16_384);
+                stats.x4_limit += u32::from(magnitude >= 8_192);
             }
-            let magnitude = u32::from(x.unsigned_abs());
-            sum += i64::from(x);
-            power += u64::from(magnitude * magnitude);
-            stats.peak_abs = stats.peak_abs.max(magnitude);
-            if x == 0 {
-                stats.zeros += 1;
-                run += 1;
-                stats.zero_run = stats.zero_run.max(run);
-            } else {
-                run = 0;
+            // A partial tail counts only towards the clip-wide statistics.
+            if block.len() == BLOCK_SAMPLES {
+                stats
+                    .windows
+                    .observe(power - before, stats.near_full != near, &mut pending);
             }
-            stats.near_full += u32::from(magnitude >= 32_441);
-            stats.rails += u32::from(matches!(x, i16::MIN | i16::MAX));
-            stats.x2_limit += u32::from(magnitude >= 16_384);
-            stats.x4_limit += u32::from(magnitude >= 8_192);
         }
         // At most 112000 * 32768^2. Both divisions truncate after
         // accumulating the entire clip, including a final half frame.
@@ -76,7 +132,7 @@ impl Levels {
 mod tests {
     use super::*;
 
-    fn encode(samples: &[i16]) -> Vec<u8> {
+    pub(super) fn encode(samples: &[i16]) -> Vec<u8> {
         samples
             .iter()
             .flat_map(|&x| (f32::from(x) / 32_768.0).to_le_bytes())
@@ -171,6 +227,18 @@ mod tests {
             ("constant", vec![i16::MIN; MAX_SAMPLES]),
             ("alternating", [0, i16::MAX].repeat(MAX_SAMPLES / 2)),
             ("noise", noise),
+            (
+                "gaps",
+                (0..MAX_SAMPLES)
+                    .map(|i| {
+                        if (i / BLOCK_SAMPLES).is_multiple_of(2) {
+                            512
+                        } else {
+                            0
+                        }
+                    })
+                    .collect(),
+            ),
         ] {
             let data = encode(&signal);
             let mut times = [0_u128; 201];
@@ -194,3 +262,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod window_tests;

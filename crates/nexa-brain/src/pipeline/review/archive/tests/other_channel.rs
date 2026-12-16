@@ -104,11 +104,16 @@ fn signal_replay_stays_on_the_right_view_and_never_supplies_a_missing_intent() {
             [8192, 8192, 8192, 0, 0, 1, 0, 0, 0, 2560],
             [8034, 577, 81, 2313, 2313, 0, 0, 0, 0, 0],
         ][i];
+        // The alternate channel's two near-rail samples share its first
+        // block. The high-pass transient also fits in a single block.
+        let [quiet, strong, near_blocks] = [[0, 8, 0], [7, 1, 1], [0, 8, 0], [7, 1, 0]][i];
         assert_eq!(
             v["levels"],
             json!({"samples":2560,"peak_abs":peak,"rms_floor":rms,"bias_abs":dc,
                 "zeros":zeros,"zero_run":run,"repeat_frames":repeated,"near_full":near,
-                "rails":rails,"x2_limit":x2,"x4_limit":x4}),
+                "rails":rails,"x2_limit":x2,"x4_limit":x4,
+                "windows":{"blocks":8,"quiet":quiet,"strong":strong,"near_full":near_blocks,
+                    "gap_runs":0,"gap_blocks":0,"max_gap":0}}),
             "{name}"
         );
         assert_eq!(
