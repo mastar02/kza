@@ -88,3 +88,31 @@ Salida de diagnóstico sin audio, texto ni series. Conservar por onda sólo
 identidad sintética y categorías, incluido el índice desde cero del recorte
 extra para contrastes posteriores sobre esos mismos recortes. Sin inferencia
 adicional, permisos, adquisición, decisiones, cambios de ruta ni promoción.
+
+## Lectura de la salida
+
+`summary.pc2_public` es nulo. `frames` resume tramas medidas y calentamiento
+por separado. `groups` es una tabla dispersa de grupos por unión de bits,
+margen, localización y clase de la zona. Las filas sin zona inequívoca llevan
+clase nula. `additions` cuenta los recortes adicionales por geometría.
+
+En `summary.positions` elegir `all`, `first` o `second` y luego `off_here`,
+`other` o `control`. El denominador `n` cuenta posiciones, incluso sin entrega.
+
+- `exclusive_groups` cuenta grupos completos P12 solos dentro de la posición.
+  `with_exclusive` cuenta posiciones con al menos uno. Los subconjuntos
+  `exclusive_after_probe` y `exclusive_after_veto` pueden coincidir. Exigen
+  que el primer cuadro de cruce o veto, respectivamente, haya terminado
+  antes del inicio de la posición o justo en él.
+- `touched` indica contacto del recorte extra, incluso mixto. `repeat` exige
+  contacto anterior comprobado. `unknown` indica geometría de seguimiento
+  insuficiente en un brazo. Una adición mixta toca dos posiciones.
+- `strict_gain`, `bit`, `probe_alone` y `linked` forman el embudo de entregas
+  estrictas. `warm_loss` y `censored_loss` aíslan las pérdidas por calentamiento
+  y margen incompleto del grupo del primer cruce medido exclusivo por trama.
+
+En `rows`, `id` y `added` identifican la onda y el índice del recorte adicional
+en `subordinate`, nulo si faltó. `first_group` es nulo sin primer cruce P12 o
+si éste ocurrió durante el calentamiento. `positions` conserva las categorías
+de la comparación por posición. Sólo se cruza con recibos del mismo brazo,
+cadencia, onda y recorte previamente autenticados.
