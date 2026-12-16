@@ -756,7 +756,38 @@ impl WakeArbiter {
     }
 }
 
+/// A read-only veto for carrying a syllable between adjacent, isolated
+/// activations of one pipeline. Cannot register or change an election.
+pub(crate) struct Adjacent {
+    arbiter: WakeArbiter,
+    next: u64,
+}
+
+impl Adjacent {
+    pub(crate) fn permits(&self, claim: &WakeClaim) -> bool {
+        self.next == claim.id && std::sync::Arc::ptr_eq(&self.arbiter.state, &claim.arbiter.state)
+    }
+}
+
 impl WakeClaim {
+    pub(crate) fn isolated_successor(&self) -> Option<Adjacent> {
+        let state = self.arbiter.state.lock().ok()?;
+        let [only] = state.claims.as_slice() else {
+            return None;
+        };
+        if state.next_id != self.id
+            || only.id != self.id
+            || only.peers != 0
+            || state.reserve.is_some()
+        {
+            return None;
+        }
+        Some(Adjacent {
+            arbiter: self.arbiter.clone(),
+            next: self.id.checked_add(1)?,
+        })
+    }
+
     /// Track running voice energy while this room's endpoint is still listening.
     pub fn observe_rms(&self, rms: f32) {
         self.arbiter.update_peak(self.id, rms, 0.);

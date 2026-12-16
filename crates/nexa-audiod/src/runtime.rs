@@ -35,6 +35,7 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
+mod rejected_onset;
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
@@ -1970,6 +1971,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut recent_scores = crate::wake_peak::RecentScores::new();
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut incomplete = incomplete::Boundary::default();
+    let mut onset = rejected_onset::Boundary::default();
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
     let mut ambient_after = Instant::now();
@@ -1996,6 +1998,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             Ok(()) = ambient_clock.demand.changed() => {
                 let next = ambient_clock.demand.borrow_and_update().generation();
                 if next != ambient_clock.generation {
+                    onset.clear();
                     incomplete.exclude_through(ambient_clock.frame);
                     #[cfg(feature = "voice-lab")]
                     probe.veto();
@@ -2045,6 +2048,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // transport failure, never as an endpoint rejection that would
             // release a competing room's reserve. Keep guard/cooldown state.
             tails.gap();
+            onset.clear();
             #[cfg(feature = "voice-lab")]
             probe.veto();
             let command = current.is_some() || provisional.is_some() || standby.is_some();
@@ -2176,6 +2180,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             biased;
             _ = gate.closed(epoch) => {
                 consumer.compare_during(None);
+                onset.clear();
                 drop((current, standby, non_wake, provisional));
                 inference_job.await.map_err(|error| unavailable("join room inference worker", error))??;
                 return Ok(ProcessExit::Stopped);
@@ -2389,6 +2394,32 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
             }
         }
+        let edge = origin
+            .filter(|_| {
+                !speaking
+                    && monitored.is_none()
+                    && !follow_up_window_open
+                    && !follow_up_segment_active
+                    && interrupted.stream.is_none()
+                    && interrupted.frames.is_empty()
+                    && standby.is_none()
+                    && provisional.is_none()
+                    && alternate.is_none()
+                    && gate.epoch() == Some(epoch)
+                    && ambient_clock.demand.borrow().generation() == ambient_clock.generation
+            })
+            .map(|origin| rejected_onset::Observation {
+                origin,
+                rms,
+                speech,
+                level: current.as_ref().map_or_else(
+                    || noise.floor() * 1.8,
+                    |(ep, _, _)| ep.effective_level_threshold(),
+                ),
+            });
+        if !wake {
+            onset.step(edge, (0.0..*wake_threshold).contains(&score));
+        }
         if let Some((mut endpoint, mut recording, claim)) = current.take() {
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());
@@ -2413,6 +2444,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 let final_rms = recording.decision_rms();
                 let (decision, reserve, source) = claim.finish_capture(final_rms, now, !speaking);
                 if let Some(hold) = reserve {
+                    onset.clear();
                     // Observe from the original endpoint, not from the later rescue.
                     tails.begin(recording.id);
                     standby = Some((hold, recording));
@@ -2420,6 +2452,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
                 match decision {
                     ArbitrationOutcome::Expired => {
+                        onset.clear();
                         service.drop_command(
                             &room.room_id,
                             WakeDrop::ArbitrationExpired {
@@ -2432,6 +2465,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         tails.begin(recording.id);
                         recording.uncontested_wake = !speaking && source.alone;
                         recording.ambiguous_source = source.ambiguous;
+                        onset.selected(&mut recording);
                         service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
                         // A tie can still carry an explicit destination.
@@ -2445,6 +2479,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         }
                     }
                     ArbitrationOutcome::Yielded { winner_room } => {
+                        onset.clear();
                         service.record_wake(&room.room_id, WakeEvent::Yielded);
                         capture_busy.store(
                             speaking || continuation.is_some_and(|(expires, _)| now < expires),
@@ -2461,6 +2496,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     }
                 }
             } else {
+                onset.rejected(decision, &claim, &recording);
                 if decision == EndpointDecision::NoSpeech && endpoint.telemetry().peak_vad < 0.2 {
                     claim.reject_silence();
                 } else {
@@ -2587,12 +2623,16 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else {
                 [0.; 2]
             };
+            let retained = preroll.len() - start;
+            let quiet_history =
+                preroll_voiced_frames == 0 && preroll.iter().all(|(_, voiced, _)| !voiced);
             for (prior, _, stamp) in preroll.drain(..).skip(start) {
                 recording.append_stamped(&prior, stamp);
             }
             recording.append_stamped(frame, origin);
             let claim =
                 arbiter.begin_with_lead(&room.room_id, now, score, rms.max(voiced_level), lead);
+            onset.begin(edge, &claim, &recording, retained, quiet_history);
             claim.observe_frame(rms, speech, endpoint.level_threshold());
             current = Some((endpoint, recording, claim));
             capture_busy.store(true, Ordering::Release);
