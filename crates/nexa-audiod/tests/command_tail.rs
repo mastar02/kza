@@ -32,7 +32,13 @@ use tower::service_fn;
 #[path = "command_tail/latency.rs"]
 mod latency;
 
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[path = "command_tail/followup_audio.rs"]
+mod followup_audio;
+
 enum Input {
+    #[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+    Pcm(Box<[f32; FRAME_SAMPLES]>),
     Frame(f32),
     RoomTone(u32),
     Gap,
@@ -53,6 +59,8 @@ impl CaptureSource for Source {
     ) -> Result<(), AudioError> {
         while let Some(input) = self.0.recv().await {
             let block = match input {
+                #[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+                Input::Pcm(block) => *block,
                 Input::Frame(level) => [level; FRAME_SAMPLES],
                 // Low, nonzero synthetic PCM16 noise, never a wake or speech.
                 Input::RoomTone(mut seed) => std::array::from_fn(|_| {
