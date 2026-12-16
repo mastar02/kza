@@ -114,6 +114,10 @@ JSONL que recibió Brain. El llamador comprueba los bytes originales y
 evita sustituciones entre la apertura y el cálculo. El informe comprueba
 la huella declarada en todos los recibos. Un diccionario por sí solo no
 permite recuperar el formato exacto de un archivo de entrada.
+Los fallos de estructura se informan con códigos fijos. Por ejemplo,
+`invalid_mock_load` identifica un perfil, concurrencia o máximo simultáneo
+incompatible. La validación precede al cálculo para que una avería del
+informe no pase por un rechazo correcto de los datos.
 
 - `proof` resume la comparación de trazas. `inputs` identifica las
   lecturas, los recortes y el contenido de captura sin tiempos variables.
@@ -125,6 +129,8 @@ permite recuperar el formato exacto de un archivo de entrada.
   `current`. `gained_pairs` cruza cada mejora con las señales nuevas,
   perdidas y conservadas de su control. En `paired` cada transición
   clasifica todos los pares del subgrupo una vez por señal.
+  Los porcentajes son descriptivos. Las repeticiones por voz, distancia
+  y perfil comparten guiones y no permiten suponer independencia.
 - `all`, `controls`, `addressed_controls` y `third_party_controls`
   separan las ondas con al menos una señal (`flags_waves`) de las
   cantidades efectivas (`totals`). La ausencia de una señal en un
@@ -133,14 +139,24 @@ permite recuperar el formato exacto de un archivo de entrada.
   `control_as_shared_request` también detecta si el primer texto de una
   cita, condición o cancelación coincide sólo con el pedido común. Así
   se conserva la evidencia cuando falta un «por favor» en su compañero.
+- Para un pedido de consulta, `correct_query` exige primero la fase
+  `correct_reply` de `measure.score`. El valor debe coincidir con el de
+  la casa simulada y la reproducción debe terminar en `completed`, sin
+  llamadas al modelo ni POST. Un texto correcto con reproducción truncada,
+  silenciosa, vencida o sin confirmar queda fuera del numerador. Lo mismo
+  vale si intervino el modelo. En los aportes verificados la proyección
+  sólo observa admisión, puerta, motivo y ruta. La consulta puede quedar
+  retenida y fallar después.
 - En los controles, `control_query_answer` identifica el valor literal
   de una consulta del simulador con reproducción terminada, incluso si
   el recibo niega la admisión. `query_value` incluye texto sin reproducción
   terminada. `control_query_route_with_reply` mide la ruta admitida con
   respuesta reproducida aunque el valor sea incierto. Las demás respuestas
-  sin clasificar requieren revisión. `proposals` cuenta llamadas al doble
-  con una sugerencia configurada. La coexistencia de una propuesta y un
-  POST en el mismo recorte no demuestra causalidad.
+  sin clasificar requieren revisión. `proposals` cuenta las oportunidades
+  de propuesta del doble, una por llamada cuando hay sugerencia configurada.
+  En `silent` se cuentan llamadas y cero propuestas. `post_after_proposal`
+  señala coexistencia con un POST en el recorte. No prueba que la propuesta
+  se leyera, se autorizara, precediera al POST o causara una acción.
 - En `profiles[p]`, `new`, `retained`, `excluded` y `unverified`
   mantienen la exposición observada de los aportes y de los casos
   dudosos. `closed_only` usa los recibos de `current` salvo en extras
@@ -148,6 +164,16 @@ permite recuperar el formato exacto de un archivo de entrada.
   conocer el volumen físico de captura simulada. `preservation` compara
   las entradas y decisiones habituales y los extras contra H90.
   `same_decisions` exige que coincidan también sus entradas.
+  La equivalencia exige puntuaciones idénticas, aun ante diferencias
+  menores de redondeo. Los cambios de duración se apartan de la comparación.
+  Un aporte verificado requiere cero recortes habituales y exactamente
+  uno subordinado. Una publicación múltiple nunca entra como aporte cerrado.
+- La clave `multi_rate_gate` es obligatoria en cada recibo, incluso al
+  rechazar el recorte. Su valor en tipo 1 debe ser nulo. La ausencia se
+  conserva como `missing` y activa `gate_missing` aun si los dos brazos
+  omiten la clave. Sólo la copia temporal para comprobar historial y
+  confirmación con el validador de una lectura completa el campo con nulo.
+  Admitir en tipo 5 sin `matched` activa además `admission_without_gate`.
 - `blockers` enumera impedimentos observados por candidato y perfil.
   Incluye respuestas de control sin clasificar como señal de revisión.
   Una lista vacía deja pendientes el examen de las exposiciones e

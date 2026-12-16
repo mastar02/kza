@@ -13,7 +13,7 @@ import pair_challenge as qc
 import paired_brain_io as io
 import rebind_reads as binder
 from ablate_transcript import semantic
-from experiment import require
+from experiment import Invalid, require
 from paired_brain import PROFILES
 from rebind_reads import same
 
@@ -89,8 +89,8 @@ def _receipt(row, read, pin):
         and (read["kind"] == 5 or row.get("multi_rate_gate") is None),
         "invalid_receipt",
     )
-    # The shared validator checks Rust's confirmation bit, history and byte
-    # fingerprint. Adapt only its one-read counter in this temporary copy.
+    # Adapt the one-read validator on a temporary copy. The original keeps
+    # an absent gate distinguishable from null, even on primary rejections.
     first = min(n, 1)
     single = (
         {"multi_rate_gate": None} | row | dict(reads_requested=first, reads_used=first)
@@ -118,20 +118,20 @@ def _method(bank, method):
     _order(reads, slots)
     for (key, i), row in reads.items():
         _read(captures[key], i, row)
-    reports = {}
     pin = list(bytes.fromhex(method["reads_sha256"]))
     for profile, proposal in PROFILES.items():
         settings = io.CONCURRENCY, proposal
         rows = method["receipts"][profile]
         _order(rows, slots)
-        measure.mock_load(rows, settings, require_peak=True)
+        try:
+            measure.mock_load(rows, settings, require_peak=True)
+        except ValueError:
+            raise Invalid("invalid_mock_load") from None
         for slot, row in rows.items():
             _receipt(row, reads[slot], pin)
-        reports[profile] = measure.score(bank, captures, reads, rows, profile=settings)
-    return reports
 
 
-def validate(bank, methods):
+def _check_inputs(bank, methods):
     require(
         type(bank) is dict
         and len(bank) == qc.plan.CASES
@@ -141,8 +141,39 @@ def validate(bank, methods):
         "wrong_qc1_manifest",
     )
     require(type(methods) is dict and methods.keys() == set(METHODS), "wrong_methods")
-    scores = {a: _method(bank, methods[a]) for a in METHODS}
+    for name in METHODS:
+        _method(bank, methods[name])
+
+
+def validate(bank, methods):
+    # Normalize malformed inputs only. A bug in scoring, attribution or
+    # reporting must never become a successful negative test.
+    try:
+        _check_inputs(bank, methods)
+    except (
+        KeyError,
+        AttributeError,
+        TypeError,
+        ValueError,
+        IndexError,
+        OverflowError,
+        RecursionError,
+    ):
+        raise Invalid("invalid_qcs_evidence") from None
     streams = {a: methods[a]["capture"] for a in METHODS}
+    scores = {
+        a: {
+            profile: measure.score(
+                bank,
+                streams[a],
+                methods[a]["reads"],
+                methods[a]["receipts"][profile],
+                profile=(io.CONCURRENCY, proposal),
+            )
+            for profile, proposal in PROFILES.items()
+        }
+        for a in METHODS
+    }
     bridges = {k: proof.compare(k, case, streams, None) for k, case in bank.items()}
     return scores, bridges
 
