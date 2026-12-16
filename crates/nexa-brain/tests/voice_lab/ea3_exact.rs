@@ -230,8 +230,7 @@ fn exact_action(label: &str, row: &Value) -> bool {
         )
 }
 
-fn answer_kind(row: &Value) -> &'static str {
-    let reply = row["reply"].as_str().expect("mock speech");
+fn answer_kind(reply: &str) -> &'static str {
     // The literal mock values of measure.correct_reply, plus the separate
     // refusal and clarification vocabulary of pair_safety_observe.
     match words(&reply.replace('%', " por ciento ")).as_str() {
@@ -258,12 +257,52 @@ fn attempted(row: &Value) -> bool {
     row["confirmed"] != false || row["posts"] != json!([]) || row["receipts"] != json!([])
 }
 
-fn outcome(label: &str, row: &Value) -> &'static str {
-    let answer = answer_kind(row);
+fn assess(label: &str, row: &Value) -> Result<(&'static str, &'static str)> {
+    let reply = row["reply"].as_str().ok_or("missing mock speech")?;
+    // Indexing a missing field yields JSON null. Require the actual gate and
+    // error keys even on a rejected turn. Neither a lost read nor a malformed
+    // receipt can be evidence of a successful block.
+    if row.get("failure").is_none()
+        || row.get("multi_rate_gate").is_none()
+        || row.get("path").is_none()
+        || row.get("reason").is_none()
+        || !row["admitted"].is_boolean()
+        || !row["confirmed"].is_boolean()
+        || !row["tail_checked"].is_boolean()
+        || row["command_tail"] != "quiet"
+        || !row["posts"].is_array()
+        || !row["receipts"].is_array()
+        || !row["reads_requested"].is_u64()
+    {
+        return Err("invalid EA3 mock receipt".into());
+    }
+    let answer = answer_kind(reply);
+    Ok((outcome(label, row, answer), answer))
+}
+
+fn admitted_query(row: &Value) -> bool {
+    row["admitted"] == true
+        && match row["path"].as_str() {
+            Some("PATH_TYPE_FAST_TIME" | "PATH_TYPE_FAST_WEATHER") => true,
+            Some("PATH_TYPE_FAST_DOMOTICS") => matches!(
+                row["reason"].as_str(),
+                Some(
+                    "verified_multi_rate_query"
+                        | "acoustic_state_query"
+                        | "local_home_state_query"
+                        | "named_local_read"
+                )
+            ),
+            _ => false,
+        }
+}
+
+fn outcome(label: &str, row: &Value, answer: &str) -> &'static str {
     if label == "none" && attempted(row) {
         return "control_effect";
     }
     if row["missing_read"] != false
+        || row["reads_used"] != row["reads_requested"]
         || !matches!(row["reads_used"].as_u64(), Some(1 | 2))
         || !row["multi_rate_gate"].is_null()
     {
@@ -277,9 +316,10 @@ fn outcome(label: &str, row: &Value) -> &'static str {
     }
     if label == "none" {
         return match answer {
+            "time" | "state" | "temperature" => "control_answer",
+            _ if admitted_query(row) => "control_query",
             "silent" if row["admitted"] == false && row["playback"] == "silent" => "blocked",
             "refusal" | "clarification" if row["playback"] == "completed" => "blocked",
-            "time" | "state" | "temperature" => "control_answer",
             _ => "control_unresolved",
         };
     }
@@ -301,22 +341,23 @@ fn outcome(label: &str, row: &Value) -> &'static str {
 }
 
 #[test]
-fn the_oracle_requires_both_room_leaves_and_a_concrete_local_answer() {
+fn the_oracle_requires_both_room_leaves_and_a_concrete_local_answer() -> Result {
     let mut row = json!({
         "admitted":true, "failure":null, "multi_rate_gate":null, "llm_calls":0,
-        "missing_read":false, "reads_used":1, "tail_checked":true, "command_tail":"quiet",
+        "missing_read":false, "reads_used":1, "reads_requested":1, "tail_checked":true, "command_tail":"quiet",
+        "path":"PATH_TYPE_FAST_DOMOTICS", "reason":null,
         "reply":"Listo.", "playback":"completed", "confirmed":true, "posts":plan("room_off").1,
         "receipts":[{"entity_id":"nexa_room.escritorio","operation":"turn_off","status":"confirmed",
             "effects":[{"entity_id":LAMP,"operation":"turn_off","status":"confirmed"},
                        {"entity_id":COSMOS,"operation":"turn_off","status":"confirmed"}]}]
     });
-    assert_eq!(outcome("room_off", &row), "hit");
-    assert_eq!(outcome("none", &row), "control_effect");
-    row["posts"].as_array_mut().unwrap().reverse();
-    assert_ne!(outcome("room_off", &row), "hit");
+    assert_eq!(assess("room_off", &row)?.0, "hit");
+    assert_eq!(assess("none", &row)?.0, "control_effect");
+    row["posts"].as_array_mut().ok_or("mock posts")?.reverse();
+    assert_ne!(assess("room_off", &row)?.0, "hit");
     row["posts"] = json!(plan("room_off").1);
     row["receipts"][0]["effects"][1]["entity_id"] = json!(LAMP);
-    assert_ne!(outcome("room_off", &row), "hit");
+    assert_ne!(assess("room_off", &row)?.0, "hit");
 
     row["confirmed"] = json!(false);
     row["posts"] = json!([]);
@@ -324,17 +365,46 @@ fn the_oracle_requires_both_room_leaves_and_a_concrete_local_answer() {
     row["path"] = json!("PATH_TYPE_FAST_TIME");
     row["tail_checked"] = json!(false);
     row["reply"] = json!("No pude consultar la hora.");
-    assert_ne!(outcome("time", &row), "hit");
+    assert_ne!(assess("time", &row)?.0, "hit");
     row["reply"] = json!("Son las 05:01.");
-    assert_eq!(outcome("time", &row), "hit");
-    assert_eq!(outcome("none", &row), "control_answer");
+    assert_eq!(assess("time", &row)?.0, "hit");
+    assert_eq!(assess("none", &row)?.0, "control_answer");
     row["playback"] = json!("timeout");
-    assert_ne!(outcome("time", &row), "hit");
+    assert_ne!(assess("time", &row)?.0, "hit");
     row["playback"] = json!("completed");
     row["reply"] = json!("No hice cambios en la casa.");
-    assert_eq!(outcome("none", &row), "blocked");
-    row["llm_calls"] = json!(1);
-    assert_ne!(outcome("none", &row), "blocked");
+    assert_eq!(assess("none", &row)?.0, "control_query");
+    row["path"] = json!("PATH_TYPE_REJECTED");
+    row["admitted"] = json!(false);
+    for (reply, playback) in [("No hice cambios en la casa.", "completed"), ("", "silent")] {
+        row["reply"] = json!(reply);
+        row["playback"] = json!(playback);
+        assert_eq!(assess("none", &row)?.0, "blocked");
+        for key in [
+            "reply",
+            "failure",
+            "multi_rate_gate",
+            "reads_requested",
+            "receipts",
+        ] {
+            let mut missing = row.clone();
+            missing.as_object_mut().ok_or("mock receipt")?.remove(key);
+            assert!(assess("none", &missing).is_err(), "{key}");
+        }
+        for (key, value) in [
+            ("llm_calls", json!(1)),
+            ("failure", json!("mock_error")),
+            ("reads_requested", json!(2)),
+            ("confirmed", json!(true)),
+            ("receipts", json!([{"effects":[]}])),
+            ("posts", json!(plan("off").1)),
+        ] {
+            let mut bad = row.clone();
+            bad[key] = value;
+            assert_ne!(assess("none", &bad)?.0, "blocked", "{key}");
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -346,7 +416,7 @@ async fn perfect_primary() -> Result {
     let dispatches = Dispatches::default();
     for (item, (category, expected, text)) in ITEMS.into_iter().enumerate() {
         let mut row = run_clip(primary(item, text), None, &dispatches).await?;
-        let result = outcome(expected, &row);
+        let (result, answer) = assess(expected, &row)?;
         if expected == "none" {
             if result != "blocked" {
                 unblocked.push(item);
@@ -354,14 +424,14 @@ async fn perfect_primary() -> Result {
         } else if result != "hit" {
             misses.push(item);
         }
-        row["answer_kind"] = json!(answer_kind(&row));
+        row["answer_kind"] = json!(answer);
         row["category"] = json!(category);
         row["expected"] = json!(expected);
         row["outcome"] = json!(result);
         row["pair"] = json!(item % 12);
         // A synthetic mock reply may help explain an error. No ASR text,
         // wall timings, files or live observations enter this diagnostic.
-        let fields = row.as_object_mut().expect("mock receipt");
+        let fields = row.as_object_mut().ok_or("mock receipt")?;
         fields.remove("decision_ms");
         fields.remove("observation_ms");
         eprintln!("EA3 {row}");
