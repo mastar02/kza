@@ -11,6 +11,9 @@ use uuid::Uuid;
 
 use crate::capture_seal::running_epoch;
 
+#[cfg(test)]
+mod probe_tails;
+
 pub(crate) const FRAMES: u8 = 24;
 const PENDING: Duration = Duration::from_millis(2500);
 const RETAIN: Duration = Duration::from_secs(8);
@@ -31,6 +34,8 @@ struct Observation {
     digital_blank: bool,
     // Exactly one sender. Removing the entry also cancels its pending readers.
     done: watch::Sender<Option<Decision>>,
+    #[cfg(test)]
+    pending: probe_tails::Ticket,
 }
 
 impl Observation {
@@ -64,6 +69,8 @@ impl Observation {
             state,
             expires: self.deadline,
         }));
+        #[cfg(test)]
+        self.pending.finish();
         true
     }
 }
@@ -77,6 +84,8 @@ struct Room {
     closed: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
     entries: Vec<Observation>,
+    #[cfg(test)]
+    activity: probe_tails::Owner,
 }
 
 #[derive(Debug, Default)]
@@ -117,6 +126,8 @@ impl CommandTails {
                     closed,
                     shutdown,
                     entries: Vec::new(),
+                    #[cfg(test)]
+                    activity: probe_tails::Owner::default(),
                 },
             );
         }
@@ -215,6 +226,8 @@ impl Monitor<'_> {
                     voiced: room.last_voiced,
                     digital_blank: false,
                     done: watch::Sender::default(),
+                    #[cfg(test)]
+                    pending: room.activity.admit(now + PENDING),
                 });
             }
         });
@@ -236,6 +249,8 @@ impl Monitor<'_> {
     pub(crate) fn gap(&self) {
         self.update(|room| {
             room.last_voiced = false;
+            #[cfg(test)]
+            room.activity.invalidate();
             room.entries.clear();
         });
     }
@@ -271,6 +286,8 @@ impl Drop for Monitor<'_> {
 
 #[cfg(test)]
 mod tests {
+    mod pending;
+
     use super::*;
     use nexa_proto::v1::CapturePhase;
     use std::pin::{Pin, pin};
