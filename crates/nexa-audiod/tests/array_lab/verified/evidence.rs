@@ -186,11 +186,13 @@ impl Observed {
             .filter(|d| d.stage == "provisional")
             .count() as u64;
         let dropped = relevant.count() as u64;
-        assert_eq!(w.dropped, dropped);
-        assert_eq!(
-            w.detected,
-            self.opened.iter().filter(|o| o.room == room).count() as u64
-        );
+        // The RPC snapshot and the tracing subscriber do not share a
+        // lock. A transient skew in either direction cannot settle a room.
+        if w.dropped != dropped
+            || w.detected != self.opened.iter().filter(|o| o.room == room).count() as u64
+        {
+            return false;
+        }
         // A provisional can be vetoed before selection, then a primary
         // from the very same room selected. Never credit its drop twice.
         w.detected == w.no_speech + w.incomplete + w.yielded + w.selected + prior
@@ -295,4 +297,45 @@ fn crossed_rooms_with_equal_levels_cannot_pass_pcm_validation() {
     let mut swapped = inputs[0].pcm[..2 * FRAME_SAMPLES].to_vec();
     swapped[FRAME_SAMPLES..].copy_from_slice(&inputs[3].pcm[FRAME_SAMPLES..2 * FRAME_SAMPLES]);
     Clip::identify(&inputs, &swapped);
+}
+
+#[test]
+fn partial_evidence_waits_for_both_counters_and_observations() {
+    let mut trace = Observed::default();
+    let mut counters = WakeCounters {
+        detected: 1,
+        dropped: 1,
+        ..Default::default()
+    };
+    assert!(!trace.settled(0, &counters));
+    trace.opened.push(Opening {
+        room: 0,
+        tempo: true,
+        frame: 42,
+        at: Instant::now(),
+    });
+    assert!(!trace.settled(0, &counters));
+    trace.drops.push(Loss {
+        room: 0,
+        stage: "provisional".into(),
+        cause: "primary_threshold_met".into(),
+    });
+    assert!(trace.settled(0, &counters));
+    counters.dropped = 0;
+    assert!(!trace.settled(0, &counters));
+    counters.dropped = 1;
+    counters.detected = 0;
+    assert!(!trace.settled(0, &counters));
+    // A prior drop does not resolve a subsequent selected primary.
+    counters.detected = 2;
+    counters.selected = 1;
+    trace.opened.push(Opening {
+        room: 0,
+        tempo: false,
+        frame: 45,
+        at: Instant::now(),
+    });
+    assert!(!trace.settled(0, &counters));
+    counters.published = 1;
+    assert!(trace.settled(0, &counters));
 }

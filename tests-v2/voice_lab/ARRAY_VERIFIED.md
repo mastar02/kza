@@ -100,3 +100,30 @@ Conservar solo ejecuciones con estado cero y un cierre de matriz completo.
 Cada línea propia empieza con `PR2 ` seguida de JSON. Las duraciones medidas
 y el primer receptor simultáneo deben contrastarse aparte de los conjuntos
 de titulares, aperturas y descartes.
+
+## Apéndice de auditoría después de la primera pasada
+
+Se conservan los casos, los criterios y las definiciones de la primera
+medición de `3346daf7`. La comparación se hace por caso, brazo y orden.
+
+- `order_changes` conserva el cambio de sala clara de la primera entrega
+  al invertir el orden de servicio. Una entrega ambigua y una ausencia
+  carecen de sala clara. `first_order_changes` compara la sala del primer
+  envío aun si es ambiguo, incluida la transición entre envío y ausencia.
+  Cada par suma como máximo una vez, solo en la fila inversa. Un cambio
+  entre dos empates ambiguos solo afecta el indicador nuevo.
+- `wrong_clear` sigue contando el primer envío claro de sala incorrecta,
+  incluida una elección clara ante empate. Los controles se contabilizan
+  por exposición y una entrega ambigua no suma como error claro.
+  `wrong_inherited` cuenta la misma primera sala clara equivocada que
+  `primary` en esa cronología, incluso en la propia referencia.
+  `wrong_new_primary` y `wrong_new_secondary` reparten los otros errores
+  según el tipo real del primer envío. La suma de las tres partes debe
+  coincidir con el total. `first_secondary` permite ver si ese primer envío
+  es de tempo, independientemente de cuántos lleguen después.
+- La lectura de contadores y el observador de trazas usan bloqueos
+  distintos. En el ejecutor de un hilo el incremento y el registro de
+  descarte se realizan sin suspensión intermedia. La primera pasada no
+  demuestra una carrera. Durante la espera cualquier discrepancia mantiene
+  la sala pendiente. Se conserva el límite de 1850 ms. Al terminar las
+  tareas se vuelve a exigir la igualdad de la instantánea y la traza final.

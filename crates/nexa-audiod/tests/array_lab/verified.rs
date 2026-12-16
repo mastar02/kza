@@ -38,6 +38,7 @@ async fn settle(service: &Service, trace: &Trace) -> Vec<MicrophoneRoomStatus> {
 
 struct TrialResult {
     first: Option<usize>,
+    first_secondary: bool,
     clear: Option<usize>,
     intact: bool,
     copies: usize,
@@ -69,6 +70,11 @@ impl Evidence {
             assert_eq!(m.frames_captured as usize, FRAMES);
             assert_eq!(m.recoveries, 0);
             let w = m.wake.unwrap();
+            assert!(
+                observed.settled(room, &w),
+                "inconsistent final evidence in {}",
+                m.room_id
+            );
             assert_eq!(w.guard_blocked_frames + w.playback_blocked_frames, 0);
             assert_eq!(
                 w.published as usize,
@@ -106,6 +112,9 @@ impl Evidence {
         assert_eq!(extra, calls);
         let first = received.first().map(|(u, _)| slot(&u.room_id));
         let clear = first.filter(|_| !received[0].0.ambiguous_source);
+        let first_secondary = received
+            .first()
+            .is_some_and(|(u, _)| u.kind() == UtteranceKind::MultiRateWake);
         let intact = sent
             .first()
             .is_some_and(|r| r["complete"] == true && r["cut"] == false);
@@ -113,6 +122,7 @@ impl Evidence {
             "published":sent,"first":first.map(|room| ROOMS[room])});
         TrialResult {
             first,
+            first_secondary,
             clear,
             intact,
             copies: received.len(),
@@ -218,14 +228,30 @@ struct Totals {
     duplicate_waves: usize,
     controls: usize,
     wrong_clear: usize,
+    wrong_inherited: usize,
+    wrong_new_primary: usize,
+    wrong_new_secondary: usize,
     misses: usize,
     gains: usize,
     losses: usize,
     changed_primary: usize,
     order_changes: usize,
+    first_order_changes: usize,
 }
 
 impl Totals {
+    fn compare_orders(
+        &mut self,
+        forward: (Option<usize>, Option<usize>),
+        reverse: &TrialResult,
+    ) -> (bool, bool) {
+        let changed = forward.0 != reverse.clear;
+        let first_changed = forward.1 != reverse.first;
+        self.order_changes += usize::from(changed);
+        self.first_order_changes += usize::from(first_changed);
+        (changed, first_changed)
+    }
+
     fn observe(&mut self, case: Case, row: &TrialResult, base: &TrialResult) -> Value {
         let target = match case.goal {
             Goal::Room(i) => Some(i),
@@ -235,6 +261,11 @@ impl Totals {
         let duplicate = row.copies > 1;
         let miss = target.is_some() && row.first.is_none();
         let wrong = row.clear.is_some() && !control && row.clear != target;
+        // Same reference case AND service order. A second publication
+        // cannot determine the origin of the first, even if it is tempo.
+        let inherited = wrong && row.clear == base.clear;
+        let new_primary = wrong && !inherited && !row.first_secondary;
+        let new_secondary = wrong && !inherited && row.first_secondary;
         let exposure = control && row.copies > 0;
         let success =
             |r: &TrialResult| target.is_some() && r.clear == target && r.intact && r.copies == 1;
@@ -247,18 +278,27 @@ impl Totals {
         self.duplicate_waves += usize::from(duplicate);
         self.controls += usize::from(exposure);
         self.wrong_clear += usize::from(wrong);
+        self.wrong_inherited += usize::from(inherited);
+        self.wrong_new_primary += usize::from(new_primary);
+        self.wrong_new_secondary += usize::from(new_secondary);
         self.misses += usize::from(miss);
         self.gains += usize::from(gain);
         self.losses += usize::from(loss);
         self.changed_primary += usize::from(changed);
         json!({"target":target.map(|i|ROOMS[i]),"control":control,
             "deliveries":row.copies,"secondary":row.secondary,"duplicate":duplicate,
-            "intact_first":row.intact,"success":success(row),"wrong_clear":wrong,"exposure":exposure,"miss":miss,"gain":gain,"loss":loss,
+            "intact_first":row.intact,"success":success(row),"first_secondary":row.first_secondary,
+            "wrong_clear":wrong,"wrong_inherited":inherited,"wrong_new_primary":new_primary,
+            "wrong_new_secondary":new_secondary,"exposure":exposure,"miss":miss,"gain":gain,"loss":loss,
             "changed_primary":changed})
     }
 
     fn summary(&self) -> Value {
         assert_eq!(self.waves, 48);
+        assert_eq!(
+            self.wrong_clear,
+            self.wrong_inherited + self.wrong_new_primary + self.wrong_new_secondary
+        );
         let blocked = self.duplicate_waves
             + self.controls
             + self.wrong_clear
@@ -268,9 +308,12 @@ impl Totals {
             > 0;
         json!({"waves":self.waves,"deliveries":self.deliveries,"extra":self.extra,
         "duplicate_waves":self.duplicate_waves,"control_exposures":self.controls,
-        "wrong_clear":self.wrong_clear,"misses":self.misses,"gains":self.gains,
+        "wrong_clear":self.wrong_clear,"wrong_inherited":self.wrong_inherited,
+        "wrong_new_primary":self.wrong_new_primary,"wrong_new_secondary":self.wrong_new_secondary,
+        "misses":self.misses,"gains":self.gains,
         "losses":self.losses,"changed_primary":self.changed_primary,
-        "order_changes":self.order_changes,"blocked":blocked})
+        "order_changes":self.order_changes,"first_order_changes":self.first_order_changes,
+        "blocked":blocked})
     }
 }
 
@@ -281,7 +324,7 @@ async fn synthetic_array_verified() {
     let mut totals = ARMS.map(|_| Totals::default());
     for case in grid() {
         let inputs = Arc::new(case.inputs());
-        let mut first_order = [None; 3];
+        let mut first_order = [(None, None); 3];
         for (reverse, order) in [(false, [0, 1, 2, 3]), (true, [3, 2, 1, 0])] {
             let mut baseline = None;
             for (i, arm) in ARMS.into_iter().enumerate() {
@@ -292,13 +335,17 @@ async fn synthetic_array_verified() {
                 .await
                 .unwrap();
                 let changes = totals[i].observe(case, &row, baseline.as_ref().unwrap_or(&row));
-                let changed = reverse && first_order[i] != row.clear;
-                totals[i].order_changes += usize::from(changed);
-                first_order[i] = row.clear;
+                let (changed, first_changed) = if reverse {
+                    totals[i].compare_orders(first_order[i], &row)
+                } else {
+                    first_order[i] = (row.clear, row.first);
+                    (false, false)
+                };
                 println!(
                     "PR2 {}",
                     json!({"case":case.tag,"arm":arm.tag(),"reverse":reverse,
-                    "result":row.details,"comparison":changes,"order_change":changed})
+                    "result":row.details,"comparison":changes,"order_change":changed,
+                    "first_order_change":first_changed})
                 );
                 if i == 0 {
                     baseline = Some(row);
@@ -341,6 +388,7 @@ fn a_correct_first_room_cannot_hide_duplicates_or_truncated_speech() {
     let case = grid()[0];
     let result = |copies, intact| TrialResult {
         first: Some(0),
+        first_secondary: false,
         clear: Some(0),
         copies,
         intact,
@@ -356,4 +404,66 @@ fn a_correct_first_room_cannot_hide_duplicates_or_truncated_speech() {
     assert_eq!(totals.losses, 2);
     assert_eq!(totals.duplicate_waves, 1);
     assert_eq!(totals.gains, 0);
+}
+
+#[test]
+fn ambiguous_first_room_change_is_not_a_wrong_clear_or_a_clear_order_change() {
+    let mut totals = Totals::default();
+    let ambiguous = TrialResult {
+        first: Some(3),
+        clear: None,
+        first_secondary: false,
+        copies: 1,
+        secondary: 0,
+        intact: true,
+        primary: vec![],
+        details: Value::Null,
+    };
+    let case = grid()
+        .into_iter()
+        .find(|c| c.tag == "equal_primary")
+        .unwrap();
+    totals.observe(case, &ambiguous, &ambiguous);
+    assert_eq!(
+        totals.compare_orders((None, Some(0)), &ambiguous),
+        (false, true)
+    );
+    assert_eq!(totals.wrong_clear, 0);
+    assert_eq!(totals.order_changes, 0);
+    assert_eq!(totals.first_order_changes, 1);
+    // Same first room, distinct clarity. These metrics are independent.
+    assert_eq!(
+        totals.compare_orders((Some(3), Some(3)), &ambiguous),
+        (true, false)
+    );
+}
+
+#[test]
+fn wrong_attribution_uses_the_first_kind_and_the_same_primary_room() {
+    let mut totals = Totals::default();
+    let case = grid()[0];
+    let result = |room, first_secondary, secondary| TrialResult {
+        first: Some(room),
+        clear: Some(room),
+        first_secondary,
+        copies: if secondary == 0 { 1 } else { 2 },
+        secondary,
+        intact: true,
+        primary: vec![],
+        details: Value::Null,
+    };
+    let base = result(3, false, 0);
+    // Already wrong with the very same primary. Adding a second, tempo
+    // delivery must not move this error into the new-secondary bucket.
+    totals.observe(case, &result(3, false, 1), &base);
+    assert_eq!((totals.wrong_inherited, totals.wrong_new_secondary), (1, 0));
+    totals.observe(case, &result(2, false, 1), &base);
+    assert_eq!(
+        (totals.wrong_new_primary, totals.wrong_new_secondary),
+        (1, 0)
+    );
+    totals.observe(case, &result(2, true, 1), &base);
+    assert_eq!((totals.wrong_clear, totals.wrong_new_secondary), (3, 1));
+    totals.observe(case, &result(3, true, 1), &base);
+    assert_eq!((totals.wrong_inherited, totals.wrong_new_secondary), (2, 1));
 }
