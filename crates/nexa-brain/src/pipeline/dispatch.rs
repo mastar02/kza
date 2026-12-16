@@ -767,6 +767,9 @@ impl Brain {
         } else {
             "matched"
         });
+        if independent && trusted && addressed && !ambiguous_source {
+            self.route_finished_room(utterance, &mut routed);
+        }
         let room_lighting = self.room_lighting_utterance(&routed);
         let room_denied = room_lighting.is_some()
             && !(room_lighting == Some(true)
