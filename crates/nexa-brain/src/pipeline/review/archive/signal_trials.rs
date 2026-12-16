@@ -9,7 +9,7 @@ use super::{
     comparison::Replay,
     fingerprint, readable,
     signal_dsp::{self, Profile},
-    signal_levels::{Levels, PairWindows},
+    signal_levels::{Levels, PairMeasurement},
 };
 use nexa_proto::v1::{
     AudioUtterance, SttMode, TranscribeRequest, TranscribeResponse, UtteranceKind,
@@ -55,7 +55,7 @@ enum Attachment {
     Disabled,
     // Occupy the slot of the released ciphertext. No extra view, PCM,
     // transcript or reservation (the eligible room alone is 32 bytes).
-    Measured(PairWindows),
+    Measured(PairMeasurement),
     Eligible {
         epoch: u64,
         room: [u8; 32],
@@ -121,7 +121,7 @@ pub(in crate::pipeline::review) struct Ticket {
     slot: usize,
     attempt: u8,
     levels: Option<Levels>,
-    pair: Option<PairWindows>,
+    pair: Option<PairMeasurement>,
 }
 
 fn replay(r: &TranscribeResponse, duration: u32) -> Option<Replay> {
@@ -251,7 +251,8 @@ impl Series {
         self.views[OTHER] = Some(View::new());
     }
 
-    pub(super) fn card(&self, cipher: &Cipher, row: &Segment, quality_reasons: bool) -> Value {
+    pub(super) fn card(&self, cipher: &Cipher, row: &Segment, detail: super::Detail) -> Value {
+        let quality_reasons = detail != super::Detail::Basic;
         let mut card = json!({});
         for (view, (_, part, label)) in self.views.iter().zip(PROFILES) {
             let Some(view) = view else { continue };
@@ -278,10 +279,17 @@ impl Series {
                 }
             }
         }
-        if let Attachment::Measured(windows) = &self.other
+        if let Attachment::Measured(measurement) = &self.other
             && paired::samples(row).is_some_and(|n| self.both_measured(n))
         {
-            card[PROFILES[OTHER].2]["paired_windows"] = json!(windows);
+            // PW1 always describes the full pair. Only the opt-in contrast
+            // uses a common interior and sums the two overlapping phases.
+            let (windows, timing) = measurement.parts();
+            let other = &mut card[PROFILES[OTHER].2];
+            other["paired_windows"] = json!(windows);
+            if detail == super::Detail::ChannelTiming {
+                other["channel_timing"] = json!(timing);
+            }
         }
         card
     }
@@ -470,8 +478,8 @@ impl Archive {
             views
                 .other
                 .release(&mut self.used, &mut row.bytes, keep_text);
-            if let Some(windows) = measured {
-                views.other = Attachment::Measured(windows);
+            if let Some(measurement) = measured {
+                views.other = Attachment::Measured(measurement);
             }
         }
     }

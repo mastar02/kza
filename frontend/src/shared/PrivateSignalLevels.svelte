@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import type { ClipLevels, PrivateRow } from '../lib/privateReview'
+  import { timingWindows, type ClipLevels, type PrivateRow } from '../lib/privateReview'
 
   const number = new Intl.NumberFormat('es-UY', { maximumFractionDigits: 4 })
   const db = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
@@ -42,6 +42,7 @@
   let windowsOpen = $state(false)
   let pairedOpen = $state(false)
   const paired = $derived(trials.other_neutral?.paired_windows)
+  const timing = $derived(trials.other_neutral?.channel_timing)
   const views = $derived([
     { label: active === undefined ? 'Canal activo' : 'Canal ' + active + ' activo', levels: trials.neutral.levels },
     ...(trials.other_neutral && active !== undefined
@@ -162,6 +163,53 @@
               El otro canal se mantiene fuerte durante 100 ms y ambos tienen niveles similares en al menos un borde.
               El ruido y el procesamiento pueden influir. Un cero tampoco garantiza continuidad.
               Una caída de 20 ms puede quedar repartida entre bloques y pasar inadvertida en ambas columnas.</p>
+            {#if timing}
+              {@const comparison = timing.contrast}
+              {@const nearLimit = trials.neutral.levels?.near_full || trials.other_neutral?.levels?.near_full}
+              <div class="channel-timing">
+                <strong>Desfase entre canales</strong>
+                {#if comparison}
+                  {@const delay = comparison.ticks_10ms * 10}
+                  {#if delay === 0}
+                    <p>Desfase estimado de 0 ms. Los cambios de nivel coinciden con una resolución de 10 ms.</p>
+                  {:else}
+                    <p>Los cambios de nivel del canal {1 - active} alternativo aparecen unos
+                      <strong>{Math.abs(delay)} ms {delay > 0 ? 'después' : 'antes'}</strong> que en el canal {active} activo.</p>
+                  {/if}
+                  <table>
+                    <caption>Ventanas con un canal tenue y el otro fuerte</caption>
+                    <thead><tr><th scope="col">Canal tenue</th><th scope="col">Sin alinear</th><th scope="col">Al alinear</th></tr></thead>
+                    <tbody>
+                      <tr><th scope="row">{active} · Activo</th>
+                        <td>{comparison.live_zero}</td><td>{comparison.live_corrected}</td></tr>
+                      <tr><th scope="row">{1 - active} · Alternativo</th>
+                        <td>{comparison.other_zero}</td><td>{comparison.other_corrected}</td></tr>
+                    </tbody>
+                  </table>
+                  <p>Ambas columnas comparan el mismo tramo central en {timingWindows(paired)} ventanas de 20 ms.
+                    Se inicia una cada 10 ms. Como se superponen, los recuentos no miden duración.</p>
+                {:else}
+                  <p>No se pudo estimar el desfase.
+                    {#if samples < 38400}
+                      El recorte dura menos de 2,4 s.
+                    {:else if nearLimit}
+                      Alguna muestra alcanzó el 99 % de la escala.
+                    {:else if timing.confident_halves === 2}
+                      Las dos mitades dieron estimaciones distintas.
+                    {:else}
+                      Hacen falta dos mitades con estimaciones coincidentes.
+                    {/if}
+                  </p>
+                {/if}
+                {#if samples >= 38400 && !nearLimit}
+                  <p class="muted">Mitades con cambios de nivel similares sin ajustar el tiempo · {timing.strong_at_zero} de 2.
+                    Mitades con una estimación firme · {timing.confident_halves} de 2.</p>
+                {/if}
+                <p class="muted">El ruido también puede producir coincidencias. Estos datos no confirman que se hayan perdido palabras.</p>
+              </div>
+            {:else}
+              <p class="muted timing-absent">Este registro no incluye medición de desfase.</p>
+            {/if}
           {/if}
         </details>
       {/if}
@@ -206,7 +254,8 @@
   th, td { padding: .4rem .15rem; text-align: end; border-bottom: 1px solid var(--line) }
   th:first-child { inline-size: 42%; text-align: start }
   tbody th { font-weight: 500 }
-  .note, .measure { background: var(--raised); border-radius: .4rem; padding: .5rem .65rem }
+  .note, .measure, .channel-timing { background: var(--raised); border-radius: .4rem; padding: .5rem .65rem }
+  .channel-timing { margin-block: .6rem; font-size: .9rem }
   .technical { margin-block: .25rem }
   .technical > summary { color: var(--accent); font-size: .9rem }
   .measure { min-inline-size: 0 }

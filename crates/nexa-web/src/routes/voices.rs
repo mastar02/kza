@@ -330,6 +330,15 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
 // Protect the measurements as well as their enclosing keys. Ordinary
 // projections may include arbitrary nested fields from an upstream service.
 const PRIVATE_KEYS: &[&str] = &[
+    "channel_timing",
+    "strong_at_zero",
+    "confident_halves",
+    "contrast",
+    "ticks_10ms",
+    "live_zero",
+    "live_corrected",
+    "other_zero",
+    "other_corrected",
     "quality_reasons",
     "second_quality",
     "third_quality",
@@ -441,6 +450,9 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
         json!({"cursor":[{"signal_windows":true}]}),
         json!({"rate_replay":true}),
         json!({"quality_reasons":true}),
+        json!({"channel_timing":true}),
+        json!({"room_id":{"channel_timing":null}}),
+        json!({"filter":[{"ticks_10ms":0}]}),
         json!({"filter":[{"third_quality":1}]}),
         json!({"filter":{"second_quality":1}}),
         json!({"room_id":{"quality":1}}),
@@ -461,6 +473,8 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
     assert!(analysis::query(&analysis).is_err());
     let analysis = json!({"view":"analysis","room_id":"fixture","rate_replay":true});
     assert!(analysis::query(&analysis).is_err());
+    let analysis = json!({"view":"analysis","room_id":"fixture","channel_timing":true});
+    assert!(analysis::query(&analysis).is_err());
     let plain = json!({"room_id":"signal_windows", "cursor":"paired_windows"});
     assert_eq!(filter_capture_query(&plain).ok(), Some(plain));
 }
@@ -478,6 +492,15 @@ fn only_private_capture_pages_can_project_signal_levels() {
         );
     }
     for field in [
+        "channel_timing",
+        "strong_at_zero",
+        "confident_halves",
+        "contrast",
+        "ticks_10ms",
+        "live_zero",
+        "live_corrected",
+        "other_zero",
+        "other_corrected",
         "quality_reasons",
         "quality",
         "second_quality",

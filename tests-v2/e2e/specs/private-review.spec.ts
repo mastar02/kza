@@ -526,6 +526,129 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
   expect(extraRequests).toEqual([])
 })
 
+test('Contrasta el desfase privado al abrir el detalle y lo retira al pausar', async ({ page, context }) => {
+  test.setTimeout(35_000)
+  await startPrivate(page)
+  await page.getByRole('button', { name: 'Casa', exact: true }).click()
+  const reader = await context.newPage()
+  await reader.goto('/obs')
+  const marker = 'Referencia sintética de canales.'
+  let reads = 0
+  await reader.route('**' + captures, async route => {
+    const body = route.request().postDataJSON()
+    if (body?.view !== 'private_review') {
+      expect(body).not.toHaveProperty('channel_timing')
+      expect(body).not.toHaveProperty('quality_reasons')
+      return route.continue()
+    }
+    expect(route.request().method()).toBe('POST')
+    expect(body).toMatchObject({ room_id: 'test-room', before: 0, signal_windows: true, paired_windows: true,
+      rate_replay: true, quality_reasons: true, channel_timing: true })
+    reads++
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    const json = await response.json()
+    const { room_id, at_ms, expires_at } = json.snapshot.rows[0]
+    const failed = { status: 'unavailable', failure: 'quality', quality: 2, text: null, guess: null }
+    const measured = { ...failed, replay: { primary_peak: 0.3, probe_peak: 0.9, primary_ms: 80, probe_ms: 160 },
+      levels: { samples: 38400, peak_abs: 4096, rms_floor: 1250, bias_abs: 1, zeros: 0, zero_run: 0,
+        repeat_frames: 0, near_full: 0, rails: 0, x2_limit: 0, x4_limit: 0,
+        windows: { blocks: 120, quiet: 40, strong: 60, near_full: 0, gap_runs: 2, gap_blocks: 10, max_gap: 6 } } }
+    const paired_windows = {
+      aligned: { blocks: 120, both_quiet: 8, live_quiet_other_strong: 18, other_quiet_live_strong: 27, live_gap: 6, other_gap: 9 },
+      shifted: { blocks: 119, both_quiet: 9, live_quiet_other_strong: 21, other_quiet_live_strong: 23, live_gap: 5, other_gap: 8 },
+    }
+    const contrast = { ticks_10ms: 10, live_zero: 34, live_corrected: 12, other_zero: 44, other_corrected: 9 }
+    const timed = { strong_at_zero: 0, confident_halves: 2, contrast }
+    const capture = (index: number, active: number, timing?: object) => ({
+      room_id, index, at_ms, expires_at, duration_ms: 2400, kind: 'command', session: null, voice: null,
+      admitted: false, older: false, continues: false, interrupted: false, text: marker, alternative: null,
+      changed: false, check: 'unavailable',
+      evaluation: { origin: 'direct', status: 'pending', text: null, changed: false, possible_miss: false,
+        first: { named: false, intent: 'unknown', target: null, percent: null }, second: null, third: null },
+      channels: { live_channel: active, frames: 30, voice_frames: 1, background_frames: 0,
+        power_ratio_db: [null, null], zero_frames: [0, 0], clipped_samples: [0, 0] },
+      signal_trials: { neutral: measured, other_neutral: { ...measured, paired_windows,
+        ...(timing ? { channel_timing: timing } : {}) }, peak: failed, hp100: failed },
+    })
+    json.snapshot.rows = [capture(4, 0), capture(3, 1, { ...timed, contrast: null }),
+      capture(2, 1, { ...timed, contrast: { ...contrast, ticks_10ms: -12 } }), capture(1, 0, timed)]
+    await route.fulfill({ response, json })
+  })
+  const { read, display } = await openRoom(reader)
+  expect(reads).toBe(0)
+  await expect(display).toHaveCount(0)
+  await read.click()
+  const levels = display.locator('details.signal-levels')
+  const evidence = reader.locator('.channel-timing, .timing-absent')
+  const detailText = reader.getByText(/Desfase entre canales|100 ms después|120 ms antes|No se pudo estimar el desfase|no incluye medición de desfase/)
+  await expect(levels).toHaveCount(4)
+  await expect(display).toContainText(marker)
+  await expect(evidence).toHaveCount(0)
+  await expect(detailText).toHaveCount(0)
+  const extra = watchExtraRequests(reader)
+  const url = reader.url()
+  await reader.setViewportSize({ width: 375, height: 840 })
+  for (let i = 0; i < 4; i++) {
+    const level = levels.nth(i)
+    await level.locator(':scope > summary').press('Enter')
+    const pair = level.locator('details.paired-windows')
+    const summary = pair.locator(':scope > summary')
+    await expect(summary).toHaveText('Los dos canales al mismo tiempo')
+    await expect(pair.locator('.channel-timing, .timing-absent, table')).toHaveCount(0)
+    await expect(level.getByText(/desfase|100 ms después|120 ms antes/i)).toHaveCount(0)
+    await summary.press('Enter')
+    const card = pair.locator('.channel-timing')
+    if (i === 3) {
+      await expect(pair.locator('.timing-absent')).toHaveText('Este registro no incluye medición de desfase.')
+      await expect(card).toHaveCount(0)
+      continue
+    }
+    await expect(card).toBeVisible()
+    await expect(card).toContainText('no confirman que se hayan perdido palabras')
+    await expect(card).not.toContainText(marker)
+    await expect(card.locator('audio, video, a, button, form')).toHaveCount(0)
+    if (i === 2) {
+      await expect(card).toContainText('No se pudo estimar el desfase. Las dos mitades dieron estimaciones distintas.')
+      await expect(card.locator('table')).toHaveCount(0)
+      continue
+    }
+    await expect(card).toContainText(i === 0
+      ? 'canal 1 alternativo aparecen unos 100 ms después que en el canal 0 activo'
+      : 'canal 0 alternativo aparecen unos 120 ms antes que en el canal 1 activo')
+    await expect(card).toContainText('215 ventanas de 20 ms')
+    await expect(card).toContainText('los recuentos no miden duración')
+    const table = card.getByRole('table', { name: 'Ventanas con un canal tenue y el otro fuerte' })
+    await expect(table.getByRole('columnheader')).toHaveText(['Canal tenue', 'Sin alinear', 'Al alinear'])
+    await expect(table.getByRole('rowheader')).toHaveText([i + ' · Activo', (1 - i) + ' · Alternativo'])
+    await expect(table.locator('td')).toHaveText(['34', '12', '44', '9'])
+  }
+  await expect(evidence).toHaveCount(4)
+  for (const width of [375, 1366]) {
+    await reader.setViewportSize({ width, height: 840 })
+    expect(await evidence.evaluateAll(cards => cards.every(node =>
+      [node, ...node.querySelectorAll('table, caption, th, td, p')].every(el => {
+        const bounds = el.getBoundingClientRect()
+        return bounds.left >= 0 && bounds.right <= innerWidth && el.scrollWidth <= el.clientWidth
+      })))).toBe(true)
+  }
+  const detail = levels.first().locator('.paired-windows > summary')
+  await detail.press('Space')
+  await expect(levels.first().locator('.channel-timing')).toHaveCount(0)
+  await detail.press('Enter')
+  await expect(levels.first().locator('.channel-timing')).toContainText('100 ms después')
+  expect(reader.url()).toBe(url)
+  expect(reads).toBe(1)
+  expect(extra).toEqual([])
+  await page.getByRole('button', { name: 'Pausar y borrar audios' }).click()
+  await expect(display).toHaveCount(0, { timeout: 7_000 })
+  await expect(evidence).toHaveCount(0)
+  await expect(reader.locator('.paired-windows, .signal-levels')).toHaveCount(0)
+  await expect(reader.getByText(marker, { exact: true })).toHaveCount(0)
+  await expect(detailText).toHaveCount(0)
+  expect(reads).toBe(1)
+})
+
 test('Compara pares de esta página y salta a las diferencias sin copiar lecturas', async ({ page }) => {
   test.setTimeout(30_000)
   await startPrivate(page)

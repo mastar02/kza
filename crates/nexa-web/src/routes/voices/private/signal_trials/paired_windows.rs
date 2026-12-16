@@ -72,3 +72,70 @@ impl Pair {
             && self.aligned.agrees(a, b)
     }
 }
+
+// Optional AC2 diagnostics for the same PW1 pair. A null contrast is an
+// explicit abstention, including when two confident half votes disagree.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Timing {
+    strong_at_zero: u8,
+    confident_halves: u8,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    contrast: Option<Contrast>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Contrast {
+    // Positive when the other channel follows the live one.
+    ticks_10ms: i8,
+    live_zero: u16,
+    live_corrected: u16,
+    other_zero: u16,
+    other_corrected: u16,
+}
+
+impl Timing {
+    // Both readings and PW1 have already passed their own validations.
+    pub(super) fn valid(&self, live: &Reading, other: &Reading) -> bool {
+        let (Some(a), Some(b), Some(pair)) = (&live.levels, &other.levels, &other.paired_windows)
+        else {
+            return false;
+        };
+        let frames = a.samples / 1280;
+        if frames < 30 || a.near_full > 0 || b.near_full > 0 {
+            return self.strong_at_zero == 0
+                && self.confident_halves == 0
+                && self.contrast.is_none();
+        }
+        if self.strong_at_zero > 2 || self.confident_halves > 2 {
+            return false;
+        }
+        let Some(c) = &self.contrast else {
+            return true;
+        };
+        if self.confident_halves != 2
+            || !(-12..=12).contains(&c.ticks_10ms)
+            || (c.ticks_10ms == 0
+                && (self.strong_at_zero != 2
+                    || c.live_zero != c.live_corrected
+                    || c.other_zero != c.other_corrected))
+        {
+            return false;
+        }
+
+        // PW1 has 4f + (4f - 1) windows. Trimming twelve 10 ms ticks
+        // per side removes 24 windows across the two disjoint directions.
+        let support = 8 * frames - 25;
+        let live = u32::from(pair.aligned.live_quiet_other_strong)
+            + u32::from(pair.shifted.live_quiet_other_strong);
+        let other = u32::from(pair.aligned.other_quiet_live_strong)
+            + u32::from(pair.shifted.other_quiet_live_strong);
+        let zero = u32::from(c.live_zero) + u32::from(c.other_zero);
+        zero <= support
+            && u32::from(c.live_corrected) + u32::from(c.other_corrected) <= support
+            && u32::from(c.live_zero) <= live
+            && u32::from(c.other_zero) <= other
+            && live + other <= zero + 24
+    }
+}

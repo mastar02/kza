@@ -1,27 +1,29 @@
 //! RC1. Reject unrequested, out-of-context and malformed indicators before projection.
 use super::{Panel, Value, json, page_for_panel, query, take_panel};
 
-const CAPABILITIES: [&str; 5] = [
+const CAPABILITIES: [&str; 6] = [
     "ambient_signals",
     "signal_windows",
     "paired_windows",
     "rate_replay",
     "quality_reasons",
+    "channel_timing",
 ];
-const PANELS: [Panel; 6] = [
+const PANELS: [Panel; 7] = [
     Panel::Legacy,
     Panel::Ambient,
     Panel::Windows,
     Panel::Paired,
     Panel::Rates,
     Panel::Quality,
+    Panel::Timing,
 ];
 const VIEWS: [&str; 4] = ["neutral", "peak", "hp100", "other_neutral"];
 
 #[test]
 fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
     let bare = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
-    for mask in 0u32..32 {
+    for mask in 0u32..64 {
         let mut body = bare.clone();
         for (i, key) in CAPABILITIES.iter().enumerate() {
             if (mask >> i) & 1 != 0 {
@@ -37,8 +39,11 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
         assert_eq!(body, bare);
         assert!(query(&body).is_ok());
         let mut expected = bare.clone();
-        if mask == 31 {
+        if matches!(mask, 31 | 63) {
             expected["quality_reasons"] = json!(true);
+        }
+        if mask == 63 {
+            expected["channel_timing"] = json!(true);
         }
         assert_eq!(panel.rpc(&body), expected.to_string());
     }
@@ -55,8 +60,11 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
         json!({}),
         json!([true]),
     ] {
-        complete["quality_reasons"] = value;
-        assert!(take_panel(&mut complete.clone()).is_err());
+        for key in ["quality_reasons", "channel_timing"] {
+            let mut bad = complete.clone();
+            bad[key] = value.clone();
+            assert!(take_panel(&mut bad).is_err());
+        }
     }
     let mut unknown = bare;
     unknown["second_quality"] = json!(1);
@@ -121,7 +129,7 @@ fn quality_indicators_are_optional_and_only_exposed_to_the_asking_client() {
         for panel in PANELS {
             assert_eq!(
                 project(&r, panel),
-                (panel == Panel::Quality).then_some(doc.clone())
+                matches!(panel, Panel::Quality | Panel::Timing).then_some(doc.clone())
             );
         }
     }

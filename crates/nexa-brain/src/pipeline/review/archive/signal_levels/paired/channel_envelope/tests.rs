@@ -1,6 +1,7 @@
 //! Synthetic levels only. No files, inference, playback or archive access.
 
 use super::*;
+use serde_json::json;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -268,6 +269,13 @@ fn two_strong_disagreeing_halves_are_an_abstention() {
         let result = evaluate(x, y);
         assert_eq!(result.confident_halves, 2);
         assert!(result.contrast.is_none());
+        let measured = compact(x, y);
+        assert_eq!(
+            json!(measured.parts().1),
+            json!({
+                "strong_at_zero": result.strong_at_zero, "confident_halves": 2, "contrast": null
+            })
+        );
     }
 }
 
@@ -291,9 +299,91 @@ fn malformed_inputs_rejected_even_at_short_or_clipped_edges() {
     }
 }
 
+fn compact(a: &[i16], b: &[i16]) -> PairMeasurement {
+    let Some(measured) = PairMeasurement::measure(&live(a), &other(b)) else {
+        panic!("expected a canonical pair");
+    };
+    measured
+}
+
+#[test]
+fn compact_abstention_preserves_original_windows_and_fits_the_existing_slot() {
+    assert!(size_of::<Envelope>() <= 14);
+    assert!(size_of::<PairMeasurement>() <= size_of::<PairWindows>() + 14);
+    assert!(size_of::<Option<PairMeasurement>>() <= 40);
+    let a = [0_i16; 1280];
+    let b = [1024_i16; 1280];
+    let measurement = compact(&a, &b);
+    let (windows, envelope) = measurement.parts();
+    assert_eq!(counts(*windows), [[4, 0, 4, 0, 0, 0], [3, 0, 3, 0, 0, 0]]);
+    assert_eq!(
+        json!(envelope),
+        json!({
+            "strong_at_zero": 0, "confident_halves": 0, "contrast": null
+        })
+    );
+    assert!(PairMeasurement::measure(&live(&a), &other(&b[1..])).is_none());
+    let mut malformed = live(&a);
+    malformed[..4].copy_from_slice(&(-0.0_f32).to_le_bytes());
+    assert!(PairMeasurement::measure(&malformed, &other(&b)).is_none());
+}
+
+#[test]
+fn compact_contrast_sums_both_phases_on_equal_support_in_both_directions() {
+    let mut left = irregular(20261217);
+    let mut right = left.clone();
+    left[MID - 1..MID + 1].fill(16);
+    right[MID - 2..MID + 2].fill(16);
+    for (live_levels, other_levels) in [(&left, &right), (&right, &left)] {
+        let mut a = signal(live_levels, 0, 2, 0);
+        let aligned = signal(other_levels, 0, -2, 0);
+        // A quiet/strong window in the margin belongs to PW1 alone. At the
+        // centre use unequal dips so counts do not equal the supported gaps.
+        a[..2 * HALF].fill(0);
+        for lag in [-10, 0, 10] {
+            let mut b = signal(other_levels, lag, -2, 0);
+            b[..2 * HALF].fill(1600);
+            let measured = compact(&a, &b);
+            let (windows, envelope) = measured.parts();
+            let Some(full) = PairWindows::measure(&live(&a), &other(&b)) else {
+                panic!("full reference");
+            };
+            assert_eq!(json!(windows), json!(full));
+            let before = oracle(&a, &b);
+            let after = oracle(&a, &aligned);
+            let sum = |phases: [[u16; 6]; 2], column: usize| phases[0][column] + phases[1][column];
+            assert!(sum(counts(*windows), 2) > sum(before, 2));
+            assert!(sum(after, 3) != sum(after, 5) || sum(after, 2) != sum(after, 4));
+            assert_eq!(
+                json!(envelope),
+                json!({
+                    "strong_at_zero": if lag == 0 { 2 } else { 0 }, "confident_halves": 2,
+                    "contrast": {
+                        "ticks_10ms": lag,
+                        "live_zero": sum(before, 2), "live_corrected": sum(after, 2),
+                        "other_zero": sum(before, 3), "other_corrected": sum(after, 3)
+                    }
+                })
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "AC1 release timing on constructed samples only"]
 fn envelope_cost() {
+    timing(assess, |result| result.contrast.is_some());
+}
+
+#[test]
+#[ignore = "AC2 full private pair measurement on constructed samples only"]
+fn pair_measurement_cost() {
+    timing(PairMeasurement::measure, |result| {
+        result.parts().1.contrast.is_some()
+    });
+}
+
+fn timing<T>(measure: impl Fn(&[u8], &[u8]) -> Option<T>, contrasted: impl Fn(&T) -> bool) {
     let levels = irregular(20261216);
     let a = signal(&levels, 0, 2, 0);
     let b = signal(&levels, 10, -2, 64);
@@ -308,10 +398,10 @@ fn envelope_cost() {
         ("silence", other(&vec![0; a.len()]), false),
     ] {
         let run = || {
-            let Some(result) = assess(black_box(&live), black_box(&right)) else {
+            let Some(result) = measure(black_box(&live), black_box(&right)) else {
                 panic!("expected a synthetic pair");
             };
-            assert_eq!(result.contrast.is_some(), positive);
+            assert_eq!(contrasted(&result), positive);
             black_box(result)
         };
         for _ in 0..10 {
@@ -331,7 +421,7 @@ fn envelope_cost() {
             clocks[190],
             clocks[198],
             clocks[200],
-            size_of::<Assessment>()
+            size_of::<T>()
         );
     }
 }

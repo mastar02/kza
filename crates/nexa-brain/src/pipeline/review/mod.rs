@@ -499,11 +499,13 @@ struct PageRequest {
     room_id: String,
     revision: String,
     before: u64,
-    #[serde(default, deserialize_with = "explicit_quality_request")]
+    #[serde(default, deserialize_with = "explicit_detail")]
     quality_reasons: bool,
+    #[serde(default, deserialize_with = "explicit_detail")]
+    channel_timing: bool,
 }
 
-fn explicit_quality_request<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+fn explicit_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     match <bool as serde::Deserialize>::deserialize(d)? {
         true => Ok(true),
         false => Err(serde::de::Error::custom(
@@ -688,9 +690,17 @@ impl Review {
         if q.view != "private_review"
             || q.revision.is_empty()
             || (q.quality_reasons && !body.trim_start().starts_with('{'))
+            || (q.channel_timing && !q.quality_reasons)
         {
             return Err(invalid());
         }
+        let detail = if q.channel_timing {
+            archive::Detail::ChannelTiming
+        } else if q.quality_reasons {
+            archive::Detail::Quality
+        } else {
+            archive::Detail::Basic
+        };
         let room = self
             .scope
             .iter()
@@ -707,7 +717,7 @@ impl Review {
             .ok_or_else(|| Status::failed_precondition("private review paused"))?;
         archive.purge(now);
         let mut page = archive
-            .private_page(room, &q.room_id, q.before, now, q.quality_reasons)
+            .private_page(room, &q.room_id, q.before, now, detail)
             .ok_or_else(|| Status::data_loss("private review unavailable"))?;
         drop(state);
         archive::Archive::preview(&mut page, &q.room_id)
