@@ -43,13 +43,19 @@ def artifact(lines):
     record = matches[0]
     root = exp.ROOT
     exe = Path(record["executable"])
+    debug = root / "target/debug"
+    suffix = re.fullmatch(r"mic_masks-([a-f0-9]{16})", exe.name)
     require(
         record["profile"]["test"] is True
         and {"hardware", "voice-lab"} <= set(record["features"])
         and Path(record["manifest_path"]) == root / "crates/nexa-audiod/Cargo.toml"
         and Path(record["target"]["src_path"]) == root / TEST
-        and exe.parent == root / "target/debug/deps"
-        and re.fullmatch("mic_masks-[a-f0-9]+", exe.name)
+        and suffix is not None
+        and exe.parent
+        in (
+            debug / "deps",
+            debug / "build/nexa-audiod" / suffix[1] / "out",
+        )
         and exe.resolve() == exe
         and exe.is_file()
         and os.access(exe, os.X_OK),

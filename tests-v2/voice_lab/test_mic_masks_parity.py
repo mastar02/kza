@@ -75,9 +75,13 @@ def test_witness_byte_order_missing_values_and_boundaries():
         assert actual[k] == hashlib.sha256(data).hexdigest()
 
 
-def test_require_unique_test_with_own_features_path_and_profile(tmp_path, monkeypatch):
+@pytest.mark.parametrize("layout", ["deps", "build/nexa-audiod/7b48c10746087176/out"])
+def test_require_unique_test_with_own_features_path_and_profile(
+    tmp_path, monkeypatch, layout
+):
     monkeypatch.setattr(exp, "ROOT", tmp_path)
-    binary = tmp_path / "target/debug/deps/mic_masks-12abc"
+    debug = tmp_path / "target/debug"
+    binary = debug / layout / "mic_masks-7b48c10746087176"
     binary.parent.mkdir(parents=True)
     binary.write_bytes(b"fixture")
     binary.chmod(0o700)
@@ -99,9 +103,29 @@ def test_require_unique_test_with_own_features_path_and_profile(tmp_path, monkey
         [json.dumps(row | {"features": ["hardware"]})],
         [json.dumps(row | {"profile": {"test": False}})],
         [json.dumps(row | {"manifest_path": "other"})],
+        [json.dumps(row | {"target": row["target"] | {"src_path": "other"}})],
     ):
         with pytest.raises(exp.Invalid):
             native.artifact(bad)
+    for path in (
+        "build/nexa-audiod/7b48c10746087175/out/mic_masks-7b48c10746087176",
+        "build/another-crate/7b48c10746087176/out/mic_masks-7b48c10746087176",
+        "build/nexa-audiod/7b48c10746087176/mic_masks-7b48c10746087176",
+        "build/nexa-audiod/7b48c10746087176/out/extra/mic_masks-7b48c10746087176",
+        "build/nexa-audiod/7b48/out/mic_masks-7b48",
+        "deps/mic_masks-7b48c10746087176.bak",
+    ):
+        wrong = debug / path
+        wrong.parent.mkdir(parents=True, exist_ok=True)
+        wrong.write_bytes(b"fixture")
+        wrong.chmod(0o700)
+        with pytest.raises(exp.Invalid, match="wrong_artifact"):
+            native.artifact([json.dumps(row | {"executable": str(wrong)})])
+    link = debug / "build/nexa-audiod/c001c001c001c001/out/mic_masks-c001c001c001c001"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(binary)
+    with pytest.raises(exp.Invalid, match="wrong_artifact"):
+        native.artifact([json.dumps(row | {"executable": str(link)})])
     binary.chmod(0o600)
     with pytest.raises(exp.Invalid):
         native.artifact([line])
