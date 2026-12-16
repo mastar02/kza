@@ -92,6 +92,10 @@ def _design():
             "queries": {10, 11},
         }.items()
     }
+    return _targets(grid, groups, requests)
+
+
+def _targets(grid, groups, requests):
     needed = {}
     for initial in tr.INITIALS:
         before = dict(
@@ -194,7 +198,7 @@ def _validate_row(row, case, needs_change):
             )
 
 
-def _index(report, grid, needed, initial, mode):
+def _index(report, grid, needed, initial, mode, protocol):
     _keys(
         report,
         (
@@ -213,7 +217,7 @@ def _index(report, grid, needed, initial, mode):
     mock = report["mock"]
     _keys(mock, ("concurrency", "suggestion"))
     require(
-        report["schema"] == "tr1-score-v1"
+        report["schema"] == f"{protocol}-score-v1"
         and report["production_authorized_by_report"] is False
         and report["initial"] == initial
         and type(mock["concurrency"]) is int
@@ -249,7 +253,7 @@ def _index(report, grid, needed, initial, mode):
     return events
 
 
-def _read(reports, grid, needed):
+def _read(reports, grid, needed, protocol):
     _keys(reports, VERSIONS)
     indexed, geometry = {}, {}
     for version in VERSIONS:
@@ -260,7 +264,7 @@ def _read(reports, grid, needed):
             for initial, modes in states.items():
                 _keys(modes, MODES)
                 for mode, report in modes.items():
-                    e = _index(report, grid, needed[initial], initial, mode)
+                    e = _index(report, grid, needed[initial], initial, mode, protocol)
                     observed = tuple(e[k] for k in GEOMETRY)
                     require(
                         geometry.setdefault(arm, observed) == observed, "tr1_capture"
@@ -334,9 +338,9 @@ def _mode(groups, controls, a, b):
     )
 
 
-def _compare(reports):
-    grid, groups, needed = _design()
-    indexed = _read(reports, grid, needed)
+def _compare(reports, design, protocol):
+    grid, groups, needed = design
+    indexed = _read(reports, grid, needed, protocol)
     controls = {k for k, case in grid.items() if not case["request"]}
     suggestions = {
         v: {a: {i: _suggestions(indexed, v, a, i) for i in tr.INITIALS} for a in ARMS}
@@ -366,7 +370,7 @@ def _compare(reports):
         )
 
     return dict(
-        schema="tr1-diff-v1",
+        schema=f"{protocol}-diff-v1",
         production_authorized_by_report=False,
         per_condition=dict(
             requests=len(grid) - len(controls),
@@ -383,7 +387,7 @@ def _compare(reports):
 def compare(reports):
     """Pair 48 TR1-S reports. Source and receipt authentication precede this step."""
     try:
-        return _compare(reports)
+        return _compare(reports, _design(), "tr1")
     except (
         Invalid,
         KeyError,

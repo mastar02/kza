@@ -50,7 +50,7 @@ def campaign(tmp_path, monkeypatch):
     # Only the upstream authenticated recording, source identity and downstream
     # comparison are doubles. The JSONL, seals, _matrix and summarize are real.
     frozen = cases, {"h90": list(events.values())}, {"h90": raw}
-    monkeypatch.setattr(report, "_frozen", lambda root: frozen)
+    monkeypatch.setattr(report, "_frozen", lambda root, fixture: frozen)
     monkeypatch.setattr(report, "SEAL", sha(encode({"h90": sha(raw)})))
     monkeypatch.setattr(report, "source", lambda: {"git": "e" * 40})
     monkeypatch.setitem(
@@ -118,7 +118,10 @@ def test_resealing_does_not_excuse_crossed_evidence(campaign, fault):
     old = entry[2]
     entry[2] = seal(path.parent)
     assert entry[2] != old
-    assert report._receipts(root, homes, score.INITIALS)["before"][COLUMN] == new
+    assert (
+        report._receipts(root, homes, score.INITIALS, report._ks2())["before"][COLUMN]
+        == new
+    )
     with pytest.raises(ValueError, match="^invalid_tr1_evidence$"):
         report.run(root, label, homes)
     assert not (root / (label + ".json")).exists()

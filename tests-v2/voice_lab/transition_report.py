@@ -1,7 +1,9 @@
 """Verify two TR1 simulations against one independently sealed KS2 recording bank."""
 
+from dataclasses import dataclass
 from pathlib import Path
 import re
+from typing import Callable
 
 import boundary_proof as proof
 import endpoint_reads as reads
@@ -48,19 +50,34 @@ def source():
     )
 
 
-def _frozen(root):
-    folder = root / READER
+@dataclass(frozen=True)
+class Fixture:
+    """Fixed by the protocol module, never constructed from command-line paths."""
+
+    name: str
+    bank: str
+    run_prefix: str
+    reader: str
+    producer: str
+    capture: tuple[str, str]
+    seal: str
+    manifest: str
+    inputs: Callable
+
+
+def _frozen(root, fixture):
+    folder = root / fixture.reader
     require(folder.resolve() == folder, "tr1_reader_path")
     identity = ks._inventory(folder)
     body = read(folder / ks.REPORT, 2**20)
-    require(sha(body) == SEAL, "tr1_reader_seal")
+    require(sha(body) == fixture.seal, "tr1_reader_seal")
     record = reads.parse(body)
     require(
-        record["schema"] == "nexa-ks2-reads-v1"
-        and record["source"]["git"] == PRODUCER
+        record["schema"] == f"nexa-{fixture.bank}-reads-v1"
+        and record["source"]["git"] == fixture.producer
         and record["synthetic_only"] is True
         and record["production_authorized_by_report"] is False
-        and record["manifest"] == ks.MANIFEST,
+        and record["manifest"] == fixture.manifest,
         "tr1_origin",
     )
     columns = {arm: ks._column(folder, arm) for arm in ARMS}
@@ -68,7 +85,7 @@ def _frozen(root):
         record["files"] == {k: sha(v) for k, v in columns.items()},
         "tr1_columns",
     )
-    bank, cases, events, meta = ks._inputs(root, CAPTURE)
+    bank, cases, events, meta = fixture.inputs(root, fixture.capture)
     require(
         encode(record["capture"]) == encode(meta)
         and set(events) == set(ARMS)
@@ -85,7 +102,7 @@ def _frozen(root):
     return cases, events, columns
 
 
-def _receipts(root, homes, initials):
+def _receipts(root, homes, initials, fixture):
     require(set(homes) == set(VERSIONS), "tr1_versions")
     arms = tuple(f"{initial}-{arm}" for initial in initials for arm in ARMS)
     inventory = {"input", "output.pins", "commit"} | {
@@ -95,7 +112,7 @@ def _receipts(root, homes, initials):
     for version in VERSIONS:
         folder, commit, pin = homes[version]
         require(
-            re.fullmatch(r"rc40trks[a-z0-9-]{1,36}", folder)
+            re.fullmatch(re.escape(fixture.run_prefix) + r"[a-z0-9-]{1,36}", folder)
             and re.fullmatch(r"[0-9a-f]{40}", commit)
             and PIN.fullmatch(pin),
             "tr1_contract",
@@ -107,7 +124,7 @@ def _receipts(root, homes, initials):
             and {p.name for p in path.iterdir()} == inventory,
             "tr1_inventory",
         )
-        result[version] = proof.receipt_files(path, arms, pin, commit, SEAL)
+        result[version] = proof.receipt_files(path, arms, pin, commit, fixture.seal)
     require(homes["before"][0] != homes["after"][0], "tr1_same_run")
     return result
 
@@ -139,14 +156,34 @@ def _matrix(inputs, bodies, score, initials):
     return reports
 
 
+def _ks2():
+    return Fixture(
+        "tr1",
+        "ks2",
+        "rc40trks",
+        READER,
+        PRODUCER,
+        CAPTURE,
+        SEAL,
+        ks.MANIFEST,
+        ks._inputs,
+    )
+
+
 def run(root, label, homes, verify=None):
-    from transition_score import INITIALS, summarize
+    from transition_score import summarize
     from transition_diff import compare
+
+    return _paired(root, label, homes, verify, _ks2(), source, summarize, compare)
+
+
+def _paired(root, label, homes, verify, fixture, provenance, summarize, compare):
+    from transition_score import INITIALS
 
     require(
         root == exp.outside(root)
         and root.is_dir()
-        and re.fullmatch(r"tr1-report-[a-z0-9-]{1,40}", label),
+        and re.fullmatch(re.escape(fixture.name) + r"-report-[a-z0-9-]{1,40}", label),
         "tr1_arguments",
     )
     output = root / (label + ".json")
@@ -162,19 +199,19 @@ def run(root, label, homes, verify=None):
         ),
         "tr1_target",
     )
-    src = source()
-    bodies = _receipts(root, homes, INITIALS)
-    frozen = _frozen(root)
+    src = provenance()
+    bodies = _receipts(root, homes, INITIALS, fixture)
+    frozen = _frozen(root, fixture)
     reports = _matrix(frozen, bodies, summarize, INITIALS)
     data = encode(
         dict(
-            schema="nexa-tr1-report-v1",
+            schema=f"nexa-{fixture.name}-report-v1",
             synthetic_only=True,
             production_authorized_by_report=False,
             source=src,
-            capture_sha256=CAPTURE[1],
-            reads_sha256=SEAL,
-            reader_git=PRODUCER,
+            capture_sha256=fixture.capture[1],
+            reads_sha256=fixture.seal,
+            reader_git=fixture.producer,
             brain={k: homes[k][1] for k in VERSIONS},
             receipts_sha256={k: homes[k][2] for k in VERSIONS},
             reports=reports,
@@ -183,9 +220,9 @@ def run(root, label, homes, verify=None):
     )
     require(
         0 < len(data) <= MAX
-        and _receipts(root, homes, INITIALS) == bodies
-        and _frozen(root) == frozen
-        and source() == src,
+        and _receipts(root, homes, INITIALS, fixture) == bodies
+        and _frozen(root, fixture) == frozen
+        and provenance() == src,
         "tr1_drift",
     )
     if verify is None:
@@ -198,26 +235,30 @@ def run(root, label, homes, verify=None):
 
 
 def main(argv=None):
-    p = exp.Parser(description=__doc__, allow_abbrev=False)
+    return _cli(argv, run, "TR1", __doc__)
+
+
+def _cli(argv, runner, name, description):
+    p = exp.Parser(description=description, allow_abbrev=False)
     p.add_argument("root", type=Path)
     p.add_argument("label")
-    for name in VERSIONS:
+    for version in VERSIONS:
         p.add_argument(
-            "--" + name, nargs=3, required=True, metavar=("RUN", "COMMIT", "SHA256")
+            "--" + version, nargs=3, required=True, metavar=("RUN", "COMMIT", "SHA256")
         )
     p.add_argument("--verify")
     try:
         a = p.parse_args(argv)
-        print(run(a.root, a.label, {k: getattr(a, k) for k in VERSIONS}, a.verify))
+        print(runner(a.root, a.label, {k: getattr(a, k) for k in VERSIONS}, a.verify))
         return 0
     except (ImportError, RuntimeError):
-        print("TR1 unavailable")
+        print(name, "unavailable")
         return 3
     except (exp.Invalid, OSError, ValueError, KeyError, TypeError):
-        print("TR1 rejected")
+        print(name, "rejected")
         return 2
     except Exception:
-        print("TR1 internal error")
+        print(name, "internal error")
         return 4
 
 
