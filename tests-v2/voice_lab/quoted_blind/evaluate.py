@@ -8,6 +8,7 @@ import measure
 import paired_brain_score as checks
 
 from . import evidence
+from .seals import BLIND, RESERVE, Seal
 
 # Fixed refusal notices from events.rs and dispatch.rs, never a clarification,
 # a clock answer, a model completion or a substring of a longer answer.
@@ -17,8 +18,17 @@ LIGHT_TARGETS = {"light.fixture", "light.grupo_escritorio"}
 
 def plan() -> list[dict]:
     """Only the synthetic utterance fields enter Brain, never the expected labels."""
-    clips, _ = evidence.frozen()
-    evidence.canonical(clips)
+    return _plan(BLIND)
+
+
+def plan_reserve() -> list[dict]:
+    """Use the independently sealed 120-case set with the same input protocol."""
+    return _plan(RESERVE)
+
+
+def _plan(bank: Seal) -> list[dict]:
+    clips, _ = evidence.frozen(bank)
+    evidence.canonical(clips, bank)
     return clips
 
 
@@ -168,14 +178,25 @@ def _summary(rows: dict[str, dict], baseline: dict[str, dict]) -> dict:
 
 def score(raw: bytes, profiles: dict[str, bytes]) -> dict:
     """Validate three complete runs before reporting any score. No speech in the report."""
-    clips, labels = evidence.frozen()
-    if type(raw) is not bytes or raw != evidence.canonical(clips):
+    return _score(raw, profiles, BLIND)
+
+
+def score_reserve(raw: bytes, profiles: dict[str, bytes]) -> dict:
+    """Score only the 120-case reserve, with a separate clip and digest namespace."""
+    return _score(raw, profiles, RESERVE)
+
+
+def _score(raw: bytes, profiles: dict[str, bytes], bank: Seal) -> dict:
+    clips, labels = evidence.frozen(bank)
+    if type(raw) is not bytes or raw != evidence.canonical(clips, bank):
         raise ValueError("different_blind_plan")
     if type(profiles) is not dict or profiles.keys() != evidence.PROFILES.keys():
         raise ValueError("wrong_profiles")
     runs, loads, reports = {}, {}, {}
     for profile in evidence.PROFILES:
-        data, loads[profile] = evidence.receipts(profiles[profile], profile, clips)
+        data, loads[profile] = evidence.receipts(
+            profiles[profile], profile, clips, bank
+        )
         runs[profile] = {
             key: _decision(expected, data[key]) for key, (_, expected) in labels.items()
         }
@@ -211,8 +232,8 @@ def score(raw: bytes, profiles: dict[str, bytes]) -> dict:
         scope="synthetic_text_mock_brain_only",
         production_authorized_by_report=False,
         initial_light_on=False,
-        cases_sha256=evidence.CASES_SHA,
-        input_sha256=evidence.INPUT_SHA,
+        cases_sha256=bank.cases_sha,
+        input_sha256=bank.input_sha,
         profiles=reports,
         cases=cases,
     )

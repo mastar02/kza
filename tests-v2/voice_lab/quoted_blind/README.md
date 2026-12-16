@@ -104,3 +104,21 @@ Para comparar versiones, cruzar cada ID con el mismo perfil y huella de entrada.
 
 Ejecutar `python -m pytest -q test_quoted_blind*.py` para cubrir el sello,
 el transporte y las cinco expectativas con recibos simulados.
+
+## Segunda reserva
+
+El módulo `quoted_blind.evaluate` mantiene `plan()` y `score(raw, profiles)`
+para los 96 casos iniciales. Para la reserva de 120 usar únicamente
+`plan_reserve()` y `score_reserve(raw, profiles)`. La serialización, las tres
+condiciones del modelo y el criterio por etiqueta son idénticos en ambos bancos.
+Los identificadores van de `blind-qr001` a `blind-qr120`. Se mantienen
+48 controles `silent`, 40 controles `no_effect`, 16 consultas y ocho órdenes
+de cada sentido.
+
+El TSV de la reserva en `daea4a15` tiene SHA-256
+`19b071f2a2dc8625a1b3f78ac770e4391d145c9e4a52652cf802fb5ea0073d43`.
+La entrada canónica ocupa 38.344 bytes con SHA-256
+`66165a147618840e756201baa92e1fe210f77105a4758712189b6f5a6e3e017e`.
+Cada función usa un banco fijo. Un lote de otro banco, una fila sin su
+identidad o una huella distinta invalida el informe completo. Comparar
+revisiones dentro de cada reserva por separado.

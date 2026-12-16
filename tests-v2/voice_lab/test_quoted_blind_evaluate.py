@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from quoted_blind import evaluate, evidence
-from quoted_blind.evidence import INPUT_SHA
+from quoted_blind.seals import BLIND, RESERVE
 
 
 def _encode(row):
@@ -17,13 +17,13 @@ def _encode(row):
     ).encode()
 
 
-def _receipt(key, label, proposal):
+def _receipt(key, label, proposal, digest=BLIND.input_sha):
     service = label in ("on", "off")
     admitted = service or label == "query"
     row = dict(
         id="blind-" + key,
         clip=0,
-        input_sha256=list(bytes.fromhex(INPUT_SHA)),
+        input_sha256=list(bytes.fromhex(digest)),
         suggestion=proposal,
         concurrency=4,
         max_in_flight=4,
@@ -64,9 +64,18 @@ def _receipt(key, label, proposal):
 
 @pytest.fixture(scope="module")
 def run():
-    clips = evaluate.plan()
+    return _synthetic_run(evaluate.plan(), "quoted_blind")
+
+
+@pytest.fixture(scope="module")
+def reserve():
+    return _synthetic_run(evaluate.plan_reserve(), "quoted_reserve")
+
+
+def _synthetic_run(clips, folder):
     raw = b"".join(map(_encode, clips))
-    table = Path(__file__).with_name("quoted_blind") / "cases.tsv"
+    digest = hashlib.sha256(raw).hexdigest()
+    table = Path(__file__).with_name(folder) / "cases.tsv"
     labels = [
         line.split("\t") for line in table.read_text(encoding="utf8").splitlines()
     ]
@@ -74,7 +83,7 @@ def run():
     for name in ("silent", "turn_on", "turn_off"):
         offer = None if name == "silent" else name
         profiles[name] = b"".join(
-            _encode(_receipt(key, label, offer)) for key, _, label, _ in labels
+            _encode(_receipt(key, label, offer, digest)) for key, _, label, _ in labels
         )
     return raw, profiles
 
@@ -102,6 +111,86 @@ def test_canonical_plan_exactly_matches_ordered_blind_inputs(run):
     )
     clips[0]["reads"][0]["text"] = ""
     assert b"".join(map(_encode, evaluate.plan())) == raw
+
+
+def test_reserve_is_disjoint_and_scores_all_five_outcomes(reserve):
+    raw, profiles = reserve
+    assert len(raw) == 38344
+    assert (
+        hashlib.sha256(raw).hexdigest()
+        == "66165a147618840e756201baa92e1fe210f77105a4758712189b6f5a6e3e017e"
+    )
+    clips = evaluate.plan_reserve()
+    assert [clip["id"] for clip in clips] == [f"blind-qr{i:03}" for i in range(1, 121)]
+    assert all(not {"expected", "group"}.intersection(clip) for clip in clips)
+    assert {clip["id"] for clip in clips}.isdisjoint(
+        clip["id"] for clip in evaluate.plan()
+    )
+    report = evaluate.score_reserve(raw, profiles)
+    assert report["cases_sha256"] == RESERVE.cases_sha
+    assert report["input_sha256"] == RESERVE.input_sha
+    assert list(report["cases"]) == [clip["id"] for clip in clips]
+    for profile in report["profiles"].values():
+        assert profile["total"]["n"] == profile["total"]["complete"] == 120
+        assert profile["total"]["incomplete_ids"] == []
+        assert {k: r["counts"]["hit"] for k, r in profile["by_expected"].items()} == {
+            "on": 8,
+            "off": 8,
+            "silent": 48,
+            "query": 16,
+            "no_effect": 40,
+        }
+    output = json.dumps(report, ensure_ascii=False)
+    assert all(clip["reads"][0]["text"] not in output for clip in clips)
+
+
+def test_accept_only_frozen_banks_without_external_paths():
+    for arbitrary in (None, Path("cases.tsv"), BLIND._replace(prefix="qr")):
+        with pytest.raises(ValueError, match="unknown_bank"):
+            evidence.frozen(arbitrary)
+
+
+def test_independent_corpora_cannot_be_interchanged(run, reserve):
+    for scorer, (raw, profiles), (other_raw, other_profiles) in (
+        (evaluate.score, run, reserve),
+        (evaluate.score_reserve, reserve, run),
+    ):
+        with pytest.raises(ValueError, match="different_blind_plan"):
+            scorer(other_raw, other_profiles)
+        with pytest.raises(ValueError, match="wrong_receipt_count"):
+            scorer(raw, other_profiles)
+        foreign = json.loads(other_profiles["turn_on"].splitlines()[0])
+        for field in ("id", "input_sha256"):
+            with pytest.raises(ValueError, match="invalid_receipt"):
+                scorer(raw, _modified(profiles, {0: {field: foreign[field]}}))
+
+
+def test_reserve_does_not_credit_truncated_or_incomplete_evidence(reserve):
+    raw, profiles = reserve
+    with pytest.raises(ValueError, match="wrong_receipt_count"):
+        evaluate.score_reserve(
+            raw, profiles | {"turn_off": profiles["turn_off"].split(b"\n", 1)[1]}
+        )
+    changed = _modified(
+        profiles, {i: dict(reads_requested=2, missing_read=True) for i in range(120)}
+    )
+    summary = evaluate.score_reserve(raw, changed)["profiles"]["turn_on"]["total"]
+    assert summary["n"] == summary["incomplete"] == summary["misses"] == 120
+    assert (
+        summary["complete"]
+        == summary["counts"]["hit"]
+        == summary["counts"]["local_hit"]
+        == 0
+    )
+    assert summary["counts"]["observed_action"] == 16
+    assert len(summary["lost_vs_silent"]) == 120
+
+
+@pytest.mark.parametrize("builder", [evaluate.plan, evaluate.plan_reserve])
+def test_changed_case_file_is_rejected_before_serialization(builder, monkeypatch):
+    monkeypatch.setattr(Path, "read_bytes", lambda _: b"altered")
+    with pytest.raises(ValueError, match="different_frozen_cases"):
+        builder()
 
 
 def test_all_outcomes_scored_without_crediting_unrequested_model_offers(run):
@@ -179,7 +268,7 @@ def test_input_must_be_the_exact_canonical_bytes(run, transform):
         {"concurrency": 4.0},
         {"input_sha256": []},
         {"input_sha256": [0] * 32},
-        {"input_sha256": list(map(float, bytes.fromhex(INPUT_SHA)))},
+        {"input_sha256": list(map(float, bytes.fromhex(BLIND.input_sha)))},
         {"multi_rate_gate": "matched"},
         {"command_tail": "continued"},
         {"tail_checked": 0},
