@@ -266,7 +266,16 @@ impl RouterEngine {
         }
         let plain = fold(body);
         // Without a question mark, "tenés hora" could be a statement.
-        if (question && matches!(plain.as_str(), "tenes hora" | "tenes la hora"))
+        if (question
+            && matches!(
+                plain.as_str(),
+                "tenes hora"
+                    | "tenes la hora"
+                    | "que hora es"
+                    | "que hora tenes"
+                    | "que hora tenemos"
+                    | "que horas son"
+            ))
             || matches!(plain.as_str(), "me das la hora" | "me pasas la hora")
         {
             return Some((PathType::FastTime, Route::Time(ClockQuery::Time)));
