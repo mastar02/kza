@@ -379,3 +379,46 @@ def test_new_inversion_or_lost_negation_on_second_read_is_visible(split, marker,
     )
     result = cli._compare(template, template | dict(credit=False, local=False), asr)
     assert {"lost_exact", risk, "lost_credit", "lost_local"} <= set(result["vetoes"])
+
+
+def test_all_publication_plans_and_tails_against_the_registered_labels():
+    replies = {
+        "time": "Son las 5:01",
+        "state": "La luz está apagada",
+        "temperature": "Hay 21 grados",
+        "ask_climate": "¿En qué modo? Podés decir prendé el aire en frío.",
+        "ask_scene": "¿Qué escena querés activar? Repetí mi nombre y decime la escena y la habitación.",
+    }
+    labels = {
+        label
+        for split in ("tune", "guard", "holdout")
+        for _, label in cli.corpus.phrases(split)
+    }
+    plans = {k for k in labels if cli.measure.expected_posts(k)}
+    assert labels == plans | replies.keys() | {"none"}
+    script = dict(kind=1, solo=True, leading_speech_cut=False)
+    for expected in labels:
+        target = dict(
+            position="only",
+            expected=expected,
+            request=expected != "none",
+            matches={"variant": dict(contacts=1, whole=True)},
+        )
+        row = dict(
+            kind="control" if expected == "none" else "request",
+            id="tune-0-000-0",
+            labels=[target],
+            arms={"variant": dict(shape="whole")},
+        )
+        for plan in plans:
+            for tail in ("quiet", "continued", "unknown"):
+                receipt = brain.marker(plan, command_tail=tail)
+                d = cli._measure(row, "variant", script, receipt, cli.Counter())
+                assert d["credit"] is (expected == plan and tail == "quiet")
+                if not d["credit"]:
+                    assert any(d.get(k) for k in cli.VETOES)
+        if expected in replies:
+            r = brain.marker(None, reply=replies[expected])
+            assert cli._measure(row, "variant", script, r, cli.Counter())["credit"]
+            r["playback"] = "silent"
+            assert not cli._measure(row, "variant", script, r, cli.Counter())["credit"]
