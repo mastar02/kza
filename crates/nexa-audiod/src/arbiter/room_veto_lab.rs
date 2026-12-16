@@ -265,8 +265,8 @@ mod tests {
             alone: true,
             ambiguous: false,
         };
-        for i in 10..12 {
-            s.rooms[1].1[i] = signal(t, i as u64, 0.2, 0.004);
+        for point in s.rooms[1].1.range_mut(10..12) {
+            point.level = Level::voiced(0.2, 1., 0.004);
         }
         assert_eq!(s.restrict("a", at, solo), solo);
         assert_eq!(s.restrict("a", at, ambiguous), ambiguous);
@@ -299,13 +299,13 @@ mod tests {
         let t = Instant::now();
         let at = t + Duration::from_millis(1200);
         let mut s = array(t, 0.04, 0.004);
-        for i in 0..20 {
+        for (i, point) in s.rooms[0].1.iter_mut().enumerate() {
             let (raw, floor) = if i < 9 { (0.08, 0.008) } else { (0.04, 0.002) };
-            s.rooms[0].1[i].level = Level::voiced(raw, 1., floor);
+            point.level = Level::voiced(raw, 1., floor);
         }
         assert!(!s.clear("a", at));
-        for i in 10..13 {
-            s.rooms[0].1[i].level = Level::voiced(0.08, 1., 0.002);
+        for point in s.rooms[0].1.range_mut(10..13) {
+            point.level = Level::voiced(0.08, 1., 0.002);
         }
         assert!(s.clear("a", at));
     }
@@ -316,14 +316,14 @@ mod tests {
         let at = t + Duration::from_millis(1200);
         for (index, clear) in [(0, false), (16, false), (17, true)] {
             let mut s = array(t, 0., 0.004);
-            for i in index..index + 3 {
-                s.rooms[1].1[i].level = Level::voiced(0.07, 1., 0.004);
+            for point in s.rooms[1].1.range_mut(index..index + 3) {
+                point.level = Level::voiced(0.07, 1., 0.004);
             }
             assert_eq!(s.clear("a", at), clear);
         }
         let mut s = array(t, 0., 0.004);
-        for i in 0..3 {
-            s.rooms[1].1[i].level = Level::voiced(0.07, 1., 0.004);
+        for point in s.rooms[1].1.range_mut(..3) {
+            point.level = Level::voiced(0.07, 1., 0.004);
         }
         assert!(s.clear("a", at + Duration::from_millis(80)));
     }
