@@ -261,6 +261,24 @@ fn named_light_body(text: &str) -> Option<&str> {
     .then_some(body)
 }
 
+/// Veto only. A trailing withdrawal can send a complete named switch to
+/// conversation. Never pass the prefix to a router or infer a new command.
+pub(super) fn retracted_named_light(text: &str) -> bool {
+    if text.chars().any(char::is_control) {
+        return false;
+    }
+    let normalized = nexa_nlu::normalize::normalize_utterance(text);
+    let plain = normalized.strip_suffix(['.', '!']).unwrap_or(&normalized);
+    plain
+        .strip_suffix("mejor no")
+        .and_then(|prefix| {
+            prefix
+                .strip_suffix(", ")
+                .or_else(|| prefix.strip_suffix([',', ' ']))
+        })
+        .is_some_and(|prefix| named_light_body(prefix).is_some())
+}
+
 /// Require an exact imperative in the original transcript as well as the
 /// accepted typed route. Do not turn a question, quote, elision or fragment
 /// into an action by discarding punctuation or relying on a fuzzy match.
@@ -464,6 +482,42 @@ mod tests {
             "Nexa, apagar la luz",
         ] {
             assert_eq!(named_light_body(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn withdrawal_is_confined_to_a_complete_named_switch_and_terminal_correction() {
+        for text in [
+            "Nexa, apagá la luz, mejor no",
+            "Nexa, prendé la luz, mejor no.",
+            "NEXA ENCENDÉ LAS LUCES MEJOR NO",
+            "Nexa, enciende la luz. Mejor no.",
+            "¡Nexa, apaga las luces,mejor no!",
+        ] {
+            assert!(retracted_named_light(text), "{text}");
+            assert!(named_light_body(text).is_none(), "{text}");
+        }
+        for text in [
+            "Nexa, apagá la luz",
+            "Nexa, ¿apagá la luz, mejor no?",
+            "Nexa, apagá la luz, ¿mejor no?",
+            "Nexa, ¿cómo está la luz?, mejor no",
+            "Nexa, apagá la luz, mejor no?",
+            "Nexa, explicame qué significa mejor no",
+            "Nexa, dijo «apagá la luz», mejor no",
+            "Nexa, «apagá la luz», mejor no",
+            "Dijo Nexa, apagá la luz, mejor no",
+            "Nexa, apagá la luz\nmejor no",
+            "Nexa, apagá la luz, mejor no lo hagas",
+            "Nexa, apagá la luz y el aire, mejor no",
+            "Nexa, cancelá el temporizador, mejor no",
+            "Nexa, apagá el escritorio, mejor no",
+            "Nexa, apagá la luz del living, mejor no",
+            "Nexa, apagá la luzmejor no",
+            "Alexa, prendé la luz, mejor no",
+            "Apagá la luz, mejor no",
+        ] {
+            assert!(!retracted_named_light(text), "{text}");
         }
     }
 
