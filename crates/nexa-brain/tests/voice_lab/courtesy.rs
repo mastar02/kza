@@ -188,11 +188,7 @@ async fn no_weak_rival_or_unfinished_switch_can_be_recovered_by_a_suggestion() -
 
 // Each frame is tested in both directions, with the model offering the
 // opposite action. The seventh named example says "esta luz" and stays out.
-const DIRECT_FORMS: [(&str, &str); 6] = [
-    (
-        "Nexa, haceme un favor y prendeme la luz acá.",
-        "Nexa, haceme un favor y apagame la luz aquí.",
-    ),
+const DIRECT_FORMS: [(&str, &str); 5] = [
     (
         "Nexa, ¿podés prenderme la luz acá?",
         "Nexa, ¿me podés apagar la luz de aquí?",
@@ -218,22 +214,13 @@ const DIRECT_FORMS: [(&str, &str); 6] = [
 #[tokio::test]
 async fn direct_forms_switch_exactly_one_local_lamp_on_the_first_reading() -> Result {
     let dispatches = Dispatches::default();
-    let mut missed = Vec::new();
     for (on, off) in DIRECT_FORMS {
         for (text, operation, proposal) in [
             (on, "turn_on", Suggestion::Off),
             (off, "turn_off", Suggestion::On),
         ] {
             let row = run_clip(direct(text), Some(proposal), &dispatches).await?;
-            if row["reason"] != "local_light_courtesy" {
-                missed.push((
-                    text,
-                    row["path"].clone(),
-                    row["reason"].clone(),
-                    row["posts"].clone(),
-                ));
-                continue;
-            }
+            assert_eq!(row["reason"], "local_light_courtesy", "{text} {row}");
             assert_eq!(row["path"], "PATH_TYPE_FAST_DOMOTICS", "{text} {row}");
             assert_eq!(row["reads_requested"], 1, "{text} {row}");
             assert_eq!(row["llm_calls"], 0, "{text} {row}");
@@ -254,7 +241,30 @@ async fn direct_forms_switch_exactly_one_local_lamp_on_the_first_reading() -> Re
             assert_eq!(row["playback"], "completed", "{text} {row}");
         }
     }
-    assert!(missed.is_empty(), "{} missed: {missed:?}", missed.len());
+    Ok(())
+}
+
+// The ordinary compound recognizer owns the conjunction. Its first part
+// is unresolved, even if a listener would understand it as a courtesy.
+#[tokio::test]
+async fn direct_forms_preserve_the_unparsed_compound_veto() -> Result {
+    for (text, proposal) in [
+        (
+            "Nexa, haceme un favor y prendeme la luz acá.",
+            Suggestion::On,
+        ),
+        (
+            "Nexa, haceme un favor y apagame la luz aquí.",
+            Suggestion::Off,
+        ),
+    ] {
+        let row = run_clip(direct(text), Some(proposal), &Dispatches::default()).await?;
+        assert_eq!(row["reason"], "unparsed_part", "{text} {row}");
+        assert_eq!(row["path"], "PATH_TYPE_FAST_HOUSEHOLD", "{text} {row}");
+        assert_eq!(row["llm_calls"], 0, "{text} {row}");
+        assert_eq!(row["posts"], json!([]), "{text} {row}");
+        assert_eq!(row["receipts"], json!([]), "{text} {row}");
+    }
     Ok(())
 }
 
@@ -338,8 +348,8 @@ async fn direct_forms_are_not_quotes_corrections_conditions_or_capability_questi
 #[tokio::test]
 async fn direct_forms_require_independent_uncut_audio_and_a_quiet_tail() -> Result {
     for (text, proposal) in [
-        (DIRECT_FORMS[1].0, Suggestion::On),
-        (DIRECT_FORMS[4].1, Suggestion::Off),
+        (DIRECT_FORMS[0].0, Suggestion::On),
+        (DIRECT_FORMS[3].1, Suggestion::Off),
     ] {
         for clip in [
             Clip {

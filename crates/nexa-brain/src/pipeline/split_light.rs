@@ -192,6 +192,71 @@ fn local_request(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
     Some((core, operation))
 }
 
+/// A single local reference, with at most one closing after an imperative.
+/// In "ahora, gracias" the only target is the preceding bare "la luz".
+fn local_scope(scope: &str, imperative: bool) -> bool {
+    let place = if !imperative {
+        scope
+    } else if let Some(before) = scope.strip_suffix(", gracias") {
+        if before == "ahora" {
+            return true;
+        }
+        before
+    } else if let Some(before) = scope
+        .strip_suffix(" porfa")
+        .or_else(|| scope.strip_suffix(" por favor"))
+    {
+        before.strip_suffix(',').unwrap_or(before)
+    } else {
+        scope
+    };
+    if place == "de donde estoy" {
+        return true;
+    }
+    let here = place.strip_prefix("de ").unwrap_or(place);
+    matches!(
+        here.strip_suffix(" adentro").unwrap_or(here),
+        "acá" | "aca" | "aquí" | "aqui"
+    )
+}
+
+/// Recognize the complete singular request before normalizing its verb.
+/// Interrogative forms require a first-person beneficiary. Preserve
+/// punctuation and never search inside a second clause.
+fn local_verb(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
+    let (request, question) = if let Some(query) = body.strip_prefix('¿') {
+        (query.strip_suffix('?')?, true)
+    } else {
+        (body.strip_suffix(['.', '!']).unwrap_or(body), false)
+    };
+    let (head, scope) = request.split_once(" la luz ")?;
+    let (frame, word) = head.rsplit_once(' ').unwrap_or(("", head));
+    // The ordinary parser recognizes the imperative and fails on its
+    // qualifier. A request with a conjugated lead must be unclaimed.
+    if frame.is_empty() != unknown_room || !local_scope(scope, frame.is_empty()) {
+        return None;
+    }
+    let verb = match frame {
+        "" if !question => word.strip_suffix("me").unwrap_or(word),
+        "me" => word.strip_suffix('s')?,
+        "me podés" | "me podes" if word.is_ascii() => word.strip_suffix('r')?,
+        "podés" | "podes" if word.is_ascii() => word.strip_suffix("rme")?,
+        "te pido que" if !question => match word {
+            "apagues" | "apagués" => "apaga",
+            "prendas" | "prendás" => "prende",
+            "enciendas" | "encendás" | "encendas" => "encende",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let operation = match verb {
+        "apaga" | "apagá" => Operation::Off,
+        "prende" | "prendé" | "encende" | "encendé" => Operation::On,
+        _ => return None,
+    };
+    Some((verb, operation))
+}
+
 impl Brain {
     /// A single switch in the uniquely identified room, independently
     /// resolved by both the surface check and the ordinary device grammar.
@@ -215,9 +280,16 @@ impl Brain {
         let body = ["nexa, ", "nexa ", "nexa. "]
             .iter()
             .find_map(|prefix| text.strip_prefix(prefix))?;
-        let body = body.strip_suffix(['.', '!']).unwrap_or(body);
-        let normalized = fold(body);
-        let (instruction, operation) = local_request(&normalized, unknown_room)?;
+        let normalized = fold(body.strip_suffix(['.', '!']).unwrap_or(body));
+        let canonical;
+        let (instruction, operation) =
+            if let Some(existing) = local_request(&normalized, unknown_room) {
+                existing
+            } else {
+                let (verb, op) = local_verb(body, unknown_room)?;
+                canonical = format!("{verb} la luz");
+                (canonical.as_str(), op)
+            };
         let room = u.room_id.as_str();
         let GrammarMatch::Command(command) =
             CommandGrammar::default().parse(instruction, Some(room))
@@ -330,6 +402,47 @@ pub(super) fn review_candidate(u: &AudioUtterance, turn: &RoutedTurn) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_forms_keep_their_verb_and_require_the_full_scope_and_route() {
+        for (frame, imperative, operation) in [
+            ("me prendés", false, Operation::On),
+            ("me podés apagar", false, Operation::Off),
+            ("podes encenderme", false, Operation::On),
+            ("te pido que prendas", false, Operation::On),
+            ("te pido que apagués", false, Operation::Off),
+            ("apagame", true, Operation::Off),
+            ("encendé", true, Operation::On),
+        ] {
+            for scope in ["acá", "aquí", "de aca adentro", "de donde estoy"] {
+                let body = format!("{frame} la luz {scope}");
+                let (verb, parsed) = local_verb(&body, imperative).expect("valid local frame");
+                assert_eq!(parsed, operation, "{body}");
+                let GrammarMatch::Command(cmd) =
+                    CommandGrammar::default().parse(&format!("{verb} la luz"), Some("cocina"))
+                else {
+                    panic!("unparsed {body}");
+                };
+                assert_eq!(cmd.operation, operation);
+                assert_eq!(cmd.domain, Domain::Light);
+                assert_eq!(cmd.room.as_deref(), Some("cocina"));
+                assert_eq!(local_verb(&body, !imperative), None);
+                for surface in [
+                    format!("no {body}"),
+                    format!("«{body}»"),
+                    format!("{body}, no"),
+                    format!("{body} y el aire"),
+                    format!("{body} de noche"),
+                    format!("{body}. porfa. porfa."),
+                    body.replace("la luz", "esta luz"),
+                    body.replace("la luz", "las luces"),
+                ] {
+                    assert_eq!(local_verb(&surface, imperative), None, "{surface}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_named_room_and_an_implicit_local_light_are_disjoint() {
         assert_eq!(
