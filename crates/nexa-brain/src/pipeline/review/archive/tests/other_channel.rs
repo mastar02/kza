@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod paired_windows;
+mod quality;
 
 use super::signal_trials::{insert, page, result, take};
 use super::*;

@@ -18,6 +18,9 @@
   const privatePermissions = [...analysisPermissions, 'conversations:read']
   const canReadPrivate = $derived(session.can(...privatePermissions, 'home:read'))
   let transcripts = $state.raw<PrivatePage | null>(null)
+  // The socket owns expiry, retirement and acknowledgements. Do not
+  // project even a single frame until the revision is checked again.
+  let stagedPage: PrivatePage | null = null
   let privateRequest = $state(false)
   let generation = 0
   const canAnalyze = $derived(session.can(...analysisPermissions, 'home:read'))
@@ -89,7 +92,8 @@
           profileRows = data as Profile[] ?? []
         } else if (channel === 'voices:captures') {
           const isPrivate = record(data)?.private === true
-          transcripts = analyzing && isPrivate ? data as PrivatePage : null
+          stagedPage = analyzing && isPrivate && privateRequest ? data as PrivatePage : null
+          transcripts = null
           analysis = analyzing && !isPrivate ? data as VoiceAnalysis | null : null
           captureRows = !analyzing && Array.isArray(data) ? data as Capture[] : []
           selected = []
@@ -102,6 +106,7 @@
         rooms.clear()
         room = ''
         generation++
+        stagedPage = null
         transcripts = null
         privateRequest = false
         analysis = null
@@ -145,6 +150,7 @@
     window.addEventListener('focus', expire)
     return () => {
       generation++
+      stagedPage = null
       notice?.close()
       window.clearInterval(reviewTimer)
       window.removeEventListener('pagehide', clearPrivate)
@@ -159,6 +165,7 @@
   function chooseRoom(id: string) {
     generation++
     privateRequest = false
+    stagedPage = null
     transcripts = null
     client?.discard('voices:captures')
     room = id
@@ -202,14 +209,32 @@
       await client.read('voices:captures', '/api/voices/captures/query', {
         permissions: privatePermissions, method: 'POST', verifyIdentity: true,
         body: { view: 'private_review', room_id: target, revision, before,
-          ambient_signals: true, signal_windows: true, paired_windows: true, rate_replay: true },
+          ambient_signals: true, signal_windows: true, paired_windows: true, rate_replay: true, quality_reasons: true },
       }, items => {
         if (epoch !== generation || !canReadPrivate || document.hidden) throw new Error('Review closed')
         return privatePage(items, target, revision, before)
       })
-      requested = epoch === generation && client?.ready === true
+      if (epoch !== generation || !client?.ready) return
+      if (stagedPage) {
+        // Another device can pause or renew review while the body is
+        // in transit. A local BroadcastChannel cannot report that change.
+        const current = await privateRevision()
+        if (epoch !== generation || !client?.ready) return
+        client.expire()
+        if (!stagedPage || document.hidden || !canReadPrivate || current !== revision) {
+          chooseRoom('')
+          error = 'La revisión cambió o venció. Volvé a elegir una sala.'
+          return
+        }
+        transcripts = stagedPage
+        stagedPage = null
+      }
+      requested = true
     } catch (failure) {
-      if (epoch === generation && client?.ready) error = messageFor(failure)
+      if (epoch === generation && client?.ready) {
+        client.discard('voices:captures')
+        error = messageFor(failure)
+      }
     } finally {
       if (epoch === generation) privateRequest = false
       busy = false

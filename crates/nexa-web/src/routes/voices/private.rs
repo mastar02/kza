@@ -26,29 +26,41 @@ pub(super) enum Panel {
     Windows,
     Paired,
     Rates,
+    Quality,
 }
 
-// Remove all opt-ins before the exact private query is authorized and sent.
+impl Panel {
+    /// The four original capabilities only affect the Web projection.
+    /// Only forward the new capability after authorizing the exact base query.
+    pub(super) fn rpc(self, query: &Value) -> String {
+        if self != Self::Quality {
+            return query.to_string();
+        }
+        let mut body = query.clone();
+        body["quality_reasons"] = json!(true);
+        body.to_string()
+    }
+}
+
+// Capabilities must be a contiguous prefix of explicit true values.
 pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
     let fields = body.as_object_mut().ok_or(INVALID)?;
-    match (
-        fields.remove("ambient_signals"),
-        fields.remove("signal_windows"),
-        fields.remove("paired_windows"),
-        fields.remove("rate_replay"),
-    ) {
-        (None, None, None, None) => Ok(Panel::Legacy),
-        (Some(Value::Bool(true)), None, None, None) => Ok(Panel::Ambient),
-        (Some(Value::Bool(true)), Some(Value::Bool(true)), None, None) => Ok(Panel::Windows),
-        (Some(Value::Bool(true)), Some(Value::Bool(true)), Some(Value::Bool(true)), rate) => {
-            match rate {
-                None => Ok(Panel::Paired),
-                Some(Value::Bool(true)) => Ok(Panel::Rates),
-                _ => Err(INVALID),
-            }
+    let mut current = Panel::Legacy;
+    let mut complete = true;
+    for (name, panel) in [
+        ("ambient_signals", Panel::Ambient),
+        ("signal_windows", Panel::Windows),
+        ("paired_windows", Panel::Paired),
+        ("rate_replay", Panel::Rates),
+        ("quality_reasons", Panel::Quality),
+    ] {
+        match fields.remove(name) {
+            None => complete = false,
+            Some(Value::Bool(true)) if complete => current = panel,
+            _ => return Err(INVALID),
         }
-        _ => Err(INVALID),
     }
+    Ok(current)
 }
 
 /// No search text, room or revision may go in a URL. Check the actual RPC
@@ -267,8 +279,9 @@ impl Failure {
         matches!(self, Self::Missing)
     }
 
-    fn valid(&self, status: &str) -> bool {
-        self.missing() || status == "unavailable"
+    fn valid(&self, status: &str, quality: Option<u8>, panel: Panel) -> bool {
+        (self.missing() || status == "unavailable")
+            && (quality.is_none() || (panel == Panel::Quality && matches!(self, Self::Quality)))
     }
 
     // A replay requires a third model response. Text may still be absent,
@@ -278,6 +291,18 @@ impl Failure {
             self,
             Self::Missing | Self::Empty | Self::Quality | Self::Storage
         )
+    }
+}
+
+// Missing is distinct from null. Bits 1, 2 and 4 are independent filters.
+// Code 8 means unusable input, and cannot be combined with a known filter.
+fn quality_code<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<u8>, D::Error> {
+    use serde::Deserialize;
+    match u8::deserialize(d)? {
+        code @ 1..=8 => Ok(Some(code)),
+        _ => Err(serde::de::Error::custom("invalid quality code")),
     }
 }
 
@@ -298,6 +323,18 @@ struct Evaluation {
         skip_serializing_if = "Failure::missing"
     )]
     third_failure: Failure,
+    #[serde(
+        default,
+        deserialize_with = "quality_code",
+        skip_serializing_if = "Option::is_none"
+    )]
+    second_quality: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "quality_code",
+        skip_serializing_if = "Option::is_none"
+    )]
+    third_quality: Option<u8>,
     #[serde(
         default,
         deserialize_with = "string_variant",
@@ -324,14 +361,18 @@ struct Evaluation {
 }
 
 impl Evaluation {
-    fn valid(&self, row: &Row) -> bool {
+    fn valid(&self, row: &Row, panel: Panel) -> bool {
         let named = [&self.first, &self.third]
             .into_iter()
             .any(|guess| guess.as_ref().is_some_and(|g| g.named));
         self.origin.valid(&row.kind)
             && self.primary_status.valid(row)
-            && self.second_failure.valid(&row.check)
-            && self.third_failure.valid(&self.status)
+            && self
+                .second_failure
+                .valid(&row.check, self.second_quality, panel)
+            && self
+                .third_failure
+                .valid(&self.status, self.third_quality, panel)
             && matches!(self.status.as_str(), "pending" | "unavailable" | "done")
             && (self.status == "done") == self.text.is_some()
             && (!self.changed
@@ -498,7 +539,7 @@ pub(super) fn page_for_panel(
             || !matches!(row.check.as_str(), "pending" | "unavailable" | "done")
             || (row.check == "done") != row.alternative.is_some()
             || (row.changed && (row.text.is_none() || row.alternative.is_none()))
-            || !row.evaluation.valid(row)
+            || !row.evaluation.valid(row, panel)
             || row
                 .channels
                 .as_ref()
@@ -506,7 +547,7 @@ pub(super) fn page_for_panel(
             || row
                 .signal_trials
                 .as_ref()
-                .is_some_and(|trials| !trials.valid(row))
+                .is_some_and(|trials| !trials.valid(row, panel))
             || (row.older && i + 1 != PAGE)
             || row
                 .text
@@ -521,7 +562,7 @@ pub(super) fn page_for_panel(
     }
     // Never hide malformed, expired or unrecognized upstream data by
     // stripping a field before validation.
-    if panel != Panel::Rates {
+    if !matches!(panel, Panel::Rates | Panel::Quality) {
         for row in &mut rows {
             row.evaluation.rate_replay = None;
             if panel == Panel::Paired {
@@ -542,6 +583,8 @@ pub(super) fn page_for_panel(
 
 #[cfg(test)]
 mod incomplete;
+#[cfg(test)]
+mod quality;
 #[cfg(test)]
 mod rate_replay;
 
