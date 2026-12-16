@@ -2,6 +2,7 @@ import { mount, tick, unmount } from 'svelte'
 import { fromStore, writable } from 'svelte/store'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { privatePage, type PrivatePage } from '../src/lib/privateReview'
+import { spokenPhrases } from '../src/lib/privateWords'
 import PrivateTranscripts from '../src/shared/PrivateTranscripts.svelte'
 import VoiceReview from '../src/shared/VoiceReview.svelte'
 import { Session } from '../src/lib/session'
@@ -22,6 +23,8 @@ const complete = {
     hp100: { ...active, text: '¿Qué hora es?' },
   },
 }
+const { signal_trials: _unused, ...base } = sample
+const single = { ...base, text: 'NEXA. ¡Apaga\u0301 la luz!' }
 const page = (...rows: object[]) =>
   privatePage(rows.map((row, index) => ({ ...row, index: 820 + index })).reverse(), 'fixture', 'test-revision', 0)
 const cleanup: (() => Promise<void>)[] = []
@@ -59,6 +62,122 @@ async function open(target: HTMLElement) {
   await vi.waitFor(() => expect(detail.querySelector('table')).not.toBeNull())
   return { detail, title }
 }
+
+async function openReference(parent: HTMLElement) {
+  const detail = parent.querySelector<HTMLDetailsElement>('details.private-reference')!
+  const title = detail.querySelector('summary')!
+  expect(detail.open).toBe(false)
+  expect(detail.querySelector('select, table')).toBeNull()
+  title.focus()
+  expect(document.activeElement).toBe(title)
+  title.click()
+  await vi.waitFor(() => expect(detail.querySelector('select')).not.toBeNull())
+  const select = detail.querySelector('select')!
+  expect(select.value).toBe('')
+  expect(detail.querySelector('table')).toBeNull()
+  const choose = async (id: string) => {
+    select.value = id
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await tick()
+  }
+  return { detail, select, choose, title }
+}
+
+describe('private declared reference', () => {
+  it('requires a local explicit choice and never sends, stores or repeats a reading', async () => {
+    const { target, load } = render(page(complete))
+    const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected request'))
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    const clipboard = { writeText: vi.fn(), readText: vi.fn() }
+    vi.stubGlobal('navigator', { clipboard })
+    const url = location.href
+    const outer = await open(target)
+    const { detail, select, choose } = await openReference(outer.detail)
+    expect(select.labels?.[0]?.textContent).toContain('Frase de referencia')
+    expect(select.getAttribute('autocomplete')).toBe('off')
+    expect([...select.options].map(o => o.label)).toEqual(['Sin referencia', ...Object.values(spokenPhrases)])
+    expect(detail.textContent).toContain('solo si sabés de antemano')
+    expect(detail.querySelector('input, textarea, form, [contenteditable], button, a, audio, video')).toBeNull()
+    await choose('light-off')
+    expect(detail.querySelector('caption')?.textContent).toContain('Referencia declarada · 4 palabras')
+    expect(detail.textContent).toContain('Las tildes cuentan')
+    const rows = () => [...detail.querySelectorAll('tbody tr')]
+    expect(rows().map(tr => tr.querySelector('th[scope="row"]')?.textContent))
+      .toEqual(['Original', 'Segunda', 'Tercera', 'Activo · 1', 'Otro · 0', 'Pico', 'Pasaaltos'])
+    expect(rows()[0]?.querySelector('td')?.textContent).toMatch(/^25\s*%$/)
+    expect(rows()[0]?.textContent).toContain('Añadidas 1')
+    expect(rows()[4]?.textContent).toContain('Sustituciones 3')
+    expect(detail.innerHTML).not.toMatch(/MarcaSintética|fixture|test-revision|apagues|820|data-index/)
+    await choose('desk-on')
+    expect(rows()[4]?.querySelector('td')?.textContent).toMatch(/^0\s*%$/)
+    await choose('desk-state')
+    expect(detail.querySelector('caption')?.textContent).toContain('7 palabras')
+    expect(detail.querySelector('caption')?.textContent).toContain(spokenPhrases['desk-state'])
+    await choose('')
+    expect(detail.querySelector('table')).toBeNull()
+    expect(request).not.toHaveBeenCalled()
+    expect(storage).not.toHaveBeenCalled()
+    expect(play).not.toHaveBeenCalled()
+    expect(clipboard.writeText).not.toHaveBeenCalled()
+    expect(clipboard.readText).not.toHaveBeenCalled()
+    expect(load).not.toHaveBeenCalled()
+    expect(location.href).toBe(url)
+  })
+
+  it('offers one reading independently, with no score for missing readings or absent profiles', async () => {
+    const { target } = render(page(single, { ...base, text: null, evaluation: { ...base.evaluation, first: null } }))
+    const articles = target.querySelectorAll('article')
+    expect(articles[0]!.querySelector('.private-words')).toBeNull()
+    expect(articles[1]!.querySelector('.private-reference')).toBeNull()
+    const { detail, choose } = await openReference(articles[0]!)
+    await choose('light-off')
+    const cells = [...detail.querySelectorAll('tbody td:first-of-type')].map(td => td.textContent)
+    expect(cells).toEqual([expect.stringMatching(/^0\s*%$/), 'Sin lectura', 'Sin lectura'])
+  })
+
+  it.each(['inner', 'outer'])('resets a selection after coalesced close and open events on the %s disclosure', async which => {
+    const { target } = render(page(complete))
+    const outer = await open(target)
+    const first = await openReference(outer.detail)
+    await first.choose('time')
+    const disclosure = which === 'outer' ? outer : first
+    const toggled = new Promise(resolve => disclosure.detail.addEventListener('toggle', resolve, { once: true }))
+    disclosure.title.click()
+    disclosure.title.click()
+    await toggled
+    await tick()
+    expect(disclosure.detail.open).toBe(true)
+    expect(target.querySelector('.private-reference table')).toBeNull()
+    if (which === 'outer') await openReference(outer.detail)
+    else expect(first.select.value).toBe('')
+  })
+
+  it('isolates choices by turn and clears both disclosures and a replacement page with the same indices', async () => {
+    const { target, input } = render(page(complete, single))
+    const articles = target.querySelectorAll('article')
+    const outer = await open(articles[0]!)
+    const first = await openReference(outer.detail)
+    await first.choose('time')
+    const second = await openReference(articles[1]!)
+    await second.choose('desk-on')
+    expect(first.select.value).toBe('time')
+    first.title.click()
+    await vi.waitFor(() => expect(first.select.isConnected).toBe(false))
+    const again = await openReference(outer.detail)
+    await again.choose('light-off')
+    outer.title.click()
+    await vi.waitFor(() => expect(again.select.isConnected).toBe(false))
+    const reopened = await openReference((await open(articles[0]!)).detail)
+    await reopened.choose('time')
+    expect(second.select.value).toBe('desk-on')
+    input.set(page(complete, single))
+    await tick()
+    expect(reopened.detail.isConnected || second.detail.isConnected).toBe(false)
+    expect(target.querySelector('.private-reference[open], .private-reference select')).toBeNull()
+    await openReference((await open(target)).detail)
+  })
+})
 
 describe('private lexical comparison', () => {
   it.each([0, 1])('compares seven actual readings for channel %i without copying a transcript', async live => {
@@ -139,7 +258,7 @@ describe('private lexical comparison', () => {
 
 // Verify disposal against the actual parent and receipt barrier. Only the
 // remote endpoints and the notification transport are simulated.
-it.each(['close', 'pause', 'expiry'])('removes the expanded comparison before acknowledging %s', async reason => {
+it.each(['close', 'pause', 'pause-single', 'expiry', 'pagehide'])('removes the expanded comparison before acknowledging %s', async reason => {
   const target = document.createElement('div')
   document.body.append(target)
   const live = new EventTarget()
@@ -153,7 +272,7 @@ it.each(['close', 'pause', 'expiry'])('removes the expanded comparison before ac
     close() { this.readyState = 3 }
     send(data: string) {
       const type = JSON.parse(data).type
-      if (type === 'live_ack') ack(target.querySelector('.private-words, .review-text'))
+      if (type === 'live_ack') ack(target.querySelector('.private-reference, .private-words, .review-text'))
       if (type === 'live_reset_ack') reset()
     }
   })
@@ -175,7 +294,7 @@ it.each(['close', 'pause', 'expiry'])('removes the expanded comparison before ac
     return json({ connection_id, channel, snapshot: {
       channel, event_id: crypto.randomUUID(), observed_at: now / 1000, expires_at: Math.floor(now / 1000) + 120,
       receipt: { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() },
-      rows: [{ ...complete, at_ms: now, expires_at: Math.floor(now / 1000) + 60 }],
+      rows: [{ ...(reason === 'pause-single' ? single : complete), at_ms: now, expires_at: Math.floor(now / 1000) + 60 }],
     } })
   })
   const session = new Session(fetcher)
@@ -195,17 +314,23 @@ it.each(['close', 'pause', 'expiry'])('removes the expanded comparison before ac
   room.dispatchEvent(new Event('change', { bubbles: true }))
   await tick()
   clickButton(target, 'Leer transcripciones privadas')
-  await vi.waitFor(() => expect(target.querySelector('.private-words')).not.toBeNull())
+  const once = reason === 'pause-single'
+  await vi.waitFor(() => expect(target.querySelector(once ? '.private-reference' : '.private-words')).not.toBeNull())
   const requests = fetcher.mock.calls.length
-  const { detail } = await open(target)
-  expect(detail.textContent).toContain('Ambos sentidos')
-  if (reason === 'pause') pause.onmessage!()
+  const detail = once ? target.querySelector<HTMLElement>('.review-text article')! : (await open(target)).detail
+  if (!once) expect(detail.textContent).toContain('Ambos sentidos')
+  const reference = await openReference(detail)
+  await reference.choose('light-off')
+  expect(reference.detail.querySelector('table')).not.toBeNull()
+  if (reason === 'pause' || once) pause.onmessage!()
+  else if (reason === 'pagehide') window.dispatchEvent(new Event('pagehide'))
   else if (reason === 'expiry') {
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000)
     window.dispatchEvent(new Event('focus'))
   } else clickButton(target, 'Ocultar transcripciones')
   await vi.waitFor(() => expect(ack).toHaveBeenCalledWith(null))
   expect(ack).toHaveBeenCalledOnce()
+  expect(reference.select.isConnected).toBe(false)
   expect(detail.isConnected).toBe(false)
   expect(target.textContent).not.toContain('MarcaSintética')
   expect(fetcher).toHaveBeenCalledTimes(requests)

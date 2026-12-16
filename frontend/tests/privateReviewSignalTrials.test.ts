@@ -124,8 +124,10 @@ describe('private signal trials', () => {
       const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load, close() {} } })
       try {
         const cards = target.querySelectorAll('article')
-        expect(cards[0]?.querySelector('details')).toBeNull()
-        const details = cards[1]?.querySelector('details')
+        // One reading permits only the closed local reference selector.
+        expect(cards[0]?.querySelectorAll('details.private-reference')).toHaveLength(1)
+        expect(cards[0]?.querySelector('details:not(.private-reference), details[open], select, table')).toBeNull()
+        const details = cards[1]?.querySelector<HTMLDetailsElement>('details.signal-trials')
         expect(details?.open).toBe(false)
         expect(details?.querySelector('summary')?.textContent).toContain('Comparar ajustes de señal')
         details?.querySelector('summary')?.click()
