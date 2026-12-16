@@ -7,6 +7,9 @@ use super::*;
 const ORDER: &str = "Nexa, apagá la luz del hall y prendé la luz.";
 const QUOTED: &str = "Nexa, apagá la luz del hall y ‘prendé la luz’.";
 const QUESTION: &str = "Nexa, ¿apaga la luz del hall y prende la luz?";
+const QUOTE_VETO: &str = "non_immediate:report_of_speech";
+const QUESTION_VETO: &str = "non_immediate:information_request";
+const CONFLICT: &str = "conflicting_action_evidence";
 
 async fn attempt(primary: &str, shadow: &str) -> Result<(Value, Vec<Value>)> {
     let (mut h, ha, mut events) = setup().await?;
@@ -36,10 +39,23 @@ async fn attempt(primary: &str, shadow: &str) -> Result<(Value, Vec<Value>)> {
     Ok((turn, posts(&ha).await?))
 }
 
-async fn no_dispatch(primary: &str, shadow: &str) -> Result {
+async fn vetoed(primary: &str, shadow: &str, reason: &str) -> Result {
     let (turn, sent) = attempt(primary, shadow).await?;
     assert!(sent.is_empty(), "{primary} / {shadow}: {turn} {sent:?}");
+    assert_eq!(turn["admitted"], false, "{primary} / {shadow}: {turn}");
+    assert_eq!(turn["reason"], reason, "{primary} / {shadow}: {turn}");
+    let path = if reason == CONFLICT {
+        "PATH_TYPE_COMPOUND"
+    } else {
+        "PATH_TYPE_REJECTED"
+    };
+    assert_eq!(turn["path"], path, "{primary} / {shadow}: {turn}");
     Ok(())
+}
+
+async fn either_reading(order: &str, marked: &str, reason: &str) -> Result {
+    vetoed(marked, order, reason).await?;
+    vetoed(order, marked, CONFLICT).await
 }
 
 #[tokio::test]
@@ -65,29 +81,31 @@ async fn conflicting_readings_keep_the_entire_plan_unsent() -> Result {
         "Nexa, pagá la luz del hall y prendé la luz.",
         "Nexa, apagá la luz del hall y prendé la luz. Mejor no.",
     ] {
-        no_dispatch(ORDER, shadow).await?;
+        vetoed(ORDER, shadow, CONFLICT).await?;
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn agreement_on_a_quoted_second_clause_does_not_make_it_live() -> Result {
-    no_dispatch(QUOTED, QUOTED).await
+    vetoed(QUOTED, "", QUOTE_VETO).await?;
+    vetoed(QUOTED, QUOTED, QUOTE_VETO).await
 }
 
 #[tokio::test]
 async fn a_second_clause_quote_in_the_verifier_alone_can_veto() -> Result {
-    no_dispatch(ORDER, QUOTED).await
+    vetoed(ORDER, QUOTED, CONFLICT).await
 }
 
 #[tokio::test]
 async fn a_compound_question_is_not_two_imperatives() -> Result {
-    no_dispatch(QUESTION, QUESTION).await
+    vetoed(QUESTION, "", QUESTION_VETO).await?;
+    vetoed(QUESTION, QUESTION, QUESTION_VETO).await
 }
 
 #[tokio::test]
 async fn a_question_in_the_verifier_alone_can_veto_both_lamps() -> Result {
-    no_dispatch(ORDER, QUESTION).await
+    vetoed(ORDER, QUESTION, CONFLICT).await
 }
 
 // Shared-target expansion copies the verb and joins tokens that were
@@ -106,8 +124,7 @@ async fn elided_quoted_targets_are_not_spoken_permission() -> Result {
         ('‹', '›'),
     ] {
         let quoted = format!("Nexa, prendé la luz y {open}la luz del hall{close}.");
-        no_dispatch(&quoted, BOTH).await?;
-        no_dispatch(BOTH, &quoted).await?;
+        either_reading(BOTH, &quoted, QUOTE_VETO).await?;
     }
     Ok(())
 }
@@ -130,15 +147,7 @@ async fn question_boundaries_survive_in_either_reading() -> Result {
             "Nexa, ¿podés? ¿Apagar la luz del hall y del living?",
         ),
     ] {
-        for (primary, shadow, reason) in [
-            (question, order, "non_immediate:information_request"),
-            (order, question, "conflicting_action_evidence"),
-        ] {
-            let (turn, sent) = attempt(primary, shadow).await?;
-            assert!(sent.is_empty(), "{primary} / {shadow}: {turn} {sent:?}");
-            assert_eq!(turn["admitted"], false, "{primary} / {shadow}: {turn}");
-            assert_eq!(turn["reason"], reason, "{primary} / {shadow}: {turn}");
-        }
+        either_reading(order, question, QUESTION_VETO).await?;
     }
     Ok(())
 }
@@ -242,8 +251,7 @@ async fn address_pauses_never_cancel_a_question_about_the_plan() -> Result {
         "¿Nexa ? Apaga la luz del hall y ¿prende la luz?",
         "Nexa… ¿apaga la luz del hall y prende la luz?",
     ] {
-        no_dispatch(ORDER, text).await?;
-        no_dispatch(text, ORDER).await?;
+        either_reading(ORDER, text, QUESTION_VETO).await?;
     }
     Ok(())
 }
@@ -252,8 +260,12 @@ async fn address_pauses_never_cancel_a_question_about_the_plan() -> Result {
 async fn quotation_variants_mark_the_complete_second_clause_even_after_an_ellipsis() -> Result {
     for (open, close) in [('‚', '‛'), ('＂', '＂'), ('「', '」'), ('❝', '❞')] {
         let quoted = format!("Nexa… apagá la luz del hall y {open}prendé la luz{close}.");
-        no_dispatch(ORDER, &quoted).await?;
-        no_dispatch(&quoted, ORDER).await?;
+        either_reading(ORDER, &quoted, QUOTE_VETO).await?;
     }
-    Ok(())
+    either_reading(
+        ORDER,
+        "Nexa, apagá la luz del hall y ‘prendé la luz.",
+        QUOTE_VETO,
+    )
+    .await
 }

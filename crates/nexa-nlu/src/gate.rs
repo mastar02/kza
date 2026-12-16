@@ -422,8 +422,9 @@ impl CommandAcceptanceGate {
 }
 
 fn compound_punctuation(text: &str, core: &str) -> Option<GrammarBlock> {
-    if text.contains(['«', '»', '‹', '›', '“', '”', '„', '‘', '’', '"', '\'', '`'])
-    {
+    // Keep even an unmatched Unicode quotation mark, plus backticks
+    // and ornamental quotes outside that Unicode property.
+    if re!(r"[\p{Quotation_Mark}`❛-❞]").is_match(text) {
         return Some(GrammarBlock::ReportedSpeech);
     }
     if !text.contains(['¿', '?']) {
@@ -434,14 +435,17 @@ fn compound_punctuation(text: &str, core: &str) -> Option<GrammarBlock> {
     // when the final mark is missing from the transcript.
     let normalized = crate::normalize::normalize_utterance(text);
     let spoken = normalized.strip_prefix('¿').unwrap_or(&normalized);
-    if let Some(rest) = spoken.strip_prefix("nexa?")
-        && !rest.contains(['¿', '?'])
-    {
-        return None;
-    }
+    let after_call = spoken
+        .strip_prefix("nexa")
+        .and_then(|rest| rest.trim_start().strip_prefix('?'));
+    let body = match after_call {
+        Some(rest) if !rest.contains(['¿', '?']) => return None,
+        // strip_normalized_head handles "Nexa ?" but not "¿Nexa ?".
+        Some(rest) if normalized.starts_with('¿') => rest.trim_start(),
+        _ => core,
+    };
     // Preserve a single polite request. A question inside the body
     // ("¿podés? ...") cannot supply politeness to another clause.
-    let body = core.strip_prefix("¿nexa?").unwrap_or(core).trim_start();
     let body = body
         .strip_prefix('¿')
         .unwrap_or(body)
