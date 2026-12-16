@@ -1355,6 +1355,51 @@ La versión anterior ignora la copia opcional. No usar 2.5.30. Las mejoras
 de consultas y las alternativas de laboratorio se distinguen en
 [las mediciones](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2533).
 
+### Medir qué pasa tras una activación de nivel bajo
+
+**Propuesto en 2.5.34, 16 de diciembre de 2026 UTC.** Para separar una
+puntuación alta de una captura utilizable, [PC2](../../tests-v2/voice_lab/PRIVATE_STARTS.md)
+mide el desenlace de cada apertura primaria observable. Se aplican los
+mismos permisos, límites, recurso opcional, reloj y pausa de visitas que
+en PC1. La consulta conserva la proyección anterior. Usar un cliente de
+la versión correspondiente y no guardar la salida privada.
+
+```sh
+ssh -o BatchMode=yes nexa /opt/nexa/ml-venv/bin/python -IB - private-starts < deploy/nexa/watch_audio.py
+```
+
+Leer cada sala por separado. `observed` exige un inicio efectivo tras
+quince cuadros consecutivos medidos, incluido el actual. Un cruce aislado
+durante una inhibición puede contar para PC1 y no abrir una captura.
+`quiet_observed` es el subconjunto con VAD menor de 0,20 y RMS normalizado
+de hasta 0,004 en **cada** cuadro de esos 1,2 s y sin actividad incompatible.
+Para cada total restar los cierres sin voz, incompletos al límite de tiempo
+y completos. El resto incluye capturas en curso o que perdieron cobertura.
+Un cierre completo precede al arbitraje, la lectura y la autorización.
+Un valor cero exige cobertura válida. No sumar consultas sucesivas.
+
+No inhibir una apertura por nivel bajo. Una persona lejana también puede
+llegar con poca energía y el final completo puede corresponder a una
+conversación. Mirar en el panel privado, solo con permiso vigente, si hay
+intervalos comparables antes de cambiar parámetros. Esta medición no
+incorpora muestras, deriva perfiles ni modifica el enrutamiento.
+
+**Órdenes y contexto.** Cuando el reconocimiento separa el «por favor»
+final por un punto, se puede resolver una única orden directa de luz
+de la sala, con nombre literal, puntuación acústica mínima de 0,60, fuente
+única, comienzo íntegro, cola verificada y destino autorizado. No cambia
+el grupo del escritorio ni Cosmos. Tampoco genera un seguimiento libre.
+Una negación, una cita o el recuerdo de una pregunta pueden impedir una
+respuesta. Distinguir una decisión de abstención de un fallo de captura.
+
+**Volver a 2.5.33.** Agotar la comparación cifrada mientras corresponda,
+verificar el respaldo y usar el instalador de KZA con la release anterior.
+Comprobar sus siete servicios, el modo de captura `linux-hardware` y las
+cuatro fuentes. Volver a consultar `private-coverage`. Los contadores
+nuevos no sobreviven al reinicio. No se necesita cambiar Home Assistant,
+el firmware ni los modelos activos. Ver los
+[resultados comparativos](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2534).
+
 ### Comprobar el modo de captura antes de promover
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.31. El paquete de 2.5.30
