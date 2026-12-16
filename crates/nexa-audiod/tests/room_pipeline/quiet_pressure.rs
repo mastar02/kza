@@ -8,6 +8,7 @@ const FLOOR: f32 = 0.40; // config/nexa/nexa.toml
 const FIRST_SCORE: f32 = 0.53;
 const PULSE: f32 = -0.001;
 const UNVOICED: f32 = -0.002;
+const LEAD: f32 = 0.026;
 const ONSET: f32 = 0.061;
 const BODY: f32 = 0.038;
 const QUIET: f32 = 0.001;
@@ -47,6 +48,7 @@ struct Track {
     gap: usize,
     score: f32,
     voice: bool,
+    lead: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,8 @@ enum Publication {
 struct Trial {
     counts: WakeCounters,
     publication: Publication,
+    kept: usize,
+    cut: bool,
 }
 
 async fn counts(service: &AudioService<Ma1260, Simulation>) -> WakeCounters {
@@ -144,7 +148,8 @@ async fn run(track: Track, wait_s: u64, refresh: bool) -> Trial {
     }
     let before = Instant::now();
     frames(&tx, 1, PULSE).await;
-    frames(&tx, track.gap - 1, QUIET).await;
+    frames(&tx, track.gap - 1 - track.lead, QUIET).await;
+    frames(&tx, track.lead, LEAD).await;
     let mut sent = prior + track.gap;
     if wait_s != 0 {
         wait_for_frames(&service, sent as u64).await;
@@ -174,6 +179,8 @@ async fn run(track: Track, wait_s: u64, refresh: bool) -> Trial {
     }
     assert_eq!(c.detected, c.no_speech + c.published, "{track:?} {c:?}");
     assert!(c.published <= 1, "{track:?} {c:?}");
+    let mut kept = 0;
+    let mut cut = false;
     let publication = if c.published == 0 {
         Publication::None
     } else {
@@ -190,6 +197,14 @@ async fn run(track: Track, wait_s: u64, refresh: bool) -> Trial {
             .filter_map(|(i, b)| (b.as_slice() == marker.as_slice()).then_some(i))
             .collect();
         assert_eq!(offsets.len(), 1, "{track:?}");
+        let lead = LEAD.to_le_bytes().repeat(FRAME_SAMPLES);
+        kept = blocks[..offsets[0]]
+            .iter()
+            .rev()
+            .take_while(|b| b.as_slice() == lead.as_slice())
+            .count();
+        cut = clip.leading_speech_cut;
+        assert!(kept <= track.lead);
         let from = (offsets[0] + 1) * BYTES;
         assert!(
             &clip.pcm_f32le[from..from + 6 * BYTES] == BODY.to_le_bytes().repeat(6 * FRAME_SAMPLES),
@@ -210,6 +225,8 @@ async fn run(track: Track, wait_s: u64, refresh: bool) -> Trial {
     Trial {
         counts: c,
         publication,
+        kept,
+        cut,
     }
 }
 
@@ -227,7 +244,7 @@ async fn recovery_uses_real_quiet_time_and_a_weak_peak_can_postpone_it() {
         (9, 121, 0.40, false, Own),
     ];
     let lanes = cases.map(|(pulses, waited, score, refresh, expected)| async move {
-        let track = Track { pulses, gap: 40, score, voice: true };
+        let track = Track { pulses, gap: 40, score, voice: true, lead: 0 };
         let t = run(track, waited, refresh).await;
         eprintln!("quiet_recovery pulses={pulses} wait_s={waited} score={score} refresh={refresh} publication={:?} blocked={}", t.publication, t.counts.guard_blocked_frames);
         assert_eq!(t.publication, expected, "{track:?}");
@@ -245,4 +262,125 @@ async fn recovery_uses_real_quiet_time_and_a_weak_peak_can_postpone_it() {
     })
     .await
     .unwrap();
+}
+
+async fn quick(track: Track) -> Trial {
+    tokio::time::timeout(Duration::from_secs(5), run(track, 0, false))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn same_spoken_input_at_the_thresholds_before_and_after_the_quiet_deadline() {
+    // These are synthetic detector inputs, not detector accuracy. Each
+    // score gets its own room so a probe cannot alter the next guard state.
+    let scores = [0.40, 0.44, 0.45, 0.60, 0.84];
+    for pulses in [0, 3, 9] {
+        for gap in [8, 30, 31, 32, 33, 40] {
+            let mut outcomes = Vec::new();
+            for score in scores {
+                let track = Track {
+                    pulses,
+                    gap,
+                    score,
+                    voice: true,
+                    lead: 0,
+                };
+                let t = quick(track).await;
+                let label = match (t.publication, t.counts.guard_blocked_frames) {
+                    (Publication::Own, 0) => "own",
+                    (Publication::Previous, 0) => "previous",
+                    (Publication::None, 0) => "lost",
+                    (Publication::None, 1) => "guard",
+                    _ => panic!("unexpected counters: {track:?} {:?}", t.counts),
+                };
+                assert_eq!(
+                    t.counts.no_speech,
+                    (pulses as u64) - u64::from(t.publication == Publication::Previous),
+                    "{track:?}"
+                );
+                outcomes.push(label);
+            }
+            eprintln!(
+                "quiet_pressure pulses={pulses} gap_ms={} scores={scores:?} outcomes={outcomes:?}",
+                gap * 80
+            );
+            let expected = match (pulses, gap) {
+                (0, _) => ["own"; 5],
+                (_, 8 | 30) => ["previous"; 5],
+                (_, 31 | 32) => ["lost"; 5],
+                (3, _) => ["guard", "guard", "own", "own", "own"],
+                (9, _) => ["guard"; 5],
+                _ => unreachable!(),
+            };
+            assert_eq!(outcomes, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unvoiced_pulses_and_unaddressed_speech_are_distinct_controls() {
+    // A published command here is exposure at the capture boundary.
+    // No speech recognizer, intent, authorization or device is involved.
+    for pulses in [0, 3, 9] {
+        let mut exposed = 0;
+        for gap in [8, 30, 31, 32, 33] {
+            let control = Track {
+                pulses,
+                gap,
+                score: 0.85,
+                voice: false,
+                lead: 0,
+            };
+            let quiet = quick(control).await;
+            assert_eq!(quiet.publication, Publication::None);
+            let voice = quick(Track {
+                score: 0.,
+                voice: true,
+                ..control
+            })
+            .await;
+            if pulses != 0 && gap <= 30 {
+                assert_eq!(voice.publication, Publication::Previous);
+                exposed += 1;
+            } else {
+                assert_eq!(voice.publication, Publication::None);
+            }
+        }
+        eprintln!("quiet_controls pulses={pulses} silence=0/5 unaddressed={exposed}/5");
+    }
+}
+
+#[tokio::test]
+async fn count_exact_prefix_frames_when_the_word_straddles_a_rejected_claim() {
+    // The wake score appears two voiced frames after the word began.
+    // A new wake score and an intact body alone do not prove that the
+    // opening syllable survived. Measure it separately on identical PCM.
+    for (pulses, score) in [(0, 0.84), (3, 0.84), (9, 0.85)] {
+        let mut frames_lost = Vec::new();
+        let mut flagged = Vec::new();
+        for gap in [31, 32, 33, 34, 35] {
+            let track = Track {
+                pulses,
+                gap,
+                score,
+                voice: true,
+                lead: 2,
+            };
+            let t = quick(track).await;
+            assert_ne!(t.publication, Publication::None, "{track:?}");
+            frames_lost.push(track.lead - t.kept);
+            flagged.push(t.cut);
+        }
+        eprintln!(
+            "quiet_prefix pulses={pulses} score={score} gap_frames=31..35 lost_frames={frames_lost:?} leading_speech_cut={flagged:?}"
+        );
+        if pulses == 0 {
+            assert_eq!(frames_lost, [0; 5]);
+        } else {
+            // Characterize the current boundary. These are losses, not
+            // permission to splice two turns or infer a missing prefix.
+            assert_eq!(frames_lost, [0, 0, 2, 1, 0]);
+        }
+    }
 }
