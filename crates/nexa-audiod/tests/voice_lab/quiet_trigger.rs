@@ -105,6 +105,10 @@ fn new_destinations(capture: &Path) -> PathBuf {
         parent.is_dir() && parent.join(name).as_os_str() == capture.as_os_str(),
         "QD10 requires a canonical capture filename"
     );
+    assert!(
+        !name.as_bytes().eq_ignore_ascii_case(b".git"),
+        "QD10 capture cannot be a Git marker"
+    );
     let mut filename = capture.as_os_str().to_owned();
     filename.push(".qd10.jsonl");
     let report = PathBuf::from(filename);
