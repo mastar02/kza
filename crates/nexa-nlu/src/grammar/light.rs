@@ -362,7 +362,8 @@ fn parse_light_settings(text: &str) -> Result<Slots, GrammarBlock> {
         let value = PERCENT_SUFFIX.replace(value, "");
         number(&value).and_then(bounded_percent)
     };
-    if let Some(value) = percent(setting)
+    let explicit = percent(setting);
+    if let Some(value) = explicit
         && brightness_tail.is_none()
     {
         return Ok(Slots {
@@ -370,6 +371,21 @@ fn parse_light_settings(text: &str) -> Result<Slots, GrammarBlock> {
             ..Slots::default()
         });
     }
+    // The extractor scans for slots. A match inside one token (e.g.
+    // "30%/70%") is not a complete setting. Check this per light clause,
+    // since independent commands can legitimately carry different levels.
+    let fixed_level = if let Some(first) = slots.brightness_pct
+        && explicit.is_none()
+    {
+        let name = words(setting);
+        if !BRIGHTNESS_LEVELS.contains(&(name.as_str(), first)) {
+            return Err(GrammarBlock::InvalidBrightness);
+        }
+        // A number may refine "suave" or "tenue", not full or half brightness.
+        (first == 100 || name == "mitad").then_some(first)
+    } else {
+        explicit
+    };
     let word = setting.split_whitespace().next().unwrap_or_default();
     let single = word == setting
         && (slots.brightness_pct.is_some()
@@ -383,6 +399,9 @@ fn parse_light_settings(text: &str) -> Result<Slots, GrammarBlock> {
         let value = percent(raw)
             .filter(|level| *level > 0)
             .ok_or(GrammarBlock::Incomplete)?;
+        if fixed_level.is_some_and(|first| first != value) {
+            return Err(GrammarBlock::InvalidBrightness);
+        }
         return Ok(Slots {
             brightness_pct: Some(value),
             ..slots
