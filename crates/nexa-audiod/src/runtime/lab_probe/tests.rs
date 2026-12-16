@@ -85,6 +85,8 @@ fn simulate(count: u64, mut edit: impl FnMut(u64, &mut Tick)) -> Option<Result> 
         tails.frame(speech, rms, !t.available);
         if let Some(rec) = probe.step(Frame {
             available: t.available,
+            primary: 0.01,
+            bank_pending: false,
             score: t.probe,
             bank: t.bank,
             samples: &samples,

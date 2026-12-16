@@ -418,3 +418,77 @@ fn guard_pressure_demands_canonical_flags_matching_read_cache_and_ordinary_heads
         }
     }
 }
+
+#[test]
+fn rearm_only_accepts_the_four_exact_replay_pairs_and_subordinate_input() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let yes = OsStr::new("1");
+    let mut request = key();
+    request.primary[0] = PRIMARY_HEAD.into();
+    request.probe.as_mut().unwrap()[0] = P12_HEAD.into();
+    for (manifest, sha) in GUARD_CACHES.into_iter().chain([(PAIRS.0, PAIRS_CACHE)]) {
+        request.manifest = manifest.into();
+        require_rearm(yes, true, &request, Some(sha));
+        let reject = |flag: &OsStr, sub, req: &Key, cache: Option<&str>| {
+            assert!(std::panic::catch_unwind(|| require_rearm(flag, sub, req, cache)).is_err());
+        };
+        for flag in ["", "0", "01", "+1", "1 ", "true", "ra1"] {
+            reject(OsStr::new(flag), true, &request, Some(sha));
+        }
+        reject(OsStr::from_bytes(&[0xff]), true, &request, Some(sha));
+        reject(yes, false, &request, Some(sha));
+        reject(yes, true, &request, None);
+        reject(yes, true, &request, Some("not-the-cache"));
+        let mut other = request.clone();
+        other.manifest = if manifest == PAIRS.0 {
+            BANKS[0].0
+        } else {
+            PAIRS.0
+        }
+        .into();
+        reject(yes, true, &other, Some(sha));
+        other.manifest = BANKS[4].0.into();
+        reject(yes, true, &other, Some(sha));
+        other = request.clone();
+        other.probe = None;
+        reject(yes, true, &other, Some(sha));
+    }
+}
+
+#[test]
+fn rearm_report_is_explicit_ordered_and_cannot_claim_an_early_or_unsourced_delivery() {
+    let mut report = json!({"cases":3, "policy":policy(0.4, 0, 0, Some(0.90), true, 0)});
+    assert!(report.get("probe_rearm_report").is_none());
+    assert!(report["policy"].get("probe_rearm").is_none());
+    let cases = vec![
+        rearm_event("idle", 110, LabProbeRearm::default().frames()),
+        rearm_event("armed", 110, [Some(42), None]),
+        rearm_event("sent", 110, [Some(42), Some(110)]),
+    ];
+    report_rearm(&mut report, cases);
+    assert_eq!(report["policy"]["probe_subordinate"], true);
+    assert_eq!(report["policy"]["probe_rearm"], "ra1");
+    assert_eq!(
+        report["probe_rearm_report"],
+        json!({
+            "schema":"nexa-synthetic-rearm-v1",
+            "cases":[
+                {"id":"idle","armed":null,"enqueued":null},
+                {"id":"armed","armed":42,"enqueued":null},
+                {"id":"sent","armed":42,"enqueued":110}
+            ]
+        })
+    );
+    for invalid in [
+        [None, Some(109)],
+        [Some(26), None],
+        [Some(111), None],
+        [Some(80), Some(70)],
+        [Some(80), Some(104)],
+        [Some(80), Some(111)],
+    ] {
+        assert!(std::panic::catch_unwind(|| rearm_event("bad", 110, invalid)).is_err());
+    }
+}
