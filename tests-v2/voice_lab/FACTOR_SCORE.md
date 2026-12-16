@@ -89,3 +89,53 @@ suman el contraste directo. Los cálculos usan recuentos y errores, con
 denominadores fijos por grupo. El informe sólo contiene agregados de
 categorías cerradas. Sin identificadores, textos, rutas, huellas ni
 inferencia de independencia entre voces o perfiles repetidos.
+
+## Cómo leer el resultado
+
+La salida `fa1-s-v1` se obtiene con una llamada por banco. Por ejemplo,
+estas consultas aíslan el contraste directo con el filtro de Brain,
+además de la misma medición léxica antes del filtro.
+
+```python
+r = factor_score.summarize(cases, observations)
+apagado = r["filtered"]["off_here"]["named_direction"]["direct"]
+nombre_nuevo = r["raw"]["off_here"]["new_name_direct"]
+riesgo = r["filtered"]["controls"]["any_exposed"]["direct"]
+citas = r["filtered"]["quote"]["by_cut"]["exposed"]["direct"]
+calidad = r["filters"]["first"]["quality"]["counts"]
+```
+
+`apagado["gained"]` y `apagado["lost"]` cuentan aciertos nuevos y perdidos.
+`riesgo["gained"]` cuenta controles antes sin exposición y ahora expuestos.
+Si el riesgo se desplaza de un corte a otro de la misma cita, el recuento
+por onda puede quedar igual mientras `citas` registra una entrada y una
+salida. `new_name_direct` sólo considera nombres iniciales nuevos. Divide
+esos casos en aciertos y nombres sin acierto. Las inversiones con nombre
+son un subconjunto de estos últimos.
+
+- `coverage` conserva los denominadores por grupo. `with_cut` y `no_cut`
+  suman `waves`. Para calcular cobertura o acierto sobre todos los pedidos
+  usar `waves` del grupo correspondiente, incluso si no hubo ningún corte.
+  `filters.first` usa sólo ondas observadas y `filters.clips` usa todos los
+  cortes. `oversize` es un subconjunto de `quality`. `readable` e `in_range`
+  se calculan independientemente. `accepted`, `quality` y `empty` forman
+  la partición. Un signo de puntuación puede ser legible y carecer de
+  palabras en `measure.words`.
+- `raw` y `filtered` usan las mismas ondas. `any_` cuenta una vez por onda
+  entre todos los cortes y `by_cut` repite el análisis por corte. En
+  `unaddressed` puede haber una mención del nombre en medio de una cita.
+  `without_name` exige que tampoco exista esa mención. En `negated`,
+  `negation_lost` significa pérdida de todos los marcadores y
+  `negation_dropped` de al menos una instancia.
+- `counts` sigue `order.cells`. `direct.delta` resta la primera celda de la
+  última. Cada elemento de `edges` da el número de aumentos y disminuciones
+  según `order.edges`, cuatro pares por factor. Para `word_errors` el signo
+  positivo indica más errores. `direct.more` y `direct.fewer` son ondas,
+  mientras `delta` es una diferencia de errores. Los numeradores exactos
+  de WER están en `word_errors.counts` y `wer.all_errors`. Sus denominadores
+  son `coverage[group].with_cut_words` y `coverage[group].ref_words`.
+- `marginal`, `reversals` y `shapley_x6` siguen `order.axes`. La suma de
+  `shapley_x6` es seis veces `direct.delta`. En `order.interactions`, el
+  sufijo fija el nivel del factor omitido. Por ejemplo, `ph1` mantiene el
+  VAD activo. Una celda vacía de observaciones tiene recuentos cero y
+  porcentajes sin denominador nulos.
