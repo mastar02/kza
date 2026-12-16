@@ -290,3 +290,59 @@ def test_profile_cannot_change_the_output_contract(bad, monkeypatch):
     monkeypatch.setattr(ac.signal, "transform", lambda value, profile: (output, 1.0))
     with pytest.raises(Invalid):
         ac.variant(x, "native", "hp100")
+
+
+def _resealed(signed, rows, monkeypatch):
+    # Deliberately re-sign the synthetic row sequence only. The pinned
+    # label grid, PCM, ordinal set and publication totals stay independent.
+    data, _ = signed
+    meta = dict(data.meta, rows_sha256=sha(encode(rows)))
+    monkeypatch.setattr(ac, "META", sha(encode(meta)))
+    return replace(data, rows=tuple(rows), meta=meta)
+
+
+@pytest.mark.parametrize("arm", ["cur", "h90"])
+def test_one_shared_slot_cannot_replace_another_in_the_same_arm(
+    signed, monkeypatch, arm
+):
+    data, expected = signed
+    rows = list(data.rows)
+    shared = [j for j, r in enumerate(rows) if r["cur"] and r["h90"]]
+    first, other = shared[0], shared[2]
+    clip = rows[first][arm][0]
+    assert clip["index"] != rows[other][arm][0]["index"]
+    rows[first] = rows[first] | {arm: [clip, dict(clip, shadow="different")]}
+    rows[other] = rows[other] | {arm: []}
+    ac.sc._check_rows(rows, len(data.pcm))
+    indices = [c["index"] for r in rows for a in ac.q.ARMS for c in r[a]]
+    assert len(indices) == 1366 and set(indices) == expected.keys()
+    forged = _resealed(signed, rows, monkeypatch)
+    with pytest.raises(Invalid, match="^ac5_duplicate$"):
+        ac.inventory(forged)
+
+
+@pytest.mark.parametrize(
+    "fault,code",
+    [
+        ("labels", "sc2_labels"),
+        ("future", "sc2_index"),
+        ("missing", "ac5_publications"),
+        ("extra_field", "ac5_row"),
+    ],
+)
+def test_row_contract_even_after_resigning(signed, monkeypatch, fault, code):
+    data, _ = signed
+    rows = list(data.rows)
+    first, second = rows[:2]
+    if fault == "labels":
+        rows[0] = dict(first, id=second["id"])
+        rows[1] = dict(second, id=first["id"])
+    elif fault == "future":
+        rows[0] = dict(first, cur=second["cur"])
+    elif fault == "missing":
+        j = next(i for i, r in enumerate(rows) if r["cur"] and r["h90"])
+        rows[j] = dict(rows[j], h90=[])
+    else:
+        rows[0] = dict(first, private="never-return-this-value")
+    with pytest.raises(Invalid, match=f"^{code}$"):
+        ac.inventory(_resealed(signed, rows, monkeypatch))

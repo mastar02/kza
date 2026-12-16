@@ -452,3 +452,65 @@ def test_bad_indices_seals_views_or_history_fail_closed(bench, fault, monkeypatc
         row["h90"][0]["turbo"] = CANARY
     with pytest.raises(Invalid, match="^ac5_score$"):
         ac.summarize(*bench)
+
+
+@pytest.mark.parametrize("arm", ["cur", "h90"])
+def test_duplicate_in_one_arm_cannot_consume_a_shared_ordinal_twice(bench, arm):
+    rows, readings, _ = bench
+    slot = rows[0][arm][0]
+    removed = rows[2][arm].pop()
+    assert slot["index"] != removed["index"]
+    rows[0][arm].append(dict(slot, shadow="different"))
+    # SC2 and the sealed sorted indices alone cannot catch this substitution.
+    ac.inputs._check_rows(rows, 2119)
+    indices = [c["index"] for r in rows for a in ac.q17.ARMS for c in r[a]]
+    assert len(indices) == 1366 and set(indices) == readings.keys()
+    with pytest.raises(Invalid, match="^ac5_score$"):
+        ac.summarize(*bench)
+
+
+def test_two_different_shared_intervals_can_have_distinct_kinds_and_shadows(bench):
+    rows, _, _ = bench
+    second = rows[1]["cur"][1]
+    rows[1]["h90"].append(dict(second, kind=5, shadow="different"))
+    rows[3]["h90"].clear()
+    result = ac.summarize(*bench)
+    for level in result["levels"].values():
+        assert level["total"]["publications"] == 1366
+        assert level["banks"]["ks2"]["h90"]["coverage"]["controls"]["multiple"] == 1
+    assert (
+        "different" not in encode(result).decode()
+        and CANARY not in encode(result).decode()
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unknown_row",
+        "unknown_clip",
+        "labels",
+        "missing",
+        "future",
+        "permuted",
+        "row_type",
+    ],
+)
+def test_malformed_rows_are_rejected_without_exposing_content(bench, fault):
+    rows, readings, activity = bench
+    if fault == "unknown_row":
+        rows[0]["private"] = CANARY
+    elif fault == "unknown_clip":
+        rows[0]["h90"][0]["private"] = CANARY
+    elif fault == "labels":
+        rows[0]["id"], rows[1]["id"] = rows[1]["id"], rows[0]["id"]
+    elif fault == "missing":
+        rows[1]["h90"].clear()
+    elif fault == "future":
+        rows[0]["h90"] = rows[1]["h90"]
+    elif fault == "permuted":
+        rows[1]["cur"].reverse()
+    else:
+        rows = (CANARY, *rows[1:])
+    with pytest.raises(Invalid, match="^ac5_score$"):
+        ac.summarize(rows, readings, activity)
