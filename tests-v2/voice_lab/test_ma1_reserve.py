@@ -82,6 +82,50 @@ def test_plan_and_recipe_rechecked_before_first_case(tmp_path, monkeypatch):
         next(ma.grid())
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "| ",
+        "| 0",
+        "| 0 | off | Nexa, -o intruder | control | Nexa, nada. |",
+        "| 0 | off | Nexa, apagá la luz. | control | Nexa, --help |",
+    ],
+)
+def test_short_or_unsafe_table_is_rejected_before_recipe_use(
+    tmp_path, monkeypatch, bad
+):
+    lines = ma.DOC.read_text().splitlines()
+    first = next(i for i, line in enumerate(lines) if line.startswith("| 0 |"))
+    lines[first] = bad
+    plan = tmp_path / "test.md"
+    plan.write_text("\n".join(lines))
+    monkeypatch.setattr(ma, "DOC", plan)
+    monkeypatch.setattr(ma, "PROTOCOL", sha(plan.read_bytes()))
+    with pytest.raises(Invalid, match=r"\Ama1_table\Z"):
+        ma.recipe()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [", final", "-v, final", "Nexa", "Nexa, ", "Nexa,  ", "Nexa, -o", "Nexa,  --help"],
+)
+def test_validate_both_pause_parts_before_the_first_call(text):
+    case = list(ma.grid())[3] | {"text": text}
+    synth = Mock(return_value=signal(0.25))
+    with pytest.raises(Invalid, match=r"\Ama1_table\Z"):
+        ma.render(case, synth)
+    synth.assert_not_called()
+
+
+@pytest.mark.parametrize("phrase", ["", "  ", "-o", "  --help", "[[rate 300]]"])
+def test_native_boundary_only_takes_nonempty_plain_text(tmp_path, phrase):
+    ma.subprocess.run = Mock()
+    with pytest.raises(Invalid, match=r"\Ama1_table\Z"):
+        ma._synthesize(tmp_path, ma.VOICES[0][0], 164, phrase)
+    ma.subprocess.run.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
 def signal(value):
     # Quiet margins contain nonzero witnesses below the edge threshold.
     x = np.full(405, 0.001, dtype="<f4")
@@ -107,6 +151,15 @@ def test_pause_crops_both_edges_before_exactly_9600_zeros_and_normal_mix():
     normal, expected = ma.ks._mix(case | {"profile": "normal"}, source)
     assert row == normal | {"profile": "pause"} and wav == expected
     assert np.any(np.frombuffer(wav, "<i2", offset=44).reshape(-1, 1280), axis=1).all()
+    ma._row(case, row)
+
+
+def test_one_active_sample_per_part_is_the_inclusive_lower_bound():
+    case = list(ma.grid())[3]
+    impulse = np.zeros(320, dtype="<f4")
+    impulse[27] = 0.125
+    row, _ = ma.render(case, Mock(return_value=impulse))
+    assert row["end"] - row["source_start"] == 9602
     ma._row(case, row)
 
 
@@ -307,7 +360,7 @@ def test_resealed_pause_requires_two_nonempty_cropped_parts(frozen, fault):
     else:
         row["source_end"] = row["end"] = row["onset"] + 9601
         row["samples"] = ma.ks._samples(row["end"], False)
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match=r"\Ama1_geometry\Z"):
         ma.verify(root, out, reseal(out, rows))
 
 
@@ -324,7 +377,41 @@ def test_resealed_wave_requires_nonempty_frames_and_no_clips(frozen, fault):
     wav = ma.io.to_wave(pcm.tobytes())
     path.write_bytes(wav)
     row["sha256"] = sha(wav)
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match=r"\Ama1_wave\Z"):
+        ma.verify(root, out, reseal(out, rows))
+
+
+def test_silent_frame_check_uses_the_existing_aligned_grid(frozen):
+    root, out, _, rows = frozen
+    row = rows[-1]
+    path = out / (row["id"] + ".wav")
+    pcm = np.frombuffer(path.read_bytes(), dtype="<i2", offset=44).copy()
+    pcm[640:1920] = 0
+    pcm[639] = pcm[1920] = 1
+    wav = ma.io.to_wave(pcm.tobytes())
+    path.write_bytes(wav)
+    row["sha256"] = sha(wav)
+    ma.verify(root, out, reseal(out, rows))
+
+
+@pytest.mark.parametrize("bad", [None, [], {}, {"id": []}, {"id": None}, {"id": ""}])
+def test_invalid_grid_row_never_reaches_synthesis(mini, monkeypatch, bad):
+    cases = list(ma.grid())
+    cases[0] = bad
+    monkeypatch.setattr(ma, "grid", lambda: iter(cases))
+    with pytest.raises(Invalid, match=r"\Ama1_row\Z"):
+        ma.freeze(*mini)
+    ma._synthesize.assert_not_called()
+    assert not mini[1].exists()
+
+
+@pytest.mark.parametrize(
+    "bad,reason", [([], "ma1_encoding"), ({}, "ma1_row"), ({"id": []}, "ma1_row")]
+)
+def test_malformed_manifest_row_fails_before_indexing(frozen, bad, reason):
+    root, out, _, rows = frozen
+    rows[-1] = bad
+    with pytest.raises(Invalid, match=rf"\A{reason}\Z"):
         ma.verify(root, out, reseal(out, rows))
 
 
@@ -413,3 +500,43 @@ def test_late_collision_never_overwrites_or_claims_success(mini, monkeypatch, la
         ma.freeze(root, out)
     assert (out / name).read_bytes() == b"earlier writer"
     assert (out / "manifest.jsonl").exists() is last
+
+
+def test_cli_rejects_foreign_paths_and_dangling_marker_before_setup(mini, capsys):
+    root, out = mini
+    assert ma.main([str(root), str(root / "private-canary")]) == 1
+    assert capsys.readouterr() == ("", "ma1_path\n")
+    alias = root / "ma1-bank-b"
+    alias.symlink_to(root / "private-canary")
+    assert ma.main([str(root), str(alias)]) == 1
+    assert capsys.readouterr() == ("", "ma1_path\n")
+    assert alias.is_symlink() and not alias.exists()
+    (root / ".git").symlink_to(root / "missing")
+    assert ma.main([str(root), str(out)]) == 1
+    assert capsys.readouterr() == ("", "ma1_marker\n")
+    ma._tool.assert_not_called()
+    ma._synthesize.assert_not_called()
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        (Invalid("ma1_table"), "ma1_table"),
+        (Invalid("ma1_platform"), "ma1_platform"),
+        (Invalid("ma1_geometry"), "ma1_geometry"),
+        (Invalid("ma1_wave: private-canary"), "ma1_failed"),
+        (Invalid("ma1_marker\nprivate-canary"), "ma1_failed"),
+        (Invalid("ma1_wave", "private-canary"), "ma1_failed"),
+        (Invalid(["ma1_path"]), "ma1_failed"),
+        (Invalid("ma1_unregistered"), "ma1_failed"),
+        (ValueError("ma1_wave"), "ma1_failed"),
+        (OSError("private-canary"), "ma1_failed"),
+    ],
+)
+def test_cli_exposes_only_exact_known_preparation_errors(mini, capsys, failure, reason):
+    ma._tool.side_effect = failure
+    assert ma.main(list(map(str, mini))) == 1
+    assert capsys.readouterr() == ("", reason + "\n")
+    ma._synthesize.assert_not_called()
+    assert not mini[1].exists()

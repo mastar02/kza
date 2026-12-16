@@ -45,12 +45,58 @@ PROFILES = ("normal", "far", "brisk", "pause")
 COUNT = 640
 RECIPE = "8601b1f405572429cba464b086e6b4654a26678eb262a89e661a1285d87ee11a"
 PIN = re.compile(r"[0-9a-f]{64}")
+PUBLIC = frozenset(
+    {
+        "ma1_changed",
+        "ma1_count",
+        "ma1_drift",
+        "ma1_duplicate",
+        "ma1_encoding",
+        "ma1_exists",
+        "ma1_files",
+        "ma1_format",
+        "ma1_geometry",
+        "ma1_inventory",
+        "ma1_manifest",
+        "ma1_marker",
+        "ma1_native",
+        "ma1_order",
+        "ma1_path",
+        "ma1_plan",
+        "ma1_platform",
+        "ma1_recipe",
+        "ma1_render",
+        "ma1_row",
+        "ma1_samples",
+        "ma1_size",
+        "ma1_source",
+        "ma1_table",
+        "ma1_wave",
+    }
+)
 
 
 def coordinates(v, k, p):
     return 2026121620000 + 1000 * v + 10 * k + p, 40960 + (
         113 + 71 * v + 277 * k + 320 * p
     ) % 1280
+
+
+def _plain(phrase):
+    return (
+        type(phrase) is str
+        and bool(phrase.strip())
+        and not phrase.lstrip().startswith("-")
+        and "[[" not in phrase
+    )
+
+
+def _pause_parts(text):
+    # Each part becomes an independent argument. Check both before either call.
+    require(type(text) is str, "ma1_table")
+    first, comma, second = text.partition(", ")
+    require(comma and _plain(first) and _plain(second), "ma1_table")
+    return first, second
 
 
 def recipe():
@@ -60,23 +106,19 @@ def recipe():
         and all(exp.digest(exp.LAB / f) == d for f, d in BASE.items()),
         "ma1_plan",
     )
-    pairs = [
-        tuple(cell.strip() for cell in line.split("|")[1:-1])
-        for line in raw.decode().splitlines()
-        if line.startswith("| ") and line[2].isdigit()
-    ]
-    require(
-        [r[0] for r in pairs] == list(map(str, range(20)))
-        and all(
-            len(r) == 5
-            and all(
-                ", " in t and "[[" not in t and not t.startswith("-")
-                for t in (r[2], r[4])
-            )
-            for r in pairs
-        ),
-        "ma1_table",
-    )
+    pairs = []
+    for line in raw.decode().splitlines():
+        if not line.startswith("| "):
+            continue
+        require(len(line) > 2, "ma1_table")
+        if not line[2].isdigit():
+            continue
+        row = tuple(cell.strip() for cell in line.split("|")[1:-1])
+        require(len(row) == 5 and row[0] == str(len(pairs)), "ma1_table")
+        _pause_parts(row[2])
+        _pause_parts(row[4])
+        pairs.append(row)
+    require(len(pairs) == 20, "ma1_table")
     return dict(
         protocol=PROTOCOL,
         suite="ma1",
@@ -146,6 +188,7 @@ def _tool():
 
 def _synthesize(root, voice, rate, phrase):
     # Only internal, sealed table entries. No user text or input audio.
+    require(_plain(phrase), "ma1_table")
     with tempfile.TemporaryDirectory(dir=root, prefix="ma1-render-") as folder:
         dest = Path(folder) / "voice.wav"
         subprocess.run(
@@ -191,9 +234,8 @@ def render(case, synth):
         return synth(case["voice"], case["rate"], text)
 
     if case["profile"] == "pause":
-        first, second = case["text"].split(", ", 1)
         parts = []
-        for phrase in (first, second):
+        for phrase in _pause_parts(case["text"]):
             x = read(phrase)
             i, j = ks.fw._edges(x)
             parts.append(x[i:j])
@@ -202,6 +244,16 @@ def render(case, synth):
         row["profile"] = "pause"
         return row, wav
     return ks._mix(case, read(case["text"]))
+
+
+def _key(row):
+    require(
+        type(row) is dict
+        and type(row.get("id")) is str
+        and recognize.ID.fullmatch(row["id"]),
+        "ma1_row",
+    )
+    return row["id"]
 
 
 def _row(case, row):
@@ -219,6 +271,9 @@ def _row(case, row):
     )
     start, stop, end, n, clipped = (row[k] for k in ks.COLS)
     wet = case["profile"] in ("far", "brisk")
+    # Each cropped part contributes at least one active sample. This is only
+    # a necessary bound. The noisy mix cannot reconstruct either original
+    # part or prove that the gap was silent before mixing.
     require(
         0 <= start <= case["onset"] < end <= stop
         and (
@@ -242,7 +297,7 @@ def validate_grid(manifest):
     seen = set()
     sources = {}
     for (key, row), case in zip(manifest.items(), grid(), strict=True):
-        require(key == case["id"], "ma1_order")
+        require(key == _key(case), "ma1_order")
         _row(case, row)
         require(row["sha256"] not in seen, "ma1_duplicate")
         seen.add(row["sha256"])
@@ -278,7 +333,7 @@ def _paths(root, out):
 def verify(root, out, pin):
     _paths(root, out)
     identity = ks._directory(out)
-    expected = [c["id"] + ".wav" for c in grid()]
+    expected = [_key(c) + ".wav" for c in grid()]
     paths = {n: out / n for n in ("manifest.jsonl", *expected)}
 
     def snapshot():
@@ -292,9 +347,12 @@ def verify(root, out, pin):
     before = snapshot()
     raw = ks._private(paths["manifest.jsonl"])
     require(sha(raw) == pin, "ma1_manifest")
-    rows = [parse(line) for line in raw.splitlines()]
+    try:
+        rows = [parse(line) for line in raw.splitlines()]
+    except (Invalid, ValueError, RecursionError):
+        raise Invalid("ma1_encoding") from None
     require(len(rows) == COUNT and b"".join(map(encode, rows)) == raw, "ma1_encoding")
-    manifest = {row["id"]: row for row in rows}
+    manifest = {_key(row): row for row in rows}
     validate_grid(manifest)
     hashes = {"manifest.jsonl": pin}
     for name, row in zip(expected, rows, strict=True):
@@ -323,7 +381,7 @@ def freeze(root, out):
     require(not os.path.lexists(out), "ma1_exists")
     state = _tool()
     cases = list(grid())
-    require(len(cases) == len({c["id"] for c in cases}) == COUNT, "ma1_size")
+    require(len(cases) == len({_key(c) for c in cases}) == COUNT, "ma1_size")
     out.mkdir(mode=0o700)
     identity = ks._directory(out)
     rows = {}
@@ -376,14 +434,9 @@ def main(argv=None):
         _, digest = verify(a.root, a.out, pin)
         print(pin, digest)
     except Exception as e:
-        code = str(e) if isinstance(e, Invalid) else ""
+        code = e.args[0] if isinstance(e, Invalid) and len(e.args) == 1 else None
         print(
-            code
-            if re.fullmatch(
-                r"ma1_(?:render|wave|plan|format|samples|recipe|duplicate|platform|source|manifest|drift)",
-                code,
-            )
-            else "ma1_failed",
+            code if type(code) is str and code in PUBLIC else "ma1_failed",
             file=sys.stderr,
         )
         return 1
