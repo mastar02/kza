@@ -4,6 +4,9 @@
 //! on a matching explicit prohibition.
 //! This probe never resends B or treats cancelling speech as a permission.
 
+#[path = "cancel_off/receipt.rs"]
+mod receipt;
+
 use super::*;
 use nexa_brain::clients::{AudioClient, StreamOf, UdsAudio};
 use tokio::sync::{Mutex, oneshot};
