@@ -85,6 +85,22 @@ def test_compare_normalizes_hz_and_keeps_equality_separate():
     )
 
 
+def test_exact_scope_of_the_prediction():
+    pair = [{str(i): dict(shorter=i < 2) for i in range(4)} for _ in range(2)]
+    assert d._prediction(pair)
+    pair[1]["1"]["shorter"] = False
+    assert not d._prediction(pair)
+    del pair[0]["3"]
+    with pytest.raises(exp.Invalid, match="predictions"):
+        d._prediction(pair)
+
+
+def test_refuse_a_prefix_with_the_same_phonemes():
+    ch, m = fixture(d.WORD + "s")
+    with pytest.raises(exp.Invalid, match="word_boundary"):
+        d._span([ch], [[1] * len(ch["ids"])], m)
+
+
 def test_seal_rechecks_exclusivity_and_exact_bytes(monkeypatch, tmp_path):
     root = tmp_path.resolve()
     out = root / "of9-duration-test"

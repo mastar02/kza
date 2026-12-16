@@ -111,6 +111,7 @@ def _span(chunks, durations, mapping):
         if WORD not in text:
             continue
         require(text.count(WORD) == 1, "of9_repeated")
+        require(WORD in text.split(), "of9_word_boundary")
         first = 2 + 2 * text.index(WORD)
         symbol = counts[first : first + 2 * len(WORD) : 2]
         pairs = [
@@ -152,7 +153,7 @@ def _voice(path, pin, recipe, baseline):
         require(len(found) == int(text in PARTS), "of9_presence")
         counts[str(index)] = pair.rows
         if found:
-            spans[str(PARTS.index(text))] = found[0]
+            spans[str(PARTS.index(text))] = {"durations_key": str(index), **found[0]}
     require(len(spans) == len(PARTS), "of9_forms")
     return dict(hz=baseline["hz"], durations=counts, spans=spans)
 
@@ -166,6 +167,17 @@ def _compare(left, right):
             smaller_share=a["center"] * b["total"] < b["center"] * a["total"],
         )
     return result
+
+
+def _prediction(comparisons):
+    # Exactly two forms were pre-registered for the two less intelligible
+    # renders. The other capitalization and period remain descriptive.
+    require(
+        len(comparisons) == 2
+        and all(set(c) == {"0", "1", "2", "3"} for c in comparisons),
+        "of9_predictions",
+    )
+    return all(c[k]["shorter"] for c in comparisons for k in ("0", "1"))
 
 
 def compute(root, folder, pin):
@@ -192,6 +204,7 @@ def compute(root, folder, pin):
         phones.load_verified(root, folder, pin)[1] == report and exp.source() == source,
         "of9_drift",
     )
+    require(len(voices) == 3, "of9_voices")
     comparisons = [_compare(voice, voices[2]) for voice in voices[:2]]
     return dict(
         schema="nexa-of9-duration-v1",
@@ -203,7 +216,7 @@ def compute(root, folder, pin):
         onnx=version("onnx"),
         voices=voices,
         vs_third=comparisons,
-        all_four_shorter=all(c[k]["shorter"] for c in comparisons for k in ("0", "1")),
+        original_and_lowercase_shorter_in_both=_prediction(comparisons),
     )
 
 
