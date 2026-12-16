@@ -438,6 +438,84 @@ fn a_spoken_example_is_not_a_request_even_without_quote_marks() {
 }
 
 #[test]
+fn a_second_percentage_cannot_override_the_first_light_setting() {
+    use nexa_nlu::grammar::GrammarBlock;
+
+    let grammar = CommandGrammar::default();
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, poné la luz al 37% y al 82%.",
+        "NEXA, PONÉ  la luz al 82% al 37%, por favor.",
+        "Subí el brillo del living al 37% con ochenta y dos por ciento.",
+        "Encendé la luz al 37%/82%.",
+        "Bajá el brillo al 37%-82%.",
+        "Poné la luz al máximo y al 25%.",
+        "Poné el brillo a mitad al 75%.",
+    ] {
+        assert_eq!(
+            grammar.parse(text, Some("escritorio")),
+            GrammarMatch::Blocked(GrammarBlock::InvalidBrightness),
+            "{text}"
+        );
+        assert_eq!(
+            router.route(text, clear_wake()).route,
+            Route::Rejected,
+            "{text}"
+        );
+        assert!(
+            router.inferred_home_command(text, "escritorio").is_none(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_percentage_can_refine_a_description_or_repeat_an_exact_level() {
+    let router = RouterEngine::default();
+    for (text, expected) in [
+        ("Poné la luz suave al 25%.", 25),
+        ("Poné la luz tenue al 10.", 10),
+        ("Poné la luz al máximo y al 100%.", 100),
+        ("Poné el brillo a mitad al 50%.", 50),
+        ("Poné la luz al 37% y al treinta y siete por ciento.", 37),
+    ] {
+        let Route::Domotics(command) = router.route(text, clear_wake()).route else {
+            panic!("{text}");
+        };
+        assert_eq!(command.operation, Operation::SetLight, "{text}");
+        assert_eq!(command.slots.brightness_pct, Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn independent_light_clauses_keep_their_own_percentages() {
+    let router = RouterEngine::default();
+    let turn = router.route(
+        "Poné la luz del living al 35% y poné la luz de la cocina al 72%.",
+        clear_wake(),
+    );
+    let Route::Compound(intent) = turn.route else {
+        panic!("{turn:?}");
+    };
+    assert_eq!(intent.parts.len(), 2);
+    for (part, (room, level)) in intent.parts.iter().zip([("living", 35), ("cocina", 72)]) {
+        let Some(command) = part.command.as_ref() else {
+            panic!("{part:?}");
+        };
+        assert_eq!(command.room.as_deref(), Some(room));
+        assert_eq!(command.slots.brightness_pct, Some(level));
+    }
+    let mixed = router.route(
+        "Poné la luz del living al 35% y al 70% y apagá la luz de la cocina.",
+        clear_wake(),
+    );
+    assert!(!matches!(
+        mixed.route,
+        Route::Domotics(_) | Route::Compound(_)
+    ));
+}
+
+#[test]
 fn ambiguous_or_non_immediate_device_requests_have_no_effect() {
     let router = RouterEngine::default();
     let cases = [
