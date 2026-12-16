@@ -79,8 +79,11 @@ pub(super) fn uncertain_light_verb(text: &str) -> bool {
         .strip_suffix(", por favor")
         .or_else(|| rest.strip_suffix(" por favor"))
         .unwrap_or(rest);
+    // Count letters in NFC. A single acute accent may cost an extra
+    // UTF-8 byte. Reject other marks and ñ before folding.
     if !matches!(target, "la luz" | "las luces")
-        || !(7..=11).contains(&verb.len())
+        || !(7..=10).contains(&verb.chars().count())
+        || verb.matches(['á', 'é']).count() > 1
         || !verb
             .chars()
             .all(|c| c.is_ascii_lowercase() || matches!(c, 'á' | 'é'))
@@ -88,28 +91,25 @@ pub(super) fn uncertain_light_verb(text: &str) -> bool {
         return false;
     }
     let verb = nexa_nlu::normalize::fold(verb);
-    let consonant = |c| !matches!(c, b'a' | b'e' | b'i' | b'o' | b'u');
+    // Preserve every letter except the final consonant of the stem.
+    // A change further inside can be a real verb such as "entendeme".
     [
-        ("apag", "ame"),
-        ("apag", "adme"),
-        ("prend", "eme"),
-        ("prend", "edme"),
-        ("encend", "eme"),
-        ("encend", "edme"),
-        ("enciend", "eme"),
+        ("apa", b'g', "ame"),
+        ("apa", b'g', "adme"),
+        ("pren", b'd', "eme"),
+        ("pren", b'd', "edme"),
+        ("encen", b'd', "eme"),
+        ("encen", b'd', "edme"),
+        ("encien", b'd', "eme"),
     ]
     .into_iter()
-    .any(|(stem, ending)| {
-        let Some(root) = verb.strip_suffix(ending) else {
-            return false;
-        };
-        if root.len() != stem.len() || root.as_bytes().first() != stem.as_bytes().first() {
-            return false;
-        }
-        // Hamming distance exactly one, inside the stem, preserving vowels.
-        let mut edits = root.bytes().zip(stem.bytes()).filter(|(a, b)| a != b);
-        matches!(edits.next(), Some((a, b)) if consonant(a) && consonant(b))
-            && edits.next().is_none()
+    .any(|(prefix, expected, ending)| {
+        verb.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(ending))
+            .is_some_and(|middle| {
+                matches!(middle.as_bytes(), &[c]
+                    if c != expected && !matches!(c, b'a' | b'e' | b'i' | b'o' | b'u'))
+            })
     })
 }
 
