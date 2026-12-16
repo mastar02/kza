@@ -88,9 +88,12 @@ impl Drop for Subscription {
 impl Hub {
     #[cfg(all(target_os = "linux", feature = "hardware"))]
     pub(crate) fn with_peer_meter(&mut self, model: std::path::PathBuf) {
-        self.peer = Some(Arc::new(move |pcm, valid| {
-            crate::hw::onnx::peer::assess(&model, pcm, valid)
-        }));
+        match crate::hw::onnx::peer::Model::load(&model) {
+            Some(snapshot) => {
+                self.peer = Some(Arc::new(move |pcm, valid| snapshot.assess(pcm, valid)))
+            }
+            None => tracing::warn!("optional private peer meter unavailable"),
+        }
     }
 
     pub(crate) fn subscriber<T>(&self, request: &Request<T>) -> Option<Subscription> {
@@ -168,10 +171,22 @@ pub(crate) struct Registration {
     incomplete: incomplete::Reader,
     identity: Arc<()>,
     peer_job: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    peer_live: Witness,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        // Also covers cancellation of the outer future. Do not wait for
+        // the directory lock to invalidate an in-flight local probe.
+        self.peer_live.revoke();
+        if let Some(job) = self
+            .peer_job
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            job.abort();
+        }
         if let Ok(mut rooms) = self.hub.sources.lock()
             && rooms
                 .get(&self.room)
@@ -220,6 +235,7 @@ impl Hub {
             incomplete: reader,
             identity,
             peer_job: Mutex::default(),
+            peer_live: Witness(Arc::new(AtomicBool::new(true))),
         })
     }
 

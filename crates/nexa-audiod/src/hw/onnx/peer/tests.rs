@@ -232,6 +232,19 @@ fn exported_tensor_is_cleared_on_both_success_and_wrong_length() {
 #[cfg(feature = "voice-lab")]
 mod contrast;
 
+#[test]
+fn optional_reader_refuses_changed_or_truncated_exports() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("wrong.onnx");
+    assert!(Model::load(&path).is_none());
+    let file = std::fs::File::create(&path)?;
+    for n in [0, 2_327_523, 2_327_524, 2_327_525] {
+        file.set_len(n)?;
+        assert!(Model::load(&path).is_none());
+    }
+    Ok(())
+}
+
 #[cfg(feature = "voice-lab")]
 fn local_model() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     use ring::digest::{SHA256, digest};
@@ -271,6 +284,7 @@ fn live_peaks(path: &Path, pcm: &[u8]) -> Result<[f32; FRAMES], Box<dyn std::err
 #[ignore = "HF5-V: explicit local Silero artifact, synthetic S16LE only"]
 fn synthetic_cold_silero_matches_all_live_frame_peaks() -> Result<(), Box<dyn std::error::Error>> {
     let path = local_model()?;
+    let witness = Model::load(&path).ok_or("calibration mismatch")?;
     for pcm in [synthetic(), vec![0; BYTES]] {
         let reference = live_peaks(&path, &pcm)?;
         let expected = reference.windows(3).any(|r| r.iter().all(|&p| p >= 0.5));
@@ -279,7 +293,7 @@ fn synthetic_cold_silero_matches_all_live_frame_peaks() -> Result<(), Box<dyn st
         let observed = scan(
             &pcm,
             &|| true,
-            || Silero::open(&path).ok(),
+            || witness.open(),
             |vad, a, s| {
                 let p = infer(vad, a, s)?;
                 n += 1;
@@ -291,7 +305,7 @@ fn synthetic_cold_silero_matches_all_live_frame_peaks() -> Result<(), Box<dyn st
         assert_eq!(observed, Some(expected));
         assert_eq!(n, STEPS);
         assert!(reference.map(f32::to_bits) == actual.map(f32::to_bits));
-        assert_eq!(assess(&path, &pcm, &|| true), Some(expected));
+        assert_eq!(witness.assess(&pcm, &|| true), Some(expected));
     }
     Ok(())
 }

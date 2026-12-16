@@ -34,9 +34,11 @@ impl Registration {
         let Some((ring, lease)) = self.peer_source(&probe) else {
             return;
         };
+        let owner = self.peer_live.clone();
         *slot = Some(tokio::task::spawn_blocking(move || {
             let valid = || {
-                probe.position.bound.at.elapsed() < DEADLINE
+                owner.live()
+                    && probe.position.bound.at.elapsed() < DEADLINE
                     && probe.active()
                     && ring.still_current(&totals)
             };
@@ -46,7 +48,7 @@ impl Registration {
             // OtherRing authenticates each block, incarnation and generation
             // under the existing lease. Wipe its copy before publishing a bit.
             let result = {
-                let Some(pcm) = ring.read(totals, lease) else {
+                let Some(pcm) = ring.read_while(totals, lease, &valid) else {
                     return;
                 };
                 if !valid() {
@@ -82,6 +84,7 @@ impl Registration {
     /// The room has already signalled closure. Retire any model work before
     /// acknowledging a seal or handing ownership to the next capture.
     pub(crate) async fn drain_peer(&self) {
+        self.peer_live.revoke();
         let pending = self
             .peer_job
             .lock()

@@ -1,5 +1,5 @@
 //! HF5-C. Only the fixed synthetic grid can emit numerical VAD witnesses.
-use super::{BYTES, assess, live_peaks, local_model};
+use super::{BYTES, Model, live_peaks, local_model};
 use ring::digest::{SHA256, digest};
 use std::{fmt::Write as _, path::Path, process::Command, time::Instant};
 
@@ -43,11 +43,14 @@ for _, raw, _ in windows(Path(sys.argv[2])):
     let order = hashes.join("\n") + "\n";
     assert_eq!(sha256(order.as_bytes())?, ORDER);
     let model = local_model()?;
+    let observer = Model::load(&model).ok_or("calibration mismatch")?;
     let mut costs = Vec::with_capacity(WINDOWS);
     for (pcm, hash) in data.zip(hashes) {
         let reference = live_peaks(&model, pcm)?;
         let start = Instant::now();
-        let detected = assess(&model, pcm, &|| true).ok_or("incomplete observation")?;
+        let detected = observer
+            .assess(pcm, &|| true)
+            .ok_or("incomplete observation")?;
         costs.push(start.elapsed().as_micros());
         let witness = serde_json::json!({
             "pcm_sha256": hash, "peaks": reference.map(f32::to_bits), "detected": detected
