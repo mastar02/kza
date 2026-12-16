@@ -9,6 +9,7 @@ import pytest
 
 import corpus
 import followup_audio as of
+import followup_brain as bridge
 from experiment import Invalid
 from fresh_bank import to_wave
 from hybrid_run import encode, sha
@@ -193,6 +194,27 @@ def test_cli_complete_and_offline_verification(bank, monkeypatch, capsys):
         assert info["paced160"]["reads"][0]["missing_no"] == n // 4
     first = of.parse(columns["paced160"].splitlines()[0])
     assert first["kind"] == 3 and first["solo"] is False
+    dest = root / "of6-brain-a.jsonl"
+    bridge_args = [str(root), str(out), str(dest), "--capture", *capture, "--verify"]
+    capsys.readouterr()
+    assert bridge.main([*bridge_args, "0" * 64]) == 2
+    assert not dest.exists()
+    capsys.readouterr()
+    assert bridge.main([*bridge_args, seal]) == 0
+    assert capsys.readouterr().out.strip() == sha(dest.read_bytes())
+    cells = [of.parse(line) for line in dest.read_bytes().splitlines()]
+    assert len(cells) == 72
+    assert {(t["id"], t["arm"]) for t in cells} == {
+        (key, arm) for key in of.KEYS for arm in of.TRIALS
+    }
+    assert cells[0]["item"] == "named_on" and cells[-1]["item"] == "negated"
+    assert cells[0]["clip"] == events["fast160"][0]["clip"]
+    assert cells[0]["reads"] == of.parse(columns["fast160"].splitlines()[0])["reads"]
+    assert bridge.main([*bridge_args, seal]) == 2
+    dropped = deepcopy(events)
+    dropped["fast160"][0]["clip"] = None
+    with pytest.raises(Invalid, match="of6b_missing_native"):
+        bridge.matrix(cases, dropped, columns, report)
     assert of.parse(columns["reference"].splitlines()[0])["kind"] == 0
     assert of.main(argv) == 2
     assert of.main([*argv, "--verify", "0" * 64]) == 2
