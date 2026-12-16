@@ -100,11 +100,12 @@ async fn weather_courtesy_and_compounds_keep_complete_requests_only() -> Result 
 
 #[tokio::test]
 async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggestions() -> Result {
+    const PROHIBITION: &str = "quiero que nadie prenda el escritorio";
     let cases = [
         ("si escuchás esto, no hagas nada", "turn_on", 0.99),
         ("no la prendas, dejala como está", "turn_on", 0.99),
         ("apagá el escritorio, perdón, cancelá", "turn_off", 0.99),
-        ("quiero que nadie prenda el escritorio", "turn_on", 0.99),
+        (PROHIBITION, "turn_on", 0.99),
         ("repetí la frase apagá el escritorio", "turn_off", 0.99),
         (
             "¿podés por favor prender la luz? perdón, cancelá",
@@ -114,14 +115,42 @@ async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggest
         ("¿podés por favor apagar la luz?", "turn_off", 0.99),
     ];
     let (mut h, ha, llm) = suggested_living_actions(&cases).await?;
+    let mut events = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(actor(
+                Role::Operator,
+                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+            )),
+        })
+        .await?
+        .into_inner();
+    let mut proposals = 0;
     for (n, (phrase, _, _)) in cases.iter().enumerate() {
         h.clock.advance(12);
-        h.utterance(
-            &format!("advice-{n}"),
-            &format!("Nexa, {phrase}"),
-            Kind::Command,
-        )
-        .await?;
+        let id = format!("advice-{n}");
+        h.utterance(&id, &format!("Nexa, {phrase}"), Kind::Command)
+            .await?;
+        // Indirect prohibitions must stop at admission, even if the model
+        // would have returned a high-confidence suggestion for this input.
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        if *phrase == PROHIBITION {
+            assert_eq!(turn["admitted"], false, "{turn}");
+            assert_eq!(turn["reason"], "non_immediate:negation", "{turn}");
+            assert_eq!(
+                llm.received_requests()
+                    .await
+                    .ok_or("missing model requests")?
+                    .len(),
+                proposals,
+            );
+            assert!(posts(&ha).await?.is_empty());
+            assert!(h.tail.requests.lock().await.is_empty());
+            assert!(h.spoken.try_recv().is_err());
+            continue;
+        }
+        proposals += 1;
         let reply = receive(&mut h.spoken).await?;
         h.playback().await?;
         assert_eq!(
@@ -129,7 +158,7 @@ async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggest
                 .await
                 .ok_or("missing model requests")?
                 .len(),
-            n + 1,
+            proposals,
             "{phrase}"
         );
         if n + 1 == cases.len() {
