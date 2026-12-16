@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { privatePage } from '../src/lib/privateReview'
-import { wordMarkers, wordSlots } from '../src/lib/privateWords'
+import { lacksSegmenter, wordMarkers, wordSlots } from '../src/lib/privateWords'
 import sample from './privateSignalTrials.json'
 import incomplete from './privateIncomplete.json'
 
@@ -18,13 +18,25 @@ describe('bounded word markers for one private reading', () => {
   })
 
   it('leaves older clients with the ordinary private view', () => {
-    vi.stubGlobal('Intl', { Segmenter: undefined })
+    const original = Intl
+    const onlyTrial = { ...row, text: null }
+    const { signal_trials: _, ...absent } = onlyTrial
+    expect(lacksSegmenter(onlyTrial)).toBe(false)
     try {
+      vi.stubGlobal('Intl', Object.defineProperty(Object.create(original), 'Segmenter', { value: undefined }))
       expect(wordSlots(row)).toEqual([])
       expect(wordMarkers(row, 'first')).toBeNull()
+      expect(lacksSegmenter(onlyTrial)).toBe(true)
+      expect(lacksSegmenter(absent)).toBe(false)
+      expect(lacksSegmenter({ ...absent, text: '   ' })).toBe(false)
+      expect(lacksSegmenter({ ...absent, text: '¿…?' })).toBe(true)
+      expect(lacksSegmenter({ ...absent, text: 'Ignorado', evaluation: { ...absent.evaluation,
+        primary_status: 'failed' } })).toBe(false)
     } finally {
       vi.unstubAllGlobals()
     }
+    expect(Intl).toBe(original)
+    expect(wordSlots(onlyTrial)).toEqual(['neutral'])
   })
 
   it('requires a whole literal name and distinguishes a later mention from the first word', () => {

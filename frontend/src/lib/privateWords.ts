@@ -96,12 +96,18 @@ export const spokenPhrases = Object.freeze({
 })
 
 type Edits = { substitutions: number; missing: number; added: number }
+type WordScore =
+  | { errors: Edits & { rate: number }; reason?: never }
+  | { errors: null; reason?: 'length' | 'wordless' }
 const total = (e: Edits) => e.substitutions + e.missing + e.added
 
 // Stream one reading, retaining two rows of numeric counts for at most
 // seven reference words. Equal costs prefer substitution, then deletion.
-function distance(reference: string[], text: string, segmenter: Intl.Segmenter) {
-  if (text.length > 4096) return null
+function distance(reference: string[], text: string | null, segmenter: Intl.Segmenter): WordScore {
+  // Missing, rejected and blank readings have no observed text. A reading
+  // consisting only of punctuation was observed but has no words to score.
+  if (!text?.trim()) return { errors: null }
+  if (text.length > 4096) return { errors: null, reason: 'length' }
   let previous = Array.from({ length: reference.length + 1 }, (_, missing) =>
     ({ substitutions: 0, missing, added: 0 }))
   let count = 0
@@ -121,9 +127,9 @@ function distance(reference: string[], text: string, segmenter: Intl.Segmenter) 
     }
     previous = next
   }
-  if (!count) return null
+  if (!count) return { errors: null, reason: 'wordless' }
   const edits = previous[reference.length]!
-  return { ...edits, rate: total(edits) / reference.length }
+  return { errors: { ...edits, rate: total(edits) / reference.length } }
 }
 
 export function compareReference(row: PrivateRow, id: string) {
@@ -134,12 +140,7 @@ export function compareReference(row: PrivateRow, id: string) {
   if (!reference.length) return null
   const rows = slots.flatMap(slot => {
     if (slot !== 'first' && slot !== 'second' && slot !== 'third' && !row.signal_trials?.[slot]) return []
-    const text = reading(row, slot)
-    const errors = text ? distance(reference, text, segmenter) : null
-    // Empty, missing and rejected readings have no observed words. A
-    // punctuation-only result was observed and should remain distinguishable.
-    const reason = text?.trim() && !errors ? (text.length > 4096 ? 'length' : 'wordless') : undefined
-    return [{ slot, errors, ...(reason ? { reason } : {}) }]
+    return [{ slot, ...distance(reference, reading(row, slot), segmenter) }]
   })
   return { words: reference.length, rows }
 }
