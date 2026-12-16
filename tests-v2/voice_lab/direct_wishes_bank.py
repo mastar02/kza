@@ -181,7 +181,7 @@ def combine(primary, other):
     require(rms > 0 and extra > 0, "empty_interference")
     result = np.zeros(max(len(primary), OFFSET + len(other)), dtype=np.float32)
     result[: len(primary)] = primary
-    result[OFFSET:] += other * (0.70 * rms / extra)
+    result[OFFSET : OFFSET + len(other)] += other * (0.70 * rms / extra)
     return result
 
 

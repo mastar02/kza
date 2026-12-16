@@ -67,6 +67,11 @@ def test_simultaneous_marker_has_known_delay_and_relative_level():
     np.testing.assert_allclose(combined[: bank.OFFSET], 0.1)
     np.testing.assert_allclose(combined[bank.OFFSET : 10000], 0.17)
     np.testing.assert_allclose(combined[10000:], 0.07)
+    short = bank.combine(first, other[:1200])
+    assert len(short) == len(first)
+    np.testing.assert_allclose(short[bank.OFFSET : bank.OFFSET + 1200], 0.17)
+    np.testing.assert_allclose(short[bank.OFFSET + 1200 :], 0.1)
+    np.testing.assert_allclose(first, 0.1)
     with pytest.raises(exp.Invalid):
         bank.combine(first, np.zeros(400))
 
