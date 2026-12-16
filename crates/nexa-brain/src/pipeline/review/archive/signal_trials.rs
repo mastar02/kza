@@ -251,7 +251,8 @@ impl Series {
         self.views[OTHER] = Some(View::new());
     }
 
-    pub(super) fn card(&self, cipher: &Cipher, row: &Segment, quality_reasons: bool) -> Value {
+    pub(super) fn card(&self, cipher: &Cipher, row: &Segment, detail: super::Detail) -> Value {
+        let quality_reasons = detail != super::Detail::Basic;
         let mut card = json!({});
         for (view, (_, part, label)) in self.views.iter().zip(PROFILES) {
             let Some(view) = view else { continue };
@@ -281,10 +282,14 @@ impl Series {
         if let Attachment::Measured(measurement) = &self.other
             && paired::samples(row).is_some_and(|n| self.both_measured(n))
         {
-            // Keep the compact diagnostic private. The existing field always
-            // describes the full, unshifted pair, even when AC1 abstains.
-            let (windows, _) = measurement.parts();
-            card[PROFILES[OTHER].2]["paired_windows"] = json!(windows);
+            // PW1 always describes the full pair. Only the opt-in contrast
+            // uses a common interior and sums the two overlapping phases.
+            let (windows, timing) = measurement.parts();
+            let other = &mut card[PROFILES[OTHER].2];
+            other["paired_windows"] = json!(windows);
+            if detail == super::Detail::ChannelTiming {
+                other["channel_timing"] = json!(timing);
+            }
         }
         card
     }

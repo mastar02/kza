@@ -38,7 +38,8 @@ struct Counts {
 
 const _: () = assert!(size_of::<Envelope>() <= 14);
 const _: () = assert!(size_of::<PairMeasurement>() <= 38);
-const _: () = assert!(MAX_SAMPLES / HALF <= u16::MAX as usize);
+// Two phases of 20 ms blocks. At most one window per 10 ms step.
+const _: () = assert!(2 * (MAX_SAMPLES / (2 * HALF)) <= u16::MAX as usize);
 
 impl PairMeasurement {
     pub(in crate::pipeline::review::archive) fn measure(live: &[u8], other: &[u8]) -> Option<Self> {

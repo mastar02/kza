@@ -82,7 +82,15 @@ fn rejected(mask: u8) -> TranscribeResponse {
 }
 
 fn detailed(a: &mut Archive) -> Value {
-    let mut doc = a.private_page(0, "living", 0, NOW, true).unwrap();
+    let mut doc = a
+        .private_page(
+            0,
+            "living",
+            0,
+            NOW,
+            crate::pipeline::review::archive::Detail::Quality,
+        )
+        .unwrap();
     Archive::preview(&mut doc, "living").unwrap();
     doc
 }
