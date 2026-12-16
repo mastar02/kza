@@ -2366,8 +2366,11 @@ prueba una apertura en silencio en el dispositivo.
 
 ### Separar la voz antes de buscar el nombre
 
-[SI1](../../tests-v2/voice_lab/SOLO_ISLAND.md) calculó 1.210 recortes de
-voz sintética con una frontera causal basada en actividad. Se compararon
+[SI1](../../tests-v2/voice_lab/SOLO_ISLAND.md) calculó 1.230 recortes de
+voz sintética con una frontera causal basada en actividad. La reconstrucción
+de SC1 corrigió el total escrito inicialmente al revisar los 348 recortes
+de ajuste, 601 de guardia y 281 de contraste contra las lecturas originales.
+Las 26 señales de guardia sin recorte siguen en el denominador. Se compararon
 las primeras lecturas de cada frase incluyendo las que el detector de
 referencia no entregó. No se unieron segmentos ni se eligió la mejor
 lectura. «Con nombre acústico» restringe los mismos segmentos por evidencia
