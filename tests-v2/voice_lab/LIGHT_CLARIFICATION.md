@@ -75,3 +75,43 @@ repetición sigue incluyendo la comprobación del final de frase.
    Descartar ante cualquier cambio de acción, permiso nuevo, regresión
    en consulta o control, fuga de texto, o falta de beneficio comprobado.
    Separar esta medición de cualquier resultado en producción.
+
+## CV1b · Contraste previo de alcance reducido
+
+CV1, fijada en `0cba4cd4`, sirvió de control para una nueva objeción.
+En Linux el ensayo sintético de `d57ac79e` produjo ocho llamadas al
+modelo en ocho casos. La candidata `6a26e8a3` produjo cero y pasaron
+los 13 casos de integración de aclaración de luz. La enumeración de
+sustituciones en las siete formas sin acentos dio 440 palabras distintas.
+La prueba `e8651928` conserva ese conjunto como comparación. Incluye
+«entendeme», «entendedme», «entiéndeme» y «amagame». Una coma omitida
+por ASR podría convertir una frase como «Nexa, entendeme, la luz…»
+en una solicitud indebida de repetición.
+
+La nueva hipótesis conserva sólo una sustitución de la consonante
+final de la raíz. Exigir el resto de la palabra intacto, incluidas la
+inflexión y la terminación con pronombre. Examinar entre siete y diez
+letras latinas básicas en minúsculas tras la normalización NFC, más la
+posibilidad de una sola tilde aguda sobre a o e. Contar letras. Por
+ejemplo, «enciénteme» ocupa diez letras y once bytes en UTF-8.
+Excluir otras marcas y letras como ñ antes del plegado para evitar
+incorporar verbos como «apañame».
+
+1. Mantener las 440 variantes de CV1 y cruzarlas con el enrutador y las
+   posibles propuestas de acción en dos superficies por variante.
+   Deberían quedar 140 candidatas léxicas y 300 descartadas.
+2. Conservar los ocho casos de descubrimiento y contraste sin cambiar
+   sus entradas. Exigir la misma cobertura de aclaración, cero efectos y
+   cero llamadas al modelo en esos ocho. Medir por separado conversación
+   en los falsos amigos identificados. Exigir que cada uno mantenga la
+   ruta de conversación sin acciones. Probar las formas acentuadas más
+   largas, las tildes múltiples y las palabras exactas.
+3. Repetir los controles y los 2.283 recibos bajo los criterios anteriores.
+   El conjunto residual aún puede contener palabras reales como «apáname»
+   o «prénseme». El objeto «la luz» limita su plausibilidad sin descartar
+   usos figurados. No usar listas de excepciones para ocultar ese riesgo.
+   Ninguna coincidencia autoriza una operación.
+
+Los falsos amigos surgieron de inspeccionar el primer ensayo. Constituyen
+controles de regresión y carecen de valor como estimación de frecuencia
+en conversaciones naturales.
