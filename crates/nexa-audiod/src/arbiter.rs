@@ -9,6 +9,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::dsp::{FRAME_SAMPLES, frame_duration};
+
 #[cfg(feature = "voice-lab")]
 mod room_veto_lab;
 #[cfg(feature = "voice-lab")]
@@ -116,6 +118,47 @@ impl RoomMaxima {
     }
 }
 
+/// Never discard a veto in transit: the next reader might be draining
+/// earlier PCM. Only the strongest fully silent rejection may age out
+/// for one decision. Keep the maximum of *all* other peaks, including
+/// same-room retriggers and peaks below the two distinct room maxima.
+#[derive(Debug, Default, Clone, Copy)]
+struct SilentVeto {
+    strongest: Option<(f32, Instant)>,
+    other: f32,
+}
+
+impl SilentVeto {
+    fn record(&mut self, level: f32, until: Option<Instant>) {
+        if let Some(until) = until {
+            match self.strongest {
+                None => {
+                    self.strongest = Some((level, until));
+                    return;
+                }
+                Some((best, prior)) if level == best => {
+                    self.strongest = Some((level, prior.max(until)));
+                    return;
+                }
+                Some((best, _)) if level > best => {
+                    self.other = self.other.max(best);
+                    self.strongest = Some((level, until));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.other = self.other.max(level);
+    }
+
+    fn inherit(&mut self, prior: Self) {
+        self.other = self.other.max(prior.other);
+        if let Some((peak, until)) = prior.strongest {
+            self.record(peak, Some(until));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Claim {
     #[cfg(feature = "voice-lab")]
@@ -141,6 +184,9 @@ struct Claim {
     observed_rejections: u8,
     yielded_voices: RoomMaxima,
     rejected_peaks: RoomMaxima,
+    silent_veto: SilentVeto,
+    no_prefix: bool,
+    quiet_frames: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -278,8 +324,45 @@ impl Claim {
             .map(|c| c.room_id.as_str())
     }
 
-    fn note_blocker(&mut self, other: &Self) {
+    fn note_blocker(&mut self, other: &Self, silence: bool) {
         self.rejected_peaks.record(&other.room_id, other.peak_rms);
+        // NoSpeech alone cannot distinguish muted/invalid input. Require
+        // low measured VAD from the trigger through the explicit rejection.
+        let until = other
+            .quiet_frames
+            .filter(|&n| silence && n > 1 && other.no_prefix && other.captured_by.is_none())
+            .and_then(|n| {
+                // The trigger itself is not a post-wake frame. Counting
+                // from decision time also covers a queued trigger.
+                let span = frame_duration(usize::from(n - 1) * FRAME_SAMPLES);
+                other.started_at.checked_add(OVERLAP_WINDOW.max(span))
+            });
+        self.silent_veto.record(other.peak_rms, until);
+    }
+
+    fn disjoint_silence<'a>(
+        &self,
+        peak: f32,
+        mut active: impl Iterator<Item = &'a Self> + Clone,
+    ) -> bool {
+        let Some((silent, until)) = self.silent_veto.strongest else {
+            return false;
+        };
+        // Arrival is no later than decision. Both clocks must clear
+        // the old trigger window and its nominal capture, strictly.
+        self.peers > 1
+            && self.no_prefix
+            && self.capture.trigger > until
+            && peak == silent
+            && self.peak_rms > self.silent_veto.other
+            && self.sustained_voice > 0.
+            // Never infer the local destination from a retired veto.
+            && self.source(active.clone()).0.ambiguous
+            && self
+                .yielded_voices
+                .strongest_except(&self.room_id)
+                .is_none_or(|(level, _)| Group::clear_lead(self.sustained_voice, *level))
+            && active.all(|c| Group::clear_lead(self.sustained_voice, c.sustained_voice))
     }
 }
 
@@ -565,12 +648,14 @@ impl WakeArbiter {
         let mut peers = 0u8;
         let mut yielded_voices = RoomMaxima::default();
         let mut rejected_peaks = RoomMaxima::default();
+        let mut silent_veto = SilentVeto::default();
         for claim in state.claims.iter_mut().filter(|claim| !claim.won) {
             claim.peers = claim.peers.saturating_add(1);
             live = live.saturating_add(1);
             peers = peers.max(claim.peers);
             yielded_voices.inherit(&claim.yielded_voices);
             rejected_peaks.inherit(&claim.rejected_peaks);
+            silent_veto.inherit(claim.silent_veto);
         }
         #[cfg(feature = "voice-lab")]
         let trial = state.new_entry(room_id, now);
@@ -584,6 +669,9 @@ impl WakeArbiter {
             observed_rejections: 0,
             yielded_voices,
             rejected_peaks,
+            silent_veto,
+            no_prefix: prefix.is_none() && lead == [0.; 2],
+            quiet_frames: Some(0),
             id,
             room_id: room_id.to_owned(),
             started_at: now,
@@ -608,7 +696,7 @@ impl WakeArbiter {
         }
     }
 
-    fn update_peak(&self, id: u64, rms: f32, voice: f32) {
+    fn update_peak(&self, id: u64, rms: f32, voice: f32, quiet: bool) {
         let rms = sanitize(rms);
         let mut state = self
             .state
@@ -616,6 +704,10 @@ impl WakeArbiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(claim) = state.claims.iter_mut().find(|claim| claim.id == id) {
             claim.peak_rms = claim.peak_rms.max(rms);
+            claim.quiet_frames = claim
+                .quiet_frames
+                .filter(|_| quiet && rms > 0.)
+                .and_then(|n| n.checked_add(1));
             // A knock can span two adjacent 80 ms frames. Require 240 ms
             // of speech and count only the level held across all three.
             let [a, b] = claim.last_voice;
@@ -661,7 +753,7 @@ impl WakeArbiter {
                     && close_starts(candidate, &withdrawn)
                 {
                     candidate.observed_rejections = candidate.observed_rejections.saturating_add(1);
-                    candidate.note_blocker(&withdrawn);
+                    candidate.note_blocker(&withdrawn, exit == Exit::NoSpeech);
                 }
             }
         }
@@ -789,6 +881,7 @@ impl WakeArbiter {
             (room.to_owned(), None, false)
         } else if let Some((peak, room)) = vetoes.strongest_except(&current.room_id)
             && *peak >= current.peak_rms
+            && !current.disjoint_silence(*peak, contenders.clone())
         {
             (room.clone(), None, true)
         } else {
@@ -851,7 +944,7 @@ impl WakeArbiter {
                     // completed first. This is never proof of NoSpeech.
                     #[cfg(feature = "voice-lab")]
                     peer.note_live_peak(&current, live_peak);
-                    peer.note_blocker(&current);
+                    peer.note_blocker(&current, false);
                 }
             }
         }
@@ -880,7 +973,7 @@ impl WakeArbiter {
 impl WakeClaim {
     /// Track running voice energy while this room's endpoint is still listening.
     pub fn observe_rms(&self, rms: f32) {
-        self.arbiter.update_peak(self.id, rms, 0.);
+        self.arbiter.update_peak(self.id, rms, 0., false);
     }
 
     /// Use the same VAD and noise threshold as the room endpoint. Never
@@ -891,7 +984,8 @@ impl WakeClaim {
         } else {
             0.
         };
-        self.arbiter.update_peak(self.id, rms, voice);
+        self.arbiter
+            .update_peak(self.id, rms, voice, (0.0..0.2).contains(&vad));
     }
 
     /// Resolve whether this room won the multi-room wake arbitration.

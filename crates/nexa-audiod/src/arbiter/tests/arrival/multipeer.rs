@@ -286,3 +286,138 @@ fn a_retired_silent_peak_cannot_veto_a_disjoint_wake_through_a_live_peer() {
         "three/four rooms, rejection last/first: {results:?}"
     );
 }
+
+// Repeat the same timing, perturbing just one witness at a time. These
+// guards exercise the arbiter independently of the endpoint classifier.
+fn bridge_case(arb: &WakeArbiter, t: Instant, case: &str) -> WakeClaim {
+    let old = timer(t, 0, if case == "old backlog" { 80 } else { 0 });
+    let hall = arb.begin_with_lead("hall", old, 0.76, 0.16, [0.; 2]);
+    let bridge = arb.begin("living", at(t, 1280), 0.76, 0.008);
+    if case != "unmeasured" {
+        for n in 0..=32 {
+            match (n, case) {
+                (16, "muted") => hall.observe_frame(0., 0., 0.01),
+                (16, "missing vad") => hall.observe_rms(0.001),
+                (16, "invalid vad") => hall.observe_frame(0.001, f32::NAN, 0.01),
+                (16, "uncertain") => hall.observe_frame(0.001, 0.2, 0.01),
+                (0, _) => hall.observe_frame(0.16, 0.02, 0.01),
+                _ => hall.observe_frame(0.001, 0.02, 0.01),
+            }
+        }
+    }
+    if case == "ordinary rejection" {
+        hall.reject_endpoint();
+    } else {
+        hall.reject_silence();
+    }
+    let new = match case {
+        "queued" => timer(t, 2480, 2640),
+        "shared edge" => timer(t, 2560, 2640),
+        "prefix" => timer(t, 2640, 2640).with_preroll(Some((at(t, 2320), at(t, 2560)))),
+        _ => timer(t, 2640, 2640),
+    };
+    let lead = if case == "lead" { [1., 1.] } else { [0.; 2] };
+    let leader = arb.begin_with_lead("escritorio", new, 0.85, 0.08, lead);
+    if case != "no voice" {
+        speech(&leader, 0.08);
+    }
+    if case == "equal rival" || case == "strong rival" {
+        bridge.observe_rms(if case == "equal rival" { 0.08 } else { 0.12 });
+        bridge.reject_endpoint();
+    } else {
+        bridge.reject_silence();
+    }
+    leader
+}
+
+#[test]
+fn only_a_fresh_measured_leader_can_outlive_a_certified_silent_peak() {
+    for case in [
+        "fresh",
+        "unmeasured",
+        "muted",
+        "missing vad",
+        "invalid vad",
+        "uncertain",
+        "ordinary rejection",
+        "old backlog",
+        "queued",
+        "shared edge",
+        "prefix",
+        "lead",
+        "no voice",
+        "equal rival",
+        "strong rival",
+    ] {
+        let arb = WakeArbiter::default();
+        let t = Instant::now();
+        let leader = bridge_case(&arb, t, case);
+        let (result, hold, source) = leader.finish_capture(0.06, at(t, 3920), true);
+        assert!(hold.is_none());
+        if case == "fresh" {
+            assert_eq!(result, ArbitrationOutcome::Won);
+            assert!(source.ambiguous && !source.alone);
+            let late = delayed(&arb, t, "cocina", 2640, 4000);
+            check(late, timer(t, 3920, 4320), Some("escritorio"));
+        } else {
+            assert_eq!(result, lost_to("hall"), "{case}");
+            assert_eq!(source, SourceEvidence::default());
+        }
+    }
+}
+
+#[test]
+fn a_fresh_reader_cannot_remove_the_peak_for_a_queued_reader() {
+    let arb = WakeArbiter::default();
+    let t = Instant::now();
+    let leader = bridge_case(&arb, t, "fresh");
+    let queued = arb.begin_with_lead("cocina", timer(t, 2480, 3920), 0.87, 0.10, [0.; 2]);
+    drop(leader);
+    speech(&queued, 0.10);
+    assert_eq!(resolve(queued, timer(t, 3760, 4240)), lost_to("hall"));
+}
+
+#[test]
+fn a_second_measured_voice_still_needs_a_clear_lead_in_both_orders() {
+    for close_first in [false, true] {
+        let arb = WakeArbiter::default();
+        let t = Instant::now();
+        let leader = bridge_case(&arb, t, "fresh");
+        let peer = arb.begin_with_lead("cocina", timer(t, 2640, 3840), 0.81, 0.07, [0.; 2]);
+        speech(&peer, 0.07);
+        let end = timer(t, 3920, 4240);
+        let mut pair = [(leader, "hall"), (peer, "escritorio")];
+        if close_first {
+            pair.reverse();
+        }
+        for (claim, room) in pair {
+            assert_eq!(resolve(claim, end), lost_to(room));
+        }
+    }
+}
+
+#[test]
+fn merging_silence_keeps_the_latest_tie_and_the_other_blockers_in_every_order() {
+    let t = Instant::now();
+    for sticky in [0.04, 0.12, 0.16] {
+        let peaks = [
+            (0.16, Some(at(t, 2560))),
+            (0.16, Some(at(t, 2800))),
+            (0.08, Some(at(t, 3120))),
+            (sticky, None),
+        ];
+        for order in completion_orders() {
+            for split in 0..=4 {
+                let mut left = SilentVeto::default();
+                let mut right = SilentVeto::default();
+                for (n, i) in order.into_iter().enumerate() {
+                    let target = if n < split { &mut left } else { &mut right };
+                    target.record(peaks[i].0, peaks[i].1);
+                }
+                left.inherit(right);
+                assert_eq!(left.strongest, Some((0.16, at(t, 2800))));
+                assert_eq!(left.other, sticky.max(0.08));
+            }
+        }
+    }
+}
