@@ -13,6 +13,10 @@ from rebind_reads import PROBE_MIN, THRESHOLD
 WARM, QUIET, BLOCK = 32, 12, 750
 KINDS = ("", "primary", "probe", "both")
 CLASSES = ("off_here", "other", "control")
+# flow_pairs_bank.plan exhausts all six tune sources of this request.
+LOCAL_OFF = frozenset(
+    f"tune-{voice}-001-{profile}" for voice in range(3) for profile in range(2)
+)
 
 
 def _bits(score):
@@ -53,7 +57,7 @@ def _category(zone):
     if not zone["request"]:
         return "control"
     # zones.jsonl is pinned. Tune phrase 001 is the sole local off request.
-    if zone["expected"] == "off" and zone["source"].split("-")[2] == "001":
+    if zone["expected"] == "off" and zone["source"] in LOCAL_OFF:
         return "off_here"
     return "other"
 
@@ -87,8 +91,24 @@ def _meter(bits, zones, probe, frames, groups):
     return attributed, bits[probe - 1] == 2, first
 
 
+def _late_unknown(row, clip):
+    # RA1 uses one issue for several causes. Only an unavailable late
+    # verdict can coexist with this arm's immutable publication guarantees.
+    issues = [i for i in row["issues"] if i.startswith("initial.")]
+    if not issues:
+        return False
+    require(
+        issues == ["initial.unverified_delivery"]
+        and clip is not None
+        and clip["kind"] == 5
+        and clip["unknown"]
+        and not any(clip[k] for k in ("cut", "unverified", "contested", "continued")),
+        "bad_initial",
+    )
+    return True
+
+
 def _wave(row, scores, zones, frames, groups):
-    require(not any(i.startswith("initial.") for i in row["issues"]), "bad_initial")
     proof = row["first_attempt"]
     probe, veto = proof["first_probe"], proof["first_veto"]
     attributed, bit, first = _meter(
@@ -98,6 +118,8 @@ def _wave(row, scores, zones, frames, groups):
     old, new = (row["arms"][k] for k in ("current", "subordinate"))
     index = edge["added"][0] if edge["added"] else None
     clip = new["clips"][index] if index is not None else None
+    unknown = _late_unknown(row, clip)
+    require(clip is None or probe is not None, "missing_probe")
     comparable = old["comparable"] and new["comparable"]
     positions = {}
     for i, (pos, zone) in enumerate(zip(POSITIONS, zones, strict=True)):
@@ -106,6 +128,7 @@ def _wave(row, scores, zones, frames, groups):
         strict = (
             touch
             and zone["request"]
+            and not unknown
             and comparable
             and previous["contacts"] == 0
             and new["with_followups"][pos]["contacts"] == 1
@@ -125,8 +148,9 @@ def _wave(row, scores, zones, frames, groups):
             "touched": touch,
             "repeat": touch and comparable and previous["contacts"] > 0,
             "unknown": touch and not comparable,
+            "tail_unknown": touch and unknown,
             "strict_gain": strict,
-            "warm_loss": strict and probe <= WARM,
+            "warm_loss": strict and probe is not None and probe <= WARM,
             "censored_loss": strict and bit and first[1] != "complete",
             "bit": strict and bit,
             "probe_alone": exclusive,
@@ -135,6 +159,7 @@ def _wave(row, scores, zones, frames, groups):
     return dict(
         id=row["id"],
         added=index,
+        tail_unknown=unknown,
         shape=clip["shape"] if clip is not None else None,
         comparable=comparable,
         first_group=dict(kind=first[0], margin=first[1], place=first[2])
@@ -162,6 +187,7 @@ def _summary(proof, rows, frames, groups):
         ]
         positions[pos] = {name: _totals(items, name) for name in CLASSES}
     shapes = Counter(r["shape"] for r in rows if r["added"] is not None)
+    unknown = Counter(r["shape"] for r in rows if r["tail_unknown"])
     return dict(
         schema="nexa-synthetic-probe-links-v1",
         manifest_sha256=proof["manifest_sha256"],
@@ -178,6 +204,8 @@ def _summary(proof, rows, frames, groups):
             for (k, m, p, c), n in sorted(groups.items())
         ],
         additions={shape: shapes[shape] for shape in SHAPES},
+        tail_unknown=unknown.total(),
+        tail_unknown_by_shape={shape: unknown[shape] for shape in SHAPES},
         noncomparable=sum(not r["comparable"] for r in rows),
         positions=positions,
     )

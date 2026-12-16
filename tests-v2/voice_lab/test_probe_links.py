@@ -252,3 +252,121 @@ def test_callable_cannot_replace_a_validated_payload(monkeypatch, target):
     args["pcm"] = load
     with pytest.raises(Invalid, match="changed_link_inputs"):
         links.evaluate(**args)
+
+
+@pytest.mark.parametrize("kind", ["request", "mixed", "control"])
+def test_late_unknown_is_a_reported_negative_even_with_a_valid_probe(monkeypatch, kind):
+    args = fixture(monkeypatch, second=True)
+    first, second = args["labels"][ID]["zones"]
+    if kind != "request":
+        second.update(request=False, expected="none", source="guard-0-001-0")
+    if kind == "mixed":
+        first["end"] = 124 * F + 1
+    # The same delivered clip and acoustic history remain valid. The late
+    # query can return unknown once the earlier terminal quiet verdict expires.
+    for arm in ("subordinate", "ra1"):
+        args["streams"][arm][ID]["clips"][0]["command_tail"] = "unknown"
+    seal(monkeypatch, args)
+    summary, [row] = links.evaluate(**args)
+    shape = "mixed" if kind == "mixed" else "whole"
+    assert summary["waves"] == summary["tail_unknown"] == 1
+    assert summary["additions"][shape] == summary["tail_unknown_by_shape"][shape] == 1
+    assert row["added"] == 0 and row["tail_unknown"] and row["comparable"]
+    second = row["positions"]["second"]
+    assert second["touched"] and second["tail_unknown"] and not second["unknown"]
+    assert second["with_exclusive"]
+    assert second["class"] == ("off_here" if kind == "request" else "control")
+    assert row["positions"]["first"]["tail_unknown"] == (kind == "mixed")
+    totals = summary["positions"]["all"]
+    assert sum(s["n"] for s in totals.values()) == 2
+    assert sum(s["tail_unknown"] for s in totals.values()) == 1 + (kind == "mixed")
+    assert not any(
+        s[k]
+        for s in totals.values()
+        for k in ("strict_gain", "bit", "probe_alone", "linked")
+    )
+
+
+@pytest.mark.parametrize(
+    "conflict", ["kind", "solo", "cut", "empty", "continued", "score", "guard"]
+)
+def test_unverified_delivery_does_not_excuse_conflicting_evidence(
+    monkeypatch, conflict
+):
+    args = fixture(monkeypatch)
+    seal(monkeypatch, args)
+    event = args["streams"]["subordinate"][ID]
+    clip = event["clips"][0]
+    clip["command_tail"] = "unknown"
+    if conflict == "kind":
+        clip["kind"] = 1
+    elif conflict == "solo":
+        clip["solo"] = False
+    elif conflict == "cut":
+        clip["leading_speech_cut"] = True
+    elif conflict == "empty":
+        clip["shadow"] = "  "
+    elif conflict == "continued":
+        clip["command_tail"] = "continued"
+    elif conflict == "score":
+        clip["score"] = 0.95
+    elif conflict == "guard":
+        event["guard"] += 1
+    with pytest.raises(Invalid, match="bad_initial"):
+        links.evaluate(**args)
+
+
+@pytest.mark.parametrize("publication", [False, True])
+def test_wave_without_probe_is_safe_unless_it_claims_a_publication(
+    monkeypatch, publication
+):
+    args = fixture(monkeypatch, second=True)
+    args["records"][0]["scores"][140]["probe"] = bits(0.08)
+    if not publication:
+        for arm in ("subordinate", "ra1"):
+            args["streams"][arm][ID].update(clips=[], detected=0, selected=0)
+            args["sides"][arm]["follow_report"]["cases"][0]["normal"] = 0
+    seal(monkeypatch, args)
+    if publication:
+        with pytest.raises(Invalid, match="bad_initial|missing_probe"):
+            links.evaluate(**args)
+    else:
+        summary, [row] = links.evaluate(**args)
+        assert not summary["tail_unknown"] and not summary["groups"]
+        assert row["added"] is None and row["first_group"] is None
+        assert not row["positions"]["second"]["warm_loss"]
+
+
+def test_exact_local_off_sources_match_the_registered_plan():
+    plan = inputs.pairs
+    requests = plan.corpus.phrases("tune")
+    cases = {
+        f"tune-{v}-{i:03}-{p}": dict(request=True)
+        for v in range(3)
+        for p in range(2)
+        for i, (_, label) in enumerate(requests)
+        if label != "none"
+    }
+    cases.update(
+        {
+            f"guard-{v}-{i:03}-{p}": dict(request=False)
+            for v in range(3)
+            for p in range(3)
+            for i in range(48)
+        }
+    )
+    local = set()
+    for _, a, b in plan.plan(cases):
+        for source in (a, b):
+            if not cases[source]["request"]:
+                continue
+            text, label = requests[int(source.split("-")[2])]
+            category = links._category(
+                dict(request=True, expected=label, source=source)
+            )
+            match = label == "off" and "escritorio" not in text.split()
+            assert (category == "off_here") == match
+            if match:
+                assert source == b
+                local.add(source)
+    assert len(local) == 6 and local == links.LOCAL_OFF

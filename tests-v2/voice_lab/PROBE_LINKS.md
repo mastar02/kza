@@ -148,3 +148,13 @@ alerta inicial y toda evidencia inválida siguen bloqueando la evaluación.
 en cada fila y cuenta sus contactos en las posiciones. `tail_unknown_by_shape`
 separa esos recortes por geometría. El campo previo `unknown` de una posición
 mantiene su significado de seguimiento con geometría insuficiente.
+
+El contraste acústico exclusivo se refiere sólo al par de bits de PC2.
+Un cruce del banco de velocidades puede vetar la oportunidad subordinada
+aunque PC2 observe P12 sola. El indicador `exclusive_after_veto` cuenta
+posiciones con algún grupo exclusivo cuando la primaria **o** el banco ya
+habían vetado antes del inicio de la posición. La disponibilidad de la
+oportunidad subordinada requiere más comprobaciones.
+La clasificación de apagado local se coteja con las seis fuentes exactas
+del plan de pares. Las pruebas separan la ausencia total de cruce, válida
+sin adición, de una supuesta publicación adicional sin ancla, inválida.
