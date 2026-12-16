@@ -1,10 +1,16 @@
-"""Synthetic MM1-P vectors and native handshake. No real executable or model."""
+"""Synthetic MM1-P vectors and local pipe tests. No Rust build, model or audio."""
 
 import hashlib
 import io
 import json
+import os
+import signal
 import struct
+import sys
+import threading
+import time
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import experiment as exp
 import mic_masks_parity as parity
@@ -230,17 +236,48 @@ def test_original_tampering_or_overlap_never_runs_native(sample):
     assert parity.main(sample.command) == 2 and sample.native == 0
 
 
+def test_verify_binds_dsp_and_proto_and_checks_the_original_lockfile(
+    sample, monkeypatch
+):
+    assert parity.main(sample.command) == 0
+    report = sample.dest / "run.json"
+    pin = exp.digest(report)
+    inventory = exp.read_json(report)["metadata"]["source"]["runners"]
+    digest = exp.digest
+    for relative in (
+        "Cargo.lock",
+        "crates/nexa-audiod/src/dsp.rs",
+        "crates/nexa-proto/build.rs",
+        "crates/nexa-proto/proto/nexa/v1/audio.proto",
+        "crates/nexa-proto/proto/nexa/v1/control.proto",
+    ):
+        target = exp.ROOT / relative
+        assert inventory[relative] == digest(target)
+        with monkeypatch.context() as changed:
+            changed.setattr(
+                exp, "digest", lambda path: "0" * 64 if path == target else digest(path)
+            )
+            assert parity.main([*sample.command, "--verify", pin]) == 2
+            if relative == "Cargo.lock":
+                assert parity.main([str(sample.root / "new"), *sample.command[1:]]) == 2
+    assert sample.native == 1
+
+
 @pytest.mark.parametrize("code", [0, 1, None])
 def test_native_stream_is_closed_and_child_reaped(tmp_path, monkeypatch, code):
     result = tmp_path / "observation"
     binary = tmp_path / "test"
+    clock = [10.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     class Child:
         def __init__(self, cmd, **kwargs):
-            self.stdin = io.BytesIO()
+            read, write = os.pipe()
+            self.reader = os.fdopen(read, "rb")
+            self.stdin = os.fdopen(write, "wb", buffering=0)
             self.state = None
             assert cmd[0] == str(binary) and "--ignored" in cmd
-            assert kwargs["stdin"] == native.subprocess.PIPE
+            assert kwargs["stdin"] == native.subprocess.PIPE and kwargs["bufsize"] == 0
             env = kwargs["env"]
             assert "NEXA_BAD" not in env and env["CUDA_VISIBLE_DEVICES"] == ""
             assert env["NEXA_MM1_RESULT"] == str(result)
@@ -249,13 +286,16 @@ def test_native_stream_is_closed_and_child_reaped(tmp_path, monkeypatch, code):
             return self
 
         def __exit__(self, *_):
-            assert self.stdin.closed and self.state is not None
+            with self.reader:
+                assert self.stdin.closed and self.state is not None
+                assert self.reader.read() == b"fixture"
 
         def wait(self, timeout=None):
             assert self.stdin.closed
             if code is None:
                 assert self.state == -1
             else:
+                assert timeout == 13.0
                 self.state = code
                 result.write_text("{}")
             return self.state
@@ -273,7 +313,10 @@ def test_native_stream_is_closed_and_child_reaped(tmp_path, monkeypatch, code):
         with native.stream(
             binary, tmp_path, tmp_path / "model", tmp_path / "lib", result
         ) as pipe:
-            assert pipe.write(b"fixture") == 7
+            clock[0] += 137.0
+            assert pipe.write(b"fix") == 3
+            clock[0] += 150.0
+            assert pipe.write(b"ture") == 4
             if code is None:
                 raise exp.Invalid("interrupted")
 
@@ -284,3 +327,57 @@ def test_native_stream_is_closed_and_child_reaped(tmp_path, monkeypatch, code):
             exp.Invalid, match="interrupted" if code is None else "native_failed"
         ):
             run()
+
+
+@pytest.mark.parametrize("phase", ["blocked_write", "blocked_wait", "drain"])
+def test_real_pipe_total_deadline_and_cleanup(tmp_path, monkeypatch, phase):
+    # The child never handles PCM. Give even a broken watchdog a finite exit.
+    popen = native.subprocess.Popen
+    children = []
+    programs = {
+        "blocked_write": "import time; time.sleep(3)",
+        "blocked_wait": "import sys, time; sys.stdin.buffer.read(); time.sleep(3)",
+        "drain": """import os, sys
+assert sys.stdin.buffer.read() == bytes(range(256)) * 16384
+with open(os.environ["NEXA_MM1_RESULT"],"x") as out:
+    out.write("{}")
+""",
+    }
+
+    def simulated(_cmd, **options):
+        child = popen(
+            [sys.executable, "-I", "-S", "-B", "-c", programs[phase]], **options
+        )
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(native.subprocess, "Popen", simulated)
+    monkeypatch.setattr(native, "NATIVE_SECONDS", 3 if phase == "drain" else 0.25)
+    result = tmp_path / "result"
+    before = set(threading.enumerate())
+
+    def run():
+        with native.stream(
+            tmp_path / "test", tmp_path, tmp_path / "model", tmp_path / "lib", result
+        ) as pipe:
+            if phase == "blocked_wait":
+                assert pipe.write(b"end") == 3
+            else:
+                data = bytes(range(256)) * 16384
+                assert pipe.write(data) == len(data)
+
+    if phase == "drain":
+        run()
+        assert result.read_text() == "{}"
+    else:
+        start = time.monotonic()
+        with pytest.raises(exp.Invalid, match="native_timeout"):
+            run()
+        assert 0.20 <= time.monotonic() - start < 2
+        assert not result.exists()
+    (child,) = children
+    assert child.stdin.closed
+    assert child.returncode == (0 if phase == "drain" else -signal.SIGKILL)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(child.pid, os.WNOHANG)
+    assert set(threading.enumerate()) <= before

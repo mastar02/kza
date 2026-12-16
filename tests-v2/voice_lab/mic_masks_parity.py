@@ -102,6 +102,7 @@ def inputs(lab, folder, ort):
     # The parent commit now also includes the new test and its driver. Preserve
     # the exact MM1 signal generation, Rust adapter, and projection sources.
     contract = (
+        "Cargo.lock",
         "crates/nexa-audiod/src/hw/onnx/mod.rs",
         "crates/nexa-audiod/src/channel_comparison.rs",
         "crates/nexa-brain/src/pipeline/review/archive/channels.rs",
@@ -121,6 +122,19 @@ def inputs(lab, folder, ort):
         "mm1_source",
     )
     for path in (
+        # These sources were not separately pinned by MM1. Include their
+        # actual hashes in both MM1-P pre/postflight checks and --verify.
+        "Cargo.toml",
+        "crates/nexa-audiod/Cargo.toml",
+        "crates/nexa-audiod/src/dsp.rs",
+        "crates/nexa-audiod/src/traits.rs",
+        "crates/nexa-proto/Cargo.toml",
+        "crates/nexa-proto/build.rs",
+        "crates/nexa-proto/src/lib.rs",
+        "crates/nexa-proto/proto/nexa/v1/audio.proto",
+        "crates/nexa-proto/proto/nexa/v1/control.proto",
+        "crates/nexa-proto/proto/nexa/v1/common.proto",
+        "crates/nexa-proto/proto/nexa/v1/memory.proto",
         native.TEST,
         "tests-v2/voice_lab/mic_masks_parity.py",
         "tests-v2/voice_lab/mic_masks_parity_native.py",

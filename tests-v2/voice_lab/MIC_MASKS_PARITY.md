@@ -55,6 +55,21 @@ coincidió bit a bit. No abrir la reserva ciega ni datos de la casa.
 
 ## Reproducción
 
+### Alcance de los puntos 2, 3 y 5
+
+El proceso de prueba invoca `Silero::speech_probability` de audiod y
+`Paired::validated`, `matches_other`, `add` y `card` de Brain. La aritmética
+de los cocientes y su redondeo provienen de ese módulo de Brain. El test
+reproduce por separado las condiciones de `Frame::classify` sin eco,
+la acumulación de energías, la cobertura mínima y el criterio que ordena
+los canales. Las huellas contrastan estas fórmulas con los resultados
+de MM1. No se invoca el clasificador de bloques de captura ni el código
+del panel que ordena las fichas. Esta prueba por sí sola no detectaría
+un cambio de comportamiento en esos componentes. La comprobación de
+fuentes puede advertir cambios en los archivos incluidos en el inventario.
+
+### Ejecución y lectura del informe
+
 Registro previo `a3cca02a6137fd28521d076494c13082ca18f31a`. Ejecutar desde
 la raíz limpia del checkout de desarrollo Linux, con Cargo offline y la
 misma versión de NumPy que en MM1. `L` contiene los bancos, los activos y
@@ -79,13 +94,35 @@ ejecutar inferencia, usar el mismo checkout.
 python -B "$RUNNER" "${ARGS[@]}" --verify "$PIN"
 ```
 
+`--verify` coteja la huella externa del informe y los datos de la
+corrida con las fuentes actuales y los archivos fijados. Reconstruye
+las mezclas en Python y calcula las huellas esperadas a partir de los
+valores ya registrados por MM1. No vuelve a ejecutar Rust ni vuelve
+a comprobar el binario de prueba. La huella del binario identifica el
+ejecutable usado durante la medición original y queda ligada al informe.
+Para comprobar una ejecución nativa nueva se debe correr el primer
+comando de medición en otro destino.
+
 El driver identifica en la salida JSON de `cargo test --no-run` el
 ejecutable de este test con ambas funciones opcionales, verifica su
 procedencia y comprueba que su huella siga igual al terminar. El proceso
 Rust verifica las huellas originales de MM1 y cada vector S16 antes
 de inferir. Reutiliza el módulo `review/archive/channels.rs` sin modificarlo
-y las constantes de capacidad de su módulo padre. Clasifica cada bloque
-sin eco y acumula las energías con implementación independiente.
+y copia las constantes de capacidad de su módulo padre.
+
+La compilación tiene un límite independiente de una hora. La fase
+nativa tiene 300 segundos en total desde el lanzamiento, incluidos
+el envío por la tubería en memoria y la espera final. Cada escritura
+parcial y cada espera consultan el mismo vencimiento monotónico. Si el
+lector se detiene, se cierra la entrada sin esperar a vaciar un búfer,
+se termina el proceso y se recoge su estado.
+
+El inventario compara `Cargo.lock` con MM1 y registra en MM1-P las
+huellas de los manifiestos de compilación, las constantes de DSP, las
+interfaces de audio y las fuentes de nexa-proto que definen los mensajes
+usados. Estas últimas huellas se comprueban al inicio, al terminar y
+al verificar el informe. Las dependencias adicionales de MM1-P carecen
+de huellas individuales en el registro original de MM1.
 
 En cada banco la serie respeta el orden de filas de MM1. Las vistas
 siguen A, B, C y A160. Los pares siguen A/B, A/C, B/C y A160/B. Para

@@ -3,7 +3,9 @@
 import json
 import os
 import re
+import selectors
 import subprocess
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -11,6 +13,7 @@ import experiment as exp
 from experiment import require
 
 TEST = "crates/nexa-audiod/tests/mic_masks.rs"
+NATIVE_SECONDS = 300
 CARGO = [
     "cargo",
     "test",
@@ -78,6 +81,36 @@ def build():
     return artifact(result.stdout.splitlines())
 
 
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, "native_timeout")
+    return remaining
+
+
+class _Writer:
+    """Send partial writes without blocking, sharing one deadline across all rows."""
+
+    def __init__(self, fd, ready, deadline):
+        self.fd = fd
+        self.ready = ready
+        self.deadline = deadline
+
+    def write(self, data):
+        remaining = memoryview(data)
+        while remaining:
+            _remaining(self.deadline)
+            try:
+                n = os.write(self.fd, remaining)
+            except BlockingIOError:
+                self.ready.select(_remaining(self.deadline))
+                continue
+            except BrokenPipeError:
+                raise exp.Invalid("native_failed") from None
+            require(n > 0, "short_write")
+            remaining = remaining[n:]
+        return len(data)
+
+
 @contextmanager
 def stream(binary, folder, model, ort, result):
     env = exp.environment()
@@ -95,18 +128,28 @@ def stream(binary, folder, model, ort, result):
         "--test-threads",
         "1",
     ]
+    deadline = time.monotonic() + NATIVE_SECONDS
     with subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
+        bufsize=0,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         cwd=exp.ROOT,
         env=env,
     ) as child:
         try:
-            with child.stdin as pipe:
-                yield pipe
-            require(child.wait(timeout=120) == 0, "native_failed")
+            # A buffered close could itself block flushing to a stalled child.
+            with child.stdin as pipe, selectors.DefaultSelector() as ready:
+                fd = pipe.fileno()
+                os.set_blocking(fd, False)
+                ready.register(fd, selectors.EVENT_WRITE)
+                yield _Writer(fd, ready, deadline)
+            status = child.wait(timeout=_remaining(deadline))
+            _remaining(deadline)
+            require(status == 0, "native_failed")
+        except subprocess.TimeoutExpired:
+            raise exp.Invalid("native_timeout") from None
         finally:
             if child.poll() is None:
                 child.kill()
