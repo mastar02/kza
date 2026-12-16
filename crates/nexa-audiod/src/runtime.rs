@@ -2577,6 +2577,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         && guard.permits_secondary(now, score)
                 },
             );
+            #[cfg(feature = "voice-lab")]
+            let decision = onset.early_quiet(onset_level, decision);
             observe_primary(PrimaryStep::Capture(decision));
             let cut = onset.captured(onset_level, decision, &endpoint);
             if decision == EndpointDecision::Listening {

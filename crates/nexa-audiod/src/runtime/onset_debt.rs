@@ -50,6 +50,24 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
+    /// LP6 synthetic treatment only. Expires an entirely quiet primary
+    /// after 20 contiguous, valid frames. Never extends or opens a claim.
+    #[cfg(feature = "voice-lab")]
+    pub(super) fn early_quiet(&self, level: Level, decision: EndpointDecision) -> EndpointDecision {
+        if matches!(
+            self.stage,
+            Stage::Listening {
+                frames: 19,
+                heard: 0
+            }
+        ) && decision == EndpointDecision::Listening
+            && level == Level::Quiet
+        {
+            return EndpointDecision::NoSpeech;
+        }
+        decision
+    }
+
     pub(super) fn active(&self) -> bool {
         !matches!(self.stage, Stage::Idle)
     }
