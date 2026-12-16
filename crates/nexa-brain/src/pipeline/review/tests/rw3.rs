@@ -1,5 +1,6 @@
 //! RW3. Exercise the actual private review consumer on Tokio's paused clock.
 mod metrics;
+mod rw4;
 use super::{all_present, pair::Session, *};
 use crate::{
     BrainError, Dependencies,
@@ -245,12 +246,16 @@ async fn open(dir: &std::path::Path, lane: Arc<Lane>) -> Result<Arc<Brain>, Brai
     Ok(brain)
 }
 
+fn utterance_id(i: usize) -> String {
+    format!("5f80a145-b96e-426c-8b5c-{i:012x}")
+}
+
 fn admit(brain: &Brain, session: &mut Session, grant: &ReviewGrant, i: usize, clip: Clip) {
     let review = &brain.review;
     let now = brain.now();
     let samples = clip.ms as usize * 16;
     let room = ROOMS[clip.room];
-    let id = format!("5f80a145-b96e-426c-8b5c-{i:012x}");
+    let id = utterance_id(i);
     let clear = AmbientControlStatus::default();
     if clip.kind == CUT {
         let before = review.lock().last_live;
@@ -390,10 +395,10 @@ async fn simulate(
 }
 
 #[tokio::test(start_paused = true)]
-async fn rw3_incomplete_notifications_can_exhaust_a_direct_comparison_in_idle_time()
+async fn rw3_incomplete_notifications_preserve_a_direct_comparison_in_idle_time()
 -> Result<(), BrainError> {
     // RW4. Repeat exactly the same arrivals even if the consumer changes.
-    for (target, arrivals) in [(false, [13, 22, 31, 40]), (true, [9, 11, 18, 21])] {
+    for arrivals in [[13, 22, 31, 40], [9, 11, 18, 21]] {
         let plan = (0..5)
             .map(|i| {
                 if i == 0 {
@@ -420,13 +425,11 @@ async fn rw3_incomplete_notifications_can_exhaust_a_direct_comparison_in_idle_ti
             "RW4 incomplete_s={arrivals:?} direct_start_ms={starts:?} direct_cpu={cpu:?} cause={:?}",
             run.failures[0]
         );
-        if target {
-            assert_eq!(cpu, ["dropped"; 4]);
-            assert_eq!(run.failures[0].as_deref(), Some("interrupted"));
-        } else {
-            assert_eq!(cpu, ["done"]);
-            assert!(run.failures[0].is_none());
-        }
+        assert_eq!(starts, [8000]);
+        assert_eq!(cpu, ["done"]);
+        assert!(run.failures.iter().all(Option::is_none));
+        assert_eq!(run.calls.len(), 8 + 4 * 5);
+        assert!(run.calls.iter().all(|c| c.result == "done"));
     }
     Ok(())
 }

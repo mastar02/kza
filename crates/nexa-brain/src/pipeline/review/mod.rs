@@ -111,6 +111,9 @@ pub(crate) struct Review {
     state: Mutex<State>,
     transition: RwLock<()>,
     change: Notify,
+    // Only wake a parked consumer for a new diagnostic. Live activity,
+    // erasure and consent changes still interrupt work through `change`.
+    incomplete_ready: Notify,
 }
 
 // Register synchronously before spawning so a disconnected client cannot
@@ -189,6 +192,7 @@ impl Review {
             }),
             transition: RwLock::new(()),
             change: Notify::new(),
+            incomplete_ready: Notify::new(),
         })
     }
 
@@ -891,6 +895,7 @@ impl Brain {
                     biased;
                     _ = self.shutdown.cancelled() => break,
                     _ = changed => continue,
+                    _ = self.review.incomplete_ready.notified() => continue,
                     _ = tokio::time::sleep(wait) => continue,
                 }
             };

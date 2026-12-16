@@ -102,7 +102,9 @@ impl Session {
         if !archive.insert_incomplete(room, self.grant.since_unix_ms, &msg, &pcm, checked) {
             return false;
         }
-        self.owner.change.notify_one();
+        // Insertion cannot evict another row or revoke consent. Queue it
+        // without charging an interruption to the active low-priority RPC.
+        self.owner.incomplete_ready.notify_one();
         true
     }
 }
