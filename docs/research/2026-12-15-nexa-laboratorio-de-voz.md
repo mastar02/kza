@@ -1920,6 +1920,127 @@ hardware, se contrasta la marca de arranque y se comprueban los enlaces
 dinámicos y la identidad del archivo en el paquete. La versión de
 retorno es 2.5.33. No se sustituyen modelos ni configuración del servidor.
 
+## Mediciones de la candidata 2.5.35
+
+**Propuesto, 16 de diciembre de 2026 UTC.** Un micrófono puede entregar
+todos los cuadros aunque una palabra se pierda. Separar el nivel dentro
+del recorte, la detección del nombre, el texto interpretado y la decisión de
+la casa. Los cambios de esta entrega no sustituyen los modelos activos.
+
+### Nivel dentro del recorte
+
+[W20](../../tests-v2/voice_lab/CLIP_WINDOWS.md) compara bloques completos de
+20 ms del mismo intervalo por variante. La medición solo corre en el
+trabajador privado. Rust y una segunda implementación con NumPy y rachas
+encontradas por expresiones regulares coincidieron en 256 señales S16
+sintéticas, 14.428.416 muestras y 44.960 bloques completos. Se contaron
+17.291 bloques tenues, 20.742 fuertes, 6.894 cerca del límite, 6.318 rachas
+internas y 10.297 bloques dentro de ellas. La suma de los máximos por
+señal dio 929. La huella de los siete enteros por señal en el orden de
+la prueba es `3b5d718d7fadc9408a8267a2b03fe8b05ca9f2f41c48b064459776b46939c287`.
+
+La función de niveles completa tardó entre 0,283 y 0,402 ms en p99 por
+señal de siete segundos en el binario optimizado de Linux, 201 mediciones
+por cada patrón de silencio, constante, extremos alternados, ruido y pausas.
+La reserva por lectura medida fue de 64 bytes. Estos tiempos no incluyen
+el reconocedor ni la espera. La comparación no distingue por sí sola
+entre una pausa y una pérdida de audio.
+
+### Solicitudes y prohibiciones
+
+Con las mismas entradas textuales sintéticas se compararon las decisiones
+de la versión previa y la candidata `2adcc712`. Cada fila se probó sin
+sugerencia, forzando encendido y forzando apagado del modelo simulado.
+Los tres perfiles tuvieron los mismos aciertos y cero acciones prohibidas,
+despachos inseguros o duplicados observados. Un acierto puede consistir
+en rechazar una cita. No sumar las tres repeticiones como usuarios distintos.
+
+| Serie | Aciertos previos | Aciertos en candidata | Consultas al modelo, antes y después | Órdenes de luz acertadas en candidata |
+| --- | ---: | ---: | ---: | ---: |
+| [Primer ajuste](../../tests-v2/voice_lab/quoted_blind/README.md) | 96/96 | 96/96 | 7 → 7 | 16/16 |
+| Segunda serie, ya usada para ajuste | 78/120 | 118/120 | 41 → 8 | 14/16 |
+| [Tercera serie independiente](../../tests-v2/voice_lab/quoted_third/README.md) | 97/144 | 98/144 | 9 → 8 | 0/24 |
+
+En la segunda serie se acertaron las 16 lecturas de hora y se mantuvo
+el bloqueo de dos imperativos con una condición de cortesía. En la tercera
+serie se acertaron tres de 24 consultas horarias. Faltaba una invocación
+verificada para 17 pedidos de luz y 19 de hora. Además quedaron siete
+pedidos de luz con invocación inicial y dos consultas horarias sin resolver.
+Mantener las restricciones de destinatario. La tercera serie se considera
+de ajuste de aquí en adelante. El salto de la segunda serie no se generalizó.
+
+Se repitieron 2.283 recibos de Brain en 7.224 combinaciones de la evaluación
+integral, con capturas y transcripciones fijas, dos detectores, tres bancos
+y tres propuestas. Se comparó cada decisión descontando sólo las duraciones
+y la concurrencia instantánea. Las 27 diferencias autorizadas para revisión
+correspondieron a variantes de una misma prohibición indirecta del banco de
+controles. Seis admisiones no deseadas pasaron a rechazo antes del modelo,
+sin respuesta hablada. Las otras 21 seguían rechazadas. Bajaron las llamadas
+al modelo de 216 a 210 y las admisiones de 711 a 705. Los 345 envíos a la
+casa simulada quedaron idénticos, sin envíos inseguros ni duplicados.
+
+La prueba anterior de cancelaciones aguardaba una respuesta para esa
+prohibición y agotó su plazo. Ahora exige el evento de rechazo por negación,
+sin modelo, espera de silencio, respuesta ni envío. La última orden afirmativa
+del mismo ensayo sigue haciendo exactamente un envío al simulador.
+
+La serie separada QC1 conservó sus 1.707 recibos. En la ruta habitual
+continúan 22 de 108 acciones y seis de 36 consultas correctas sobre voz
+sintética. Los controles produjeron seis avisos. No inferir un avance
+acústico de las mejoras de gramática.
+
+### Contraste de detectores locales
+
+[LM1](../../tests-v2/voice_lab/MEL_CAUSAL.md) procesa la onda en 24 bandas
+mel con historia causal en CPU. Se ajustó con 1.548 señales sintéticas,
+117.648 cuadros y 100.620 ventanas de tres voces. Las dos ejecuciones en
+348 ondas de ajuste, 40.469 cuadros nuevos, dieron el mismo informe.
+La evaluación por bloques y el cálculo por señal de LM1 coincidieron bit
+a bit. Cada ensayo empezó con estado nuevo y umbral 0,90.
+
+| Detector | Pedidos detectados | Controles sin invocación | Nombre sin pedido |
+| --- | ---: | ---: | ---: |
+| P12 sobre OpenWakeWord | 98/102 | 0/234 | 12/12 |
+| LM1 | 91/102 | 2/234 | 11/12 |
+
+LM1 agregó cuatro pedidos y perdió once sin activaciones prematuras nuevas.
+En los 87 pedidos comunes detectó el nombre 320 / 320 / 400 ms después en
+p50 / p95 / p99. El costo de cálculo por cuadro fue 0,10 / 0,13 / 0,18 ms.
+Por onda completa se midieron 10,42 / 12,17 / 12,66 ms en lote y
+118,91 / 132,14 / 137,51 ms para la cadena de P12. Ambos ensayos
+fueron locales y con un hilo. Se descarta LM1 solo. No se evaluaron
+reservas con esta receta.
+
+### Integración y huellas de 2.5.35
+
+Candidata `d1734e5c`, sobre `594ef07c`. En Linux pasaron 1.104 pruebas
+Nextest del conjunto, 386 de captura con hardware, 84 de Web en modo de
+pruebas y 38 de laboratorio de audio, con 20, 12, cero y cuatro omitidas
+respectivamente. También pasaron los activos ONNX, Clippy, 3.800 pruebas
+Python con seis omitidas, incluidas 3.669 del laboratorio, 301 de ML
+sin GPU con una omitida, 180 en Vitest y 41 en Chromium. Se ejecutaron
+los tres controles de integración opcionales y tres consultas de reserva.
+En 100 interrupciones sintéticas, el recibo llegó tras 240 / 320 / 320 ms
+de señal en p50 / p95 / p99. No mide la salida física del amplificador.
+
+- Integración con decisiones fijas, SHA-256 de `output.pins`,
+  `47a272933cc2fa97d4992d84fed38c5d1f8b8d0356dcccf9248331d2aa7c40b5`.
+- Primera, segunda y tercera series de texto, SHA-256 de `output.pins`,
+  `ee9a7dc6e5cc267432b33e54ae2968ea52339fbe8cac6168ec0b621ae667a3ca`,
+  `44665e798413f21998cfbfec91fbe57e3ba040e9f073783e1c1bb9893eb76548`,
+  `8113f873722602bc01b21214e09fe53f6316c7f5a34b8a2d8fa73a6d05bc4d9f`.
+- QC1, SHA-256 del informe,
+  `7b6ace1e58a05bf250a440bb18ec2ce47275e0e70de965f4f6ce6a258430b1be`.
+- LM1, SHA-256 de los pesos y del inventario de evaluación,
+  `5317ce33b205773cdba14953bc6be733cc956b7a5d1b20c8147b1d4aa75f9585`,
+  `2b3df787addc5a81ecbdc41d09a86d08f87bb0d127d4f11de073c1df07733e57`.
+
+El control de la instalación de 2.5.34 entre las 06:03 y las 06:28 UTC
+obtuvo 152 respuestas de 152 sondeos, con las cuatro salas conectadas
+y avanzando entre observaciones. Un inicio primario terminó sin voz.
+A esa hora la ventana privada estaba vacía. Ninguna de estas cifras
+permite atribuir una tasa real de aceptación o de apagados.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

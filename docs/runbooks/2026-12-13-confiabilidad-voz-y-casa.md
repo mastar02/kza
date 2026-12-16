@@ -1400,6 +1400,53 @@ nuevos no sobreviven al reinicio. No se necesita cambiar Home Assistant,
 el firmware ni los modelos activos. Ver los
 [resultados comparativos](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2534).
 
+### Distinguir caídas breves en cada canal
+
+**Propuesto en 2.5.35, 16 de diciembre de 2026 UTC.** Comparar en KZA el
+mismo recorte antes de cambiar ganancias, canales o procesamiento del
+XVF3800. Mantener el consentimiento de las cuatro salas, el límite de
+24 horas y la pausa con borrado para visitas. Para cada fila elegible
+en la revisión privada de la sala, abrir **Niveles del recorte** y después
+**Bloques de 20 ms**. La vista usa la misma consulta privada. No añade
+reproducción, descarga de audio ni un mecanismo de ejecución.
+
+1. Contrastar el canal activo sin ajustes con el alternativo del mismo
+   intervalo. Mirar el total de bloques y los porcentajes tenues, fuertes
+   y cerca del límite. El denominador excluye el final de menos de 320
+   muestras. Un bloque con una sola muestra extrema cuenta una vez.
+2. Contrastar las rachas internas, la suma de su duración y la mayor
+   duración individual. Una racha requiere nivel fuerte en ambos bordes.
+   Un recorte corto, una pausa en un extremo o un nivel intermedio pueden
+   ocultar una caída. Los contadores no ubican el momento de la anomalía.
+   Una racha también puede corresponder a una pausa al hablar o al DSP.
+3. Comparar el texto leído por el mismo motor en cada variante. Distinguir
+   el nombre, el verbo y su dirección, una eventual negación y el destino.
+   Un pico más alto no asegura una lectura mejor. El ajuste digital no mide
+   el efecto que tendría cambiar una ganancia antes de la captura.
+4. Si falta una lectura, separar la falta de medición de un recuento cero.
+   Correlacionar con las alertas de captura, el final de voz y el arbitraje
+   antes de atribuirlo al enlace USB. Las conversaciones y los descartes
+   siguen excluidos del control de la casa.
+
+El panel pide `signal_windows` junto a `ambient_signals` en la consulta
+privada. La validación antecede a la proyección de compatibilidad.
+[W20](../../tests-v2/voice_lab/CLIP_WINDOWS.md) fija los umbrales, las
+restricciones y el tratamiento de las lecturas anteriores.
+
+**Lenguaje de casa.** Una orden de luz local con «de acá» o «de aquí»
+requiere nombre inicial literal, evidencia acústica suficiente, sala única,
+dispositivo permitido y final comprobado. El destino local no equivale al
+grupo del escritorio. Una prohibición indirecta puede terminar en
+`non_immediate:negation`, sin consulta al modelo ni respuesta hablada.
+Una referencia a la hora dentro de una cita no autoriza una consulta actual.
+
+**Reversión.** Verificar las comparaciones pendientes antes del reinicio,
+el respaldo de 2.5.34 y su binario de captura Linux. Seguir la reversión
+con el instalador de KZA. Comprobar las siete unidades, las cuatro salas
+y el estado de la revisión privada. Recargar el panel. La versión previa
+conserva la vista de niveles sin las rachas y no recupera recortes
+anteriores al reinicio. No hace falta cambiar Home Assistant ni modelos.
+
 ### Comprobar el modo de captura antes de promover
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.31. El paquete de 2.5.30
