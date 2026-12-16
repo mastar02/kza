@@ -139,3 +139,25 @@ son un subconjunto de estos últimos.
   sufijo fija el nivel del factor omitido. Por ejemplo, `ph1` mantiene el
   VAD activo. Una celda vacía de observaciones tiene recuentos cero y
   porcentajes sin denominador nulos.
+
+## Comparar la corrida con la primera lectura de SI1
+
+Conservar el directorio externo de [FA1-R](FACTOR_READS.md), los tres
+sellos impresos por el productor en orden y el directorio SI1 original.
+Ejecutar en CPU en el entorno de las mismas versiones.
+
+```sh
+export CUDA_VISIBLE_DEVICES=""
+python -B tests-v2/voice_lab/factor_audit.py "$L" "$FA1" "$SI1" \
+  "$SHA_TUNE" "$SHA_GUARD" "$SHA_HOLDOUT" "$L/fa1-audit.json"
+```
+
+Repetir con `--verify` y el sello impreso para reconstruir y comparar el
+informe entero sin volver a inferir. El informe comprueba también el
+resultado de la celda sin transformaciones en cada recorte contra la
+ejecución original de Turbo. Si `baseline_drift` es verdadero, consultar
+`groups[split].baseline` antes de atribuir diferencias entre ejecuciones
+a una transformación. Los contrastes factoriales usan siempre la referencia
+de la misma ejecución. Los máximos de memoria de GPU son muestras periódicas
+del proceso. La memoria libre y la temperatura pertenecen a la tarjeta
+compartida. Ninguna lectura modifica el permiso de una orden.
