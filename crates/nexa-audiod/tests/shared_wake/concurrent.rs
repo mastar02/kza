@@ -48,7 +48,11 @@ fn inputs(root: &Path) -> [Vec<f32>; LANES] {
             let n = (87 * FRAME_SAMPLES).min(COUNT * FRAME_SAMPLES - pcm.len());
             assert!(case.samples >= n && n > 0);
             let from = LEAD * FRAME_SAMPLES;
-            assert_eq!(frames.len(), from + case.samples);
+            // Case::frames appends a separate tail for the single-room
+            // test. Do not include any of either pad in this sequence.
+            let stop = frames.len() - TAIL * FRAME_SAMPLES;
+            assert_eq!(stop, from + case.samples);
+            assert!(from + n <= stop);
             pcm.extend_from_slice(&frames[from..from + n]);
         }
         assert_eq!(pcm.len(), COUNT * FRAME_SAMPLES);
