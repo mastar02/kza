@@ -1171,7 +1171,15 @@ memoria. Ver [evidencia de 2.5.29](../research/2026-12-15-nexa-laboratorio-de-vo
 
 Desde la candidata 2.5.32, si la revisión privada ya está autorizada,
 abrir **Observabilidad → Voces → Analizar conversaciones**, elegir sala
-y **Leer transcripciones privadas**. En un pedido con ensayos de señal se puede seguir esta secuencia.
+y **Leer transcripciones privadas**. Si hay pares, abrir **Señales de
+esta página**. Cada columna se calcula solo sobre tramos comparables
+de esa página. El resumen cuenta cada tramo una vez aunque cambie en
+varias variantes. Los textos se comparan literalmente, incluida la
+puntuación. Usar **Ir a los tramos con diferencias** para enfocar la
+ficha correspondiente. Escape desde el encabezado de los ajustes
+devuelve el foco al resumen.
+
+Para evaluar una ficha individual se puede seguir esta secuencia.
 
 1. Abrir **Niveles del recorte**. Comparar primero el canal activo y el
    otro sin ajustes en el mismo intervalo. Anotar si hay tramas en cero o
