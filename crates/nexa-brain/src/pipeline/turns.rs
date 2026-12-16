@@ -18,6 +18,7 @@ use tokio::{
 };
 use tonic::Status;
 
+use super::pending_light::{Arrival, PendingLight};
 use crate::{
     Brain,
     ambient::{AmbientTurn, ClosedSession, SourceKind},
@@ -163,6 +164,7 @@ pub(super) struct Lease {
     pub(super) id: String,
     pub(super) cancel: CancellationToken,
     pub(super) cancel_rpc: Arc<OnceCell<()>>,
+    pending: Option<Arc<PendingLight>>,
 }
 
 #[derive(Debug)]
@@ -170,6 +172,15 @@ pub(crate) struct Turn {
     active: ActiveTurns,
     pub(crate) zone: String,
     pub(super) lease: Lease,
+}
+
+impl Turn {
+    pub(super) fn owned_switch(&self) -> Option<&PendingLight> {
+        self.lease
+            .pending
+            .as_deref()
+            .filter(|p| p.owns(&self.lease.id))
+    }
 }
 
 #[derive(Debug)]
@@ -276,6 +287,16 @@ impl ActiveTurns {
         parent: &CancellationToken,
         replace: bool,
     ) -> Option<(Turn, Option<Lease>)> {
+        self.start_voice(zone, parent, replace, Arrival::Other)
+    }
+
+    fn start_voice(
+        &self,
+        zone: &str,
+        parent: &CancellationToken,
+        replace: bool,
+        arrival: Arrival,
+    ) -> Option<(Turn, Option<Lease>)> {
         let mut zones = self
             .zones
             .lock()
@@ -283,12 +304,38 @@ impl ActiveTurns {
         if !replace && zones.contains_key(zone) {
             return None;
         }
+        let id = crate::id("play");
+        let cancel = parent.child_token();
+        let mut defer_stop = false;
+        let mut inherited = None;
+        if let Some(old) = zones.get(zone)
+            && let Some(pending) = &old.pending
+        {
+            if let Arrival::Read(stamp) = &arrival
+                && pending.yield_to(*stamp)
+            {
+                // The switch owner must remain alive until submission. A
+                // second read may immediately silence the first reader.
+                defer_stop = pending.owns(&old.id);
+                inherited = Some(Arc::clone(pending));
+            } else {
+                pending.abandon();
+            }
+        }
         let lease = Lease {
-            id: crate::id("play"),
-            cancel: parent.child_token(),
+            pending: match arrival {
+                Arrival::Switch(stamp, action) => {
+                    Some(PendingLight::new(&id, &cancel, stamp, action))
+                }
+                _ => inherited,
+            },
+            id,
+            cancel,
             cancel_rpc: Arc::default(),
         };
-        let previous = zones.insert(zone.to_owned(), lease.clone());
+        let previous = zones
+            .insert(zone.to_owned(), lease.clone())
+            .filter(|_| !defer_stop);
         if let Some(old) = &previous {
             old.cancel.cancel();
         }
@@ -319,10 +366,23 @@ impl ActiveTurns {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(zone)
     }
+
+    pub(super) fn withdraw_switch(&self, u: &AudioUtterance, generation: u64, text: &str) -> bool {
+        let pending = self
+            .zones
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&u.room_id)
+            .and_then(|lease| lease.pending.clone());
+        pending.is_some_and(|p| p.withdraw(u, generation, text))
+    }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
+        if let Some(pending) = self.owned_switch() {
+            pending.abandon();
+        }
         let mut zones = self
             .active
             .zones
@@ -961,7 +1021,10 @@ impl Brain {
             Ok(Err(error)) => return self.voice_failed(&utterance, error.code()),
             Err(_) => return self.voice_failed(&utterance, tonic::Code::DeadlineExceeded),
         };
-        let Some((turn, previous)) = self.active.start(room, &self.shutdown, prepared.replace)
+        let arrival = prepared.arrival(self, &utterance, admission.generation);
+        let Some((turn, previous)) =
+            self.active
+                .start_voice(room, &self.shutdown, prepared.replace, arrival)
         else {
             return;
         };
@@ -979,7 +1042,16 @@ impl Brain {
                 self.event(LiveEventKind::Tts, room, &utterance.utterance_id, json!({"status": "cancelled"}));
                 return;
             }
-            result = tokio::time::timeout_at(deadline, self.respond(&utterance, &turn, prepared)) => result,
+            result = tokio::time::timeout_at(deadline, async {
+                // Do not hold an admission slot while the earlier speaker
+                // is stopping. A newer request can still withdraw the switch.
+                if let Some(pending)=&turn.lease.pending
+                    && !pending.owns(&turn.lease.id)
+                {
+                    pending.wait().await;
+                }
+                self.respond(&utterance, &turn, prepared).await
+            }) => result,
         };
         let code = match result {
             Ok(Ok(())) => return,

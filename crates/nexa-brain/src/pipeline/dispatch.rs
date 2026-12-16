@@ -18,6 +18,7 @@ use crate::{Brain, home::VoiceOrigin};
 use super::{
     Turn,
     followup::{LightTurn, Previous, WindowKind},
+    pending_light::{Arrival, Stamp},
 };
 
 /// Minimum Whisper avg_logprob for uncorroborated SlowLlm transcripts lacking a wake word.
@@ -398,6 +399,32 @@ pub(super) struct PreparedVoice {
     review_after_confirmation: bool,
     origin: VoiceOrigin,
     model_window: Option<ModelActionWindow>,
+}
+
+impl PreparedVoice {
+    /// Only a direct local switch can need protection before enqueueing.
+    /// Read-only routes cannot introduce a new effect or revive a permit.
+    pub(super) fn arrival(&self, brain: &Brain, u: &AudioUtterance, generation: u64) -> Arrival {
+        if !self.replace || !self.admitted {
+            return Arrival::Other;
+        }
+        let stamp = Stamp::of(u, generation);
+        if read_only_route(&self.routed.route) {
+            return Arrival::Read(stamp);
+        }
+        if self.light.is_some()
+            && u.kind() == UtteranceKind::Command
+            && !u.ambiguous_source
+            && !u.continues_segment
+            && matches!(self.origin, VoiceOrigin::Command)
+            && let Route::Domotics(command) = &self.routed.route
+            && let Some(action) = brain.resolve_voice_action(command, &u.room_id)
+            && brain.local_light_switch(&action, &u.room_id)
+        {
+            return Arrival::Switch(stamp, action);
+        }
+        Arrival::Other
+    }
 }
 
 impl Brain {
@@ -969,6 +996,20 @@ impl Brain {
         } else {
             None
         };
+        // A rejected prohibition may only withdraw the exact pending
+        // local switch. It remains silent, unadmitted and single-purpose.
+        if no_change
+            && silent_drop_reason == Some("busy_recovery")
+            && !ambiguous_source
+            && utterance.uncontested_wake
+            && !utterance.continues_segment
+            && shadow_veto_ok
+            && self
+                .active
+                .withdraw_switch(utterance, generation, &stt.text)
+        {
+            silent_drop_reason = Some("withdrawn_pending_light");
+        }
         if room_prompt && silent_drop_reason.is_none() {
             if matches!(&routed.route, Route::Compound(plan) if plan.parts.iter().any(|part| part.security_refusal))
             {
@@ -1253,7 +1294,7 @@ impl Brain {
             Route::RefusalOnly => "No puedo ejecutar esa acción por voz.".into(),
             Route::Domotics(command) => {
                 let (text, confirmed) = self
-                    .voice_action(&command, room, conversation, prepared.origin)
+                    .voice_action(&command, room, conversation, prepared.origin, Some(turn))
                     .await;
                 confirmed_light = confirmed.is_some();
                 if matches!(confirmed, Some(ConfirmedLight::Switch))
@@ -1284,9 +1325,15 @@ impl Brain {
                         answers.push(crate::tasks::SECURITY_REFUSAL.into());
                     } else if let Some(command) = part.command {
                         answers.push(
-                            self.voice_action(&command, room, conversation, VoiceOrigin::Command)
-                                .await
-                                .0,
+                            self.voice_action(
+                                &command,
+                                room,
+                                conversation,
+                                VoiceOrigin::Command,
+                                None,
+                            )
+                            .await
+                            .0,
                         );
                     } else if let Some(intent) = part.intent {
                         answers.push(
@@ -1416,6 +1463,7 @@ impl Brain {
         room: &str,
         conversation: &str,
         origin: VoiceOrigin,
+        turn: Option<&Turn>,
     ) -> (String, Option<ConfirmedLight>) {
         let started = Instant::now();
         let Some(action) = self.resolve_voice_action(command, room) else {
@@ -1449,7 +1497,18 @@ impl Brain {
         }
         let entity_id = action.entity_id.clone();
         let operation = action.operation.name();
-        let result = self.execute_voice_home(conversation, &action, origin).await;
+        let submit = || self.submit_voice_home(conversation, &action, origin);
+        let pending = if let Some(turn) = turn
+            && let Some(ticket) = turn.owned_switch()
+        {
+            ticket.send(&turn.lease.id, &action, submit)
+        } else {
+            submit()
+        };
+        let result = match pending {
+            Ok(receipt) => receipt.await,
+            Err(error) => Err(error),
+        };
         let latency_ms = started.elapsed().as_millis();
         match &result {
             Ok(receipt) => {
