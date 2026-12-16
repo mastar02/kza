@@ -89,7 +89,6 @@ async fn literal_local_off_is_a_complete_first_request() -> Result {
 // the parent's ID. Compare it only within the already confirmed local switch
 // window. This is not an independent wake or a proposed general permission.
 #[tokio::test]
-#[ignore = "Product probe: a literal name currently defeats the valid local follow-up"]
 async fn a_named_off_after_a_confirmed_local_on_uses_the_same_single_permit() -> Result {
     for (text, delay, cut, expected) in [
         (VOSEO, 3, true, false),

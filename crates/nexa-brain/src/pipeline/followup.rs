@@ -98,6 +98,34 @@ pub(super) struct LightPermit {
 }
 
 impl Previous {
+    /// A literal vocative can be inside a native continuation even without
+    /// a new acoustic wake. It grants nothing. Require the entire clip to
+    /// follow the confirmed reply, then reuse the one-shot local permit.
+    pub(super) fn addressed_light<'a>(&self, u: &AudioUtterance, text: &'a str) -> Option<&'a str> {
+        let Self::Light(Some(permit)) = self else {
+            return None;
+        };
+        if u.kind() != UtteranceKind::FollowUp
+            || u.wake_score != 0.0
+            || u.uncontested_wake
+            || u.ambiguous_source
+            || u.continues_segment
+            || u.leading_speech_cut
+            || u.capture_epoch == 0
+            || u.audio_start_bound_unix_ms <= permit.started_ms
+            || u.audio_start_bound_unix_ms > permit.captured_ms
+        {
+            return None;
+        }
+        let body = named_light_body(text)?;
+        let shadow = u.parakeet_shadow_text.trim();
+        // Word agreement alone would lose a question or quotation mark.
+        if !shadow.is_empty() {
+            named_light_body(shadow)?;
+        }
+        Some(body)
+    }
+
     pub(super) fn permits_light(&self, now: Duration, unix_ms: u64) -> bool {
         let Self::Light(Some(permit)) = self else {
             return false;
@@ -205,6 +233,35 @@ impl FollowUps {
         });
         Previous::Light(permit)
     }
+}
+
+// Keep this syntax narrower than the unnamed continuation. A room, a
+// group and other devices require their normal independent authorization.
+fn named_light_body(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let text = text.strip_prefix('¡').unwrap_or(text);
+    let (name, rest) = text.split_once(char::is_whitespace)?;
+    if !name
+        .strip_suffix(',')
+        .unwrap_or(name)
+        .eq_ignore_ascii_case("nexa")
+    {
+        return None;
+    }
+    let body = rest.trim_start();
+    let plain = body.strip_suffix(['.', '!']).unwrap_or(body);
+    let mut it = plain.split_whitespace();
+    if !matches!(
+        fold(it.next()?).as_str(),
+        "apaga" | "encende" | "enciende" | "prende"
+    ) {
+        return None;
+    }
+    let (article, noun) = (it.next()?, it.next()?);
+    (it.next().is_none()
+        && ((article.eq_ignore_ascii_case("la") && noun.eq_ignore_ascii_case("luz"))
+            || (article.eq_ignore_ascii_case("las") && noun.eq_ignore_ascii_case("luces"))))
+    .then_some(body)
 }
 
 /// Require an exact imperative in the original transcript as well as the
