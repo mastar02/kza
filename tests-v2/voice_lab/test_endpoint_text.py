@@ -95,6 +95,7 @@ def test_seal_preserves_identities_and_partial_controls(grid):
         ("slot", "ep_count"),
         ("directory", "text_path"),
         ("shadow", "unbound_read"),
+        ("noncanonical", "text_original"),
     ],
 )
 def test_modified_input_rejected(grid, failure, reason):
@@ -110,9 +111,11 @@ def test_modified_input_rejected(grid, failure, reason):
         folder = root / "elsewhere"
     if failure == "shadow":
         events["b-h90"][0]["clips"][0]["shadow"] = "otro testigo"
+    if failure == "noncanonical":
+        raw["b-h90"] = b" " + raw["b-h90"]
     with pytest.raises(Invalid, match=f"^{reason}$"):
         t.select(root, folder)
-    assert not (folder / "report.json").exists()
+    assert not folder.exists()
 
 
 def test_empty_positions_stay_in_denominator(grid):
@@ -391,3 +394,119 @@ def test_cli_never_follows_directory_or_report_aliases(house, capsys):
         t.score(h.root, h.out, h.seal, h.folder.name, h.pin, h.seal)
     cli(capsys, *args, h.folder.name, h.pin, "--verify", h.seal, expected=None)
     assert digest(h.out / "report.json") == h.seal
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [("size", "text_size"), ("report", "text_size"), ("source", "text_drift")],
+)
+def test_preflight_completes_before_creating_output(grid, monkeypatch, fault, reason):
+    root, _, _, raw = grid
+    folder = root / "ea4-preflight"
+    if fault == "size":
+        monkeypatch.setattr(t.proof, "MAX", max(map(len, raw.values())) + 1024)
+        rows = [json.loads(line) for line in raw["b-h90"].splitlines()]
+        rows[0]["reads"][0]["text"] += "a" * 4096
+        raw["b-h90"] = b"".join(map(t.encode, rows))
+    elif fault == "report":
+        monkeypatch.setattr(t, "REPORT_MAX", 1)
+    else:
+        original = t.source()
+        probe = iter([original, original | dict(git="d" * 40)])
+        monkeypatch.setattr(t, "source", lambda: next(probe))
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        t.select(root, folder)
+    assert not folder.exists()
+
+
+def test_io_failure_preserves_partial_outputs_without_seal(grid, monkeypatch):
+    root, _, _, raw = grid
+    folder = root / "ea4-partial"
+    publish = t.publish
+
+    def interrupt(path, data):
+        if path.name == "cur-t.jsonl":
+            raise OSError("synthetic interruption")
+        publish(path, data)
+
+    monkeypatch.setattr(t, "publish", interrupt)
+    with pytest.raises(OSError, match="synthetic interruption"):
+        t.select(root, folder)
+    assert list(folder.iterdir()) == [folder / "cur-o.jsonl"]
+    assert (folder / "cur-o.jsonl").read_bytes() == raw["b-cur"]
+    with pytest.raises(Invalid, match="^text_exists$"):
+        t.select(root, folder)
+
+
+@pytest.mark.parametrize(
+    "fault", ["extra", "entry_removed", "foreign_dir", "late_extra"]
+)
+def test_reopening_requires_exact_inventory_without_consuming_extras(
+    grid, monkeypatch, fault
+):
+    root, _, _, _ = grid
+    folder = root / "ea4-inventory"
+    seal = t.select(root, folder)[-1]
+    extra = folder / ".other.jsonl"
+    if fault == "entry_removed":
+        (folder / "cur-tv.jsonl").unlink()
+    elif fault == "foreign_dir":
+        extra.mkdir()
+    elif fault == "extra":
+        extra.write_bytes(b"foreign")
+    read = t.read
+
+    def checked(path, cap):
+        assert path != extra
+        data = read(path, cap)
+        if fault == "late_extra" and path.name == "h90-tv.jsonl":
+            extra.write_bytes(b"foreign")
+        return data
+
+    monkeypatch.setattr(t, "read", checked)
+    with pytest.raises(Invalid, match="^text_inventory$"):
+        t.select(root, folder, seal)
+    if fault in ("extra", "late_extra"):
+        assert extra.read_bytes() == b"foreign"
+
+
+@pytest.mark.parametrize(
+    "entry,reason",
+    [("extra.jsonl", "text_inventory"), ("cur-o.jsonl", "text_modified")],
+)
+def test_initial_publish_rechecks_siblings_before_writing_seal(
+    grid, monkeypatch, entry, reason
+):
+    root, _, _, _ = grid
+    folder = root / "ea4-interference"
+    publish = t.publish
+
+    def interfere(path, data):
+        publish(path, data)
+        if path.name == "h90-tv.jsonl":
+            (folder / entry).write_bytes(b"foreign")
+
+    monkeypatch.setattr(t, "publish", interfere)
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        t.select(root, folder)
+    assert (folder / entry).read_bytes() == b"foreign"
+    assert not (folder / "report.json").exists()
+
+
+@pytest.mark.parametrize(
+    "entry,reason",
+    [("extra.jsonl", "text_inventory"), ("cur-o.jsonl", "text_modified")],
+)
+def test_house_rechecks_read_inventory_at_close(house, monkeypatch, entry, reason):
+    h = house
+    assess = t.assess
+
+    def drift(*args):
+        result = assess(*args)
+        (h.out / entry).write_bytes(b"foreign")
+        return result
+
+    monkeypatch.setattr(t, "assess", drift)
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        t.score(h.root, h.out, h.seal, h.folder.name, h.pin, None)
+    assert not h.target.exists()
