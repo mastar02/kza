@@ -73,13 +73,13 @@ impl Input {
 
 // Retire hall after a full NoSpeech run while living remains active.
 // Its pending claim carries the veto to the next reader.
-fn bridge(arb: &WakeArbiter, t: Instant, wake_vad: f32) -> Input {
+fn bridge(arb: &WakeArbiter, t: Instant, wake_vad: f32, start: u64) -> Input {
     let mut hall = Input::start(arb, "hall", t, 0.002, (0.16, wake_vad));
-    for _ in 1..=16 {
+    for _ in 1..=start {
         hall.step(QUIET, Listening);
     }
-    let mut living = Input::start(arb, "living", at(t, 1280), 0.002, QUIET);
-    for n in 17..=32 {
+    let mut living = Input::start(arb, "living", at(t, start * 80), 0.002, QUIET);
+    for n in start + 1..=32 {
         hall.step(QUIET, if n == 32 { NoSpeech } else { Listening });
         living.step(QUIET, Listening);
     }
@@ -94,7 +94,7 @@ fn short_turn(wake_vad: f32, prior: Option<u64>) -> (ArbitrationOutcome, SourceE
         recorded(&arb, origin, "cocina", 0, 1040);
     }
     let t = at(origin, prior.unwrap_or_default());
-    let mut living = bridge(&arb, t, wake_vad);
+    let mut living = bridge(&arb, t, wake_vad, 16);
     let mut desk = Input::start(&arb, "escritorio", at(t, 2640), 0.005, VOICE);
     living.step(QUIET, Listening);
     for n in 1..=15 {
@@ -142,26 +142,31 @@ fn a_silent_copy_of_a_recorded_winner_cannot_lend_a_silence_certificate() {
     }
 }
 
-fn concurrent_completion(retire_first: bool) -> (ArbitrationOutcome, SourceEvidence) {
+fn concurrent_completion(start: u64, retire_first: bool) -> (ArbitrationOutcome, SourceEvidence) {
     let arb = WakeArbiter::default();
     let t = Instant::now();
-    let mut living = bridge(&arb, t, 0.02);
+    let mut living = bridge(&arb, t, 0.02, start);
     let mut desk = Input::start(&arb, "escritorio", at(t, 2640), 0.005, VOICE);
     // Same onset on both channels. Living has lower peak but stronger
     // sustained evidence relative to its own floor, and never falls quiet.
-    for n in 33..=79 {
+    let last = start + 63;
+    for n in 33..=last {
         living.step(
             (0.06, 0.94),
-            if n == 79 { IncompleteAtMax } else { Listening },
+            if n == last {
+                IncompleteAtMax
+            } else {
+                Listening
+            },
         );
         if n > 33 {
             desk.step(
-                if n <= 71 { VOICE } else { (0.005, 0.02) },
-                if n == 79 { Complete } else { Listening },
+                if n <= last - 8 { VOICE } else { (0.005, 0.02) },
+                if n == last { Complete } else { Listening },
             );
         }
     }
-    assert_eq!(living.at, at(t, 6320));
+    assert_eq!(living.at, at(t, last * 80));
     assert_eq!(desk.at, living.at);
     let a = living.endpoint.telemetry();
     let b = desk.endpoint.telemetry();
@@ -177,18 +182,29 @@ fn concurrent_completion(retire_first: bool) -> (ArbitrationOutcome, SourceEvide
     }
 }
 
-#[test]
-fn retiring_a_stronger_voiced_endpoint_must_not_unlock_the_old_silence_exception() {
+fn assert_voiced_blocker(start: u64) {
     // The reported blocker can differ. Neither serialization should turn
     // the old hall rejection into an exemption from a stronger live voice.
     assert_eq!(
-        concurrent_completion(false),
+        concurrent_completion(start, false),
         (lost_to("living"), SourceEvidence::default())
     );
-    let (result, source) = concurrent_completion(true);
+    let (result, source) = concurrent_completion(start, true);
     assert!(
         matches!(result, ArbitrationOutcome::Yielded { .. }),
         "{result:?} {source:?}"
     );
     assert_eq!(source, SourceEvidence::default());
+}
+
+#[test]
+fn retiring_a_stronger_voiced_endpoint_must_not_unlock_the_old_silence_exception() {
+    assert_voiced_blocker(16); // 1360 ms between triggers, both close at 6320 ms.
+}
+
+#[test]
+fn a_stronger_voiced_endpoint_outside_close_starts_still_overlaps_during_speech() {
+    // Living starts at 1120 ms. The triggers are 1520 ms apart but
+    // the endpoints have over three seconds in common before 6160 ms.
+    assert_voiced_blocker(14);
 }
