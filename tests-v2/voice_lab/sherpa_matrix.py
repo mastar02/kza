@@ -15,13 +15,15 @@ from pathlib import Path
 import experiment as exp
 import measure
 import recognize
+import sherpa_diagnostics as diagnostics
 import sherpa_models as models
 from corpus import digest
-from experiment import Invalid, require
+from experiment import require
 from verifier_io import encode, save, sha
 
 FILES = (
     "sherpa_models.py",
+    "sherpa_diagnostics.py",
     "sherpa_inputs.py",
     "sherpa_score.py",
     "sherpa_matrix.py",
@@ -229,22 +231,16 @@ def main(argv=None):
     parser.add_argument("--name", choices=tuple(models.MODELS), required=True)
     args = parser.parse_args(argv)
     try:
-        result = run(args.root, args.name, args.output)
+        result, status = diagnostics.monitored(run, args.root, args.name, args.output)
+        result["native_diagnostics"] = status
         data = encode(result)
         save(args.output / "report.json", data)
         print(sha(data))
-    except (
-        Invalid,
-        ValueError,
-        KeyError,
-        TypeError,
-        RuntimeError,
-        OSError,
-        ImportError,
-        OverflowError,
-        IndexError,
-        subprocess.SubprocessError,
-    ):
+    except diagnostics.BackendError:
+        print("sm1_backend_error", file=sys.stderr)
+        return 1
+    except (Exception, SystemExit):
+        # Never forward a native extension's error message or input paths.
         print("sm1_run_failed", file=sys.stderr)
         return 1
     return 0
