@@ -112,11 +112,11 @@ async fn capture(prefix: &[f32], body: [f32; 15], retained: usize, gap: bool) ->
         );
         for (i, (&level, frame)) in expected
             .iter()
-            .zip(clip.pcm_f32le.chunks_exact(BYTES))
+            .zip(clip.pcm_f32le.as_chunks::<BYTES>().0)
             .enumerate()
         {
             assert!(
-                frame.chunks_exact(4).all(|s| s == level.to_le_bytes()),
+                frame.as_chunks::<4>().0.iter().all(|s| *s == level.to_le_bytes()),
                 "frame {i}, prefix={prefix:?}"
             );
         }
