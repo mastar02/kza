@@ -66,3 +66,83 @@ y, opcionalmente, el informe de [SESSION_TAIL](SESSION_TAIL.md) en
 `ebce4c76a28d1dc3b360cee439f4d94e1ab867d2` con huella externa. Son datos
 sintéticos. No se invocan servicios, ASR ni acciones. El análisis no
 establece causalidad, ni latencia real, ni una decisión de despliegue.
+
+
+## Ejecución local
+
+Desde un checkout limpio con el entorno del laboratorio usar directorios
+externos a Git y separados. `BRAIN` es el directorio completo de `rc29pb1`.
+`BANK` es `rc27pairs1`, incluidos los WAV. `OUT` y `CHECK` son destinos
+nuevos. El primer comando permite estudiar únicamente el archivo de base.
+El segundo agrega el directorio completo `TAIL` y la huella externa del
+`run.json` de esa comparación. La huella comunicada para la primera
+ejecución completa de SESSION_TAIL es
+`82ea5bf4c776a59bea625da3c5ad48ef6202fe23d35a8e79020af4308334bd9d`.
+
+```sh
+S=tests-v2/voice_lab/pair_failure.py
+python -B "$S" "$BRAIN" "$BANK" "$OUT"
+python -B "$S" "$BRAIN" "$BANK" "$CHECK" --tail "$TAIL" "$TAIL_SHA"
+```
+
+El lector comprueba las huellas del banco, las zonas, los WAV, los archivos
+de ambos ensayos y la reconstrucción de los recortes de Turbo. Verifica las
+entregas simples de sesión y la geometría de la base, sin trasladar créditos
+del evaluador anterior. Para `late` y `250` vincula la lectura, la posición,
+las consultas y el paquete de cada publicación emparejada. Recalcula los
+casos y totales del lector de sesión. El informe fijado por SHA de SESSION_TAIL
+es la fuente de exclusiones y tiempos. No se reabre su captura nativa ni se
+certifican binarios con este comando. Al final se vuelven a comprobar las
+fuentes y entradas. Código 0 con `run.json` y `cases.jsonl` completos o 2
+sin publicación parcial. Se imprimen las huellas de ambos archivos.
+
+## Lectura
+
+En `profiles.<perfil>.<método>.<brazo>` consultar `overall` o `by_gap`
+según cuadros nominales. `paced` es la adquisición de base. En sus filas
+`tail_exclusion` identifica exclusiones si se aportó el contraste. Los
+brazos `late` y `250` comparten únicamente la población admitida por
+SESSION_TAIL. No se deben restar totales de poblaciones distintas.
+
+- `joint_geometry` y `joint_stage` cruzan primera posición por segunda
+  en los WAV de dos pedidos. `pair_first_obstacle` asigna una categoría por
+  WAV. Primero exige dos contactos íntegros únicos y respaldo de captura.
+  Luego exige etiqueta silenciosa disponible para las acciones y consulta
+  efectiva. Finalmente verifica ambas decisiones, recibos y ausencia de
+  actividad externa a los cuerpos. Este orden identifica condiciones
+  necesarias. Una etiqueta no consultada nunca demuestra que Brain la vetó.
+- `first_action_tail_and_decision` separa las primeras acciones íntegras
+  según consulta, etiqueta y obstáculo individual. `first_tail_by_second_onset`
+  cruza el cierre ofrecido con la distancia en muestras desde el primer
+  recorte íntegro hasta la segunda voz. Compara esa distancia con 24 cuadros
+  en el eje de la onda. No mide el instante de apertura de la ventana RPC.
+- `requests_by_stage_and_script` incluye todos los pedidos, incluso los
+  acompañados por controles. Tras la geometría se distingue contexto,
+  entrega, lecturas, verificación, error, veto explícito, admisión y modelo.
+  Luego se examinan consultas de cierre, POST, confirmación, estado y
+  reproducción. Se conservan los aciertos de sesión aunque el texto difiera.
+  `lexical` compara palabras normalizadas con la frase de referencia.
+- `unresolved_by_shape_and_plan` cuenta recortes sin atribución. La cantidad
+  de cuerpos involucrados usa SHA256 y la de POST conserva multiplicidad.
+  En `cases.jsonl`, buscar `effects` con `attribution` distinta de
+  `unique_action`. `clip` es el ordinal local desde cero. `touch` indica
+  muestras comunes, faltantes, coincidencia literal del plan y comprobación
+  de sus efectos. `positions.<posición>.contacts` conserva los ordinales
+  competidores aun si no actuaron. `posts` distingue lámpara y Cosmos en
+  orden. Los POST idempotentes siguen siendo intentos. El campo `credited`
+  depende de las reglas de sesión, nunca de la coincidencia léxica o parcial.
+  Un efecto parcial puede además tener `competing_contact=true`.
+  `unresolved_contacts_by_edge_and_plan` cuenta cada cuerpo tocado y distingue
+  pérdida de inicio, final o ambos. `unresolved_negation` conserva por efecto
+  los marcadores de negación y verbo de [ISLAND_READS](ISLAND_READS.md).
+  Comparan el guion y la lectura. No hay alineación temporal de palabras para
+  ubicar una negación en una parte específica del recorte.
+- `late_to_250` cruza obstáculos del mismo WAV. `second_whole_changed_prior_state`
+  indica un cambio de estado anterior al turno de la segunda posición cuando
+  su contacto es íntegro único. El orden de publicación puede diferir del
+  orden de las posiciones. No se atribuye el cambio automáticamente a la
+  primera posición.
+
+Los archivos de diagnóstico contienen solo identificadores sintéticos,
+huellas, códigos cerrados, geometría y conteos. No contienen audio,
+transcripciones, nombres libres, respuestas ni identificadores de recibos.
