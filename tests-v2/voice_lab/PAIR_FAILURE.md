@@ -153,3 +153,46 @@ En los efectos también se conservan huellas del cuerpo sintético tocado,
 del paquete de entrada, del plan y de los estados anterior y posterior.
 Permiten verificar coincidencias entre ensayos. Los resultados no incluyen
 audio, transcripciones, texto libre, respuestas ni los recibos íntegros.
+
+
+## Cruce opcional de picos y publicaciones
+
+Diseño fijado antes de cruzar las trazas. Se conocen las distribuciones de
+geometría y los cuatro efectos parciales que pierden 960 muestras de inicio.
+Se toma como referencia el informe sintético `rc32pf1` de
+`a1d59864294904dd18876236808cde207b5249a5` con SHA256 de `run.json`
+`ee9c7bd1086baa7b9d4bfc61335c8457078c09f9691089027ecd86b8ede06dc6`.
+El análisis usa una sola copia por WAV y método, perfil `silent` y brazo
+`paced`. Elige la adquisición original, antes de las exclusiones de cierre.
+La publicación y los puntajes acústicos son anteriores a la casa simulada.
+
+- Requerir el informe y todos los casos, el banco original con los WAV,
+  las tres capturas originales a cadencia real de simulación, el archivo de
+  inferencia y el informe auxiliar de H90. Verificar sus huellas y cruzar
+  geometría, ordinales y eventos de cada WAV. Reutilizar las validaciones
+  de [FLOW_PAIRS](FLOW_PAIRS.md). Ninguna onda ausente se imputa.
+- Para cada posición, primaria y banco ordinario se consideran altos desde
+  0,40 y 0,55 respectivamente. P12 se registra por separado desde 0,90.
+  Usar los valores en coma flotante de 32 bits de la adquisición original.
+  Un cuadro alto puede continuar desde antes. Distinguirlo de una subida
+  respecto al cuadro inmediatamente anterior. P12 es una medición común
+  a los tres métodos y no demuestra que una política la haya utilizado.
+- Medición principal en cuadros completos de 1280 muestras dentro de cada
+  cuerpo. Registrar cantidad de altos y subidas, y fin del primer cuadro
+  correspondiente relativo al inicio del cuerpo. Categorizar presencia alta
+  ordinaria, solo P12, ambas o ninguna. Distinguir falta de cuadros.
+  Como sensibilidad registrar también los cuadros que tocan los bordes y
+  los completos después del cuerpo hasta 24 cuadros de distancia sin invadir
+  el siguiente. Estos intervalos son descriptivos. No identifican una
+  palabra, un retardo del modelo ni el instante de un disparo.
+- Cruzar cada categoría con la geometría de publicación de la misma posición.
+  Conservar todos los ordinales de contacto, pérdidas de inicio y fin en
+  muestras y efectos sin crédito adicional. Separar señal alta sin contacto,
+  contacto parcial, mezcla, duplicación e integridad única. Contar también
+  los contactos de cada borde, incluso en una misma posición duplicada.
+- Contrastar primera y segunda posición de los 120 WAV de dos pedidos en
+  conjunto y por separación. Separar los controles según orden. Mantener
+  los contadores sin localización a nivel de WAV. Una ausencia con puntaje
+  alto no distingue rechazo, captura ocupada, fin de frase, cola ni verificador.
+  Tampoco una ausencia de altos demuestra ausencia de voz o fallo del micrófono.
+  No se modifican umbrales, ventanas ni reglas de adjudicación.
