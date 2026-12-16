@@ -616,6 +616,17 @@ _MIC_WIRES = {
 }
 _PC2_COVERAGE = {**dict.fromkeys(range(1, 11), 0), 11: 2}
 _PC2_STARTS = dict.fromkeys(range(1, 9), 0)
+_HF4_COVERAGE = {**dict.fromkeys(range(1, 11), 0), 12: 2}
+_FLOOR = (
+    "paired_frames",
+    "low_frames",
+    "sustained",
+    "peer_quiet",
+    "peer_raised",
+    "peer_strong",
+    "runs",
+)
+_HF4_FLOOR = dict.fromkeys(range(1, len(_FLOOR) + 1), 0)
 
 
 def starts_block(data, primary_frames):
@@ -635,11 +646,33 @@ def starts_block(data, primary_frames):
     return dict(zip(_STARTS, counts, strict=True))
 
 
-def coverage_block(data, *, starts=False):
-    row = singular(fields(data, _PC2_COVERAGE if starts else None))
-    if starts and 11 not in row:
+def _floor_counts(data, n):
+    row = singular(fields(data, _HF4_FLOOR))
+    counts = [number(row.get(tag, 0)) for tag in _HF4_FLOOR]
+    paired, low, sustained, quiet, raised, strong, runs = counts
+    # Every sustained run consumes 74 earlier low frames. Discontinuities
+    # can fall outside the measurement, so do not infer extra gap frames.
+    if (
+        n >= 270_000
+        or not sustained + 74 * runs <= low <= paired <= n
+        or runs > sustained
+        or (sustained > 0 and runs == 0)
+        or quiet + raised > sustained
+        or strong > raised
+    ):
+        raise ValueError()
+    return {"measured_frames": n, **dict(zip(_FLOOR, counts, strict=True))}
+
+
+def coverage_block(data, *, starts=False, floor=False):
+    if starts and floor:
+        raise ValueError()
+    wires = _HF4_COVERAGE if floor else _PC2_COVERAGE if starts else None
+    row = singular(fields(data, wires))
+    if (starts and 11 not in row) or (floor and 12 not in row):
         raise ValueError()
     outcomes = row.pop(11) if starts else None
+    paired = row.pop(12) if floor else None
     if not row.keys() <= set(range(1, len(_COVERAGE) + 1)):
         raise ValueError()
     counts = [number(row.get(tag, 0)) for tag in range(1, len(_COVERAGE) + 1)]
@@ -655,31 +688,43 @@ def coverage_block(data, *, starts=False):
         or right + c_right + pair + c_pair > q
     ):
         raise ValueError()
+    if floor:
+        return _floor_counts(paired, n)
     result = dict(zip(_COVERAGE, counts, strict=True))
     if starts:
         result["starts"] = starts_block(outcomes, p)
     return result
 
 
-def coverage_snapshot(channel, *, starts=False):
+def coverage_snapshot(channel, *, starts=False, floor=False):
+    if starts and floor:
+        raise ValueError()
+    strict = starts or floor
+    version = "hf4" if floor else "pc2" if starts else "pc1"
     call = channel.unary_unary("/nexa.v1.AudioService/GetMicrophones")
     payload = call(
         b"",
         timeout=2,
         wait_for_ready=False,
-        metadata=(("x-nexa-probe-coverage", "pc2" if starts else "pc1"),),
+        metadata=(("x-nexa-probe-coverage", version),),
     )
     rooms = {}
     seen = set()
-    for tag, mic in fields(payload, _PC2_SNAPSHOT if starts else None):
+    for tag, mic in fields(payload, _PC2_SNAPSHOT if strict else None):
         if tag != 3:
-            if starts:
+            if strict:
                 if tag in seen:
                     raise ValueError()
                 seen.add(tag)
+            if floor and tag in (2, 5):
+                number(mic, 1 if tag == 2 else (1 << 32) - 1)
             continue
-        data = microphone_fields(mic) if starts else singular(fields(mic))
-        if starts and 19 in data:
+        data = microphone_fields(mic) if strict else singular(fields(mic))
+        if floor:
+            number(data.get(4, 0), 5)
+            number(data.get(9, 0), 1)
+            number(data.get(14, 0), 1)
+        if strict and 19 in data:
             signal_faults(data[19], number(data.get(6, 0)))
         room = data[1]
         if room not in ROOMS or room in rooms:
@@ -692,17 +737,20 @@ def coverage_snapshot(channel, *, starts=False):
                 or number(data[10]) >= 2000
             ):
                 raise ValueError()
-            rooms[room] = coverage_block(data[18], starts=starts)
-    # No witnessed block is indistinguishable from a pre-PC2 daemon.
-    if set(rooms) != set(ROOMS) or (starts and not any(rooms.values())):
+            block = coverage_block(data[18], starts=starts, floor=floor)
+            if floor and block["measured_frames"] > number(data.get(6, 0)):
+                raise ValueError()
+            rooms[room] = block
+    # Without a witnessed block, an old producer is indistinguishable.
+    if set(rooms) != set(ROOMS) or (strict and not any(rooms.values())):
         raise ValueError()
     return {name.decode("ascii"): rooms[name] for name in ROOMS}
 
 
-def private_coverage(connect, *, starts=False):
+def private_coverage(connect, *, starts=False, floor=False):
     try:
         with connect("audio") as audio:
-            result = coverage_snapshot(audio, starts=starts)
+            result = coverage_snapshot(audio, starts=starts, floor=floor)
     except Exception:
         # RPC failures and malformed payloads must not disclose their content.
         return 1
@@ -721,7 +769,12 @@ def local_channel(grpc, path):
 
 
 if __name__ == "__main__":
-    import grpc
+    try:
+        import grpc
+    except Exception:
+        if sys.argv[1:] == ["private-floor"]:
+            raise SystemExit(1) from None
+        raise
 
     directory = Path("/run/user") / str(os.getuid()) / "nexa"
 
@@ -732,6 +785,8 @@ if __name__ == "__main__":
         raise SystemExit(private_coverage(client))
     if sys.argv[1:] == ["private-starts"]:
         raise SystemExit(private_coverage(client, starts=True))
+    if sys.argv[1:] == ["private-floor"]:
+        raise SystemExit(private_coverage(client, floor=True))
     if sys.argv[1:] == ["human"]:
         with client("audio") as channel:
             print(datetime.now(timezone.utc).isoformat(timespec="seconds"))
