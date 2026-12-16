@@ -320,6 +320,15 @@ fn reject_ineligible_sources_missing_pairs_malformed_views_and_unexpected_models
             u.channels = None;
         }
         insert(&mut a, &u);
+        // These two turns now get active-only work. Even completed
+        // attempts must stay invisible on the original page below.
+        if matches!(kind, K::FollowUp | K::RecoveredCommand) {
+            for _ in 0..3 {
+                let (id, ticket, _) = take(&mut a);
+                assert_eq!(id, i as u64 + 1);
+                a.finish_signal(id, ticket, Err(Failure::Operation));
+            }
+        }
     }
     assert!(
         page(&mut a)["rows"]
