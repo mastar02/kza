@@ -62,3 +62,80 @@ casa, RPC, archivos de ejecución ni servicios activos. No probar acciones.
    sistema operativo. No mide tiempo de CPU consumido ni disponibilidad
    de los micrófonos. No usarlo como evaluación de exactitud, verificación
    de privacidad o autorización para instalar cambios.
+
+## Reproducción en Linux
+
+Registro previo `d25b9b4e2715793171c3e3df942daae866663a89`.
+Trabajar como usuario de desarrollo en checkout limpio. Usar rutas
+absolutas, canónicas y externas a Git. Se requieren el manifiesto
+`tune`, los cuatro pesos de [SHARED_WAKE](SHARED_WAKE.md) y la
+biblioteca CPU de ONNX Runtime con SHA-256
+`12e097b0705253189cd2cde73a091febefb7348edcfe606cd54aec010a4bab2b`.
+La primera invocación compila y ejecuta solo controles con cifras
+ficticias. La siguiente mide las cuatro rondas. Usar como `OUT` un
+directorio nuevo para los resultados, sin otras campañas a la vez.
+
+```bash
+set -euo pipefail
+umask 077
+mkdir -m 700 "$OUT"
+ARGS=(--locked --offline -j1 -p nexa-audiod --features hardware,voice-lab --test shared_wake)
+cargo test "${ARGS[@]}" -- concurrent::
+cargo clippy "${ARGS[@]}" -- -D warnings
+git rev-parse HEAD > "$OUT/revision"
+NEXA_LAB_BANK="$L/tune" NEXA_LAB_MODELS="$L/assets/models" \
+ORT_DYLIB_PATH="$(realpath "$L/assets/lib/libonnxruntime.so")" \
+CUDA_VISIBLE_DEVICES='' timeout -k 5s 300s cargo test "${ARGS[@]}" -- \
+  --ignored --exact concurrent::synthetic_private_cost --nocapture \
+  > "$OUT/cost.log"
+python -B - "$OUT" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+folder = Path(sys.argv[1])
+line, = (s for s in (folder / "cost.log").read_text().splitlines()
+         if "nexa-private-wake-pc1-c" in s)
+data = json.loads(line[line.index("{"):])
+assert data["schema"] == "nexa-private-wake-pc1-c"
+assert data["primary_bits_verified"] == 9384
+assert data["secondary_crossings_verified"] == 6000
+assert data["A"]["all"]["n"] == data["B"]["all"]["n"] == 6000
+with (folder / "cost.json").open("x") as f:
+    json.dump(data, f, sort_keys=True, indent=2)
+PY
+sha256sum "$OUT/revision" "$OUT/cost.json"
+```
+
+## Interpretación
+
+- `A.all` y `B.all` reúnen las 6000 observaciones individuales de cada
+  modo. `lanes` las divide por flujo, `rounds` conserva el orden A–B–B–A
+  con 3000 cuadros por ronda. Los índices de flujo solo indican
+  secuencias sintéticas. Los cuatro detectores de cada ronda se cargan
+  y calientan antes de programar la primera entrega, con 250 ms para
+  lanzar los cuatro hilos.
+- `start_lag` mide demora hasta que el hilo toma la trama. `primary`
+  mide la llamada a la vía principal, `extra` la lectura secundaria con
+  su invocación. `work` suma ambas en cada trama. `completion` añade
+  la demora inicial y es la magnitud que se contrasta con 80 ms.
+  Los percentiles se calculan sobre las sumas de cada cuadro. Restar
+  percentiles de A y B mezclaría el costo con cambios de planificación.
+- `missed` cuenta todas las finalizaciones tardías. Es la suma de
+  `primary_late` y `additional_late`, que cuenta plazos aún vigentes al
+  terminar la primaria y ya excedidos al terminar la lectura adicional.
+  `work_over_period` omite la demora de inicio y `started_after_deadline`
+  cuenta llamadas que comenzaron con el plazo ya vencido.
+- `start_spread` mide la distancia temporal entre el primero y el último
+  de los cuatro comienzos en cada entrega. `missed_slots` cuenta una
+  sola pérdida cuando una o varias salas se atrasan en la misma entrega.
+  `paired` compara la posición de cada cuadro en su flujo entre la
+  primera A y la primera B, luego entre la última A y la última B.
+  Un cambio en esa tabla admite causas ajenas a P12.
+- `primary_bits_verified` cuenta 9384 coincidencias de puntuaciones
+  completas en F32 contra la primera A, incluidos 32 cuadros previos por
+  flujo y por ronda. `secondary_crossings_verified` cuenta los 6000
+  indicadores booleanos comparados con el modelo independiente. El
+  ensayo requiere coincidencia exacta en ambos. No conserva secuencias
+  de puntuaciones. Las repeticiones de los cuatro PCM no aportan 12 000
+  solicitudes independientes.
