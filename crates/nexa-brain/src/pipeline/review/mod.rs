@@ -67,6 +67,16 @@ impl State {
         self.private && self.stable()
     }
 
+    fn paired_window(&self, generation: &str, shutdown: &CancellationToken) -> Option<&Vault> {
+        let window = self.window.as_ref()?;
+        (self.generation == generation
+            && self.private_ready()
+            && self.last_live + IDLE <= Instant::now()
+            && !shutdown.is_cancelled()
+            && !window.closed.is_cancelled())
+        .then_some(window)
+    }
+
     fn evaluation_window(&mut self) -> Option<CancellationToken> {
         if !self.private_ready() {
             return None;
@@ -792,37 +802,40 @@ impl Review {
         id: u64,
         ticket: archive::SignalTicket,
         response: &nexa_proto::v1::TranscribeResponse,
-        now: u64,
+        mut clock: impl FnMut() -> u64,
         shutdown: &CancellationToken,
     ) -> Option<archive::SignalTicket> {
         if !ticket.pair_candidate() {
             return None;
         }
         let (scan, closed) = {
-            // Optional work never waits for the consent lock. Both keys
-            // and the retained ciphertext stay inside the current vault.
+            // Optional work never waits for the consent lock. The key
+            // and retained ciphertext stay inside the current vault.
+            let now = clock();
             let state = self.state.try_lock().ok()?;
-            let window = state.window.as_ref()?;
-            if state.generation != generation
-                || !state.private_ready()
-                || state.last_live + IDLE > Instant::now()
-                || shutdown.is_cancelled()
-                || window.closed.is_cancelled()
-            {
-                return None;
-            }
+            let window = state.paired_window(generation, shutdown)?;
             let scan = window
                 .archive
                 .as_ref()?
                 .open_signal_pair(id, ticket, response, now)?;
             (scan, window.closed.clone())
         };
-        // No lock, await, RPC or channel handoff while comparing the pair.
-        // finish_signal checks the window, expiry and attempt again.
+        // A pause, erasure, clock jump or generation change can intervene
+        // after opening. Take a fresh reading and check the original lease
+        // again, with no lock, await or transfer during the actual scan.
+        {
+            let now = clock();
+            let state = self.state.try_lock().ok()?;
+            let window = state.paired_window(generation, shutdown)?;
+            if !window.archive.as_ref()?.signal_current(id, ticket, now) {
+                return None;
+            }
+        }
         if shutdown.is_cancelled() || closed.is_cancelled() {
             return None;
         }
         let measured = scan.measure()?;
+        // The worker still revalidates the result at finish_signal.
         (!shutdown.is_cancelled() && !closed.is_cancelled()).then_some(measured)
     }
 
@@ -939,7 +952,7 @@ impl Brain {
                                 id,
                                 ticket,
                                 reply,
-                                self.now(),
+                                || self.now(),
                                 &self.shutdown,
                             )
                         })

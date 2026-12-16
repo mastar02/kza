@@ -74,7 +74,7 @@ async fn optional_work_respects_busy_lock_live_voice_cancellation_and_wall_expir
     let (rev, id, ticket) = stage(&r).await;
     let reply = replay();
     let token = CancellationToken::new();
-    let measure = || r.measure_signal_pair(&rev, id, ticket, &reply, NOW, &token);
+    let measure = || r.measure_signal_pair(&rev, id, ticket, &reply, || NOW, &token);
     {
         let _held = r.lock();
         assert!(measure().is_none());
@@ -83,7 +83,7 @@ async fn optional_work_respects_busy_lock_live_voice_cancellation_and_wall_expir
     assert!(measure().is_none());
     r.lock().last_live = Instant::now() - IDLE;
     assert!(
-        r.measure_signal_pair(&rev, id, ticket, &reply, u64::MAX, &token)
+        r.measure_signal_pair(&rev, id, ticket, &reply, || u64::MAX, &token)
             .is_none()
     );
     assert!(measure().is_some());
@@ -105,7 +105,7 @@ async fn pause_rotation_and_forget_never_accept_an_old_pair_with_the_same_index(
     let (rev, id, ticket) = stage(&r).await;
     let reply = replay();
     let token = CancellationToken::new();
-    let measure = || r.measure_signal_pair(&rev, id, ticket, &reply, NOW, &token);
+    let measure = || r.measure_signal_pair(&rev, id, ticket, &reply, || NOW, &token);
     let old = measure().unwrap();
     let changing = r.register_change().unwrap();
     assert!(measure().is_none());
@@ -137,7 +137,7 @@ async fn pause_rotation_and_forget_never_accept_an_old_pair_with_the_same_index(
             .contains("paired_windows")
     );
     let checked = r
-        .measure_signal_pair(&new, id, current, &reply, NOW, &token)
+        .measure_signal_pair(&new, id, current, &reply, || NOW, &token)
         .unwrap();
     r.finish_signal(&new, id, checked, Ok(&reply), NOW);
     let page = r.transcript_page(&query(&new), NOW).unwrap();
@@ -151,4 +151,74 @@ async fn pause_rotation_and_forget_never_accept_an_old_pair_with_the_same_index(
             .unwrap()
             .contains("paired_windows")
     );
+}
+
+#[tokio::test]
+async fn changes_after_open_skip_the_scan_without_a_new_grant_or_longer_lease() {
+    enum Change {
+        Forget,
+        Pause,
+        Rotate,
+        Cancel,
+        Expire,
+        Live,
+    }
+    for change in [
+        Change::Forget,
+        Change::Pause,
+        Change::Rotate,
+        Change::Cancel,
+        Change::Expire,
+        Change::Live,
+    ] {
+        let (_dir, r) = opened(true).await;
+        let (generation, id, ticket) = stage(&r).await;
+        let reply = replay();
+        let token = CancellationToken::new();
+        let mut ticks = 0;
+        let mut pending = None;
+        let clock = || {
+            ticks += 1;
+            if ticks == 2 {
+                // This callback runs after opening and outside the mutex.
+                // Keep the row and index fixed when isolating the epoch gate.
+                match change {
+                    Change::Forget => r.forget(&turn().utterance_id),
+                    Change::Pause => pending = Some(r.register_change().unwrap()),
+                    Change::Rotate => r.lock().generation.push('x'),
+                    Change::Cancel => token.cancel(),
+                    Change::Expire => return u64::MAX,
+                    Change::Live => r.activity(),
+                }
+            }
+            NOW
+        };
+        let result = r.measure_signal_pair(&generation, id, ticket, &reply, clock, &token);
+        assert_eq!(ticks, 2);
+        assert!(result.is_none());
+        let now = if matches!(change, Change::Expire) {
+            u64::MAX
+        } else {
+            NOW
+        };
+        r.finish_signal(&generation, id, ticket, Ok(&reply), now);
+        drop(pending);
+        let status = r.status(now).await;
+        let doc = r.transcript_page(&query(&status.revision), now).unwrap();
+        assert!(!doc.contains("paired_windows"));
+        match change {
+            Change::Forget | Change::Expire => assert_eq!(status.saved_requests, 0),
+            Change::Pause | Change::Rotate => {
+                let doc: Value = serde_json::from_str(&doc).unwrap();
+                assert!(doc["rows"][0]["signal_trials"]["other_neutral"]["text"].is_null());
+            }
+            Change::Cancel | Change::Live => {
+                let doc: Value = serde_json::from_str(&doc).unwrap();
+                assert_eq!(
+                    doc["rows"][0]["signal_trials"]["other_neutral"]["text"],
+                    reply.text
+                );
+            }
+        }
+    }
 }
