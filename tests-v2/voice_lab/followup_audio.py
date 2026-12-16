@@ -116,7 +116,13 @@ def _clip(pcm, case, row):
             )
         )
         and clip["captured_ms"] <= clip["received_ms"] <= clip["resolved_ms"]
-        and (bound is None or (type(bound) is int and bound <= clip["captured_ms"])),
+        # Compare clocks for the same receipt, never a fast replay's wall
+        # time with its synthetic audio duration. Allow one audio frame.
+        and abs(clip["resolved_ms"] - clip["monotonic_resolved_ms"]) <= 80
+        and (
+            bound is None
+            or (type(bound) is int and -20_000 <= bound <= clip["captured_ms"])
+        ),
         "of6_time",
     )
     return [
@@ -290,7 +296,9 @@ def _loss(a, b, clip):
 def _check(text, case):
     tokens = measure.words(text)
     expected = measure.words(case["text"])
-    verb = next(w for w in expected if w in {"apaga", "prende", "prendas"})
+    verbs = [w for w in expected if w in {"apaga", "prende", "prendas"}]
+    require(len(verbs) == 1, "of6_reference_verb")
+    verb = verbs[0]
     return dict(
         name=tokens[:1] == ["nexa"],
         verb=verb in tokens,
@@ -312,6 +320,7 @@ def _pairs(events, columns):
 
 
 def _flags(case, reference, reading):
+    require(not case["request"] or case["named"], "of6_request")
     baseline = _check(reference["text"], case)
     got = _check(reading["text"], case)
     flags = dict(exact=got["exact"], verb=got["verb"])

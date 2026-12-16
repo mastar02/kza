@@ -253,6 +253,8 @@ def test_cli_complete_and_offline_verification(bank, monkeypatch, capsys):
         ("unknown", 0),
         ("captured_ms", 1800),
         ("bound_ms", 241),
+        ("bound_ms", -20_001),
+        ("monotonic_resolved_ms", 0),
         ("received_ms", -1),
         ("leading_speech_cut", 0),
     ],
@@ -325,6 +327,10 @@ def test_paired_metrics_reveal_compensating_changes():
     assert gain["request_name_gain"] and gain["exact_gain"]
     bare = dict(text="Apagá la luz", named=False, request=False)
     assert of._flags(bare, no, yes)["new_added_name"]
+    with pytest.raises(Invalid, match="of6_request"):
+        of._flags(dict(bare, request=True), no, yes)
+    with pytest.raises(Invalid, match="of6_reference_verb"):
+        of._check("hola", dict(text="Nexa, seguí"))
     neg = dict(text="Nexa, no prendas la luz", named=True, request=False)
     assert of._flags(neg, neg, yes)["no_loss"]
 

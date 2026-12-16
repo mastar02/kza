@@ -377,9 +377,13 @@ async fn trial(case: &Case, pcm: Arc<[f32]>, model: &Path, paced: bool, gap: usi
     let clip = delivered.map(|d| d.clip(&turn.command, &pcm, origin, completed));
     // frames_captured advances just before inference. Fence the last
     // native call before retiring this room, even on a missing delivery.
-    while trace.0.lock().unwrap().len() < WARM + frames.len() {
-        tokio::task::yield_now().await;
-    }
+    timeout(Duration::from_secs(2), async {
+        while trace.0.lock().unwrap().len() < WARM + frames.len() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("last native VAD frame missing");
     close(&mut lab, turn, BEFORE + frames.len() as u64, clip.is_some()).await;
     lab.stop().await;
     let vad = trace.0.lock().unwrap();
@@ -389,7 +393,7 @@ async fn trial(case: &Case, pcm: Arc<[f32]>, model: &Path, paced: bool, gap: usi
         "schema":"nexa.of6.v1","id":case.id,"sha256":case.sha256,"paced":paced,
         "gap_ms":gap*80,"origin":origin,"frames":frames.len(),"vad_sha256":pin,
         "first_vad":vad[WARM..].iter().position(|p| *p>=0.5),
-        "worst_lag_us":paced.then(|| worst.as_micros()),"clip":clip,
+        "worst_lag_us":paced.then_some(worst.as_micros()),"clip":clip,
     })
 }
 
@@ -449,6 +453,7 @@ async fn synthetic_followup_audio() {
     init_cpu().unwrap();
     let mut results = Vec::new();
     let mut count = 0;
+    let mut delivered = 0;
     for voice in 0..3 {
         for item in [0, 1, 18, 56] {
             let case = &cases[(58 * voice + item) * 2];
@@ -469,6 +474,7 @@ async fn synthetic_followup_audio() {
                         assert_eq!(traces[i], row["vad_sha256"]);
                     }
                     count += 1;
+                    delivered += usize::from(!row["clip"].is_null());
                     serde_json::to_writer(&mut results, &row).unwrap();
                     results.push(b'\n');
                 }
@@ -488,5 +494,6 @@ async fn synthetic_followup_audio() {
     file.sync_all().unwrap();
     let pin = sha(&results);
     read(&out, 1 << 20, &pin);
-    println!("OF6 rows={count} sha256={pin}");
+    println!("OF6 rows={count} delivered={delivered} sha256={pin}");
+    assert!(delivered > 0, "no follow-up reached the reader");
 }
