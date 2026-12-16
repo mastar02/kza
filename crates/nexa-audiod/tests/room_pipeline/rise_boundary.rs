@@ -116,7 +116,11 @@ async fn capture(prefix: &[f32], body: [f32; 15], retained: usize, gap: bool) ->
             .enumerate()
         {
             assert!(
-                frame.as_chunks::<4>().0.iter().all(|s| *s == level.to_le_bytes()),
+                frame
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|s| *s == level.to_le_bytes()),
                 "frame {i}, prefix={prefix:?}"
             );
         }
