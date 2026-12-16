@@ -208,3 +208,43 @@ el comportamiento original. Si esta hipótesis se confirma, separar la
 duda de pérdida del empate entre perdedores. Limitar el cambio a añadir
 incertidumbre en esa elección, sin heredar evidencia afirmativa ni
 modificar los rivales de la clasificación.
+
+## Segunda variante y contraste directo de políticas
+
+El control `566e4303891dcddeae717c7ee14a0bf56ec0517c` pasó siete de ocho
+pruebas específicas. Pasó la terna con los seis órdenes de alta y de cierre,
+dos condiciones de identidad y tres niveles de la tercera voz. Falló la
+pérdida anterior a las dos altas. En orden de cierre `[1, 2, 3, 0]` el rol 3
+quedó claro aun faltando el rol 0, a diferencia del otro orden. La primera
+variante queda descartada para ese control, independientemente de lo que
+muestre la matriz de retardos.
+
+El productor `823b436c4400b7254d1f3d9b3792e0dfbf6e4af2` conserva la
+fecha original de la pérdida durante la competencia con candidaturas
+vivas. El límite de transmisión es la retención ya existente del árbitro,
+sin reiniciar el plazo con cada nueva alta. El empate de dos perdedores
+queda local. El desempate por índice del simulador queda explícitamente
+excluido al comparar picos. Verificar también que al vencer la marca se
+mantenga el veto anterior si quedan pares sin contabilizar.
+
+Crear otra salida vacía, con copias nuevas o reverificadas, y repetir el
+paso nativo `measured::rank::delayed_stable_rank` con el segundo productor.
+Usar la segunda lectura limpia, que requiere en forma explícita el hash del
+productor y comprueba además el archivo de pruebas. Conservar la procedencia
+externa de cada ejecución y sus huellas aunque los contenidos coincidan.
+
+```bash
+nice -n 10 python tests-v2/voice_lab/stable_rank.py \
+  --producer 823b436c4400b7254d1f3d9b3792e0dfbf6e4af2 \
+  "$L/rc32wit1" "$D2/delayed_stable_rank.jsonl" "$S2" "$D2/audit"
+```
+
+**Criterio previo al contraste de ambas corridas.** Mantener exactamente
+los mismos criterios por brazo y las mismas exclusiones del primer
+comparador frente a la referencia sellada. Registrar por separado si las
+dos variantes generan iguales campos y publicaciones en las 20.880
+elecciones de la matriz. Ante cualquier diferencia adicional, bloquear y
+localizar la fila, sin modificar el criterio. No inferir equivalencia
+general de dos políticas ante la coincidencia de este banco. La diferencia
+de incertidumbre del control adverso deliberadamente queda fuera de la
+matriz congelada.

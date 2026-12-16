@@ -19,8 +19,8 @@ from experiment import require
 from rebind_reads import same
 
 REFERENCE = "ff07a28b0cca43719499a5c7b0935c5bce942710988ae17da2e5b5a018bebb6c"
-PRODUCER = "5bc1d508d1ba441390f530f6b74f97384232dbcc"
-NATIVE_SHA256 = "1c8a4dacb9397b5bcfec7a08200fa9caf9e3f6706f8f3865454b8c0b559b738c"
+PRODUCER = "823b436c4400b7254d1f3d9b3792e0dfbf6e4af2"
+NATIVE_SHA256 = "c07e1a7b1e63f2627ead6f8a4945e25a20938ef245efb472f535695cf1f10993"
 ARMS = native.probe.ARMS
 LEVELS = ("gain_1111", "gain_1102", "gain_1120")
 OPERATIONS = ("baseline", "candidate")
@@ -53,6 +53,7 @@ def sources():
         for name in (
             "src/arbiter.rs",
             "src/arbiter/synthetic_rank.rs",
+            "src/arbiter/tests/stable_rank.rs",
             "src/runtime.rs",
             "tests/array_lab.rs",
             "tests/array_lab/measured.rs",
@@ -282,6 +283,7 @@ def paired_results(trials, reference, candidate, traces):
 
 
 def run(args):
+    require(args.producer == PRODUCER, "wrong_native_producer")
     require(
         not any(p.is_symlink() for p in (args.reference, args.candidate, args.output)),
         "invalid_path",
@@ -321,7 +323,8 @@ def run(args):
     status.update(
         expected_producer_git=PRODUCER,
         expected_native_sources_sha256=NATIVE_SHA256,
-        schema="nexa-synthetic-stable-rank-v1",
+        schema="nexa-synthetic-stable-rank-v2",
+        adversarial_control_git="566e4303891dcddeae717c7ee14a0bf56ec0517c",
         source=source,
         baseline_sha256=REFERENCE,
         candidate_sha256=args.sha256,
@@ -345,6 +348,7 @@ def run(args):
 
 def main(argv=None):
     parser = exp.Parser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--producer", required=True)
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("sha256")

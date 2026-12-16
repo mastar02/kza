@@ -218,6 +218,7 @@ def test_metadata_pins_all_native_decision_files(monkeypatch):
     paths = (
         "src/arbiter.rs",
         "src/arbiter/synthetic_rank.rs",
+        "src/arbiter/tests/stable_rank.rs",
         "src/runtime.rs",
         "tests/array_lab.rs",
         "tests/array_lab/measured.rs",
@@ -242,8 +243,26 @@ def test_unsealed_receipt_and_duplicate_fields_do_not_create_a_report(tmp_path):
     data.write_text('{"index": 4, "index": 4}\n')
     output = tmp_path / "audit"
     assert (
-        rank.main([str(baseline), str(data), rank.exp.digest(data), str(output)]) == 2
+        rank.main(
+            [
+                "--producer",
+                rank.PRODUCER,
+                str(baseline),
+                str(data),
+                rank.exp.digest(data),
+                str(output),
+            ]
+        )
+        == 2
     )
     assert not output.exists()
     with pytest.raises(rank.exp.Invalid, match="duplicate_json_field"):
         list(rank.native.records(data))
+
+
+def test_the_first_producer_is_invalid_for_the_second_recipe(tmp_path, capsys):
+    out = tmp_path / "audit"
+    first = "5bc1d508d1ba441390f530f6b74f97384232dbcc"
+    assert rank.main(["--producer", first, "a", "b", "c", str(out)]) == 2
+    assert capsys.readouterr().err.strip() == "wrong_native_producer"
+    assert not out.exists()
