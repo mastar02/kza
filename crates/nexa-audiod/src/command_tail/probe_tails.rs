@@ -80,6 +80,11 @@ impl Default for Owner {
 }
 
 impl Owner {
+    fn bound_to(mut self, source: watch::Receiver<CaptureControlStatus>) -> Self {
+        self.source = Some(source);
+        self
+    }
+
     pub(super) fn admit(&self, deadline: Instant) -> Ticket {
         let bit = self.ledger.insert(deadline).unwrap_or_else(|| {
             self.invalidate();
@@ -155,22 +160,48 @@ impl CommandTails {
         closed: watch::Receiver<bool>,
         shutdown: watch::Receiver<bool>,
     ) -> Option<Monitor<'_>> {
-        // Acknowledge Running once before opening. Never advance the
-        // registered receiver when attaching a reader or during sampling.
-        let mut source = capture.subscribe();
-        if running_epoch(&source.borrow_and_update()) != Some(epoch) {
+        // Observe this subscription's original version. Reject a cancelled
+        // registration before it can replace a working monitor.
+        if *closed.borrow() || *shutdown.borrow() {
             return None;
         }
-        let monitor = self.open(name, epoch, closed, shutdown);
-        {
-            let mut rooms = self.0.try_lock().ok()?;
-            let room = rooms.get_mut(name)?;
-            if !Arc::ptr_eq(&room.owner, &monitor.owner) {
-                return None;
-            }
-            room.activity.source = Some(source);
+        let source = capture.subscribe();
+        let running = source.borrow();
+        if running_epoch(&running) != Some(epoch) {
+            return None;
         }
-        Some(monitor)
+        // No waiting for the registry with a watch read held. The capture
+        // epoch cannot change while publishing the bound owner. A late
+        // cancellation is also observed at attachment and every read.
+        let mut rooms = self.0.try_lock().ok()?;
+        if source.has_changed().ok()?
+            || closed.has_changed().ok()?
+            || shutdown.has_changed().ok()?
+        {
+            return None;
+        }
+        let owner = Arc::new(());
+        let prior = rooms.insert(
+            name.to_owned(),
+            super::Room {
+                owner: owner.clone(),
+                epoch,
+                last_voiced: false,
+                closed,
+                shutdown,
+                entries: Vec::new(),
+                activity: Owner::default().bound_to(source.clone()),
+            },
+        );
+        drop(rooms);
+        drop(running);
+        // Removing an old sender can wake a waiting task.
+        drop(prior);
+        Some(Monitor {
+            registry: self,
+            room: name.to_owned(),
+            owner,
+        })
     }
 }
 
