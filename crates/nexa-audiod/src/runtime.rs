@@ -35,6 +35,7 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
+mod prefix_time;
 #[cfg(feature = "voice-lab")]
 pub use lab_probe::LabProbeRearm;
 
@@ -2050,6 +2051,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut probe = lab_probe::Probe::new(lab_rearm.take());
     let mut provisional: Option<(PostWakeEndpoint, Recording)> = None;
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
+    let mut voice_times = prefix_time::VoiceTimes::default();
     // Pre-roll accepts a softer onset than room ranking. Keep the last
     // two strict VAD decisions, synchronized with the retained frames.
     let mut strong_lead = [false; 2];
@@ -2154,6 +2156,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             continuation = None;
             non_wake = None;
             preroll.clear();
+            voice_times = prefix_time::VoiceTimes::default();
             prefix_guard = PrefixGuard::default();
             interrupted.clear();
             if let Err(error) = service.reset_barge_in_after_loss(&zone, epoch) {
@@ -2745,13 +2748,18 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else {
                 [0.; 2]
             };
+            let prefix_at = voice_times.take(preroll.len() - start);
+            debug_assert_eq!(
+                prefix_at.is_some(),
+                preroll_voiced_frames >= PREROLL_MIN_VOICED_FRAMES
+            );
             for (prior, _, stamp) in preroll.drain(..).skip(start) {
                 recording.append_stamped(&prior, stamp);
             }
             recording.append_stamped(frame, origin);
             let claim = arbiter.begin_with_lead(
                 &room.room_id,
-                FrameTime::new(now, arrived),
+                FrameTime::new(now, arrived).with_preroll(prefix_at),
                 score,
                 rms.max(voiced_level),
                 lead,
@@ -2872,6 +2880,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 interrupted.push(frame, origin);
             }
             preroll.clear();
+            voice_times = prefix_time::VoiceTimes::default();
             prefix_guard = PrefixGuard::default();
         } else {
             if preroll.len() == WAKE_LOOKBACK_FRAMES {
@@ -2882,6 +2891,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let frame_voiced = (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech);
             strong_lead = [strong_lead[1], (0.5..=1.0).contains(&speech)];
             prefix_guard.push(frame_voiced, rms);
+            voice_times.push(frame_voiced, arrived);
             preroll.push_back((*frame, frame_voiced, origin));
         }
         if secondary_frame {

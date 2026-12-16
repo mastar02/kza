@@ -24,6 +24,7 @@ const RESERVE_WINDOW: Duration = Duration::from_millis(2_500);
 pub(crate) struct FrameTime {
     decided: Instant,
     arrived: Instant,
+    prefix: Option<(Instant, Instant)>,
 }
 
 impl FrameTime {
@@ -31,7 +32,14 @@ impl FrameTime {
         Self {
             decided,
             arrived: arrived.min(decided),
+            prefix: None,
         }
+    }
+
+    /// A prefix cannot shift the trigger clock or increase the live rank.
+    pub(crate) fn with_preroll(mut self, voice: Option<(Instant, Instant)>) -> Self {
+        self.prefix = voice.filter(|&(a, b)| a <= b && b <= self.arrived);
+        self
     }
 }
 
@@ -43,6 +51,7 @@ impl From<Instant> for FrameTime {
 
 #[derive(Debug, Clone, Copy)]
 struct CaptureWindow {
+    prefix: Option<(Instant, Instant)>,
     trigger: Instant,
     last: Instant,
 }
@@ -51,8 +60,15 @@ impl CaptureWindow {
     fn overlaps(self, other: Self) -> bool {
         let earlier = self.trigger.min(other.trigger);
         let later = self.trigger.max(other.trigger);
-        later.duration_since(earlier) <= OVERLAP_WINDOW
-            || (self.trigger <= other.last && other.trigger <= self.last)
+        if later.duration_since(earlier) <= OVERLAP_WINDOW {
+            return true;
+        }
+        // A detector may cross on silence after the entire order was
+        // spoken. Keep the actual voiced prefix separate from the trigger.
+        // A pause (or a blocked verifier) does not turn the intervening
+        // time into microphone evidence against an unrelated utterance.
+        let intervals = |c: Self| std::iter::once((c.trigger, c.last)).chain(c.prefix);
+        intervals(self).any(|(a, b)| intervals(other).any(|(x, y)| a <= y && x <= b))
     }
 }
 
@@ -502,8 +518,10 @@ impl WakeArbiter {
         let FrameTime {
             decided: now,
             arrived,
+            prefix,
         } = time.into();
         let capture = CaptureWindow {
+            prefix,
             trigger: arrived,
             last: arrived,
         };
@@ -534,7 +552,7 @@ impl WakeArbiter {
         }
         #[cfg(feature = "voice-lab")]
         let trial = state.new_entry(room_id, now);
-        let captured_by = recorded_winner(&state.claims, room_id, capture);
+        let captured_by = recorded_winner(&state.claims, room_id, capture).map(str::to_owned);
         state.claims.push(Claim {
             #[cfg(feature = "voice-lab")]
             trial,
@@ -648,6 +666,7 @@ impl WakeArbiter {
         let FrameTime {
             decided: now,
             arrived,
+            ..
         } = time;
         let final_rms = sanitize(final_rms);
         let mut state = self
@@ -731,11 +750,11 @@ impl WakeArbiter {
         // Never re-rank a prior winner or grant a reserve on this evidence.
         let already_won = current
             .captured_by
-            .clone()
+            .as_deref()
             .or_else(|| recorded_winner(&state.claims, &current.room_id, current.capture));
         let duplicate = already_won.is_some();
         let (preferred, blocked_by, eligible) = if let Some(room) = already_won {
-            (room, None, false)
+            (room.to_owned(), None, false)
         } else if let Some(other) = better {
             let eligible = !other.won
                 && other.peers == 1
@@ -965,11 +984,11 @@ fn sanitize(value: f32) -> f32 {
     }
 }
 
-fn recorded_winner(claims: &[Claim], room: &str, capture: CaptureWindow) -> Option<String> {
+fn recorded_winner<'a>(claims: &'a [Claim], room: &str, capture: CaptureWindow) -> Option<&'a str> {
     claims
         .iter()
         .find(|other| other.won && other.room_id != room && capture.overlaps(other.capture))
-        .map(|other| other.room_id.clone())
+        .map(|other| other.room_id.as_str())
 }
 
 fn close_starts(current: &Claim, other: &Claim) -> bool {
