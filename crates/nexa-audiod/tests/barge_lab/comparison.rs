@@ -1,7 +1,10 @@
 //! Match counterfactual microphone input despite closed-loop playback.
 //! A tape exists only in memory, for one synthetic trial. It is never serialized.
 
-use super::{AudioUtterance, Instant, Value, cancel::Canceller, json, playback, signal};
+use super::{
+    AudioUtterance, FILTER, FRAME_SAMPLES as N, Filter, Instant, Value, cancel::Canceller, json,
+    playback, robust, signal,
+};
 
 pub(super) struct Block {
     mic: Vec<f32>,
@@ -22,6 +25,7 @@ pub(super) struct Pass<'a> {
     changed: usize,
     active_ns: Vec<u64>,
     total_ns: u64,
+    motion_writes: Option<Vec<Option<Vec<f32>>>>,
 }
 
 impl<'a> Pass<'a> {
@@ -35,6 +39,10 @@ impl<'a> Pass<'a> {
             changed: 0,
             active_ns: Vec::new(),
             total_ns: 0,
+            motion_writes: FILTER
+                .try_with(|f| *f == Filter::Motion)
+                .unwrap_or(false)
+                .then(Vec::new),
         }
     }
 
@@ -74,6 +82,13 @@ impl<'a> Pass<'a> {
         let active = filter.process(&mut mic, reference);
         let elapsed = start.elapsed().as_nanos() as u64;
         self.total_ns += elapsed;
+        // Keep ownership of the already consumed packet. Shadow uses the
+        // baseline tape directly, never the simulated client's own writes.
+        if let Some(writes) = &mut self.motion_writes
+            && matches!(self.route, Route::Live(_))
+        {
+            writes.push(previous);
+        }
         if active {
             self.active_ns.push(elapsed);
         }
@@ -82,6 +97,43 @@ impl<'a> Pass<'a> {
         }
         self.submitted.extend_from_slice(&mic);
         mic
+    }
+
+    // The worker and playback client have already stopped. Only the next
+    // raw block and the preceding committed writes are visible to observe().
+    fn motion(&self, raw: &[f32], writes: &[Option<Vec<f32>>]) -> Value {
+        let mut filter = robust::Canceller::predictive();
+        let mut motion = robust::Motion::default();
+        let (blocks, rest) = raw.as_chunks::<N>();
+        assert!(rest.is_empty());
+        if matches!(self.route, Route::Live(_)) {
+            assert_eq!(writes.len(), blocks.len());
+        }
+        for (n, input) in blocks.iter().enumerate() {
+            let previous = match &self.route {
+                Route::Live(_) => writes[n].as_deref(),
+                Route::Shadow(tape) => tape[n].previous_write.as_deref(),
+                Route::Baseline(_) => unreachable!(),
+            };
+            let mut block = *input;
+            filter.observe(&mut block, previous, &mut motion);
+            assert!(
+                block
+                    .iter()
+                    .zip(&self.submitted[n * N..(n + 1) * N])
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        json!({
+            "matched_samples":raw.len(),
+            "rejected":motion.rejected,
+            "proposed":motion.proposed,
+            "checked":motion.checked,
+            "warnings":motion.warnings,
+            "first_check":motion.first_check,
+            "first_warning":motion.first_warning,
+            "observer_ns":motion.elapsed.as_nanos(),
+        })
     }
 
     pub fn finish(
@@ -104,6 +156,9 @@ impl<'a> Pass<'a> {
             "processed":mix.coverage(first,&self.submitted,false),
             "deviation":mix.deviation(&self.submitted),
         });
+        if let Some(writes) = &self.motion_writes {
+            result["cancel"]["motion"] = self.motion(&mix.injected, writes);
+        }
         result
     }
 }
