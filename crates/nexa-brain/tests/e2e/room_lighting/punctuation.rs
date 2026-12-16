@@ -2,6 +2,8 @@
 //! Use a fresh home for each trial. Both setup and observation stay on loopback.
 #[path = "adversarial_39.rs"]
 mod adversarial_39;
+#[path = "punctuation/plural.rs"]
+mod plural;
 #[path = "room_courtesy.rs"]
 mod room_courtesy;
 
