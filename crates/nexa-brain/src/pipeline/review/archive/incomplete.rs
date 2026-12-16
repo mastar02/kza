@@ -27,7 +27,7 @@ impl Archive {
         pcm: &[u8],
         now: u64,
     ) -> bool {
-        self.purge(now);
+        let _counted_by_caller = self.purge(now);
         if self.try_incomplete(room, since, msg, pcm, now).is_some() {
             return true;
         }

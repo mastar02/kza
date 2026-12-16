@@ -94,6 +94,7 @@ impl Vault {
             .map(LessSafeKey::new)
     }
 
+    #[must_use = "interrupt a concurrent read if any audio expired"]
     pub fn purge(&mut self, unix_ms: u64) -> bool {
         let removed = self
             .archive
@@ -361,7 +362,7 @@ mod tests {
             v.summarize(&mut status);
             assert_eq!(status.preferred_padding_ms, if i == 3 { 160 } else { 320 });
         }
-        v.purge(1000 + LIFETIME.as_millis() as u64);
+        assert!(v.purge(1000 + LIFETIME.as_millis() as u64));
         let mut status = CommandReviewStatus::default();
         v.summarize(&mut status);
         assert_eq!(status.preferred_padding_ms, 320);

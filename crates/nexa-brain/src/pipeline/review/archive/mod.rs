@@ -247,6 +247,7 @@ impl Archive {
 
     /// A caller outside the review worker must interrupt an in-flight
     /// read if a wall-clock jump removed audio during this operation.
+    #[must_use = "interrupt a concurrent read if any audio expired"]
     pub(super) fn purge(&mut self, now: u64) -> bool {
         let before = self.rows.len();
         let clock = Instant::now();
@@ -418,7 +419,7 @@ impl Archive {
         speech: Option<Speech<'_>>,
         primary_status: Option<PrimaryStatus>,
     ) -> bool {
-        self.purge(now);
+        let _counted_by_caller = self.purge(now);
         let key = fingerprint(&u.utterance_id);
         if self.erased.iter().any(|(_, hash)| *hash == key)
             || self.rows.iter().any(|row| row.turn == key)
@@ -627,7 +628,7 @@ impl Archive {
         pcm_s16le: &[u8],
         now: u64,
     ) -> bool {
-        self.purge(now);
+        let _counted_by_caller = self.purge(now);
         let Some(row) = self.rows.iter_mut().rev().find(|r| r.index == index) else {
             return false;
         };

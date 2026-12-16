@@ -807,7 +807,7 @@ impl Review {
         let Some(window) = state.window.as_mut() else {
             return (Duration::from_secs(86_400), None);
         };
-        window.purge(now);
+        let _expired_before_claim = window.purge(now);
         let Some(expiry) = window.next_expiry(now) else {
             return (Duration::from_secs(86_400), None);
         };
@@ -905,7 +905,7 @@ impl Review {
         if state.generation == generation
             && let Some(a) = state.window.as_mut().and_then(|w| w.archive.as_mut())
         {
-            a.purge(now);
+            let _expired_after_rpc = a.purge(now);
             let result = if allowed {
                 result
             } else {
@@ -920,7 +920,7 @@ impl Review {
         if generation == state.generation
             && let Some(window) = state.window.as_mut()
         {
-            window.purge(now);
+            let _expired_after_rpc = window.purge(now);
             window.score(id, profile, matched);
         }
     }
@@ -1030,7 +1030,7 @@ impl Brain {
                         && let Some(archive) =
                             state.window.as_mut().and_then(|w| w.archive.as_mut())
                     {
-                        archive.purge(self.now());
+                        let _expired_after_rpc = archive.purge(self.now());
                         if matches!(purpose, Purpose::Transcript) {
                             archive.finish(id, response);
                         } else if matches!(response, Err(archive::Failure::Busy)) {

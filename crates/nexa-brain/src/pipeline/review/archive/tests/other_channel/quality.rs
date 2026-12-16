@@ -147,7 +147,7 @@ async fn rc1_six_failures_per_row_are_bounded_and_only_add_the_requested_masks()
     }
     assert_eq!(new, old);
     assert_eq!(a.used, used);
-    a.purge(u64::MAX);
+    assert!(a.purge(u64::MAX));
     assert!(!a.visible(&new));
     assert_eq!(detailed(&mut a)["rows"], json!([]));
 }

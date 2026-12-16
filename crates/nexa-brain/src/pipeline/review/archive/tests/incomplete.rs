@@ -215,7 +215,7 @@ async fn release_is_bounded_by_the_earliest_sample_and_the_monotonic_deadline() 
         if monotonic {
             tokio::time::advance(Duration::from_millis(until - NOW)).await;
         }
-        a.purge(if monotonic { 0 } else { until });
+        assert!(a.purge(if monotonic { 0 } else { until }));
         assert!(a.rows.is_empty() && a.used == 0);
     }
 }
