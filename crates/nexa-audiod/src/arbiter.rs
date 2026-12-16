@@ -173,6 +173,10 @@ impl MeasuredRun {
 struct SilentVeto {
     strongest: Option<(f32, Instant)>,
     other: f32,
+    // A withdrawn microphone can have a smaller raw peak but a much
+    // stronger voice relative to its own noise floor. This is a veto
+    // only. It must never count as evidence of the speaker's room.
+    retired_voice: f32,
 }
 
 impl SilentVeto {
@@ -200,6 +204,7 @@ impl SilentVeto {
 
     fn inherit(&mut self, prior: Self) {
         self.other = self.other.max(prior.other);
+        self.retired_voice = self.retired_voice.max(prior.retired_voice);
         if let Some((peak, until)) = prior.strongest {
             self.record(peak, Some(until));
         }
@@ -408,6 +413,8 @@ impl Claim {
             && peak == silent
             && self.peak_rms > self.silent_veto.other
             && self.sustained_voice > 0.
+            && (self.silent_veto.retired_voice == 0.
+                || Group::clear_lead(self.sustained_voice, self.silent_veto.retired_voice))
             // Never infer the local destination from a retired veto.
             && self.source(active.clone()).0.ambiguous
             && self
@@ -802,12 +809,19 @@ impl WakeArbiter {
                 state.cancel_group();
             }
         }
-        if invalid_endpoint && !withdrawn.won {
+        if !withdrawn.won {
             for candidate in &mut state.claims {
-                if !candidate.won
-                    && candidate.room_id != withdrawn.room_id
-                    && close_starts(candidate, &withdrawn)
-                {
+                if candidate.won || candidate.room_id == withdrawn.room_id {
+                    continue;
+                }
+                // A late endpoint or a device loss can race another
+                // microphone's completion. Preserve the same voice veto
+                // even outside the narrower trigger window for peaks.
+                if withdrawn.sustained_voice > 0. && overlaps(candidate, &withdrawn) {
+                    let veto = &mut candidate.silent_veto;
+                    veto.retired_voice = veto.retired_voice.max(withdrawn.sustained_voice);
+                }
+                if invalid_endpoint && close_starts(candidate, &withdrawn) {
                     candidate.observed_rejections = candidate.observed_rejections.saturating_add(1);
                     candidate.note_blocker(&withdrawn, silence);
                 }
