@@ -52,3 +52,29 @@ ninguna pérdida de aciertos ni ampliación de permisos o acciones.
 El resultado no mide admisión completa por voz, audio, interrupción,
 latencia, estado real de una lámpara ni respuesta efectivamente hablada.
 No justifica rebajar confirmación, nombre, tiempo, calidad o concordancia.
+
+## Ejecución
+
+En Linux, en los árboles limpios de base y candidata, primero el control
+de unicidad y luego el ajuste.
+
+```sh
+cargo test --offline --locked -p nexa-brain --test natural_queries -- --exact distinct_named_cases
+cargo test --offline --locked -p nexa-brain --test natural_queries -- --ignored --exact tune --nocapture
+```
+
+Con la candidata congelada, repetir en ambos árboles el segundo comando
+sustituyendo `tune` por `reserve`. No combinar las puntuaciones.
+Cada fila `NQ` muestra el par de ruta inicial y clase resuelta primero en
+escritorio y luego en hall. `blocked` excluye la lectura aunque se haya
+asignado una ruta. En `collision` se cuentan los contrastes que arrojan
+alguna de las dos lecturas ensayadas en al menos un origen. Comparar
+también las filas individuales y los destinos. Una prueba verde sólo
+confirma la ejecución, no la mejora.
+
+El contexto usa las salas escritorio, hall, living y cocina, el nombre
+explícito Nexa, probabilidad de silencio 0,01, logprob media −0,2 y
+compresión 1. Los demás parámetros son los predeterminados de
+`RouterSettings`. El ensayo llama a `RouterEngine::route` y
+`RouterEngine::home_state_query` para las consultas que pasaron el filtro.
+No ejecuta los filtros acústicos adicionales de Brain.

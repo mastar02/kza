@@ -2,6 +2,13 @@
 
 use std::collections::BTreeSet;
 
+use nexa_nlu::{
+    gate::{GateContext, SttConfidence},
+    grammar::HomeStateQuery,
+    router_engine::{Route, RouteContext, RouterEngine, RouterSettings},
+    world::ClockQuery,
+};
+
 struct Bank {
     clock: [&'static str; 8],
     light: [&'static str; 8],
@@ -100,4 +107,91 @@ fn distinct_named_cases() {
         }
     }
     assert_eq!(seen.len(), 64);
+}
+
+fn classify(router: &RouterEngine, text: &str, room: &str) -> (&'static str, String) {
+    let turn = router.route(
+        text,
+        RouteContext {
+            gate: GateContext {
+                confidence: SttConfidence {
+                    no_speech_prob: Some(0.01),
+                    avg_logprob: Some(-0.2),
+                    compression_ratio: Some(1.0),
+                },
+                ..Default::default()
+            },
+            source_room: Some(room),
+            acoustic_wake: true,
+            wake_score: 0.84,
+            rms: 0.04,
+            ..Default::default()
+        },
+    );
+    let gate = &turn.acceptance;
+    let class = if !gate.accept || gate.refusal_only || gate.ring_stop || turn.requires_veto {
+        "blocked".into()
+    } else if matches!(&turn.route, Route::Time(ClockQuery::Time)) {
+        "clock".into()
+    } else if let Some(query) = router.home_state_query(&turn, room) {
+        match query {
+            HomeStateQuery::Light(target) if target == "escritorio" => "desk".into(),
+            other => format!("{other:?}"),
+        }
+    } else {
+        match &turn.route {
+            Route::Domotics(cmd) | Route::Media(cmd) => {
+                format!("{:?}/{:?}/{:?}", cmd.domain, cmd.operation, cmd.room)
+            }
+            Route::Household(intent) | Route::Compound(intent) => {
+                format!("{:?}/{:?}", intent.family, intent.operation)
+            }
+            _ => turn.decision.path.as_str_name().into(),
+        }
+    };
+    (turn.decision.path.as_str_name(), class)
+}
+
+fn measure(name: &str, bank: Bank) {
+    let router = RouterEngine::new(RouterSettings {
+        wake_words: vec!["nexa".into()],
+        indoor_rooms: ["escritorio", "hall", "living", "cocina"]
+            .map(String::from)
+            .to_vec(),
+        ..Default::default()
+    });
+    for (id, rows, metric) in [
+        ("T", bank.clock.as_slice(), "clock"),
+        ("L", bank.light.as_slice(), "desk"),
+        ("C", bank.contrast.as_slice(), "collision"),
+    ] {
+        let mut n = 0;
+        for (i, text) in rows.iter().enumerate() {
+            let pair = ["escritorio", "hall"].map(|room| classify(&router, text, room));
+            let counted = if metric == "collision" {
+                pair.iter()
+                    .any(|(_, result)| matches!(result.as_str(), "clock" | "desk"))
+            } else {
+                pair.iter().all(|(_, result)| result == metric)
+            };
+            if name == "tune" && i == 0 && id != "C" {
+                assert!(counted, "missing canonical control {id}01");
+            }
+            n += usize::from(counted);
+            println!("NQ {name} {id}{:02} {pair:?}", i + 1);
+        }
+        println!("NQ {name} {metric} {n}/{}", rows.len());
+    }
+}
+
+#[test]
+#[ignore = "offline classification before and after a proposed change"]
+fn tune() {
+    measure("tune", TUNE);
+}
+
+#[test]
+#[ignore = "evaluate only after freezing a candidate, without further tuning"]
+fn reserve() {
+    measure("reserve", RESERVE);
 }
