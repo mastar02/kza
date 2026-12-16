@@ -2,6 +2,8 @@
 //! All state and service calls are intercepted by a private mock server.
 #[path = "room_lighting/ambiguous_source.rs"]
 mod ambiguous_source;
+#[path = "room_lighting/direct_wishes.rs"]
+mod direct_wishes;
 #[path = "room_lighting/multi_rate_queries.rs"]
 mod multi_rate_queries;
 #[path = "room_lighting/multi_rate_switches.rs"]
