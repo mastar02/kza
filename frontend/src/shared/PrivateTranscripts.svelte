@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PrivateWords from './PrivateWords.svelte'
   import PrivateSignalLevels from './PrivateSignalLevels.svelte'
   import PrivateSignalPairs from './PrivateSignalPairs.svelte'
   import { primaryReference, type SignalSection } from '../lib/privateSignalPairs'
@@ -275,6 +276,9 @@
           </dl>
         </details>
       {/if}
+      {#key page}
+        <PrivateWords {row} />
+      {/key}
     </article>
   {/each}
 </section>

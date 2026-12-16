@@ -74,6 +74,46 @@ describe('private signal trials', () => {
     }
   })
 
+  it('discards malformed text without retaining it in legacy RegExp state', () => {
+    for (const code of ['\0', '\n', '\u007f', '\u009f', '\ud800', '\udfff', '\ufeff']) {
+      const text = 'Centinela sintética' + code + 'descartada'
+      const before = Reflect.get(RegExp, 'input')
+      let message: string | undefined
+      try {
+        change('neutral', { text })
+      } catch (error) {
+        if (error instanceof Error) message = error.message
+      }
+      const after = Reflect.get(RegExp, 'input')
+      expect(message).toBe('Invalid private signal reading')
+      expect(after === before).toBe(true)
+    }
+  })
+
+  it('keeps the original Unicode filter for every code point, including unpaired surrogates', () => {
+    // Only the reference sees this regex, one synthetic code point at a time.
+    // Exercise each rejection separately and batch allowed points below both
+    // byte and UTF-16 limits. A prefix keeps whitespace-only runs nonempty.
+    const original = /[\p{Cc}\p{Cs}\uFEFF]/u
+    let batch = 'x', denied = 0
+    function flush() {
+      expect(change('neutral', { text: batch }).rows[0]?.signal_trials?.neutral.text).toBe(batch)
+      batch = 'x'
+    }
+    for (let code = 0; code <= 0x10ffff; code++) {
+      const symbol = String.fromCodePoint(code)
+      if (original.test(symbol)) {
+        expect(() => change('neutral', { text: 'a' + symbol + 'b' })).toThrow('Invalid private signal reading')
+        denied++
+      } else {
+        batch += symbol
+        if (batch.length >= 120) flush()
+      }
+    }
+    flush()
+    expect(denied).toBe(2114)
+  })
+
   it('shows a closed comparison on its own row without an output, storage or action', async () => {
     const page = privatePage([sample, { ...legacy, index: 1 }], 'fixture', 'rev', 0)
     const target = document.createElement('div')
