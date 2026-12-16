@@ -1639,6 +1639,42 @@ con texto disponible y no representan el desempeño acústico.
 | 88 textos de referencia | `b2e685fa6bb7e438dddffe8797b856e5affcb04ef9e8594caf10c504660aa7c6` |
 | 88 textos de candidata | `b120affaa9f543c8e3cbe81c2517b3b6619eb50e670b8eee9c76383147f49620` |
 
+### Validación de integración y respuesta privada
+
+En `43f2f8a1` se repitieron las 18 combinaciones de política de captura,
+banco y respuesta simulada del modelo. Los 2.283 recibos para 7.224
+posiciones conservaron las decisiones de 2.5.32 y de la primera integración
+de 2.5.33. Se contabilizaron 711 admisiones, 345 operaciones sobre el
+doble de la casa y 216 llamadas al doble del modelo. No hubo efectos
+indebidos ni duplicados según el evaluador en esos bancos. La igualdad
+omite tiempos de proceso y máximos de concurrencia. El SHA-256 de la lista
+de resultados es `353885d958c5b21edb6512451c752fe55b69b46cc5cdda48528452871a8958c7`.
+
+El ensayo de interrupción optimizado, con 100 estímulos y 100 controles,
+necesitó 240 / 320 / 320 ms de audio y dio 278 / 593 / 700 µs al medir
+desde la inyección en ráfaga hasta el recibo, en p50 / p95 / p99. No
+incluye parlantes ni latencia física de la habitación.
+
+La verificación de integración en Linux incluyó 1.054 pruebas del
+workspace, 375 de captura con hardware habilitado y 76 del servidor del
+panel, con 20, 12 y cero omitidas respectivamente. En el laboratorio
+pasaron 2.883 pruebas de Python, con cuatro omitidas, y se comprobaron
+por separado tres recorridos optativos por Rust. El conjunto más amplio
+de Python, que incluye ese laboratorio, dio 3.008 aprobadas y cuatro
+omitidas. En el worker pasaron 301 y se omitió una. También pasaron 167
+pruebas del cliente y 41 de Chromium. Las suites comparten casos y no
+se suman para estimar confiabilidad.
+
+En los primeros 648 sondeos de 2.5.32, sobre 6.470 s, continuaron las
+cuatro capturas y un solo suscriptor sin intervalos perdidos. A las
+04:20 UTC había seis tramos ambientales y dos publicaciones. En los dos
+recortes con pruebas de señal, el detector primario cruzó el umbral
+sobre el canal original sin ajustes y con ambos ajustes. No lo cruzó
+sobre el otro canal. Las dos segundas lecturas resultaron vacías y
+la tercera se descartó por calidad en ambas. No hubo un nombre inicial
+literal en las lecturas examinadas ni admisión. Permanecen sin etiqueta
+externa. La medición fue local y automática.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
