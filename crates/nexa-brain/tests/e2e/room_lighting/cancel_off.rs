@@ -174,9 +174,6 @@ async fn probe_verifier(
     assert_eq!(cancel.barge_in_token, audio.barge_in_token);
     let second = event(&mut events, Event::Turn, "c").await?;
     let later: Value = serde_json::from_str(&second.payload_json)?;
-    if text.contains("recordatorio") {
-        eprintln!("CW2 primary={text} secondary={shadow} later={later}");
-    }
     let pending_at_c = sent(&ha).await == seed;
     assert!(
         release.send(()).is_ok(),

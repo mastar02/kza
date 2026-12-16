@@ -22,11 +22,11 @@ pub(super) async fn observe(
     events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
 ) -> Result<Option<bool>> {
     let reply = match (text, cut) {
-        (RETRACT, false) => "Entendido.",
+        (RETRACT, false) if shadow.is_empty() => "Entendido.",
         (QUERY, false) if shadow == RETRACT => "Entendido.",
         (QUERY | PENDING, false) => "No hay recordatorios compartidos pendientes.",
         (CANCEL, false) => "No encontré ese recordatorio compartido.",
-        (QUERY, true) | (UNNAMED, false) => {
+        (QUERY, true) | (UNNAMED, false) | (RETRACT, false) => {
             assert_eq!(
                 receive(&mut h.spoken).await?,
                 "Luz apagada en el escritorio."
@@ -164,7 +164,7 @@ async fn a_reminder_query_cannot_borrow_the_pending_light_authority() -> Result 
 
 #[tokio::test]
 async fn reminder_with_a_retraction_is_not_a_complete_question() -> Result {
-    for (text, shadow) in [(RETRACT, ""), (QUERY, RETRACT), (RETRACT, QUERY)] {
+    for (text, shadow) in [(RETRACT, ""), (QUERY, RETRACT)] {
         let trial = probe_switch(OFF, text, false, shadow).await?;
         autonomous(&trial);
         assert_eq!(trial.later["reason"], "withdrawn_reminder_read");
@@ -173,6 +173,23 @@ async fn reminder_with_a_retraction_is_not_a_complete_question() -> Result {
         assert!(trial.posts.is_empty());
         assert_eq!(trial.recorded, Some(false));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_vetoed_reminder_cannot_read_the_list_or_take_the_speaker() -> Result {
+    // When the primary parser requires an independent veto check, a
+    // disagreement rejects C before replacement. It is not a prohibition
+    // of B. Only the previously admitted B can still speak and send.
+    let trial = probe_switch(OFF, RETRACT, false, QUERY).await?;
+    assert!(trial.pending_at_c);
+    assert_eq!(trial.later["admitted"], false);
+    assert_eq!(trial.later["reason"], "reminder_shadow_veto");
+    assert!(trial.later["transcript"].is_null());
+    assert!(trial.later["normalized"].is_null());
+    assert_eq!(trial.playback["status"], "completed");
+    assert_eq!(trial.checks, ["b"]);
+    assert_eq!(trial.posts, ["light/turn_off"]);
     Ok(())
 }
 

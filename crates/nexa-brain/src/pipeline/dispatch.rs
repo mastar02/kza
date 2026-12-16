@@ -1274,7 +1274,14 @@ impl Brain {
             routed.decision.reason = Some("named_local_read".into());
         }
         let path = routed.decision.path.as_str_name();
-        let effective_reason = silent_drop_reason.or(routed.decision.reason.as_deref());
+        let reminder_veto = !admitted
+            && wake
+            && routed.requires_veto
+            && !shadow_veto_ok
+            && reminder_read(&routed.route);
+        let effective_reason = silent_drop_reason
+            .or(routed.decision.reason.as_deref())
+            .or(reminder_veto.then_some("reminder_shadow_veto"));
         let reason = effective_reason.unwrap_or("none");
         tracing::info!(
             room_id = %room,
