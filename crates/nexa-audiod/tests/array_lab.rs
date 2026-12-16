@@ -36,6 +36,10 @@ mod controls;
 #[path = "array_lab/measured.rs"]
 mod measured;
 
+#[cfg(feature = "voice-lab")]
+#[path = "array_lab/verified.rs"]
+mod verified;
+
 const ROOMS: [&str; 4] = ["escritorio", "living", "cocina", "hall"];
 
 #[derive(Deserialize)]
@@ -328,6 +332,24 @@ type Service = AudioService<Ma1260, Simulation>;
 
 impl Driver {
     fn spawn(id: usize, input: Input, service: Arc<Service>, arbiter: WakeArbiter) -> Self {
+        Self::spawn_with(
+            id,
+            input,
+            service,
+            arbiter,
+            std::convert::identity,
+            Arc::new(SharedShadow::new(DisabledShadow)),
+        )
+    }
+
+    fn spawn_with<W: WakeEngine + 'static, S: nexa_audiod::traits::ShadowStt + 'static>(
+        id: usize,
+        input: Input,
+        service: Arc<Service>,
+        arbiter: WakeArbiter,
+        wake: impl FnOnce(TimedWake) -> W,
+        shadow: Arc<SharedShadow<S>>,
+    ) -> Self {
         let room = RoomDefinition {
             room_id: ROOMS[id].into(),
             name: ROOMS[id].into(),
@@ -372,20 +394,18 @@ impl Driver {
                 ready: arrive,
                 step: wait,
             },
-            TimedWake {
+            wake(TimedWake {
                 feed: timeline.clone(),
                 index: 0,
                 trigger: input.trigger,
                 score: input.score,
-            },
+            }),
             0.4,
         )
         .with_arbiter(arbiter)
         .with_follow_up_window(Duration::ZERO);
         let worker = tokio::spawn(async move {
-            pipe.run(service, Arc::new(SharedShadow::new(DisabledShadow)), stop)
-                .await
-                .unwrap();
+            pipe.run(service, shadow, stop).await.unwrap();
         });
         Self {
             timeline,
@@ -441,6 +461,20 @@ async fn replay(t: &Trial, profile: &Profile, inputs: [Input; 4]) -> Value {
     replay_with(t, profile, inputs, arbiter, |_| {}).await
 }
 
+fn simulated_service() -> Arc<Service> {
+    let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
+    control.acknowledge_resumed(0).unwrap();
+    Arc::new(
+        AudioService::new(
+            Arc::new(Mutex::new(control)),
+            Ma1260::new(Ma1260Connection::Simulation),
+            Simulation,
+            [],
+        )
+        .unwrap(),
+    )
+}
+
 async fn replay_with(
     t: &Trial,
     profile: &Profile,
@@ -451,17 +485,7 @@ async fn replay_with(
     let mut order = t.order;
     order.sort_unstable();
     assert_eq!(order, [0, 1, 2, 3]);
-    let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
-    control.acknowledge_resumed(0).unwrap();
-    let service = Arc::new(
-        AudioService::new(
-            Arc::new(Mutex::new(control)),
-            Ma1260::new(Ma1260Connection::Simulation),
-            Simulation,
-            [],
-        )
-        .unwrap(),
-    );
+    let service = simulated_service();
     let mut events = service
         .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
         .await

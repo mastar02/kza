@@ -26,8 +26,8 @@ No se leen archivos de audio, textos, credenciales, modelos o datos domésticos.
 ## Diseño fijo
 
 - Misma señal para cada combinación de caso y canal en los tres brazos
-  `primary`, `desk` y `all`. El primero tiene solo la primaria; el segundo
-  agrega tempo en escritorio; el último agrega tempo en las cuatro salas.
+  `primary`, `desk` y `all`. El primero tiene solo la primaria. El segundo
+  agrega tempo en escritorio. El último agrega tempo en las cuatro salas.
   Dos órdenes de servicio por cuadro, escritorio, living, cocina, hall y el
   inverso. Se conserva el orden observado de publicaciones. Invertir la
   llegada no genera otra frase independiente.
@@ -74,7 +74,9 @@ el rechazo previo a abrir (sin atribuir causa interna), los descartes con
 etapa y causa observadas, las cesiones y el silencio. Las salidas cuentan
 pérdidas, nuevas exposiciones secundarias, controles, duplicados y destino
 equivocado. No se escoge la mejor toma de varias. El primer envío determina
-la comparación de sala. Se separan empates y controles sin sala esperada.
+la comparación de sala. Para contar un acierto se exige además una sola
+entrega, sala clara correcta, voz íntegra y ausencia de marca de corte.
+Se separan empates y controles sin sala esperada.
 
 Bloquean cualquier ampliación los duplicados, la publicación de controles,
 los titulares claros erróneos, las pérdidas respecto de primaria o cambios
