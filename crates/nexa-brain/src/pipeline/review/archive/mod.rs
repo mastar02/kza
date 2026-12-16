@@ -155,7 +155,9 @@ struct IdleOrder {
     transcripts_since_comparison: u8,
     published_transcripts: u8,
     foreground_comparisons: u8,
+    foreground_signals: u8,
     original_signals: u8,
+    ambient_originals: u8,
 }
 
 fn streak(count: u8, continued: bool) -> u8 {
@@ -508,6 +510,9 @@ impl Archive {
             );
             row.comparison.named = preview::named(s.text);
             self.label(&mut row, u, s)?;
+            // Label continuity can mark a previously intact segment as
+            // interrupted. Decide only after the final label and text.
+            row.signals = signal_trials::Series::for_conversation(u, &row);
         }
         while self.used + bytes > self.max_bytes || self.rows.len() >= MAX_ROWS {
             // Lose a discarded endpoint before displacing a published row.
