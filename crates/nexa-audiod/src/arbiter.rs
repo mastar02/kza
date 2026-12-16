@@ -152,6 +152,8 @@ pub(crate) struct SourceEvidence {
 // Only counts and voice/tie flags leave the election for diagnostics.
 // No microphone identifiers, acoustic scores or raw levels in this trace.
 struct SourceTrace {
+    #[cfg(feature = "voice-lab")]
+    lab_veto: bool,
     peers: usize,
     voiced: usize,
     unvoiced: usize,
@@ -180,6 +182,12 @@ impl SourceTrace {
             "voice_tie"
         } else {
             "narrow_lead"
+        };
+        #[cfg(feature = "voice-lab")]
+        let cause = if self.lab_veto {
+            "lab_room_veto"
+        } else {
+            cause
         };
         // A retrigger can raise the number of competing claims beyond
         // three. Four is an overflow bucket, not a fourth peer location.
@@ -236,6 +244,8 @@ impl Claim {
             (alone, ambiguous)
         };
         let trace = SourceTrace {
+            #[cfg(feature = "voice-lab")]
+            lab_veto: false,
             peers: usize::from(self.peers),
             voiced: voices,
             unvoiced,
@@ -784,9 +794,17 @@ impl WakeArbiter {
         } else {
             let (source, trace) = current.source(contenders);
             #[cfg(feature = "voice-lab")]
-            let source = state.scene.as_ref().map_or(source, |s| {
+            let restricted = state.scene.as_ref().map_or(source, |s| {
                 s.restrict(&current.room_id, current.capture.trigger, source)
             });
+            #[cfg(feature = "voice-lab")]
+            let (source, trace) = (
+                restricted,
+                SourceTrace {
+                    lab_veto: source != restricted,
+                    ..trace
+                },
+            );
             state.reserve = None;
             state.group = None;
             state.claims[index].won = true;

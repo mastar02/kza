@@ -10,12 +10,14 @@ const LIMIT: usize = 32;
 #[derive(Debug, Default)]
 pub(super) struct Election {
     sequence: u64,
+    incomplete_until: Option<Instant>,
     candidates: Vec<Candidate>,
 }
 
 #[derive(Debug)]
 struct Candidate {
     id: u64,
+    room: String,
     started: Instant,
     span: CaptureWindow,
     level: f32,
@@ -34,18 +36,22 @@ impl Candidate {
 }
 
 impl Election {
-    fn register(&mut self, now: Instant, arrived: Instant, level: f32) -> Option<u64> {
+    fn register(&mut self, room: &str, now: Instant, arrived: Instant, level: f32) -> Option<u64> {
         self.candidates
             .retain(|v| now.saturating_duration_since(v.started) < RETENTION_WINDOW);
         if self.candidates.len() >= LIMIT
             || arrived > now
             || now.duration_since(arrived) >= RETENTION_WINDOW
         {
+            // An untracked peer must not leave a previous candidate looking
+            // uncontested or stronger merely because its entry was lost.
+            self.incomplete_until = Some(now + RETENTION_WINDOW);
             return None;
         }
         self.sequence = self.sequence.checked_add(1)?;
         self.candidates.push(Candidate {
             id: self.sequence,
+            room: room.to_owned(),
             started: now,
             span: CaptureWindow {
                 trigger: arrived,
@@ -69,7 +75,8 @@ impl Election {
     fn reserve(&mut self, id: u64, now: Instant) -> Option<bool> {
         let index = self.candidates.iter().position(|v| v.id == id)?;
         let entry = &self.candidates[index];
-        if entry.used
+        if self.incomplete_until.is_some_and(|until| now < until)
+            || entry.used
             || !(OVERLAP_WINDOW..RETENTION_WINDOW)
                 .contains(&now.checked_duration_since(entry.started)?)
         {
@@ -129,6 +136,7 @@ impl WakeArbiter {
 impl QuietProof {
     pub(crate) fn enter_secondary(
         &mut self,
+        room: &str,
         arrived: Instant,
         threshold: f32,
         levels: impl Iterator<Item = f32>,
@@ -146,7 +154,7 @@ impl QuietProof {
             && state.next_id == self.generation
             && let Some(election) = state.secondary.as_mut()
         {
-            self.entry = election.register(self.started, arrived, level);
+            self.entry = election.register(room, self.started, arrived, level);
         }
     }
 
@@ -177,7 +185,7 @@ impl QuietProof {
                 .candidates
                 .iter()
                 .find(|v| v.id == id)?;
-            if !scene.clear(room, candidate.span.trigger) {
+            if room != candidate.room || !scene.clear(room, candidate.span.trigger) {
                 return None;
             }
         }
@@ -195,7 +203,7 @@ mod tests {
 
     fn ticket(a: &WakeArbiter, t: Instant, level: f32) -> QuietProof {
         let mut p = a.quiet_proof(t, Duration::ZERO).expect("no primary");
-        p.enter_secondary(t, 1., [level; 3].into_iter());
+        p.enter_secondary("", t, 1., [level; 3].into_iter());
         p
     }
 
@@ -270,12 +278,13 @@ mod tests {
     fn synthetic_secondary_capacity_and_expired_proofs_fail_closed() {
         let t = Instant::now();
         let a = WakeArbiter::synthetic_secondary();
-        let x = ticket(&a, t, 1.);
+        let x = ticket(&a, t, 5.);
         for _ in 1..LIMIT {
             drop(ticket(&a, t, 1.));
         }
         let full = ticket(&a, t, 10.);
         assert_eq!(full.secondary_publication(t + OVERLAP_WINDOW), None);
+        assert_eq!(x.secondary_publication(t + OVERLAP_WINDOW), None);
         assert_eq!(x.secondary_publication(t + RETENTION_WINDOW), None);
         let fresh = ticket(&a, t + RETENTION_WINDOW, 2.);
         assert_eq!(
