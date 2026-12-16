@@ -10,6 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import experiment as exp
+import measurement_check
 import q17_tape as tape
 import spanish_adapter_fit as model
 import spanish_adapter_inputs as signals
@@ -48,7 +49,7 @@ def stats(times):
 
 def _progress(stage, n):
     if not n % 500:
-        print(stage, n, flush=True)
+        print(stage, n, file=sys.stderr, flush=True)
 
 
 def train(torch, encoder, training):
@@ -181,6 +182,7 @@ def experiment(root):
 def run(root, out, verify=None):
     previous = tape.location(root, out, TARGET, verify)
     report = experiment(root)
+    measurement_check.sc2(report.get("measurements"))
     raw = encode(report)
     require(
         len(raw) <= tape.LIMIT and report["production_authorized_by_report"] is False,
@@ -193,9 +195,9 @@ def run(root, out, verify=None):
         # Recompute all non-timing fields. The externally supplied digest
         # still authenticates the exact original performance measurements.
         old = parse(previous)
+        measurement_check.sc2(old.get("measurements"))
         require(
             encode(old) == previous
-            and type(old.get("measurements")) is dict
             and encode(dict(old, measurements=report["measurements"])) == raw,
             "sc2_recompute",
         )
@@ -227,6 +229,7 @@ def main(argv=None):
             "sc2_input",
             "sc2_drift",
             "sc2_result",
+            "sc2_measurements",
             "sc2_recompute",
             "sc2_pcm",
             "sc2_tokens",
