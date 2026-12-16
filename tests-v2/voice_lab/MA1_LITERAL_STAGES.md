@@ -55,6 +55,10 @@ reconocer audio de nuevo, simular decisiones nuevas ni autorizar despliegues.
    y desacuerdos. Una sombra disponible no demuestra que se haya
    verificado la orden. Distinguir falta de publicación, lectura sin usar
    y texto vacío. No imputar transcripción ni error léxico a una ausencia.
+   Como desglose adicional fijado antes del código, distinguir también
+   la frase completa con el imperativo plural de apagado. BA10-L no lo
+   reconoce como verbo en su diccionario. Mantener su categoría heredada
+   y nunca acreditar un acierto por esa forma de la transcripción.
 4. En controles contar el mayor contacto en cualquier entrega, incluida
    una segunda que cambie el estado. Conservar alertas, envíos, intentos,
    efectos y transiciones en ambos grupos. Separar recuentos por onda
