@@ -27,6 +27,8 @@ mod channels;
 mod discontinuity;
 #[path = "room_pipeline/guard_observation.rs"]
 mod guard_observation;
+#[path = "room_pipeline/onset_debt.rs"]
+mod onset_debt;
 #[path = "room_pipeline/playback.rs"]
 mod playback;
 #[path = "room_pipeline/publication.rs"]
