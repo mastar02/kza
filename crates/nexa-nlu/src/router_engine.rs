@@ -16,6 +16,8 @@ use crate::normalize::{
 };
 use crate::world::{self, ClockQuery, WeatherHorizon};
 
+mod brightness;
+
 const MAX_UTTERANCE_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +234,7 @@ impl RouterEngine {
     /// Prepare the rule tables before the first transcript arrives.
     pub fn new(mut settings: RouterSettings) -> Self {
         grammar::prepare_patterns();
+        brightness::prepare_patterns();
         HouseholdIntentClassifier::prepare();
         world::prepare_patterns();
         let mut wakes: Vec<_> = settings
@@ -687,7 +690,15 @@ impl RouterEngine {
                 weak_wake,
             )
         } else {
-            match grammar::parse_core(&core, context.source_room) {
+            let mut parsed = grammar::parse_core(&core, context.source_room);
+            if parsed == GrammarMatch::Blocked(grammar::GrammarBlock::InvalidBrightness)
+                && !weak_wake
+                && acceptance.would_reject.is_empty()
+                && let Some(cmd) = brightness::located(&normalized_text, &core, context)
+            {
+                parsed = GrammarMatch::Command(cmd);
+            }
+            match parsed {
                 GrammarMatch::Command(cmd) if cmd.domain == Domain::MediaPlayer => {
                     (PathType::FastHousehold, Route::Media(cmd), None, weak_wake)
                 }
