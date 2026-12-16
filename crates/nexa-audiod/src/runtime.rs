@@ -35,6 +35,7 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
+mod onset_debt;
 mod prefix_time;
 #[cfg(feature = "voice-lab")]
 pub use lab_probe::LabProbeRearm;
@@ -2064,6 +2065,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut recent_scores = crate::wake_peak::RecentScores::new();
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut incomplete = incomplete::Boundary::default();
+    let mut onset = onset_debt::Tracker::default();
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
     let mut ambient_cooldown: Option<AmbientCooldown> = None;
@@ -2090,6 +2092,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             Ok(()) = ambient_clock.demand.changed() => {
                 let next = ambient_clock.demand.borrow_and_update().generation();
                 if next != ambient_clock.generation {
+                    onset.clear();
                     incomplete.exclude_through(ambient_clock.frame);
                     #[cfg(feature = "voice-lab")]
                     probe.veto();
@@ -2139,6 +2142,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // transport failure, never as an endpoint rejection that would
             // release a competing room's reserve. Keep guard/cooldown state.
             tails.gap();
+            onset.clear();
             #[cfg(feature = "voice-lab")]
             probe.veto();
             let command = current.is_some() || provisional.is_some() || standby.is_some();
@@ -2247,6 +2251,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             if let Some(signal) = frozen {
                 incomplete.exclude_through(ambient_clock.frame + 1);
                 tails.gap();
+                onset.clear();
                 #[cfg(feature = "voice-lab")]
                 probe.veto();
                 let busy = capture_busy.load(Ordering::Acquire);
@@ -2352,6 +2357,22 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             bound,
             channels: channels.and_then(|frame| frame.classify(speech, echo)),
         });
+        // Passive LP3 evidence only. Sample exclusions before a new primary
+        // can retire a provisional recording or consume a delivery receipt.
+        let onset_level = if onset.active() || score >= *wake_threshold {
+            let clean = !speaking
+                && !follow_up_window_open
+                && !follow_up_segment_active
+                && interrupted.stream.is_none()
+                && provisional.is_none()
+                && standby.is_none()
+                && secondary.pending.is_none()
+                && delivered.0.load(Ordering::Acquire) == 0
+                && matches!(ambient_clock.demand.has_changed(), Ok(false));
+            onset.frame(origin.filter(|_| clean).map(|o| o.index), speech, rms)
+        } else {
+            onset_debt::Level::Other
+        };
         let monitored = playback.as_ref().filter(|p| p.reference.is_some());
         // Count frames before capture, not phrases. Retain short-circuit
         // order: a playback veto must not update the ambient guard clock.
@@ -2419,6 +2440,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             guard: &guard,
             tails: &tails,
         }) {
+            onset.clear();
             service.record_wake(&room.room_id, WakeEvent::Detected);
             service.record_wake(&room.room_id, WakeEvent::Selected);
             if enqueue_optional(service, &utterances, recording, &room.room_id) {
@@ -2556,6 +2578,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 },
             );
             observe_primary(PrimaryStep::Capture(decision));
+            let cut = onset.captured(onset_level, decision, &endpoint);
             if decision == EndpointDecision::Listening {
                 current = Some((endpoint, recording, claim));
             } else if decision.dispatches() {
@@ -2589,6 +2612,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         // It cannot open a room-local listening window.
                         continuation =
                             (!source.ambiguous).then_some((now + *follow_up_window, recording.id));
+                        onset_debt::mark(&mut recording, cut);
                         tokio::select! {
                             biased;
                             _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
@@ -2748,7 +2772,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else {
                 [0.; 2]
             };
-            let prefix_at = voice_times.take(preroll.len() - start);
+            let kept = preroll.len() - start;
+            let prefix_at = voice_times.take(kept);
             debug_assert_eq!(
                 prefix_at.is_some(),
                 preroll_voiced_frames >= PREROLL_MIN_VOICED_FRAMES
@@ -2765,10 +2790,20 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 lead,
             );
             claim.observe_frame(rms, speech, endpoint.level_threshold());
+            onset.opened(
+                onset_level,
+                kept,
+                preroll_voiced_frames,
+                interruption_frames == 0
+                    && recording.follow_up_of.is_none()
+                    && !recording.clipped_prefix()
+                    && recording.sample_span.is_some(),
+            );
             current = Some((endpoint, recording, claim));
             capture_busy.store(true, Ordering::Release);
             continue;
         }
+        onset.idle(onset_level);
         // Only the configured room has an auxiliary engine. Its endpoint
         // never holds an arbitration claim, updates primary hysteresis or
         // opens a continuation. Loss of the optional verifier is harmless.
@@ -2895,6 +2930,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             preroll.push_back((*frame, frame_voiced, origin));
         }
         if secondary_frame {
+            onset.clear();
             continue;
         }
 
@@ -2966,6 +3002,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let Some((recording, capped)) = segment.finish() else {
             continue;
         };
+        onset.clear();
         if kind == UtteranceKind::FollowUp {
             let Some((_, parent)) = continuation.take() else {
                 continue;
