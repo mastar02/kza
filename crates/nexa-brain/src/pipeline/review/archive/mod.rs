@@ -227,6 +227,20 @@ impl Archive {
     }
 
     #[cfg(test)]
+    pub(super) fn rw7_running(&self, now: u64) -> bool {
+        // The vault checks row and label deadlines. Also honor the civil
+        // label cutoff and the forgotten-ID retention checked in purge().
+        self.rows
+            .iter()
+            .any(|r| r.comparison.check == Check::Running)
+            && self
+                .talks
+                .values()
+                .all(|t| now.saturating_sub(t.last_at) < 60_000)
+            && self.erased.iter().all(|(until, _)| *until > Instant::now())
+    }
+
+    #[cfg(test)]
     pub(super) fn cap_at_current_usage(&mut self) {
         self.max_bytes = self.used;
     }

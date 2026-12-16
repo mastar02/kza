@@ -544,6 +544,8 @@ impl Review {
         let Some(window) = state.window.as_mut() else {
             return false;
         };
+        #[cfg(test)]
+        let before = tests::rw3::rw7::before(window, &capture, now);
         let Some(archive) = window.archive.as_mut() else {
             return false;
         };
@@ -563,6 +565,11 @@ impl Review {
                 && self.in_scope(u, now)
             {
                 link.offer(archive, room, u, now);
+            }
+            #[cfg(test)]
+            if tests::rw3::rw7::deferred(window, before, now) {
+                self.incomplete_ready.notify_one();
+                return true;
             }
             self.change.notify_one();
         }
