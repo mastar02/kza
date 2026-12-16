@@ -167,6 +167,9 @@ def evaluate(args, data, progress):
 def run(args, progress):
     data = preflight(args, progress)
     protocol_sha = fingerprint(data[3])
+    if args.command == "check":
+        print("ready", protocol_sha)
+        return
     target = args.features if args.command == "extract" else args.report
     if args.command == "verify":
         report = anchored(target, args.report_sha, "score")
@@ -183,9 +186,6 @@ def run(args, progress):
             "vp_drift",
         )
         print("verified", args.feature_sha, args.report_sha)
-        return
-    if args.command == "check":
-        print("ready", protocol_sha)
         return
 
     progress["stage"] = "output"

@@ -301,6 +301,20 @@ def test_never_place_trial_in_weights_source_git_or_another_trial(tmp_path):
             data.locations(tmp_path, bank, tmp_path / "A", path)
 
 
+def test_check_does_not_expect_a_report_or_create_output(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(vp, "preflight", lambda *a: ([], [], {}, {"n": 42}))
+    args = [
+        "check",
+        str(tmp_path),
+        str(tmp_path / "training"),
+        "f" * 64,
+        str(tmp_path / "feat"),
+    ]
+    assert vp.main(args) == 0
+    assert capsys.readouterr().out.split() == ["ready", vp.fingerprint({"n": 42})]
+    assert not list(tmp_path.iterdir())
+
+
 def test_failure_leaves_only_bounded_error(monkeypatch, tmp_path):
     args = SimpleNamespace(command="extract", features=tmp_path / "trial")
     monkeypatch.setattr(vp, "preflight", lambda *a: ([], [], {}, {}))
