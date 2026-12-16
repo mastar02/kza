@@ -786,6 +786,46 @@ impl Review {
                 .is_some_and(|a| a.signal_current(id, ticket, now))
     }
 
+    fn measure_signal_pair(
+        &self,
+        generation: &str,
+        id: u64,
+        ticket: archive::SignalTicket,
+        response: &nexa_proto::v1::TranscribeResponse,
+        now: u64,
+        shutdown: &CancellationToken,
+    ) -> Option<archive::SignalTicket> {
+        if !ticket.pair_candidate() {
+            return None;
+        }
+        let (scan, closed) = {
+            // Optional work never waits for the consent lock. Both keys
+            // and the retained ciphertext stay inside the current vault.
+            let state = self.state.try_lock().ok()?;
+            let window = state.window.as_ref()?;
+            if state.generation != generation
+                || !state.private_ready()
+                || state.last_live + IDLE > Instant::now()
+                || shutdown.is_cancelled()
+                || window.closed.is_cancelled()
+            {
+                return None;
+            }
+            let scan = window
+                .archive
+                .as_ref()?
+                .open_signal_pair(id, ticket, response, now)?;
+            (scan, window.closed.clone())
+        };
+        // No lock, await, RPC or channel handoff while comparing the pair.
+        // finish_signal checks the window, expiry and attempt again.
+        if shutdown.is_cancelled() || closed.is_cancelled() {
+            return None;
+        }
+        let measured = scan.measure()?;
+        (!shutdown.is_cancelled() && !closed.is_cancelled()).then_some(measured)
+    }
+
     fn finish_signal(
         &self,
         generation: &str,
@@ -891,6 +931,19 @@ impl Brain {
             let response = archive::classify(&result);
             match purpose {
                 Purpose::Signal(ticket) => {
+                    let ticket = response
+                        .ok()
+                        .and_then(|reply| {
+                            self.review.measure_signal_pair(
+                                &generation,
+                                id,
+                                ticket,
+                                reply,
+                                self.now(),
+                                &self.shutdown,
+                            )
+                        })
+                        .unwrap_or(ticket);
                     self.review
                         .finish_signal(&generation, id, ticket, response, self.now());
                     if let Ok(Ok(output)) = &mut result {

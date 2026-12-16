@@ -1,0 +1,154 @@
+//! In-memory authenticated synthetic delivery through the review worker gates.
+
+use super::*;
+use crate::pipeline::review::{IDLE, Purpose, archive};
+use nexa_llm::CancellationToken;
+use nexa_proto::v1::{TranscribeResponse, WakeReplay};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+const NOW: u64 = 12_101;
+
+fn replay() -> TranscribeResponse {
+    TranscribeResponse {
+        text: "Control sintético".into(),
+        model_id: "whisper-v3-turbo".into(),
+        avg_logprob: -0.2,
+        compression_ratio: 1.0,
+        no_speech_prob: 0.03,
+        wake_replay: Some(WakeReplay {
+            recipe: "oww-p12-v1".into(),
+            primary_peak: Some(0.0),
+            probe_peak: Some(1.0),
+            primary_frame: 1,
+            probe_frame: 11,
+        }),
+        ..Default::default()
+    }
+}
+
+async fn stage(r: &Arc<Review>) -> (String, u64, archive::SignalTicket) {
+    let clear = AmbientControlStatus::default();
+    let mut session = r.pair_session(0, 10_001, clear).unwrap();
+    let fetch = offered(r, &mut session).await;
+    assert!(session.accept(pair::seal(&fetch, payload()).unwrap(), &clear, NOW));
+    let after = Instant::now() - IDLE;
+    r.lock().last_live = after;
+    let take = || r.schedule(NOW, "es", false, after).1.unwrap();
+    for pass in 0..2 {
+        let (_, job) = take();
+        let mut state = r.lock();
+        let a = state.window.as_mut().unwrap().archive.as_mut().unwrap();
+        match (pass, job.purpose) {
+            (0, Purpose::Transcript) => a.finish(job.id, Err(archive::Failure::Operation)),
+            (1, Purpose::Comparison) => {
+                a.finish_comparison(job.id, Err(archive::Failure::Operation))
+            }
+            _ => panic!("unexpected scheduling"),
+        }
+    }
+    let next = || {
+        let (rev, mut job) = take();
+        let Purpose::Signal(mut ticket) = job.purpose else {
+            panic!("expected signal")
+        };
+        assert!(ticket.prepare(&mut job.input));
+        assert!(r.signal_current(&rev, job.id, ticket, NOW));
+        (rev, job.id, ticket)
+    };
+    let (generation, id, active) = next();
+    assert!(!active.pair_candidate());
+    r.finish_signal(&generation, id, active, Ok(&replay()), NOW);
+    let other = next();
+    assert!(other.2.pair_candidate());
+    other
+}
+
+fn query(generation: &str) -> String {
+    json!({"view":"private_review","room_id":"living","before":0,"revision":generation}).to_string()
+}
+
+#[tokio::test]
+async fn optional_work_respects_busy_lock_live_voice_cancellation_and_wall_expiry() {
+    let (_dir, r) = opened(true).await;
+    let (rev, id, ticket) = stage(&r).await;
+    let reply = replay();
+    let token = CancellationToken::new();
+    let measure = || r.measure_signal_pair(&rev, id, ticket, &reply, NOW, &token);
+    {
+        let _held = r.lock();
+        assert!(measure().is_none());
+    }
+    r.activity();
+    assert!(measure().is_none());
+    r.lock().last_live = Instant::now() - IDLE;
+    assert!(
+        r.measure_signal_pair(&rev, id, ticket, &reply, u64::MAX, &token)
+            .is_none()
+    );
+    assert!(measure().is_some());
+    token.cancel();
+    assert!(measure().is_none());
+    // Unavailable metrics alone must not veto the actual reading.
+    r.finish_signal(&rev, id, ticket, Ok(&reply), NOW);
+    let page = r.transcript_page(&query(&rev), NOW).unwrap();
+    let doc: Value = serde_json::from_str(&page).unwrap();
+    let v = &doc["rows"][0]["signal_trials"]["other_neutral"];
+    assert_eq!(v["text"], reply.text);
+    assert_eq!(v["levels"]["windows"]["blocks"], 4);
+    assert!(v.get("paired_windows").is_none());
+}
+
+#[tokio::test]
+async fn pause_rotation_and_forget_never_accept_an_old_pair_with_the_same_index() {
+    let (_dir, r) = opened(true).await;
+    let (rev, id, ticket) = stage(&r).await;
+    let reply = replay();
+    let token = CancellationToken::new();
+    let measure = || r.measure_signal_pair(&rev, id, ticket, &reply, NOW, &token);
+    let old = measure().unwrap();
+    let changing = r.register_change().unwrap();
+    assert!(measure().is_none());
+    r.finish_signal(&rev, id, old, Ok(&reply), NOW);
+    assert!(r.transcript_page(&query(&rev), NOW).is_err());
+    drop(changing);
+    assert!(
+        !r.transcript_page(&query(&rev), NOW)
+            .unwrap()
+            .contains("paired_windows")
+    );
+    let paused = r
+        .configure(request_state(false, ""), Arc::new(TestClock))
+        .await
+        .unwrap();
+    assert!(r.lock().window.is_none());
+    assert!(measure().is_none());
+    r.configure(all_present(&paused.revision), Arc::new(TestClock))
+        .await
+        .unwrap();
+    let (new, id2, current) = stage(&r).await;
+    assert_eq!(id, id2);
+    assert_ne!(new, rev);
+    assert!(measure().is_none());
+    r.finish_signal(&rev, id, old, Ok(&reply), NOW);
+    assert!(
+        !r.transcript_page(&query(&new), NOW)
+            .unwrap()
+            .contains("paired_windows")
+    );
+    let checked = r
+        .measure_signal_pair(&new, id, current, &reply, NOW, &token)
+        .unwrap();
+    r.finish_signal(&new, id, checked, Ok(&reply), NOW);
+    let page = r.transcript_page(&query(&new), NOW).unwrap();
+    assert_eq!(page.matches("paired_windows").count(), 1);
+    assert!(!page.contains(&turn().utterance_id));
+    r.forget(&turn().utterance_id);
+    r.finish_signal(&new, id, checked, Ok(&reply), NOW);
+    assert_eq!(r.status(NOW).await.saved_requests, 0);
+    assert!(
+        !r.transcript_page(&query(&new), NOW)
+            .unwrap()
+            .contains("paired_windows")
+    );
+}
