@@ -111,8 +111,12 @@ impl Totals {
     }
 
     pub(super) fn finish(&self, purge_interrupted: bool) -> Value {
-        assert_eq!(self.pairs, 44);
         assert!(self.redirected > 0);
+        self.summary(44, purge_interrupted)
+    }
+
+    pub(super) fn summary(&self, expected: usize, purge_interrupted: bool) -> Value {
+        assert_eq!(self.pairs, expected);
         let fewer_cancellations = self.cpu_dropped[1] < self.cpu_dropped[0];
         json!({"schema":"rw7-summary-v1","arm_order":["a","b"],"totals":self,
             "fewer_cpu_cancellations":fewer_cancellations,

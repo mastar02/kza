@@ -1,0 +1,224 @@
+//! RW9 only narrows RW7's task-scoped exception. No queue order or
+//! scheduling predicate in the consumer changes.
+use super::*;
+use controls::{Event, witness_for};
+
+tokio::task_local! {
+    static AMBIENT_ONLY: ();
+}
+
+pub(super) fn allowed(window: &Vault, now: u64, inserted: bool) -> bool {
+    AMBIENT_ONLY
+        .try_with(|_| {
+            window.rw9_no_padding()
+                && window
+                    .archive
+                    .as_ref()
+                    .is_some_and(|a| a.rw9_ambient_only(now, inserted))
+        })
+        .unwrap_or(true)
+}
+
+async fn run<T>(candidate: bool, work: impl Future<Output = T>) -> (T, usize) {
+    AMBIENT_ONLY.scope((), trial(candidate, work)).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw9_only_the_ambient_append_to_ambient_cpu_can_finish() -> Result<(), BrainError> {
+    for kind in [DIRECT, TALK] {
+        for event in [
+            Event::Append,
+            Event::LiveBefore,
+            Event::LiveAfter,
+            Event::Pause,
+            Event::Forget,
+            Event::Evict,
+            Event::Expire,
+            Event::FreshStatus,
+            Event::StatusExpiry,
+            Event::PageExpiry,
+            Event::AnnotationExpiry,
+            Event::RejectedAfterPurge,
+        ] {
+            for candidate in [false, true] {
+                let (interrupted, shifted) = run(candidate, witness_for(event, kind)).await;
+                let exception = kind == TALK && candidate;
+                let finish = event == Event::FreshStatus || (exception && event == Event::Append);
+                assert_eq!(interrupted?, !finish, "{kind} {event:?} {candidate}");
+                let eligible = matches!(
+                    event,
+                    Event::Append
+                        | Event::LiveBefore
+                        | Event::LiveAfter
+                        | Event::Pause
+                        | Event::Forget
+                );
+                assert_eq!(
+                    shifted,
+                    usize::from(exception && eligible),
+                    "{kind} {event:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rw9_both_paddings_and_a_retry_must_finish_even_without_an_archive_row() {
+    let mut v = Vault::new(0).unwrap();
+    assert!(v.rw9_no_padding());
+    let id = utterance_id(0);
+    v.save(&id, &command().pcm_f32le, "ensayo", 10_000).unwrap();
+    assert!(!v.rw9_no_padding());
+    let a = v.next("es").unwrap();
+    v.score(a.id, a.profile, false);
+    assert!(!v.rw9_no_padding());
+    let b = v.next("es").unwrap();
+    v.interrupted(b.id, b.profile);
+    assert!(!v.rw9_no_padding());
+    let retry = v.next("es").unwrap();
+    assert_eq!((retry.id, retry.profile), (b.id, b.profile));
+    v.score(retry.id, retry.profile, true);
+    assert!(v.rw9_no_padding());
+    v.forget(&id);
+    assert!(!v.rw9_no_padding());
+}
+
+fn mixed(shape: &str, period: u64) -> (Vec<Clip>, u64) {
+    let cycle: &[(&'static str, u64)] = match shape {
+        "return" => &[(TALK, 0), (TALK, 7), (DIRECT, 8), (CUT, 9)],
+        "surge" => &[
+            (TALK, 0),
+            (TALK, 0),
+            (TALK, 0),
+            (TALK, 0),
+            (TALK, 10),
+            (TALK, 10),
+            (DIRECT, 16),
+            (DIRECT, 16),
+        ],
+        _ => unreachable!(),
+    };
+    let arrivals = (0..24)
+        .map(|i| {
+            let group = i / cycle.len();
+            let (kind, offset) = cycle[i % cycle.len()];
+            let mut clip = Clip::new(i, kind, period * group as u64 + offset);
+            clip.room = (i + group) % ROOMS.len();
+            clip
+        })
+        .collect();
+    (arrivals, 24 / cycle.len() as u64 * period)
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw9_parked_wakeup_and_live_return_after_an_append() -> Result<(), BrainError> {
+    for candidate in [false, true] {
+        let plan = vec![Clip::new(0, TALK, 2)];
+        let (single, shifted) = run(candidate, simulate(plan, 35, 4300, 290, true)).await;
+        let single = single?;
+        assert_eq!(shifted, 0);
+        assert_eq!(single.calls[0].start, single.arrivals[0] + IDLE);
+        assert_eq!(single.calls.len(), 5);
+        assert!(single.calls.iter().all(|c| c.result == "done"));
+        let (clips, _) = mixed("return", 24);
+        let (series, shifted) = run(
+            candidate,
+            simulate(clips[..4].to_vec(), 24, 4300, 290, true),
+        )
+        .await;
+        let series = series?;
+        assert_eq!(shifted, usize::from(candidate));
+        let first = series.calls.iter().find(|c| c.stage == CPU).unwrap();
+        assert_eq!((first.row, first.result), (0, "dropped"));
+        assert_eq!(first.end, series.arrivals[1 + usize::from(candidate)]);
+    }
+    Ok(())
+}
+
+// Distinguish the work interrupted from the simultaneous cause. A diagnostic
+// alone cannot cancel a pass. Multiple arrivals count as a single interruption.
+fn cpu_drops(run: &Run) -> Value {
+    let mut result = json!({});
+    for kind in [DIRECT, CUT, TALK] {
+        let mut talk = 0;
+        let mut command = 0;
+        let mut both = 0;
+        for c in run
+            .calls
+            .iter()
+            .filter(|c| c.stage == CPU && c.result == "dropped" && run.clips[c.row].kind == kind)
+        {
+            let arrived = |k| {
+                run.clips
+                    .iter()
+                    .zip(&run.arrivals)
+                    .any(|(clip, t)| clip.kind == k && c.end == *t)
+            };
+            match (arrived(TALK), arrived(DIRECT)) {
+                (true, false) => talk += 1,
+                (false, true) => command += 1,
+                (true, true) => both += 1,
+                (false, false) => panic!("unattributed CPU cancellation"),
+            }
+        }
+        result[kind] = json!({"talk_only":talk,"command_only":command,"both":both});
+    }
+    result
+}
+
+async fn curve(extra: bool, interrupted: bool) -> Result<bool, BrainError> {
+    let mut totals = report::Totals::default();
+    let (block, schedules, expected) = if extra {
+        ("mixed", vec![("return", 24), ("surge", 31)], 8)
+    } else {
+        ("original", plans().collect(), 44)
+    };
+    for (shape, period) in schedules {
+        let (clips, cutoff) = if extra {
+            mixed(shape, period)
+        } else {
+            calendar(shape, period)
+        };
+        for cpu in [4300, 5000] {
+            for signal in [290, 400] {
+                let arm = |b| run(b, simulate(clips.clone(), cutoff, cpu, signal, true));
+                let reverse = signal == 400;
+                let first = arm(reverse).await;
+                let second = arm(!reverse).await;
+                let ((a, baseline), (b, redirects)) = if reverse {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                assert_eq!(baseline, 0);
+                let (a, b) = (a?, b?);
+                let mut row = totals.compare(&a, &b, redirects, (shape, period, cpu, signal));
+                row["schema"] = json!("rw9-pair-v1");
+                row["block"] = json!(block);
+                row["cpu_cancellations_by_target"] = json!({"a":cpu_drops(&a),"b":cpu_drops(&b)});
+                eprintln!("RW9={row}");
+            }
+        }
+    }
+    let mut sum = totals.summary(expected, interrupted);
+    sum["schema"] = json!("rw9-summary-v1");
+    sum["block"] = json!(block);
+    eprintln!("RW9={sum}");
+    Ok(sum["reject"].as_bool().unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "RW9 synthetic service curve; aggregate JSON only"]
+async fn rw9_ambient_only_service_curve() -> Result<(), BrainError> {
+    let interrupted = AMBIENT_ONLY.scope((), controls::rejected()).await?;
+    let original = curve(false, interrupted).await?;
+    let mixed = curve(true, interrupted).await?;
+    eprintln!(
+        "RW9={}",
+        json!({"schema":"rw9-verdict-v1","original_reject":original,
+        "mixed_reject":mixed,"reject":original || mixed})
+    );
+    Ok(())
+}

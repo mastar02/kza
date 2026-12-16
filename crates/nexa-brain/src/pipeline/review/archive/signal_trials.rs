@@ -157,6 +157,18 @@ impl Ticket {
 }
 
 impl Series {
+    #[cfg(test)]
+    pub(super) fn rw9_terminal(&self) -> bool {
+        // A missing partner can still be eligible or in flight. Treat it as
+        // a veto even if the response is unlikely ever to arrive.
+        matches!(self.other, Attachment::Disabled | Attachment::Measured(_))
+            && self
+                .views
+                .iter()
+                .flatten()
+                .all(|v| matches!(v.check, Check::Done | Check::Failed(_)))
+    }
+
     pub(super) fn for_request(
         u: &AudioUtterance,
         paired: Option<&channels::Paired>,

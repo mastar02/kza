@@ -3,6 +3,7 @@ mod channel_cards;
 mod fairness;
 mod incomplete;
 mod other_channel;
+mod rw9;
 mod signal_trials;
 mod wake_rates;
 
