@@ -94,16 +94,19 @@ impl Vault {
             .map(LessSafeKey::new)
     }
 
-    pub fn purge(&mut self, unix_ms: u64) {
-        if let Some(archive) = &mut self.archive {
-            archive.purge(unix_ms);
-        }
+    pub fn purge(&mut self, unix_ms: u64) -> bool {
+        let removed = self
+            .archive
+            .as_mut()
+            .is_some_and(|archive| archive.purge(unix_ms));
+        let before = self.clips.len();
         let now = Instant::now();
         // New admissions already require an age below ten seconds.
         self.erased
             .retain(|(at, _)| now.duration_since(*at) < Duration::from_secs(10));
         self.clips
             .retain(|clip| clip.expires > now && clip.expires_unix_ms > unix_ms);
+        removed || self.clips.len() != before
     }
 
     pub fn forget(&mut self, id: &str) {

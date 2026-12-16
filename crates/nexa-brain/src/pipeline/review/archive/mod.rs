@@ -245,7 +245,10 @@ impl Archive {
         self.max_bytes = self.used;
     }
 
-    pub(super) fn purge(&mut self, now: u64) {
+    /// A caller outside the review worker must interrupt an in-flight
+    /// read if a wall-clock jump removed audio during this operation.
+    pub(super) fn purge(&mut self, now: u64) -> bool {
+        let before = self.rows.len();
         let clock = Instant::now();
         self.talks
             .retain(|_, t| t.fresh_until > clock && now.saturating_sub(t.last_at) < 60_000);
@@ -257,6 +260,7 @@ impl Archive {
             }
             keep
         });
+        self.rows.len() != before
     }
 
     pub(super) fn forget(&mut self, id: &str) {

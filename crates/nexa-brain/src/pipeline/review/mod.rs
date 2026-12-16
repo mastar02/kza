@@ -208,6 +208,16 @@ impl Review {
         })
     }
 
+    // The consumer checks both clocks before issuing a read and creates
+    // its notification before taking the state lock. Interrupt that read
+    // if *another* operation observes expiry, even one that then fails.
+    // Do not leave a permit that would cancel a future, unrelated read.
+    fn interrupt_expired(&self, removed_audio: bool) {
+        if removed_audio {
+            self.change.notify_waiters();
+        }
+    }
+
     fn snapshot(&self, now: u64) -> CommandReviewStatus {
         let mut state = self.lock();
         let mut result = CommandReviewStatus {
@@ -222,7 +232,7 @@ impl Review {
             ..Default::default()
         };
         if let Some(window) = state.window.as_mut() {
-            window.purge(now);
+            self.interrupt_expired(window.purge(now));
             window.summarize(&mut result);
         }
         result
@@ -423,7 +433,7 @@ impl Review {
         {
             return None;
         }
-        window.purge(now);
+        self.interrupt_expired(window.purge(now));
         let mut status = CommandReviewStatus::default();
         window.summarize(&mut status);
         let padding = status.preferred_padding_ms;
@@ -451,7 +461,7 @@ impl Review {
             window.skipped_boundary = window.skipped_boundary.saturating_add(1);
             return;
         }
-        window.purge(now);
+        self.interrupt_expired(window.purge(now));
         if window
             .save(&u.utterance_id, &u.pcm_f32le, text, now)
             .is_none()
@@ -549,6 +559,7 @@ impl Review {
         let Some(archive) = window.archive.as_mut() else {
             return false;
         };
+        let retained = archive.retained_rows();
         let saved = match capture {
             Capture::Attempt => archive.insert(room, window.since_ms, u, now, None),
             Capture::Rehearsal { scheduled } => {
@@ -572,6 +583,8 @@ impl Review {
                 return true;
             }
             self.change.notify_one();
+        } else {
+            self.interrupt_expired(archive.retained_rows() < retained);
         }
         saved
     }
@@ -681,7 +694,7 @@ impl Review {
             && let Some(window) = state.window.as_mut()
             && let Some(archive) = window.archive.as_mut()
         {
-            archive.purge(now);
+            self.interrupt_expired(archive.purge(now));
             if let Some(room) = self.scope.iter().position(|id| id == &u.room_id) {
                 write(archive, room);
             }
@@ -722,7 +735,7 @@ impl Review {
             .as_mut()
             .and_then(|w| w.archive.as_mut())
             .ok_or_else(|| Status::failed_precondition("private review paused"))?;
-        archive.purge(now);
+        self.interrupt_expired(archive.purge(now));
         let mut page = archive
             .private_page(room, &q.room_id, q.before, now, detail)
             .ok_or_else(|| Status::data_loss("private review unavailable"))?;
@@ -740,7 +753,7 @@ impl Review {
             .and_then(|w| w.archive.as_mut())
             .ok_or_else(|| Status::failed_precondition("private review paused"))?;
         let elapsed = started.elapsed();
-        archive.purge(now.saturating_add(elapsed.as_millis() as u64));
+        self.interrupt_expired(archive.purge(now.saturating_add(elapsed.as_millis() as u64)));
         if elapsed >= Duration::from_secs(4) || !archive.visible(&page) {
             return Err(Status::failed_precondition("private review changed"));
         }
