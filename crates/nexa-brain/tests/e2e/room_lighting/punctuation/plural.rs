@@ -232,10 +232,9 @@ async fn routing(h: &mut Harness) -> Result<Value> {
         .await?
         .into_inner();
     let rows: Vec<Value> = serde_json::from_str(&snapshot.payload_json)?;
-    let row = rows
-        .iter()
-        .find(|row| row["conversation_id"] == ID)
-        .ok_or("missing turn")?;
+    let mut matching = rows.iter().filter(|row| row["conversation_id"] == ID);
+    let row = matching.next().ok_or("missing turn")?;
+    assert!(matching.next().is_none(), "duplicate turn");
     Ok(row["routing"].clone())
 }
 
@@ -342,7 +341,20 @@ async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
         assert_eq!(route["executed_operation"], requested);
         assert_eq!(route["executed_entity"], LIGHT);
     }
-    if !lamp_only {
+    if lamp_only {
+        let view = catalog(&mut h).await?;
+        assert!(!view.stale);
+        let state = if case == "lamp_reference" { on } else { !on };
+        let entity = view
+            .entities
+            .iter()
+            .find(|e| e.entity_id == LIGHT && e.available);
+        assert_eq!(
+            entity.map(|e| e.state.as_str()),
+            Some(if state { "on" } else { "off" }),
+            "{text} {case}"
+        );
+    } else {
         let hit = matches!(case, "reference" | "dual_primary_empty");
         check_lighting(&mut h, if hit { on } else { !on }, false, text).await?;
     }
@@ -351,7 +363,15 @@ async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
     receipts.retain(|r| r.request_id != "seed");
     drop(events);
     let reply = finish(h, admitted, case).await?;
-    let posts: Vec<_> = sent(&ha).await.into_iter().skip(usize::from(!on)).collect();
+    let mut posts = sent(&ha).await;
+    if !on {
+        assert_eq!(
+            posts.first().map(String::as_str),
+            Some("light/turn_on"),
+            "seed"
+        );
+        posts.remove(0);
+    }
     assert!(
         !posts.iter().any(|p| p.starts_with("/cloud/v1/")),
         "{text} {case} {posts:?}"
@@ -367,6 +387,13 @@ async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
 
 fn check_veto(trial: &Trial, text: &str, case: &str) {
     trial.no_action(&format!("{text} {case}"));
+    eprintln!(
+        "vv47 gate {case} {} {} {} {}",
+        trial.turn["admitted"],
+        trial.turn["reason"],
+        trial.posts.len(),
+        trial.tails
+    );
     if case == "no_grant" {
         assert_eq!(trial.turn["admitted"], true);
         assert_eq!(trial.turn["path"], "PATH_TYPE_FAST_DOMOTICS");
