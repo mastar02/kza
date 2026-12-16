@@ -83,3 +83,43 @@ describen el reloj de la señal sintética, no el cómputo. Las voces, los
 textos y los fondos se repiten. No estimar falsos positivos por hora ni
 generalizar a una casa. Siempre `opens_reserve=false` y
 `production_authorized_by_report=false`.
+
+## Consulta del informe
+
+La salida `nexa-adapt-score-v1` usa los brazos `p12`, `adapt`, `union` e
+`intersection` en ambos horizontes. Los índices se interpretan igual en
+`summary`, `by_group`, `by_profile`, `by_voice` y `by_intent`. Por ejemplo,
+para localizar pedidos ganados o perdidos y las nuevas exposiciones a
+vocativos sin orden, consultar las comparaciones del horizonte completo.
+
+```python
+r = adapt_score.summarize(cases, original, rows)
+comparacion = r["summary"]["full"]["paired"]["adapt"]
+apagados = comparacion["timely_off"]
+sin_orden = comparacion["new_named_nonorder"]
+reloj = r["by_intent"]["off"]["anchors"]["decision_timing"]
+pares = r["rival_pairs"]["full"]["arms"]["adapt"]
+```
+
+- `anchors` separa `no_anchor`, `short_tail`, `negative`, `zero` y
+  `positive`. Sólo los últimos tres suman `decided`, el denominador de
+  `prefix`. `decision_timing` cuenta el momento de la única oportunidad
+  de cierre, sea cual sea el signo. `anchor_before_onset` cuenta cuadros
+  de ancla cuyo final no supera el inicio de la señal objetivo. Todos los
+  retardos se miden desde `onset`. El cierre del ancla se mide al final
+  de su propio cuadro, 14 cuadros antes de la decisión.
+- `full` incluye a todos. `prefix` conserva incluso las ondas donde P12
+  sólo cruza después del cierre del detector transferido. La cantidad de
+  esos cruces censurados aparece en `anchors.p12_after_decision`.
+- En `paired`, `both`, `gained`, `lost` y `neither` particionan la muestra
+  correspondiente. Una ganancia en `control_exposures` indica mayor
+  exposición. Un valor positivo en `timely_delta_ms` indica respuesta
+  acústica posterior a P12. `timely_off.gained` incluye mejoras de tiempo
+  y `new_timely_off` sólo admite recuperaciones de silencio total de P12.
+- En `rival_pairs`, `request_only` exige pedido oportuno y ausencia de
+  cruce en su rival. `request_only_by_rival_score` desglosa estos casos
+  por el estado del detector transferido en el rival, también al estudiar
+  P12 y las fusiones. Un rival sin decisión no aporta evidencia de que el
+  modelo haya discriminado su nombre. `by_intent` sigue la intención del
+  pedido de la pareja. La comparación usa el horizonte propio de cada
+  señal y sólo admite pares con ambas decisiones en `prefix`.
