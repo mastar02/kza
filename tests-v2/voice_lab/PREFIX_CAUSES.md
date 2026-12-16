@@ -1,0 +1,85 @@
+# PX1 · Causas de la marca previa de voz
+
+Protocolo propuesto el 16 de diciembre de 2026, antes del contraste sobre
+`86dc7dad`. Sólo prueba unitaria de `nexa-audiod`. No cambia captura, vetos,
+acciones, permisos ni presentación de la marca. Cada símbolo es una
+decisión artificial de 80 ms. No hay muestras PCM ni transcripciones.
+
+## Referencia temporal independiente
+
+Conservar cronológicamente hasta 60 decisiones previas al cuadro actual.
+Usar `#` para VAD de voz y RMS 0,002, `+` para voz justo por debajo,
+`.` para ausencia de voz y `!` para ruido por encima del umbral sin VAD.
+Audible requiere ambas condiciones. Separar los últimos 0 a 24 cuadros
+retenidos del material anterior, sin rellenar observaciones desconocidas.
+Contar el silencio al inicio del prefijo hasta la primera voz o el final
+del prefijo. Examinar cronológicamente dos causas, que pueden coexistir.
+
+1. **Continuidad**. En los once cuadros inmediatamente anteriores al
+   recorte, la última racha consecutiva de voz suma al menos tres cuadros
+   y dos audibles. Desde el final de esa racha hasta la primera voz
+   retenida hay menos de ocho cuadros, contando ambos lados del límite.
+2. **Cláusula anterior**. Hay cuatro decisiones de voz seguidas, todas
+   fuera del recorte, con al menos tres audibles. Desde su extremo más
+   reciente hasta la primera voz retenida hay menos de 32 cuadros.
+   En la cola disputada se exige ese plazo desde la última de las
+   decisiones **audibles** de los cuatro. Otra voz breve junto al corte
+   no borra la cláusula. Mantener el caso de ambas causas por separado.
+
+El camino ordinario requiere al menos un cuadro retenido. La cola
+disputada puede vetar con cero. Al retirar un secundario entregado, la
+historia ordinaria conserva sólo los cuadros posteriores al último del
+segmento. Dentro de los últimos ocho cuadros **observados** de dicho
+segmento buscar la primera decisión sin audibilidad. Si la sigue voz
+antes del cierre, la cola disputada incluye lo posterior a esa decisión
+y los cuadros más nuevos. Sin separación observada no hay evidencia de
+una ráfaga nueva. Una historia de menos de ocho cuadros es una sonda
+de contrato de la primitiva, no prueba que exista ese cierre real.
+
+## Barrido fijado
+
+- Doce patrones de voz, ruido y decaimiento. Por cada longitud retenida
+  de 0 a 24 y separación de 0 a 35 cuadros recorrer todas las divisiones
+  posibles del silencio entre ambos lados. Son 109.200 casos, comparando
+  `clipped_speech` y `clipped_tail` por separado. Mostrar las causas del
+  modelo para prefijos ordinarios en 7, 8, 31 y 32 cuadros.
+- Las 6.561 colas ternarias de longitud ocho precedidas por cinco cuadros
+  audibles. Retirar el secundario con 0, 1, 2, 7, 8, 9, 15, 24, 25, 30,
+  31, 32, 33, 52, 53, 59, 60 o 72 cuadros posteriores. Rotar prefijo
+  entre cero y el menor de 24 y los cuadros nuevos. Comparar por separado
+  el veto ordinario y el disputado sobre 118.098 casos. Incluir el límite
+  de memoria y la continuidad de voz posterior.
+- Las 3.280 historias ternarias de 0 a 7 cuadros antes de retirar,
+  seguidas sólo por silencio. Usar los pares (nuevos, retenidos)
+  `(0,0) (1,1) (7,0) (8,0) (15,15) (24,0) (31,0) (32,0)`.
+  Contar en 26.240 casos las diferencias frente a la exigencia de pausa
+  realmente observada. Distinguir vetos adicionales y vetos ausentes.
+  Mostrar un contraejemplo mínimo si aparece. No usar la discrepancia
+  para retirar un veto. Corroborar por separado en el flujo real si
+  podría llegar a emitirse un secundario con esa historia.
+- Exigir concordancia exacta en historia suficiente. Aislar cualquier
+  diferencia con historia insuficiente, sin extender la memoria de la
+  referencia con ceros ni atribuirla automáticamente a producción.
+  Conservar también ejemplos cortos, cambio de umbral, cola con
+  decaimiento de VAD y ausencia de cuadros previos.
+
+## Interpretación y reproducción
+
+Los contadores describen esta grilla. No estiman frecuencia en la casa.
+Una marca es compatible con una introducción audible ya ausente antes
+de una orden conservada íntegra. La actividad binaria no indica si faltó
+un verbo ni quién habló. La ausencia de marca tampoco certifica integridad.
+El recorte retenido es una entrada controlada de esta prueba. La selección
+real de ese recorte, los permisos de seguimiento, la aceptación del recibo
+secundario y la vía LP3 de capturas consecutivas no se simulan aquí.
+
+El siguiente comando incluye la salida agregada en Linux.
+
+```sh
+cargo test --offline --locked -p nexa-audiod --lib prefix_guard::causes:: \
+  -- --nocapture --test-threads=1
+```
+
+Ejecutar también el filtro `prefix_guard::` para conservar los controles
+previos. Repetir un fallo con el mismo filtro y los índices de su mensaje.
+No ajustar el detector con estos ejemplos.
