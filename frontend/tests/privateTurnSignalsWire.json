@@ -1,0 +1,188 @@
+{
+  "request": {
+    "view": "private_review",
+    "room_id": "living",
+    "revision": "ts48",
+    "before": 0,
+    "quality_reasons": true,
+    "channel_timing": true,
+    "trial_voice": true,
+    "turn_signals": true
+  },
+  "response": {
+    "rows": [
+      {
+        "room_id": "living",
+        "index": 2,
+        "kind": "follow_up",
+        "at_ms": 13000,
+        "duration_ms": 80,
+        "session": null,
+        "voice": null,
+        "continues": false,
+        "interrupted": false,
+        "admitted": false,
+        "text": "Nexa, apagá el escritorio",
+        "alternative": "Nexa, apagá el escritorio",
+        "check": "done",
+        "changed": false,
+        "expires_at": 86351,
+        "older": false,
+        "evaluation": {
+          "origin": "follow_up",
+          "status": "done",
+          "text": "Nexa, apagá el escritorio",
+          "changed": false,
+          "possible_miss": false,
+          "first": {"named": true, "intent": "room_off", "target": "escritorio", "percent": null},
+          "second": {"named": true, "intent": "room_off", "target": "escritorio", "percent": null},
+          "third": {"named": true, "intent": "room_off", "target": "escritorio", "percent": null},
+          "replay": {"primary_peak": 0.0, "probe_peak": 1.0, "primary_ms": 80, "probe_ms": 880}
+        },
+        "channels": {
+          "live_channel": 1,
+          "frames": 1,
+          "voice_frames": 1,
+          "background_frames": 0,
+          "power_ratio_db": [null, null],
+          "levels_dbfs": {"voice": [-24.1, -30.1], "background": [null, null]},
+          "clipped_samples": [0, 0],
+          "zero_frames": [0, 0]
+        },
+        "signal_trials": {
+          "neutral": {
+            "status": "done",
+            "text": "Nexa, apagá el escritorio",
+            "guess": {"named": true, "intent": "room_off", "target": "escritorio", "percent": null},
+            "replay": {"primary_peak": 0.0, "probe_peak": 1.0, "primary_ms": 80, "probe_ms": 880},
+            "levels": {
+              "samples": 1280,
+              "peak_abs": 1024,
+              "rms_floor": 1024,
+              "bias_abs": 1024,
+              "zeros": 0,
+              "zero_run": 0,
+              "repeat_frames": 0,
+              "near_full": 0,
+              "rails": 0,
+              "x2_limit": 0,
+              "x4_limit": 0,
+              "windows": {"blocks": 4, "quiet": 0, "strong": 4, "near_full": 0, "gap_runs": 0, "gap_blocks": 0, "max_gap": 0}
+            },
+            "trial_voice": {"frames": 1, "voiced": 1, "strong": 1, "longest": 1}
+          },
+          "peak": {
+            "status": "unavailable",
+            "text": null,
+            "guess": null,
+            "failure": "quality",
+            "quality": 1,
+            "replay": {"primary_peak": 0.0, "probe_peak": 1.0, "primary_ms": 80, "probe_ms": 880},
+            "levels": {
+              "samples": 1280,
+              "peak_abs": 4096,
+              "rms_floor": 4096,
+              "bias_abs": 4096,
+              "zeros": 0,
+              "zero_run": 0,
+              "repeat_frames": 0,
+              "near_full": 0,
+              "rails": 0,
+              "x2_limit": 0,
+              "x4_limit": 0,
+              "windows": {"blocks": 4, "quiet": 0, "strong": 4, "near_full": 0, "gap_runs": 0, "gap_blocks": 0, "max_gap": 0}
+            },
+            "trial_voice": {"frames": 1, "voiced": 1, "strong": 1, "longest": 1}
+          },
+          "hp100": {"status": "unavailable", "text": null, "guess": null, "failure": "timeout"}
+        }
+      },
+      {
+        "room_id": "living",
+        "index": 1,
+        "kind": "recovered",
+        "at_ms": 12000,
+        "duration_ms": 80,
+        "session": null,
+        "voice": null,
+        "continues": false,
+        "interrupted": false,
+        "admitted": false,
+        "text": "Nexa, apagá el escritorio",
+        "alternative": "Nexa, apagá el escritorio",
+        "check": "done",
+        "changed": false,
+        "expires_at": 86350,
+        "older": false,
+        "evaluation": {
+          "origin": "recovered",
+          "status": "done",
+          "text": "Nexa, apagá el escritorio",
+          "changed": false,
+          "possible_miss": false,
+          "first": {"named": true, "intent": "room_off", "target": "escritorio", "percent": null},
+          "second": {"named": true, "intent": "room_off", "target": "escritorio", "percent": null},
+          "third": {"named": true, "intent": "room_off", "target": "escritorio", "percent": null},
+          "replay": {"primary_peak": 0.0, "probe_peak": 1.0, "primary_ms": 80, "probe_ms": 880}
+        },
+        "channels": {
+          "live_channel": 0,
+          "frames": 1,
+          "voice_frames": 1,
+          "background_frames": 0,
+          "power_ratio_db": [null, null],
+          "levels_dbfs": {"voice": [-24.1, -30.1], "background": [null, null]},
+          "clipped_samples": [0, 0],
+          "zero_frames": [0, 0]
+        },
+        "signal_trials": {
+          "neutral": {
+            "status": "done",
+            "text": "Nexa, apagá el escritorio",
+            "guess": {"named": true, "intent": "room_off", "target": "escritorio", "percent": null},
+            "replay": {"primary_peak": 0.0, "probe_peak": 1.0, "primary_ms": 80, "probe_ms": 880},
+            "levels": {
+              "samples": 1280,
+              "peak_abs": 2048,
+              "rms_floor": 2048,
+              "bias_abs": 2048,
+              "zeros": 0,
+              "zero_run": 0,
+              "repeat_frames": 0,
+              "near_full": 0,
+              "rails": 0,
+              "x2_limit": 0,
+              "x4_limit": 0,
+              "windows": {"blocks": 4, "quiet": 0, "strong": 4, "near_full": 0, "gap_runs": 0, "gap_blocks": 0, "max_gap": 0}
+            },
+            "trial_voice": {"frames": 1, "voiced": 1, "strong": 1, "longest": 1}
+          },
+          "peak": {
+            "status": "unavailable",
+            "text": null,
+            "guess": null,
+            "failure": "quality",
+            "quality": 1,
+            "replay": {"primary_peak": 0.0, "probe_peak": 1.0, "primary_ms": 80, "probe_ms": 880},
+            "levels": {
+              "samples": 1280,
+              "peak_abs": 8192,
+              "rms_floor": 8192,
+              "bias_abs": 8192,
+              "zeros": 0,
+              "zero_run": 0,
+              "repeat_frames": 0,
+              "near_full": 0,
+              "rails": 0,
+              "x2_limit": 0,
+              "x4_limit": 1280,
+              "windows": {"blocks": 4, "quiet": 0, "strong": 4, "near_full": 0, "gap_runs": 0, "gap_blocks": 0, "max_gap": 0}
+            },
+            "trial_voice": {"frames": 1, "voiced": 1, "strong": 1, "longest": 1}
+          },
+          "hp100": {"status": "unavailable", "text": null, "guess": null, "failure": "timeout"}
+        }
+      }
+    ]
+  }
+}

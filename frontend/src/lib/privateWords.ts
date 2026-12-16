@@ -1,9 +1,9 @@
 import type { PrivateRow } from './privateReview'
 
 const slots = ['first', 'second', 'third', 'neutral', 'other_neutral', 'peak', 'hp100'] as const
-type Slot = typeof slots[number]
+export type WordSlot = typeof slots[number]
 
-function reading(row: PrivateRow, slot: Slot) {
+function reading(row: PrivateRow, slot: WordSlot) {
   if (slot === 'first') {
     const status = row.evaluation.primary_status
     return !status || status === 'ok' ? row.text : null
@@ -19,6 +19,10 @@ function reading(row: PrivateRow, slot: Slot) {
 export function wordSlots(row: PrivateRow) {
   if (typeof Intl.Segmenter !== 'function') return []
   return slots.filter(slot => reading(row, slot)?.trim())
+}
+
+export function lacksSegmenter(row: PrivateRow) {
+  return typeof Intl.Segmenter !== 'function' && slots.some(slot => reading(row, slot)?.trim())
 }
 
 // Expand the finite vocabulary, never stem or partially match the input.
@@ -48,16 +52,19 @@ function matches<T extends string>(groups: readonly (readonly [T, ...string[]])[
   return groups.flatMap(([label, ...forms]) => forms.some(form => words.has(form)) ? [label] : [])
 }
 
-export function wordMarkers(row: PrivateRow, slot: Slot) {
+// A successful regex match can leave the entire transcript in RegExp.input.
+// Treat period-separated speech as distinct words even without a space.
+function parts(text: string, segmenter: Intl.Segmenter) {
+  return segmenter.segment(text.toLowerCase().normalize('NFC').replaceAll('.', ' '))
+}
+
+export function wordMarkers(row: PrivateRow, slot: WordSlot) {
   const text = reading(row, slot)
   if (!text?.trim() || typeof Intl.Segmenter !== 'function') return null
-  // A successful regex match can leave the entire transcript in RegExp.input.
-  // Treat period-separated speech as distinct words even without a space.
-  const parts = new Intl.Segmenter('es-UY', { granularity: 'word' })
-    .segment(text.toLowerCase().normalize('NFC').replaceAll('.', ' '))
+  const segments = parts(text, new Intl.Segmenter('es-UY', { granularity: 'word' }))
   const words = new Set<string>()
   let names = 0, first = false
-  for (const { segment, isWordLike } of parts) {
+  for (const { segment, isWordLike } of segments) {
     if (!isWordLike) continue
     if (segment === 'nexa') {
       if (!words.size) first = true
@@ -75,4 +82,64 @@ export function wordMarkers(row: PrivateRow, slot: Slot) {
     negations: matches(negations, words),
     references: matches(references, words),
   }
+}
+
+// Synthetic phrases only. Neither a transcript nor a predicted intent can
+// supply the selection. Keep the reference separate from lexical markers.
+export const spokenPhrases = Object.freeze({
+  'light-off': 'Nexa, apagá la luz',
+  'light-on': 'Nexa, prendé la luz',
+  'desk-on': 'Nexa, prendé el escritorio',
+  'desk-off': 'Nexa, apagá el escritorio',
+  time: 'Nexa, ¿qué hora es?',
+  'desk-state': 'Nexa, ¿cómo está la luz del escritorio?',
+})
+
+type Edits = { substitutions: number; missing: number; added: number }
+const total = (e: Edits) => e.substitutions + e.missing + e.added
+
+// Stream one reading, retaining two rows of numeric counts for at most
+// seven reference words. Equal costs prefer substitution, then deletion.
+function distance(reference: string[], text: string, segmenter: Intl.Segmenter) {
+  if (text.length > 4096) return null
+  let previous = Array.from({ length: reference.length + 1 }, (_, missing) =>
+    ({ substitutions: 0, missing, added: 0 }))
+  let count = 0
+  for (const { segment, isWordLike } of parts(text, segmenter)) {
+    if (!isWordLike) continue
+    const next = [{ substitutions: 0, missing: 0, added: ++count }]
+    for (let i = 0; i < reference.length; i++) {
+      const diagonal = previous[i]!
+      const omit = next[i]!
+      const insert = previous[i + 1]!
+      if (reference[i] === segment) next.push(diagonal)
+      else if (total(diagonal) <= Math.min(total(omit), total(insert))) {
+        next.push({ ...diagonal, substitutions: diagonal.substitutions + 1 })
+      } else if (total(omit) <= total(insert)) {
+        next.push({ ...omit, missing: omit.missing + 1 })
+      } else next.push({ ...insert, added: insert.added + 1 })
+    }
+    previous = next
+  }
+  if (!count) return null
+  const edits = previous[reference.length]!
+  return { ...edits, rate: total(edits) / reference.length }
+}
+
+export function compareReference(row: PrivateRow, id: string) {
+  if (typeof id !== 'string' || !Object.hasOwn(spokenPhrases, id) || typeof Intl.Segmenter !== 'function') return null
+  const segmenter = new Intl.Segmenter('es-UY', { granularity: 'word' })
+  const phrase = spokenPhrases[id as keyof typeof spokenPhrases]
+  const reference = [...parts(phrase, segmenter)].filter(p => p.isWordLike).map(p => p.segment)
+  if (!reference.length) return null
+  const rows = slots.flatMap(slot => {
+    if (slot !== 'first' && slot !== 'second' && slot !== 'third' && !row.signal_trials?.[slot]) return []
+    const text = reading(row, slot)
+    const errors = text ? distance(reference, text, segmenter) : null
+    // Empty, missing and rejected readings have no observed words. A
+    // punctuation-only result was observed and should remain distinguishable.
+    const reason = text?.trim() && !errors ? (text.length > 4096 ? 'length' : 'wordless') : undefined
+    return [{ slot, errors, ...(reason ? { reason } : {}) }]
+  })
+  return { words: reference.length, rows }
 }

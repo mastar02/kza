@@ -1,5 +1,7 @@
 //! In-memory authenticated synthetic delivery through the review worker gates.
 
+mod turn_wire;
+
 use super::*;
 use crate::pipeline::review::{IDLE, Purpose, archive};
 use nexa_llm::CancellationToken;
@@ -116,6 +118,9 @@ async fn trial_voice_is_opt_in_for_one_attempt_and_never_admits_text() {
     r.finish_signal(&rev, id, checked, Ok(&reply), NOW);
     let encoded = read(&wire).unwrap();
     assert_eq!(encoded.matches("trial_voice").count(), 1);
+    let mut extended: Value = serde_json::from_str(&wire).unwrap();
+    extended["turn_signals"] = json!(true);
+    assert_eq!(read(&extended.to_string()).unwrap(), encoded);
     let mut doc: Value = serde_json::from_str(&encoded).unwrap();
     let other = &mut doc["rows"][0]["signal_trials"]["other_neutral"];
     assert!(other["text"].is_null());
@@ -353,4 +358,73 @@ async fn changes_after_open_skip_the_scan_without_a_new_grant_or_longer_lease() 
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn turn_signals_require_the_explicit_full_prefix_and_an_active_private_window() {
+    let (_dir, r) = opened(true).await;
+    let rev = r.status(NOW).await.revision;
+    let mut request: Value = serde_json::from_str(&query(&rev)).unwrap();
+    let read = |s: &str| r.transcript_page(s, NOW);
+    let invalid =
+        |s: String| assert_eq!(read(&s).unwrap_err().code(), tonic::Code::InvalidArgument);
+    for field in ["quality_reasons", "channel_timing", "trial_voice"] {
+        request[field] = json!(true);
+    }
+    let legacy = request.to_string();
+    request["turn_signals"] = json!(true);
+    let wire = request.to_string();
+    for field in ["quality_reasons", "channel_timing", "trial_voice"] {
+        let mut missing = request.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        invalid(missing.to_string());
+    }
+    for value in [
+        json!(false),
+        Value::Null,
+        json!(1),
+        json!("true"),
+        json!({}),
+        json!([true]),
+    ] {
+        request["turn_signals"] = value;
+        invalid(request.to_string());
+    }
+    invalid(format!(
+        r#"{},"turn_signals":true}}"#,
+        wire.trim_end_matches('}')
+    ));
+    invalid(json!(["private_review", "living", rev, 0, true, true, true, true]).to_string());
+    let mut u = turn();
+    u.kind = UtteranceKind::FollowUp.into();
+    u.follow_up_of = "previous".into();
+    r.attempt(&u, NOW);
+    let prior = read(&legacy).unwrap();
+    assert!(!prior.contains("signal_trials"));
+    let mut doc: Value = serde_json::from_str(&read(&wire).unwrap()).unwrap();
+    let row = &mut doc["rows"][0];
+    assert_eq!(row["kind"], "follow_up");
+    assert_eq!(row["signal_trials"]["neutral"]["status"], "pending");
+    row.as_object_mut().unwrap().remove("signal_trials");
+    assert_eq!(doc.to_string(), prior);
+    assert_eq!(read(&legacy).unwrap(), prior);
+    let changing = r.register_change().unwrap();
+    assert!(read(&wire).is_err());
+    drop(changing);
+    r.forget(&u.utterance_id);
+    assert!(!read(&wire).unwrap().contains("signal_trials"));
+    r.configure(request_state(false, ""), Arc::new(TestClock))
+        .await
+        .unwrap();
+    assert!(read(&wire).is_err());
+    let (_dir, without_private) = opened(false).await;
+    request["turn_signals"] = json!(true);
+    request["revision"] = json!(without_private.status(NOW).await.revision);
+    assert_eq!(
+        without_private
+            .transcript_page(&request.to_string(), NOW)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
 }

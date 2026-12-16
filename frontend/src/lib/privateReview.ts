@@ -360,13 +360,18 @@ function signalTrials(value: unknown, row: PrivateRow): SignalTrials {
   // admission. channelCard matched each complete 80 ms frame to duration.
   const ambient = kind === 'conversation' && origin === 'ambient' && !row.continues && !row.interrupted &&
     channels && channels.frames >= 10 && channels.frames <= 87
+  // A recovered or subsequent turn must carry its own complete channel
+  // evidence. It cannot borrow the original command's other channel.
+  const turn = (kind === 'recovered' || kind === 'follow_up') && origin === kind &&
+    channels && channels.frames <= 87
   if (paired) {
     if (kind !== 'command' || (origin !== 'direct' && origin !== 'ambiguous') || !channels || channels.frames > 87) {
       throw new Error('Invalid paired signal trial')
     }
     keys.push('other_neutral')
   }
-  if ((kind !== 'command' && kind !== 'incomplete' && !ambient) || duration > 7000 || !trials || !exact(trials, keys)) {
+  if ((kind !== 'command' && kind !== 'incomplete' && !ambient && !turn) ||
+      duration > 7000 || !trials || !exact(trials, keys)) {
     throw new Error('Invalid private signal comparison')
   }
   const neutral = signalReading(trials.neutral, duration)
@@ -660,7 +665,8 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
     const row = record(item)
     if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'windows') ||
         Object.hasOwn(row, 'other_neutral') || Object.hasOwn(row, 'paired_windows') ||
-        Object.hasOwn(row, 'trial_voice') || trialVoiceKeys.some(key => Object.hasOwn(row, key)) ||
+        Object.hasOwn(row, 'turn_signals') || Object.hasOwn(row, 'trial_voice') ||
+        trialVoiceKeys.some(key => Object.hasOwn(row, key)) ||
         timingFields.some(key => Object.hasOwn(row, key)) ||
         Object.hasOwn(row, 'rate_replay') || rateKeys.some(key => Object.hasOwn(row, key)) ||
         Object.hasOwn(row, 'quality_reasons') || Object.hasOwn(row, 'quality') ||

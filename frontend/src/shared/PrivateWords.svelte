@@ -1,9 +1,12 @@
 <script lang="ts">
+  import PrivateReference from './PrivateReference.svelte'
   import type { PrivateRow } from '../lib/privateReview'
-  import { wordMarkers, wordSlots } from '../lib/privateWords'
+  import { lacksSegmenter, wordMarkers, wordSlots } from '../lib/privateWords'
 
   let { row }: { row: PrivateRow } = $props()
   let open = $state(false)
+  // A close followed immediately by a reopen can emit one toggle, still open.
+  let expansion = $state(0)
   const slots = $derived(wordSlots(row))
   const active = $derived(row.channels?.live_channel)
   const labels = $derived({
@@ -14,8 +17,18 @@
   })
 </script>
 
+{#snippet reference()}
+  {#key [row, row.index, expansion]}
+    <PrivateReference {row} {labels} />
+  {/key}
+{/snippet}
+
 {#if slots.length >= 2}
-  <details class="private-words" bind:open>
+  <details class="private-words" ontoggle={event => {
+    if (event.target !== event.currentTarget) return
+    open = event.currentTarget.open
+    expansion++
+  }}>
     <summary>Comparar palabras · {slots.length} lecturas</summary>
     {#if open}
       <table aria-label="Palabras por lectura de este tramo">
@@ -53,8 +66,13 @@
         Se buscan «no», «ni», «nunca», «jamás», «tampoco», «sin», luz, luces, sala y los nombres de las cuatro salas.
         Las citas también cuentan. Las negaciones se muestran sin asignarlas a un verbo.
         Estas palabras no verifican la lectura ni autorizan acciones.</p>
+      {@render reference()}
     {/if}
   </details>
+{:else if slots.length === 1}
+  {@render reference()}
+{:else if lacksSegmenter(row)}
+  <p class="muted">El navegador no permite separar palabras. No se puede calcular la tasa de error para este tramo.</p>
 {/if}
 
 <style>
