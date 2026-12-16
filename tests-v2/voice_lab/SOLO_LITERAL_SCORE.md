@@ -75,3 +75,35 @@ nativas sin perder aciertos, sumar exposiciones o errores peligrosos,
 borrar negaciones ni añadir contactos dobles en ningún banco. Los perfiles
 y voces repetidos están correlacionados. Se mide una clasificación aislada.
 No se autoriza actuación, respuesta, llamada, cambio de permiso ni despliegue.
+
+## Lectura del resultado
+
+`methods` contiene `cur`, `h90`, `speech` y `named`. En cada método se puede
+consultar `requests`, `by_intent`, `by_group`, `by_voice` y `controls`. Los
+tres desgloses de pedidos de apagado en `by_group` son `off_here`,
+`off_escritorio` y `room_off`. El grupo `out_of_vocabulary` se define por
+la intención registrada, sin deducir qué redacción aceptaría la gramática.
+
+- `waves` es el denominador. En pedidos equivale a `no_read` más los
+  conteos `abstained`, `wrong` y `exact` de `first`. `any` cuenta ondas
+  con al menos un caso y `clip_counts` cuenta recortes. `first_indices`
+  conserva los índices originales de las primeras lecturas seleccionadas.
+- `target_exact` compara únicamente la sala literal. `scope_changed` detecta
+  el cambio entre lámpara y grupo aun cuando ambos digan «escritorio».
+  `target_applicable` y `effect_applicable` indican cuántos pedidos llevan
+  destino o plan, respectivamente. `same_effect_changed_target` distingue
+  un plan coincidente que cambió el destino literal.
+- En `controls.all`, `any.proposed` incluye toda propuesta literal. Las
+  señales de `lexical` proceden del diagnóstico de SI1 sobre las primeras
+  lecturas. Se calculan independientemente de las etiquetas. La misma
+  cadena de entrada exige una única pareja en los tres métodos fuente.
+- `risk_ids` reúne los ID afectados por cada riesgo. En `comparisons`,
+  por ejemplo `speech_vs_cur`, los campos de acierto contienen `gained`
+  y `lost`. Los riesgos de `request_risks` y `controls` contienen `added`
+  y `removed`. Una misma onda puede presentar varios riesgos.
+
+Las pruebas se ejecutan sin modelos desde `tests-v2/voice_lab`.
+
+```sh
+python -B -m pytest -p no:cacheprovider -q test_solo_literal_score.py test_solo_island_score.py
+```
