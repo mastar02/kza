@@ -285,11 +285,15 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 if context.done() or context.cancelled():
                     return 0.0
                 rpc = context.time_remaining()
-                if not trial:
-                    return rpc
-                # Older clients enforce only a local two-second timeout. Include
-                # admission, GPU queueing and inference even if gRPC has no deadline.
-                local = _TRIAL_RPC_S - (time.perf_counter_ns() - obs.started_ns) / 1e9
+                # Include loading, queueing and inference even for older clients
+                # that enforce the timeout locally without a gRPC deadline.
+                elapsed_ns = time.perf_counter_ns() - obs.started_ns
+                if trial:
+                    local = _TRIAL_RPC_S - elapsed_ns / 1e9
+                else:
+                    # Brain's 18 s CPU budget. Subtract in ns to avoid rounding
+                    # the last 100 ms above the reply margin.
+                    local = (18_000_000_000 - elapsed_ns) / 1e9
                 return local if rpc is None else min(rpc, local)
 
             replay = None

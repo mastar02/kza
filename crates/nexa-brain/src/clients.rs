@@ -252,13 +252,16 @@ impl AudioClient for UdsAudio {
 pub struct UdsMl(pub MlServiceClient<Channel>);
 
 pub(crate) const ACTIVE_REVIEW_RPC: Duration = Duration::from_secs(2);
+pub(crate) const PRIVATE_COMPARISON_RPC: Duration = Duration::from_secs(18);
 
 fn transcribe_request(input: v1::TranscribeRequest) -> Request<v1::TranscribeRequest> {
     let mut request = Request::new(input);
-    if request.get_ref().mode() == v1::SttMode::SignalTrial {
-        // The local timeout still includes transport time. Let the worker
-        // skip optional diagnostics before they could displace valid text.
-        request.set_timeout(ACTIVE_REVIEW_RPC);
+    // The local timeout still includes transport time. Let the worker
+    // skip optional diagnostics before they could displace valid text.
+    match request.get_ref().mode() {
+        v1::SttMode::SignalTrial => request.set_timeout(ACTIVE_REVIEW_RPC),
+        v1::SttMode::Review => request.set_timeout(PRIVATE_COMPARISON_RPC),
+        _ => {}
     }
     request
 }
