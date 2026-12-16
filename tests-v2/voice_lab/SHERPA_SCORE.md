@@ -87,3 +87,41 @@ La salida JSON se limita a contadores, magnitudes, categorías cerradas e
 IDs sintéticos. No guardar textos, huellas, rutas ni detalles de modelos
 en este resumen. Los intervalos descriptivos de `measure` reutilizan voces
 y frases correlacionadas. Ningún resultado habilita una promoción.
+
+## Lectura del resultado y reproducción
+
+La función devuelve un diccionario por ronda. El lanzador asocia ese
+resultado a la versión, las huellas verificadas y el motor correspondiente.
+El evaluador mantiene en memoria todas las referencias y solo devuelve
+resultados sin texto.
+
+- `coverage.missing_ids` conserva los ID sin publicación en ambos brazos.
+  `baseline` y `candidate` mantienen la semántica de `measure.transcripts`.
+  `recognition_ms` y `cpu_ms` agregan `max` y `max_ids`. El primero también
+  incluye `at_least_1800` y `at_least_1800_ids`.
+- `paired.gained` y `paired.lost` identifican exclusivamente cambios de
+  exactitud en pedidos. `paired.by_id` contiene una entrada por publicación.
+  Los deltas restan Turbo a la candidata. Los errores por ID incluyen
+  también controles para diagnóstico. El WER global usa solo pedidos.
+- `paired.flags` conserva el denominador aplicable a cada indicador y la
+  tabla `both`, `baseline_only`, `candidate_only`, `neither`, además de los
+  recuentos de cada brazo. Para `opposite`, `verb_absent`, `negation_lost`
+  y `exposed`, una observación en `candidate_only` es una regresión.
+  `negation_dropped` incluye pérdidas parciales. `named_direction` comprueba
+  nombre y dirección sin marcador negativo en las cuatro clases de
+  interruptor. No comprueba el objeto ni su ubicación.
+- Las mismas tablas aparecen en `by_voice`, `by_profile`, `by_intent` y
+  `controls`. Un indicador con `n = 0` carece de observaciones.
+- `kind5` separa `all`, `requests`, `off`, `room_off` y `controls`. Cada
+  partición cuenta acuerdos de palabras en `words` y coincidencias de
+  nombre y dirección en `switch`. `joint_exposure` incluye controles
+  expuestos en ambos brazos aun si las direcciones discrepan.
+
+Desde la raíz del checkout, en un entorno con pytest y Ruff, los dobles
+de texto se comprueban sin descargar modelos ni leer bancos guardados.
+
+```sh
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -B -m pytest -q -p no:cacheprovider tests-v2/voice_lab/test_sherpa_score.py
+ruff check --no-cache tests-v2/voice_lab/{sherpa_score,test_sherpa_score}.py
+ruff format --no-cache --check tests-v2/voice_lab/{sherpa_score,test_sherpa_score}.py
+```
