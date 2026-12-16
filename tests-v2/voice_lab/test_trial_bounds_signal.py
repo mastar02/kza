@@ -38,7 +38,8 @@ class Session:
 @pytest.mark.parametrize("frames,tail", [(1, 0), (2, 100), (3, 1279), (87, 640)])
 def test_last_complete_window_and_stateful_context(frames, tail, scalar):
     n = frames * 1280 + tail
-    samples = np.linspace(0.1, 0.9, n, dtype=np.float32)
+    samples = np.arange(n, dtype=np.int32) % 24000 + 3500
+    samples = samples.astype(np.float32) / 32768
     steps = frames * 1280 // 512
     session = Session(samples, [0.1] * (steps - 1) + [0.5], scalar)
     assert run.reference(session, samples, scalar) == (
@@ -220,3 +221,36 @@ def test_absence_is_not_a_shift_and_equal_start_does_not_require_equal_end():
 def test_empty_stratum_keeps_explicit_zeros():
     assert score.effects([], "strong")["shifts"]["clips"] == 0
     assert score.positions([], "voice")["absent"] == 0
+
+
+@pytest.mark.parametrize("x", [0.1, 1.0, -2.0, np.inf, np.nan])
+def test_oracle_rejects_non_pcm_input_before_squaring(x):
+    samples = np.full(1280, x, np.float32)
+    with pytest.raises(Invalid):
+        run.reference(None, samples, True)
+
+
+def test_empty_transcript_changes_activity_without_a_lexical_pair():
+    x = run.summaries([0, 0, 2])
+    y = run.summaries([2, 0, 0])
+    bounds = {(0, "quiet", "neutral"): x, (0, "quiet", "peak"): y}
+    readings = {0: {"quiet": {"neutral": "...", "peak": "dos"}}}
+    obs = score.observation(
+        {"whole": 3, "text": "dos"}, {"index": 0}, readings, bounds, "quiet", "peak"
+    )
+    assert not obs.both_read
+    effect = score.effects([obs], "strong")
+    assert effect["shifts"]["first"]["earlier2"] == 1
+    assert effect["missing_text_by_start"]["earlier2"] == 1
+    assert sum(effect["word_errors_by_start"]["earlier2"].values()) == 0
+
+
+def test_duplicate_indices_and_wrong_profile_order_are_not_reconciled(monkeypatch):
+    indices, digests, counts, records = fixture()
+    for rows in records.values():
+        rows[:] = [row for row in rows if row[0] == 1] * 2
+    with pytest.raises(Invalid, match="^ac6_duplicate$"):
+        score.analyze([1, 1], digests, counts, records)
+    monkeypatch.setattr(score.rec, "PROFILES", ("peak", "neutral", "hp100"))
+    with pytest.raises(Invalid, match="^ac6_profiles$"):
+        score.analyze(indices, digests, counts, records)

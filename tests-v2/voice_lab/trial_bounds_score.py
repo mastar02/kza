@@ -10,7 +10,7 @@ from experiment import require
 from trial_voice_parity_score import distribution
 
 FIELDS = {"voice": (4, 5), "strong": (6, 7)}
-ADJUSTED = rec.PROFILES[1:]
+ADJUSTED = ("peak", "hp100")
 
 
 def validate(summary, counters):
@@ -46,6 +46,12 @@ def validate(summary, counters):
 
 def analyze(indices, digests, counts, records):
     require(type(records) is dict and set(records) == set(rec.PASSES), "ac6_records")
+    require(
+        rec.PASSES == ("forward", "reverse")
+        and rec.PROFILES == ("neutral", *ADJUSTED)
+        and rec.LEVELS == ("native", "quiet"),
+        "ac6_profiles",
+    )
     measurements = {}
     performance = {}
     for name in rec.PASSES:
@@ -66,6 +72,7 @@ def analyze(indices, digests, counts, records):
             value = validate(result, historical)
             require(value == validate(reference, historical), "ac6_disagreement")
             if name == rec.PASSES[0]:
+                require(key not in measurements, "ac6_duplicate")
                 measurements[key] = value
             else:
                 require(measurements[key] == value, "ac6_reordering")
@@ -119,21 +126,24 @@ class Event(NamedTuple):
     adjusted: tuple
     errors_before: int
     errors_after: int
+    both_read: bool = True
 
 
 def observation(row, clip, readings, bounds, level, profile):
     i = clip["index"]
     ref = tuple(measure.words(row["text"]))
 
-    def errors(p):
-        return measure.edits(ref, tuple(measure.words(readings[i][level][p])))
+    before, after = (
+        tuple(measure.words(readings[i][level][p])) for p in ("neutral", profile)
+    )
 
     return Event(
         row["whole"],
         bounds[i, level, "neutral"],
         bounds[i, level, profile],
-        errors("neutral"),
-        errors(profile),
+        measure.edits(ref, before),
+        measure.edits(ref, after),
+        bool(before and after),
     )
 
 
@@ -141,6 +151,7 @@ def effects(events, cls):
     a, _ = FIELDS[cls]
     endpoints = shifts([(e.base, e.adjusted) for e in events], cls)
     buckets = {}
+    missing = Counter()
     for key in ("earlier2", "earlier1", "same", "later1", "later2"):
         buckets[key] = dict(fewer=0, equal=0, more=0, delta=0)
     for e in events:
@@ -150,19 +161,23 @@ def effects(events, cls):
         key = ("earlier2", "earlier1", "same", "later1", "later2")[
             max(0, min(4, 2 + after - before))
         ]
+        if not e.both_read:
+            missing[key] += 1
+            continue
         group = buckets[key]
         delta = e.errors_after - e.errors_before
         group["fewer" if delta < 0 else "more" if delta > 0 else "equal"] += 1
         group["delta"] += delta
     for key, bucket in buckets.items():
         require(
-            sum(bucket[k] for k in ("fewer", "equal", "more"))
+            sum(bucket[k] for k in ("fewer", "equal", "more")) + missing[key]
             == endpoints["first"][key],
             "ac6_terms",
         )
     return dict(
         waves=len({e.wave for e in events}),
         shifts=endpoints,
+        missing_text_by_start={k: missing[k] for k in buckets},
         word_errors_by_start=buckets,
     )
 
@@ -172,7 +187,7 @@ def groups(rows, arm, readings, bounds, level, profile):
     events = [
         (clip["complete"], observation(row, clip, readings, bounds, level, profile))
         for row in rows
-        for clip in row[arm]
+        for clip in score.pcm.checked_clips(row, arm)
     ]
     return {
         group: {

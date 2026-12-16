@@ -8,8 +8,9 @@ import time
 
 import numpy as np
 
-import activity_record as rec
 import activity_pcm as pcm
+import activity_record as rec
+from signal_views import pcm_units
 import trial_voice_parity_inputs as vad
 import trial_voice_parity_score as stats
 from experiment import require
@@ -40,10 +41,12 @@ def summaries(classes):
 
 def reference(session, samples, scalar):
     """Assign each completed window to the block containing its final sample."""
+    # Enforce the same PCM16/32768 domain before squaring signed units.
+    signed = pcm_units(samples)
     frames = len(samples) // FRAME
-    require(1 <= frames <= 87, "ac6_length")
+    require(1 <= frames <= 87 and len(samples) <= 112000, "ac6_length")
     x = samples[: frames * FRAME]
-    units = (x * 32768).astype(np.int64).reshape(frames, FRAME)
+    units = signed[: frames * FRAME].astype(np.int64).reshape(frames, FRAME)
     buffered = np.pad(x, (CONTEXT, 0))
     state = np.zeros((2, 1, 128), dtype=np.float32)
     sr = np.array(16000 if scalar else [16000], dtype=np.int64)
@@ -79,7 +82,14 @@ def oracle(model, ort):
     opts.log_severity_level = 4
     session = ort.InferenceSession(model, opts, providers=["CPUExecutionProvider"])
     require(session.get_providers() == ["CPUExecutionProvider"], "ac6_provider")
-    shape = next(i.shape for i in session.get_inputs() if i.name == "sr")
+    shapes = {i.name: i.shape for i in session.get_inputs()}
+    require(shapes.keys() == {"input", "state", "sr"}, "ac6_model")
+    shape = shapes["sr"]
+    require(
+        shape == []
+        or (len(shape) == 1 and (shape[0] in (None, -1, 1) or type(shape[0]) is str)),
+        "ac6_model",
+    )
     return session, shape == []
 
 
@@ -88,7 +98,9 @@ def checked(engine, x):
     counts = stats.counts(value)
     require(value.valid_bounds(), "ac6_extension")
     b = value.bounds
-    return (*counts, b.first, b.last, b.first_strong, b.last_strong)
+    result = (*counts, b.first, b.last, b.first_strong, b.last_strong)
+    require(all(type(n) is int for n in result), "ac6_extension")
+    return result
 
 
 def acquire(root, data, indices, model):
