@@ -11,6 +11,8 @@ mod command_tail;
 mod compound_evidence;
 #[path = "voice_admission/light_repair.rs"]
 mod light_repair;
+#[path = "voice_admission/modal_pair.rs"]
+mod modal_pair;
 
 const LIVING: &str = "light.grupo_living";
 const HALL: &str = "light.pasillo";
