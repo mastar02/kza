@@ -78,6 +78,13 @@ def segments(cases, decisions):
         clips = []
         for d in decisions[key]:
             c = d.cut
+            require(
+                all(
+                    type(t) is int
+                    for t in (c.start, c.end, c.onset, c.decided, c.quiet_before)
+                ),
+                "si1_interval",
+            )
             start, end = c.start * FRAME, c.end * FRAME
             require(
                 previous <= start < end <= c.decided * FRAME <= case["samples"]
@@ -277,8 +284,38 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         run(args.root, args.output, args.verify)
+    except Invalid as exc:
+        # Deliberately avoid printing free-form data from nested readers.
+        known = (
+            "si1_runner",
+            "si1_model_path",
+            "si1_weights",
+            "si1_decision_keys",
+            "si1_interval",
+            "si1_gpu",
+            "si1_recognize",
+            "si1_metadata",
+            "si1_unexpected_file",
+            "si1_artifact",
+            "si1_evidence",
+            "si1_regeneration",
+            "si1_baselines",
+            "si1_changed",
+            "si1_location",
+            "si1_report",
+            "si1_inventory",
+            "si1_destination",
+            "si1_source_changed",
+            "si1_model_changed",
+            "si1_regression",
+            "frozen_clip_order",
+            "frozen_crop_mismatch",
+            "frozen_pcm_mismatch",
+        )
+        reason = next((k for k in known if exc.args == (k,)), "invalid_input")
+        print("SI1 rechazado", reason, file=sys.stderr)
+        return 2
     except (
-        Invalid,
         ValueError,
         RuntimeError,
         AttributeError,
@@ -288,6 +325,7 @@ def main(argv=None):
         IndexError,
         KeyError,
         OverflowError,
+        ImportError,
         wave.Error,
     ):
         print("SI1 rechazado", file=sys.stderr)

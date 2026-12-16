@@ -103,6 +103,8 @@ def test_keep_missing_and_not_named():
         {K: [view(), view()]},
         {K: [view(0, 3, 2)]},
         {K: [view(0, 0)]},
+        {K: [view(False, 1)]},
+        {K: [view(0, 1.0)]},
         {K: [view(-1, 1)]},
         {K: [view(0, 1, 4)]},
     ],
@@ -230,6 +232,26 @@ def test_report_requires_external_pin_and_checks_regenerated_body(
     path.write_bytes(si.encoded(raw))
     with pytest.raises(si.Invalid):
         si.run(root, dest, si.exp.digest(path))
+
+
+@pytest.mark.parametrize(
+    "reason,expected",
+    [
+        ("untrusted example", "invalid_input"),
+        ("si1_location", "si1_location"),
+        ("si1_location\nextra", "invalid_input"),
+    ],
+)
+def test_cli_failure_has_a_closed_vocabulary(
+    tmp_path, monkeypatch, capsys, reason, expected
+):
+    def failed(*args):
+        raise si.Invalid(reason)
+
+    monkeypatch.setattr(si, "run", failed)
+    monkeypatch.setattr(si.os, "umask", lambda _: 0o077)
+    assert si.main([str(tmp_path), str(tmp_path / "si1-trial")]) == 2
+    assert capsys.readouterr().err == "SI1 rechazado " + expected + "\n"
 
 
 def test_failed_run_does_not_publish_or_clobber(tmp_path, monkeypatch):
