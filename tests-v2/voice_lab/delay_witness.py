@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from itertools import permutations
 from pathlib import Path
 
 import array_delay as delay
@@ -84,6 +85,16 @@ def _bind_stages(base, test, paired, original, transport):
     return a, b
 
 
+def _count(collector):
+    n = 0
+    for clips, series in zip(collector.clips, collector.series, strict=True):
+        require(set(clips) == set(series) == set(native.probe.ARMS), "different_arms")
+        for name, events in clips.items():
+            require(len(events) == len(series[name]), "missing_levels")
+            n += len(events)
+    return n
+
+
 def evaluate(base, test, bank, original, paired, old, new):
     plan = old["plan"]
     transport = delay.grid.transport(plan)
@@ -113,7 +124,7 @@ def evaluate(base, test, bank, original, paired, old, new):
         collector,
         len(plan["trials"]),
     )
-    n = sum(len(events) for trial in collector.clips for events in trial.values())
+    n = _count(collector)
     require(
         n > 0
         and same(
@@ -145,7 +156,7 @@ def run(args):
             for p in (args.bank, args.baseline, args.witness, args.output)
         )
         and bank.name == "holdout"
-        and len({bank, base, test}) == 3
+        and all(not a.is_relative_to(b) for a, b in permutations((bank, base, test), 2))
         and all(not output.is_relative_to(p) for p in (bank, base, test))
         and not output.exists()
         and output.parent.is_dir(),
@@ -196,13 +207,28 @@ def main(argv=None):
     try:
         print(json.dumps(run(p.parse_args(argv)), sort_keys=True))
         return 0
+    except exp.Invalid as error:
+        # Never echo user input or an arbitrary exception detail.
+        known = {
+            "changed_plan_or_trace",
+            "changed_publication_or_signal",
+            "changed_original",
+            "changed_witness",
+            "changed_runners",
+            "invalid_receipt",
+            "inputs_changed",
+            "missing_levels",
+        }
+        reason = error.args[0] if error.args and type(error.args[0]) is str else ""
+        print(reason if reason in known else "invalid_evidence", file=sys.stderr)
+        return 1
     except (
-        exp.Invalid,
         ValueError,
-        KeyError,
+        LookupError,
+        EOFError,
+        RuntimeError,
         AttributeError,
         TypeError,
-        IndexError,
         OverflowError,
         OSError,
         subprocess.SubprocessError,

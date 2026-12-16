@@ -168,3 +168,35 @@ def test_original_requires_readers_matching_the_historical_tree(monkeypatch):
     monkeypatch.setattr(exp, "version", lambda argv: "unrelated.py")
     with pytest.raises(exp.Invalid, match="changed_runners"):
         audit._original(dict(source=dict(runners={"file": "a"})), capture.BASE)
+
+
+def test_one_level_series_for_each_clip_of_each_arm():
+    c = audit.validation.Collector()
+    c.clips = [{a: [{}, {}] for a in marker.probe.ARMS}]
+    c.series = [{a: [[], []] for a in marker.probe.ARMS}]
+    assert audit._count(c) == 6
+    c.series[0]["primary"].pop()
+    c.series[0]["all_p12"].append([])
+    with pytest.raises(exp.Invalid, match="missing_levels"):
+        audit._count(c)
+
+
+@pytest.mark.parametrize("n", (0, 2))
+def test_truncated_or_extra_observation_fails(n):
+    row = {"index": 0}
+    with pytest.raises(ValueError):
+        audit.compare([row], [row] * n, lambda r: r, 1)
+
+
+def test_unknown_validation_errors_never_disclose_paths(monkeypatch, capsys):
+    def fail(_):
+        raise exp.Invalid("untrusted detail")
+
+    monkeypatch.setattr(audit, "run", fail)
+    assert (
+        audit.main(
+            ["a", "b", "c", "d", "--original-pin", "pin", "--witness-pin", "pin"]
+        )
+        == 1
+    )
+    assert capsys.readouterr().err == "invalid_evidence\n"
