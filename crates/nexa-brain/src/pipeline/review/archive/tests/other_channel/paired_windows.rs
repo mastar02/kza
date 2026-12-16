@@ -87,6 +87,82 @@ fn only_the_other_card_gets_one_whole_pair_even_when_its_text_is_empty() {
 }
 
 #[test]
+fn channel_timing_keeps_the_sign_on_either_active_channel_and_expires_with_the_row() {
+    use crate::pipeline::review::archive::Detail;
+
+    const N: usize = FRAME * 48;
+    let mut seed = 91u32;
+    let a: Vec<i16> = (0..N / 160)
+        .flat_map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            std::iter::repeat_n(if seed & 1 == 0 { 20 } else { 2048 }, 160)
+        })
+        .collect();
+    // Displace only the second channel by seven ticks. The raw contrast
+    // has differences in both directions. All of them vanish in phase.
+    let mut b = a.clone();
+    b.rotate_right(7 * 160);
+    for (live, active, peer, delay) in [(0, &a, &b, 7), (1, &b, &a, -7)] {
+        let (mut u, _) = pair(1, live, N / FRAME);
+        u.pcm_f32le = active
+            .iter()
+            .flat_map(|&x| (f32::from(x) / 32768.0).to_le_bytes())
+            .collect();
+        let pcm: Vec<u8> = peer.iter().copied().flat_map(i16::to_le_bytes).collect();
+        let channels = u.channels.as_mut().unwrap();
+        let energy = a.iter().map(|x| u64::from(x.unsigned_abs()).pow(2)).sum();
+        channels.energy.fill(energy);
+        channels.voice_energy.fill(energy);
+        channels.clipped_samples.fill(0);
+        channels.zero_frames.fill(0);
+        let mut archive = Archive::new().unwrap();
+        insert(&mut archive, &u);
+        let id = archive.other_request(0, &u, NOW).unwrap().index;
+        assert!(archive.attach_other(0, id, &pcm, NOW));
+        let reply = with_replay("Medición", 1);
+        for other in [false, true] {
+            let (_, mut ticket, mut request) = take(&mut archive);
+            assert!(ticket.prepare(&mut request));
+            if other {
+                ticket = archive
+                    .open_signal_pair(id, ticket, &reply, NOW)
+                    .unwrap()
+                    .measure()
+                    .unwrap();
+            }
+            archive.finish_signal(id, ticket, Ok(&reply));
+        }
+        let mut detailed = archive
+            .private_page(0, "living", 0, NOW, Detail::ChannelTiming)
+            .unwrap();
+        let timing = detailed["rows"][0]["signal_trials"]["other_neutral"]
+            .as_object_mut()
+            .unwrap()
+            .remove("channel_timing")
+            .unwrap();
+        assert_eq!(timing["confident_halves"], 2);
+        let c = &timing["contrast"];
+        assert_eq!(c["ticks_10ms"], delay);
+        for k in ["live_zero", "other_zero"] {
+            assert!(c[k].as_u64().unwrap() > 0);
+        }
+        assert_eq!(c["live_corrected"], 0);
+        assert_eq!(c["other_corrected"], 0);
+        assert_eq!(
+            detailed,
+            archive
+                .private_page(0, "living", 0, NOW, Detail::Quality)
+                .unwrap()
+        );
+        archive.forget(&u.utterance_id);
+        assert!(!archive.visible(&detailed));
+        assert_eq!(archive.used, 0);
+    }
+}
+
+#[test]
 fn insufficient_evidence_never_loses_a_valid_individual_reading() {
     for failure in 0..7 {
         let mut neutral = with_replay("Activa", 1);
