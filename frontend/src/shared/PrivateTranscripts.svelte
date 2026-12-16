@@ -1,12 +1,13 @@
 <script lang="ts">
   import { flushSync } from 'svelte'
   import { signalGuide, type SignalRoute } from '../lib/privateSignalGuide'
+  import type { WordSlot } from '../lib/privateWords'
   import PrivateWords from './PrivateWords.svelte'
   import PrivateSignalLevels from './PrivateSignalLevels.svelte'
   import PrivateSignalPairs from './PrivateSignalPairs.svelte'
   import { primaryReference, type SignalSection } from '../lib/privateSignalPairs'
   import { describeGuess, describeMissing, describeMissingSignal, describeOrigin, describePrimary, simulatedOutcome,
-    voiceLabel, type PrivatePage, type PrivateRow, type QualityCode, type Replay, type SignalReading } from '../lib/privateReview'
+    voiceLabel, type PrivatePage, type PrivateRow, type QualityCode, type Replay, type SignalSlot } from '../lib/privateReview'
 
   let { page, busy, load, close }: {
     page: PrivatePage; busy: boolean; load: (before: number) => void; close: () => void
@@ -40,12 +41,17 @@
     return label + (approximate ? ' a unos ' : ' a los ') + Math.round(end) + ' ms'
   }
   const time = new Intl.DateTimeFormat('es-UY', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+  // Keep lexical checks and hypothetical outcomes inside the expanded
+  // crop only. Even a page with identical row numbers gets fresh panels.
+  class TrialPanel {
+    open = $state(false)
+  }
   const groups = $derived.by(() => {
     const seen = new Set<number>()
     return page.rows.map(row => {
       const first = row.session !== null && !seen.has(row.session)
       if (row.session !== null) seen.add(row.session)
-      return { row, first }
+      return { row, first, trials: new TrialPanel() }
     })
   })
   let review: HTMLElement
@@ -129,20 +135,37 @@
   {/if}
 {/snippet}
 
-{#snippet signal(label: string, trial: SignalReading, repeated?: string)}
-  <div>
-    <dt><strong>{label}</strong></dt>
-    <dd>
-      {#if trial.status === 'done'}
-        <p dir="auto">{repeated ?? trial.text}</p>
-        <small class="muted">{describeGuess(trial.guess)}</small>
-      {:else}
-        {@render missing(describeMissingSignal(trial), trial.status === 'unavailable' ? trial.quality : undefined)}
-      {/if}{#if trial.replay}
-        {@render detectorPair(trial.replay, true)}
-      {/if}
-    </dd>
-  </div>
+{#snippet simulation(row: PrivateRow, slot: WordSlot)}
+  {#if row.evaluation.origin === 'direct'}
+    {@const outcome = simulatedOutcome(row, slot)}
+    {#if outcome}
+      <small class="outcome"><strong>Casa ficticia</strong>{outcome}</small>
+    {:else}
+      <small class="muted">Sin simulación para esta lectura.</small>
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet signal(entry: typeof groups[number], slot: SignalSlot, label: string)}
+  {@const row = entry.row}
+  {@const trial = row.signal_trials?.[slot]}
+  {#if trial}
+    <div>
+      <dt><strong>{label}</strong></dt>
+      <dd>
+        {#if trial.status === 'done'}
+          {@const repeated = slot === 'other_neutral' ? sameText(row, trial.text) : undefined}
+          <p dir="auto">{repeated ?? trial.text}</p>
+          <small class="muted">{describeGuess(trial.guess)}</small>
+          {#if entry.trials.open}{@render simulation(row, slot)}{/if}
+        {:else}
+          {@render missing(describeMissingSignal(trial), trial.status === 'unavailable' ? trial.quality : undefined)}
+        {/if}{#if trial.replay}
+          {@render detectorPair(trial.replay, true)}
+        {/if}
+      </dd>
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet levels(label: string, values: readonly (number | null)[], frames: number)}
@@ -191,14 +214,7 @@
       <p dir="auto">{value}</p>
       <small class="muted">{describeGuess(guess)}</small>
       {#if changed}<small class="change">Difiere de la original</small>{/if}
-      {#if row.evaluation.origin === 'direct'}
-        {@const outcome = simulatedOutcome(row, slot)}
-        {#if outcome}
-          <small class="outcome"><strong>Casa ficticia</strong>{outcome}</small>
-        {:else}
-          <small class="muted">Sin simulación para esta lectura.</small>
-        {/if}
-      {/if}
+      {@render simulation(row, slot)}
     {:else}
       {@render missing(empty, slot === 'second' ? row.evaluation.second_quality
         : slot === 'third' ? row.evaluation.third_quality : undefined)}
@@ -212,7 +228,8 @@
     <button onclick={close}>Ocultar transcripciones</button>
   </div>
   <p class="muted">Las voces se numeran desde 1 en cada charla. El ruido puede separar una misma voz o dejarla sin asignar.</p>
-  <p class="muted">Las tres lecturas principales de un pedido directo con «Nexa» al inicio se evalúan por separado en una casa ficticia.
+  <p class="muted">En un pedido directo, la casa ficticia evalúa por separado cada lectura y cada ajuste de señal.
+    Se requiere «Nexa» al inicio de esa lectura.
     Para un pedido local como «prendé la luz», la gramática puede usar la sala de la captura si el origen es claro.
     La simulación no verifica permisos, no predice la admisión, no ejecuta pedidos ni confirma cambios reales.
     Un pedido admitido también puede fallar.</p>
@@ -388,7 +405,7 @@
         {@const trials = row.signal_trials}
         {@const active = row.channels?.live_channel}
         <PrivateSignalLevels {trials} {active} />
-        <details class="signal-trials">
+        <details class="signal-trials" bind:open={entry.trials.open}>
           <summary onkeydown={returnToPairs}>Comparar ajustes de señal · Turbo local{#if trials.other_neutral} · Ambos canales{/if}</summary>
           <p>
             {#if trials.other_neutral}
@@ -411,22 +428,24 @@
             {/if}
             Los dos ajustes apuntan a un pico del 75 % con una ganancia de hasta ×4.
             Esta comparación no ejecuta pedidos ni cambia la configuración del micrófono.
+            {#if evaluation.origin === 'direct'}
+              «Sin simulación» indica que falta evidencia o que la casa ficticia no cubre ese caso.
+            {/if}
           </p>
           {#if trials.neutral.replay || trials.other_neutral?.replay || trials.peak.replay || trials.hp100.replay}
             {@render replayNote()}
           {/if}
           <dl class="comparison" class:paired={!!trials.other_neutral}>
             {#if trials.other_neutral && active !== undefined}
-              {@render signal('Canal ' + active + ' activo · Sin ajustes', trials.neutral)}
-              {@render signal('Canal ' + (1 - active) + ' alternativo · Sin ajustes', trials.other_neutral,
-                sameText(row, trials.other_neutral.text))}
+              {@render signal(entry, 'neutral', 'Canal ' + active + ' activo · Sin ajustes')}
+              {@render signal(entry, 'other_neutral', 'Canal ' + (1 - active) + ' alternativo · Sin ajustes')}
             {:else if (row.kind === 'conversation' || turnSignals) && active !== undefined}
-              {@render signal('Canal ' + active + ' activo · Sin ajustes', trials.neutral)}
+              {@render signal(entry, 'neutral', 'Canal ' + active + ' activo · Sin ajustes')}
             {:else}
-              {@render signal(row.kind === 'incomplete' ? 'Sin ajustes · lectura de control' : 'Original · lectura de control', trials.neutral)}
+              {@render signal(entry, 'neutral', row.kind === 'incomplete' ? 'Sin ajustes · lectura de control' : 'Original · lectura de control')}
             {/if}
             {#each adjustments as [key, label]}
-              {@render signal(label, trials[key])}
+              {@render signal(entry, key, label)}
             {/each}
           </dl>
         </details>

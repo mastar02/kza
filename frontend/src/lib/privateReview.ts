@@ -1,4 +1,5 @@
 import { record } from './session'
+import { wordMarkers, type WordSlot } from './privateWords'
 
 const labels = {
   incomplete: 'Audio incompleto',
@@ -93,6 +94,7 @@ export type SignalReading =
   | (Unavailable & { failure: ReplayFailure } & SignalReplay)
 type OtherReading = SignalReading & { paired_windows?: PairWindows; channel_timing?: ChannelTiming }
 type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading> & { other_neutral?: OtherReading }
+export type SignalSlot = keyof SignalTrials
 type DbPair = [number | null, number | null]
 type ChannelLevels = { voice: DbPair; background: DbPair }
 type ChannelCard = {
@@ -507,10 +509,41 @@ const lights = {
   living: 'la luz del living', cocina: 'la luz de la cocina',
 }
 
-export function simulatedOutcome(row: PrivateRow, reading: 'first' | 'second' | 'third'): string | null {
+function signalGuess(row: PrivateRow, slot: SignalSlot): Guess | null {
+  // Brain binds the alternate channel to this same crop and computes each
+  // guess from its own text. Paired windows and detector peaks are optional
+  // acoustic diagnostics. They cannot establish a name or an interpretation.
+  const card = row.channels
+  const trial = row.signal_trials?.[slot]
+  if (!card || !positive(card.frames) || card.frames > 87 || card.frames * 80 !== row.duration ||
+      row.session !== null || row.voice !== null || row.continues || row.interrupted ||
+      trial?.status !== 'done' || !trial.guess.named || !trial.text.trim()) return null
+
+  // Exact digital silence only. Check the channel used for this view,
+  // and this rendering's own samples. A low VAD or a quiet frame is not a veto.
+  const channel = slot === 'other_neutral' ? 1 - card.live_channel : card.live_channel
+  if (card.zero_frames[channel] === card.frames ||
+      (trial.levels && trial.levels.zeros === trial.levels.samples)) return null
+
+  // Lexical markers can veto a contradictory projection, never supply an
+  // action or target. Keep a genuine rejection distinct from abstention.
+  const words = wordMarkers(row, slot)
+  if (!words?.first || words.names !== 1) return null
+  const { intent, target } = trial.guess
+  if (intent === 'blocked') return trial.guess
+  if (target === 'other' || ((intent === 'light_state' || intent === 'climate_state') && target === null)) return null
+  if (words.negations.length || words.both ||
+      ((intent === 'light_on' || intent === 'room_on') && words.verbs.includes('Apagar')) ||
+      ((intent === 'light_off' || intent === 'room_off') && words.verbs.some(v => v !== 'Apagar'))) return null
+  return trial.guess
+}
+
+export function simulatedOutcome(row: PrivateRow, reading: WordSlot): string | null {
   const e = row.evaluation
-  const g = e[reading]
-  if (row.kind !== 'command' || e.origin !== 'direct' || e.possible_miss || !g?.named) return null
+  if (row.kind !== 'command' || e.origin !== 'direct' || e.possible_miss) return null
+  const g = reading === 'first' || reading === 'second' || reading === 'third'
+    ? e[reading] : signalGuess(row, reading)
+  if (!g?.named) return null
   switch (g.intent) {
     case 'time': case 'temperature': case 'light_state': case 'climate_state':
       return 'Consulta sin cambios en los dispositivos.'

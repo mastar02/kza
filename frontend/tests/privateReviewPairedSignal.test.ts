@@ -1,4 +1,4 @@
-import { mount, unmount } from 'svelte'
+import { mount, tick, unmount } from 'svelte'
 import { describe, expect, it, vi } from 'vitest'
 import { privatePage, simulatedOutcome } from '../src/lib/privateReview'
 import PrivateTranscripts from '../src/shared/PrivateTranscripts.svelte'
@@ -113,7 +113,11 @@ describe('private neutral reading of the paired channel', () => {
       try {
         const detail = target.querySelector<HTMLDetailsElement>('article details.signal-trials')!
         expect(detail.open).toBe(false)
+        expect(detail.querySelector('.outcome')).toBeNull()
+        const opened = new Promise(resolve => detail.addEventListener('toggle', resolve, { once: true }))
         detail.querySelector('summary')?.click()
+        await opened
+        await tick()
         expect(detail.open).toBe(true)
         const labels = [...detail.querySelectorAll('dt')].map(n => n.textContent)
         expect(labels).toHaveLength(4)
@@ -133,7 +137,11 @@ describe('private neutral reading of the paired channel', () => {
         }
         expect(detail.textContent).not.toContain('Esta simulación')
         expect(target.querySelectorAll('.reading')).toHaveLength(3)
-        expect(detail.querySelector('em, .outcome, a, button, audio, video, form')).toBeNull()
+        const direct = row.evaluation.origin === 'direct'
+        expect(detail.querySelectorAll('.outcome')).toHaveLength(direct ? 1 : 0)
+        if (direct) expect(detail.querySelector('dd .outcome')?.textContent).toContain('40 % de brillo')
+        expect(detail.querySelectorAll('dd')[1]?.querySelector('.outcome')).toBeNull()
+        expect(detail.querySelector('em, a, button, audio, video, form')).toBeNull()
         expect(load).not.toHaveBeenCalled()
         expect(request).not.toHaveBeenCalled()
         expect(storage).not.toHaveBeenCalled()
