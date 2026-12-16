@@ -2519,6 +2519,129 @@ Huellas SHA-256 de referencia para las corridas fuera del repositorio.
 | Repetición de las decisiones, inventario | `c61bfd4175299ce1a757a3d862ac1c5fb0d04ae27fcc769e06ba1a40919d9625` |
 
 
+## Mediciones de la candidata 2.5.38
+
+**Propuesto el 16 de diciembre de 2026 UTC.** La hipótesis de trabajo es
+que se pierden pedidos en más de una etapa. Se contrastaron la continuidad
+de la señal, la apertura sin voz, la duración del pedido, las palabras y
+la autorización final. Las comparaciones que siguen a la observación de
+servicio usan señales sintéticas y dobles de los dispositivos. Un cruce,
+una entrega, una lectura y una confirmación tienen denominadores distintos.
+Ningún motor obtiene permisos por su puntuación.
+
+### Continuidad de señal
+
+En las seis horas de observación iniciadas en 2.5.32, 2.155 de 2.161
+sondeos fueron válidos. Los otros seis coincidieron con cuatro cambios
+de versión. En los intervalos comparables no hubo bloqueos ni
+recuperaciones. Esta serie histórica no tenía contadores para una señal
+saturada que continuara avanzando.
+
+[HF3](../../tests-v2/voice_lab/VOICE_HEALTH.md) distingue el avance del
+flujo de los fallos digitales sostenidos. En una hora simulada con 361
+sondeos y saturación persistente, el flujo avanzaba durante todo el
+tiempo y los 360 intervalos tenían la marca. El indicador de avance sin
+alerta cayó del 100 % que sugería mirar solo el transporte al 0 %. La
+relectura del informe antiguo conservó su sello, sin atribuirle una
+medición inexistente. No se modifica el reinicio del capturador.
+
+### Activaciones débiles sin voz
+
+[QD3](../../tests-v2/voice_lab/QUIET_REPLAY.md) reprodujo en la cadena
+nativa las 504 variaciones de QD2 y las 18 referencias. Se compararon
+20.160 posiciones con idéntica cola débil. Ningún cruce exclusivo
+tardío reprodujo las condiciones de 15 cuadros bajos de PC2. El pico
+de actividad del ejemplo a los 15 cuadros llegó a 0,718.
+
+[QD4](../../tests-v2/voice_lab/QUIET_PARITY.md) aisló la diferencia
+numérica entre las lecturas de Python y Rust. Con ONNX Runtime 1.32.0
+se observaron 14.284 diferencias en la cabeza primaria, con desviación
+máxima de 2,98 × 10⁻⁷ y ningún cambio de cruce. Con la biblioteca 1.24.3
+empleada en Rust coincidieron los 32.538 valores. Se verificó la misma
+biblioteca por SHA-256 y se invirtió el orden de la comparación. Este
+resultado solo establece equivalencia para estos casos y este entorno.
+
+[QD5](../../tests-v2/voice_lab/QUIET_TONES.md) probó 785 señales con
+16 frecuencias, seis niveles, dos envolventes, cuatro fases y 17
+controles. En la ruta habitual, convertir un entero S16 a flotante y
+luego truncar tras multiplicar por 32.767 acerca cada valor no nulo un
+paso a cero. Se comprobó el mapa completo de 65.536 entradas.
+
+| Conversión al detector | Señales con cruce primario a 0,40 | Con cruce P12 a 0,90 |
+| --- | ---: | ---: |
+| Actual | 22 | 0 |
+| Recuperación exacta del entero | 26 | 0 |
+| Escala lineal | 16 | 0 |
+
+Las alternativas dejaron de activar las 22 señales originales, pero
+activaron otras. Dos pasadas reprodujeron los resultados. El conjunto
+es una selección de tonos puros y modulados, sin medida de su frecuencia
+en una casa real. Se mantiene la conversión actual.
+
+[QD6](../../tests-v2/voice_lab/QUIET_ONSETS.md) antepuso 64 cuadros
+continuos de silencio, ruido blanco o zumbido y midió 72 cuadros
+posteriores. Se partió de los 22 positivos elegidos en QD5. Entre
+132 repeticiones de esos tonos hubo 79 cruces nuevos, todos tras al menos
+26 cuadros de nivel y VAD bajos. En 54 señales seguían apareciendo
+puntuaciones altas una vez pasado el margen de memoria. Los dos brazos
+de control, desplazamiento de 37 Hz y frecuencia vecina, dieron cero de
+132 cada uno. Nueve de los 22 tonos mantenidos ya venían altos antes de
+la frontera. Ninguno de los tres fondos solos cruzó. Las dos pasadas
+sobre 421 señales coincidieron. Esto descarta que todos los cruces
+dependan del arranque. No identifica la fuente en una sala ni mide
+falsas activaciones por hora.
+
+### Duración de una escucha y voz que vuelve al cierre
+
+En [LP6](../../tests-v2/voice_lab/EARLY_QUIET.md) se probó vencer
+antes una apertura débil sin habla. El cambio recuperó doce pedidos del
+ensayo anterior, pero perdió 101 entregas íntegras en otras posiciones.
+En 97 faltó la entrega y en cuatro quedó parcial. La prueba usa pulsos
+inyectados y posiciones correlacionadas sobre las mismas ondas. Se
+retiró el cambio.
+
+[EA1](../../tests-v2/voice_lab/BOUNDARY.md) reveló una discontinuidad
+distinta. Dos cuadros de voz consecutivos pueden caer a lados opuestos
+del cierre. La espera posterior empezaba sin el indicio del último
+cuadro. B conserva un bit por sala para aplicar el veto si el primer
+cuadro posterior lo corrobora. Exige VAD ≥ 0,35 y RMS ≥ 0,002, no
+aprovecha reproducción enmascarada, se borra al perder continuidad y
+mantiene los 24 cuadros posteriores. El caso de frontera falló antes
+de la corrección y pasó después. El bit solo sirve para detectar voz
+que sigue. No inicia una orden ni presta muestras entre turnos.
+
+[EA2](../../tests-v2/voice_lab/BOUNDARY_BANK.md) combinó cuatro voces,
+doce textos, nueve pausas y tres perfiles. Se congelaron dos veces las
+mismas 1.296 ondas. Un pulso artificial coloca la apertura a los 400 ms
+del inicio anotado para aislar el cierre. La prueba sin pulso no entregó
+ningún recorte. El denominador incluye 162 pedidos de la primera voz que
+exceden el límite de cinco segundos. En las otras tres voces entran los
+486 pedidos. [VQ1](../../tests-v2/voice_lab/VOICE_DURATION.md) encontró
+que la mediana de silencio interior bajo −60 dBFS, sin pausa añadida,
+era de 2.350 ms en la primera voz y 180 ms en la segunda.
+[VQ2](../../tests-v2/voice_lab/VOICE_SYNTHESIS.md) repitió 480
+síntesis. Con 49 símbolos y escala uno las medianas de duración en
+origen fueron 5.632, 1.776, 1.248 y 1.578 ms. La diferencia ya existía
+antes del remuestreo. No se eliminó del banco la voz lenta.
+
+| Variante sintética | Íntegros y con cola quieta / 648 | Apagado local / 108 | Incompletos con cola quieta / 648 | Controles con cola quieta / 648 |
+| --- | ---: | ---: | ---: | ---: |
+| A, referencia | 338 | 60 | 15 | 251 |
+| B, indicio de continuidad | 338 | 60 | 15 | 251 |
+| C, sostener al reaparecer actividad | 338 | 60 | 15 | 252 |
+| D, espera fija de 800 ms | 353 | 63 | 18 | 343 |
+| E, espera fija de 880 ms | 374 | 67 | 21 | 361 |
+| F, extender el tramo inicial hasta 1.600 ms | 459 | 81 | 27 | 296 |
+| G, limitar F a un inicio breve | 437 | 77 | 23 | 283 |
+
+Las columnas de apagado cuentan cobertura de audio. El objetivo aquí
+es retener el pedido íntegro sin ocultar una corrección. C cambió un
+control de corrección, sin recuperar pedidos. Con pausa de 960 ms, F y G
+retuvieron respectivamente 51 y 46 de 72 pedidos íntegros y con cola
+quieta. A la vez aparecieron 45 y 32 controles adicionales con cola
+quieta. Ninguna de esas extensiones se habilita en producción.
+
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
