@@ -31,6 +31,13 @@ pub(super) struct Sealed {
     data: Vec<u8>,
 }
 
+impl Sealed {
+    /// The full allocation includes the authentication tag.
+    pub(super) fn reserved_bytes(&self) -> usize {
+        self.data.capacity()
+    }
+}
+
 // Short-lived attachments can finish while the rest of the window still
 // needs its key. Zeroizing<Sealed> erases their ciphertext at that point.
 impl Zeroize for Sealed {

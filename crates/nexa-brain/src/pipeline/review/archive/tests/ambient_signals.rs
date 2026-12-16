@@ -106,6 +106,31 @@ fn the_first_sealed_text_and_all_trials_must_fit_the_original_reservation() {
         assert_eq!(a.used, budget);
         a.annotate(0, &u, "Nexa, apagá la luz", true);
         a.finish_evaluation(0, &u, Ok("Nexa, prendé la luz"));
+        if n == limit {
+            let full = "á".repeat(MAX_TEXT / 2);
+            let (id, _) = a.next("es").unwrap();
+            a.finish(id, Ok(&response(&full)));
+            assert_eq!(a.comparison(NOW).unwrap().0, id);
+            a.finish_comparison(
+                id,
+                Ok(&TranscribeResponse {
+                    model_id: comparison::MODEL.into(),
+                    ..response(&full)
+                }),
+            );
+            let result = trial::result(&"á".repeat(256));
+            for name in ["neutral", "peak", "hp100"] {
+                let (id, token, _) = trial::take(&mut a);
+                a.finish_signal(id, token, Ok(&result));
+                assert_eq!(
+                    trial::page(&mut a)["rows"][0]["signal_trials"][name]["text"],
+                    result.text
+                );
+            }
+            let row = &trial::page(&mut a)["rows"][0];
+            assert_eq!(row["alternative"], full);
+            assert_eq!(row["evaluation"]["text"], full);
+        }
         let row = &trial::page(&mut a)["rows"][0];
         assert_eq!(row["text"], text);
         assert!(row["admitted"].is_null());
@@ -121,13 +146,20 @@ fn only_the_active_crop_reaches_the_trials_and_the_results_stay_private() {
     let u = trial::paired(1, K::Ambient);
     trial::insert(&mut a, &u);
     let bytes = a.used;
+    let ttl = (a.rows[0].until, a.rows[0].deadline);
     assert!(a.other_request(0, &u, NOW).is_none());
+    assert!(
+        a.other_request(0, &trial::paired(1, K::Command), NOW)
+            .is_none()
+    );
     assert!(!a.attach_other(0, 1, &2048_i16.to_le_bytes().repeat(32_000), NOW));
     let mut before = CommandReviewStatus::default();
     a.summarize(&mut before);
     assert_eq!((before.saved_segments, before.possible_wake_misses), (1, 0));
     let mut reference = trial::page(&mut a)["rows"][0].clone();
     reference.as_object_mut().unwrap().remove("signal_trials");
+    // The page rounds remaining monotonic time down to whole seconds.
+    reference.as_object_mut().unwrap().remove("expires_at");
     assert_eq!(reference["evaluation"]["origin"], "ambient");
     assert!(reference["admitted"].is_null());
     let response = TranscribeResponse {
@@ -166,6 +198,8 @@ fn only_the_active_crop_reaches_the_trials_and_the_results_stay_private() {
         assert_eq!(views[name]["text"], response.text);
         assert_eq!(views[name]["guess"]["intent"], "light_off");
         assert_eq!(views[name]["guess"]["target"], "living");
+        assert_eq!((a.rows[0].until, a.rows[0].deadline), ttl);
+        row.as_object_mut().unwrap().remove("expires_at");
         assert_eq!(row, reference);
         let mut after = CommandReviewStatus::default();
         a.summarize(&mut after);
@@ -240,6 +274,25 @@ fn a_failed_open_consumes_only_one_ambient_slot() {
             a.finish_signal(job.id, ticket, Err(Failure::Operation));
         }
     }
+}
+
+#[test]
+fn unreadable_neutrals_cannot_exclude_a_valid_ambient_variant() {
+    let mut a = Archive::new().unwrap();
+    trial::insert(&mut a, &segment(1, 10));
+    let (id, ticket, _) = trial::take(&mut a);
+    a.finish_signal(id, ticket, Err(Failure::Operation));
+    for n in 2..=5 {
+        enqueue(&mut a, &segment(n, 10));
+        a.rows.back_mut().unwrap().audio = a
+            .cipher
+            .seal(n, 0, Part::Alternative, b"bad domain")
+            .unwrap();
+    }
+    let expiry = a.rows[0].deadline;
+    assert!(a.next_signal(NOW, expiry).is_none());
+    assert!(a.next_signal(NOW, expiry).is_none());
+    assert_eq!(a.next_signal(NOW, expiry).unwrap().id, id);
 }
 
 #[test]

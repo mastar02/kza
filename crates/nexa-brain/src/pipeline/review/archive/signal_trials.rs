@@ -171,6 +171,31 @@ impl Series {
         Some(Self::new(other))
     }
 
+    pub(super) fn for_conversation(u: &AudioUtterance, row: &Segment) -> Option<Box<Self>> {
+        row.channels.as_ref()?;
+        // first_read never replaces a conversation's sealed text. Share
+        // only the unused part of its original allocation, so an optional
+        // series cannot affect admission or evict another clip.
+        let heard = row.heard.as_ref()?.reserved_bytes();
+        if heard.checked_add(RESERVATION)? > super::MAX_TEXT
+            || row.kind != super::Source::Published(UtteranceKind::Ambient)
+            || row.origin != "ambient"
+            || row.session.is_none()
+            || row.interrupted
+            || row.continuation
+            || !(800..=6960).contains(&row.duration_ms)
+            || !row.duration_ms.is_multiple_of(80)
+            || u.continues_segment
+            || u.leading_speech_cut
+            || !u.follow_up_of.is_empty()
+            || u.ambiguous_source
+            || u.uncontested_wake
+        {
+            return None;
+        }
+        Some(Self::new(Attachment::Disabled))
+    }
+
     pub(super) fn for_incomplete() -> Box<Self> {
         Self::new(Attachment::Disabled)
     }
@@ -249,9 +274,14 @@ impl Archive {
         if expiry <= deadline {
             return None;
         }
-        // Cover three different originals before offering a slot to the
-        // oldest eligible extra view. A steady stream cannot exclude it.
+        // Keep the higher-level read/compare cadence. Within a signal
+        // slot, favor requests (including incomplete captures) 3:1 over
+        // conversations, with a separate original/variant rotation in
+        // each class so either stream can stay busy without starvation.
+        let prefer_ambient = self.order.foreground_signals >= 3;
         let prefer_original = self.order.original_signals < 3;
+        let prefer_ambient_original = self.order.ambient_originals < 3;
+        let mut waiting_ambient = false;
         let (row, slot) = self
             .rows
             .iter_mut()
@@ -271,14 +301,30 @@ impl Archive {
                     let view = v.as_ref()?;
                     (view.check == Check::Ready).then_some((slot, view))
                 })?;
+                let ambient = r.session.is_some();
+                waiting_ambient |= ambient;
+                let original = if ambient {
+                    prefer_ambient_original
+                } else {
+                    prefer_original
+                };
                 let key = (
-                    (slot == 0) != prefer_original,
+                    ambient != prefer_ambient,
+                    (slot == 0) != original,
                     r.idle_position(view.attempts),
                 );
                 Some((key, r, slot))
             })
             .min_by_key(|x| x.0)
             .map(|(_, r, i)| (r, i))?;
+        // Charge a contested slot even if opening its single ciphertext
+        // fails. No debt accumulates while only one class is ready.
+        let ambient = row.session.is_some();
+        self.order.foreground_signals =
+            super::streak(self.order.foreground_signals, waiting_ambient && !ambient);
+        if ambient {
+            self.order.ambient_originals = super::streak(self.order.ambient_originals, slot == 0);
+        }
         row.resume_after = 0;
         let series = row.signals.as_mut()?;
         let view = series.views[slot].as_mut()?;
@@ -302,7 +348,9 @@ impl Archive {
         };
         view.attempts += 1;
         view.check = Check::Running;
-        self.order.original_signals = super::streak(self.order.original_signals, slot == 0);
+        if !ambient {
+            self.order.original_signals = super::streak(self.order.original_signals, slot == 0);
+        }
         Some(Work {
             id: row.index,
             purpose: Purpose::Signal(Ticket {
