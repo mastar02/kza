@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 from importlib import metadata
+import os
 from pathlib import Path
 import resource
 import sys
@@ -27,17 +28,26 @@ PROFILES = ("neutral", "peak", "hp100")
 
 def source(root):
     path = exp.LAB / "PROFILE_HOME.md"
-    require(exp.digest(path) == PLAN and not path.is_symlink(), "ac7_plan")
+    try:
+        require(
+            not path.is_symlink() and path.is_file() and exp.digest(path) == PLAN,
+            "ac7_plan",
+        )
+    except OSError:
+        raise exp.Invalid("ac7_plan") from None
     require(
         rec.PROFILES == PROFILES == pcm.PROFILES
         and rec.PASSES == ("forward", "reverse"),
         "ac7_profiles",
     )
-    require(
-        all(metadata.version(k) == v for k, v in ac6.VERSIONS.items()),
-        "ac7_environment",
-    )
-    return dict(ac5.source(root), ac7=PLAN, ac5_seal=ac6.AC5_PIN)
+    try:
+        require(
+            all(metadata.version(k) == v for k, v in ac6.VERSIONS.items()),
+            "ac7_environment",
+        )
+        return dict(ac5.source(root), ac7=PLAN, ac5_seal=ac6.AC5_PIN)
+    except metadata.PackageNotFoundError:
+        raise exp.Invalid("ac7_environment") from None
 
 
 def order(indices, arm):
@@ -166,7 +176,11 @@ def readout(provenance, dataset, runs, samples, usage):
 
 
 def restore(data, provenance, dataset):
-    d = parse(data)
+    try:
+        d = parse(data)
+    except (ValueError, TypeError, RecursionError):
+        raise exp.Invalid("ac7_record") from None
+    require({"observations", "samples", "usage"} <= d.keys(), "ac7_record")
     observations, raw = readout(
         provenance, dataset, d["observations"], d["samples"], d["usage"]
     )
@@ -182,15 +196,18 @@ def run(root, out, verify=None):
     if prior is None:
         begin = time.perf_counter_ns()
         cpu = time.process_time_ns()
-        with redirect_stdout(sys.stderr):
+        # Keep explicit progress counters on stderr, discard worker stdout.
+        with open(os.devnull, "w") as sink, redirect_stdout(sink):
             fa._environment()
             model, _ = fa._model(root)
-            slot = fa._worker()
-            loading = time.perf_counter_ns() - begin
-            runs, samples = acquire(
-                dataset, lambda x: fa._invoke(model, slot, x, "000")
-            )
-            del model
+            try:
+                slot = fa._worker()
+                loading = time.perf_counter_ns() - begin
+                runs, samples = acquire(
+                    dataset, lambda x: fa._invoke(model, slot, x, "000")
+                )
+            finally:
+                del model
         usage = dict(
             total_ns=time.perf_counter_ns() - begin,
             load_ns=loading,
@@ -230,6 +247,12 @@ def main(argv=None):
     except Exception as e:
         public = {
             "ac7_order",
+            "ac7_profiles",
+            "ac7_changed",
+            "ac7_runs",
+            "ac7_grid",
+            "ac7_record",
+            "ac7_output",
             "ac7_plan",
             "ac7_environment",
             "ac7_binding",
