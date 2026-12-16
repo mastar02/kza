@@ -12,10 +12,12 @@ en el entorno autorizado de Nexa. El lector puede trabajar sin conexión.
 (
 umask 077
 set -C
+exec 3>"$FILE" || exit 2
 rc=0
-bash deploy/nexa/watch-audiod-arch.sh --samples 121 --interval 10 > "$FILE" || rc=$?
+bash deploy/nexa/watch-audiod-arch.sh --samples 121 --interval 10 >&3 || rc=$?
+exec 3>&-
 case "$rc" in 0|1|3) ;; *) exit "$rc" ;; esac
-test -s "$FILE" || exit 2
+test "$(wc -l < "$FILE")" -eq 121 || exit 2
 python3 -B tests-v2/voice_lab/voice_health.py "$FILE" --max-gap-ms 15000 || exit 2
 exit "$rc"
 )
@@ -104,7 +106,8 @@ Informar también `verified_path_pct_excluding_mute`. Divide los sondeos
 con señal fresca, suscriptor y conexión por **todos** los sondeos salvo la
 pausa observada. Con 90 errores y 10 lecturas buenas, la fracción verificada
 es 10 % y la calculada sobre lecturas elegibles es 100 %. Los errores y las
-salas ausentes siguen siendo desconocidos. Ninguna cifra mide por sí sola
+salas ausentes siguen siendo desconocidos. Una sala siempre ausente da 0 %
+verificado y una siempre en pausa da nulo. Ninguna cifra mide por sí sola
 el tiempo disponible ni permite atribuir el corte al micrófono.
 
 `no_advance_ms` suma intervalos cubiertos donde no cambió el contador.

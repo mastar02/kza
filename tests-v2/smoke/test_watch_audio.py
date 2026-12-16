@@ -298,7 +298,10 @@ def test_unix_reconnects_on_the_next_poll_without_waiting_for_backoff(capsys, fa
 
         try:
             start("audio" if failed == "brain" else "brain")
-            with grpc.insecure_channel("unix://" + str(paths[failed])) as stale:
+            with grpc.insecure_channel(
+                "unix://" + str(paths[failed]),
+                options=[("grpc.default_authority", "localhost")],
+            ) as stale:
                 with pytest.raises(grpc.RpcError):
                     stale.unary_unary("/test/Health")(b"", timeout=1)
                 assert watch.collect(2, 0, connect) == 3
