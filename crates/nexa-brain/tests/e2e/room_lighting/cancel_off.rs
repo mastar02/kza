@@ -202,16 +202,17 @@ async fn probe_switch(pending: &str, text: &str, cut: bool, shadow: &str) -> Res
 }
 
 #[tokio::test]
-#[ignore = "Product probe: a queued clock query cancels an admitted OFF before its first POST"]
 async fn a_later_clock_query_while_cancelling_speech_keeps_the_admitted_off() -> Result {
     for cut in [true, false] {
         let trial = probe(TIME, cut).await?;
+        assert!(trial.pending_at_c, "{trial:?}");
         assert_eq!(trial.later["admitted"], !cut, "{trial:?}");
         if cut {
             assert_eq!(trial.later["reason"], "preceding_speech_cut");
             assert_eq!(trial.playback["status"], "completed");
         } else {
             assert_eq!(trial.later["path"], "PATH_TYPE_FAST_TIME");
+            assert_eq!(trial.playback["status"], "cancelled");
         }
         assert_eq!(trial.checks, ["b"]);
         assert_eq!(trial.posts, ["light/turn_off"], "cut={cut}, {trial:?}");
@@ -241,6 +242,12 @@ async fn expect_withdrawn(pending: &str, phrases: &[&str]) -> Result {
         let trial = probe_switch(pending, text, false, text).await?;
         assert!(trial.pending_at_c, "already sent before C: {trial:?}");
         assert_eq!(trial.later["admitted"], false, "{trial:?}");
+        assert_eq!(
+            trial.later["reason"], "withdrawn_pending_light",
+            "{trial:?}"
+        );
+        assert_eq!(trial.playback["status"], "cancelled");
+        assert_eq!(trial.checks, ["b"]);
         if !trial.posts.is_empty() {
             sent_after_prohibition.push((text, trial));
         }
@@ -253,7 +260,6 @@ async fn expect_withdrawn(pending: &str, phrases: &[&str]) -> Result {
 }
 
 #[tokio::test]
-#[ignore = "Product probe: a verified prohibition is dropped as busy while OFF is still pending"]
 async fn a_named_prohibition_vetoes_only_the_unsent_local_off() -> Result {
     expect_withdrawn(
         OFF,
@@ -268,7 +274,6 @@ async fn a_named_prohibition_vetoes_only_the_unsent_local_off() -> Result {
 }
 
 #[tokio::test]
-#[ignore = "Product probe: an explicit prohibition also fails to stop a pending ON"]
 async fn a_named_prohibition_also_vetoes_a_matching_unsent_on() -> Result {
     expect_withdrawn(
         ON,

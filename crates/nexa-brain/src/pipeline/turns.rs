@@ -18,7 +18,7 @@ use tokio::{
 };
 use tonic::Status;
 
-use super::pending_light::{Arrival, PendingLight};
+use super::pending_light::{Arrival, Handoff, PendingLight};
 use crate::{
     Brain,
     ambient::{AmbientTurn, ClosedSession, SourceKind},
@@ -312,11 +312,11 @@ impl ActiveTurns {
             && let Some(pending) = &old.pending
         {
             if let Arrival::Read(stamp) = &arrival
-                && pending.yield_to(*stamp)
+                && let Some(handoff) = pending.yield_to(*stamp)
             {
                 // The switch owner must remain alive until submission. A
                 // second read may immediately silence the first reader.
-                defer_stop = pending.owns(&old.id);
+                defer_stop = pending.owns(&old.id) && matches!(handoff, Handoff::BeforeSubmission);
                 inherited = Some(Arc::clone(pending));
             } else {
                 pending.abandon();
@@ -1048,7 +1048,7 @@ impl Brain {
                 if let Some(pending)=&turn.lease.pending
                     && !pending.owns(&turn.lease.id)
                 {
-                    pending.wait().await;
+                    pending.wait(prepared.asks_about_light(room)).await;
                 }
                 self.respond(&utterance, &turn, prepared).await
             }) => result,

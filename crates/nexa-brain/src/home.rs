@@ -312,7 +312,8 @@ impl Brain {
         action: &EffectIntent,
         source: VoiceOrigin,
     ) -> Result<HomeActionReceipt, Status> {
-        self.submit_voice_home(conversation, action, source)?.await
+        self.submit_voice_home(conversation, action, source, None)?
+            .await
     }
 
     /// Complete authorization and queue submission synchronously. Only
@@ -322,6 +323,7 @@ impl Brain {
         conversation: &str,
         action: &EffectIntent,
         source: VoiceOrigin,
+        observed: Option<nexa_llm::CancellationToken>,
     ) -> Result<
         impl Future<Output = Result<HomeActionReceipt, Status>> + Send + 'static + use<>,
         Status,
@@ -331,10 +333,14 @@ impl Brain {
             VoiceOrigin::Command => ("voice", HomeOrigin::DirectVoice, None),
             VoiceOrigin::VerifiedColor => ("voice", HomeOrigin::DirectColor, None),
         };
+        let observation = observed.map(nexa_llm::CancellationToken::drop_guard);
         let pending = self.submit_home(crate::id(prefix), action.clone(), origin)?;
         let events = self.events.clone();
         let conversation = conversation.to_owned();
         let observer = tokio::spawn(async move {
+            // Also release waiting state queries on a failed receipt,
+            // cancellation of this task, or shutdown.
+            let _observation = observation;
             let received = pending.wait().await.map_err(control_status)?;
             let result = receipt(&received);
             let mut patch = json!({

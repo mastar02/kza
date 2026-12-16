@@ -402,10 +402,14 @@ pub(super) struct PreparedVoice {
 }
 
 impl PreparedVoice {
+    pub(super) fn asks_about_light(&self, room: &str) -> bool {
+        matches!(&self.routed.route, Route::HomeState(nexa_nlu::grammar::HomeStateQuery::Light(target)) if target == room)
+    }
+
     /// Only a direct local switch can need protection before enqueueing.
     /// Read-only routes cannot introduce a new effect or revive a permit.
     pub(super) fn arrival(&self, brain: &Brain, u: &AudioUtterance, generation: u64) -> Arrival {
-        if !self.replace || !self.admitted {
+        if !self.replace || !self.admitted || self.notice.is_some() {
             return Arrival::Other;
         }
         let stamp = Stamp::of(u, generation);
@@ -1296,6 +1300,20 @@ impl Brain {
                 let (text, confirmed) = self
                     .voice_action(&command, room, conversation, prepared.origin, Some(turn))
                     .await;
+                if let Some(ticket) = turn.owned_switch() {
+                    ticket.finish_without_send();
+                    // The send can yield the speaker and resolve immediately
+                    // in a single poll, ahead of the outer select.
+                    if turn.lease.cancel.is_cancelled() {
+                        self.event(
+                            LiveEventKind::Tts,
+                            room,
+                            conversation,
+                            json!({"status": "cancelled"}),
+                        );
+                        return Ok(());
+                    }
+                }
                 confirmed_light = confirmed.is_some();
                 if matches!(confirmed, Some(ConfirmedLight::Switch))
                     && prepared.review_after_confirmation
@@ -1497,13 +1515,19 @@ impl Brain {
         }
         let entity_id = action.entity_id.clone();
         let operation = action.operation.name();
-        let submit = || self.submit_voice_home(conversation, &action, origin);
+        let submit = |observed| self.submit_voice_home(conversation, &action, origin, observed);
         let pending = if let Some(turn) = turn
             && let Some(ticket) = turn.owned_switch()
         {
-            ticket.send(&turn.lease.id, &action, submit)
+            ticket.send(
+                &turn.lease.id,
+                &action,
+                self.active.followups.generation(),
+                self.now(),
+                |observed| submit(Some(observed)),
+            )
         } else {
-            submit()
+            submit(None)
         };
         let result = match pending {
             Ok(receipt) => receipt.await,

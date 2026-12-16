@@ -5,7 +5,10 @@
 use nexa_ha::EffectIntent;
 use nexa_llm::CancellationToken;
 use nexa_proto::v1::AudioUtterance;
-use std::sync::{Arc, Mutex};
+use std::{
+    fmt,
+    sync::{Arc, Mutex},
+};
 use tonic::Status;
 
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +33,14 @@ impl Stamp {
             && old.captured_ms != 0
             && self.captured_ms > old.captured_ms
     }
+
+    fn current(self, generation: u64, now: u64) -> bool {
+        self.generation == generation
+            && self.captured_ms != 0
+            && now
+                .checked_sub(self.captured_ms)
+                .is_some_and(|age| age < super::dispatch::RECOVERY_MAX_AGE_MS)
+    }
 }
 
 pub(super) enum Arrival {
@@ -42,10 +53,15 @@ pub(super) enum Arrival {
 enum Phase {
     Open,
     YieldSpeaker,
+    Submitted,
     Closed,
 }
 
-#[derive(Debug)]
+pub(super) enum Handoff {
+    BeforeSubmission,
+    AfterSubmission,
+}
+
 pub(super) struct PendingLight {
     owner: String,
     stop_owner: CancellationToken,
@@ -53,6 +69,13 @@ pub(super) struct PendingLight {
     stamp: Stamp,
     phase: Mutex<Phase>,
     settled: CancellationToken,
+    observed: CancellationToken,
+}
+
+impl fmt::Debug for PendingLight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingLight").finish_non_exhaustive()
+    }
 }
 
 impl PendingLight {
@@ -69,6 +92,7 @@ impl PendingLight {
             stamp,
             phase: Mutex::new(Phase::Open),
             settled: CancellationToken::new(),
+            observed: CancellationToken::new(),
         })
     }
 
@@ -78,19 +102,28 @@ impl PendingLight {
 
     /// Keep only a wait handle on the successor. No transfer across a
     /// resubscription, a capture epoch change or an unordered backlog.
-    pub(super) fn yield_to(&self, next: Stamp) -> bool {
-        let Ok(mut phase) = self.phase.lock() else {
-            return false;
-        };
-        if *phase == Phase::Closed || self.stop_owner.is_cancelled() || !next.follows(self.stamp) {
-            return false;
+    pub(super) fn yield_to(&self, next: Stamp) -> Option<Handoff> {
+        let mut phase = self.phase.lock().ok()?;
+        if !next.follows(self.stamp) {
+            return None;
+        }
+        if *phase == Phase::Submitted {
+            return Some(Handoff::AfterSubmission);
+        }
+        if *phase == Phase::Closed || self.stop_owner.is_cancelled() {
+            return None;
         }
         *phase = Phase::YieldSpeaker;
-        true
+        Some(Handoff::BeforeSubmission)
     }
 
-    pub(super) async fn wait(&self) {
+    pub(super) async fn wait(&self, needs_state: bool) {
         self.settled.cancelled().await;
+        // A clock query can proceed at enqueue time. A query about
+        // this lamp must see the same result as the receipt observer.
+        if needs_state && self.phase.lock().is_ok_and(|p| *p == Phase::Submitted) {
+            self.observed.cancelled().await;
+        }
     }
 
     /// Compare *both* readings literally when present. A no-change notice
@@ -107,16 +140,31 @@ impl PendingLight {
     }
 
     pub(super) fn abandon(&self) -> bool {
+        self.close(true)
+    }
+
+    /// Resolution or authorization can fail before send(). Never make a
+    /// successor wait for the original turn's denial to finish speaking.
+    pub(super) fn finish_without_send(&self) {
+        self.close(false);
+    }
+
+    fn close(&self, force_stop: bool) -> bool {
         let mut phase = self
             .phase
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *phase == Phase::Closed {
+        if matches!(*phase, Phase::Closed | Phase::Submitted) {
+            drop(phase);
+            self.settled.cancel();
             return false;
         }
+        let quiet = force_stop || *phase == Phase::YieldSpeaker;
         *phase = Phase::Closed;
         drop(phase);
-        self.stop_owner.cancel();
+        if quiet {
+            self.stop_owner.cancel();
+        }
         self.settled.cancel();
         true
     }
@@ -127,27 +175,37 @@ impl PendingLight {
         &self,
         owner: &str,
         action: &EffectIntent,
-        submit: impl FnOnce() -> Result<T, Status>,
+        generation: u64,
+        now: u64,
+        submit: impl FnOnce(CancellationToken) -> Result<T, Status>,
     ) -> Result<T, Status> {
         let mut phase = self
             .phase
             .lock()
             .map_err(|_| Status::unavailable("switch state unavailable"))?;
-        if *phase == Phase::Closed || !self.owns(owner) || self.stop_owner.is_cancelled() {
+        if !matches!(*phase, Phase::Open | Phase::YieldSpeaker)
+            || !self.owns(owner)
+            || self.stop_owner.is_cancelled()
+        {
             return Err(Status::cancelled("switch no longer pending"));
         }
+        let _settled = self.settled.clone().drop_guard();
         let quiet = *phase == Phase::YieldSpeaker;
         *phase = Phase::Closed;
-        let result = if self.action == *action {
-            submit()
+        let result = if quiet && !self.stamp.current(generation, now) {
+            Err(Status::failed_precondition("switch capture expired"))
+        } else if self.action == *action {
+            submit(self.observed.clone())
         } else {
             Err(Status::failed_precondition("switch destination changed"))
         };
+        if result.is_ok() {
+            *phase = Phase::Submitted;
+        }
         drop(phase);
         if quiet {
             self.stop_owner.cancel();
         }
-        self.settled.cancel();
         result
     }
 }
