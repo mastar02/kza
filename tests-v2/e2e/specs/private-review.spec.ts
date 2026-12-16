@@ -320,12 +320,112 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
   await expect(cards.first()).toBeHidden()
   await extra.click()
   await expect(cards.first()).toBeVisible()
+  await expect(display.locator('.signal-pairs')).toHaveCount(1)
   await display.getByRole('button', { name: 'Ocultar transcripciones' }).click()
   await expect(display).toHaveCount(0)
-  await expect(page.locator('.signal-levels')).toHaveCount(0)
+  await expect(page.locator('.signal-levels, .signal-pairs')).toHaveCount(0)
   await expect(page.getByText('Toca un extremo digital')).toHaveCount(0)
   expect(reads).toBe(1)
   expect(extraRequests).toEqual([])
+})
+
+test('Compara pares de esta página y salta a las diferencias sin copiar lecturas', async ({ page }) => {
+  test.setTimeout(30_000)
+  await startPrivate(page)
+  await page.goto('/obs')
+  const { read, display } = await openRoom(page)
+  let reads = 0
+  await page.route('**' + captures, async route => {
+    if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
+    const response = await route.fetch()
+    const json = await response.json()
+    const row = json.snapshot.rows[0]
+    const replay = { primary_peak: 0.40 - 1e-9, probe_peak: 0, primary_ms: 80, probe_ms: 80 }
+    const done = { status: 'done', text: row.text, guess: row.evaluation.first, replay }
+    const silent = { samples: 32000, peak_abs: 0, rms_floor: 0, bias_abs: 0, zeros: 32000, zero_run: 32000,
+      repeat_frames: 0, near_full: 0, rails: 0, x2_limit: 0, x4_limit: 0 }
+    row.duration_ms = 2000
+    row.evaluation.origin = 'ambiguous'
+    row.channels = { live_channel: 0, frames: 25, voice_frames: 12, background_frames: 8,
+      power_ratio_db: [12, null], clipped_samples: [0, 0], zero_frames: [0, 25] }
+    row.signal_trials = ++reads === 1 ? {
+      neutral: done,
+      other_neutral: { status: 'unavailable', failure: 'quality', text: null, guess: null, levels: silent,
+        replay: { ...replay, primary_peak: Math.fround(0.40) - 2 ** -25, probe_peak: 1 } },
+      peak: { ...done, text: 'Lectura sintética distinta.' },
+      hp100: { status: 'pending', text: null, guess: null },
+    } : { neutral: done, peak: done, hp100: done }
+    await route.fulfill({ response, json })
+  })
+  await read.click()
+  const box = display.locator('details.signal-pairs')
+  const summary = box.locator(':scope > summary')
+  await expect(summary).toContainText('Diferencias en 1 de 1')
+  await expect(box.locator('table, button')).toHaveCount(0)
+  const cards = display.getByRole('article')
+  const count = await cards.count()
+  const url = page.url()
+  const renewals = [review, '/api/admin/auth/whoami'].map(path => new URL(path, url).href)
+  const extra: string[] = []
+  page.on('request', r => {
+    if (r.method() !== 'GET' || !renewals.includes(r.url())) extra.push(r.method() + ' ' + r.resourceType())
+  })
+  page.on('websocket', () => extra.push('websocket'))
+  await page.setViewportSize({ width: 375, height: 840 })
+  await summary.press('Enter')
+  const table = box.getByRole('table', { name: /Canal alternativo/ })
+  await expect(table.getByRole('columnheader')).toHaveText(['Recortes', 'Activo', 'Variante'])
+  await expect(table.getByRole('row').filter({ hasText: 'Cruce exclusivo' }).getByRole('cell'))
+    .toHaveText(['1 de 1', '0 de 1'])
+  await expect(table.getByRole('row').filter({ hasText: 'Ceros' }).getByRole('cell'))
+    .toHaveText(['Sin datos', '1 de 1'])
+  await expect(box).toContainText('Textos distintos · 1 de 1')
+  await expect(box).toContainText('Pares con ambos ensayos · 0 de 1')
+  await expect(box).not.toContainText('Lectura sintética distinta.')
+  await expect(box.locator('audio, video, a, form, [id]')).toHaveCount(0)
+  await page.keyboard.press('Tab')
+  await expect(box.locator('.jumps > summary').first()).toBeFocused()
+  await page.keyboard.press('Space')
+  const jump = box.getByRole('button', { name: /Tramo .*Canal alternativo/ })
+  await page.keyboard.press('Tab')
+  await expect(jump).toBeFocused()
+  for (const width of [375, 1366]) {
+    await page.setViewportSize({ width, height: 840 })
+    await expect(jump).toBeVisible()
+    expect(await box.evaluate(node => {
+      const parts = [node, ...node.querySelectorAll('summary, .pair, table, caption, th, td, button')]
+      return parts.every(el => {
+        const bounds = el.getBoundingClientRect()
+        return bounds.left >= 0 && bounds.right <= window.innerWidth && el.scrollWidth <= el.clientWidth
+      })
+    })).toBe(true)
+  }
+  await page.setViewportSize({ width: 375, height: 840 })
+  await jump.press('Enter')
+  const destination = cards.filter({ hasText: 'Lectura sintética distinta.' })
+  await expect(destination.locator('details.signal-trials[open] > summary')).toBeFocused()
+  await expect(destination.getByText('Lectura sintética distinta.')).toBeVisible()
+  await expect(cards).toHaveCount(count)
+  await page.keyboard.press('Escape')
+  await expect(summary).toBeFocused()
+  await summary.press('Space')
+  await expect(box.locator('table, button')).toHaveCount(0)
+  await summary.click()
+  await expect(table).toBeVisible()
+  expect(page.url()).toBe(url)
+  expect(reads).toBe(1)
+  expect(extra).toEqual([])
+  await display.getByRole('button', { name: 'Ver los más recientes' }).click()
+  await expect(summary).toContainText('Diferencias en 0 de 1')
+  await expect(box.locator('table, button')).toHaveCount(0)
+  await expect(display.getByText('Lectura sintética distinta.')).toHaveCount(0)
+  await summary.click()
+  await expect(box.getByRole('table')).toHaveCount(2)
+  await expect(box.locator('button')).toHaveCount(0)
+  expect(reads).toBe(2)
+  await page.evaluate(async () => { await fetch('/api/admin/auth/logout', { method: 'POST' }) })
+  await expect(display).toHaveCount(0, { timeout: 8_000 })
+  await expect(page.locator('.signal-pairs, .signal-trials')).toHaveCount(0)
 })
 
 test('Un audio al límite solo admite revisión privada y un dato inválido retira la página', async ({ page }) => {
