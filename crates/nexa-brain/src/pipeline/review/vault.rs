@@ -39,6 +39,7 @@ pub(super) struct Vault {
     pub since_ms: u64,
     pub skipped_unverified: u32,
     pub skipped_boundary: u32,
+    padding_streak: usize,
     clips: VecDeque<Clip>,
     erased: VecDeque<(Instant, ring::digest::Digest)>,
 }
@@ -81,6 +82,7 @@ impl Vault {
             since_ms,
             skipped_unverified: 0,
             skipped_boundary: 0,
+            padding_streak: 0,
             clips: VecDeque::new(),
             erased: VecDeque::new(),
         })
@@ -169,6 +171,25 @@ impl Vault {
                     .and_then(|archive| archive.next_deadline(now, clock)),
             )
             .min()
+    }
+
+    /// An eligible private job may run after one pair of padding dispatches.
+    /// If either queue has no eligible job, give the other the same slot.
+    /// Only the caller can grant idle time or the shared expiry budget.
+    pub fn next_work(&mut self, language: &str, now: u64, expiry: Instant) -> Option<super::Work> {
+        let archive = |v: &mut Self| v.archive.as_mut()?.next_work(language, now, expiry);
+        let padding = |v: &mut Self| v.next(language).map(super::Work::from);
+        let job = if self.padding_streak >= PADDING.len() {
+            archive(self).or_else(|| padding(self))
+        } else {
+            padding(self).or_else(|| archive(self))
+        }?;
+        self.padding_streak = if matches!(job.purpose, super::Purpose::Padding { .. }) {
+            self.padding_streak.saturating_add(1)
+        } else {
+            0
+        };
+        Some(job)
     }
 
     /// Open one authenticated sample at a time. Mark it consumed before the

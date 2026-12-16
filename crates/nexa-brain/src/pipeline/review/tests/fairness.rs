@@ -62,7 +62,7 @@ async fn padding_pairs_and_private_reads_both_progress_only_in_idle_slots() {
     assert_eq!((status.recheck_failed, status.comparison_failed), (48, 48));
 
     assert_eq!(slots[..2], [SttMode::Command; 2]);
-    for window in slots.chunks_exact(24) {
+    for window in slots.as_chunks::<24>().0 {
         let counts = [SttMode::Command, SttMode::Ambient, SttMode::Review]
             .map(|mode| window.iter().filter(|&&actual| actual == mode).count());
         eprintln!("24 idle slots [padding, transcript, comparison]: {counts:?}");

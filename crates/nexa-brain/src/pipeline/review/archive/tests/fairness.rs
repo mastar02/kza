@@ -147,7 +147,7 @@ fn fresh_commands_at_every_slot_leave_room_for_background_and_diagnostics() {
     };
     let first = turns(3);
     let incomplete = turns(diagnostic);
-    for window in seen.chunks_exact(48) {
+    for window in seen.as_chunks::<48>().0 {
         let mut counts = [0; 5];
         for &(id, mode) in window {
             let row = a.rows.iter().find(|row| row.index == id).unwrap();

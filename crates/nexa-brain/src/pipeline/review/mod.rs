@@ -764,10 +764,7 @@ impl Review {
         if wait <= ACTIVE_RPC {
             return (wait, None);
         }
-        let job = window
-            .next(language)
-            .map(Work::from)
-            .or_else(|| window.archive.as_mut()?.next_work(language, now, expiry));
+        let job = window.next_work(language, now, expiry);
         (wait, job.map(|job| (generation, job)))
     }
 
