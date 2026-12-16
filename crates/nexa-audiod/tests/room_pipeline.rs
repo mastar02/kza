@@ -2997,3 +2997,125 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn resumed_vad_at_the_level_cut_can_split_the_first_command_and_its_tail_check() {
+    use nexa_proto::v1::{CommandTailState, WaitForCommandTailRequest};
+
+    // Characterize the existing cut, not a desired acceptance rule. The
+    // returning VAD follows eight inactive frames, not continuous hangover.
+    // Its first block alone straddles the 0.0036 RMS release gate by one
+    // S16 step. The loud post-trigger tail had VAD < 0.5, so even with the
+    // lab hold there are only 80 ms of VAD evidence at the first close.
+    const QUIET: f32 = 32. / 32768.;
+    const NAME: f32 = 1024. / 32768.;
+    const BODY: f32 = 512. / 32768.;
+    struct Vad;
+    impl VadEngine for Vad {
+        fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+            Ok(if samples[0] == QUIET {
+                0.02
+            } else if samples[0] == NAME {
+                0.25
+            } else {
+                0.95
+            })
+        }
+    }
+
+    #[cfg(feature = "voice-lab")]
+    let waits = [0, 720, 800, 880];
+    #[cfg(not(feature = "voice-lab"))]
+    let waits = [0];
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for wait in waits {
+            for (wake, level, rest) in [
+                (false, 117, 7),
+                (false, 118, 7),
+                (true, 117, 7),
+                (true, 118, 7),
+                (true, 117, 1),
+                (true, 118, 1),
+            ] {
+                let (_, service) = services();
+                let (stop, shutdown) = watch::channel(false);
+                let (tx, rx) = mpsc::channel(8);
+                let mut events = service
+                    .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let pipeline =
+                    RoomPipeline::new(&room("living"), FrameSource(rx), Vad, Detector, 0.4);
+                #[cfg(feature = "voice-lab")]
+                let pipeline = pipeline.with_lab_settle_ms(wait);
+                let worker = tokio::spawn(pipeline.run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(SilentShadowStub)),
+                    shutdown,
+                ));
+                frames(&tx, 12, QUIET).await;
+                frames(&tx, 3, BODY).await;
+                frames(&tx, 1, if wake { 0.75 } else { BODY }).await;
+                frames(&tx, 4, NAME).await;
+                frames(&tx, 8, QUIET).await;
+                let first = level as f32 / 32768.;
+                frames(&tx, 1, first).await;
+                frames(&tx, rest, BODY).await;
+                frames(&tx, 40, QUIET).await;
+                wait_for_frames(&service, (69 + rest) as u64).await;
+                if wake {
+                    let u = events.next().await.unwrap().unwrap();
+                    assert_eq!(u.kind(), UtteranceKind::Command);
+                    assert!(u.follow_up_of.is_empty() && u.uncontested_wake);
+                    let (blocks, partial) = u.pcm_f32le.as_chunks::<{ 4 * FRAME_SAMPLES }>();
+                    assert!(partial.is_empty());
+                    let levels = blocks
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(chunk[..4].try_into().unwrap()))
+                        .collect::<Vec<_>>();
+                    assert_eq!(levels[15], 0.75);
+                    assert_eq!(levels[28], first);
+                    let kept = levels[29..].iter().take_while(|&&x| x == BODY).count();
+                    let tail = service
+                        .wait_for_command_tail(Request::new(WaitForCommandTailRequest {
+                            capture_epoch: u.capture_epoch,
+                            utterance_id: u.utterance_id,
+                            room_id: u.room_id,
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .state();
+                    eprintln!(
+                        "settle={wait} first={level} retained={}/{} tail={tail:?}",
+                        kept + 1,
+                        rest + 1
+                    );
+                    if level == 117 {
+                        // The monitor starts on the following frame. A
+                        // two-frame burst split 1+1 leaves no pair there.
+                        assert_eq!(levels.len(), 29);
+                        assert_eq!(
+                            tail,
+                            if rest == 1 {
+                                CommandTailState::Quiet
+                            } else {
+                                CommandTailState::Continued
+                            }
+                        );
+                    } else {
+                        assert_eq!(kept, rest);
+                        assert_eq!(tail, CommandTailState::Quiet);
+                    }
+                } else {
+                    assert_quiet(&mut events).await;
+                }
+                stop.send_replace(true);
+                worker.await.unwrap().unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
