@@ -1579,6 +1579,40 @@ contrastes de motores. Ninguna de esas lecturas permite reenviar órdenes.
 Sigue vigente la pausa para visitas con borrado y el límite de 24 horas.
 
 
+### Detectar señal inutilizable aunque lleguen cuadros
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.38.
+Mantener los permisos y la pausa para visitas. No hace falta exportar
+conversaciones ni cambiar la ganancia para esta comprobación.
+
+1. Tomar una serie con el lector de la misma versión siguiendo
+   [HF3](../../tests-v2/voice_lab/VOICE_HEALTH.md). Primero comprobar
+   sondeos válidos, avance, reinicios, pérdidas y recuperación por sala.
+   Un extremo sin bloque de fallos deja la calidad desconocida durante
+   el intervalo. No comparar el porcentaje entre dos versiones sin
+   comprobar primero los denominadores.
+2. En los intervalos comparables, revisar `signal_faults`. Desde los
+   seis segundos consecutivos se cuentan cuadros con saturación,
+   prácticamente nulos o idénticos. Los indicadores se superponen. Un
+   silencio real, un silenciamiento del equipo y una falla pueden parecerse.
+   Este indicador no solicita reinicios ni confirma que se entienda la voz.
+3. Contrastar los cuadros marcados con los niveles de los intervalos
+   autorizados y el canal alternativo, si existe. [QD1](../../tests-v2/smoke/QUIET_LEVELS.md)
+   requiere 601 consultas íntegras. Si falta la cobertura privada de una
+   sala, descartar la ventana. Comprobar reproducción, eco, continuación y
+   continuidad del permiso. Una ausencia puede ocurrir con recepción sana.
+   No completar los huecos ni confundirlos con una señal de nivel cero.
+4. Si se entiende el nombre pero no se ejecuta la orden, comprobar el
+   veto por voz posterior. Dos cuadros que cruzan el límite del recorte
+   también cuentan. Si se piden dos porcentajes diferentes para un único
+   ajuste, no corresponde despachar el último porcentaje. Verificar pedido,
+   plan y comprobantes por separado, siempre con dispositivos simulados
+   durante un ensayo.
+
+Ver [comparación de 2.5.38](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2538).
+Las esperas más largas, la reasignación de canales y los verificadores
+alternativos de laboratorio quedan fuera de la configuración activa.
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación

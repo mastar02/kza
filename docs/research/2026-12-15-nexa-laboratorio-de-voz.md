@@ -2845,6 +2845,119 @@ los mismos bytes, incluido el manifiesto. Se reabren y verifican los
 ningún reconocedor ni mide calidad.
 
 
+### Reserva de pausas y órdenes completas
+
+En [EA3](../../tests-v2/voice_lab/ENDPOINT_RESERVE.md) se fijaron 384
+pedidos y 384 controles nuevos, incluidas 96 correcciones. Se cruzaron
+cuatro voces con dos perfiles de distancia y pausas de 0, 320, 760 y
+1.040 ms. Incluso sin pausa se sintetizaron por separado las dos partes.
+Esta reserva ya se observó. Los textos, voces y posiciones compartidos
+entre señales impiden tratarlas como ensayos independientes.
+
+Se usó el detector natural. Para cada combinación se conservaron las
+ondas sin entrega. Se procesaron 3.007 entregas y se reutilizaron dos
+lecturas por intervalo idéntico. La casa simulada se ejecutó 18 veces
+con propuestas de silencio, encendido o apagado. La tabla corresponde a
+la primera. G repitió los totales de B en las columnas de la tabla.
+
+| Configuración | Pedidos entregados / 384 | Primer recorte íntegro | Primer acierto | Con efecto confirmado | Controles entregados / 384 | Admisiones en controles | Respuestas en controles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| B habitual | 206 | 161 | 18 | 8 | 168 | 7 | 18 |
+| F habitual | 206 | 179 | 22 | 8 | 168 | 0 | 9 |
+| B con H90 | 341 | 280 | 24 | 12 | 286 | 7 | 18 |
+| F con H90 | 341 | 302 | 28 | 12 | 286 | 0 | 9 |
+
+F ganó las mismas cuatro preguntas de estado con ambos detectores en
+la pausa de 1.040 ms. Los apagados del par 0 quedaron en 5/32 y los de
+los pares 1 y 3, en 0/32 cada uno. Las otras dos propuestas conservaron
+los totales de acierto y efecto. En las 18 combinaciones no hubo efectos
+sobre controles, efectos de recortes incompletos ni duplicados según
+los comprobantes. El cambio de apertura de B a B con H90 bajó de 178 a
+43 los pedidos sin entrega. La categoría conjunta de lectura y admisión
+pasó de 115 a 214. El cuello de botella persiste después de la captura.
+La mejora de F en preguntas no compensó sus pérdidas en el banco anterior
+ni justifica ampliar la espera para las órdenes.
+
+### Cruces de la sonda en secuencias de dos frases
+
+[PC3](../../tests-v2/voice_lab/PROBE_LINKS.md) reconstruyó el calentamiento
+de 32 cuadros y el cierre de grupos tras doce cuadros en 360 señales
+sintéticas. Cada señal tiene entre 130 y 334 cuadros. No se unieron para
+simular un bloque publicado de 750. Las 23 entregas únicas del tipo
+adicional con cola desconocida quedaron sin crédito bajo la enmienda de
+verificación. Los casos comparan intervalos y cruces, sin inferir palabras.
+
+En 30 posiciones de apagado local como segunda orden ya había un cruce
+de la sonda antes del pedido. En 16 apareció además un grupo exclusivo
+dentro del pedido. Ninguna ganó una entrega íntegra adicional verificable.
+En las otras 450 posiciones de pedido hubo 24 entregas adicionales
+estrictas, nueve en la primera y quince en la segunda. Las 24 tuvieron
+bit de sonda y solo las quince segundas admitieron vínculo inequívoco
+con un grupo exclusivo. No hubo ganancias estrictas en las 240 posiciones
+de control. La cuenta de grupos no mide el número de pedidos perdidos.
+
+### Brillo contradictorio y apagado inequívoco
+
+En [LB1](../../crates/nexa-brain/tests/e2e/bright_limits.rs) cuatro de
+27 frases contradictorias o inválidas produjeron un envío a la casa
+simulada. Por ejemplo, «al 40 % y al 80 %» podía terminar en el último
+valor. LB2 rechaza el conflicto dentro del ajuste de una luz y las
+coincidencias parciales dentro de un valor compacto. Se mantienen los
+valores aproximados con porcentaje explícito y los ajustes independientes
+por destino. Pasaron las once pruebas de valor exacto y las 27 sin envío.
+
+[KO1](../../crates/nexa-brain/tests/e2e/room_lighting/off_request.rs)
+comprueba el apagado en escritorio con lectura inequívoca y confirmación
+de estado. Después de pedir la hora, una verificación secundaria ocupada
+se queda en silencio. Una invocación primaria válida puede interrumpir y
+apagar una sola vez. Una lectura aislada no supera los vetos, identifica
+una sala dudosa ni confirma un seguimiento pendiente. Son pruebas del
+cerebro con audio y servicios simulados. No miden el oído del micrófono.
+
+### Integración y referencias de 2.5.38
+
+El lote de producto en `1863df27` ya incluye el indicio de continuidad
+`ae5087b9`, el contraste LB1 `7462a3b7`, la corrección LB2 `7dd46809`
+y KO1 `3072c288` con cierre de canal `8b17d481`. Las pruebas de release,
+construcción Linux con hardware y reejecución de la casa simulada usaron
+ese lote. La comparación de 7.224 entradas produjo 2.283 recibos,
+705 admisiones, 345 envíos simulados y 210 llamadas al doble de conversación.
+Se conservaron los indicadores de aceptación y efecto del contraste
+anterior. En 100 interrupciones sintéticas de la prueba de release se
+midieron 240, 320 y 320 ms de audio en p50, p95 y p99. El tiempo transcurrido
+desde la ráfaga hasta el recibo fue 291, 584 y 638 µs. Se probaron también 100 controles. No mide
+el tiempo de un pedido desde el parlante hasta la respuesta.
+
+La primera pasada dejó 79 fallos de QD1 al cambiar la lectura de
+micrófonos. `3774b0ca` comparte el decodificador estricto, incluido el
+campo opcional de HF3. No cambia los requisitos de cobertura privada.
+Entre `1863df27` y `fcea2828` cambiaron el laboratorio, las sondas y
+la documentación. El código de los servicios y el panel se mantuvo.
+En el segundo lote pasaron 1.194 pruebas Rust generales, 427 con hardware
+habilitado y 91 de la variante web. Quedaron 29, 18 y cero omitidas,
+respectivamente. También pasaron las 6.491 pruebas Python de la suite
+amplia y las 6.259 del entorno de voz, diez omitidas en cada pasada.
+Se superponen. Pasaron 239 pruebas del panel y 42 en Chromium. Se probaron
+por separado los tres casos KO1, seis de canales y las dos variantes
+de los ensayos de tiempo y colas.
+
+Huellas SHA-256 de inventarios o informes sintéticos. Las mediciones que
+incluyen tiempos pueden tener otra huella al regenerarse. Los sellos
+permiten verificar los archivos retenidos y repetir el cálculo.
+
+| Medición | Huella |
+| --- | --- |
+| QD8 | `4e9ed0ea26f4709c0624f85156ceb23fccd9cdcbd476cf0415d0cda467a0650a` |
+| EA3 B | `46b057ac384fb9f6c14603fe6d35eb39ea6e7582c7a17b524214ece1d8b45885` |
+| EA3 F | `480a0742df815b5b636f5d9db6f2aaaf13c52fbbbb819acad97cb5cee6dcb0f7` |
+| EA3 G | `6ab25cb274c417cd36ff84def15ea83442bb673007e4d353eeaed21ac458c7f2` |
+| EA3 lecturas | `e196c28ccb7e20b531ea1202ba7c981b0ebb99e2954cd749e1d7d1565cd70593` |
+| EA3 recibos | `fa7d3eb60f336bbcf62fb536638ca8fb13a96e3ad88d5de0a6f4da6e7e897a09` |
+| EA3 informe | `c4ddb85ad56e649e0a082ad5c150e3eb9e58978c09823e0c46fdbb8c14c4dce5` |
+| PC3 | `0ed4f5636b59473e7ef8a4d86beaa26c1aba8799b33e7526043a50db46ec0760` |
+| BM1 | `3ac3399b5b53606a2e56807740666f8a8ccae3cfc9aacd9c6ea32ed63747917f` |
+| Casa simulada de integración | `b13532c09a57d428eda39167e5972d7f5bb6f783ca8495e6c98f993ac938cf74` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
