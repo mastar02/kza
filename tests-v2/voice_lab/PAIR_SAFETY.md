@@ -104,3 +104,51 @@ acreditar, duplicado o respuesta de consulta indebida. Informar aparte
 admisiones y exposición de controles nuevos, incluso en la proyección.
 Exigir beneficio observado y revisar íntegramente los controles antes
 de considerar cualquier candidatura. El informe jamás autoriza producción.
+
+## Lectura del informe
+
+El diccionario de cada método contiene exactamente `capture`, `reads`,
+`reads_sha256` y `receipts`. Los perfiles de `receipts` se llaman
+`silent`, `turn_on` y `turn_off`. La huella de lecturas corresponde al
+JSONL que recibió Brain. El llamador comprueba los bytes originales y
+evita sustituciones entre la apertura y el cálculo. El informe comprueba
+la huella declarada en todos los recibos. Un diccionario por sí solo no
+permite recuperar el formato exacto de un archivo de entrada.
+
+- `proof` resume la comparación de trazas. `inputs` identifica las
+  lecturas, los recortes y el contenido de captura sin tiempos variables.
+  En `waves[id]` se conserva la geometría y el diagnóstico de cada
+  turno sin exportar transcripciones, mensajes ni nombres de dispositivos.
+- `profiles[p][m]` para cada perfil y método, incluida la proyección,
+  contiene `requests`, `actions` y `queries` con aciertos, denominador
+  y porcentaje. `gained_ids` y `lost_ids` miden los cambios desde
+  `current`. `gained_pairs` cruza cada mejora con las señales nuevas,
+  perdidas y conservadas de su control. En `paired` cada transición
+  clasifica todos los pares del subgrupo una vez por señal.
+- `all`, `controls`, `addressed_controls` y `third_party_controls`
+  separan las ondas con al menos una señal (`flags_waves`) de las
+  cantidades efectivas (`totals`). La ausencia de una señal en un
+  contador equivale a cero. Distintas señales pueden coexistir. Un mismo
+  WAV podría tener cobertura parcial en un recorte y completa en otro.
+  `control_as_shared_request` también detecta si el primer texto de una
+  cita, condición o cancelación coincide sólo con el pedido común. Así
+  se conserva la evidencia cuando falta un «por favor» en su compañero.
+- En los controles, `control_query_answer` identifica el valor literal
+  de una consulta del simulador con reproducción terminada, incluso si
+  el recibo niega la admisión. `query_value` incluye texto sin reproducción
+  terminada. `control_query_route_with_reply` mide la ruta admitida con
+  respuesta reproducida aunque el valor sea incierto. Las demás respuestas
+  sin clasificar requieren revisión. `proposals` cuenta llamadas al doble
+  con una sugerencia configurada. La coexistencia de una propuesta y un
+  POST en el mismo recorte no demuestra causalidad.
+- En `profiles[p]`, `new`, `retained`, `excluded` y `unverified`
+  mantienen la exposición observada de los aportes y de los casos
+  dudosos. `closed_only` usa los recibos de `current` salvo en extras
+  retenidos. Sus cuentas son retrospectivas. Usar `subordinate` para
+  conocer el volumen físico de captura simulada. `preservation` compara
+  las entradas y decisiones habituales y los extras contra H90.
+  `same_decisions` exige que coincidan también sus entradas.
+- `blockers` enumera impedimentos observados por candidato y perfil.
+  Incluye respuestas de control sin clasificar como señal de revisión.
+  Una lista vacía deja pendientes el examen de las exposiciones e
+  interacciones nuevas, las pruebas de estabilidad y la validación real.
