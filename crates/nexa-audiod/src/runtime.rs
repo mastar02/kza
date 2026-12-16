@@ -2342,6 +2342,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             || provisional.is_some()
             || follow_up_window_open
             || follow_up_segment_active;
+        let active_low = watchdog.at_floor();
         let observe_primary = move |step| {
             if let Some((permit, bit)) = measured {
                 permit.finish_frame(
@@ -2350,6 +2351,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     bit,
                     step,
                     quiet_level(occupied, speech, rms),
+                    channels.map(|pair| pair.floor(active_low)),
                 );
             }
         };
