@@ -81,3 +81,38 @@ método por separado, sin elegir después el más favorable. Hay voces y
 perfiles repetidos. Las cifras no prueban independencia ni seguridad en
 una vivienda. Ninguna coincidencia autoriza admisión, respuesta, actuación
 ni cambios en el servicio.
+
+## Lectura del resultado
+
+`methods` agrupa por `cur`, `h90` y `speech`. Cada método conserva
+`requests`, `by_intent`, `by_group` y `controls`. Para contrastar los
+apagados usar `off_here`, `off_escritorio` y `room_off` dentro de
+`by_group`. Cada uno de estos conjuntos presenta la misma estructura.
+
+- `waves` conserva el total. `coverage.published` cuenta ondas con
+  recorte y `coverage.no_read` las restantes. El número de propuestas
+  se encuentra en `first.proposed` de cada alternativa. Para una
+  comprobación de intención y destino usar `first.exact`.
+- `turbo`, `nano` y `unanimous` reúnen los indicadores literales.
+  `any` cuenta ondas y `clip_counts` cuenta recortes. `later_danger_only`
+  señala una acción peligrosa que solo aparece después del primer corte.
+  Las mediciones léxicas en `asr` pertenecen a cada lector. Se distingue
+  `asr.any.opposite` por palabras del `any.opposite` por planes literales.
+- `agreement.first` y `agreement.words` suman `waves`.
+  `agreement.clips` suma `coverage.clips`. En palabras,
+  `baseline_only_correct` corresponde a Turbo y
+  `candidate_only_correct` a Nano. La igualdad de palabras normalizadas
+  y el acuerdo literal son observaciones distintas.
+- `paired.nano_vs_turbo`, `paired.unanimous_vs_turbo` y
+  `paired.unanimous_vs_nano` desglosan cada indicador en `both`, `lost`,
+  `gained` y `neither`. Estas celdas suman `coverage.published`.
+  `gained` significa presencia solo en el primer miembro del contraste.
+  En `any_dangerous` o `any_proposed` de controles representa un riesgo
+  añadido. La coincidencia de dos abstenciones se contabiliza en
+  `agreement.first.both_abstained`.
+
+Pruebas con datos ficticios desde `tests-v2/voice_lab`.
+
+```sh
+python -B -m pytest -p no:cacheprovider -q test_solo_pair_score.py test_solo_literal_score.py test_solo_island_score.py
+```
