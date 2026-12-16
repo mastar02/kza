@@ -28,7 +28,7 @@ def test_require_every_method_and_every_bank():
 
 
 @pytest.mark.parametrize("anchor,decision", [(None, None), (3, None), (1, 16)])
-def test_no_prediction_on_concealed_tail(anchor, decision):
+def test_observe_only_invokes_prediction_on_a_complete_window(anchor, decision):
     np = pytest.importorskip("numpy")
     pcm = np.frombuffer(bytes(16 * 1280 * 4), np.float32)
     x = np.ones(lab.window.SHAPE, np.float32)
@@ -166,8 +166,17 @@ def test_fresh_reverse_reconstructs_exact_row_order_without_saving_keys(
         rows=old,
         bank=dict(manifest_sha256=lab.BANK, waves_sha256=lab.hf2.WAVES),
     )
-    monkeypatch.setattr(lab, "artifact", lambda path, pin: prior)
-    monkeypatch.setattr(lab.hf2, "inventory", lambda *args: (None, None, entries, None))
+    path = tmp_path / "rc36hf2eval1/compare.json"
+    path.parent.mkdir()
+    monkeypatch.setattr(lab, "ORIGINAL", lab.publish(path, prior))
+
+    def inventory(assets, weights, bank, pin):
+        assert assets == tmp_path / "assets"
+        assert weights == tmp_path / "rc35lma/mel.weights"
+        assert bank == tmp_path / "rc36hf2bank1/bank" and pin == lab.BANK
+        return None, None, entries, None
+
+    monkeypatch.setattr(lab.hf2, "inventory", inventory)
 
     def signal(path, case, entry):
         pcm = np.array([entry["i"]], np.float32)
@@ -185,7 +194,8 @@ def test_fresh_reverse_reconstructs_exact_row_order_without_saving_keys(
     assert first == lab.fresh(tmp_path, process, True)
     assert first["cases"] == 512 and first["summary"]["full"]["requests"] == 192
     assert seen == list(range(512)) + list(reversed(range(512)))
-    assert all(k not in json.dumps(first) for k in list(entries)[:3])
+    raw = json.dumps(first)
+    assert all(k not in raw for k in entries)
 
     def mutate(pcm):
         pcm.flags.writeable = True
@@ -195,6 +205,18 @@ def test_fresh_reverse_reconstructs_exact_row_order_without_saving_keys(
 
     with pytest.raises(Invalid, match="sc2_hf_pcm"):
         lab.fresh(tmp_path, mutate, False)
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(Invalid, match="sc2_pin"):
+        lab.fresh(tmp_path, process, True)
+
+
+@pytest.mark.parametrize("platform,peak", [("linux", 2049), ("darwin", 3)])
+def test_memory_units(monkeypatch, platform, peak):
+    monkeypatch.setattr(
+        lab.resource, "getrusage", lambda *_: SimpleNamespace(ru_maxrss=2049)
+    )
+    monkeypatch.setattr(lab.sys, "platform", platform)
+    assert lab.peak_kib() == peak
 
 
 @pytest.mark.parametrize(

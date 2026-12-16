@@ -8,6 +8,7 @@ import math
 import os
 import re
 import resource
+import sys
 import tempfile
 from importlib import metadata
 from pathlib import Path
@@ -166,7 +167,7 @@ def fresh(root, process, reverse):
     bank = root / "rc36hf2bank1/bank"
     inputs = (
         root / "assets",
-        root / "rc32kw1/nonlinear-fit/wake-nonlinear.onnx",
+        root / "rc35lma/mel.weights",
         bank,
         BANK,
     )
@@ -235,6 +236,11 @@ def verdict(groups):
     return blocked
 
 
+def peak_kib():
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return (peak + 1023) // 1024 if sys.platform == "darwin" else peak
+
+
 def run(root, folder, expected):
     reverse = expected is not None
     prior = prepare(root, folder, expected)
@@ -281,7 +287,7 @@ def run(root, folder, expected):
                 performance=dict(
                     setup=setup.stats(),
                     groups=performance,
-                    max_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                    max_rss_kib=peak_kib(),
                 ),
             ),
         )
