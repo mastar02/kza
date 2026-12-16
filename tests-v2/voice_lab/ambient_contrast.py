@@ -4,6 +4,7 @@ import re
 import wave
 from pathlib import Path
 
+import ambient_contrast_cache as renewal
 import ambient_contrast_inputs as inputs
 import ambient_contrast_replay as acoustic
 import ambient_contrast_score as score
@@ -18,8 +19,18 @@ SPEC = "ed13f8133dd4a9f55fe1af4328451a7f455e5962b0bb045162e9dab296688ddd"
 
 def provenance():
     require(exp.digest(exp.LAB / "AMBIENT_CONTRAST.md") == SPEC, "protocol")
+    require(
+        exp.digest(exp.LAB / "AMBIENT_CONTRAST_CACHE.md") == renewal.SPEC, "amendment"
+    )
+    require(
+        exp.digest(exp.LAB / "AMBIENT_CONTRAST_ADAPTERS.md") == renewal.ADAPTER_SPEC
+        and inputs.history.CACHE[inputs.PAIRS] == renewal.HISTORICAL,
+        "adapter_amendment",
+    )
     return dict(
         quiet_floor.source(),
+        amendment=renewal.SPEC,
+        adapter_amendment=renewal.ADAPTER_SPEC,
         specification=SPEC,
         lab={
             p.name: exp.digest(p)
@@ -90,6 +101,7 @@ def evaluate(root, folder, seal):
             provider="CPUExecutionProvider",
             head_frames={k: head.window for k, head in heads.items()},
             gates_f32=acoustic.GATES,
+            bank_veto_f32=score.BANK_MIN,
             period_us=inputs.PERIOD,
             frame_samples=inputs.FRAME,
             lead=acoustic.LEAD,

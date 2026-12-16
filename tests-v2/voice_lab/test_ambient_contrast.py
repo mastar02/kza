@@ -277,3 +277,70 @@ def test_all_720_positions_and_no_ambient_preserve_control_denominators():
     assert summary["positions"]["all"]["strict_new_clean"] == 0
     with pytest.raises(Invalid):
         score.summarize(rows[:-1])
+
+
+@pytest.mark.parametrize(
+    "head,frame,level,blocked",
+    [
+        ("bank", 64, ON, False),
+        ("bank", 64, float(np.nextafter(np.float32(0.55), np.float32(0))), False),
+        ("bank", 64, float(np.float32(0.55)), True),
+        ("bank", 64, float(np.nextafter(np.float32(0.55), np.float32(1))), True),
+        ("bank", 0, 0.56, True),
+        ("bank", 65, 0.56, False),
+        ("primary", 0, ON, True),
+        ("primary", 64, ON, True),
+        ("primary", 65, ON, False),
+    ],
+)
+def test_veto_includes_the_same_frame_and_respects_bank_threshold(
+    head, frame, level, blocked
+):
+    pcm = np.zeros(120 * F, np.float32)
+    item = clip(np.zeros(120 * F, "<i2").tobytes(), 50, 90)
+    full = signals(120, [64])
+    full[head][frame] = level
+    c = score.observation(item, pcm, full, ZONES, lambda _: (signals(40, [14]), {}))
+    assert c["veto_through_probe"] is blocked
+    metrics = classify([c])["metrics"]
+    if head == "bank" or frame < 50:
+        assert metrics["strict_new_clean"]
+        assert metrics["strict_new_no_veto"] is not blocked
+    else:
+        assert not metrics["strict_new_no_veto"]
+
+
+def test_alerts_are_per_wave_not_assumed_timing_of_lost_speech():
+    wave = dict.fromkeys(score.source.COUNTS, 0)
+    wave.update(clips=[], late_us=[0, 79999])
+    assert score.alerts(wave) == []
+    wave.update(
+        guard=1,
+        dropped=1,
+        late_us=[0, 80000],
+        detected=2,
+        selected=1,
+        clips=[dict(kind=3, has_parent=True, parent=None)],
+    )
+    assert set(score.alerts(wave)) == {
+        "guard",
+        "dropped",
+        "overrun",
+        "selection_gap",
+        "unlocated",
+        "orphan",
+    }
+    wave.update(
+        no_speech=1,
+        incomplete=1,
+        detected=3,
+        selected=1,
+        clips=[dict(kind=1, has_parent=False, parent=None)],
+    )
+    assert set(score.alerts(wave)) == {
+        "guard",
+        "dropped",
+        "overrun",
+        "no_speech",
+        "incomplete",
+    }

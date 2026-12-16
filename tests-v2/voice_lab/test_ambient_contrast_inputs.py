@@ -88,6 +88,11 @@ def launch(folder, current, side, adjust=None):
 def test_twelve_batches_thirty_each_against_real_cache_validator(tmp_path, monkeypatch):
     side = prior.fixtures(monkeypatch)["sides"]["current"]
     key = side["stored"]
+    key["adapter"] = src.renewal.NEW_ADAPTERS.copy()
+    side["requested"]["adapter"] = key["adapter"]
+    monkeypatch.setattr(src.grid, "MANIFEST", key["manifest"])
+    monkeypatch.setattr(src.renewal, "FRESH", "d" * 64)
+    side["cache_sha256"] = src.renewal.FRESH
     current = {
         f"wave-{i}": dict(
             sha256=sha(str(i).encode()), frames=2, trace=[[0, 0, 1.25]] * 2
@@ -247,6 +252,9 @@ def test_pc3_to_cold_replay_with_one_artificial_wave(tmp_path, monkeypatch):
     for arm, side in args["sides"].items():
         args["streams"][arm][key]["sha256"] = wav_hash
         side["requested"]["manifest"] = side["stored"]["manifest"] = manifest
+        side["requested"]["adapter"] = side["stored"]["adapter"] = (
+            src.renewal.OLD_ADAPTERS.copy()
+        )
         side["follow_report"]["cases"][0]["sha256"] = wav_hash
     links.seal(monkeypatch, args)
     old = {}
@@ -261,7 +269,21 @@ def test_pc3_to_cold_replay_with_one_artificial_wave(tmp_path, monkeypatch):
     bank = dict(key=ordered, waves=args["records"])
     archive = prior.compact(dict(sha256=sha(prior.compact(bank)), bank=bank))
     assert save(cache, "scores.json", archive) == src.history.CACHE[src.PAIRS]
+    fresh = deepcopy(bank)
+    fresh["key"]["adapter"] = src.renewal.NEW_ADAPTERS.copy()
+    for value in fresh["waves"][0]["scores"][1:]:
+        value["native_wake_ms"] = prior.bits(0.625)
+    fresh_bytes = prior.compact(dict(sha256=sha(prior.compact(fresh)), bank=fresh))
+    (tmp_path / src.renewal.ARCHIVE).parent.mkdir()
+    fresh_sha = save(tmp_path, src.renewal.ARCHIVE, fresh_bytes)
+    monkeypatch.setattr(src.renewal, "FRESH", fresh_sha)
     del side["source_clock"], side["follow_report"]
+    side.update(
+        cache_sha256=fresh_sha,
+        stored=fresh["key"],
+        requested=fresh["key"] | dict(probe=None),
+        recorded_wake_sum_ms=1.25 + (prior.N - 1) * 0.625,
+    )
     monkeypatch.setattr(src.bank, "TOTAL", 1)
     monkeypatch.setattr(src, "BATCHES", 1)
 
@@ -271,6 +293,12 @@ def test_pc3_to_cold_replay_with_one_artificial_wave(tmp_path, monkeypatch):
     folder = tmp_path / "native"
     pin = launch(folder, args["streams"]["current"], side, adjust)
     archive = src.load(tmp_path, folder, pin)
+    check = archive.pins["cache_comparison"]
+    assert check["different_adapters"] == [0, 1, 2]
+    assert check["native_wake_ms_different_bits"] == prior.N - 1
+    assert check["pc3"]["native_wake_sum_ms"] == prior.N * 1.25
+    assert check["pc4"]["native_wake_sum_ms"] == side["recorded_wake_sum_ms"]
+    assert check["pc3"]["sha256"] != check["pc4"]["sha256"]
 
     def cold(samples):
         assert len(samples) == 65 * F
@@ -278,6 +306,7 @@ def test_pc3_to_cold_replay_with_one_artificial_wave(tmp_path, monkeypatch):
         probe[30] = 0.99
         return dict(primary=[0.0] * 65, probe=probe), {}
 
+    assert b"synthetic_text_must_not_escape" in (runs / "sub.jsonl").read_bytes()
     [result] = lab.measure(tmp_path, archive, cold)
     assert b"synthetic_text_must_not_escape" not in encode(result)
     assert result["positions"]["second"]["metrics"]["strict_new_clean"]
@@ -310,3 +339,161 @@ def test_cli_verify_replays_report_and_never_overwrites(tmp_path, monkeypatch, c
     for seal in (digest, sha(path.read_bytes())):
         assert lab.main(args + ["--verify", seal]) == 2
     assert capsys.readouterr().out == "PC4-C rejected\n" * 3
+
+
+@pytest.mark.parametrize(
+    "raw", [b"not a seal", b"a" * 64 + b" commit\n", (b"0" * 64 + b"  commit\n") * 2]
+)
+def test_damaged_inventory_line_cannot_launch(tmp_path, raw):
+    seal = save(tmp_path, "output.pins", raw)
+    with pytest.raises(Invalid, match="batch_pin"):
+        src.inventory(tmp_path, seal)
+
+
+def test_protocol_is_pinned_and_a_racing_output_is_preserved(tmp_path, monkeypatch):
+    assert lab.exp.digest(lab.exp.LAB / "AMBIENT_CONTRAST.md") == lab.SPEC
+    assert lab.exp.digest(lab.exp.LAB / "AMBIENT_CONTRAST_CACHE.md") == src.renewal.SPEC
+    folder = tmp_path / "batches"
+    folder.mkdir()
+    target = tmp_path / "pc4c-race.json"
+
+    def race(*_):
+        target.write_bytes(b"other")
+        return dict(synthetic_only=True)
+
+    monkeypatch.setattr(lab, "evaluate", race)
+    with pytest.raises(FileExistsError):
+        lab.run(tmp_path, folder, "f" * 64, "pc4c-race")
+    assert target.read_bytes() == b"other"
+
+
+def test_authenticated_inputs_through_full_evaluation_and_byte_verification(
+    tmp_path, monkeypatch
+):
+    """Stub only the authenticated input, model and source boundaries here."""
+    from types import SimpleNamespace
+
+    raw = np.arange(18 * F, dtype="<i2").tobytes()
+    cases, labels, streams, observations, logs, links, records = (
+        {},
+        {},
+        {},
+        {},
+        [],
+        [],
+        [],
+    )
+    for i in range(360):
+        key = f"fixture-{i}"
+        cases[key] = dict(id=key)
+        first = dict(
+            request=i < 240,
+            expected="off" if i < 30 else "on" if i < 240 else "none",
+            source="tune-0-001-0" if i < 30 else "other",
+            onset=F,
+            end=10 * F,
+        )
+        second = dict(
+            request=i < 240,
+            expected="on" if i < 240 else "none",
+            source="other",
+            onset=13 * F,
+            end=17 * F,
+        )
+        labels[key] = dict(
+            sha256=sha(raw),
+            pair=i // 5,
+            kind="test",
+            gap_frames=src.bank.GAPS[i % 5],
+            separation_samples=3 * F,
+            zones=[first, second],
+        )
+        streams[key] = dict(
+            id=key, sha256=sha(raw), clips=[], **dict.fromkeys(src.COUNTS, 0)
+        )
+        logs.append(
+            dict(
+                id=key,
+                followups=[],
+                late_normal=0,
+                missing_parent=0,
+                ambiguous=0,
+                unmatched=0,
+            )
+        )
+        observations[key] = observed(18)
+        if i % 5 == 0:
+            observations[key]["clips"] = [clip(raw, 0, 12)]
+        links.append(
+            dict(
+                id=key,
+                comparable=True,
+                positions={
+                    k: dict(
+                        touched=False,
+                        strict_gain=False,
+                        linked=False,
+                        **{"class": src.pc3._category(z)},
+                    )
+                    for k, z in (("first", first), ("second", second))
+                },
+            )
+        )
+        records.append(
+            dict(signal=dict(id=key), scores=[dict(primary=0, bank=0, probe=0)] * 18)
+        )
+    methods = ("current", "subordinate")
+    data = src.Inputs(
+        cases,
+        labels,
+        dict.fromkeys(methods, streams),
+        dict.fromkeys(methods, dict(follow_report=dict(cases=logs))),
+        records,
+        observations,
+        {},
+        links,
+        {},
+    )
+    monkeypatch.setattr(src, "load", lambda *_: data)
+    monkeypatch.setattr(src, "audio", lambda *_: raw)
+    monkeypatch.setattr(src, "recheck", lambda *_: None)
+    monkeypatch.setattr(lab, "provenance", lambda: dict(dirty=False))
+    answer = SimpleNamespace(
+        primary_peak=0.25,
+        probe_peak=0.25,
+        primary_frame=1,
+        probe_frame=1,
+        recipe="oww-p12-v1",
+    )
+    session = SimpleNamespace(run=lambda *_: [np.asarray([0.25], np.float32)])
+    heads = {
+        k: SimpleNamespace(window=v, name="input", session=session)
+        for k, v in (("primary", 16), ("probe", 12))
+    }
+
+    def models(_):
+        return (
+            SimpleNamespace(evaluate=lambda _: answer),
+            lambda vector: np.zeros((vector.size // F, 96), np.float32),
+            heads,
+            {},
+            {},
+            {},
+        )
+
+    monkeypatch.setattr(lab.quiet_floor, "load_models", models)
+    folder = tmp_path / "lots"
+    folder.mkdir()
+    args = (tmp_path, folder, "e" * 64, "pc4c-mock")
+    digest = lab.run(*args)
+    assert lab.run(*args, digest) == digest
+    output = src.parse(src.read(tmp_path / "pc4c-mock.json", digest))
+    assert not output["recovery_measured"] and not output["production_authorized"]
+    assert output["summary"]["ambient"] == 72
+    assert output["summary"]["positions"]["off_here"]["eligible"] == 6
+    assert output["summary"]["positions"]["control"]["eligible"] == 24
+    assert output["summary"]["positions"]["all"]["cold"] == 0
+    assert (
+        output["summary"]["heads"]["probe"]["paired"]["all_real"]["neither"] == 72 * 12
+    )
+    assert b'"late_us":' not in encode(output)

@@ -8,6 +8,7 @@ import flow_follows
 import probe_links as pc3
 from experiment import require
 from flow_pairs_score import POSITIONS
+from name_cover import BANK_MIN
 from rearm_proof_inputs import FRAME
 
 STEPS = (
@@ -55,15 +56,18 @@ def observation(clip, pcm, scores, zones, replay):
         actual, synthetic = replay(pcm[a:b])
         result = acoustic.contrast(clip, actual, scores, zones)
         first = result["anchors"]["continuous"]["first"]
+        # The first crossing is one-based. A simultaneous primary or rate
+        # crossing also vetoes the secondary (runtime/lab_probe.rs::step).
         match.update(
             replay=synthetic,
             contrast=result,
             veto_through_probe=None
             if first is None
             else any(
-                score >= acoustic.GATES["primary"]
-                for k in ("primary", "bank")
-                for score in scores[k][:first]
+                primary >= acoustic.GATES["primary"] or bank >= BANK_MIN
+                for primary, bank in zip(
+                    scores["primary"][:first], scores["bank"][:first], strict=True
+                )
             ),
             excluded=_exclusions(clip, match["shape"], pcm.size),
         )
@@ -165,6 +169,7 @@ def wave(index, inputs, pcm, replay):
         require(log["id"] == key, "follow_order")
         earlier = flow_follows.evaluate(inputs.streams[arm][key], log, labels)
         previous[arm] = earlier["with_followups"]
+    require(inputs.records[index]["signal"]["id"] == key, "signal_order")
     scores = acoustic.continuous(inputs.records[index]["scores"])
     clips = [observation(c, pcm, scores, zones, replay) for c in observed["clips"]]
     problems = alerts(observed)
@@ -250,6 +255,7 @@ def _heads(clips, name):
 
 
 def summarize(rows):
+    require(rows, "population")
     all_clips = [c for r in rows for c in r["clips"]]
     ambient = [c for c in all_clips if c["kind"] == 2]
     flat = [p for r in rows for p in r["positions"].values()]

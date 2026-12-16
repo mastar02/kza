@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+import ambient_contrast_cache as renewal
 import flow_pairs_bank as bank
 import flow_pairs_inputs as grid
 import probe_links as pc3
@@ -81,8 +82,9 @@ def inventory(folder, digest):
     }
     pins = {}
     for line in raw.decode("ascii").splitlines():
-        pin, name = line.split("  ", 1)
-        require(re.fullmatch("[0-9a-f]{64}", pin) and name not in pins, "batch_pin")
+        match = re.fullmatch(r"([0-9a-f]{64})  ([a-z0-9.]+)", line)
+        require(match and match[2] not in pins, "batch_pin")
+        pin, name = match.groups()
         pins[name] = pin
     require(
         pins.keys() == expected | {"commit", "binary.sha256"}
@@ -219,7 +221,7 @@ def acquire(folder, producer, current, key):
         require(side["capture_sha256"] == pins[base], "batch_sidecar")
         # The shared cache spans all 360 waves. Only the 30 active cases per batch
         # have their own enqueue clock, verified in batch() above.
-        history.sidecar(PAIRS, "current", side, current, key, paced=False)
+        renewal.sidecar(side, current, key, pins[base])
         batch(rows(read(folder / base, pins[base])), i, current, selected)
     require(list(selected) == list(current), "incomplete_batches")
     return selected
@@ -259,6 +261,7 @@ class Inputs:
 
 
 def load(root, folder, seal):
+    producer = inventory(folder, seal)
     base = root / "rc27pairs1"
     cases = rows(read(base / "manifest.jsonl", grid.MANIFEST))
     labels = rows(read(base / "zones.jsonl", grid.ZONES))
@@ -271,8 +274,9 @@ def load(root, folder, seal):
         sides[arm] = side
     key = sides["current"]["stored"]
     saved = parse(read(root / "rc27flow1/scores.json", history.CACHE[PAIRS]))
-    require(saved["bank"]["key"] == key, "cache_key")
-    records = saved["bank"]["waves"]
+    old = renewal.authenticated(saved, history.CACHE[PAIRS])
+    require(old["key"] == key, "cache_key")
+    records = old["waves"]
     summary, links = pc3.evaluate(
         PAIRS,
         cases,
@@ -283,14 +287,18 @@ def load(root, folder, seal):
         labels=labels,
         paced=True,
     )
-    producer = inventory(folder, seal)
-    observed = acquire(folder, producer, streams["current"], key)
+    fresh = renewal.authenticated(
+        parse(read(root / renewal.ARCHIVE, renewal.FRESH)), renewal.FRESH
+    )
+    comparison, events = renewal.compare(old, fresh)
+    observed = acquire(folder, producer, events, fresh["key"])
     pins = dict(
         producer=producer,
         manifest=grid.MANIFEST,
         zones=grid.ZONES,
         previous=OLD,
         archive=history.CACHE[PAIRS],
+        cache_comparison=comparison,
         pc3_sha256=sha(encode(links)),
     )
     return Inputs(
@@ -309,6 +317,7 @@ def recheck(root, folder, inputs):
         read(path, capture)
         read(path.with_name(path.name + ".cache.json"), auxiliary)
     read(root / "rc27flow1/scores.json", history.CACHE[PAIRS])
+    read(root / renewal.ARCHIVE, renewal.FRESH)
     base = root / "rc27pairs1"
     read(base / "manifest.jsonl", grid.MANIFEST)
     read(base / "zones.jsonl", grid.ZONES)

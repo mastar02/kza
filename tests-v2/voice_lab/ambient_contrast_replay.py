@@ -7,7 +7,7 @@ import numpy as np
 import probe_links as pc3
 import quiet_floor as cold
 from causal_cover_cache import probability
-from experiment import require
+from experiment import Invalid, require
 from flow_pairs_score import POSITIONS
 from rearm_proof_inputs import FRAME
 
@@ -128,7 +128,7 @@ def _anchor(bits, offset, zones):
                 ),
             )
             return result
-    raise pc3.Invalid("missing_probe_group")
+    raise Invalid("missing_probe_group")
 
 
 def _band(bits, bit, offset, zone):
