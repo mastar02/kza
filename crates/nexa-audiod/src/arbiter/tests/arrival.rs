@@ -161,3 +161,5 @@ fn capture_clock_thresholds_match_the_interval_reference_on_a_small_grid() {
     }
     assert_eq!(tested, 4900);
 }
+
+mod multipeer;
