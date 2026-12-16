@@ -54,9 +54,14 @@ struct Trial {
     playback: Value,
     posts: Vec<String>,
     checks: Vec<String>,
+    pending_at_c: bool,
 }
 
 async fn probe(text: &str, cut: bool) -> Result<Trial> {
+    probe_with_shadow(text, cut, "").await
+}
+
+async fn probe_with_shadow(text: &str, cut: bool, shadow: &str) -> Result<Trial> {
     let (release, hold) = oneshot::channel();
     let (mut h, ha) = setup_with_audio(
         Mode::Healthy,
@@ -106,6 +111,7 @@ async fn probe(text: &str, cut: bool) -> Result<Trial> {
     h.clock.advance(4);
     let mut next = direct("c");
     next.leading_speech_cut = cut;
+    next.parakeet_shadow_text = shadow.into();
     h.capture_clip(text, next).await?;
     h.clock.advance(2);
     let first = event(&mut events, Event::Turn, "b").await?;
@@ -116,6 +122,7 @@ async fn probe(text: &str, cut: bool) -> Result<Trial> {
     assert_eq!(cancel.barge_in_token, audio.barge_in_token);
     let second = event(&mut events, Event::Turn, "c").await?;
     let later: Value = serde_json::from_str(&second.payload_json)?;
+    let pending_at_c = sent(&ha).await == ["light/turn_on"];
     assert!(
         release.send(()).is_ok(),
         "CancelPlayback deadline hit before the probe"
@@ -157,6 +164,7 @@ async fn probe(text: &str, cut: bool) -> Result<Trial> {
         playback,
         posts,
         checks,
+        pending_at_c,
     })
 }
 
@@ -188,5 +196,53 @@ async fn opposite_request_supersedes_the_pending_off() -> Result {
     assert_eq!(trial.checks, ["b", "c"]);
     assert_eq!(trial.playback["status"], "cancelled");
     assert_eq!(trial.posts, ["light/turn_on"]);
+    Ok(())
+}
+
+// Unlike an unrelated clock query, a fresh prohibition can explicitly
+// withdraw the exact pending switch. It cannot authorise another action,
+// undo a POST or grant another turn. Both recognisers agree on C.
+#[tokio::test]
+#[ignore = "Product probe: a verified prohibition is dropped as busy while OFF is still pending"]
+async fn a_named_prohibition_vetoes_only_the_unsent_local_off() -> Result {
+    let mut sent_after_prohibition = Vec::new();
+    for text in [
+        "Nexa, no apagues la luz",
+        "Nexa, no apagues la luz del escritorio.",
+        "Nexa, todavía no apagues la luz",
+        "Nexa, no apagues las luces",
+    ] {
+        let trial = probe_with_shadow(text, false, text).await?;
+        assert!(trial.pending_at_c, "already sent before C: {trial:?}");
+        assert_eq!(trial.later["admitted"], false, "{trial:?}");
+        if !trial.posts.is_empty() {
+            sent_after_prohibition.push((text, trial));
+        }
+    }
+    assert!(
+        sent_after_prohibition.is_empty(),
+        "{sent_after_prohibition:?}"
+    );
+    Ok(())
+}
+
+// These are not a verified withdrawal of B. Unaddressed audio cannot
+// replace the current turn. A different operation or explicit room must
+// not be mistaken for the specific pending OFF, even with two readings.
+#[tokio::test]
+async fn only_a_matching_addressed_prohibition_can_target_the_pending_off() -> Result {
+    for (text, corroborated) in [
+        ("No", false),
+        ("Cancelá", false),
+        ("Nexa, no prendas la luz", true),
+        ("Nexa, no apagues la luz del living", true),
+    ] {
+        let shadow = if corroborated { text } else { "" };
+        let trial = probe_with_shadow(text, false, shadow).await?;
+        assert!(trial.pending_at_c);
+        assert_eq!(trial.later["admitted"], false, "{trial:?}");
+        assert_eq!(trial.playback["status"], "completed", "{text}: {trial:?}");
+        assert_eq!(trial.posts, ["light/turn_off"], "{text}: {trial:?}");
+    }
     Ok(())
 }
