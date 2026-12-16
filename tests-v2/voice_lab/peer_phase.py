@@ -23,10 +23,11 @@ from phase_repeat_inputs import parse
 PROTOCOL = "674d25f805acbad30628b5e169ef3cbcbdbe77de74e8bdafcecc21bc7a5baf45"
 SERIES = "628493071efafbbd670e42ab670f533aac3f65bb7fadd6ef5bebb10f386ab100"
 # The native producer gained the two early windows after the clock study.
-# Pin complete trees, never a per-file mix of the two implementations.
+# Pin complete trees. The third tree adds only a cfg(test) module in coverage.
 BASES = {
     "3e01a9008032380f48d8d0ba5b0b7836642ead42fd99009b05d641180f3e2fdf",  # d4f916d7
     "daf6b4178ea79a2902b476ce0282f9175d30816a161c886583271129b6bdc689",  # c1f181c2
+    "456a5e8a76eda9b5edaa07812ed06ec219286cf93397e3c2d8b23ba52df9029f",  # e6d39ecb
 }
 ORT = "1.24.3"
 ITEMS = {
