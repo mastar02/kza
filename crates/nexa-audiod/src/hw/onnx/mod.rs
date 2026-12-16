@@ -1,6 +1,7 @@
 //! CPU-only ONNX Runtime adapters. Model artifacts are supplied by the installation.
 
 mod parakeet;
+pub(crate) mod peer;
 mod wake;
 
 use std::path::Path;
