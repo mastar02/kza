@@ -419,6 +419,15 @@ impl Brain {
         {
             return false;
         }
+        // The grammar tolerates wake aliases and closing names. The same
+        // device and arguments still don't corroborate a request to
+        // someone else, including in a legacy session without review.
+        if matches!(route, Route::Domotics(_))
+            && (address(&normalize_utterance(shadow)) == Address::Other
+                || foreign_recipient(&words(shadow)))
+        {
+            return true;
+        }
         // Secondary text has no associated scores in this protocol. Do
         // not assign it the primary engine's transcription confidence.
         context.gate.confidence = SttConfidence::default();

@@ -22,6 +22,42 @@ fn clear_wake() -> RouteContext<'static> {
 }
 
 #[test]
+fn mixed_punctuation_preserves_questions_and_polite_requests() {
+    let router = RouterEngine::default();
+    for body in [
+        "apaga la luz",
+        "pone la luz del living al 40%",
+        "enciende el escritorio",
+    ] {
+        for suffix in ["?", "?!", "?!.", "!?", "?¡", "?!!", "¿!", "?!,"] {
+            let text = format!("Nexa, {body}{suffix}");
+            let turn = router.route(&text, clear_wake());
+            assert!(!matches!(turn.route, Route::Domotics(_)), "{text}");
+            assert!(
+                router.inferred_home_command(&text, "escritorio").is_none(),
+                "{text}"
+            );
+        }
+    }
+    for phrase in [
+        "Nexa, ¿podés apagar la luz?",
+        "Nexa, ¿podés apagar la luz?!",
+        "Nexa, ¿podrías apagar la luz?",
+        "Nexa? Apagá la luz!",
+        "¡Nexa, apagá la luz!",
+        "Nexa, apagá la luz.",
+    ] {
+        let turn = router.route(phrase, clear_wake());
+        assert!(
+            matches!(turn.route, Route::Domotics(ref c)
+            if c.operation == Operation::Off && c.domain == Domain::Light && c.room.as_deref() == Some("escritorio")),
+            "{phrase}: {:?}",
+            turn.route
+        );
+    }
+}
+
+#[test]
 fn an_optional_light_explanation_never_consumes_the_next_clause() {
     let router = RouterEngine::default();
     for verb in ["prendé", "apagá"] {
