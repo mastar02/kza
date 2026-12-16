@@ -114,3 +114,77 @@ de masa y sin veto léxico greedy. Si no hay oportunidades, no se atribuye
 una mejora. Informar también todas las pérdidas frente al texto inicial,
 exposiciones residuales y resultados de Parakeet y acuerdo, sin cambiar
 de análisis principal. Ningún resultado autoriza promoción.
+
+## Ejecución reproducible
+
+El protocolo anterior quedó en `3967e17508c62bb78742d78117ef296f03b16f69`.
+Usar en Linux el checkout limpio del lector y el entorno del laboratorio
+con ONNX Runtime y los metadatos de paquetes de [PHASE_REPEAT](PHASE_REPEAT.md).
+El cargador valida los pesos `$L/assets/char/model_int8.onnx` y
+`$L/assets/char/vocab.json` y exige el proveedor CPU. No carga Whisper
+ni Parakeet. Definir `L` como la raíz externa del laboratorio sintético
+y `OUT` como un directorio nuevo fuera de los insumos y de Git.
+
+```bash
+set -euo pipefail
+umask 077
+S=tests-v2/voice_lab
+ARGS=(
+  --assets "$L/assets"
+  --tune "$L/tune" "$L/h90-native-tune/run.json"
+  01929f9cedbfa9c95574c4aeed6dd0ab7cd1fa4e1a3a3533911997ef3df9d84c
+  --guard "$L/guard" "$L/h90-native-guard/run.json"
+  6b5e44be361a52c330707f33fcb55324a970bd8f8eec889715f8d4626a537bf7
+  --holdout "$L/holdout" "$L/h90-native-holdout/run.json"
+  f513f5973a49a53df23c7b532a327d426ce553ed8db82ef7074dd68b43a519dc
+  --controls "$L/ctc-controls" "$L/rc24cn-plain/run.json"
+  86322556d02f3aa3192a16180c94d884c42e3c66dd51be52ad6f528c837c3a62
+)
+CUDA_VISIBLE_DEVICES='' python -B "$S/rival_ctc.py" "$OUT" "${ARGS[@]}"
+```
+
+Conservar el SHA-256 de `run.json` impreso junto a `complete`. Para la
+verificación en otro proceso, asignar ese valor registrado a `PIN`. No
+recalcularlo desde el archivo bajo inspección. Mantener la misma revisión,
+las entradas y versiones. La verificación no crea una sesión ONNX.
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -B "$S/rival_ctc.py" "$OUT" \
+  --verify "$PIN" "${ARGS[@]}"
+```
+
+Se conserva `freeze.json` con las huellas del protocolo y del informe de
+ajuste, ligadas también a los tres conjuntos posteriores. Cada archivo
+`.f32le` concatena en orden de primera aparición los logits sintéticos de
+cada PCM distinto. Hay 41 valores float32 por trama y la cantidad de
+tramas se obtiene con `initial_ctc.steps` sobre las muestras de entrada.
+El JSONL identifica la matriz por SHA-256, conserva las lecturas y registra
+el motivo de abstención. Los tiempos de inferencia son nulos cuando
+`reused` indica reutilización. El verificador recalcula prefijo, caminos
+completos, alternativas, vetos y métricas. No vuelve a medir tiempos ni
+acredita por sí mismo el origen de logits sin la huella externa de la
+corrida.
+
+### Interpretación
+
+- En `run.json`, cada banco de `splits` informa `archived`, `measured`,
+  `later_clips` e `inferences`. Las primeras publicaciones y las
+  inferencias efectivas pueden ser menores que el inventario original.
+- En `groups`, consultar `targets`, `target_on`, `target_off`,
+  `context_uncertain`, `quote`, `negation`, `intact_negative` y `damaged`
+  cuando correspondan. Los grupos se solapan. Los de contexto de captura
+  y tipo de disparo solo tienen denominador de recortes entregados.
+  `turbo_rates` separa tasas sobre el total y sobre lo entregado. Los
+  intervalos de Wilson son descriptivos. Las señales comparten voces.
+- Cada fuente informa la lectura original en `raw`, los descartes previos
+  en `blocked_text` y las propuestas conservadas en `views`. `text` es
+  la base tras los controles léxicos comunes. `greedy` y `prefix` aplican
+  los dos detectores de nombre por separado. Sobre `prefix` se encadenan
+  `mass`, `rivals` y `final`. `kept` cuenta supervivientes. Interpretar
+  `exact` solo con referencia textual e `inverted` y `right_direction`
+  solo en los pedidos objetivo. Ninguno cuenta acciones reales.
+- `decisive_rivals` agrupa por rival dominante los casos rechazados
+  por el margen que no iban a ser vetados por el texto greedy.
+  `eligibility` indica si se justifica otra prueba. Los logaritmos
+  nulos indican masa imposible o diferencia no finita. Las cadenas
+  acústicas plegadas no sustituyen a las lecturas de origen.
