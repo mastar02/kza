@@ -970,6 +970,9 @@ impl Archive {
             });
             if let Some(replay) = &row.comparison.replay {
                 item["evaluation"]["replay"] = json!(replay);
+                if let Some(rates) = &row.comparison.rate_replay {
+                    item["evaluation"]["rate_replay"] = json!(rates);
+                }
             } else if !row.incomplete() {
                 // Preserve the optional field of existing private pages.
                 item["evaluation"]["replay"] = Value::Null;

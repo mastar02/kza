@@ -42,6 +42,43 @@ impl Replay {
     }
 }
 
+/// Optional clocks of the private CPU pass, with one-based frame indexes
+/// in the corresponding view. This never enters the live routing types.
+#[derive(serde::Serialize)]
+pub(super) struct RateReplay {
+    peak_11: f32,
+    frame_11: u32,
+    peak_12: f32,
+    frame_12: u32,
+}
+
+impl RateReplay {
+    fn checked(r: &nexa_proto::v1::WakeRates, duration_ms: u32) -> Option<Self> {
+        let (peak_11, peak_12) = (r.peak_11?, r.peak_12?);
+        if r.recipe != "oww-tempo-v1"
+            || !(1..=12_000).contains(&duration_ms)
+            || !(0.0..=1.0).contains(&peak_11)
+            || !(0.0..=1.0).contains(&peak_12)
+        {
+            return None;
+        }
+        // Thirty warm-up frames yield exactly 33 and 36 blocks. The tail
+        // comprises ten more *source* frames. There is no partial output.
+        let count = duration_ms.div_ceil(80) + 10;
+        if !(1..=count * 11 / 10).contains(&r.frame_11)
+            || !(1..=count * 12 / 10).contains(&r.frame_12)
+        {
+            return None;
+        }
+        Some(Self {
+            peak_11,
+            frame_11: r.frame_11,
+            peak_12,
+            frame_12: r.frame_12,
+        })
+    }
+}
+
 // Retain only a closed, terminal cause in the existing volatile segment.
 // Never keep transport details, a model identifier or the rejected text.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -100,6 +137,7 @@ impl Check {
 pub(super) struct Comparison {
     pub(super) result: Option<Sealed>,
     pub(super) replay: Option<Replay>,
+    pub(super) rate_replay: Option<RateReplay>,
     pub(super) check: Check,
     pub(super) changed: bool,
     pub(super) named: bool,
@@ -113,6 +151,7 @@ impl Comparison {
         Self {
             result: None,
             replay: None,
+            rate_replay: None,
             check: Check::Ready,
             changed: false,
             named: false,
@@ -265,6 +304,7 @@ impl Archive {
                 language: "es".into(),
                 mode: SttMode::Review.into(),
                 beam_size: 1,
+                include_wake_rates: true,
                 ..Default::default()
             },
         ))
@@ -316,6 +356,12 @@ impl Archive {
                 .wake_replay
                 .as_ref()
                 .and_then(|r| Replay::checked(r, row.duration_ms));
+            row.comparison.rate_replay = result
+                .wake_replay
+                .as_ref()
+                .filter(|_| row.comparison.replay.is_some())
+                .and_then(|r| r.rates.as_ref())
+                .and_then(|r| RateReplay::checked(r, row.duration_ms));
             Ok(result)
         });
         let Some(result) = row.comparison.check.accept(response) else {
