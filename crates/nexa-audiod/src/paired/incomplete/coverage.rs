@@ -194,7 +194,7 @@ impl Meter {
             };
         }
         if !self.contiguous(p) {
-            self.floor.observe(None);
+            self.floor.gap();
             self.warm = 0;
             self.quiet = 0;
             self.close(true);
@@ -206,7 +206,7 @@ impl Meter {
             return None;
         }
         let Some((primary, probe)) = pair else {
-            self.floor.observe(None);
+            self.floor.gap();
             self.close(true);
             self.starts.interrupt();
             self.quiet = 0;

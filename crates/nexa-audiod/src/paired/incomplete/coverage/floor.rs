@@ -98,7 +98,13 @@ impl Meter {
         }
     }
 
-    pub(super) fn observe(&mut self, pair: Option<Floor>) {
+    // Only interval() may count a pair. A discontinuity can break the
+    // current run, but must not add a pair without its HF9 evidence.
+    pub(super) fn gap(&mut self) {
+        self.observe(None);
+    }
+
+    fn observe(&mut self, pair: Option<Floor>) {
         let Some(level) = pair else {
             // Discontinuities can arrive directly from the coverage meter.
             self.batch = None;

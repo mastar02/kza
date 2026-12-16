@@ -165,7 +165,8 @@ fn hf9_same_channel_totals_do_not_fix_the_count_of_simultaneous_contrasts() {
 #[test]
 fn hf9_one_unit_of_squared_energy_decides_each_edge() {
     // Threshold energies are 21,990,232.55552 and 197,912,092.99968.
-    // A float32 rounded RMS would miss the distinction at either edge.
+    // Both RMS values next to the upper edge round to the same f32.
+    // At the lower edge they differ, but one rounds to the threshold.
     let mut weak = [0; N];
     weak[..5].copy_from_slice(&[4689, 59, 5, 2, 1]);
     let mut raised = weak;
