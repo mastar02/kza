@@ -38,7 +38,7 @@ exigir que las características reordenadas y el informe de clasificación
 sean idénticos. Rechazar diferencias en los controles de procedencia,
 forma, peso, PCM, duplicados, orden y finitud. Registrar versión, GPU
 muestreada, RSS, tiempo de cálculo y relación entre tiempo y duración,
-excluyendo calentamiento con ceros. Las lecturas de GPU de este ensayo
-son instantáneas del dispositivo compartido, sin atribuir consumo total
-a una inferencia. Ninguna métrica permite completar una palabra, presumir
+excluyendo calentamiento con ceros. Muestrear la asignación de GPU del
+proceso cada 80 ondas y al final. Pueden faltar picos entre consultas.
+Ninguna métrica permite completar una palabra, presumir
 la intención ni enviar una acción.
