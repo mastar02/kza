@@ -182,7 +182,49 @@ async fn exact_requests_never_reopen_a_veto_or_continue_into_a_correction() -> R
 }
 
 #[tokio::test]
-async fn the_two_voices_do_not_replace_a_grant_or_select_a_shared_destination() -> Result {
+async fn dual_readings_require_all_three_confidence_bounds() -> Result {
+    for (id, score, logprob, silence, accepted) in [
+        ("edge-wish", 0.90, -0.35, 0.02, true),
+        ("faint-wish", 0.8999, -0.35, 0.02, false),
+        ("weak-wish", 0.90, -0.3501, 0.02, false),
+        ("quiet-wish", 0.90, -0.35, 0.0201, false),
+        ("invalid-log", 0.99, 0.001, 0.01, false),
+        ("invalid-silence", 0.99, -0.1, -0.001, false),
+    ] {
+        let (mut h, ha) = setup_fixture(Mode::Healthy, true, 1, true).await?;
+        let mut events = room_events(&mut h).await?;
+        let mut clip = candidate(&h, id, SECOND);
+        clip.wake_score = score;
+        clip.rms = 0.08;
+        h.capture_scripted(
+            clip,
+            3_000 * 16,
+            vec![v1::TranscribeResponse {
+                text: FIRST.into(),
+                avg_logprob: logprob,
+                no_speech_prob: silence,
+                compression_ratio: 1.2,
+                ..Default::default()
+            }],
+        )
+        .await?;
+        verdict(&mut events, id, accepted).await?;
+        if accepted {
+            assert_eq!(
+                receive(&mut h.spoken).await?,
+                "Luz encendida en el escritorio."
+            );
+            h.playback().await?;
+        }
+        assert!(h.queries.try_recv().is_err() && h.spoken.try_recv().is_err());
+        h.stop().await?;
+        requests(&ha, if accepted { &["turn_on"] } else { &[] }).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_readings_do_not_replace_a_grant_or_select_a_shared_destination() -> Result {
     for shared in [false, true] {
         let (mut h, ha) = setup_with_policy(Mode::Healthy, true, 1, true, |cfg| {
             cfg.ha_controls.room_lighting.remove("escritorio");

@@ -1,5 +1,5 @@
-//! A second acoustic view is a distinct, restricted live command. It cannot
-//! borrow permissions from a listener, a conversation or a prior response.
+//! Two acoustic readings can corroborate a restricted live request.
+//! Each turn needs its own authorization, independent of prior responses.
 use crate::Brain;
 use nexa_nlu::{
     grammar::{Domain, HomeStateQuery, Slots},
