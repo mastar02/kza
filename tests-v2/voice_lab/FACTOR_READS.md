@@ -28,8 +28,9 @@ No selecciona una lectura, no puntúa ni cambia ningún filtro.
    dos hilos CPU y un trabajador. `whisper_slot.transcribe_blocking` del
    checkout limpio, español, haz 5, sin prompt, temperatura 0, opciones del
    trabajador sin sobreescritura. Fijar versiones y registrar las huellas de
-   código, pesos y VAD empaquetado. Conservar el texto y los tres puntajes
-   devueltos por Python antes de convertirlos en campos de transporte.
+   código, pesos y VAD empaquetado. Conservar el texto del trabajador y los
+   tres puntajes tras redondear cada agregado una vez a F32 y promoverlo a
+   float de Python como en los campos 2–4 de `nexa/v1/ml.proto`.
    No imponer el filtro del archivo ni confundir este experimento con la
    reproducción del planificador, gRPC, el detector o la respuesta doméstica.
 4. Exactamente ocho lecturas medidas por corte, 9840 en total. Para el corte
@@ -43,10 +44,21 @@ No selecciona una lectura, no puntúa ni cambia ningún filtro.
 5. Medir por llamada tiempo de pared, CPU del proceso y milisegundos del
    trabajador. Separar carga y calentamiento. Informar RSS máxima del proceso,
    memoria de GPU muestreada y presupuesto observado. Comprobar GPU 0 antes
-   y después de cargar, al calentar, cada 20 lecturas y al terminar el banco.
+   de cargar, después de cargar, al calentar, cada 20 lecturas y al
+   terminar el banco.
+   Exigir antes del constructor 4096 MiB libres, utilización menor que 30 %
+   y temperatura menor que 77 °C para dejar espacio a la carga.
    Si la memoria libre cae por debajo de 1350 MiB, la temperatura llega a
    79 °C o falta la medición obligatoria, abortar el banco en curso. Las
    muestras no garantizan cobertura de picos entre controles.
+
+## Compatibilidad fijada antes de la implementación
+
+Se concreta el formato de transporte para la evaluación independiente y el
+margen inicial de carga previo a toda medición. Se fijan Faster Whisper 1.2.1,
+CTranslate2 4.9.1, NumPy 2.5.5, ONNX Runtime 1.32.0, tokenizers 0.23.3,
+av 19.1.0, soundfile 0.14.0 y psutil 7.2.2. El esquema y la etiqueta FA1-R
+distinguen estas lecturas del ensayo FA1 de alineamiento de prefijos.
 
 ## Conservación y rechazo
 
