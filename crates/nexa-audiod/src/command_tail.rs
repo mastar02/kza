@@ -356,6 +356,74 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn crossing_the_endpoint_can_only_veto_and_does_not_shorten_the_window() {
+        let lab = Lab::new();
+        let capture = lab.open();
+        for (vad, rms, masked, pair) in [
+            (0.35, 0.002, false, true),
+            (1.0, 0.05, false, true),
+            (0.3499, 0.04, false, false),
+            (0.9, 0.00199, false, false),
+            (f32::NAN, 0.02, false, false),
+            (1.1, 0.02, false, false),
+            (0.9, f32::INFINITY, false, false),
+            (0.9, 0.02, true, false),
+        ] {
+            capture.frame(vad, rms, masked);
+            let request = begin(&capture);
+            let mut wait = pin!(lab.wait(&request));
+            assert_pending(wait.as_mut());
+            capture.frame(0.35, 0.002, false);
+            if pair {
+                assert_eq!(wait.await, State::Continued);
+            } else {
+                quiet(&capture, 22);
+                assert_pending(wait.as_mut());
+                quiet(&capture, 1);
+                assert_eq!(wait.await, State::Quiet);
+            }
+        }
+        // A single high frame at closure is insufficient on its own.
+        capture.frame(0.95, 0.01, false);
+        let request = begin(&capture);
+        quiet(&capture, 23);
+        let mut wait = pin!(lab.wait(&request));
+        assert_pending(wait.as_mut());
+        quiet(&capture, 1);
+        assert_eq!(wait.await, State::Quiet);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boundary_is_local_to_one_continuous_room_and_the_most_recent_frame() {
+        let lab = Lab::new();
+        let old = lab.open();
+        for interrupt in [false, true] {
+            old.frame(0.8, 0.004, false);
+            if interrupt {
+                old.gap();
+            } else {
+                quiet(&old, 1);
+            }
+            let request = begin(&old);
+            old.frame(0.8, 0.004, false);
+            quiet(&old, 23);
+            assert_eq!(lab.wait(&request).await, State::Quiet);
+        }
+        old.frame(0.8, 0.004, false);
+        let new = lab.open();
+        old.frame(0.8, 0.004, false);
+        let request = begin(&new);
+        new.frame(0.8, 0.004, false);
+        quiet(&new, 23);
+        assert_eq!(lab.wait(&request).await, State::Quiet);
+        new.frame(0.8, 0.004, false);
+        let lost = begin(&new);
+        new.frame(0.8, 0.004, false);
+        new.gap();
+        assert_eq!(lab.wait(&lost).await, State::Unspecified);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn both_thresholds_two_consecutive_frames_and_an_uncertain_trailing_edge() {
         let lab = Lab::new();
         let capture = lab.open();
