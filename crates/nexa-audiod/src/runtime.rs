@@ -517,6 +517,8 @@ struct RoomProcessor<V, W> {
     #[cfg(feature = "voice-lab")]
     lab_settle_ms: u64,
     #[cfg(feature = "voice-lab")]
+    lab_context: bool,
+    #[cfg(feature = "voice-lab")]
     lab_guard_rejections: u8,
     #[cfg(feature = "voice-lab")]
     lab_rearm: Option<Arc<LabProbeRearm>>,
@@ -549,6 +551,8 @@ where
                 #[cfg(feature = "voice-lab")]
                 lab_settle_ms: 0,
                 #[cfg(feature = "voice-lab")]
+                lab_context: false,
+                #[cfg(feature = "voice-lab")]
                 lab_guard_rejections: 0,
                 #[cfg(feature = "voice-lab")]
                 lab_rearm: None,
@@ -564,6 +568,14 @@ where
     pub fn with_lab_settle_ms(mut self, ms: u64) -> Self {
         assert!(matches!(ms, 0 | 720 | 800 | 880));
         self.processor.lab_settle_ms = ms;
+        self
+    }
+
+    /// Opt in only in the offline QD9 replay.
+    #[cfg(feature = "voice-lab")]
+    #[must_use]
+    pub fn with_lab_context(mut self) -> Self {
+        self.processor.lab_context = true;
         self
     }
 
@@ -2031,6 +2043,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         #[cfg(feature = "voice-lab")]
         lab_settle_ms,
         #[cfg(feature = "voice-lab")]
+        lab_context,
+        #[cfg(feature = "voice-lab")]
         lab_guard_rejections,
         #[cfg(feature = "voice-lab")]
         lab_rearm,
@@ -2381,7 +2395,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && delivered.0.load(Ordering::Acquire) == 0
                 && matches!(ambient_clock.demand.has_changed(), Ok(false));
             #[cfg(feature = "voice-lab")]
-            context.frame(origin.filter(|_| clean));
+            if *lab_context {
+                context.frame(origin.filter(|_| clean));
+            }
             onset.frame(origin.filter(|_| clean).map(|o| o.index), speech, rms)
         } else {
             onset_debt::Level::Other
@@ -2593,7 +2609,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             observe_primary(PrimaryStep::Capture(decision));
             let cut = onset.captured(onset_level, decision, &endpoint);
             #[cfg(feature = "voice-lab")]
-            context.captured(decision, frame, speech, rms);
+            if *lab_context {
+                context.captured(decision, frame, speech, rms);
+            }
             if decision == EndpointDecision::Listening {
                 current = Some((endpoint, recording, claim));
             } else if decision.dispatches() {
@@ -2777,7 +2795,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             ambient_history = AmbientHistory::default();
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
             #[cfg(feature = "voice-lab")]
-            {
+            if *lab_context {
                 let extra_frames = context.claim(
                     &mut recording,
                     preroll.len() - start,

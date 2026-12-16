@@ -361,6 +361,12 @@ impl Lab {
             .with_lab_settle_ms(self.settle_ms)
             .with_lab_guard_rejections(self.guard_rejections);
         #[cfg(feature = "voice-lab")]
+        let pipe = match env::var_os("NEXA_LAB_QUIET_CONTEXT") {
+            None => pipe,
+            Some(v) if v == "1" => pipe.with_lab_context(),
+            Some(_) => panic!("invalid lab context setting"),
+        };
+        #[cfg(feature = "voice-lab")]
         let pipe = match rearm {
             Some(report) => pipe.with_lab_probe_rearm(report),
             None => pipe,
