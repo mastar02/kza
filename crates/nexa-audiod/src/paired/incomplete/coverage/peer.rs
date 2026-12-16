@@ -1,6 +1,6 @@
-//! One expendable HF5 check per physical source. No queue, new recording,
+//! One expendable HF5/HF6 check per physical source. No queue, new recording,
 //! publication, text or control path. Only complete blocks can be queried.
-use super::{AmbientStamp, Arc, Duration, PrivateProbe, Registration, Totals};
+use super::{AmbientStamp, Arc, Duration, PrivateProbe, Registration, Totals, floor::Band};
 use crate::channel_comparison::OtherRing;
 
 // At 16 kHz a new opportunity is two seconds away. Late work must not
@@ -21,7 +21,7 @@ impl Registration {
             .then(|| (source.ring.clone(), lease.number))
     }
 
-    pub(super) fn try_peer(&self, probe: PrivateProbe, totals: Totals) {
+    pub(super) fn try_peer(&self, probe: PrivateProbe, band: Band, totals: Totals) {
         let Some(check) = self.hub.peer.clone() else {
             return;
         };
@@ -70,7 +70,7 @@ impl Registration {
             {
                 return;
             }
-            if let Some(counts) = &mut meter.floor.totals.peer_voice
+            if let Some(counts) = band.counter(&mut meter.floor.totals)
                 && counts.assessed < counts.opportunities
             {
                 counts.assessed += 1;

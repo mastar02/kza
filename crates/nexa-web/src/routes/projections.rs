@@ -638,6 +638,7 @@ mod reliability_tests {
             "starts",
             "channel_floor",
             "peer_voice",
+            "early_voice",
             "opportunities",
             "assessed",
             "speech_like",
@@ -677,6 +678,7 @@ mod reliability_tests {
             peer_raised: 25,
             peer_strong: 19,
             peer_voice: None,
+            early_voice: None,
             runs: 2,
         };
         let hf4 = PrivateWakeCoverage {
@@ -694,12 +696,33 @@ mod reliability_tests {
             }),
             ..pc1
         };
+        let hf6 = PrivateWakeCoverage {
+            channel_floor: Some(PrivateChannelFloor {
+                early_voice: Some(PrivatePeerVoice {
+                    opportunities: 4,
+                    assessed: 3,
+                    speech_like: 1,
+                }),
+                peer_voice: hf5.channel_floor.and_then(|row| row.peer_voice),
+                ..floor
+            }),
+            ..pc1
+        };
         // Even an upstream response with both extensions must stay private.
         let with_starts = |counts: PrivateWakeCoverage| PrivateWakeCoverage {
             starts: pc2.starts,
             ..counts
         };
-        for counts in [pc1, pc2, hf4, hf5, with_starts(hf4), with_starts(hf5)] {
+        for counts in [
+            pc1,
+            pc2,
+            hf4,
+            hf5,
+            hf6,
+            with_starts(hf4),
+            with_starts(hf5),
+            with_starts(hf6),
+        ] {
             row.private_coverage = Some(counts);
             assert_eq!(public(row.clone())?, ordinary);
         }

@@ -984,7 +984,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let choices = request.metadata().get_all("x-nexa-probe-coverage");
         let mut modes = choices.iter();
         let mode = modes.next().and_then(|v| v.to_str().ok());
-        if let Some(mode @ ("pc1" | "pc2" | "hf4" | "hf5")) = mode
+        if let Some(mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6")) = mode
             && modes.next().is_none()
             && request
                 .extensions()
@@ -1315,10 +1315,17 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
         "hf4" => {
             if let Some(floor) = &mut counts.channel_floor {
                 floor.peer_voice = None;
+                floor.early_voice = None;
             }
         }
-        "hf5" => {
-            counts.channel_floor.as_ref()?.peer_voice.as_ref()?;
+        "hf5" | "hf6" => {
+            let floor = counts.channel_floor.as_mut()?;
+            floor.peer_voice.as_ref()?;
+            if mode == "hf6" {
+                floor.early_voice.as_ref()?;
+            } else {
+                floor.early_voice = None;
+            }
         }
         _ => return None,
     }
@@ -1396,6 +1403,37 @@ mod tests {
             ..common
         };
         assert_eq!(project_coverage(zero, "hf5"), Some(zero));
+
+        let with_early = |mut report: PrivateWakeCoverage, early: PrivatePeerVoice| {
+            report.channel_floor.as_mut().unwrap().early_voice = Some(early);
+            report
+        };
+        let both = with_early(
+            full,
+            PrivatePeerVoice {
+                opportunities: 2,
+                assessed: 1,
+                speech_like: 0,
+            },
+        );
+        for mode in ["pc1", "pc2", "hf4", "hf5", "unknown"] {
+            assert_eq!(project_coverage(both, mode), project_coverage(full, mode));
+        }
+        assert_eq!(
+            project_coverage(both, "hf6"),
+            Some(PrivateWakeCoverage {
+                starts: None,
+                ..both
+            })
+        );
+        let early_only = with_early(hf4, PrivatePeerVoice::default());
+        for absent in [pc2, hf4, full, zero, early_only] {
+            assert_eq!(project_coverage(absent, "hf6"), None);
+        }
+        assert_eq!(project_coverage(early_only, "hf5"), None);
+        assert_eq!(project_coverage(early_only, "hf4"), Some(hf4));
+        let measured_zero = with_early(zero, PrivatePeerVoice::default());
+        assert_eq!(project_coverage(measured_zero, "hf6"), Some(measured_zero));
     }
 
     #[test]

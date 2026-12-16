@@ -77,7 +77,7 @@ pub(super) async fn view(
         .private_coverage
 }
 
-const MODES: [&str; 4] = ["pc1", "pc2", "hf4", "hf5"];
+const MODES: [&str; 5] = ["pc1", "pc2", "hf4", "hf5", "hf6"];
 
 pub(super) async fn verify_absent(service: &Service, socket: &UnixStream) {
     for mode in MODES {
@@ -127,34 +127,10 @@ pub(super) async fn verify_views(service: &Service, socket: &UnixStream) {
             ..report
         })
     );
-    assert!(view(service, owner(), &[]).await.is_none());
-    for mode in MODES {
-        let mut missing = socket.connect_info();
-        missing.peer_cred = None;
-        assert!(
-            view(service, Some(missing), &[mode]).await.is_none(),
-            "{mode}"
-        );
-        assert!(view(service, None, &[mode]).await.is_none(), "{mode}");
+    for mode in ["hf5", "hf6"] {
+        assert!(view(service, owner(), &[mode]).await.is_none());
     }
-    for invalid in [
-        "", "other", "HF4", "hf4 ", " hf4", "hf4,pc1", "pc2,hf4", "hf4,hf4", "HF5", "hf5 ", " hf5",
-        "hf5,hf4", "pc2,hf5", "hf5,hf5",
-    ] {
-        assert!(
-            view(service, owner(), &[invalid]).await.is_none(),
-            "{invalid}"
-        );
-    }
-    let values = ["pc1", "pc2", "hf4", "hf5", "other"];
-    for one in values {
-        for two in values {
-            assert!(
-                view(service, owner(), &[one, two]).await.is_none(),
-                "{one}/{two}"
-            );
-        }
-    }
+    verify_headers(service, socket).await;
     // The grant is still live. Rejections above must be header/peer checks.
     assert_eq!(view(service, owner(), &["pc1"]).await, Some(report));
     let ordinary = service
@@ -174,4 +150,36 @@ pub(super) async fn verify_views(service: &Service, socket: &UnixStream) {
         ),
         (2, 1, 1, 0)
     );
+}
+
+pub(super) async fn verify_headers(service: &Service, socket: &UnixStream) {
+    let owner = || Some(socket.connect_info());
+    assert!(view(service, owner(), &[]).await.is_none());
+    for mode in MODES {
+        let mut missing = socket.connect_info();
+        missing.peer_cred = None;
+        assert!(
+            view(service, Some(missing), &[mode]).await.is_none(),
+            "{mode}"
+        );
+        assert!(view(service, None, &[mode]).await.is_none(), "{mode}");
+    }
+    for invalid in [
+        "", "other", "HF4", "hf4 ", " hf4", "hf4,pc1", "pc2,hf4", "hf4,hf4", "HF5", "hf5 ", " hf5",
+        "hf5,hf4", "pc2,hf5", "hf5,hf5", "HF6", "hf6 ", " hf6", "hf5,hf6", "hf6,hf6",
+    ] {
+        assert!(
+            view(service, owner(), &[invalid]).await.is_none(),
+            "{invalid}"
+        );
+    }
+    let values = ["pc1", "pc2", "hf4", "hf5", "hf6", "other"];
+    for one in values {
+        for two in values {
+            assert!(
+                view(service, owner(), &[one, two]).await.is_none(),
+                "{one}/{two}"
+            );
+        }
+    }
 }

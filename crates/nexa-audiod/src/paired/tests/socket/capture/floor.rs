@@ -58,7 +58,11 @@ pub(super) async fn through(
         let next = (n + 8).min(end);
         for i in n..next {
             let input = match i {
-                100..=173 | 175..=248 | 251 | 254..=327 | 329..=402 => Some((1, 512)),
+                100..=173 | 175..=248 | 251 | 254..=327 | 329..=402 => {
+                    // Mark the end of each early interval with a unique sample.
+                    let marker = matches!(i, 124 | 149 | 199 | 224 | 278 | 303 | 353 | 378);
+                    Some((1, if marker { i as i16 } else { 512 }))
+                }
                 // Frames 75..78 of the only qualifying run. A one-frame
                 // shift loses a quiet peer and incorrectly gains a strong one.
                 249 | 252 => Some((-1, 1)),
@@ -95,6 +99,7 @@ pub(super) async fn verify(service: &AudioService<Ma1260, Simulation>, socket: &
                 peer_raised: 2,
                 peer_strong: 1,
                 peer_voice: None,
+                early_voice: None,
                 runs: 1,
             }),
             ..common
@@ -111,6 +116,5 @@ pub(super) async fn verify(service: &AudioService<Ma1260, Simulation>, socket: &
         coverage::view(service, owner(), &["pc1"]).await,
         Some(common)
     );
-    assert!(coverage::view(service, owner(), &[]).await.is_none());
-    assert!(coverage::view(service, None, &["hf4"]).await.is_none());
+    coverage::verify_headers(service, socket).await;
 }
