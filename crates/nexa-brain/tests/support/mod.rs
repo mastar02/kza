@@ -50,7 +50,11 @@ pub struct TestClock(AtomicI64);
 
 impl TestClock {
     pub fn advance(&self, seconds: i64) {
-        self.0.fetch_add(seconds * 1000, Ordering::SeqCst);
+        self.advance_ms(seconds * 1000);
+    }
+
+    pub fn advance_ms(&self, milliseconds: i64) {
+        self.0.fetch_add(milliseconds, Ordering::SeqCst);
     }
 }
 
@@ -1017,6 +1021,24 @@ impl Harness {
         samples: usize,
         reads: Vec<TranscribeResponse>,
     ) -> Result {
+        // captured_at denotes the wake, not the end of the recording. The
+        // schema has no offset, so bound pre-roll by 24 frames plus the trigger
+        // (25 × 80 ms) and preserve the full crop duration up to delivery.
+        let duration_ms = u64::try_from(samples)?.div_ceil(16);
+        clip.audio_start_bound_unix_ms =
+            u64::try_from(self.clock.now())?.saturating_sub(duration_ms);
+        clip.captured_at_unix_ms = clip.audio_start_bound_unix_ms + duration_ms.min(2_000);
+        self.capture_scripted_at(clip, samples, reads).await
+    }
+
+    /// A native synthetic trace already supplies both capture timestamps.
+    /// Preserve them verbatim, including a missing lower bound (zero).
+    pub async fn capture_scripted_at(
+        &self,
+        mut clip: AudioUtterance,
+        samples: usize,
+        reads: Vec<TranscribeResponse>,
+    ) -> Result {
         if !(1..=1_048_576).contains(&samples) {
             return Err("synthetic clip outside the brain PCM limit".into());
         }
@@ -1028,13 +1050,6 @@ impl Harness {
         drop(script);
         clip.sample_rate = 16_000;
         clip.pcm_f32le = vec![0; samples * 4];
-        // captured_at denotes the wake, not the end of the recording. The
-        // schema has no offset, so bound pre-roll by 24 frames plus the trigger
-        // (25 × 80 ms) and preserve the full crop duration up to delivery.
-        let duration_ms = u64::try_from(samples)?.div_ceil(16);
-        clip.audio_start_bound_unix_ms =
-            u64::try_from(self.clock.now())?.saturating_sub(duration_ms);
-        clip.captured_at_unix_ms = clip.audio_start_bound_unix_ms + duration_ms.min(2_000);
         self.capture.send(Ok(clip)).await?;
         Ok(())
     }
