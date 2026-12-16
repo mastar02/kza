@@ -210,6 +210,7 @@ test('Compara máximos por ajuste y canal sin otra lectura ni desbordes', async 
   const summary = display.locator('summary').filter({ hasText: 'Comparar ajustes de señal' })
   const measurements = display.locator('dl.comparison .detector')
   await expect(summary).toBeVisible()
+  await expect(display.locator('.signal-levels')).toHaveCount(0)
   await expect(measurements.first()).toBeHidden()
   await summary.click()
   await expect(measurements).toHaveCount(8)
@@ -227,6 +228,104 @@ test('Compara máximos por ajuste y canal sin otra lectura ni desbordes', async 
   expect(reads).toBe(1)
   await page.getByRole('button', { name: 'Limpiar vista' }).click()
   await expect(measurements).toHaveCount(0)
+})
+
+test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', async ({ page }) => {
+  test.setTimeout(30_000)
+  await startPrivate(page)
+  await page.goto('/obs')
+  const { read, display } = await openRoom(page)
+  let reads = 0
+  await page.route('**' + captures, async route => {
+    if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
+    reads++
+    const response = await route.fetch()
+    const json = await response.json()
+    const row = json.snapshot.rows[0]
+    const replay = { primary_peak: 0.5, probe_peak: 0.95, primary_ms: 80, probe_ms: 480 }
+    const done = { status: 'done', text: row.text, guess: row.evaluation.first, replay }
+    // Alternating S16 endpoints, quiet second channel and a legacy reading with no levels.
+    const samples = 32000
+    const full = { samples, peak_abs: 32768, rms_floor: 32767, bias_abs: 0, zeros: 0, zero_run: 0,
+      repeat_frames: 24, near_full: samples, rails: samples, x2_limit: samples, x4_limit: samples }
+    const silent = { samples, peak_abs: 0, rms_floor: 0, bias_abs: 0, zeros: samples, zero_run: samples,
+      repeat_frames: 0, near_full: 0, rails: 0, x2_limit: 0, x4_limit: 0 }
+    row.duration_ms = 2000
+    row.evaluation.origin = 'ambiguous'
+    row.channels = { live_channel: 0, frames: 25, voice_frames: 12, background_frames: 8,
+      power_ratio_db: [0, null], clipped_samples: [samples, 0], zero_frames: [0, 25] }
+    row.signal_trials = {
+      neutral: { ...done, levels: full },
+      other_neutral: { status: 'unavailable', failure: 'empty', text: null, guess: null,
+        replay: { ...replay, primary_peak: 0, probe_peak: 0 }, levels: silent },
+      peak: { ...done, levels: { ...full, peak_abs: 24576, rms_floor: 24575, near_full: 0, rails: 0 } },
+      hp100: done,
+    }
+    await route.fulfill({ response, json })
+  })
+  await read.click()
+  const levels = display.locator('details.signal-levels')
+  const summary = levels.locator(':scope > summary')
+  const table = levels.getByRole('table', { name: /Señal antes de transcribir.*32\.000 muestras/ })
+  const extra = levels.locator('details.technical > summary')
+  const cards = levels.locator('dl')
+  await expect(summary).toHaveText('Niveles del recorte · 3 de 4 variantes')
+  await expect(levels.locator('table, dl')).toHaveCount(0)
+  // Consent and identity still renew while the panel is open.
+  const renewals = [review, '/api/admin/auth/whoami'].map(path => new URL(path, page.url()).href)
+  const extraRequests: string[] = []
+  page.on('request', r => {
+    if (r.method() !== 'GET' || !renewals.includes(r.url())) extraRequests.push(r.method() + ' ' + r.resourceType())
+  })
+  page.on('websocket', () => extraRequests.push('websocket'))
+  await page.setViewportSize({ width: 375, height: 840 })
+  await summary.focus()
+  await expect(summary).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(table).toBeVisible()
+  await expect(table.getByRole('columnheader')).toHaveText(['Señal', 'RMS (dBFS)', 'Pico (dBFS)'])
+  await expect(table.getByRole('rowheader')).toHaveText([
+    'Canal 0 activo', 'Canal 1 alternativo', 'Pico objetivo 75 %', 'Pasaaltos 100 Hz + pico',
+  ])
+  await expect(table.getByRole('row').filter({ hasText: 'alternativo' })).toContainText('Cero digital')
+  await expect(table.getByRole('row').filter({ hasText: 'Pasaaltos' })).toContainText('Sin medición')
+  await expect(levels).toContainText('Toca un extremo digital')
+  await expect(levels.locator('audio, video, a, button, form, .outcome')).toHaveCount(0)
+  await page.keyboard.press('Tab')
+  await expect(extra).toBeFocused()
+  await expect(cards.first()).toBeHidden()
+  await page.keyboard.press('Space')
+  await expect(cards).toHaveCount(3)
+  await expect(cards.first()).toContainText('32.000 · 100%')
+  await expect(cards.nth(1)).toContainText('2.000 ms')
+  for (const width of [375, 1366]) {
+    await page.setViewportSize({ width, height: 840 })
+    await expect(cards.last()).toBeVisible()
+    expect(await levels.evaluate(node => {
+      const parts = [node, ...node.querySelectorAll('summary, table, th, td, .measure, dl, dt, dd')]
+      return parts.every(el => {
+        const box = el.getBoundingClientRect()
+        return box.left >= 0 && box.right <= window.innerWidth && el.scrollWidth <= el.clientWidth
+      })
+    })).toBe(true)
+  }
+  await page.setViewportSize({ width: 375, height: 840 })
+  await extra.press('Enter')
+  await expect(cards.first()).toBeHidden()
+  await expect(table).toBeVisible()
+  await summary.press('Space')
+  await expect(levels.locator('table, dl')).toHaveCount(0)
+  await summary.click()
+  await expect(table).toBeVisible()
+  await expect(cards.first()).toBeHidden()
+  await extra.click()
+  await expect(cards.first()).toBeVisible()
+  await display.getByRole('button', { name: 'Ocultar transcripciones' }).click()
+  await expect(display).toHaveCount(0)
+  await expect(page.locator('.signal-levels')).toHaveCount(0)
+  await expect(page.getByText('Toca un extremo digital')).toHaveCount(0)
+  expect(reads).toBe(1)
+  expect(extraRequests).toEqual([])
 })
 
 test('Un audio al límite solo admite revisión privada y un dato inválido retira la página', async ({ page }) => {
