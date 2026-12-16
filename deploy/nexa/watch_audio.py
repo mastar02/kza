@@ -3,10 +3,10 @@
 import json
 import math
 import os
-import sys
 import re
 import struct
 import subprocess
+import sys
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -414,6 +414,14 @@ def room_metrics(raw):
     return room.decode("ascii"), data
 
 
+class Restart(ValueError):
+    """The audio process changed during one observation."""
+
+
+class PollFailure(Exception):
+    """Only locally assigned causes can appear in a failure row."""
+
+
 def observe(audio_health, microphones, brain_health):
     # Reject a snapshot straddling an audio restart. Deltas across a new
     # observation require uptime continuity in both services as well.
@@ -434,7 +442,9 @@ def observe(audio_health, microphones, brain_health):
     brain_ms, bstate, brain, connected = service_info(
         brain_health(), b"nexa-brain", BRAIN
     )
-    if before > audio_ms or listeners is None:
+    if before > audio_ms:
+        raise Restart()
+    if listeners is None:
         raise ValueError()
     return dict(
         audio_ms=audio_ms,
@@ -456,10 +466,19 @@ def series(n, interval, read, *, now=time.monotonic_ns, wait=time.sleep):
         tick = now()
         try:
             values = read()
+        except Restart:
+            values = {"error": True, "cause": "restart"}
+        except PollFailure as issue:
+            values = {"error": True, "cause": "transport"}
+            for cause in ("audio_rpc", "microphones_rpc", "brain_rpc"):
+                if issue.args == (cause,):
+                    values["cause"] = cause
+        except (KeyError, ValueError, IndexError, TypeError, struct.error):
+            values = {"error": True, "cause": "payload"}
         except Exception:
             # No exception text, gRPC details, environment or device paths
             # may leave this process, even on partial or malformed input.
-            values = {"error": True}
+            values = {"error": True, "cause": "transport"}
         else:
             good += 1
         print(
@@ -472,20 +491,35 @@ def series(n, interval, read, *, now=time.monotonic_ns, wait=time.sleep):
         )
         if index + 1 < n:
             wait(max(0, interval - (now() - tick) / 1e9))
-    return 0 if good else 1
+    if good == n:
+        return 0
+    return 3 if good else 1
 
 
-def collect(count, interval, audio_channel, brain_channel):
-    def method(client, path):
+def collect(count, interval, connect):
+    def method(client, path, cause):
         call = client.unary_unary("/nexa.v1." + path)
-        return lambda: fields(call(b"", timeout=1, wait_for_ready=False))
 
-    fetch = (
-        method(audio_channel, "AudioService/GetHealth"),
-        method(audio_channel, "AudioService/GetMicrophones"),
-        method(brain_channel, "BrainControlService/GetHealth"),
-    )
-    return series(count, interval, lambda: observe(*fetch))
+        def request():
+            try:
+                data = call(b"", timeout=1, wait_for_ready=False)
+            except Exception:
+                raise PollFailure(cause) from None
+            return fields(data)
+
+        return request
+
+    def read():
+        # Each tick is a fresh connection attempt. A failed channel must
+        # not carry its reconnect backoff into a later availability check.
+        with connect("audio") as audio, connect("brain") as brain:
+            return observe(
+                method(audio, "AudioService/GetHealth", "audio_rpc"),
+                method(audio, "AudioService/GetMicrophones", "microphones_rpc"),
+                method(brain, "BrainControlService/GetHealth", "brain_rpc"),
+            )
+
+    return series(count, interval, read)
 
 
 if __name__ == "__main__":
@@ -499,20 +533,19 @@ if __name__ == "__main__":
             options=[("grpc.default_authority", "localhost")],
         )
 
-    with client("audio") as channel:
-        if sys.argv[1:] == ["human"]:
+    if sys.argv[1:] == ["human"]:
+        with client("audio") as channel:
             print(datetime.now(timezone.utc).isoformat(timespec="seconds"))
             checks = [
                 section(fn.__name__, fn)
                 for fn in (release, soak, units, process, health, microphones, journal)
             ]
             raise SystemExit(0 if all(checks) else 1)
-        if len(sys.argv) != 3 or not all(
-            re.fullmatch("[1-9][0-9]{0,3}", x) for x in sys.argv[1:]
-        ):
-            raise SystemExit(2)
-        samples, interval_s = map(int, sys.argv[1:])
-        if samples > 8641 or interval_s > 3600:
-            raise SystemExit(2)
-        with client("brain") as brain_channel:
-            raise SystemExit(collect(samples, interval_s, channel, brain_channel))
+    if len(sys.argv) != 3 or not all(
+        re.fullmatch("[1-9][0-9]{0,3}", x) for x in sys.argv[1:]
+    ):
+        raise SystemExit(2)
+    samples, interval_s = map(int, sys.argv[1:])
+    if samples > 8641 or interval_s > 3600:
+        raise SystemExit(2)
+    raise SystemExit(collect(samples, interval_s, client))

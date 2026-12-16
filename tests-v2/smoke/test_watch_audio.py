@@ -1,5 +1,6 @@
 """Only artificial protobufs and loop-free stubs for the passive, read-only probe."""
 
+from contextlib import contextmanager, nullcontext
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
@@ -164,7 +165,7 @@ def test_retry_is_a_new_sample_without_journal_or_voice_rpc(capsys, monkeypatch)
         pytest.fail("should not be called in sample mode")
 
     monkeypatch.setattr(watch, "command", forbidden)
-    assert watch.collect(1, 10, Client(), Client()) == 0
+    assert watch.collect(1, 10, lambda _: nullcontext(Client())) == 0
     record = json.loads(capsys.readouterr().out)
     assert len(paths) == 3 and record["v"] == 1 and record["ms"] >= 0
     assert record["rooms"]["escritorio"]["frames"] == 123456
@@ -183,15 +184,68 @@ def test_retry_is_a_new_sample_without_journal_or_voice_rpc(capsys, monkeypatch)
             raise ValueError("private_do_not_return")
         return observe(mic() + field(5, 1))
 
-    assert watch.series(3, 10, read, now=now, wait=wait) == 0
+    assert watch.series(3, 10, read, now=now, wait=wait) == 3
     output = capsys.readouterr()
     assert not output.err and "private_do_not_return" not in output.out
     rows = list(map(json.loads, output.out.splitlines()))
     assert [r["ms"] for r in rows] == [0, 10000, 20000]
-    assert rows[0] == {"v": 1, "ms": 0, "error": True}
+    assert rows[0] == {"v": 1, "ms": 0, "error": True, "cause": "payload"}
     assert clock[0] == 20_015_000_000
     assert watch.series(1, 10, lambda: 1 / 0, now=now, wait=wait) == 1
-    assert json.loads(capsys.readouterr().out) == {"v": 1, "ms": 0, "error": True}
+    assert json.loads(capsys.readouterr().out) == {
+        "v": 1,
+        "ms": 0,
+        "error": True,
+        "cause": "transport",
+    }
+
+
+@pytest.mark.parametrize(
+    "cause",
+    ["audio_rpc", "brain_rpc", "microphones_rpc", "restart", "payload", "transport"],
+)
+def test_each_poll_reconnects_and_exposes_only_closed_error_causes(capsys, cause):
+    opened, closed = [], []
+
+    class Client:
+        def __init__(self, name, fail):
+            self.name, self.fail, self.calls = name, fail, 0
+
+        def unary_unary(self, path):
+            def rpc(*args, **kwargs):
+                self.calls += 1
+                mic_call = path.endswith("GetMicrophones")
+                key = "microphones_rpc" if mic_call else self.name + "_rpc"
+                if self.fail:
+                    if key == cause:
+                        raise RuntimeError("private_do_not_return")
+                    if cause == "restart" and self.calls == 3:
+                        return health(b"nexa-audiod", ms=10)
+                    if cause == "payload":
+                        return b"\x80"
+                if mic_call:
+                    return mic() + field(5, 1)
+                return health(b"nexa-brain" if self.name == "brain" else b"nexa-audiod")
+
+            return rpc
+
+    @contextmanager
+    def connect(name):
+        opened.append(name)
+        try:
+            if cause == "transport" and len(opened) == 2:
+                raise RuntimeError("private_do_not_return")
+            yield Client(name, len(opened) <= 2)
+        finally:
+            closed.append(name)
+
+    assert watch.collect(2, 0, connect) == 3
+    output = capsys.readouterr()
+    assert not output.err and "private_do_not_return" not in output.out
+    failed, recovered = map(json.loads, output.out.splitlines())
+    assert failed["cause"] == cause and failed["error"] is True
+    assert recovered["connected"] and recovered["rooms"]["escritorio"]["state"] == 2
+    assert opened == ["audio", "brain"] * 2 and closed == ["brain", "audio"] * 2
 
 
 @pytest.mark.parametrize(
