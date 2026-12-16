@@ -152,15 +152,28 @@ fn an_expiry_and_reconnect_on_the_same_subscription_cannot_restore_a_block() {
     c.window.refresh_at(g, stamp.unix_ms, stamp).unwrap();
     assert!(c.window.incomplete.is_none());
     assert!(view(&c).is_none());
-    // A different connection, even with identical public parameters
-    // and listener, starts without a past history or any complete block.
+    // A different connection needs a fresh nonce. The ring keeps the
+    // expired lease spent, even with the same listener and capture epoch.
+    c.window = Window::new(c.window.hub.clone(), 42);
+    let mut spent = c.grant(500);
+    let _old = incomplete::issue(&mut spent).unwrap();
+    assert!(
+        c.window
+            .refresh_at(spent, c.end.unix_ms - 500, prior(c.end, 500))
+            .is_none()
+    );
     c.window = Window::new(c.window.hub.clone(), 42);
     let (_sender, rx) = mpsc::channel(1);
     let (mut sink, output) = outgoing(rx, || true);
     c.output = Box::pin(output);
     sink.scope = Some(Scope::new(listener, state.subscribe()));
     c.window.incomplete = Some(sink);
-    c.open();
+    let mut fresh = c.grant(500);
+    fresh.session.fill(8);
+    let _new = incomplete::issue(&mut fresh).unwrap();
+    c.window
+        .refresh_at(fresh, c.end.unix_ms - 500, prior(c.end, 500))
+        .unwrap();
     for n in 783..=815 {
         assert_eq!(one(&c, n), n == 815);
     }
