@@ -55,6 +55,7 @@ fn finish_active(a: &mut Archive) {
 fn with_replay(text: &str, frame: u32) -> TranscribeResponse {
     TranscribeResponse {
         wake_replay: Some(nexa_proto::v1::WakeReplay {
+            trial_voice: None,
             rates: None,
             recipe: "oww-p12-v1".into(),
             primary_peak: Some(0.0),
@@ -239,6 +240,7 @@ fn both_directions_are_neutral_same_crop_readings_on_the_one_unmodified_row() {
                 sample_rate: 16_000,
                 pcm_f32le: expected,
                 mode: SttMode::SignalTrial.into(),
+                include_trial_voice: true,
                 language: "es".into(),
                 beam_size: 5,
                 ..Default::default()

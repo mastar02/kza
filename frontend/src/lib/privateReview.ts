@@ -61,6 +61,8 @@ const levelKeys = ['samples', 'peak_abs', 'rms_floor', 'bias_abs', 'zeros', 'zer
 const windowKeys = ['blocks', 'quiet', 'strong', 'near_full', 'gap_runs', 'gap_blocks', 'max_gap'] as const
 const phaseKeys = ['blocks', 'both_quiet', 'live_quiet_other_strong', 'other_quiet_live_strong',
   'live_gap', 'other_gap'] as const
+const trialVoiceKeys = ['frames', 'voiced', 'strong', 'longest'] as const
+type TrialVoice = Record<typeof trialVoiceKeys[number], number>
 type PairPhase = Record<typeof phaseKeys[number], number>
 type PairWindows = { aligned: PairPhase; shifted: PairPhase }
 const voteKeys = ['strong_at_zero', 'confident_halves'] as const
@@ -81,9 +83,12 @@ type SignalResult =
   | { status: 'done'; text: string; guess: Guess }
   | { status: 'pending'; text: null; guess: null }
   | Unavailable
-type SignalReplay = { replay: Replay; levels?: ClipLevels }
+type SignalReplay = { replay: Replay } & (
+  | { levels?: never; trial_voice?: never }
+  | { levels: ClipLevels; trial_voice?: TrialVoice }
+)
 export type SignalReading =
-  | (SignalResult & { replay?: never; levels?: never })
+  | (SignalResult & { replay?: never; levels?: never; trial_voice?: never })
   | (Extract<SignalResult, { status: 'done' }> & SignalReplay)
   | (Unavailable & { failure: ReplayFailure } & SignalReplay)
 type OtherReading = SignalReading & { paired_windows?: PairWindows; channel_timing?: ChannelTiming }
@@ -201,13 +206,33 @@ function clipLevels(value: unknown, duration: number): ClipLevels {
   return Object.hasOwn(input, 'windows') ? { ...r, windows: clipWindows(windows, r) } : r
 }
 
+function trialVoice(value: unknown, levels: ClipLevels): TrialVoice {
+  const bad = () => new Error('Invalid private trial activity')
+  const r = record(value)
+  if (!r || !hasCounts(r, trialVoiceKeys)) throw bad()
+  const { frames, voiced, strong, longest } = r
+  // Each frame outside a strong run can separate at most two runs.
+  // An RMS of 0.006 needs at least one S16 magnitude of ceil(32768 × 0.006).
+  if (frames < 1 || frames > 87 || frames !== Math.floor(levels.samples / 1280) ||
+      voiced > frames || strong > voiced || longest > strong || (longest === 0) !== (strong === 0) ||
+      strong > longest * (frames - strong + 1) ||
+      (strong > 0 && (levels.peak_abs < 197 || levels.samples - levels.zeros < strong))) throw bad()
+  return { ...r }
+}
+
 function signalReading(value: unknown, duration: number): SignalReading {
   const r = record(value)
   if (!r || !Object.hasOwn(r, 'replay')) return signalResult(value)
-  const { replay: raw, levels, ...result } = r
+  const { replay: raw, levels, trial_voice, ...result } = r
   const trial = signalResult(result)
-  const diagnostic: SignalReplay = { replay: replay(raw, duration) }
-  if (Object.hasOwn(r, 'levels')) diagnostic.levels = clipLevels(levels, duration)
+  const wake = replay(raw, duration)
+  const diagnostic: SignalReplay = Object.hasOwn(r, 'levels')
+    ? { replay: wake, levels: clipLevels(levels, duration) }
+    : { replay: wake }
+  if (Object.hasOwn(r, 'trial_voice')) {
+    if (!diagnostic.levels) throw new Error('Missing private trial levels')
+    diagnostic.trial_voice = trialVoice(trial_voice, diagnostic.levels)
+  }
   if (trial.status === 'done') return { ...trial, ...diagnostic }
   if (trial.status === 'unavailable' && trial.failure && permitsReplay(trial.failure)) {
     return { ...trial, failure: trial.failure, ...diagnostic }
@@ -635,6 +660,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
     const row = record(item)
     if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'windows') ||
         Object.hasOwn(row, 'other_neutral') || Object.hasOwn(row, 'paired_windows') ||
+        Object.hasOwn(row, 'trial_voice') || trialVoiceKeys.some(key => Object.hasOwn(row, key)) ||
         timingFields.some(key => Object.hasOwn(row, key)) ||
         Object.hasOwn(row, 'rate_replay') || rateKeys.some(key => Object.hasOwn(row, key)) ||
         Object.hasOwn(row, 'quality_reasons') || Object.hasOwn(row, 'quality') ||

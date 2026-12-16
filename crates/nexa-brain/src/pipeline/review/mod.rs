@@ -475,6 +475,7 @@ impl Review {
 fn request(pcm_f32le: Vec<u8>, language: &str) -> TranscribeRequest {
     TranscribeRequest {
         include_wake_rates: false,
+        include_trial_voice: false,
         pcm_f32le,
         sample_rate: 16_000,
         language: language.to_owned(),
@@ -513,6 +514,8 @@ struct PageRequest {
     quality_reasons: bool,
     #[serde(default, deserialize_with = "explicit_detail")]
     channel_timing: bool,
+    #[serde(default, deserialize_with = "explicit_detail")]
+    trial_voice: bool,
 }
 
 fn explicit_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -711,10 +714,13 @@ impl Review {
             || q.revision.is_empty()
             || (q.quality_reasons && !body.trim_start().starts_with('{'))
             || (q.channel_timing && !q.quality_reasons)
+            || (q.trial_voice && !q.channel_timing)
         {
             return Err(invalid());
         }
-        let detail = if q.channel_timing {
+        let detail = if q.trial_voice {
+            archive::Detail::TrialVoice
+        } else if q.channel_timing {
             archive::Detail::ChannelTiming
         } else if q.quality_reasons {
             archive::Detail::Quality

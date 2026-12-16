@@ -215,6 +215,7 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
     let trial = TranscribeResponse {
         model_id: "whisper-v3-turbo".into(),
         wake_replay: Some(nexa_proto::v1::WakeReplay {
+            trial_voice: None,
             rates: None,
             recipe: "oww-p12-v1".into(),
             primary_peak: Some(0.333_333_34),

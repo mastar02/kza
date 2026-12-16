@@ -15,6 +15,7 @@ from conftest import GATE_TIMEOUT_S
 
 from nexa_ml import review, server
 from nexa_ml.pb import ml_pb2
+from nexa_ml.trial_voice import Activity
 from nexa_ml.wake_replay import Peaks, RatePeaks
 
 config, ort = replay.config, replay.ort
@@ -134,16 +135,20 @@ async def test_unrequested_or_orphan_rates_are_ignored_even_if_supplied_by_the_l
 ):
     await replay.warm(harness, ort)
 
-    async def injected(work, audio, request, limit, *, include_rates=False):
+    async def injected(work, audio, request, limit, *, include_rates=False, include_voice=False):
+        assert not include_voice
         request.result = None if include_rates else Peaks(0.25, 0.75, 1, 2)
         request.rates = RatePeaks(0.0, 1, 1.0, 2)
         request.include_rates = True
+        request.voice = Activity(1, 1, 1, 1)
+        request.include_voice = True
 
     monkeypatch.setattr(harness.runtime.review, "_replay", injected)
-    for message in (trial.tx(), request(include_wake_rates=False), request()):
+    for message in (trial.tx(), trial.tx(1280), request(include_wake_rates=False), request()):
         result = await harness.stub.Transcribe(message, timeout=2)
         assert result.text and result.HasField("wake_replay") != message.include_wake_rates
         assert not result.wake_replay.HasField("rates")
+        assert not result.wake_replay.HasField("trial_voice")
 
 
 @pytest.mark.parametrize("cause", ["error", "deadline", "old_bindings", "missing"])

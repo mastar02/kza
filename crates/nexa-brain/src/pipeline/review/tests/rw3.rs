@@ -125,6 +125,10 @@ impl MlClient for Lane {
             _ => panic!("unexpected review mode"),
         };
         assert_eq!(request.include_wake_rates, stage == CPU);
+        assert_eq!(
+            request.include_trial_voice,
+            request.mode() == nexa_proto::v1::SttMode::SignalTrial
+        );
         let samples = request.pcm_f32le.len() / 4;
         drop(request);
         let mut matches = self

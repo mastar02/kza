@@ -2,6 +2,9 @@
 //! opposite channel remains sealed only until its neutral pass terminates.
 //! Never feed a result into a live turn.
 mod paired;
+mod voice;
+
+use voice::Activity;
 
 use super::super::{ACTIVE_RPC, Purpose, Work};
 use super::{
@@ -37,6 +40,7 @@ struct View {
     // Included in size_of::<Series>(); no new store or additional PCM.
     replay: Option<Replay>,
     levels: Option<Levels>,
+    voice: Option<Activity>,
 }
 
 impl View {
@@ -47,6 +51,7 @@ impl View {
             text: None,
             replay: None,
             levels: None,
+            voice: None,
         }
     }
 }
@@ -288,6 +293,11 @@ impl Series {
                 card[label]["replay"] = json!(replay);
                 if let Some(levels) = &view.levels {
                     card[label]["levels"] = json!(levels);
+                    if detail == super::Detail::TrialVoice
+                        && let Some(voice) = &view.voice
+                    {
+                        card[label]["trial_voice"] = json!(voice);
+                    }
                 }
             }
         }
@@ -299,7 +309,10 @@ impl Series {
             let (windows, timing) = measurement.parts();
             let other = &mut card[PROFILES[OTHER].2];
             other["paired_windows"] = json!(windows);
-            if detail == super::Detail::ChannelTiming {
+            if matches!(
+                detail,
+                super::Detail::ChannelTiming | super::Detail::TrialVoice
+            ) {
                 other["channel_timing"] = json!(timing);
             }
         }
@@ -407,6 +420,7 @@ impl Archive {
                 sample_rate: 16_000,
                 language: "es".into(),
                 mode: SttMode::SignalTrial.into(),
+                include_trial_voice: true,
                 beam_size: 5,
                 ..Default::default()
             },
@@ -458,6 +472,10 @@ impl Archive {
         // a valid detector replay and matching duration can expose levels.
         view.levels = t.levels.filter(|stats| {
             view.replay.is_some() && row.duration_ms.checked_mul(16) == Some(stats.samples)
+        });
+        view.voice = view.levels.as_ref().and_then(|levels| {
+            let voice = response.ok()?.wake_replay.as_ref()?.trial_voice.as_ref()?;
+            Activity::checked(voice, levels)
         });
         if let Some(result) = view.check.accept(response) {
             view.check = if result.model_id != MODEL

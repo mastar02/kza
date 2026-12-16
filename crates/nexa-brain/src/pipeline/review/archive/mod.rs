@@ -44,6 +44,7 @@ pub(super) enum Detail {
     Basic,
     Quality,
     ChannelTiming,
+    TrialVoice,
 }
 
 // Internal correlation only. The caller additionally binds the authorization

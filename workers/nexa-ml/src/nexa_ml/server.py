@@ -42,6 +42,7 @@ from nexa_ml.slot import (
     SlotUnavailableError,
 )
 from nexa_ml.speaker_slot import MIN_SPEAKER_SECONDS, SPEAKER_SLOT_ID
+from nexa_ml.trial_voice import Activity
 from nexa_ml.tts_slot import TTS_SLOT_ID
 from nexa_ml.wake_replay import RECIPE, Peaks, RatePeaks
 from nexa_ml.whisper_slot import COMMAND_SLOT_ID, SharedWhisperAmbient, TranscribeOptions
@@ -108,8 +109,26 @@ def _valid_peak(peak: float, frame: int, last: int) -> bool:
     return type(peak) is float and 0.0 <= peak <= 1.0 and type(frame) is int and 1 <= frame <= last
 
 
+def _valid_activity(voice: Activity, samples: int) -> bool:
+    if type(voice) is not Activity:
+        return False
+    frames, voiced, strong, longest = voice.frames, voice.voiced, voice.strong, voice.longest
+    return (
+        all(type(n) is int for n in (frames, voiced, strong, longest))
+        and 1 <= frames <= 87
+        and frames == samples // 1280
+        and 0 <= longest <= strong <= voiced <= frames
+        and strong <= longest * (frames - strong + 1)
+    )
+
+
 def _write_replay(
-    response: ml_pb2.TranscribeResponse, replay: ReplayRequest, samples: int, *, include_rates: bool
+    response: ml_pb2.TranscribeResponse,
+    replay: ReplayRequest,
+    samples: int,
+    *,
+    include_rates: bool,
+    include_voice: bool = False,
 ) -> None:
     # Scored source blocks include the tail but not the 30-block warm-up.
     frames = (samples + 1279) // 1280 + 10
@@ -122,6 +141,12 @@ def _write_replay(
     ):
         raise ValueError
     response.wake_replay.CopyFrom(ml_pb2.WakeReplay(**asdict(base)))
+    if include_voice:
+        if replay.voice is not None and _valid_activity(replay.voice, samples):
+            response.wake_replay.trial_voice.CopyFrom(
+                ml_pb2.TrialVoice(recipe="silero80-v1", **asdict(replay.voice))
+            )
+        return
 
     # Publish the complete pair atomically. A missing field on an older worker
     # or invalid optional output must leave the already validated base intact.
@@ -287,6 +312,8 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 raise InvalidInputError("wake rates require REVIEW")
             max_seconds = self._rt.config.max_audio_seconds
             trial = request.mode == ml_pb2.STT_MODE_SIGNAL_TRIAL
+            if request.include_trial_voice and not trial:
+                raise InvalidInputError("trial voice requires SIGNAL_TRIAL")
             if request.mode == ml_pb2.STT_MODE_COMMAND:
                 obs.mode = "command"
                 obs.timing.slot = COMMAND_SLOT_ID
@@ -368,15 +395,30 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
             if trial:
                 # The GPU lane has completed and the exact Turbo response is valid.
                 replay = ReplayRequest(remaining)
+                if request.include_trial_voice:
+                    revoked = threading.Event()
+                    context.add_done_callback(lambda _: revoked.set())
+                    replay.include_voice = True
+                    replay.revoked = revoked
                 try:
                     await self._rt.review.trial_replay(audio, replay)
+                except asyncio.CancelledError:
+                    if replay.revoked is not None:
+                        replay.revoked.set()
+                    raise
                 except Exception:  # noqa: BLE001 - never lose Turbo on an optional adapter failure
                     replay.result, replay.status, replay.elapsed_ms = None, "unavailable", None
                 finally:
                     obs.replay_status, obs.replay_ms = replay.status, replay.elapsed_ms
             if replay is not None and replay.result is not None:
                 try:
-                    _write_replay(response, replay, len(audio), include_rates=request.include_wake_rates)
+                    _write_replay(
+                        response,
+                        replay,
+                        len(audio),
+                        include_rates=request.include_wake_rates,
+                        include_voice=trial and request.include_trial_voice,
+                    )
                 except (AttributeError, OverflowError, TypeError, ValueError):
                     # Keep the text even during a mixed-version rollout.
                     obs.replay_status = "invalid_output"
