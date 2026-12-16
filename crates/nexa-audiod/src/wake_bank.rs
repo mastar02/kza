@@ -129,6 +129,10 @@ impl<W: WakeEngine> WakeEngine for WakeBank<W> {
     fn additional_score(&self) -> Option<f32> {
         self.additional
     }
+
+    fn review_crossing(&mut self, permit: &crate::traits::PrivateProbe) -> Option<bool> {
+        self.primary.review_crossing(permit)
+    }
 }
 
 #[cfg(test)]

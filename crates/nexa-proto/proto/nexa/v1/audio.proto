@@ -98,6 +98,22 @@ message MicrophoneRoomStatus {
   uint64 playback_open_retries = 15;
   WakeCounters wake = 16;
   WakePeak wake_peak = 17; // Absent while muted, stale or not receiving.
+  // Only on an explicit service-account UDS request with live private
+  // review. Never part of the public status projection or wake counters.
+  PrivateWakeCoverage private_coverage = 18;
+}
+
+// Paired observations at OWW 0.40 and P12 0.90. No individual scores,
+// speech labels, time series, names, transcripts or capture identifiers.
+message PrivateWakeCoverage {
+  uint64 measured_frames = 1; // Completed blocks of 750 frames.
+  uint64 primary_frames = 2;
+  uint64 probe_frames = 3;
+  uint64 both_frames = 4;
+  // Grouped by twelve consecutive frames below both thresholds.
+  uint64 primary_alone = 5;
+  uint64 probe_alone = 6;
+  uint64 together = 7;
 }
 
 message MicrophonesSnapshot {

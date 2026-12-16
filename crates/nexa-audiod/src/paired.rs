@@ -6,7 +6,8 @@ mod incomplete;
 mod tests;
 mod transport;
 
-pub(crate) use incomplete::Rejected;
+pub use incomplete::PrivateProbe;
+pub(crate) use incomplete::{Position, Rejected};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

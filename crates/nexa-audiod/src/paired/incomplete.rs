@@ -19,6 +19,9 @@ use std::{
 use tokio::sync::{mpsc, watch};
 use tokio_stream::Stream;
 
+mod coverage;
+pub(crate) use coverage::Position;
+pub use coverage::PrivateProbe;
 #[cfg(test)]
 mod tests;
 
@@ -109,6 +112,7 @@ pub(super) fn outgoing(
 }
 
 struct Permit {
+    coverage: Arc<Mutex<coverage::Meter>>,
     grant: Arc<ReviewGrant>,
     opened: AmbientStamp,
     received: AmbientStamp,
@@ -195,6 +199,7 @@ impl Lane {
             .as_ref()
             .map_or(received, |bound| bound.0.opened);
         let next = Arc::new(Permit {
+            coverage: coverage::new_meter(self.previous.as_ref()),
             grant: Arc::clone(grant),
             opened,
             received,

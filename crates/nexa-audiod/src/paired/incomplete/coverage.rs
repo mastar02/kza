@@ -1,0 +1,210 @@
+//! Optional operational counts on a private grant. There is no path from
+//! these values to a recording, a detector decision or a public snapshot.
+use super::super::Hub;
+use super::{AmbientStamp, Arc, Duration, Mutex, Permit, Registration, Weak, watch};
+use crate::grpc::AmbientDemand;
+use nexa_proto::v1::PrivateWakeCoverage;
+
+const WARM: u8 = 32;
+const QUIET: u8 = 12;
+const BLOCK: u64 = 750;
+const HORIZON: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(Default)]
+pub(super) struct Meter {
+    start: Option<(u64, AmbientStamp)>,
+    last: Option<Position>,
+    warm: u8,
+    totals: PrivateWakeCoverage,
+    closed: Option<PrivateWakeCoverage>,
+    group: u8,
+    quiet: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Position {
+    pub(crate) span: u64,
+    pub(crate) number: u64,
+    pub(crate) bound: AmbientStamp,
+    pub(crate) since: u64,
+}
+
+impl Meter {
+    fn current(&self, generation: u64, now: AmbientStamp) -> bool {
+        self.start.is_some_and(|(active, start)| {
+            generation == active
+                && now
+                    .at
+                    .checked_duration_since(start.at)
+                    .is_some_and(|elapsed| elapsed < HORIZON)
+                && now
+                    .unix_ms
+                    .checked_sub(start.unix_ms)
+                    .is_some_and(|ms| u128::from(ms) < HORIZON.as_millis())
+        })
+    }
+
+    fn contiguous(&self, p: Position) -> bool {
+        self.last.is_some_and(|last| {
+            last.span == p.span
+                && last.number.checked_add(1) == Some(p.number)
+                && p.bound.accepts(last.bound)
+        })
+    }
+
+    fn ready(&self, generation: u64, p: Position) -> bool {
+        self.current(generation, p.bound) && self.contiguous(p) && self.warm == WARM
+    }
+
+    fn advance(&mut self, generation: u64, p: Position, pair: Option<(bool, bool)>) {
+        if !self.current(generation, p.bound) {
+            *self = Self {
+                start: Some((generation, p.bound)),
+                ..Self::default()
+            };
+        }
+        if !self.contiguous(p) {
+            self.warm = 0;
+            self.quiet = 0;
+            self.group = 0;
+        }
+        self.last = Some(p);
+        if self.warm < WARM {
+            self.warm += 1;
+            return;
+        }
+        let Some((primary, probe)) = pair else {
+            self.group = 0;
+            self.quiet = 0;
+            self.warm = 0;
+            return;
+        };
+        let t = &mut self.totals;
+        let add = |n: &mut u64, matched| *n = n.saturating_add(u64::from(matched));
+        add(&mut t.measured_frames, true);
+        add(&mut t.primary_frames, primary);
+        add(&mut t.probe_frames, probe);
+        add(&mut t.both_frames, primary && probe);
+        let bits = u8::from(primary) | (u8::from(probe) << 1);
+        if bits != 0 {
+            if self.quiet == QUIET || self.group != 0 {
+                self.group |= bits;
+            }
+            self.quiet = 0;
+        } else if self.quiet < QUIET {
+            self.quiet += 1;
+            if self.quiet == QUIET {
+                add(&mut t.primary_alone, self.group == 1);
+                add(&mut t.probe_alone, self.group == 2);
+                add(&mut t.together, self.group == 3);
+                self.group = 0;
+            }
+        }
+        if t.measured_frames.is_multiple_of(BLOCK) {
+            self.closed = Some(*t);
+        }
+    }
+}
+
+/// Unforgeable outside the capture pipeline. A head can only be called
+/// inside a warmed, still-live permit and returns one bit, never a score.
+pub struct PrivateProbe {
+    grant: Weak<Permit>,
+    demand: watch::Receiver<AmbientDemand>,
+    generation: u64,
+    position: Position,
+    ready: bool,
+}
+
+impl PrivateProbe {
+    fn permit(&self) -> Option<Arc<Permit>> {
+        let p = self.grant.upgrade()?;
+        (p.valid()
+            && !p.tx.is_closed()
+            && self.demand.borrow().generation() == Some(self.generation)
+            && AmbientStamp::now().accepts(self.position.bound))
+        .then_some(p)
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.ready && self.permit().is_some()
+    }
+
+    pub(crate) fn finish(self, stamp: Option<AmbientStamp>, primary: f32, probe: Option<bool>) {
+        let Some(actual) = stamp else { return };
+        let expected = self.position.bound;
+        if actual.at != expected.at
+            || actual.unix_ms != expected.unix_ms
+            || !(0.0..=1.0).contains(&primary)
+        {
+            return;
+        }
+        let Some(grant) = self.permit() else { return };
+        let Ok(mut meter) = grant.coverage.try_lock() else {
+            return;
+        };
+        let pair = probe.filter(|_| self.ready).map(|p| (primary >= 0.40, p));
+        meter.advance(self.generation, self.position, pair);
+    }
+}
+
+impl Registration {
+    pub(crate) fn probe(
+        &self,
+        p: Position,
+        epoch: u64,
+        generation: u64,
+        demand: &watch::Receiver<AmbientDemand>,
+    ) -> Option<PrivateProbe> {
+        let grant = self.incomplete.0.try_lock().ok()?.clone();
+        let permit = grant.upgrade()?;
+        if permit.grant.capture_epoch != Some(epoch)
+            || p.bound.at <= permit.opened.at
+            || p.since <= permit.opened.unix_ms.max(permit.grant.since_unix_ms)
+            || !p.bound.same_clock(permit.opened)
+            || !permit.valid()
+            || permit.tx.is_closed()
+            || demand.borrow().generation() != Some(generation)
+        {
+            return None;
+        }
+        let ready = permit.coverage.try_lock().ok()?.ready(generation, p);
+        Some(PrivateProbe {
+            grant,
+            position: p,
+            ready,
+            demand: demand.clone(),
+            generation,
+        })
+    }
+}
+
+impl Hub {
+    pub(crate) fn coverage(
+        &self,
+        room: &str,
+        epoch: u64,
+        generation: u64,
+    ) -> Option<PrivateWakeCoverage> {
+        let sources = self.sources.try_lock().ok()?;
+        let source = sources.get(room)?;
+        let permit = &source.incomplete.current.as_ref()?.0;
+        if source.epoch != epoch
+            || permit.grant.capture_epoch != Some(epoch)
+            || !permit.valid()
+            || permit.tx.is_closed()
+        {
+            return None;
+        }
+        let now = AmbientStamp::now();
+        let meter = permit.coverage.try_lock().ok()?;
+        if !meter.current(generation, now) || !now.accepts(meter.last?.bound) {
+            return None;
+        }
+        meter.closed
+    }
+}
+
+pub(super) fn new_meter(previous: Option<&super::Owner>) -> Arc<Mutex<Meter>> {
+    previous.map(|p| p.0.coverage.clone()).unwrap_or_default()
+}

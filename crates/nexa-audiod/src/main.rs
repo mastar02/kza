@@ -208,7 +208,13 @@ async fn run(options: Options) -> DaemonResult<()> {
         for room in &bundle.rooms.rooms {
             let vad = Silero::open(&models.join(&audio.silero_vad_model))?;
             let path = models.join(&audio.wake_model);
-            let primary = OpenWakeWord::open(&path)?;
+            let mut primary = OpenWakeWord::open(&path)?;
+            if bundle.core.memory.ambient_enabled
+                && audio.wake_threshold == 0.40
+                && let Some(root) = models.parent()
+            {
+                primary.enable_private_meter(&root.join("review-models/probe-12.onnx"));
+            }
             let extra = if shadow.additional_only()
                 && audio
                     .multi_rate_wake
