@@ -1,0 +1,133 @@
+# Salud observada de la cadena de voz
+
+## Uso
+
+`voice_health.py` procesa una sesión JSONL de la sonda pasiva con Python 3.10+
+y la biblioteca estándar. No abre dispositivos, sockets, modelos ni servicios.
+Para recoger una sesión usar el procedimiento operativo de KZA. Reservar
+`FILE` como archivo privado nuevo fuera del repositorio. La sonda se ejecuta
+en el entorno autorizado de Nexa. El lector puede trabajar sin conexión.
+
+```sh
+(
+umask 077
+set -C
+rc=0
+bash deploy/nexa/watch-audiod-arch.sh --samples 121 --interval 10 > "$FILE" || rc=$?
+case "$rc" in 0|1|3) ;; *) exit "$rc" ;; esac
+test -s "$FILE" || exit 2
+python3 -B tests-v2/voice_lab/voice_health.py "$FILE" --max-gap-ms 15000 || exit 2
+exit "$rc"
+)
+```
+
+Usar `-` para leer la entrada estándar. Una ejecución válida emite un único
+JSON agregado `nexa-voice-health-summary-v1`. El código 2 indica archivo
+inaccesible, formato o argumentos inválidos. No se emite un informe parcial
+ni se imprime contenido de entrada en los errores. Incluso una sesión de
+sondeos fallidos puede ser válida. Revisar siempre `polls.ok`, duración,
+cobertura y tamaño de las muestras antes de interpretar porcentajes.
+
+## Contrato de entrada
+
+Una sesión contiene de 1 a 8.641 líneas UTF-8, de hasta 16 KiB por línea.
+Cada objeto tiene `v=1` y `ms` desde el inicio de la sesión al comenzar el
+sondeo, estrictamente creciente. La marca inicial admite cero. Un fallo de la
+sonda añade `error=true` y admite un campo opcional `cause`. Sus únicos valores
+son `audio_rpc`, `microphones_rpc`, `brain_rpc`, `payload`, `restart` y `transport`.
+`polls.error_causes` cuenta cada categoría y agrupa los fallos sin causa
+de las series anteriores en `unspecified`. Todos dejan indeterminada la salud
+de los micrófonos. La sonda puede terminar con código 0 para una serie completa,
+3 para una parcial o 1 si fallaron todos los sondeos. El lector devuelve 0
+para cualquiera de las tres series válidas.
+
+El ejemplo devuelve al llamador el resultado de la sonda. Ejecutarlo en un
+script con un archivo nuevo y un directorio privado. Confirmar que
+`polls.total` coincide con la cantidad solicitada. Una interrupción de SSH
+puede dejar una serie válida pero truncada. El JSONL revela actividad por
+sala aunque no contenga audio. Conservarlo solo durante la validación local,
+fuera de Git y del índice. Para comparar ensayos guardar únicamente agregados.
+
+Un éxito exige todos los campos definidos
+en `SUCCESS`, `AUDIO` y `BRAIN` del lector. `rooms` admite cualquier subconjunto
+de escritorio, living, cocina y hall. Cada sala exige `ROOM_KEYS` completo.
+No se admiten campos extra, claves duplicadas, marcas repetidas ni números
+decimales. Los enteros son uint64 salvo `listeners` uint32, estados de salud
+0 a 3 y estado de captura 0 a 5. `age_ms` admite nulo. `connected`, `signal`,
+`stale`, `bad` y `error` son booleanos estrictos.
+
+Los contratos de origen están en
+[audio.proto](../../crates/nexa-proto/proto/nexa/v1/audio.proto#L32),
+[common.proto](../../crates/nexa-proto/proto/nexa/v1/common.proto#L58),
+[la instantánea de captura](../../crates/nexa-audiod/src/grpc.rs#L546) y
+[el estado del consumidor](../../crates/nexa-brain/src/control/home.rs#L9).
+`audio_ms` y `brain_ms` representan tiempo de actividad de los procesos.
+No concatenar sesiones. El formato carece de identificador de arranque.
+El resumen excluye las líneas originales, tiempos absolutos, puertos,
+detalles libres, interlocutores, audio y texto.
+
+## Continuidad
+
+- `polls.elapsed_ms` abarca del primer sondeo al último. `gaps_ms` describe
+  los intervalos entre inicios, incluidos errores. `long_gaps_ms` cuenta los
+  superiores al máximo elegido. El valor por defecto de 15 s deja 5 s de
+  margen al período nominal de 10 s. Adaptarlo explícitamente a otras cadencias.
+- `intervals.ms` reparte cada intervalo una sola vez. Un sondeo fallido corta
+  ambos lados. También cortan los huecos excesivos, una caída del tiempo
+  activo de cualquiera de los procesos, un tiempo activo menor que el intervalo
+  y una regresión de contador global, en ese orden. Un tiempo activo corto
+  constituye una sospecha. El inicio de la consulta puede diferir del momento
+  de medición. `breaks` desglosa señales concurrentes en pares de éxitos.
+- Cada sala agrega cortes por ausencia, pausa confirmada en estado 4, borde
+  de pausa y regresión de contador local. `covered_ms`, `mute_excluded_ms`
+  y `unobserved_ms` suman la duración de la sesión. Los dos últimos quedan
+  fuera del denominador de avance. `unobserved_gaps_ms` agrupa huecos seguidos
+  hasta otra muestra elegible o una pausa. Los mapas de motivos omiten ceros.
+- `audio.deltas` y `brain.deltas` suman incrementos solo sobre intervalos
+  globales cubiertos. Cada `rooms.<sala>.deltas` usa la cobertura de su sala.
+  Nunca se acredita el valor inicial del contador. `recoveries` es el contador
+  del servicio. `recovered` se refiere a selecciones de voz recuperadas.
+  Los contadores de anomalía de señal de Audio son globales. No atribuirlos a
+  una sala por coincidencia temporal.
+
+## Disponibilidad y restablecimiento
+
+En cada sala `polls.eligible` excluye errores, ausencias y pausa confirmada.
+`fresh_pct` exige estado receptor, edad conocida, contador de tramas positivo y
+ausencia de `stale`. `fresh_signal_path_pct` añade RMS finito positivo, al menos
+un suscriptor y conexión de Brain. `path` distingue falta de suscriptor,
+suscriptores múltiples y falta de conexión con alguna sala presente sin pausa.
+El último estado incluye conexión en curso. Un suscriptor puede ser ajeno a
+Brain. Las observaciones de los procesos no son atómicas.
+
+Informar también `verified_path_pct_excluding_mute`. Divide los sondeos
+con señal fresca, suscriptor y conexión por **todos** los sondeos salvo la
+pausa observada. Con 90 errores y 10 lecturas buenas, la fracción verificada
+es 10 % y la calculada sobre lecturas elegibles es 100 %. Los errores y las
+salas ausentes siguen siendo desconocidos. Ninguna cifra mide por sí sola
+el tiempo disponible ni permite atribuir el corte al micrófono.
+
+`no_advance_ms` suma intervalos cubiertos donde no cambió el contador.
+`advancing_ms` acepta cualquier incremento. `fresh_advancing_ms` exige además
+frescura en ambos extremos y `fresh_signal_advancing_ms` pide señal positiva
+en ambos. `advanced_fresh_null_signal_intervals` señala tramas que avanzan
+con señal nula o no finita al final. Las edades conocidas de las muestras
+elegibles se agrupan en `age_ms`. `fresh_age_ms` usa solo las frescas.
+
+`not_fresh`, `no_advance` y `fresh_null_signal` separan episodios por causa.
+La pérdida de frescura interrumpe la evaluación de señal. Un corte censura
+el episodio pendiente y `cuts.end` cuenta los abiertos al terminar. Un
+episodio puede estar censurado a la izquierda y a la derecha. `restored`
+exige una observación buena continua posterior. Entre los episodios cerrados,
+el tiempo desde la detección hasta el restablecimiento queda entre
+`first_bad_to_last_bad_ms` y `first_bad_to_good_ms`. La anchura de esa ventana
+es `last_bad_to_good_ms`. Con evidencia buena anterior y posterior se informa
+también `bounded_duration_lower_ms` y `bounded_duration_upper_ms`. El mínimo
+abarca las observaciones malas, incluyendo el primer intervalo completo si
+no avanzaron las tramas. El máximo abarca ambos extremos buenos.
+
+Las distribuciones muestran mediana aritmética, p50, p95 y p99 por rango
+superior y máximo. Sin datos devuelven `n=0` y valores nulos. Los porcentajes
+sin denominador también son nulos. Son resúmenes de extremos muestreados.
+Puede haber cambios entre sondeos. Estas métricas no validan inteligibilidad,
+detección de pedidos, WER, falsos positivos por hora ni ejecución doméstica.

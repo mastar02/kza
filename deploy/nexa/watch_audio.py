@@ -1,0 +1,558 @@
+"""Passive audio diagnostics. Run remotely via watch-audiod-arch.sh."""
+
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def command(*args):
+    return subprocess.check_output(
+        args, text=True, timeout=10, stderr=subprocess.DEVNULL
+    ).strip()
+
+
+def section(name, fn):
+    try:
+        fn()
+        return True
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        IndexError,
+        struct.error,
+        subprocess.SubprocessError,
+        grpc.RpcError,
+    ):
+        print(name, "sin datos")
+        return False
+
+
+def release():
+    manifest = json.loads(Path("/opt/nexa/current/release-manifest.json").read_bytes())
+    version, sha = manifest["version"], manifest["git_sha"]
+    if not re.fullmatch(r"v?\d+\.\d+\.\d+", version) or not re.fullmatch(
+        r"[0-9a-f]{40}", sha
+    ):
+        raise ValueError()
+    print("Release", version, sha)
+    print(command("df", "-h", "/"))
+
+
+def soak():
+    files = Path("/var/lib/nexa/soak").glob("*/summary.json")
+    path = max(files, key=lambda p: p.stat().st_mtime, default=None)
+    if path is None:
+        print("Soak sin resumen")
+        return
+    data = json.loads(path.read_bytes())
+    print(
+        f"Soak {int(data['samples_collected'])}/{int(data['expected_samples'])} muestras",
+        "estado",
+        data["status"] if data["status"] in ("running", "completed", "failed") else "?",
+    )
+
+
+def units():
+    for name in (
+        "nexa.target",
+        "nexa-memoryd",
+        "nexa-llm-fast",
+        "nexa-audiod",
+        "nexa-ml",
+        "nexa-brain",
+        "nexa-web",
+        "nexa-dashboard-proxy",
+        "nexa-audiod-soak-20h",
+    ):
+        state = command(
+            "systemctl", "--user", "show", "-p", "ActiveState", "--value", name
+        )
+        print(name, state)
+
+
+def process():
+    pid = int(
+        command(
+            "systemctl", "--user", "show", "-p", "MainPID", "--value", "nexa-audiod"
+        )
+    )
+    proc = Path("/proc") / str(pid)
+    rss = re.search(r"^VmRSS:\s+(\d+ kB)", (proc / "status").read_text(), re.M)
+    if rss is None:
+        raise ValueError()
+    names = {
+        "alsa-capture",
+        "libusb_event",
+        "nexa-audiod",
+        "tokio-rt-worker",
+        "tokio-runtime-w",
+        "tokio-blocking",
+    }
+    threads = Counter()
+    for path in (proc / "task").glob("*/comm"):
+        try:
+            name = path.read_text().strip()
+        except FileNotFoundError:
+            continue
+        threads[name if name in names else "otros"] += 1
+    cpu = command("ps", "-p", str(pid), "-o", "%cpu=")
+    print(
+        f"PID={pid} Tasks={sum(threads.values())} VmRSS={rss[1]} FDs={len(list((proc/'fd').iterdir()))} CPU={cpu}%"
+    )
+    print("Hilos  cantidad")
+    for name, count in sorted(threads.items()):
+        print(name, count)
+
+
+# Wire types del contrato nexa.v1. Se preservan las entradas repeated.
+def varint(buf, pos):
+    value = 0
+    for shift in range(0, 70, 7):
+        byte = buf[pos]
+        pos += 1
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, pos
+    raise ValueError()
+
+
+def fields(buf):
+    pos = 0
+    while pos < len(buf):
+        tag, pos = varint(buf, pos)
+        wire = tag & 7
+        if wire == 0:
+            value, pos = varint(buf, pos)
+        else:
+            if wire == 2:
+                size, pos = varint(buf, pos)
+            elif wire in (1, 5):
+                size = 8 if wire == 1 else 4
+            else:
+                raise ValueError()
+            value = buf[pos : pos + size]
+            if len(value) != size:
+                raise ValueError()
+            pos += size
+        yield tag >> 3, value
+
+
+def rpc(method):
+    return fields(
+        channel.unary_unary("/nexa.v1.AudioService/" + method)(b"", timeout=3)
+    )
+
+
+def health():
+    h = dict(rpc("GetHealth"))
+    print(
+        "GetHealth state",
+        {1: "ok", 2: "degraded", 3: "unavailable"}.get(h.get(3), "?"),
+        "uptime_ms",
+        h.get(4, 0),
+    )
+    counters = dict(re.findall(rb"(\w+)=(\d+)(?=;|\s|$)", h.get(5, b"")))
+    for key in (
+        "utterance_subscribers",
+        "capture_xruns",
+        "ring_overruns",
+        "watchdog_reboots",
+        "utterances_published",
+        "utterances_dropped",
+        "utterances_lagged",
+        "playbacks_failed",
+        "stale_rooms",
+        "playback_degraded_rooms",
+    ):
+        print(key, counters.get(key.encode(), b"?").decode())
+
+
+def snapshot():
+    rooms = {}
+    threshold = None
+    subscribers = "?"
+    for tag, value in rpc("GetMicrophones"):
+        if tag == 3:
+            row = dict(fields(value))
+            rooms[row[1]] = row
+        elif tag == 4:
+            threshold = value
+        elif tag == 5:
+            subscribers = value
+    return time.monotonic_ns(), rooms, threshold, subscribers
+
+
+def microphones():
+    cards = {}
+    for card in Path("/sys/class/sound").glob("card[0-9]*"):
+        for part in reversed(card.resolve().parts):
+            if re.fullmatch(r"\d+-\d+(?:\.\d+)*", part):
+                cards[part] = card.name
+                break
+    t0, first, _, _ = snapshot()
+    time.sleep(1)
+    t1, last, threshold, subscribers = snapshot()
+    now_ms = time.time_ns() // 1_000_000
+    print("command_subscribers", subscribers, "stale_after_ms", threshold or "legacy")
+    print(
+        "room_id usb_port ALSA state last_rms frames_captured fps_est recoveries frame_age_ms stale playback failures open_retries"
+    )
+    for room in ("living", "hall", "cocina", "escritorio"):
+        key = room.encode()
+        if key not in last:
+            print(room, "sin datos")
+            continue
+        row = last[key]
+        port = row.get(3, b"").decode("ascii")
+        if not re.fullmatch(r"\d+-\d+(?:\.\d+)*", port):
+            port = "?"
+        count = row.get(6, 0)
+        delta = count - first.get(key, {}).get(6, 0)
+        fps = (
+            f"{1_000_000_000*delta/(t1-t0):.1f}"
+            if key in first and t1 > t0 and delta >= 0
+            else "?"
+        )
+        (rms,) = struct.unpack("<f", row.get(5, bytes(4)))
+        state = {
+            1: "waiting",
+            2: "receiving",
+            3: "recovering",
+            4: "muted",
+            5: "offline",
+        }
+        # Older daemons do not send field 10. Use wall time, not another room's frame.
+        age = row.get(10, now_ms - row[8] if row.get(8) else None)
+        # New daemons know when capture is intentionally sealed, even during a transition.
+        stale = (
+            bool(row.get(9))
+            if threshold
+            else row.get(4) != 4 and (age is None or age < 0 or age >= 2_000)
+        )
+        playback = "degraded" if row.get(14) else "ok" if row.get(13) else "unknown"
+        print(
+            room,
+            port,
+            cards.get(port, "?"),
+            state.get(row.get(4), "?"),
+            f"{rms:.4f}",
+            count,
+            fps,
+            row.get(7, 0),
+            age if age is not None else "?",
+            int(stale),
+            playback,
+            row.get(11, 0) if threshold else "?",
+            row.get(15, 0) if threshold else "?",
+        )
+        if 16 in row:
+            wake = dict(fields(row[16]))
+            labels = (
+                "detected",
+                "no_speech",
+                "incomplete",
+                "yielded",
+                "selected",
+                "published",
+                "dropped",
+            )
+            print(
+                room,
+                "wake",
+                *(f"{label}={wake.get(i, 0)}" for i, label in enumerate(labels, 1)),
+            )
+
+
+def journal():
+    # Emitir solo timestamp + categoría constante. WARN/ERROR pueden contener texto privado.
+    labels = (
+        "room capture",
+        "XVF3800",
+        "overrun",
+        "ring ",
+        "watchdog",
+        "reboot",
+        "playback ",
+        "wake word detected",
+        "Ambient segment",
+        "utterance published",
+        "WARN ",
+        "ERROR ",
+    )
+    pattern = "|".join(map(re.escape, labels))
+    lines = command(
+        "journalctl",
+        "--user",
+        "-u",
+        "nexa-audiod.service",
+        "--no-pager",
+        "--grep",
+        pattern,
+        "--case-sensitive=yes",
+        "-n",
+        "12",
+        "-o",
+        "json",
+        "--output-fields=MESSAGE",
+    )
+    print("Journal audiod UTC")
+    for line in lines.splitlines():
+        entry = json.loads(line)
+        msg = entry.get("MESSAGE")
+        # journald codifica MESSAGE como bytes JSON si hay escapes de terminal.
+        if isinstance(msg, list):
+            msg = bytes(msg).decode("utf-8", errors="replace")
+        if isinstance(msg, str):
+            match = re.search(pattern, msg)
+            if match:
+                stamp = datetime.fromtimestamp(
+                    int(entry["__REALTIME_TIMESTAMP"]) / 1e6, timezone.utc
+                )
+                print(stamp.isoformat(timespec="seconds"), match[0].strip())
+
+
+# The series has an explicit projection. It never opens the event stream,
+# reads the journal, decodes transcripts, or forwards arbitrary diagnostics.
+AUDIO = (
+    "capture_xruns ring_overruns watchdog_reboots capture_zero_runs capture_dc_runs "
+    "capture_repeated_runs capture_clipping_runs utterances_dropped utterances_lagged "
+    "playbacks_failed"
+).split()
+BRAIN = (
+    "stream_losses subscribe_failures voice_admitted voice_rejected unverified_wake "
+    "voice_failed queue_full invalid_audio duplicate_captures stale_captures"
+).split()
+WAKE = (
+    "detected silent incomplete yielded selected published dropped recovered "
+    "guard_frames playback_frames"
+).split()
+ROOMS = (b"escritorio", b"cocina", b"living", b"hall")
+
+
+def number(n, limit=(1 << 64) - 1):
+    if type(n) is not int or not 0 <= n <= limit:
+        raise ValueError()
+    return n
+
+
+def singular(entries):
+    result = {}
+    for tag, value in entries:
+        if tag in result:
+            raise ValueError()
+        result[tag] = value
+    return result
+
+
+def service_info(entries, service, wanted):
+    raw = singular(entries)
+    if raw[1] != service:
+        raise ValueError()
+    # The free-form prefix may describe a failure. Do not return it or
+    # accept an arbitrary value there as a counter.
+    segments = raw[5].split(b"; ")
+    expected_keys = {name.encode() for name in wanted}
+    if service == b"nexa-brain":
+        expected_keys.add(b"voice_stream")
+    selected = {}
+    for segment in segments[1:]:
+        key, _, value = segment.partition(b"=")
+        if key in expected_keys:
+            if key in selected:
+                raise ValueError()
+            selected[key] = value
+    counts = {}
+    for name in wanted:
+        value = selected[name.encode()]
+        if not re.fullmatch(rb"[0-9]{1,20}", value):
+            raise ValueError()
+        counts[name] = number(int(value))
+    stream = selected.get(b"voice_stream")
+    if service == b"nexa-brain" and stream not in (
+        b"connected",
+        b"connecting",
+        b"offline",
+    ):
+        raise ValueError()
+    return (
+        number(raw.get(4, 0)),
+        number(raw.get(3, 0), 3),
+        counts,
+        stream == b"connected",
+    )
+
+
+def room_metrics(raw):
+    status = singular(fields(raw))
+    room = status[1]
+    if room not in ROOMS:
+        raise ValueError()
+    (rms,) = struct.unpack("<f", status.get(5, bytes(4)))
+    if not math.isfinite(rms) or rms < 0:
+        raise ValueError()
+    wake = singular(fields(status[16]))
+    data = {name: number(wake.get(key, 0)) for key, name in enumerate(WAKE, 1)}
+    data.update(
+        state=number(status.get(4, 0), 5),
+        frames=number(status.get(6, 0)),
+        age_ms=number(status[10]) if 10 in status else None,
+        stale=bool(number(status.get(9, 0), 1)),
+        signal=rms > 0,
+        recoveries=number(status.get(7, 0)),
+        failed=number(status.get(11, 0)),
+        bad=bool(number(status.get(14, 0), 1)),
+    )
+    return room.decode("ascii"), data
+
+
+class Restart(ValueError):
+    """The audio process changed during one observation."""
+
+
+class PollFailure(Exception):
+    """Only locally assigned causes can appear in a failure row."""
+
+
+def observe(audio_health, microphones, brain_health):
+    # Reject a snapshot straddling an audio restart. Deltas across a new
+    # observation require uptime continuity in both services as well.
+    before = service_info(audio_health(), b"nexa-audiod", AUDIO)[0]
+    rooms = {}
+    listeners = None
+    for tag, raw in microphones():
+        if tag == 3:
+            room, counts = room_metrics(raw)
+            if room in rooms:
+                raise ValueError()
+            rooms[room] = counts
+        elif tag == 5:
+            if listeners is not None:
+                raise ValueError()
+            listeners = number(raw, (1 << 32) - 1)
+    audio_ms, astate, audio, _ = service_info(audio_health(), b"nexa-audiod", AUDIO)
+    brain_ms, bstate, brain, connected = service_info(
+        brain_health(), b"nexa-brain", BRAIN
+    )
+    if before > audio_ms:
+        raise Restart()
+    if listeners is None:
+        raise ValueError()
+    return dict(
+        audio_ms=audio_ms,
+        brain_ms=brain_ms,
+        audio_state=astate,
+        brain_state=bstate,
+        listeners=listeners,
+        connected=connected,
+        rooms=rooms,
+        audio=audio,
+        brain=brain,
+    )
+
+
+def series(n, interval, read, *, now=time.monotonic_ns, wait=time.sleep):
+    start = now()
+    good = 0
+    for index in range(n):
+        tick = now()
+        try:
+            values = read()
+        except Restart:
+            values = {"error": True, "cause": "restart"}
+        except PollFailure as issue:
+            values = {"error": True, "cause": "transport"}
+            for cause in ("audio_rpc", "microphones_rpc", "brain_rpc"):
+                if issue.args == (cause,):
+                    values["cause"] = cause
+        except (KeyError, ValueError, IndexError, TypeError, struct.error):
+            values = {"error": True, "cause": "payload"}
+        except Exception:
+            # No exception text, gRPC details, environment or device paths
+            # may leave this process, even on partial or malformed input.
+            values = {"error": True, "cause": "transport"}
+        else:
+            good += 1
+        print(
+            json.dumps(
+                dict(v=1, ms=(tick - start) // 1_000_000, **values),
+                allow_nan=False,
+                separators=(",", ":"),
+            ),
+            flush=True,
+        )
+        if index + 1 < n:
+            wait(max(0, interval - (now() - tick) / 1e9))
+    if good == n:
+        return 0
+    return 3 if good else 1
+
+
+def collect(count, interval, connect):
+    def method(client, path, cause):
+        call = client.unary_unary("/nexa.v1." + path)
+
+        def request():
+            try:
+                data = call(b"", timeout=1, wait_for_ready=False)
+            except Exception:
+                raise PollFailure(cause) from None
+            return fields(data)
+
+        return request
+
+    def read():
+        # Each tick is a fresh connection attempt. A failed channel must
+        # not carry its reconnect backoff into a later availability check.
+        with connect("audio") as audio, connect("brain") as brain:
+            return observe(
+                method(audio, "AudioService/GetHealth", "audio_rpc"),
+                method(audio, "AudioService/GetMicrophones", "microphones_rpc"),
+                method(brain, "BrainControlService/GetHealth", "brain_rpc"),
+            )
+
+    return series(count, interval, read)
+
+
+def local_channel(grpc, path):
+    return grpc.insecure_channel(
+        "unix://" + str(path),
+        options=[
+            ("grpc.default_authority", "localhost"),
+            ("grpc.use_local_subchannel_pool", 1),
+        ],
+    )
+
+
+if __name__ == "__main__":
+    import grpc
+
+    directory = Path("/run/user") / str(os.getuid()) / "nexa"
+
+    def client(name):
+        return local_channel(grpc, directory / (name + ".sock"))
+
+    if sys.argv[1:] == ["human"]:
+        with client("audio") as channel:
+            print(datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            checks = [
+                section(fn.__name__, fn)
+                for fn in (release, soak, units, process, health, microphones, journal)
+            ]
+            raise SystemExit(0 if all(checks) else 1)
+    if len(sys.argv) != 3 or not all(
+        re.fullmatch("[1-9][0-9]{0,3}", x) for x in sys.argv[1:]
+    ):
+        raise SystemExit(2)
+    samples, interval_s = map(int, sys.argv[1:])
+    if samples > 8641 or interval_s > 3600:
+        raise SystemExit(2)
+    raise SystemExit(collect(samples, interval_s, client))
