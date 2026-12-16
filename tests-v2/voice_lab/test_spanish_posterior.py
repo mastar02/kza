@@ -74,6 +74,40 @@ def test_forbid_model_mutation(monkeypatch):
         sc.observe(None, cuts, rows, False)
 
 
+def test_real_evaluation_keeps_decoded_hypotheses_in_memory(tmp_path, monkeypatch):
+    from test_spanish_score import grid, mass
+
+    pytest.importorskip("numpy")
+    cases, cuts = grid()
+    k = "tune-0-001-0"
+    first, synthetic = example()
+    cuts[k] = first["a"]
+    rows = {(k, i): synthetic["a", i] for i in range(2)}
+    for row in rows.values():
+        row["reads"][0]["text"] = "synthetic_input_sentinel"
+    pins = dict(segments_sha256="1" * 64, sequence_sha256="2" * 64)
+    monkeypatch.setitem(sc.COUNTS, "tune", len(rows))
+    monkeypatch.setattr(sc.inputs, "load", lambda *args: (cases, cuts, pins))
+    monkeypatch.setattr(sc.si, "restore", lambda *args: (cases, None, None, rows))
+    calls = []
+
+    def decode(clock, model, pcm):
+        calls.append(int(pcm[0] * 32768))
+        return dict(greedy="greedy_sentinel", sherpa="sherpa_sentinel", mass=mass())
+
+    monkeypatch.setattr(sc, "both", decode)
+    prior = dict(pins={"segments.jsonl": pins["segments_sha256"]})
+    args = (tmp_path, tmp_path, "tune", prior, None)
+    direct, timing = sc.evaluate(*args, False)
+    reverse, _ = sc.evaluate(*args, True)
+    assert calls == [1, 3, 3, 1] and direct == reverse
+    assert b"sentinel" not in sc.encoded([direct, timing])
+    assert k.encode() not in sc.encoded(direct)
+    rows[k, 0]["reads"][0]["text"] = "different_sentinel"
+    changed, _ = sc.evaluate(*args, False)
+    assert changed["readings_sha256"] != direct["readings_sha256"]
+
+
 def test_no_raw_hypotheses_in_output(tmp_path, monkeypatch):
     pytest.importorskip("numpy")
     folder = tmp_path / "si1-ref"
