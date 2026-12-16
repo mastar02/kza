@@ -100,3 +100,33 @@ intento, envío, historial, efecto o confirmación, incluso aumentos de
 multiplicidad. Se separa cada retroceso de cualquier ganancia. La ausencia
 de ganancia completa impide afirmar un beneficio. La ausencia de bloqueos
 tampoco implica aprobación. No se ajustan pesos ni reglas con este resultado.
+
+## Lectura del informe
+
+En `nexa-sv2-states-v1`, `reports` conserva las 48 fichas por banco.
+`differences.before_to_after` contiene el contraste original TR1-D por
+detector. En `initials.<estado>.modes.<propuesta>.focus` se agregan
+`gained` y `lost` para el primer acierto íntegro de cada grupo.
+`cur_to_h90` es un diagnóstico aparte del detector.
+
+`secondary_text.<detector>.clips` identifica la onda sintética y el ordinal
+desde cero, separados por dos puntos. Incluye cobertura, categoría del
+guion y marcas por verificador. `exposed` es el indicio léxico sin negación,
+`raw_exact` exige el mismo texto que el guion y `verifier_exact` compara
+palabras normalizadas. `unchanged` y `same_words` comparan entre sí los dos
+verificadores. Una categoría como `quote` proviene de la anotación original.
+La ausencia de entrega permanece en `reports`.
+
+`contacts.<detector>.<estado>.<propuesta>` considera todas las publicaciones.
+En ambos cuadros suplementarios `requests` y `controls` cuentan recortes.
+Por métrica se dan totales `before` y `after` y listas de ordinales
+`added` y `lost`. Un aumento de dos envíos en un recorte suma dos al total
+y una entrada en la lista. `changed_fields` conserva sólo los nombres de los
+campos que difieren. `answers` exige un valor de consulta reconocido y una
+reproducción completa. El acierto estricto de consulta se consulta en TR1.
+
+El veto conjunto se lee en `rejected` y `rejected_by_arm`. Es la unión del
+descarte original de `before_to_after` con los `blocked_by` de cada cuadro
+suplementario. Un banco puede ganar aciertos y seguir rechazado. El campo
+`any_first_full_gain` marca sólo la existencia de una ganancia dentro de un
+detector. Los índices de corrida admitidos en los nombres van de 1 a 9999.
