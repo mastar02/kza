@@ -301,14 +301,15 @@ mod tests {
             watch.capture(&frame, false, &mut totals, true);
         }
         assert_eq!(totals.near_zero, 2);
-        frame[..12].fill(-0.99);
-        frame[12] = 0.99_f32.next_down();
+        let last = FRAME_SAMPLES.div_ceil(100) - 1;
+        frame[..last].fill(-0.99);
+        frame[last] = 0.99_f32.next_down();
         for n in 0..75 {
-            frame[13] = if n % 2 == 0 { 0. } else { 0.2 };
+            frame[last + 1] = if n % 2 == 0 { 0. } else { 0.2 };
             watch.capture(&frame, false, &mut totals, true);
         }
         assert_eq!(totals.clipping, 0);
-        frame[12] = 0.99;
+        frame[last] = 0.99;
         for n in 1_u64..=76 {
             // Passive diagnostics also cover a source without XVF recovery.
             assert_eq!(watch.capture(&frame, n > 1, &mut totals, false), None);

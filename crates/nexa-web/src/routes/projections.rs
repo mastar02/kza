@@ -538,6 +538,24 @@ mod reliability_tests {
     }
 
     #[test]
+    fn internal_signal_faults_do_not_change_public_microphone_projections() {
+        let row = MicrophoneRoomStatus {
+            state: MicCaptureState::Receiving as i32,
+            frames_captured: 420,
+            ..Default::default()
+        };
+        let observed = MicrophoneRoomStatus {
+            signal_faults: Some(nexa_proto::v1::SignalFaultFrames {
+                clipping: 137,
+                frozen: 81,
+                near_zero: 19,
+            }),
+            ..row.clone()
+        };
+        assert_eq!(microphone(observed), microphone(row));
+    }
+
+    #[test]
     fn recent_peak_only_projects_valid_fresh_capture_diagnostics() {
         let peak = nexa_proto::v1::WakePeak {
             score: 0.25,
