@@ -72,3 +72,54 @@ Exigir error absoluto menor que 1e−12 frente a la enumeración en los
 dobles float64. Cronometrar 1.200 entradas sintéticas de 70 cuadros con
 el mismo vocabulario y separar la compilación inicial. Ese tiempo excluye
 el modelo de voz y no predice la latencia del servidor.
+
+## Implementación y reproducción
+
+Protocolo congelado en `eee9d98cb6c5fdebcdaa0d565a4903b0f807bf3b`.
+El módulo no abre ficheros. El lanzador conserva la responsabilidad de
+verificar el modelo, los IDs de `tokens.txt`, la posición del blanco y la
+longitud válida que emite el motor antes de quitar el relleno del lote.
+
+```python
+from spanish_lattice import score
+
+mass = score(logprobs, tokens)
+```
+
+Cada nodo activo contiene el prefijo ortográfico, la palabra actual
+(primera o segunda) y el último ID del cuadro **sin** colapsar. Para cada
+arco se multiplica la masa del nodo por la suma de probabilidades de sus
+IDs. La transición de blanco conserva el texto y olvida el ID anterior.
+Repetir el mismo ID sin blanco conserva el nodo. Todos los demás IDs
+recorren la pieza entera. Sólo se agrupan las columnas que acreditan
+el mismo evento después de excluir la repetición de ese nodo.
+
+Una frontera de nombre puede sumar a `name` y seguir propagando masa hacia
+la segunda palabra. Una misma pieza puede acreditar dos eventos. Los
+acumuladores no realimentan los nodos. Al final se suman los nodos cuya
+palabra pendiente coincide exactamente. El grafo se reutiliza para la
+última tupla de piezas. El recorrido limita las matrices auxiliares a
+256 cuadros por bloque, manteniendo la distribución entre bloques.
+
+### Pruebas locales del 16 de diciembre
+
+Desde la raíz del checkout, con Python, pytest y NumPy del laboratorio.
+
+```bash
+python -B -m pytest -q -p no:cacheprovider tests-v2/voice_lab/test_spanish_lattice.py
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -B tests-v2/voice_lab/test_spanish_lattice.py
+```
+
+Pasaron 69 pruebas en Mac arm64. La enumeración independiente recorrió
+58.176 caminos en ocho matrices pequeñas con error absoluto inferior a
+1e−12 por evento. Otra prueba conservó una masa de apagado de 1e−210.
+Las columnas inactivas de los dobles usan logprobabilidad finita −10.000,
+cuya exponencial es cero en float64.
+
+El cronómetro usa semilla 20261216 y 1.024 piezas artificiales con
+divisiones alternativas de palabras. En NumPy 2.5.5 el grafo tuvo 896
+posiciones, 6.727 arcos y 60 grupos de columnas. Construirlo llevó 40,49 ms.
+Las 1.200 llamadas de 70 cuadros sumaron 5,437 s, con p50 de 2,88 ms,
+p95 de 10,56 ms y p99 de 17,60 ms. Se excluyó la generación de matrices.
+La forma del vocabulario altera el coste. Quedan pendientes las medidas
+con la salida del modelo en Linux y los controles de citas y negación.
