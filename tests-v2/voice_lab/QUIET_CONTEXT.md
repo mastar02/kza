@@ -1,0 +1,47 @@
+# QD9 · Contexto de una apertura sin voz que vence
+
+## Propuesta de laboratorio del 16 de diciembre de 2026 UTC
+
+QD7 y su repetición QD8 conservan 24 recortes tardíos sin marca frente a
+100 posiciones de pedido. Las 24 pérdidas ocurren al entrar la voz en
+los cuadros 31 o 32 después de la apertura débil. La actividad de Silero
+puede demorarse respecto de la subida de nivel. Esta propuesta nace
+después de observar esas pérdidas. El contraste es de desarrollo.
+
+Probar si se puede recuperar el borde de voz en el intervalo en que lo
+habría conservado la ventana ordinaria de 15 cuadros. Comparar A, captura
+de QD7, B, candidata 2.5.38, y C, esta modificación experimental en una
+copia de B. C no se instala. No aplicar el resultado a un canal continuo
+sin repetir con señales independientes, hablantes alternados, citas,
+correcciones, disputas y más de un dispositivo.
+
+## Protocolo previo a implementar C
+
+* Mantener intactos el modelo, el estado de detección y los tiempos de
+  apertura y cierre. La primera captura tiene que terminar en rechazo por
+  falta de voz exactamente en el cuadro 32. Una entrega, una disputa en
+  espera, reproducción, otro permiso, una lectura incompleta del reloj o
+  una discontinuidad invalidan el contexto. No modificar el verificador,
+  la elección de sala, los controles de sesión ni el veto de LP3.
+* Exigir disparo con VAD menor de 0,20, nivel positivo hasta 0,004 y
+  15 cuadros previos sin voto de voz. En los 30 cuadros siguientes exigir
+  nivel positivo hasta 0,004 y VAD por debajo de 0,50. El último de los
+  dos cuadros restantes debe alcanzar RMS de 0,006. Guardar únicamente
+  esos dos cuadros y sus posiciones, nunca el resto de la captura vieja.
+* Permitir una sola ocasión al inicio de una primaria nueva, independiente
+  y contigua en la misma sala. Requerir voz posterior en el prefijo
+  ordinario, cabida de los dos cuadros dentro de sus 15 y el prefijo sin
+  recorte. Al incluirlos, conservar el origen real y excluir las dos tramas
+  del cálculo de nivel de la elección. El audio no puede crear una nueva
+  detección, quitar una marca de corte ni contar como evidencia de cierre.
+* Ejecutar las mismas 612 ondas, exigir identidad de las 136.683
+  observaciones de actividad y de los resultados de detección. Comparar
+  primero entregas e intervalos de PCM, después dos lecturas y los recibos
+  de la casa simulada. Usar las tres sugerencias del modelo por separado.
+  Contrastar los pedidos íntegros, apagados completos, respuestas, cambios
+  de destino, duplicados y consecuencias sobre controles.
+* Descartar si se altera un recorte irrelevante, si aparece una entrega,
+  una nueva exposición de control o un efecto incorrecto, o si la mejora
+  de geometría no recupera ningún apagado. Un resultado favorable solo
+  habilita seguir en el laboratorio. La ausencia de voz en el primer
+  intervalo no es una etiqueta fiable de lo dicho.
