@@ -10,6 +10,8 @@
 //! Optional NEXA_LAB_SUGGESTION=turn_on|turn_off simulates a local model
 //! proposing the same authorized target regardless of the recognized words.
 
+#[path = "voice_lab/courtesy.rs"]
+mod courtesy;
 #[path = "voice_lab/session.rs"]
 mod session;
 #[allow(dead_code)]
