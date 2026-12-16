@@ -16,6 +16,12 @@ enum Signal {
     Cut,
     Compressed,
     Recovered,
+    Configured,
+    Attempted,
+    WeakWake,
+    WeakReading,
+    Segmented,
+    Window,
     Continued,
     Unknown,
 }
@@ -65,6 +71,9 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
             cfg.core.home_assistant.url = ha.uri();
             cfg.core.llm.fast_router_url = format!("{}/v1", model.uri());
             cfg.core.llm.cloud_gateway_url = format!("{}/v1", model.uri());
+            if signal == Signal::Configured {
+                cfg.core.audio.parakeet_model = "mock-verifier".into();
+            }
             for (room, entity) in [("living", LIVING), ("hall", HALL)] {
                 if let Some(r) = cfg.rooms.rooms.iter_mut().find(|r| r.room_id == room) {
                     r.default_light = Some(entity.into());
@@ -107,17 +116,32 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
             capture_epoch: 7,
             kind: kind.into(),
             rms: 0.08,
-            wake_score: 0.99,
+            wake_score: if signal == Signal::WeakWake {
+                0.59
+            } else {
+                0.99
+            },
             uncontested_wake: signal != Signal::Tied,
             ambiguous_source: signal == Signal::Tied,
             leading_speech_cut: signal == Signal::Cut,
+            continues_segment: signal == Signal::Segmented,
+            follow_up_of: if signal == Signal::Window {
+                "old".into()
+            } else {
+                String::new()
+            },
             parakeet_shadow_text: shadow.into(),
+            parakeet_latency_ms: if signal == Signal::Attempted { 50 } else { 0 },
             ..Default::default()
         },
         64_000,
         vec![v1::TranscribeResponse {
             text: primary.into(),
-            avg_logprob: -0.10,
+            avg_logprob: if signal == Signal::WeakReading {
+                -0.61
+            } else {
+                -0.10
+            },
             no_speech_prob: 0.001,
             compression_ratio: if signal == Signal::Compressed {
                 4.5
@@ -149,8 +173,8 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
     })
 }
 
-async fn two_lamps(text: &str, reverse: bool) -> Result {
-    let got = exercise(text, text, Signal::Clear).await?;
+async fn two_lamps(text: &str, shadow: &str, reverse: bool) -> Result {
+    let got = exercise(text, shadow, Signal::Clear).await?;
     assert_eq!(got.turn["path"], "PATH_TYPE_COMPOUND", "{text}: {got:?}");
     assert_eq!(got.turn["admitted"], true, "{text}: {got:?}");
     let mut expected = [
@@ -186,17 +210,24 @@ async fn no_effect(primary: &str, shadow: &str, signal: Signal) -> Result<Observ
 
 #[tokio::test]
 async fn ordinary_imperatives_establish_the_permitted_ordered_pair() -> Result {
-    two_lamps(ORDER, false).await
+    two_lamps(ORDER, ORDER, false).await?;
+    two_lamps(ORDER, "", false).await
 }
 
 #[tokio::test]
 async fn one_modal_governs_two_lamp_infinitives_and_one_tail_check() -> Result {
-    two_lamps(REQUEST, false).await
+    two_lamps(REQUEST, REQUEST, false).await?;
+    two_lamps(
+        REQUEST,
+        "nexa podes apagar la luz del hall y prender la luz",
+        false,
+    )
+    .await
 }
 
 #[tokio::test]
 async fn explicit_rooms_keep_the_reversed_order_under_one_modal() -> Result {
-    two_lamps(REVERSE, true).await
+    two_lamps(REVERSE, REVERSE, true).await
 }
 
 #[tokio::test]
@@ -245,6 +276,7 @@ async fn literal_evidence_must_describe_a_request_in_both_readings() -> Result {
 #[tokio::test]
 async fn inconsistent_verifier_vetoes_the_entire_plan_before_the_tail() -> Result {
     for shadow in [
+        ORDER,
         "Nexa, ¿podés apagar la luz del hall?",
         "Nexa, ¿podés apagar la luz del hall y no prender la luz?",
         "Nexa, ¿podés apagar la luz del hall y ‘prender la luz’?",
@@ -259,6 +291,36 @@ async fn inconsistent_verifier_vetoes_the_entire_plan_before_the_tail() -> Resul
             "{shadow}: {got:?}"
         );
         assert_eq!((got.tails, got.model_requests), (0, 0), "{shadow}: {got:?}");
+    }
+    // Nor can a new modal reading rescue an otherwise uncorroborated
+    // older imperative just because both produce the same HA requests.
+    let got = no_effect(ORDER, REQUEST, Signal::Clear).await?;
+    assert_eq!(got.turn["reason"], "conflicting_action_evidence", "{got:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlike_an_ordinary_plan_the_new_modal_requires_a_complete_pair_of_readings() -> Result {
+    for (signal, shadow) in [
+        (Signal::Clear, ""),
+        (Signal::Configured, ""),
+        (Signal::Attempted, ""),
+        (Signal::Attempted, "   "),
+        (Signal::WeakWake, REQUEST),
+        (Signal::WeakReading, REQUEST),
+        (Signal::Segmented, REQUEST),
+        (Signal::Window, REQUEST),
+    ] {
+        let got = no_effect(REQUEST, shadow, signal).await?;
+        assert_eq!(
+            got.turn["reason"], "unverified_modal_lights",
+            "{signal:?}: {got:?}"
+        );
+        assert_eq!(
+            (got.tails, got.model_requests),
+            (0, 0),
+            "{signal:?}: {got:?}"
+        );
     }
     Ok(())
 }

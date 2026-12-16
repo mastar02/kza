@@ -1,7 +1,7 @@
 //! Compound clauses, shared targets and all-or-nothing admission.
 
 use crate::grammar::{self, GrammarBlock, GrammarMatch, Operation as DeviceOperation};
-use crate::normalize::fold;
+use crate::normalize::{fold, normalize_utterance};
 
 use super::HouseholdFamily::{Compound, DeferredAction, Intercom, List, Reminder};
 use super::HouseholdOperation::{Clarify, Create, Execute};
@@ -13,6 +13,54 @@ use super::rules::{clause_head, connector_end, intercom, single};
 use super::tasks::{control_object, governed, object};
 use super::utterance::{Utterance, Verb, verb_at};
 use super::{HouseholdIntent, HouseholdIntentSettings, HouseholdPart};
+
+const MODAL_LIGHT_PAIR: &str = "R5_modal_lights";
+
+impl HouseholdIntent {
+    /// The caller must corroborate this new form before any device send.
+    pub fn is_modal_light_pair(&self) -> bool {
+        self.rule == MODAL_LIGHT_PAIR
+    }
+}
+
+// Never make infinitives generic clause heads: they can belong to a
+// reminder, a quotation or a purpose. Locate one conjunction only in a
+// whole, explicitly addressed request. The normal parser still has to
+// resolve both segments and the caller must authorize the entire plan.
+fn modal_light_join(utt: &Utterance<'_>, verb: Verb<'_>) -> Option<usize> {
+    if !verb.infinitive || !verb.has(DOMOTICS) || !utt.has(&["y"]) {
+        return None;
+    }
+    let text = normalize_utterance(utt.source);
+    let body = text
+        .strip_prefix("nexa, ")
+        .or_else(|| text.strip_prefix("nexa "))?;
+    let body = match body.strip_prefix('¿') {
+        Some(question) => question.strip_suffix('?')?,
+        None => body.strip_suffix(['?', '.']).unwrap_or(body),
+    };
+    let (modal, pair) = body.split_once(' ')?;
+    if !matches!(modal, "podés" | "podes" | "podrías" | "podrias") || pair != utt.heard() {
+        return None;
+    }
+    let (left, right) = pair.split_once(" y ")?;
+    let lamp = |clause: &str| {
+        let Some((verb, target)) = clause.split_once(' ') else {
+            return false;
+        };
+        matches!(verb, "apagar" | "encender" | "prender")
+            && target
+                .strip_prefix("la luz")
+                .or_else(|| target.strip_prefix("las luces"))
+                .is_some_and(|room| {
+                    matches!(
+                        room,
+                        "" | " del hall" | " del living" | " del escritorio" | " de la cocina"
+                    )
+                })
+    };
+    (lamp(left) && lamp(right)).then(|| left.split_whitespace().count())
+}
 
 impl HouseholdPart {
     /// A coordinated target inherits its verb in the expanded segment.
@@ -180,6 +228,13 @@ pub(super) fn compound(
     if segments.is_empty() {
         segments = split_targets(utt, verb);
     }
+    let mut rule = "R5";
+    if segments.is_empty()
+        && let Some(join) = modal_light_join(utt, verb)
+    {
+        segments = vec![utt.slice(0, join), utt.slice(join + 1, utt.len())];
+        rule = MODAL_LIGHT_PAIR;
+    }
     if segments.len() < 2 {
         return None;
     }
@@ -248,6 +303,6 @@ pub(super) fn compound(
     }
     Some(HouseholdIntent {
         parts,
-        ..HouseholdIntent::new(Compound, Execute, "R5", utt.heard(), verb.form)
+        ..HouseholdIntent::new(Compound, Execute, rule, utt.heard(), verb.form)
     })
 }
