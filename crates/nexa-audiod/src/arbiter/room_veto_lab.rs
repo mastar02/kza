@@ -16,6 +16,8 @@ const SKEW: Duration = Duration::from_millis(120);
 pub(super) struct Scene {
     rooms: Vec<(String, VecDeque<Point>)>,
     overflow: bool,
+    // None keeps PR4 outside the two explicit instrumented PR6 arms.
+    contrast: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -97,6 +99,26 @@ fn measure(points: &VecDeque<Point>, trigger: Instant) -> Option<Vec<Level>> {
     (!windows.is_empty()).then_some(windows)
 }
 
+// Only the two synthetic consumers compare the exact ordered f32 inputs
+// to the veto. Missing evidence cannot be confused with a silent scene.
+fn fingerprint(evidence: Option<&(Vec<Level>, Level)>) -> String {
+    use ring::digest::{Context, SHA256};
+    use std::fmt::Write;
+    let Some((own, rival)) = evidence else {
+        return String::new();
+    };
+    let mut hash = Context::new(&SHA256);
+    for level in own.iter().chain([rival]) {
+        hash.update(&level.raw.to_le_bytes());
+        hash.update(&level.relative.to_le_bytes());
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in hash.finish().as_ref() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 impl Scene {
     fn observe(&mut self, room: &str, point: Point) {
         let idx = self.rooms.iter().position(|(id, _)| id == room);
@@ -122,33 +144,60 @@ impl Scene {
         points.push_back(point);
     }
 
-    pub(super) fn clear(&self, room: &str, trigger: Instant) -> bool {
+    fn evidence(&self, room: &str, trigger: Instant) -> Option<(Vec<Level>, Level)> {
         if self.overflow || self.rooms.len() != ROOMS {
-            return false;
+            return None;
         }
-        let Some(own) = self
+        let own = self
             .rooms
             .iter()
             .find(|(id, _)| id == room)
-            .and_then(|(_, points)| measure(points, trigger))
-        else {
-            return false;
-        };
-        // A single physical triplet must clear both bounds. Combining peaks
-        // from separate windows would let a level jump masquerade as speech.
+            .and_then(|(_, points)| measure(points, trigger))?;
         let mut strongest = Level::default();
         for (id, points) in &self.rooms {
             if id != room {
-                let Some(others) = measure(points, trigger) else {
-                    return false;
-                };
-                for other in others {
+                for other in measure(points, trigger)? {
                     strongest.raw = strongest.raw.max(other.raw);
                     strongest.relative = strongest.relative.max(other.relative);
                 }
             }
         }
-        own.into_iter().any(|level| level.leads(strongest))
+        Some((own, strongest))
+    }
+
+    fn check(&self, room: &str, trigger: Instant, tempo: bool) -> bool {
+        let evidence = self.evidence(room, trigger);
+        // PR4 always demands a single physical triple clearing both bounds.
+        let reference = evidence
+            .as_ref()
+            .is_some_and(|(own, peer)| own.iter().any(|level| level.leads(*peer)));
+        let Some(relative_only) = self.contrast else {
+            return reference;
+        };
+        // PR6 only. Preserve the sustained local voice requirement, every
+        // integrity check, and the strongest relative rival across all rooms.
+        let relative = evidence.as_ref().is_some_and(|(own, peer)| {
+            own.iter().any(|level| {
+                level.raw > 0.
+                    && (peer.raw == 0. || Group::clear_lead(level.relative, peer.relative))
+            })
+        });
+        let allowed = if relative_only { relative } else { reference };
+        let input = fingerprint(evidence.as_ref());
+        tracing::info!(
+            room_id = room,
+            multi_rate = tempo,
+            pr6_input = input.as_str(),
+            pr6_reference = reference,
+            pr6_relative = relative,
+            pr6_allowed = allowed,
+            "synthetic room veto"
+        );
+        allowed
+    }
+
+    pub(super) fn clear(&self, room: &str, trigger: Instant) -> bool {
+        self.check(room, trigger, true)
     }
 
     pub(super) fn restrict(
@@ -157,7 +206,7 @@ impl Scene {
         trigger: Instant,
         source: SourceEvidence,
     ) -> SourceEvidence {
-        if source.ambiguous || self.clear(room, trigger) {
+        if source.ambiguous || self.check(room, trigger, false) {
             source
         } else {
             SourceEvidence {
@@ -172,9 +221,23 @@ impl WakeArbiter {
     /// Synthetic opt-in only. Neither the normal constructor nor PR3 records these levels.
     #[must_use]
     pub fn synthetic_room_veto() -> Self {
+        Self::with_synthetic_scene(Scene::default())
+    }
+
+    /// PR6 only. Both arms observe the same two bounds on each query.
+    /// The reference retains PR4. The variant omits only the raw RMS lead.
+    #[must_use]
+    pub fn synthetic_room_contrast(relative_only: bool) -> Self {
+        Self::with_synthetic_scene(Scene {
+            contrast: Some(relative_only),
+            ..Scene::default()
+        })
+    }
+
+    fn with_synthetic_scene(scene: Scene) -> Self {
         let state = State {
             secondary: Some(super::secondary_lab::Election::default()),
-            scene: Some(Scene::default()),
+            scene: Some(scene),
             ..Default::default()
         };
         Self {
@@ -232,6 +295,83 @@ mod tests {
             s.observe("d", signal(t, seq, 0., 0.004));
         }
         s
+    }
+
+    #[test]
+    fn contrast_drops_only_the_absolute_lead_and_never_resolves_prior_doubt() {
+        let t = Instant::now();
+        let at = t + Duration::from_millis(1200);
+        let dubious = SourceEvidence {
+            alone: false,
+            ambiguous: true,
+        };
+        for (raw, floor, reference, relative) in [
+            (0., 0.004, true, true),
+            (0.025, 0.004, true, true),
+            (0.025, 0.001, false, false),
+            (0.040, 0.004, false, false),
+            (0.060, 0.020, false, true),
+        ] {
+            let mut scene = array(t, raw, floor);
+            for (arm, expected) in [
+                (None, reference),
+                (Some(false), reference),
+                (Some(true), relative),
+            ] {
+                scene.contrast = arm;
+                assert_eq!(scene.clear("a", at), expected);
+                assert_eq!(scene.restrict("a", at, dubious), dubious);
+                assert!(!scene.clear("c", at));
+                assert!(!scene.clear("unknown", at));
+            }
+        }
+    }
+
+    #[test]
+    fn contrast_only_lifts_the_synthetic_veto_before_existing_elections() {
+        let t = Instant::now();
+        let at = t + Duration::from_millis(1200);
+        let end = at + super::super::OVERLAP_WINDOW;
+        for arm in [false, true] {
+            let a = WakeArbiter::synthetic_room_contrast(arm);
+            let mut scene = array(t, 0.060, 0.020);
+            scene.contrast = Some(arm);
+            a.state.lock().unwrap().scene = Some(scene);
+            let mut p = a.quiet_proof(at, Duration::ZERO).unwrap();
+            p.enter_secondary("a", at, 1., [3.; 3].into_iter());
+            assert_eq!(p.secondary_publication_for("a", end), arm.then_some(true));
+            assert_eq!(p.secondary_publication_for("a", end), None);
+            let claim = a.begin("a", at, 0.8, 0.05);
+            let (_, _, source) = claim.finish_capture(0.04, end, true);
+            assert_eq!(source.ambiguous, !arm);
+            assert_eq!(source.alone, arm);
+        }
+    }
+
+    #[test]
+    fn contrast_requires_complete_consecutive_triples_on_every_channel() {
+        let t = Instant::now();
+        let at = t + Duration::from_millis(1200);
+        for arm in [false, true] {
+            let mut s = array(t, 0., 0.004);
+            s.contrast = Some(arm);
+            let before = fingerprint(s.evidence("a", at).as_ref());
+            assert_eq!(before.len(), 64);
+            for p in s.rooms[0].1.range_mut(2..) {
+                p.level = Some(Level::default());
+            }
+            assert_ne!(before, fingerprint(s.evidence("a", at).as_ref()));
+            assert!(!s.clear("a", at));
+            s.rooms[0].1[2] = signal(t, 2, 0.04, 0.004);
+            assert!(s.clear("a", at));
+            s.rooms[1].1[10].level = None;
+            assert!(!s.clear("a", at));
+            assert!(fingerprint(s.evidence("a", at).as_ref()).is_empty());
+            s.rooms[1].1.remove(10);
+            assert!(!s.clear("a", at));
+            s.rooms.pop();
+            assert!(!s.clear("a", at));
+        }
     }
 
     #[test]
