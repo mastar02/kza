@@ -321,6 +321,26 @@ fn local_verb(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
     Some((verb, operation))
 }
 
+/// A complete plural imperative, never a suffix correction. Match the
+/// punctuation-preserving view, not the folded courtesy or wake aliases.
+/// Only the device grammar receives the corresponding singular verb.
+fn plural_imperative(text: &str) -> Option<(String, Operation)> {
+    let body = text
+        .strip_prefix("nexa, ")
+        .or_else(|| text.strip_prefix("nexa "))?;
+    let (verb, noun) = body.strip_suffix('.').unwrap_or(body).split_once(' ')?;
+    if !matches!(noun, "la luz" | "las luces") {
+        return None;
+    }
+    let (base, operation) = match verb {
+        "apagad" => ("apaga", Operation::Off),
+        "encended" => ("encende", Operation::On),
+        "prended" => ("prende", Operation::On),
+        _ => return None,
+    };
+    Some((format!("{base} {noun}"), operation))
+}
+
 impl Brain {
     /// A single switch in the uniquely identified room, independently
     /// resolved by both the surface check and the ordinary device grammar.
@@ -328,6 +348,18 @@ impl Brain {
         &self,
         u: &AudioUtterance,
         turn: &RoutedTurn,
+    ) -> Option<HomeCommand> {
+        let ordinary_shadow = !self.config.core.audio.parakeet_model.is_empty();
+        let command = Self::local_switch_candidate(u, turn, ordinary_shadow)?;
+        let action = self.resolve_voice_action(&command, &u.room_id)?;
+        self.local_light_switch(&action, &u.room_id)
+            .then_some(command)
+    }
+
+    fn local_switch_candidate(
+        u: &AudioUtterance,
+        turn: &RoutedTurn,
+        ordinary_shadow: bool,
     ) -> Option<HomeCommand> {
         let unknown_room = matches!(turn.route, Route::Rejected)
             && turn.decision.reason.as_deref() == Some(grammar::GrammarBlock::UnknownRoom.code());
@@ -347,15 +379,22 @@ impl Brain {
         let normalized = fold(body.strip_suffix(['.', '!']).unwrap_or(body));
         let canonical;
         let room = u.room_id.as_str();
+        let direct = u.kind() == nexa_proto::v1::UtteranceKind::Command
+            && u.follow_up_of.is_empty()
+            && !u.ambiguous_source;
         let (instruction, operation) =
             if let Some(existing) = local_request(&normalized, unknown_room) {
                 existing
-            } else if u.kind() == nexa_proto::v1::UtteranceKind::Command
-                && u.follow_up_of.is_empty()
-                && !u.ambiguous_source
-                && let Some(explicit) = named_closing(&normalized, room)
-            {
+            } else if direct && let Some(explicit) = named_closing(&normalized, room) {
                 explicit
+            } else if direct
+                && !unknown_room
+                && !ordinary_shadow
+                && u.parakeet_latency_ms == 0
+                && let Some((core, op)) = plural_imperative(text)
+            {
+                canonical = core;
+                (canonical.as_str(), op)
             } else {
                 let (verb, op) = local_verb(body, unknown_room)?;
                 canonical = format!("{verb} la luz");
@@ -373,8 +412,7 @@ impl Brain {
         {
             return None;
         }
-        let action = self.resolve_voice_action(&command, room)?;
-        self.local_light_switch(&action, room).then_some(command)
+        Some(command)
     }
 
     /// An exclamation after the exact name can hide an otherwise complete
@@ -472,6 +510,150 @@ pub(super) fn review_candidate(u: &AudioUtterance, turn: &RoutedTurn) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexa_nlu::router_engine::{RouteContext, RouterEngine};
+    use nexa_proto::v1::UtteranceKind;
+
+    fn primary(room: &str) -> AudioUtterance {
+        AudioUtterance {
+            room_id: room.into(),
+            kind: UtteranceKind::Command.into(),
+            wake_score: 0.60,
+            uncontested_wake: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plural_imperatives_keep_the_local_device_and_original_reading() {
+        let router = RouterEngine::default();
+        for room in ["escritorio", "cocina", "hall", "living"] {
+            let u = primary(room);
+            let context = RouteContext {
+                acoustic_wake: true,
+                source_room: Some(room),
+                wake_score: u.wake_score,
+                ..Default::default()
+            };
+            for (verb, expected) in [
+                ("apagad", Operation::Off),
+                ("prended", Operation::On),
+                ("encended", Operation::On),
+            ] {
+                for noun in ["la luz", "las luces"] {
+                    for (prefix, end) in
+                        [("Nexa,", "."), ("Nexa,", ""), ("Nexa", "."), ("Nexa", "")]
+                    {
+                        let text = format!("{prefix} {verb} {noun}{end}");
+                        let turn = router.route(&text, context);
+                        assert_eq!(turn.route, Route::SlowLlm, "{text}");
+                        let command = Brain::local_switch_candidate(&u, &turn, false)
+                            .expect("local plural imperative");
+                        assert_eq!(turn.decision.normalized_text, text.to_ascii_lowercase());
+                        assert_eq!(command.operation, expected);
+                        assert_eq!(command.domain, Domain::Light);
+                        assert_eq!(command.room.as_deref(), Some(room));
+                        assert!(!command.room_only && command.target.is_empty());
+                        assert_eq!(command.slots, grammar::Slots::default());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plural_imperatives_require_an_unqualified_literal_address_and_switch() {
+        let u = primary("living");
+        let router = RouterEngine::default();
+        let context = RouteContext {
+            acoustic_wake: true,
+            source_room: Some("living"),
+            ..Default::default()
+        };
+        for text in [
+            "apagad la luz",
+            "nexa. apagad la luz",
+            "nexa! apagad la luz",
+            "néxa, apagad la luz",
+            "nexus, apagad la luz",
+            "next up, apagad la luz",
+            "alexa, apagad la luz",
+            "nexa, no apagad la luz",
+            "nexa, ¿apagad la luz?",
+            "nexa, apagad la luz?",
+            "nexa, apagad la luz!",
+            "nexa, apagad la luz..",
+            "nexa, apagad, la luz",
+            "nexa, apagád la luz",
+            "nexa, apagado la luz",
+            "nexa, encendid la luz",
+            "nexa, aprended la luz",
+            "nexa, apagad la luces",
+            "nexa, apagad luces",
+            "nexa, apagad la lámpara",
+            "nexa, apagad el escritorio",
+            "nexa, prended el aire",
+            "nexa, apagad la luz de acá",
+            "nexa, apagad la luz del living",
+            "nexa, encended la luz del escritorio",
+            "nexa, prended las luces, gracias",
+            "nexa, apagad la luz y prended el aire",
+            "nexa, apagad la luz. mejor no",
+            "dijo nexa, apagad la luz",
+            "nexa, dijo apagad la luz",
+            "«nexa, apagad la luz»",
+            "nexa, «apagad la luz»",
+        ] {
+            assert_eq!(plural_imperative(text), None, "{text}");
+            let turn = router.route(text, context);
+            assert!(
+                Brain::local_switch_candidate(&u, &turn, false).is_none(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn plural_imperatives_never_recover_a_rejection_or_an_auxiliary_attempt() {
+        let u = primary("living");
+        let mut turn = RouterEngine::default().route(
+            "Nexa, apagad la luz.",
+            RouteContext {
+                acoustic_wake: true,
+                source_room: Some("living"),
+                ..Default::default()
+            },
+        );
+        assert!(Brain::local_switch_candidate(&u, &turn, false).is_some());
+        assert!(Brain::local_switch_candidate(&u, &turn, true).is_none());
+        let vetoes: &[fn(&mut AudioUtterance)] = &[
+            |u| u.kind = UtteranceKind::Ambient.into(),
+            |u| u.kind = UtteranceKind::MultiRateWake.into(),
+            |u| u.kind = UtteranceKind::RecoveredCommand.into(),
+            |u| u.kind = UtteranceKind::FollowUp.into(),
+            |u| u.follow_up_of = "parent".into(),
+            |u| u.ambiguous_source = true,
+            |u| u.uncontested_wake = false,
+            |u| u.leading_speech_cut = true,
+            |u| u.continues_segment = true,
+            |u| u.wake_score = 0.599,
+            |u| u.wake_score = f32::NAN,
+            |u| u.wake_score = 1.01,
+            |u| u.parakeet_latency_ms = 1,
+            |u| u.parakeet_shadow_text = "Nexa, apagad la luz.".into(),
+            |u| u.parakeet_shadow_text = " ".into(),
+        ];
+        for (i, veto) in vetoes.iter().enumerate() {
+            let mut changed = u.clone();
+            veto(&mut changed);
+            assert!(
+                Brain::local_switch_candidate(&changed, &turn, false).is_none(),
+                "veto {i}"
+            );
+        }
+        turn.route = Route::Rejected;
+        turn.decision.reason = Some(grammar::GrammarBlock::UnknownRoom.code().into());
+        assert!(Brain::local_switch_candidate(&u, &turn, false).is_none());
+    }
 
     #[test]
     fn named_closing_keeps_the_complete_target_and_an_unambiguous_switch() {
