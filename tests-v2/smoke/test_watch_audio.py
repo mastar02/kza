@@ -334,6 +334,60 @@ def observe(rooms, before=None, after=None, brain=None):
     )
 
 
+def test_fault_message_is_optional_and_does_not_escape_private_starts(capsys):
+    block = field(18, field(1, 750) + field(11, b""))
+    kinds = field(1, 123455) + field(2, 123456) + field(3, 1)
+    payload = (
+        mic(more=field(19, kinds) + block + field(20, b"private_do_not_return"))
+        + mic(b"hall", more=field(19, b""))
+        + mic(b"cocina")
+        + mic(b"living")
+    )
+    snap = observe(payload + field(5, 1))
+    assert "private" not in repr(snap)
+    rooms = snap["rooms"]
+    assert "signal_faults" not in rooms["cocina"]
+    assert rooms["hall"]["signal_faults"] == dict(clipping=0, frozen=0, near_zero=0)
+    assert rooms["escritorio"]["signal_faults"] == dict(
+        clipping=123455, frozen=123456, near_zero=1
+    )
+    # The private protocol remains strict about additional outer fields.
+    assert watch.private_coverage(pc_client(payload, "pc2"), starts=True) == 1
+    assert capsys.readouterr() == ("", "")
+    payload = payload.replace(
+        mic(more=field(19, kinds) + block + field(20, b"private_do_not_return")),
+        mic(more=field(19, kinds) + block),
+    )
+    assert watch.private_coverage(pc_client(payload, "pc2"), starts=True) == 3
+    output = capsys.readouterr()
+    assert not output.err and "fault" not in output.out and "123455" not in output.out
+    assert json.loads(output.out)["escritorio"]["measured_frames"] == 750
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        field(19, 1),
+        field(19, field(1, 123456) + field(3, 1)),
+        field(19, field(2, 123457)),
+        field(19, field(3, b"private")),
+        field(19, field(4, 1)),
+        field(19, field(2, 1) * 2),
+        field(19, b"") * 2,
+        field(19, b"\x10\x80\x00"),
+        field(19, b"\x00\x00"),
+        encode(19 << 3 | 5) + field(1, 1) + field(2, 1),
+    ],
+)
+def test_invalid_signal_fault_projection_is_not_credited(extra, capsys):
+    block = field(18, field(1, 750) + field(11, b""))
+    payload = mic(more=extra + block) + mic(b"hall") + mic(b"living") + mic(b"cocina")
+    with pytest.raises(ValueError):
+        observe(payload + field(5, 1))
+    assert watch.private_coverage(pc_client(payload, "pc2"), starts=True) == 1
+    assert capsys.readouterr() == ("", "")
+
+
 def test_guard_extension_uses_numeric_tags_only_and_old_rooms_stay_unknown():
     values = [1810, 522, 269, 9, 12, 6, 5, 420, 85, 70]
     extra = field(9, 21) + b"".join(field(n, v) for n, v in enumerate(values, 11))

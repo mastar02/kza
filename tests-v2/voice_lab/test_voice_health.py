@@ -43,6 +43,100 @@ def summary(rows, limit=15000):
     return health.summarize(io.BytesIO(encoded(rows)), limit)
 
 
+def faults(ms, clipping=0, frozen=0, near_zero=0, **values):
+    row = snap(ms)
+    row["rooms"]["hall"].update(
+        signal_faults=dict(clipping=clipping, frozen=frozen, near_zero=near_zero),
+        **values,
+    )
+    return row
+
+
+@pytest.mark.parametrize("kind", health.SIGNAL_FAULTS)
+def test_previous_fault_persists_while_frames_and_heartbeat_advance(kind):
+    # The previous metric credits every interval, despite a persistent fault.
+    rows = [faults(10000 * i, **{kind: 1 + i * 125}) for i in range(361)]
+    result = summary(rows)["rooms"]
+    hall = result["hall"]
+    assert "signal_faults" not in result["living"]
+    assert hall["verified_path_pct_excluding_mute"] == 100
+    assert hall["fresh_signal_advancing_ms"] == 3600000
+    evidence = hall["signal_faults"]
+    assert evidence["observed_ms"] == evidence["flagged_intervals_ms"] == 3600000
+    assert evidence["fresh_signal_without_flag_ms"] == 0
+    assert evidence["fresh_signal_without_flag_pct"] == 0
+    assert evidence["affected_intervals"][kind] == 360
+    assert evidence["frames"] == evidence["deltas"][kind] == 45000
+    assert evidence["frame_pct"][kind] == 100
+
+
+def test_overlaps_are_not_duration_and_polls_before_repair_remain_flagged():
+    rows = [
+        faults(0),
+        faults(10000, 1, 2, 1),
+        faults(20000, 1, 2, 1),
+        faults(30000, 1, 2, 1, frames=350),  # Flat.
+        faults(40000, 1, 2, 1, signal=False),
+        faults(50000, 1, 2, 1),
+        faults(60000, 1, 2, 1),
+    ]
+    result = summary(rows)["rooms"]["hall"]["signal_faults"]
+    assert result["flagged_intervals_ms"] == 10000
+    assert result["fresh_signal_without_flag_ms"] == 20000
+    assert result["fresh_signal_without_flag_pct"] == 33.3333
+    assert result["deltas"] == dict(clipping=1, frozen=2, near_zero=1)
+    assert result["affected_intervals"] == dict.fromkeys(health.SIGNAL_FAULTS, 1)
+
+
+def test_fault_deltas_are_unknown_across_missing_muted_restart_and_saturated():
+    rows = [
+        faults(0),
+        error(1000),
+        faults(2000, 6),
+        faults(3000, 9, state=4),
+        faults(4000, 10),
+        snap(5000),
+        faults(6000, 12),
+        faults(7000, 0),
+        faults(8000, 1, frames=health.MAX_UINT),
+    ]
+    result = summary(rows)["rooms"]["hall"]["signal_faults"]
+    assert result["observed_ms"] == result["frames"] == 0
+    assert result["counter_breaks"] == 2
+    assert result["fresh_signal_without_flag_pct"] is None
+    assert result["frame_pct"] == dict.fromkeys(health.SIGNAL_FAULTS)
+    rows = [faults(0), faults(1000, 1), faults(2000, 4), faults(3000, 5)]
+    rows[2]["audio_ms"] = 50
+    assert summary(rows)["rooms"]["hall"]["signal_faults"]["deltas"]["clipping"] == 2
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {},
+        None,
+        [],
+        {"clipping": 1},
+        dict(clipping=0, frozen=0, near_zero=1, audio=1),
+        dict(clipping=0, frozen=1, near_zero=-1),
+        dict(clipping=True, frozen=0, near_zero=0),
+        dict(clipping=1, frozen=101, near_zero=0),
+        dict(clipping=1, frozen=0, near_zero=100),
+    ],
+)
+def test_rejects_malformed_signal_counters(bad):
+    row = snap(0)
+    row["rooms"]["hall"]["signal_faults"] = bad
+    with pytest.raises(ValueError):
+        summary([row])
+
+
+@pytest.mark.parametrize("counts", [(0, 13, 0), (6, 12, 7)])
+def test_rejects_impossible_signal_deltas_even_if_totals_fit(counts):
+    with pytest.raises(ValueError):
+        summary([faults(0), faults(1000, *counts)])
+
+
 def measured(ms, **values):
     row = snap(ms)
     mic = row["rooms"]["hall"]
