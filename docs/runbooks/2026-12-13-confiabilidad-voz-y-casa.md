@@ -1671,6 +1671,41 @@ Esta comprobación no prueba audibilidad ni aciertos de reconocimiento.
 
 Ver [resultados y límites de 2.5.39](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2539).
 
+### Separar una lectura correcta de un cambio comprobado
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.40.
+
+1. Revisar primero si se publicó un recorte íntegro y si se conservan
+   nombre, verbo y destino. En una petición sin destino explícito, comprobar
+   que el origen sea inequívoco. Una lectura secundaria de laboratorio
+   no concede permiso. El nombre omitido en una conversación no se repone.
+2. Para una orden de habitación que incluye «por favor» o «porfa»,
+   comprobar que haya una sola cortesía, un imperativo completo y el
+   artículo y el nombre de la propia sala. La forma inicial no admite
+   pronombre unido al verbo para la escena de habitación. Se exige
+   activación sin rival de al menos 0,60, inicio íntegro, plan disponible
+   y las comprobaciones habituales de permisos. Una continuación no abre
+   este camino. En la vía de ritmo deben concordar las dos lecturas.
+3. Para «¿podés apagar la luz?» y sus variantes modales acotadas, la
+   vía de ritmo exige que ambas lecturas produzcan independientemente
+   la misma conmutación de luz local. No extender por similitud una
+   cita, una negación, una pregunta de estado o una mención en pasado.
+4. Comprobar el recibo de la lámpara y el de Cosmos por separado al
+   pedir el escritorio. Apagar sólo la luz deja Cosmos como estaba.
+   Registrar por separado una respuesta, un envío, un envío confirmado
+   sin cambio y una transición comprobada. Nunca reenviar para verificar.
+5. Si la tercera lectura conserva texto pero falta la comparación del
+   detector, revisar el tiempo de la cola y de la CPU. Dentro del plazo
+   de 18 s, los 100 ms finales se reservan para el envío. No ampliar el
+   plazo de un pedido en vivo para rescatar esta medición.
+
+Para reproducir el [contraste de estados y las limitaciones del
+apagado literal](../research/2026-12-15-nexa-laboratorio-de-voz.md#medir-el-cambio-efectivo)
+usar [la casa de prueba](../../tests-v2/voice_lab/TRANSITIONS.md).
+Si aparece una acción indebida, inmovilizar la candidata y volver a
+la release y configuración verificadas de 2.5.39. La revisión anterior
+al reinicio debe terminar dentro de su plazo original.
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación

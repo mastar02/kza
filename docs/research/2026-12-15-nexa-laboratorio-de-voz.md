@@ -3185,6 +3185,238 @@ Se conservan las siguientes huellas SHA-256 de evidencia sintética.
 | EA4 decisión verificada dos veces | `e57ffad33b8134c39cb4c250c00428554f3ab80ce5615cbe40162ee7fa0846b9` |
 | Comparación de comprobantes históricos | `5d37eaedc84ebcd390fb15106514b5126a05fbf1da22f2df1cd19b6e53ae5fb1` |
 
+## Mediciones de la candidata 2.5.40
+
+16 de diciembre de 2026 UTC. Estado `proposed`. Esta candidata modifica
+la interpretación de dos familias estrechas de pedidos y acota el trabajo
+optativo de una revisión. Conserva el detector instalado, la elección de
+sala y las autorizaciones. Todos los cambios de estado que se describen
+en los ensayos son de dispositivos simulados.
+
+### Qué recibe la instalación
+
+Se midió la primera hora de 2.5.39 con 361 lecturas separadas por diez
+segundos a partir de las 13:34:14 UTC. Las cuatro fuentes avanzaron en
+todos los intervalos. Hubo un receptor, sin reinicios de recuperación,
+desbordes, errores de flujo ni demora acumulada en la cola. Los tiempos
+son antigüedades de la última trama observada. No miden la latencia de
+una acción.
+
+| Sala | Cuadros nuevos | Antigüedad p50 / p95 / p99 en ms | Detecciones | Entregas | Descartes |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Escritorio | 44.999 | 26 / 77 / 79 | 103 | 57 | 7 |
+| Living | 44.999 | 26 / 77 / 79 | 49 | 7 | 0 |
+| Hall | 45.000 | 44 / 52 / 54 | 67 | 14 | 0 |
+| Cocina | 45.000 | 49 / 57 / 59 | 53 | 8 | 0 |
+
+El receptor rechazó las 86 entregas. El servicio de audio contó cuatro
+descartes provisionales, dos lecturas vacías y un descarte de publicación
+secundaria. Faltan etiquetas externas de intención en esta hora. No se
+puede llamar falso positivo a cada entrega ni calcular cuántos nombres
+faltaron.
+
+A las 14:35:15 UTC, HF4 contó en hall 92 cuadros de nivel casi nulo a
+partir del cuadro 75 de una sola racha, con RMS de al menos 0,004 en
+la otra salida en los 92. Son al menos 166 cuadros contiguos, 13,28 s.
+En living hubo trece cuadros sostenidos y dos con esa diferencia, en
+cocina ocho de ocho y en escritorio cero sostenidos. A las 14:55:47 UTC
+hall acumulaba dos rachas y cien cuadros sostenidos, seis con RMS de al
+menos 0,012 en la otra salida. Las dos instantáneas se solapan.
+
+La revisión local de las 15:01 UTC distinguió 127 recortes de posibles
+pedidos, 32 continuaciones y nueve incompletos. Ninguno de los 127
+empezó por «Nexa» o «Neksa» en las lecturas cotejadas. En 95 hubo suficiente
+información para comparar señal y fondo. El canal activo superó al
+otro por al menos 3 dB en 82 y ocurrió lo contrario en dos. La ventaja
+mediana del activo fue 12,1 dB. Una serie aparte de 61 comparaciones
+simultáneas dio 57 de 11.560 bloques de veinte milisegundos con el canal
+activo tenue y el otro fuerte. Ocurrió en seis recortes. Al desplazar
+la cuadrícula diez milisegundos se contaron 56 bloques en esos mismos
+seis. Las dos cuadrículas miden la misma señal y no se suman.
+Conservar ambas salidas permite investigar las excepciones. El nivel por sí
+solo no identifica habla, una palabra ni la ubicación de quien habló.
+
+### Medir el cambio efectivo
+
+El [oráculo de transiciones](../../tests-v2/voice_lab/TRANSITIONS.md)
+parte de cuatro estados conocidos de lámpara y Cosmos. Compara la
+secuencia entera de envíos, los recibos y los estados intermedios y
+finales. Distingue una respuesta correcta de un cambio comprobado y
+de una operación idempotente. Por ejemplo, apagar la lámpara deja
+Cosmos intacto y apagar el escritorio detiene primero Cosmos. El doble
+del modelo propone alternativamente silencio, encendido o apagado.
+
+[KS2](../../tests-v2/voice_lab/SPEAKER_SCORE.md) aportó 108 pedidos
+Kokoro y 108 controles. Se fijaron el conjunto, las voces y los
+perfiles antes de comparar. El brazo `cur` usa la configuración de
+escritorio, única sala de la instalación con ritmos secundarios. H90
+añade P12 a 0,90 en el laboratorio. De los 108 pedidos,
+`cur` publicó 64, con 61 primeros recortes completos y 59 nombres
+iniciales. H90 publicó 101, con 98 completos y 96 nombres iniciales.
+La tasa de error por palabra del material leído fue 3,03 % y 3,02 %.
+Al contar también los faltantes subió a 42,48 % y 10,78 %.
+
+| KS2 con lámpara y Cosmos encendidos y propuesta de silencio | 2.5.39 | Cortesía de habitación | También petición modal |
+| --- | ---: | ---: | ---: |
+| Primer acierto con recorte completo, cur / 108 | 49 | 51 | 54 |
+| Con transición, cur | 24 | 24 | 27 |
+| Primer acierto con recorte completo, H90 / 108 | 65 | 78 | 85 |
+| Con transición, H90 | 34 | 41 | 48 |
+| Acierto al apagar la lámpara, cur / 36 | 17 | 17 | 20 |
+| Acierto al apagar la lámpara, H90 / 36 | 24 | 24 | 31 |
+
+Una primera variante de cortesía aceptaba también un pronombre unido al
+verbo después de una cortesía inicial. Una contraprueba histórica
+detectó el cambio. Se retiró esa ampliación antes de continuar.
+Los ensayos con peticiones modales exigen dos lecturas independientes
+en la ruta secundaria, con la misma conmutación local. Los aciertos del
+apagado literal en KS2 permanecieron en seis de nueve en ambos brazos.
+No se aceptaron palabras rivales ni se corrigieron verbos por parecido.
+En las 24 combinaciones de estados, brazo y propuesta de cada versión
+no se observaron cambios en controles ni duplicados.
+
+### Otra familia de voces
+
+La [reserva modal LQ1](../../tests-v2/voice_lab/MODAL_RESERVE.md)
+empleó cuatro voces Piper y tres perfiles en 144 pedidos y 144
+controles. Comparte construcciones con KS2. Permite medir transferencia
+entre voces sin suponer independencia del vocabulario.
+
+| LQ1, propuesta de silencio | cur anterior | cur candidata | H90 anterior | H90 candidata |
+| --- | ---: | ---: | ---: | ---: |
+| Publicados | 64 | 64 | 101 | 101 |
+| Primer recorte completo | 58 | 58 | 95 | 95 |
+| Acierto completo al primer intento | 12 | 15 | 16 | 29 |
+| Con transición desde ambos encendidos | 4 | 6 | 6 | 15 |
+| Petición modal correcta / 72 | 7 | 9 | 7 | 16 |
+| Apagado literal de la luz / 12 | 0 | 0 | 0 | 0 |
+
+Los aciertos completos se mantuvieron en los cuatro estados iniciales.
+Un control llegó al doble del modelo sin envío de acción. No se
+registraron duplicados. **El fallo de apagado literal persiste**.
+Nueve de las doce señales llegaron a transcripción. Hubo errores de
+nombre y verbo. Los tres pedidos sin transcripción tampoco pueden
+recuperarse cambiando la gramática. Se conserva este resultado adverso
+para la comparación con otros motores.
+
+### Cuánto aporta cada detector
+
+[PR1-C](../../tests-v2/voice_lab/PRIMARY_SUBSET.md) contrastó la
+primaria sola con la configuración de escritorio, que agrega dos ritmos
+al detector y exige verificación independiente para esa vía. Se
+reutilizaron únicamente comprobantes sintéticos cuya señal de entrada
+coincidía por completo. El ejercicio proyecta las decisiones sobre un
+subconjunto. No vuelve a medir la latencia del reconocedor.
+
+| Pedidos sintéticos | Sólo primaria | Escritorio |
+| --- | ---: | ---: |
+| Publicación en ajuste / 102 | 34 | 62 |
+| Nombre inicial en ajuste | 30 | 56 |
+| Primer acierto en ajuste | 21 | 39 |
+| Con primer recorte completo en ajuste | 20 | 38 |
+| Publicación en reserva / 120 | 63 | 70 |
+| Nombre inicial en reserva | 27 | 31 |
+| Primer acierto en reserva | 22 | 22 |
+| Con primer recorte completo en reserva | 20 | 20 |
+
+En 576 controles de guardia se pasó de 97 a 120 publicaciones, con las
+mismas 23 admisiones, 19 consultas al modelo y 26 respuestas, incluidas
+tres negativas sin admisión. Se observaron cero efectos y cero duplicados.
+Algunos controles contienen el nombre. En una medición aparte de
+`cur` sobre señales sin el nombre, se contaron dos cruces en 0,5948 h
+de ajuste, 22 en 0,88984 h de guardia y uno en 0,21138 h de reserva.
+Son 3,36, 24,72 y 4,73 detecciones por hora sintética respectivamente.
+No son tasas de órdenes accidentales ni estimaciones del hogar.
+
+En las pruebas históricas, tres efectos correctos por intención
+proceden de recortes que no conservan todo el inicio marcado, incluido
+el margen de 30 ms. Por eso se mantiene separado el acierto completo.
+En la reserva de pausas EA4 la nueva gramática pasó de 18 a 18 aciertos
+completos con `cur` y de 24 a 25 con H90 sobre 384 pedidos. Se comprobó
+de nuevo que la retirada del porcentaje contradictorio de 2.5.39 se
+conserva. No se eligió una nueva ventana de captura con estas cifras.
+
+### Concurrencia de cuatro salas
+
+El [ensayo de competencia](../../tests-v2/voice_lab/ARRAY_VERIFIED.md)
+usó 24 escenas y dos órdenes de llegada por variante, con señales de
+voz y puntuaciones programadas. Al habilitar los ritmos secundarios en
+las cuatro salas, la referencia produjo diez entregas duplicadas en
+48 ejecuciones. La elección compartida de una secundaria (PR3) eliminó
+esas diez repeticiones. Las selecciones inequívocas de una sala equivocada
+pasaron de 16 a diez. Se trata de entregas en el simulador de captura,
+antes de cualquier decisión de la casa.
+
+La [objeción acústica PR4](../../tests-v2/voice_lab/ARRAY_VETO.md)
+requiere evidencia íntegra de las cuatro salas y voz sostenida con
+ventaja de potencia en otra. Puede volver ambigua la entrega o retirar
+una secundaria, sin designar al otro micrófono como ganador. Preservó
+los 22 aciertos de PR3 con las cuatro secundarias. Ocho elecciones
+equivocadas de primaria se marcaron ambiguas y se retuvieron dos
+secundarias. Las omisiones aumentaron de cuatro a seis. Con ritmos sólo
+en escritorio conservó 16 aciertos, con 12 omisiones frente a diez.
+Persistieron dos exposiciones de un control. No habilitar PR3 ni PR4
+en una sala real basándose en estas escenas.
+
+[PR5-A](../../tests-v2/voice_lab/ARRAY_TEMPO.md) sustituyó las
+puntuaciones programadas por modelos nativos sobre 72 señales de
+ajuste, cuatro perfiles y cuatro salas. Hubo 792 ondas distintas y
+137.504 cuadros. En el perfil claro de 51 pedidos hubo 22 con cruces de
+ambos detectores, uno de primaria sola, trece sólo de ritmo y quince sin
+cruce. En diez de los trece casos de ritmo sin primaria cruzó más de
+una sala. En el perfil de empate esto ocurrió en los quince de quince
+casos de ritmo solo. En 21 controles del perfil claro hubo cuatro
+cruces de ambas vías y uno de ritmo solo. Esto mide los candidatos
+previos a la elección y al reconocimiento, sin autorizar ninguna vía.
+
+### Presupuesto de revisión
+
+El límite local de 18 s del tercer lector ahora también se transmite
+en la llamada gRPC. El lector de CPU descuenta la cola, la carga del
+modelo y la inferencia, incluso si recibe una llamada de una versión
+anterior sin plazo explícito. Reserva 100 ms para entregar el resultado.
+No se inicia una comparación acústica opcional cuando se agotó ese
+presupuesto. La prueba de reloj fijado a 17,96 s distinguió la versión
+anterior de la candidata. El cierre que mide ese tiempo sólo se invoca
+en la revisión o en el ensayo de señal, que conserva su plazo propio.
+La transcripción de órdenes y la ambiental no usan ese cierre.
+
+Se aisló también la prueba de entrega de eventos de diagnóstico en un
+proceso propio. En el ejecutor paralelo podían perderse eventos del
+observador de prueba. Fallaron cuatro de 96 repeticiones antes del
+cambio y ninguna de 96 después, a cuatro, 24 y 48 hilos. El cambio se
+limita a las pruebas. No se deduce que una entrega real se haya perdido
+por esa causa.
+
+### Integración y referencias de 2.5.40
+
+En Linux, `c9b9d852` pasó 1.231 pruebas Rust con 30 omitidas, 439 de
+hardware con 18 omitidas, 91 de Web, 239 de Vitest y 42 de Chromium.
+Pasaron 7.083 pruebas Python y se omitieron diez. La ejecución focalizada
+pasó 6.837 con diez omitidas y se solapa con la anterior. Los seis
+casos optativos de competencia y continuidad de captura se ejecutaron
+con y sin hardware. Se verificaron 7.224 filas y los 2.283 comprobantes
+históricos, con iguales decisiones frente a 2.5.39. Hubo 705 admisiones,
+345 envíos de prueba y 210 llamadas al doble del modelo.
+
+En modo optimizado, el mayor p99 de los cálculos sobre ventanas pareadas
+fue 0,346 ms y el de niveles digitales 0,448 ms, redondeados hacia arriba.
+En cien interrupciones sintéticas con controles de eco, el tiempo de
+señal fue 240 / 320 / 320 ms y el de cómputo hasta el recibo fue
+316 / 518 / 583 µs en p50 / p95 / p99. El recorrido acelerado no incluye
+la latencia acústica doméstica.
+
+| Evidencia sintética | SHA-256 |
+| --- | --- |
+| TR1, sólo cortesía de habitación | `2f0cb325d4da60c38700a45812f6de84c77385e323857ca12968555274c8b0b3` |
+| TR1, ambas modificaciones | `dcb565973c1ddfc8a9a4903e9ada3dbb3b0475842631ef6393f75e2480d82212` |
+| LQ1, lectura de recortes | `cea5a5258866357d85b4b14b0f2e548cdf10d28209773ac64689a79833ad2b02` |
+| LQ1, informe repetido | `5221e5b1036a5ef3563420534384f33970290e87929ca228fef8d6d3ea74a408` |
+| PR1-C, primaria sola | `b111c92a58fe1334ef91f2a26a0a4e9c297454363b3592aec64e409406745194` |
+| PR5-A, trayectorias nativas | `63c79ced790cf5bc413aad53b0b1c811294c142a737d153f64e6d600c0adc0cc` |
+| EA4, comparación completa | `e9748f67c3fe78800eed6806064d6ba6dc0427ad93a38799619361d221212b94` |
+| Comprobantes históricos | `94d0c1491fb21bbe19df1c7fbe9176a0ef7d37334d6ce4675c54670d8b87d3c6` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
