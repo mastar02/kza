@@ -34,8 +34,6 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 
 mod incomplete;
 #[cfg(feature = "voice-lab")]
-mod lab_context;
-#[cfg(feature = "voice-lab")]
 mod lab_probe;
 mod onset_debt;
 mod prefix_time;
@@ -517,8 +515,6 @@ struct RoomProcessor<V, W> {
     #[cfg(feature = "voice-lab")]
     lab_settle_ms: u64,
     #[cfg(feature = "voice-lab")]
-    lab_context: bool,
-    #[cfg(feature = "voice-lab")]
     lab_guard_rejections: u8,
     #[cfg(feature = "voice-lab")]
     lab_rearm: Option<Arc<LabProbeRearm>>,
@@ -551,8 +547,6 @@ where
                 #[cfg(feature = "voice-lab")]
                 lab_settle_ms: 0,
                 #[cfg(feature = "voice-lab")]
-                lab_context: false,
-                #[cfg(feature = "voice-lab")]
                 lab_guard_rejections: 0,
                 #[cfg(feature = "voice-lab")]
                 lab_rearm: None,
@@ -568,14 +562,6 @@ where
     pub fn with_lab_settle_ms(mut self, ms: u64) -> Self {
         assert!(matches!(ms, 0 | 720 | 800 | 880));
         self.processor.lab_settle_ms = ms;
-        self
-    }
-
-    /// Opt in only in the offline QD9 replay.
-    #[cfg(feature = "voice-lab")]
-    #[must_use]
-    pub fn with_lab_context(mut self) -> Self {
-        self.processor.lab_context = true;
         self
     }
 
@@ -2043,8 +2029,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         #[cfg(feature = "voice-lab")]
         lab_settle_ms,
         #[cfg(feature = "voice-lab")]
-        lab_context,
-        #[cfg(feature = "voice-lab")]
         lab_guard_rejections,
         #[cfg(feature = "voice-lab")]
         lab_rearm,
@@ -2083,8 +2067,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut incomplete = incomplete::Boundary::default();
     let mut onset = onset_debt::Tracker::default();
-    #[cfg(feature = "voice-lab")]
-    let mut context = lab_context::Context::default();
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
     let mut ambient_cooldown: Option<AmbientCooldown> = None;
@@ -2381,10 +2363,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         });
         // Passive LP3 evidence only. Sample exclusions before a new primary
         // can retire a provisional recording or consume a delivery receipt.
-        let tracking = onset.active() || score >= *wake_threshold;
-        #[cfg(feature = "voice-lab")]
-        let tracking = tracking || context.active();
-        let onset_level = if tracking {
+        let onset_level = if onset.active() || score >= *wake_threshold {
             let clean = !speaking
                 && !follow_up_window_open
                 && !follow_up_segment_active
@@ -2394,10 +2373,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && secondary.pending.is_none()
                 && delivered.0.load(Ordering::Acquire) == 0
                 && matches!(ambient_clock.demand.has_changed(), Ok(false));
-            #[cfg(feature = "voice-lab")]
-            if *lab_context {
-                context.frame(origin.filter(|_| clean));
-            }
             onset.frame(origin.filter(|_| clean).map(|o| o.index), speech, rms)
         } else {
             onset_debt::Level::Other
@@ -2608,10 +2583,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             );
             observe_primary(PrimaryStep::Capture(decision));
             let cut = onset.captured(onset_level, decision, &endpoint);
-            #[cfg(feature = "voice-lab")]
-            if *lab_context {
-                context.captured(decision, frame, speech, rms);
-            }
             if decision == EndpointDecision::Listening {
                 current = Some((endpoint, recording, claim));
             } else if decision.dispatches() {
@@ -2794,17 +2765,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 .map(|(_, parent)| parent);
             ambient_history = AmbientHistory::default();
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
-            #[cfg(feature = "voice-lab")]
-            if *lab_context {
-                let extra_frames = context.claim(
-                    &mut recording,
-                    preroll.len() - start,
-                    preroll_voiced_frames,
-                    interruption_frames == 0 && continuous_prefix(&preroll, start),
-                    quiet_level(false, speech, rms) && rms > 0.0,
-                );
-                recording.onset_samples += extra_frames * FRAME_SAMPLES;
-            }
             let lead = if !speaking && interruption_frames == 0 && !recording.leading_speech_cut {
                 voice_lead(
                     &preroll,

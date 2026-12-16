@@ -58,3 +58,21 @@ el último cuando el penúltimo siga dentro del criterio de fondo de los
 primeros 30. Si entró voz antes no se recuperará un borde parcial. Debe
 seguir cabiendo todo el contexto en los 15 cuadros ordinarios. Los
 criterios de descarte de C se mantienen. No es una propuesta de release.
+
+## Resultado del 16 de diciembre y reproducción
+
+Se descartó D según el criterio previo. De los 100 pedidos con tono
+pasaron de 64 a 88 los que llegaron íntegros, pero siguieron acertando
+14. En los 20 apagados el recorte íntegro pasó de 12 a 20, sin un solo
+acierto. Se sumaron 12 admisiones con llamada al modelo. De los 100
+controles se publicaron 16 y se admitieron tres, sin efectos. Las tres
+sugerencias dieron el mismo resultado de efectos. No son mediciones de
+la casa ni estimaciones de frecuencia de uso.
+
+Para volver a medir, separar el checkout de laboratorio `c7cd1b83`
+del de producto. Activar `NEXA_LAB_QUIET_CONTEXT=1` solo en la prueba
+de captura simulada de ese commit, conservar los insumos de los cuatro
+brazos e inspeccionar las decisiones con el evaluador `3db3c1ba`.
+Se retiraron los cambios a Audio y su prueba de captura experimental.
+El manifiesto sellado de la puntuación reproducida dos veces es
+`4003c0e13b7ee7263e47104d66944ac3a067664bbf6df2b67a49114aa5f25461`.
