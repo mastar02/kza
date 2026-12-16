@@ -88,3 +88,54 @@ ventaja de D exige ganancias sobre R en los tres perfiles sin regresiones.
 Toda ampliación del alcance se informa por separado. El ensayo es una
 prueba de sensibilidad. No mide el ruido doméstico, las características
 de los dispositivos ni el funcionamiento de reconocimiento y permisos.
+
+## Ejecución y auditoría
+
+Se usan los directorios `rc40pr5a2` y `rc40pr5b1` con sus sellos fijos, el
+banco de ajuste y los activos de PR5-A. Se necesita un checkout limpio en
+Linux, NumPy 2 y una raíz absoluta de laboratorio externa. El ensayo nativo
+ignorado requiere `hardware,voice-lab` por los adaptadores ONNX de CPU.
+El único enlace en el arnés existente es la declaración de `mod noise` en
+`pipeline.rs`. Las 23 dependencias selladas de PR5-A siguen intactas. Los
+consumidores anteriores conservan su propio código e identidad de revisión.
+La auditoría histórica recalcula las parejas de PR5-B contra su informe
+sellado. No se modifica PR6 ni se exige que su campaña haya terminado.
+
+```bash
+set -eu
+OUT="$L/rc40pr7r1"
+SHA=$(python -B tests-v2/voice_lab/array_noise.py "$L" "$OUT")
+printf '%s\n' "$SHA"
+python -B tests-v2/voice_lab/array_noise.py "$L" "$OUT" --verify "$SHA"
+```
+
+Python reconstruye las 864 mezclas por rol antes de llamar al arnés.
+Para recuperar los signos se propaga la máscara del bit bajo por la
+transformación lineal traspuesta de xorshift32. La paridad con cada semilla
+se contrasta con una implementación escalar independiente en las pruebas.
+Por fuente hay nueve PCM distintos, cuatro de control, tres cambios de
+`flat` y dos de `swap`. El lector exige las 648 trazas en orden de primera
+aparición, las 216 filas de enlaces y las 864 cronologías. En modo
+`--verify` se comprueban fuentes, mezclas y resultados sin ejecutar los
+modelos. No se guardan muestras nuevas.
+
+`paired.jsonl` contiene una fila por fuente con índices de cruce desde cero
+por rol y reloj e información de las seis parejas R/D. El informe `run.json` agrupa los
+resultados por etapa.
+
+* `summary.detectors[perfil][directed|control][rol][vista]` compara cruces
+  con la mezcla original. `lost` pierde toda detección de la vista y
+  `removed` cuenta flancos que faltan en el mismo índice, incluidos los
+  desplazados. Los índices de tempo 11 y 12 pertenecen a sus propios relojes.
+* `summary.groups[perfil][grupo]` separa `all_pr6r` (PR4) y `all_pr6d` de
+  la comparación dentro de perfil `delta`. Los campos `from_gain_all_pr6r`
+  y `from_gain_all_pr6d` comparan contra el propio control. Las pérdidas
+  se clasifican una sola vez dando prioridad a pendientes, duplicados, sala
+  errónea, publicación parcial, ambigüedad, falta de apertura y finalmente
+  descarte de secundaria o falta de publicación. Una consulta al veto
+  favorable por sí sola no demuestra recuperación.
+* `summary.stability` sigue los mismos aciertos en los otros dos perfiles.
+  `summary.rooms` y `summary.orders` conservan destinos e inversiones.
+  `summary.blockers` y `summary.widened` separan los fallos de los cambios
+  de alcance. La condición de verificación siempre positiva impide
+  extrapolar el resultado a permisos o acciones domésticas.
