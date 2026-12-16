@@ -107,3 +107,27 @@ de reproducción simulado y ningún envío al modelo. Se puntúan los dos
 orígenes en conjunto. Un rechazo, una aclaración o una respuesta del
 modelo no se acreditan. La comparación de `brain::reserve` queda para
 después de congelar la variante. No es una prueba acústica.
+
+### Criterio fijado tras el ajuste de base
+
+En `1a1094c2`, Brain repitió 6/8 de hora y 4/8 de luz. T05, T08 y L07
+usaron el modelo simulado en ambos orígenes. L04 y L08 se rechazaron y
+L06 no produjo la respuesta de estado. Estos tres últimos casos no se
+recuperarán pasando por encima del rechazo o de la aclaración.
+
+Se amplía el ensayo integrado con `brain::tune_controls` y
+`brain::reserve_controls` para C03–C16 desde ambos orígenes. No se permite
+obtener la respuesta esperada de hora o de luz del escritorio en ninguno.
+C01 y C02 siguen limitados al parser puro por ser peticiones de cambio.
+`brain::evidence_controls` usa L07 sin exclusividad, con origen ambiguo,
+inicio cortado, segmento continuado o lectura secundaria incompatible.
+Se exige que no aparezca la respuesta nueva en esos casos.
+
+Sólo se considerará una ruta de lectura local para turnos directos ya
+admitidos sin destino dudoso ni conflicto de lectura y aún en la vía del
+modelo. Los cambios se limitan a peticiones literales actuales de hora
+con tener, dar y pasar y a formas de poder más decir o indicar con
+pregunta explícita sobre luz o luces de una sala configurada. Se preservan
+las respuestas existentes y se exige signo final de pregunta en la
+variante potencialmente declarativa con tener. Se deja intacta la decisión
+inicial del parser y se verifica la resolución adicional por separado.

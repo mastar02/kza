@@ -236,3 +236,41 @@ async fn tune() -> Result {
 async fn reserve() -> Result {
     measure(RESERVE).await
 }
+
+async fn contrasts(bank: Bank) -> Result {
+    // C01 and C02 are actual change requests, tested only by the pure parser.
+    for (i, text) in bank.contrast.into_iter().enumerate().skip(2) {
+        for room in ["escritorio", "hall"] {
+            print!("NQ C{:02} {room} ", i + 1);
+            assert_eq!(trial(clip(room), text).await?, None);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "synthetic contrast controls, no imperative actions"]
+async fn tune_controls() -> Result {
+    contrasts(TUNE).await
+}
+
+#[tokio::test]
+#[ignore = "synthetic contrast controls after freezing the candidate"]
+async fn reserve_controls() -> Result {
+    contrasts(RESERVE).await
+}
+
+#[tokio::test]
+#[ignore = "one favorable query under conflicting evidence, ambiguous origin or a cut"]
+async fn evidence_controls() -> Result {
+    let mut packets = vec![clip("hall"); 5];
+    packets[0].uncontested_wake = false;
+    packets[1].ambiguous_source = true;
+    packets[2].leading_speech_cut = true;
+    packets[3].continues_segment = true;
+    packets[4].parakeet_shadow_text = "Nexa, no me digas la hora".into();
+    for packet in packets {
+        assert_eq!(trial(packet, TUNE.light[6]).await?, None);
+    }
+    Ok(())
+}
