@@ -22,7 +22,7 @@ pub(super) struct Scene {
 struct Point {
     at: Instant,
     seq: u64,
-    level: Level,
+    level: Option<Level>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -32,17 +32,22 @@ struct Level {
 }
 
 impl Level {
-    fn voiced(rms: f32, vad: f32, floor: f32) -> Self {
-        let relative = rms / (1.8 * floor);
-        if (0.5..=1.).contains(&vad)
-            && rms.is_finite()
-            && rms > 0.
-            && relative.is_finite()
-            && relative >= 1.
+    fn voiced(rms: f32, vad: f32, floor: f32) -> Option<Self> {
+        if !(0.0..=1.).contains(&rms)
+            || !(0.0..=1.).contains(&vad)
+            || !floor.is_finite()
+            || floor <= 0.
+            || floor > 1.
         {
-            Self { raw: rms, relative }
+            return None;
+        }
+        let relative = rms / (1.8 * floor);
+        if !relative.is_finite() {
+            None
+        } else if vad >= 0.5 && relative >= 1. {
+            Some(Self { raw: rms, relative })
         } else {
-            Self::default()
+            Some(Self::default())
         }
     }
 
@@ -54,7 +59,7 @@ impl Level {
     }
 }
 
-fn measure(points: &VecDeque<Point>, trigger: Instant) -> Option<Level> {
+fn measure(points: &VecDeque<Point>, trigger: Instant) -> Option<Vec<Level>> {
     let distance = |p: &Point| trigger.max(p.at).duration_since(trigger.min(p.at));
     let (at, nearest) = points.iter().enumerate().min_by_key(|(_, p)| distance(p))?;
     if distance(nearest) > SKEW {
@@ -62,7 +67,8 @@ fn measure(points: &VecDeque<Point>, trigger: Instant) -> Option<Level> {
     }
     // Never use a level from a second intervention or bridge a lost frame.
     // Cap by both frame count and arrival time even for bursty capture.
-    let mut best = Level::default();
+    let mut windows = Vec::with_capacity(17);
+    let mut count = 0usize;
     let mut a = Level::default();
     let mut b = Level::default();
     let mut prev: Option<&Point> = None;
@@ -77,14 +83,18 @@ fn measure(points: &VecDeque<Point>, trigger: Instant) -> Option<Level> {
         {
             return None;
         }
-        best.raw = best.raw.max(a.raw.min(b.raw).min(p.level.raw));
-        best.relative = best
-            .relative
-            .max(a.relative.min(b.relative).min(p.level.relative));
-        (a, b) = (b, p.level);
+        let level = p.level?;
+        if count >= 2 {
+            windows.push(Level {
+                raw: a.raw.min(b.raw).min(level.raw),
+                relative: a.relative.min(b.relative).min(level.relative),
+            });
+        }
+        count += 1;
+        (a, b) = (b, level);
         prev = Some(p);
     }
-    Some(best)
+    (!windows.is_empty()).then_some(windows)
 }
 
 impl Scene {
@@ -124,9 +134,21 @@ impl Scene {
         else {
             return false;
         };
-        self.rooms.iter().all(|(id, points)| {
-            id == room || measure(points, trigger).is_some_and(|other| own.leads(other))
-        })
+        // A single physical triplet must clear both bounds. Combining peaks
+        // from separate windows would let a level jump masquerade as speech.
+        let mut strongest = Level::default();
+        for (id, points) in &self.rooms {
+            if id != room {
+                let Some(others) = measure(points, trigger) else {
+                    return false;
+                };
+                for other in others {
+                    strongest.raw = strongest.raw.max(other.raw);
+                    strongest.relative = strongest.relative.max(other.relative);
+                }
+            }
+        }
+        own.into_iter().any(|level| level.leads(strongest))
     }
 
     pub(super) fn restrict(
@@ -252,6 +274,82 @@ mod tests {
         assert_eq!(s.restrict("a", at, solo), ambiguous);
         assert_eq!(s.restrict("b", at, ambiguous), ambiguous);
         assert!(!s.clear("b", at + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn synthetic_veto_unknown_data_is_not_background() {
+        let t = Instant::now();
+        let at = t + Duration::from_millis(1200);
+        for (rms, vad, floor) in [
+            (0.08, f32::NAN, 0.004),
+            (0.08, 1.01, 0.004),
+            (0.08, 1., 0.),
+            (0.1, 1., f32::INFINITY),
+            (f32::NAN, 0., 0.004),
+            (-0.1, 0., 0.004),
+        ] {
+            let mut s = array(t, 0., 0.004);
+            s.rooms[1].1[12].level = Level::voiced(rms, vad, floor);
+            assert!(!s.clear("a", at));
+        }
+    }
+
+    #[test]
+    fn synthetic_veto_does_not_mix_independent_peak_windows() {
+        let t = Instant::now();
+        let at = t + Duration::from_millis(1200);
+        let mut s = array(t, 0.04, 0.004);
+        for i in 0..20 {
+            let (raw, floor) = if i < 9 { (0.08, 0.008) } else { (0.04, 0.002) };
+            s.rooms[0].1[i].level = Level::voiced(raw, 1., floor);
+        }
+        assert!(!s.clear("a", at));
+        for i in 10..13 {
+            s.rooms[0].1[i].level = Level::voiced(0.08, 1., 0.002);
+        }
+        assert!(s.clear("a", at));
+    }
+
+    #[test]
+    fn synthetic_veto_time_limits_are_asymmetric_and_inclusive() {
+        let t = Instant::now();
+        let at = t + Duration::from_millis(1200);
+        for (index, clear) in [(0, false), (16, false), (17, true)] {
+            let mut s = array(t, 0., 0.004);
+            for i in index..index + 3 {
+                s.rooms[1].1[i].level = Level::voiced(0.07, 1., 0.004);
+            }
+            assert_eq!(s.clear("a", at), clear);
+        }
+        let mut s = array(t, 0., 0.004);
+        for i in 0..3 {
+            s.rooms[1].1[i].level = Level::voiced(0.07, 1., 0.004);
+        }
+        assert!(s.clear("a", at + Duration::from_millis(80)));
+    }
+
+    #[test]
+    fn synthetic_veto_only_withholds_without_selecting_another_source() {
+        let t = Instant::now();
+        let at = t + Duration::from_millis(1200);
+        for winner in ["a", "b"] {
+            let a = WakeArbiter::synthetic_room_veto();
+            a.state.lock().unwrap().scene = Some(array(t, 0.08, 0.004));
+            let mut p = a.quiet_proof(at, Duration::ZERO).unwrap();
+            p.enter_secondary(winner, at, 1., [3.; 3].into_iter());
+            let end = at + super::super::OVERLAP_WINDOW;
+            if winner == "a" {
+                assert_eq!(p.secondary_publication_for("b", end), None);
+            }
+            assert_eq!(
+                p.secondary_publication_for(winner, end),
+                (winner == "b").then_some(true)
+            );
+            let claim = a.begin(winner, at, 0.8, 0.05);
+            let (_, _, source) = claim.finish_capture(0.04, end, true);
+            assert_eq!(source.ambiguous, winner == "a");
+            assert_eq!(source.alone, winner == "b");
+        }
     }
 
     #[test]

@@ -2895,6 +2895,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             if let Some(proof) = &mut rec.quiet_proof {
                 let recent = preroll.len() - kept.min(WAKE_PREROLL_FRAMES);
                 proof.enter_secondary(
+                    &room.room_id,
                     arrived,
                     endpoint.level_threshold(),
                     preroll
