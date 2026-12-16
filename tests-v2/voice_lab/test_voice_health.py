@@ -43,6 +43,116 @@ def summary(rows, limit=15000):
     return health.summarize(io.BytesIO(encoded(rows)), limit)
 
 
+def measured(ms, **values):
+    row = snap(ms)
+    mic = row["rooms"]["hall"]
+    extension = dict(
+        normal=100,
+        strict=0,
+        cooldown=0,
+        strict_blocked=0,
+        cooldown_blocked=0,
+        strict_blocked_voice=0,
+        cooldown_blocked_voice=0,
+        normal_voice=20,
+        strict_voice=0,
+        cooldown_voice=0,
+    )
+    mic["guard"] = extension | values
+    mic["guard_frames"] = min(
+        health.MAX_UINT,
+        sum(mic["guard"][s + "_blocked"] for s in ("strict", "cooldown")),
+    )
+    return row
+
+
+def test_pressure_is_a_frame_distribution_and_never_a_rate_of_lost_requests():
+    first = measured(0)
+    second = measured(
+        10000,
+        normal=175,
+        strict=40,
+        cooldown=10,
+        strict_blocked=6,
+        cooldown_blocked=4,
+        strict_blocked_voice=2,
+        cooldown_blocked_voice=3,
+        normal_voice=40,
+        strict_voice=18,
+        cooldown_voice=4,
+    )
+    rooms = summary([first, second])["rooms"]
+    assert rooms["living"]["guard"] is None
+    g = rooms["hall"]["guard"]
+    assert (g["intervals"], g["observed_ms"], g["frames"], g["voice_frames"]) == (
+        1,
+        10000,
+        125,
+        42,
+    )
+    assert g["states"]["normal"]["pct"] == 60
+    assert g["states"]["strict"]["voice_frames"] == 18
+    assert g["states"]["strict"]["blocked_voice_frames"] == 2
+    assert g["states"]["cooldown"]["blocked_frames"] == 4
+    assert g["states"]["cooldown"]["pct"] == 8
+    assert g["states"]["cooldown"]["voice_pct"] == 9.5238
+    assert rooms["hall"]["deltas"]["guard_frames"] == 10
+
+
+def test_guard_does_not_bridge_errors_muting_breaks_or_missing_extension():
+    first = measured(0)
+    muted = measured(40000, normal=250)
+    muted["rooms"]["hall"]["state"] = 4
+    rows = [
+        first,
+        snap(10000),
+        measured(20000),
+        error(25000),
+        measured(30000),
+        muted,
+        measured(50000, normal=300),
+        measured(80000, normal=600),
+        measured(90000, normal=725),
+    ]
+    g = summary(rows)["rooms"]["hall"]["guard"]
+    assert g["intervals"] == 1 and g["frames"] == 125
+    assert g["states"]["strict"]["voice_pct"] is None
+
+
+def test_guard_counter_saturation_or_a_reset_never_gives_credit():
+    for row in (measured(10000, normal=health.MAX_UINT), measured(10000, normal=99)):
+        g = summary([measured(0), row])["rooms"]["hall"]["guard"]
+        assert (
+            g["intervals"] == 0
+            and g["frames"] == 0
+            and g["states"]["normal"]["pct"] is None
+        )
+        assert g["counter_breaks"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"normal_voice": 101},
+        {"strict_blocked": 1},
+        {"normal": True},
+        {"normal": -1},
+        {"normal": 0, "normal_voice": 0},
+        {"normal": "private_do_not_return"},
+        {"strict": 2, "strict_blocked": 1, "strict_blocked_voice": 1},
+        {"unexpected": 5},
+    ],
+)
+def test_guard_rejects_malformed_fields_and_impossible_subsets(bad):
+    with pytest.raises(ValueError):
+        summary([measured(0, **bad)])
+
+
+def test_guard_rejects_impossible_delta_even_when_endpoints_are_plausible():
+    with pytest.raises(ValueError):
+        summary([measured(0), measured(10000, normal=110, normal_voice=55)])
+
+
 def test_stall_stale_return_and_independent_stream_faults():
     rows = [snap(i * 10000) for i in range(7)]
     for i, row in enumerate(rows):

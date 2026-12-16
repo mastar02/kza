@@ -62,6 +62,19 @@ CAUSES = (
     "transport",
 )
 ROOM_KEYS = {*MIC, *FLAGS, "state", "age_ms"}
+GUARD_STATES = ("normal", "strict", "cooldown")
+GUARD = (
+    "normal",
+    "strict",
+    "cooldown",
+    "strict_blocked",
+    "cooldown_blocked",
+    "strict_blocked_voice",
+    "cooldown_blocked_voice",
+    "normal_voice",
+    "strict_voice",
+    "cooldown_voice",
+)
 SUCCESS = {
     "v",
     "ms",
@@ -96,6 +109,19 @@ def _uint(x, limit=MAX_UINT):
     return type(x) is int and 0 <= x <= limit
 
 
+def _guard_counts(g, total):
+    _check(
+        type(g) is dict and g.keys() == set(GUARD) and all(_uint(n) for n in g.values())
+    )
+    _check(min(MAX_UINT, g["strict_blocked"] + g["cooldown_blocked"]) == total)
+    for state in GUARD_STATES:
+        n, voice = g[state], g[state + "_voice"]
+        blocked = g.get(state + "_blocked", 0)
+        both = g.get(state + "_blocked_voice", 0)
+        _check(both <= min(voice, blocked) and max(voice, blocked) <= n)
+        _check(n == MAX_UINT or voice + blocked - both <= n)
+
+
 def _validate(row):
     _check(type(row) is dict and _uint(row["v"]) and row["v"] == 1 and _uint(row["ms"]))
     if "error" in row:
@@ -122,12 +148,15 @@ def _validate(row):
     for mic in rooms.values():
         _check(
             type(mic) is dict
-            and mic.keys() == ROOM_KEYS
+            and mic.keys() in (ROOM_KEYS, ROOM_KEYS | {"guard"})
             and _uint(mic["state"], 5)
             and (mic["age_ms"] is None or _uint(mic["age_ms"]))
             and all(type(mic[k]) is bool for k in FLAGS)
             and all(_uint(mic[k]) for k in MIC)
         )
+        if "guard" in mic:
+            _guard_counts(mic["guard"], mic["guard_frames"])
+            _check(any(mic["guard"][s] for s in GUARD_STATES))
 
 
 def _records(f: BinaryIO):
@@ -298,6 +327,59 @@ def _room_edge(reason, before, now):
     return "counter_reset" if _regressed(before, now, MIC) else "covered"
 
 
+class GuardExposure:
+    """Counters are sampled at audio cadence, not inferred from polling time."""
+
+    def __init__(self):
+        self.seen = False
+        self.observed_ms = self.intervals = self.counter_breaks = 0
+        self.totals = dict.fromkeys(GUARD, 0)
+
+    def observe(self, reason, dt, before, now):
+        if now is not None and "guard" in now:
+            self.seen = True
+        if reason != "covered" or "guard" not in before or "guard" not in now:
+            return
+        a, b = before["guard"], now["guard"]
+        if (
+            _regressed(a, b, GUARD)
+            or MAX_UINT in b.values()
+            or now["guard_frames"] == MAX_UINT
+        ):
+            self.counter_breaks += 1
+            return
+        delta = {k: b[k] - a[k] for k in GUARD}
+        _guard_counts(delta, now["guard_frames"] - before["guard_frames"])
+        self.intervals += 1
+        self.observed_ms += dt
+        _accumulate(self.totals, a, b)
+
+    def report(self):
+        if not self.seen:
+            return None
+        g = self.totals
+        frames = sum(g[s] for s in GUARD_STATES)
+        voice = sum(g[s + "_voice"] for s in GUARD_STATES)
+        return dict(
+            intervals=self.intervals,
+            observed_ms=self.observed_ms,
+            counter_breaks=self.counter_breaks,
+            frames=frames,
+            voice_frames=voice,
+            states={
+                s: dict(
+                    frames=g[s],
+                    pct=_pct(g[s], frames),
+                    voice_frames=g[s + "_voice"],
+                    voice_pct=_pct(g[s + "_voice"], voice),
+                    blocked_frames=g.get(s + "_blocked", 0),
+                    blocked_voice_frames=g.get(s + "_blocked_voice", 0),
+                )
+                for s in GUARD_STATES
+            },
+        )
+
+
 def _fresh(mic):
     return (
         mic["state"] == 2
@@ -329,6 +411,7 @@ class Room:
             0,
         )
         self.deltas = dict.fromkeys(MIC, 0)
+        self.guard = GuardExposure()
         self.flat_ms = self.flat_n = self.advanced_null = 0
         self.fresh_advancing_ms = self.signal_advancing_ms = 0
         self.capture = Episodes()
@@ -339,6 +422,7 @@ class Room:
         now = row.get("rooms", {}).get(name)
         before, self.previous = self.previous, now
         reason = _room_edge(edge, before, now)
+        self.guard.observe(reason, dt, before, now)
         p, ms = self.polls, row["ms"]
         if now is not None:
             self.states[STATES[now["state"]]] += 1
@@ -414,6 +498,7 @@ class Room:
             no_advance_intervals=self.flat_n,
             advanced_fresh_null_signal_intervals=self.advanced_null,
             deltas=self.deltas,
+            guard=self.guard.report(),
             not_fresh=self.capture.report(),
             no_advance=self.frames.report(),
             fresh_null_signal=self.signal.report(),

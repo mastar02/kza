@@ -53,6 +53,7 @@ fuera de Git y del índice. Para comparar ensayos guardar únicamente agregados.
 Un éxito exige todos los campos definidos
 en `SUCCESS`, `AUDIO` y `BRAIN` del lector. `rooms` admite cualquier subconjunto
 de escritorio, living, cocina y hall. Cada sala exige `ROOM_KEYS` completo.
+El único campo opcional en la sala es `guard`, descrito a continuación.
 No se admiten campos extra, claves duplicadas, marcas repetidas ni números
 decimales. Los enteros son uint64 salvo `listeners` uint32, estados de salud
 0 a 3 y estado de captura 0 a 5. `age_ms` admite nulo. `connected`, `signal`,
@@ -67,6 +68,35 @@ Los contratos de origen están en
 No concatenar sesiones. El formato carece de identificador de arranque.
 El resumen excluye las líneas originales, tiempos absolutos, puertos,
 detalles libres, interlocutores, audio y texto.
+
+## Exposición a las protecciones de ruido
+
+El observador local consulta los campos 11 a 20 de `WakeCounters`.
+Si aún no recibió una trama procesada, o si el servicio es anterior,
+omite el bloque `guard`. El resumen sin cobertura da `null`. Un cero de un
+contador opcional antiguo no prueba ausencia de protección.
+
+Cada trama de 80 ms procesada pertenece a un único estado, según el
+temporizador al decidir (`normal`, `strict` o `cooldown`). Las exposiciones
+incluyen reproducción y captura activa. Los bloqueos sólo incluyen cruces
+del detector primario elegibles antes de disparar. Un cruce bloqueado se
+contabiliza de inmediato y los demás pueden demorar una trama. Al cerrar
+o desconectar se incorpora el último pendiente. La suma saturada de los
+dos contadores de bloqueo debe coincidir con `guard_frames`.
+
+El lector sólo acumula diferencias entre dos extremos válidos con cobertura
+de la sala y con el bloque completo en ambos. Una regresión o saturación
+interrumpe ese cálculo. `intervals` y `observed_ms` indican la cobertura
+temporal de la medición. `frames` es el denominador de `pct` por estado.
+La fracción `voice_pct` usa como denominador todas las tramas con VAD de
+al menos 0,5 después de enmascarar el eco. Sin denominador la fracción
+queda en nulo. `blocked_voice_frames` es la intersección de voz y bloqueo
+en la misma trama. Se exige consistencia de los subconjuntos y de su unión
+tanto en las lecturas como en sus diferencias.
+
+Varias tramas pueden corresponder a una sola palabra. La actividad de voz
+puede ser televisor o conversación. Estos contadores no miden por sí solos
+pedidos perdidos, no identifican al hablante y no habilitan acciones.
 
 ## Continuidad
 
