@@ -221,7 +221,14 @@ def _row(case, row):
     wet = case["profile"] in ("far", "brisk")
     require(
         0 <= start <= case["onset"] < end <= stop
-        and end - case["onset"] > case["pause_ms"] * 16
+        and (
+            not case["pause_ms"]
+            or (
+                start == case["onset"]
+                and stop == end
+                and end - start >= case["pause_ms"] * 16 + 2
+            )
+        )
         and 320 <= stop - start <= 256000
         and clipped == 0
         and n == ks._samples(stop, wet),
@@ -296,6 +303,13 @@ def verify(root, out, pin):
             sha(wav) == row["sha256"]
             and len(wav) == 44 + 2 * row["samples"]
             and wav == io.to_wave(wav[44:]),
+            "ma1_wave",
+        )
+        pcm = np.frombuffer(wav, dtype="<i2", offset=44)
+        require(
+            np.any(pcm.reshape(-1, ks.fw.FRAME), axis=1).all()
+            and int(pcm.min()) > -32768
+            and int(pcm.max()) < 32767,
             "ma1_wave",
         )
         hashes[name] = row["sha256"]
