@@ -73,6 +73,7 @@ mod tests {
                     peer_quiet: 1,
                     peer_raised: 2,
                     peer_strong: 1,
+                    peer_voice: None,
                 }
             );
             m.observe(None);
@@ -98,6 +99,7 @@ mod tests {
                 peer_quiet: u64::MAX,
                 peer_raised: u64::MAX,
                 peer_strong: u64::MAX,
+                peer_voice: None,
             },
         };
         let before = m.totals;

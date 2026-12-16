@@ -667,6 +667,7 @@ mod reliability_tests {
                 peer_quiet: 33,
                 peer_raised: 25,
                 peer_strong: 19,
+                peer_voice: None,
                 runs: 2,
             }),
             ..pc1
