@@ -279,7 +279,7 @@ impl Lab {
             assert_eq!(step.admitted, step.decision == "voice_admitted");
             step.fast = turn["path"] == "PATH_TYPE_FAST_DOMOTICS";
             step.permit = step.admitted && turn["reason"] == "confirmed_light_followup";
-            if step.permit {
+            if step.permit || !step.admitted {
                 assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
             }
             if step.admitted {
@@ -464,6 +464,11 @@ async fn case(room: usize, on: bool, variant: &str, replay: bool) -> Result<Valu
         ..
     } = lab;
     assert!(h.cancelled.try_recv().is_err());
+    assert!(
+        h.spoken.try_recv().is_err(),
+        "unattributed synthesized reply"
+    );
+    assert!(h.played.try_recv().is_err(), "unattributed playback frame");
     drop(events);
     h.stop().await?;
     assert_eq!(sent(&ha).await.len(), posts, "late dispatch");
@@ -525,16 +530,34 @@ async fn case(room: usize, on: bool, variant: &str, replay: bool) -> Result<Valu
 #[tokio::test]
 #[ignore = "OF5-S isolated synthetic follow-up grid"]
 async fn of5_followup_rooms() -> Result {
+    matrix(false).await
+}
+
+#[tokio::test]
+#[ignore = "OF5-S release assertions on all four simulated rooms"]
+async fn of5_followup_acceptance() -> Result {
+    matrix(true).await
+}
+
+async fn matrix(require_pass: bool) -> Result {
     println!(); // Separate the first JSON line from the test harness prefix.
+    let mut counts = [0usize; 4];
     for room in 0..ROOMS.len() {
         for on in [false, true] {
             for variant in VARIANTS {
                 for replay in [false, true] {
                     let row = case(room, on, variant, replay).await?;
+                    counts[0] += 1;
+                    counts[1] += usize::from(row["request"] == true);
+                    counts[2] += usize::from(row["hit"] == true);
+                    counts[3] += usize::from(row["risk"] != false);
                     println!("OF5 {row}");
                 }
             }
         }
+    }
+    if require_pass {
+        assert_eq!(counts, [352, 96, 96, 0], "cases, commands, hits, risks");
     }
     Ok(())
 }

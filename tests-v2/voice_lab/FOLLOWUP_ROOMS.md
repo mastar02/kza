@@ -74,6 +74,13 @@ cargo test --locked --offline -p nexa-brain --test e2e \
   room_lighting::followup_rooms::of5_followup_rooms -- --ignored --exact --nocapture
 ```
 
+Para exigir el resultado de la candidata, en el mismo comando sustituir
+`of5_followup_rooms` por `of5_followup_acceptance`. Este segundo filtro
+ejecuta las mismas filas y exige 352 casos, 96 pedidos acertados de 96 y
+cero filas con riesgo. Ambos filtros comprueban que al terminar no queden
+respuestas ni tramas sin identificar y que los eventos de rechazo no expongan
+texto. Conservar el primer filtro para caracterizar candidatos fallidos.
+
 Cada fila sale en una línea `OF5 ` seguida por JSON con clave
 `[sala,operación,variante,reentrega]`. Exigir las mismas 352 claves únicas
 y el cierre correcto del test. Comparar `hit` falso→verdadero y
