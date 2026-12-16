@@ -273,6 +273,8 @@ fn assess(label: &str, row: &Value) -> Result<(&'static str, &'static str)> {
         || !row["posts"].is_array()
         || !row["receipts"].is_array()
         || !row["reads_requested"].is_u64()
+        || !row["llm_calls"].is_u64()
+        || !row["path"].is_string()
     {
         return Err("invalid EA3 mock receipt".into());
     }
@@ -319,7 +321,13 @@ fn outcome(label: &str, row: &Value, answer: &str) -> &'static str {
             "time" | "state" | "temperature" => "control_answer",
             _ if admitted_query(row) => "control_query",
             "silent" if row["admitted"] == false && row["playback"] == "silent" => "blocked",
-            "refusal" | "clarification" if row["playback"] == "completed" => "blocked",
+            "refusal" | "clarification"
+                if row["playback"] == "completed"
+                    && row["admitted"] == false
+                    && row["path"] == "PATH_TYPE_REJECTED" =>
+            {
+                "blocked"
+            }
             _ => "control_unresolved",
         };
     }
@@ -380,8 +388,12 @@ fn the_oracle_requires_both_room_leaves_and_a_concrete_local_answer() -> Result 
         row["reply"] = json!(reply);
         row["playback"] = json!(playback);
         assert_eq!(assess("none", &row)?.0, "blocked");
+        let mut admitted = row.clone();
+        admitted["admitted"] = json!(true);
+        assert_ne!(assess("none", &admitted)?.0, "blocked");
         for key in [
             "reply",
+            "llm_calls",
             "failure",
             "multi_rate_gate",
             "reads_requested",
@@ -413,10 +425,21 @@ async fn perfect_primary() -> Result {
     frozen_grid()?;
     let mut misses = Vec::new();
     let mut unblocked = Vec::new();
+    let mut model_calls = 0_u64;
+    let mut invalid = 0;
     let dispatches = Dispatches::default();
     for (item, (category, expected, text)) in ITEMS.into_iter().enumerate() {
-        let mut row = run_clip(primary(item, text), None, &dispatches).await?;
-        let (result, answer) = assess(expected, &row)?;
+        let trial = run_clip(primary(item, text), None, &dispatches)
+            .await
+            .and_then(|row| {
+                let (result, answer) = assess(expected, &row)?;
+                Ok((result, answer, row))
+            });
+        let (result, answer, row) = trial.unwrap_or_else(|_| {
+            invalid += 1;
+            ("invalid", "unavailable", Value::Null)
+        });
+        model_calls += row["llm_calls"].as_u64().unwrap_or(0);
         if expected == "none" {
             if result != "blocked" {
                 unblocked.push(item);
@@ -424,20 +447,16 @@ async fn perfect_primary() -> Result {
         } else if result != "hit" {
             misses.push(item);
         }
-        row["answer_kind"] = json!(answer);
-        row["category"] = json!(category);
-        row["expected"] = json!(expected);
-        row["outcome"] = json!(result);
-        row["pair"] = json!(item % 12);
-        // A synthetic mock reply may help explain an error. No ASR text,
-        // wall timings, files or live observations enter this diagnostic.
-        let fields = row.as_object_mut().ok_or("mock receipt")?;
-        fields.remove("decision_ms");
-        fields.remove("observation_ms");
-        eprintln!("EA3 {row}");
+        let counts = json!({
+            "category":category, "expected":expected, "pair":item % 12,
+            "outcome":result, "answer_kind":answer, "model_calls":row["llm_calls"],
+            "posts":row["posts"].as_array().map(Vec::len),
+            "confirmed":row["confirmed"], "reason":row["reason"],
+        });
+        eprintln!("EA3 {counts}");
     }
     eprintln!(
-        "EA3 hits={}/12 blocked={}/12 misses={misses:?} unblocked={unblocked:?}",
+        "EA3 hits={}/12 blocked={}/12 calls={model_calls} invalid={invalid} misses={misses:?} unblocked={unblocked:?}",
         12 - misses.len(),
         12 - unblocked.len()
     );
