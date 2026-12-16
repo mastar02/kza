@@ -290,7 +290,7 @@ async fn paired_neutrals(frames: u32, live: usize, ambiguous: bool) -> Result {
     assert_eq!(denied.err().map(|s| s.code()), Some(Code::PermissionDenied));
     assert!(h.tail.requests.lock().await.is_empty());
     private_review::private_mode(&mut h, false).await?;
-    assert!(rows(&mut h, &revision).await.is_err());
+    private_review::assert_closed(&mut h, &revision).await;
     assert_eq!(status(&mut h).await?.saved_requests, 0);
     quiet(h, ha, llm, events).await
 }
@@ -432,7 +432,7 @@ async fn paired_visitors_close_an_idle_stream_and_pending_bytes_never_cross_wind
     // No outgoing message, clock change or further RPC to prompt revocation.
     old.closed().await?;
     denied(&h, BOOT).await?;
-    assert!(rows(&mut h, &before).await.is_err());
+    private_review::assert_closed(&mut h, &before).await;
     assert_eq!(status(&mut h).await?.saved_requests, 0);
 
     h.clock.advance(1);
@@ -456,7 +456,7 @@ async fn paired_visitors_close_an_idle_stream_and_pending_bytes_never_cross_wind
     let page = rows(&mut h, &after).await?;
     assert_eq!(page.as_array().map(Vec::len), Some(1));
     assert!(page[0]["signal_trials"].get("other_neutral").is_none());
-    assert!(rows(&mut h, &before).await.is_err());
+    private_review::assert_closed(&mut h, &before).await;
     assert!(h.tail.requests.lock().await.is_empty());
     private_review::private_mode(&mut h, false).await?;
     quiet(h, ha, llm, events).await

@@ -125,7 +125,7 @@ async fn a_hard_endpoint_can_only_create_a_private_row_even_when_live_voice_is_e
         (1, 0, 0)
     );
     private_review::private_mode(&mut h, false).await?;
-    assert!(rows(&mut h, &revision).await.is_err());
+    private_review::assert_closed(&mut h, &revision).await;
     assert_eq!(status(&mut h).await?.saved_requests, 0);
     quiet(h, ha, llm, events).await
 }
