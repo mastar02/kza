@@ -58,7 +58,7 @@
     liveQuiet: 'Activo tenue', otherQuiet: 'Alternativo tenue',
   }
   const comparisons = [
-    ['both', 'Tenue en ambas'], ['alignedOnly', 'Tenue solo en la de 0 ms'],
+    ['both', 'Tenue en ambas cuadrículas'], ['alignedOnly', 'Tenue solo en la de 0 ms'],
     ['shiftedOnly', 'Tenue solo en la de 10 ms'], ['nearFull', 'Pico ≥ 99 % de la escala'],
   ] as const
   let guideOpen = $state(false)
