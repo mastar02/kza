@@ -614,7 +614,7 @@ fn comparison_rejects_bad_quality_wrong_engine_swapped_fields_and_stale_results(
         match case {
             0 => answer.no_speech_prob = 0.9,
             1 => answer.model_id.clear(),
-            2 => a.purge(100_000_000),
+            2 => assert!(a.purge(100_000_000)),
             3 => {
                 for _ in 0..2 {
                     a.defer_comparison(id, true);

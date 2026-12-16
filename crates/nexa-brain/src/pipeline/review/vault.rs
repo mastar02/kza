@@ -300,10 +300,12 @@ mod tests {
             assert_eq!(&trial.input.pcm_f32le[offset..], &pcm);
         }
         v.clips[0].expires = Instant::now();
-        v.purge(50_000);
+        assert!(v.purge(50_000));
         assert_eq!(v.clips.len(), LIMIT - 1);
-        v.purge(50_000 + 24 * 3600 * 1000);
+        assert!(!v.purge(50_000));
+        assert!(v.purge(50_000 + 24 * 3600 * 1000));
         assert!(v.clips.is_empty());
+        assert!(!v.purge(50_000 + 24 * 3600 * 1000));
     }
 
     #[test]
