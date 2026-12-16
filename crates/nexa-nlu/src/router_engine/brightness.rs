@@ -1,6 +1,9 @@
 //! A single explicit room can follow a light percentage. Keep this
 //! surface out of subclauses, inferred commands and alternate wake paths.
-use super::{GrammarMatch, HomeCommand, RouteContext, fold, grammar, without_terminal_courtesy};
+use super::{
+    GrammarMatch, HomeCommand, PathType, Route, RouteContext, RoutedTurn, RouterEngine, fold,
+    grammar, strip_normalized_head, without_terminal_courtesy,
+};
 use grammar::{Domain, Operation, Slots};
 
 regex_patterns! {
@@ -11,7 +14,40 @@ regex_patterns! {
     );
 }
 
-pub(super) fn located(text: &str, core: &str, context: RouteContext<'_>) -> Option<HomeCommand> {
+impl RouterEngine {
+    /// Only Brain can establish a direct, independent primary. Never
+    /// extend route() itself: secondary and inferred readings use it too.
+    pub fn resolve_located_brightness(&self, turn: &mut RoutedTurn, context: RouteContext<'_>) {
+        if !matches!(turn.route, Route::Rejected)
+            || turn.decision.reason.as_deref()
+                != Some(grammar::GrammarBlock::InvalidBrightness.code())
+            || !context.acoustic_wake
+            || context.tv_signal
+            || context.gate.stt_vetoed
+            || !turn.acceptance.accept
+            || turn.acceptance.ring_stop
+            || turn.acceptance.refusal_only
+            || turn.requires_veto
+            || !turn.acceptance.would_reject.is_empty()
+            || turn.acceptance.confidence != context.gate.confidence
+        {
+            return;
+        }
+        let text = &turn.decision.normalized_text;
+        let core = strip_normalized_head(text, &self.wakes);
+        if grammar::parse_core(&core, context.source_room)
+            == GrammarMatch::Blocked(grammar::GrammarBlock::InvalidBrightness)
+            && let Some(cmd) = located(text, &core, context)
+        {
+            turn.route = Route::Domotics(cmd);
+            turn.decision.path = PathType::FastDomotics;
+            turn.decision.reason = Some("located_light_percentage".into());
+            turn.earcon_eligible = false;
+        }
+    }
+}
+
+fn located(text: &str, core: &str, context: RouteContext<'_>) -> Option<HomeCommand> {
     // Brain removes confidence for secondary evidence and the source
     // room for recovery or a tie. Never expand those readings.
     let scores = context.gate.confidence;
