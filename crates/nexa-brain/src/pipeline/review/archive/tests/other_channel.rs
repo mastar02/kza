@@ -96,6 +96,21 @@ fn signal_replay_stays_on_the_right_view_and_never_supplies_a_missing_intent() {
             .remove("signal_trials")
             .unwrap();
         let v = &views[name];
+        // Computed independently from this S16 pair with signal_views.py
+        // in the lab. A rejected text may still have a valid signal.
+        let [peak, rms, dc, zeros, run, repeated, near, rails, x2, x4] = [
+            [2048, 2048, 2048, 0, 0, 1, 0, 0, 0, 0],
+            [32768, 1114, 12, 2557, 2554, 0, 2, 1, 3, 3],
+            [8192, 8192, 8192, 0, 0, 1, 0, 0, 0, 2560],
+            [8034, 577, 81, 2313, 2313, 0, 0, 0, 0, 0],
+        ][i];
+        assert_eq!(
+            v["levels"],
+            json!({"samples":2560,"peak_abs":peak,"rms_floor":rms,"bias_abs":dc,
+                "zeros":zeros,"zero_run":run,"repeat_frames":repeated,"near_full":near,
+                "rails":rails,"x2_limit":x2,"x4_limit":x4}),
+            "{name}"
+        );
         assert_eq!(
             v["replay"],
             json!({"primary_peak":0.0,"probe_peak":1.0,"primary_ms":80*n,"probe_ms":960})
