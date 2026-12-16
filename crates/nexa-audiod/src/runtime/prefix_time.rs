@@ -37,10 +37,10 @@ impl VoiceTimes {
     /// Use only the most recent qualifying evidence. A long earlier
     /// conversation in the same buffer must not move a later phrase back.
     /// Secondary delivery may have consumed a prefix before the trigger.
-    pub(super) fn take(&mut self, retained: usize) -> Option<Instant> {
+    pub(super) fn take(&mut self, retained: usize) -> Option<(Instant, Instant)> {
         let marks = std::mem::take(&mut self.0);
         let start = marks[PREROLL_MIN_VOICED_FRAMES - 1]?;
-        (start.age <= retained).then_some(start.arrived)
+        (start.age <= retained).then_some((start.arrived, marks[0]?.arrived))
     }
 }
 
@@ -69,11 +69,12 @@ mod tests {
             }
             for retained in 0..=15 {
                 let mut trial = VoiceTimes(times.0);
-                let expected = (15 - retained..15)
-                    .rev()
-                    .filter(|i| mask & (1 << i) != 0)
-                    .nth(2)
-                    .map(|i| arrival(t, i));
+                let mut voiced = (15 - retained..15).rev().filter(|i| mask & (1 << i) != 0);
+                let newest = voiced.next();
+                let expected = voiced
+                    .nth(1)
+                    .zip(newest)
+                    .map(|(start, end)| (arrival(t, start), arrival(t, end)));
                 assert_eq!(trial.take(retained), expected);
                 assert!(trial.take(15).is_none());
             }
@@ -91,6 +92,6 @@ mod tests {
         for _ in 0..3 {
             times.push(true, fresh);
         }
-        assert_eq!(times.take(6), Some(fresh));
+        assert_eq!(times.take(6), Some((fresh, fresh)));
     }
 }

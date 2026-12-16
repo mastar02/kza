@@ -141,12 +141,12 @@ fn capture_clock_thresholds_match_the_interval_reference_on_a_small_grid() {
                 for tail in [0, 1, 7, 22] {
                     for lag in [1, 18, 19, 23, 24] {
                         let left = CaptureWindow {
-                            first: at(t, i * 80),
+                            prefix: None,
                             trigger: at(t, i * 80),
                             last: at(t, (i + duration) * 80),
                         };
                         let right = CaptureWindow {
-                            first: at(t, j * 80 + lag),
+                            prefix: None,
                             trigger: at(t, j * 80 + lag),
                             last: at(t, (j + tail) * 80 + lag),
                         };
@@ -162,6 +162,78 @@ fn capture_clock_thresholds_match_the_interval_reference_on_a_small_grid() {
         }
     }
     assert_eq!(tested, 4900);
+}
+
+#[test]
+fn delayed_silent_trigger_includes_retained_speech_but_not_a_stalled_gap() {
+    let t = Instant::now();
+    for (first, last, veto) in [
+        (100, 200, true), // touches the start of the winning command
+        (300, 460, true), // the entire retained speech is a duplicate
+        (1199, 1210, true),
+        (1201, 1450, false),
+        (0, 199, false),     // a completed verifier was stalled before a new trigger
+        (4100, 4500, false), // a timestamp beyond the trigger is not evidence
+        (1050, 140, false),  // or out of order
+    ] {
+        let arb = WakeArbiter::default();
+        recorded(&arb, t, "hall", 200, 1200);
+        let time = FrameTime::new(at(t, 3000), at(t, 2700))
+            .with_preroll(Some((at(t, first), at(t, last))));
+        let claim = arb.begin_with_lead("living", time, 0.91, 0.2, [0.; 2]);
+        check(claim, at(t, 4200).into(), veto.then_some("hall"));
+    }
+}
+
+#[test]
+fn earlier_queued_recordings_cannot_republish_a_winners_prefix() {
+    let t = Instant::now();
+    let arb = WakeArbiter::default();
+    let time =
+        FrameTime::new(at(t, 2300), at(t, 2000)).with_preroll(Some((at(t, 580), at(t, 740))));
+    let winner = arb.begin_with_lead("hall", time, 0.5, 0.1, [0.; 2]);
+    check(winner, at(t, 2800).into(), None);
+    let queued = delayed(&arb, t, "living", 200, 4000);
+    check(
+        queued,
+        FrameTime::new(at(t, 4100), at(t, 600)),
+        Some("hall"),
+    );
+}
+
+#[test]
+fn prefixes_do_not_bridge_a_gap_or_shift_the_original_trigger_window() {
+    let t = Instant::now();
+    let interval = |start, end, trigger, last| CaptureWindow {
+        trigger: at(t, trigger),
+        last: at(t, last),
+        prefix: Some((at(t, start), at(t, end))),
+    };
+    for (a, b, expected) in [
+        (
+            interval(40, 120, 1600, 1650),
+            interval(120, 180, 3200, 3500),
+            true,
+        ),
+        (
+            interval(40, 120, 1600, 1650),
+            interval(121, 180, 3200, 3500),
+            false,
+        ),
+        (
+            interval(40, 120, 1600, 1650),
+            interval(650, 850, 3100, 3500),
+            true,
+        ),
+        (
+            interval(40, 120, 1600, 1650),
+            interval(650, 850, 3101, 3500),
+            false,
+        ),
+    ] {
+        assert_eq!(a.overlaps(b), expected);
+        assert_eq!(b.overlaps(a), expected);
+    }
 }
 
 mod multipeer;

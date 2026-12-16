@@ -24,7 +24,7 @@ const RESERVE_WINDOW: Duration = Duration::from_millis(2_500);
 pub(crate) struct FrameTime {
     decided: Instant,
     arrived: Instant,
-    speech_start: Instant,
+    prefix: Option<(Instant, Instant)>,
 }
 
 impl FrameTime {
@@ -32,16 +32,13 @@ impl FrameTime {
         Self {
             decided,
             arrived: arrived.min(decided),
-            speech_start: arrived.min(decided),
+            prefix: None,
         }
     }
 
-    /// Only extend the captured interval. A prefix can never shift the
-    /// trigger clock, affect the live ranking, or establish a new winner.
-    pub(crate) fn with_preroll(mut self, voice: Option<Instant>) -> Self {
-        if let Some(start) = voice {
-            self.speech_start = start.min(self.arrived);
-        }
+    /// A prefix cannot shift the trigger clock or increase the live rank.
+    pub(crate) fn with_preroll(mut self, voice: Option<(Instant, Instant)>) -> Self {
+        self.prefix = voice.filter(|&(a, b)| a <= b && b <= self.arrived);
         self
     }
 }
@@ -54,7 +51,7 @@ impl From<Instant> for FrameTime {
 
 #[derive(Debug, Clone, Copy)]
 struct CaptureWindow {
-    first: Instant,
+    prefix: Option<(Instant, Instant)>,
     trigger: Instant,
     last: Instant,
 }
@@ -63,8 +60,15 @@ impl CaptureWindow {
     fn overlaps(self, other: Self) -> bool {
         let earlier = self.trigger.min(other.trigger);
         let later = self.trigger.max(other.trigger);
-        later.duration_since(earlier) <= OVERLAP_WINDOW
-            || (self.first <= other.last && other.first <= self.last)
+        if later.duration_since(earlier) <= OVERLAP_WINDOW {
+            return true;
+        }
+        // A detector may cross on silence after the entire order was
+        // spoken. Keep the actual voiced prefix separate from the trigger.
+        // A pause (or a blocked verifier) does not turn the intervening
+        // time into microphone evidence against an unrelated utterance.
+        let intervals = |c: Self| std::iter::once((c.trigger, c.last)).chain(c.prefix);
+        intervals(self).any(|(a, b)| intervals(other).any(|(x, y)| a <= y && x <= b))
     }
 }
 
@@ -514,10 +518,10 @@ impl WakeArbiter {
         let FrameTime {
             decided: now,
             arrived,
-            speech_start,
+            prefix,
         } = time.into();
         let capture = CaptureWindow {
-            first: speech_start,
+            prefix,
             trigger: arrived,
             last: arrived,
         };
