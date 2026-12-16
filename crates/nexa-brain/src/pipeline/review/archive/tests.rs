@@ -4,6 +4,7 @@ mod fairness;
 mod incomplete;
 mod other_channel;
 mod signal_trials;
+mod wake_rates;
 
 use super::*;
 use nexa_proto::v1::UtteranceKind as K;
