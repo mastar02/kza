@@ -142,6 +142,45 @@ def test_exact_subtotals_and_compatible_but_not_additive_percentiles(order, view
         reject(tag, data)
 
 
+@pytest.mark.parametrize(
+    "impossible",
+    [
+        # Both inputs have 51 values of 100, so at least one sum is 200.
+        [101] * 99 + [102, 199],
+        # No pair can exceed the sum of both maxima.
+        [100] + [101] * 99 + [201],
+        # The maximum meets both joint bounds but the median cannot be
+        # below 101, even when all smaller values are paired with 100.
+        [99] * 51 + [103] * 48 + [107, 200],
+    ],
+)
+def test_valid_individual_series_and_total_cannot_mask_impossible_pairs(impossible):
+    first = stats([1] * 50 + [100] * 51)
+    second = first.copy()
+    both = stats(impossible)
+    assert both["n"] == 101
+    assert both["total_ns"] == first["total_ns"] + second["total_ns"]
+    ranks = check._ranks(101)
+    lower = [check._series(row, 101, ranks, "invalid_row") for row in (first, second)]
+    check._series(both, 101, ranks, "invalid_row")
+    with pytest.raises(Invalid, match="^not_paired$"):
+        check._combined(first, second, both, lower, ranks, "not_paired")
+
+
+def test_total_is_checked_even_when_all_individual_ranks_fit():
+    # Same quantiles and feasible total, but hidden work in one view.
+    x = stats(list(range(1, 102)))
+    y = stats([2] * 101)
+    both = stats([i + 2 for i in range(1, 102)])
+    ranks = check._ranks(101)
+    minima = [check._series(row, 101, ranks, "invalid_row") for row in (x, y)]
+    check._combined(x, y, both, minima, ranks, "not_paired")
+    both["total_ns"] -= 1
+    check._series(both, 101, ranks, "invalid_row")
+    with pytest.raises(Invalid, match="^not_paired$"):
+        check._combined(x, y, both, minima, ranks, "not_paired")
+
+
 @pytest.mark.parametrize("fault", ["extra", "count", "total", "bool"])
 def test_resealed_invalid_measurements_fail_closed(
     tag, fault, tmp_path, monkeypatch, capsys
