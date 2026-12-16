@@ -153,6 +153,17 @@ async fn question_boundaries_survive_in_either_reading() -> Result {
 }
 
 #[tokio::test]
+async fn asking_to_check_a_previous_change_cannot_authorize_the_switches() -> Result {
+    const POLITE: &str = "Nexa, ¿podés apagar la luz del hall y prender la luz?";
+    const CHECK: &str = "Nexa, ¿podés ver si se apagó la luz del hall y prendió la luz?";
+    // The pre-existing conditional veto has precedence over the past
+    // tense and over any courtesy marker. Check it on both readings.
+    const CONDITIONAL: &str = "non_immediate:subjunctive_cond";
+    vetoed(CHECK, CHECK, CONDITIONAL).await?;
+    either_reading(POLITE, CHECK, CONDITIONAL).await
+}
+
+#[tokio::test]
 async fn polite_requests_address_pauses_and_shared_targets_still_reach_both_lamps() -> Result {
     let off_hall = json!(["/api/services/light/turn_off", {"entity_id": HALL}]);
     let on_local = json!(["/api/services/light/turn_on", {"entity_id": LIVING}]);
@@ -174,6 +185,18 @@ async fn polite_requests_address_pauses_and_shared_targets_still_reach_both_lamp
         (
             "Nexa, ¿podés apagar la luz del hall y del living?",
             [&off_hall, &off_local],
+        ),
+        (
+            "Nexa, ¿podés apagar la luz del hall y prender la luz?",
+            [&off_hall, &on_local],
+        ),
+        (
+            "Nexa, ¿podés apagar la luz del hall y prender la luz",
+            [&off_hall, &on_local],
+        ),
+        (
+            "¿Nexa ? ¿podés apagar la luz del hall y prender la luz?",
+            [&off_hall, &on_local],
         ),
         (
             "Nexa, podrías encender la luz del living y del hall?",
