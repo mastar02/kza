@@ -56,3 +56,69 @@ No se mide la calibración de firmware del XVF3800, una cadena estéreo
 física, la primera detección, el efecto del arbitraje, la transcripción,
 la autorización ni la ejecución. Una coincidencia de nombre no demuestra
 una orden. El informe no habilita cambios en producción.
+
+## Reproducción
+
+El prerregistro de `fdaac314d90317e91d22fcb38022ef8637fb1926` se
+verifica por contenido. Usar Linux como `yo`, checkout limpio del
+lector, el entorno Python de [WAKE_SIGNAL](WAKE_SIGNAL.md) y los pesos
+fijados por `nexa_ml.wake_replay`. Definir `L` como la raíz externa de
+los bancos y `OUT` como un directorio nuevo fuera de Git y de los
+insumos. Los tres bancos se ejecutan en procesos CPU separados. Cada
+uno hace una llamada inicial con ceros fuera de la medición.
+
+```bash
+set -euo pipefail
+umask 077
+RUNNER=tests-v2/voice_lab/mic_levels.py
+BANKS=(--tune "$L/tune" --guard "$L/guard" --holdout "$L/holdout")
+CUDA_VISIBLE_DEVICES='' python -B "$RUNNER" "$OUT" "${BANKS[@]}" \
+  --assets "$L/assets"
+```
+
+Conservar el valor `sha256` que imprime la ejecución para `run.json`.
+Para verificar en otro proceso, asignar a `PIN` ese valor registrado,
+sin recalcularlo desde el archivo que se inspecciona. Mantener la
+misma revisión y versión de NumPy.
+
+```bash
+python -B "$RUNNER" "$OUT" "${BANKS[@]}" --verify "$PIN"
+```
+
+La verificación no necesita ONNX Runtime ni ejecuta modelos. Comprueba
+los manifiestos y WAV completos, las huellas de código, los cuatro
+identificadores de pesos fijados por el worker, el orden de las vistas,
+las mezclas y la consistencia de resultados y decisión. Si se indica
+además `--assets "$L/assets"`, verifica otra vez los bytes de los pesos.
+El lector reconstruye los cruces usando los máximos y posiciones
+registrados. La huella externa vincula las mediciones originales,
+incluidos los tiempos. Volver a evaluar el detector requeriría una
+nueva ejecución. Ningún modo crea WAV.
+
+### Convenciones numéricas e informe
+
+- La semilla PCG64 es el entero hexadecimal del SHA-256 completo del
+  WAV. El ruido normal pasa por la recurrencia
+  `y[n] = x[n] + 0,82 y[n-1]`. Se aplica a la señal entera un único
+  factor calculado sobre la región anotada. El prefijo original ya
+  escalado participa en la ecuación cuadrática del RMS de fondo, incluido
+  el producto cruzado con la realización del ruido.
+- Las tres variantes de una mezcla comparten sus bytes float64.
+  La ganancia se aplica antes de convertir a float32. El detector
+  recibe la señal directamente. Solo se replica su truncamiento a
+  PCM16 para calcular la huella de control, recortando a ±1 y
+  multiplicando por 32767. No se realimenta esa copia. Se cuentan
+  por separado módulos ≥ 1, > 1 y ≥ 0,99 antes del recorte del worker.
+- `banks` contiene totales y grupos `request`, `addressed_control` y
+  `unaddressed`. `views` resume los niveles, cruces y tiempos p50,
+  p95 y p99. `pairs` va de la primera vista a la segunda, por ejemplo
+  `A0_to_A+6`. `delta_peak_ppm` expresa el cambio del máximo en
+  millonésimas. `tail_above` cuenta máximos que superan o igualan el
+  umbral en los diez bloques adicionales. No sitúa el primer cruce.
+- `criterion` evalúa −6 y +6 dB frente a 0 dB por separado para cada cabeza.
+  El cálculo exige al menos una ganancia en ajuste y otra en primera
+  reserva, y aplica los vetos por señal en todas las mezclas.
+  `gains_in_every_mix` indica además si hubo ganancias en cada una.
+  Una señal puede contribuir en tres mezclas correlacionadas.
+  Los intervalos de Wilson son descriptivos. El informe no selecciona
+  automáticamente una configuración de captura.
