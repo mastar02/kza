@@ -45,3 +45,16 @@ correcciones, disputas y más de un dispositivo.
   de geometría no recupera ningún apagado. Un resultado favorable solo
   habilita seguir en el laboratorio. La ausencia de voz en el primer
   intervalo no es una etiqueta fiable de lo dicho.
+
+## Revisión del 16 de diciembre tras C
+
+C, en `293b8e39`, reprodujo el resultado de B sin cambiar entregas. La
+traza sintética de dos posiciones del primer apagado muestra que exigía
+que los 15 cuadros llegaran hasta el origen de un búfer de 24. No se
+armó el mecanismo. El contraste D observará la continuidad de los cuadros
+realmente usados, con los mismos permisos, reloj y controles descritos
+para C. Para un segundo prefijo de 14 cuadros se probará conservar solo
+el último cuando el penúltimo siga dentro del criterio de fondo de los
+primeros 30. Si entró voz antes no se recuperará un borde parcial. Debe
+seguir cabiendo todo el contexto en los 15 cuadros ordinarios. Los
+criterios de descarte de C se mantienen. No es una propuesta de release.
