@@ -151,7 +151,7 @@ impl Run {
     }
 }
 
-#[cfg(test)]
 mod channel_envelope;
+pub(in crate::pipeline::review::archive) use channel_envelope::PairMeasurement;
 #[cfg(test)]
 mod tests;

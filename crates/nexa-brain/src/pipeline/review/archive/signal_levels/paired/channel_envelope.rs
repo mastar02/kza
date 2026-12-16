@@ -1,13 +1,85 @@
-//! AC1. Constructed signals only. No runtime call site or serialization.
+//! AC1 compares the timing of RMS envelopes. AC2 retains a compact
+//! diagnostic in the existing attachment. Neither identifies speech.
 
 use super::super::NEAR_FULL;
 use super::{FRAME_BYTES, HALF, MAX_SAMPLES, PairWindows, powers};
+use serde::Serialize;
+use zeroize::Zeroizing;
 
 const LIMIT: usize = 12;
 const GUARD: usize = LIMIT + 1;
 const STRONG: f64 = 0.93;
 const MARGIN: f64 = 0.05;
 const PERIODIC: f64 = 0.90;
+
+// Separate the two serializable views. The attachment itself cannot be
+// serialized, and a missing contrast is distinct from a measured zero lag.
+#[derive(Clone, Copy)]
+pub(in crate::pipeline::review::archive) struct PairMeasurement {
+    windows: PairWindows,
+    envelope: Envelope,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(in crate::pipeline::review::archive) struct Envelope {
+    strong_at_zero: u8,
+    confident_halves: u8,
+    contrast: Option<Counts>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Counts {
+    ticks_10ms: i8,
+    live_zero: u16,
+    live_corrected: u16,
+    other_zero: u16,
+    other_corrected: u16,
+}
+
+const _: () = assert!(size_of::<Envelope>() <= 14);
+const _: () = assert!(size_of::<PairMeasurement>() <= 38);
+// Two phases of 20 ms blocks. At most one window per 10 ms step.
+const _: () = assert!(2 * (MAX_SAMPLES / (2 * HALF)) <= u16::MAX as usize);
+
+impl PairMeasurement {
+    pub(in crate::pipeline::review::archive) fn measure(live: &[u8], other: &[u8]) -> Option<Self> {
+        let windows = PairWindows::measure(live, other)?;
+        let assessment = assess(live, other)?;
+        let envelope = Envelope {
+            strong_at_zero: assessment.strong_at_zero,
+            confident_halves: assessment.confident_halves,
+            contrast: assessment.contrast.map(Counts::from),
+        };
+        Some(Self { windows, envelope })
+    }
+
+    pub(in crate::pipeline::review::archive) fn parts(&self) -> (&PairWindows, &Envelope) {
+        (&self.windows, &self.envelope)
+    }
+}
+
+impl From<Contrast> for Counts {
+    fn from(c: Contrast) -> Self {
+        // Only AC2 sums the two overlapping 20 ms phases on AC1's common
+        // support. These are quiet/strong window counts, not independent
+        // events, gap counts or elapsed durations. PW1 keeps both phases.
+        let totals = |p: PairWindows| {
+            (
+                p.aligned.live_quiet_other_strong + p.shifted.live_quiet_other_strong,
+                p.aligned.other_quiet_live_strong + p.shifted.other_quiet_live_strong,
+            )
+        };
+        let (live_zero, other_zero) = totals(c.zero);
+        let (live_corrected, other_corrected) = totals(c.corrected);
+        Self {
+            ticks_10ms: c.ticks_10ms,
+            live_zero,
+            live_corrected,
+            other_zero,
+            other_corrected,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Assessment {
@@ -34,8 +106,8 @@ fn assess(live: &[u8], other: &[u8]) -> Option<Assessment> {
     }
     // Local scratch only. Validate every sample, including the unused margins
     // and short clips, before allowing a well-formed abstention.
-    let mut a = [0.0; MAX_SAMPLES / HALF];
-    let mut b = [0.0; MAX_SAMPLES / HALF];
+    let mut a = Zeroizing::new([0.0; MAX_SAMPLES / HALF]);
+    let mut b = Zeroizing::new([0.0; MAX_SAMPLES / HALF]);
     let left = live.as_chunks::<{ HALF * 4 }>().0;
     let right = other.as_chunks::<{ HALF * 2 }>().0;
     for (i, (x, y)) in left.iter().zip(right).enumerate() {

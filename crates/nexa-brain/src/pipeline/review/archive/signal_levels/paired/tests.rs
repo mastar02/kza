@@ -1,8 +1,8 @@
 //! Constructed S16 only. No fixtures, inference, playback or archive access.
 #![allow(clippy::unwrap_used)]
 
-use super::super::{Levels, PairWindows, tests::encode};
-use super::Phase;
+use super::super::{Levels, tests::encode};
+use super::{PairWindows, Phase};
 use serde_json::{json, to_value};
 
 fn s16(samples: &[i16]) -> Vec<u8> {

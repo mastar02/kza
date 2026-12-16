@@ -70,6 +70,75 @@ fn query(generation: &str) -> String {
 }
 
 #[tokio::test]
+async fn channel_timing_requires_the_exact_opt_in_and_the_same_live_window() {
+    let (_dir, r) = opened(true).await;
+    let (rev, id, ticket) = stage(&r).await;
+    let mut request: Value = serde_json::from_str(&query(&rev)).unwrap();
+    let invalid = |s: String| {
+        assert_eq!(
+            r.transcript_page(&s, NOW).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    };
+    request["channel_timing"] = json!(true);
+    invalid(request.to_string());
+    request["quality_reasons"] = json!(true);
+    let wire = request.to_string();
+    for bad in [
+        json!(false),
+        Value::Null,
+        json!(1),
+        json!("true"),
+        json!({}),
+        json!([true]),
+    ] {
+        request["channel_timing"] = bad;
+        invalid(request.to_string());
+    }
+    invalid(format!(
+        r#"{},"channel_timing":true}}"#,
+        wire.trim_end_matches('}')
+    ));
+    invalid(json!(["private_review", "living", rev, 0, true, true]).to_string());
+    let read = |s: &str| r.transcript_page(s, NOW).unwrap();
+    assert!(!read(&wire).contains("channel_timing"));
+    let checked = r
+        .measure_signal_pair(
+            &rev,
+            id,
+            ticket,
+            &replay(),
+            || NOW,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    r.finish_signal(&rev, id, checked, Ok(&replay()), NOW);
+    let encoded = read(&wire);
+    assert_eq!(encoded.matches("channel_timing").count(), 1);
+    let mut doc: Value = serde_json::from_str(&encoded).unwrap();
+    let other = &mut doc["rows"][0]["signal_trials"]["other_neutral"];
+    assert!(other["paired_windows"].is_object());
+    // One 80 ms frame cannot support a two-half estimate.
+    assert_eq!(
+        other.as_object_mut().unwrap().remove("channel_timing"),
+        Some(json!({"strong_at_zero":0,"confident_halves":0,"contrast":null}))
+    );
+    request.as_object_mut().unwrap().remove("channel_timing");
+    assert_eq!(doc.to_string(), read(&request.to_string()));
+    assert!(!read(&query(&rev)).contains("channel_timing"));
+    assert!(!encoded.contains(&turn().utterance_id));
+    let changing = r.register_change().unwrap();
+    assert!(r.transcript_page(&wire, NOW).is_err());
+    drop(changing);
+    r.forget(&turn().utterance_id);
+    assert!(!read(&wire).contains("channel_timing"));
+    r.configure(request_state(false, ""), Arc::new(TestClock))
+        .await
+        .unwrap();
+    assert!(r.transcript_page(&wire, NOW).is_err());
+}
+
+#[tokio::test]
 async fn optional_work_respects_busy_lock_live_voice_cancellation_and_wall_expiry() {
     let (_dir, r) = opened(true).await;
     let (rev, id, ticket) = stage(&r).await;

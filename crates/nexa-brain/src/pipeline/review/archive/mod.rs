@@ -38,6 +38,14 @@ const NEWEST_UNIX_MS: u64 = 45_000;
 const MAX_PCM_BYTES: usize = 12 * 16_000 * 4;
 const MAX_PAGE: usize = 24;
 
+/// Requested fields on one private page, independent of access checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Detail {
+    Basic,
+    Quality,
+    ChannelTiming,
+}
+
 // Internal correlation only. The caller additionally binds the authorization
 // window, capture epoch and producer. Never include this in a page or event.
 pub(super) struct OtherRequest {
@@ -908,7 +916,7 @@ impl Archive {
         before: u64,
         now: u64,
     ) -> Option<Value> {
-        self.private_page(room, room_id, before, now, false)
+        self.private_page(room, room_id, before, now, Detail::Basic)
     }
 
     /// Page by immutable, window-relative sequence. Never serve keys,
@@ -919,8 +927,9 @@ impl Archive {
         room_id: &str,
         before: u64,
         now: u64,
-        quality_reasons: bool,
+        detail: Detail,
     ) -> Option<Value> {
+        let quality_reasons = detail != Detail::Basic;
         let mut rows = Vec::new();
         let mut unreadable = HashSet::new();
         let mut candidates = self
@@ -1024,7 +1033,7 @@ impl Archive {
                 item["channels"] = pair.card();
             }
             if let Some(series) = &row.signals {
-                item["signal_trials"] = series.card(&self.cipher, row, quality_reasons);
+                item["signal_trials"] = series.card(&self.cipher, row, detail);
             }
             rows.push(item);
             if last {

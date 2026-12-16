@@ -60,7 +60,11 @@ fn only_the_other_card_gets_one_whole_pair_even_when_its_text_is_empty() {
         assert_eq!(after, before);
         let doc = page(&mut a);
         let trials = &doc["rows"][0]["signal_trials"];
-        assert_eq!(doc.to_string().matches("paired_windows").count(), 1);
+        let wire = doc.to_string();
+        assert_eq!(wire.matches("paired_windows").count(), 1);
+        for field in ["strong_at_zero", "confident_halves", "ticks_10ms"] {
+            assert!(!wire.contains(field));
+        }
         let fields = |blocks| {
             json!({
                 "blocks":blocks,"both_quiet":0,"live_quiet_other_strong":0,
