@@ -182,6 +182,31 @@ fn reply(request: &ReviewFetch) -> Result<ReviewSealed> {
     pair::seal(request, pcm).ok_or_else(|| "synthetic sealing failed".into())
 }
 
+fn assert_pair_counts(trials: &Value, frames: u32) {
+    // Both fixture channels are strong throughout. Each 80 ms frame
+    // contributes four 20 ms blocks, minus one at the shifted boundary.
+    let steady = |blocks: u32| {
+        json!({
+            "blocks": blocks, "both_quiet": 0,
+            "live_quiet_other_strong": 0, "other_quiet_live_strong": 0,
+            "live_gap": 0, "other_gap": 0
+        })
+    };
+    let expected = json!({"aligned": steady(4 * frames), "shifted": steady(4 * frames - 1)});
+    for name in ["neutral", "other_neutral", "peak", "hp100"] {
+        let view = &trials[name];
+        let pair = name == "other_neutral" && frames > 1;
+        // The one-frame fixture is ineligible for levels and comparison.
+        let fields = if frames == 1 {
+            3
+        } else {
+            5 + usize::from(pair)
+        };
+        assert_eq!(view.as_object().map(|v| v.len()), Some(fields));
+        assert_eq!(view.get("paired_windows"), pair.then_some(&expected));
+    }
+}
+
 async fn paired_neutrals(frames: u32, live: usize, ambiguous: bool) -> Result {
     let (mut h, ha, llm, mut events) = setup_with_home(false).await?;
     private_review::private_mode(&mut h, true).await?;
@@ -241,16 +266,12 @@ async fn paired_neutrals(frames: u32, live: usize, ambiguous: bool) -> Result {
     }
     assert_eq!(trials["other_neutral"]["text"], "Nexa, apagá el escritorio");
     assert_eq!(trials["other_neutral"]["guess"]["intent"], "room_off");
+    assert_pair_counts(trials, frames);
     if frames == 1 {
-        assert!(
-            trials
-                .as_object()
-                .is_some_and(|t| t
-                    .values()
-                    .all(|v| v.as_object().is_some_and(|f| f.len() == 3
-                        && !f.contains_key("levels")
-                        && !f.contains_key("replay"))))
-        );
+        assert!(trials.as_object().is_some_and(|t| {
+            t.values()
+                .all(|v| v.get("levels").is_none() && v.get("replay").is_none())
+        }));
     } else {
         for (name, peak) in [
             ("neutral", 4096),
@@ -259,7 +280,6 @@ async fn paired_neutrals(frames: u32, live: usize, ambiguous: bool) -> Result {
             ("hp100", 16068),
         ] {
             let view = &trials[name];
-            assert_eq!(view.as_object().map(|v| v.len()), Some(5));
             let stats = &view["levels"];
             assert_eq!(stats["samples"], frames * 1280);
             assert_eq!(stats["peak_abs"], peak);
