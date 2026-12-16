@@ -189,20 +189,32 @@ def test_exact_untrimmed_wave_with_paired_background_and_real_edges(profile):
     [
         None,
         [1.0] * 320,
-        np.zeros(320, np.float32),
         np.ones(319, np.float32),
         np.ones(256001, np.float32),
         np.ones((2, 640), np.float32),
         np.ones(640, np.float64),
         np.full(320, np.nan, np.float32),
         np.full(320, np.inf, np.float32),
-        np.r_[np.zeros(50000), np.ones(300)].astype(np.float32),
     ],
 )
-def test_invalid_source_never_publishes_manifest(tmp_path, bad):
-    out = tmp_path / "ks1-bank-a"
-    with pytest.raises(Invalid):
-        ks.freeze(tmp_path, out, lambda *args: bad)
+def test_invalid_source_never_publishes_manifest(workspace, bad):
+    out = workspace / "ks1-bank-a"
+    with pytest.raises(Invalid, match="^ks1_synthesis$"):
+        ks.freeze(workspace, out, lambda *args: bad)
+    assert not (out / "manifest.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    "bad,error",
+    [
+        (np.zeros(320, np.float32), "hf2_empty"),
+        (np.r_[np.zeros(50000), np.ones(300)].astype(np.float32), "ks1_lead"),
+    ],
+)
+def test_unusable_onset_never_publishes_manifest(workspace, bad, error):
+    out = workspace / "ks1-bank-a"
+    with pytest.raises(Invalid, match=f"^{error}$"):
+        ks.freeze(workspace, out, lambda *args: bad)
     assert not (out / "manifest.jsonl").exists()
 
 
@@ -263,3 +275,19 @@ def test_changed_wave_during_freeze_blocks_publication(workspace):
     with pytest.raises(Invalid, match="ks1_wav"):
         ks.freeze(workspace, out, tamper)
     assert count == 216 and not (out / "manifest.jsonl").exists()
+
+
+def test_adapter_checks_closed_bank_before_publishing_proof(workspace, monkeypatch):
+    import speaker_model as model
+
+    out = workspace / "ks1-bank-a"
+    monkeypatch.setattr(model, "synthesizer", lambda _: synth)
+
+    def after_manifest(_):
+        assert (out / "manifest.jsonl").is_file()
+        (out / "blind-1-900-0.wav").write_bytes(b"changed")
+
+    monkeypatch.setattr(model, "preflight", after_manifest)
+    with pytest.raises(Invalid, match="^ks1_wav$"):
+        model.run(workspace, out)
+    assert not out.with_suffix(".json").exists()

@@ -194,6 +194,9 @@ def run(root, out):
             manifest=pin,
         )
     )
+    # A manifest is not a completion marker. Reopen every sealed WAV
+    # after checking the renderer again, before issuing its sidecar.
+    require(reserve.verify(root, out, pin) == pin, "ks_verification")
     publish(proof, data)
     require(exp.digest(proof) == sha(data), "ks_proof")
     return pin
