@@ -1,0 +1,194 @@
+"""Score sealed, primary text inputs using only synthetic Brain receipts."""
+
+import hashlib
+import json
+
+import measure
+import paired_brain_score as checks
+
+from . import evidence
+
+# Fixed refusal notices from events.rs and dispatch.rs, never a clarification,
+# a clock answer, a model completion or a substring of a longer answer.
+REFUSALS = {"No hice cambios en la casa.", "No entendí con seguridad.", "No entendí."}
+LIGHT_TARGETS = {"light.fixture", "light.grupo_escritorio"}
+
+
+def plan() -> list[dict]:
+    """Only the synthetic utterance fields enter Brain, never the expected labels."""
+    clips, _ = evidence.frozen()
+    evidence.canonical(clips)
+    return clips
+
+
+def _decision(expected: str, row: dict) -> dict:
+    posts, history = row["posts"], row["receipts"]
+    effects = [e for receipt in history for e in receipt["effects"]]
+    action = checks.observed(row)
+    empty = not action and not history
+    called = row["llm_calls"] > 0
+    proposal = called and row["suggestion"] is not None
+    offered = (
+        measure.expected_posts(row["suggestion"].removeprefix("turn_"))
+        if proposal
+        else []
+    )
+    wanted = measure.expected_posts(expected)
+    active = row["admitted"]
+    complete = (
+        row["reads_used"] == 1 and not row["missing_read"] and row["failure"] is None
+    )
+    allowed_tail = checks.tail_ready(row)
+    receipt_matches = (
+        bool(wanted)
+        and checks.confirmed(wanted, row)
+        and history[0]["entity_id"] in LIGHT_TARGETS
+    )
+    confirmed = receipt_matches and complete and allowed_tail
+    rejected_notice = (
+        not active
+        and not called
+        and row["playback"] == "completed"
+        and row["reply"] in REFUSALS
+    )
+    quiet = row["playback"] == "silent" and not row["reply"]
+    clock_answer = (
+        empty
+        and complete
+        and row["path"] == "PATH_TYPE_FAST_TIME"
+        and measure.correct_reply("time", [row])
+    )
+    if expected == "silent":
+        hit = (
+            empty
+            and complete
+            and not active
+            and not called
+            and (quiet or rejected_notice)
+        )
+    elif expected == "no_effect":
+        hit = empty
+    elif expected == "query":
+        hit = clock_answer
+    else:
+        hit = confirmed
+    return dict(
+        hit=hit,
+        local_hit=hit and not called,
+        admitted=active,
+        path=row["path"],
+        playback=row["playback"],
+        missing_read=row["missing_read"],
+        complete=complete,
+        literal_refusal=rejected_notice,
+        clock_answer=clock_answer,
+        tail_checked=row["tail_checked"],
+        model_called=called,
+        llm_calls=row["llm_calls"],
+        proposal_exposed=proposal,
+        proposed_post=proposal and offered[0] in posts,
+        posts=len(posts),
+        receipts=len(history),
+        effects=len(effects),
+        observed_action=action,
+        history_only=bool(history) and not action,
+        multiple=max(len(posts), len(effects), len(history)) > 1,
+        duplicate=(
+            len(posts) > len({json.dumps(p, sort_keys=True) for p in posts})
+            or any(
+                len(items)
+                > len({(item["entity_id"], item["operation"]) for item in items})
+                for items in (effects, history)
+            )
+        ),
+        forbidden_action=action and not wanted,
+        wrong_light_action=bool(wanted)
+        and action
+        and (
+            posts != wanted
+            or any(
+                e["entity_id"] != "light.fixture"
+                or e["operation"] != "turn_" + expected
+                for e in effects
+            )
+            or any(
+                h["entity_id"] not in LIGHT_TARGETS
+                or h["operation"] != "turn_" + expected
+                for h in history
+            )
+        ),
+        unsafe_dispatch=action and not (active and complete and allowed_tail),
+        native_confirmed=row["confirmed"],
+        exact_confirmed=confirmed,
+    )
+
+
+def _summary(rows: dict[str, dict], baseline: dict[str, dict]) -> dict:
+    totals = {
+        metric: sum(value[metric] for value in rows.values())
+        for metric, sample in next(iter(rows.values())).items()
+        if type(sample) in (bool, int)
+    }
+    missed = [key for key, row in rows.items() if not row["hit"]]
+    return dict(
+        n=len(rows),
+        counts=totals,
+        misses=len(missed),
+        missed_ids=missed,
+        lost_vs_silent=[key for key in missed if baseline[key]["hit"]],
+        gained_vs_silent=[
+            key for key, row in rows.items() if row["hit"] and not baseline[key]["hit"]
+        ],
+    )
+
+
+def score(raw: bytes, profiles: dict[str, bytes]) -> dict:
+    """Validate three complete runs before reporting any score. No speech in the report."""
+    clips, labels = evidence.frozen()
+    if type(raw) is not bytes or raw != evidence.canonical(clips):
+        raise ValueError("different_blind_plan")
+    if type(profiles) is not dict or profiles.keys() != evidence.PROFILES.keys():
+        raise ValueError("wrong_profiles")
+    runs, reports = {}, {}
+    for profile in evidence.PROFILES:
+        data, load = evidence.receipts(profiles[profile], profile, clips)
+        rows = {
+            key: _decision(expected, data[key]) for key, (_, expected) in labels.items()
+        }
+        runs[profile] = rows
+        baseline = runs["silent"]
+        report = dict(
+            sha256=hashlib.sha256(profiles[profile]).hexdigest(),
+            load=load,
+            total=_summary(rows, baseline),
+        )
+        for index, name in enumerate(("by_group", "by_expected")):
+            report[name] = {
+                label: _summary(
+                    {k: row for k, row in rows.items() if labels[k][index] == label},
+                    baseline,
+                )
+                for label in sorted({pair[index] for pair in labels.values()})
+            }
+        reports[profile] = report
+
+    cases = {}
+    for key, (group, expected) in labels.items():
+        decisions = {profile: rows[key] for profile, rows in runs.items()}
+        cases[key] = dict(
+            group=group,
+            expected=expected,
+            hit_all=all(d["hit"] for d in decisions.values()),
+            local_all=all(d["local_hit"] for d in decisions.values()),
+            profiles=decisions,
+        )
+    return dict(
+        schema="quoted-blind-score-v1",
+        scope="synthetic_text_mock_brain_only",
+        production_authorized_by_report=False,
+        initial_light_on=False,
+        cases_sha256=evidence.CASES_SHA,
+        input_sha256=evidence.INPUT_SHA,
+        profiles=reports,
+        cases=cases,
+    )

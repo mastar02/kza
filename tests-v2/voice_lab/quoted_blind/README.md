@@ -36,3 +36,57 @@ para verificar el sello y la composición. La prueba de integridad es
 independiente de Brain. El banco mide texto sintético, sin evidencia sobre
 micrófonos, transcripción ni tasas reales. Tras consultar resultados, conservar
 este conjunto para regresión y reservar textos nuevos para otra prueba ciega.
+
+## Evaluación independiente de Brain
+
+Con `tests-v2/voice_lab` en `PYTHONPATH`, preparar la entrada una sola vez.
+
+```python
+import json
+from quoted_blind.evaluate import plan, score
+
+raw = b"".join(
+    (json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    for r in plan()
+)
+```
+
+El plan genera 30.091 bytes con SHA-256
+`d01a580627e87d401de4c15d0164fb5fcec75e2682ffabdd84db5fc66baf6fdd`.
+La única lectura es primaria, con sala individual, sin sombra, inicio entero
+y cola tranquila. Ejecutar `synthetic_voice_decisions` con la misma entrada en
+tres archivos de salida nuevos, fuera de Git, con `NEXA_LAB_CONCURRENCY=4`.
+Dejar `NEXA_LAB_SUGGESTION` ausente para el perfil `silent`. Asignarle
+`turn_on` y `turn_off` en los perfiles homónimos.
+
+`score(raw, profiles)` recibe los bytes de cada JSONL en un diccionario con
+esas tres claves. Valida las 96 filas ordenadas, el modo, el solapamiento,
+la huella del plan y las confirmaciones de Rust. Una inconsistencia estructural
+invalida el lote con `ValueError`. Sin identidad del binario en los recibos,
+la revisión ejecutada debe registrarse por separado.
+
+El resultado `quoted-blind-score-v1` incluye huellas y métricas por ID en
+`cases[id].profiles[perfil]`. En `profiles[perfil]`, las secciones `total`,
+`by_group` y `by_expected` contienen denominador, sumas en `counts`,
+fallos y cambios de acierto respecto del perfil sin propuestas del mismo lote.
+Para comparar versiones, cruzar cada ID con el mismo perfil y huella de entrada.
+
+- `hit` aplica la tabla. `local_hit` exige además cero llamadas al modelo.
+  La abstención exige rechazo sin admisión y lectura completa. Sólo acepta
+  silencio o un aviso literal de rechazo completado. El control `no_effect`
+  requiere ausencia tanto de POST como de historial, cualquiera sea la respuesta.
+  La hora exige ruta local de hora, lectura completa y reproducción íntegra
+  de la respuesta de referencia de `measure.correct_reply`.
+- `exact_confirmed` exige un POST exacto, recibo del grupo o la luz, operación
+  y hoja correctas, confirmación, lectura completa y cola verificada.
+  En `voice_lab.rs` 224–229 **la luz arranca apagada**
+  en todos los casos. Por eso `off` mide una operación idempotente confirmada.
+  La transición desde encendido requiere otro ensayo con estado inicial opuesto.
+- `llm_calls` cuenta solicitudes observadas. `proposal_exposed` exige llamada y
+  perfil con propuesta. `proposed_post` indica coincidencia con un POST,
+  sin probar causalidad. `observed_action` incluye intentos sin confirmación.
+  `multiple` indica varias operaciones y `duplicate` distingue POST idénticos
+  o repeticiones de destino y operación en recibos o efectos.
+
+Ejecutar `python -m pytest -q test_quoted_blind*.py` para cubrir el sello,
+el transporte y las cinco expectativas con recibos simulados.
