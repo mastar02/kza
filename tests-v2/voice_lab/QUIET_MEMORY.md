@@ -77,3 +77,41 @@ toda la cola, incluso tras una coincidencia temprana o un puntaje saturado.
    Un cruce experimental no acredita un inicio PC2 ni su desenlace. Una
    transición abrupta también puede excitar el detector. El efecto medido
    incluye esa frontera. No extrapolar a las salas ni autorizar despliegues.
+
+## Reproducción y lectura
+
+Desde un checkout limpio, con los recursos locales sellados de QF1 y
+`tune`, usar rutas absolutas canónicas y un archivo de salida nuevo.
+
+```sh
+umask 077
+nice -n 10 python -B tests-v2/voice_lab/quiet_memory.py \
+  --assets "$L/assets" --bank "$L/tune" --output "$L/rc37qd2.json"
+sha256sum "$L/rc37qd2.json"
+python -B -m pytest -p no:cacheprovider -q \
+  tests-v2/voice_lab/test_quiet_memory.py tests-v2/voice_lab/test_quiet_floor.py
+```
+
+- `criterion.primary_exclusive_first` aplica el criterio principal.
+  `primary_reverse`, `probe_exclusive_first` y `probe_reverse` conservan los
+  otros contrastes. Se cuentan pares, sin ponderarlos como llamados reales.
+- En `overall` y `by.prefix`, `by.tail`, `by.length`, la fila de `by_frame`
+  de índice 0 representa +1. Los índices 14 y 25 representan +15 y +26.
+  `changed` designa el prefijo experimental y `control` el fondo continuo.
+  `rise` empieza una racha, `carry` la continúa y `first` es el primer cruce
+  de ese brazo. `direct` y `reverse` requieren ambos historiales sin cruces
+  previos. `only_prior` indica exclusividad con un cruce anterior en al
+  menos un brazo. Se cuentan todos los cuadros con ventana completa en
+  laboratorio, incluso los de P12 a partir de su propio cuadro 12.
+- `pairs_15_25` cuenta una vez cada par que satisface el indicador en
+  cualquier cuadro de la banda. Las categorías pueden solaparse entre
+  cuadros. `last_diff` es un histograma del último cuadro diferente, con
+  0 para la igualdad en toda la cola. `stable_from` cuenta pares iguales
+  desde el cuadro indicado inclusive hasta +40. `max_delta` es la mayor
+  diferencia absoluta de puntaje entre los dos brazos en ese cuadro.
+- Al repetir la ejecución con otra salida, comparar `measurements_sha256`.
+  Cubre `overall`, `by`, `controls`, `criterion` y la huella ordenada
+  `paired_input_scores_sha256` en JSON compacto de claves ordenadas. Las
+  huellas de puntajes cubren float32 little-endian desde la primera ventana
+  completa. Las duraciones quedan fuera de esta comprobación. El informe
+  sólo se publica al completar todos los controles, en modo 0600.
