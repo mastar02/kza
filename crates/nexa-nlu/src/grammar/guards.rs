@@ -67,7 +67,25 @@ pub(crate) fn negative_light_switch(core: &str) -> bool {
             && super::rooms::resolve_room(scope, None, Domain::Light, noun).is_ok())
 }
 
-/// Determine why speech with device evidence cannot authorize an immediate action.
+// A negation with an ambiguous verb and an exact room may refer to money
+// or to a switch. Veto only. Never turn "pagues" into a lighting verb, even
+// for a reply, or strip punctuation for the positive command grammar.
+fn ambiguous_prohibition(folded: &str) -> bool {
+    let Some(("no" | "nunca" | "jamas" | "tampoco", body)) = folded.split_once(' ') else {
+        return false;
+    };
+    let body = body.strip_prefix("me ").unwrap_or(body);
+    let Some(("pagues" | "pague", target)) = body.split_once(' ') else {
+        return false;
+    };
+    let target = target
+        .strip_prefix("el ")
+        .or_else(|| target.strip_prefix("la "))
+        .unwrap_or(target);
+    super::canonical_room(target).is_some()
+}
+
+/// Determine why speech cannot authorize an immediate action.
 pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
     let folded = words(core);
     let has_device = folded.split_whitespace().any(|w| entity_at(w).is_some());
@@ -79,7 +97,15 @@ pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
     {
         return Some(GrammarBlock::InvalidBrightness);
     }
-    if !has_device && !has_action && !negative_light_switch(core) {
+    // A remembered question can be about the clock, with no appliance
+    // token. Do not mistake the quoted question for a live request.
+    if !has_device
+        && !has_action
+        && !negative_light_switch(core)
+        && !negative_light_switch(&folded)
+        && !ambiguous_prohibition(&folded)
+        && !recalled_question(&folded)
+    {
         return None;
     }
     if let Some(reason) = speech_context(core, &folded) {
@@ -89,6 +115,14 @@ pub(crate) fn non_immediate(core: &str) -> Option<GrammarBlock> {
         return Some(GrammarBlock::Information);
     }
     (has_device && has_deferral_time(&folded)).then_some(GrammarBlock::Deferred)
+}
+
+// A clock mention with reported speech can contain an intact time query.
+// The reporting marker must precede the clock phrase. Do not use a date,
+// "hora", or a past-tense word alone to exclude a current question.
+fn recalled_question(folded: &str) -> bool {
+    RECALLED_QUESTION.is_match(folded)
+        || (folded.contains("hora") && REPORTED_CLOCK.is_match(folded))
 }
 
 fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
@@ -108,7 +142,7 @@ fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
     }
     // ASR often removes the quotation marks but keeps the spoken marker,
     // sometimes as a separate sentence following a complete command.
-    if SPOKEN_QUOTATION.is_match(folded) {
+    if SPOKEN_QUOTATION.is_match(folded) || recalled_question(folded) {
         return Some(GrammarBlock::ReportedSpeech);
     }
     if PAST_ACTION.is_match(core)
@@ -246,9 +280,14 @@ pub(crate) fn inferred_home_command(
         .find_map(|lead| folded.strip_prefix(lead))
         .unwrap_or(&folded);
     let body = body.strip_prefix("por favor ").unwrap_or(body);
+    // Check the full stop *before* removing the suffix. Otherwise
+    // "luz. por favor" becomes "luz." and the parser can erase it.
+    if body.contains(". ") {
+        return None;
+    }
     let body = body.strip_suffix(" por favor").unwrap_or(body);
-    // Keep a decimal separator in temperatures, never cross a clause boundary.
-    if body.contains(['?', '¿', '!', ':', ';']) || body.contains(", ") || body.contains(". ") {
+    // Preserve the existing handling of courtesy commas and decimals.
+    if body.contains(['?', '¿', '!', ':', ';']) || body.contains(", ") {
         return None;
     }
     let (verb, rest) = body.split_once(' ').unwrap_or((body, ""));
@@ -280,7 +319,18 @@ regex_patterns! {
         r"|\b(?:encend|prend)(?:e|er|ela|erla)\b(?: \S+){0,3}? alarmas?\b"
     );
     DEFERRAL => r"\b(?:manana|mas tarde|despues|luego|en (?:\w+ ){1,5}(?:segundos?|minutos?|horas?)|a las? (?:[0-9]+|una?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce))\b";
-    NEGATION => r"\b(?:no|nunca|jamas|tampoco) \w+";
+    NEGATION => r"\b(?:no|nunca|jamas|tampoco|ni se (?:te|le|les) ocurra) \w+";
+    RECALLED_QUESTION => concat!(
+        r"^(?:la|mi|tu|su|nuestra) (?:pregunta|consulta) ",
+        r"(?:(?:anterior|original|del? (?:\w+ ){0,2}\w+) )?",
+        r"(?:fue|era|habia sido) \w"
+    );
+    REPORTED_CLOCK => concat!(
+        r"\b(?:dije|dijo|dijiste|dijeron|dijimos|dicho|decia|decian|",
+        r"pregunte|pregunto|preguntaste|preguntaron|preguntamos|preguntado|",
+        r"me acord(?:e|aba) de|me acuerdo de|(?:tuve|tuvo|tuviste|tuvieron) que contestar)",
+        r"(?: \w+){0,12} (?:que horas? (?:es|son|era|eran|tenes|tenemos)|la hora)\b"
+    );
     CONDITIONAL => r"\b(?:ojala|si|cuando|aunque|en caso de que) \w+";
     REPORTED_SPEECH => r"\b(?:dije|dijo|dijiste|dijeron|coment[oé]|comentaste|comentaron|pregunt[oé]|preguntaste|preguntaron|avis[oé]|explic[oé])\b";
     SPOKEN_QUOTATION => concat!(
