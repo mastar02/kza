@@ -15,6 +15,9 @@ mod paired_room;
 #[path = "room_lighting/punctuation.rs"]
 mod punctuation;
 
+#[path = "room_lighting/followup_rooms.rs"]
+mod followup_rooms;
+
 use super::*;
 use std::sync::{
     Arc,

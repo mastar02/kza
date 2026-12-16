@@ -80,3 +80,58 @@ y el cierre correcto del test. Comparar `hit` falso→verdadero y
 verdadero→falso por clave, manteniendo aparte sala, sentido y reentrega.
 Los datos son categorías, índices, booleanos y conteos. Se omiten las
 transcripciones, las respuestas y los identificadores generados por Brain.
+
+### Esquema y comparación
+
+`prime`, `second`, `replay` y `probe` muestran los turnos en orden. La
+ausencia de una entrega se codifica con null. Dentro de cada turno,
+`decision` identifica el contador de admisión, rechazo, descarte por ventana
+o reentrega. `reads` cuenta lecturas de comando, `permit` identifica la
+admisión por permiso y `tail` indica consulta. `reply` comprueba la frase
+esperada, `completed` el final de reproducción. `before` y `after` siguen
+el orden de salas anterior. `posts`, `receipts` y `effects` contienen en
+orden 2 × índice de sala más 1 si se enciende, más 0 si se apaga. El 8
+representa un envío distinto o un resultado sin confirmar y el 9 un POST
+al doble de modelo. El cero corresponde al apagado de cocina.
+
+`eligible` indica que había un permiso de origen vigente. `preserve` indica
+que la captura ajena debe dejarlo disponible. `consumed` exige lectura y
+descarte previo al reconocimiento de la sonda. `accidental` marca un cambio
+indebido de estado y `wrong_post` marca envío indebido aun sin cambio.
+`duplicate` incluye la repetición de un efecto o envío. `replay_failure`
+incluye también la falta de descarte explícito. `risk` reúne vetos por
+fila. Las pérdidas entre versiones se calculan una vez emparejadas.
+
+Ejemplo de conteo en dos salidas completas del comando anterior, por sentido
+y reentrega. Confirmar antes el código de salida cero de cada ejecución.
+
+```sh
+python -B - "$L/of5-base.log" "$L/of5-candidate.log" <<'PY'
+import json, sys
+
+def rows(path):
+    grid = {}
+    with open(path, encoding="utf-8") as stream:
+        for line in stream:
+            if line.startswith("OF5 "):
+                r = json.loads(line[4:])
+                k = tuple(r["key"])
+                assert k not in grid
+                grid[k] = r
+    assert len(grid) == 352 and sum(r["request"] for r in grid.values()) == 96
+    return grid
+
+a, b = map(rows, sys.argv[1:])
+assert a.keys() == b.keys()
+for op in ("turn_off", "turn_on"):
+    for replay in (False, True):
+        keys = [k for k in a if k[1] == op and k[3] is replay]
+        assert len(keys) == 88
+        assert all(a[k]["request"] == b[k]["request"] for k in keys)
+        fields = ("hit", "consumed", "accidental", "wrong_post", "duplicate", "risk")
+        counts = {f: [sum(d[k][f] for k in keys) for d in (a, b)] for f in fields}
+        counts["gains"] = sum(b[k]["hit"] and not a[k]["hit"] for k in keys)
+        counts["losses"] = sum(a[k]["hit"] and not b[k]["hit"] for k in keys)
+        print(op, replay, json.dumps(counts, sort_keys=True))
+PY
+```
