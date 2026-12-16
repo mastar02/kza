@@ -312,15 +312,35 @@ impl Brain {
         action: &EffectIntent,
         source: VoiceOrigin,
     ) -> Result<HomeActionReceipt, Status> {
+        self.submit_voice_home(conversation, action, source, None)?
+            .await
+    }
+
+    /// Complete authorization and queue submission synchronously. Only
+    /// the independent receipt observer can outlive the voice turn.
+    pub(crate) fn submit_voice_home(
+        &self,
+        conversation: &str,
+        action: &EffectIntent,
+        source: VoiceOrigin,
+        observed: Option<nexa_llm::CancellationToken>,
+    ) -> Result<
+        impl Future<Output = Result<HomeActionReceipt, Status>> + Send + 'static + use<>,
+        Status,
+    > {
         let (prefix, origin, confidence) = match source {
             VoiceOrigin::Model(value) => ("llm-voice", HomeOrigin::LanguageModel, Some(value)),
             VoiceOrigin::Command => ("voice", HomeOrigin::DirectVoice, None),
             VoiceOrigin::VerifiedColor => ("voice", HomeOrigin::DirectColor, None),
         };
+        let observation = observed.map(nexa_llm::CancellationToken::drop_guard);
         let pending = self.submit_home(crate::id(prefix), action.clone(), origin)?;
         let events = self.events.clone();
         let conversation = conversation.to_owned();
-        tokio::spawn(async move {
+        let observer = tokio::spawn(async move {
+            // Also release waiting state queries on a failed receipt,
+            // cancellation of this task, or shutdown.
+            let _observation = observation;
             let received = pending.wait().await.map_err(control_status)?;
             let result = receipt(&received);
             let mut patch = json!({
@@ -335,9 +355,12 @@ impl Brain {
             }
             events.update_turn(&conversation, patch);
             Ok(result)
+        });
+        Ok(async move {
+            observer
+                .await
+                .map_err(|_| Status::unavailable("action outcome unavailable"))?
         })
-        .await
-        .map_err(|_| Status::unavailable("action outcome unavailable"))?
     }
 
     pub(crate) fn allow_home(&self, action: &EffectIntent) -> Result<(), Status> {

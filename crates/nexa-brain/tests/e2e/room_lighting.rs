@@ -1,5 +1,8 @@
 //! Both user interfaces use the same ordered, idempotent room plan.
 //! All state and service calls are intercepted by a private mock server.
+#[path = "room_lighting/cancel_off.rs"]
+mod cancel_off;
+
 #[path = "room_lighting/ambiguous_source.rs"]
 mod ambiguous_source;
 #[path = "room_lighting/direct_wishes.rs"]
@@ -72,6 +75,25 @@ async fn setup_with_policy(
     refresh_s: u64,
     capture_model_posts: bool,
     change: impl FnOnce(&mut nexa_config::LoadedBundle),
+) -> Result<(Harness, MockServer)> {
+    setup_with_audio(
+        mode,
+        enabled,
+        refresh_s,
+        capture_model_posts,
+        change,
+        |audio| Arc::new(audio),
+    )
+    .await
+}
+
+async fn setup_with_audio(
+    mode: Mode,
+    enabled: bool,
+    refresh_s: u64,
+    capture_model_posts: bool,
+    change: impl FnOnce(&mut nexa_config::LoadedBundle),
+    client: impl FnOnce(nexa_brain::clients::UdsAudio) -> Arc<dyn nexa_brain::clients::AudioClient>,
 ) -> Result<(Harness, MockServer)> {
     let ha = MockServer::start().await;
     let second = (mode == Mode::PartiallyOff).then_some(STEADY);
@@ -159,7 +181,7 @@ async fn setup_with_policy(
             .mount(&ha)
             .await;
     }
-    let mut h = Harness::start_with_sync(|cfg| {
+    let configure = |cfg: &mut nexa_config::LoadedBundle| {
         cfg.core.home_assistant.url = ha.uri();
         if capture_model_posts {
             cfg.core.home_assistant.weather_entity = "weather.fixture".into();
@@ -201,8 +223,8 @@ async fn setup_with_policy(
             },
         );
         change(cfg);
-    })
-    .await?;
+    };
+    let mut h = Harness::start_options(configure, true, Vec::new(), true, 1, client).await?;
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             if !catalog(&mut h).await?.stale {
