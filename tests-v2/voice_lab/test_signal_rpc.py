@@ -19,7 +19,7 @@ sr = pytest.importorskip("signal_rpc")
 cli = fixtures.cli
 native_source = fixtures.native_source
 h90 = fixtures.h90
-PEAKS = sr.wake_replay.Peaks(0, 0.75, 1, 11)
+PEAKS = sr.wake_replay.Peaks(0.0, 0.75, 1, 11)
 READ = test_nbest.transcript("synthetic-only-marker")
 
 

@@ -93,6 +93,8 @@ async def test_last_frame_in_each_view_and_presence_of_zero(harness, monkeypatch
     [
         (True, "recipe", "private-marker"),
         (True, "primary_peak", float("inf")),
+        (True, "primary_peak", 0),
+        (True, "probe_peak", False),
         (True, "probe_peak", -0.001),
         (True, "primary_frame", 0),
         (True, "probe_frame", 13),
