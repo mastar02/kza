@@ -211,9 +211,10 @@ def _group(grid, cases, events, reads, chosen):
         }
     increases = Counter()
     for k in grid.values():
-        a, b = (stages.wake.Acoustic.from_event(events[arm][k]) for arm in tr.ARMS)
-        stages.wake.choose(a, b)  # Check trace compatibility, never select a view.
-        ticks = sum(y > x for (_, x), (_, y) in zip(a.trace, b.trace, strict=True))
+        cur = stages.wake.Acoustic.from_event(events["cur"][k])
+        h90 = stages.wake.Acoustic.from_event(events["h90"][k])
+        stages.wake.choose(cur, h90)  # Check compatibility, never select a view.
+        ticks = sum(y > x for (_, x), (_, y) in zip(cur.trace, h90.trace, strict=True))
         increases.update(frames_increased=ticks, waves_increased=int(ticks > 0))
     out["h90_capture"] = increases
     for dim, name, labels in (
@@ -280,8 +281,16 @@ def payload(root, origin):
     )
 
 
+def _private_mode(path, expected):
+    try:
+        mode = path.lstat().st_mode
+    except OSError:
+        raise exp.Invalid("ba12_private") from None
+    require(mode == expected, "ba12_private")
+
+
 def _private(out):
-    require(stat.S_IMODE(out.lstat().st_mode) == 0o600, "ba12_private")
+    _private_mode(out, stat.S_IFREG | 0o600)
     return read(out, tr.MAX)
 
 
@@ -292,6 +301,7 @@ def run(root, label, verify=None):
         and re.fullmatch(r"ba12-[a-z0-9]{1,24}", label),
         "ba12_target",
     )
+    _private_mode(root, stat.S_IFDIR | 0o700)
     out = root / (label + ".json")
     require(not out.is_symlink() and out == exp.outside(out), "ba12_target")
     if verify is None:
@@ -306,6 +316,7 @@ def run(root, label, verify=None):
     origin = source()
     raw = payload(root, origin)
     require(0 < len(raw) <= tr.MAX and source() == origin, "ba12_drift")
+    _private_mode(root, stat.S_IFDIR | 0o700)
     if verify is None:
         publish(out, raw)
     require(
