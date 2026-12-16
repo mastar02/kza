@@ -93,6 +93,8 @@ pub struct PostWakeEndpoint {
     last_strong_level_voice: Duration,
     #[cfg(feature = "voice-lab")]
     lab_settle: Duration,
+    #[cfg(feature = "voice-lab")]
+    lab_early_grace: bool,
     frames: Vec<ObservedFrame>,
     quiet_below_floor: Vec<f32>,
     decision: EndpointDecision,
@@ -133,6 +135,8 @@ impl PostWakeEndpoint {
             last_strong_level_voice: Duration::ZERO,
             #[cfg(feature = "voice-lab")]
             lab_settle: Duration::ZERO,
+            #[cfg(feature = "voice-lab")]
+            lab_early_grace: false,
             frames: Vec::with_capacity(64),
             quiet_below_floor: Vec::with_capacity(64),
             decision: EndpointDecision::Listening,
@@ -301,6 +305,18 @@ impl PostWakeEndpoint {
             && quiet
             && has_speech_evidence
         {
+            // EA2-F, isolated trial only. Latch the first eligible ordinary
+            // close, never the prefix-only fallback or a fixed settling trial.
+            // AGC replay rebuilds elapsed audio, not this one-shot latch.
+            #[cfg(feature = "voice-lab")]
+            if self.lab_settle.is_zero() {
+                if !self.lab_early_grace && self.elapsed <= Duration::from_millis(1120) {
+                    self.lab_early_grace = true;
+                }
+                if self.lab_early_grace && self.elapsed < Duration::from_millis(1600) {
+                    return EndpointDecision::Listening;
+                }
+            }
             self.decision = EndpointDecision::Complete;
         } else if self.preroll_voiced
             && self.voice < PREROLL_MIN_POST_VOICE
