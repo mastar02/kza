@@ -98,3 +98,80 @@ cambios por recorte para poder distinguir los dos sentidos de un saldo.
 Las tasas son descriptivas. Las voces sintéticas se repiten y los pedidos
 omitidos por captura no se pueden recuperar en esta etapa. El resultado
 no autoriza despliegues, permisos ni conclusiones sobre acciones reales.
+
+## Reproducir en Linux
+
+El protocolo se fijó en `08961f50b3f86319ddab1f522075f038a727ebdb`.
+Ejecutar con la cuenta de desarrollo en el checkout limpio de la candidata
+y el entorno local de PHASE_REPEAT. Usar el mismo commit y entorno para
+verificar. Se comparan las versiones de Python, NumPy, SoundFile, psutil,
+Faster Whisper y CTranslate2, la arquitectura, los pesos de Turbo y las
+huellas de las fuentes. El paquete de salida debe ser nuevo, independiente
+de los insumos y externo a Git.
+
+En Bash, con `L` apuntando al directorio local de bancos y modelos
+sintéticos, preparar los parámetros del único proceso de medición.
+
+```bash
+umask 077
+OUT="$L/dn1"
+TUNE_SHA=01929f9cedbfa9c95574c4aeed6dd0ab7cd1fa4e1a3a3533911997ef3df9d84c
+GUARD_SHA=6b5e44be361a52c330707f33fcb55324a970bd8f8eec889715f8d4626a537bf7
+HOLDOUT_SHA=f513f5973a49a53df23c7b532a327d426ce553ed8db82ef7074dd68b43a519dc
+PLAIN_SHA=86322556d02f3aa3192a16180c94d884c42e3c66dd51be52ad6f528c837c3a62
+DN1=(
+  tests-v2/voice_lab/denoise_clips.py "$OUT"
+  --assets "$L/assets"
+  --tune "$L/tune" "$L/h90-native-tune/run.json" "$TUNE_SHA"
+  --guard "$L/guard" "$L/h90-native-guard/run.json" "$GUARD_SHA"
+  --holdout "$L/holdout" "$L/h90-native-holdout/run.json" "$HOLDOUT_SHA"
+  --controls "$L/ctc-controls" "$L/rc24cn-plain/run.json" "$PLAIN_SHA"
+)
+CUDA_VISIBLE_DEVICES=0 python -B "${DN1[@]}"
+```
+
+Esperar `complete` con código 0 y conservar la huella de `run.json`
+por separado. Una falla tras reservar el destino publica sólo el estado
+de error con su etapa. No mezclar los archivos de dos ejecuciones.
+
+```bash
+RUN_SHA=$(sha256sum "$OUT/run.json" | cut -c1-64)
+printf '%s\n' "$RUN_SHA"
+python -B "${DN1[@]}" --verify "$RUN_SHA"
+```
+
+Para auditoría posterior usar la huella guardada originalmente. El modo
+`--verify` exige los cuatro bancos y los mismos modelos locales. Reconstruye
+ambas señales, los cambios y los totales sin cargar el decoder, consultar
+la GPU ni escribir en el lote. Devuelve `verified` con código 0 si coinciden.
+Los tiempos y las lecturas son observaciones archivadas, ligadas a la
+huella externa. La verificación no demuestra que el proceso GPU volvería
+a emitir esos textos.
+
+## Interpretar la salida
+
+En `run.json`, `criterion.failures` enumera los vetos o condiciones
+incumplidas. Cada entrada de `splits` refiere a su JSONL, con una fila por
+recorte, dos huellas F32LE y S16LE por perfil y sin muestras de audio.
+
+- `apaga` presenta los aciertos conjuntos sobre recibidos y sobre todos.
+  `gained_against_both` y `lost_against_either` comparan las mismas filas.
+  `asr` usa los denominadores de pedidos de H90. En `controls` se informa
+  `intact_controls` con el WER de prefijos íntegros.
+- `against.archive` y `against.neutral` comparan DN1 con cada base.
+  `against.drift` compara los dos neutros. Los grupos de diagnóstico
+  se solapan. Cada indicador incluye el denominador aplicable, los
+  aciertos de cada lectura, los cambios en ambos sentidos y el saldo.
+  `blocked_rows` cuenta filas, una misma fila puede tener varios motivos.
+- `timing` excluye huellas, cálculos de niveles y validación. Incluye
+  preparación del PCM, inferencia, su suma y tiempo CPU del proceso.
+  La memoria GPU es el máximo observado en este proceso al muestrear
+  cada diez recortes desde el primero. El máximo de RSS cubre el proceso.
+
+Pruebas independientes con bancos y decoder simulados, sólo en CPU.
+
+```bash
+python -B -m pytest -q -p no:cacheprovider tests-v2/voice_lab/test_denoise_clips*.py
+ruff check --no-cache tests-v2/voice_lab/{denoise_clips,test_denoise_clips}*.py
+ruff format --check --no-cache tests-v2/voice_lab/{denoise_clips,test_denoise_clips}*.py
+```
