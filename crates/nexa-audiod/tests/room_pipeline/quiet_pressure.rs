@@ -21,6 +21,7 @@ const BYTES: usize = FRAME_SAMPLES * 4;
 // detections on. Neither the pulses nor the room tone register with VAD.
 struct Peaks {
     skip: usize,
+    prior_score: f32,
     score: f32,
 }
 
@@ -32,7 +33,7 @@ impl WakeEngine for Peaks {
                 self.skip -= 1;
                 0.
             } else {
-                FIRST_SCORE
+                self.prior_score
             }
         } else if marker == ONSET || marker == UNVOICED {
             self.score
@@ -110,7 +111,8 @@ async fn maintain(
     sent
 }
 
-async fn run(track: Track, wait_s: u64, refresh: bool) -> Trial {
+async fn run(track: Track, prior_score: f32, wait_s: u64, refresh: bool) -> Trial {
+    assert_ne!(prior_score, track.score, "ambiguous synthetic ownership");
     let (_, service) = services();
     let (stop, shutdown) = watch::channel(false);
     let (tx, receiver) = mpsc::channel(64);
@@ -126,6 +128,7 @@ async fn run(track: Track, wait_s: u64, refresh: bool) -> Trial {
             Detector,
             Peaks {
                 skip: HISTORY - track.pulses,
+                prior_score,
                 score: track.score,
             },
             FLOOR,
@@ -206,11 +209,12 @@ async fn run(track: Track, wait_s: u64, refresh: bool) -> Trial {
         cut = clip.leading_speech_cut;
         assert!(kept <= track.lead);
         let from = (offsets[0] + 1) * BYTES;
+        let body = BODY.to_le_bytes().repeat(6 * FRAME_SAMPLES);
         assert!(
-            &clip.pcm_f32le[from..from + 6 * BYTES] == BODY.to_le_bytes().repeat(6 * FRAME_SAMPLES),
+            clip.pcm_f32le[from..].starts_with(&body),
             "lost body: {track:?}"
         );
-        if clip.wake_score == FIRST_SCORE {
+        if clip.wake_score == prior_score {
             assert_eq!(offsets[0], 15 + track.gap, "{track:?}");
             Publication::Previous
         } else {
@@ -243,17 +247,25 @@ async fn recovery_uses_real_quiet_time_and_a_weak_peak_can_postpone_it() {
         (3, 121, 0.44, true, None),
         (9, 121, 0.40, false, Own),
     ];
-    let lanes = cases.map(|(pulses, waited, score, refresh, expected)| async move {
-        let track = Track { pulses, gap: 40, score, voice: true, lead: 0 };
-        let t = run(track, waited, refresh).await;
-        eprintln!("quiet_recovery pulses={pulses} wait_s={waited} score={score} refresh={refresh} publication={:?} blocked={}", t.publication, t.counts.guard_blocked_frames);
-        assert_eq!(t.publication, expected, "{track:?}");
-        assert_eq!(t.counts.guard_blocked_frames,
-            u64::from(refresh) + u64::from(expected == None));
-    });
     let mut group = tokio::task::JoinSet::new();
-    for lane in lanes {
-        group.spawn(lane);
+    for (pulses, waited, score, refresh, expected) in cases {
+        group.spawn(async move {
+            let track = Track {
+                pulses,
+                gap: 40,
+                score,
+                voice: true,
+                lead: 0,
+            };
+            let t = run(track, FIRST_SCORE, waited, refresh).await;
+            let blocked = t.counts.guard_blocked_frames;
+            eprintln!(
+                "quiet_recovery pulses={pulses} wait_s={waited} score={score} refresh={refresh} publication={:?} blocked={blocked}",
+                t.publication
+            );
+            assert_eq!(t.publication, expected, "{track:?}");
+            assert_eq!(blocked, u64::from(refresh) + u64::from(expected == None));
+        });
     }
     tokio::time::timeout(Duration::from_secs(130), async {
         while let Some(result) = group.join_next().await {
@@ -265,9 +277,41 @@ async fn recovery_uses_real_quiet_time_and_a_weak_peak_can_postpone_it() {
 }
 
 async fn quick(track: Track) -> Trial {
-    tokio::time::timeout(Duration::from_secs(5), run(track, 0, false))
+    quick_with_prior(track, FIRST_SCORE).await
+}
+
+async fn quick_with_prior(track: Track, prior_score: f32) -> Trial {
+    tokio::time::timeout(Duration::from_secs(5), run(track, prior_score, 0, false))
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn nine_unvoiced_peaks_need_not_be_nine_rejected_endpoints() {
+    use Publication::{None, Own};
+    let track = Track {
+        pulses: 9,
+        gap: 40,
+        score: 0.84,
+        voice: true,
+        lead: 0,
+    };
+    for (prior, rejected, blocked, publication) in [
+        (0.39, 0, 0, Own),
+        (0.40, 3, 6, Own),
+        (0.44, 3, 6, Own),
+        (0.45, 9, 1, None),
+        (0.90, 9, 1, None),
+    ] {
+        let t = quick_with_prior(track, prior).await;
+        let observed = (
+            t.counts.no_speech,
+            t.counts.guard_blocked_frames,
+            t.publication,
+        );
+        eprintln!("quiet_hysteresis pulses=9 first_score={prior} next=0.84 observed={observed:?}");
+        assert_eq!(observed, (rejected, blocked, publication));
+    }
 }
 
 #[tokio::test]
@@ -295,8 +339,8 @@ async fn same_spoken_input_at_the_thresholds_before_and_after_the_quiet_deadline
                     _ => panic!("unexpected counters: {track:?} {:?}", t.counts),
                 };
                 assert_eq!(
-                    t.counts.no_speech,
-                    (pulses as u64) - u64::from(t.publication == Publication::Previous),
+                    t.counts.no_speech + u64::from(t.publication == Publication::Previous),
+                    pulses as u64,
                     "{track:?}"
                 );
                 outcomes.push(label);
