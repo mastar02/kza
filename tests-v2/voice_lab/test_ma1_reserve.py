@@ -117,7 +117,19 @@ def test_validate_both_pause_parts_before_the_first_call(text):
     synth.assert_not_called()
 
 
-@pytest.mark.parametrize("phrase", ["", "  ", "-o", "  --help", "[[rate 300]]"])
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "",
+        "  ",
+        "-o",
+        "  --help",
+        "[[rate 300]]",
+        "a\x00b",
+        "Nexa,\napagá.",
+        "Nexa\tprendé",
+    ],
+)
 def test_native_boundary_only_takes_nonempty_plain_text(tmp_path, phrase):
     ma.subprocess.run = Mock()
     with pytest.raises(Invalid, match=r"\Ama1_table\Z"):
