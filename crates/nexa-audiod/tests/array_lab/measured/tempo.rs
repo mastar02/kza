@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "tempo/run.rs"]
+mod run;
 #[path = "tempo/tests.rs"]
 mod tests;
 

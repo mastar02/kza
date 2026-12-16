@@ -21,7 +21,7 @@ impl WakeEngine for Pulse {
     }
 }
 
-fn fixture() -> (Input, Motion) {
+pub(super) fn fixture() -> (Input, Motion) {
     let pcm: Vec<f32> = (0..12 * FRAME_SAMPLES)
         .map(|n| (n % 137) as f32 / 200.)
         .collect();
