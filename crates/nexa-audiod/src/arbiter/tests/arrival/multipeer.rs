@@ -314,14 +314,20 @@ fn bridge_case(arb: &WakeArbiter, t: Instant, case: &str) -> WakeClaim {
             (1, "old backlog") => timer(t, 80, 120),
             (16, "mid rewind") => timer(t, ms - 160, ms),
             (16, "batched arrivals") => timer(t, ms - 80, ms),
-            (16, "decision rewind") => timer(t, ms - 80, ms - 80),
+            // Arrival advances from 1200 to 1280 while the decision
+            // regresses from 1320 to 1280. Both frames are valid alone.
+            (15, "decision rewind") => timer(t, ms, ms + 120),
             (32, "late decision") => timer(t, ms, 2880),
             (32, "equal decision") => timer(t, ms, 2640),
             (32, "inverted") => FrameTime::new(at(t, ms), at(t, ms + 1)),
             _ => timer(t, ms, ms),
         }
     };
-    let hall = arb.begin_with_lead("hall", old_at(0), 0.76, 0.16, [0.; 2]);
+    let trigger = match case {
+        "first arrival mismatch" | "first decision mismatch" => timer(t, 0, 8),
+        _ => old_at(0),
+    };
+    let hall = arb.begin_with_lead("hall", trigger, 0.76, 0.16, [0.; 2]);
     let bridge = arb.begin_with_lead("living", timer(t, 1280, 1280), 0.76, 0.008, [0.; 2]);
     for n in 0..=32 {
         let ms = 1280 + n * 80;
@@ -334,7 +340,11 @@ fn bridge_case(arb: &WakeArbiter, t: Instant, case: &str) -> WakeClaim {
     }
     if case != "unmeasured" {
         for n in 0..=32 {
-            let stamp = Some(old_at(n));
+            let stamp = Some(match (n, case) {
+                (0, "first arrival mismatch") => timer(t, 1, 8),
+                (0, "first decision mismatch") => timer(t, 0, 9),
+                _ => old_at(n),
+            });
             match (n, case) {
                 (16, "muted") => hall.observe_frame_at(0., 0., 0.01, stamp),
                 (16, "missing vad") => hall.observe_rms(0.001),
@@ -349,7 +359,8 @@ fn bridge_case(arb: &WakeArbiter, t: Instant, case: &str) -> WakeClaim {
     match case {
         "ordinary rejection" => hall.reject_endpoint(),
         "no terminal" => hall.reject_silence(),
-        "retirement mismatch" => hall.reject_silence_at(Some(old_at(31))),
+        "retirement arrival mismatch" => hall.reject_silence_at(Some(timer(t, 2559, 2560))),
+        "retirement decision mismatch" => hall.reject_silence_at(Some(timer(t, 2560, 2561))),
         "retirement fallback" => hall.reject_silence_at(Some(missing(2560))),
         _ => hall.reject_silence_at(Some(old_at(32))),
     }
@@ -405,10 +416,13 @@ fn only_a_fresh_measured_leader_can_outlive_a_certified_silent_peak() {
         "last missing",
         "mid rewind",
         "decision rewind",
+        "first arrival mismatch",
+        "first decision mismatch",
         "inverted",
         "time omitted",
         "no terminal",
-        "retirement mismatch",
+        "retirement arrival mismatch",
+        "retirement decision mismatch",
         "retirement fallback",
         "new start missing",
         "new start omitted",
@@ -416,7 +430,8 @@ fn only_a_fresh_measured_leader_can_outlive_a_certified_silent_peak() {
         "new mid missing",
         "new last missing",
         "new end omitted",
-        "new end mismatch",
+        "new end arrival mismatch",
+        "new end decision mismatch",
         "unmeasured",
         "muted",
         "missing vad",
@@ -438,7 +453,8 @@ fn only_a_fresh_measured_leader_can_outlive_a_certified_silent_peak() {
         let offset = if case == "after gap" { 400 } else { 0 };
         let end = match case {
             "new end omitted" => at(t, 3920).into(),
-            "new end mismatch" => timer(t, 3840, 3920),
+            "new end arrival mismatch" => timer(t, 3919, 3920),
+            "new end decision mismatch" => timer(t, 3920, 3921),
             _ => timer(t, 3920 + offset, 3920 + offset),
         };
         let (result, hold, source) = leader.finish_capture(0.06, end, true);
