@@ -2257,6 +2257,265 @@ en KZA el único recorte completo disponible, con cuatro mediciones sobre
 el mismo intervalo. No se obtuvo evidencia suficiente para cambiar de
 canal o estimar una tasa de acierto en la casa.
 
+## Mediciones de la candidata 2.5.37
+
+**Propuesto, 16 de diciembre de 2026 UTC.** Dos problemas distintos pueden
+parecer una orden ignorada. Una primera escucha sin habla puede consumir
+el inicio de la siguiente. Un reconocedor también puede perder el verbo
+aunque reciba la frase íntegra. Esta versión marca un caso de recorte que
+pasaba inadvertido y hace visible qué palabras retuvo cada lectura en la
+revisión privada. No recupera un verbo ausente ni cambia la autorización.
+
+### Inicio perdido después de una escucha sin voz
+
+En [LP2](../../tests-v2/voice_lab/QUIET_PRESSURE.md), ocho de 44 cruces
+sintéticos estudiados en presencia de una activación anterior perdieron
+80 o 160 ms del inicio sin marca. El rechazo a los 32 cuadros podía
+llevarse uno o dos cuadros de la señal nueva. El siguiente cruce
+podía ganar solo con el resto de esa voz.
+
+LP3 conserva únicamente contadores de actividad, duración e índice. Al
+expirar una escucha primaria que empezó en nivel bajo, el seguimiento
+exige voz contigua desde el cuadro 31 o 32. Deben reunirse al menos tres
+cuadros entre las dos escuchas, incluyendo los que faltan. El indicio se
+pierde ante una interrupción, un hueco o al superar la ventana del prefijo.
+Solo permite añadir `leading_speech_cut` a una entrega directa que ya
+ganó sin competencia. No presta audio entre dos capturas. La marca
+impide usar ese fragmento para actuar. El precio posible es rechazar una
+orden íntegra de otra persona que haya empezado justo al terminar la voz
+anterior. Los indicadores no identifican al hablante.
+
+En el contraste de 136 filas, las únicas diferencias fueron esas ocho
+marcas. En [LP4](../../tests-v2/voice_lab/ONSET_PRESSURE.md) se repitió
+el ejercicio sobre 1.204 ondas, con activaciones artificiales antes
+del inicio anotado o del primer cuadro de voz fuerte. Hubo 5.765
+posiciones distintas de pulso, 4.049 rechazos por falta de habla y
+1.767 publicaciones. Los intervalos, muestras, tiempos de cierre,
+selecciones y puntajes se conservaron. Solo ocho publicaciones pasaron
+de corte ausente a presente. Las ocho empezaban tarde, en cuatro ondas,
+seis posiciones de pedidos y dos de controles. No hubo nuevas marcas en
+pedidos íntegros. De 527 primeros recortes que empezaban tarde, 428
+carecían de marca en la referencia. Esta corrección cubre una fracción
+pequeña y específica. La anotación de cada frase es una referencia
+sintética, no una medida clínica de dónde empieza la primera sílaba.
+
+### Dos entregas, una misma voz y reenvíos
+
+[LP5](../../tests-v2/voice_lab/ONSET_READS.md) estudió las 37 posiciones
+de 30 ondas con dos publicaciones en LP4. En 35 se tocaban y en dos había
+2.080 ms sin cobertura. Ningún intervalo se solapó. En los 12 pedidos los
+dos recortes abarcaban entre ambos la voz, pero ninguno la contenía entera.
+Turbo en español con haz de cinco produjo 74 lecturas idénticas al
+invertir el orden. Latencia p50 / p95 / p99 de 182 / 198 / 200 ms y
+183 / 195 / 203 ms. La muestra del proceso en GPU fue de 2.252 MiB.
+
+Se usó [Brain con estado de casa simulado](../../tests-v2/voice_lab/ONSET_SESSIONS.md).
+Como LP4 carecía de observaciones sobre la continuación de cada frase,
+se cruzaron las nueve combinaciones de continuación, silencio y
+desconocido, las tres sugerencias conversacionales y los dos tratamientos
+de reenvío. La [puntuación por sesión](../../tests-v2/voice_lab/ONSET_SESSION_SCORE.md)
+dio iguales resultados en las 54 celdas. En cada una hubo ocho acciones
+sin efecto y 25 controles sin acción. De cuatro pedidos de consulta o
+aclaración, dos recibieron una respuesta coincidente en el segundo
+fragmento. No se observó ninguna
+llamada al modelo conversacional, efecto duplicado ni lectura solicitada
+que faltara. Una respuesta sobre un recorte incompleto no suma como
+acierto íntegro. Los reenvíos se comprobaron en una casa nueva por sesión,
+conservando estado dentro de cada par. No son 1.998 pedidos independientes.
+
+### Nivel de entrada y aperturas sin habla
+
+En 2.5.36, durante los primeros 69 minutos completos de PC2, se midieron
+51.750 cuadros por sala. Cocina inició 78 escuchas, 61 en nivel y VAD
+bajos según PC2. Living y hall tuvieron ocho cada una, cinco en nivel
+bajo en cada sala. Escritorio tuvo cero. Todas las aperturas observadas
+terminaron por falta de voz. No hubo un solo cruce P12. Sin una etiqueta
+independiente, no se puede identificar cada intento humano ni calcular
+falsos positivos del nombre por hora a partir de estos valores.
+
+La [sonda QD1](../../tests-v2/smoke/QUIET_LEVELS.md) tomó 600 muestras de
+nivel por sala a un segundo de intervalo entre 08:15 y 08:25 UTC. Por
+sala avanzaron 7.500 cuadros. Cada sondeo lee un nivel reciente, sin
+almacenar la señal ni alinear ese cuadro con una activación.
+
+| Sala | RMS S16 p10 / p50 / p90 / p95 / p99 | Sondeos ≥ 131 | Nuevas escuchas bajas sin habla |
+| --- | --- | ---: | ---: |
+| Escritorio | 1 / 1 / 5 / 5 / 6 | 1 | 0 |
+| Cocina | 3 / 22 / 50 / 65 / 134 | 7 | 13 |
+| Living | 2 / 13 / 25 / 32 / 60 | 0 | 1 |
+| Hall | 2 / 15 / 25 / 31 / 59 | 1 | 1 |
+
+En ninguna sala se observó un cero exacto ni un nivel de 512 o más.
+Cocina tuvo también 13 aperturas bajas sin voz en una exploración previa
+de diez minutos. No se modificaron los niveles del XVF3800. Una lectura
+baja en una sala en reposo no determina qué nivel alcanza la voz.
+
+[QF1](../../tests-v2/voice_lab/QUIET_FLOOR.md) probó 29 minutos de
+fondos sintéticos sin voz, con 21.750 cuadros y sin cruces de las dos
+cabezas. Los máximos fueron 0,197 y 0,0625. Dos recorridos dieron
+mediciones idénticas. [QD2](../../tests-v2/voice_lab/QUIET_MEMORY.md)
+cambió el prefijo y mantuvo idéntica la cola débil de 40 cuadros en 504
+pares. A los 15 cuadros aún diferían todos los puntajes primarios.
+Hubo 22 pares con algún cruce primario exclusivo entre los cuadros 15 y
+25, 21 con cruces previos y uno sin ellos. Este último apareció en el
+cuadro 15 tras un prefijo con nombre. P12 no tuvo un primer cruce
+exclusivo tardío. Los vectores coincidieron desde el cuadro 11, P12
+desde el 22 y la cabeza primaria desde el 26, hasta el final. Este ensayo
+de dos pasadas de 46,2 s cada una no incluyó Silero. Un cruce tardío no
+prueba una apertura en silencio en el dispositivo.
+
+### Separar la voz antes de buscar el nombre
+
+[SI1](../../tests-v2/voice_lab/SOLO_ISLAND.md) calculó 1.210 recortes de
+voz sintética con una frontera causal basada en actividad. Se compararon
+las primeras lecturas de cada frase incluyendo las que el detector de
+referencia no entregó. No se unieron segmentos ni se eligió la mejor
+lectura. «Con nombre acústico» restringe los mismos segmentos por evidencia
+inicial. H90 es el perfil de laboratorio con vía secundaria a 0,90.
+
+| Banco y método | Publicados | Primer recorte íntegro | Texto exacto | Nexa inicial | Nombre y verbo de apagado | WER de los pedidos leídos |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ajuste, habitual | 62/102 | 61 | 45 | 56 | 4/12 | 9,69 % |
+| Ajuste, H90 | 98/102 | 97 | 61 | 79 | 8/12 | 14,54 % |
+| Ajuste, por voz | 102/102 | 102 | 57 | 75 | 7/12 | 16,28 % |
+| Ajuste, con nombre acústico | 98/102 | 98 | 57 | 74 | 7/12 | 14,94 % |
+| Contraste, habitual | 70/120 | 63 | 25 | 31 | 4/16 | 13,16 % |
+| Contraste, H90 | 91/120 | 84 | 39 | 47 | 4/16 | 11,87 % |
+| Contraste, por voz | 120/120 | 119 | 51 | 67 | 6/16 | 12,06 % |
+| Contraste, con nombre acústico | 90/120 | 89 | 40 | 49 | 4/16 | 11,96 % |
+
+En ajuste hubo 17 textos exactos ganados y cinco perdidos frente a la vía
+habitual. En contraste fueron 27 y uno. Transcribir toda la voz también
+llevó de 25 a 48 las exposiciones léxicas entre 576 controles de guardia
+y de 12 a 27 entre los 160 de contraste. En guardia se procesó el 35,17 %
+de la duración del banco frente al 6,60 % de referencia. No tratar la
+voz ambiental como autorización para actuar.
+
+El [lector literal SI2-L](../../tests-v2/voice_lab/SOLO_LITERAL.md)
+exige una sola frase, nombre inicial inequívoco y forma incluida en el
+experimento. Cubre una parte de iluminación y hora. No mide el alcance
+total de la gramática en vivo. Se verificaron las mismas 1.991 lecturas
+en orden directo e inverso. [SI3](../../tests-v2/voice_lab/SOLO_NANO.md)
+contrastó Turbo con otro reconocedor sobre esos intervalos. Los dos
+recorridos dieron iguales resultados por entrada, con tiempos distintos.
+
+| Primera interpretación exacta | Turbo | Nano | Ambos coinciden |
+| --- | ---: | ---: | ---: |
+| Ajuste, habitual | 43/102 | 47/102 | 40/102 |
+| Ajuste, H90 | 57/102 | 67/102 | 54/102 |
+| Ajuste, por voz | 53/102 | 70/102 | 52/102 |
+| Contraste, habitual | 13/120 | 16/120 | 7/120 |
+| Contraste, H90 | 19/120 | 20/120 | 11/120 |
+| Contraste, por voz | 25/120 | 23/120 | 12/120 |
+
+En los ocho apagados locales sin sala de contraste, por voz, hubo 3, 5
+y 3 coincidencias respectivamente. Al indicar el escritorio como destino
+de luz fueron 3, 2 y 0. En las dos segmentaciones con detector, Turbo
+propuso una interpretación en siete controles de guardia, Nano en cinco
+y ambos coincidieron en cinco. Con segmentación por voz no aparecieron
+propuestas en esos 576 controles. La coincidencia en una cita sigue
+siendo peligrosa. No se adoptó una decisión por unanimidad.
+
+### Otras transcripciones del mismo intervalo
+
+[SM1R](../../tests-v2/voice_lab/SHERPA_MATRIX.md) procesó 797 intervalos
+y repitió 29 por configuración en CPU con dos hilos. No hubo cambios de
+texto en esas repeticiones. Se descartó la pasada previa de Nano que
+sufrió 826 errores nativos. La [corrección de la exportación](https://github.com/k2-fsa/sherpa-onnx/commit/6c0b71b67a56dfde0ceb08e41789e66419818583)
+se compiló en un entorno de prueba independiente. Los informes conservan
+la identidad de los binarios, además de la etiqueta de versión. En
+Canary se observaron 16 terminaciones sin el final esperado.
+
+Resultados sobre los 152 recortes H90 de contraste, incluidos 91 pedidos
+de 120 y 61 controles. El WER, texto y nombre se miden sobre esos 91
+pedidos. Los tiempos son por lectura sobre los 152 recortes y el máximo
+residente corresponde al proceso de la campaña. Para Turbo los tiempos
+proceden de la referencia archivada, en GPU. No se ejecutó otra vez en
+la misma pasada de CPU.
+
+| Motor | WER | Exactos | Nombre | p50 / p95 / p99 ms | Máximo residente MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Turbo de referencia | 11,87 % | 39 | 47 | 195 / 391 / 404 | — |
+| Moonshine español | 14,20 % | 38 | 49 | 482 / 679 / 743 | 760 |
+| NeMo CTC español | 21,98 % | 12 | 22 | 52 / 69 / 73 | 429 |
+| NeMo transductor español | 18,29 % | 20 | 27 | 54 / 67 / 79 | 434 |
+| Canary | 20,23 % | 17 | 23 | 198 / 266 / 297 | 566 |
+| Omnilingual | 23,15 % | 28 | 45 | 372 / 462 / 540 | 774 |
+| Cohere Nano | 12,45 % | 39 | 47 | 176 / 237 / 268 | 1.367 |
+| Cohere de 14 idiomas | 12,65 % | 39 | 49 | 517 / 660 / 731 | 3.484 |
+| Mismo Cohere con la compilación de Nano | 12,45 % | 41 | 49 | 507 / 649 / 691 | 3.485 |
+
+Con los límites conocidos en ajuste, Nano bajó el WER de 14,75 % a
+9,00 % y subió los textos exactos de 62 a 71 sobre 102. Con los cortes
+H90 de ajuste pasó de 61 a 68 sobre 98 y de 14,54 % a 9,76 %. En
+contraste no conservó la ventaja en texto exacto ni en WER. Al cambiar
+solo la compilación del otro Cohere se observaron 53 diferencias de
+texto, 35 tras normalizar, sobre 797 intervalos. Una versión de la
+biblioteca puede influir en los resultados aunque no cambien los pesos.
+
+### ¿El codificador conserva el verbo?
+
+[WE1](../../tests-v2/voice_lab/ENCODED_OFF.md) comparó el clasificador
+de apagado con las lecturas de Turbo en 960 señales y orden inverso.
+El [contraste con plantillas excluidas](../../tests-v2/voice_lab/ENCODED_OFF_SCORE.md)
+exigió acertar el pedido y rechazar su distractor. Sobre 136 pares,
+Turbo separó 49 e indicó apagado en diez distractores. El margen acústico
+separó 65 con 28 falsos avisos. Exigir los dos métodos dejó 31 pares
+bien resueltos y tres falsos avisos. Por eso se descartó la regla. Los
+204 pares del propio ajuste separados al entrenar con todas las plantillas
+no anticiparon el resultado de validación. No se guardaron coeficientes
+ni representaciones de voz.
+
+### Integración y reproducibilidad de 2.5.37
+
+Se verificó el código de `8164ed18` en Linux con 1.178 pruebas del espacio
+de trabajo, 420 con captura de hardware, 90 web en modo de prueba, 4.900
+en el conjunto Python de humo, laboratorio y migración, y 301 de ML sin
+GPU. Se omitieron respectivamente 29, 18, 0, 10 y una. Las 4.685 del
+laboratorio en la segunda corrida se solapan con el conjunto de 4.900.
+Pasaron Clippy, formatos, coherencia del protocolo, las tres pruebas de
+consultas reservadas y los seis casos de atraso y salas en ambas
+compilaciones. La compilación sin captura de 2.5.30 fue rechazada al
+empaquetar. El ejecutable con hardware declara ALSA y no incluye el modo
+de laboratorio.
+
+La vista privada agregó **Comparar palabras** para cotejar la primera
+posición del nombre, verbos, negaciones, luz y sala en las lecturas
+existentes. La navegación por teclado y la presentación a 375 y 1.366 px
+se verificaron con datos ficticios, sin una petición de red adicional.
+Pasaron 239 pruebas de interfaz, 42 de navegador y el chequeo de Svelte
+sin advertencias. La primera corrida privada falló por una búsqueda
+ambigua del resumen en la prueba. Se corrigió el selector por etiqueta
+y se repitió la suite de 13 casos antes de ejecutar la completa.
+
+En las 18 combinaciones de entradas congeladas contra 2.5.36 hubo
+7.224 evaluaciones, 2.283 recibos, 705 admisiones, 345 solicitudes a la
+casa simulada y 210 llamadas conversacionales simuladas. Se conservaron
+las decisiones y efectos. Estas entradas fijas no ejercitan el nuevo
+aviso de recorte. En la interrupción de reproducción sintética, 20
+repeticiones por modalidad, el tiempo desde la entrega en ráfaga hasta el
+recibo fue de 122 / 191 / 222 µs con nombre y 201 / 469 / 565 µs con
+voz fuerte, para 80 y 160 ms de audio respectivamente. No se midió el
+silencio físico de los parlantes.
+
+Huellas SHA-256 de referencia para las corridas fuera del repositorio.
+
+| Ensayo | Informe o medición |
+| --- | --- |
+| LP4, comparación | `15dc81e5a1e3388ee7fc5bc50b5bdc0b3355437d3052fd21423b8a668a7c0bad` |
+| LP5, lecturas | `3dda900afe8f412dacb8177febf24265b1106220a8371d5e826a3b39581bd686` |
+| LP5, casas | `343e3a1d7e45ee17194891276f46669d23c257e72ca5c8309728c0ccbc2f9a77` |
+| QF1, mediciones | `859eb108e77ccffa48acf05ba3a5f54989358c8296c73fbd184ffa78717208ea` |
+| QD2, mediciones | `6b337898681ccbfd360fb3381319f7b8f15d7c6e5545556694321da2a401e417` |
+| SI1, informe | `c5e5b0ab8c9a1103816624acf9603a0eaeac7f3f8990559c7369a9ce56b6457a` |
+| SI2-L, informe | `ff00c621160d4b8cef98cc6ebac088af2beac4658c5280066f8e77cb295681a5` |
+| SI3, primer informe | `58bc1a39a7820f45f4ac4648740ba2bcb31bbe04f683e54ccbeeebf1b36d5cbe` |
+| SI3, repetición | `d3ce3e6d71dd9365653684560bc3eb0ac76f2966b5e99d43c4ef39d6949da993` |
+| SM1R, inventario | `536fb671f8f3c093cde1e9761286b95cdcd5f0cc73eabb5c08328070381a1368` |
+| WE1, mediciones | `13694c1090a4088c94ab3879137e41b8bb1f4fa18d1d15953b27e6e2e737228d` |
+| Repetición de las decisiones, inventario | `c61bfd4175299ce1a757a3d862ac1c5fb0d04ae27fcc769e06ba1a40919d9625` |
+
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

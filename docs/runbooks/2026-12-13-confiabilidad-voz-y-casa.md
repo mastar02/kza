@@ -1542,6 +1542,43 @@ avance de las cuatro capturas y el suscriptor de pedidos.
    proceso de captura, error de reconocimiento y falta de confirmación.
    Ver [contrapruebas funcionales](../research/2026-12-15-nexa-laboratorio-de-voz.md#verificación-de-la-candidata-2531).
 
+### Comparar palabras y reconocer un inicio recortado
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.37.
+Usar la ficha privada de la sala solo durante la ventana autorizada.
+La comparación de palabras se calcula en el panel con las lecturas
+que ya recibió. No requiere exportar ni reproducir el audio.
+
+1. Abrir **Comparar palabras** dentro del tramo. Se necesitan dos o más
+   lecturas con texto y un navegador con segmentación de palabras. Si no
+   aparece, comprobar los estados de los reconocedores y las autorizaciones
+   de la ficha antes de atribuirlo al micrófono.
+2. Comparar primero el canal activo sin ajuste con el alternativo del mismo
+   intervalo. Después contrastar los ajustes de pico y pasaaltos del activo.
+   Revisar el nombre inicial, el verbo solicitado y su dirección, la
+   negación y el destino. Una marca «Luego» puede corresponder a una
+   mención. El guion indica que no se encontró una forma del vocabulario
+   acotado. Las citas también producen coincidencias. La tabla no decide
+   qué verbo se pidió ni a cuál se aplica una negación.
+3. Si todas las variantes pierden «apagá», comprobar el comienzo y final
+   del recorte, el nivel y la coincidencia entre canales. Una captura
+   anterior que agotó el tiempo sin habla puede haber consumido 80 o 160 ms
+   del pedido siguiente. En el caso acotado de LP3 se añade la marca de
+   inicio recortado al ganador directo. No se recupera audio de la captura
+   previa. La ausencia de marca no descarta el recorte.
+4. Para comparar aperturas silenciosas y niveles sin grabar, usar
+   [QD1](../../tests-v2/smoke/QUIET_LEVELS.md). Una apertura baja cubre
+   quince cuadros, incluido el cruce. La señal anterior todavía puede
+   influir en la inferencia. Revisar por separado el detector, los niveles
+   y la actividad de voz. No extrapolar cada sondeo a los cuadros que no
+   observó ni ajustar la ganancia solo por los niveles de fondo.
+
+Los [resultados de laboratorio](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2537)
+incluyen ondas con entregas consecutivas, simulaciones de reenvío y los
+contrastes de motores. Ninguna de esas lecturas permite reenviar órdenes.
+Sigue vigente la pausa para visitas con borrado y el límite de 24 horas.
+
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación
