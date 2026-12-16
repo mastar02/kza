@@ -259,6 +259,23 @@ async fn paired_neutrals(frames: u32, live: usize, ambiguous: bool) -> Result {
     assert_eq!(row["channels"]["frames"], frames);
     assert_eq!(row["text"], "Una frase sin nombre");
     let trials = &row["signal_trials"];
+    let evaluation = &row["evaluation"];
+    assert!(row.get("rate_replay").is_none());
+    assert!(
+        trials
+            .as_object()
+            .is_some_and(|views| { views.values().all(|v| v.get("rate_replay").is_none()) })
+    );
+    if frames > 1 {
+        assert_eq!(
+            evaluation["rate_replay"],
+            json!({"peak_11":0.625, "peak_12":0.75, "frame_11":11, "frame_12":12})
+        );
+        assert_eq!(evaluation["replay"]["primary_ms"], 160);
+        assert_eq!(evaluation["replay"]["probe_ms"], 240);
+    } else {
+        assert!(evaluation.get("rate_replay").is_none());
+    }
     assert_eq!(trials["neutral"]["text"], "Nexa, prendé la luz");
     assert_eq!(trials["neutral"]["guess"]["intent"], "light_on");
     if ambiguous {

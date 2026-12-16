@@ -18,7 +18,7 @@ import numpy as np
 from nexa_ml.observability import InferenceTiming
 from nexa_ml.offline import OfflineViolationError, assert_offline_effective, reject_remote_source
 from nexa_ml.slot import InvalidInputError, ResourceExhaustedError, SlotUnavailableError
-from nexa_ml.wake_replay import Peaks, WakeReplay
+from nexa_ml.wake_replay import Peaks, RatePeaks, WakeReplay
 from nexa_ml.whisper_slot import TranscribeOptions, Transcription, transcribe_blocking
 
 logger = logging.getLogger(__name__)
@@ -37,12 +37,23 @@ _OPTIONS = TranscribeOptions(language="es", beam_size=1, vad_filter=False, initi
 
 @dataclass
 class ReplayRequest:
-    """Only the event-loop thread may consult the gRPC deadline and cancellation state."""
+    """Only the event-loop thread may consult the gRPC deadline and cancellation state.
+
+    An optional one-way event lets a local owner revoke this replay between
+    native calls. Never clear it or transfer it to a new consent generation.
+    """
 
     remaining: Callable[[], float | None]
     result: Peaks | None = None
     status: str = "not_run"
     elapsed_ms: int | None = None
+    include_rates: bool = False
+    rates: RatePeaks | None = None
+    revoked: threading.Event | None = None
+
+    def reset(self) -> None:
+        self.result = self.rates = self.elapsed_ms = None
+        self.status = "not_run"
 
 
 @dataclass
@@ -155,6 +166,8 @@ class ReviewWhisper:
         timing: InferenceTiming,
         replay: ReplayRequest | None = None,
     ) -> Transcription:
+        if replay is not None:
+            replay.reset()
         with self._operation() as work:
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nexa-ml-stt-review")
@@ -177,11 +190,14 @@ class ReviewWhisper:
             except Exception:
                 raise SlotUnavailableError("review inference failed") from None
             if replay is not None and self._wake is not None and not self._closed:
-                await self._replay(work, audio, replay, _REPLAY_MAX_S)
+                await self._replay(
+                    work, audio, replay, _REPLAY_MAX_S, include_rates=replay.include_rates is True
+                )
             return result
 
     async def trial_replay(self, audio: np.ndarray, replay: ReplayRequest) -> None:
         """Borrow only idle, warm CPU sessions. Never load Large or queue behind it."""
+        replay.reset()
         try:
             with self._operation() as work:
                 if self._executor is None or self._wake is None or not self._wake.warm:
@@ -193,10 +209,23 @@ class ReviewWhisper:
         except SlotUnavailableError:
             replay.status = "closing"
 
-    async def _replay(self, work: _Operation, audio: np.ndarray, replay: ReplayRequest, limit: float) -> None:
+    async def _replay(
+        self,
+        work: _Operation,
+        audio: np.ndarray,
+        replay: ReplayRequest,
+        limit: float,
+        *,
+        include_rates: bool = False,
+    ) -> None:
         stopped = threading.Event()
+        revoked = replay.revoked
         started = time.monotonic()
         replay.status = "deadline"
+
+        def withdrawn() -> bool:
+            return self._closed or (revoked is not None and revoked.is_set())
+
         try:
             # Give pending RPC cancellation a turn without releasing the native permit.
             await asyncio.sleep(0)
@@ -205,25 +234,51 @@ class ReviewWhisper:
             budget = limit - (now - started)
             if remaining is not None:
                 budget = min(remaining - _REPLY_MARGIN_S, budget)
-            if self._closed:
-                replay.status = "closing"
-                return
-            if not budget > 0 or self._executor is None or self._wake is None:
+            if withdrawn() or not budget > 0 or self._executor is None or self._wake is None:
                 return
             deadline = now + budget
 
             def stop() -> bool:
-                return stopped.is_set() or self._closed or time.monotonic() >= deadline
+                return stopped.is_set() or withdrawn() or time.monotonic() >= deadline
 
             work.native = self._executor.submit(self._wake.evaluate, audio, stop=stop)
             async with asyncio.timeout(deadline - time.monotonic()):
                 peaks = await asyncio.wrap_future(work.native)
             remaining = replay.remaining()
-            if not stop() and (remaining is None or remaining > 0):
-                replay.result = peaks
-                replay.status = "ok" if peaks is not None else "unavailable"
-            elif self._closed:
-                replay.status = "closing"
+            if stop() or (remaining is not None and not remaining > 0):
+                return
+            if peaks is None:
+                replay.status = "unavailable"
+                return
+
+            if include_rates:
+                # Keep the base local until cancellation/consent is checked after
+                # each view. Losing the optional budget alone must not lose it.
+                views = []
+                for rate in (11, 12):
+                    if remaining is not None:
+                        if remaining <= _REPLY_MARGIN_S:
+                            break
+                        deadline = min(deadline, time.monotonic() + (remaining - _REPLY_MARGIN_S))
+                    if stop():
+                        break
+                    try:
+                        work.native = self._executor.submit(self._wake.evaluate_rate, audio, rate, stop=stop)
+                        async with asyncio.timeout(deadline - time.monotonic()):
+                            view = await asyncio.wrap_future(work.native)
+                    except Exception:  # noqa: BLE001 - timeout or native failure, preserve the base
+                        view = None
+                    remaining = replay.remaining()
+                    if remaining is not None and not remaining > 0:
+                        return
+                    if view is None or stop():
+                        break
+                    views.append(view)
+                if len(views) == 2 and (remaining is None or remaining > _REPLY_MARGIN_S):
+                    replay.rates = RatePeaks(*views[0], *views[1])
+
+            replay.result = peaks
+            replay.status = "ok"
         except asyncio.CancelledError:
             replay.status = "cancelled"
             raise
@@ -233,6 +288,9 @@ class ReviewWhisper:
             replay.status = "unavailable"
         finally:
             stopped.set()
+            if withdrawn():
+                replay.result = replay.rates = None
+                replay.status = "closing" if self._closed else "cancelled"
             replay.elapsed_ms = int((time.monotonic() - started) * 1000)
 
     def _unload(self) -> float:

@@ -289,6 +289,11 @@ impl MlService for Ml {
             .find(|n| [n * 4, n * 4 + 32_000].contains(&request.pcm_f32le.len()))
             .unwrap_or(1280);
         let mono = 0.125_f32.to_le_bytes().repeat(samples);
+        if request.include_wake_rates && request.mode() != SttMode::Review {
+            return Err(Status::invalid_argument(
+                "tempo views outside private review",
+            ));
+        }
         if request.mode() == SttMode::SignalTrial {
             if request.pcm_f32le.len() != mono.len()
                 || request.language != "es"
@@ -335,6 +340,7 @@ impl MlService for Ml {
                 model_id: "whisper-v3-turbo".into(),
                 // Keep the shortest fixture on the pre-replay contract.
                 wake_replay: (samples > 1280).then_some(nexa_proto::v1::WakeReplay {
+                    rates: None,
                     recipe: "oww-p12-v1".into(),
                     primary_peak: Some(0.5),
                     probe_peak: Some(0.0),
@@ -408,6 +414,24 @@ impl MlService for Ml {
             avg_logprob,
             no_speech_prob: 0.01,
             compression_ratio: 1.1,
+            // Keep one old-worker fixture. On larger crops only a private
+            // review request with an explicit opt-in can return all views.
+            wake_replay: (reviewing && request.include_wake_rates && samples > 1280).then_some(
+                nexa_proto::v1::WakeReplay {
+                    recipe: "oww-p12-v1".into(),
+                    primary_peak: Some(0.125),
+                    probe_peak: Some(0.25),
+                    primary_frame: 2,
+                    probe_frame: 3,
+                    rates: Some(nexa_proto::v1::WakeRates {
+                        recipe: "oww-tempo-v1".into(),
+                        peak_11: Some(0.625),
+                        peak_12: Some(0.75),
+                        frame_11: 11,
+                        frame_12: 12,
+                    }),
+                },
+            ),
             model_id: if reviewing {
                 "whisper-large-v3-int8-cpu".into()
             } else {

@@ -13,7 +13,13 @@ use crate::routes::voices::{
 };
 
 const PAIR: &str = "/signal_trials/other_neutral/paired_windows";
-const PANELS: [Panel; 4] = [Panel::Legacy, Panel::Ambient, Panel::Windows, Panel::Paired];
+const PANELS: [Panel; 5] = [
+    Panel::Legacy,
+    Panel::Ambient,
+    Panel::Windows,
+    Panel::Paired,
+    Panel::Rates,
+];
 
 fn phase(blocks: u32, [qq, qs, sq, a, b]: [u32; 5]) -> Value {
     json!({
@@ -278,6 +284,7 @@ fn every_panel_validates_the_last_pair_before_any_projection() {
         )
     };
     for (panel, expected) in [
+        (Panel::Rates, &full),
         (Panel::Paired, &full),
         (Panel::Windows, &windows),
         (Panel::Ambient, &old),

@@ -15,6 +15,8 @@
   const percentage = new Intl.NumberFormat('es-UY', { style: 'percent', maximumFractionDigits: 4 })
   // Match the detector's single-precision comparison before display rounding.
   const probeReference = Math.fround(0.90)
+  const rateReference = Math.fround(0.55)
+  type Timing = { frame: number; duration: number }
   const adjustments = [
     ['peak', 'Pico objetivo del 75 %'],
     ['hp100', 'Filtro pasaaltos de 100 Hz + ajuste de pico'],
@@ -28,12 +30,12 @@
     if (text === row.signal_trials?.peak.text) return 'Mismo texto que el ajuste de pico.'
     if (text === row.signal_trials?.hp100.text) return 'Mismo texto que el filtro pasaaltos.'
   }
-  function peak(value: number, end: number, reference: number) {
+  function peak(value: number, end: number, reference: number, approximate: boolean) {
     if (value === 0) return 'Sin pico'
     const rounded = score.format(value)
     const label = value < 0.001 ? 'Menos de 0,001'
       : value < reference && rounded === score.format(reference) ? 'Menos de ' + rounded : rounded
-    return label + ' a los ' + end + ' ms'
+    return label + (approximate ? ' a unos ' : ' a los ') + Math.round(end) + ' ms'
   }
   const time = new Intl.DateTimeFormat('es-UY', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
   const groups = $derived.by(() => {
@@ -91,11 +93,15 @@
   </tr>
 {/snippet}
 
-{#snippet detector(title: string, raw: number, end: number, reference: number, compact: boolean)}
+{#snippet detector(title: string, raw: number, end: number, reference: number, compact: boolean,
+  timing?: Timing)}
   {@const value = Math.fround(raw)}
   <div class="detector">
     <strong>{title}</strong>
-    <span>{peak(value, end, reference)}</span>
+    <span>{peak(value, end, reference, !!timing)}</span>
+    {#if timing && value > 0}
+      <span class="muted">Bloque {timing.frame}{#if end > timing.duration} · Termina en el silencio añadido{/if}</span>
+    {/if}
     <span>{value >= reference ? 'Alcanza' : 'No alcanza'}{compact ? ' ' : ' la referencia de '}{threshold.format(reference)}</span>
   </div>
 {/snippet}
@@ -224,6 +230,17 @@
         <details>
           <summary>Detección de «Nexa» en el mismo recorte</summary>
           {@render detectorPair(evaluation.replay, false)}
+          {#if evaluation.rate_replay}
+            {@const rates = evaluation.rate_replay}
+            <p class="muted replay-note">OWW también mide el recorte alargado un 10 % y un 20 %.
+              Cada prueba cuenta sus propios bloques. El tiempo se estima sobre el recorte original.</p>
+            <div class="detectors rate-replay">
+              {@render detector('OWW · duración ×1,1', rates.peak_11, rates.frame_11 * 800 / 11, rateReference,
+                false, { frame: rates.frame_11, duration: row.duration })}
+              {@render detector('OWW · duración ×1,2', rates.peak_12, rates.frame_12 * 800 / 12, rateReference,
+                false, { frame: rates.frame_12, duration: row.duration })}
+            </div>
+          {/if}
           {@render replayNote()}
         </details>
       {/if}

@@ -17,6 +17,7 @@ import signal
 import socket
 import stat
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import AsyncIterator
@@ -42,6 +43,7 @@ from nexa_ml.slot import (
 )
 from nexa_ml.speaker_slot import MIN_SPEAKER_SECONDS, SPEAKER_SLOT_ID
 from nexa_ml.tts_slot import TTS_SLOT_ID
+from nexa_ml.wake_replay import RECIPE, Peaks, RatePeaks
 from nexa_ml.whisper_slot import COMMAND_SLOT_ID, SharedWhisperAmbient, TranscribeOptions
 
 logger = logging.getLogger(__name__)
@@ -100,6 +102,39 @@ def _trial_options(
     ):
         raise SlotUnavailableError("signal trial unavailable")
     return _TRIAL_OPTIONS
+
+
+def _valid_peak(peak: float, frame: int, last: int) -> bool:
+    return type(peak) is float and 0.0 <= peak <= 1.0 and type(frame) is int and 1 <= frame <= last
+
+
+def _write_replay(
+    response: ml_pb2.TranscribeResponse, replay: ReplayRequest, samples: int, *, include_rates: bool
+) -> None:
+    # Scored source blocks include the tail but not the 30-block warm-up.
+    frames = (samples + 1279) // 1280 + 10
+    base = replay.result
+    if (
+        type(base) is not Peaks
+        or base.recipe != RECIPE
+        or not _valid_peak(base.primary_peak, base.primary_frame, frames)
+        or not _valid_peak(base.probe_peak, base.probe_frame, frames)
+    ):
+        raise ValueError
+    response.wake_replay.CopyFrom(ml_pb2.WakeReplay(**asdict(base)))
+
+    # Publish the complete pair atomically. A missing field on an older worker
+    # or invalid optional output must leave the already validated base intact.
+    rates = replay.rates
+    if not include_rates or rates is None:
+        return
+    if (
+        type(rates) is not RatePeaks
+        or not _valid_peak(rates.peak_11, rates.frame_11, frames * 11 // 10)
+        or not _valid_peak(rates.peak_12, rates.frame_12, frames * 12 // 10)
+    ):
+        raise ValueError
+    response.wake_replay.rates.CopyFrom(ml_pb2.WakeRates(recipe="oww-tempo-v1", **asdict(rates)))
 
 
 def _role_name(value: int) -> str:
@@ -248,6 +283,8 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
         """Route live speech and isolated private comparisons by mode."""
 
         async with self._observe(context, "Transcribe") as obs:
+            if request.include_wake_rates and request.mode != ml_pb2.STT_MODE_REVIEW:
+                raise InvalidInputError("wake rates require REVIEW")
             max_seconds = self._rt.config.max_audio_seconds
             trial = request.mode == ml_pb2.STT_MODE_SIGNAL_TRIAL
             if request.mode == ml_pb2.STT_MODE_COMMAND:
@@ -298,9 +335,19 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
 
             replay = None
             if request.mode == ml_pb2.STT_MODE_REVIEW:
-                replay = ReplayRequest(remaining)
+                if request.include_wake_rates:
+                    # The completion callback retains only this RPC's one-way event.
+                    revoked = threading.Event()
+                    context.add_done_callback(lambda _: revoked.set())
+                    replay = ReplayRequest(remaining, include_rates=True, revoked=revoked)
+                else:
+                    replay = ReplayRequest(remaining)
                 try:
                     result = await self._rt.review.transcribe(audio, opts, timing=obs.timing, replay=replay)
+                except asyncio.CancelledError:
+                    if replay.revoked is not None:
+                        replay.revoked.set()
+                    raise
                 finally:
                     obs.replay_status, obs.replay_ms = replay.status, replay.elapsed_ms
             else:
@@ -329,8 +376,7 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                     obs.replay_status, obs.replay_ms = replay.status, replay.elapsed_ms
             if replay is not None and replay.result is not None:
                 try:
-                    scores = ml_pb2.WakeReplay(**asdict(replay.result))
-                    response.wake_replay.CopyFrom(scores)
+                    _write_replay(response, replay, len(audio), include_rates=request.include_wake_rates)
                 except (AttributeError, OverflowError, TypeError, ValueError):
                     # Keep the text even during a mixed-version rollout.
                     obs.replay_status = "invalid_output"

@@ -276,6 +276,7 @@ test('Compara máximos por ajuste y canal sin otra lectura ni desbordes', async 
   let reads = 0
   await page.route('**' + captures, async route => {
     if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
+    expect(route.request().postDataJSON()?.rate_replay).toBe(true)
     reads++
     const response = await route.fetch()
     const json = await response.json()
@@ -283,7 +284,10 @@ test('Compara máximos por ajuste y canal sin otra lectura ni desbordes', async 
     const replay = { primary_peak: Math.fround(0.4), probe_peak: Math.fround(0.9), primary_ms: 80, probe_ms: 2800 }
     const done = { status: 'done', text: row.text, guess: row.evaluation.first, replay }
     row.duration_ms = 2000
-    row.evaluation.origin = 'ambiguous'
+    row.evaluation = { ...row.evaluation, origin: 'ambiguous', status: 'done', text: row.text,
+      third: row.evaluation.first, changed: false, possible_miss: false, replay,
+      rate_replay: { peak_11: Math.fround(0.55) - 2 ** -24, frame_11: 28, peak_12: 0.55, frame_12: 30 } }
+    delete row.evaluation.third_failure
     row.channels = { live_channel: 1, frames: 25, voice_frames: 12, background_frames: 8,
       power_ratio_db: [23.8, -2.2], clipped_samples: [2, 1], zero_frames: [0, 1] }
     row.signal_trials = {
@@ -298,7 +302,20 @@ test('Compara máximos por ajuste y canal sin otra lectura ni desbordes', async 
   await read.click()
   const summary = display.locator('summary').filter({ hasText: 'Comparar ajustes de señal' })
   const measurements = display.locator('dl.comparison .detector')
+  const rates = display.locator('.rate-replay .detector')
   await expect(summary).toBeVisible()
+  const extra = watchExtraRequests(page)
+  const disclosure = display.locator('details:has(.rate-replay) > summary')
+  await expect(rates).toHaveCount(2)
+  await expect(rates.first()).toBeHidden()
+  await disclosure.focus()
+  await page.keyboard.press('Enter')
+  await expect(rates.first()).toContainText('Menos de 0,550 a unos 2036 ms')
+  await expect(rates.first()).toContainText('No alcanza la referencia de 0,55')
+  await expect(rates.first()).toContainText('Termina en el silencio añadido')
+  await expect(rates.last()).toContainText('0,550 a unos 2000 ms')
+  await expect(rates.last()).toContainText('Alcanza la referencia de 0,55')
+  await expect(rates.last()).not.toContainText('silencio añadido')
   await expect(display.locator('.signal-levels')).toHaveCount(0)
   await expect(measurements.first()).toBeHidden()
   await summary.click()
@@ -309,14 +326,17 @@ test('Compara máximos por ajuste y canal sin otra lectura ni desbordes', async 
   for (const width of [1366, 375]) {
     await page.setViewportSize({ width, height: 840 })
     await expect(measurements.last()).toBeVisible()
-    expect(await measurements.evaluateAll(nodes => nodes.every(node => {
+    await expect(rates.last()).toBeVisible()
+    expect(await measurements.or(rates).evaluateAll(nodes => nodes.every(node => {
       const box = node.getBoundingClientRect()
       return box.left >= 0 && box.right <= window.innerWidth && node.scrollWidth <= node.clientWidth
     }))).toBe(true)
   }
   expect(reads).toBe(1)
+  expect(extra).toEqual([])
   await page.getByRole('button', { name: 'Limpiar vista' }).click()
   await expect(measurements).toHaveCount(0)
+  await expect(rates).toHaveCount(0)
 })
 
 test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', async ({ page }) => {

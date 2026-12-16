@@ -36,7 +36,9 @@ pub(super) async fn execute(
     let body = &fields.body;
     // This opt-in belongs only to the private capture POST. In particular,
     // never ignore it as an extra URL parameter or an unrelated body field.
-    if PAIR_KEYS.iter().any(|&key| fields.query.contains_key(key))
+    if PRIVATE_KEYS
+        .iter()
+        .any(|&key| fields.query.contains_key(key))
         || (!matches!(op, VoiceCaptures) && contains_private_key(body, &[]))
     {
         return Err(INVALID);
@@ -325,9 +327,14 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
     Ok(())
 }
 
-// Guard the PW1-specific counters as well as the enclosing key. Ordinary
+// Protect the measurements as well as their enclosing keys. Ordinary
 // projections may include arbitrary nested fields from an upstream service.
-const PAIR_KEYS: &[&str] = &[
+const PRIVATE_KEYS: &[&str] = &[
+    "rate_replay",
+    "peak_11",
+    "frame_11",
+    "peak_12",
+    "frame_12",
     "paired_windows",
     "both_quiet",
     "live_quiet_other_strong",
@@ -339,7 +346,7 @@ const PAIR_KEYS: &[&str] = &[
 fn contains_private_key(value: &Value, extra_keys: &[&str]) -> bool {
     match value {
         Value::Object(fields) => fields.iter().any(|(key, v)| {
-            PAIR_KEYS.contains(&key.as_str())
+            PRIVATE_KEYS.contains(&key.as_str())
                 || extra_keys.contains(&key.as_str())
                 || contains_private_key(v, extra_keys)
         }),
@@ -428,6 +435,9 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
         json!({"ambient_signals":true,"signal_windows":true}),
         json!({"room":{"signal_windows":true}}),
         json!({"cursor":[{"signal_windows":true}]}),
+        json!({"rate_replay":true}),
+        json!({"room_id":{"rate_replay":null}}),
+        json!({"cursor":[{"peak_11":0.5}]}),
         json!({"paired_windows":true}),
         json!({"paired_windows":null}),
         json!({"room_id":{"paired_windows":true}}),
@@ -440,6 +450,8 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
     let analysis = json!({"view":"analysis","room_id":"fixture","signal_windows":true});
     assert!(analysis::query(&analysis).is_err());
     let analysis = json!({"view":"analysis","room_id":"fixture","paired_windows":true});
+    assert!(analysis::query(&analysis).is_err());
+    let analysis = json!({"view":"analysis","room_id":"fixture","rate_replay":true});
     assert!(analysis::query(&analysis).is_err());
     let plain = json!({"room_id":"signal_windows", "cursor":"paired_windows"});
     assert_eq!(filter_capture_query(&plain).ok(), Some(plain));
@@ -462,6 +474,11 @@ fn only_private_capture_pages_can_project_signal_levels() {
         "levels",
         "windows",
         "signal_windows",
+        "rate_replay",
+        "peak_11",
+        "frame_11",
+        "peak_12",
+        "frame_12",
         "paired_windows",
         "both_quiet",
         "live_quiet_other_strong",
