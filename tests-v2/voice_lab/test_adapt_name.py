@@ -2,13 +2,14 @@
 
 import json
 from dataclasses import replace
+from importlib import import_module
 
-import numpy as np
 import pytest
-
-import adapt_name as lab
 import wake_contrast_fit as source
 from experiment import Invalid
+
+np = pytest.importorskip("numpy")
+lab = import_module("adapt_name")
 
 
 def tracks():
