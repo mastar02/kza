@@ -67,6 +67,7 @@ def test_seal_preserves_identities_and_partial_controls(grid):
     root, _, _, raw = grid
     out = root / "ea4-first"
     cases, cols, info, pin = t.select(root, out)
+    assert info["schema"] == "nexa-ea4-words-v1"
     assert len(cols) == 8
     for m in t.NATIVE:
         assert raw["b-" + m] == cols[m + "-o"][-1]
@@ -124,7 +125,7 @@ def test_empty_positions_stay_in_denominator(grid):
     evidence = {
         key: dict(flags=["first_full", "admitted"] if key == k else []) for key in cases
     }
-    r = dict(cases=evidence, requests=dict(first_full=1))
+    r = dict(cases=evidence, requests=dict(first_full=1, first_full_hit=0))
     tallies = t.tally(
         cases, r, {(k, 0): dict(multi_rate_gate=None, reason=None, admitted=True)}
     )
@@ -132,7 +133,22 @@ def test_empty_positions_stay_in_denominator(grid):
         "0": {"n": 1},
         "1": {"n": 1, "first_full": 1, "admitted": 1},
     }
-    assert tallies["first_full_gates"] == {"admitted": 1}
+    assert tallies["first_full_decisions"] == dict(
+        n=1,
+        rejected=0,
+        hits=0,
+        admitted_without_hit=1,
+        cells=[
+            dict(
+                reason=None,
+                multi_rate_gate=None,
+                admitted=True,
+                first_full_hit=False,
+                n=1,
+                items={"1": 1},
+            )
+        ],
+    )
     r["requests"]["first_full"] = 2
     with pytest.raises(Invalid):
         t.tally(
@@ -162,7 +178,8 @@ def test_source_binds_real_protocol_and_module(source):
     lab = Path(__file__).resolve().parent
     assert source["protocol"] == digest(lab / "ENDPOINT_TEXT.md")
     assert source["text_module"] == digest(lab / "endpoint_text.py")
-    assert source["bridge"]["endpoint_report.py"] == digest(lab / "endpoint_report.py")
+    for name in ("endpoint_report.py", "bridge_admission_score.py"):
+        assert source["bridge"][name] == digest(lab / name)
 
 
 @pytest.fixture
@@ -254,6 +271,7 @@ def test_score_cli_binds_the_house_and_recomputes_paired_changes(house, capsys):
     assert capsys.readouterr() == (pin + "\n", "")
     contents = h.target.read_text()
     report = json.loads(contents)
+    assert report["schema"] == "nexa-ea4-decisions-v2"
     assert report["reads_sha256"] == h.seal and report["receipts_sha256"] == h.pin
     assert report["synthetic_only"] and report["counterfactual_only"]
     assert report["production_authorized_by_report"] is False
@@ -264,7 +282,21 @@ def test_score_cli_binds_the_house_and_recomputes_paired_changes(house, capsys):
             assert summary["requests"]["n"] == summary["controls"]["n"] == 384
             assert len(summary["items"]) == 12
             assert sum(x["n"] for x in summary["items"].values()) == 384
-            assert sum(summary["first_full_gates"].values()) == 2
+            d = summary["first_full_decisions"]
+            assert "first_full_gates" not in summary
+            assert d["n"] == summary["requests"]["first_full"] == 2
+            assert d["n"] == sum(c["n"] for c in d["cells"])
+            assert d["n"] == d["rejected"] + d["admitted_without_hit"] + d["hits"]
+            assert d["hits"] == summary["requests"]["first_full_hit"]
+            for c in d["cells"]:
+                assert c["n"] == sum(c["items"].values())
+            for item, rollup in summary["items"].items():
+                counts = [c["items"].get(item, 0) for c in d["cells"]]
+                assert sum(counts) == rollup.get("first_full", 0)
+                hits = sum(
+                    c["items"].get(item, 0) for c in d["cells"] if c["first_full_hit"]
+                )
+                assert hits == rollup.get("first_full_hit", 0)
             corrections = summary["vs_original"]["controls"]["effect_before_correction"]
             assert sum(corrections.values()) == 96
             assert summary["risks"]["effect_before_correction"] == int(
@@ -272,8 +304,23 @@ def test_score_cli_binds_the_house_and_recomputes_paired_changes(house, capsys):
             )
         assert arms["cur-o"]["requests"]["first_full_hit"] == 1
         assert arms["h90-o"]["requests"]["first_full_hit"] == 0
-        assert arms["h90-o"]["first_full_gates"] == {"tokens_disagree": 2}
-        assert arms["h90-v"]["first_full_gates"] == {"matched": 1, "tokens_disagree": 1}
+        (disagreement,) = arms["h90-o"]["first_full_decisions"]["cells"]
+        assert disagreement["n"] == 2 and not disagreement["admitted"]
+        assert disagreement["multi_rate_gate"] == "tokens_disagree"
+        assert disagreement["reason"] == "unverified_multi_rate_wake"
+        assert {
+            (
+                c["multi_rate_gate"],
+                c["reason"],
+                c["admitted"],
+                c["first_full_hit"],
+                c["n"],
+            )
+            for c in arms["h90-v"]["first_full_decisions"]["cells"]
+        } == {
+            ("matched", "verified_multi_rate_query", True, True, 1),
+            ("tokens_disagree", "unverified_multi_rate_wake", False, False, 1),
+        }
         for arm, lost in (("cur-t", 1), ("h90-v", 0)):
             paired = arms[arm]["vs_original"]["requests"]["first_full_hit"]
             assert paired == dict(gained=1, lost=lost, neither=383 - lost, both=0)
@@ -510,3 +557,141 @@ def test_house_rechecks_read_inventory_at_close(house, monkeypatch, entry, reaso
     with pytest.raises(Invalid, match=f"^{reason}$"):
         t.score(h.root, h.out, h.seal, h.folder.name, h.pin, None)
     assert not h.target.exists()
+
+
+def test_effective_reasons_remain_distinct_even_when_the_gate_and_admission_match():
+    calls = [
+        ("speech_continued", False, False),
+        ("busy_recovery", False, False),
+        ("speech_continued", False, False),
+        ("verified_multi_rate_query", True, True),
+        ("verified_multi_rate_query", True, False),
+        (None, False, False),
+        ("private_code_13", False, False),
+        ("speech_continued", False, False),
+    ]
+    cases, evidence, receipts = {}, {}, {}
+    for i, (reason, admitted, hit) in enumerate(calls):
+        key = f"synthetic_key_{i}"
+        cases[key] = dict(request=True, item=i // 2)
+        flags = ["first_full"]
+        if admitted:
+            flags.append("admitted")
+        if hit:
+            flags.extend(["first_hit", "first_full_hit"])
+        evidence[key] = dict(flags=flags)
+        receipts[key, 0] = dict(
+            reason=reason,
+            multi_rate_gate="matched" if i < 7 else None,
+            admitted=admitted,
+        )
+    result = dict(
+        cases=evidence, requests=dict(first_full=len(calls), first_full_hit=1)
+    )
+    data = t.tally(cases, result, receipts)
+    decisions = data["first_full_decisions"]
+    assert decisions["n"] == 8 and decisions["rejected"] == 6
+    assert decisions["hits"] == decisions["admitted_without_hit"] == 1
+    (primary,) = (c for c in decisions["cells"] if c["multi_rate_gate"] is None)
+    assert primary == dict(
+        reason="speech_continued",
+        multi_rate_gate=None,
+        admitted=False,
+        first_full_hit=False,
+        n=1,
+        items={"3": 1},
+    )
+    assert {
+        (c["reason"], c["admitted"], c["first_full_hit"]): c["items"]
+        for c in decisions["cells"]
+        if c["multi_rate_gate"] == "matched"
+    } == {
+        ("speech_continued", False, False): {"0": 1, "1": 1},
+        ("busy_recovery", False, False): {"0": 1},
+        ("verified_multi_rate_query", True, True): {"1": 1},
+        ("verified_multi_rate_query", True, False): {"2": 1},
+        (None, False, False): {"2": 1},
+        ("other", False, False): {"3": 1},
+    }
+    assert t.encode(data) == t.encode(
+        t.tally(dict(reversed(cases.items())), result, receipts)
+    )
+    assert not any(s in t.encode(data) for s in (b"private_code", b"synthetic_key"))
+    result["requests"]["first_full_hit"] = 2
+    with pytest.raises(Invalid, match="^text_denominator$"):
+        t.tally(cases, result, receipts)
+
+
+@pytest.mark.parametrize(
+    "changes,hit",
+    [
+        ({"admitted": 1}, False),
+        ({"admitted": False}, True),
+        ({"reason": ["private"]}, False),
+        ({"multi_rate_gate": "private"}, False),
+    ],
+)
+def test_invalid_decision_cannot_become_a_result(changes, hit):
+    row = dict(reason=None, multi_rate_gate=None, admitted=True) | changes
+    with pytest.raises(Invalid, match="^text_decision$"):
+        t._decision_key(row, hit)
+
+
+def test_later_admission_cannot_relabel_a_matched_rejection(house):
+    h = house
+    path = h.folder / "h90-o-silent.jsonl"
+    rows = list(map(json.loads, path.read_bytes().splitlines()))
+    a, b, _ = h.ids
+    indexed = {(r["id"], r["clip"]): r for r in rows}
+    indexed[a, 0].update(multi_rate_gate="matched", reason="busy_recovery")
+    for slot in ((a, 1), (b, 0)):
+        indexed[slot].update(
+            admitted=True,
+            multi_rate_gate="matched",
+            reason="verified_multi_rate_query",
+            path="PATH_TYPE_FAST_TIME",
+            reply="Respuesta sintética incorrecta",
+            playback="completed",
+        )
+    path.write_bytes(b"".join(map(t.encode, rows)))
+    pin = repin(h.folder)
+    t.score(h.root, h.out, h.seal, h.folder.name, pin, None)
+    data = h.target.read_bytes()
+    summary = json.loads(data)["decisions"]["silent"]["h90-o"]
+    assert summary["requests"]["admitted"] == 2
+    d = summary["first_full_decisions"]
+    assert d["n"] == 2 and d["hits"] == 0
+    assert d["rejected"] == d["admitted_without_hit"] == 1
+    assert {(c["reason"], c["admitted"]) for c in d["cells"]} == {
+        ("busy_recovery", False),
+        ("verified_multi_rate_query", True),
+    }
+    assert b"Respuesta" not in data
+
+
+def test_new_evaluator_cannot_take_another_commits_selection(house, monkeypatch):
+    h = house
+    monkeypatch.setattr(
+        t.exp, "version", lambda argv: "d" * 40 if argv[1] == "rev-parse" else ""
+    )
+    with pytest.raises(Invalid, match="^text_modified$"):
+        t.score(h.root, h.out, h.seal, h.folder.name, h.pin, None)
+    assert not h.target.exists()
+    assert digest(h.out / "report.json") == h.seal
+
+
+def test_no_whole_first_publications_means_no_decision_cells():
+    cases = {"a": dict(request=True, item=0), "b": dict(request=True, item=1)}
+    result = dict(
+        requests=dict(first_full=0, first_full_hit=0),
+        cases={
+            "a": dict(flags=["published", "first_early", "first_hit", "admitted"]),
+            "b": dict(flags=[]),
+        },
+    )
+    summary = t.tally(cases, result, {})
+    assert summary["first_full_decisions"] == dict(
+        n=0, rejected=0, admitted_without_hit=0, hits=0, cells=[]
+    )
+    assert summary["items"]["0"]["first_hit"] == 1
+    assert summary["items"]["1"] == {"n": 1}
