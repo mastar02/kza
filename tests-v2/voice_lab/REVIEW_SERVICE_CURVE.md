@@ -38,3 +38,57 @@ cargo test --offline --locked -p nexa-brain --lib rw3 -- --include-ignored --noc
 El ensayo caracteriza estas fases de llegada y estos costes. No estima
 frecuencias de uso doméstico ni autoriza cambios de permisos, registro,
 plazos o prioridad de la voz en vivo.
+
+## RW5 · Un adelanto limitado para una cola de señales
+
+Prerregistro sobre `cef9d552`, con las notificaciones y el vencimiento de
+RW4. Ensayo exclusivo de pruebas con tiempo virtual. Hipótesis de trabajo:
+cuando ya terminaron los demás pases se puede reducir la demora de las
+señales sin perder trabajos ni concentrar el uso estimado de GPU más allá
+de los límites que se fijan aquí.
+
+**Única variante.** A conserva 1000 ms entre inicios. B admite 750 ms
+desde el inicio de la señal anterior si terminó bien en hasta 400 ms.
+Puede adelantar como máximo un inicio en cada ventana móvil de 5 s.
+En cada despertar se vuelven a exigir todos los rellenos correctos y todos
+los repasos y comparaciones terminados, incluso si estos últimos fallaron.
+El siguiente trabajo solo puede ser una señal y lo elige el consumidor
+habitual. No se anticipan llegadas. El reloj de actividad en vivo, los 5 s
+de espera, la rotación, las cuotas, los presupuestos y las interrupciones
+siguen vigentes. La separación de 1 s usada para priorizar comparaciones
+no se modifica.
+
+* Repetir en A y B las 36 filas RW3 con las mismas llegadas, costes y
+  drenaje. Comparar cada par, con corte antes del tiempo nominal. Agregar
+  dos pares a 4600 ms de CPU y 400 ms de señal. El primero carga las cuatro
+  salas a la vez, cada 30 s durante 18 rondas, con la misma rotación de
+  clases por fila. Son 72 entregas con longitudes sintéticas diferenciadas.
+  El segundo repite los tríos simultáneos de periodo medio 20 s, con
+  actividad en vivo adicional a los múltiplos positivos de 13 s hasta la
+  última llegada. Se notifica actividad sin crear otros audios ni RPC.
+* Conservar las fichas RW3 por etapa, sala y clase. Comparar también por
+  fila la demora hasta completar todas sus señales y su comparación CPU,
+  con pérdidas y recuperaciones aparte. Dar el último fin y el tiempo de
+  drenaje. Contar inicios y milisegundos de servicio totales y máximos en
+  ventanas móviles de 5000 ms, extremo derecho excluido. Separar CPU,
+  señal y el conjunto de rellenos, repasos y señales como estimación
+  conservadora de GPU. Para las llamadas canceladas informar tanto el
+  servicio hasta la interrupción como la reserva hasta su fin originalmente
+  previsto. Una respuesta de ocupado consume un inicio y ningún servicio.
+  Esta reserva adicional no cambia el doble ni genera inferencias.
+* Registrar en ambos brazos si se exceden 6 inicios GPU o 2250 ms de
+  servicio GPU reservado en alguna ventana. Distinguir excesos previos,
+  nuevos y agravados. Descartar B ante un exceso en B, más cancelaciones
+  o descartes finales por etapa en un par, pérdida de una fila CPU o señal
+  previamente completada, o si la suma de las demoras de señal emparejadas
+  de las 36 condiciones no disminuye. Los casos de estrés tienen veto
+  propio por carga y pérdidas. No se compensan daños con ganancias de
+  otras condiciones. Estas cotas solo sirven para descartar el prototipo.
+
+```sh
+cargo test --offline --locked -p nexa-brain --lib rw5 -- --include-ignored --nocapture --test-threads=1
+```
+
+Los intervalos ocupados de RPC no miden utilización física, cuotas reales
+de GPU ni demora de una orden en un servidor. La prueba no habilita otra
+cadencia fuera del laboratorio.
