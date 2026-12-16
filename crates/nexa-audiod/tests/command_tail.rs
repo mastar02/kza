@@ -29,6 +29,8 @@ use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::transport::{Channel, Endpoint, Server};
 use tower::service_fn;
 
+#[path = "command_tail/followup_producer.rs"]
+mod followup_producer;
 #[path = "command_tail/latency.rs"]
 mod latency;
 
@@ -177,6 +179,14 @@ async fn lab() -> Lab {
 async fn lab_with_zones(barge_in: bool, zones: impl IntoIterator<Item = ZoneState>) -> Lab {
     let mut capture = CaptureControl::restore(CaptureState::default(), true).unwrap();
     capture.acknowledge_resumed(0).unwrap();
+    lab_with_control(barge_in, zones, capture).await
+}
+
+async fn lab_with_control(
+    barge_in: bool,
+    zones: impl IntoIterator<Item = ZoneState>,
+    capture: CaptureControl,
+) -> Lab {
     let service = Arc::new(
         AudioService::new(
             Arc::new(Mutex::new(capture)),
