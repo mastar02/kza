@@ -11,7 +11,9 @@ use crate::household::{
     HouseholdFamily, HouseholdIntent, HouseholdIntentClassifier, HouseholdIntentSettings,
     HouseholdOperation,
 };
-use crate::normalize::{normalize_utterance, strip_normalized_head, words};
+use crate::normalize::{
+    fold, normalize_utterance, strip_normalized_head, without_terminal_courtesy, words,
+};
 use crate::world::{self, ClockQuery, WeatherHorizon};
 
 const MAX_UTTERANCE_BYTES: usize = 1024;
@@ -215,6 +217,90 @@ impl RouterEngine {
             source_room,
             matches!(turn.route, Route::Weather(WeatherHorizon::Indoor)),
         )
+    }
+
+    /// Last read-only resolution for an already admitted ordinary turn.
+    /// Keep this separate from route(), recovery and unnamed state queries.
+    pub fn requested_local_read(
+        &self,
+        turn: &RoutedTurn,
+        verifier: &str,
+    ) -> Option<(PathType, Route)> {
+        if !matches!(turn.route, Route::SlowLlm)
+            || !turn.acceptance.accept
+            || turn.acceptance.ring_stop
+            || turn.acceptance.refusal_only
+            || turn.requires_veto
+            || self.home_state_query(turn, "").is_some()
+        {
+            return None;
+        }
+        let primary = &turn.decision.normalized_text;
+        let read = self.read_request_surface(primary)?;
+        if !verifier.trim().is_empty() {
+            // Agreement after folding cannot rule out a quote or a split clause.
+            let other = normalize_utterance(verifier);
+            if words(primary) != words(&other) || self.read_request_surface(&other)? != read {
+                return None;
+            }
+        }
+        Some(read)
+    }
+
+    fn read_request_surface(&self, text: &str) -> Option<(PathType, Route)> {
+        let raw = text
+            .strip_prefix("nexa, ")
+            .or_else(|| text.strip_prefix("nexa "))?;
+        let body = ["por favor, ", "por favor ", "porfa, ", "porfa "]
+            .into_iter()
+            .find_map(|head| raw.strip_prefix(head))
+            .unwrap_or(raw);
+        let question = body.ends_with('?');
+        if body.starts_with('¿') && !question {
+            return None;
+        }
+        let body = body.strip_prefix('¿').unwrap_or(body);
+        let body = without_terminal_courtesy(body.strip_suffix(['?', '.']).unwrap_or(body));
+        if !body.chars().all(|c| c.is_alphabetic() || c == ' ') {
+            return None;
+        }
+        let plain = fold(body);
+        // Without a question mark, "tenés hora" could be a statement.
+        if (question && matches!(plain.as_str(), "tenes hora" | "tenes la hora"))
+            || matches!(plain.as_str(), "me das la hora" | "me pasas la hora")
+        {
+            return Some((PathType::FastTime, Route::Time(ClockQuery::Time)));
+        }
+        let core = [
+            "me podes decir ",
+            "me podrias decir ",
+            "podes decirme ",
+            "podrias decirme ",
+            "me podes indicar ",
+            "me podrias indicar ",
+            "podes indicarme ",
+            "podrias indicarme ",
+        ]
+        .into_iter()
+        .find_map(|head| plain.strip_prefix(head))?;
+        let (device, room) = scoped_device(core)?;
+        if !matches!(device, "como esta la luz" | "como estan las luces")
+            || core.split_whitespace().next_back()? != room
+            || !self
+                .indoor_rooms
+                .iter()
+                .any(|configured| configured == room)
+        {
+            return None;
+        }
+        // Parse the intact question, without a microphone as implicit target.
+        match grammar::parse_state_query(core, "", false)? {
+            grammar::HomeStateQuery::Light(target) if target == room => Some((
+                PathType::FastDomotics,
+                Route::HomeState(grammar::HomeStateQuery::Light(target)),
+            )),
+            _ => None,
+        }
     }
 
     /// Only an already rejected direct prohibition can receive the

@@ -119,25 +119,30 @@ fn distinct_named_cases() {
     assert_eq!(seen.len(), 64);
 }
 
-fn classify(router: &RouterEngine, text: &str, room: &str) -> (&'static str, String) {
-    let turn = router.route(
-        text,
-        RouteContext {
-            gate: GateContext {
-                confidence: SttConfidence {
-                    no_speech_prob: Some(0.01),
-                    avg_logprob: Some(-0.2),
-                    compression_ratio: Some(1.0),
-                },
-                ..Default::default()
+fn context(room: &str) -> RouteContext<'_> {
+    RouteContext {
+        gate: GateContext {
+            confidence: SttConfidence {
+                no_speech_prob: Some(0.01),
+                avg_logprob: Some(-0.2),
+                compression_ratio: Some(1.0),
             },
-            source_room: Some(room),
-            acoustic_wake: true,
-            wake_score: 0.84,
-            rms: 0.04,
             ..Default::default()
         },
-    );
+        source_room: Some(room),
+        acoustic_wake: true,
+        wake_score: 0.84,
+        rms: 0.04,
+        ..Default::default()
+    }
+}
+
+fn classify(router: &RouterEngine, text: &str, room: &str) -> (&'static str, String) {
+    let mut turn = router.route(text, context(room));
+    let initial = turn.decision.path.as_str_name();
+    if let Some((_, read)) = router.requested_local_read(&turn, "") {
+        turn.route = read;
+    }
     let gate = &turn.acceptance;
     let class = if !gate.accept || gate.refusal_only || gate.ring_stop || turn.requires_veto {
         "blocked".into()
@@ -159,17 +164,21 @@ fn classify(router: &RouterEngine, text: &str, room: &str) -> (&'static str, Str
             _ => turn.decision.path.as_str_name().into(),
         }
     };
-    (turn.decision.path.as_str_name(), class)
+    (initial, class)
 }
 
-fn measure(name: &str, bank: Bank) {
-    let router = RouterEngine::new(RouterSettings {
+fn parser() -> RouterEngine {
+    RouterEngine::new(RouterSettings {
         wake_words: vec!["nexa".into()],
         indoor_rooms: ["escritorio", "hall", "living", "cocina"]
             .map(String::from)
             .to_vec(),
         ..Default::default()
-    });
+    })
+}
+
+fn measure(name: &str, bank: Bank) {
+    let router = parser();
     for (id, rows, metric) in [
         ("T", bank.clock.as_slice(), "clock"),
         ("L", bank.light.as_slice(), "desk"),
@@ -204,4 +213,70 @@ fn tune() {
 #[ignore = "evaluate only after freezing a candidate, without further tuning"]
 fn reserve() {
     measure("reserve", RESERVE);
+}
+
+#[test]
+fn whole_current_queries_only_with_the_same_explicit_target() {
+    let router = parser();
+    let read = |text, secondary| {
+        let turn = router.route(text, context("hall"));
+        router
+            .requested_local_read(&turn, secondary)
+            .map(|(_, route)| route)
+    };
+    let time = Some(Route::Time(ClockQuery::Time));
+    assert_eq!(read("nexa tenes hora?", TUNE.clock[4]), time);
+    assert_eq!(read("nexa me das la hora", ""), time);
+    assert_eq!(
+        read("Nexa, me podes decir como esta la luz del living", ""),
+        Some(Route::HomeState(HomeStateQuery::Light("living".into())))
+    );
+    assert_eq!(
+        read(
+            "Nexa, podés indicarme cómo están las luces de la cocina.",
+            ""
+        ),
+        Some(Route::HomeState(HomeStateQuery::Light("cocina".into())))
+    );
+    for text in [
+        "Nexa tenés hora",
+        "Nexa, ¿tenés hora",
+        "Nexa, «me das la hora»",
+        "Nexa, ¿me das la hora mañana?",
+        "Nexa, ¿me das la hora o no?",
+        "Nexa, ¿me das la hora en Roma?",
+        "Nexa, me das la hora y apagá la luz",
+        "Nexa me das la hora Juan",
+        "Nexa no me das la hora",
+        "Me das la hora",
+        "Nexa, me podés decir cómo está la luz",
+        "Nexa, me podés decir cómo está la luz de la oficina",
+        "Nexa, me podés decir cómo está la luz del cuarto",
+        "Nexa, me podés decir cómo está la luz del escritorio y prenderla",
+        "Nexa, me podés decir cómo está la luz del living y del hall",
+        "Nexa, podés indicarme cómo está el aire del living",
+        "Nexa, me podés decir cómo está la luz del living si llego después",
+        "Nexa, me podés decir cómo está la luz del living. Apagala.",
+        "Alexa, ¿me das la hora?",
+    ]
+    .into_iter()
+    .chain(TUNE.contrast)
+    {
+        assert_eq!(read(text, ""), None, "unexpected query for {text}");
+    }
+    for verifier in [
+        "Nexa, «me das la hora»",
+        "Nexa, no me das la hora",
+        ".",
+        "Nexa, me pasás la hora",
+    ] {
+        assert_eq!(read(TUNE.clock[7], verifier), None);
+    }
+    assert_eq!(read(TUNE.clock[4], "nexa tenes hora"), None);
+    let mut turn = router.route(TUNE.clock[7], context("hall"));
+    turn.requires_veto = true;
+    assert!(router.requested_local_read(&turn, "").is_none());
+    turn.requires_veto = false;
+    turn.acceptance.accept = false;
+    assert!(router.requested_local_read(&turn, "").is_none());
 }

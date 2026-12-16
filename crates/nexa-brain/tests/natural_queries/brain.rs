@@ -274,3 +274,18 @@ async fn evidence_controls() -> Result {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn spoken_questions_with_and_without_punctuation() -> Result {
+    assert_eq!(
+        trial(clip("hall"), "nexa me das la hora").await?,
+        Some("clock")
+    );
+    let mut clip = clip("hall");
+    clip.parakeet_shadow_text = "nexa me podes decir como esta la luz del escritorio".into();
+    assert_eq!(trial(clip.clone(), TUNE.light[6]).await?, Some("desk"));
+    // A secondary quotation has the same folded words but no direct request.
+    clip.parakeet_shadow_text = "Nexa, «me podés decir cómo está la luz del escritorio»".into();
+    assert_eq!(trial(clip, TUNE.light[6]).await?, None);
+    Ok(())
+}
