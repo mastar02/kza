@@ -35,6 +35,7 @@ class Observation(NamedTuple):
     markers: set[str]
     waves: set[str]
     totals: Counter
+    unpublished_drops: int = 0
 
 
 def lexical(words):
@@ -195,9 +196,9 @@ def observe(case, event, reads, receipts, scored):
         **{k: event[k] for k in wake.COUNTERS},
     )
     if not event["clips"]:
-        require(
-            "published" not in waves and "first_full_hit" not in waves, "ba10_absence"
-        )
+        # TR1 rejects any receipt flags here. BA9 visits no slots and must
+        # therefore also return an empty contact counter at this boundary.
+        require(not waves and not totals, "ba10_absence")
         return Observation(
             losses.stage(event, "not_published"),
             "unpublished",
@@ -205,6 +206,7 @@ def observe(case, event, reads, receipts, scored):
             markers,
             waves,
             totals,
+            event["dropped"],
         )
     slot = case["id"], 0
     clip, row = event["clips"][0], receipts[slot]
@@ -252,7 +254,7 @@ def observe(case, event, reads, receipts, scored):
 
 def histogram(rows):
     stages, lexical, markers, waves, totals = (Counter() for _ in range(5))
-    details, crossed = {}, {}
+    details, crossed, unpublished = {}, {}, {}
     for obs in rows:
         stages[obs.stage] += 1
         lexical[obs.lexical] += 1
@@ -260,6 +262,15 @@ def histogram(rows):
         markers.update(obs.markers)
         waves.update(obs.waves)
         totals.update(obs.totals)
+        if obs.lexical == "unpublished":
+            # Drops can precede selection. These are simultaneous counters on
+            # the WAV, never evidence of which check withheld a publication.
+            unpublished.setdefault(obs.stage, Counter()).update(
+                waves_with_drop=int(obs.unpublished_drops > 0),
+                waves_without_drop=int(obs.unpublished_drops == 0),
+                drops=obs.unpublished_drops,
+                waves_with_crossing=int("no_threshold_crossing" not in obs.markers),
+            )
         for source, result in obs.details.items():
             details.setdefault(source, Counter())[result] += 1
     require(
@@ -275,6 +286,11 @@ def histogram(rows):
         )
         == waves["published"]
         and sum(details.get("shadow", {}).values()) == waves["published"]
+        and waves["published"] + lexical["unpublished"] == len(rows)
+        and all(
+            c["waves_with_drop"] + c["waves_without_drop"] == stages[k]
+            for k, c in unpublished.items()
+        )
         and all(sum(c.values()) == stages[k] for k, c in crossed.items()),
         "ba10_balance",
     )
@@ -283,6 +299,7 @@ def histogram(rows):
         stages=stages,
         primary=lexical,
         by_stage=crossed,
+        without_publication=unpublished,
         first=details,
         indicators=markers,
         waves=waves,

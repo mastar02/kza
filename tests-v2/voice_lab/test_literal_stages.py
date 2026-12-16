@@ -1,6 +1,7 @@
 """BA10-L. Entirely synthetic, deterministic doubles for capture, text and house."""
 
 import json
+import re
 
 import pytest
 
@@ -202,18 +203,24 @@ def sealed(lab):
         yield root
 
 
-def test_sealed_21_pairs_and_verify_with_no_row_or_text_leak(sealed):
+def test_sealed_21_pairs_and_verify_with_no_row_or_text_leak(sealed, monkeypatch):
     out = sealed / "ba10l-test.json"
     pin = lab10.run(sealed, out)
-    assert pin == lab10.run(sealed, out, pin)
+    # Traversal order must not define the direction of either paired metric.
+    with monkeypatch.context() as check:
+        check.setattr(lab10, "ARMS", ("h90", "cur"))
+        assert pin == lab10.run(sealed, out, pin)
     raw = out.read_bytes()
-    assert not any(
-        t in raw for t in (b"private-canary", b"blind-", b"Nexa", b"light.fixture")
+    # Allow schema names such as nexa-synthetic-…, never a sentence or a row ID.
+    assert not re.search(
+        rb'private-canary|blind-|[" ]nexa[ ,.!?"]|light\.fixture', raw.lower()
     )
     report = json.loads(raw)
     assert (
-        not report["inference_executed"]
-        and not report["production_authorized_by_report"]
+        report["inference_executed"] is False
+        and report["production_authorized_by_report"] is False
+        and report["independent_validation"] is False
+        and report["synthetic_only"] is True
     )
     assert report["combined"]["requests"]["h90_vs_cur"]["first_full_hit"] == dict(
         both=0,
@@ -254,9 +261,11 @@ def test_sealed_21_pairs_and_verify_with_no_row_or_text_leak(sealed):
     with pytest.raises(Invalid, match="ba10_pin"):
         lab10.run(sealed, out, "0" * 64)
     forged = encode(report | dict(profile="other"))
-    out.write_bytes(forged)
+    other = sealed / "ba10l-forged.json"
+    other.write_bytes(forged)
     with pytest.raises(Invalid, match="ba10_output"):
-        lab10.run(sealed, out, sha(forged))
+        lab10.run(sealed, other, sha(forged))
+    other.unlink()
 
 
 def test_fail_closed_on_changed_original_even_outside_focus_state(sealed, monkeypatch):
@@ -270,3 +279,23 @@ def test_fail_closed_on_changed_original_even_outside_focus_state(sealed, monkey
     monkeypatch.setattr(lab10, "PIN", "f" * 64)
     with pytest.raises(Invalid, match="ba10_reference"):
         lab10.reference(sealed, origin)
+
+
+def test_matrix_and_evidence_identity_before_stratification(sealed, monkeypatch):
+    prior = lab10.reference(sealed, lab10.source())["ks2"]
+    with pytest.raises(Invalid, match="ba10_binding"):
+        lab10.verified(
+            sealed, "ks2", prior | dict(evidence=prior["evidence"] | dict(columns={}))
+        )
+    original = lab10.base.matrix
+
+    def repeated(*args):
+        first = next(original(*args))
+        return iter((first, first))
+
+    monkeypatch.setattr(lab10.base, "matrix", repeated)
+    with pytest.raises(Invalid, match="ba10_repeat"):
+        lab10.verified(sealed, "ks2", prior)
+    monkeypatch.setattr(lab10.base, "matrix", lambda *_: iter(()))
+    with pytest.raises(Invalid, match="ba10_matrix"):
+        lab10.verified(sealed, "ks2", prior)
