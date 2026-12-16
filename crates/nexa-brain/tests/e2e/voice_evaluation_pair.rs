@@ -241,10 +241,38 @@ async fn paired_neutrals(frames: u32, live: usize, ambiguous: bool) -> Result {
     }
     assert_eq!(trials["other_neutral"]["text"], "Nexa, apagá el escritorio");
     assert_eq!(trials["other_neutral"]["guess"]["intent"], "room_off");
-    assert_eq!(
-        trials["other_neutral"].as_object().map(|v| v.len()),
-        Some(3)
-    );
+    if frames == 1 {
+        assert!(
+            trials
+                .as_object()
+                .is_some_and(|t| t
+                    .values()
+                    .all(|v| v.as_object().is_some_and(|f| f.len() == 3
+                        && !f.contains_key("levels")
+                        && !f.contains_key("replay"))))
+        );
+    } else {
+        for (name, peak) in [
+            ("neutral", 4096),
+            ("other_neutral", 12288),
+            ("peak", 16384),
+            ("hp100", 16068),
+        ] {
+            let view = &trials[name];
+            assert_eq!(view.as_object().map(|v| v.len()), Some(5));
+            let stats = &view["levels"];
+            assert_eq!(stats["samples"], frames * 1280);
+            assert_eq!(stats["peak_abs"], peak);
+            assert_eq!(stats["rails"], 0);
+            assert_eq!(
+                stats["repeat_frames"],
+                if name == "hp100" { 0 } else { frames - 1 }
+            );
+        }
+        assert_eq!(trials["other_neutral"]["levels"]["x4_limit"], frames * 640);
+        assert_eq!(trials["neutral"]["levels"]["x4_limit"], 0);
+        assert_eq!(trials["peak"]["levels"]["x2_limit"], frames * 1280);
+    }
     // A reviewer lacking conversation access must not get the fourth text.
     let denied = h
         .client
