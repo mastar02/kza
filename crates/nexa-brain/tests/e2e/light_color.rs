@@ -37,9 +37,10 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
     let follows = reflect.clone();
     Mock::given(method("POST"))
         .and(path("/api/services/light/turn_on"))
-        .respond_with(move |_: &wiremock::Request| {
+        .respond_with(move |request: &wiremock::Request| {
             if follows.load(Ordering::SeqCst) {
-                changed.store(true, Ordering::SeqCst);
+                let body = request.body_json::<Value>().expect("light service request");
+                changed.store(body["rgb_color"] != json!([0, 0, 255]), Ordering::SeqCst);
             }
             ResponseTemplate::new(200).set_body_json(json!([]))
         })
@@ -75,6 +76,7 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         })
         .await?
         .into_inner();
+    let here = "Nexa, poné amarilla la luz de acá";
     let mut expected = Vec::new();
     for (id, text, single, score, send) in [
         (
@@ -153,6 +155,14 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         ("plain", "Nexa pone la luz amarilla.", true, 0.65, true),
         ("plural", "Nexa pone las luces amarillas.", true, 0.65, true),
         ("front", "Nexa, poné amarilla la luz.", true, 0.60, true),
+        ("here", here, true, 0.60, true),
+        (
+            "here-many",
+            "Nexa poneme azules las luces de aqui.",
+            true,
+            0.95,
+            true,
+        ),
         (
             "front-many",
             "Nexa poné amarillas las luces.",
@@ -210,7 +220,8 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
             true,
         ),
     ] {
-        yellow.store(false, Ordering::SeqCst);
+        let blue = id == "here-many";
+        yellow.store(blue, Ordering::SeqCst);
         reflect.store(id != "no-change", Ordering::SeqCst);
         h.capture_clip(
             text,
@@ -245,8 +256,13 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
             assert_eq!(turn["reason"], rejection, "{id} {turn}");
         }
         if send {
-            assert_eq!(turn["reason"], "direct_light_color", "{id}");
-            let mut body = json!({"entity_id":"light.escritorio", "rgb_color":[255,255,0]});
+            assert_eq!(turn["reason"], "direct_light_color", "{id}: {turn}");
+            let (rgb, color) = if blue {
+                ([0, 0, 255], "azul")
+            } else {
+                ([255, 255, 0], "amarilla")
+            };
+            let mut body = json!({"entity_id":"light.escritorio", "rgb_color":rgb});
             let level = if matches!(id, "level" | "percent") {
                 body["brightness_pct"] = json!(40);
                 " y al 40 por ciento"
@@ -259,7 +275,7 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
                 if id == "no-change" {
                     "Mandé la orden.".to_owned()
                 } else {
-                    format!("En el escritorio, la luz está amarilla{level}.")
+                    format!("En el escritorio, la luz está {color}{level}.")
                 },
                 "{id}"
             );
@@ -322,6 +338,7 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         ("front-extra-ambiguous", front, false, 0.90, front, false),
         ("front-extra-change", front, true, 0.90, local, false),
         ("front-extra", front, true, 0.60, front, true),
+        ("here-extra", here, true, 0.95, here, false),
     ] {
         h.clock.advance(60);
         yellow.store(false, Ordering::SeqCst);
@@ -362,6 +379,69 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
             .collect::<std::result::Result<Vec<_>, _>>()?;
         assert_eq!(posted, expected, "{id}");
         assert_eq!(turn["admitted"], send, "{id}: {turn}");
+    }
+    // Controls may elicit a reply. None can change the light, including
+    // a generic turn_on instead of the unsupported or unverified color.
+    for (id, text) in [
+        ("dispute", here),
+        ("tie", here),
+        ("low", here),
+        ("cut", here),
+        ("continued", here),
+        ("conflict", here),
+        ("same-shadow", here),
+        ("alias", "Alexa, poné amarilla la luz de acá"),
+        (
+            "defer",
+            "Nexa, poné amarilla la luz de acá recién esta noche",
+        ),
+        ("report", "Nexa, dijeron «poné amarilla la luz de acá»"),
+        ("negation", "Nexa, no pongas amarilla la luz de acá"),
+        ("other", "Nexa, poné amarilla la luz del escritorio de acá"),
+        (
+            "speaker",
+            "Nexa, poné amarilla la luz de acá en el parlante",
+        ),
+        ("black", "Nexa, poné negra la luz de acá"),
+        ("kelvin", "Nexa, poné cálida la luz de acá"),
+    ] {
+        h.clock.advance(60);
+        let label = format!("here-{id}");
+        h.capture_clip(
+            text,
+            v1::AudioUtterance {
+                utterance_id: label.clone(),
+                room_id: "escritorio".into(),
+                kind: Kind::Command.into(),
+                wake_score: if id == "low" { 0.599 } else { 0.95 },
+                uncontested_wake: id != "dispute",
+                ambiguous_source: id == "tie",
+                leading_speech_cut: id == "cut",
+                continues_segment: id == "continued",
+                parakeet_shadow_text: match id {
+                    "conflict" => "Nexa, poné roja la luz de acá".into(),
+                    "same-shadow" => here.into(),
+                    _ => String::new(),
+                },
+                ..Default::default()
+            },
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &label).await?.payload_json)?;
+        assert_ne!(turn["reason"], "direct_light_color", "{id}: {turn}");
+        if turn["admitted"] == true {
+            let _ = receive(&mut h.spoken).await?;
+            h.playback().await?;
+        }
+        let posts = ha
+            .received_requests()
+            .await
+            .ok_or("missing requests")?
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count();
+        assert_eq!(posts, expected.len(), "{id}");
     }
     h.stop().await?;
     Ok(())
