@@ -150,8 +150,8 @@
                       <div><dt>De ellos, con RMS ≥ 0,006</dt><dd>{v.strong}</dd></div>
                       <div><dt>Racha máxima con voz y nivel</dt><dd>{@render span(v.longest, 80)}</dd></div>
                       {#if v.bounds}
-                        {@render edges('Voz según Silero', v.bounds.first, v.bounds.last)}
-                        {@render edges('Voz y nivel', v.bounds.first_strong, v.bounds.last_strong)}
+                        {@render edges('Límites de voz', v.bounds.first, v.bounds.last)}
+                        {@render edges('Límites de voz y nivel', v.bounds.first_strong, v.bounds.last_strong)}
                       {/if}
                     </dl>
                     {#if hasBounds && !v.bounds}<p class="muted">Sin posiciones registradas</p>{/if}
