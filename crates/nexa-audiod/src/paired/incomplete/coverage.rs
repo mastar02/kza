@@ -2,10 +2,12 @@
 //! these values to a recording, a detector decision or a public snapshot.
 use super::super::{Hub, Witness};
 use super::{AmbientStamp, Arc, Duration, Mutex, Permit, Registration, Weak, watch};
+use crate::channel_comparison::Floor;
 use crate::grpc::AmbientDemand;
 use crate::runtime::PrimaryStep;
 use nexa_proto::v1::{CaptureControlStatus, PrivateWakeCoverage};
 
+mod floor;
 mod starts;
 
 #[cfg(test)]
@@ -103,6 +105,7 @@ pub(super) struct Meter {
     left_missing: bool,
     quiet: u8,
     starts: starts::Meter,
+    floor: floor::Meter,
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +163,7 @@ impl Meter {
         self.observe(generation, p, pair, PrimaryStep::Idle, false);
     }
 
+    #[cfg(test)]
     fn observe(
         &mut self,
         generation: u64,
@@ -168,6 +172,18 @@ impl Meter {
         step: PrimaryStep,
         low: bool,
     ) {
+        self.measure(generation, p, pair, step, low, None);
+    }
+
+    fn measure(
+        &mut self,
+        generation: u64,
+        p: Position,
+        pair: Option<(bool, bool)>,
+        step: PrimaryStep,
+        low: bool,
+        floor: Option<Floor>,
+    ) {
         if !self.current(generation, p.bound) {
             *self = Self {
                 start: Some((generation, p.bound)),
@@ -175,6 +191,7 @@ impl Meter {
             };
         }
         if !self.contiguous(p) {
+            self.floor.observe(None);
             self.warm = 0;
             self.quiet = 0;
             self.close(true);
@@ -186,6 +203,7 @@ impl Meter {
             return;
         }
         let Some((primary, probe)) = pair else {
+            self.floor.observe(None);
             self.close(true);
             self.starts.interrupt();
             self.quiet = 0;
@@ -199,6 +217,7 @@ impl Meter {
         add(&mut t.probe_frames, probe);
         add(&mut t.both_frames, primary && probe);
         self.starts.observe(primary, step, low);
+        self.floor.observe(floor);
         let bits = u8::from(primary) | (u8::from(probe) << 1);
         if bits != 0 {
             if self.group == 0 {
@@ -215,6 +234,7 @@ impl Meter {
         if self.totals.measured_frames.is_multiple_of(BLOCK) {
             self.closed = Some(PrivateWakeCoverage {
                 starts: Some(self.starts.totals),
+                channel_floor: Some(self.floor.totals),
                 ..self.totals
             });
         }
@@ -253,7 +273,7 @@ impl PrivateProbe {
 
     #[cfg(test)]
     pub(crate) fn finish(self, stamp: Option<AmbientStamp>, primary: f32, probe: Option<bool>) {
-        self.finish_frame(stamp, primary, probe, PrimaryStep::Idle, false);
+        self.finish_frame(stamp, primary, probe, PrimaryStep::Idle, false, None);
     }
 
     pub(crate) fn finish_frame(
@@ -263,6 +283,7 @@ impl PrivateProbe {
         probe: Option<bool>,
         step: PrimaryStep,
         low: bool,
+        floor: Option<Floor>,
     ) {
         let Some(actual) = stamp else { return };
         let expected = self.position.bound;
@@ -277,7 +298,7 @@ impl PrivateProbe {
             return;
         };
         let pair = probe.filter(|_| self.ready).map(|p| (primary >= 0.40, p));
-        meter.observe(self.generation, self.position, pair, step, low);
+        meter.measure(self.generation, self.position, pair, step, low, floor);
     }
 }
 

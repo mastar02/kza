@@ -114,6 +114,12 @@ impl FreezeCheck {
 }
 
 impl SignalWatchdog {
+    /// Just the current frame. Private measurements count their own
+    /// continuous eligible observations, never the age from before a grant.
+    pub(crate) fn at_floor(&self) -> bool {
+        self.near_zero > 0
+    }
+
     /// The room owns the totals alongside frames_captured. Only the streaks
     /// are local to this stream and discarded on lost PCM or a new epoch.
     pub(crate) fn capture(
@@ -287,14 +293,17 @@ mod tests {
         let mut totals = SignalFaultFrames::default();
         let mut watch = SignalWatchdog::default();
         let mut frame = [1. / 32_768.; FRAME_SAMPLES];
+        assert!(!watch.at_floor());
         for n in 1_u64..=76 {
             frame[0] = -frame[0];
             assert_eq!(watch.capture(&frame, false, &mut totals, true), None);
+            assert!(watch.at_floor());
             assert_eq!(totals.near_zero, n.saturating_sub(74));
         }
         // One sample above a signed LSB breaks the whole near-zero run.
         frame[FRAME_SAMPLES - 1] = -2. / 32_768.;
         watch.capture(&frame, false, &mut totals, true);
+        assert!(!watch.at_floor());
         frame[FRAME_SAMPLES - 1] = 0.;
         for _ in 0..74 {
             frame[0] = -frame[0];

@@ -22,7 +22,37 @@ pub(crate) struct Frame {
     other: Option<Span>,
 }
 
+/// A single coarsened comparison, never a level or a retained PCM buffer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Floor {
+    Above,
+    QuietPeer,
+    IntermediatePeer,
+    RaisedPeer,
+    StrongPeer,
+}
+
 impl Frame {
+    /// The writer has verified each S16 sample against the active input.
+    /// Compare energy directly: 0.004 = 1/250 and 0.012 = 3/250.
+    pub(crate) fn floor(self, active_low: bool) -> Floor {
+        if !active_low {
+            return Floor::Above;
+        }
+        let energy = self.energy[1 - usize::from(self.live)];
+        const FULL: u64 = FRAME_SAMPLES as u64 * 32_768 * 32_768;
+        const _: () = assert!(FULL <= u64::MAX / (250 * 250));
+        if energy <= FRAME_SAMPLES as u64 {
+            Floor::QuietPeer
+        } else if energy * 250 * 250 >= 9 * FULL {
+            Floor::StrongPeer
+        } else if energy * 250 * 250 >= FULL {
+            Floor::RaisedPeer
+        } else {
+            Floor::IntermediatePeer
+        }
+    }
+
     fn add(&mut self, mono: &[f32], stereo: &[[i16; 2]], generation: u64, live: usize) -> bool {
         if self.generation != generation || usize::from(self.live) != live {
             return false;
@@ -256,6 +286,40 @@ mod tests {
     use super::*;
     use crate::ring::{PushError, capture_ring, capture_ring_with_frames};
     use std::time::Instant;
+
+    #[test]
+    fn peer_floor_uses_the_opposite_verified_s16_energy_and_exact_limits() {
+        use Floor::{Above, IntermediatePeer, QuietPeer, RaisedPeer, StrongPeer};
+        for live in [0_u8, 1] {
+            for (peer, expected) in [
+                (0, QuietPeer),
+                (1, QuietPeer),
+                (-1, QuietPeer),
+                (2, IntermediatePeer),
+                (-131, IntermediatePeer),
+                (132, RaisedPeer),
+                (-393, RaisedPeer),
+                (394, StrongPeer),
+                (i16::MIN, StrongPeer),
+                (i16::MAX, StrongPeer),
+            ] {
+                let mut frame = Frame {
+                    live,
+                    ..Default::default()
+                };
+                let mut pair = [1_i16; 2];
+                pair[1 - usize::from(live)] = peer;
+                assert!(frame.add(
+                    &[1. / 32768.; FRAME_SAMPLES],
+                    &[pair; FRAME_SAMPLES],
+                    0,
+                    usize::from(live)
+                ));
+                assert_eq!(frame.floor(true), expected);
+                assert_eq!(frame.floor(false), Above);
+            }
+        }
+    }
 
     #[test]
     fn stereo_demand_changes_misalignment_and_bad_vad_only_veto_the_totals() {

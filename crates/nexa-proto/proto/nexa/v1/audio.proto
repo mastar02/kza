@@ -133,6 +133,20 @@ message PrivateWakeCoverage {
   uint64 censored_both = 10;
   // Only under pc2, never on the original pc1 projection.
   PrivateWakeStarts starts = 11;
+  // Only with hf4, never returned with starts or on a public projection.
+  PrivateChannelFloor channel_floor = 12;
+}
+
+// Same grant, measured frames and block boundaries as PrivateWakeCoverage.
+// No per-frame scores, samples, timing, signal levels or device IDs.
+message PrivateChannelFloor {
+  uint64 paired_frames = 1;  // Both channels in the same validated frame.
+  uint64 low_frames = 2;     // All live samples within +/-1 S16 LSB.
+  uint64 sustained = 3;      // From the 75th consecutive such pair, inclusive.
+  uint64 peer_quiet = 4;     // Among sustained, peer RMS <= 1 S16 LSB.
+  uint64 peer_raised = 5;    // Among sustained, peer RMS >= 0.004.
+  uint64 peer_strong = 6;    // Subset of peer_raised, RMS >= 0.012.
+  uint64 runs = 7;           // Number of 75th frames within this grant.
 }
 
 // Actual primary starts with 15 continuous observations. The quiet subset

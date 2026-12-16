@@ -19,6 +19,59 @@ fn feed(m: &mut Meter, n: u64, bits: u8) {
 }
 
 #[test]
+fn floor_requires_complete_fresh_pairs_and_a_new_run_after_any_hole() {
+    use Floor::{QuietPeer, StrongPeer};
+    let mut m = Meter::default();
+    let w = u64::from(WARM);
+    let read = |m: &mut Meter, generation, index, level| {
+        m.measure(
+            generation,
+            point(index),
+            Some((false, false)),
+            PrimaryStep::Idle,
+            true,
+            level,
+        );
+    };
+    for i in 1..=w + 74 {
+        read(&mut m, 5, i, Some(QuietPeer));
+    }
+    assert_eq!(m.floor.totals.paired_frames, 74);
+    assert_eq!(m.floor.totals.sustained, 0);
+    // Lost observation. Neither side of the gap can mature the other side.
+    let after = w + 76;
+    for i in after..after + w + 74 {
+        read(&mut m, 5, i, Some(StrongPeer));
+    }
+    assert_eq!(m.floor.totals.paired_frames, 148);
+    assert_eq!(m.floor.totals.sustained, 0);
+    let lost = after + w + 74;
+    // Only the stereo comparison is missing; the wake pair still counts.
+    read(&mut m, 5, lost, None);
+    for i in 1..=BLOCK - 149 {
+        assert!(m.closed.is_none());
+        read(&mut m, 5, lost + i, Some(StrongPeer));
+    }
+    let block = m.closed.unwrap();
+    assert_eq!(block.measured_frames, BLOCK);
+    let counts = block.channel_floor.unwrap();
+    assert_eq!(counts.paired_frames, BLOCK - 1);
+    assert_eq!(counts.low_frames, BLOCK - 1);
+    assert_eq!(counts.runs, 1);
+    assert_eq!(counts.sustained, BLOCK - 149 - 74);
+    assert_eq!(counts.peer_raised, counts.sustained);
+    assert_eq!(counts.peer_strong, counts.sustained);
+    assert_eq!(counts.peer_quiet, 0);
+    // Same source position does not carry a single frame across grants.
+    for i in 1..=w + 74 {
+        read(&mut m, 6, lost + BLOCK - 149 + i, Some(QuietPeer));
+    }
+    assert_eq!(m.floor.totals.paired_frames, 74);
+    assert_eq!(m.floor.totals.sustained, 0);
+    assert!(m.closed.is_none());
+}
+
+#[test]
 fn partial_blocks_are_hidden_and_groups_may_straddle_the_boundary() {
     let mut m = Meter::default();
     let w = u64::from(WARM);
@@ -53,6 +106,7 @@ fn partial_blocks_are_hidden_and_groups_may_straddle_the_boundary() {
             censored_probe: 0,
             censored_both: 1,
             starts: Some(Default::default()),
+            channel_floor: Some(Default::default()),
         }
     );
     for i in BLOCK + 1..2 * BLOCK {
