@@ -1221,6 +1221,49 @@ privada de 2.5.29 y usar como `nexa`
 las siete unidades, el suscriptor y el progreso de las cuatro capturas.
 No se cambia Home Assistant. Ver [pruebas y límites](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2530).
 
+### Comprobar el modo de captura antes de promover
+
+**Estado** `proposed` · 2026-12-15 · Nexa 2.5.31. El paquete de 2.5.30
+**no es un destino de reversión**. La versión de retorno de 2.5.31 es
+2.5.29. Sus ejecutables y su configuración se conservan por separado.
+El cambio de puntuación y la revisión de descartes descritos arriba se
+incluyen en 2.5.31. Los resultados de 2.5.30 son de laboratorio.
+
+El 15 de diciembre, una prueba de latencia de integración en modo
+`release` sustituyó el programa de captura por una compilación sin
+`hardware`. Las dos copias del paquete coincidían y el ensayo de
+instalación sin servicios pasó. A las 23:52:16 UTC se inició el cambio.
+El daemon de audio salió cinco veces y la reversión recuperó el enlace
+a 2.5.29. La unidad de audio seguía en estado fallido. Tras verificar
+enlace y sumas se restableció el contador de esa unidad y se la inició.
+A las 23:53:11 UTC estaban activas las siete unidades. Se comprobó el
+avance de las cuatro capturas y el suscriptor de pedidos.
+
+1. Completar las pruebas antes de la compilación final. Seguir la
+   [secuencia de construcción](../../deploy/nexa/README.md#2-despliegue-atómico-y-rollback--60-s).
+   Usar como origen un árbol limpio de `yo` y como destino únicamente
+   la cuenta de ejecución. No ejecutar otra prueba Cargo entre la
+   construcción definitiva y el empaquetado.
+2. Comprobar el modo en el binario empaquetado y en el paquete recibido,
+   tras validar sus sumas. En ambos, `bin/nexa-audiod --help` debe informar
+   `nexa-audiod capture=linux-hardware` sin abrir el dispositivo. Verificar
+   que las bibliotecas se resuelven en el servidor y que el binario de
+   web no ofrece el modo de prueba. La comprobación del empaquetador
+   identifica una mezcla de modos de compilación, no la salud del USB.
+3. Antes de promover, completar la revisión local de los tramos que aún
+   sirvan. Si hace falta volver desde 2.5.31, con el GO de producción,
+   usar `/opt/nexa/deploy/install-release.sh --user rollback v2.5.29`
+   como `nexa`. Verificar `current`, sus sumas y cada unidad aun si ya
+   cambió el enlace. Si un fallo repetido agotó el límite de arranques,
+   solo tras comprobar la versión buena y la causa, restablecer la unidad
+   afectada con `systemctl --user reset-failed nexa-audiod.service` e
+   iniciarla con `systemctl --user start nexa-audiod.service`. No reintentar
+   en bucle ni restablecer unidades ajenas.
+4. Confirmar la recepción y el avance por sala, un suscriptor de pedidos,
+   el canal de voz de Brain y la política privada. Distinguir corte del
+   proceso de captura, error de reconocimiento y falta de confirmación.
+   Ver [contrapruebas funcionales](../research/2026-12-15-nexa-laboratorio-de-voz.md#verificación-de-la-candidata-2531).
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación

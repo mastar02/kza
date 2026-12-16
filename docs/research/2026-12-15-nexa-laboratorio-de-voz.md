@@ -1204,6 +1204,46 @@ la hora en que el proceso terminó una inferencia.
 | Valle entre vocales | `57d670d5238c32714f4da99562e9c5f0162d68a143b83bad6e7555545709e741` |
 | Persistencia en ajuste | `e91dad12f28522e963724206f9a8f5f4aaac18ed98d009a3aa73446da2205a88` |
 
+## Verificación de la candidata 2.5.31
+
+### Captura en el paquete
+
+En `25505a78` se reprodujo el error con el propio ejecutable de 2.5.30
+sin abrir ALSA. El empaquetador aceptó esa copia y fallaron las cuatro
+contrapruebas de modo. Con `3e62ce20` se rechaza ese mismo artefacto
+antes de crear el destino. El [control de modo](../../deploy/nexa/package-release.py)
+se prueba también con un checkout limpio. El ensayo del
+[ejecutable real](../../crates/nexa-audiod/tests/daemon.rs) verifica
+las tres variantes de compilación. Una repetición de las sumas comprueba
+integridad pero no distingue una configuración de compilación equivocada.
+El [registro de la reversión](../runbooks/2026-12-13-confiabilidad-voz-y-casa.md#comprobar-el-modo-de-captura-antes-de-promover)
+describe la interrupción del 15 de diciembre.
+
+### Resultado informado y estado de la casa simulada
+
+Los [siete recorridos de Brain](../../crates/nexa-brain/tests/e2e/spoken_contract.rs)
+incluyen 23 intervenciones a partir de transcripciones sintéticas, con
+HTTP local de prueba. Se verifican ocho envíos, seis confirmaciones y
+dos aceptaciones sin confirmación. Se comprueban el brillo al 40 %,
+las consultas desde otra sala, la hora local, la diferencia entre
+temperatura exterior y de sala, la aclaración ante falta de modo del aire,
+una escena con nombre, negaciones y un destino sin configurar.
+
+En las dos contrapruebas, el servidor acepta apagar el aire pero el equipo
+sigue en frío, o acepta la escena del 80 % y la lámpara queda al 50 %.
+Se exige una lectura después del envío, un recibo sin confirmación y
+la respuesta «Mandé la orden.». No hubo un segundo envío. No se usaron
+dispositivos reales ni se evaluó el sonido de los parlantes.
+
+En `6cf580c8` se conservaron las decisiones de la versión de retorno
+en las 18 combinaciones de la regresión, 2283 recibos y 7224 casos
+ponderados. La huella de la lista de resultados fue
+`7915c8c21fb9e9e9e8bba70e1c8af603ed5780880a534e1f038f75c51c85b1c9`. En el ensayo sintético de interrupción en modo
+release, con 100 estímulos y 100 controles, el tiempo de audio requerido
+fue 240 / 320 / 320 ms en p50, p95 y p99. El procesamiento desde la
+inyección en ráfaga al recibo llevó 292 / 411 / 476 µs. Ese último dato
+no es la latencia desde el inicio de la voz ni mide el amplificador.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
