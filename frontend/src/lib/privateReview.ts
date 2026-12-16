@@ -63,6 +63,12 @@ const phaseKeys = ['blocks', 'both_quiet', 'live_quiet_other_strong', 'other_qui
   'live_gap', 'other_gap'] as const
 type PairPhase = Record<typeof phaseKeys[number], number>
 type PairWindows = { aligned: PairPhase; shifted: PairPhase }
+const voteKeys = ['strong_at_zero', 'confident_halves'] as const
+const contrastKeys = ['live_zero', 'live_corrected', 'other_zero', 'other_corrected'] as const
+const timingFields = ['channel_timing', 'contrast', 'ticks_10ms', ...voteKeys, ...contrastKeys]
+type ChannelTiming = Record<typeof voteKeys[number], number> & {
+  contrast: (Record<typeof contrastKeys[number], number> & { ticks_10ms: number }) | null
+}
 export type ClipWindows = Record<typeof windowKeys[number], number>
 export type ClipLevels = Record<typeof levelKeys[number], number> & { windows?: ClipWindows }
 // RC1. Bits 1, 2 and 4 may occur together. Code 8 is exclusive.
@@ -80,7 +86,7 @@ export type SignalReading =
   | (SignalResult & { replay?: never; levels?: never })
   | (Extract<SignalResult, { status: 'done' }> & SignalReplay)
   | (Unavailable & { failure: ReplayFailure } & SignalReplay)
-type OtherReading = SignalReading & { paired_windows?: PairWindows }
+type OtherReading = SignalReading & { paired_windows?: PairWindows; channel_timing?: ChannelTiming }
 type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading> & { other_neutral?: OtherReading }
 type DbPair = [number | null, number | null]
 type ChannelLevels = { voice: DbPair; background: DbPair }
@@ -260,10 +266,42 @@ function pairPhase(value: unknown, blocks: number): PairPhase {
   return { ...r }
 }
 
+// Each 10 ms start with a full 20 ms window counts once. Both timing
+// comparisons remove the same 12 starts per side, including at zero offset.
+const omittedStarts = 24
+export const timingWindows = (pair: PairWindows) => pair.aligned.blocks + pair.shifted.blocks - omittedStarts
+
+function channelTiming(value: unknown, pair: PairWindows, frames: number, nearFull: boolean): ChannelTiming {
+  const bad = () => new Error('Invalid private channel timing')
+  const source = record(value)
+  if (!source || !Object.hasOwn(source, 'contrast')) throw bad()
+  const { contrast, ...votes } = source
+  if (!hasCounts(votes, voteKeys) || votes.strong_at_zero > 2 || votes.confident_halves > 2 ||
+      ((frames < 30 || nearFull) && (votes.strong_at_zero || votes.confident_halves))) throw bad()
+  // Even two firm estimates may disagree about the offset.
+  if (contrast === null) return { ...votes, contrast: null }
+  const data = record(contrast)
+  if (!data || votes.confident_halves !== 2 || !Object.hasOwn(data, 'ticks_10ms')) throw bad()
+  const { ticks_10ms, ...counts } = data
+  if (typeof ticks_10ms !== 'number' || !Number.isInteger(ticks_10ms) || Object.is(ticks_10ms, -0) ||
+      Math.abs(ticks_10ms) > 12 || !hasCounts(counts, contrastKeys)) throw bad()
+  const { live_zero, live_corrected, other_zero, other_corrected } = counts
+  const { aligned, shifted } = pair
+  const missingLive = aligned.live_quiet_other_strong + shifted.live_quiet_other_strong - live_zero
+  const missingOther = aligned.other_quiet_live_strong + shifted.other_quiet_live_strong - other_zero
+  const support = timingWindows(pair)
+  // Quiet/strong categories are disjoint, including in the omitted margins.
+  if (missingLive < 0 || missingOther < 0 || missingLive + missingOther > omittedStarts ||
+      live_zero + other_zero > support || live_corrected + other_corrected > support ||
+      (ticks_10ms === 0 && (votes.strong_at_zero !== 2 ||
+        live_zero !== live_corrected || other_zero !== other_corrected))) throw bad()
+  return { ...votes, contrast: { ticks_10ms, ...counts } }
+}
+
 function otherReading(value: unknown, duration: number, neutral: SignalReading): OtherReading {
   const raw = record(value)
   if (!raw || !Object.hasOwn(raw, 'paired_windows')) return signalReading(value, duration)
-  const { paired_windows, ...reading } = raw
+  const { paired_windows, channel_timing, ...reading } = raw
   const other = signalReading(reading, duration)
   const pair = record(paired_windows)
   const a = neutral.levels?.windows, b = other.levels?.windows
@@ -280,7 +318,12 @@ function otherReading(value: unknown, duration: number, neutral: SignalReading):
       qq < a.quiet + b.quiet - n || qs < a.quiet + b.strong - n || sq < b.quiet + a.strong - n ||
       ga > a.gap_blocks || gb > b.gap_blocks ||
       (ga > 0 && b.strong < ga + 4) || (gb > 0 && a.strong < gb + 4)) throw bad()
-  return { ...other, paired_windows: { aligned, shifted } }
+  const windows = { aligned, shifted }
+  const result: OtherReading = { ...other, paired_windows: windows }
+  if (Object.hasOwn(raw, 'channel_timing')) {
+    result.channel_timing = channelTiming(channel_timing, windows, duration / 80, a.near_full > 0 || b.near_full > 0)
+  }
+  return result
 }
 
 function signalTrials(value: unknown, row: PrivateRow): SignalTrials {
@@ -592,6 +635,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
     const row = record(item)
     if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'windows') ||
         Object.hasOwn(row, 'other_neutral') || Object.hasOwn(row, 'paired_windows') ||
+        timingFields.some(key => Object.hasOwn(row, key)) ||
         Object.hasOwn(row, 'rate_replay') || rateKeys.some(key => Object.hasOwn(row, key)) ||
         Object.hasOwn(row, 'quality_reasons') || Object.hasOwn(row, 'quality') ||
         Object.hasOwn(row, 'second_quality') || Object.hasOwn(row, 'third_quality') ||
