@@ -419,7 +419,9 @@ impl Archive {
         speech: Option<Speech<'_>>,
         primary_status: Option<PrimaryStatus>,
     ) -> bool {
-        let _counted_by_caller = self.purge(now);
+        // Review::store holds the lock and checks the row count on failure.
+        // A successful insert interrupts through the live activity path.
+        let _ = self.purge(now);
         let key = fingerprint(&u.utterance_id);
         if self.erased.iter().any(|(_, hash)| *hash == key)
             || self.rows.iter().any(|row| row.turn == key)
@@ -628,7 +630,9 @@ impl Archive {
         pcm_s16le: &[u8],
         now: u64,
     ) -> bool {
-        let _counted_by_caller = self.purge(now);
+        // Session::accept checks for removal even when the attachment
+        // fails. Only that caller has access to the consumer's notifier.
+        let _ = self.purge(now);
         let Some(row) = self.rows.iter_mut().rev().find(|r| r.index == index) else {
             return false;
         };

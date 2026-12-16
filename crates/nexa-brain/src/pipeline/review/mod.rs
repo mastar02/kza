@@ -807,7 +807,9 @@ impl Review {
         let Some(window) = state.window.as_mut() else {
             return (Duration::from_secs(86_400), None);
         };
-        let _expired_before_claim = window.purge(now);
+        // No RPC is in flight while the single consumer is choosing work.
+        // Notifying here would interrupt the job we are about to select.
+        let _ = window.purge(now);
         let Some(expiry) = window.next_expiry(now) else {
             return (Duration::from_secs(86_400), None);
         };
@@ -905,7 +907,8 @@ impl Review {
         if state.generation == generation
             && let Some(a) = state.window.as_mut().and_then(|w| w.archive.as_mut())
         {
-            let _expired_after_rpc = a.purge(now);
+            // The RPC has ended. finish_signal checks the remaining ticket.
+            let _ = a.purge(now);
             let result = if allowed {
                 result
             } else {
@@ -920,7 +923,8 @@ impl Review {
         if generation == state.generation
             && let Some(window) = state.window.as_mut()
         {
-            let _expired_after_rpc = window.purge(now);
+            // The RPC has ended. score only updates a surviving clip.
+            let _ = window.purge(now);
             window.score(id, profile, matched);
         }
     }
@@ -1030,7 +1034,9 @@ impl Brain {
                         && let Some(archive) =
                             state.window.as_mut().and_then(|w| w.archive.as_mut())
                     {
-                        let _expired_after_rpc = archive.purge(self.now());
+                        // Even if the RPC completed just before a removal,
+                        // neither finish method can recreate the missing row.
+                        let _ = archive.purge(self.now());
                         if matches!(purpose, Purpose::Transcript) {
                             archive.finish(id, response);
                         } else if matches!(response, Err(archive::Failure::Busy)) {
