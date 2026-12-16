@@ -330,6 +330,12 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
 // Protect the measurements as well as their enclosing keys. Ordinary
 // projections may include arbitrary nested fields from an upstream service.
 const PRIVATE_KEYS: &[&str] = &[
+    "voice_bounds",
+    "bounds",
+    "first",
+    "last",
+    "first_strong",
+    "last_strong",
     "turn_signals",
     "signal_trials",
     "trial_voice",
@@ -489,6 +495,20 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
     assert!(analysis::query(&analysis).is_err());
     let analysis = json!({"view":"analysis","room_id":"fixture","turn_signals":true});
     assert!(analysis::query(&analysis).is_err());
+    for key in [
+        "voice_bounds",
+        "bounds",
+        "first",
+        "last",
+        "first_strong",
+        "last_strong",
+    ] {
+        assert!(filter_capture_query(&json!({(key):true})).is_err());
+        assert!(filter_capture_query(&json!({"cursor":[{(key):null}]})).is_err());
+        assert!(
+            analysis::query(&json!({"view":"analysis","room_id":"fixture",(key):true})).is_err()
+        );
+    }
     let plain = json!({"room_id":"signal_windows", "cursor":"paired_windows"});
     assert_eq!(filter_capture_query(&plain).ok(), Some(plain));
 }
@@ -506,6 +526,12 @@ fn only_private_capture_pages_can_project_signal_levels() {
         );
     }
     for field in [
+        "voice_bounds",
+        "bounds",
+        "first",
+        "last",
+        "first_strong",
+        "last_strong",
         "turn_signals",
         "trial_voice",
         "frames",
