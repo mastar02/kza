@@ -103,8 +103,22 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
 
 impl Trials {
     pub(super) fn valid(&self, row: &Row) -> bool {
-        matches!(row.kind.as_str(), "command" | "incomplete")
-            && (1..=7000).contains(&row.duration_ms)
+        let eligible = match row.kind.as_str() {
+            "command" | "incomplete" => (1..=7000).contains(&row.duration_ms),
+            // The card must match this exact interval. It never certifies
+            // that a second channel was retained for an ambient recording.
+            "conversation" => {
+                matches!(row.evaluation.origin, Origin::Ambient)
+                    && row.channels.is_some()
+                    && (800..=6960).contains(&row.duration_ms)
+                    && row.duration_ms.is_multiple_of(80)
+                    && !row.continues
+                    && !row.interrupted
+                    && self.other_neutral.is_none()
+            }
+            _ => false,
+        };
+        eligible
             && self.other_neutral.as_ref().is_none_or(|other| {
                 // The winning microphone can supply both channels even when
                 // the room is uncertain. The channel card binds both sides
@@ -153,6 +167,7 @@ impl Reading {
 mod tests {
     use super::super::{Value, json, page};
 
+    mod ambient;
     mod levels;
 
     fn sample() -> Value {
@@ -505,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn private_signal_trials_round_trip_only_with_a_current_command() {
+    fn private_command_trials_without_a_channel_card_keep_their_legacy_bounds() {
         let mut row = sample();
         assert!(valid(&row));
         assert!(page(json!({"rows":[row]}), "fixture", 0, 100).is_err());

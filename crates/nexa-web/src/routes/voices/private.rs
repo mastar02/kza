@@ -331,13 +331,32 @@ struct Row {
 
 impl Row {
     // Option alone cannot distinguish an omitted key from explicit null.
-    // Do not turn a partial payload into evidence of a discarded capture.
-    fn valid_limit(&self, raw: &Value) -> bool {
+    // A partial payload must not become evidence of a discard or a complete
+    // ambient interval. Only named comparisons belong in either case.
+    fn valid_evidence(&self, raw: &Value) -> bool {
         let Some(evaluation) = raw.get("evaluation").and_then(Value::as_object) else {
             return false;
         };
         if self.kind != "incomplete" {
-            return !evaluation.contains_key("vad_voice_ms");
+            if evaluation.contains_key("vad_voice_ms") {
+                return false;
+            }
+            if self.kind != "conversation" || self.signal_trials.is_none() {
+                return true;
+            }
+            // Brain sends a null evaluation replay until a response arrives.
+            // A trial's own replay has a separate, stricter wire contract.
+            return raw.get("admitted").is_some_and(Value::is_null)
+                && raw.get("voice").is_some()
+                && raw.get("alternative").is_some()
+                && ["first", "second", "third"].into_iter().all(|k| {
+                    evaluation
+                        .get(k)
+                        .is_some_and(|v| v.is_null() || v.is_object())
+                })
+                && evaluation
+                    .get("replay")
+                    .is_none_or(|v| v.is_null() || v.is_object());
         }
         (5080..=7000).contains(&self.duration_ms)
             && self.duration_ms % 80 == 40
@@ -375,7 +394,7 @@ pub(super) fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Valu
                 row.kind.as_str(),
                 "conversation" | "command" | "follow_up" | "recovered" | "incomplete"
             )
-            || !row.valid_limit(&raw[i])
+            || !row.valid_evidence(&raw[i])
             || row.at_ms == 0
             || row.at_ms / 1000 > now
             || now.saturating_sub(row.at_ms / 1000) >= 86_400
