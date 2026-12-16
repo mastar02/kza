@@ -36,7 +36,10 @@ for _, raw, _ in windows(Path(sys.argv[2])):
     assert!(output.status.success());
     assert_eq!(output.stdout.len(), WINDOWS * BYTES);
     let data = output.stdout.as_chunks::<BYTES>().0.iter();
-    let hashes = data.clone().map(sha256).collect::<Result<Vec<_>, _>>()?;
+    let hashes = data
+        .clone()
+        .map(|pcm| sha256(pcm))
+        .collect::<Result<Vec<_>, _>>()?;
     let order = hashes.join("\n") + "\n";
     assert_eq!(sha256(order.as_bytes())?, ORDER);
     let model = local_model()?;
