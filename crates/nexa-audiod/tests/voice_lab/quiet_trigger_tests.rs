@@ -335,6 +335,22 @@ fn only_literal_canonical_new_output_paths_are_valid() {
     });
 }
 
+#[test]
+fn even_a_dangling_git_marker_invalidates_both_inputs_and_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let input = nested.join("input");
+    fs::File::create_new(&input).unwrap();
+    external(&input);
+    std::os::unix::fs::symlink("missing", root.join(".git")).unwrap();
+    rejected("outside Git", || external(&input));
+    rejected("outside Git", || {
+        new_destinations(&nested.join("capture.jsonl"));
+    });
+}
+
 fn sample(index: usize) -> (Cursor, Value, Value) {
     let frame = [0.; FRAME_SAMPLES];
     let c = Cursor::new(Arc::from(frame));
@@ -438,5 +454,28 @@ fn publication_preserves_jsonl_bytes_and_never_replaces_a_late_arrival() {
     });
     assert_eq!(fs::read_to_string(capture).unwrap(), format!("{result}\n"));
     assert_eq!(fs::read_to_string(side).unwrap(), format!("{record}\n"));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+}
+
+#[test]
+fn a_collision_after_the_report_fails_without_overwriting_or_rolling_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let trial = stage(&root, 1);
+    let capture = trial.capture.clone();
+    let side = new_destinations(&capture);
+    let records = trial.records.clone();
+    let collision = trial
+        .persist_pair(|| {
+            // The preflight has succeeded and the first final name exists.
+            assert_eq!(fs::read(&side).unwrap(), records);
+            let mut other = fs::File::create_new(&capture).unwrap();
+            other.write_all(b"other writer").unwrap();
+        })
+        .unwrap_err();
+    assert_eq!(collision.error.kind(), std::io::ErrorKind::AlreadyExists);
+    drop(collision);
+    assert_eq!(fs::read(&capture).unwrap(), b"other writer");
+    assert_eq!(fs::read(&side).unwrap(), records);
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 }

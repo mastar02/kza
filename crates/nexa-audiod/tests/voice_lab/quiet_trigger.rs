@@ -52,13 +52,20 @@ fn allowed(key: &OsStr) -> bool {
         )
 }
 
+fn absent(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn external(path: &Path) {
+    // A pinned file cannot contain .git. Start at its parent to avoid
+    // conflating ENOTDIR with proof that the marker is absent.
+    let mut dirs = path.ancestors().skip(usize::from(path.is_file()));
     assert!(
         path.is_absolute()
             && path
                 .canonicalize()
                 .is_ok_and(|p| p.as_os_str() == path.as_os_str())
-            && !path.ancestors().any(|p| p.join(".git").exists()),
+            && dirs.all(|p| absent(&p.join(".git"))),
         "QD10 requires canonical paths outside Git"
     );
 }
@@ -102,10 +109,7 @@ fn new_destinations(capture: &Path) -> PathBuf {
     filename.push(".qd10.jsonl");
     let report = PathBuf::from(filename);
     for path in [capture, &report] {
-        assert!(
-            matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
-            "QD10 requires new output files"
-        );
+        assert!(absent(path), "QD10 requires new output files");
     }
     report
 }
@@ -164,15 +168,21 @@ impl Trial {
     }
 
     fn publish(self) {
+        self.persist_pair(|| {}).unwrap();
+    }
+
+    fn persist_pair(self, between: impl FnOnce()) -> Result<fs::File, tempfile::PersistError> {
         let report = new_destinations(&self.capture);
         let mut temp = NamedTempFile::new_in(report.parent().unwrap()).unwrap();
         temp.write_all(&self.records).unwrap();
         temp.as_file().sync_all().unwrap();
         self.rows.as_file().sync_all().unwrap();
-        // Two names cannot be published atomically. The capture is the final
-        // marker. An orphan report alone is not a completed run.
-        temp.persist_noclobber(report).unwrap();
-        self.rows.persist_noclobber(self.capture).unwrap();
+        // A late collision may leave this report beside another writer's
+        // capture. Never unlink either name on failure. Only pin both files
+        // after a successful run. QD10-S checks both external digests.
+        temp.persist_noclobber(report)?;
+        between();
+        self.rows.persist_noclobber(self.capture)
     }
 }
 
