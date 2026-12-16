@@ -54,6 +54,10 @@ enum Event {
     Evict,
     Expire,
     RejectedAfterPurge,
+    StatusExpiry,
+    PageExpiry,
+    AnnotationExpiry,
+    FreshStatus,
 }
 
 async fn witness(event: Event) -> Result<bool, BrainError> {
@@ -114,27 +118,54 @@ async fn witness(event: Event) -> Result<bool, BrainError> {
         if event == Event::LiveBefore {
             review.activity();
         }
-        let rejected = event == Event::RejectedAfterPurge;
+        assert_eq!(u.pcm_f32le.len(), 12_800 * 4);
+        let rejected = matches!(
+            event,
+            Event::RejectedAfterPurge
+                | Event::StatusExpiry
+                | Event::PageExpiry
+                | Event::AnnotationExpiry
+                | Event::FreshStatus
+        );
         let checked = brain.now()
             + if event == Event::Expire || rejected {
                 shift
             } else {
                 0
             };
-        let saved = review.speech(
-            &u,
-            checked,
-            &generation,
-            Speech {
-                text: &text,
-                vector: &[],
-                model: "",
-                control: 0,
-                interrupted: false,
-                reliable: false,
-            },
-            None,
-        );
+        let saved = match event {
+            Event::FreshStatus | Event::StatusExpiry => {
+                let fresh = event == Event::FreshStatus;
+                let status = review
+                    .status(if fresh { brain.now() } else { checked })
+                    .await;
+                assert_eq!(status.saved_requests, u32::from(fresh));
+                false
+            }
+            Event::PageExpiry => {
+                let body = json!({"view":"private_review", "revision":generation, "room_id":u.room_id, "before":0});
+                review.transcript_page(&body.to_string(), checked).unwrap();
+                false
+            }
+            Event::AnnotationExpiry => {
+                review.annotate(&u, "fixture", false, checked);
+                false
+            }
+            _ => review.speech(
+                &u,
+                checked,
+                &generation,
+                Speech {
+                    text: &text,
+                    vector: &[],
+                    model: "",
+                    control: 0,
+                    interrupted: false,
+                    reliable: false,
+                },
+                None,
+            ),
+        };
         assert_eq!(saved, !rejected);
         assert_eq!(
             review.lock().last_live,
@@ -150,13 +181,28 @@ async fn witness(event: Event) -> Result<bool, BrainError> {
                     .unwrap();
                 assert!(!paused.enabled);
                 assert_ne!(paused.revision, generation);
+                assert_eq!(
+                    (
+                        paused.saved_requests,
+                        paused.saved_segments,
+                        paused.comparison_completed
+                    ),
+                    (0, 0, 0)
+                );
+                assert!(review.lock().window.is_none());
             }
             _ => {}
         }
         sleep_until(at(12400)).await;
         if matches!(
             event,
-            Event::Evict | Event::Forget | Event::Expire | Event::RejectedAfterPurge
+            Event::Evict
+                | Event::Forget
+                | Event::Expire
+                | Event::RejectedAfterPurge
+                | Event::StatusExpiry
+                | Event::PageExpiry
+                | Event::AnnotationExpiry
         ) {
             // Check directly, before querying status could purge a stale row.
             let mut status = CommandReviewStatus::default();
@@ -225,9 +271,28 @@ pub(super) async fn rejected() -> Result<bool, BrainError> {
 #[tokio::test(start_paused = true)]
 async fn rw7_failed_append_cannot_retain_a_purged_result() -> Result<(), BrainError> {
     let cancelled = rejected().await?;
+    assert!(cancelled, "expiry must cancel even when the append fails");
     eprintln!(
         "RW7={}",
         json!({"rejected_after_purge_interrupts_both":cancelled})
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw8_expiry_cancels_an_outstanding_read_but_fresh_status_does_not() -> Result<(), BrainError>
+{
+    for event in [
+        Event::FreshStatus,
+        Event::PageExpiry,
+        Event::StatusExpiry,
+        Event::AnnotationExpiry,
+    ] {
+        assert_eq!(
+            witness(event).await?,
+            event != Event::FreshStatus,
+            "{event:?}"
+        );
+    }
     Ok(())
 }

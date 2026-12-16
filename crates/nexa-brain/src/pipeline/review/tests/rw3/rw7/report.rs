@@ -101,7 +101,7 @@ impl Totals {
                     self.cpu_started[i] += usize::from(call.result != "busy");
                     self.cpu_dropped[i] += usize::from(call.result == "dropped");
                 } else {
-                    self.gpu_started[i] += 1;
+                    self.gpu_started[i] += usize::from(call.result != "busy");
                 }
             }
         }
