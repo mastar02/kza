@@ -54,6 +54,7 @@ async fn turn_signals_only_use_the_active_crop_and_preserve_origin_and_rejection
                 voiced: Some(2),
                 strong: Some(0),
                 longest: Some(0),
+                bounds: None,
             });
             if label == "hp100" {
                 reply.no_speech_prob = 1.0;

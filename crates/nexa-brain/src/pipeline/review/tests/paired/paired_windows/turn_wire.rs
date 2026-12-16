@@ -67,6 +67,12 @@ fn stage_turn(r: &Arc<Review>, kind: UtteranceKind, trials: bool) {
             voiced: Some(1),
             strong: Some(1),
             longest: Some(1),
+            bounds: Some(nexa_proto::v1::TrialVoiceBounds {
+                first: Some(1),
+                last: Some(1),
+                first_strong: Some(1),
+                last_strong: Some(1),
+            }),
         });
         // Valid neutral, rejected peak with independent measurements, timed-out high pass.
         let response = match pass {

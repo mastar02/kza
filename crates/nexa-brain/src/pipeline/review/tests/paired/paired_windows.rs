@@ -111,6 +111,12 @@ async fn trial_voice_is_opt_in_for_one_attempt_and_never_admits_text() {
         voiced: Some(1),
         strong: Some(1),
         longest: Some(1),
+        bounds: Some(nexa_proto::v1::TrialVoiceBounds {
+            first: Some(1),
+            last: Some(1),
+            first_strong: Some(1),
+            last_strong: Some(1),
+        }),
     });
     let checked = r
         .measure_signal_pair(&rev, id, ticket, &reply, || NOW, &CancellationToken::new())
