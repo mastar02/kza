@@ -94,3 +94,80 @@ contenido, riesgo en controles, diferencia entre relojes o falta de prueba
 temporal impide inferir que el recorrido sea fiable. Ningún resultado
 autoriza acciones ni cambia el software desplegado. Sólo señales sintéticas
 del laboratorio fuera de Git, sin micrófonos, servicios externos ni HA.
+
+## Reproducción en Linux
+
+Ejecutar como `yo` con el árbol limpio y la raíz absoluta externa `L`
+del laboratorio. Verificar la identidad del commit antes del test, exigir
+código de salida cero y cotejar el SHA-256 impreso con el archivo. ORT CPU
+y Silero usan los pines de EA13. Cada ejecución requiere rutas nuevas.
+
+```sh
+export ORT_DYLIB_PATH="$L/assets/lib/libonnxruntime.so"
+export NEXA_OF6_ROOT="$L" NEXA_OF6_OUT="$L/of6-native-a.jsonl"
+COMMIT_NATIVE=$(git rev-parse --verify HEAD)
+cargo test --locked --offline -p nexa-audiod --features hardware,voice-lab \
+  --test command_tail followup_audio::of6_origin_matches_only_complete_pcm_frames -- --exact
+cargo test --locked --offline -p nexa-audiod --features hardware,voice-lab \
+  --test command_tail followup_audio::synthetic_followup_audio -- --ignored --exact --nocapture
+sha256sum "$NEXA_OF6_OUT"
+```
+
+En el entorno Python de EA13, tomar `SHA_JSONL` del sello nativo ya
+verificado. El lector comprueba que el productor y el comparador contienen
+el mismo árbol de `audiod/src` y el mismo módulo de OF6. Registra el blob
+del arnés exterior del productor para admitir la incorporación de OF5-P
+por separado. El SHA-40 externo identifica el checkout del productor y
+debe ser atestiguado por quien invocó Cargo. El archivo de salida por sí
+solo no acredita qué binario lo produjo.
+
+```sh
+export CUDA_VISIBLE_DEVICES=0 CUDA_DEVICE_ORDER=PCI_BUS_ID OMP_NUM_THREADS=2
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+OF6=tests-v2/voice_lab/followup_audio.py
+python -B "$OF6" "$L" "$L/of6-reads-a" \
+  --capture "$NEXA_OF6_OUT" "$COMMIT_NATIVE" "$SHA_JSONL"
+```
+
+Usar como `SHA_REPORT` el SHA-256 devuelto. La verificación requiere
+el mismo checkout del lector, paquetes y archivos de pesos. Reconstruye
+los intervalos y las relaciones entre lecturas sin cargar el modelo,
+hacer inferencia ni consultar la GPU.
+
+```sh
+python -B "$OF6" "$L" "$L/of6-reads-a" \
+  --capture "$NEXA_OF6_OUT" "$COMMIT_NATIVE" "$SHA_JSONL" --verify "$SHA_REPORT"
+python -B -m pytest -q tests-v2/voice_lab/test_followup_audio.py
+```
+
+## Vinculación con matrices de texto
+
+`load_verified(root, out, (ruta, commit, sha_jsonl), sha_report)` acepta
+rutas `Path` y devuelve `cases, events, columns, report`. Para cada brazo
+`fast160`, `fast560`, `fast1120`, `paced160`, `paced560` y `paced1120` hay
+12 eventos en orden de `cases`. Cada uno lleva `clip` nativo opcional y
+`clips` de cero o un elemento para EA13. La referencia `reference` sólo
+tiene `clips` y la anotación energética. `columns[arm]` son bytes JSONL
+canónicos EA13 en el mismo orden, una fila de índice 0 por entrega. No
+reclasificar un tipo 3 como primario. Para una matriz posterior usar el
+vínculo de padre comprobado, época cero, sala real de la simulación,
+marcas, estado de cola y las dos lecturas en orden. Asignar identificadores
+nuevos dentro de la casa simulada. Nunca tratar la referencia como entrega.
+
+En `clip`, las marcas `*_ms` son relativas al acuse de reproducción.
+`bound_ms=null` indica que falta prueba de reloj. Un valor numérico ≤0
+indica que el límite conservador no prueba un inicio posterior. El estado
+`unknown` nunca equivale a `quiet`. La comparación de ocho segundos usa
+simultáneamente el reloj civil y el monotónico al resolverse la cola.
+Son condiciones parciales de transporte. Faltan el permiso previo, la
+latencia del ASR, la validez en Brain y la decisión de la casa.
+
+`report.assessment.groups` separa `explore` de `validation`. Cada brazo
+cuenta entregas, pérdidas geométricas y cambios de lectura observados en
+intervalos publicados. `reads[0]` y `reads[1]` se contrastan cada uno con
+su homólogo de referencia. Una ausencia incrementa `missing` y no figura
+como borrado de una palabra. En `assessment.slots` constan por ID las
+pérdidas en muestras [inicio, fin], los márgenes propios de la señal,
+las dos comparaciones léxicas y el primer final de cuadro con cruce VAD
+desde el recibo en tiempo de señal. La grilla temporal de Silero es más
+gruesa que la energética. Un cruce no demuestra que se abrió captura.
