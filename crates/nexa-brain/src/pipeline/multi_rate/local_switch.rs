@@ -29,7 +29,34 @@ pub(super) fn phrasing(input: &str) -> (&str, bool) {
     (polite.unwrap_or(text), polite.is_some())
 }
 
+// Only a second-person modal can introduce a question here. Match the
+// entire local request before stripping courtesy or accepting a room suffix.
+// Both readings must still route independently to this exact switch.
+fn modal_request(input: &str) -> Option<Operation> {
+    let text = match input.strip_prefix('¿') {
+        Some(question) => question.strip_suffix('?')?,
+        None => input.strip_suffix(['.', '?']).unwrap_or(input),
+    };
+    let ("podés" | "podes" | "puedes" | "podrías", request) = text.split_once(' ')? else {
+        return None;
+    };
+    let (verb, "la luz" | "las luces") = request.split_once(' ')? else {
+        return None;
+    };
+    match verb {
+        "apagar" => Some(Operation::Off),
+        "prender" | "encender" => Some(Operation::On),
+        _ => None,
+    }
+}
+
 pub(super) fn parse<'a>(input: &'a str, room: &str) -> Option<Switch<'a>> {
+    if let Some(operation) = modal_request(input) {
+        return Some(Switch {
+            operation,
+            target: "",
+        });
+    }
     let (text, polite) = phrasing(input);
     let (verb, noun) = text.split_once(' ')?;
     let operation = match verb {

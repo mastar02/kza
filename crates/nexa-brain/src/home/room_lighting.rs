@@ -171,6 +171,73 @@ impl Brain {
         )
     }
 
+    /// A single courtesy may flank a complete imperative. Never infer the
+    /// verb, article or room from the route or from the other recognizer.
+    pub(crate) fn courteous_room_form(&self, u: &AudioUtterance, turn: &RoutedTurn) -> bool {
+        let room = u.room_id.as_str();
+        let Route::Domotics(command) = &turn.route else {
+            return false;
+        };
+        if !u.uncontested_wake
+            || u.ambiguous_source
+            || u.leading_speech_cut
+            || u.continues_segment
+            || !u.follow_up_of.is_empty()
+            || !(0.60..=1.0).contains(&u.wake_score)
+            || !turn.acceptance.accept
+            || turn.acceptance.refusal_only
+            || turn.acceptance.ring_stop
+            || turn.requires_veto
+            || turn.decision.path != PathType::FastDomotics
+            || !self.is_room_lighting(command)
+            || command.room.as_deref() != Some(room)
+            || command.slots != grammar::Slots::default()
+        {
+            return false;
+        }
+        let text = &turn.decision.normalized_text;
+        let Some(body) = text
+            .strip_prefix("nexa, ")
+            .or_else(|| text.strip_prefix("nexa "))
+        else {
+            return false;
+        };
+        let end = body.strip_suffix(['.', '!']).unwrap_or(body);
+        let leading = ["por favor, ", "por favor ", "porfa, ", "porfa "]
+            .into_iter()
+            .find_map(|prefix| end.strip_prefix(prefix));
+        let core = leading.unwrap_or_else(|| without_terminal_courtesy(body));
+        if core == body {
+            return false;
+        }
+        let Some((verb, target)) = core.split_once(' ') else {
+            return false;
+        };
+        // A leading courtesy and an attached pronoun are admitted for a
+        // named lamp only. Do not extend that shortcut to the room plan.
+        location(room) == Some(target)
+            && !(leading.is_some() && verb.ends_with("me"))
+            && matches!(
+                (command.operation, verb),
+                (
+                    grammar::Operation::On,
+                    "prende"
+                        | "prendé"
+                        | "prendeme"
+                        | "préndeme"
+                        | "encende"
+                        | "encendé"
+                        | "encendeme"
+                        | "encéndeme"
+                        | "enciende"
+                ) | (
+                    grammar::Operation::Off,
+                    "apaga" | "apagá" | "apagame" | "apágame"
+                )
+            )
+            && self.resolve_voice_action(command, room).is_some()
+    }
+
     pub(super) fn lighting_granted(&self, action: &EffectIntent) -> bool {
         matches!(action.operation, Operation::TurnOn | Operation::TurnOff)
             && action

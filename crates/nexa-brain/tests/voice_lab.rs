@@ -1,4 +1,4 @@
-//! Synthetic transcripts only. Run `cargo test -p nexa-brain --test voice_lab -- --ignored`
+//! Synthetic transcripts only. Run `cargo test -p nexa-brain --test voice_lab synthetic_voice_decisions -- --ignored --exact`
 //! with NEXA_LAB_DECISIONS and a new NEXA_LAB_RECEIPTS path, both JSONL.
 //! The harness uses a fresh database, UDS services, private review and loopback
 //! fixtures per clip. It never opens microphones, models or a production socket.
@@ -20,6 +20,8 @@ mod local_controls;
 mod session;
 #[allow(dead_code)]
 mod support;
+#[path = "voice_lab/transitions.rs"]
+mod transitions;
 
 use std::{
     collections::HashSet,
@@ -225,15 +227,22 @@ impl Suggestion {
     }
 }
 
-async fn mock_home(suggestion: Option<Suggestion>) -> MockServer {
-    let server = MockServer::start().await;
-    let house = Arc::new(Mutex::new(House {
-        light_on: false,
+fn fixture(light_on: bool, cosmos: bool) -> Arc<Mutex<House>> {
+    Arc::new(Mutex::new(House {
+        light_on,
         brightness: 255,
         rgb: [0, 0, 255],
-        cosmos: false,
+        cosmos,
         mode: "off".into(),
-    }));
+    }))
+}
+
+async fn mock_home(suggestion: Option<Suggestion>) -> MockServer {
+    serve_home(suggestion, fixture(false, false)).await
+}
+
+async fn serve_home(suggestion: Option<Suggestion>, house: Arc<Mutex<House>>) -> MockServer {
+    let server = MockServer::start().await;
     let view = house.clone();
     Mock::given(method("GET"))
         .respond_with(move |req: &wiremock::Request| {
@@ -542,7 +551,15 @@ async fn run_clip(
     suggestion: Option<Suggestion>,
     dispatches: &Dispatches,
 ) -> Result<Value> {
-    let server = mock_home(suggestion).await;
+    run_on(row, suggestion, dispatches, mock_home(suggestion).await).await
+}
+
+async fn run_on(
+    row: Clip,
+    suggestion: Option<Suggestion>,
+    dispatches: &Dispatches,
+    server: MockServer,
+) -> Result<Value> {
     let mut h = Harness::start_with_sync(|cfg| configure(cfg, &server)).await?;
     let result = observe(&mut h, &row, dispatches).await;
     h.stop().await?;
@@ -691,6 +708,24 @@ async fn synthetic_voice_decisions() -> Result {
     let input = env::var_os("NEXA_LAB_DECISIONS").ok_or("missing NEXA_LAB_DECISIONS")?;
     let path = env::var_os("NEXA_LAB_RECEIPTS").ok_or("missing NEXA_LAB_RECEIPTS")?;
     let raw = tokio::fs::read_to_string(input).await?;
+    run_batch(raw, path.as_ref(), None).await
+}
+
+#[tokio::test]
+#[ignore = "requires TR1 synthetic fixtures, never production inputs"]
+async fn synthetic_voice_transitions() -> Result {
+    let initial = transitions::Initial::parse(&env::var("NEXA_LAB_INITIAL")?)?;
+    let input = env::var_os("NEXA_LAB_DECISIONS").ok_or("missing NEXA_LAB_DECISIONS")?;
+    let path = env::var_os("NEXA_LAB_TRANSITIONS").ok_or("missing NEXA_LAB_TRANSITIONS")?;
+    let raw = transitions::read(input.as_ref(), path.as_ref()).await?;
+    run_batch(raw, path.as_ref(), Some(initial)).await
+}
+
+async fn run_batch(
+    raw: String,
+    path: &std::path::Path,
+    initial: Option<transitions::Initial>,
+) -> Result {
     let input_hash = digest(&SHA256, raw.as_bytes());
     let rows = parse(&raw)?;
     let suggestion = match env::var("NEXA_LAB_SUGGESTION").as_deref() {
@@ -705,13 +740,15 @@ async fn synthetic_voice_decisions() -> Result {
         Ok("4") => 4,
         _ => return Err("invalid fixture concurrency".into()),
     };
-    let dispatches = Dispatches::default();
+    let dispatches = &Dispatches::default();
     let mut runs = stream::iter(rows)
         .map(|r| {
-            timeout(
-                Duration::from_secs(30),
-                run_clip(r, suggestion, &dispatches),
-            )
+            timeout(Duration::from_secs(30), async move {
+                match initial {
+                    Some(state) => transitions::run(state, r, suggestion, dispatches).await,
+                    None => run_clip(r, suggestion, dispatches).await,
+                }
+            })
         })
         .buffered(concurrency);
     let mut file = tokio::fs::OpenOptions::new()

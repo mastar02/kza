@@ -780,8 +780,13 @@ impl Brain {
             self.route_finished_room(utterance, &mut routed);
         }
         let room_lighting = self.room_lighting_utterance(&routed);
+        let polite_room = room_lighting == Some(false)
+            && addressed
+            && !ambiguous_source
+            && (independent || (multi_rate && !multi_rate_denied))
+            && self.courteous_room_form(utterance, &routed);
         let room_denied = room_lighting.is_some()
-            && !(room_lighting == Some(true)
+            && !((room_lighting == Some(true) || polite_room)
                 && direct_command
                 && trusted
                 && utterance.wake_score >= 0.50);
