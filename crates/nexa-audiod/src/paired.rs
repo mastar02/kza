@@ -37,6 +37,7 @@ pub(crate) struct Hub {
     // brain.sock can witness a session. Ordinary subscribers prove nothing.
     listeners: Arc<watch::Sender<BTreeMap<i32, Witness>>>,
     sources: Arc<Mutex<BTreeMap<String, Source>>>,
+    diagnostics: Arc<incomplete::Directory>,
 }
 
 /// Same PID may subscribe again before the old task exits. Use pointer
@@ -200,6 +201,7 @@ impl Hub {
         ) {
             old.ring.clear();
         }
+        self.diagnostics.replace(room, &reader);
         producer.set_other(ring);
         Some(Registration {
             hub: self.clone(),

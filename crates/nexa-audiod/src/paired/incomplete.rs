@@ -22,7 +22,7 @@ use tokio_stream::Stream;
 mod coverage;
 pub(crate) use coverage::Position;
 pub use coverage::PrivateProbe;
-pub(super) use coverage::Scope;
+pub(super) use coverage::{Directory, Scope};
 #[cfg(test)]
 mod tests;
 
@@ -158,7 +158,7 @@ impl Drop for Owner {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Reader(Arc<Mutex<Weak<Permit>>>);
+pub(super) struct Reader(Arc<Mutex<Weak<Permit>>>, coverage::Tap);
 
 pub(super) struct Lane {
     reader: Reader,
@@ -221,6 +221,8 @@ impl Lane {
             tx: sink.tx.clone(),
         });
         *link = Arc::downgrade(&next);
+        drop(link);
+        reader.1.refresh(&next);
         self.current = Some(Owner(next));
     }
 }

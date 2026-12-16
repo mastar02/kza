@@ -8,7 +8,6 @@ fn point(number: u64) -> Position {
     Position {
         span: 1,
         number,
-        since: bound.unix_ms,
         bound,
     }
 }
