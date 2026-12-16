@@ -38,10 +38,38 @@ struct Reading {
     paired_windows: Option<paired_windows::Pair>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel_timing: Option<paired_windows::Timing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trial_voice: Option<TrialVoice>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     text: Option<String>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     guess: Option<Guess>,
+}
+
+// Complete 80 ms input frames only. A recurrent VAD can still vote on
+// silence. Only strong frames also require RMS >= 0.006 (S16 peak >= 197).
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TrialVoice {
+    frames: u32,
+    voiced: u32,
+    strong: u32,
+    longest: u32,
+}
+
+impl TrialVoice {
+    fn valid(&self, levels: &Levels) -> bool {
+        (1..=87).contains(&self.frames)
+            && self.frames == levels.samples / 1280
+            && self.voiced <= self.frames
+            && self.strong <= self.voiced
+            && self.longest <= self.strong
+            && (self.longest == 0) == (self.strong == 0)
+            // Each non-strong frame can separate at most two runs.
+            && self.strong <= self.longest * (self.frames - self.strong + 1)
+            && (self.strong == 0
+                || (levels.peak_abs >= 197 && self.strong <= levels.samples - levels.zeros))
+    }
 }
 
 // Scalar S16 diagnostics for the exact replay input, never including its
@@ -146,6 +174,7 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
     if fields.iter().any(|(name, reading)| {
         !reading.is_object()
             || reading.get("replay").is_some_and(|r| !r.is_object())
+            || reading.get("trial_voice").is_some_and(|v| !v.is_object())
             || reading.get("paired_windows").is_some_and(|pair| {
                 name != "other_neutral"
                     || !pair.is_object()
@@ -228,7 +257,7 @@ impl Trials {
                         .as_ref()
                         .is_none_or(|pair| pair.valid(&self.neutral, other))
                     && other.channel_timing.as_ref().is_none_or(|timing| {
-                        panel == Panel::Timing && timing.valid(&self.neutral, other)
+                        panel.supports_timing() && timing.valid(&self.neutral, other)
                     })
             })
     }
@@ -242,6 +271,13 @@ impl Reading {
                 .levels
                 .as_ref()
                 .is_some_and(|levels| self.replay.is_none() || !levels.valid(duration_ms))
+            || self.trial_voice.as_ref().is_some_and(|voice| {
+                panel != Panel::TrialVoice
+                    || self
+                        .levels
+                        .as_ref()
+                        .is_none_or(|levels| !voice.valid(levels))
+            })
         {
             return false;
         }
@@ -271,6 +307,7 @@ mod tests {
     mod channel_timing;
     mod levels;
     mod paired_windows;
+    mod trial_voice;
     mod windows;
 
     fn sample() -> Value {
@@ -430,6 +467,23 @@ mod tests {
         assert!(doc == projected);
         let bytes = projected.to_string().len();
         assert!((24 * 3 * 4096 * 6..2 * 1024 * 1024).contains(&bytes));
+
+        // Keep the previous projection intact and budget the complete
+        // negotiated response, including all four readings on every row.
+        let mut full = doc;
+        for row in full["rows"].as_array_mut().unwrap() {
+            for trial in row["signal_trials"].as_object_mut().unwrap().values_mut() {
+                trial["trial_voice"] = json!({"frames":25,"voiced":25,"strong":25,"longest":25});
+            }
+            row["signal_trials"]["other_neutral"]["channel_timing"] =
+                json!({"strong_at_zero":0,"confident_halves":0,"contrast":null});
+        }
+        let projected =
+            super::super::page_for_panel(full.clone(), &room, 0, 80, super::Panel::TrialVoice)
+                .ok()
+                .unwrap();
+        assert!(projected == full);
+        assert!(projected.to_string().len() < 2 * 1024 * 1024);
     }
 
     #[test]
