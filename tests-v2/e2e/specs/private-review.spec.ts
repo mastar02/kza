@@ -729,7 +729,7 @@ test('Un audio al límite solo admite revisión privada y un dato inválido reti
   await expect(card).toContainText('No se envió a ejecución')
   await expect(card).toContainText('Nexa, poné las luces amarillas')
   await expect(card.locator('.outcome, a, audio, video, button, form')).toHaveCount(0)
-  await card.locator('summary').click()
+  await card.locator('summary').filter({ hasText: 'Comparar ajustes de señal' }).click()
   await expect(card.locator('dt')).toHaveCount(3)
   await expect(card.getByText('Nexa, poné la luz amarilla en el hall', { exact: true })).toBeVisible()
   await page.setViewportSize({ width: 375, height: 800 })
