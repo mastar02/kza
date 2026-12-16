@@ -154,7 +154,7 @@ def delta(value: float | None, compared: bool, mismatch: bool) -> None:
         require(
             # A perfect peak match may be the integer zero from max().
             (
-                _uint64(value)
+                (type(value) is int and value == 0)
                 or (type(value) is float and math.isfinite(value) and value >= 0)
             )
             and (value > sr.EPS) == mismatch,

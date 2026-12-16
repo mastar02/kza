@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import itertools
 import logging
 from dataclasses import asdict
@@ -13,8 +14,8 @@ import numpy as np
 import pytest
 
 pytest.importorskip("grpc")
-sr = pytest.importorskip("signal_rpc")
-bench = pytest.importorskip("trial_voice_rpc")
+sr = importlib.import_module("signal_rpc")
+bench = importlib.import_module("trial_voice_rpc")
 inputs = bench.inputs
 score = bench.score
 Invalid = bench.Invalid
@@ -724,6 +725,25 @@ def test_corrupt_report_containers_are_invalid_without_retry(lab, path):
     with pytest.raises(Invalid):
         bench.run(lab.root, lab.output, bench.sha(raw))
     assert lab.loads == 1
+
+
+@pytest.mark.parametrize("flag", ["synthetic_only", "production_authorized_by_report"])
+def test_report_cannot_reclassify_the_inputs_or_authorize_production(lab, flag):
+    _, report = run(lab)
+    report[flag] = not report[flag]
+    raw = bench.encode(report)
+    lab.output.write_bytes(raw)
+    with pytest.raises(Invalid, match="^ac4d_json$"):
+        bench.run(lab.root, lab.output, bench.sha(raw))
+    assert lab.loads == 1
+
+
+def test_delta_allows_only_the_zero_integer_from_max():
+    score.delta(0, True, False)
+    score.delta(1.0, True, True)
+    for bad in (1, 42, 2**63):
+        with pytest.raises(Invalid, match="^ac4d_delta$"):
+            score.delta(bad, True, True)
 
 
 def test_wrong_types_cannot_pass_as_numbers_or_sized_collections(lab):

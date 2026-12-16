@@ -31,7 +31,7 @@ PUBLIC_CODES = frozenset(
     """ac4d_arm ac4d_changed ac4d_changed_reference ac4d_comparison ac4d_delta
     ac4d_destination ac4d_diagnostics ac4d_dir ac4d_direct_time ac4d_environment
     ac4d_gpu ac4d_half ac4d_import ac4d_json ac4d_mismatch ac4d_no_reply ac4d_order
-    ac4d_origin ac4d_pair ac4d_pairs ac4d_pcm ac4d_protocol ac4d_publish ac4d_record
+    ac4d_origin ac4d_pair ac4d_pairs ac4d_pcm ac4d_protocol ac4d_publish
     ac4d_reference ac4d_reply ac4d_report ac4d_root ac4d_seal ac4d_shared ac4d_silero
     ac4d_size ac4d_socket ac4d_spurious_delta ac4d_warm_review""".split()
 )
@@ -267,7 +267,7 @@ def _decode(raw: bytes) -> dict:
             and re.fullmatch("[a-f0-9]{64}", previous["reference_sha256"])
             and encode({k: previous[k] for k in contract}) == encode(contract)
             and encode(previous) == raw,
-            "ac4d_record",
+            "ac4d_json",
         )
     except (Invalid, ValueError, RecursionError, OverflowError):
         raise Invalid("ac4d_json") from None

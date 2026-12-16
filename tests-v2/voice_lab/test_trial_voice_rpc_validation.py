@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 from types import SimpleNamespace as NS
@@ -10,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 pytest.importorskip("grpc")
-bench = pytest.importorskip("trial_voice_rpc")
+bench = importlib.import_module("trial_voice_rpc")
 inputs = bench.inputs
 Invalid = bench.Invalid
 MARKER = "ac4d_never_echo_this_exception"
