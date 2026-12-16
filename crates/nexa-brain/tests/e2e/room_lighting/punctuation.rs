@@ -79,18 +79,60 @@ async fn observe(
     initial_on: bool,
     tail: Tail,
 ) -> Result<Trial> {
+    observe_with_state(text, packet, initial_on, tail, None).await
+}
+
+async fn check_lighting(h: &mut Harness, lamp: bool, cosmos: bool, text: &str) -> Result {
+    let view = catalog(h).await?;
+    assert!(!view.stale, "{text}");
+    let state = |on| if on { "on" } else { "off" };
+    for (id, expected) in [
+        (LAMP, state(lamp)),
+        (LIGHT, state(lamp)),
+        (EFFECT, state(cosmos)),
+        (ROOM, if lamp == cosmos { state(lamp) } else { "mixed" }),
+    ] {
+        let entity = view
+            .entities
+            .iter()
+            .find(|e| e.entity_id == id && e.available);
+        assert_eq!(
+            entity.map(|e| e.state.as_str()),
+            Some(expected),
+            "{text} {id}"
+        );
+    }
+    Ok(())
+}
+
+async fn observe_with_state(
+    text: &str,
+    packet: v1::AudioUtterance,
+    initial_on: bool,
+    tail: Tail,
+    expected_lamp: Option<bool>,
+) -> Result<Trial> {
     let (mut h, ha) = setup_fixture(Mode::Healthy, false, 1, true).await?;
     private_review::private_mode(&mut h, true).await?;
-    // Turning off must start from a confirmed ON, even when another
-    // transcription under test failed to switch the lights on.
-    if initial_on {
+    // State-transition trials seed both devices, including a confirmed OFF.
+    // Never depend on the voice route being tested to establish the initial state.
+    let seeded = initial_on || expected_lamp.is_some();
+    if seeded {
+        let (operation, paths) = if initial_on {
+            ("turn_on", ["light/turn_on", "switch/turn_on"])
+        } else {
+            ("turn_off", ["switch/turn_off", "light/turn_off"])
+        };
         let seed = h
             .client
-            .execute_home_action(panel("seed", "turn_on"))
+            .execute_home_action(panel("seed", operation))
             .await?
             .into_inner();
         assert_eq!(seed.status, "confirmed");
-        assert_eq!(sent(&ha).await, ["light/turn_on", "switch/turn_on"]);
+        assert_eq!(sent(&ha).await, paths);
+    }
+    if expected_lamp.is_some() {
+        check_lighting(&mut h, initial_on, initial_on, text).await?;
     }
     h.clock.advance(60);
     let mut events = room_events(&mut h).await?;
@@ -114,12 +156,15 @@ async fn observe(
         .into_inner()
         .receipts;
     receipts.retain(|r| r.request_id != "seed");
+    if let Some(lamp) = expected_lamp {
+        check_lighting(&mut h, lamp, initial_on, text).await?;
+    }
     drop(events);
     h.stop().await?;
     let posts = sent(&ha)
         .await
         .into_iter()
-        .skip(if initial_on { 2 } else { 0 })
+        .skip(if seeded { 2 } else { 0 })
         .collect();
     Ok(Trial {
         turn,
@@ -128,6 +173,58 @@ async fn observe(
         posts,
         receipts,
     })
+}
+
+#[tokio::test]
+async fn terminal_courtesy_changes_only_the_lamp_from_the_confirmed_opposite_state() -> Result {
+    for prefix in ["Nexa,", "Nexa."] {
+        for (verb, on) in [("apagá", false), ("prendé", true)] {
+            for courtesy in ["Por favor.", "Porfa."] {
+                let text = format!("{prefix} {verb} la luz. {courtesy}");
+                let trial =
+                    observe_with_state(&text, clip(0.60), !on, Tail::Quiet, Some(on)).await?;
+                assert!(trial.confirmed(false, on), "{text} {trial:?}");
+                assert_eq!(trial.turn["reason"], "local_light_courtesy", "{text}");
+                assert_eq!(
+                    trial.receipts[0].operation,
+                    if on { "turn_on" } else { "turn_off" }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inline_courtesy_still_works_without_a_space_after_the_name() -> Result {
+    for (text, on) in [
+        ("Nexa,apagá la luz por favor.", false),
+        ("Nexa,prendé la luz, porfa.", true),
+        ("Nexa.Apagá la luz porfa.", false),
+        ("Nexa.Prendé la luz, por favor.", true),
+    ] {
+        let trial = observe_with_state(text, clip(0.60), !on, Tail::Quiet, Some(on)).await?;
+        assert!(trial.confirmed(false, on), "{text} {trial:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn insufficient_wake_negation_and_quotes_leave_both_devices_unchanged() -> Result {
+    for (text, initial, score) in [
+        ("Nexa, apagá la luz. Por favor.", true, 0.59),
+        ("Nexa. Prendé la luz. Porfa.", false, 0.59),
+        ("Nexa, no apagues la luz. Por favor.", true, 0.90),
+        ("Nexa. No prendas la luz. Porfa.", false, 0.90),
+        ("Nexa, «apagá la luz». Por favor.", true, 0.90),
+        ("Nexa. La frase es «prendé la luz. Porfa».", false, 0.90),
+    ] {
+        let trial =
+            observe_with_state(text, clip(score), initial, Tail::Quiet, Some(initial)).await?;
+        trial.no_action(text);
+        assert_ne!(trial.turn["reason"], "local_light_courtesy", "{text}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
