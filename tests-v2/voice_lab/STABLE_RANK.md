@@ -115,3 +115,96 @@ la conservación íntegra de la otra entrega ambigua en una pérdida
 demostrada, el veto de claridad por desconexión simultánea o la permutación
 de dos grabaciones idénticas y ambiguas. Ninguna de estas variantes habilita
 una orden ni establece que existan barreras de cuadros en casa.
+
+## Reproducción de la primera variante
+
+La comparación de `b4730bb967896e4aeb45edf3268bd108aad844bc` corresponde
+al productor nativo `5bc1d508d1ba441390f530f6b74f97384232dbcc`. Usar ese
+árbol de comparación limpio. El programa comprueba la huella de los siete
+archivos nativos relevantes. Si se modifica el candidato, separar las dos
+corridas y conservar ambas huellas. La huella de los resultados se aporta
+desde el control de la ejecución. La coincidencia de código local por sí
+sola no demuestra qué ejecutable generó un archivo.
+
+Se usa `L` como directorio absoluto del laboratorio y `D` como salida nueva
+fuera de Git. Abrir desde la raíz del checkout con el Python del laboratorio
+y los artefactos sintéticos de las referencias. El origen de las 30 copias
+debe ser exclusivamente el banco sintético `holdout`.
+
+```bash
+set -eu
+umask 077
+mkdir "$D"
+copies="$D/copies"
+export PYTHONDONTWRITEBYTECODE=1
+PYTHONPATH=tests-v2/voice_lab python - "$L" "$copies" <<'PY'
+from pathlib import Path
+import sys
+import stable_rank as audit
+root, copies = map(Path, sys.argv[1:])
+baseline = audit.witness.archive(root / "rc31delay1",
+    "432350f9dc0309b7e7bf14f745d2ec7c027113588d0f2a6a5f3b30c200908e58")
+paired = audit.witness.archive(root / "rc32wit1", audit.REFERENCE)
+audit.require(audit.same(baseline["plan"], paired["plan"]), "different_plan")
+audit.validation.grid.copy_batch(root / "holdout", paired["plan"], copies)
+PY
+export NEXA_ARRAY_PLAN="$L/rc32wit1/paired/plan.json"
+export NEXA_ARRAY_BANK="$copies"
+export NEXA_ARRAY_WITNESS=sustained-v1
+export KZA_LAB_ARRAY_PERSISTENCE=strength-v1
+for stage in delayed_rank_witness delayed_stable_rank
+do
+    NEXA_ARRAY_RESULTS="$D/$stage.jsonl" nice -n 10 cargo test \
+        --locked --offline -j1 -p nexa-audiod --features voice-lab \
+        --test array_lab -- --ignored --exact "measured::rank::$stage" \
+        --nocapture --test-threads 1
+done
+PYTHONPATH=tests-v2/voice_lab python - "$L" "$copies" <<'PY'
+from pathlib import Path
+import sys
+import stable_rank as audit
+root, copies = map(Path, sys.argv[1:])
+paired = audit.witness.archive(root / "rc32wit1", audit.REFERENCE)
+audit.validation.grid.check_batch(paired["plan"], copies)
+PY
+sha256sum "$D/"*.jsonl
+```
+
+Usar en `S` la huella SHA-256 registrada de `delayed_stable_rank.jsonl`.
+La lectura es solo CPU y no necesita las copias de audio ni ONNX.
+
+```bash
+nice -n 10 python tests-v2/voice_lab/stable_rank.py \
+  "$L/rc32wit1" "$D/delayed_stable_rank.jsonl" "$S" "$D/audit"
+```
+
+La salida `audit/run.json` separa los grupos y ambos órdenes antes y
+después del veto. `deltas` cuenta filas, `order_mismatches_after` cuenta
+pares. El código 2 señala insumos inválidos. El código 3 indica que hay
+evidencia suficiente para descartar el candidato. El código 0 se limita
+al contraste de estabilidad registrado aquí. Las reglas de conservación
+del observador de retardos se informan también por grupo. Un grupo sin
+aciertos claros iniciales sigue sin demostrar precisión de sala.
+
+## Control adverso posterior a la primera variante
+
+**Propuesto, antes de obtener el desenlace del control.** Para la misma
+puntuación y el mismo pico se comprueba si dos voces idénticas y una
+tercera distinta pueden producir una preferencia circular al mezclar
+índice fijo y orden de alta. Variar por separado el orden de las tres
+altas y los tres cierres. Incluir el caso índices 0, 1 y 2 con altas en
+orden 1, 2 y 0. Si la tercera voz es más débil, gana una grabación del
+empate sin claridad. Si es claramente superior, debe conservar su
+ventaja. Si las señales difieren y el laboratorio indica esa diferencia,
+prevalece el criterio anterior.
+
+Comprobar además una pérdida en el mismo cuadro que el inicio de dos
+voces débiles. Una voz fuerte que se incorpora un cuadro después mientras
+continúa esa elección puede heredar un número de pares diferente según
+el orden de la desconexión. Exigir que conserve la duda de la pérdida en
+ambos órdenes. El expediente debe terminar con la última candidatura
+superpuesta. Comprobar que una elección posterior independiente recupera
+el comportamiento original. Si esta hipótesis se confirma, separar la
+duda de pérdida del empate entre perdedores. Limitar el cambio a añadir
+incertidumbre en esa elección, sin heredar evidencia afirmativa ni
+modificar los rivales de la clasificación.
