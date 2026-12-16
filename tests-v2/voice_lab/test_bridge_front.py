@@ -106,12 +106,32 @@ def result(i, category, flags, correct, keep, origin="new"):
         cohort=category,
         profiles=dict(
             silent=dict(
-                current=dict(correct=origin == "ordinary"),
+                current=dict(
+                    correct=origin == "ordinary",
+                    flags=[],
+                    phase="control" if category == "control" else "wake",
+                ),
                 subordinate=dict(correct=correct, flags=flags),
             )
         ),
     )
     return r, dict(named=i != "a", measurement=dict(keep=keep))
+
+
+def test_already_correct_publication_cannot_be_added_twice():
+    r, e = result("a", "action", ["effect"], True, ["all"])
+    r["profiles"]["silent"]["current"]["correct"] = True
+    with pytest.raises(bf.exp.Invalid, match="unexpected_ordinary_result"):
+        bf.score([r], {"a": e}, "all", "silent")
+
+
+def test_atomic_creation(tmp_path):
+    p = tmp_path / "result"
+    bf._publish(p, b"canonical")
+    with pytest.raises(FileExistsError):
+        bf._publish(p, b"new")
+    assert list(tmp_path.iterdir()) == [p]
+    assert p.read_bytes() == b"canonical"
 
 
 def test_rejected_controls_count_even_when_no_effect():

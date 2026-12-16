@@ -4,7 +4,9 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import re
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -84,6 +86,7 @@ def measure(prefix):
         speech >= 2 and probes >= 2 and supporting(0.25),
         speech >= 2 and probes >= 3 and supporting(0.50),
     )
+    require(all(a or not b for a, b in itertools.pairwise(accepted)), "recipe_order")
     return dict(
         first=first,
         through=len(prefix) - 1,
@@ -215,6 +218,21 @@ def _load(root, source_data, split):
 
 def score(rows, evidence, recipe, profile):
     require(recipe in RECIPES and profile in ba.PROFILES, "scenario")
+    # BA1 extra slots had no ordinary publication at all. Only for
+    # those slots is projecting a strict subset by addition valid.
+    require(
+        all(
+            r["profiles"][profile]["current"]
+            == {
+                "phase": "control" if r["cohort"] == "control" else "wake",
+                "flags": [],
+                "correct": False,
+            }
+            for r in rows
+            if r["origin"] == "new"
+        ),
+        "unexpected_ordinary_result",
+    )
     selected = [
         row
         for row in rows
@@ -300,6 +318,15 @@ def source_pins():
     )
 
 
+def _publish(out, data):
+    # Publish complete bytes without ever replacing an existing report.
+    with tempfile.NamedTemporaryFile(dir=out.parent) as temporary:
+        temporary.write(data)
+        temporary.flush()
+        os.fsync(temporary.fileno())
+        os.link(temporary.name, out)
+
+
 def run(root, label, verify):
     require(re.fullmatch(r"ba2-report-[a-z0-9]{1,12}", label), "label")
     out = root / (label + ".json")
@@ -348,8 +375,7 @@ def run(root, label, verify):
         + "\n"
     ).encode()
     if verify is None:
-        with out.open("xb") as dst:
-            dst.write(data)
+        _publish(out, data)
     require(
         out.read_bytes() == data and (verify is None or exp.digest(out) == verify),
         "different",
@@ -366,17 +392,12 @@ def main(argv=None):
         args = parser.parse_args(argv)
         print(run(args.root, args.label, args.verify))
         return 0
-    except (
-        exp.Invalid,
-        OSError,
-        ValueError,
-        TypeError,
-        IndexError,
-        KeyError,
-        OverflowError,
-    ):
+    except (exp.Invalid, OSError, ValueError):
         print("BA2 rejected")
         return 2
+    except (TypeError, IndexError, KeyError, OverflowError) as error:
+        print("BA2 unexpected schema", type(error).__name__)
+        return 4
 
 
 if __name__ == "__main__":
