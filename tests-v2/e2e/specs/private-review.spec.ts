@@ -190,6 +190,84 @@ test('Descarta respuestas en vuelo al dejar la sala y limpia al ocultar o perder
   await expect(page.getByText('Primera frase de prueba')).toHaveCount(0)
 })
 
+test('Compara palabras por lectura y borra la tabla al cerrar la revisión', async ({ page }) => {
+  test.setTimeout(30_000)
+  await startPrivate(page)
+  await page.goto('/obs')
+  const { read, display } = await openRoom(page)
+  const original = 'Nexa, apagá la luz. Centinela sintética.'
+  let reads = 0
+  await page.route('**' + captures, async route => {
+    if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
+    reads++
+    const response = await route.fetch()
+    const json = await response.json()
+    const row = json.snapshot.rows[0]
+    const guess = { named: false, intent: 'unknown', target: null, percent: null }
+    const done = (text: string) => ({ status: 'done', text, guess })
+    json.snapshot.rows = [{
+      room_id: row.room_id, index: row.index, at_ms: row.at_ms, expires_at: row.expires_at, duration_ms: 2000,
+      kind: 'command', session: null, voice: null, continues: false, interrupted: false, older: false,
+      admitted: false, text: original, alternative: 'Dijo «Nexa, no apagues la luz del escritorio»', check: 'done', changed: true,
+      evaluation: { origin: 'ambiguous', status: 'done', text: 'Nexa, apagámelas', changed: true, possible_miss: false,
+        first: guess, second: guess, third: guess },
+      channels: { live_channel: 1, frames: 25, voice_frames: 12, background_frames: 8,
+        power_ratio_db: [12, 10], clipped_samples: [0, 0], zero_frames: [0, 0] },
+      signal_trials: { neutral: done(original), other_neutral: done('Nexa, prendé el escritorio'),
+        peak: done('Nexa, Nexa, no enciendas ni apagues la luz'), hp100: done('¿Qué hora es?') },
+    }]
+    await route.fulfill({ response, json })
+  })
+  await read.click()
+  const box = display.locator('details.private-words')
+  const summary = box.locator(':scope > summary')
+  const table = box.getByRole('table', { name: 'Palabras por lectura de este tramo' })
+  await expect(summary).toHaveText('Comparar palabras · 7 lecturas')
+  await expect(box.locator('table, p')).toHaveCount(0)
+  const extra = watchExtraRequests(page)
+  await page.setViewportSize({ width: 375, height: 840 })
+  await summary.focus()
+  await expect(summary).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(table).toBeVisible()
+  await expect(table.getByRole('columnheader')).toHaveText(['Lectura', 'Nexa', 'Verbos y negación', 'Luz o sala'])
+  await expect(table.getByRole('rowheader')).toHaveText([
+    'Original', 'Segunda', 'Tercera', 'Activo · 1', 'Otro · 0', 'Pico', 'Pasaaltos',
+  ])
+  const rows = table.locator('tbody tr')
+  await expect(rows.nth(0).getByRole('cell')).toHaveText(['Inicio', 'Apagar', 'Luz'])
+  await expect(rows.nth(1)).toContainText('Luego')
+  await expect(rows.nth(1)).toContainText('«no»')
+  await expect(rows.nth(2).getByRole('cell')).toHaveText(['Inicio', 'Apagar', '—'])
+  await expect(rows.nth(4).getByRole('cell')).toHaveText(['Inicio', 'Prender', 'Escritorio'])
+  await expect(rows.nth(5)).toContainText('Ambos sentidos')
+  await expect(rows.nth(5)).toContainText('«no» · «ni»')
+  await expect(rows.nth(6).getByRole('cell')).toHaveText(['—', '—', '—'])
+  await expect(box).not.toContainText(/Centinela|apagámelas|enciendas|hora es/)
+  await expect(box.locator('button, a, form, audio, video, [hidden], [title]')).toHaveCount(0)
+  for (const width of [375, 1366]) {
+    await page.setViewportSize({ width, height: 840 })
+    await expect(table).toBeVisible()
+    expect(await box.evaluate(node => {
+      const parts = [node, ...node.querySelectorAll('summary, table, th, td, p')]
+      return parts.every(el => {
+        const bounds = el.getBoundingClientRect()
+        return bounds.left >= 0 && bounds.right <= innerWidth && el.scrollWidth <= el.clientWidth
+      })
+    })).toBe(true)
+  }
+  await summary.press('Space')
+  await expect(box.locator('table, p')).toHaveCount(0)
+  await summary.press('Enter')
+  await expect(table).toBeVisible()
+  await display.getByRole('button', { name: 'Ocultar transcripciones' }).click()
+  await expect(display).toHaveCount(0)
+  await expect(page.locator('.private-words, table[aria-label="Palabras por lectura de este tramo"]')).toHaveCount(0)
+  await expect(page.getByText('Centinela sintética.', { exact: false })).toHaveCount(0)
+  expect(reads).toBe(1)
+  expect(extra).toEqual([])
+})
+
 test('Compara máximos por ajuste y canal sin otra lectura ni desbordes', async ({ page }) => {
   test.setTimeout(30_000)
   await startPrivate(page)
