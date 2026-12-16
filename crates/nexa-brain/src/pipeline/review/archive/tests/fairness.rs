@@ -233,3 +233,43 @@ fn interrupted_work_yields_to_new_clips_without_being_excluded_by_them() {
     eprintln!("interrupted clip resumed [short, long, neutral]: {positions:?}");
     assert!(positions.iter().all(Option::is_some));
 }
+
+#[test]
+fn only_a_fresh_command_can_take_an_early_long_slot_from_a_short_backlog() {
+    // A due background rotation and a busy decoder can each change which
+    // candidate wins. Neither can borrow the arriving command's fast path.
+    let cases = [false, true].map(|busy| {
+        let mut a = Archive::new().unwrap();
+        let prior = if busy { 1 } else { 2 };
+        for n in 1..=prior {
+            assert!(a.insert(0, 1_000, &clip(n, 12_000, K::Command), NOW, None));
+            assert_eq!(step(&mut a).unwrap(), (n, SttMode::Ambient));
+            if busy {
+                let expiry = a.next_deadline(NOW, Instant::now()).unwrap();
+                let job = a.next_work("es", NOW, expiry).unwrap();
+                assert!(matches!(job.purpose, Purpose::Comparison));
+                a.defer_comparison(job.id, true);
+            } else {
+                assert_eq!(step(&mut a).unwrap(), (n, SttMode::Review));
+            }
+        }
+        for n in 0..8 {
+            ambient(&mut a, n);
+        }
+        let fresh = prior + 9;
+        assert!(a.insert(0, 1_000, &clip(fresh, 12_000, K::Command), NOW, None));
+        for shorts in 0..=5 {
+            let (selected, mode) = step(&mut a).unwrap();
+            if mode == SttMode::Review {
+                return (fresh, selected, shorts);
+            }
+        }
+        panic!("missed the scheduled comparison");
+    });
+    eprintln!("early long slot [fresh, selected, short jobs]: {cases:?}");
+    assert!(
+        cases
+            .iter()
+            .all(|&(fresh, selected, shorts)| selected == fresh || shorts == 5)
+    );
+}
