@@ -3,6 +3,8 @@
 use super::*;
 use controls::{Event, witness_for};
 
+mod rw10;
+
 tokio::task_local! {
     static AMBIENT_ONLY: ();
 }
@@ -15,6 +17,7 @@ pub(super) fn allowed(window: &Vault, now: u64, inserted: bool) -> bool {
                     .archive
                     .as_ref()
                     .is_some_and(|a| a.rw9_ambient_only(now, inserted))
+                && rw10::allowed(window, inserted)
         })
         .unwrap_or(true)
 }
@@ -25,6 +28,10 @@ async fn run<T>(candidate: bool, work: impl Future<Output = T>) -> (T, usize) {
 
 #[tokio::test(start_paused = true)]
 async fn rw9_only_the_ambient_append_to_ambient_cpu_can_finish() -> Result<(), BrainError> {
+    witnesses().await
+}
+
+async fn witnesses() -> Result<(), BrainError> {
     for kind in [DIRECT, TALK] {
         for event in [
             Event::Append,
@@ -114,6 +121,10 @@ fn mixed(shape: &str, period: u64) -> (Vec<Clip>, u64) {
 
 #[tokio::test(start_paused = true)]
 async fn rw9_parked_wakeup_and_live_return_after_an_append() -> Result<(), BrainError> {
+    parked().await
+}
+
+async fn parked() -> Result<(), BrainError> {
     for candidate in [false, true] {
         let plan = vec![Clip::new(0, TALK, 2)];
         let (single, shifted) = run(candidate, simulate(plan, 35, 4300, 290, true)).await;
@@ -168,19 +179,35 @@ fn cpu_drops(run: &Run) -> Value {
     result
 }
 
-async fn curve(extra: bool, interrupted: bool) -> Result<bool, BrainError> {
-    let mut totals = report::Totals::default();
-    let (block, schedules, expected) = if extra {
-        ("mixed", vec![("return", 24), ("surge", 31)], 8)
+struct Block {
+    name: &'static str,
+    schedules: Vec<(&'static str, u64)>,
+    build: fn(&str, u64) -> (Vec<Clip>, u64),
+    pairs: usize,
+}
+
+fn block(extra: bool) -> Block {
+    if extra {
+        Block {
+            name: "mixed",
+            schedules: vec![("return", 24), ("surge", 31)],
+            build: mixed,
+            pairs: 8,
+        }
     } else {
-        ("original", plans().collect(), 44)
-    };
-    for (shape, period) in schedules {
-        let (clips, cutoff) = if extra {
-            mixed(shape, period)
-        } else {
-            calendar(shape, period)
-        };
+        Block {
+            name: "original",
+            schedules: plans().collect(),
+            build: calendar,
+            pairs: 44,
+        }
+    }
+}
+
+async fn measure(plan: &Block, mut emit: impl FnMut(Value)) -> Result<report::Totals, BrainError> {
+    let mut totals = report::Totals::default();
+    for &(shape, period) in &plan.schedules {
+        let (clips, cutoff) = (plan.build)(shape, period);
         for cpu in [4300, 5000] {
             for signal in [290, 400] {
                 let arm = |b| run(b, simulate(clips.clone(), cutoff, cpu, signal, true));
@@ -194,17 +221,27 @@ async fn curve(extra: bool, interrupted: bool) -> Result<bool, BrainError> {
                 };
                 assert_eq!(baseline, 0);
                 let (a, b) = (a?, b?);
+                rw10::check_unchanged(&a, &b, redirects);
                 let mut row = totals.compare(&a, &b, redirects, (shape, period, cpu, signal));
-                row["schema"] = json!("rw9-pair-v1");
-                row["block"] = json!(block);
+                row["block"] = json!(plan.name);
                 row["cpu_cancellations_by_target"] = json!({"a":cpu_drops(&a),"b":cpu_drops(&b)});
-                eprintln!("RW9={row}");
+                emit(row);
             }
         }
     }
-    let mut sum = totals.summary(expected, interrupted);
+    Ok(totals)
+}
+
+async fn curve(extra: bool, interrupted: bool) -> Result<bool, BrainError> {
+    let plan = block(extra);
+    let totals = measure(&plan, |mut row| {
+        row["schema"] = json!("rw9-pair-v1");
+        eprintln!("RW9={row}");
+    })
+    .await?;
+    let mut sum = totals.summary(plan.pairs, interrupted);
     sum["schema"] = json!("rw9-summary-v1");
-    sum["block"] = json!(block);
+    sum["block"] = json!(plan.name);
     eprintln!("RW9={sum}");
     Ok(sum["reject"].as_bool().unwrap())
 }

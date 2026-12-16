@@ -49,6 +49,7 @@ pub(super) enum Event {
     Append,
     LiveBefore,
     LiveAfter,
+    Shutdown,
     Forget,
     Pause,
     Evict,
@@ -183,6 +184,7 @@ pub(super) async fn witness_for(event: Event, kind: &'static str) -> Result<bool
         );
         match event {
             Event::LiveAfter => review.activity(),
+            Event::Shutdown => brain.shutdown(),
             Event::Forget => review.forget(&utterance_id(0)),
             Event::Pause => {
                 let paused = review
