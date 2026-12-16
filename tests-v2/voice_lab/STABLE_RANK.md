@@ -283,3 +283,118 @@ Con tres reclamantes vivos y voz positiva, el árbitro compara la voz
 sostenida. Este contraejemplo forzado no demuestra que esa rama fuera
 alcanzable. La comprobación combinatoria es independiente del ensayo de
 las 216 combinaciones con objetos Rust reales y de la matriz acústica.
+
+## Resultados del simulador y límites
+
+**Experimental.** 16 de diciembre de 2026 UTC. Solo CPU, sin reconocimiento
+de texto, permisos de acción ni controles físicos. La verificación Linux
+del segundo productor pasó las nueve pruebas específicas, 40 pruebas del
+árbitro habitual y 49 del árbitro con `voice-lab`, además de formato y
+lint. Las pruebas de lectores y bancos relacionados en Mac pasaron 280 de
+280. Estas pruebas incluyen el caso adverso que separa las dos variantes.
+
+La matriz contiene 30 fragmentos sintéticos usados repetidamente. Por
+brazo hay 6.240 filas de origen (`clear` y `gain`) y 720 de control. Los
+3.480 pares de cada brazo comparten el PCM y las puntuaciones de detección,
+con entrega invertida. Las dos lecturas devolvieron
+`complete` sin bloqueos. El contraste directo dio `equal_on_matrix`
+en las 20.880 elecciones de cada variante.
+
+| Brazo | Pares de origen con diferencias | Pares de control con diferencias | Filas con cambio entre grabaciones iguales | Recuperaciones ambiguas | Nuevas dudas por baja |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `primary` | 12 → 0 | 72 → 0 | 108 | 12 | 0 |
+| `desk_p12` | 0 → 0 | 8 → 0 | 11 | 0 | 0 |
+| `all_p12` | 0 → 0 | 128 → 0 | 180 | 0 | 8 |
+
+Las diferencias son de la referencia a cada variante después del veto
+externo. También quedaron cero pares discordantes antes de ese veto.
+Las 319 filas cambiadas corresponden a 220 pares. En un empate de cuatro
+señales iguales pueden cambiar ambas filas del mismo par si el índice
+fijo selecciona un canal diferente de los dos ganadores anteriores.
+No hubo nuevas pérdidas, publicaciones múltiples, claros erróneos nuevos
+ni diferencias fuera de las tres categorías registradas.
+
+### Origen y relevo por separado
+
+Los resultados de origen tras el veto externo fueron iguales para la
+referencia y ambas variantes en estas cuatro categorías.
+
+| Brazo | Acierto claro | Acierto vetado | Error claro | Error vetado |
+| --- | ---: | ---: | ---: | ---: |
+| `primary` | 3.696 | 0 | 0 | 416 |
+| `desk_p12` | 4.228 | 0 | 0 | 1.740 |
+| `all_p12` | 6.240 | 0 | 0 | 0 |
+
+Son recuentos en las filas de origen. Las ausencias y grabaciones que ya
+eran ambiguas quedan fuera de esas cuatro categorías. Los escenarios de
+relevo no demuestran localización. En los controles, los relevos esperados
+que terminaron vetados fueron 152 en `primary`, 168 en `desk_p12` y 48 en
+`all_p12`. En este último brazo quedaron 40 tras añadir la duda a los ocho
+restantes antes del veto externo. En `desk_p12` se vetaron además 40
+relevos erróneos. No computar el relevo esperado como un acierto claro
+de origen.
+
+### Trazabilidad
+
+Primera variante, productor `5bc1d508` y lector `b4730bb9`.
+
+- Observaciones SHA-256 `fac344d2d666a7fc901b83a915b668642e1abae1b25368eb411383f6774e9812`.
+- Informe SHA-256 `824e6d726db17c96b93d0519c9bf99150894cfb5555f59e34edc9812dabe2ea6`.
+
+Segunda variante, productor `823b436c` y lector ejecutado en `a21a514e`.
+El lector mantiene la huella de `5230a515`.
+
+- Observaciones SHA-256 `fac344d2d666a7fc901b83a915b668642e1abae1b25368eb411383f6774e9812`.
+- Informe SHA-256 `02824cb0846e4e21f843bf4a8d185a13c92e7458ecb0175ef1a53cde593f1113`.
+- Contraste directo en `a21a514e`, SHA-256 `1ab26b96e724c03feeaabf708ee7e28068ac51f5ca89d381307e377f8b160912`.
+
+### Nueve controles del segundo productor
+
+Pruebas de [la variante sintética](../../crates/nexa-audiod/src/arbiter/tests/stable_rank.rs).
+Para repetirlas en el árbol del segundo productor se usa el siguiente filtro.
+
+```bash
+cargo test --locked --offline -j1 -p nexa-audiod --features voice-lab \
+  --lib arbiter::tests::stable_rank:: -- --nocapture
+```
+
+1. El RMS final del perdedor en el mismo cuadro no borra la única grabación
+   ambigua. Se incluye un cierre cuyo nivel ya estaba en el pico en vivo.
+2. Una desconexión simultánea con las altas impide certificar la sala en ambos
+   órdenes. También se compara la pérdida en un cuadro previo.
+3. Voz y confianza idénticas producen una sola grabación dudosa en las 24
+   permutaciones de alta por las 24 de cierre.
+4. El constructor normal y el observador conservan las decisiones originales.
+5. El criterio anterior se mantiene ante altas en distintos cuadros, ausencia
+   de marcas, PCM desigual, distinta confianza o distinta energía.
+6. El veto completo sobrevive al paso de cuadro, las barreras vacías, la
+   pérdida, el rechazo, una nueva alta y los vetos previos.
+7. La terna de voces conserva una sola elección sin ciclos. Un empate entre
+   las más débiles no vuelve dudosa a una voz claramente superior.
+8. Si el ganador fuerte se incorpora después de las dos altas débiles y de
+   la pérdida, conserva la duda en ambos órdenes. Una elección posterior
+   independiente queda libre de esa marca.
+9. Una cadena de altas no renueva indefinidamente la marca original. Tras
+   su vencimiento los pares ausentes todavía impiden certificar la sala.
+
+### Alcance de la evidencia
+
+La primera variante falla el control 8 aunque coincide en toda la matriz
+con la segunda. La segunda supera estos controles y sigue limitada al
+simulador. La medición del observador comprueba por bytes dónde empieza
+el recorte de cada publicación en su PCM. Registra también el índice del
+último cuadro y analiza la evidencia anterior a ese cuadro. No registra
+cuántas muestras de ese último cuadro llegaron. La igualdad de los archivos
+de observaciones no garantiza que el extremo final de dos recortes tenga
+la misma duración en muestras.
+
+Las 6.240 filas de origen de `all_p12` reutilizan 30 fragmentos y no
+permiten estimar una tasa doméstica de éxito. Tampoco se midieron la
+sincronía entre dispositivos, la latencia de servicio, la transcripción,
+la intención, el destino explícito ni la ejecución de la acción. En
+`runtime.rs`, una grabación ambigua no abre la continuación local, pero
+todavía puede contener un destino explícito. Las 12 recuperaciones quedan
+como material de evaluación sintética. No habilitan acciones ni una
+promoción. La existencia de una barrera por cuadro es una condición
+del experimento. La cota de tiempo para privacidad y el reloj de
+inferencia no prueban que dos micrófonos hayan muestreado a la vez.
