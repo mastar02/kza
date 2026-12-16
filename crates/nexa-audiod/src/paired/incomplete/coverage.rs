@@ -3,7 +3,10 @@
 use super::super::{Hub, Witness};
 use super::{AmbientStamp, Arc, Duration, Mutex, Permit, Registration, Weak, watch};
 use crate::grpc::AmbientDemand;
+use crate::runtime::PrimaryStep;
 use nexa_proto::v1::{CaptureControlStatus, PrivateWakeCoverage};
+
+mod starts;
 
 #[cfg(test)]
 mod tests;
@@ -99,6 +102,7 @@ pub(super) struct Meter {
     group: u8,
     left_missing: bool,
     quiet: u8,
+    starts: starts::Meter,
 }
 
 #[derive(Clone, Copy)]
@@ -151,7 +155,19 @@ impl Meter {
         *observed = observed.saturating_add(1);
     }
 
+    #[cfg(test)]
     fn advance(&mut self, generation: u64, p: Position, pair: Option<(bool, bool)>) {
+        self.observe(generation, p, pair, PrimaryStep::Idle, false);
+    }
+
+    fn observe(
+        &mut self,
+        generation: u64,
+        p: Position,
+        pair: Option<(bool, bool)>,
+        step: PrimaryStep,
+        low: bool,
+    ) {
         if !self.current(generation, p.bound) {
             *self = Self {
                 start: Some((generation, p.bound)),
@@ -162,6 +178,7 @@ impl Meter {
             self.warm = 0;
             self.quiet = 0;
             self.close(true);
+            self.starts.interrupt();
         }
         self.last = Some(p);
         if self.warm < WARM {
@@ -170,6 +187,7 @@ impl Meter {
         }
         let Some((primary, probe)) = pair else {
             self.close(true);
+            self.starts.interrupt();
             self.quiet = 0;
             self.warm = 0;
             return;
@@ -180,6 +198,7 @@ impl Meter {
         add(&mut t.primary_frames, primary);
         add(&mut t.probe_frames, probe);
         add(&mut t.both_frames, primary && probe);
+        self.starts.observe(primary, step, low);
         let bits = u8::from(primary) | (u8::from(probe) << 1);
         if bits != 0 {
             if self.group == 0 {
@@ -194,7 +213,10 @@ impl Meter {
             }
         }
         if self.totals.measured_frames.is_multiple_of(BLOCK) {
-            self.closed = Some(self.totals);
+            self.closed = Some(PrivateWakeCoverage {
+                starts: Some(self.starts.totals),
+                ..self.totals
+            });
         }
     }
 }
@@ -229,7 +251,19 @@ impl PrivateProbe {
         self.ready && self.permit().is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(self, stamp: Option<AmbientStamp>, primary: f32, probe: Option<bool>) {
+        self.finish_frame(stamp, primary, probe, PrimaryStep::Idle, false);
+    }
+
+    pub(crate) fn finish_frame(
+        self,
+        stamp: Option<AmbientStamp>,
+        primary: f32,
+        probe: Option<bool>,
+        step: PrimaryStep,
+        low: bool,
+    ) {
         let Some(actual) = stamp else { return };
         let expected = self.position.bound;
         if actual.at != expected.at
@@ -243,7 +277,7 @@ impl PrivateProbe {
             return;
         };
         let pair = probe.filter(|_| self.ready).map(|p| (primary >= 0.40, p));
-        meter.advance(self.generation, self.position, pair);
+        meter.observe(self.generation, self.position, pair, step, low);
     }
 }
 

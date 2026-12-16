@@ -50,6 +50,7 @@ fn partial_blocks_are_hidden_and_groups_may_straddle_the_boundary() {
             censored_primary: 0,
             censored_probe: 0,
             censored_both: 1,
+            starts: Some(Default::default()),
         }
     );
     for i in BLOCK + 1..2 * BLOCK {
@@ -196,4 +197,76 @@ fn overflow_never_wraps_or_releases_a_partial_block() {
     }
     assert_eq!(m.totals, expected);
     assert_eq!(m.closed, old);
+}
+
+#[test]
+fn an_observed_start_may_close_later_but_never_across_missing_frames() {
+    use crate::endpoint::EndpointDecision;
+    use nexa_proto::v1::PrivateWakeStarts;
+
+    for mode in 0..4u8 {
+        let mut m = Meter::default();
+        let first = u64::from(WARM) + BLOCK;
+        for i in 1..first {
+            m.observe(5, point(i), Some((false, false)), PrimaryStep::Idle, true);
+        }
+        m.observe(
+            5,
+            point(first),
+            Some((true, false)),
+            PrimaryStep::Started,
+            true,
+        );
+        let one = m.closed.unwrap();
+        let mut expected = PrivateWakeStarts {
+            observed: 1,
+            quiet_observed: 1,
+            ..Default::default()
+        };
+        assert_eq!(one.starts, Some(expected));
+        let mut next = first + 1;
+        if mode == 1 {
+            next += 1;
+        } else if mode == 2 {
+            m.observe(5, point(next), None, PrimaryStep::Idle, false);
+            next += 1;
+        }
+        let generation = if mode == 3 { 6 } else { 5 };
+        for i in next..next + 50 {
+            m.observe(
+                generation,
+                point(i),
+                Some((false, false)),
+                PrimaryStep::Capture(EndpointDecision::Listening),
+                false,
+            );
+        }
+        m.observe(
+            generation,
+            point(next + 50),
+            Some((false, false)),
+            PrimaryStep::Capture(EndpointDecision::Complete),
+            false,
+        );
+        if mode == 3 {
+            assert!(m.closed.is_none());
+            expected = PrivateWakeStarts::default();
+        } else {
+            assert_eq!(m.closed.unwrap(), one);
+            if mode == 0 {
+                expected.completed = 1;
+                expected.quiet_completed = 1;
+            }
+        }
+        for i in next + 51..next + 51 + BLOCK {
+            m.observe(
+                generation,
+                point(i),
+                Some((false, false)),
+                PrimaryStep::Idle,
+                true,
+            );
+        }
+        assert_eq!(m.closed.unwrap().starts, Some(expected));
+    }
 }

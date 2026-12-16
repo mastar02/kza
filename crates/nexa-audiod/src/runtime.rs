@@ -952,6 +952,20 @@ struct FrameOrigin {
 
 type PrerollFrame = ([f32; FRAME_SAMPLES], bool, Option<FrameOrigin>);
 
+/// Disposition of this frame in the primary lane, before arbitration.
+/// The optional private meter only observes it.
+#[derive(Clone, Copy)]
+pub(crate) enum PrimaryStep {
+    Idle,
+    Started,
+    Capture(EndpointDecision),
+}
+
+/// Passive SP1 observation only. Invalid inputs break the quiet run.
+fn quiet_level(occupied: bool, speech: f32, rms: f32) -> bool {
+    !occupied && (0.0..0.20).contains(&speech) && (0.0..=0.004).contains(&rms)
+}
+
 fn continuous_prefix(history: &VecDeque<PrerollFrame>, start: usize) -> bool {
     let mut frames = history.range(start..).map(|(_, _, stamp)| *stamp);
     let Some(Some(first)) = frames.next() else {
@@ -2246,9 +2260,26 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let now = observed.at;
         frame_stats.observe(guard.observed_state(now), speech);
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
-        if let Some((permit, bit)) = measured {
-            permit.finish(frame_stamp, score, bit);
-        }
+        // Record one decision for the current frame, not a prediction from
+        // the raw score. Read occupancy before cancelling any provisional
+        // recording or polling a standby. No await until this observation.
+        let occupied = speaking
+            || current.is_some()
+            || standby.is_some()
+            || provisional.is_some()
+            || follow_up_window_open
+            || follow_up_segment_active;
+        let observe_primary = move |step| {
+            if let Some((permit, bit)) = measured {
+                permit.finish_frame(
+                    frame_stamp,
+                    score,
+                    bit,
+                    step,
+                    quiet_level(occupied, speech, rms),
+                );
+            }
+        };
         if speaking || follow_up_window_open || follow_up_segment_active {
             incomplete.exclude_through(ambient_clock.frame);
         }
@@ -2456,6 +2487,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         && guard.permits_secondary(now, score)
                 },
             );
+            observe_primary(PrimaryStep::Capture(decision));
             if decision == EndpointDecision::Listening {
                 current = Some((endpoint, recording, claim));
             } else if decision.dispatches() {
@@ -2553,6 +2585,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             continue;
         }
 
+        observe_primary(if wake {
+            PrimaryStep::Started
+        } else {
+            PrimaryStep::Idle
+        });
         if provisional.is_none() && monitored.is_none() && !echo && speech < 0.2 {
             noise.observe(rms);
         }
@@ -3064,6 +3101,19 @@ mod verification_tests;
 #[cfg(test)]
 mod onset_tests {
     use super::*;
+
+    #[test]
+    fn quiet_level_requires_an_idle_valid_frame_with_both_low_readings() {
+        assert!(quiet_level(false, 0., 0.));
+        assert!(quiet_level(false, 0.199, 0.004));
+        assert!(!quiet_level(true, 0., 0.));
+        assert!(!quiet_level(false, 0.2, 0.004));
+        assert!(!quiet_level(false, 0.19, 0.004_001));
+        for value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -0.1] {
+            assert!(!quiet_level(false, value, 0.));
+            assert!(!quiet_level(false, 0., value));
+        }
+    }
 
     #[cfg(feature = "voice-lab")]
     #[test]

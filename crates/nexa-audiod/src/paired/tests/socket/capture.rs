@@ -234,7 +234,11 @@ async fn run(measure: bool) {
                 .is_none()
         );
         let _third = renew().await;
-        coverage::silence(&service, &feed, 420).await;
+        coverage::silence(&service, &feed, 120).await;
+        // An independent primary trigger on an otherwise silent input.
+        // Neither its start nor its outcome comes from the private probe.
+        meter.trigger();
+        coverage::silence(&service, &feed, 300).await;
         coverage::verify_views(&service, &witness).await;
         assert!(
             timeout(Duration::from_millis(40), public.next())
