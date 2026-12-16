@@ -51,7 +51,9 @@ const AMBIENT_MIN_VOICE_FRAMES: usize = 10; // 800 ms of voiced frames.
 const AMBIENT_MAX_FRAMES: usize = 150; // 12 s, including pauses.
 const NON_WAKE_END_SILENCE_FRAMES: usize = 8; // 640 ms at the capture frame size.
 const AMBIENT_SILENCE_COOLDOWN: Duration = Duration::from_millis(500);
-const AMBIENT_CAP_COOLDOWN: Duration = Duration::ZERO;
+const AMBIENT_COOLDOWN_FRAMES: u64 = (AMBIENT_SILENCE_COOLDOWN.as_millis() as u64
+    * SAMPLE_RATE as u64)
+    .div_ceil(FRAME_SAMPLES as u64 * 1000);
 const FOLLOW_UP_WINDOW: Duration = Duration::from_secs(12);
 const FOLLOW_UP_MIN_VOICE_FRAMES: usize = 3;
 const FOLLOW_UP_MAX_FRAMES: usize = 62; // Just under the 5 s command cap.
@@ -1761,6 +1763,23 @@ impl AmbientClock {
     }
 }
 
+/// A delayed inference on the closing frame can already have more than
+/// 500 ms of fresh PCM queued behind it. Only credit complete frames in
+/// the same uninterrupted capture span. A change of subscriber or a
+/// source gap leaves the original monotonic deadline in force.
+struct AmbientCooldown {
+    until: Instant,
+    span: u64,
+    closed: u64,
+}
+
+impl AmbientCooldown {
+    fn elapsed(&self, now: Instant, span: u64, frame: u64) -> bool {
+        now >= self.until
+            || (self.span == span && frame.saturating_sub(self.closed) >= AMBIENT_COOLDOWN_FRAMES)
+    }
+}
+
 /// Tracks an eligible suffix of the shared wake history without copying more audio.
 #[derive(Default)]
 struct AmbientHistory {
@@ -2044,7 +2063,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut incomplete = incomplete::Boundary::default();
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
-    let mut ambient_after = Instant::now();
+    let mut ambient_cooldown: Option<AmbientCooldown> = None;
     let mut ambient_history = AmbientHistory::default();
     let mut continuation: Option<(Instant, uuid::Uuid)> = None;
     let zone = zone_id(&room.room_id);
@@ -2867,7 +2886,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         );
         let kind = if available && follow_up {
             Some(UtteranceKind::FollowUp)
-        } else if ambient_prefix.is_some() && now >= ambient_after {
+        } else if ambient_prefix.is_some()
+            && ambient_cooldown
+                .as_ref()
+                .is_none_or(|pause| pause.elapsed(now, ambient_clock.span, ambient_clock.frame))
+        {
+            ambient_cooldown = None;
             Some(UtteranceKind::Ambient)
         } else {
             None
@@ -2940,10 +2964,14 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             match service.publish_for_demand(Some(generation), utterance, None) {
                 Ok(true) => {
                     if capped {
-                        ambient_after = now + AMBIENT_CAP_COOLDOWN;
+                        ambient_cooldown = None;
                         ambient_history.cap = Some((now + Duration::from_secs(2), last_voiced));
                     } else {
-                        ambient_after = now + AMBIENT_SILENCE_COOLDOWN;
+                        ambient_cooldown = Some(AmbientCooldown {
+                            until: now + AMBIENT_SILENCE_COOLDOWN,
+                            span: ambient_clock.span,
+                            closed: ambient_clock.frame,
+                        });
                         ambient_history.cap = None;
                     }
                     tracing::info!(room_id = %room.room_id, %utterance_id, duration_ms, latency_ms,
@@ -3147,6 +3175,28 @@ mod verification_tests;
 #[cfg(test)]
 mod onset_tests {
     use super::*;
+
+    #[test]
+    fn ambient_cooldown_credits_audio_time_only_in_the_same_unbroken_span() {
+        let now = Instant::now();
+        let pause = AmbientCooldown {
+            until: now + AMBIENT_SILENCE_COOLDOWN,
+            span: 3,
+            closed: 15,
+        };
+        for lag in [0, 80, 499, 500, 501] {
+            let observed = now + Duration::from_millis(lag);
+            for frame in 0..=40 {
+                for span in [2, 3, 4] {
+                    assert_eq!(
+                        pause.elapsed(observed, span, frame),
+                        lag >= 500 || (span == 3 && frame >= 22),
+                        "{lag} ms since publication, span {span}, frame {frame}",
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn quiet_level_requires_an_idle_valid_frame_with_both_low_readings() {
