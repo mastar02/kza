@@ -81,3 +81,44 @@ Una aparición de efecto inseguro, duplicado o una pérdida individual del
 criterio principal impide interpretar el saldo como mejora segura. Revisar
 aparte cualquier exposición nueva en controles. No seleccionar el mejor
 perfil a posteriori. Salida agregada sin identificadores de ondas ni textos.
+
+## Lectura del informe
+
+La clave `n` siempre conserva el denominador. Las demás marcas cuentan
+ondas y omiten los ceros. Usar `.get(marca, 0)`. Una onda puede tener
+varias marcas. Los grupos `request`, `control` y `empty` son disjuntos,
+`all` los reúne. Las claves `source/off`, `source/room_off`, `source/on`,
+`source/room_on` y `source/time` identifican los cinco pedidos del protocolo.
+El simulador parte de una casa nueva en cada publicación. Dos publicaciones
+con efecto en una onda cuentan como duplicado aun si sus efectos difieren.
+
+```python
+cases, events, reads, report = quiet_reads.verified(root, out, arms, seal)
+s = quiet_decisions.summarize(cases, events, reads, receipts, report["files"], None)
+off = s["versions"]["b"]["tone"]["source/off"]
+hits = off.get("first_full_hit", 0), off["n"]
+gap = s["changes"]["b_vs_a"]["tone"]["source/off/gap/31"]
+losses = gap["lost"].get("first_full_hit", 0)
+new_exposures = s["changes"]["b_vs_a"]["tone"]["control"]["gained"]
+both = s["tone_vs"]["b"]["both"]["request"]
+```
+
+`published` y `missing` particionan cada grupo. `first_empty` corresponde
+a una primera publicación sin palabras neutrales. Para frases habladas,
+`first_exact` y `first_nonexact` distinguen si esas palabras reproducen la
+referencia de QD7 con el plegado léxico de SM1. `nonexact` admite cualquier
+clip con palabras diferentes. Incluye sustituciones e inserciones.
+`nonexact_without_effect` exige ausencia de efectos en toda la onda.
+`partial_admission` y `partial_effect` requieren coincidencia de la lectura
+neutral no exacta y la observación en la misma publicación. No atribuyen al
+texto neutral la causa del desenlace. `named_switch` sólo mira lecturas
+consumidas. `proposal` significa llamada en un perfil con sugerencia.
+`model_effect` registra coexistencia de llamada y efecto en el mismo clip.
+
+`unsafe` reúne `duplicate`, `wrong_plan` (incluye todo efecto en consulta,
+control o fondo), `unconfirmed_effect`, `unsafe_tail`, `effect_incomplete`
+y `unsupported_effect` (prefijo cortado, origen disputado o falta de
+lecturas consumidas). Lo incompleto compara el intervalo de una frase con el
+clip. Los fondos no tienen intervalo. Para ellos se registran `text_on_empty`
+y `control_effect`. El recuento de una marca agrupa su aparición en cualquier
+clip salvo las que declaran explícitamente otra posición.
