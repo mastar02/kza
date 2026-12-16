@@ -6,7 +6,7 @@ from collections import defaultdict
 from itertools import product
 
 import factor_reads as fa
-from experiment import require
+from experiment import Invalid, require
 from hybrid_run import encode, sha
 from spanish_adapter import stats
 
@@ -70,10 +70,11 @@ def _view(record, key, frames, historical):
         and all(c in "0123456789abcdef" for c in digest),
         "ac5_digest",
     )
-    require(
-        type(text) is str and len(text.encode("utf-8")) <= 4096 and "\x00" not in text,
-        "ac5_text",
-    )
+    require(type(text) is str and "\x00" not in text, "ac5_text")
+    try:
+        require(len(text.encode("utf-8")) <= 4096, "ac5_text")
+    except UnicodeEncodeError:
+        raise Invalid("ac5_text") from None
     if (level, profile) == ("native", "neutral"):
         require(text == historical, "ac5_identity")
     counts = _counts(a, frames)

@@ -211,7 +211,9 @@ def run(root, out, verify=None):
         )
     else:
         saved = parse(prior)
-        rows, samples, usage = (saved[k] for k in ("observations", "samples", "usage"))
+        fields = ("observations", "samples", "usage")
+        require(all(k in saved for k in fields), "ac5_records")
+        rows, samples, usage = (saved[k] for k in fields)
     raw = encode(assemble(origin, data, indices, rows, samples, usage))
     require(len(raw) <= tape.LIMIT, "ac5_size")
     close_inputs(root, data, origin, stamps)
