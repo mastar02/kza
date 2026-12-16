@@ -1869,6 +1869,45 @@ el respaldo y su manifiesto, esperar la revisión privada pendiente y
 usar el instalador KZA con `--user rollback v2.5.42`. Todo reinicio de
 Brain descarta las muestras que queden en memoria.
 
+### Revisar los primeros segundos de una caída de nivel
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.44.
+Usar solo con revisión privada ya autorizada, sin visitas. Si se pausa
+o vence la ventana, se abandona el diagnóstico. No habilitarlo desde
+esta comprobación.
+
+```sh
+ssh -o BatchMode=yes nexa /opt/nexa/ml-venv/bin/python -IB - private-early-voice < deploy/nexa/watch_audio.py
+```
+
+1. Verificar que hay un bloque completo en la sala. Comparar los
+   contadores de la misma consulta. El comando anterior de HF5 sigue
+   midiendo desde los seis segundos. Si se inicia una nueva sesión,
+   descartar las diferencias entre sesiones.
+2. `early_opportunities` cuenta las primeras ventanas de dos segundos
+   de cada racha que alcanzó 25 cuadros y, si se mantuvo, 50 cuadros.
+   `early_assessed` cuenta las mediciones válidas en plazo y
+   `early_speech_like` las que dieron indicios de voz en el otro
+   canal. Se mantienen aparte las tres cifras sin el prefijo
+   `early_`. Si hay oportunidades sin evaluar, no concluir que hubo
+   silencio. La nueva lectura usa el mismo trabajador, sin cola.
+3. Para un pedido, abrir **Recorrer indicios de señal de esta página**
+   en la vista privada de la sala. Contar recortes por canal. Un recorte
+   marcado en ambas cuadrículas puede contener diferencias en momentos
+   distintos. Revisar por separado los picos, el contraste de voz y
+   fondo, el posible desfase y las palabras de cada lectura disponible.
+   **Sin estimación** y **sin datos** tienen significados distintos.
+   Un desfase estimado de cero conserva la resolución de 10 ms.
+4. Si aparece una marca de inicio recortado, verificar los cuadros
+   anteriores retenidos. Puede haber habido voz continua o una frase
+   anterior separada por una pausa. Conservar el veto de citas. Los
+   resultados del segundo canal no eligen sala, ganancia ni acción.
+
+Ver las [pruebas de duración y señal](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2544).
+No se reproducen audios históricos. El retorno previsto desde este
+paquete es 2.5.42 mediante el instalador de usuario, una vez terminadas
+las comparaciones y verificadas la configuración y las sumas.
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación

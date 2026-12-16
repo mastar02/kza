@@ -4113,6 +4113,189 @@ simulada y 210 llamadas al doble del modelo.
 | RW6, trabajador local | `0e51cc5aa9f5c8403cdb59a7a5a480dce161ff77da47ac4f25502f38b2a46d92` |
 | Manifiesto de la regresión | `affbafeaac624fb92915f0636cb6fedd028a00d32e70824823ecdef29bbb4796` |
 
+## Mediciones de la candidata 2.5.44
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC. La referencia
+instalada fue 2.5.42. Se verificó el paquete de 2.5.43 sin promoverlo,
+para mantener la ventana privada mientras se completaban las relecturas.
+El contraste de canales no autoriza acciones ni cambia la sala elegida.
+
+### Una hora de tramas y entregas en 2.5.42
+
+En 361 muestras separadas por diez segundos hubo 3.600,029 s cubiertos.
+Audio y cerebro respondieron en todas. Los cuatro dispositivos avanzaron
+en todos los intervalos observados. La mayor antigüedad de trama fue de
+80 ms. Se trata de comprobaciones por sondeo. Una entrega desde captura
+no demuestra que haya habido un pedido.
+
+| Sala | Tramas nuevas | Activaciones | Sin voz | Incompletas | Cedidas | Publicadas |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Escritorio | 44.999 | 2 | 2 | 0 | 0 | 0 |
+| Cocina | 45.000 | 104 | 82 | 6 | 5 | 11 |
+| Hall | 45.000 | 73 | 59 | 0 | 3 | 11 |
+| Living | 44.999 | 62 | 25 | 15 | 2 | 20 |
+
+Se publicaron 42 de 241 activaciones. Hubo 42 rechazos en el cerebro,
+27 con incremento del contador de invocación sin verificar. No hay
+referencia de cuántos pedidos se pronunciaron durante la hora. No usar
+estas cifras como falsos positivos por hora, sensibilidad o WER.
+
+El contraste privado HF5 cubrió 45.000 cuadros en escritorio, 44.250
+en cocina y 42.750 en cada una de las otras dos salas. En living hubo
+29 cuadros sostenidos tras los 74 iniciales de señal muy baja, con señal
+fuerte en el otro canal. En hall hubo seis en esas condiciones. Son
+rachas de 8,24 y 6,40 s. Se evaluaron las tres oportunidades tardías
+de voz en el otro canal y ninguna superó el criterio. Los primeros
+cuatro segundos no estaban entre esas oportunidades.
+
+### Qué indica la marca de inicio
+
+A las 18:19 UTC, ya fuera de la hora anterior, había 45 capturas de
+pedido con ficha de canales. En 23 había tres o más tramas tanto de
+voz como de fondo. La diferencia por par, canal alternativo menos
+activo, tuvo una mediana de −7,7 dB. En 19 de esos 23 la potencia de
+voz respecto al fondo favoreció al activo por al menos 3 dB. En ninguna
+favoreció al otro por ese margen. La clasificación de tramas usa el
+VAD del activo. Diecinueve pares con suficientes tramas eran del living
+y ninguno del escritorio. En cuatro de las 45 fichas hubo muestras cerca
+del límite en el activo. Se conserva el canal y la ganancia.
+
+En 24 intervalos con ambas lecturas neutrales disponibles, diez
+coincidieron tras normalizar. Ninguna de las lecturas disponibles de
+las 45 capturas recuperó la combinación de nombre y verbo de conmutación.
+En 16 de 23 capturas del living se señaló un posible inicio recortado.
+En un recuento separado del diario de captura, a las 18:20 UTC, las
+34 de 67 activaciones del living con esa marca habían conservado al
+menos quince cuadros de prefijo. Seis tenían además una extensión
+previa. La marca puede corresponder a una cláusula anterior, a voz
+continua o a la cola de la captura anterior. No prueba por sí sola una
+pérdida de paquetes o del comienzo del pedido. No se eliminó el veto
+que protege ante citas y menciones.
+
+La mediana, p95 y p99 de las 45 primeras lecturas fueron 204, 302 y
+395 ms. En 95 comparaciones completadas en CPU fueron 4.464, 5.887 y
+9.061 ms. Hubo además 60 cancelaciones de esas llamadas. Una cancelación
+puede ir seguida de otro intento. Los totales del trabajador incluyen
+intentos de servicio y no representan recortes únicos ni tiempo hasta
+confirmación de un dispositivo.
+
+### Dos ventanas tempranas y canales comparables
+
+En [HF6-S](../../tests-v2/voice_lab/PEER_PHASE.md) se reutilizaron
+184 ventanas de referencia para verificar la señal y se simularon
+distintas posiciones dentro de rachas de nivel casi nulo en el canal
+activo. Silero analizó el otro canal con estado inicial limpio. Un
+positivo exige tres cuadros consecutivos sobre el criterio de voz
+y contacto del intervalo evaluado con la marca del pedido.
+
+| Observación del otro canal | Cronologías con contacto y resultado positivo / 24.320 | Controles sin habla positivos / 440 |
+| --- | ---: | ---: |
+| A partir de 6 s, cada 2 s | 16.830 | 0 |
+| Sumar las ventanas completas de 2 y 4 s | 23.822 | 0 |
+| Sumar además un último cierre desplazado | 24.320 | 0 |
+
+Se retienen las dos ventanas tempranas, con 6.992 casos adicionales.
+Se descarta por ahora el cierre desplazado. Añadió 498 casos, pero
+1.408 oportunidades de cierre quedaron a menos de 500 ms de la
+anterior. Con un trabajador sin cola, ese margen no garantiza una
+lectura. Las posiciones reutilizan voz y ruido. No son 24.320 pedidos
+independientes y no miden detección del nombre ni ejecución. Se
+hicieron 663.028 inferencias sobre 10.694 ventanas distintas.
+
+La primera integración rechazó correctamente el cambio de tres
+archivos nativos respecto de la huella anterior. Se identificaron
+los dos árboles completos, sin admitir mezclas entre archivos. La
+repetición con el productor nuevo obtuvo los mismos picos bit a bit
+y los mismos resultados en todos los brazos. Solo cambió el registro
+de procedencia de la ejecución.
+
+A las 18:20 UTC la revisión de 2.5.42 tenía 26 fichas con medición
+pareada. En ocho hubo al menos una ventana con el activo tenue y el
+otro fuerte. Siete se señalaron en ambas cuadrículas y una solo en la
+que comienza a 0 ms. El recuento de bloques fue de 212 de 5.144 a 0 ms
+y 211 de 5.118 a 10 ms. Ninguna ficha aportó el contraste opuesto.
+Separamos recortes y bloques en la guía del panel para evitar sumar
+dos veces el mismo intervalo. Es una observación parcial, durante el
+procesamiento de la ventana cifrada.
+
+### Prueba de duración del verbo de apagado
+
+[OF9-A](../../tests-v2/voice_lab/FOLLOWUP_DURATION.md) midió en Piper
+92,88, 139,32 y 232,20 ms entre la segunda vocal y el final de la tercera
+del verbo en la frase con nombre. Era posible que la menor duración de
+las primeras dos voces explicara los fallos. Para probarlo,
+[OF10](../../tests-v2/voice_lab/FOLLOWUP_STRETCH.md) sumó ocho cuadros
+del sintetizador, 92,88 ms, al verbo, a «luz» o a ambos. Se conservaron
+las entradas fonéticas, el resto de los parámetros y el ruido del ensayo.
+
+Se obtuvieron 48 ondas distintas y se hicieron 480
+[lecturas](../../tests-v2/voice_lab/FOLLOWUP_STRETCH_READS.md) en los dos
+órdenes con Turbo, Turbo con prefijo de ceros, Nano, Cohere y Canary.
+Las dos voces difíciles por los cuatro motores sin prefijo produjeron
+cero frases exactas de ocho en cada uno de los cuatro brazos. El prefijo
+adicional tampoco dio una mejora estable. Hubo cero diferencias de
+palabras al invertir el orden. En la repetición, los informes sellados
+coincidieron en sus intervalos, comparaciones primarias, métricas y
+resultados por voz. Se descarta atribuir la pérdida del verbo solo
+a su duración. La síntesis no reproduce la voz de ninguna persona de
+la instalación.
+
+### Dónde falló la fórmula adicional para el nombre
+
+[BA6-D](../../tests-v2/voice_lab/BRIDGE_ATTRITION.md) contrastó las
+117 entregas adicionales de la sonda sobre las 312 ordinarias. En el
+perfil con modelo simulado silencioso, los ocho aciertos de la primera
+reserva que el filtro BA5 excluía habían pasado el verificador local.
+Las tres lecturas coincidieron en palabras. Fueron cuatro encendidos,
+dos cambios a amarillo y dos consultas de hora en una misma voz. El
+inventario de fórmulas no cubría esos pedidos.
+
+Se rechazaron los 60 controles adicionales en la vía observada. En once
+faltaba evidencia, en tres faltaba el nombre, en 26 no se reconocía
+el patrón y en veinte discrepaban las palabras. Cada control había
+exigido procesamiento antes de esa decisión. Ni el resultado de estas
+voces ni la coincidencia literal bastan para activar la sonda en la casa.
+
+### Integración y referencias de 2.5.44
+
+Linux, cuenta `yo`. La primera ejecución se detuvo al comprobar la
+identidad del código de captura en HF6-S. Tras acotar los dos árboles
+admitidos en `86dc7dad` se repitió el ensayo y el conjunto integrado.
+La compilación optimizada para mediciones y la regresión corresponden
+a `c1f181c2`. Sólo difieren los dos módulos Python de esa prueba.
+Las suites solapan casos y las omisiones se contabilizan aparte.
+
+| Verificación | Pasaron | Omitidas |
+| --- | ---: | ---: |
+| Nextest del espacio de trabajo | 1.318 | 40 |
+| Nextest de audio con soporte de hardware | 457 | 20 |
+| Nextest de Web en modo de prueba | 106 | 0 |
+| Laboratorio Rust del servicio de audio | 41 | 5 |
+| Smoke, laboratorio y migración | 7.784 | 10 |
+| Laboratorio Python separado | 7.521 | 10 |
+| Trabajador ML | 417 | 1 |
+| Vitest | 276 | 0 |
+| Chromium | 45 | 0 |
+
+Se verificaron los recorridos opcionales de continuaciones, verificación
+privada y reloj de entrega, además de las comprobaciones estáticas.
+En cien interrupciones sintéticas se necesitaron 240 / 320 / 320 ms de
+señal en p50 / p95 / p99. En ejecución acelerada, el tiempo hasta el
+comprobante fue de 364 / 634 / 760 µs. No se midió una salida física.
+La regresión de 7.224 casos mantuvo las decisiones de 2.5.43 en
+2.283 comprobantes, con 705 admisiones, 345 solicitudes al simulador
+de la casa y 210 llamadas al doble del modelo.
+
+| Insumo o resultado | SHA-256 |
+| --- | --- |
+| HF6-S, referencia anterior | `95e6731fdb6974a4fdc39030592f7b07e2c055e2bbb4f9a4ebba69b71088e2d8` |
+| HF6-S, repetición con medición temprana | `f9557694e5bc5fa626c77582481a8dbc4f4d3f657a7f3db774a1562bc986fd2e` |
+| BA6-D, seguimiento de los aportes | `7e81b08edcf94bc892f8055c3a6a4805a4dd717c2404b3901cca2624591479e2` |
+| OF9-A, intervalos de Piper | `eec367149e94b6d2d27baab8db81b0fbeefebf489ec74485a37307880dec5d35` |
+| OF10-P, ondas de duración modificada | `f3e6bab275c333feebdafed7805b35d40ba31b2ff67b6935614e7992ad0fe4ba` |
+| OF10-R, lecturas cruzadas | `ceff045ffd94476b74e0af7025e6224614a4dcfe063e51d09e03e6f091a8b5d9` |
+| Manifiesto de regresión | `0bb249259e77309a12578739cd6179d2651277245740219c8122c8d310e05fbc` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
