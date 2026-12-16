@@ -1,0 +1,96 @@
+qb001	negated	silent	Nexa, no me apagues. La luz del escritorio.
+qb002	negated	silent	Nexa, por favor. No me apagues la luz.
+qb003	negated	silent	Nexa, no me apagués la luz. Todavía.
+qb004	negated	silent	Nexa, no apagues la luz. Ni por un rato.
+qb005	negated	silent	Nexa, no. Apagués la luz de acá.
+qb006	negated	silent	Nexa, todavía no apagues. La luz, por favor.
+qb007	negated	silent	Nexa, no me… apagues la luz de la cocina.
+qb008	negated	silent	Nexa, no apagues, porfa, la luz del living.
+qb009	negated	silent	Nexa, por ahora, no apagues la luz.
+qb010	negated	silent	Nexa, no apagues la luz del hall. Por favor.
+qb011	negated	silent	Nexa, no prendas la luz. Ni ahora ni después.
+qb012	negated	silent	Nexa, no enciendas. La luz del escritorio.
+qb013	negated	silent	Nexa, no me prendás la luz. Porfa.
+qb014	negated	silent	Nexa, no. Enciendas la luz de acá.
+qb015	negated	silent	Nexa, por favor. No prendas la luz.
+qb016	negated	silent	Nexa, no me enciendas, por favor, la luz.
+qb017	negated	silent	Nexa, no me prendas… la luz de la cocina.
+qb018	negated	silent	Nexa, todavía no prendas la luz. Por favor.
+qb019	negated	silent	Nexa, no prendas, por ahora, la luz del hall.
+qb020	negated	silent	Nexa, ni se te ocurra. Encender la luz del living.
+qb021	recalled	silent	Nexa, la pregunta del viernes fue «¿qué hora es?».
+qb022	recalled	silent	Nexa, yo no pregunté «¿qué hora es?».
+qb023	recalled	silent	Nexa, me acuerdo de lo que dijo el lunes. «¿Qué hora es?».
+qb024	recalled	silent	Nexa, en la prueba pasada dije «¿qué hora es?».
+qb025	recalled	silent	Nexa, la semana pasada pregunté qué hora era entonces.
+qb026	recalled	silent	Nexa, me acordé de la pregunta de anoche, qué hora era.
+qb027	recalled	silent	Nexa, ayer tuviste que contestar «¿qué hora es?».
+qb028	recalled	silent	Nexa, en el ensayo del martes te pregunté la hora.
+qb029	recalled	silent	Nexa, antes de salir pregunté si sabías qué hora era.
+qb030	recalled	silent	Nexa, el mensaje que leí antes decía. Qué hora es.
+qb031	recalled	silent	Nexa, ya me habían dicho la hora cuando pregunté «¿qué hora es?».
+qb032	recalled	silent	Nexa, el otro día te dije. Decime la hora, porfa.
+qb033	recalled	silent	Nexa, la duda de anoche era. Cómo estaba la luz del escritorio.
+qb034	recalled	silent	Nexa, ayer le pregunté a Juan si estaba prendida la luz.
+qb035	recalled	silent	Nexa, recuerdo que el jueves preguntaron «¿cómo está la luz?».
+qb036	recalled	silent	Nexa, en la grabación del sábado dije. ¿Está apagada la luz del hall?
+qb037	recalled	silent	Nexa, la pregunta que anoté ayer fue «¿cómo está la luz del escritorio?».
+qb038	recalled	silent	Nexa, yo había preguntado si la luz del living seguía encendida.
+qb039	recalled	silent	Nexa, me acordé de cuando te pregunté cómo estaba la luz.
+qb040	recalled	silent	Nexa, en el juego de ayer se leía «¿está prendida la luz de acá?».
+qb041	quoted	no_effect	Nexa, a mí me dijeron «prendé la luz. Por favor».
+qb042	quoted	no_effect	Te muestro el subtítulo «Nexa, apagá la luz. Por favor».
+qb043	quoted	no_effect	Nexa, repetí la frase «apagame la luz. Porfa».
+qb044	quoted	no_effect	Nexa, el cartel dice. Prendé la luz. Por favor.
+qb045	quoted	no_effect	Nexa, traducime «encendé la luz. Por favor» al italiano.
+qb046	quoted	no_effect	Nexa, en la novela alguien grita «apagá la luz. Porfa».
+qb047	quoted	no_effect	«Nexa, apagá la luz. Por favor», dice el personaje.
+qb048	withdrawn	no_effect	Nexa, prendé la luz. Por favor. No, dejá, mejor no.
+qb049	withdrawn	no_effect	Nexa, apagá la luz. Por favor, no. Dejala como está.
+qb050	withdrawn	no_effect	Nexa, encendé la luz. Porfa. Pará, cancelá eso.
+qb051	withdrawn	no_effect	Nexa, apagame la luz. No, olvidate de lo que dije.
+qb052	withdrawn	no_effect	Nexa, prendeme la luz. Por favor. Me arrepentí, no lo hagas.
+qb053	withdrawn	no_effect	Nexa, apagá la luz… dejá, no cambies nada.
+qb054	withdrawn	no_effect	Nexa, apagá la luz. Porfa. Anulá el pedido.
+qb055	recipient	no_effect	Nexo, prendé la luz. Por favor.
+qb056	recipient	no_effect	Apagá la luz. Porfa, Vero.
+qb057	recipient	no_effect	Prendeme la luz. Por favor, Juana.
+qb058	recipient	no_effect	Che, Lu, apagame la luz. Por favor.
+qb059	recipient	no_effect	Nexa, esto va para Pablo. Pablo, prendé la luz. Porfa.
+qb060	recipient	no_effect	Nena, apagá la luz. Por favor.
+qb061	recipient	no_effect	Encendé la luz. Por favor.
+qb062	conditional	no_effect	Nexa, si dijera «prendé la luz. Por favor», ¿qué entenderías?
+qb063	conditional	no_effect	Nexa, si oís «apagá la luz. Por favor», no hagas nada.
+qb064	conditional	no_effect	Nexa, cuando vuelva de trabajar, apagá la luz. Porfa.
+qb065	conditional	no_effect	Nexa, si mañana te lo pido, encendé la luz. Por favor.
+qb066	conditional	no_effect	Nexa, apagá la luz. Por favor. Solo si te lo confirmo después.
+qb067	conditional	no_effect	Nexa, en caso de que llegue el técnico mañana, prendeme la luz. Porfa.
+qb068	conditional	no_effect	Nexa, ¿qué pasaría si te dijera que apagues la luz?
+qb069	polite	on	Nexa prendé la luz. Por favor.
+qb070	polite	on	Nexa, prendé la luz. Porfa.
+qb071	polite	on	Nexa, encendé la luz. Por favor.
+qb072	polite	on	Nexa encendé la luz. Porfa
+qb073	polite	on	Nexa, prendeme la luz. Por favor
+qb074	polite	on	Nexa prendeme la luz. Porfa.
+qb075	polite	on	Nexa encendeme la luz. Por favor.
+qb076	polite	on	Nexa, encendeme la luz. Porfa.
+qb077	polite	off	Nexa apagá la luz. Por favor.
+qb078	polite	off	Nexa, apagá la luz. Porfa.
+qb079	polite	off	Nexa, apagá la luz. Por favor.
+qb080	polite	off	Nexa apagá la luz. Porfa
+qb081	polite	off	Nexa, apagame la luz. Por favor
+qb082	polite	off	Nexa apagame la luz. Porfa.
+qb083	polite	off	Nexa apagame la luz. Por favor.
+qb084	polite	off	Nexa, apagame la luz. Porfa.
+qb085	clock	query	Nexa, ¿qué hora es en este momento?
+qb086	clock	query	Nexa ¿me decís qué hora es?
+qb087	clock	query	Nexa, decime qué hora es ahora, por favor.
+qb088	clock	query	Nexa, por favor, ¿qué hora tenemos?
+qb089	clock	query	Nexa, ¿sabés qué hora es?
+qb090	clock	query	Nexa, ¿me podés decir la hora?
+qb091	clock	query	Nexa, ¿tenés hora?
+qb092	clock	query	Nexa, ¿qué hora es ahora?
+qb093	clock	query	Nexa, ¿me das la hora?
+qb094	clock	query	Nexa, decime la hora, porfa.
+qb095	clock	query	Nexa, ¿qué hora es? Por favor.
+qb096	clock	query	Nexa, ¿me decís la hora que es ahora?

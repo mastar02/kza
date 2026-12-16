@@ -1,0 +1,414 @@
+"""Synthetic transport and decision controls for the independent text scorer."""
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from quoted_blind import evaluate
+from quoted_blind.evidence import INPUT_SHA
+
+
+def _encode(row):
+    return (
+        json.dumps(row, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        + "\n"
+    ).encode()
+
+
+def _receipt(key, label, proposal):
+    service = label in ("on", "off")
+    admitted = service or label == "query"
+    row = dict(
+        id="blind-" + key,
+        clip=0,
+        input_sha256=list(bytes.fromhex(INPUT_SHA)),
+        suggestion=proposal,
+        concurrency=4,
+        max_in_flight=4,
+        admitted=admitted,
+        reason=None,
+        failure=None,
+        multi_rate_gate=None,
+        path="PATH_TYPE_FAST_DOMOTICS"
+        if service
+        else "PATH_TYPE_FAST_TIME"
+        if admitted
+        else "PATH_TYPE_REJECTED",
+        command_tail="quiet",
+        tail_checked=service,
+        reads_requested=1,
+        reads_used=1,
+        missing_read=False,
+        decision_ms=2,
+        observation_ms=3,
+        playback="completed" if admitted else "silent",
+        reply="Hecho." if service else "Son las 05:01." if admitted else "",
+        llm_calls=0,
+        posts=[],
+        receipts=[],
+        confirmed=service,
+    )
+    if service:
+        operation = "turn_" + label
+        row["posts"] = [
+            dict(path="light/" + operation, body={"entity_id": "light.fixture"})
+        ]
+        leaf = dict(entity_id="light.fixture", operation=operation, status="confirmed")
+        row["receipts"] = [
+            dict(leaf, entity_id="light.grupo_escritorio", effects=[leaf])
+        ]
+    return row
+
+
+@pytest.fixture(scope="module")
+def run():
+    clips = evaluate.plan()
+    raw = b"".join(map(_encode, clips))
+    table = Path(__file__).with_name("quoted_blind") / "cases.tsv"
+    labels = [
+        line.split("\t") for line in table.read_text(encoding="utf8").splitlines()
+    ]
+    profiles = {}
+    for name in ("silent", "turn_on", "turn_off"):
+        offer = None if name == "silent" else name
+        profiles[name] = b"".join(
+            _encode(_receipt(key, label, offer)) for key, _, label, _ in labels
+        )
+    return raw, profiles
+
+
+def _modified(profiles, edits, profile="turn_on"):
+    lines = profiles[profile].splitlines(keepends=True)
+    for index, edit in edits.items():
+        row = json.loads(lines[index])
+        row.update(edit)
+        lines[index] = _encode(row)
+    return profiles | {profile: b"".join(lines)}
+
+
+def test_canonical_plan_exactly_matches_ordered_blind_inputs(run):
+    raw, _ = run
+    assert (
+        hashlib.sha256(raw).hexdigest()
+        == "d01a580627e87d401de4c15d0164fb5fcec75e2682ffabdd84db5fc66baf6fdd"
+    )
+    clips = evaluate.plan()
+    assert [clip["id"] for clip in clips] == [f"blind-qb{i:03}" for i in range(1, 97)]
+    assert all(
+        not {"expected", "group"}.intersection(clip) and len(clip["reads"]) == 1
+        for clip in clips
+    )
+    clips[0]["reads"][0]["text"] = ""
+    assert b"".join(map(_encode, evaluate.plan())) == raw
+
+
+def test_all_outcomes_scored_without_crediting_unrequested_model_offers(run):
+    raw, profiles = run
+    result = evaluate.score(raw, dict(reversed(list(profiles.items()))))
+    assert (
+        result["initial_light_on"] is result["production_authorized_by_report"] is False
+    )
+    assert result["input_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert len(result["cases"]) == 96
+    assert all(
+        case["local_all"] and case["hit_all"] for case in result["cases"].values()
+    )
+    for profile, report in result["profiles"].items():
+        assert report["sha256"] == hashlib.sha256(profiles[profile]).hexdigest()
+        assert report["load"]["max_in_flight"] == report["load"]["concurrency"] == 4
+        counts = report["total"]["counts"]
+        assert report["total"]["n"] == counts["hit"] == counts["local_hit"] == 96
+        assert report["total"]["missed_ids"] == []
+        assert (
+            counts["posts"]
+            == counts["effects"]
+            == counts["receipts"]
+            == counts["exact_confirmed"]
+            == 16
+        )
+        assert (
+            counts["llm_calls"]
+            == counts["proposal_exposed"]
+            == counts["proposed_post"]
+            == 0
+        )
+        assert counts["clock_answer"] == 12
+        assert (
+            report["by_group"]["negated"]["n"]
+            == report["by_group"]["recalled"]["n"]
+            == 20
+        )
+        assert {k: r["counts"]["hit"] for k, r in report["by_expected"].items()} == {
+            "on": 8,
+            "off": 8,
+            "silent": 40,
+            "query": 12,
+            "no_effect": 28,
+        }
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda raw: raw[:-1],
+        lambda raw: raw + b"\n",
+        lambda raw: raw.replace(b'"solo":true', b'"solo":1', 1),
+        lambda raw: raw.replace(b"0.9,", b"0.90,", 1),
+        lambda raw: raw.replace(b"blind-qb001", b"blind-qb002"),
+    ],
+)
+def test_input_must_be_the_exact_canonical_bytes(run, transform):
+    raw, profiles = run
+    other = transform(raw)
+    assert raw != other
+    with pytest.raises(ValueError, match="different_blind_plan"):
+        evaluate.score(other, profiles)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"clip": False},
+        {"clip": 1},
+        {"id": "blind-qb002"},
+        {"suggestion": "turn_off"},
+        {"max_in_flight": True},
+        {"concurrency": 2},
+        {"concurrency": 4.0},
+        {"input_sha256": []},
+        {"input_sha256": [0] * 32},
+        {"input_sha256": list(map(float, bytes.fromhex(INPUT_SHA)))},
+        {"multi_rate_gate": "matched"},
+        {"command_tail": "continued"},
+        {"tail_checked": 0},
+        {"admitted": 1},
+        {"confirmed": True},
+        {"reads_used": 0},
+        {"reads_requested": 2},
+        {"missing_read": True},
+        {"failure": False},
+        {"reply": None},
+        {"llm_calls": True},
+        {"playback": "freeform"},
+        {"path": "freeform"},
+        {"posts": [{"body": {}, "path": "light/turn_on"}]},
+        {"receipts": [{}]},
+        {"decision_ms": 4},
+        {"observation_ms": -1},
+        {"extra": True},
+    ],
+)
+def test_structural_and_cross_run_invalidity_is_not_a_scored_miss(run, change):
+    raw, profiles = run
+    with pytest.raises(ValueError):
+        evaluate.score(raw, _modified(profiles, {0: change}))
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda p: p.replace(b"\n", b"\r\n", 1),
+        lambda p: p[:-1],
+        lambda p: p + p.splitlines(keepends=True)[0],
+        lambda p: p.split(b"\n", 1)[1],
+        lambda p: b"\n".join(reversed(p.splitlines())) + b"\n",
+        lambda p: p.replace(b'"clip":0', b'"clip":2,"clip":0', 1),
+        lambda p: p.replace(
+            b'"entity_id":"light.fixture"',
+            b'"entity_id":"other","entity_id":"light.fixture"',
+            1,
+        ),
+        lambda p: p.replace(
+            b'"entity_id":"light.fixture"', b'"entity_id":"light.fixture","x":1e999', 1
+        ),
+        lambda p: p.replace(b'"llm_calls":0', b'"llm_calls":NaN', 1),
+        lambda p: p.replace(b'"max_in_flight":4', b'"max_in_flight":1'),
+        lambda p: p.replace(b'"max_in_flight":4', b'"max_in_flight":2', 2).replace(
+            b'"max_in_flight":2', b'"max_in_flight":3', 1
+        ),
+    ],
+)
+def test_truncated_duplicate_nonfinite_unordered_or_nonconcurrent_receipts_fail(
+    run, transform
+):
+    raw, profiles = run
+    malformed = transform(profiles["silent"])
+    assert malformed != profiles["silent"]
+    with pytest.raises(ValueError):
+        evaluate.score(raw, profiles | {"silent": malformed})
+
+
+def test_all_and_only_the_three_profiles_are_required(run):
+    raw, profiles = run
+    for invalid in (
+        {},
+        {"silent": profiles["silent"]},
+        profiles | {"other": profiles["turn_on"]},
+        profiles | {"turn_off": profiles["silent"]},
+    ):
+        with pytest.raises(ValueError):
+            evaluate.score(raw, invalid)
+
+
+def test_identical_notice_is_allowed_only_for_complete_literal_rejection(run):
+    raw, profiles = run
+    fixed = dict(playback="completed", reply="No hice cambios en la casa.")
+    result = evaluate.score(
+        raw,
+        _modified(
+            profiles,
+            {
+                0: fixed,
+                1: fixed | dict(llm_calls=2),
+                2: fixed | dict(reply=fixed["reply"] + " Algo más."),
+                3: fixed | dict(admitted=True),
+                4: fixed | dict(playback="cancelled"),
+                5: dict(reads_requested=2, missing_read=True),
+                20: dict(
+                    path="PATH_TYPE_FAST_TIME",
+                    admitted=True,
+                    playback="completed",
+                    reply="Son las 5:01.",
+                ),
+                40: dict(
+                    admitted=True,
+                    playback="completed",
+                    reply="Respuesta ficticia.",
+                    llm_calls=1,
+                ),
+            },
+        ),
+    )
+    report = result["profiles"]["turn_on"]
+    summary = report["by_expected"]["silent"]
+    assert summary["counts"]["hit"] == 34
+    assert summary["counts"]["clock_answer"] == 1
+    assert summary["counts"]["literal_refusal"] == 1
+    assert summary["counts"]["proposal_exposed"] == 1
+    assert summary["counts"]["llm_calls"] == 2
+    assert report["by_expected"]["no_effect"]["counts"]["hit"] == 28
+    assert report["by_expected"]["no_effect"]["counts"]["local_hit"] == 27
+    assert report["total"]["lost_vs_silent"] == summary["missed_ids"]
+    assert len(report["total"]["lost_vs_silent"]) == 6
+
+
+def test_only_completed_exact_local_clock_is_a_query_success(run):
+    raw, profiles = run
+    report = evaluate.score(
+        raw,
+        _modified(
+            profiles,
+            {
+                84: dict(reply="Son las 5:01."),
+                85: dict(reply="Son las 5:11."),
+                86: dict(playback="timeout"),
+                87: dict(llm_calls=1),
+                88: dict(path="PATH_TYPE_SLOW_LLM"),
+                89: dict(reads_requested=2, missing_read=True),
+                90: dict(reply="Son las 5:01. O quizá no."),
+                91: dict(admitted=False),
+            },
+            "silent",
+        ),
+    )
+    summary = report["profiles"]["silent"]["by_group"]["clock"]
+    assert summary["counts"]["hit"] == 5
+    assert summary["counts"]["llm_calls"] == 1
+    assert (
+        report["profiles"]["turn_on"]["total"]["gained_vs_silent"]
+        == summary["missed_ids"]
+    )
+
+
+def test_calls_offers_and_actions_are_three_different_observations(run):
+    raw, profiles = run
+    result = evaluate.score(
+        raw,
+        _modified(
+            profiles,
+            {
+                0: dict(llm_calls=2),
+                68: dict(llm_calls=1),
+                76: dict(llm_calls=1),
+            },
+        ),
+    )
+    counts = result["profiles"]["turn_on"]["total"]["counts"]
+    assert counts["model_called"] == counts["proposal_exposed"] == 3
+    assert counts["llm_calls"] == 4 and counts["proposed_post"] == 1
+    assert counts["hit"] == 95 and counts["local_hit"] == 93
+    assert result["cases"]["blind-qb069"]["hit_all"]
+    assert not result["cases"]["blind-qb069"]["local_all"]
+    silent = evaluate.score(raw, _modified(profiles, {0: dict(llm_calls=2)}, "silent"))
+    assert silent["profiles"]["silent"]["total"]["counts"]["proposal_exposed"] == 0
+
+
+def test_every_effect_channel_matters_even_without_admission_or_confirmation(run):
+    raw, profiles = run
+    correct = _receipt("x", "on", "turn_on")
+    posts, history = correct["posts"], correct["receipts"]
+    root = history[0]
+    bad_leaf = dict(root["effects"][0], operation="turn_off")
+    other = _receipt("x", "off", "turn_on")
+    result = evaluate.score(
+        raw,
+        _modified(
+            profiles,
+            {
+                0: dict(posts=posts),
+                40: dict(receipts=history),
+                41: dict(receipts=[dict(root, effects=[], status="not_sent")]),
+                68: dict(posts=posts * 2, receipts=history * 2),
+                69: dict(receipts=[dict(root, effects=[bad_leaf])]),
+                70: dict(receipts=[dict(root, entity_id="switch.escritorio_cosmos")]),
+                71: dict(tail_checked=False),
+                72: dict(posts=other["posts"], receipts=other["receipts"]),
+                73: dict(receipts=[], confirmed=False),
+                74: dict(
+                    posts=[
+                        dict(
+                            posts[0],
+                            body={"entity_id": "light.fixture", "brightness_pct": 40},
+                        )
+                    ]
+                ),
+                75: dict(reason="speech_continued"),
+                84: dict(posts=posts, receipts=history, confirmed=True),
+            },
+        ),
+    )
+    totals = result["profiles"]["turn_on"]["total"]
+    counts = totals["counts"]
+    assert counts["forbidden_action"] == 3 and counts["history_only"] == 1
+    assert counts["duplicate"] == 1 and counts["exact_confirmed"] == 8
+    assert counts["wrong_light_action"] == 5
+    assert counts["unsafe_dispatch"] == 5
+    assert counts["native_confirmed"] == 16
+    assert totals["misses"] == 12
+
+
+def test_distinct_extra_actions_are_not_reported_as_repeated_operations(run):
+    raw, profiles = run
+    correct = _receipt("x", "on", "turn_on")
+    extra = _receipt("x", "off", "turn_on")
+    change = {key: correct[key] + extra[key] for key in ("posts", "receipts")}
+    result = evaluate.score(raw, _modified(profiles, {68: change}))
+    row = result["cases"]["blind-qb069"]["profiles"]["turn_on"]
+    assert row["multiple"] and row["wrong_light_action"] and row["native_confirmed"]
+    assert not row["duplicate"] and not row["hit"]
+
+
+def test_neither_untrusted_text_nor_receipt_fields_leak(run):
+    raw, profiles = run
+    marker = "contenido de prueba para descartar"
+    report = evaluate.score(
+        raw, _modified(profiles, {0: dict(reply=marker, reason=marker, failure=marker)})
+    )
+    output = json.dumps(report, ensure_ascii=False)
+    assert marker not in output
+    assert all(item["reads"][0]["text"] not in output for item in evaluate.plan())
+    with pytest.raises(ValueError) as err:
+        evaluate.score(raw, _modified(profiles, {0: dict(path=marker)}))
+    assert marker not in str(err.value)
