@@ -79,6 +79,7 @@ pub struct PostWakeEndpoint {
     level_threshold: f32,
     preroll_voiced: bool,
     late_onset: LateOnset,
+    soft_return: bool,
     peak_voice_rms: f32,
     peak_vad: f32,
     saw_vad: bool,
@@ -119,6 +120,7 @@ impl PostWakeEndpoint {
             level_threshold: floor * NOISE_RATIO,
             preroll_voiced,
             late_onset: LateOnset::Off,
+            soft_return: false,
             peak_voice_rms: 0.0,
             peak_vad: 0.0,
             saw_vad: false,
@@ -280,7 +282,20 @@ impl PostWakeEndpoint {
             && self.peak_voice_rms >= VAD_AGC_MIN_PEAK_RMS
             && self.elapsed - self.last_vad_voice >= VAD_END_SILENCE
             && self.elapsed - self.last_strong_level_voice >= LEVEL_END_SILENCE;
-        let quiet = level_quiet || vad_agc_quiet;
+        // EA1-C. A new positive after a quiet run is distinct from a
+        // continuous VAD hangover. Hold only until the level takes over
+        // or VAD actually falls silent. The cap and the voice gates stand.
+        let recent_vad = self.elapsed - self.last_vad_voice < VAD_END_SILENCE;
+        if !recent_vad || (by_vad && rms >= self.effective_level_threshold()) {
+            self.soft_return = false;
+        } else if self.level_voice >= min_voice
+            && by_vad
+            && (0.002..self.effective_level_threshold()).contains(&rms)
+            && self.quiet_before_return()
+        {
+            self.soft_return = true;
+        }
+        let quiet = (level_quiet || vad_agc_quiet) && !self.soft_return;
         // Experimental veto only. Preserve the existing evidence, hard cap
         // and fast pre-roll branch. Count elapsed captured audio, not wall time.
         #[cfg(feature = "voice-lab")]
@@ -327,6 +342,20 @@ impl PostWakeEndpoint {
             self.close_at_max();
         }
         self.decision
+    }
+
+    fn quiet_before_return(&self) -> bool {
+        let [.., a, b, c, current] = self.frames.as_slice() else {
+            return false;
+        };
+        let full = Duration::from_millis(80);
+        current.duration == full
+            && [a, b, c].iter().all(|f| {
+                f.duration == full
+                    && f.rms > 0.
+                    && f.rms < 0.002
+                    && f.vad_probability.is_some_and(|p| (0.0..0.35).contains(&p))
+            })
     }
 
     fn apply_frame(&mut self, frame: ObservedFrame) {
@@ -409,6 +438,76 @@ impl PostWakeEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soft_restart_waits_for_level_or_vad_without_moving_the_cap() {
+        use EndpointDecision::{Complete, IncompleteAtMax, Listening};
+        let f = Duration::from_millis(80);
+        let first = || {
+            let mut e = PostWakeEndpoint::with_preroll_speech(0.002, true);
+            for _ in 0..4 {
+                assert_eq!(e.observe(0.03, Some(0.25), f), Listening);
+            }
+            for _ in 0..8 {
+                assert_eq!(e.observe(0.001, Some(0.01), f), Listening);
+            }
+            assert_eq!(e.observe(0.002, Some(0.5), f), Listening);
+            e
+        };
+        let mut isolated = first();
+        for _ in 0..7 {
+            assert_eq!(isolated.observe(0.001, Some(0.01), f), Listening);
+        }
+        assert_eq!(isolated.observe(0.001, Some(0.01), f), Complete);
+        let mut long = first();
+        for _ in 0..49 {
+            assert_eq!(long.observe(0.003, Some(0.5), f), Listening);
+        }
+        assert_eq!(long.remaining(), Duration::from_millis(40));
+        assert_eq!(long.observe(0.003, Some(0.5), f), IncompleteAtMax);
+        assert!(long.remaining().is_zero());
+        let mut level = first();
+        assert_eq!(level.observe(0.015, Some(0.9), f), Listening);
+        for _ in 0..8 {
+            assert_eq!(level.observe(0.001, Some(0.9), f), Listening);
+        }
+        assert_eq!(level.observe(0.001, Some(0.9), f), Complete);
+    }
+
+    #[test]
+    fn soft_restart_requires_all_three_complete_low_frames_and_both_onset_floors() {
+        use EndpointDecision::{Complete, Listening};
+        let full = Duration::from_millis(80);
+        for (quiet, vad, next, rise, hold) in [
+            (0.001, Some(0.349), 0.002, Some(0.50), true),
+            (0., Some(0.01), 0.002, Some(0.50), false),
+            (0.002, Some(0.01), 0.002, Some(0.50), false),
+            (0.001, Some(0.35), 0.002, Some(0.50), false),
+            (0.001, None, 0.002, Some(0.50), false),
+            (0.001, Some(0.01), 0.00199, Some(0.50), false),
+            (0.001, Some(0.01), 0.002, Some(0.499), false),
+            (0.001, Some(0.01), 0.002, None, false),
+        ] {
+            for index in 5..8 {
+                let mut endpoint = PostWakeEndpoint::with_preroll_speech(0.002, true);
+                for _ in 0..4 {
+                    assert_eq!(endpoint.observe(0.03, Some(0.25), full), Listening);
+                }
+                for i in 0..8 {
+                    let (value, prob) = if i == index {
+                        (quiet, vad)
+                    } else {
+                        (0.001, Some(0.01))
+                    };
+                    assert_eq!(endpoint.observe(value, prob, full), Listening);
+                }
+                assert_eq!(
+                    endpoint.observe(next, rise, full),
+                    if hold { Listening } else { Complete }
+                );
+            }
+        }
+    }
 
     #[test]
     fn rejects_rms_clatter_without_vad_speech_as_no_speech() {
