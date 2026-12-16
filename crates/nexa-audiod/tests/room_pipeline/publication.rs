@@ -74,6 +74,14 @@ async fn begin_another_secondary(sender: &mpsc::Sender<Result<f32, AudioError>>)
 }
 
 async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
+    exercise_tail(next, Detector, &[(8, 0.001), (gap - 8, 0.0008)]).await
+}
+
+async fn exercise_tail(
+    next: Next,
+    vad: impl VadEngine + 'static,
+    tail: &[(usize, f32)],
+) -> Vec<AudioUtterance> {
     let (_, service) = services();
     let (stop, shutdown) = watch::channel(false);
     let (sender, receiver) = mpsc::channel(128);
@@ -101,7 +109,7 @@ async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
         RoomPipeline::new(
             &room("escritorio"),
             FrameSource(receiver),
-            Detector,
+            vad,
             Wake {
                 view: SecondView::default(),
                 pause: inferring.then_some((paused.clone(), inference)),
@@ -126,9 +134,10 @@ async fn exercise(gap: usize, next: Next) -> Vec<AudioUtterance> {
         (7, 0.04),
         (1, 0.037),
         (12, 0.04),
-        (8, 0.001),
-        (gap - 8, 0.0008),
-    ] {
+    ]
+    .into_iter()
+    .chain(tail.iter().copied())
+    {
         frames(&sender, count, level).await;
         sent += count;
     }
@@ -315,6 +324,124 @@ async fn a_primary_before_delivery_keeps_its_history_and_supersedes_the_verifier
         assert_eq!(&pcm[..7], &[0.04; 7]);
         assert_eq!(pcm[15], 0.9);
         assert!(published[0].leading_speech_cut);
+    })
+    .await
+    .unwrap();
+}
+
+const PREFIX: f32 = 0.012;
+
+struct PrefixVad;
+impl VadEngine for PrefixVad {
+    fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        if samples[0] == PREFIX {
+            // Audible for the prefix guard. Below the endpoint's VAD and
+            // strong-level thresholds after the previous 0.04 peak.
+            Ok(0.4)
+        } else {
+            Detector.speech_probability(samples)
+        }
+    }
+}
+
+const NEXT_TURNS: [Next; 3] = [
+    Next::Direct,
+    Next::Additional {
+        before_delivery: false,
+    },
+    Next::Additional {
+        before_delivery: true,
+    },
+];
+
+#[tokio::test(start_paused = true)]
+async fn a_clean_turn_never_inherits_the_previous_secondary_or_its_fading_voice() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for next in NEXT_TURNS {
+            // No new clause in a continuous decay, an isolated pulse
+            // or a quiet tail.
+            for (old, fresh) in [(0, 0), (4, 0), (0, 1)] {
+                let turns = exercise_tail(
+                    next,
+                    PrefixVad,
+                    &[
+                        (old, PREFIX),
+                        (8 - old - fresh, 0.001),
+                        (fresh, PREFIX),
+                        (15, 0.0008),
+                    ],
+                )
+                .await;
+                assert_eq!(turns.len(), 2);
+                assert!(!turns[1].leading_speech_cut);
+                assert!(!turns[1].ambiguous_source);
+                assert!(turns[1].uncontested_wake);
+                assert!(!frame_markers(&turns[1]).contains(&PREFIX));
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+// The same four-frame acoustic marker can represent a possible introduction
+// to the next wake. Only its alignment with the prior endpoint changes.
+#[tokio::test(start_paused = true)]
+async fn a_clause_straddling_the_previous_endpoint_keeps_its_veto() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        for next in NEXT_TURNS {
+            for gap in [15, 31, 32, 33] {
+                let mut baseline = None;
+                for leading in 0..=4 {
+                    let turns = exercise_tail(
+                        next,
+                        PrefixVad,
+                        &[(8 - leading, 0.001), (4, PREFIX), (gap, 0.0008)],
+                    )
+                    .await;
+                    assert_eq!(turns.len(), 2);
+                    let first = frame_markers(&turns[0]);
+                    assert_eq!(
+                        first.iter().rev().take_while(|&&v| v == PREFIX).count(),
+                        leading
+                    );
+                    let second = &turns[1];
+                    let kind = match next {
+                        Next::Additional { .. } => UtteranceKind::MultiRateWake,
+                        _ => UtteranceKind::Command,
+                    };
+                    assert_eq!(second.kind(), kind);
+                    assert_eq!(second.room_id, "escritorio");
+                    assert!(second.uncontested_wake && !second.ambiguous_source);
+                    assert!(second.follow_up_of.is_empty());
+                    assert!(!frame_markers(second).contains(&PREFIX));
+                    let pcm = &second.pcm_f32le;
+                    assert!(pcm == baseline.get_or_insert_with(|| pcm.clone()));
+                    assert_eq!(
+                        second.leading_speech_cut,
+                        gap < 32,
+                        "{next:?} leading={leading} gap={gap}"
+                    );
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_delayed_or_cancelled_verifier_cannot_excuse_a_new_introduction() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for (next, count) in [(Next::DuringVerification(15), 2), (Next::Supersede, 1)] {
+            let turns =
+                exercise_tail(next, PrefixVad, &[(7, 0.001), (4, PREFIX), (15, 0.0008)]).await;
+            assert_eq!(turns.len(), count);
+            let primary = turns.last().unwrap();
+            assert!(primary.leading_speech_cut);
+            assert!(!levels(primary).contains(&PREFIX));
+            assert_eq!(primary.room_id, "escritorio");
+        }
     })
     .await
     .unwrap();

@@ -3,6 +3,8 @@
 //! short-lived activity bits, never send the omitted audio to the recognizer.
 
 const GAP: usize = 8; // 640 ms, same quiet boundary as connected speech.
+// The shortest quiet endpoint is 600 ms (eight capture frames).
+const SECONDARY_TAIL: usize = 8;
 const MIN_VOICE: usize = 3;
 const MIN_AUDIBLE: usize = 2;
 const CONTIGUOUS: usize = GAP + MIN_VOICE;
@@ -33,6 +35,32 @@ impl PrefixGuard {
         self.audible &= keep;
     }
 
+    /// Model retirement of a delivered secondary for ordinary capture.
+    /// Separately return activity that can still veto publication. The last
+    /// eight 80 ms frames can count as endpoint silence despite audible VAD
+    /// (e.g. an AGC drop). Keep a fresh burst after a pause in that tail,
+    /// never the uninterrupted decay of the previous command. Use the
+    /// endpoint's frame index, regardless of when verification finished.
+    pub(super) fn retire_secondary(&mut self, newer: usize) -> Self {
+        let mut disputed = *self;
+        self.retain_latest(newer);
+        if newer >= MAX_PREFIX + LOOK_BEHIND {
+            return Self::default();
+        }
+        // Missing old bits are not proof of a pause. Quiet VAD hangover
+        // can precede the new burst, so check audibility as well as voice.
+        let known = SECONDARY_TAIL.min(MAX_PREFIX + LOOK_BEHIND - newer);
+        let tail = disputed.audible >> newer;
+        let Some(pause) = (0..known).rev().find(|i| tail & (1 << i) == 0) else {
+            return Self::default();
+        };
+        if (disputed.speech >> newer) & ((1 << pause) - 1) == 0 {
+            return Self::default();
+        }
+        disputed.retain_latest(newer + pause);
+        disputed
+    }
+
     pub(super) fn push(&mut self, voice: bool, rms: f32) {
         self.speech = ((self.speech << 1) | u64::from(voice)) & MASK;
         self.audible = ((self.audible << 1) | u64::from(voice && rms >= 0.002)) & MASK;
@@ -41,7 +69,17 @@ impl PrefixGuard {
     /// Count the quiet gap on BOTH sides of the crop. A single clatter or
     /// VAD hangover without two audible frames cannot veto a turn.
     pub(super) fn clipped_speech(&self, kept: usize) -> bool {
-        if kept == 0 || kept > MAX_PREFIX {
+        kept > 0 && self.clipped(kept, false)
+    }
+
+    /// A primary can start immediately after delivery, with no pre-roll
+    /// left. Never extend the clause lifetime by a trailing VAD hangover.
+    pub(super) fn clipped_tail(&self, kept: usize) -> bool {
+        self.audible != 0 && self.clipped(kept, true)
+    }
+
+    fn clipped(&self, kept: usize, disputed: bool) -> bool {
+        if kept > MAX_PREFIX {
             return false;
         }
         let voiced = |n: &usize| (self.speech >> n) & 1 != 0;
@@ -59,8 +97,11 @@ impl PrefixGuard {
         // The first syllable can straddle the cut. A stray voiced frame
         // there must not hide the earlier clause. Scan only omitted frames.
         (kept..kept + CLAUSE_GAP.saturating_sub(head)).any(|offset| {
+            let audible = (self.audible >> offset) & CLAUSE;
             (self.speech >> offset) & CLAUSE == CLAUSE
-                && ((self.audible >> offset) & CLAUSE).count_ones() >= CLAUSE_AUDIBLE
+                && audible.count_ones() >= CLAUSE_AUDIBLE
+                && (!disputed
+                    || head + offset - kept + (audible.trailing_zeros() as usize) < CLAUSE_GAP)
         })
     }
 }
@@ -93,6 +134,42 @@ mod tests {
         assert!(guard.clipped_speech(MAX_PREFIX - MIN_VOICE));
         guard.retain_latest(0);
         assert!(!guard.clipped_speech(1));
+    }
+
+    #[test]
+    fn retirement_keeps_only_a_new_audible_burst_and_never_restarts_its_clock() {
+        for (tail, cut) in [
+            ("........", false),
+            ("########", false), // no separation from the old command
+            ("####....", false),
+            ("....++++", false),
+            ("....#+++", false),
+            ("....##++", true), // connected speech needs only two audible frames
+            ("....####", true),
+            ("++++####", true),
+        ] {
+            let mut guard = trace(&format!("########{tail}"));
+            let disputed = guard.retire_secondary(0);
+            assert_eq!(disputed.clipped_tail(0), cut, "{tail}");
+            assert!(!guard.clipped_speech(1));
+        }
+        for kept in [0, 15, MAX_PREFIX] {
+            for quiet in [30, 31, 32, 64] {
+                // One quiet VAD hangover frame belongs to the endpoint.
+                // Age from the last audible frame, even across the crop.
+                let mut guard = trace(&format!("####....###+{}", ".".repeat(quiet)));
+                let tail = guard.retire_secondary(quiet);
+                assert_eq!(tail.clipped_tail(kept), quiet + 1 < CLAUSE_GAP);
+                assert!(!guard.clipped_speech(kept));
+            }
+        }
+        // With 53 newer frames only seven tail bits remain. Do not
+        // invent a pause outside the 60-frame activity mask.
+        let mut old = trace(&format!("########{}{}", ".".repeat(31), "#".repeat(22)));
+        assert!(!old.retire_secondary(53).clipped_tail(MAX_PREFIX));
+        let mut stale = trace(&"#".repeat(64));
+        assert!(!stale.retire_secondary(usize::MAX).clipped_tail(15));
+        assert!(stale.clipped_speech(15));
     }
 
     #[test]
