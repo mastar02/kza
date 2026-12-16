@@ -1,7 +1,7 @@
 //! Scalar-only fixtures. Exercise the same private page decoder as the route.
 use super::{Value, json, page, paired, reject, replay, sample, valid};
 
-fn incomplete() -> Value {
+pub(super) fn incomplete() -> Value {
     serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../frontend/tests/privateIncomplete.json"
@@ -21,7 +21,7 @@ pub(super) fn constant(n: u32, magnitude: u32) -> Value {
     })
 }
 
-fn measured(mut row: Value, ms: u32, levels: Value) -> Value {
+pub(super) fn measured(mut row: Value, ms: u32, levels: Value) -> Value {
     row["duration_ms"] = json!(ms);
     let trial = &mut row["signal_trials"]["neutral"];
     trial["replay"] = replay();

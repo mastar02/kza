@@ -2,7 +2,7 @@
 use super::{Value, json, levels::constant, page, paired, reject, replay, sample, valid};
 use crate::routes::voices::non_private_voice_projection;
 
-fn ambient(frames: u32) -> Value {
+pub(super) fn ambient(frames: u32) -> Value {
     let mut row = sample();
     row["kind"] = json!("conversation");
     row["evaluation"]["origin"] = json!("ambient");
@@ -22,20 +22,20 @@ fn omit(row: &mut Value, field: &str) {
 
 #[test]
 fn legacy_panel_only_omits_verified_conversation_trials() {
-    use crate::routes::voices::private::page_for_panel;
+    use crate::routes::voices::private::{Panel, page_for_panel};
     let mut chat = ambient(20);
     chat["index"] = json!(1);
     let doc = json!({"rows":[sample(), chat]});
-    let project = |input: Value, modern| page_for_panel(input, "fixture", 0, 80, modern);
-    assert_eq!(project(doc.clone(), true).unwrap(), doc);
+    let project = |input: Value, panel| page_for_panel(input, "fixture", 0, 80, panel);
+    assert_eq!(project(doc.clone(), Panel::Ambient).unwrap(), doc);
     let mut older = doc.clone();
     omit(&mut older["rows"][1], "signal_trials");
-    assert_eq!(project(doc.clone(), false).unwrap(), older);
-    assert_eq!(project(older.clone(), true).unwrap(), older);
+    assert_eq!(project(doc.clone(), Panel::Legacy).unwrap(), older);
+    assert_eq!(project(older.clone(), Panel::Ambient).unwrap(), older);
     let mut malformed = doc;
     malformed["rows"][1]["signal_trials"]["extra"] = json!(true);
-    for modern in [true, false] {
-        assert!(project(malformed.clone(), modern).is_err());
+    for panel in [Panel::Ambient, Panel::Legacy, Panel::Windows] {
+        assert!(project(malformed.clone(), panel).is_err());
     }
 }
 

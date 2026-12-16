@@ -171,7 +171,7 @@ pub(super) async fn execute(
             };
             if raw_query.get("view").and_then(Value::as_str) == Some("private_review") {
                 let original = lease.actor();
-                let ambient_signals = private::take_ambient_opt_in(&mut raw_query)?;
+                let panel = private::take_panel(&mut raw_query)?;
                 let (room, revision, before) =
                     private::authorize_query(&original, !fields.query.is_empty(), &raw_query)?;
                 let response = brain
@@ -188,7 +188,7 @@ pub(super) async fn execute(
                     room,
                     before,
                     crate::auth::now() as u64,
-                    ambient_signals,
+                    panel,
                 )?;
                 let result = state
                     .live
@@ -207,7 +207,7 @@ pub(super) async fn execute(
             let query = if let Some((room, limit)) = analysis_page {
                 json!({"view":"analysis","room_id":room,"limit":limit})
             } else {
-                filter_capture_query(&raw_query)
+                filter_capture_query(&raw_query)?
             };
             let mut doc = non_private_voice_projection(
                 brain
@@ -318,29 +318,38 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
     Ok(())
 }
 
+fn contains_any_key(value: &Value, keys: &[&str]) -> bool {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, v)| keys.contains(&key.as_str()) || contains_any_key(v, keys)),
+        Value::Array(rows) => rows.iter().any(|v| contains_any_key(v, keys)),
+        _ => false,
+    }
+}
+
 // Ordinary capture lists, reviews and evaluation samples can forward upstream
 // rows, including nested objects. Only the separate private_review branch may
 // project signal trials, after consent checks and strict decoding of the page.
 fn non_private_voice_projection(body: String) -> Result<Value> {
-    fn contains_private_reading(value: &Value) -> bool {
-        match value {
-            Value::Object(fields) => fields.iter().any(|(key, v)| {
-                matches!(key.as_str(), "signal_trials" | "levels") || contains_private_reading(v)
-            }),
-            Value::Array(rows) => rows.iter().any(contains_private_reading),
-            _ => false,
-        }
-    }
     let doc = projection(body)?;
-    if contains_private_reading(&doc) {
+    if contains_any_key(
+        &doc,
+        &["signal_trials", "levels", "windows", "signal_windows"],
+    ) {
         return Err(BAD_UPSTREAM);
     }
     Ok(doc)
 }
 
-fn filter_capture_query(raw: &Value) -> Value {
+fn filter_capture_query(raw: &Value) -> Result<Value> {
+    // Unlike unknown list filters, a private capability is never silently
+    // ignored here. A nested key in a forwarded filter must not reach Brain.
+    if contains_any_key(raw, &["signal_windows"]) {
+        return Err(INVALID);
+    }
     let Some(obj) = raw.as_object() else {
-        return raw.clone();
+        return Ok(raw.clone());
     };
     let mut filtered = serde_json::Map::new();
     for (key, value) in obj {
@@ -352,7 +361,7 @@ fn filter_capture_query(raw: &Value) -> Value {
             filtered.insert(key.clone(), value.clone());
         }
     }
-    Value::Object(filtered)
+    Ok(Value::Object(filtered))
 }
 
 fn normalize_voice_captures(doc: &mut Value) {
@@ -392,6 +401,23 @@ fn normalize_voice_captures(doc: &mut Value) {
 }
 
 #[test]
+fn signal_windows_never_enters_an_ordinary_capture_query() {
+    for query in [
+        json!({"signal_windows":"true"}),
+        json!({"signal_windows":null}),
+        json!({"ambient_signals":true,"signal_windows":true}),
+        json!({"room":{"signal_windows":true}}),
+        json!({"cursor":[{"signal_windows":true}]}),
+    ] {
+        assert!(filter_capture_query(&query).is_err());
+    }
+    let analysis = json!({"view":"analysis","room_id":"fixture","signal_windows":true});
+    assert!(analysis::query(&analysis).is_err());
+    let plain = json!({"room_id":"signal_windows"});
+    assert_eq!(filter_capture_query(&plain).ok(), Some(plain));
+}
+
+#[test]
 fn only_private_capture_pages_can_project_signal_levels() {
     for row in [
         json!({"capture_id":"fixture","review_status":"pending","transcript_preview":"signal_trials"}),
@@ -403,7 +429,7 @@ fn only_private_capture_pages_can_project_signal_levels() {
             Some(row)
         );
     }
-    for field in ["signal_trials", "levels"] {
+    for field in ["signal_trials", "levels", "windows", "signal_windows"] {
         let reading = json!({(field): {"samples":32000}});
         for doc in [
             reading.clone(),
