@@ -2958,6 +2958,233 @@ permiten verificar los archivos retenidos y repetir el cálculo.
 | BM1 | `3ac3399b5b53606a2e56807740666f8a8ccae3cfc9aacd9c6ea32ed63747917f` |
 | Casa simulada de integración | `b13532c09a57d428eda39167e5972d7f5bb6f783ca8495e6c98f993ac938cf74` |
 
+## Mediciones de la candidata 2.5.39
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC. El problema informado
+sigue abierto. Se busca separar una entrega ausente de un recorte
+incompleto, un error de transcripción y una decisión equivocada sobre
+palabras correctas. Las evaluaciones de acciones usan una casa simulada.
+Una observación pasiva sin una etiqueta independiente no permite estimar
+la sensibilidad real.
+
+### Dos canales durante una caída de señal
+
+En el cambio anterior a 2.5.38 se observó un descarte sin suscriptor antes
+del primer sondeo saludable. Los procesos pueden declarar disponibilidad
+antes de que Brain reciba la suscripción. La publicación previa se pierde
+y una nueva suscripción no debe recuperarla. En trece sondeos a un
+segundo con la instalación estable, Audio tenía un receptor, Brain estaba
+conectado, los cuatro flujos avanzaban y ese contador se mantuvo en uno.
+Esa serie no determina el momento de suscripción ni identifica un pedido.
+
+En 2.5.38 se registraron tramos casi nulos aunque siguieron entrando
+cuadros. Volver a leer la configuración confirmó en los cuatro XVF3800
+la misma versión 2.0.6, el canal de captura cero, el par de salidas
+`[8,0]` y `[7,3]`, y el AGC activo con límite 16. La ganancia instantánea
+y la convergencia del cancelador diferían entre salas. No hay motivo
+para reiniciar un equipo por un nivel aislado o atribuirle una pérdida
+de paquetes.
+
+[HF4](../../tests-v2/voice_lab/PRIVATE_FLOOR.md) usa la misma lectura
+estéreo verificada y el permiso de revisión vigente. Una prueba desde la
+captura simulada hasta el socket local incluyó 749 pares válidos en
+750 cuadros, 300 de ellos casi nulos. Se obtuvieron cuatro cuadros
+sostenidos en una racha. En dos el otro canal también estuvo casi nulo
+y en dos estuvo elevado, uno de estos últimos fuerte. Se reprodujeron
+las dos orientaciones del par. Un hueco cortó la continuidad y la
+revocación retiró la proyección. PC1, PC2 y el servicio público no
+revelaron el campo. Se conserva la medida de HF3, con denominador
+distinto, para seguir la salud del transporte.
+
+### Preguntas y destinatarios ante dos lecturas
+
+Se ensayó un pedido de porcentaje con ubicación al final en la casa
+simulada. La primera candidata aceptaba el mismo efecto en otra lectura
+dirigida a otro asistente o expresada como pregunta con `?!`. De 14
+controles hubo cuatro envíos indebidos. `8fbbb306` dejó el análisis
+habitual sin cambios y reservó esta forma adicional para una orden
+directa admitida, íntegra, con origen claro, confianza válida y sin
+segunda lectura. Los dos positivos se conservaron y no hubo envíos en
+los controles, incluidos los de habitación, negación o porcentaje
+contradictorios.
+
+En una prueba separada se compararon las formas tradicionales de brillo
+y apagado, presentes ya en 2.5.38. Cada fila usó una casa nueva. Se
+midieron los envíos y sus argumentos. El doble informa una lámpara
+apagada, de modo que el envío no prueba una transición física.
+
+| Versión bajo prueba | Pedidos correctos / 16 | Envíos en 44 controles |
+| --- | ---: | ---: |
+| 2.5.38, solo con el nuevo doble `7ac80985` | 16 | 16 |
+| Candidata antes de corregir la gramática `75904ba9` | 16 | 16 |
+| Candidata con el cambio `3be27c4a` | 16 | 0 |
+
+Doce envíos de las dos primeras filas se debían a signos de interrogación
+antes del último signo de exclamación. Los cuatro restantes eran por
+destinatario ajeno en la segunda lectura del modo histórico. Se revisa
+la presencia de signos de pregunta antes de descartarlos en la gramática
+y se respeta el veto por destinatario en domótica. Las preguntas de
+cortesía con «podés» o «podrías» y la pausa tras el nombre siguen
+admitiendo peticiones directas. Esta selección de casos difíciles no
+indica una tasa de acciones accidentales en la casa.
+
+### Referencias escritas y voces sintéticas
+
+Al inyectar las 24 referencias de EA3 como lectura primaria completa,
+con nombre claro, sin corte y con silencio posterior, la fuente anterior
+resolvió siete de doce y bloqueó los doce controles. La primera candidata resolvió
+los doce pedidos, bloqueó los doce controles y no llamó al modelo.
+Se exigieron las dos hojas de la acción conjunta del escritorio, el
+amarillo RGB y los argumentos del brillo. Se añadieron cortesías de
+cierre tras un destino explícito, un cierre acotado al terminar de trabajar
+y la referencia local de color «de acá». Se impide elegir una luz local
+ante un empate acústico incluso si otra marca indica exclusividad.
+Estas referencias sirvieron para implementar los cambios. No son una
+reserva independiente ni se escuchó audio para esta prueba.
+
+[EA4](../../tests-v2/voice_lab/ENDPOINT_TEXT.md) mantiene los recortes
+sintéticos y los metadatos acústicos de EA3. O usa las transcripciones
+originales. T sustituye ambas lecturas de Turbo por el guion solo en
+intervalos íntegros. V reemplaza sólo el texto de un verificador ya
+presente en una secundaria íntegra. TV combina ambas intervenciones.
+Se conservan ausencias de entrega, confianza y marcas de corte, y se
+incluyen los controles. Ningún texto corregido constituye una medición
+de WER ni permite estimar un límite superior de precisión.
+
+
+Los ocho archivos de entrada y sus huellas coinciden byte por byte en
+los tres ensayos. La tabla cuenta **primeros aciertos íntegros entre
+384 pedidos**, una fila por detector y fuente. Las tres propuestas
+del modelo simulado dieron los mismos totales. Las columnas comparten
+las ondas, sin independencia estadística. Para O, los dos detectores
+publicaron respectivamente 206 y 341 pedidos, con 161 y 280 primeros
+intervalos íntegros.
+
+| Fuente de Brain | Detector | O | T | V | TV | Pedidos con efecto en O |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Referencia con lógica de 2.5.38, `6b14bfa0` | Habitual | 18 | 55 | 23 | 70 | 8 |
+| Primera candidata, `83c67025` | Habitual | 20 | 70 | 25 | 85 | 12 |
+| Segunda candidata, `d864b853` | Habitual | 18 | 68 | 23 | 83 | 8 |
+| Referencia con lógica de 2.5.38 | H90 | 24 | 63 | 28 | 84 | 12 |
+| Primera candidata | H90 | 26 | 78 | 30 | 99 | 16 |
+| Segunda candidata | H90 | 24 | 76 | 28 | 97 | 12 |
+
+**Regresión detectada.** Con la primera candidata hubo efectos correctos
+sobre dos recortes incompletos de la misma frase de porcentaje con la
+sala al final. Se repitieron en los dos detectores y las cuatro columnas.
+Eran dos pausas de la misma voz, con inicio directo en la muestra 42.088
+y primer cuadro conservado en la 42.240. Se perdieron 152 muestras de
+16 kHz, unos 9,5 ms. El campo de corte no lo reflejó. El primer cuadro
+retenido tenía RMS 0,03961 frente a 0,000538 en el anterior. El primer
+intervalo perdido era débil, pero la frecuencia y el riesgo de perder una
+negación en otra señal se desconocen.
+
+Se retiró el reconocimiento adicional de ese orden de palabras. Con
+texto inyectado la segunda candidata acierta once de doce, mantiene los
+doce bloqueos y devuelve `invalid_brightness_percentage` en esa expresión.
+El brillo habitual conserva su cobertura. En EA4 los 3.009 comprobantes
+originales de O entre detectores y propuestas coinciden con la referencia,
+salvo tiempo y simultaneidad. En T y TV se ganaron trece aciertos en cada
+detector sin perder envíos previos. No se observó efecto sobre controles,
+recortes parciales ni duplicados en la segunda candidata. El par 0 de
+apagado siguió en 5 de 32 con las lecturas originales y alcanzó 12 con T
+y TV. No hay evidencia de una mejora del apagado hablado en esta reserva.
+
+Las 18 respuestas y siete admisiones en 384 controles originales con cada
+detector siguen requiriendo análisis. Una admisión y una acción son
+medidas diferentes. La tabla de causas `first_full_gates` de la ficha
+original mezcla las admisiones con los motivos de rechazo y prioriza el
+veredicto del verificador frente a vetos posteriores. No se usó para
+atribuir una causa final. El recuento anterior usa los comprobantes.
+
+### Primera hora observada con 2.5.38
+
+Entre las 12:26 y las 13:26 UTC del 16 de diciembre se hicieron 361
+consultas a diez segundos. Los cuatro flujos estuvieron frescos y avanzaron
+en los 360 intervalos. Audio y Brain respondieron en todas. No se observó
+reinicio del vigilante, saturación de las colas, duplicación de capturas ni
+pérdida del flujo hacia Brain. La edad mide el último cuadro en el momento
+de la consulta.
+
+| Sala | Cuadros nuevos | Edad p50 / p95 / p99 ms | Detecciones | Sin voz | Publicaciones | Descartes |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Escritorio | 44.999 | 28 / 76 / 79 | 63 | 17 | 32 | 4 |
+| Living | 44.999 | 52 / 77 / 79 | 59 | 46 | 3 | 0 |
+| Cocina | 45.000 | 58 / 64 / 65 | 52 | 49 | 2 | 0 |
+| Hall | 45.000 | 63 / 69 / 70 | 62 | 43 | 13 | 0 |
+
+Dos provisionales carecían de prueba válida de silencio, otro coincidió
+con la activación de la primaria y una verificación secundaria recibió
+texto vacío. Las publicaciones no equivalen a pedidos de personas. En
+esa hora hubo 50 rechazos de Brain y ninguna admisión de voz. Estos
+contadores no indican cuántas órdenes se dijeron sin detección.
+
+En una lectura privada posterior, ya procesadas las 149 entradas
+disponibles, se obtuvieron 43 recortes de posible pedido con suficientes
+cuadros de voz y fondo en los dos canales. En 40, el activo fue al menos
+3 dB mejor en la diferencia entre voz y fondo. La ventaja mediana fue
+10,8 dB. Las lecturas de ambas señales pueden diferir. No hay referencia
+independiente para afirmar cuál acertó ni evidencia para elegir la segunda
+salida del XVF3800. El análisis se hizo bajo la autorización local, sin
+reproducir comandos ni extraer grabaciones o texto privado.
+
+### Apertura en nivel bajo y eco
+
+En [QD9](../../tests-v2/voice_lab/QUIET_CONTEXT.md) se ensayó restituir
+el principio del pedido cuando se agotaba una apertura sin voz. El
+primer intento exigía un origen de búfer que no se cumplía. Se repitió
+el contraste sobre las 612 señales sintéticas y 136.683 observaciones
+de actividad, corrigiendo esa condición y exigiendo continuidad. La
+[decisión](../../tests-v2/voice_lab/QUIET_DECISIONS.md) descartó la
+variante. Con tono y 100 pedidos pasaron de 64 a 88 los primeros recortes
+completos, pero sólo se acertaron 14 en ambos casos. En 20 apagados
+se pasó de 12 a 20 completos y ninguno fue correcto. Las 12 admisiones
+extra incluyeron llamadas al modelo. Se retiró el código experimental
+de captura en `3036bf48`. Se mantiene el criterio de exposición y
+se conservan los evaluadores para contrastes sintéticos.
+
+[BM2](../../tests-v2/voice_lab/BARGE.md) midió un aviso de movimiento
+ante un cambio de eco. En las pruebas con realimentación se anticiparon
+las dos paradas en controles generales y las tres en locales para cada
+detector. En tres de las cuatro condiciones también se avisó ante un
+pedido de usuario entregado. Se descarta usar el aviso para impedir la
+interrupción de manera automática. El ensayo no sustituye una medición
+con micrófonos y parlantes de la habitación.
+
+
+### Integración y referencias de 2.5.39
+
+La verificación principal en Linux de `d864b853` completó 1.216 pruebas
+Rust y omitió 29. Con hardware se completaron 439 y se omitieron 18.
+La interfaz pasó 91 comprobaciones nativas, 239 de Vitest y 42 de
+Chromium. Pasaron 6.687 pruebas Python y se omitieron diez. La ejecución
+focalizada de voz pasó 6.441 y omitió diez. Las baterías se superponen.
+Se verificaron además los tres cruces optativos entre Rust y Python y
+el recorrido del inicio posterior a un silencio con y sin hardware.
+
+En modo optimizado y en el mismo servidor, el mayor p99 de las ventanas
+estéreo fue 0,252 ms y el de las medidas digitales fue 0,375 ms.
+El ensayo de interrupción y controles de eco de 100 casos dio p50, p95
+y p99 de 240, 320 y 320 ms de señal. La duración de pared hasta el
+recibo fue 318, 564 y 1.097 µs en esa simulación acelerada. No estima la
+latencia de altavoz a micrófono de la instalación.
+
+Al comparar con la referencia anterior se verificaron las 7.224 filas
+de los bancos históricos y 2.283 comprobantes, con iguales decisiones,
+705 admisiones, 345 envíos simulados y 210 llamadas al doble del modelo.
+Se conservan las siguientes huellas SHA-256 de evidencia sintética.
+
+| Artefacto | Huella |
+| --- | --- |
+| Decisiones QD9 | `4003c0e13b7ee7263e47104d66944ac3a067664bbf6df2b67a49114aa5f25461` |
+| Eco en movimiento BM2 | `3fe6de93c473ee30316ddeba7989ad3f4dc516f4e6808ba740f264b1c55d6ae3` |
+| EA4 con lógica de 2.5.38 | `12d653083abe490f3ecf2f3cddedc297b8c4b4fabb211e5384227a9421e718e9` |
+| EA4 primera candidata retirada | `e12caae0993a1303dda58e7ea1de0ee77cd00c2473082037b6da2b9f9f5fae2d` |
+| EA4 entradas de la segunda candidata | `81b4a3585ec9e86bb49ac5a56b85483977df9ab2fd8e3ea0535478cadf4f78e7` |
+| EA4 comprobantes de la segunda candidata | `4d2de508b2ac37b166f93faf1eafff249aa4f9c0671bd2c05fcecef243c4bf35` |
+| EA4 decisión verificada dos veces | `e57ffad33b8134c39cb4c250c00428554f3ab80ce5615cbe40162ee7fa0846b9` |
+| Comparación de comprobantes históricos | `5d37eaedc84ebcd390fb15106514b5126a05fbf1da22f2df1cd19b6e53ae5fb1` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

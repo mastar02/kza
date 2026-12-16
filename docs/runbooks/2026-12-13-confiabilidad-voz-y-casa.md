@@ -1613,6 +1613,64 @@ Ver [comparación de 2.5.38](../research/2026-12-15-nexa-laboratorio-de-voz.md#m
 Las esperas más largas, la reasignación de canales y los verificadores
 alternativos de laboratorio quedan fuera de la configuración activa.
 
+### Distinguir una suscripción tardía del silencio de un canal
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.39.
+
+1. Antes de reiniciar, comprobar los permisos y la pausa para visitas.
+   Con la revisión activa terminar el análisis local de los tramos
+   pendientes por ambas rutas. El reinicio vacía la memoria cifrada.
+   No copiar audio ni conversaciones para prolongar el plazo.
+2. Al cambiar de versión, comprobar por separado el enlace activo, las
+   unidades y los archivos de la release. La notificación del proceso
+   no prueba que el receptor ya esté suscrito. No agregar un receptor de
+   prueba al flujo de órdenes, ni recuperar envíos descartados.
+3. Obtener una serie nueva con el sondeo pasivo de
+   [salud](../../tests-v2/voice_lab/VOICE_HEALTH.md) cada segundo, en la
+   versión esperada. Procesar sólo los sondeos de esa versión con
+   [voice_boot](../../tests-v2/voice_lab/voice_boot.py). El ejemplo asume
+   que `SERIE` es el archivo de contadores de esta prueba, fuera del repo.
+
+```sh
+PYTHONPATH=tests-v2/voice_lab python3 -B - "$SERIE" <<'PY'
+import json
+from pathlib import Path
+import sys
+import voice_boot
+
+result = voice_boot.assess(Path(sys.argv[1]).read_bytes())
+print(json.dumps(result, sort_keys=True))
+raise SystemExit(0 if result["last_pair_confirmed"] else 1)
+PY
+```
+
+Exigir dos sondeos consecutivos compatibles, con un receptor, Brain
+conectado, cuatro capturas frescas avanzando y sin fallos nuevos.
+Si el par final no se confirma, revisar el estado de suscripción, las
+pérdidas, la actualidad de cada sala y la cadencia de la sonda antes de
+declarar disponibilidad. El máximo de descartes incluye lo observado
+al principio. No atribuir automáticamente todos los descartes a una
+suscripción tardía. Los tiempos corresponden al inicio de cada sondeo.
+Esta comprobación no prueba audibilidad ni aciertos de reconocimiento.
+
+4. Si sube `near_zero`, consultar el
+   [lector privado HF4](../../tests-v2/smoke/PRIVATE_FLOOR.md) de la misma
+   versión, únicamente mientras se mantenga la revisión autorizada. No
+   guardar la salida ni mezclarla con los registros públicos. Respetar
+   la pausa. Un bloque ausente es información desconocida. Comprobar
+   primero que `paired_frames` representa una fracción útil de la ventana.
+   Comparar `sustained`, `peer_quiet`, `peer_raised` y `peer_strong`.
+   Los fuertes están incluidos en los elevados. No sumar ventanas
+   acumulativas ni equiparar sus denominadores con HF3.
+5. Una señal apreciable en la otra salida amerita revisar el procesado
+   diferencial del XVF3800 y las comparaciones de voz y fondo autorizadas.
+   Si ambas están casi mudas, revisar la fuente común, el silencio real y
+   el estado del micrófono. Ningún caso permite deducir por sí solo que
+   se perdió una orden. No cambiar ganancias, conmutar el canal ni
+   reiniciar un equipo por esta medición aislada.
+
+Ver [resultados y límites de 2.5.39](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2539).
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación
