@@ -10,7 +10,7 @@ import pytest
 import ma1_score as score
 import measure
 import transition_diff as diff
-from experiment import require
+from experiment import Invalid, require
 from hybrid_run import encode, sha
 from test_transition_score import trial
 
@@ -433,3 +433,123 @@ def test_capture_change_is_paired_and_never_a_brain_gain(matrix):
             "first_exact"
         ]["lost"]
         assert not cell["blocked_by"]
+
+
+def test_evidence_seals_actual_slots_and_never_repairs_wrong_delivery_order():
+    data = bank()
+    for _ in range(11):
+        trial(data, LITERAL, label="none")
+    trial(data, LOCAL)
+    _, capture, reads, receipts = data
+    pin = receipts[LITERAL, 0]["input_sha256"]
+    entries = [[LITERAL, i, reads[LITERAL, i]] for i in range(11)]
+    entries.append([LOCAL, 0, reads[LOCAL, 0]])
+    assert evaluate(data)["evidence_sha256"] == sha(encode([capture, entries, pin]))
+    # The digest is canonical. Both ordered *inputs* must still be validated
+    # before computing it, including numeric clip 10 after 9.
+    for index in (2, 3):
+        swapped = list(data)
+        swapped[index] = dict(reversed(data[index].items()))
+        with pytest.raises(ValueError, match="^invalid_ma1_evidence$"):
+            evaluate(swapped)
+
+
+@pytest.mark.parametrize(
+    "key,add,drop",
+    [
+        (LITERAL, (), ("first_reply_text",)),
+        (LITERAL, (), ("reply_text",)),
+        (LITERAL, (), ("audible",)),
+        (LITERAL, (), ("first_audible",)),
+        (LITERAL, (), ("first_destination",)),
+        (LITERAL, (), ("detected",)),
+        (LITERAL, (), ("first_expected_state",)),
+        (NEGATIVE, ("first_destination",), ()),
+        (NEGATIVE, ("reply_text",), ()),
+        (NEGATIVE, ("first_reply_text",), ()),
+        ("blind-0-700-1", ("first_secondary",), ()),
+    ],
+)
+def test_impossible_extra_is_rejected_even_after_recounting_groups(
+    matrix, key, add, drop
+):
+    modes = matrix["before"]["cur"]["on_on"]
+    report = modes["silent"] = deepcopy(modes["silent"])
+    case = report["cases"][key]
+    original = set(case["extra"])
+    assert not original.intersection(add) and original.issuperset(drop)
+    case["extra"] = sorted((original - set(drop)).union(add))
+    rows = manifest()
+    report["groups"] = score._strata(rows, report["cases"], score._groups(rows))
+    with pytest.raises(ValueError, match="^invalid_ma1_comparison$"):
+        score.compare(matrix)
+
+
+def test_first_reply_and_playback_on_requests_are_observations_without_new_veto(matrix):
+    replace(
+        matrix,
+        edits={
+            LITERAL: dict(reply="", playback="silent"),
+            LOCAL: dict(playback="cancelled"),
+            PLURAL: dict(label="none", reply="Entiendo.", playback="completed"),
+        },
+    )
+    result = score.compare(matrix)
+    assert not result["candidate_rejected"]
+    cell = result["before_to_after"]["cur"]["initials"]["on_on"]["modes"]["silent"]
+    assert not cell["blocked_by"]
+    replies = cell["observations"]["requests"]
+    assert replies["first_reply_text"] == dict(gained=[PLURAL], lost=[LITERAL])
+    assert replies["first_audible"] == dict(gained=[PLURAL], lost=[LITERAL, LOCAL])
+    assert cell["focus"]["voices_0_1"]["observations"]["requests"][
+        "first_audible"
+    ] == dict(gained=0, lost=2)
+    assert not cell["observations"]["controls"]
+
+
+def test_query_or_control_with_a_real_post_still_cannot_have_an_expected_destination():
+    data = bank()
+    query = "blind-0-711-0"
+    for k in (query, NEGATIVE):
+        trial(data, k, label="off")
+    result = evaluate(data)
+    for k in (query, NEGATIVE):
+        row = result["cases"][k]
+        assert not data[0][k]["action"] and "first_post" in row["true"]
+        assert "wrong_destination" in row["extra"]
+        score._unpack(row, data[0][k])
+        row["extra"] = sorted(
+            set(row["extra"]) - {"wrong_destination"} | {"first_destination"}
+        )
+        with pytest.raises(Invalid, match="^ma1_destinations$"):
+            score._unpack(row, data[0][k])
+
+
+def test_later_reply_or_misdirected_post_does_not_relabel_first_publication():
+    data = bank()
+    trial(data, LITERAL)
+    trial(data, LITERAL, label="room_off")
+    trial(data, NEGATIVE)
+    trial(data, NEGATIVE, reply="Entiendo.", playback="completed")
+    result = evaluate(data)
+    row = result["cases"][LITERAL]
+    assert {"first_destination", "wrong_destination"} <= set(row["extra"])
+    score._unpack(row, data[0][LITERAL])
+    row = result["cases"][NEGATIVE]
+    assert {"reply_text", "audible"} <= set(row["extra"])
+    assert not {"first_reply_text", "first_audible"}.intersection(row["extra"])
+    score._unpack(row, data[0][NEGATIVE])
+    row["extra"].remove("reply_text")
+    with pytest.raises(Invalid, match="^ma1_audio$"):
+        score._unpack(row, data[0][NEGATIVE])
+
+
+def test_room_target_order_is_part_of_destination_without_a_duplicate():
+    data = bank()
+    row = trial(data, REMOTE)
+    row["posts"].reverse()
+    result = evaluate(data)["cases"][REMOTE]
+    assert "wrong_destination" in result["extra"]
+    assert "first_destination" not in result["extra"]
+    assert "duplicate" not in result["true"] and "wrong_plan" in result["flags"]
+    score._unpack(result, data[0][REMOTE])

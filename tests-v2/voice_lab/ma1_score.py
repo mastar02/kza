@@ -4,6 +4,10 @@ cases[id].true and .extra list the true TR1 and MA1 indicators respectively.
 Missing indicators are false. Word errors are null only for no publication.
 All speech metrics concern reading zero of publication zero. A full observation
 requires that same publication to cover the reference, never a later substitute.
+first_destination matches a nonempty ordered sequence of POST targets, including
+its length. wrong_destination flags any publication whose nonempty sequence
+differs. Repeating the same target can violate cardinality without involving
+a second device. TR1 counts duplicates separately.
 """
 
 import re
@@ -141,19 +145,65 @@ def _unpack(row, case):
             "ma1_indicators",
         )
     values, extra, errors = set(row["true"]), set(row["extra"]), row["word_errors"]
-    require(
-        (
-            type(errors) is int and errors >= 0
-            if "published" in values
-            else errors is None and extra <= {"detected"}
+    if "published" not in values:
+        require(
+            errors is None
+            and not row["flags"]
+            and extra <= {"detected"}
+            and values <= {"request", "action", "needs_change"},
+            "ma1_omission",
         )
-        and ("first_exact" in extra) == (errors == 0)
-        and ("first_name_added" in extra)
-        == ("first_initial_nexa" in extra and not case["named"])
-        and ("wrong_destination" not in extra or "wrong_plan" in row["flags"]),
-        "ma1_metrics",
-    )
+    else:
+        require(
+            "detected" in extra
+            and type(errors) is int
+            and errors >= 0
+            and ("first_exact" in extra) == (errors == 0)
+            and (errors != 0 or ("first_initial_nexa" in extra) == case["named"])
+            and ("first_name_added" in extra)
+            == ("first_initial_nexa" in extra and not case["named"]),
+            "ma1_metrics",
+        )
+        _validate_extra(values, extra, row["flags"], case["action"])
     return dict({k: k in values for k in diff.FIELDS}, flags=row["flags"])
+
+
+def _validate_extra(values, extra, flags, action):
+    multiple = "multiple_publications" in values
+    for field in ("reply_text", "audible"):
+        first, any_clip = "first_" + field in extra, field in extra
+        require(
+            (not first or any_clip) and (multiple or first == any_clip), "ma1_replies"
+        )
+    require(
+        ("first_audible" not in extra or "first_reply_text" in extra)
+        and ("audible" not in extra or "reply_text" in extra),
+        "ma1_audio",
+    )
+
+    matched = "first_destination" in extra
+    wrong = "wrong_destination" in extra
+    require(
+        (not matched or action and "first_post" in values)
+        and ("first_exact_posts" not in values or matched)
+        and ("first_post" not in values or matched or wrong)
+        and ("post" not in values or action or wrong)
+        and (
+            not wrong
+            or "post" in values
+            and "wrong_plan" in flags
+            and (multiple or not matched)
+        ),
+        "ma1_destinations",
+    )
+    # If the desired state was already present, any change is a mismatch.
+    expected = "first_expected_state" in extra
+    changed = "first_changed" in values
+    if "needs_change" in values:
+        require(not expected or changed, "ma1_state")
+    else:
+        require(expected != changed, "ma1_state")
+    require("first_hit" not in values or expected, "ma1_state")
 
 
 def _metrics(keys, packed, words):
@@ -235,13 +285,17 @@ def summarize(manifest, capture, reads, receipts, *, initial, profile):
             k: _pack(row, manifest[k], capture[k], reads, receipts)
             for k, row in cases.items()
         }
-        pin = next(iter(receipts.values()), {}).get("input_sha256")
+        # KS2 has already required capture order for both tables. Sorting
+        # the actual (ID, numeric clip) keys here only canonicalizes the seal.
+        ordered = sorted(reads)
+        slots = [[k, i, reads[k, i]] for k, i in ordered]
+        pin = receipts[ordered[0]]["input_sha256"] if ordered else None
         return dict(
             result,
             schema="ma1-score-v1",
             cases=packed,
             manifest_sha256=sha(encode(manifest)),
-            evidence_sha256=sha(encode([capture, list(reads.values()), pin])),
+            evidence_sha256=sha(encode([capture, slots, pin])),
             groups=_strata(manifest, packed, groups),
         )
     except ERRORS:
@@ -285,6 +339,8 @@ def _observations(keys, left, right):
         "first_name_added",
         "first_destination",
         "first_expected_state",
+        "first_reply_text",
+        "first_audible",
     ):
         lookup = "true" if field in diff.FIELDS else "extra"
         a, b = (
