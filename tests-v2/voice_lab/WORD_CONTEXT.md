@@ -111,3 +111,41 @@ de entradas y lectores, denominadores, transiciones y límites. `cases.jsonl`
 permite auditar el pareo mediante identificadores sintéticos, huellas,
 ordinales y categorías, sin textos de referencia, hipótesis ni PCM. El
 informe carece de inferencia causal sobre cambios de hardware o usuarios.
+
+## Cómo leer el resultado
+
+Las tablas se encuentran en `results.<banco>.groups.<grupo>`. Los grupos
+se solapan. Por ejemplo, `request_off` es parte de `request`. `unpublished`
+se informa sobre las ondas del grupo antes de la selección. `first.<brazo>`
+usa sólo ondas entregadas y `negative.any_published` incluye además el
+riesgo de recortes posteriores de las mismas ondas. Una publicación H90
+con estado histórico `blocked` se puede analizar si se completó la captura
+y se verificaron los archivos. Esto no elimina el bloqueo histórico.
+
+* `paired.<indicador>` trae el denominador aplicable `n`, el número de
+  casos verdaderos de base `plain` y candidato `arm`, y los pares que lo
+  activan `added` o lo desactivan `removed`. En `opposite`, `exposed` y
+  pérdidas de contexto, una adición representa un riesgo nuevo.
+  Un indicador sin ninguna referencia aplicable se omite.
+* `name` registra presencia literal y `name_match` acuerdo de presencia
+  o ausencia con la referencia. `name_match_by_body` cruza los cuatro
+  estados de la base (filas) y del candidato (columnas). En `full_only`,
+  `name`, `body` y `both` descomponen sin solapamientos las transiciones
+  de `full`. `full_verb_alone` y `body_verb_alone` distinguen que se omita
+  o sustituya sólo el verbo esperado en el texto o cuerpo correspondiente.
+  Los rivales iniciales son los de `name_controls.NAMES` salvo Nexa.
+  Que coincidan las letras no prueba que fuera un vocativo.
+* `plain_name_body` y `dual_name_body` cruzan nombre neutral y cuerpo exacto.
+  `polarity`, `surface` y `eligible` son pasos acumulativos posteriores
+  a `dual_name`. El filtro no puede consultar la polaridad esperada.
+  `eligible_opposite` hace visible una inversión incluso unánime.
+  `eligible_body_vs_plain_full` estima también el coste frente al texto
+  neutral íntegro antes del filtro. `exposed_exact` requiere tras el nombre
+  exactamente la terminación de contexto o el cuerpo de referencia H90.
+  En contexto sin Parakeet se declara `gate=unavailable`.
+
+La CLI escribe sólo los resúmenes SHA256 de salida en consola y falla con
+código 2 sin publicar si no puede comprobar la evidencia. Si la salida
+queda dentro de la raíz del laboratorio debe ser hija directa nueva.
+Los pesos y versiones históricas se vinculan mediante las huellas de las
+corridas. No se vuelven a cargar los modelos ni se mide latencia.
