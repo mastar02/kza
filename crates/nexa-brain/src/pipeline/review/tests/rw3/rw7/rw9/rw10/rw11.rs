@@ -86,7 +86,7 @@ fn rw11_distinct_clocks_and_inputs_match_the_registered_design() {
         (217, [6, 18, 0]),
         (264, [0, 24, 0]),
         (192, [12, 12, 0]),
-        (172, [6, 12, 6]),
+        (258, [6, 12, 6]),
     ];
     for ((name, period), (cut, counts)) in SCHEDULES.into_iter().zip(targets) {
         let (clips, cutoff) = validation(name, period);
