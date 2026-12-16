@@ -134,21 +134,37 @@ async def test_unrequested_or_orphan_rates_are_ignored_even_if_supplied_by_the_l
     harness, monkeypatch, ort
 ):
     await replay.warm(harness, ort)
+    calls = []
 
     async def injected(work, audio, request, limit, *, include_rates=False, include_voice=False):
-        assert not include_voice
-        request.result = None if include_rates else Peaks(0.25, 0.75, 1, 2)
+        calls.append((len(audio), include_rates, include_voice))
+        orphan = include_rates or (include_voice and len(audio) == 1280)
+        request.result = None if orphan else Peaks(0.25, 0.75, 1, 2)
         request.rates = RatePeaks(0.0, 1, 1.0, 2)
         request.include_rates = True
         request.voice = Activity(1, 1, 1, 1)
         request.include_voice = True
 
     monkeypatch.setattr(harness.runtime.review, "_replay", injected)
-    for message in (trial.tx(), trial.tx(1280), request(include_wake_rates=False), request()):
+    for message, expect_base, expect_voice in [
+        (trial.tx(), True, False),
+        (trial.tx(1280), True, False),
+        (request(include_wake_rates=False), True, False),
+        (request(), False, False),
+        (trial.tx(1280, include_trial_voice=True), False, False),
+        (trial.tx(1281, include_trial_voice=True), True, True),
+    ]:
+        wanted = (len(message.pcm_f32le) // 4, message.include_wake_rates, message.include_trial_voice)
         result = await harness.stub.Transcribe(message, timeout=2)
-        assert result.text and result.HasField("wake_replay") != message.include_wake_rates
+        assert calls == [wanted]
+        calls.clear()
+        assert result.text and result.HasField("wake_replay") == expect_base
         assert not result.wake_replay.HasField("rates")
-        assert not result.wake_replay.HasField("trial_voice")
+        assert result.wake_replay.HasField("trial_voice") == expect_voice
+        if expect_voice:
+            assert result.wake_replay.trial_voice == ml_pb2.TrialVoice(
+                recipe="silero80-v1", frames=1, voiced=1, strong=1, longest=1
+            )
 
 
 @pytest.mark.parametrize("cause", ["error", "deadline", "old_bindings", "missing"])
