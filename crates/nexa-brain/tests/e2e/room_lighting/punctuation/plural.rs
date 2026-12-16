@@ -4,6 +4,7 @@ use super::*;
 
 const OFF: &str = "Nexa, apagad la luz.";
 const ON: &str = "Nexa encended las luces";
+const FORMS: [(&str, bool); 3] = [(OFF, false), (ON, true), ("Nexa prended la luz", true)];
 const MODEL: &str = "/fast/v1/chat/completions";
 
 fn counts(posts: &[String]) -> (usize, usize) {
@@ -117,7 +118,8 @@ async fn never_repair_a_similar_word_another_recipient_or_an_extra_clause() -> R
 
 #[tokio::test]
 async fn an_exact_transcript_never_supplies_missing_acoustic_evidence() -> Result {
-    for (text, lit) in [(OFF, true), (ON, false)] {
+    for (text, on) in FORMS {
+        let lit = !on;
         for case in [
             "below",
             "no_wake",
@@ -190,102 +192,194 @@ async fn history(h: &mut Harness) -> Result<Vec<v1::HomeActionReceipt>> {
         .receipts)
 }
 
+async fn seed_lamp(h: &mut Harness, ha: &MockServer) -> Result {
+    let mut seed = panel("seed", "turn_on");
+    seed.entity_id = LIGHT.into();
+    let result = h.client.execute_home_action(seed).await?.into_inner();
+    assert_eq!(result.status, "confirmed");
+    assert_eq!(sent(ha).await, ["light/turn_on"]);
+    Ok(())
+}
+
+async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
+    let (requested, opposite) = if on {
+        ("turn_on", "turn_off")
+    } else {
+        ("turn_off", "turn_on")
+    };
+    // Keep the secondary configuration fixed across a 2x2 cross of packet
+    // kind and verifier text. It is independent of the ordinary shadow.
+    let dual = case.starts_with("dual_");
+    let (mut h, ha) = setup_with_policy(Mode::Healthy, dual, 1, true, |cfg| {
+        // A two-device plan would require both grants at load time.
+        cfg.ha_controls.room_lighting.remove("escritorio");
+        if case == "no_grant" {
+            cfg.ha_controls
+                .entities
+                .insert(LIGHT.into(), vec![opposite.into()]);
+        }
+        if case == "shared" {
+            cfg.rooms
+                .rooms
+                .iter_mut()
+                .find(|room| room.room_id == "living")
+                .unwrap()
+                .default_light = Some(LIGHT.into());
+        }
+        if matches!(case, "verifier_failed" | "verifier_matched") {
+            cfg.core.audio.parakeet_model = "stt/verifier".into();
+        }
+    })
+    .await?;
+    private_review::private_mode(&mut h, true).await?;
+    assert_eq!(
+        h.config.ha_controls.allows(LIGHT, requested),
+        case != "no_grant"
+    );
+    assert!(h.config.ha_controls.allows(LIGHT, opposite));
+    assert!(h.config.ha_controls.allows(LAMP, requested));
+    assert_eq!(
+        h.config
+            .rooms
+            .rooms
+            .iter()
+            .filter(|room| room.default_light.as_deref() == Some(LIGHT))
+            .count(),
+        1 + usize::from(case == "shared")
+    );
+    if !on {
+        seed_lamp(&mut h, &ha).await?;
+    }
+    let mut events = room_events(&mut h).await?;
+    let mut u = clip(0.95);
+    u.rms = 0.08;
+    let mut read = v1::TranscribeResponse {
+        text: text.into(),
+        avg_logprob: -0.10,
+        no_speech_prob: 0.01,
+        compression_ratio: 1.1,
+        ..Default::default()
+    };
+    match case {
+        "weak" => read.avg_logprob = -0.6001,
+        "silence" => read.no_speech_prob = 0.1001,
+        "compression" => read.compression_ratio = 2.001,
+        "zero_rms" => u.rms = 0.0,
+        "verifier_matched" | "dual_primary_matched" => u.parakeet_shadow_text = text.into(),
+        "dual_secondary_empty" | "dual_secondary_matched" => {
+            u.kind = Kind::MultiRateWake.into();
+            if case == "dual_secondary_matched" {
+                u.parakeet_shadow_text = text.into();
+            }
+        }
+        "dual_primary_empty" | "no_grant" | "shared" | "verifier_failed" | "reference" => (),
+        _ => unreachable!(),
+    }
+    h.tail.answer(ID, Tail::Quiet).await;
+    h.capture_scripted(u, 48_000, vec![read]).await?;
+    let verdict = turn(&mut events, ID).await?;
+    if verdict["admitted"] == true {
+        h.playback().await?;
+    }
+    let tails = h.tail.requests.lock().await.len();
+    let reply = h.spoken.try_recv().unwrap_or_default();
+    let mut receipts = history(&mut h).await?;
+    receipts.retain(|r| r.request_id != "seed");
+    drop(events);
+    h.stop().await?;
+    let posts = sent(&ha).await.into_iter().skip(usize::from(!on)).collect();
+    Ok(Trial {
+        turn: verdict,
+        tails,
+        reply,
+        posts,
+        receipts,
+    })
+}
+
 #[tokio::test]
 async fn a_single_read_needs_confidence_a_unique_grant_and_no_configured_verifier() -> Result {
-    // The same synthetic read and policy as the control except for one veto.
-    // Remove the two-device plan on every run so it cannot supply a permission.
-    for case in [
-        "weak",
-        "silence",
-        "compression",
-        "zero_rms",
-        "no_grant",
-        "shared",
-        "verifier_failed",
-        "verifier_matched",
-        "secondary_matched",
-        "reference",
-    ] {
-        let secondary = case == "secondary_matched";
-        let (mut h, ha) = setup_with_policy(Mode::Healthy, secondary, 1, true, |cfg| {
-            cfg.ha_controls.room_lighting.remove("escritorio");
-            if case == "no_grant" {
-                cfg.ha_controls
-                    .entities
-                    .insert(LIGHT.into(), vec!["turn_off".into()]);
+    for (text, on) in FORMS {
+        for case in [
+            "reference",
+            "weak",
+            "silence",
+            "compression",
+            "zero_rms",
+            "no_grant",
+            "shared",
+            "verifier_failed",
+            "verifier_matched",
+        ] {
+            let trial = scripted_trial(text, on, case).await?;
+            if case == "reference" {
+                assert!(trial.confirmed(false, on), "{text} {trial:?}");
+            } else {
+                trial.no_action(&format!("{text} {case}"));
             }
-            if case == "shared" {
-                cfg.rooms
-                    .rooms
-                    .iter_mut()
-                    .find(|room| room.room_id == "living")
-                    .unwrap()
-                    .default_light = Some(LIGHT.into());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn enabling_secondary_detection_never_turns_a_plural_into_a_paired_switch() -> Result {
+    for (text, on) in FORMS {
+        for (case, gate) in [
+            ("dual_primary_empty", None),
+            ("dual_primary_matched", None),
+            ("dual_secondary_empty", Some("missing_verifier")),
+            ("dual_secondary_matched", Some("outside_pattern")),
+        ] {
+            let trial = scripted_trial(text, on, case).await?;
+            assert_eq!(
+                trial.turn["multi_rate_gate"],
+                json!(gate),
+                "{text} {case} {trial:?}"
+            );
+            if case == "dual_primary_empty" {
+                assert!(trial.confirmed(false, on), "{text} {trial:?}");
+            } else {
+                trial.no_action(&format!("{text} {case}"));
             }
-            if matches!(case, "verifier_failed" | "verifier_matched") {
-                cfg.core.audio.parakeet_model = "stt/verifier".into();
+            if gate.is_some() {
+                assert_eq!(trial.turn["admitted"], false, "{text} {case}");
+                assert!(
+                    trial.posts.is_empty() && trial.reply.is_empty(),
+                    "{text} {case} {trial:?}"
+                );
             }
-        })
-        .await?;
-        private_review::private_mode(&mut h, true).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn local_denial(h: &mut Harness, events: &mut Events, text: &str) -> Result {
+    let reply = receive(&mut h.spoken).await?;
+    // An answer generated by this specific double ("Listo.") would falsely
+    // claim success. Accept only the local router's explicit denials.
+    assert!(
+        matches!(
+            reply.as_str(),
+            "No puedo ejecutar esa acción por voz."
+                | "No hice cambios en la casa."
+                | "No pude verificar el estado. No hice cambios."
+        ),
+        "{text} {reply:?}"
+    );
+    let frames = h.playback().await?;
+    assert!(frames.iter().any(|chunk| !chunk.pcm_f32le.is_empty()));
+    assert!(
+        frames.iter().all(|chunk| chunk.zone_id == "zone_escritorio"
+            && chunk.playback_id == frames[0].playback_id)
+    );
+    for state in ["started", "completed"] {
+        let tts = event(events, Event::Tts, ID).await?;
+        assert_eq!(tts.room_id, "escritorio");
         assert_eq!(
-            h.config.ha_controls.allows(LIGHT, "turn_on"),
-            case != "no_grant"
+            serde_json::from_str::<Value>(&tts.payload_json)?["status"],
+            state
         );
-        assert_eq!(
-            h.config
-                .rooms
-                .rooms
-                .iter()
-                .filter(|room| room.default_light.as_deref() == Some(LIGHT))
-                .count(),
-            1 + usize::from(case == "shared")
-        );
-        let mut events = room_events(&mut h).await?;
-        let mut u = clip(0.95);
-        u.rms = 0.08;
-        let mut read = v1::TranscribeResponse {
-            text: ON.into(),
-            avg_logprob: -0.10,
-            no_speech_prob: 0.01,
-            compression_ratio: 1.1,
-            ..Default::default()
-        };
-        match case {
-            "weak" => read.avg_logprob = -0.6001,
-            "silence" => read.no_speech_prob = 0.1001,
-            "compression" => read.compression_ratio = 2.001,
-            "zero_rms" => u.rms = 0.0,
-            "verifier_matched" => u.parakeet_shadow_text = ON.into(),
-            "secondary_matched" => {
-                u.kind = Kind::MultiRateWake.into();
-                u.parakeet_shadow_text = ON.into();
-            }
-            _ => (),
-        }
-        h.tail.answer(ID, Tail::Quiet).await;
-        h.capture_scripted(u, 48_000, vec![read]).await?;
-        let verdict = turn(&mut events, ID).await?;
-        if verdict["admitted"] == true {
-            h.playback().await?;
-        }
-        let tails = h.tail.requests.lock().await.len();
-        let reply = h.spoken.try_recv().unwrap_or_default();
-        let receipts = history(&mut h).await?;
-        drop(events);
-        h.stop().await?;
-        let trial = Trial {
-            turn: verdict,
-            tails,
-            reply,
-            posts: sent(&ha).await,
-            receipts,
-        };
-        if case == "reference" {
-            assert!(trial.confirmed(false, true), "{trial:?}");
-        } else {
-            trial.no_action(case);
-        }
     }
     Ok(())
 }
@@ -294,25 +388,23 @@ async fn a_single_read_needs_confidence_a_unique_grant_and_no_configured_verifie
 async fn an_actionable_model_reply_never_completes_the_verb_or_restores_a_veto() -> Result {
     // As a positive control for the mock, an existing indirect request
     // reaches it. Its proposed OFF is deliberately opposite to that request.
-    for (text, score) in [
-        ("Nexa, tengo poca luz acá", 0.95),
-        ("Nexa, apagada la luz.", 0.95),
-        ("Nexa, «apagad la luz».", 0.95),
-        (OFF, 0.5999),
+    // A rejected quote or continued utterance must be silent. Other cases
+    // get one successful local model response, so no stream retry is needed.
+    for (text, score, tail, silent) in [
+        ("Nexa, tengo poca luz acá", 0.95, Tail::Quiet, None),
+        ("Nexa, apagada la luz.", 0.95, Tail::Quiet, None),
+        (
+            "Nexa, «apagad la luz».",
+            0.95,
+            Tail::Quiet,
+            Some("unverified_wake"),
+        ),
+        (OFF, 0.5999, Tail::Quiet, None),
+        (OFF, 0.95, Tail::Continued, Some("speech_continued")),
     ] {
         let (mut h, ha) = setup_fixture(Mode::Healthy, false, 1, true).await?;
         private_review::private_mode(&mut h, true).await?;
-        let mut seed = panel("seed", "turn_on");
-        seed.entity_id = LIGHT.into();
-        assert_eq!(
-            h.client
-                .execute_home_action(seed)
-                .await?
-                .into_inner()
-                .status,
-            "confirmed"
-        );
-        assert_eq!(sent(&ha).await, ["light/turn_on"]);
+        seed_lamp(&mut h, &ha).await?;
         let proposal = json!({
             "action": {"entity_id":LIGHT,"operation":"turn_off","params":{}},
             "confidence":1.0,"reply":"Listo."
@@ -328,23 +420,34 @@ async fn an_actionable_model_reply_never_completes_the_verb_or_restores_a_veto()
             .mount(&ha)
             .await;
         let mut events = room_events(&mut h).await?;
+        h.tail.answer(ID, tail).await;
         h.capture_clip(text, clip(score)).await?;
         let verdict = turn(&mut events, ID).await?;
-        if verdict["admitted"] == true {
-            h.playback().await?;
-        }
+        assert_eq!(verdict["admitted"], silent.is_none(), "{text} {verdict}");
+        let expected: &[&str] = if let Some(reason) = silent {
+            assert_eq!(verdict["reason"], reason, "{text} {verdict}");
+            &["light/turn_on"]
+        } else {
+            assert_eq!(verdict["path"], "PATH_TYPE_SLOW_LLM", "{text} {verdict}");
+            local_denial(&mut h, &mut events, text).await?;
+            &["light/turn_on", MODEL]
+        };
         let receipts = history(&mut h).await?;
         assert_eq!(receipts.len(), 1, "{text} {verdict}");
         assert_eq!(receipts[0].request_id, "seed");
         check_lighting(&mut h, true, false, text).await?;
         drop(events);
+        // Keep collecting through shutdown to catch an extra or late reply,
+        // including in the two cases that never start playback.
+        let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
+        let mut played = std::mem::replace(&mut h.played, tokio::sync::mpsc::unbounded_channel().1);
         h.stop().await?;
-        let all = sent(&ha).await;
-        let posts = &all[1..];
-        if text == "Nexa, tengo poca luz acá" {
-            assert_eq!(posts, [MODEL], "{verdict}");
-        }
-        assert_eq!(counts(posts).1, 0, "{text} {verdict} {posts:?}");
+        assert!(
+            spoken.try_recv().is_err() && played.try_recv().is_err(),
+            "{text}"
+        );
+        // Exact inventory excludes the cloud gateway, Cosmos and retries.
+        assert_eq!(sent(&ha).await, expected, "{text} {verdict}");
     }
     Ok(())
 }
