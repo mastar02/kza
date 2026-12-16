@@ -97,6 +97,8 @@ fn asking_about_the_noun_ajuste_remains_conversational_only() {
     for text in [
         "Nexa, ¿para qué sirve el ajuste de brillo del celular?",
         "Nexa, ¿cómo funciona el ajuste de brillo automático?",
+        "Nexa, ¿qué es un corte de luz?",
+        "Nexa, ¿por qué sucede el corte de luz?",
     ] {
         let turn = router.route(text, context());
         assert_eq!(
@@ -118,5 +120,9 @@ fn a_device_setting_is_not_a_noun_just_because_it_appears_in_a_question() {
         "Nexa, no ajuste la luz al 40%.",
         "Nexa, ¿deje el aire a veintidós grados?",
         "Nexa, ajuste la luz al 40% y apagá la del hall.",
+        "Nexa, ¿cómo funciona el ajuste de brillo? Deje la luz al 40%.",
+        "Nexa, ¿para qué sirve el ajuste de brillo? Ajuste la luz al 40%.",
+        "Nexa, ¿qué es un corte de luz? Apague la luz.",
+        "Nexa, corte el aire y prendé la luz.",
     ]);
 }
