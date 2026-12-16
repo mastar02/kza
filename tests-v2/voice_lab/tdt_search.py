@@ -31,9 +31,17 @@ class Hypothesis:
         return (-self.score, self.tokens, self.steps)
 
 
-def _normalization(scores):
-    peak = float(scores.max())
-    return peak + math.log(float(np.exp(scores.astype("float64") - peak).sum()))
+def _centered_log_mass(scores, winner):
+    # Subtract in FP64 before summation. Adding the peak back here would
+    # lose the log mass to cancellation when a whole head has a large bias.
+    weights = scores.astype(np.float64)
+    weights -= weights[winner]
+    with np.errstate(under="ignore"):
+        np.exp(weights, out=weights)
+    # Omit exactly one unit contribution, including when the maximum ties.
+    # log1p keeps a small nonzero tail that 1 + tail would round away.
+    weights[winner] = 0
+    return math.log1p(float(weights.sum()))
 
 
 def _top(scores, blank, wide):
@@ -98,17 +106,20 @@ def decode(*, length, vocabulary, blank, start, step, wide):
                     "td1_logits",
                 )
                 duration = int(durations.argmax())
-                offset = (
-                    float(durations[duration]) - _normalization(durations)
-                ) - _normalization(tokens)
-                for token in _top(tokens, blank, wide):
+                choices = _top(tokens, blank, wide)
+                peak = float(tokens[choices[0]])
+                # Duration is always the argmax, so its centered logit is zero.
+                cost = _centered_log_mass(durations, duration) + _centered_log_mass(
+                    tokens, choices[0]
+                )
+                for token in choices:
                     emits = token != blank
                     shift = duration or int(not emits or count + 1 == SYMBOLS)
                     at = t + shift
                     new = Hypothesis(
                         hyp.tokens + (token,) if emits else hyp.tokens,
                         hyp.steps + ((token, duration),),
-                        hyp.score + (float(tokens[token]) + offset),
+                        hyp.score + ((float(tokens[token]) - peak) - cost),
                         states if emits else hyp.state,
                     )
                     require(math.isfinite(new.score), "td1_score")
