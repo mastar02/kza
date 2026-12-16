@@ -21,6 +21,14 @@ INITIAL, MODE = "on_off", "silent"
 DESIGNS = {"ks2": (3, ("normal", "brisk", "far")), "lq1": (4, ("near", "far", "pause"))}
 ROLES = {"requests": "off_literal", "controls": "off_literal_controls"}
 ARMS = base.sv.tr.ARMS
+# Do not echo arbitrary exception strings, even if they look like codes.
+ERRORS = frozenset(
+    f"ba10_{name}"
+    for name in (
+        "absence balance binding count drift evidence exists first grid hit matrix "
+        "origin output pairing pairs pause pin reference repeat strata target totals"
+    ).split()
+)
 
 
 def source():
@@ -37,6 +45,11 @@ def source():
                 "pair_safety_inputs.py",
                 "pair_safety_observe.py",
                 "endpoint_reserve_score.py",
+                "boundary_trace_run.py",
+                "rearm_proof_inputs.py",
+                "phase_repeat_inputs.py",
+                "guard_pressure.py",
+                "flow_pairs_inputs.py",
             )
         },
     )
@@ -93,7 +106,7 @@ def _focus(cases, suite):
 
 
 def verified(root, suite, prior):
-    """Recheck every original input and all 48 receipt columns across both banks."""
+    """Authenticate one bank's 24 columns and reconcile its two literal groups."""
     sv = base.sv
     fixture = sv.tr._ks2() if suite == "ks2" else sv.modal.FIXTURE
     spec = replace(fixture, inputs=partial(base.historical_inputs, suite=suite))
@@ -146,7 +159,8 @@ def group(suite, grid, cases, events, reads, arms, receipts):
     }
     witness = Counter()
     for k in grid.values():
-        cur, h90 = (score.wake.Acoustic.from_event(events[arm][k]) for arm in ARMS)
+        cur = score.wake.Acoustic.from_event(events["cur"][k])
+        h90 = score.wake.Acoustic.from_event(events["h90"][k])
         # choose() checks every frame, regardless of the presence of a clip.
         score.wake.choose(cur, h90)
         ticks = sum(b > a for (_, a), (_, b) in zip(cur.trace, h90.trace, strict=True))
@@ -260,11 +274,9 @@ def main(argv=None):
     try:
         print(run(args.root, args.out, args.verify))
         return 0
-    except (exp.Invalid, ValueError) as error:
+    except exp.Invalid as error:
         code = error.args[0] if len(error.args) == 1 else None
-        if type(code) is str and re.fullmatch(
-            r"(?:ba10|ba9|tr1|ks2|lq1|ea[12]|sv2|invalid)_[a-z0-9_]{1,40}", code
-        ):
+        if type(code) is str and code in ERRORS:
             print(code)
             return 2
     except Exception:
