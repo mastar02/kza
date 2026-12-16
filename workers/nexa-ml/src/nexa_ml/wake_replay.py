@@ -40,7 +40,12 @@ class Peaks:
 
 @dataclass(frozen=True, slots=True)
 class RatePeaks:
-    """Lab only. First maxima, indexed from one after each view's warm-up."""
+    """First maxima of the primary head on the 11/10 and 12/10 views.
+
+    Each frame index starts at one after 33 or 36 emitted warm-up frames.
+    Its unit is 1280 samples (80 ms) in that view, including any scored tail.
+    Neither index is a frame number or a timestamp in the source clip.
+    """
 
     peak_11: float
     frame_11: int
@@ -312,6 +317,19 @@ class WakeReplay:
             self._unavailable = self._models is None
             return None
 
+    def evaluate_rate(self, pcm: np.ndarray, rate: int, *, stop: Stop) -> tuple[float, int] | None:
+        """Continue a completed base replay under the same permit. Never load a model."""
+        if self._models is None or self._unavailable or not _clip_shape(pcm):
+            return None
+        if type(rate) is not int or rate not in (11, 12):
+            return None
+        try:
+            peak = self._models.rate_peak(pcm, rate, stop)
+            _check(stop)
+            return peak
+        except Exception:  # noqa: BLE001 - omit an interrupted or failed optional view
+            return None
+
     def evaluate_with_rates(
         self, pcm: np.ndarray, *, stop: Stop = lambda: False
     ) -> tuple[Peaks | None, RatePeaks | None]:
@@ -321,12 +339,10 @@ class WakeReplay:
         The synchronous caller must collect the result even when stop is set.
         """
         base = self.evaluate(pcm, stop=stop)
-        if base is None or self._models is None:
+        if base is None:
             return None, None
-        try:
-            a = self._models.rate_peak(pcm, 11, stop)
-            b = self._models.rate_peak(pcm, 12, stop)
-            _check(stop)
-            return base, RatePeaks(*a, *b)
-        except Exception:  # noqa: BLE001 - keep the completed base on cancellation or native failure
+        a = self.evaluate_rate(pcm, 11, stop=stop)
+        if a is None:
             return base, None
+        b = self.evaluate_rate(pcm, 12, stop=stop)
+        return base, RatePeaks(*a, *b) if b is not None else None
