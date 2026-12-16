@@ -107,6 +107,9 @@ impl PrefixGuard {
 }
 
 #[cfg(test)]
+mod causes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
