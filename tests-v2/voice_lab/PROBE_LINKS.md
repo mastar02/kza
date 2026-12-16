@@ -116,3 +116,35 @@ en `subordinate`, nulo si faltó. `first_group` es nulo sin primer cruce P12 o
 si éste ocurrió durante el calentamiento. `positions` conserva las categorías
 de la comparación por posición. Sólo se cruza con recibos del mismo brazo,
 cadencia, onda y recorte previamente autenticados.
+
+## Enmienda del 16 de diciembre de 2026 · Cola desconocida al consultar
+
+La primera corrida completa de PC3 se interrumpió al detectar
+`initial.unverified_delivery` en 23 ondas. Se conserva el incidente y se
+acota la regla inicial de invalidación antes de repetir la evaluación.
+El número observado no es una condición del evaluador.
+
+`rearm_proof_witness.verify` agrupa bajo esa misma alerta el tipo equivocado,
+la competencia, el corte, el texto secundario vacío y una cola sin veredicto
+de silencio. En `runtime/lab_probe.rs` se exige un recorte de tipo 5 sin
+corte y cola tranquila antes de enviarlo. `runtime.rs` valida la lectura
+secundaria y fija la fuente sin competencia. `command_tail.rs` mantiene una
+decisión terminal durante ocho segundos. El lector de `tests/voice_lab.rs`
+consulta la cola al final de la onda, cuando la decisión puede haber vencido.
+Una respuesta desconocida también puede deberse a un fallo de consulta.
+No se deduce el motivo, ni se reconstruye un veredicto temprano.
+
+Única excepción al rechazo del lote por problemas de `initial`: si la
+única alerta de esa comparación es `initial.unverified_delivery`, hay
+exactamente una publicación adicional de tipo 5 sin competencia ni corte,
+con segunda lectura no vacía y `command_tail="unknown"`, conservar la onda
+en todos sus denominadores. Registrar la pérdida de verificación y sus
+contactos incluso en controles o mezclas. Excluir la publicación de
+`strict_gain` y de sus tres escalones. Una continuación contradice el
+veredicto terminal previo de silencio. Esa discrepancia, cualquier otra
+alerta inicial y toda evidencia inválida siguen bloqueando la evaluación.
+
+`tail_unknown` cuenta recortes en el resumen, marca el recorte adicional
+en cada fila y cuenta sus contactos en las posiciones. `tail_unknown_by_shape`
+separa esos recortes por geometría. El campo previo `unknown` de una posición
+mantiene su significado de seguimiento con geometría insuficiente.
