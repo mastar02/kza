@@ -86,3 +86,41 @@ Una pérdida de pedidos, nueva exposición o multiplicidad obliga a revisar
 el contraejemplo aunque mejore el total. No seleccionar una alternativa
 por estas cifras. La salida JSON finita contiene solo categorías fijas,
 números e identificadores sintéticos. Ninguna ruta, huella ni texto.
+
+## Lectura del informe
+
+La salida contiene `bank`, `cases`, `reasons`, `methods` y `comparisons`.
+Cada entrada de `methods` corresponde a un brazo.
+
+- `coverage` resume todas las ondas. `first_indices` permite comprobar el
+  ordinal original usado para el primer recorte, especialmente en `named`.
+  `asr` conserva los campos y denominadores de `measure.transcripts`.
+- `requests`, `by_intent.off`, `by_intent.room_off` y los demás grupos
+  de pedidos distinguen `first` (primera lectura), `any` (ondas con al
+  menos un acierto del indicador) y `clip_counts` (todos los recortes).
+  `named_verb` exige identidad del verbo y `named_direction` admite un
+  sinónimo del inventario. `later_exact_only` marca el acierto tardío.
+- `controls.all` sigue la misma convención. `addressed` y `unaddressed`
+  usan `case.named`. `with_name` y `without_name` usan cualquier aparición
+  de Nexa en la referencia normalizada. `vocative` requiere que aparezca
+  al inicio. `quote` y `negated` siguen las etiquetas de SM1.
+  `invented_name` requiere que falte por completo el nombre de referencia.
+  `exposed` excluye negaciones. `named_risk` es más amplio y las incluye.
+- `processing` acumula todas las lecturas. `audio_s_per_hour` expresa
+  segundos seleccionados por hora del banco sintético, sin extrapolar
+  la frecuencia de conversaciones reales. `decisions.after_end_ms` usa
+  todo primer corte en pedidos y `whole_after_end_ms` solo los íntegros.
+- En `comparisons.speech_vs_cur` y los demás contrastes, la izquierda es
+  la variante. `requests.exact_request` muestra los ID en `gained` y
+  `lost`. Los riesgos en `request_risks` y `controls` usan `added` y
+  `removed`. En `clips_exposed` y `extra_clips` se compara la cantidad
+  de recortes por ID incluso si ambos brazos ya tenían alguno.
+
+Comprobación local sin motores ni archivos de banco desde la raíz del
+repositorio con pytest y Ruff disponibles en el entorno de laboratorio.
+
+```sh
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -B -m pytest -q -p no:cacheprovider tests-v2/voice_lab/test_solo_island_score.py
+ruff check --no-cache tests-v2/voice_lab/{solo_island_score,test_solo_island_score}.py
+ruff format --no-cache --check tests-v2/voice_lab/{solo_island_score,test_solo_island_score}.py
+```
