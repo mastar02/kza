@@ -131,3 +131,31 @@ pregunta explícita sobre luz o luces de una sala configurada. Se preservan
 las respuestas existentes y se exige signo final de pregunta en la
 variante potencialmente declarativa con tener. Se deja intacta la decisión
 inicial del parser y se verifica la resolución adicional por separado.
+
+### Aislamiento de la variante
+
+El auxiliar `requested_local_read` recibe el texto principal normalizado
+por `RouterEngine::route` y una segunda superficie independiente. En
+`dispatch.rs` se calcula `shadow = words(...)` para los controles habituales,
+pero el parámetro `secondary` es una referencia directa a
+`utterance.parakeet_shadow_text`. Llega desde el mensaje **sin aplicar
+esa reducción**. Se verifica la forma completa de ambas lecturas antes de
+aceptar signos, tildes o espacios distintos como equivalentes. La ruta
+nueva descarta cualquier permiso pendiente del modelo y conserva los
+controles generales de la respuesta de estado.
+
+El primer candidato corresponde a `1ee7ed71`. En la segunda revisión
+sólo el campo secundario de longitud cero se considera ausente. Un valor
+no vacío compuesto de espacios impide la ampliación. Se comprueba además
+la vía del modelo antes de consultar la generación vigente para dejar
+intactos los demás caminos. Dos pruebas con la misma casa guardan el
+límite de activación de 0,60 y la lectura de espacios. No cambian las
+formas aceptadas en la gramática ni los dos bancos.
+
+La entrada de espacios es una contraprueba de contrato. En la implementación
+actual `nexa-audiod/src/hw/onnx/parakeet.rs` recorta los extremos con
+`trim` y `runtime.rs` puede entregar una cadena vacía también tras un
+error del modelo. El texto vacío por sí solo no prueba que se haya
+ejecutado correctamente una segunda lectura. El ensayo de turno ordinario
+sin texto secundario no acredita concordancia entre dos reconocedores.
+La ruta multivelocidad conserva por separado sus requisitos anteriores.

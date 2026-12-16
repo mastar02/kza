@@ -1047,6 +1047,7 @@ impl Brain {
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
             routed.decision.reason = Some("local_home_state_query".into());
         } else if admitted_route
+            && matches!(routed.route, Route::SlowLlm)
             && direct_command
             && trusted
             && addressed
@@ -1055,9 +1056,9 @@ impl Brain {
             && utterance.uncontested_wake
             && !utterance.continues_segment
             && utterance.wake_score >= LOCAL_STATE_WAKE_FLOOR
-            && self.active.followups.generation() == generation
-            && recovery_evidence(utterance, &stt, now_ms)
             && let Some((path, read)) = self.router.requested_local_read(&routed, secondary)
+            && self.active.followups.generation() == generation
+            && recovery_evidence(utterance, &stt, self.now())
         {
             // No model proposal may survive conversion to a local answer.
             model_window = None;

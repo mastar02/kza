@@ -237,7 +237,7 @@ impl RouterEngine {
         }
         let primary = &turn.decision.normalized_text;
         let read = self.read_request_surface(primary)?;
-        if !verifier.trim().is_empty() {
+        if !verifier.is_empty() {
             // Agreement after folding cannot rule out a quote or a split clause.
             let other = normalize_utterance(verifier);
             if words(primary) != words(&other) || self.read_request_surface(&other)? != read {

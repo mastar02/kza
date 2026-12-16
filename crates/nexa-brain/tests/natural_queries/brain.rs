@@ -289,3 +289,14 @@ async fn spoken_questions_with_and_without_punctuation() -> Result {
     assert_eq!(trial(clip, TUNE.light[6]).await?, None);
     Ok(())
 }
+
+#[tokio::test]
+async fn weak_wake_and_empty_verifier_tokens_cannot_grant_a_new_read() -> Result {
+    let mut weak = clip("hall");
+    weak.wake_score = 0.55;
+    assert_eq!(trial(weak, TUNE.clock[7]).await?, None);
+    let mut malformed = clip("hall");
+    malformed.parakeet_shadow_text = "  ".into();
+    assert_eq!(trial(malformed, TUNE.light[6]).await?, None);
+    Ok(())
+}

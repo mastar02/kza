@@ -268,6 +268,7 @@ fn whole_current_queries_only_with_the_same_explicit_target() {
         "Nexa, «me das la hora»",
         "Nexa, no me das la hora",
         ".",
+        "  ",
         "Nexa, me pasás la hora",
     ] {
         assert_eq!(read(TUNE.clock[7], verifier), None);
