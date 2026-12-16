@@ -1,0 +1,90 @@
+# PC3 · Cruces de P12 y entregas adicionales en pares sintéticos
+
+Protocolo previo a la medición. Sólo laboratorio local en memoria. La pregunta
+es cuántas entregas nuevas y completas de la primera oportunidad subordinada
+se podrían localizar si se conservaran los bits internos de PC2. PC2 entrega
+agregados por permiso. Ningún dato aquí permite localizar pedidos en una casa.
+
+## Banco y procedencia
+
+Usar exclusivamente `flow-pairs` a 80 ms con seguimientos. En Python, desde
+`tests-v2/voice_lab`, invocar
+
+```python
+summary, rows = probe_links.evaluate(
+    "flow-pairs", cases, streams, sides, records, pcm, labels=labels, paced=True
+)
+```
+
+Se aplican todos los requisitos de [REARM_PROOF](REARM_PROOF.md), incluidos
+los sellos externos del productor, del JSONL, del WAV y de la caché. El
+llamador mantiene inmutables las entradas durante el cálculo. Usar
+`rearm_proof.evaluate` y sólo su contraste `initial` entre `current` y
+`subordinate`. El tercer brazo RA1 es obligatorio para esa verificación y
+queda fuera de las ganancias. Ante incoherencias de ese primer contraste,
+sus testigos o la preservación de las entregas, invalidar la comparación.
+
+Son 360 ondas, 720 posiciones, cinco márgenes por par de fuentes. De las
+480 posiciones de pedido, las 30 de apagado local proceden de seis fuentes
+de ajuste, siempre en segundo lugar detrás de un encendido. Surge de
+`flow_pairs_bank.plan` y del índice 1 de `corpus.REQUESTS`. Excluir el apagado
+explícito del escritorio y el del grupo de esa categoría. Distinguir otros
+pedidos y 240 controles. No estimar probabilidad de éxito en pedidos aislados
+ni tratar las repeticiones como ensayos independientes.
+
+## Recreación provisional de PC2
+
+- Cada onda constituye un permiso hipotético nuevo, contiguo y completo.
+  No hay un testigo real de permiso o de ocupación por trama en esta caché.
+  Tomar los ticks sellados de `records`, primaria ≥ 0,40 y P12 ≥ 0,90 en f32.
+  El banco de velocidades es distinto de la cabeza P12. No mezclarlo en el
+  contador de la primaria. No ajustar umbrales ni elegir otro máximo.
+- Descartar del medidor los primeros 32 cuadros. Registrar aparte los cruces
+  omitidos en el calentamiento. El primer cuadro medido puede iniciar un
+  grupo, pero hacen falta 12 cuadros medidos sin ningún cruce a **cada**
+  lado para considerarlo cerrado y completo. Unir cruces separados por
+  menos de 12 silenciosos. Clasificar el grupo por unión de bits en
+  primaria sola, P12 sola o ambas, aunque los cruces sean sucesivos.
+- Separar falta de margen izquierdo, derecho o de ambos. Al final de onda
+  clasificar un grupo abierto como censurado a la derecha sólo para este
+  diagnóstico. El medidor real puede perderlo al caducar el permiso.
+  Las ondas de 130 a 334 cuadros nunca alcanzan los 750 cuadros medidos
+  de una publicación. Informar cobertura pública **no observable**, sin
+  concatenar ondas ni convertir la ausencia de publicación en cero cruces.
+- Usar muestras a intervalos semiabiertos. El tramo desde el primer cuadro
+  de cruce entero hasta el fin exclusivo del último debe caber en una sola
+  zona para atribuir el grupo. Separar contacto con ambas zonas, borde de
+  una zona y exterior. No emparejar por vecindad, nombre leído ni intención.
+  Contar grupos y posiciones por separado, sin duplicar posiciones.
+
+## Contraste y descarte
+
+Una entrega adicional estricta es el único recorte extra verificado de tipo
+5, íntegro sobre una sola posición de pedido y sin las marcas de
+`flow_pairs_score`. Debe pasar de cero contactos a uno incluyendo
+seguimientos de geometría conocida en ambos brazos. Mantener por separado
+los recortes parciales, mixtos, exteriores, contactos con controles,
+repeticiones y comparaciones indeterminadas. Ningún resultado es una
+confirmación de lectura o efecto doméstico.
+
+Para cada entrega estricta usar únicamente `first_attempt.first_probe`,
+numerado desde uno y verificado por RA1. Contar escalones anidados de
+visibilidad hipotética.
+
+1. Primer cruce medido con el bit de P12 y primaria ausente en ese cuadro.
+2. Además, grupo completo exclusivo de P12.
+3. Además, grupo inequívoco dentro de la misma posición que la entrega.
+
+El tercer escalón acota las entregas asociables bajo esta regla. Un cruce
+posterior jamás rescata una primera oportunidad censurada o no observable.
+Por posición informar también grupos P12 exclusivos íntegramente contenidos
+y si el primer cruce o veto ordinario ya ocurrió antes de la zona. Son
+condiciones acústicas, sin atribuir causalidad a un estado interno. Más
+contactos sobre controles, mezclas o duplicados impiden interpretar una
+ganancia como segura. Una cifra nula en el último escalón refuta la utilidad
+del vínculo estricto en esa cohorte.
+
+Salida de diagnóstico sin audio, texto ni series. Conservar por onda sólo
+identidad sintética y categorías, incluido el índice desde cero del recorte
+extra para contrastes posteriores sobre esos mismos recortes. Sin inferencia
+adicional, permisos, adquisición, decisiones, cambios de ruta ni promoción.
