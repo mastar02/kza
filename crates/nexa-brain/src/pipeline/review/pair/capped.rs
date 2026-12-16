@@ -99,12 +99,15 @@ impl Session {
         let Some(archive) = state.window.as_mut().and_then(|w| w.archive.as_mut()) else {
             return false;
         };
-        if !archive.insert_incomplete(room, self.grant.since_unix_ms, &msg, &pcm, checked) {
-            return false;
+        let before = archive.retained_rows();
+        let added = archive.insert_incomplete(room, self.grant.since_unix_ms, &msg, &pcm, checked);
+        // Under this lock the insertion purges expired rows and appends
+        // at most one. Even a rejected insertion can have purged a row.
+        if archive.retained_rows() < before + usize::from(added) {
+            self.owner.change.notify_one();
+        } else if added {
+            self.owner.incomplete_ready.notify_one();
         }
-        // Insertion cannot evict another row or revoke consent. Queue it
-        // without charging an interruption to the active low-priority RPC.
-        self.owner.incomplete_ready.notify_one();
-        true
+        added
     }
 }

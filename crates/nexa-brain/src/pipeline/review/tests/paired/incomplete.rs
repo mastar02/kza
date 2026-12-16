@@ -21,13 +21,17 @@ fn renewed(r: &Arc<Review>) -> (Session, ReviewGrant) {
 }
 
 fn sample(grant: &ReviewGrant) -> ReviewIncomplete {
+    sample_at(grant, 10_100)
+}
+
+fn sample_at(grant: &ReviewGrant, start: u64) -> ReviewIncomplete {
     seal(
         grant,
         ReviewIncomplete {
             room_id: "living".into(),
             utterance_id: ID.into(),
-            audio_start_bound_unix_ms: 10_100,
-            captured_at_unix_ms: 12_000,
+            audio_start_bound_unix_ms: start,
+            captured_at_unix_ms: start + 1900,
             vad_voice_ms: 240,
             ..Default::default()
         },
@@ -205,4 +209,57 @@ async fn guest_pause_deletes_prior_ciphertext_and_rejects_the_old_page_and_keys(
         .unwrap();
     assert_eq!(fresh.saved_requests, 0);
     assert!(r.transcript_page(&q, LAST + 1003).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw4_expiry_interrupts_even_if_an_incomplete_row_replaces_the_old_one() {
+    use futures_util::FutureExt;
+    use nexa_proto::v1::CommandReviewStatus;
+    use std::cell::Cell;
+
+    let clear = AmbientControlStatus::default();
+    let u = turn();
+    let ttl = (u64::from(crate::pipeline::review::vault::MAX_HOURS) * 3600 - 60) * 1000;
+    let until = u.audio_start_bound_unix_ms + ttl;
+    // Unexpired by 1 ms, elapsed monotonic lifetime, wall clock jump.
+    for (elapsed, issued, expired) in [
+        (0, until - 2, false),
+        (until - 12_100, 25_000, true),
+        (0, until - 1, true),
+    ] {
+        for full in [false, true] {
+            let (_dir, r) = opened(true).await;
+            r.attempt(&u, 12_100);
+            assert_eq!(r.status(12_100).await.saved_requests, 1);
+            if full {
+                let mut state = r.lock();
+                let window = state.window.as_mut().unwrap();
+                window.archive.as_mut().unwrap().cap_at_current_usage();
+            }
+            // Consume the notification of the old command before listening.
+            assert!(r.change.notified().now_or_never().is_some());
+            tokio::time::advance(Duration::from_millis(elapsed)).await;
+            let mut s = r.pair_session(0, issued - 7000, clear).unwrap();
+            let grant = s.renew(&clear, issued).unwrap();
+            let msg = sample_at(&grant, issued - 6901);
+            let clock = Cell::new(issued);
+            let interrupted = r.change.notified();
+            tokio::pin!(interrupted);
+            assert!(interrupted.as_mut().now_or_never().is_none());
+            let added = s.accept_incomplete(msg, &clear, || clock.replace(issued + 1));
+            assert_eq!(added, !full);
+            assert_eq!(interrupted.now_or_never().is_some(), expired);
+            assert_eq!(
+                r.incomplete_ready.notified().now_or_never().is_some(),
+                added && !expired
+            );
+
+            // status() purges on its own, so inspect the insertion's result directly.
+            let mut out = CommandReviewStatus::default();
+            r.lock().window.as_ref().unwrap().summarize(&mut out);
+            assert_eq!(out.saved_requests, u32::from(!expired) + u32::from(added));
+            assert_eq!(out.archive_evicted, 0);
+            assert_eq!(out.archive_skipped, u32::from(full));
+        }
+    }
 }
