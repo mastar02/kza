@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { privatePage } from '../src/lib/privateReview'
-import { signalPairs } from '../src/lib/privateSignalPairs'
+import { signalPairs, textPairsWithoutReplay } from '../src/lib/privateSignalPairs'
 import sample from './privateSignalTrials.json'
 import wire from './privateReviewWire.json'
 import incomplete from './privateIncomplete.json'
@@ -21,6 +21,26 @@ const page = (...items: object[]) => privatePage(items.map((item, i) => ({ ...it
 const summary = (...items: object[]) => signalPairs(page(...items).rows)
 
 describe('paired primary replay on the visible private page', () => {
+  it('partitions complete text pairs across all replay combinations without retaining their content', () => {
+    const variants = ['other_neutral', 'peak', 'hp100'] as const
+    for (let mask = 0; mask < 16; mask++) {
+      const readings = Object.fromEntries(['neutral', ...variants].map((key, i) => [
+        key, { ...(mask & (1 << i) ? base : done), text: i ? done.text.normalize('NFD') : done.text },
+      ]))
+      const { rows } = page(channel(readings))
+      const acoustic = signalPairs(rows)
+      const texts = textPairsWithoutReplay(rows)
+      for (const key of variants) {
+        const pair = acoustic.comparisons.find(c => c.key === key)!
+        const textPair = texts.comparisons.find(c => c.key === key)
+        expect(pair.bothTexts + (textPair?.pairs ?? 0)).toBe(1)
+        expect(pair.changed + (textPair?.positions.length ?? 0)).toBe(1)
+      }
+      expect(texts.paired).toBe(mask === 15 ? 0 : 1)
+      expect(texts.different).toBe(texts.paired)
+      expect(JSON.stringify(texts)).not.toMatch(/Nexa|fixture|revision|501|50000|session|probe_peak|primary_peak/)
+    }
+  })
   it('counts each alternative on its own subset and each displayed row once, independently of live readings', () => {
     const ambient = { ...plain, kind: 'conversation', session: 500, voice: 1, admitted: null,
       evaluation: { ...plain.evaluation, origin: 'ambient', status: 'unavailable', replay: replay(1) } }
