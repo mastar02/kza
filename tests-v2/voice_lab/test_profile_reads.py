@@ -81,6 +81,7 @@ def test_forward_and_reverse_accept_timing_variance_but_return_forward_only(pack
         ("order", "ac7_binding"),
         ("missing", "ac7_grid"),
         ("repeat", "ac7_grid"),
+        ("duplicate", "ac7_binding"),
         ("bool", "ac7_binding"),
         ("profile", "ac7_binding"),
         ("digest", "ac7_binding"),
@@ -104,6 +105,8 @@ def test_evidence_rejected_before_export(pack, fault, reason):
         rows.pop()
     elif fault == "repeat":
         rows.append(row)
+    elif fault == "duplicate":
+        rows[-1] = rows[-2]
     elif fault == "bool":
         row[0] = False
     elif fault == "profile":
@@ -224,6 +227,8 @@ def test_bad_input_cannot_be_replayed_as_a_match(pack, fault):
     "field",
     [
         "production_authorized_by_report",
+        "independent_validation",
+        "synthetic_only",
         "measurements",
         "configuration",
         "source",
@@ -234,7 +239,7 @@ def test_resealed_result_is_recomputed(pack, field):
     args = obtain(pack)
     _, raw = r.readout({}, *args)
     d = parse(raw)
-    d[field] = True
+    d[field] = field != "synthetic_only"
     with pytest.raises(Invalid, match="^ac7_recompute$"):
         r.restore(encode(d), {}, args[0])
 
@@ -254,7 +259,7 @@ def test_opaque_cli_failure_even_when_producer_fails(monkeypatch, capsys):
 
 @pytest.fixture
 def lab(pack, tmp_path, monkeypatch):
-    """Exercise run, the real AC5 close_inputs, and publication without a model."""
+    """Exercise the AC5 closure call over a stubbed inventory and model."""
     root = tmp_path.resolve()
     dataset, call, calls, _ = pack
     data, indices = dataset[:2]
@@ -403,6 +408,8 @@ def test_incomplete_envelope(pack, missing):
     "raw,reason",
     [
         (b"{}", "ac7_record"),
+        (b"\xff", "ac7_record"),
+        (None, "ac7_record"),
         (b"[]", "invalid_json"),
         (b'{"bad":', "ac7_record"),
         (b'{"a":1,"a":2}', "duplicate_key"),
@@ -413,17 +420,28 @@ def test_malformed_envelope(raw, reason):
         r.restore(raw, {}, ())
 
 
-@pytest.mark.parametrize("fault", ["plan", "link", "profiles", "version", "absent"])
+@pytest.mark.parametrize(
+    "fault", ["plan", "link", "no_file", "io", "profiles", "version", "absent"]
+)
 def test_origin_rejected_before_model(lab, monkeypatch, fault):
     root, out, calls = lab
-    if fault in ("plan", "link"):
+    if fault in ("plan", "link", "no_file", "io"):
         reason = "ac7_plan"
+        plan = r.exp.LAB / "PROFILE_HOME.md"
         monkeypatch.setattr(r.exp, "LAB", root)
         path = root / "PROFILE_HOME.md"
         if fault == "plan":
             path.write_bytes(b"altered")
-        else:
-            path.symlink_to(root / "absent")
+        elif fault == "io":
+            path.write_bytes(b"unreadable")
+
+            def inaccessible(path):
+                raise OSError()
+
+            monkeypatch.setattr(r.exp, "digest", inaccessible)
+        elif fault == "link":
+            path.symlink_to(plan)
+            assert path.is_file()
             monkeypatch.setattr(
                 r.exp, "digest", lambda path: pytest.fail("read symlink")
             )
