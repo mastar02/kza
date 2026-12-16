@@ -44,21 +44,20 @@ def observe(batch, k):
     return stages.observe(cases[k], events[k], reads, receipts, cell)
 
 
-def test_no_transcript_is_inferred_from_a_trace():
+@pytest.mark.parametrize(
+    "detected,selected,expected",
+    [(0, 0, "no_detection"), (1, 0, "not_selected"), (1, 1, "not_published")],
+)
+def test_no_transcript_is_inferred_from_a_trace(detected, selected, expected):
     batch = bank()
     k = next(iter(batch[0]))
     event = batch[1][k]
-    event.update(peak=0.4)
+    event.update(peak=0.4, detected=detected, selected=selected)
     event["trace"][13] = [0.4, 0, 0.1]
-    for changes, expected in [
-        ({}, "no_detection"),
-        (dict(detected=1), "not_selected"),
-        (dict(selected=1), "not_published"),
-    ]:
-        event.update(changes)
-        o = observe(batch, k)
-        assert o.stage == expected and o.lexical == "unpublished"
-        assert not o.details and "primary_crossing" in o.markers
+    o = observe(batch, k)
+    assert o.stage == expected and o.lexical == "unpublished"
+    assert not o.details and "primary_crossing" in o.markers
+    assert ("crossing_without_detection" in o.markers) == (not detected)
 
 
 @pytest.mark.parametrize(
@@ -203,24 +202,73 @@ def sealed(lab):
         yield root
 
 
+def _only_counts(node):
+    # These two sections contain only nested labels and nonnegative counts.
+    # Inspect decoded keys too. Fixture IDs contain "-" and entity names ".".
+    return (type(node) is int and node >= 0) or (
+        type(node) is dict
+        and all(
+            re.fullmatch("[a-zA-Z0-9_]+", key)
+            # "shadow_exact_after_inexact" contains the letters in "Nexa".
+            and all(
+                part == "inexact" or "nexa" not in part
+                for part in key.casefold().split("_")
+            )
+            and _only_counts(value)
+            for key, value in node.items()
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        '"¡Nexa, apagá la luz!"',
+        '"¿nexa?"',
+        '"nexa: apagá"',
+        '"(Nexa)"',
+        '"nexa-001"',
+        '"nexa_row_1"',
+        '"row-nexa-1"',
+        '"blind-1-900-0"',
+        '"private-canary"',
+        r'"\u006eexa"',
+        r'"light\u002efixture"',
+    ],
+)
+def test_aggregate_contract_rejects_decoded_keys_and_values(token):
+    assert _only_counts({"cur": {"not_published": 1, "shadow_exact_after_inexact": 1}})
+    assert not _only_counts(json.loads('{"cur":{' + token + ":1}}"))
+    assert not _only_counts(json.loads('{"cur":{"n":' + token + "}}"))
+
+
 def test_sealed_21_pairs_and_verify_with_no_row_or_text_leak(sealed, monkeypatch):
     out = sealed / "ba10l-test.json"
     pin = lab10.run(sealed, out)
+    assert pin == lab10.run(sealed, out, pin)
     # Traversal order must not define the direction of either paired metric.
     with monkeypatch.context() as check:
         check.setattr(lab10, "ARMS", ("h90", "cur"))
         assert pin == lab10.run(sealed, out, pin)
     raw = out.read_bytes()
-    # Allow schema names such as nexa-synthetic-…, never a sentence or a row ID.
-    assert not re.search(
-        rb'private-canary|blind-|[" ]nexa[ ,.!?"]|light\.fixture', raw.lower()
-    )
     report = json.loads(raw)
-    assert (
-        report["inference_executed"] is False
-        and report["production_authorized_by_report"] is False
-        and report["independent_validation"] is False
-        and report["synthetic_only"] is True
+    assert pin == sha(raw) and encode(report) == raw
+    assert _only_counts(report["banks"]) and _only_counts(report["combined"])
+    # Only the exact header can contain strings, including the schema name.
+    header = {k: v for k, v in report.items() if k not in ("banks", "combined")}
+    assert encode(header) == encode(
+        dict(
+            schema="nexa-synthetic-literal-stages-v1",
+            inference_executed=False,
+            production_authorized_by_report=False,
+            independent_validation=False,
+            synthetic_only=True,
+            initial="on_off",
+            profile="silent",
+            source=lab10.source(),
+            protocol=lab10.PROTOCOL,
+            reference_sha256=lab10.PIN,
+        )
     )
     assert report["combined"]["requests"]["h90_vs_cur"]["first_full_hit"] == dict(
         both=0,
@@ -239,6 +287,10 @@ def test_sealed_21_pairs_and_verify_with_no_row_or_text_leak(sealed, monkeypatch
             both=0, gained=2, lost=1, neither=n - 3
         )
         assert subjects["controls"]["h90"]["stages"]["control_attempt_or_change"] == 1
+        assert requests["h90_capture"] == dict(frames_increased=4, waves_increased=2)
+        assert subjects["controls"]["h90_capture"] == dict(
+            frames_increased=2, waves_increased=1
+        )
         for group in subjects.values():
             for arm in lab10.ARMS:
                 col = group[arm]
@@ -260,12 +312,22 @@ def test_sealed_21_pairs_and_verify_with_no_row_or_text_leak(sealed, monkeypatch
         lab10.run(sealed, out)
     with pytest.raises(Invalid, match="ba10_pin"):
         lab10.run(sealed, out, "0" * 64)
-    forged = encode(report | dict(profile="other"))
-    other = sealed / "ba10l-forged.json"
-    other.write_bytes(forged)
-    with pytest.raises(Invalid, match="ba10_output"):
-        lab10.run(sealed, other, sha(forged))
-    other.unlink()
+    for field, value in (
+        ("profile", "other"),
+        ("production_authorized_by_report", True),
+        ("inference_executed", True),
+        ("independent_validation", True),
+        ("synthetic_only", False),
+    ):
+        forged = encode(report | {field: value})
+        other = sealed / "ba10l-forged.json"
+        with other.open("xb") as handle:
+            handle.write(forged)
+        try:
+            with pytest.raises(Invalid, match="ba10_output"):
+                lab10.run(sealed, other, sha(forged))
+        finally:
+            other.unlink()
 
 
 def test_fail_closed_on_changed_original_even_outside_focus_state(sealed, monkeypatch):
@@ -281,21 +343,41 @@ def test_fail_closed_on_changed_original_even_outside_focus_state(sealed, monkey
         lab10.reference(sealed, origin)
 
 
-def test_matrix_and_evidence_identity_before_stratification(sealed, monkeypatch):
-    prior = lab10.reference(sealed, lab10.source())["ks2"]
+@pytest.mark.parametrize("suite", ["ks2", "lq1"])
+def test_matrix_and_evidence_identity_before_stratification(sealed, monkeypatch, suite):
+    prior = lab10.reference(sealed, lab10.source())[suite]
+    columns = prior["evidence"]["columns"] | {"h90": "0" * 64}
     with pytest.raises(Invalid, match="ba10_binding"):
         lab10.verified(
-            sealed, "ks2", prior | dict(evidence=prior["evidence"] | dict(columns={}))
+            sealed,
+            suite,
+            prior | dict(evidence=prior["evidence"] | dict(columns=columns)),
         )
+
+    homes = lab10.base.sv._homes
+
+    def missing_column(*args):
+        bodies = homes(*args)
+        assert len(bodies) == 24
+        del bodies["off_on-h90-turn_off.jsonl"]
+        return bodies
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lab10.base.sv, "_homes", missing_column)
+        with pytest.raises(Invalid, match="ba9_grid"):
+            lab10.verified(sealed, suite, prior)
+
     original = lab10.base.matrix
 
     def repeated(*args):
         first = next(original(*args))
         return iter((first, first))
 
-    monkeypatch.setattr(lab10.base, "matrix", repeated)
-    with pytest.raises(Invalid, match="ba10_repeat"):
-        lab10.verified(sealed, "ks2", prior)
-    monkeypatch.setattr(lab10.base, "matrix", lambda *_: iter(()))
-    with pytest.raises(Invalid, match="ba10_matrix"):
-        lab10.verified(sealed, "ks2", prior)
+    def omitted(*args):
+        return (cell for cell in original(*args) if cell[:2] != ("off_off", "turn_on"))
+
+    for mutation, code in ((repeated, "ba10_repeat"), (omitted, "ba10_matrix")):
+        with monkeypatch.context() as patch:
+            patch.setattr(lab10.base, "matrix", mutation)
+            with pytest.raises(Invalid, match=code):
+                lab10.verified(sealed, suite, prior)

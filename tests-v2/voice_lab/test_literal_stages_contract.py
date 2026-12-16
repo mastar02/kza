@@ -46,6 +46,30 @@ def test_tr1_preconditions_reject_ill_typed_or_wrong_cell(fault):
         observe(batch, k)
 
 
+@pytest.mark.parametrize("drops", [-1, True, 0.5])
+def test_bad_drop_counts_rejected_before_aggregation(drops):
+    batch = bank()
+    k = next(iter(batch[0]))
+    batch[1][k]["dropped"] = drops
+    with pytest.raises(ValueError, match="invalid_tr1_evidence"):
+        observe(batch, k)
+
+
+@pytest.mark.parametrize("orphan", ["read", "receipt", "both"])
+def test_no_clip_rejects_orphan_evidence_before_aggregation(orphan):
+    batch = bank()
+    k = next(iter(batch[0]))
+    trial(batch, k, report.INITIAL)
+    # Restore a clean capture, keeping the indicated evidence without a slot.
+    batch[1][k] = bank()[1][k]
+    if orphan == "read":
+        batch[3].clear()
+    elif orphan == "receipt":
+        batch[2].clear()
+    with pytest.raises(ValueError, match="invalid_tr1_evidence"):
+        observe(batch, k)
+
+
 def test_empty_wave_cannot_report_an_action_even_at_an_internal_boundary():
     cases, events, reads, rows = bank()
     k = next(iter(cases))
@@ -61,21 +85,68 @@ def test_empty_wave_cannot_report_an_action_even_at_an_internal_boundary():
 
 
 def test_no_receipt_splits_drop_counts_from_no_detection_without_assigning_a_reason():
+    observations = []
+    for detected, selected, drops, primary, secondary, crossing in [
+        (0, 0, 0, 0.3999999, 0.5499999, {"no_threshold_crossing"}),
+        (0, 0, 2, 0.40, 0.0, {"primary_crossing"}),
+        (0, 0, 0, 0.0, 0.55, {"secondary_crossing"}),
+        (1, 0, 0, 0.0, 0.55, {"secondary_crossing"}),
+        (1, 0, 1, 0.40, 0.55, {"primary_crossing", "secondary_crossing"}),
+        (1, 0, 3, 0.40, 0.0, {"primary_crossing"}),
+        (1, 1, 0, 0.40, 0.0, {"primary_crossing"}),
+        (1, 1, 3, 0.40, 0.55, {"primary_crossing", "secondary_crossing"}),
+    ]:
+        batch = bank()
+        k = next(iter(batch[0]))
+        event = batch[1][k]
+        event.update(
+            detected=detected,
+            selected=selected,
+            dropped=drops,
+            peak=primary,
+            secondary=secondary,
+        )
+        event["trace"][13] = [primary, secondary, 0.1]
+        obs = observe(batch, k)
+        assert (
+            obs.markers
+            & {"primary_crossing", "secondary_crossing", "no_threshold_crossing"}
+            == crossing
+        )
+        assert obs.unpublished_drops == drops
+        assert obs.lexical == "unpublished" and "published" not in obs.waves
+        single = stages.histogram([obs])["without_publication"][obs.stage]
+        assert single["waves_with_crossing"] == int(
+            bool(crossing & {"primary_crossing", "secondary_crossing"})
+        )
+        observations.append(obs)
+    hist = stages.histogram(observations)
+    assert hist["stages"] == dict(no_detection=3, not_selected=3, not_published=2)
+    assert not hist["first"] and not hist["totals"] and not hist["waves"]
+    assert hist["without_publication"] == {
+        "no_detection": dict(
+            waves_with_drop=1, waves_without_drop=2, drops=2, waves_with_crossing=2
+        ),
+        "not_selected": dict(
+            waves_with_drop=2, waves_without_drop=1, drops=4, waves_with_crossing=3
+        ),
+        "not_published": dict(
+            waves_with_drop=1, waves_without_drop=1, drops=3, waves_with_crossing=2
+        ),
+    }
+    with pytest.raises(Invalid, match="ba10_balance"):
+        stages.histogram([observations[0]._replace(unpublished_drops=-1)])
+
+
+def test_drop_alongside_a_publication_is_not_an_unpublished_wave():
     batch = bank()
     k = next(iter(batch[0]))
-    observations = []
-    for updates in ({}, dict(dropped=1), dict(detected=1), dict(selected=1, dropped=2)):
-        batch[1][k].update(updates)
-        observations.append(observe(batch, k))
-    hist = stages.histogram(observations)
-    assert hist["stages"] == dict(no_detection=2, not_selected=1, not_published=1)
-    assert not hist["first"] and not hist["totals"] and not hist["waves"]
-    counts = hist["without_publication"]
-    assert counts["no_detection"]["waves_with_drop"] == 1
-    assert counts["no_detection"]["waves_without_drop"] == 1
-    assert counts["not_selected"]["waves_with_drop"] == 1
-    assert counts["not_published"]["waves_with_drop"] == 1
-    assert counts["not_published"]["drops"] == 2
+    trial(batch, k, report.INITIAL)
+    batch[1][k]["dropped"] = 3
+    obs = observe(batch, k)
+    assert "dropped" in obs.markers and obs.unpublished_drops == 0
+    assert "published" in obs.waves and obs.lexical == "exact"
+    assert stages.histogram([obs])["without_publication"] == {}
 
 
 @pytest.mark.parametrize(
@@ -124,45 +195,56 @@ def test_bad_truth_table_and_histogram_cannot_grant_credit():
         ({"first_full_transition"}, "ba10_hit"),
         ({"first_full_hit", "first_full_transition"}, "ba10_first"),
         ({"first_full"}, "ba10_evidence"),
+        ({"published"}, "ba10_evidence"),
     ]:
         with pytest.raises(Invalid, match=code):
             stages.observe(
                 cases[k], events[k], reads, rows, (ok.waves - dropped, ok.totals)
             )
+    for field in ("kind", "primary_used", "reread_unused", "shadow"):
+        details = ok.details.copy()
+        del details[field]
+        with pytest.raises(Invalid, match="ba10_balance"):
+            stages.histogram([ok._replace(details=details)])
     with pytest.raises(Invalid, match="ba10_balance"):
-        stages.histogram([ok._replace(details={})])
+        stages.histogram([ok._replace(lexical="unpublished")])
 
 
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "root_link",
-        "out_link",
-        "outside",
-        "name",
-        "pin",
-        "reference_link",
-        "drift",
-        "size",
-    ],
-)
-def test_publication_boundary(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["root_link", "out_link", "outside", "name"])
+@pytest.mark.parametrize("verify", [False, True])
+def test_target_boundary_for_write_and_verify(tmp_path, fault, verify):
     root = tmp_path.resolve() / "lab"
     root.mkdir()
     out = root / "ba10l-test.json"
-    pin = None
-    code = "ba10_target"
     if fault == "root_link":
         link = root.parent / "other"
         link.symlink_to(root, target_is_directory=True)
         root, out = link, link / out.name
     elif fault == "out_link":
-        out.symlink_to(root / "missing")
+        out.symlink_to(root / "other")
     elif fault == "outside":
         out = root.parent / out.name
-    elif fault == "name":
+    else:
         out = root / "any.json"
-    elif fault == "pin":
+    pin = None
+    if verify:
+        out.write_bytes(b"{}")
+        pin = report.sha(b"{}")
+    with pytest.raises(Invalid, match="ba10_target"):
+        report.run(root, out, pin)
+    if verify:
+        assert out.read_bytes() == b"{}"
+    else:
+        assert not out.exists()
+
+
+@pytest.mark.parametrize("fault", ["pin", "reference_link", "drift", "size"])
+def test_publication_boundary(tmp_path, monkeypatch, fault):
+    root = tmp_path.resolve() / "lab"
+    root.mkdir()
+    out = root / "ba10l-test.json"
+    pin = None
+    if fault == "pin":
         pin, code = "A" * 64, "ba10_pin"
     elif fault == "reference_link":
         data = root / "fixture"
@@ -212,4 +294,5 @@ def test_cli_handles_verify_status_and_rejects_abbreviation(
     with pytest.raises(SystemExit) as exc:
         report.main(["lab", "out", "--ver", "sensitive"])
     assert exc.value.code == 2
-    assert "sensitive" not in capsys.readouterr().err
+    stdout, stderr = capsys.readouterr()
+    assert "sensitive" not in stdout + stderr
