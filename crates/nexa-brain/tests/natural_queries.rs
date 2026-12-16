@@ -1,4 +1,9 @@
-//! Frozen synthetic queries. Text routing only, no microphone or action client.
+//! Frozen synthetic queries. Pure routing and a separate loopback-only reply probe.
+
+#[path = "natural_queries/brain.rs"]
+mod brain;
+#[allow(dead_code)]
+mod support;
 
 use std::collections::BTreeSet;
 
@@ -101,7 +106,12 @@ const RESERVE: Bank = Bank {
 fn distinct_named_cases() {
     let mut seen = BTreeSet::new();
     for bank in [TUNE, RESERVE] {
-        for text in bank.clock.into_iter().chain(bank.light).chain(bank.contrast) {
+        for text in bank
+            .clock
+            .into_iter()
+            .chain(bank.light)
+            .chain(bank.contrast)
+        {
             assert!(text.starts_with("Nexa, "));
             assert!(seen.insert(nexa_nlu::normalize::words(text)));
         }

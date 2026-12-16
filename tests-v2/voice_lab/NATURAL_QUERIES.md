@@ -78,3 +78,32 @@ compresión 1. Los demás parámetros son los predeterminados de
 `RouterSettings`. El ensayo llama a `RouterEngine::route` y
 `RouterEngine::home_state_query` para las consultas que pasaron el filtro.
 No ejecuta los filtros acústicos adicionales de Brain.
+
+## Ampliación antes de modificar Brain
+
+Se conserva el corte de ajuste del parser en `fc712a9c`. En las ocho
+consultas de hora resolvió seis. T05 y T08 quedaron sin resolver. En luz
+resolvió cuatro de ocho. L04 y L08 se rechazaron, L06 pidió aclaración
+y L07 quedó sin resolver. Ninguno de los dieciséis contrastes se clasificó
+como la hora local o la luz del escritorio.
+
+Se agrega una comprobación separada de respuesta completa. Sólo las
+dieciséis consultas positivas pasan por una instancia nueva de Brain
+por frase y origen. Se simulan dos lecturas iguales disponibles, audio
+inerte de dos segundos, activación sin competencia, revisión privada en
+el entorno desechable, reloj fijo a las 05:01 locales y dos lámparas.
+La del escritorio figura encendida al 40 % y la del hall apagada.
+Home Assistant y el modelo son servidores locales de prueba sin salida
+externa. El modelo responde HTTP 503. Las órdenes se excluyen de esta
+medición y cualquier envío de servicio o recibo de acción invalida el ensayo.
+
+```sh
+cargo test --offline --locked -p nexa-brain --test natural_queries -- --ignored --exact brain::tune --nocapture
+```
+
+Se exige la ruta rápida correcta, la respuesta literal «Son las 5:01.» o
+«La luz está encendida al 40 por ciento.», una sola síntesis con cierre
+de reproducción simulado y ningún envío al modelo. Se puntúan los dos
+orígenes en conjunto. Un rechazo, una aclaración o una respuesta del
+modelo no se acreditan. La comparación de `brain::reserve` queda para
+después de congelar la variante. No es una prueba acústica.
