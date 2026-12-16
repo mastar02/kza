@@ -882,6 +882,8 @@ mod tests {
     mod localization;
     mod range_matrix;
     mod retrigger;
+    #[cfg(feature = "voice-lab")]
+    mod stable_rank;
 
     #[test]
     fn secondary_proof_never_blocks_or_outlives_a_primary_or_its_reserve() {
