@@ -15,8 +15,8 @@ from phase_repeat_inputs import parse
 
 PLAN = "929bfa87716e42c56ccbf047b686749797de3a016a18902740f2fb4c1fe78434"
 ORIGIN = "72b1adb5b01b8d35bfbd754e1abcfb6b719604112630505622312e28c29c77b1"
-TAPE = ""
-REPORT = ""
+TAPE = "614bdbd2cea529296b05c1296b2998042a230d101f0f1199d18906a8c066b9c6"
+REPORT = "20c77f3b23300bf4ed5c2ece5bb3b28f42efefd73ab04ff6d6b31419238ed642"
 READINGS = "q17-readings-rc47q17r1.json"
 REFERENCE = "q17-report-rc47q17r1.json"
 TARGET = r"q17-pairs-[a-z0-9]{1,25}\.json"
