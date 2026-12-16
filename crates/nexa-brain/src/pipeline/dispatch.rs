@@ -132,6 +132,30 @@ fn read_only_route(route: &Route) -> bool {
     )
 }
 
+// Only for the handoff of an already admitted local switch. A household
+// Query can have an arbitrary suffix. In particular, a change of mind or
+// a quoted command must not keep an unsent switch alive. This is never
+// a test of whether an unnamed query may be answered.
+fn reminder_question(raw: &str) -> bool {
+    let text = normalize_utterance(raw);
+    if address(&text) != Address::Nexa {
+        return false;
+    }
+    let Some(body) = text.strip_prefix('¿').unwrap_or(&text).strip_prefix("nexa") else {
+        return false;
+    };
+    let body = body.trim_start_matches([' ', ',', '.', '!', '…']);
+    let body = body
+        .strip_prefix('¿')
+        .unwrap_or(body)
+        .trim_end_matches(['?', '.']);
+    matches!(
+        body.strip_prefix("qué ")
+            .or_else(|| body.strip_prefix("que ")),
+        Some("recordatorios tengo" | "recordatorios tengo pendientes")
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Address {
     Nexa,
@@ -403,6 +427,20 @@ pub(super) struct PreparedVoice {
 }
 
 impl PreparedVoice {
+    fn independent_reminder_read(&self, u: &AudioUtterance) -> bool {
+        matches!(&self.routed.route, Route::Household(i)
+            if i.family == HouseholdFamily::Reminder && i.operation == HouseholdOperation::Query)
+            && matches!(self.origin, VoiceOrigin::Command)
+            && u.kind() == UtteranceKind::Command
+            && u.uncontested_wake
+            && !u.ambiguous_source
+            && !u.continues_segment
+            && !u.leading_speech_cut
+            && reminder_question(&self.transcript)
+            && (u.parakeet_shadow_text.trim().is_empty()
+                || reminder_question(&u.parakeet_shadow_text))
+    }
+
     pub(super) fn asks_about_light(&self, room: &str) -> bool {
         matches!(&self.routed.route, Route::HomeState(nexa_nlu::grammar::HomeStateQuery::Light(target)) if target == room)
     }
@@ -414,7 +452,7 @@ impl PreparedVoice {
             return Arrival::Other;
         }
         let stamp = Stamp::of(u, generation);
-        if read_only_route(&self.routed.route) {
+        if read_only_route(&self.routed.route) || self.independent_reminder_read(u) {
             return Arrival::Read(stamp);
         }
         if self.light.is_some()
@@ -1634,6 +1672,29 @@ mod tests {
     use super::*;
     use nexa_nlu::grammar::{Domain, HomeCommand, Operation, Slots};
     use nexa_nlu::router_engine::RouterEngine;
+
+    #[test]
+    fn reminder_handoff_checks_the_whole_question() {
+        for text in [
+            "Nexa, qué recordatorios tengo",
+            "NEXA ¿Qué recordatorios tengo pendientes?",
+            "Nexa. Que recordatorios tengo.",
+        ] {
+            assert!(reminder_question(text), "{text}");
+        }
+        for text in [
+            "Qué recordatorios tengo",
+            "Alexa, qué recordatorios tengo",
+            "Nexa, «qué recordatorios tengo»",
+            "Nexa, que recordatorios tengo. No, dejala así",
+            "Nexa, qué recordatorios tengo y prendé la luz",
+            "Nexa, qué recordatorios tengo para cancelar",
+            "Nexa, no, qué recordatorios tengo",
+            "Nexa, cancelá el recordatorio de agua",
+        ] {
+            assert!(!reminder_question(text), "{text}");
+        }
+    }
 
     #[test]
     fn model_deadline_alone_never_authorizes_an_effect() {

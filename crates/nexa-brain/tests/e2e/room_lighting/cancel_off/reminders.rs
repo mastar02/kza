@@ -5,6 +5,7 @@
 use super::*;
 
 const QUERY: &str = "Nexa, qué recordatorios tengo";
+const PENDING: &str = "Nexa, ¿qué recordatorios tengo pendientes?";
 const UNNAMED: &str = "Qué recordatorios tengo";
 const CANCEL: &str = "Nexa, cancelá el recordatorio de agua";
 
@@ -18,7 +19,7 @@ pub(super) async fn observe(
     events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
 ) -> Result<Option<bool>> {
     let reply = match (text, cut) {
-        (QUERY, false) => "No hay recordatorios compartidos pendientes.",
+        (QUERY | PENDING, false) => "No hay recordatorios compartidos pendientes.",
         (CANCEL, false) => "No encontré ese recordatorio compartido.",
         (QUERY, true) | (UNNAMED, false) => {
             assert_eq!(
@@ -36,7 +37,7 @@ pub(super) async fn observe(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut recorded = false;
     let mut completed = false;
-    while !completed || (text == QUERY && !recorded) {
+    while !completed || (matches!(text, QUERY | PENDING) && !recorded) {
         let Ok(next) = tokio::time::timeout_at(deadline, events.message()).await else {
             break;
         };
@@ -81,6 +82,32 @@ async fn named_reminder_query_keeps_the_admitted_off() -> Result {
         trial.recorded
     );
     assert_eq!(trial.recorded, Some(true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_explicit_question_can_also_have_a_matching_second_reading() -> Result {
+    let trial = probe_switch(
+        OFF,
+        PENDING,
+        false,
+        "Nexa que recordatorios tengo pendientes",
+    )
+    .await?;
+    autonomous(&trial);
+    assert_eq!(trial.checks, ["b"]);
+    assert_eq!(trial.posts, ["light/turn_off"]);
+    assert_eq!(trial.recorded, Some(true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_conflicting_reading_cannot_preserve_a_switch() -> Result {
+    let trial = probe_switch(OFF, QUERY, false, "Nexa, no apagues la luz").await?;
+    autonomous(&trial);
+    assert_eq!(trial.checks, ["b"]);
+    assert!(trial.posts.is_empty());
+    assert_eq!(trial.recorded, Some(false));
     Ok(())
 }
 
