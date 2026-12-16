@@ -126,19 +126,30 @@ def identity(root):
 
 
 def vocabulary(path):
+    reason = "td1_vocabulary"
+    try:
+        lines = path.read_text(encoding="utf-8").removesuffix("\n").split("\n")
+    except UnicodeDecodeError:
+        raise exp.Invalid(reason) from None
+    require(len(lines) == VOCAB, reason)
     rows = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        text, tag = line.rsplit(" ", 1)
+    for line in lines:
+        text, _, tag = line.rpartition(" ")
+        # Validate the raw piece first. The standalone boundary marker is
+        # a valid piece and must still render as one space.
         require(
-            tag.isascii() and tag.isdecimal() and int(tag) not in rows, "td1_vocabulary"
+            text
+            and text.isprintable()
+            and " " not in text
+            and len(tag) <= len(str(VOCAB - 1))
+            and tag.isascii()
+            and tag.isdecimal(),
+            reason,
         )
-        rows[int(tag)] = text.replace("▁", " ")
-    require(
-        len(rows) == VOCAB
-        and set(rows) == set(range(VOCAB))
-        and rows[BLANK] == "<blk>",
-        "td1_vocabulary",
-    )
+        i = int(tag)
+        require(str(i) == tag and i < VOCAB and i not in rows, reason)
+        rows[i] = text.replace("▁", " ")
+    require(len(set(rows.values())) == VOCAB and rows[BLANK] == "<blk>", reason)
     return tuple(rows[i] for i in range(VOCAB))
 
 
@@ -148,6 +159,11 @@ def _session(ort, path):
     obj = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
     require(obj.get_providers() == ["CPUExecutionProvider"], "td1_provider")
     return obj
+
+
+def _parts(result, expected, reason):
+    require(type(result) in (list, tuple) and len(result) == expected, reason)
+    return result
 
 
 def _outputs(data, width, length):
@@ -180,6 +196,7 @@ def _joint(out, s1, s2):
         ),
         "td1_state",
     )
+    require(np.isfinite(out).all(), "td1_logits")
     row = out[0, 0, 0]
     return row[:VOCAB], row[VOCAB:], (s1, s2)
 
@@ -199,14 +216,16 @@ class Network:
     def features(self, pcm, pin):
         wave = padded(pcm, pin)
         t = time.perf_counter_ns()
-        x, xlen = self.front.run(
+        features = self.front.run(
             ["features", "features_lens"],
             {"waveforms": wave, "waveforms_lens": np.array([wave.shape[-1]], np.int64)},
         )
+        x, xlen = _parts(features, 2, "td1_encoder")
         _outputs(x, 128, xlen)
-        h, n = self.encoder.run(
+        encoded = self.encoder.run(
             ["outputs", "encoded_lengths"], {"audio_signal": x, "length": xlen}
         )
+        h, n = _parts(encoded, 2, "td1_encoder")
         length = _outputs(h, 1024, n)
         matrix = h[0, :, :length].T.copy(order="C")
         return matrix, time.perf_counter_ns() - t
@@ -214,8 +233,10 @@ class Network:
     def recognize(self, matrix, wide):
         start = time.perf_counter_ns()
         require(
-            matrix.dtype == np.float32
-            and matrix.shape == (len(matrix), 1024)
+            type(matrix) is np.ndarray
+            and matrix.dtype == np.float32
+            and matrix.ndim == 2
+            and matrix.shape[1] == 1024
             and np.isfinite(matrix).all(),
             "td1_encoder",
         )
@@ -232,7 +253,7 @@ class Network:
                     "input_states_2": pair[1],
                 },
             )
-            return _joint(*result)
+            return _joint(*_parts(result, 3, "td1_state"))
 
         path, calls = tdt_search.decode(
             length=len(matrix),

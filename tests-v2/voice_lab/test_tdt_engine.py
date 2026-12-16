@@ -125,3 +125,95 @@ def test_mock_network_maps_state_and_vocabulary_without_conditioning():
     text, signature, cost = model.recognize(np.ones((3, 1024), np.float32), False)
     assert text == "another word" and cost > 0
     assert seen == [8192, 1, 2] and signature["calls"] == 3 and signature["tokens"] == 3
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("offset", [0, t.VOCAB - 1, t.VOCAB, -1])
+def test_joint_rejects_nonfinite_outputs_before_exposing_either_head(value, offset):
+    state = np.zeros(t.STATE, np.float32)
+    scores = np.zeros((1, 1, 1, t.VOCAB + 5), np.float32)
+    scores[0, 0, 0, offset] = value
+    with pytest.raises(Invalid, match="^td1_logits$"):
+        t._joint(scores, state, state)
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("dtype", [np.float16, np.float64, np.int64, np.bool_, object])
+def test_joint_requires_native_fp32_for_output_and_both_states(position, dtype):
+    outputs = [
+        np.zeros((1, 1, 1, t.VOCAB + 5), np.float32),
+        np.zeros(t.STATE, np.float32),
+        np.zeros(t.STATE, np.float32),
+    ]
+    outputs[position] = outputs[position].astype(dtype)
+    with pytest.raises(Invalid, match="^td1_state$"):
+        t._joint(*outputs)
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        b"\xff 0",
+        b"missing-id",
+        b" 0",
+        b"a 0",
+        b"b 00",
+        b"b  " + b"0",
+        b"<blk> 0",
+        b"b\x00 0",
+        b"b\t 0",
+        b"b " + b"9" * 5000,
+    ],
+)
+def test_invalid_pieces_and_ids_fail_with_fixed_reason(first, monkeypatch, tmp_path):
+    monkeypatch.setattr(t, "VOCAB", 3)
+    monkeypatch.setattr(t, "BLANK", 2)
+    path = tmp_path / "vocab.txt"
+    path.write_bytes(first + b"\na 1\n<blk> 2\n")
+    with pytest.raises(Invalid, match="^td1_vocabulary$"):
+        t.vocabulary(path)
+
+
+def test_word_boundary_is_a_legitimate_piece(monkeypatch, tmp_path):
+    monkeypatch.setattr(t, "VOCAB", 3)
+    monkeypatch.setattr(t, "BLANK", 2)
+    path = tmp_path / "vocab.txt"
+    path.write_text("▁ 0\n▁á 1\n<blk> 2\n")
+    assert t.vocabulary(path) == (" ", " á", "<blk>")
+
+
+@pytest.mark.parametrize("kind", ["scalar", "masked", "float64", "list", "nan"])
+def test_matrix_must_be_finite_plain_fp32_before_any_decoder_call(kind):
+    model = t.Network.__new__(t.Network)
+    x = np.ones((1, 1024), np.float32)
+    masked = np.ma.array(x.copy(), mask=False)
+    masked[0, 0] = np.inf
+    masked.mask[0, 0] = True
+    matrix = {
+        "scalar": np.array(1, np.float32),
+        "masked": masked,
+        "float64": x.astype(np.float64),
+        "list": x.tolist(),
+        "nan": x * np.nan,
+    }[kind]
+    with pytest.raises(Invalid, match="^td1_encoder$"):
+        model.recognize(matrix, False)
+
+
+@pytest.mark.parametrize("bad", [None, (), [None] * 2, [None] * 4])
+def test_incomplete_joint_tuple_does_not_escape_as_type_or_arity_error(bad):
+    model = t.Network.__new__(t.Network)
+    model.decoder = SimpleNamespace(run=lambda *_: bad)
+    with pytest.raises(Invalid, match="^td1_state$"):
+        model.recognize(np.zeros((1, 1024), np.float32), False)
+
+
+@pytest.mark.parametrize("stage", ["front", "encoder"])
+def test_each_encoder_session_requires_two_outputs(stage):
+    model = t.Network.__new__(t.Network)
+    valid = [np.zeros((1, 128, 2), np.float32), np.array([2], np.int64)]
+    model.front = SimpleNamespace(run=lambda *_: valid if stage == "encoder" else [])
+    model.encoder = SimpleNamespace(run=lambda *_: [*valid, None])
+    pcm = sample()
+    with pytest.raises(Invalid, match="^td1_encoder$"):
+        model.features(pcm, sha(pcm))
