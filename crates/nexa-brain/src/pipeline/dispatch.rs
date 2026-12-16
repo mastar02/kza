@@ -165,18 +165,32 @@ fn reminder_read(route: &Route) -> bool {
 }
 
 // The household grammar can accept a question followed by arbitrary
-// text. Never read out the list after an explicit change of mind.
-// Match the entire question and withdrawal, not a reminder's title.
+// text. Suppress the reply for common terminal withdrawals of this
+// particular question, including qualifiers before a correction. A
+// bare final "no" is ambiguous. Prefer a neutral reply in that case.
 fn withdrawn_reminder_read(raw: &str) -> bool {
     let normalized = words(raw);
-    let Some(rest) = normalized.strip_prefix("nexa que recordatorios tengo ") else {
+    let body = normalized.strip_prefix("nexa ").unwrap_or(&normalized);
+    let Some(rest) = body.strip_prefix("que recordatorios tengo ") else {
         return false;
     };
     let tail = rest.strip_prefix("pendientes ").unwrap_or(rest);
+    let tail = ["para hoy ", "para manana ", "hoy ", "manana "]
+        .iter()
+        .find_map(|when| tail.strip_prefix(when))
+        .unwrap_or(tail);
+    let no = tail.starts_with("no ");
+    let tail = tail.trim_start_matches("no ");
     matches!(
-        tail.strip_prefix("no ").unwrap_or(tail),
-        "no" | "mejor no" | "dejala asi" | "dejalo asi" | "olvidalo" | "cancela eso"
-    )
+        tail.strip_prefix("mejor ").unwrap_or(tail),
+        "no" | "deja"
+            | "dejala asi"
+            | "dejalo asi"
+            | "olvidalo"
+            | "olvidate"
+            | "cancelalo"
+            | "cancela eso"
+    ) || (no && tail == "importa")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1762,9 +1776,21 @@ mod tests {
             "No. Dejalo así.",
             "no cancelá eso",
             "olvidalo",
+            "no, olvidate",
+            "no, no, mejor no",
+            "no importa",
+            "mejor dejalo así",
+            "no, dejá",
+            "cancelalo",
         ] {
             assert!(withdrawn_reminder_read(&format!(
                 "Nexa, ¿qué recordatorios tengo pendientes? {suffix}"
+            )));
+            assert!(withdrawn_reminder_read(&format!(
+                "Qué recordatorios tengo? {suffix}"
+            )));
+            assert!(withdrawn_reminder_read(&format!(
+                "Nexa, qué recordatorios tengo para hoy. {suffix}"
             )));
         }
         for text in [
