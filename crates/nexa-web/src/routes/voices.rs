@@ -117,7 +117,7 @@ pub(super) async fn execute(
                 state
                     .live
                     .authorize(&fields.headers, lease, ws::Channel::VoiceReview)?;
-            let mut doc = projection(
+            let mut doc = non_private_voice_projection(
                 brain
                     .get_voice_capture_review(VoiceCaptureReviewRequest {
                         fingerprint_id: id.into(),
@@ -207,7 +207,7 @@ pub(super) async fn execute(
             } else {
                 filter_capture_query(&raw_query)
             };
-            let mut doc = projection(
+            let mut doc = non_private_voice_projection(
                 brain
                     .query_voice_captures(VoiceCaptureQueryRequest {
                         query_json: query.to_string(),
@@ -284,7 +284,7 @@ pub(super) async fn execute(
                 state
                     .live
                     .authorize(&fields.headers, lease, ws::Channel::Evaluation)?;
-            let doc = projection(
+            let doc = non_private_voice_projection(
                 brain
                     .get_evaluation_sample(EvaluationSampleRequest {
                         fingerprint_id: id.into(),
@@ -314,6 +314,26 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
         return Err(AuthError::Forbidden.into());
     }
     Ok(())
+}
+
+// Ordinary capture lists, reviews and evaluation samples can forward upstream
+// rows, including nested objects. Only the separate private_review branch may
+// project signal trials, after consent checks and strict decoding of the page.
+fn non_private_voice_projection(body: String) -> Result<Value> {
+    fn contains_private_reading(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => fields.iter().any(|(key, v)| {
+                matches!(key.as_str(), "signal_trials" | "levels") || contains_private_reading(v)
+            }),
+            Value::Array(rows) => rows.iter().any(contains_private_reading),
+            _ => false,
+        }
+    }
+    let doc = projection(body)?;
+    if contains_private_reading(&doc) {
+        return Err(BAD_UPSTREAM);
+    }
+    Ok(doc)
 }
 
 fn filter_capture_query(raw: &Value) -> Value {
@@ -367,4 +387,30 @@ fn normalize_voice_captures(doc: &mut Value) {
     let next = obj.remove("next").unwrap_or(Value::Null);
     obj.insert("rows".into(), Value::Array(rows));
     obj.entry("next_cursor").or_insert(next);
+}
+
+#[test]
+fn only_private_capture_pages_can_project_signal_levels() {
+    for row in [
+        json!({"capture_id":"fixture","review_status":"pending","transcript_preview":"signal_trials"}),
+        json!({"room_id":"levels","captured_at_unix_ms":91,"conversation_index":1}),
+        json!({"fingerprint_id":"fixture","modality":"transcript_full","rows":[{"text":"levels"}]}),
+    ] {
+        assert_eq!(
+            non_private_voice_projection(row.to_string()).ok(),
+            Some(row)
+        );
+    }
+    for field in ["signal_trials", "levels"] {
+        let reading = json!({(field): {"samples":32000}});
+        for doc in [
+            reading.clone(),
+            json!({"captures":[reading],"limit":1,"next":null}),
+            json!({"rows":[{"detail":[reading]}]}),
+        ] {
+            // Other protocols still use their own field contracts.
+            assert!(projection(doc.to_string()).is_ok());
+            assert!(non_private_voice_projection(doc.to_string()).is_err());
+        }
+    }
 }
