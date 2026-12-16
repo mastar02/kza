@@ -85,6 +85,7 @@ def coordinates(v, k, p):
 def _plain(phrase):
     return (
         type(phrase) is str
+        and phrase.isprintable()
         and bool(phrase.strip())
         and not phrase.lstrip().startswith("-")
         and "[[" not in phrase
