@@ -28,7 +28,7 @@ const PAIRS: (&str, usize) = (
     "5930dbdbfdc5f50a59f46c4714118ee02ec8456f81a00785e71203ab90fa0dfb",
     360,
 );
-const BANKS: [(&str, usize); 4] = [
+const BANKS: [(&str, usize); 6] = [
     (
         "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
         348,
@@ -43,6 +43,15 @@ const BANKS: [(&str, usize); 4] = [
     ),
     // 72 deterministic two-utterance sequences at five fixed gaps.
     PAIRS,
+    // DIRECT_WISHES: 54 scripts at two distances, three tune and two holdout voices.
+    (
+        "d15ba06cf156fee273c43eb75182a1f4b5992ab2e140d52f1c346685a83ed754",
+        324,
+    ),
+    (
+        "575ec6381461016276334a5b38f95824b03e26d91daa281262de62e6fa94169d",
+        216,
+    ),
 ];
 // Pre-registered caches. A stored probe is fine, a requested one is not.
 const GUARD_CACHES: [(&str, &str); 3] = [
