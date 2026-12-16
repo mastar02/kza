@@ -175,6 +175,26 @@ fn second_phase_separates_equal_block_energies_without_double_counting() {
 }
 
 #[test]
+fn a_zero_count_does_not_prove_continuity_below_thirty_milliseconds() {
+    let other = vec![1024_i16; 3 * 1280];
+    for (duration_ms, expected) in [(19, 0), (20, 2), (25, 162), (30, 320), (40, 320)] {
+        let mut live = other.clone();
+        let mut detected = 0;
+        for offset in 0..320 {
+            let start = 1280 + offset;
+            let dip = start..start + duration_ms * 16;
+            live[dip.clone()].fill(16);
+            let pair = measure(&live, &other);
+            // Count positions once, even when both phases see the event.
+            detected += usize::from(pair.aligned.live_gap > 0 || pair.shifted.live_gap > 0);
+            assert_eq!((pair.aligned.other_gap, pair.shifted.other_gap), (0, 0));
+            live[dip].fill(1024);
+        }
+        assert_eq!(detected, expected, "duration_ms={duration_ms}");
+    }
+}
+
+#[test]
 fn a_fixed_gain_on_a_dynamic_signal_is_insufficient() {
     let low: Vec<i16> = crop(0, 32).iter().map(|&x| x / 2).collect();
     let high: Vec<i16> = low.iter().map(|&x| x * 32).collect();

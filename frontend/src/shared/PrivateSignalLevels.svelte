@@ -160,7 +160,8 @@
             <p>Leé las columnas por separado. Sumarlas contaría dos veces el mismo audio.</p>
             <p class="muted">Las dos últimas filas cuentan bloques tenues entre tramos fuertes del mismo canal.
               El otro canal se mantiene fuerte durante 100 ms y ambos tienen niveles similares en al menos un borde.
-              El ruido y el procesamiento pueden influir. Un cero tampoco garantiza continuidad.</p>
+              El ruido y el procesamiento pueden influir. Un cero tampoco garantiza continuidad.
+              Una caída de 20 ms puede quedar repartida entre bloques y pasar inadvertida en ambas columnas.</p>
           {/if}
         </details>
       {/if}
