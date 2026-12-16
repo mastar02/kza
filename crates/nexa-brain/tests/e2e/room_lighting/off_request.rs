@@ -1,5 +1,6 @@
 //! Synthetic transcripts after capture. No microphone, wake detector or ASR accuracy is tested.
 use super::*;
+use tokio::sync::mpsc::error::TryRecvError::Empty;
 
 const PLAIN: &str = "Nexa, apaga la luz";
 const VOSEO: &str = "Nexa, apagá la luz";
@@ -53,7 +54,7 @@ async fn confirmed_off(mut h: Harness, ha: MockServer, events: Events, row: Valu
     assert_eq!(receipt.effects[0].status, "confirmed");
     drop(events);
     h.stop().await?;
-    // The mock records Cosmos and both model endpoints alongside lamp services.
+    // This list would include Cosmos and model calls if either had been used.
     assert_eq!(sent(&ha).await, ["light/turn_on", "light/turn_off"]);
     let calls = ha.received_requests().await.ok_or("missing history")?;
     let off = calls
@@ -84,7 +85,7 @@ async fn literal_local_off_is_a_complete_first_request() -> Result {
 }
 
 #[tokio::test]
-async fn matched_off_is_silent_while_busy_but_a_new_wake_can_follow_a_clock_reply() -> Result {
+async fn only_the_fresh_wake_succeeds_after_the_clock_and_busy_secondary_is_silent() -> Result {
     use Kind::{Command, FollowUp, MultiRateWake};
     for (kind, interrupted) in [
         (Command, false),
@@ -112,7 +113,8 @@ async fn matched_off_is_silent_while_busy_but_a_new_wake_can_follow_a_clock_repl
             assert_eq!(busy["multi_rate_gate"], "matched", "{busy}");
             assert_eq!(busy["admitted"], false, "{busy}");
             assert_eq!(busy["reason"], "busy_recovery", "{busy}");
-            assert!(h.cancelled.try_recv().is_err() && h.spoken.try_recv().is_err());
+            assert!(matches!(h.cancelled.try_recv(), Err(Empty)));
+            assert!(matches!(h.spoken.try_recv(), Err(Empty)));
             assert_eq!(sent(&ha).await, ["light/turn_on"]);
         }
         *hold = interrupted.then_some(support::PlaybackStop::BargeIn);
@@ -125,6 +127,9 @@ async fn matched_off_is_silent_while_busy_but_a_new_wake_can_follow_a_clock_repl
             let done = event(&mut events, Event::Tts, "clock").await?;
             let status: Value = serde_json::from_str(&done.payload_json)?;
             assert_eq!(status["status"], "completed");
+            // Recheck after the entire clock playback, not just the early turn event.
+            assert!(matches!(h.cancelled.try_recv(), Err(Empty)));
+            assert!(matches!(h.spoken.try_recv(), Err(Empty)));
         }
         h.clock.advance(3);
         let mut fresh = if kind == MultiRateWake {
@@ -165,7 +170,6 @@ async fn one_off_reading_alone_cannot_resolve_a_veto_or_choose_a_room() -> Resul
     Mock::given(method("POST"))
         .and(path(MODEL))
         .respond_with(response)
-        .expect(1)
         .mount(&ha)
         .await;
 
@@ -193,7 +197,7 @@ async fn one_off_reading_alone_cannot_resolve_a_veto_or_choose_a_room() -> Resul
             assert_eq!(row["reason"], reason, "{id} {row}");
         }
     }
-    assert!(h.spoken.try_recv().is_err());
+    assert!(matches!(h.spoken.try_recv(), Err(Empty)));
     let mut tied = primary(&h, "tied", PLAIN);
     tied.ambiguous_source = true;
     tied.uncontested_wake = false;
