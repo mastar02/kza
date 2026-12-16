@@ -18,6 +18,20 @@ pub(super) const READ: &[Permission] = &[
     Permission::VoicesReview,
 ];
 
+/// Negotiated only at the panel boundary. Older strict clients cannot
+/// display a conversation with signal trials. Keep the Brain query exact.
+pub(super) fn take_ambient_opt_in(body: &mut Value) -> Result<bool> {
+    match body
+        .as_object_mut()
+        .ok_or(INVALID)?
+        .remove("ambient_signals")
+    {
+        None => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err(INVALID),
+    }
+}
+
 /// No search text, room or revision may go in a URL. Check the actual RPC
 /// actor, then revalidate the lease and consent revision after both reads.
 pub(super) fn authorize_query<'a>(
@@ -378,12 +392,23 @@ impl Row {
     }
 }
 
-pub(super) fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Value> {
+#[cfg(test)]
+fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Value> {
+    page_for_panel(doc, room, before, now, true)
+}
+
+pub(super) fn page_for_panel(
+    doc: Value,
+    room: &str,
+    before: u64,
+    now: u64,
+    ambient_signals: bool,
+) -> Result<Value> {
     let raw = doc.get("rows").ok_or(BAD_UPSTREAM)?;
     if raw.as_array().is_none_or(|items| items.len() > PAGE) {
         return Err(BAD_UPSTREAM);
     }
-    let rows: Vec<Row> = serde::Deserialize::deserialize(raw).map_err(|_| BAD_UPSTREAM)?;
+    let mut rows: Vec<Row> = serde::Deserialize::deserialize(raw).map_err(|_| BAD_UPSTREAM)?;
     let mut cursor = if before == 0 { SAFE_INTEGER } else { before };
     for (i, row) in rows.iter().enumerate() {
         let ambient = row.kind == "conversation";
@@ -430,6 +455,15 @@ pub(super) fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Valu
         }
         cursor = row.index;
     }
+    // Never hide malformed, expired or unrecognized upstream data by
+    // stripping a field before validation.
+    if !ambient_signals {
+        for row in &mut rows {
+            if row.kind == "conversation" {
+                row.signal_trials = None;
+            }
+        }
+    }
     Ok(json!({"rows":rows}))
 }
 
@@ -439,6 +473,37 @@ mod incomplete;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambient_signals_is_an_explicit_panel_only_capability() {
+        let req = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
+        let mut legacy = req.clone();
+        assert!(!take_ambient_opt_in(&mut legacy).unwrap());
+        assert_eq!(legacy, req);
+        let mut modern = req.clone();
+        modern["ambient_signals"] = json!(true);
+        assert!(query(&modern).is_err());
+        assert!(take_ambient_opt_in(&mut modern).unwrap());
+        assert_eq!(modern, req);
+        assert!(query(&modern).is_ok());
+        for bad in [
+            Value::Null,
+            json!(0),
+            json!(false),
+            json!("true"),
+            json!({}),
+            json!([true]),
+        ] {
+            let mut body = req.clone();
+            body["ambient_signals"] = bad;
+            assert!(take_ambient_opt_in(&mut body).is_err());
+        }
+        let mut unknown = req;
+        unknown["ambient_signals"] = json!(true);
+        unknown["extra"] = json!(true);
+        assert!(take_ambient_opt_in(&mut unknown).unwrap());
+        assert!(query(&unknown).is_err());
+    }
+
     #[test]
     fn private_read_requires_every_grant_post_data_and_same_current_session() {
         use super::super::StatusCode;

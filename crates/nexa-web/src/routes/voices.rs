@@ -162,7 +162,7 @@ pub(super) async fn execute(
                 state
                     .live
                     .authorize(&fields.headers, lease, ws::Channel::VoiceCaptures)?;
-            let raw_query = if fields.query.is_empty() {
+            let mut raw_query = if fields.query.is_empty() {
                 body.clone()
             } else if body == &json!({}) {
                 json!(fields.query)
@@ -171,6 +171,7 @@ pub(super) async fn execute(
             };
             if raw_query.get("view").and_then(Value::as_str) == Some("private_review") {
                 let original = lease.actor();
+                let ambient_signals = private::take_ambient_opt_in(&mut raw_query)?;
                 let (room, revision, before) =
                     private::authorize_query(&original, !fields.query.is_empty(), &raw_query)?;
                 let response = brain
@@ -182,11 +183,12 @@ pub(super) async fn execute(
                 let active = brain.get_command_review(actor_request()).await?;
                 let current = state.auth.validate(proof, private::READ).await?;
                 private::confirm(&original, &current.actor(), revision, &active)?;
-                let page = private::page(
+                let page = private::page_for_panel(
                     projection(response.payload_json)?,
                     room,
                     before,
                     crate::auth::now() as u64,
+                    ambient_signals,
                 )?;
                 let result = state
                     .live

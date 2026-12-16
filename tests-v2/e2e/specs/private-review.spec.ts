@@ -521,6 +521,7 @@ test('Separa la señal ambiental de los pedidos, sin ensayo, y la retira al paus
   let reads = 0
   await reader.route('**' + captures, async route => {
     if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
+    expect(route.request().postDataJSON()?.ambient_signals).toBe(true)
     reads++
     const response = await route.fetch()
     expect(response.ok()).toBe(true)

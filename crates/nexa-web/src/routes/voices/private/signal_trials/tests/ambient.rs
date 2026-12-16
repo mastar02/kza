@@ -21,6 +21,25 @@ fn omit(row: &mut Value, field: &str) {
 }
 
 #[test]
+fn legacy_panel_only_omits_verified_conversation_trials() {
+    use crate::routes::voices::private::page_for_panel;
+    let mut chat = ambient(20);
+    chat["index"] = json!(1);
+    let doc = json!({"rows":[sample(), chat]});
+    let project = |input: Value, modern| page_for_panel(input, "fixture", 0, 80, modern);
+    assert_eq!(project(doc.clone(), true).unwrap(), doc);
+    let mut older = doc.clone();
+    omit(&mut older["rows"][1], "signal_trials");
+    assert_eq!(project(doc.clone(), false).unwrap(), older);
+    assert_eq!(project(older.clone(), true).unwrap(), older);
+    let mut malformed = doc;
+    malformed["rows"][1]["signal_trials"]["extra"] = json!(true);
+    for modern in [true, false] {
+        assert!(project(malformed.clone(), modern).is_err());
+    }
+}
+
+#[test]
 fn only_whole_single_intervals_with_a_channel_card_can_carry_trials() {
     for frames in 10..=87 {
         let mut row = ambient(frames);

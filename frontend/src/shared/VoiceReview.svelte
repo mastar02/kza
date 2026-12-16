@@ -201,7 +201,7 @@
       }
       await client.read('voices:captures', '/api/voices/captures/query', {
         permissions: privatePermissions, method: 'POST', verifyIdentity: true,
-        body: { view: 'private_review', room_id: target, revision, before },
+        body: { view: 'private_review', room_id: target, revision, before, ambient_signals: true },
       }, items => {
         if (epoch !== generation || !canReadPrivate || document.hidden) throw new Error('Review closed')
         return privatePage(items, target, revision, before)
