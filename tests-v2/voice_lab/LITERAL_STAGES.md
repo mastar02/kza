@@ -74,3 +74,41 @@ No se autoriza promoción, inferencia nueva ni contacto con la casa.
    ID de onda ni PCM. Exigir cierres de denominadores y pares, huella
    de salida y reproducción completa en `--verify`. Cualquier discrepancia
    de evidencia impide publicar resultados.
+
+## Reproducción y lectura
+
+Desde el checkout limpio, con el informe original y sus insumos sintéticos
+en la raíz absoluta `L` del laboratorio, fuera de Git. Cada modo reconstruye
+las 48 columnas de recibos y verifica la población literal frente al sello
+BA9-R. La salida debe ser nueva. Conservar la huella de la primera pasada y
+repetir en la misma revisión.
+
+```bash
+cmd=(python -B tests-v2/voice_lab/literal_stages.py "$L" "$L/ba10l-rc46ba10l1.json")
+pin=$("${cmd[@]}") && "${cmd[@]}" --verify "$pin"
+```
+
+- `combined.requests` suma las 21 observaciones y `combined.controls` sus
+  21 controles. En `banks.ks2` y `banks.lq1`, los mismos grupos contienen
+  además `by_voice` por índice sintético y `by_profile`. Los índices de voz
+  se reinician por reserva. Un mismo caso participa en varias vistas.
+- En cada brazo, `stages` asigna una categoría a cada onda y `primary`
+  clasifica la primera lectura consumida. En `by_stage` la fila corresponde
+  al resultado comprobable y la columna al indicio léxico. Una coincidencia
+  `exact` se refiere siempre a las palabras del pedido positivo, incluso en
+  controles. Ignora acentos y puntuación. En `first` se separan las lecturas
+  disponibles sin uso (`unused`), las consumidas (`used`), el texto secundario
+  (`shadow`, `absent` si está en blanco), el veredicto `gate` y el estado
+  de la cola con su marca de consulta. `reason.other` agrupa motivos fuera
+  de la lista de LL1. Una razón ausente se conserva como `absent`.
+- `indicators` y `waves` cuentan ondas con cada indicio y pueden solaparse.
+  `capture_totals` suma los contadores de captura del brazo en la reserva,
+  `totals` los contactos en todas las publicaciones. Los contadores son
+  dispersos. Dentro del denominador aplicable, las categorías omitidas
+  tienen cero observaciones. Los WAV sin publicación no aportan lecturas.
+- En `h90_vs_cur` las filas representan cur y las columnas H90. En
+  `banks.lq1.requests.pause_vs_near` las filas representan la frase sin
+  pausa añadida y las columnas la variante de 600 ms de la misma voz.
+  `first_full_hit.neither` cuenta pedidos sin acierto en ninguno de los dos.
+  En controles observar `published`, `attempted`, `effect` y `changed`.
+  Ningún contraste identifica por qué una voz o pausa resultó más difícil.
