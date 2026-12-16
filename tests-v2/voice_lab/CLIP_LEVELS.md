@@ -44,6 +44,10 @@ como F32 dividido entre 32768.
 Los dos últimos recuentos estiman exposición al límite digital de magnitud
 32768 al multiplicar por dos o cuatro, sin AGC ni limitador. No predicen el
 comportamiento del firmware. Tocar un extremo no prueba recorte analógico.
+Para las vistas procesadas la proyección multiplicaría la señal ya
+ajustada. Usar los dos canales neutros para estudiar la entrada.
+El límite de siete segundos corresponde al ensayo de señal. La ventana
+ambiental más larga no incluye estas vistas.
 Una repetición puede provenir de un tono periódico o una señal constante.
 Para la secuencia de bloques A, A, A se cuentan dos repeticiones si A tiene
 alguna muestra distinta de cero. Se descarta el último bloque parcial solo
@@ -69,3 +73,17 @@ en las fronteras. Contrastar con un cálculo independiente en el laboratorio.
 Verificar las cuatro vistas, fallo de lectura con señal válida, vencimiento
 y exposición exclusivamente en la ficha privada. Comparar tiempos y memoria.
 Los ensayos de acción deben mantener los mismos recibos simulados.
+
+Para medir el coste de un recorte de siete segundos con optimización
+del paquete de Brain, desde la cuenta de desarrollo en Linux, ejecutar
+el ensayo local sin hardware. Incluye diez calentamientos y 201 mediciones
+por señal. Usar el rango entero superior para los percentiles 50, 95 y 99.
+
+```sh
+cargo test --offline --locked --config profile.test.package.nexa-brain.opt-level=3 -p nexa-brain --lib digital_levels_cost -- --ignored --nocapture --test-threads 1
+```
+
+Se mide únicamente el recorrido de muestras. El tamaño de cada opción de
+niveles ya está incluido en la reserva de la serie de cuatro vistas y
+no depende de la duración del audio. La duración reportada excluye el
+filtro, la transcripción, el cifrado, la red y la interacción con el panel.
