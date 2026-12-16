@@ -73,7 +73,6 @@ fn header(plan: &Plan) -> Value {
     let arm = match tree.as_str() {
         LP2 => "A",
         LP3 => "B",
-        "49c08289442dbc9a60ec2ffa5f1e232c7bc7815b" if cfg!(feature = "voice-lab") => "C",
         _ => panic!("unexpected LP4 source tree"),
     };
     let mut compiled = serde_json::Map::new();

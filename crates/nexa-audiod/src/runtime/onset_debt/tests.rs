@@ -7,58 +7,6 @@ const BACKGROUND: Frame = (0., 0.001);
 const VOICE: Frame = (0.9, 0.025);
 const TICK: Duration = Duration::from_millis(80);
 
-#[cfg(feature = "voice-lab")]
-#[test]
-fn only_twenty_unbroken_quiet_frames_can_release_a_primary() {
-    use EndpointDecision::{Complete, IncompleteAtMax, Listening, NoSpeech};
-    let mut trial = Trial::default();
-    let pulse = trial.frame(BACKGROUND);
-    trial.tracker.opened(pulse, 15, 0, true);
-    let ep = PostWakeEndpoint::new(0.001);
-    for _ in 1..20 {
-        let level = trial.frame(BACKGROUND);
-        assert_eq!(trial.tracker.early_quiet(level, Listening), Listening);
-        assert!(!trial.tracker.captured(level, Listening, &ep));
-    }
-    for original in [Complete, IncompleteAtMax, NoSpeech] {
-        assert_eq!(trial.tracker.early_quiet(Level::Quiet, original), original);
-    }
-    for invalid in [Level::Other, Level::Speech] {
-        assert_eq!(trial.tracker.early_quiet(invalid, Listening), Listening);
-    }
-    let last = trial.frame(BACKGROUND);
-    let decision = trial.tracker.early_quiet(last, Listening);
-    assert_eq!(decision, NoSpeech);
-    assert!(!trial.tracker.captured(last, decision, &ep));
-    assert!(!trial.tracker.active());
-    assert_eq!(
-        trial.tracker.early_quiet(Level::Quiet, Listening),
-        Listening
-    );
-}
-
-#[cfg(feature = "voice-lab")]
-#[test]
-fn any_lost_frame_cancels_the_experimental_rejection() {
-    for missing in 1..=20 {
-        let mut trial = Trial::default();
-        let pulse = trial.frame(BACKGROUND);
-        trial.tracker.opened(pulse, 15, 0, true);
-        let ep = PostWakeEndpoint::new(0.001);
-        for i in 1..=32 {
-            if i == missing {
-                trial.index += 1;
-            }
-            let level = trial.frame(BACKGROUND);
-            let decision = trial
-                .tracker
-                .early_quiet(level, EndpointDecision::Listening);
-            assert_eq!(decision, EndpointDecision::Listening);
-            assert!(!trial.tracker.captured(level, decision, &ep));
-        }
-    }
-}
-
 #[derive(Default)]
 struct Trial {
     tracker: Tracker,
