@@ -1951,6 +1951,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
 
     let mut noise = NoiseFloorTracker::default();
     let mut guard = AmbientGuard::default();
+    let mut frame_stats = service.microphone_frames(&room.room_id);
     #[cfg(feature = "voice-lab")]
     seed_lab_guard(&mut guard, lab_guard_rejections);
     let mut secondary = SecondaryWake::default();
@@ -2098,8 +2099,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         room.last_rms = rms;
         room.frames_captured = room.frames_captured.saturating_add(1);
         room.last_frame_unix_ms = unix_ms();
-        if let Err(error) = service.update_microphone_frame(
-            &room.room_id,
+        if let Err(error) = frame_stats.capture(
             rms,
             room.frames_captured,
             room.last_frame_unix_ms,
@@ -2197,6 +2197,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         tails.frame(speech, rms, speaking);
         let observed = AmbientStamp::now();
         let now = observed.at;
+        frame_stats.observe(guard.observed_state(now), speech);
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
         if speaking || follow_up_window_open || follow_up_segment_active {
             incomplete.exclude_through(ambient_clock.frame);
@@ -2318,7 +2319,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             false
         } else if !guard.allow_wake(now, score) {
             if (0.0..=1.0).contains(&score) {
-                service.record_wake(&room.room_id, WakeEvent::GuardBlockedFrame);
+                frame_stats.guard_blocked();
             }
             false
         } else {

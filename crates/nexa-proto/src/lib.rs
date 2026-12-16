@@ -59,6 +59,35 @@ mod tests {
     use prost::Message;
 
     #[test]
+    fn guard_observations_extend_the_original_wake_counters_on_the_wire()
+    -> Result<(), prost::DecodeError> {
+        let legacy: Vec<_> = (1_u8..=10).flat_map(|n| [8 * n, n]).collect();
+        let mut counters = v1::WakeCounters::decode(legacy.as_slice())?;
+        assert_eq!(counters.guard_blocked_frames, 9);
+        assert_eq!(counters.playback_blocked_frames, 10);
+        assert_eq!(counters.guard_normal_frames, 0);
+        assert_eq!(counters.guard_strict_frames, 0);
+        assert_eq!(counters.guard_cooldown_frames, 0);
+        assert_eq!(counters.encode_to_vec(), legacy);
+        counters.guard_normal_frames = 11;
+        counters.guard_strict_frames = 12;
+        counters.guard_cooldown_frames = 13;
+        counters.guard_strict_blocked_frames = 14;
+        counters.guard_cooldown_blocked_frames = 15;
+        counters.guard_strict_blocked_voice_frames = 16;
+        counters.guard_cooldown_blocked_voice_frames = 17;
+        counters.guard_normal_voice_frames = 18;
+        counters.guard_strict_voice_frames = 19;
+        counters.guard_cooldown_voice_frames = 20;
+        let mut wire = legacy;
+        wire.extend((11_u8..=15).flat_map(|n| [8 * n, n]));
+        wire.extend((16_u8..=20).flat_map(|n| [8 * n, 1, n]));
+        assert_eq!(counters.encode_to_vec(), wire);
+        assert_eq!(v1::WakeCounters::decode(wire.as_slice())?, counters);
+        Ok(())
+    }
+
+    #[test]
     fn ambient_segments_must_be_wholly_after_the_most_recent_resume() {
         let mut status = v1::AmbientControlStatus::default();
         assert!(!ambient_observation_allowed(&status, 0));

@@ -52,6 +52,23 @@ message WakeCounters {
   // Neither counter is part of detected. Matching echo and busy capture are excluded.
   uint64 guard_blocked_frames = 9;
   uint64 playback_blocked_frames = 10;
+  // Disjoint 80 ms frames reaching post-inference observation, including
+  // playback, echo and active capture. State at decision time, before any
+  // outcome of this frame. Excludes incomplete, failed and sealed reads.
+  // An unblocked observation may wait for the next frame or stream close.
+  uint64 guard_normal_frames = 11;
+  uint64 guard_strict_frames = 12;
+  uint64 guard_cooldown_frames = 13;
+  // Saturating sum equals guard_blocked_frames. Primary detector only.
+  uint64 guard_strict_blocked_frames = 14;
+  uint64 guard_cooldown_blocked_frames = 15;
+  // Same-frame VAD in [0.5, 1] after echo masking. No preroll or identity.
+  // Voice activity does not establish that the speaker addressed Nexa.
+  uint64 guard_strict_blocked_voice_frames = 16; // Subset of 14 and 19.
+  uint64 guard_cooldown_blocked_voice_frames = 17; // Subset of 15 and 20.
+  uint64 guard_normal_voice_frames = 18; // Subset of 11.
+  uint64 guard_strict_voice_frames = 19; // Subset of 12.
+  uint64 guard_cooldown_voice_frames = 20; // Subset of 13.
 }
 
 // Highest pre-trigger score seen in the last 15 s of this capture.

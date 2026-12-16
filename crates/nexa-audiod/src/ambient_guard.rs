@@ -38,6 +38,17 @@ pub struct AmbientGuard {
 }
 
 impl AmbientGuard {
+    /// Read the effective state without advancing either live clock. State
+    /// expiry can clear the rejection history but never reads its entries.
+    /// Copy only the timers and state so the frame path does not allocate.
+    pub(crate) fn observed_state(&self, now: Instant) -> GuardState {
+        Self {
+            rejects: VecDeque::new(),
+            ..*self
+        }
+        .state(now)
+    }
+
     pub fn state(&mut self, now: Instant) -> GuardState {
         if self
             .cooldown_start
@@ -124,6 +135,42 @@ impl AmbientGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guard_observation_matches_expiry_without_advancing_the_detector() {
+        let mut guard = AmbientGuard::default();
+        let t = Instant::now();
+        let tick = Duration::from_nanos(1);
+        for n in 0..=STRICT_REJECTS + COOLDOWN_REJECTS {
+            if n != 0 {
+                guard.record(t, CaptureOutcome::Rejected);
+            }
+            let before = guard.clone();
+            for delta in [
+                Duration::ZERO,
+                COOLDOWN - tick,
+                COOLDOWN,
+                QUIET_TO_NORMAL - tick,
+                QUIET_TO_NORMAL,
+            ] {
+                assert_eq!(
+                    guard.observed_state(t + delta),
+                    before.clone().state(t + delta)
+                );
+                assert_eq!(guard.state, before.state);
+                assert_eq!(guard.last_reject, before.last_reject);
+                assert_eq!(guard.cooldown_start, before.cooldown_start);
+                assert_eq!(guard.rejects, before.rejects);
+            }
+        }
+        assert_eq!(guard.observed_state(t), GuardState::Cooldown);
+        assert_eq!(guard.observed_state(t + COOLDOWN), GuardState::Strict);
+        assert_eq!(
+            guard.observed_state(t + QUIET_TO_NORMAL),
+            GuardState::Normal
+        );
+        assert!(!guard.allow_wake(t + COOLDOWN - tick, 0.84));
+    }
 
     #[test]
     fn multi_rate_wake_never_moves_the_primary_rejection_or_cooldown_clock() {

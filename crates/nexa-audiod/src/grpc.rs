@@ -37,6 +37,9 @@ use crate::traits::{
 };
 use crate::wake_drop::WakeDrop;
 
+mod microphone_frames;
+use microphone_frames::MicrophoneFrames;
+
 const PLAYBACK_SAMPLE_RATE: u32 = 24_000;
 const UTTERANCE_QUEUE: usize = 64;
 const PLAYBACK_OPEN_RETRY: Duration = Duration::from_millis(120);
@@ -175,7 +178,6 @@ struct AudioDiagnostics {
 }
 
 pub(crate) enum WakeEvent {
-    GuardBlockedFrame,
     PlaybackBlockedFrame,
     Detected,
     NoSpeech,
@@ -451,7 +453,6 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
 
     pub(crate) fn record_wake(&self, room_id: &str, event: WakeEvent) {
         self.increment_wake(room_id, |counts| match event {
-            WakeEvent::GuardBlockedFrame => &mut counts.guard_blocked_frames,
             WakeEvent::PlaybackBlockedFrame => &mut counts.playback_blocked_frames,
             WakeEvent::Detected => &mut counts.detected,
             WakeEvent::NoSpeech => &mut counts.no_speech,
@@ -483,29 +484,8 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         true
     }
 
-    pub(crate) fn update_microphone_frame(
-        &self,
-        room_id: &str,
-        rms: f32,
-        frames_captured: u64,
-        last_frame_unix_ms: u64,
-        peak: Option<nexa_proto::v1::WakePeak>,
-    ) -> Result<(), Status> {
-        let mut snapshot = lock(&self.microphones)?;
-        snapshot.observed_at_unix_ms = last_frame_unix_ms;
-        snapshot.stale = false;
-        if let Some(current) = snapshot
-            .microphones
-            .iter_mut()
-            .find(|status| status.room_id == room_id)
-        {
-            current.state = MicCaptureState::Receiving as i32;
-            current.last_rms = rms;
-            current.frames_captured = frames_captured;
-            current.last_frame_unix_ms = last_frame_unix_ms;
-            current.wake_peak = peak;
-        }
-        Ok(())
+    pub(crate) fn microphone_frames<'a>(&'a self, room_id: &'a str) -> MicrophoneFrames<'a> {
+        MicrophoneFrames::new(&self.microphones, room_id)
     }
 
     pub(crate) fn update_microphone(&self, microphone: MicrophoneRoomStatus) -> Result<(), Status> {
