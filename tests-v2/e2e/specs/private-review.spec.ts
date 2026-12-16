@@ -541,6 +541,95 @@ test('Compara pares de esta página y salta a las diferencias sin copiar lectura
   await expect(page.locator('.signal-pairs, .signal-trials')).toHaveCount(0)
 })
 
+test('Recorre indicios de señal con teclado en una sola página y despeja el foco al cambiarla', async ({ page }) => {
+  test.setTimeout(30_000)
+  await startPrivate(page)
+  await page.goto('/obs')
+  const { read, display } = await openRoom(page)
+  let reads = 0
+  const marker = 'Lectura sintética del canal sin ajustes.'
+  await page.route('**' + captures, async route => {
+    if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
+    reads++
+    const response = await route.fetch()
+    const json = await response.json()
+    const row = json.snapshot.rows[0]
+    const replay = { primary_peak: 0.40 - 1e-9, probe_peak: 0, primary_ms: 80, probe_ms: 80 }
+    const done = { status: 'done', text: marker, guess: row.evaluation.first, replay }
+    const faint = { ...done, replay: { ...replay, primary_peak: Math.fround(0.40) - 2 ** -25 } }
+    delete row.evaluation.replay
+    delete row.evaluation.rate_replay
+    row.evaluation.origin = 'ambiguous'
+    json.snapshot.rows = Array.from({ length: 24 }, (_, i) => ({
+      ...row, index: 9024 - i, duration_ms: 2000, older: false,
+      channels: { live_channel: 1, frames: 25, voice_frames: 12, background_frames: 8,
+        power_ratio_db: [12, 10], clipped_samples: [0, 0], zero_frames: [reads === 1 && i === 0 ? 1 : 0, 0] },
+      signal_trials: { neutral: done, other_neutral: reads === 1 && i === 22 ? faint : done, peak: done, hp100: done },
+    }))
+    await route.fulfill({ response, json })
+  })
+  await read.click()
+  const guide = display.locator('.signal-guide')
+  const summary = guide.locator('summary')
+  const entry = guide.getByRole('button', { name: 'Pedidos y audios incompletos · 2 tramos' })
+  const cards = display.getByRole('article')
+  const step = display.locator('.signal-step')
+  const point = step.locator('p')
+  await expect(cards).toHaveCount(24)
+  await expect(step).toHaveCount(0)
+  const url = page.url()
+  const extra = watchExtraRequests(page)
+  await page.setViewportSize({ width: 375, height: 840 })
+  await summary.press('Enter')
+  await page.keyboard.press('Tab')
+  await expect(entry).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(point).toBeFocused()
+  await expect(point).toContainText('Tramo 2 · Pedidos y audios incompletos · 1 de 2')
+  await expect(point).toContainText('Canal 1 activo · solo este canal alcanza 0,40 en el ensayo OWW')
+  expect(await cards.nth(1).evaluate(el => el.previousElementSibling?.classList.contains('signal-step'))).toBe(true)
+  await cards.nth(1).locator('.signal-trials > summary').press('Escape')
+  await expect(point).toBeFocused()
+  for (const box of [guide, step]) {
+    await expect(box).not.toContainText(marker)
+    await expect(box.locator('[id], a, input, audio, video, form')).toHaveCount(0)
+    expect(await box.innerHTML()).not.toMatch(/9024|9002|data-index/)
+  }
+  for (const width of [1366, 375]) {
+    await page.setViewportSize({ width, height: 840 })
+    expect(await guide.or(step).evaluateAll(nodes => nodes.every(node =>
+      [node, ...node.querySelectorAll('button, p, summary, span')].every(el => {
+        const bounds = el.getBoundingClientRect()
+        return bounds.left >= 0 && bounds.right <= innerWidth && el.scrollWidth <= el.clientWidth
+      })))).toBe(true)
+  }
+  await page.keyboard.press('Tab')
+  await expect(step.getByRole('button', { name: 'Siguiente' })).toBeFocused()
+  await page.keyboard.press('Space')
+  await expect(point).toBeFocused()
+  await expect(point).toContainText('Tramo 24 · Pedidos y audios incompletos · 2 de 2')
+  await expect(point).toContainText('Canal 0 alternativo · 80 ms o más en cero digital')
+  await expect(step.getByRole('button', { name: 'Siguiente' })).toBeDisabled()
+  await expect(cards).toHaveCount(24)
+  await step.getByRole('button', { name: 'Anterior' }).press('Enter')
+  await expect(point).toContainText('Tramo 2 ·')
+  await step.getByRole('button', { name: 'Terminar recorrido' }).press('Enter')
+  await expect(summary).toBeFocused()
+  await expect(entry).toBeHidden()
+  await expect(step).toHaveCount(0)
+  await summary.press('Space')
+  await entry.press('Enter')
+  await expect(point).toBeFocused()
+  expect(page.url()).toBe(url)
+  expect(reads).toBe(1)
+  expect(extra).toEqual([])
+  await display.getByRole('button', { name: 'Ver los más recientes' }).click()
+  await expect(display.locator('.signal-pairs > summary')).toContainText('Diferencias en 0 de 24')
+  await expect(guide.or(step)).toHaveCount(0)
+  await expect(cards).toHaveCount(24)
+  expect(reads).toBe(2)
+})
+
 test('Compara 24 pares de textos sin mediciones OWW y navega a la última diferencia', async ({ page }) => {
   test.setTimeout(30_000)
   await startPrivate(page)
