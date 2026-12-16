@@ -226,13 +226,21 @@ impl Trials {
     }
 
     pub(super) fn valid(&self, row: &Row, panel: Panel) -> bool {
-        let eligible = match row.kind.as_str() {
-            "command" | "incomplete" => (1..=7000).contains(&row.duration_ms),
+        let eligible = match (row.kind.as_str(), &row.evaluation.origin) {
+            ("command" | "incomplete", _) => (1..=7000).contains(&row.duration_ms),
+            // These turns have only the live channel. A channel card
+            // alone neither opts in the reader nor establishes origin.
+            ("recovered", Origin::Recovered) | ("follow_up", Origin::FollowUp) => {
+                panel == Panel::TurnSignals
+                    && row.channels.is_some()
+                    && (80..=6960).contains(&row.duration_ms)
+                    && row.duration_ms.is_multiple_of(80)
+                    && self.other_neutral.is_none()
+            }
             // The card must match this exact interval. It never certifies
             // that a second channel was retained for an ambient recording.
-            "conversation" => {
-                matches!(row.evaluation.origin, Origin::Ambient)
-                    && row.channels.is_some()
+            ("conversation", Origin::Ambient) => {
+                row.channels.is_some()
                     && (800..=6960).contains(&row.duration_ms)
                     && row.duration_ms.is_multiple_of(80)
                     && !row.continues
@@ -274,7 +282,7 @@ impl Reading {
                 .as_ref()
                 .is_some_and(|levels| self.replay.is_none() || !levels.valid(duration_ms))
             || self.trial_voice.as_ref().is_some_and(|voice| {
-                panel != Panel::TrialVoice
+                !panel.supports_trial_voice()
                     || self
                         .levels
                         .as_ref()
@@ -310,6 +318,7 @@ mod tests {
     mod levels;
     mod paired_windows;
     mod trial_voice;
+    mod turn_signals;
     mod windows;
 
     fn sample() -> Value {
@@ -480,12 +489,13 @@ mod tests {
             row["signal_trials"]["other_neutral"]["channel_timing"] =
                 json!({"strong_at_zero":0,"confident_halves":0,"contrast":null});
         }
-        let projected =
-            super::super::page_for_panel(full.clone(), &room, 0, 80, super::Panel::TrialVoice)
+        for panel in [super::Panel::TrialVoice, super::Panel::TurnSignals] {
+            let projected = super::super::page_for_panel(full.clone(), &room, 0, 80, panel)
                 .ok()
                 .unwrap();
-        assert!(projected == full);
-        assert!(projected.to_string().len() < 2 * 1024 * 1024);
+            assert!(projected == full);
+            assert!(projected.to_string().len() < 2 * 1024 * 1024);
+        }
     }
 
     #[test]
