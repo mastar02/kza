@@ -1,4 +1,4 @@
-//! HF5 races at the capture / private worker boundary. The signal, listener
+//! HF5/HF6 races at the capture / private worker boundary. The signal, listener
 //! and review grant are synthetic. Use the real encrypted ring and worker.
 use super::*;
 use crate::grpc::AmbientDemand;
@@ -162,17 +162,28 @@ impl InputFrames {
         assert!(self.entered.try_recv().is_err());
     }
 
-    fn closed(&self, frames: u64, opportunities: u64, assessed: u64, speech_like: u64) {
+    async fn early_windows(&mut self) {
+        for _ in 0..2 {
+            self.frames(25, true, prior(0));
+            let gate = self.gate().await;
+            assert!(gate.step(Some(false)).await);
+            self.joined().await;
+        }
+    }
+
+    fn closed(&self, frames: u64, early: [u64; 3], sustained: [u64; 3]) {
         let current = self.source.hub.coverage(ROOM, 0, GENERATION).unwrap();
         assert_eq!(current.measured_frames, frames);
-        assert_eq!(
-            current.channel_floor.unwrap().peer_voice,
+        let floor = current.channel_floor.unwrap();
+        let counts = |[opportunities, assessed, speech_like]: [u64; 3]| {
             Some(PrivatePeerVoice {
                 opportunities,
                 assessed,
                 speech_like,
             })
-        );
+        };
+        assert_eq!(floor.early_voice, counts(early));
+        assert_eq!(floor.peer_voice, counts(sustained));
     }
 }
 
@@ -181,16 +192,17 @@ async fn busy_slot_does_not_queue_or_block_capture_or_rewrite_a_closed_block() {
     let mut input = InputFrames::new();
     let _grant = input.open(7);
     input.frames(32, false, prior(0));
-    input.frames(75, true, prior(0));
+    input.early_windows().await;
+    input.frames(25, true, prior(0));
     let gate = input.gate().await;
     input.frames(25, true, prior(0));
     input.frames(650, false, prior(0));
-    input.closed(750, 2, 0, 0);
+    input.closed(750, [2, 2, 0], [2, 0, 0]);
     assert!(gate.step(Some(true)).await);
     input.joined().await;
-    input.closed(750, 2, 0, 0);
+    input.closed(750, [2, 2, 0], [2, 0, 0]);
     input.frames(750, false, prior(0));
-    input.closed(1500, 2, 1, 1);
+    input.closed(1500, [2, 2, 0], [2, 1, 1]);
 }
 
 #[tokio::test]
@@ -198,10 +210,11 @@ async fn revoked_in_flight_cannot_charge_an_opportunity_of_the_next_grant() {
     let mut input = InputFrames::new();
     let old = input.open(7);
     input.frames(32 + 675, false, prior(0));
+    input.early_windows().await;
     let bound = prior(0);
-    input.frames(75, true, bound);
+    input.frames(25, true, bound);
     let gate = input.gate().await;
-    input.closed(750, 1, 0, 0);
+    input.closed(750, [2, 2, 0], [1, 0, 0]);
     assert!(gate.step(None).await);
     // Remove just the witness first. The epoch, demand, lease and task
     // are unchanged, so the clock and the ring cannot explain this veto.
@@ -214,7 +227,7 @@ async fn revoked_in_flight_cannot_charge_an_opportunity_of_the_next_grant() {
     assert!(input.source.hub.coverage(ROOM, 0, GENERATION).is_none());
     input.frames(32 + 675, false, prior(0));
     input.frames(75, true, prior(0));
-    input.closed(750, 1, 0, 0);
+    input.closed(750, [2, 0, 0], [1, 0, 0]);
     assert!(!gate.step(Some(true)).await);
     input.joined().await;
 
@@ -223,7 +236,7 @@ async fn revoked_in_flight_cannot_charge_an_opportunity_of_the_next_grant() {
     assert!(fresh.step(Some(false)).await);
     input.joined().await;
     input.frames(725, false, prior(0));
-    input.closed(1500, 2, 1, 0);
+    input.closed(1500, [2, 0, 0], [2, 1, 0]);
 }
 
 #[tokio::test]
@@ -232,9 +245,12 @@ async fn deadline_is_charged_to_the_source_before_and_during_the_call() {
     let _grant = input.open(7);
     let aged = prior(500);
     input.frames(32, false, aged);
-    input.frames(75, true, aged);
-    // A worker ran and returned without entering the model.
-    input.joined().await;
+    // Both early workers and the first sustained worker return
+    // before entering the model. Never race an expired worker.
+    for _ in 0..3 {
+        input.frames(25, true, aged);
+        input.joined().await;
+    }
     let bound = prior(0);
     input.frames(25, true, bound);
     let gate = input.gate().await;
@@ -251,5 +267,64 @@ async fn deadline_is_charged_to_the_source_before_and_during_the_call() {
     assert!(fresh.step(Some(true)).await);
     input.joined().await;
     input.frames(625, false, prior(0));
-    input.closed(750, 3, 1, 1);
+    input.closed(750, [2, 0, 0], [3, 1, 1]);
+}
+
+#[tokio::test]
+async fn an_early_worker_cannot_spend_a_later_band_or_modify_a_closed_block() {
+    let mut input = InputFrames::new();
+    let _grant = input.open(7);
+    input.frames(32, false, prior(0));
+    input.frames(25, true, prior(0));
+    let gate = input.gate().await;
+    // Keep the first call busy beyond the next three opportunities.
+    // They must be counted without inferring, queuing or blocking.
+    input.frames(75, true, prior(0));
+    input.frames(650, false, prior(0));
+    input.closed(750, [2, 0, 0], [2, 0, 0]);
+    assert!(gate.step(Some(true)).await);
+    input.joined().await;
+    input.closed(750, [2, 0, 0], [2, 0, 0]);
+    input.frames(750, false, prior(0));
+    input.closed(1500, [2, 1, 1], [2, 0, 0]);
+}
+
+#[tokio::test]
+async fn an_early_window_ending_the_block_is_credited_only_to_the_next_snapshot() {
+    let mut input = InputFrames::new();
+    let _grant = input.open(7);
+    input.frames(32 + 725, false, prior(0));
+    input.frames(25, true, prior(0));
+    let gate = input.gate().await;
+    input.closed(750, [1, 0, 0], [0, 0, 0]);
+    assert!(gate.step(Some(true)).await);
+    input.joined().await;
+    input.closed(750, [1, 0, 0], [0, 0, 0]);
+    input.frames(25, true, prior(0));
+    let second = input.gate().await;
+    assert!(second.step(Some(false)).await);
+    input.joined().await;
+    input.frames(725, false, prior(0));
+    input.closed(1500, [2, 2, 1], [0, 0, 0]);
+}
+
+#[tokio::test]
+async fn replacing_the_source_cancels_an_early_result_even_with_the_same_room_and_epoch() {
+    let mut input = InputFrames::new();
+    let _grant = input.open(7);
+    input.frames(32 + 725, false, prior(0));
+    input.frames(25, true, prior(0));
+    let gate = input.gate().await;
+    input.closed(750, [1, 0, 0], [0, 0, 0]);
+    assert!(gate.step(None).await);
+    let (mut replacement, _rx) = capture_ring();
+    let (_room, closed) = watch::channel(false);
+    let _new = input
+        .source
+        .hub
+        .register(&mut replacement, ROOM, 0, closed)
+        .unwrap();
+    assert!(!gate.step(Some(true)).await);
+    input.joined().await;
+    assert!(input.source.hub.coverage(ROOM, 0, GENERATION).is_none());
 }

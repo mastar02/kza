@@ -184,7 +184,7 @@ impl Meter {
         step: PrimaryStep,
         low: bool,
         floor: Option<(Floor, Option<Frame>)>,
-    ) -> Option<Totals> {
+    ) -> Option<(floor::Band, Totals)> {
         if !self.current(generation, p.bound) {
             *self = Self {
                 start: Some((generation, p.bound)),
@@ -304,8 +304,8 @@ impl PrivateProbe {
             floor.map(|(level, frame, source)| (level, source.hub.peer.is_some().then_some(frame)));
         let interval = meter.measure(self.generation, self.position, pair, step, low, observation);
         drop(meter);
-        if let (Some(totals), Some((_, _, source))) = (interval, floor) {
-            source.try_peer(self, totals);
+        if let (Some((band, totals)), Some((_, _, source))) = (interval, floor) {
+            source.try_peer(self, band, totals);
         }
     }
 }

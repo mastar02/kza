@@ -3,7 +3,24 @@ use super::Floor;
 use crate::channel_comparison::{Frame, Totals};
 use crate::dsp::FRAME_SAMPLES;
 use crate::signal_watchdog::RUN_FRAMES;
-use nexa_proto::v1::PrivateChannelFloor;
+use nexa_proto::v1::{PrivateChannelFloor, PrivatePeerVoice};
+
+/// Travel with the authenticated span. By completion the live streak may
+/// have ended or crossed the boundary between the two counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Band {
+    Early,
+    Sustained,
+}
+
+impl Band {
+    pub(super) fn counter(self, totals: &mut PrivateChannelFloor) -> &mut Option<PrivatePeerVoice> {
+        match self {
+            Self::Early => &mut totals.early_voice,
+            Self::Sustained => &mut totals.peer_voice,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Meter {
@@ -15,7 +32,10 @@ pub(super) struct Meter {
 impl Meter {
     /// No PCM here. Retain only the authenticated span of the most recent
     /// non-overlapping 25-frame interval within this uninterrupted run.
-    pub(super) fn interval(&mut self, pair: Option<(Floor, Option<Frame>)>) -> Option<Totals> {
+    pub(super) fn interval(
+        &mut self,
+        pair: Option<(Floor, Option<Frame>)>,
+    ) -> Option<(Band, Totals)> {
         const LEN: usize = 25;
         const _: () = assert!(RUN_FRAMES == 3 * LEN);
         self.observe(pair.map(|(level, _)| level));
@@ -23,8 +43,11 @@ impl Meter {
             self.batch = None;
             return None;
         };
-        let voice = self.totals.peer_voice.get_or_insert_default();
-        if self.consecutive <= RUN_FRAMES - LEN {
+        // A valid pair and a configured peer distinguish a measured zero
+        // in both bands from absence of the diagnostic.
+        self.totals.peer_voice.get_or_insert_default();
+        self.totals.early_voice.get_or_insert_default();
+        if self.consecutive == 0 {
             self.batch = None;
             return None;
         }
@@ -39,12 +62,20 @@ impl Meter {
         }
         // Include expired or unavailable spans in the denominator, even
         // when the worker is busy. Absence of an assessment is not silence.
+        let band = if self.consecutive < RUN_FRAMES {
+            Band::Early
+        } else {
+            Band::Sustained
+        };
+        let voice = band.counter(&mut self.totals).as_mut()?;
         voice.opportunities = voice.opportunities.saturating_add(1);
-        self.batch.take()
+        Some((band, self.batch.take()?))
     }
 
     pub(super) fn observe(&mut self, pair: Option<Floor>) {
         let Some(level) = pair else {
+            // Discontinuities can arrive directly from the coverage meter.
+            self.batch = None;
             self.consecutive = 0;
             return;
         };
@@ -107,6 +138,7 @@ mod tests {
                     peer_raised: 2,
                     peer_strong: 1,
                     peer_voice: None,
+                    early_voice: None,
                 }
             );
             m.observe(None);
@@ -122,19 +154,43 @@ mod tests {
 
     #[test]
     fn opportunity_at_75_and_every_25_never_inherits_the_previous_run() {
-        for n in [0, 25, 49, 50, 74, 75, 99, 100, 101, 751] {
+        for n in [0, 1, 24, 25, 26, 49, 50, 51, 74, 75, 99, 100, 101, 751] {
             let mut m = Meter::default();
             for gap in [None, Some((Above, Some(Frame::default())))] {
                 for i in 1..=n {
-                    let batch = m.interval(Some((StrongPeer, Some(Frame::default()))));
-                    assert_eq!(batch.is_some(), i >= 75 && i % 25 == 0, "frame {i}");
+                    let band = m
+                        .interval(Some((StrongPeer, Some(Frame::default()))))
+                        .map(|(band, _)| band);
+                    assert_eq!(
+                        band == Some(Band::Sustained),
+                        i >= 75 && i % 25 == 0,
+                        "frame {i}"
+                    );
+                    assert_eq!(band == Some(Band::Early), matches!(i, 25 | 50), "frame {i}");
                 }
                 assert!(m.interval(gap).is_none());
             }
+            let early = m.totals.early_voice.unwrap_or_default();
+            assert_eq!(early.opportunities, 2 * (n as u64 / 25).min(2));
+            assert_eq!((early.assessed, early.speech_like), (0, 0));
             let v = m.totals.peer_voice.unwrap_or_default();
             assert_eq!(v.opportunities, 2 * (n as u64 / 25).saturating_sub(2));
             assert_eq!((v.assessed, v.speech_like), (0, 0));
         }
+    }
+
+    #[test]
+    fn missing_peer_support_is_not_an_observed_zero() {
+        let mut m = Meter::default();
+        for _ in 0..100 {
+            assert!(m.interval(Some((StrongPeer, None))).is_none());
+        }
+        assert_eq!((m.totals.runs, m.totals.sustained), (1, 26));
+        assert_eq!(m.totals.peer_voice, None);
+        assert_eq!(m.totals.early_voice, None);
+        assert!(m.interval(Some((Above, Some(Frame::default())))).is_none());
+        assert_eq!(m.totals.peer_voice, Some(Default::default()));
+        assert_eq!(m.totals.early_voice, Some(Default::default()));
     }
 
     #[test]
@@ -151,6 +207,7 @@ mod tests {
                 peer_raised: u64::MAX,
                 peer_strong: u64::MAX,
                 peer_voice: None,
+                early_voice: None,
             },
         };
         let before = m.totals;

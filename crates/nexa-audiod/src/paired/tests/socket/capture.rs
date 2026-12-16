@@ -89,12 +89,14 @@ async fn run(trial: Trial) {
         let called = observed.clone();
         let hub = Arc::get_mut(&mut service).unwrap().paired.as_mut().unwrap();
         hub.peer = Some(Arc::new(move |pcm, valid| {
-            // The 75th low frame is the *last* quiet peer. A single
-            // off-by-one, channel swap or spliced partial frame fails this.
+            // Only the fifth window ends on frame 75 of a run. The others
+            // end on 25 or 50. Check every sample before returning a bit.
             assert!(valid());
             assert_eq!(pcm.len(), 25 * N * 2);
+            let window = called.load(std::sync::atomic::Ordering::Acquire);
+            let last = [124_i16, 149, 199, 224, 1, 278, 303, 353, 378][window];
             for (i, raw) in pcm.as_chunks::<{ 2 * N }>().0.iter().enumerate() {
-                let level = if i == 24 { 1_i16 } else { 512_i16 };
+                let level = if i == 24 { last } else { 512 };
                 assert!(
                     raw.as_chunks::<2>()
                         .0
@@ -103,7 +105,7 @@ async fn run(trial: Trial) {
                 );
             }
             called.fetch_add(1, std::sync::atomic::Ordering::Release);
-            Some(live == 0)
+            Some(if window == 4 { live == 0 } else { live == 1 })
         }));
     }
     let hub = service.paired.as_ref().unwrap();
@@ -211,30 +213,59 @@ async fn run(trial: Trial) {
     let renewed = unix_ms();
     until(|| unix_ms() > renewed).await;
     if let Some(pairs) = stereo {
-        // Give the diagnostic an unambiguous slot before the next batch
-        // of this accelerated stream. No partial block is ever visible.
-        floor::through(&service, &pairs, 250).await;
-        until(|| observed.load(std::sync::atomic::Ordering::Acquire) == 1).await;
+        // Let the accelerated producer reach each opportunity without
+        // running ahead of the worker. Only this fixture serializes the
+        // blocking pool, so the barrier also waits for the bit to commit.
+        for (i, end) in [125, 150, 200, 225, 250, 279, 304, 354, 379]
+            .into_iter()
+            .enumerate()
+        {
+            floor::through(&service, &pairs, end).await;
+            until(|| observed.load(std::sync::atomic::Ordering::Acquire) == i + 1).await;
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        }
         floor::through(&service, &pairs, 420).await;
         coverage::verify_absent(&service, &witness).await;
         let _next = renew().await;
         floor::through(&service, &pairs, 840).await;
         floor::verify(&service, &witness).await;
-        let voice = coverage::view(&service, Some(witness.connect_info()), &["hf5"])
+        let legacy = coverage::view(&service, Some(witness.connect_info()), &["hf5"])
             .await
-            .unwrap()
-            .channel_floor
-            .unwrap()
-            .peer_voice
             .unwrap();
+        let voice = legacy.channel_floor.unwrap().peer_voice.unwrap();
+        assert!(legacy.channel_floor.unwrap().early_voice.is_none());
         assert_eq!(voice.opportunities, 1);
         assert_eq!(voice.assessed, 1);
         assert_eq!(
             voice.speech_like,
             u64::from(matches!(trial, Trial::Stereo(0)))
         );
-        assert_eq!(observed.load(std::sync::atomic::Ordering::Acquire), 1);
-        assert!(coverage::view(&service, None, &["hf5"]).await.is_none());
+        let mut full = coverage::view(&service, Some(witness.connect_info()), &["hf6"])
+            .await
+            .unwrap();
+        let early = full
+            .channel_floor
+            .as_mut()
+            .unwrap()
+            .early_voice
+            .take()
+            .unwrap();
+        assert_eq!((early.opportunities, early.assessed), (8, 8));
+        assert_eq!(
+            early.speech_like,
+            if matches!(trial, Trial::Stereo(1)) {
+                8
+            } else {
+                0
+            }
+        );
+        assert_eq!(full, legacy);
+        assert_eq!(observed.load(std::sync::atomic::Ordering::Acquire), 9);
+        assert!(
+            timeout(Duration::from_millis(40), public.next())
+                .await
+                .is_err()
+        );
         drop(public);
         coverage::verify_absent(&service, &witness).await;
         return finish.await;
@@ -348,11 +379,18 @@ async fn private_meter_is_not_a_detector_or_a_public_or_durable_snapshot() {
         .unwrap();
 }
 
-#[tokio::test]
-async fn stereo_capture_reports_the_current_frame_only_in_private_floor_blocks() {
-    for live in [0, 1] {
-        timeout(Duration::from_secs(8), run(Trial::Stereo(live)))
-            .await
-            .unwrap();
-    }
+#[test]
+fn stereo_capture_reports_the_current_frame_only_in_private_floor_blocks() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            for live in [0, 1] {
+                timeout(Duration::from_secs(8), run(Trial::Stereo(live)))
+                    .await
+                    .unwrap();
+            }
+        });
 }
