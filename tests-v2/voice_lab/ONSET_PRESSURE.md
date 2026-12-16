@@ -122,3 +122,53 @@ done
 
 Guardar por separado commits, huellas y salidas. Validar el cierre y las
 huellas contra el plan y los dos árboles antes de comparar con Python.
+
+## Comparación y verificación de LP4
+
+Usar un checkout limpio con el evaluador y ambos objetos Git disponibles
+localmente. Las versiones definitivas de los productores son
+`2b877e3bacd21763a246fb3b21d76ad57d123b42` (A) y
+`f5483df8bf638e03884db476223111bfff40b7aa` (B). Conservar las variables
+`L` y `D` anteriores y asignar a `SA` y `SB` las huellas SHA-256 registradas
+al obtener los dos JSONL. Todas las rutas deben ser absolutas y canónicas
+fuera de Git. El plan lleva su huella fija en el evaluador.
+
+```bash
+set -euo pipefail
+umask 077
+args=("$L" "$L/rc33lp2/plan.json" --a "$D/A.jsonl" "$SA" --b "$D/B.jsonl" "$SB" --report "$D/LP4.json")
+python -B tests-v2/voice_lab/onset_pressure.py "${args[@]}"
+# SR es el valor sha256 emitido por la comparación y conservado por separado.
+python -B tests-v2/voice_lab/onset_pressure.py "${args[@]}" --verify "$SR"
+```
+
+La comparación crea un informe nuevo. La verificación repite el cálculo
+desde las entradas y exige los mismos bytes y huella. El informe omite
+identificadores de ondas, textos y PCM. `groups.all` agrupa todo el banco.
+`groups.requests` incluye `actions`. Los demás controles se separan en
+`named_controls` y `unnamed_controls`. Se desglosa por `banks.<banco>.<grupo>`
+y por `voices.<banco>.<ordinal>`. Un contador omitido equivale a cero.
+
+- `waves.n` cuenta ondas. `runs_per_arm` incluye los dos controles y las
+  posiciones físicas únicas. `control` cuenta una sola vez el control
+  verificado. `pressure` cuenta cada posición física una vez y se separa
+  en `prefix` y `wav`. `no_crossing_pressure` y `no_causal_pressure`
+  pueden solaparse. Las referencias `annotated_31` a `causal_35` presentan
+  intentos, motivos, coincidencias con posiciones previas (`alias`) y
+  recorridos elegibles (`n`). No se suman entre sí.
+- Los cambios de cobertura, geometría, exposición y entregas comparan
+  cada posición con su control sin pulso. `coverage` mide muestras del
+  **primer** clip dentro del intervalo anotado. `complete_a` y `complete_b`
+  exigen una única entrega íntegra sin marca en ese brazo.
+  `quiet_strong_rejected32` cuenta fondo de +1 a +30, voz en +32 y
+  NoSpeech en +32. Es un diagnóstico parcial de la oportunidad de LP3.
+- `marked_a`, `marked_b` y `new_mark` cuentan publicaciones incluidas las
+  posteriores. `new_mark_late` indica comienzo perdido según la anotación,
+  `new_mark_causal_late` según el primer cuadro de voz y
+  `new_mark_disagree` desacuerdo entre ambas cuando existen. Una marca
+  nueva sobre cualquier clip íntegro de un pedido activa
+  `review_whole_requests`. `review_contested` alerta sobre una marca nueva
+  con ambigüedad o sin victoria única. `owner_unknown` evita atribuir
+  un disparo cuando la traza registra descartes. Las recuperaciones y
+  bloqueos de reproducción nulos en `native_invariants` son exigencias
+  del ensayo nativo. Ninguna diferencia de audio entre A y B se acepta.
