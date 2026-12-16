@@ -9,6 +9,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "voice-lab")]
+mod synthetic_rank;
+
 const OVERLAP_WINDOW: Duration = Duration::from_millis(1_500);
 const RETENTION_WINDOW: Duration = Duration::from_secs(15);
 // Never wait on the normal path. A completed second microphone can only
@@ -203,6 +206,8 @@ impl Claim {
 
 #[derive(Debug, Default)]
 struct State {
+    #[cfg(feature = "voice-lab")]
+    audit: Option<synthetic_rank::Audit>,
     next_id: u64,
     last_activity: Option<Instant>,
     claims: Vec<Claim>,
@@ -485,6 +490,8 @@ impl WakeArbiter {
             wake_score: sanitize(wake_score),
             won: false,
         });
+        #[cfg(feature = "voice-lab")]
+        state.record_rank("begin", id, None);
         if self.simulate_group {
             state.group = Group::start(&state.claims, live);
         }
@@ -519,6 +526,16 @@ impl WakeArbiter {
         let Some(index) = state.claims.iter().position(|claim| claim.id == id) else {
             return;
         };
+        #[cfg(feature = "voice-lab")]
+        state.record_rank(
+            match exit {
+                Exit::Aborted => "abort",
+                Exit::Rejected => "rejected",
+                Exit::NoSpeech => "no_speech",
+            },
+            id,
+            None,
+        );
         let withdrawn = state.claims.remove(index);
         state.note_activity(Instant::now());
         let invalid_endpoint = exit != Exit::Aborted;
@@ -569,6 +586,8 @@ impl WakeArbiter {
         let Some(index) = state.claims.iter().position(|claim| claim.id == id) else {
             return (ArbitrationOutcome::Expired, None, SourceEvidence::default());
         };
+        #[cfg(feature = "voice-lab")]
+        state.record_rank("finish", id, Some(final_rms));
         state.claims[index].peak_rms = state.claims[index].peak_rms.max(final_rms);
         state.note_activity(now);
         state.claims[index].completed_at = Some(now);
