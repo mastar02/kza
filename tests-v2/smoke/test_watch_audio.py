@@ -1,0 +1,219 @@
+"""Only artificial protobufs and loop-free stubs for the passive, read-only probe."""
+
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from pathlib import Path
+import struct
+import subprocess
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "deploy/nexa"
+SPEC = spec_from_file_location("watch_audio", SCRIPTS / "watch_audio.py")
+watch = module_from_spec(SPEC)
+SPEC.loader.exec_module(watch)
+
+
+def encode(n):
+    buf = bytearray()
+    while n >= 128:
+        buf.append(128 | (n & 127))
+        n >>= 7
+    buf.append(n)
+    return bytes(buf)
+
+
+def field(tag, value):
+    if type(value) is bytes:
+        return encode(tag << 3 | 2) + encode(len(value)) + value
+    if type(value) is float:
+        return encode(tag << 3 | 5) + struct.pack("<f", value)
+    return encode(tag << 3) + encode(value)
+
+
+def health(service, ms=200, state=1, omit=None, extra=b""):
+    brain = service == b"nexa-brain"
+    keys = watch.BRAIN if brain else watch.AUDIO
+    detail = b"private_do_not_return; token=private_do_not_return"
+    if brain:
+        detail += b"; voice_stream=connected"
+    for i, name in enumerate(keys):
+        if name != omit:
+            detail += f"; {name}={i}".encode()
+    return field(1, service) + field(3, state) + field(4, ms) + field(5, detail + extra)
+
+
+def mic(room=b"escritorio", rms=0.02, state=2, age=30, more=b""):
+    data = (
+        field(1, room)
+        + field(2, b"private_do_not_return")
+        + field(3, b"private_do_not_return")
+    )
+    data += field(4, state) + field(5, rms) + field(6, 123456) + field(7, 1)
+    data += field(8, 135790) + field(9, 0)
+    if age is not None:
+        data += field(10, age)
+    data += (
+        field(11, 1)
+        + field(14, 1)
+        + field(16, field(1, 25) + field(7, 3) + field(10, 7))
+    )
+    data += field(17, b"private_do_not_return")
+    return field(3, data + more)
+
+
+def observe(rooms, before=None, after=None, brain=None):
+    regular = health(b"nexa-audiod")
+    replies = iter([before or regular, after or regular])
+    return watch.observe(
+        lambda: watch.fields(next(replies)),
+        lambda: watch.fields(rooms),
+        lambda: watch.fields(brain or health(b"nexa-brain")),
+    )
+
+
+def test_projects_only_expected_typed_fields_and_preserves_missing_rooms():
+    data = observe(mic() + mic(b"hall", 0.0, 4, None) + field(5, 0))
+    assert data["listeners"] == 0 and data["connected"] is True
+    assert set(data["rooms"]) == {"hall", "escritorio"}
+    assert data["rooms"]["escritorio"] == {
+        "state": 2,
+        "signal": True,
+        "age_ms": 30,
+        "frames": 123456,
+        "stale": False,
+        "recoveries": 1,
+        "failed": 1,
+        "bad": True,
+        "detected": 25,
+        "silent": 0,
+        "incomplete": 0,
+        "yielded": 0,
+        "selected": 0,
+        "published": 0,
+        "dropped": 3,
+        "recovered": 0,
+        "guard_frames": 0,
+        "playback_frames": 7,
+    }
+    assert data["rooms"]["hall"]["age_ms"] is None
+    assert data["rooms"]["hall"]["signal"] is False
+    assert data["brain"]["stale_captures"] == 9
+    assert data["audio"]["playbacks_failed"] == 9
+    assert not any(
+        t in json.dumps(data) for t in ("private_do_not_return", "token", "135790")
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        mic(),
+        mic() + mic() + field(5, 1),
+        mic(b"office") + field(5, 1),
+        mic(rms=float("nan")) + field(5, 1),
+        mic(state=6) + field(5, 1),
+        mic(more=field(1, b"hall")) + field(5, 1),
+        field(5, 1 << 32),
+        field(5, 1) * 2,
+        field(5, 1) + b"\x1a\x40abc",
+        b"\x80" * 11,
+    ],
+)
+def test_no_false_success_for_malformed_snapshots(message):
+    with pytest.raises((ValueError, KeyError, IndexError, struct.error)):
+        observe(message)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        dict(after=health(b"nexa-audiod", ms=1)),
+        dict(before=health(b"nexa-audiod", omit="capture_dc_runs")),
+        dict(brain=health(b"nexa-audiod")),
+        dict(brain=health(b"nexa-brain", extra=b"; voice_stream=offline")),
+        dict(brain=health(b"nexa-brain", extra=b"; queue_full=0")),
+        dict(brain=health(b"nexa-brain", state=4)),
+    ],
+)
+def test_restart_missing_gauge_or_repeated_counter_is_unknown(override):
+    with pytest.raises((ValueError, KeyError)):
+        observe(mic() + field(5, 1), **override)
+
+
+def test_retry_is_a_new_sample_without_journal_or_voice_rpc(capsys, monkeypatch):
+    paths = []
+
+    class Client:
+        def unary_unary(self, name):
+            paths.append(name)
+
+            def call(request, **options):
+                assert request == b""
+                assert options == {"timeout": 1, "wait_for_ready": False}
+                if name == "/nexa.v1.AudioService/GetHealth":
+                    return health(b"nexa-audiod")
+                if name == "/nexa.v1.AudioService/GetMicrophones":
+                    return mic() + field(5, 1)
+                assert name == "/nexa.v1.BrainControlService/GetHealth"
+                return health(b"nexa-brain")
+
+            return call
+
+    def forbidden(*_):
+        pytest.fail("should not be called in sample mode")
+
+    monkeypatch.setattr(watch, "command", forbidden)
+    assert watch.collect(1, 10, Client(), Client()) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert len(paths) == 3 and record["v"] == 1 and record["ms"] >= 0
+    assert record["rooms"]["escritorio"]["frames"] == 123456
+
+    clock = [0]
+
+    def now():
+        return clock[0]
+
+    def wait(seconds):
+        clock[0] += round(seconds * 1e9)
+
+    def read():
+        clock[0] += 15_000_000
+        if clock[0] < 1e9:
+            raise ValueError("private_do_not_return")
+        return observe(mic() + field(5, 1))
+
+    assert watch.series(3, 10, read, now=now, wait=wait) == 0
+    output = capsys.readouterr()
+    assert not output.err and "private_do_not_return" not in output.out
+    rows = list(map(json.loads, output.out.splitlines()))
+    assert [r["ms"] for r in rows] == [0, 10000, 20000]
+    assert rows[0] == {"v": 1, "ms": 0, "error": True}
+    assert clock[0] == 20_015_000_000
+    assert watch.series(1, 10, lambda: 1 / 0, now=now, wait=wait) == 1
+    assert json.loads(capsys.readouterr().out) == {"v": 1, "ms": 0, "error": True}
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [
+        ["--samples", "0"],
+        ["--samples", "8642"],
+        ["--once", "--samples", "1"],
+        ["--interval", "3601", "--samples", "2"],
+        ["--samples", "1.1"],
+        ["--samples", "3", "--host", "--bad"],
+        ["--interval", ""],
+        ["--samples", ""],
+        ["--samples", "001"],
+        ["--samples", "11 2"],
+    ],
+)
+def test_bad_arguments_fail_before_ssh(opts, tmp_path):
+    done = subprocess.run(
+        ["/bin/bash", SCRIPTS / "watch-audiod-arch.sh", *opts],
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        timeout=3,
+    )
+    assert done.returncode == 2 and not done.stdout
