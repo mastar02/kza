@@ -62,6 +62,15 @@ async function openLevels(root: HTMLElement, index = 0) {
   return box
 }
 
+async function openVoice(box: HTMLElement) {
+  const detail = box.querySelector<HTMLDetailsElement>('details.trial-voice')!
+  expect(detail.open).toBe(false)
+  expect(detail.querySelector('dl, p')).toBeNull()
+  detail.querySelector('summary')!.click()
+  await vi.waitFor(() => expect(detail.querySelector('dl')).not.toBeNull())
+  return detail
+}
+
 async function openWindows(box: HTMLElement) {
   const detail = box.querySelector<HTMLDetailsElement>('details.windows')!
   expect(detail.open).toBe(false)
@@ -92,7 +101,7 @@ describe('clip levels in private transcripts', () => {
     try {
       expect(target.querySelectorAll('details.signal-levels')).toHaveLength(1)
       const box = await openLevels(target)
-      expect(box.querySelector('details.windows')).toBeNull()
+      expect(box.querySelector('details.windows, .trial-voice')).toBeNull()
       expect(box.querySelector('summary')?.textContent).toContain('4 de 4 variantes')
       expect(box.querySelector('caption')?.textContent).toContain('2.000 ms · 32.000 muestras')
       expect([...box.querySelectorAll('th[scope="col"]')].map(t => t.textContent))
@@ -127,6 +136,55 @@ describe('clip levels in private transcripts', () => {
       expect(load).not.toHaveBeenCalled()
       expect(storage).not.toHaveBeenCalled()
       expect(request).not.toHaveBeenCalled()
+    } finally {
+      await unmount(view)
+    }
+    expect(target.textContent).toBe('')
+  })
+
+  it('compares activity only on request and keeps a missing reading distinct from zero', async () => {
+    const activity = { frames: 25, voiced: 16, strong: 12, longest: 6 }
+    const source = { ...row, signal_trials: {
+      ...row.signal_trials,
+      neutral: { ...trial, trial_voice: activity },
+      other_neutral: { ...missing, trial_voice: { frames: 25, voiced: 0, strong: 0, longest: 0 } },
+      peak: { ...row.signal_trials.peak, trial_voice: { ...activity, strong: 1, longest: 1 } },
+    } }
+    const page = privatePage([source], 'fixture', 'revision', 0)
+    const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected request'))
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const target = document.createElement('div')
+    const load = vi.fn()
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load, close() {} } })
+    try {
+      expect(target.querySelector('.trial-voice')).toBeNull()
+      const box = await openLevels(target)
+      const detail = await openVoice(box)
+      expect(detail.querySelector('summary')?.textContent).toContain('3 de 4 variantes')
+      expect(detail.textContent).toContain('bloques completos de 80 ms')
+      expect(detail.textContent).toContain('0,5')
+      expect(detail.textContent).toContain('RMS ≥ 0,006')
+      expect(detail.textContent).toContain('no identifican palabras')
+      const cards = [...detail.querySelectorAll('.measure')]
+      expect(cards.map(c => c.querySelector('strong')?.textContent)).toEqual([
+        'Canal 1 activo', 'Canal 0 alternativo', 'Pico objetivo 75 %', 'Pasaaltos 100 Hz + pico',
+      ])
+      expect(cards.map(c => [...c.querySelectorAll('dd')].map(x => x.textContent?.trim()))).toEqual([
+        ['16 de 25', '12', '480 ms · 6 bloques'], ['0 de 25', '0', '0 ms · 0 bloques'],
+        ['16 de 25', '1', '80 ms · 1 bloque'], [],
+      ])
+      expect(cards[3]?.textContent).toContain('Sin medición de voz')
+      expect(detail.querySelector('audio, video, button, a, form, input, [title], [hidden]')).toBeNull()
+      expect(detail.textContent).not.toMatch(/NaN|Infinity|Nexa|Casa ficticia/)
+      detail.querySelector('summary')!.click()
+      await vi.waitFor(() => expect(detail.querySelector('dl, p')).toBeNull())
+      await openVoice(box)
+      box.querySelector('summary')!.click()
+      await vi.waitFor(() => expect(target.querySelector('.trial-voice')).toBeNull())
+      expect((await openLevels(target)).querySelector('.trial-voice[open]')).toBeNull()
+      expect(request).not.toHaveBeenCalled()
+      expect(load).not.toHaveBeenCalled()
+      expect(storage).not.toHaveBeenCalled()
     } finally {
       await unmount(view)
     }
@@ -235,7 +293,8 @@ describe('clip levels in private transcripts', () => {
 
   it('keeps missing measurements separate from silence on a partial block after failed recognition', async () => {
     const n = incomplete.duration_ms * 16
-    const failed = { ...missing, levels: { ...near, samples: n, peak_abs: 32768, zero_run: 1 } }
+    const failed = { ...missing, levels: { ...near, samples: n, peak_abs: 32768, zero_run: 1 },
+      trial_voice: { frames: 63, voiced: 20, strong: 4, longest: 2 } }
     const page = privatePage([{ ...incomplete, signal_trials: { ...incomplete.signal_trials, peak: failed } }],
       'fixture', 'revision', 0)
     const target = document.createElement('div')
@@ -247,6 +306,9 @@ describe('clip levels in private transcripts', () => {
       expect(box.querySelectorAll('td[colspan="2"]')).toHaveLength(2)
       expect(box.querySelector('tbody tr')?.textContent).toContain('Sin medición')
       expect(box.textContent).toContain('0,0625 ms')
+      const detail = await openVoice(box)
+      expect(detail.textContent).toContain('tramo final de 40 ms')
+      expect(detail.textContent).toContain('20 de 63')
       expect(box.textContent).toContain('0,0')
       expect(target.textContent).toContain('No se envió a ejecución')
       expect(target.textContent).toContain('filtro de calidad')
@@ -263,7 +325,9 @@ describe('private measurements are retired with the page', () => {
   type Stage = 'capture' | 'confirmation'
   async function openReader(delay?: { stage: Stage; wait: Promise<void>; held: () => void }) {
     const review = { enabled: true, private_mode: true, persistence_failed: false, revision: 'test' }
-    const reads: { revision: string; rate_replay: boolean; quality_reasons: boolean; channel_timing: boolean }[] = []
+    const reads: {
+      revision: string; rate_replay: boolean; quality_reasons: boolean; channel_timing: boolean; trial_voice: boolean
+    }[] = []
     const target = document.createElement('div')
     const live = new EventTarget()
     const frames: string[] = []
@@ -281,7 +345,7 @@ describe('private measurements are retired with the page', () => {
         const type = JSON.parse(data).type
         frames.push(type)
         if (type === 'live_ack') visibleOnAck.push(!!target.querySelector(
-          '.signal-levels, .text-pairs, .signal-pairs, .rate-replay, .signal-guide, .paired-guide, .signal-step, .quality-note, .channel-timing'))
+          '.signal-levels, .text-pairs, .signal-pairs, .rate-replay, .signal-guide, .paired-guide, .signal-step, .quality-note, .trial-voice, .channel-timing'))
       }
     })
     const receive = (value: object) => live.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(value) }))
@@ -321,6 +385,7 @@ describe('private measurements are retired with the page', () => {
         }] : [{ ...paired, at_ms: now, expires_at: Math.floor(now / 1000) + 60,
           signal_trials: { ...paired.signal_trials, other_neutral: {
             ...paired.signal_trials.other_neutral, quality: 8,
+            trial_voice: { frames: 25, voiced: 18, strong: 15, longest: 7 },
             channel_timing: { strong_at_zero: 0, confident_halves: 0, contrast: null },
           } },
           evaluation: { ...paired.evaluation, second_failure: 'quality', second_quality: 1,
@@ -371,17 +436,18 @@ describe('private measurements are retired with the page', () => {
       const requests = fetcher.mock.calls.length
       const flagged = fetcher.mock.calls.flatMap(([path, options]) => {
         const body = JSON.parse(String(options?.body ?? '{}'))
-        return ['ambient_signals', 'signal_windows', 'paired_windows', 'rate_replay', 'quality_reasons', 'channel_timing']
+        return ['ambient_signals', 'signal_windows', 'paired_windows', 'rate_replay', 'quality_reasons', 'channel_timing', 'trial_voice']
           .some(key => key in body)
           ? [{ path, method: options?.method, body }] : []
       })
       expect(flagged).toEqual([{ path: '/api/voices/captures/query', method: 'POST', body: {
         view: 'private_review', room_id: 'fixture', revision: 'test', before: 0,
         ambient_signals: true, signal_windows: true, paired_windows: true, rate_replay: true,
-        quality_reasons: true, channel_timing: true,
+        quality_reasons: true, channel_timing: true, trial_voice: true,
       } }])
       const details = await openLevels(target)
       expect(details.textContent).toContain('32.000 muestras')
+      expect((await openVoice(details)).textContent).toContain('560 ms · 7 bloques')
       const detail = await openWindows(details)
       expect(detail.textContent).toContain('180 ms · 9 bloques')
       const simultaneous = await openPair(details)
@@ -408,11 +474,12 @@ describe('private measurements are retired with the page', () => {
       else window.dispatchEvent(new Event('pagehide'))
       await vi.waitFor(() => expect(visibleOnAck).toEqual([false]))
       expect(target.querySelector('.review-text, .signal-levels, .text-pairs, .signal-pairs, .rate-replay, audio, video')).toBeNull()
-      expect(target.querySelector('.signal-guide, .paired-guide, .signal-step, .quality-note, .channel-timing')).toBeNull()
+      expect(target.querySelector('.signal-guide, .paired-guide, .signal-step, .quality-note, .trial-voice, .channel-timing')).toBeNull()
       expect(target.textContent).not.toContain('Rechazo de calidad')
       expect(target.textContent).not.toContain('duración ×1,1')
       expect(target.textContent).not.toContain('Otra prueba.')
       expect(target.textContent).not.toContain('32.000 muestras')
+      expect(target.textContent).not.toContain('560 ms · 7 bloques')
       expect(target.textContent).not.toContain('180 ms · 9 bloques')
       expect(target.textContent).not.toContain('Desde los 10 ms')
       expect(target.textContent).not.toContain('Desfase entre canales')
@@ -438,7 +505,7 @@ describe('private measurements are retired with the page', () => {
         await openReader({ stage, wait, held })
       const toggle = target.querySelector<HTMLButtonElement>('.button-row button')!
       const exposed = vi.fn()
-      const sensitive = '.review-text, .rate-replay, .quality-note, .channel-timing, .paired-guide, audio, video'
+      const sensitive = '.review-text, .rate-replay, .quality-note, .trial-voice, .channel-timing, .paired-guide, audio, video'
       const observer = new MutationObserver(records => {
         // Also catch a page that was attached and then synchronously removed.
         for (const change of records) for (const node of change.addedNodes) {
@@ -449,7 +516,8 @@ describe('private measurements are retired with the page', () => {
       try {
         clickButton(target, 'Leer transcripciones privadas')
         await vi.waitFor(() => expect(held).toHaveBeenCalledOnce())
-        expect(reads[0]).toMatchObject({ revision: 'test', rate_replay: true, quality_reasons: true, channel_timing: true })
+        expect(reads[0]).toMatchObject({ revision: 'test', rate_replay: true,
+          quality_reasons: true, channel_timing: true, trial_voice: true })
         expect(toggle.disabled).toBe(true)
         if (reason === 'pagehide') window.dispatchEvent(new Event('pagehide'))
         else if (reason === 'clear') clickButton(target, 'Limpiar vista')
@@ -487,7 +555,7 @@ describe('private measurements are retired with the page', () => {
         expect(reads.map(r => r.revision)).toEqual(['test', 'renewed'])
         expect(target.textContent).not.toContain('Otra prueba.')
         expect(target.textContent).not.toContain(trial.text)
-        expect(target.querySelector('.rate-replay, .quality-note, .channel-timing, .paired-guide, audio, video')).toBeNull()
+        expect(target.querySelector('.rate-replay, .quality-note, .trial-voice, .channel-timing, .paired-guide, audio, video')).toBeNull()
         expect(fetcher.mock.calls.some(([path]) => String(path).startsWith('/api/voices/captures/') &&
           path !== '/api/voices/captures/query')).toBe(false)
       } finally {
