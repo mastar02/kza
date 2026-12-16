@@ -2044,6 +2044,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     reset_room_models(inference).await?;
 
     let mut noise = NoiseFloorTracker::default();
+    #[cfg(feature = "voice-lab")]
+    let observe_room = arbiter.room_veto_enabled();
     let mut guard = AmbientGuard::default();
     let mut frame_stats = service.microphone_frames(&room.room_id);
     #[cfg(feature = "voice-lab")]
@@ -2326,6 +2328,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let speaking = speaking || echo;
         let frame = without_echo(&frame, echo);
         let (rms, speech) = if echo { (0.0, 0.0) } else { (rms, speech) };
+        #[cfg(feature = "voice-lab")]
+        if observe_room {
+            arbiter.observe_room(
+                &room.room_id,
+                arrived,
+                room.frames_captured,
+                rms,
+                if speaking { 0. } else { speech },
+                noise.floor(),
+            );
+        }
         // Output in this room can mask speech even without a correlated
         // echo, including when barge-in has no playback reference.
         tails.frame(speech, rms, speaking);
@@ -3213,7 +3226,7 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 continue;
             }
             #[cfg(feature = "voice-lab")]
-            let Some(alone) = proof.secondary_publication(Instant::now()) else {
+            let Some(alone) = proof.secondary_publication_for(room_id, Instant::now()) else {
                 service.drop_command(room_id, WakeDrop::LabSecondaryYield);
                 continue;
             };

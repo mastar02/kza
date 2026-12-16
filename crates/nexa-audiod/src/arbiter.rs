@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "voice-lab")]
+mod room_veto_lab;
+#[cfg(feature = "voice-lab")]
 mod secondary_lab;
 #[cfg(feature = "voice-lab")]
 mod synthetic_rank;
@@ -273,6 +275,8 @@ impl Claim {
 
 #[derive(Debug, Default)]
 struct State {
+    #[cfg(feature = "voice-lab")]
+    scene: Option<room_veto_lab::Scene>,
     #[cfg(feature = "voice-lab")]
     secondary: Option<secondary_lab::Election>,
     #[cfg(feature = "voice-lab")]
@@ -779,6 +783,10 @@ impl WakeArbiter {
             (room.clone(), None, true)
         } else {
             let (source, trace) = current.source(contenders);
+            #[cfg(feature = "voice-lab")]
+            let source = state.scene.as_ref().map_or(source, |s| {
+                s.restrict(&current.room_id, current.capture.trigger, source)
+            });
             state.reserve = None;
             state.group = None;
             state.claims[index].won = true;
