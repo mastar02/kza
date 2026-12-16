@@ -47,6 +47,7 @@ pub(super) enum Detail {
     ChannelTiming,
     TrialVoice,
     TurnSignals,
+    VoiceBounds,
 }
 
 // Internal correlation only. The caller additionally binds the authorization
@@ -1076,7 +1077,7 @@ impl Archive {
                 Source::Published(UtteranceKind::RecoveredCommand | UtteranceKind::FollowUp)
             );
             if let Some(series) = &row.signals
-                && (!turn || (detail == Detail::TurnSignals && row.origin == kind))
+                && (!turn || (detail >= Detail::TurnSignals && row.origin == kind))
             {
                 item["signal_trials"] = series.card(&self.cipher, row, detail);
             }

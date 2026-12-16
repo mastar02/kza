@@ -1,7 +1,8 @@
 //! Bounded, optional activity measures for one private signal rendering.
 //! No live detector decisions, frame scores or carry-over between crops.
-use super::{Levels, Replay};
-use nexa_proto::v1::TrialVoice;
+use super::Levels;
+use nexa_proto::v1::{TrialVoice, TrialVoiceBounds};
+use serde_json::{Value, json};
 use std::num::NonZeroU8;
 
 #[derive(serde::Serialize)]
@@ -10,12 +11,74 @@ pub(super) struct Activity {
     voiced: u8,
     strong: u8,
     longest: u8,
+    // Only the negotiated private projection may add this extension.
+    #[serde(skip)]
+    bounds: Option<Bounds>,
 }
 
-// The old optional replay (two f32, two u32, discriminant) used 20 bytes.
-const _: () = assert!(size_of::<Option<Replay>>() + size_of::<Option<Activity>>() <= 20);
+#[derive(serde::Serialize)]
+struct Bounds {
+    first: u8,
+    last: u8,
+    first_strong: u8,
+    last_strong: u8,
+}
+
+impl Bounds {
+    fn width(first: u32, last: u32, count: u32, frames: u32) -> Option<u32> {
+        if count == 0 {
+            return (first == 0 && last == 0).then_some(0);
+        }
+        if first == 0 || first > last || last > frames || (first == last) != (count == 1) {
+            return None;
+        }
+        let width = last - first + 1;
+        (width >= count).then_some(width)
+    }
+
+    // The counters and frame count have already passed the AC4 checks.
+    fn checked(
+        b: &TrialVoiceBounds,
+        frames: u32,
+        voiced: u32,
+        strong: u32,
+        longest: u32,
+    ) -> Option<Self> {
+        let (first, last) = (b.first?, b.last?);
+        let (start, end) = (b.first_strong?, b.last_strong?);
+        Self::width(first, last, voiced, frames)?;
+        let width = Self::width(start, end, strong, frames)?;
+        if strong > 0 {
+            // Each outer voice endpoint uses a distinct non-strong positive.
+            // Inside the strong span every gap needs at least one frame.
+            let outer = u32::from(first < start) + u32::from(last > end);
+            if start < first
+                || end > last
+                || voiced - strong < outer
+                || strong > longest * (width - strong + 1)
+                || (longest == strong) != (width == strong)
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            first: first.try_into().ok()?,
+            last: last.try_into().ok()?,
+            first_strong: start.try_into().ok()?,
+            last_strong: end.try_into().ok()?,
+        })
+    }
+}
 
 impl Activity {
+    pub(super) fn card(&self, include_bounds: bool) -> Value {
+        let mut card = json!(self);
+        if include_bounds && let Some(bounds) = &self.bounds {
+            card["bounds"] = json!(bounds);
+        }
+        card
+    }
+
     pub(super) fn checked(v: &TrialVoice, levels: &Levels) -> Option<Self> {
         let (frames, voiced, strong, longest) = (v.frames?, v.voiced?, v.strong?, v.longest?);
         if v.recipe != "silero80-v1"
@@ -35,6 +98,10 @@ impl Activity {
             voiced: voiced.try_into().ok()?,
             strong: strong.try_into().ok()?,
             longest: longest.try_into().ok()?,
+            bounds: v
+                .bounds
+                .as_ref()
+                .and_then(|b| Bounds::checked(b, frames, voiced, strong, longest)),
         })
     }
 }
@@ -42,6 +109,8 @@ impl Activity {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    mod bounds;
+
     use super::*;
 
     fn levels(value: i16, n: usize) -> Levels {
@@ -55,6 +124,7 @@ mod tests {
             voiced: Some(5),
             strong: Some(4),
             longest: Some(2),
+            bounds: None,
         }
     }
 

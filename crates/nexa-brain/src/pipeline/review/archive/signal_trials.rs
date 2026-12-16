@@ -111,6 +111,15 @@ pub(super) struct Series {
     other: Attachment,
 }
 
+// AC6 reuses space in the per-view signal measurements. Bound the complete
+// private series including all four optional views to its pre-AC6 budget.
+const _: () = {
+    assert!(size_of::<View>() <= 120);
+    assert!(size_of::<Option<View>>() <= 120);
+    assert!(size_of::<Series>() <= 528);
+    assert!(RESERVATION <= 2240);
+};
+
 // Bind both the cryptographic domain and the presentation key to a fixed
 // position. A result cannot be substituted between recipes or retries.
 const PROFILES: [(Profile, Part, &str); 4] = [
@@ -316,7 +325,8 @@ impl Series {
                     if detail >= super::Detail::TrialVoice
                         && let Some(voice) = &view.voice
                     {
-                        card[label]["trial_voice"] = json!(voice);
+                        card[label]["trial_voice"] =
+                            voice.card(detail >= super::Detail::VoiceBounds);
                     }
                 }
             }
