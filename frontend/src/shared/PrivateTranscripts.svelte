@@ -44,17 +44,22 @@
     })
   })
   let review: HTMLElement
-  function jump(position: number) {
+  let jumpSource: 'signal' | 'text' = 'signal'
+  function jump(position: number, source: 'signal' | 'text') {
     const article = review.querySelectorAll(':scope > article')[position]
     const detail = article?.querySelector<HTMLDetailsElement>('.signal-trials')
     if (detail) {
+      jumpSource = source
       detail.open = true
       detail.querySelector('summary')?.focus()
     }
   }
   function returnToPairs(event: KeyboardEvent) {
     if (event.key !== 'Escape') return
-    review.querySelector<HTMLElement>('.signal-pairs[open] > summary')?.focus()
+    const active = review.querySelector<HTMLElement>('.signal-pairs[open] > summary')
+    const text = review.querySelector<HTMLElement>('.text-pairs[open] > summary')
+    const origin = jumpSource === 'text' ? text ?? active : active ?? text
+    origin?.focus()
   }
 </script>
 

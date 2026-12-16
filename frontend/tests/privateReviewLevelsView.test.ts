@@ -185,12 +185,12 @@ describe('private measurements are retired with the page', () => {
       const requests = fetcher.mock.calls.length
       const details = await openLevels(target)
       expect(details.textContent).toContain('32.000 muestras')
-      const text = target.querySelector<HTMLDetailsElement>('details.text-pairs')
+      const text = target.querySelector<HTMLDetailsElement>('details.text-pairs')!
       expect(text).not.toBeNull()
-      text!.querySelector('summary')!.click()
-      await vi.waitFor(() => expect(text!.querySelector('.jumps')).not.toBeNull())
-      text!.querySelector('details summary')!.click()
-      expect(text!.querySelector('button')).not.toBeNull()
+      text.querySelector('summary')!.click()
+      await vi.waitFor(() => expect(text.querySelector('.jumps')).not.toBeNull())
+      text.querySelector<HTMLElement>('.jumps > summary')!.click()
+      expect(text.querySelector('details.jumps[open] button')).not.toBeNull()
       expect(target.textContent).toContain(trial.text)
       expect(subscribed).toContain('nexa-review-pause')
       if (reason === 'pause') pause.onmessage!()

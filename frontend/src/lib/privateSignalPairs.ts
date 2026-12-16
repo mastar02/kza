@@ -68,3 +68,28 @@ export function signalPairs(rows: readonly PrivateRow[]) {
   }).filter(comparison => comparison.available > 0)
   return { paired: paired.size, different: different.size, comparisons }
 }
+
+// Turbo can return a valid text even when the optional CPU replay has
+// no budget left. Compare those texts separately from the acoustic sample.
+// Disjoint by (row, variant), with per-page counts deduplicated by position.
+export function textPairsWithoutReplay(rows: readonly PrivateRow[]) {
+  const paired = new Set<number>()
+  const different = new Set<number>()
+  const comparisons = alternatives.map(key => {
+    const positions: number[] = []
+    let pairs = 0
+    rows.forEach((row, position) => {
+      const base = row.signal_trials?.neutral
+      const other = row.signal_trials?.[key]
+      if (base?.status !== 'done' || other?.status !== 'done' || (base.replay && other.replay)) return
+      paired.add(position)
+      pairs++
+      if (base.text !== other.text) {
+        positions.push(position)
+        different.add(position)
+      }
+    })
+    return { key, pairs, positions }
+  }).filter(c => c.pairs > 0)
+  return { paired: paired.size, different: different.size, comparisons }
+}

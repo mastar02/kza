@@ -51,6 +51,13 @@ async function open(target: HTMLElement) {
   return box
 }
 
+function openJumps(panel: HTMLDetailsElement) {
+  const jumps = panel.querySelector<HTMLDetailsElement>('details.jumps')!
+  jumps.querySelector('summary')!.click()
+  expect(jumps.open).toBe(true)
+  return jumps.querySelectorAll('button')
+}
+
 describe('page-local signal comparisons', () => {
   const withoutReplay = (i: number) => ({ ...sample, signal_trials: {
     ...sample.signal_trials, peak: i < 12 ? done : { ...done, text: changed.text },
@@ -62,18 +69,17 @@ describe('page-local signal comparisons', () => {
     const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
     const url = location.href
     expect(target.querySelector('.signal-pairs')).toBeNull()
-    const box = target.querySelector<HTMLDetailsElement>('details.text-pairs')
+    const box = target.querySelector<HTMLDetailsElement>('details.text-pairs')!
     expect(box).not.toBeNull()
-    const title = box!.querySelector('summary')!
+    const title = box.querySelector('summary')!
     expect(title.textContent).toContain('Diferencias en 12 de 24')
-    expect(box!.querySelector('button')).toBeNull()
+    expect(box.querySelector('button')).toBeNull()
     title.click()
-    await vi.waitFor(() => expect(box!.querySelector('.jumps')).not.toBeNull())
-    expect(box!.textContent).toContain('Textos distintos · 12 de 24')
-    expect(box!.innerHTML).not.toMatch(/Nexa|Muestra de contraste|Prueba sintética|fixture|730|753|data-index/)
-    expect(box!.querySelector('audio, video, form, a, [id], input, table')).toBeNull()
-    box!.querySelector('details summary')!.click()
-    const jumps = box!.querySelectorAll('button')
+    await vi.waitFor(() => expect(box.querySelector('.jumps')).not.toBeNull())
+    expect(box.textContent).toContain('Textos distintos · 12 de 24')
+    expect(box.innerHTML).not.toMatch(/Nexa|Muestra de contraste|Prueba sintética|fixture|730|753|data-index/)
+    expect(box.querySelector('audio, video, form, a, [id], input, table')).toBeNull()
+    const jumps = openJumps(box)
     expect(jumps).toHaveLength(12)
     expect(jumps[0]?.textContent).toContain('Tramo 13')
     expect(jumps[11]?.textContent).toContain('Tramo 24')
@@ -85,7 +91,7 @@ describe('page-local signal comparisons', () => {
     destination!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     expect(document.activeElement).toBe(title)
     title.click()
-    await vi.waitFor(() => expect(box!.querySelector('button, .grid')).toBeNull())
+    await vi.waitFor(() => expect(box.querySelector('button, .grid')).toBeNull())
     expect(request).not.toHaveBeenCalled()
     expect(storage).not.toHaveBeenCalled()
     expect(load).not.toHaveBeenCalled()
@@ -93,7 +99,7 @@ describe('page-local signal comparisons', () => {
     input.set(page(sample))
     await tick()
     expect(target.querySelector('.text-pairs, .signal-pairs')).toBeNull()
-    expect(box!.isConnected).toBe(false)
+    expect(box.isConnected).toBe(false)
   })
 
   it.each(['active', 'variant', 'both'])('keeps the original OWW counts with missing replay on %s', async side => {
@@ -110,14 +116,13 @@ describe('page-local signal comparisons', () => {
     expect(acoustic.querySelector('summary')?.textContent).toContain('Diferencias en 0 de 12')
     expect(acoustic.textContent).toContain('Textos distintos · 0 de 12')
     expect(acoustic.querySelector('button')).toBeNull()
-    const text = target.querySelector<HTMLDetailsElement>('details.text-pairs')
+    const text = target.querySelector<HTMLDetailsElement>('details.text-pairs')!
     expect(text).not.toBeNull()
-    const title = text!.querySelector('summary')!
+    const title = text.querySelector('summary')!
     expect(title.textContent).toContain('Diferencias en 12 de 12')
     title.click()
-    await vi.waitFor(() => expect(text!.querySelectorAll('button')).toHaveLength(12))
-    text!.querySelector('details summary')!.click()
-    text!.querySelector('button')!.click()
+    await vi.waitFor(() => expect(text.querySelectorAll('button')).toHaveLength(12))
+    openJumps(text)[0]!.click()
     const destination = target.querySelectorAll('article')[12]?.querySelector('details.signal-trials[open] > summary')
     expect(document.activeElement).toBe(destination)
     destination!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
@@ -151,8 +156,7 @@ describe('page-local signal comparisons', () => {
     expect(text.textContent).toContain('Textos distintos · 1 de 1')
     expect(text.textContent).not.toContain('Pico al 75 %')
     for (const panel of [text, acoustic]) {
-      panel.querySelector('details summary')!.click()
-      panel.querySelector('button')!.click()
+      openJumps(panel)[0]!.click()
       const destination = target.querySelector('.signal-trials[open] > summary')!
       expect(document.activeElement).toBe(destination)
       destination.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
