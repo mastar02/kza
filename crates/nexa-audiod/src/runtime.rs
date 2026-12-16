@@ -37,6 +37,8 @@ mod incomplete;
 mod lab_probe;
 mod onset_debt;
 mod prefix_time;
+#[cfg(test)]
+mod probe_queue;
 #[cfg(feature = "voice-lab")]
 pub use lab_probe::LabProbeRearm;
 
