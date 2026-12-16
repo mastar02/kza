@@ -1,5 +1,8 @@
 //! Paired synthetic readings differ by one space, never by the acoustic evidence.
 //! Use a fresh home for each trial. Both setup and observation stay on loopback.
+#[path = "room_courtesy.rs"]
+mod room_courtesy;
+
 use super::*;
 use v1::CommandTailState as Tail;
 

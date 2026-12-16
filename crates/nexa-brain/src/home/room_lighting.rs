@@ -8,7 +8,9 @@ use nexa_nlu::{
     normalize::{without_terminal_courtesy, words},
     router_engine::{Route, RoutedTurn},
 };
-use nexa_proto::v1::{HomeActionReceipt, HomeCatalogSnapshot, HomeEntity};
+use nexa_proto::v1::{
+    AudioUtterance, HomeActionReceipt, HomeCatalogSnapshot, HomeEntity, PathType, UtteranceKind,
+};
 use tokio::time::Instant;
 use tonic::Status;
 
@@ -51,7 +53,52 @@ fn location(room: &str) -> Option<&'static str> {
         .map(|(_, location)| *location)
 }
 
+const FINISHED_ROOM: &str = "finished_room_off";
+
+/// Recognize the complete statement, including both separators and the
+/// first-person past tense. "Termine" without the accent is ambiguous.
+fn finished_request<'a>(text: &'a str, place: &str) -> Option<&'a str> {
+    let body = text.strip_prefix("nexa, ")?;
+    let (core, tail) = body.split_once(", ")?;
+    let (verb, target) = core.split_once(' ')?;
+    let (polite, reason) = tail.split_once(", ")?;
+    let (link, completion) = reason.strip_suffix('.').unwrap_or(reason).split_once(' ')?;
+    (matches!(verb, "apagá" | "apagame")
+        && target == place
+        && matches!(polite, "porfa" | "por favor")
+        && matches!(link, "que" | "porque")
+        && matches!(completion, "ya terminé" | "ya terminé de trabajar"))
+    .then_some(core)
+}
+
 impl Brain {
+    /// Only reconsider an unclaimed, independently admitted direct request.
+    /// Keep the full transcript for the final room check and all downstream vetoes.
+    pub(crate) fn route_finished_room(&self, u: &AudioUtterance, turn: &mut RoutedTurn) {
+        let room = u.room_id.as_str();
+        if matches!(turn.route, Route::SlowLlm)
+            && u.kind() == UtteranceKind::Command
+            && u.uncontested_wake
+            && (0.50..=1.0).contains(&u.wake_score)
+            && !u.continues_segment
+            && !u.leading_speech_cut
+            && u.follow_up_of.is_empty()
+            && u.parakeet_shadow_text.is_empty()
+            && let Some(place) = location(room)
+            && let Some(core) = finished_request(&turn.decision.normalized_text, place)
+            && let grammar::GrammarMatch::Command(cmd) =
+                grammar::CommandGrammar::default().parse(core, Some(room))
+            && self.is_room_lighting(&cmd)
+            && cmd.operation == grammar::Operation::Off
+            && cmd.room.as_deref() == Some(room)
+        {
+            turn.earcon_eligible = false;
+            turn.route = Route::Domotics(cmd);
+            turn.decision.path = PathType::FastDomotics;
+            turn.decision.reason = Some(FINISHED_ROOM.into());
+        }
+    }
+
     pub(crate) fn is_room_lighting(&self, command: &HomeCommand) -> bool {
         command.room_only
             && command.domain == grammar::Domain::Light
@@ -97,7 +144,12 @@ impl Brain {
         // Courtesy is only for a direct ordinary "Nexa" address. Keep the
         // split and exclaimed wake exceptions on their original grammar.
         let ordinary = ordinary_body.is_some();
-        let body = if ordinary {
+        let body = if turn.decision.reason.as_deref() == Some(FINISHED_ROOM) {
+            let Some(core) = finished_request(text, place) else {
+                return Some(false);
+            };
+            core
+        } else if ordinary {
             without_terminal_courtesy(body)
         } else {
             body
@@ -391,6 +443,27 @@ mod tests {
             "next up, prendeme el living.",
             "next up, prende el living, por favor.",
             "¡nexa! prendeme el living, por favor.",
+        ] {
+            turn.decision.normalized_text = text.into();
+            assert_eq!(brain.room_lighting_utterance(&turn), Some(false), "{text}");
+        }
+        // A stale classification cannot hide a different operation or
+        // destination, or turn a longer utterance into a room command.
+        turn.decision.reason = Some(FINISHED_ROOM.into());
+        turn.decision.normalized_text =
+            "nexa, apagá el living, por favor, porque ya terminé".into();
+        assert_eq!(brain.room_lighting_utterance(&turn), Some(false));
+        if let Route::Domotics(command) = &mut turn.route {
+            command.operation = grammar::Operation::Off;
+        }
+        assert_eq!(brain.room_lighting_utterance(&turn), Some(true));
+        turn.decision.reason = None;
+        assert_eq!(brain.room_lighting_utterance(&turn), Some(false));
+        turn.decision.reason = Some(FINISHED_ROOM.into());
+        for text in [
+            "nexa, apagá el escritorio, por favor, porque ya terminé",
+            "nexa, apagá el living, por favor, porque ya terminé, no, pará",
+            "nexa, apagá el living, por favor, porque ya terminé mañana",
         ] {
             turn.decision.normalized_text = text.into();
             assert_eq!(brain.room_lighting_utterance(&turn), Some(false), "{text}");
