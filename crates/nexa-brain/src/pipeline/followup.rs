@@ -116,11 +116,11 @@ impl Previous {
         {
             return None;
         }
-        let body = named_light_body(text)?;
-        let shadow = u.parakeet_shadow_text.trim();
+        let body = named_light_body(text, &u.room_id)?;
+        let shadow = &u.parakeet_shadow_text;
         // Word agreement alone would lose a question or quotation mark.
         if !shadow.is_empty() {
-            named_light_body(shadow)?;
+            named_light_body(shadow, &u.room_id)?;
         }
         Some(body)
     }
@@ -234,9 +234,9 @@ impl FollowUps {
     }
 }
 
-// Keep this syntax narrower than the unnamed continuation. A room, a
-// group and other devices require their normal independent authorization.
-fn named_light_body(text: &str) -> Option<&str> {
+// A location may only restate the source of the same single lamp.
+// Never authorize an alias, a room plan or an implicit group this way.
+fn named_light_body<'a>(text: &'a str, room: &str) -> Option<&'a str> {
     if text.chars().any(char::is_control) {
         return None;
     }
@@ -257,13 +257,20 @@ fn named_light_body(text: &str) -> Option<&str> {
     (matches!(
         action,
         "apaga" | "apagá" | "encende" | "encendé" | "enciende" | "prende" | "prendé"
-    ) && matches!(target, "la luz" | "las luces"))
+    ) && (matches!(target, "la luz" | "las luces")
+        || matches!(
+            (room, target),
+            ("escritorio", "la luz del escritorio")
+                | ("living", "la luz del living")
+                | ("cocina", "la luz de la cocina")
+                | ("hall", "la luz del hall")
+        )))
     .then_some(body)
 }
 
 /// Veto only. A trailing withdrawal can send a complete named switch to
 /// conversation. Never pass the prefix to a router or infer a new command.
-pub(super) fn retracted_named_light(text: &str) -> bool {
+fn retracted_named_light(text: &str, room: &str) -> bool {
     if text.chars().any(char::is_control) {
         return false;
     }
@@ -276,7 +283,15 @@ pub(super) fn retracted_named_light(text: &str) -> bool {
                 .strip_suffix(", ")
                 .or_else(|| prefix.strip_suffix([',', ' ']))
         })
-        .is_some_and(|prefix| named_light_body(prefix).is_some())
+        .is_some_and(|prefix| named_light_body(prefix, room).is_some())
+}
+
+/// A question-shaped switch can fall through to chat. Discard it in the
+/// one-shot window. Punctuation removal here can only veto, never route.
+pub(super) fn veto_named_light_chat(text: &str, room: &str) -> bool {
+    retracted_named_light(text, room)
+        || (text.contains(['¿', '?'])
+            && named_light_body(&text.replace(['¿', '?'], ""), room).is_some())
 }
 
 /// Require an exact imperative in the original transcript as well as the
@@ -444,7 +459,7 @@ mod tests {
             ("Nexa, Enciende la luz.", Operation::On),
             ("Nexa prendé la luz", Operation::On),
         ] {
-            let body = named_light_body(text);
+            let body = named_light_body(text, "escritorio");
             assert_eq!(
                 body.and_then(|s| short_switch(s, "escritorio")),
                 Some(expected),
@@ -470,7 +485,7 @@ mod tests {
             "Nexa, apaga la luz del living",
             "Nexa prendé el escritorio",
             "Nexa prendé la luz y el aire",
-            "Nexa, apagá la luz del escritorio",
+            "Nexa, apagá las luces del escritorio",
             "Nexa, prende la luz al 20",
             "Nexa, prendéla",
             "Nexa, apága la luz",
@@ -481,7 +496,48 @@ mod tests {
             "Nexa, enciende la luz amarilla",
             "Nexa, apagar la luz",
         ] {
-            assert_eq!(named_light_body(text), None, "{text}");
+            assert_eq!(named_light_body(text, "escritorio"), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn of7_location_may_only_restate_the_local_lamp() {
+        let cases = [
+            ("escritorio", "la luz del escritorio"),
+            ("cocina", "la luz de la cocina"),
+            ("hall", "la luz del hall"),
+            ("living", "la luz del living"),
+        ];
+        for (room, target) in cases {
+            let text = format!("Nexa, apagá {target}");
+            assert_eq!(
+                named_light_body(&text, room).and_then(|s| short_switch(s, room)),
+                Some(Operation::Off)
+            );
+            for other in cases.map(|(name, _)| name) {
+                assert_eq!(named_light_body(&text, other).is_some(), room == other);
+            }
+            for suffix in ["?", ", mejor no", ", mejor no."] {
+                let disputed = format!("{text}{suffix}");
+                assert!(named_light_body(&disputed, room).is_none());
+                assert!(veto_named_light_chat(&disputed, room));
+            }
+            assert!(!veto_named_light_chat(
+                &format!("Nexa, ¿cómo está {target}?"),
+                room
+            ));
+        }
+        for t in [
+            "Nexa, apagá la luz de la escritorio",
+            "Nexa, apagá la luz de escritorio",
+            "Nexa, apagá la luz del despacho",
+            "Nexa, apagá la luz del escritórió",
+            "Nexa, apagá la luz del escritorio y Cosmos",
+            "Nexa, apagá la luz del escritorio, no",
+            "Nexa, apagá la luz del escritorio y la cocina",
+            "Nexa, apagá la luz del escritorio\n",
+        ] {
+            assert!(named_light_body(t, "escritorio").is_none(), "{t}");
         }
     }
 
@@ -494,8 +550,8 @@ mod tests {
             "Nexa, enciende la luz. Mejor no.",
             "¡Nexa, apaga las luces,mejor no!",
         ] {
-            assert!(retracted_named_light(text), "{text}");
-            assert!(named_light_body(text).is_none(), "{text}");
+            assert!(retracted_named_light(text, "escritorio"), "{text}");
+            assert!(named_light_body(text, "escritorio").is_none(), "{text}");
         }
         for text in [
             "Nexa, apagá la luz",
@@ -517,7 +573,7 @@ mod tests {
             "Alexa, prendé la luz, mejor no",
             "Apagá la luz, mejor no",
         ] {
-            assert!(!retracted_named_light(text), "{text}");
+            assert!(!retracted_named_light(text, "escritorio"), "{text}");
         }
     }
 

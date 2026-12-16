@@ -956,14 +956,14 @@ impl Brain {
                 &routed.route,
                 Route::Domotics(_) | Route::Compound(_) | Route::Household(_)
             );
-        // A withdrawal may have fallen through to chat instead of the
+        // A withdrawal or question may have fallen through to chat instead of the
         // ordinary switch gate. The earlier one-shot claim stays consumed.
-        let retracted_light = protected
+        let vetoed_light_chat = protected
             && follow_up
             && addressed
             && matches!(previous, Previous::Light(_))
             && matches!(routed.route, Route::SlowLlm)
-            && super::followup::retracted_named_light(&stt.text);
+            && super::followup::veto_named_light_chat(&stt.text, room);
         let wake_gate = if unverified_stop {
             Some("unverified_ring_stop")
         } else if split && !verified_split {
@@ -1000,7 +1000,7 @@ impl Brain {
             Some("unverified_recovery")
         } else if restricted && self.active.busy(room) {
             Some("busy_recovery")
-        } else if (light_attempt && !light_followup) || retracted_light {
+        } else if (light_attempt && !light_followup) || vetoed_light_chat {
             Some("unverified_light_followup")
         } else if (unverified_wake && !private_turn) || wake_gate.is_some() {
             Some("unverified_wake")
