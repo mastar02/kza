@@ -164,6 +164,18 @@ def _extend(root, monkeypatch):
     )
 
 
+def test_source_rejects_unregistered_native_floor(monkeypatch):
+    monkeypatch.setattr(hf, "_source", dict)
+    digest = study.exp.digest
+
+    def replaced(path):
+        return "a" * 64 if path.name == "floor.rs" else digest(path)
+
+    monkeypatch.setattr(study.exp, "digest", replaced)
+    with pytest.raises(Invalid, match="hf6_hf5"):
+        study._source()
+
+
 def test_cli_with_doubles_reuse_and_verified_without_engine(
     request, monkeypatch, capsys
 ):
