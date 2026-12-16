@@ -26,6 +26,8 @@ HOUSE = (
 )
 NATIVE = ("cur", "h90")
 COLUMNS = ("o", "t", "v", "tv")
+ARMS = tuple(f"{d}-{c}" for d in NATIVE for c in COLUMNS)
+REPORT_MAX = 2**20
 
 
 def render(case, clip, row, column):
@@ -81,6 +83,23 @@ def matrix(cases, events, originals):
             yield f"{detector}-{col}", mapped, keys, data, costs
 
 
+def inventory(out, *, sealed=True):
+    expected = {arm + ".jsonl" for arm in ARMS}
+    if sealed:
+        expected.add("report.json")
+    require(
+        out.is_dir()
+        and not out.is_symlink()
+        and {p.name for p in out.iterdir()} == expected,
+        "text_inventory",
+    )
+
+
+def check_columns(out, columns):
+    for arm, (_, _, data) in columns.items():
+        require(read(out / (arm + ".jsonl"), proof.MAX) == data, "text_modified")
+
+
 def checked_file(path, data, create):
     require(0 < len(data) <= proof.MAX, "text_size")
     if create:
@@ -109,18 +128,20 @@ def select(root, out, seal=None):
     )
     new = seal is None
     if not new:
-        require(sha(read(out / "report.json", 2**20)) == seal, "text_digest")
+        inventory(out)
+        require(sha(read(out / "report.json", REPORT_MAX)) == seal, "text_digest")
     else:
         require(not out.exists(), "text_exists")
     src = source()
     cases, events, raw, _, meta = ep._inputs(root, "ea3", READER, HOUSE)
-    if new:
-        out.mkdir(mode=0o700)
+    # Bind all eight columns in memory before creating any output.
     files, counts, columns = {}, {}, {}
     for key, mapped, slots, data, totals in matrix(cases, events, raw):
-        files[key] = checked_file(out / (key + ".jsonl"), data, new)
+        require(0 < len(data) <= proof.MAX, "text_size")
+        files[key] = sha(data)
         counts[key] = totals
         columns[key] = mapped, slots, data
+    require(tuple(columns) == ARMS, "text_columns")
     report = dict(
         schema="nexa-ea4-words-v1",
         synthetic_only=True,
@@ -132,8 +153,19 @@ def select(root, out, seal=None):
         ea3=meta["report"],
         original_receipts=HOUSE[1],
     )
+    payload = encode(report)
+    require(0 < len(payload) <= min(proof.MAX, REPORT_MAX), "text_size")
+    if new:
+        require(source() == src, "text_drift")
+        out.mkdir(mode=0o700)
+        # Preserve partial output on I/O failure. Publish the seal last.
+        for arm, (_, _, data) in columns.items():
+            publish(out / (arm + ".jsonl"), data)
+    check_columns(out, columns)
     require(source() == src, "text_drift")
-    digest = checked_file(out / "report.json", encode(report), new)
+    inventory(out, sealed=not new)
+    digest = checked_file(out / "report.json", payload, new)
+    inventory(out)
     require(new or digest == seal, "text_check")
     return cases, columns, report, digest
 
@@ -230,9 +262,11 @@ def score(root, out, seal, house, digest, verify):
         )
     )
     require(
-        source() == src["source"] and sha(read(out / "report.json", 2**20)) == pin,
+        source() == src["source"] and sha(read(out / "report.json", REPORT_MAX)) == pin,
         "text_drift",
     )
+    check_columns(out, columns)
+    inventory(out)
     return checked_file(target, data, verify is None)
 
 
