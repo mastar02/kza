@@ -80,6 +80,11 @@ impl Default for Owner {
 }
 
 impl Owner {
+    fn bound_to(mut self, source: watch::Receiver<CaptureControlStatus>) -> Self {
+        self.source = Some(source);
+        self
+    }
+
     pub(super) fn admit(&self, deadline: Instant) -> Ticket {
         let bit = self.ledger.insert(deadline).unwrap_or_else(|| {
             self.invalidate();
@@ -185,10 +190,7 @@ impl CommandTails {
                 closed,
                 shutdown,
                 entries: Vec::new(),
-                activity: Owner {
-                    source: Some(source.clone()),
-                    ..Owner::default()
-                },
+                activity: Owner::default().bound_to(source.clone()),
             },
         );
         drop(rooms);
