@@ -5,6 +5,8 @@ use crate::grpc::AmbientDemand;
 use crate::paired::Witness;
 use nexa_proto::v1::{CaptureControlStatus, CapturePhase};
 
+mod access;
+
 fn position(c: &Case, number: u64) -> Position {
     Position {
         bound: c.end,
