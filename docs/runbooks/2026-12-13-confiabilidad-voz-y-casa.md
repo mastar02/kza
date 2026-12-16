@@ -1975,6 +1975,45 @@ Repetir BT1 y CW2 con los dobles de `nexa-brain`. Para el coste de la
 actividad usar [el protocolo de RPC sintética](../../tests-v2/voice_lab/TRIAL_VOICE_RPC.md)
 y [las mediciones de 2.5.46](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2546).
 
+### Apagado literal, imperativos plurales y relatos de brillo
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.47.
+
+1. Si se informa que falló «Nexa, apagá la luz», preservar la hora
+   aproximada y la sala dentro de la sesión privada. Antes de
+   detener servicios comprobar muestras, vigencia, pausa de visitas
+   y trabajo pendiente. No pedir que se repita una acción física.
+   La clave se pierde al reiniciar y no forma parte del respaldo.
+2. En la revisión privada localizar el intervalo y comparar por separado
+   la detección, los cuadros de voz y el comienzo conservado en cada
+   toma. Una señal silenciosa en una salida del XVF3800 puede coexistir
+   con voz en la otra. Una medición de ganancia o un cruce en la
+   repetición por sí solos no justifican cambiar de canal.
+3. Distinguir si faltó el nombre, si se cortó o sustituyó el verbo,
+   si se oyó un destino distinto y si las lecturas discreparon.
+   «Nexa, apagad la luz» conserva el verbo. Se admite como interruptor
+   de luz local sólo con evidencia primaria directa sin rival, un
+   único destino y las demás restricciones de la vía
+   `local_light_courtesy`. Verificar los permisos y el recibo. Una
+   sustitución del nombre, una sala ambigua o un intento de verificación
+   adicional no habilitan esta recuperación.
+4. En relatos como «dejé la luz al cuarenta por ciento» comprobar la
+   tilde de la última sílaba. Si se pierde, el imperativo formal y el
+   relato pueden coincidir. El veto abarca el turno completo, incluso
+   una segunda cláusula y una propuesta del modelo. Puede rechazar
+   también «apague la luz». Los controles positivos de la regresión
+   incluyen «apagá» y «apaga». Probar sólo con dobles, incluido el
+   caso de una pregunta informativa que debe conservar su respuesta
+   sin tocar dispositivos.
+5. Contrastar las dos puertas por separado. Una llamada al modelo no
+   equivale a envío. Un envío no equivale a cambio confirmado. Usar
+   los tests `past_settings`, `punctuation::plural` y la
+   [comparación de las casas MA1](../research/2026-12-15-nexa-laboratorio-de-voz.md#reproducción-de-las-cuatro-casas-de-ma1)
+   con el estado inicial de lámpara y Cosmos explícito. Si aparecen
+   regresiones, mantener el registro de casos y aplicar el mecanismo
+   de rollback de KZA a la versión verificada anterior. Al volver a
+   2.5.46 se pierde también el veto nuevo de relatos.
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación

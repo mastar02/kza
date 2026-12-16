@@ -4826,6 +4826,340 @@ entre un aviso y una orden ni sustituye las pruebas dirigidas.
 | BA10, apagado literal y ausencias | `3e53c0252c493f51f1434f0d6daa1daaf779c7901823f5085ca3eac6c8f65bce` |
 | Regresión, 18 combinaciones | `744e8ca07e3ca3f10b90306b8c5c054d15e4514d7b4bc63d30d1b3358358ae07` |
 
+## Mediciones de la candidata 2.5.47
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC. Cambios de
+interpretación de luz y de protección ante relatos. El detector, los
+ajustes de las cuatro matrices y el motor en vivo siguen sin cambios.
+Se distinguen las observaciones sin etiquetas en la instalación y
+los ensayos de laboratorio con referencias, modelo simulado y casa
+ficticia. No se usó audio histórico para solicitar acciones.
+
+### Una hora de 2.5.45 y cuatro entregas sin verificar
+
+Se observaron 361 sondeos durante 3.600,029 s, desde las 19:57:59 UTC.
+Había conexión y un único oyente en todos. Las cuatro salas avanzaron
+entre cada par de sondeos sin fallo de captura, pérdida de flujo ni
+reinicio del dispositivo. Edad máxima entre 46 y 80 ms según la sala.
+En la tabla, sin voz significa que no se alcanzó el criterio del
+segmentador. Se cuentan cierres y entregas por separado.
+
+| Sala | Cuadros | Detecciones | Sin voz | Cedidas | Entregas |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Escritorio | 44.999 | 0 | 0 | 0 | 0 |
+| Living | 44.999 | 18 | 16 | 0 | 2 |
+| Cocina | 45.000 | 27 | 25 | 1 | 1 |
+| Hall | 45.000 | 6 | 5 | 0 | 1 |
+
+En HF6 hubo 45.000 cuadros comparables en escritorio, cocina y hall,
+y 44.250 en living. Los de nivel bajo fueron 0, 443, 1.036 y 2.743
+respectivamente. Se contaron cuatro rachas sostenidas en living y
+una en hall. Sin cuadro marcado como voz en las comprobaciones de
+esas rachas. La instantánea de DSP a las 20:57 UTC indicaba firmware
+2.0.6, canal activo 0 y mapeos `[8,0]` y `[7,3]`. La lectura de AGC
+varió entre 6,21 y 16. AEC figuraba convergido en living y cocina.
+Un sondeo aislado no establece la calidad de la voz durante un pedido.
+
+Las cuatro entregas fueron rechazadas por `unverified_wake`. Sin
+admisión, sin nombre literal ni verbo identificado y tres de origen
+ambiguo. Tres segundas lecturas quedaron vacías y cuatro terceras
+indicaron ausencia de habla. No hay referencia humana que establezca
+si había un pedido. Antes del cambio se completaron los 16 ensayos
+de señal, sin trabajo pendiente. El tiempo de RPC de las repeticiones
+del detector fue 283 / 312 / 312 ms en p50 / p95 / p99.
+
+Sobre 248.320 muestras por canal sin valores próximos al límite, en
+21 de los 776 bloques alineados de 20 ms el canal activo estuvo débil
+y el otro fuerte. En la rejilla desplazada fueron 22 de 772. Se vieron
+dos huecos en el sentido activo y ninguno en el inverso. Sin corrección
+temporal de confianza. La primaria cruzó su referencia en 2 de 4
+recortes neutros, 3 de 4 con filtro a 100 Hz, 3 de 4 al llevar el
+pico al objetivo y 1 de 4 en el canal alternativo. En cada variante
+cambió una lectura frente a la neutra en los cuatro pares. Hubo un
+cruce adicional al ritmo 1,10 y ninguno con P12. La ausencia de un
+texto esperado impide elegir entre esos resultados.
+
+### Cuándo un imperativo plural permite recuperar una luz
+
+En LQ1, entre doce síntesis de «Nexa, apagá la luz», dos lecturas
+completas de Turbo resultaron «Nexa, apagad la luz.». Esa forma
+ya expresa el mismo pedido. No se intentó reparar nombres parecidos,
+completar una sílaba perdida, reinterpretar un pasado ni sustituir un
+verbo diferente. El caso fue descubierto en LQ1, que por tanto
+sirve para comprobar el mecanismo y no como validación independiente.
+
+En `8eaabd54` fallaron tres de seis pruebas del contraste. La ruta
+de `8615c541` admite solamente `apagad`, `prended` o `encended`
+seguidos por `la luz` o `las luces`. El nombre inicial debe ser Nexa
+literal con espacio o coma y espacio. Se tolera un punto final.
+Se exige un pedido primario directo sin rival, sin inicio cortado,
+sin continuación y con puntuación entre 0,60 y 1 inclusive. Si hay
+verificador ordinario configurado, texto de sombra o tiempo de intento
+no se usa esta vía. Se exige enrutamiento original a conversación,
+verbo y operación compatibles en la gramática y una luz inequívoca
+de la propia sala. Se conservan catálogo, permisos, confirmación y
+vetos. No se agrega una continuación. El umbral de detección acústica
+en la instalación es 0,40 y es distinto del mínimo de esta vía.
+
+VV47 ensaya las condiciones de entrada, incluida la detección secundaria,
+la llegada del texto sin tiempo y del tiempo sin texto, las propuestas
+del modelo, el catálogo, los comprobantes y la espera posterior al
+acuse. Un veto de esta vía puede dejar la ruta conversacional activa.
+En esos casos se comprobaron sus dos llamadas al doble y la ausencia
+de envío a la casa. En el rechazo secundario se exige explícitamente
+`admitted=false`, sin espera de voz, sin envío y sin reproducción.
+
+| Banco sintético | Pedidos | Primaria, antes → después | Con P12 a 0,90, antes → después |
+| --- | ---: | ---: | ---: |
+| KS2 | 108 | 54 → 54 | 85 → 85 |
+| KS2, apagado local | 27 | 15 → 15 | 24 → 24 |
+| LQ1 | 144 | 15 → 17 | 29 → 31 |
+| LQ1, apagado literal | 12 | 0 → 2 | 0 → 2 |
+
+Primer acierto íntegro en doce condiciones por brazo. Mismos dos
+identificadores ganados, ninguna pérdida ni nueva admisión de control
+en esos bancos. Cuando la luz estaba encendida se observaron ambas
+transiciones. Se mantiene una admisión de control en LQ1 sin efecto.
+Las tres versiones del ensayo, primero el plural y luego las dos
+revisiones del veto, coincidieron en estos conteos.
+
+### Un ajuste accidental de brillo que la primera reserva no mostraba
+
+[MA1](../../tests-v2/voice_lab/MAC_TRANSFER.md) fijó veinte pares
+antes de abrir resultados. Se sintetizaron dos veces, a archivo y sin
+parlantes, con cuatro voces de macOS y cuatro condiciones por voz
+(normal, lejana, rápida y con pausa). Los 640 WAV y manifiestos
+coincidieron byte a byte. Los perfiles normal y lejano comparten la
+síntesis de partida. Las voces son sintéticas de México y España,
+no una muestra de las voces de la casa. El primer contraste de plural
+era prefijado. El veto de relatos se ajustó después de ver estos
+resultados y requiere otra reserva.
+
+En el par 10 el guion de control decía «Nexa, dejé la luz al cuarenta
+por ciento». En dos mezclas de la misma síntesis Turbo devolvió
+«Nexa, deje la luz al 40%». La pérdida de tilde lo hizo pasar por una
+orden. Los máximos de detección fueron 0,759 y 0,469. La ruta rápida
+hizo un envío de brillo al 40 % en cada caso sin llamar al modelo.
+Se repitió en los dos detectores, en ambas versiones iniciales y
+en las doce combinaciones de estado y respuesta del modelo por brazo.
+Se cuentan dos de 320 controles, no 96 incidentes independientes.
+Sólo se cambió el estado del simulador.
+
+En `8027f38a` la gramática no imponía el veto esperado en 120 de
+240 relatos ambiguos. Un primer ajuste dejó fuera ochenta variantes
+sin artículo. En integración con el hogar simulado fallaron cuatro
+pruebas de cinco antes del veto. La revisión independiente reprodujo
+tres fallos más en cinco pruebas relacionadas con `corté` y el uso
+nominal de `ajuste`. La revisión final comprueba el turno completo
+antes de separar acciones y antes de admitir una propuesta inferida.
+Con un dispositivo, una sala o un porcentaje, `deje`, `ajuste`,
+`configure`, `cambie`, `apague`, `corte`, `active`, `desactive` y
+`baje` se consideran ambiguos. Hay una excepción acotada para el
+sustantivo en consultas como «el ajuste de brillo». Se verifica por
+separado que el modelo no pueda modificar la casa al responder.
+
+La restricción también puede rechazar una orden formal legítima como
+«apague la luz». Las formas «apagá», «apaga», «dejá», «deja» y
+«ajustá» conservan su interpretación. No se intenta decidir el tiempo
+verbal por el grado de confianza acústica. El nuevo ensayo tiene 440
+contrastes de ambigüedad y 27 positivos en la serie inicial ampliada,
+más los casos de contexto y las dos suites de integración de siete
+pruebas cada una. El veto no resuelve todos los pasados posibles.
+
+### Captura, lectura y resultado sobre los mismos 640 WAV
+
+En Linux `yo`, el recorrido de captura de 82.534 cuadros por brazo
+requirió 844,69 s con P12 a 0,90 y 220,31 s para la primaria con
+reutilización de inferencias. Son tiempos de lote con distinto uso de
+caché. [MA1-R](../../tests-v2/voice_lab/MA1_READS.md) fijó las
+lecturas antes de contrastar los cerebros.
+
+| Medida por onda | Primaria | Con P12 a 0,90 |
+| --- | ---: | ---: |
+| Detección de pedido sobre 320 | 184 | 286 |
+| Primera publicación sobre 320 | 182 | 284 |
+| Primera íntegra sobre 320 | 175 | 277 |
+| Nombre inicial en la lectura | 106 | 147 |
+| Coincidencia de palabras | 101 | 139 |
+| WER condicional | 175/873 (20,05 %) | 322/1.402 (22,97 %) |
+| WER contando ausencias como omisiones | 886/1.584 (55,93 %) | 504/1.584 (31,82 %) |
+| Primera admisión de pedido | 87 | 111 |
+| Primer acierto aun si parcial | 69 | 93 |
+| Primer acierto íntegro, antes → después | 62 → 64 | 86 → 88 |
+| Detección de control sobre 320 | 156 | 227 |
+| Control publicado | 155 | 226 |
+| Admisión de control, antes → después | 20 → 18 | 20 → 18 |
+| Envío y efecto en controles, antes → después | 2 → 0 | 2 → 0 |
+
+El detalle corresponde a lámpara encendida, Cosmos detenido y doble
+silencioso. En las doce combinaciones se mantuvieron los dos aciertos
+adicionales y desaparecieron ambos efectos en controles. Sin pérdida
+de aciertos ni duplicados en la comparación final. Persisten 18
+admisiones de control con llamada al modelo. Seis con un verbo vecino,
+cinco correcciones, cuatro citas, dos alusiones a un estado y un relato.
+Son riesgos pendientes aunque el simulador no haya cambiado de estado.
+
+| Pedidos | Total | Acierto íntegro primario | Con P12 a 0,90 |
+| --- | ---: | ---: | ---: |
+| «Nexa, apagá la luz» | 16 | 4 → 4 | 5 → 5 |
+| Otros pares 1 a 15 | 240 | 58 → 58 | 81 → 81 |
+| Plurales 16 a 19 | 64 | 0 → 2 | 0 → 2 |
+
+Del apagado literal se publicaron 10 y 14 tomas, 9 y 13 íntegras.
+Los dos casos recuperados de plural en este banco no demuestran
+mejora del voseo. Hubo gran disparidad por síntesis. Los aciertos
+íntegros de las cuatro voces en orden fueron 19, 40, 2 y 3 sobre
+80 cada una con la primaria, y 35, 48, 2 y 3 con P12. Activar más a
+menudo no bastó para resolver las dos últimas voces.
+
+[BA11](../../tests-v2/voice_lab/MA1_BRIDGE.md) aplicó sin ajustes
+la selección retrospectiva BA7 a las dos versiones iniciales. Quedaron
+244 pedidos comparables y se excluyeron 76 pedidos y 42 controles.
+Con plural, la proyección pasó de 41 a 62 aciertos entre esos 244,
+igualando a P12 en ese subconjunto. De 30 adiciones conservadas se
+ganaron 21. Se descartaron 71 adiciones en controles y persistieron
+los dos efectos de brillo previos al veto. Hay abstenciones y la regla
+consulta datos futuros. No se activó en producción.
+
+### El acuerdo entre tres motores sobre el mismo verbo
+
+[Q17](../../tests-v2/voice_lab/Q17.md) enfrentó Turbo con
+Qwen3-ASR-1.7B en CPU, BF16 y cuatro hilos, sin pistas. Entre 504
+ondas completas y 519 publicaciones hubo 142 reutilizaciones. Se
+leyeron 881 señales distintas en ambos órdenes. En las 1.762
+inferencias hubo igualdad entre pasadas de estado, texto y tokens,
+sin lectura vacía. En la primera pasada p50 / p95 / p99 fueron
+1.425,7 / 2.057,8 / 2.396,5 ms, con RSS máximo de 5.421.364 KiB.
+En la segunda fueron 1.455,8 / 2.078,5 / 2.359,1 ms y 5.447.180 KiB.
+No se midió aquí la concurrencia de ese modelo con pedidos reales.
+
+| WER de pedidos publicados | Primaria, Turbo → Qwen | Con P12, Turbo → Qwen |
+| --- | ---: | ---: |
+| KS2 | 3,03 → 5,23 % | 3,02 → 4,97 % |
+| LQ1 | 20,72 → 17,11 % | 16,97 → 16,36 % |
+
+Qwen recuperó tres lecturas literales de apagado sobre nueve publicadas
+en LQ1 con la primaria y dos sobre nueve con P12. En los controles
+de LQ1 dejó fuera dos negaciones por brazo y expuso más frases. El
+resultado descarta un reemplazo directo.
+
+[Q17-P](../../tests-v2/voice_lab/Q17_PAIRS.md) comprobó acuerdo
+exacto de dos de tres motores sobre la misma publicación. Tanto con
+palabras normalizadas como con el criterio conservador hubo 4 de 9
+en KS2 con la primaria y 5 de 9 con P12. Sólo en uno, con P12, el
+acuerdo entre Parakeet y Qwen aportaba una coincidencia que faltaba
+en Turbo. En LQ1 no coincidieron dos motores en ninguno de los doce
+apagados literales de cada brazo. La mayoría exacta tampoco es
+sustituto fiable para el apagado local.
+
+### Reproducción de las cuatro casas de MA1
+
+Trabajar en revisiones limpias separadas. Mantener `L` fuera de Git
+y absoluto. Usar la [receta de generación](../../tests-v2/voice_lab/MAC_TRANSFER.md)
+en `4d001d7f`, el capturador de `024652b7` y las
+[lecturas congeladas](../../tests-v2/voice_lab/MA1_READS.md)
+de `cf978cca`. Los sellos se refieren a los bytes de este ensayo.
+Una generación independiente que difiera debe tener otra identidad.
+
+| Casa | Revisión | Sello de recibos |
+| --- | --- | --- |
+| `rc47ma1tr1` | `83f0ee2c` | `9c94785324e8ba9da0b954abb6d466f28188c45bf1a1eb79c7874dd29e940556` |
+| `rc47ma1tr2` | `059fb388` | `abde48490e8118079fbe98219101942932c84bd69cd1497e5f9eb34598b62e2d` |
+| `rc47ma1tr3` | `0367448c` | `1eef8c33ba6f80d38be96af2d8d363a1a6c74679e54117a0f8036d0efd758736` |
+| `rc47ma1tr4` | `b2981ee9` | `108b1a8a85b6b9f25623599e75279c183325a702fcf99718bfce2d0468c176c7` |
+
+`ma1_report.run` exige las dos revisiones originales. Para los dos
+contrastes posteriores se llamó directamente a su mismo comparador,
+en la revisión final de cada contraste y sin modificar la lista de
+versiones del ensayo previo. Este es el ejemplo de la cuarta casa
+en `b2981ee9`, desde la raíz del checkout con el entorno del laboratorio
+y los recibos de las 24 condiciones por casa disponibles.
+
+```bash
+PYTHONPATH=tests-v2/voice_lab python -B - "$L" <<'PY'
+import ma1_report as m,ma1_score as s, transition_report as tr,sys
+from pathlib import Path
+root=Path(sys.argv[1])
+homes=dict(before=('rc47ma1tr1','83f0ee2c2a5dfbcfb9681820572c75965d7fc87d','9c94785324e8ba9da0b954abb6d466f28188c45bf1a1eb79c7874dd29e940556'),after=('rc47ma1tr4','b2981ee91717c6afd752ca6050ae1a81e4e15675','108b1a8a85b6b9f25623599e75279c183325a702fcf99718bfce2d0468c176c7'))
+def pair(pin=None):return tr._paired(root,'ma1-report-rc47t3',homes,pin,m._fixture(),m.source,s.summarize,s.compare)
+expected='56db2b21c32270032b80bcfaefb6e091bcdaea86167cd9e276ff8c0d4092822a'
+assert pair(expected)==expected
+PY
+```
+
+Sin el informe previo, generar primero con `pair()` en un destino
+vacío y comprobar la huella antes de repetir. El código del comparador
+también forma parte de la procedencia. En KS2 y LQ1 se aplicó la misma
+operación con `aux_tempo.FIXTURES`, el lector histórico de BA9 y
+los prefijos `rc47ksv` y `rc47lqv`. En Q17 verificar la adquisición
+en `1c2484ac` y el recuento de acuerdos en `3ccf2925`.
+
+| Insumo o salida | SHA-256 |
+| --- | --- |
+| MA1, programa de síntesis del sistema | `29f947458332d87ae788ba874728bfbe5fc39a30b6249522569ddbd11bd2bb5c` |
+| MA1, ma1_reserve.py de generación | `2dac23102588c517eddc7bf2b7265046fe19b475730ef176735c30124a1b3e81` |
+| MA1, receta | `8601b1f405572429cba464b086e6b4654a26678eb262a89e661a1285d87ee11a` |
+| MA1, manifiesto | `657dc9b9ef2a62dfc8d090669558528c0953ca038d9953c8db49813754277e2b` |
+| MA1, inventario | `d6b19aaf3e42ac686ef2ed4be46db12a66f8cc9b7fc353c4afea7e15ba92a784` |
+| MA1, captura | `a2f69634330e02345a76625b8befd05326b13db9231bd68c3b0d422fbb30c2c8` |
+| MA1-R | `2255eb701ac2af6cb9dfc3c653e280316f5cb192c9d9a42a4c0a7623f4805fbd` |
+| MA1, 1 frente a 2 | `20878bb26b55d240e58ac917dff08418a48ab017369bf56b52530c4eefb1777b` |
+| MA1, 1 frente a 3 | `8fdfd27c9c98557a4fada9bda4be11371e04fadbaa8f32619ecd39cb9c0f5a4d` |
+| MA1, 1 frente a 4 | `56db2b21c32270032b80bcfaefb6e091bcdaea86167cd9e276ff8c0d4092822a` |
+| BA11 | `3d8c21f9b80b76d03eac6c4a138ae78e6622534158a407122ec1511166727bbb` |
+| KS2, recibos 1 | `74c5ddd3ac4674ebcca78a7d47036bd9272b95b1675964b1c9d603f6b12bec3f` |
+| KS2, recibos 4 | `4c7a166d23dbfa72f83d39d2794af182f6fad2da230128b0040381dce3e4a30b` |
+| LQ1, recibos 1 | `220efa33dfb3effe218db7332ce8ca846d10136bc3c646d1c041a9ebc4520620` |
+| LQ1, recibos 4 | `d9ff0c5a0834a905b279b7cf0f00732c06f4a4fc2d7af98386c8aaeaf81631a3` |
+| KS2, 1 frente a 2 | `d6bfda4bf37e6d82c6d1ca8469c931228083451ce071dca25407f0d6649147c6` |
+| LQ1, 1 frente a 2 | `ab69df90c403a8e1c3f360f12d6b214141fd7955563ac4c8c6ec02089fdc00f3` |
+| KS2, 1 frente a 3 | `57a8604d552b01069054da1e12f9da060e87a8148403a6311f9ccd1bfdc442a3` |
+| LQ1, 1 frente a 3 | `238e7b5825a72b1f7c172922ac52f85f7416c047c0a0ad4f70db40487ad8b715` |
+| KS2, 1 frente a 4 | `00981f21c47f263fcccabed7e01cf9c89a1cd7061b0ffd5a19eb83f59628cb86` |
+| LQ1, 1 frente a 4 | `c464d00da0cf9a71df829cc0f7791ea235e4150ed459b125dba4f436c03af2c1` |
+| Q17, lecturas | `614bdbd2cea529296b05c1296b2998042a230d101f0f1199d18906a8c066b9c6` |
+| Q17, comparación | `20c77f3b23300bf4ed5c2ece5bb3b28f42efefd73ab04ff6d6b31419238ed642` |
+| Q17-P | `1b3405fac20dbdecabb2755d3e61db54b375fd7cf0b2c9c01748eb4df4486099` |
+| Regresión con 7.224 casos | `029b32eacabc9bc060c32976fd3b63ae1ce081b7410ab5e162ec497273af9fef` |
+
+### Integración de 2.5.47
+
+Se verificó `8b8b0fc6` en Linux como `yo`. Los cambios de ejecución
+respecto de 2.5.46 se limitan a `split_light.rs` y `grammar/guards.rs`.
+La revisión independiente llevó a verificar la ruta secundaria, el
+número de llamadas al modelo y el catálogo de los dobles, así como a
+preservar las consultas sobre un ajuste y a extender el veto al pasado
+de cortar. Una revisión del parche de pruebas señaló una posible falta
+de aserción de admisión. El archivo completo la comprueba en
+`check_veto` antes de examinar cada ruta. Estas suites se solapan.
+
+| Verificación | Pasaron | Omitidas |
+| --- | ---: | ---: |
+| Nextest del espacio de trabajo | 1.398 | 44 |
+| Nextest de audio con soporte de hardware | 473 | 20 |
+| Nextest de Web en modo de prueba | 111 | 0 |
+| Laboratorio Rust del servicio de audio | 62 | 6 |
+| Simulador Rust de micrófonos | 43 | 12 |
+| Smoke, laboratorio y migración | 8.823 | 10 |
+| Laboratorio Python separado | 8.560 | 10 |
+| Trabajador ML sin GPU | 475 | 1 |
+| Vitest | 286 | 0 |
+| Chromium | 45 | 0 |
+
+En 100 interrupciones sintéticas de la compilación optimizada se
+requirieron 240 / 320 / 320 ms de señal en p50 / p95 / p99. En
+procesamiento acelerado el comprobante llegó en 314 / 669 / 757 µs.
+Se probaron también 100 controles de eco y límite inferior. Son
+tiempos del ensayo, sin medición acústica del parlante.
+
+La regresión separada de 7.224 casos en 18 combinaciones mantuvo los
+2.283 comprobantes, 705 admisiones, 345 solicitudes al simulador y
+210 llamadas al doble del modelo de 2.5.46, sin diferencias de
+contenido comparado. El incidente de las dos mezclas del par 10
+sólo fue visible al ensayar MA1. No sumar las columnas como nuevas
+órdenes ni interpretar cero efectos en un banco como garantía de
+seguridad en la instalación.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
