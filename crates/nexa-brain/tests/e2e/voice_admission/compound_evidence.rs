@@ -20,7 +20,7 @@ async fn courtesy_for_one_light_cannot_turn_a_question_into_a_second_switch() ->
 
 #[tokio::test]
 async fn punctuation_in_the_second_clause_survives_unicode_width() -> Result {
-    for mark in ["？", "﹖", "⁇", "‽", "⁈", "⁉"] {
+    for mark in ["？", "﹖", "︖", "⁇", "‽", "⁈", "⁉", "⸮", "؟", "՞"] {
         let question = format!("Nexa, apagá la luz del hall y prendé la luz{mark}");
         vetoed(&question, &question, QUESTION_VETO).await?;
         either_reading(ORDER, &question, QUESTION_VETO).await?;
@@ -216,6 +216,10 @@ async fn polite_requests_address_pauses_and_shared_targets_still_reach_both_lamp
         ),
         (
             "Nexa, ¿podés apagar la luz del hall y del living?",
+            [&off_hall, &off_local],
+        ),
+        (
+            "Nexa, ¿podés apagar la luz del hall y del living?…",
             [&off_hall, &off_local],
         ),
         (

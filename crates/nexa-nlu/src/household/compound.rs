@@ -14,6 +14,15 @@ use super::tasks::{control_object, governed, object};
 use super::utterance::{Utterance, Verb, verb_at};
 use super::{HouseholdIntent, HouseholdIntentSettings, HouseholdPart};
 
+impl HouseholdPart {
+    /// A coordinated target inherits its verb in the expanded segment.
+    /// Use the same lexical analysis as the original clause, including clitics.
+    pub(crate) fn starts_with_infinitive(&self) -> bool {
+        let clause = Utterance::tokenize(&self.segment);
+        verb_at(&clause, 0, false).is_some_and(|verb| verb.infinitive)
+    }
+}
+
 fn split_clauses<'a>(utt: &Utterance<'a>) -> Vec<Utterance<'a>> {
     let mut segments = Vec::new();
     let mut start = 0;
