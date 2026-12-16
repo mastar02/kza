@@ -1,7 +1,7 @@
 //! A single synchronous measurement on the private worker. Both plaintexts
 //! stay here, scoped to the authenticated attempt, and are wiped on all exits.
 
-use super::{Archive, Attachment, OTHER, PairWindows, Part, Segment, Series, Ticket, replay};
+use super::{Archive, Attachment, OTHER, PairMeasurement, Part, Segment, Series, Ticket, replay};
 use crate::pipeline::review::ACTIVE_RPC;
 use nexa_proto::v1::{TranscribeResponse, UtteranceKind};
 use tokio::time::Instant;
@@ -48,7 +48,7 @@ pub(in crate::pipeline::review) struct PairScan {
 
 impl PairScan {
     pub(in crate::pipeline::review) fn measure(mut self) -> Option<Ticket> {
-        self.ticket.pair = Some(PairWindows::measure(&self.live, &self.other)?);
+        self.ticket.pair = Some(PairMeasurement::measure(&self.live, &self.other)?);
         Some(self.ticket)
     }
 }

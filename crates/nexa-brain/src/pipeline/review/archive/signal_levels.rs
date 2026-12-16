@@ -3,7 +3,7 @@
 
 mod paired;
 
-pub(super) use paired::PairWindows;
+pub(super) use paired::PairMeasurement;
 use serde::Serialize;
 
 const FRAME_BYTES: usize = 1_280 * 4;

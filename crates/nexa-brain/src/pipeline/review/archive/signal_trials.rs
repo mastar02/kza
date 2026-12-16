@@ -9,7 +9,7 @@ use super::{
     comparison::Replay,
     fingerprint, readable,
     signal_dsp::{self, Profile},
-    signal_levels::{Levels, PairWindows},
+    signal_levels::{Levels, PairMeasurement},
 };
 use nexa_proto::v1::{
     AudioUtterance, SttMode, TranscribeRequest, TranscribeResponse, UtteranceKind,
@@ -55,7 +55,7 @@ enum Attachment {
     Disabled,
     // Occupy the slot of the released ciphertext. No extra view, PCM,
     // transcript or reservation (the eligible room alone is 32 bytes).
-    Measured(PairWindows),
+    Measured(PairMeasurement),
     Eligible {
         epoch: u64,
         room: [u8; 32],
@@ -121,7 +121,7 @@ pub(in crate::pipeline::review) struct Ticket {
     slot: usize,
     attempt: u8,
     levels: Option<Levels>,
-    pair: Option<PairWindows>,
+    pair: Option<PairMeasurement>,
 }
 
 fn replay(r: &TranscribeResponse, duration: u32) -> Option<Replay> {
@@ -278,9 +278,12 @@ impl Series {
                 }
             }
         }
-        if let Attachment::Measured(windows) = &self.other
+        if let Attachment::Measured(measurement) = &self.other
             && paired::samples(row).is_some_and(|n| self.both_measured(n))
         {
+            // Keep the compact diagnostic private. The existing field always
+            // describes the full, unshifted pair, even when AC1 abstains.
+            let (windows, _) = measurement.parts();
             card[PROFILES[OTHER].2]["paired_windows"] = json!(windows);
         }
         card
@@ -470,8 +473,8 @@ impl Archive {
             views
                 .other
                 .release(&mut self.used, &mut row.bytes, keep_text);
-            if let Some(windows) = measured {
-                views.other = Attachment::Measured(windows);
+            if let Some(measurement) = measured {
+                views.other = Attachment::Measured(measurement);
             }
         }
     }
