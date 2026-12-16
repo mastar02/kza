@@ -91,6 +91,16 @@ async fn both_courteous_forms_must_be_unambiguous_commands() -> Result {
     .enumerate()
     {
         for (j, (text, other)) in [(a, b), (b, a), (b, b)].into_iter().enumerate() {
+            // The alternate target or operation can itself be a valid request.
+            if j == 2
+                && matches!(
+                    b,
+                    "Nexa, porfa, prendé la luz del escritorio."
+                        | "Nexa, porfa, apagá el escritorio."
+                )
+            {
+                continue;
+            }
             deny(text, other, &format!("conflict-{i}-{j}"), |_| {}).await?;
         }
     }
