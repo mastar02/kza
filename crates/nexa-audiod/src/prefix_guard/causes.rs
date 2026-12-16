@@ -274,6 +274,9 @@ fn bound_the_effect_of_absent_history_separately() {
     eprintln!("PX1 insufficient history n={total} extra={extra} missing={missing}");
     assert_eq!(total, 26_240);
     assert_eq!(missing, 0);
+    // Characterization ceiling for the primitive, not an acceptable error
+    // rate for live requests. A more precise history may lower this count.
+    assert!(extra <= 1_043, "new unsupported startup vetoes: {extra}");
 }
 
 #[test]
