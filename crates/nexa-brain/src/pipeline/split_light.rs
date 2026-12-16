@@ -184,12 +184,38 @@ fn local_request(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
         return None;
     }
     let operation = match (favor.is_some(), verb) {
-        (false, "apaga" | "apagame") | (true, "apagar") => Operation::Off,
-        (false, "prende" | "prendeme" | "encende" | "encendeme" | "enciende")
-        | (true, "prender" | "encender") => Operation::On,
+        (false, imperative) => direct_switch(imperative)?,
+        (true, "apagar") => Operation::Off,
+        (true, "prender" | "encender") => Operation::On,
         _ => return None,
     };
     Some((core, operation))
+}
+
+fn direct_switch(verb: &str) -> Option<Operation> {
+    match verb {
+        "apaga" | "apagame" => Some(Operation::Off),
+        "prende" | "prendeme" | "encende" | "encendeme" | "enciende" => Some(Operation::On),
+        _ => None,
+    }
+}
+
+/// Do not let an unparsed location become an implicit "here". Keep the full
+/// target for the grammar and require it to identify this very microphone.
+fn named_closing<'a>(body: &'a str, room: &str) -> Option<(&'a str, Operation)> {
+    let (core, closing) = body.split_once(", ")?;
+    if !matches!(closing, "gracias" | "haceme el favor" | "haceme ese favor") {
+        return None;
+    }
+    let (verb, light) = core.split_once(' ')?;
+    let operation = direct_switch(verb)?;
+    let target = light
+        .strip_prefix("la luz ")
+        .or_else(|| light.strip_prefix("las luces "))?;
+    let place = ["del ", "de la ", "en el ", "en la "]
+        .into_iter()
+        .find_map(|p| target.strip_prefix(p))?;
+    (place == room && grammar::canonical_room(place) == Some(room)).then_some((core, operation))
 }
 
 /// A single local reference, with at most one closing after an imperative.
@@ -282,15 +308,21 @@ impl Brain {
             .find_map(|prefix| text.strip_prefix(prefix))?;
         let normalized = fold(body.strip_suffix(['.', '!']).unwrap_or(body));
         let canonical;
+        let room = u.room_id.as_str();
         let (instruction, operation) =
             if let Some(existing) = local_request(&normalized, unknown_room) {
                 existing
+            } else if u.kind() == nexa_proto::v1::UtteranceKind::Command
+                && u.follow_up_of.is_empty()
+                && !u.ambiguous_source
+                && let Some(explicit) = named_closing(&normalized, room)
+            {
+                explicit
             } else {
                 let (verb, op) = local_verb(body, unknown_room)?;
                 canonical = format!("{verb} la luz");
                 (canonical.as_str(), op)
             };
-        let room = u.room_id.as_str();
         let GrammarMatch::Command(command) =
             CommandGrammar::default().parse(instruction, Some(room))
         else {
@@ -402,6 +434,40 @@ pub(super) fn review_candidate(u: &AudioUtterance, turn: &RoutedTurn) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_closing_keeps_the_complete_target_and_an_unambiguous_switch() {
+        for (room, where_) in [
+            ("escritorio", "del escritorio"),
+            ("cocina", "de la cocina"),
+            ("living", "en el living"),
+            ("hall", "del hall"),
+        ] {
+            for (verb, op) in [("apagame", Operation::Off), ("prende", Operation::On)] {
+                let core = format!("{verb} la luz {where_}");
+                let text = format!("{core}, haceme ese favor");
+                assert_eq!(named_closing(&text, room), Some((core.as_str(), op)));
+                for bad in [
+                    format!("{text} luego"),
+                    format!("{core} o la del hall, gracias"),
+                    format!("{text}, gracias"),
+                    format!("no {text}"),
+                    format!("¿{text}?"),
+                ] {
+                    assert!(named_closing(&bad, room).is_none());
+                }
+                assert!(named_closing(&text, "other").is_none());
+            }
+        }
+        assert!(named_closing("apagar la luz del hall, gracias", "hall").is_none());
+        assert!(
+            named_closing(
+                "apaga la luz del cuarto de al lado, gracias",
+                "cuarto de al lado"
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn local_forms_keep_their_verb_and_require_the_full_scope_and_route() {
