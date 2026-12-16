@@ -5,6 +5,7 @@ import json
 import math
 import re
 import resource
+import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -179,6 +180,9 @@ def run(root, label, verify=None):
     if verify is None:
         passes = [pass_once(samples, paths, direction) for direction in (False, True)]
         memory = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # Linux reports KiB, Darwin bytes. Keep the v1 field in whole KiB.
+        if sys.platform == "darwin" and type(memory) is int:
+            memory = (memory + 1023) // 1024
     else:
         old = json.loads(
             source.read(root, path.name, verify), object_pairs_hook=source.unique

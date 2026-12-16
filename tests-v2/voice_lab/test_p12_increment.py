@@ -1,7 +1,9 @@
 """BA3-R uses fabricated posteriors in tests and never loads an acoustic model."""
 
 import json
+import sys
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -180,6 +182,37 @@ def test_rejects_misaligned_records(part, passes):
         t["cpu_ms"]["p99"] = float("nan")
     with pytest.raises(Invalid):
         inc.contrast(*passes)
+
+
+@pytest.mark.parametrize(
+    "platform, raw, kib",
+    [("linux", 2049, 2049), ("darwin", 2049, 3), ("darwin", 2048, 2), ("darwin", 1, 1)],
+)
+def test_peak_rss_kib_is_normalized_once(
+    tmp_path, bank, monkeypatch, platform, raw, kib
+):
+    def usage(who):
+        assert who == inc.resource.RUSAGE_SELF
+        return SimpleNamespace(ru_maxrss=raw)
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(inc.resource, "getrusage", usage)
+    pin = inc.run(tmp_path, "ba3r-rss")
+    report = json.loads((tmp_path / "ba3r-rss.json").read_bytes())
+    assert report["peak_rss_kib_linux"] == kib
+    monkeypatch.setattr(inc.resource, "getrusage", lambda *_: pytest.fail("new RSS"))
+    assert inc.run(tmp_path, "ba3r-rss", pin) == pin
+
+
+@pytest.mark.parametrize("raw", [True, 0, -1, 2.5])
+def test_invalid_peak_rss_does_not_publish(tmp_path, bank, monkeypatch, raw):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        inc.resource, "getrusage", lambda *_: SimpleNamespace(ru_maxrss=raw)
+    )
+    with pytest.raises(Invalid, match="runtime"):
+        inc.run(tmp_path, "ba3r-rss")
+    assert not (tmp_path / "ba3r-rss.json").exists()
 
 
 def test_verifier_reconstructs_report_without_inference(tmp_path, bank, monkeypatch):
