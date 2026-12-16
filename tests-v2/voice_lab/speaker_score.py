@@ -35,7 +35,7 @@ RISKS = (
 
 def _grid(manifest):
     """Check the KS1 recipe, labels and geometry without reading any WAV."""
-    require(len(manifest) == 216, "ks2_count")
+    require(type(manifest) is dict and len(manifest) == 216, "ks2_count")
     waves, sources = set(), set()
     for (key, row), expected in zip(manifest.items(), ks1.grid(), strict=True):
         require(
@@ -64,6 +64,12 @@ def _grid(manifest):
 
 
 def _validate(manifest, capture, reads, receipts, profile):
+    _grid(manifest)
+    return _validate_evidence(manifest, capture, reads, receipts, profile)
+
+
+def _validate_evidence(manifest, capture, reads, receipts, profile):
+    """Common capture and house checks after the caller's fixed grid check."""
     require(
         all(type(t) is dict for t in (manifest, capture, reads, receipts))
         and (
@@ -74,7 +80,6 @@ def _validate(manifest, capture, reads, receipts, profile):
         ),
         "ks2_tables",
     )
-    _grid(manifest)
     capture_io.validate_events(capture, manifest)
     slots = []
     for key, event in capture.items():
