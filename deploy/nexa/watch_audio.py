@@ -127,7 +127,7 @@ def varint(buf, pos, strict=False):
     raise ValueError()
 
 
-def fields(buf, wires=None):
+def fields(buf, wires=None, *, allow_unknown=False):
     # Only a caller requesting an exact schema rejects non-canonical varints
     # and wrong wire types before fixed-width data could look like a message.
     strict = wires is not None
@@ -135,7 +135,10 @@ def fields(buf, wires=None):
     while pos < len(buf):
         tag, pos = varint(buf, pos, strict)
         wire = tag & 7
-        if strict and wires.get(tag >> 3) != wire:
+        key = tag >> 3
+        if strict and not 0 < key < (1 << 29):
+            raise ValueError()
+        if strict and (key in wires or not allow_unknown) and wires.get(key) != wire:
             raise ValueError()
         if wire == 0:
             value, pos = varint(buf, pos, strict)
@@ -150,7 +153,7 @@ def fields(buf, wires=None):
             if len(value) != size:
                 raise ValueError()
             pos += size
-        yield tag >> 3, value
+        yield key, value
 
 
 def rpc(method):
@@ -425,8 +428,18 @@ def guard_projection(wake, total):
     return g
 
 
+def signal_faults(raw, frames):
+    # The same frozen frame can also be clipped or effectively digital zero.
+    # The latter two are disjoint. Absence of this message is not a zero.
+    values = singular(fields(raw, {1: 0, 2: 0, 3: 0}))
+    clipped, frozen, near = (number(values.get(i, 0)) for i in (1, 2, 3))
+    if frozen > frames or (frames < (1 << 64) - 1 and clipped + near > frames):
+        raise ValueError()
+    return dict(clipping=clipped, frozen=frozen, near_zero=near)
+
+
 def room_metrics(raw):
-    status = singular(fields(raw))
+    status = singular(fields(raw, _MIC_WIRES, allow_unknown=True))
     room = status[1]
     if room not in ROOMS:
         raise ValueError()
@@ -448,6 +461,8 @@ def room_metrics(raw):
         failed=number(status.get(11, 0)),
         bad=bool(number(status.get(14, 0), 1)),
     )
+    if 19 in status:
+        data["signal_faults"] = signal_faults(status[19], data["frames"])
     return room.decode("ascii"), data
 
 
@@ -586,9 +601,9 @@ _STARTS = (
     "quiet_completed",
 )
 _PC2_SNAPSHOT = {1: 0, 2: 0, 3: 2, 4: 0, 5: 0}
-_PC2_MIC = {
+_MIC_WIRES = {
     **dict.fromkeys(range(1, 19), 0),
-    **dict.fromkeys((1, 2, 3, 16, 17, 18), 2),
+    **dict.fromkeys((1, 2, 3, 16, 17, 18, 19), 2),
     5: 5,
 }
 _PC2_COVERAGE = {**dict.fromkeys(range(1, 11), 0), 11: 2}
@@ -655,7 +670,9 @@ def coverage_snapshot(channel, *, starts=False):
                     raise ValueError()
                 seen.add(tag)
             continue
-        data = singular(fields(mic, _PC2_MIC if starts else None))
+        data = singular(fields(mic, _MIC_WIRES if starts else None))
+        if starts and 19 in data:
+            signal_faults(data[19], number(data.get(6, 0)))
         room = data[1]
         if room not in ROOMS or room in rooms:
             raise ValueError()

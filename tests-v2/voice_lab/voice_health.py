@@ -62,6 +62,7 @@ CAUSES = (
     "transport",
 )
 ROOM_KEYS = {*MIC, *FLAGS, "state", "age_ms"}
+SIGNAL_FAULTS = ("clipping", "frozen", "near_zero")
 GUARD_STATES = ("normal", "strict", "cooldown")
 GUARD = (
     "normal",
@@ -122,6 +123,15 @@ def _guard_counts(g, total):
         _check(n == MAX_UINT or voice + blocked - both <= n)
 
 
+def _fault_counts(counts, frames):
+    _check(
+        type(counts) is dict
+        and counts.keys() == set(SIGNAL_FAULTS)
+        and all(_uint(x) and x <= frames for x in counts.values())
+        and (frames == MAX_UINT or counts["clipping"] + counts["near_zero"] <= frames)
+    )
+
+
 def _validate(row):
     _check(type(row) is dict and _uint(row["v"]) and row["v"] == 1 and _uint(row["ms"]))
     if "error" in row:
@@ -148,7 +158,7 @@ def _validate(row):
     for mic in rooms.values():
         _check(
             type(mic) is dict
-            and mic.keys() in (ROOM_KEYS, ROOM_KEYS | {"guard"})
+            and ROOM_KEYS <= mic.keys() <= ROOM_KEYS | {"guard", "signal_faults"}
             and _uint(mic["state"], 5)
             and (mic["age_ms"] is None or _uint(mic["age_ms"]))
             and all(type(mic[k]) is bool for k in FLAGS)
@@ -157,6 +167,8 @@ def _validate(row):
         if "guard" in mic:
             _guard_counts(mic["guard"], mic["guard_frames"])
             _check(any(mic["guard"][s] for s in GUARD_STATES))
+        if "signal_faults" in mic:
+            _fault_counts(mic["signal_faults"], mic["frames"])
 
 
 def _records(f: BinaryIO):
@@ -389,6 +401,70 @@ def _fresh(mic):
     )
 
 
+class SignalFaults:
+    """Observed faults per frame, and separately, intervals with no new fault."""
+
+    def __init__(self):
+        self.seen = False
+        self.frames = self.intervals = self.counter_breaks = 0
+        self.observed_ms = self.flagged_ms = self.unflagged_signal_ms = 0
+        self.totals = dict.fromkeys(SIGNAL_FAULTS, 0)
+        self.affected = dict.fromkeys(SIGNAL_FAULTS, 0)
+
+    def observe(self, reason, dt, before, now):
+        if now is not None and "signal_faults" in now:
+            self.seen = True
+        if (
+            reason != "covered"
+            or "signal_faults" not in before
+            or "signal_faults" not in now
+        ):
+            return
+        a, b = before["signal_faults"], now["signal_faults"]
+        if (
+            _regressed(a, b, SIGNAL_FAULTS)
+            or MAX_UINT in b.values()
+            or now["frames"] == MAX_UINT
+        ):
+            self.counter_breaks += 1
+            return
+        n = now["frames"] - before["frames"]
+        delta = {k: b[k] - a[k] for k in SIGNAL_FAULTS}
+        _fault_counts(delta, n)
+        self.frames += n
+        self.intervals += 1
+        self.observed_ms += dt
+        for name, count in delta.items():
+            self.totals[name] += count
+            self.affected[name] += count > 0
+        # A positive delta somewhere between two polls is not a duration.
+        # Count the whole interval as affected once, even for overlapping flags.
+        if any(delta.values()):
+            self.flagged_ms += dt
+        elif (
+            n and _fresh(before) and _fresh(now) and before["signal"] and now["signal"]
+        ):
+            self.unflagged_signal_ms += dt
+
+    def report(self):
+        if not self.seen:
+            return None
+        return dict(
+            counter_breaks=self.counter_breaks,
+            frames=self.frames,
+            intervals=self.intervals,
+            observed_ms=self.observed_ms,
+            flagged_intervals_ms=self.flagged_ms,
+            fresh_signal_without_flag_ms=self.unflagged_signal_ms,
+            fresh_signal_without_flag_pct=_pct(
+                self.unflagged_signal_ms, self.observed_ms
+            ),
+            affected_intervals=self.affected,
+            deltas=self.totals,
+            frame_pct={k: _pct(v, self.frames) for k, v in self.totals.items()},
+        )
+
+
 class Room:
     def __init__(self):
         self.previous = None
@@ -412,6 +488,7 @@ class Room:
         )
         self.deltas = dict.fromkeys(MIC, 0)
         self.guard = GuardExposure()
+        self.faults = SignalFaults()
         self.flat_ms = self.flat_n = self.advanced_null = 0
         self.fresh_advancing_ms = self.signal_advancing_ms = 0
         self.capture = Episodes()
@@ -423,6 +500,7 @@ class Room:
         before, self.previous = self.previous, now
         reason = _room_edge(edge, before, now)
         self.guard.observe(reason, dt, before, now)
+        self.faults.observe(reason, dt, before, now)
         p, ms = self.polls, row["ms"]
         if now is not None:
             self.states[STATES[now["state"]]] += 1
@@ -499,6 +577,7 @@ class Room:
             advanced_fresh_null_signal_intervals=self.advanced_null,
             deltas=self.deltas,
             guard=self.guard.report(),
+            **({"signal_faults": self.faults.report()} if self.faults.seen else {}),
             not_fresh=self.capture.report(),
             no_advance=self.frames.report(),
             fresh_null_signal=self.signal.report(),

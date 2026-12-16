@@ -122,6 +122,31 @@ pedidos perdidos, no identifican al hablante y no habilitan acciones.
   Los contadores de anomalía de señal de Audio son globales. No atribuirlos a
   una sala por coincidencia temporal.
 
+## Fallos digitales por sala
+
+Cuando ambos extremos informan `signal_faults`, el resumen procesa las
+diferencias por sala desde el último sondeo comparable. Una fuente anterior
+puede omitir el bloque. En ese caso se desconoce el resultado y se conserva
+el formato del informe histórico si el campo falta en toda la serie.
+
+Los tres contadores se incrementan desde el cuadro 75 consecutivo de 80 ms
+inclusive, sin sumar retroactivamente los 74 anteriores. `clipping` registra
+al menos 1 % de muestras a 0,99 o más en valor absoluto. `near_zero`
+registra cuadros íntegros dentro de un paso de cuantización S16 de cero.
+`frozen` registra cuadros idénticos. Puede coincidir con cualquiera de los
+otros dos. No sumar los tres porcentajes. Cada cuenta se divide por los
+cuadros recibidos en intervalos comparables. Un contador regresivo o
+saturado impide dar crédito a ese intervalo.
+
+`flagged_intervals_ms` suma una vez cada intervalo donde creció alguna
+cuenta. Un solo cuadro marcado puede afectar un sondeo completo.
+`fresh_signal_without_flag_ms` exige avance, frescura y señal positiva
+en ambos extremos sin nuevos cuadros marcados. Su porcentaje usa el
+tiempo observado con contadores comparables, incluidos los intervalos
+sin avance. Informar también la cobertura y las ausencias. Ni el avance
+ni la ausencia de marcas acreditan voz inteligible. Las marcas son
+informativas y no inician una recuperación.
+
 ## Disponibilidad y restablecimiento
 
 En cada sala `polls.eligible` excluye errores, ausencias y pausa confirmada.
