@@ -164,6 +164,28 @@ impl Brain {
         if let Some(switch) = local_switch::parse(primary, room) {
             return self.paired_local_switch(u, turn, second, switch);
         }
+        if let Route::Domotics(command) = &turn.route
+            && command.room_only
+            && (local_switch::phrasing(primary).1 || local_switch::phrasing(second).1)
+        {
+            // Only two literal, independently routed requests for the same
+            // reviewed local plan. Word equality above loses punctuation.
+            if !self.courteous_room_form(u, turn) {
+                return false;
+            }
+            let other = self.router.route(
+                &u.parakeet_shadow_text,
+                nexa_nlu::router_engine::RouteContext {
+                    acoustic_wake: true,
+                    source_room: Some(room),
+                    wake_score: u.wake_score,
+                    rms: u.rms,
+                    ..Default::default()
+                },
+            );
+            return self.courteous_room_form(u, &other)
+                && matches!(&other.route, Route::Domotics(agreed) if agreed == command);
+        }
         if !imperative(primary) || !imperative(second) {
             return false;
         }

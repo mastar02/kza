@@ -10,6 +10,8 @@ mod multi_rate_queries;
 mod multi_rate_switches;
 #[path = "room_lighting/off_request.rs"]
 mod off_request;
+#[path = "room_lighting/paired_room.rs"]
+mod paired_room;
 #[path = "room_lighting/punctuation.rs"]
 mod punctuation;
 
