@@ -552,6 +552,83 @@ def collect(count, interval, connect):
     return series(count, interval, read)
 
 
+# One local, explicitly requested aggregate. Not used in human or soak
+# output. Never return a snapshot, an opaque ID or server-provided text.
+_COVERAGE = (
+    "measured_frames",
+    "primary_frames",
+    "probe_frames",
+    "both_frames",
+    "primary_alone",
+    "probe_alone",
+    "together",
+    "censored_primary",
+    "censored_probe",
+    "censored_both",
+)
+
+
+def coverage_block(data):
+    row = singular(fields(data))
+    if not row.keys() <= set(range(1, len(_COVERAGE) + 1)):
+        raise ValueError()
+    counts = [number(row.get(tag, 0)) for tag in range(1, len(_COVERAGE) + 1)]
+    n, p, q, both, left, right, pair, c_left, c_right, c_pair = counts
+    if (
+        not n
+        or n % 750
+        or both > min(p, q)
+        or p + q - both > n
+        or left + c_left > p - both
+        or right + c_right > q - both
+        or left + c_left + pair + c_pair > p
+        or right + c_right + pair + c_pair > q
+    ):
+        raise ValueError()
+    return dict(zip(_COVERAGE, counts, strict=True))
+
+
+def coverage_snapshot(channel):
+    call = channel.unary_unary("/nexa.v1.AudioService/GetMicrophones")
+    payload = call(
+        b"",
+        timeout=2,
+        wait_for_ready=False,
+        metadata=(("x-nexa-probe-coverage", "pc1"),),
+    )
+    rooms = {}
+    for tag, mic in fields(payload):
+        if tag != 3:
+            continue
+        data = singular(fields(mic))
+        room = data[1]
+        if room not in ROOMS or room in rooms:
+            raise ValueError()
+        rooms[room] = None
+        if 18 in data:
+            if (
+                number(data[4]) != 2
+                or number(data.get(9, 0))
+                or number(data[10]) >= 2000
+            ):
+                raise ValueError()
+            rooms[room] = coverage_block(data[18])
+    if set(rooms) != set(ROOMS):
+        raise ValueError()
+    return {name.decode("ascii"): rooms[name] for name in ROOMS}
+
+
+def private_coverage(connect):
+    try:
+        with connect("audio") as audio:
+            result = coverage_snapshot(audio)
+    except Exception:
+        # RPC failures and malformed payloads must not disclose their content.
+        return 1
+    print(json.dumps(result, separators=(",", ":")))
+    return 0 if all(result.values()) else 3
+
+
 def local_channel(grpc, path):
     return grpc.insecure_channel(
         "unix://" + str(path),
@@ -570,6 +647,8 @@ if __name__ == "__main__":
     def client(name):
         return local_channel(grpc, directory / (name + ".sock"))
 
+    if sys.argv[1:] == ["private-coverage"]:
+        raise SystemExit(private_coverage(client))
     if sys.argv[1:] == ["human"]:
         with client("audio") as channel:
             print(datetime.now(timezone.utc).isoformat(timespec="seconds"))

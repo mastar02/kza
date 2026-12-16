@@ -65,6 +65,93 @@ def mic(room=b"escritorio", rms=0.02, state=2, age=30, more=b"", wake_extra=b"")
     return field(3, data + more)
 
 
+def coverage(n=750, p=11, q=8, both=3, a=4, b=1, pair=2, ca=1, cb=2, cab=1):
+    values = (n, p, q, both, a, b, pair, ca, cb, cab)
+    return b"".join(field(i, v) for i, v in enumerate(values, 1) if v)
+
+
+def pc_client(snapshot):
+    class Client:
+        def unary_unary(self, path):
+            assert path == "/nexa.v1.AudioService/GetMicrophones"
+
+            def call(body, *, timeout, wait_for_ready, metadata):
+                assert not body and timeout == 2 and not wait_for_ready
+                assert metadata == (("x-nexa-probe-coverage", "pc1"),)
+                if isinstance(snapshot, Exception):
+                    raise snapshot
+                return snapshot
+
+            return call
+
+    def connect(name):
+        assert name == "audio"
+        return nullcontext(Client())
+
+    return connect
+
+
+def test_private_wake_coverage_is_opt_in_and_missing_is_not_zero(capsys):
+    empty = field(18, field(1, 1500))
+    block = field(18, coverage())
+    rows = [mic(name, more=block) for name in watch.ROOMS]
+    full = b"".join(rows)
+    assert watch.private_coverage(pc_client(full)) == 0
+    output = capsys.readouterr()
+    assert not output.err and "private" not in output.out
+    assert json.loads(output.out) == {
+        name.decode(): watch.coverage_block(coverage()) for name in watch.ROOMS
+    }
+    assert watch.private_coverage(pc_client(mic() + b"".join(rows[1:]))) == 3
+    assert json.loads(capsys.readouterr().out)["escritorio"] is None
+    snap = mic(more=empty) + b"".join(rows[1:])
+    assert watch.private_coverage(pc_client(snap)) == 0
+    quiet = json.loads(capsys.readouterr().out)["escritorio"]
+    assert quiet["measured_frames"] == 1500 and quiet["probe_frames"] == 0
+    # The passive public monitor cannot accidentally forward an opt-in value.
+    assert observe(full + field(5, 1)) == observe(
+        b"".join(mic(room) for room in watch.ROOMS) + field(5, 1)
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        b"",
+        coverage(n=749),
+        coverage(p=600, q=152, both=1),
+        coverage(both=9),
+        coverage(a=8),
+        coverage(b=4),
+        coverage(pair=6),
+        coverage() + field(1, 750),
+        coverage() + field(11, b"private"),
+        field(1, b"private"),
+        field(1, 1 << 64),
+        bytes([8, 128]),
+    ],
+)
+def test_private_wake_coverage_rejects_inconsistent_blocks(bad):
+    with pytest.raises((ValueError, IndexError)):
+        watch.coverage_block(bad)
+
+
+def test_private_wake_coverage_failure_is_silent(capsys):
+    block = field(18, coverage())
+    rest = b"".join(mic(name) for name in watch.ROOMS[1:])
+    for payload in (
+        RuntimeError("private"),
+        rest,
+        mic(more=block + block) + rest,
+        mic(more=block, age=2000) + rest,
+        mic(more=block, state=4) + rest,
+        mic(b"private", more=block) + rest,
+        mic(more=block) + mic() + rest,
+    ):
+        assert watch.private_coverage(pc_client(payload)) == 1
+        assert capsys.readouterr() == ("", "")
+
+
 def observe(rooms, before=None, after=None, brain=None):
     regular = health(b"nexa-audiod")
     replies = iter([before or regular, after or regular])
