@@ -50,6 +50,30 @@ La función trabaja en memoria sin acceder a grabaciones o archivos.
   número de filas de la proyección. No se inventa un pico sustituto ni
   se escriben nuevos recibos.
 
+## Primera detección por onda
+
+La condición de comparabilidad exige que cada onda detectada por
+`single` también figure detectada en `cur`, aunque no publique. Sólo
+rige para esta simulación aislada sin reproducción ni guardia precargada.
+Se crea una sala nueva por señal (`crates/nexa-audiod/tests/voice_lab.rs:318-358`).
+Al primer cruce primario, si `cur` aún no abrió nada, la vía principal
+sigue libre y la guardia normal permite el cruce. Una provisional cede
+ante él y su propia apertura ya contó como detección
+(`src/runtime.rs:2046-2067,2417-2425,2456-2469,2491-2504,2701,2881`
+y `src/ambient_guard.rs:72-86` del mismo crate).
+
+La comparación admite distintas cantidades de aperturas en una misma
+onda. Tras la primera apertura influyen los cuadros ya consumidos y la
+duración de los recortes.
+Además, en el último cuadro puede haber una discrepancia de observación.
+El contador de cuadros y la traza se actualizan antes del contador de
+detecciones (`src/runtime.rs:2211-2225`, `tests/voice_lab.rs:255-260`).
+El sondeo toma dos instantáneas antes de detener el trabajador
+(`tests/voice_lab.rs:380-400,434,455-456`), sin una barrera explícita
+tras la última decisión. Ante una aparición exclusiva en `single` se
+rechaza la comparación por falta de evidencia coherente, sin atribuir
+la discrepancia al detector ni a una ejecución de Brain.
+
 ## Lectura del informe
 
 `schema=nexa-primary-subset-v1`, `projection=true`, `split` y dos brazos

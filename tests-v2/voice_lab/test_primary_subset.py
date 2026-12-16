@@ -230,3 +230,22 @@ def test_reject_misalignment_or_untrusted_projection(fault):
         receipts[dropped, 1]["suggestion"] = "turn_on"
     with pytest.raises((Invalid, ValueError)):
         pr.summarize(cases, single, cur, reads, receipts, profile=PROFILE)
+
+
+def test_primary_detection_requires_a_detected_wave_in_cur_not_equal_counts():
+    args = _batch()
+    _, single, cur, _, _ = args
+    k = next(k for k, e in cur.items() if not e["clips"])
+    # Both primary crossings are present in both traces. Neither published.
+    for event in (cur[k], single[k]):
+        for i in (32, -1):
+            event["trace"][i] = [0.75, 0.0, event["max_wake_ms"]]
+        event["peak"] = 0.75
+    single[k].update(detected=2, no_speech=1)
+    with pytest.raises(Invalid, match="pr1_detected"):
+        pr.summarize(*args, profile=PROFILE)
+    # The last crossing can still be in flight at the counter snapshot.
+    cur[k].update(detected=1, no_speech=1)
+    result = pr.summarize(*args, profile=PROFILE)
+    group = "requests" if args[0][k]["request"] else "controls"
+    assert result["changes"][group]["detected"]["gained"] == 0

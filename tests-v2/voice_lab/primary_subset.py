@@ -51,6 +51,9 @@ def _bind(manifest, single, cur, reads, receipts):
         )
         # Not even a single extra, dropped or rearranged sibling is allowed.
         require(not clips or same(clips, old["clips"]), "pr1_not_subset")
+        # The first primary crossing in an idle room must also open cur
+        # unless cur already opened. Reject even a disputed final snapshot.
+        require(event["detected"] == 0 or old["detected"] > 0, "pr1_detected")
         require(
             all(receipts[k, i]["multi_rate_gate"] is None for i in range(len(clips))),
             "pr1_gate",
