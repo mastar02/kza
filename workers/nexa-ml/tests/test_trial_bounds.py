@@ -37,13 +37,32 @@ def test_all_and_only_jointly_possible_sequences(n):
     for v in range(n + 1):
         for s in range(v + 1):
             for run in range(s + 1):
-                if not _valid_activity(Activity(n, v, s, run), n * 1280):
-                    continue
                 for bounds in spans:
                     a = Activity(n, v, s, run, bounds)
                     if a.valid_bounds():
                         found.add(a)
     assert found == expected
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        (5, -1, 0, 0),
+        (5, 4, 2, 99),
+        (True, True, True, True),
+        (None, 1, 0, 0),
+        (0, 0, 0, 0),
+        (88, 1, 1, 1),
+        (5, 1, 1, 0),
+        (5, 4, 4, 1),
+        (5, 1, 2, 2),
+    ],
+)
+def test_invalid_summary_cannot_validate_even_if_caller_skips_the_wire(counts):
+    activity = Activity(*counts, Bounds(1, 1, 1, 1))
+    assert not activity.valid_counts()
+    assert not activity.valid_bounds()
+    assert not _valid_activity(activity, 1280)
 
 
 def write(voice, include=True):

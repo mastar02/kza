@@ -43,10 +43,18 @@ class Activity:
     longest: int
     bounds: Bounds | None = None
 
+    def valid_counts(self) -> bool:
+        return (
+            all(type(n) is int for n in (self.frames, self.voiced, self.strong, self.longest))
+            and 1 <= self.frames <= 87
+            and 0 <= self.longest <= self.strong <= self.voiced <= self.frames
+            and self.strong <= self.longest * (self.frames - self.strong + 1)
+        )
+
     def valid_bounds(self) -> bool:
-        """Check the endpoints against already validated frame and run counts."""
+        """Require counts and endpoints realizable by a single sequence."""
         b = self.bounds
-        if type(b) is not Bounds:
+        if type(b) is not Bounds or not self.valid_counts():
             return False
         for start, end, count in (
             (b.first, b.last, self.voiced),

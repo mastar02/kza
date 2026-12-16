@@ -110,16 +110,7 @@ def _valid_peak(peak: float, frame: int, last: int) -> bool:
 
 
 def _valid_activity(voice: Activity, samples: int) -> bool:
-    if type(voice) is not Activity:
-        return False
-    frames, voiced, strong, longest = voice.frames, voice.voiced, voice.strong, voice.longest
-    return (
-        all(type(n) is int for n in (frames, voiced, strong, longest))
-        and 1 <= frames <= 87
-        and frames == samples // 1280
-        and 0 <= longest <= strong <= voiced <= frames
-        and strong <= longest * (frames - strong + 1)
-    )
+    return type(voice) is Activity and voice.valid_counts() and voice.frames == samples // 1280
 
 
 def _write_replay(
@@ -144,8 +135,8 @@ def _write_replay(
     if include_voice:
         voice = replay.voice
         if voice is not None and _valid_activity(voice, samples):
-            # Do not serialize an unvalidated optional object. Preserve
-            # valid aggregate counts if the worker lacks boundary evidence.
+            # Preserve valid counts, including when the optional endpoints
+            # are absent or inconsistent. Never replace unknowns with zeros.
             result = ml_pb2.TrialVoice(
                 recipe="silero80-v1",
                 frames=voice.frames,
