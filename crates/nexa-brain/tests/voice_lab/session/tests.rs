@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "tests/onset.rs"]
+mod onset_grid;
+
 fn example(ordinal: usize, text: &str, tail: &str) -> Value {
     let start = ordinal * 44_800;
     json!({
