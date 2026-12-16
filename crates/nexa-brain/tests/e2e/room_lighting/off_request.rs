@@ -393,3 +393,56 @@ async fn one_off_reading_alone_cannot_resolve_a_veto_or_choose_a_room() -> Resul
     assert_eq!(sent(&ha).await, ["light/turn_on", MODEL]);
     Ok(())
 }
+
+// While a corroborated secondary is waiting for Quiet, an independent
+// intercom can acquire the same speaker. It cannot be replaced by a
+// restricted packet. The turn verdict must agree with that decision.
+#[tokio::test]
+async fn intercom_during_tail_cannot_leave_a_phantom_admission() -> Result {
+    let (mut h, ha, mut events) = lit_desk().await?;
+    let reply = h.tail.hold("waiting").await;
+    h.capture_clip(PLAIN, multi_rate_clip(&h, "waiting", VOSEO))
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !h
+            .tail
+            .requests
+            .lock()
+            .await
+            .iter()
+            .any(|q| q.utterance_id == "waiting")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    let stop = h.next_stop.clone();
+    let hold = stop.lock().await;
+    let notice = "Nexa, anunciá en el escritorio: «Llegó el café»";
+    h.capture_from("living", "notice", notice, Kind::Command, 0.98, notice)
+        .await?;
+    assert_eq!(turn(&mut events, "notice").await?["admitted"], true);
+    assert_eq!(receive(&mut h.spoken).await?, "Llegó el café");
+    let first = receive(&mut h.played).await?;
+    assert_eq!(first.zone_id, "zone_escritorio");
+    assert!(!first.is_final);
+    reply
+        .send(Ok(v1::CommandTailResult {
+            state: v1::CommandTailState::Quiet.into(),
+        }))
+        .map_err(|_| "secondary ended before the intercom reached the room")?;
+    let row = turn(&mut events, "waiting").await?;
+    assert_eq!(row["multi_rate_gate"], "matched", "{row}");
+    assert_eq!(row["admitted"], false, "{row}");
+    assert_eq!(row["reason"], "busy_recovery", "{row}");
+    assert!(row["transcript"].is_null() && row["normalized"].is_null());
+    drop(hold);
+    h.playback().await?;
+    assert_eq!(receive(&mut h.spoken).await?, "Aviso enviado.");
+    h.playback().await?;
+    assert!(h.cancelled.try_recv().is_err());
+    h.stop().await?;
+    assert_eq!(sent(&ha).await, ["light/turn_on"]);
+    Ok(())
+}
