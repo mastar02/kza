@@ -116,6 +116,12 @@ pub struct PrivateProbe {
     ready: bool,
 }
 
+impl std::fmt::Debug for PrivateProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrivateProbe(..)")
+    }
+}
+
 impl PrivateProbe {
     fn permit(&self) -> Option<Arc<Permit>> {
         let p = self.grant.upgrade()?;
