@@ -128,3 +128,144 @@ async fn delayed_rank_witness() {
     assert!(baseline.next().is_none());
     assert_eq!(examined, 12);
 }
+
+fn same_frame(pcm: &[Arc<[f32]>; 4], n: usize) -> bool {
+    let from = n * FRAME_SAMPLES;
+    let range = from..from + FRAME_SAMPLES;
+    let Some(first) = pcm[0].get(range.clone()) else {
+        return false;
+    };
+    pcm[1..].iter().all(|channel| {
+        channel.get(range.clone()).is_some_and(|other| {
+            first
+                .iter()
+                .zip(other)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        })
+    })
+}
+
+#[test]
+fn current_pcm_identity_cannot_consult_future_samples_or_bridge_a_loss() {
+    let same = Arc::<[f32]>::from(vec![0.01; FRAME_SAMPLES * 2]);
+    let mut channels = std::array::from_fn(|_| same.clone());
+    Arc::make_mut(&mut channels[2])[FRAME_SAMPLES] = 0.02;
+    assert!(same_frame(&channels, 0));
+    assert!(!same_frame(&channels, 1));
+    channels[2] = Arc::from(&same[..FRAME_SAMPLES]);
+    assert!(same_frame(&channels, 0));
+    assert!(!same_frame(&channels, 1));
+    assert!(!same_frame(&channels, 2));
+}
+
+async fn stable_arm(
+    trial: &Trial,
+    profile: &crate::Profile,
+    mut views: [Input; 4],
+    name: &str,
+) -> Value {
+    for (role, v) in views.iter_mut().enumerate() {
+        let room = crate::ROOMS[(trial.rotation + role) % 4];
+        v.feed.as_mut().unwrap().arm =
+            if name == "all_p12" || (name == "desk_p12" && room == "escritorio") {
+                Arm::Hypothetical
+            } else {
+                Arm::Primary
+            };
+    }
+    let scores = views
+        .each_ref()
+        .map(|v| v.feed.as_ref().unwrap().paired_hash());
+    let pcm = views.each_ref().map(|v| v.pcm.clone());
+    let arb = WakeArbiter::synthetic_stable_rank(crate::ROOMS);
+    let mut identical = true;
+    let mut outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        replay_with(trial, profile, views, arb.clone(), |n| {
+            identical = identical && same_frame(&pcm, n);
+            arb.synthetic_rank_frame(n, identical);
+        }),
+    )
+    .await
+    .unwrap();
+    outcome["scores_sha256"] = json!(scores);
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "Frozen 6960 x 3 synthetic elections. See STABLE_RANK.md"]
+async fn delayed_stable_rank() {
+    assert_eq!(
+        std::env::var("NEXA_ARRAY_WITNESS").as_deref(),
+        Ok("sustained-v1")
+    );
+    assert_eq!(
+        std::env::var("KZA_LAB_ARRAY_PERSISTENCE").as_deref(),
+        Ok("strength-v1")
+    );
+    let config = path("NEXA_ARRAY_PLAN");
+    let plan: Plan = serde_json::from_reader(pinned(&config, PLAN)).unwrap();
+    assert_eq!(plan.trials.len(), 6960);
+    let cache = traces(&config.with_file_name("trace.jsonl"));
+    let mut baseline = pinned(&config.with_file_name("observed.jsonl"), OBSERVED).lines();
+    let sources: Vec<_> = plan
+        .samples
+        .iter()
+        .map(|s| s.load(&path("NEXA_ARRAY_BANK")))
+        .collect();
+    let mut output = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
+    let mut prior = None;
+    let mut cached: Option<[Input; 4]> = None;
+    for (index, t) in plan.trials.iter().enumerate() {
+        let profile = &plan.profiles[&t.profile];
+        let key = (t.sample, &t.profile, t.seed);
+        if prior != Some(key) {
+            cached = Some([0, 1, 2, 3].map(|role| {
+                let mut input = synthesize(
+                    &plan.samples[t.sample],
+                    &sources[t.sample],
+                    profile,
+                    role,
+                    t.seed,
+                );
+                let trace = cache[&sha(&input.pcm)].clone();
+                assert_eq!(trace.vad.len(), input.voiced.len());
+                input.feed = Some(Feed {
+                    trace,
+                    arm: Arm::Primary,
+                    pcm: input.pcm.clone(),
+                });
+                input
+            }));
+            prior = Some(key);
+        }
+        let inputs = cached.as_ref().unwrap();
+        let pcm = inputs
+            .each_ref()
+            .map(|v| &v.feed.as_ref().unwrap().trace.hash);
+        // Never pass a prior verdict, schedule label or source target to the arbiter.
+        let mut arms = serde_json::Map::new();
+        for arm in ["primary", "desk_p12", "all_p12"] {
+            arms.insert(
+                arm.into(),
+                stable_arm(t, profile, inputs.clone(), arm).await,
+            );
+        }
+        let old: Value = serde_json::from_str(&baseline.next().unwrap().unwrap()).unwrap();
+        assert_eq!(old["index"], index);
+        assert_eq!(old["observed"]["pcm"], json!(pcm));
+        for (name, new) in &arms {
+            let original = &old["observed"]["arms"][name];
+            for field in ["scores_sha256", "signals"] {
+                assert_eq!(new[field], original[field], "{index} {name}");
+            }
+        }
+        let row = json!({"index":index, "observed":{"pcm":pcm, "arms":arms}});
+        writeln!(output, "{row}").unwrap();
+        if (index + 1).is_multiple_of(480) {
+            println!("synthetic elections {}/{}", index + 1, plan.trials.len());
+        }
+    }
+    assert!(baseline.next().is_none());
+    output.flush().unwrap();
+}
