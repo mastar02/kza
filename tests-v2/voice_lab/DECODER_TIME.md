@@ -115,3 +115,75 @@ y agregados sin cargar el modelo ni consultar la GPU. No puede demostrar
 la ejecución física de una inferencia a partir de su salida. La revisión
 conjunta exige ambos bloques verificados. Este diagnóstico léxico no mide
 admisión, intención ni ejecución en Brain o Home Assistant.
+
+## Ejecución reproducible
+
+Prerregistro `e259d74200a62143ddb1e8b8a6595211cdb976a1`. Ejecutar como
+`yo` en el checkout limpio del ensayo. Usar el Python del laboratorio.
+La raíz externa `L` debe contener `assets/models/whisper-v3-turbo`,
+cada banco H90 en su directorio del mismo nombre, sus referencias en
+`h90-native-tune`, `h90-native-guard`, `h90-native-holdout` y los
+controles en `ctc-controls` con su referencia en `rc24cn-plain`.
+Cada bloque requiere sólo sus propios bancos y referencias. Se rechaza
+reutilizar un directorio de resultados existente.
+
+```sh
+umask 077
+DT1=tests-v2/voice_lab/decoder_time.py
+T="$L/rc34dt1-tune"
+V="$L/rc34dt1-validation"
+CUDA_VISIBLE_DEVICES=0 python -B "$DT1" run tune "$L" "$T"
+```
+
+Conservar por separado el SHA-256 que imprime `complete tune` en
+`T_PIN`. Sólo el comando `run` carga el reconocedor. El comando `verify`
+necesita los mismos archivos locales, paquetes y checkout. El ajuste
+contiene 272 lecturas y el segundo bloque, 2082.
+
+```sh
+python -B "$DT1" verify "$L" --tune "$T" "$T_PIN"
+CUDA_VISIBLE_DEVICES=0 python -B "$DT1" run validation "$L" "$V"
+```
+
+Conservar de igual forma el SHA-256 de `complete validation` en `V_PIN`.
+No sustituir ninguno de los pines por una huella recién calculada
+sobre el informe que se quiere auditar.
+
+```sh
+python -B "$DT1" verify "$L" --validation "$V" "$V_PIN"
+python -B "$DT1" verify "$L" --tune "$T" "$T_PIN" --validation "$V" "$V_PIN"
+```
+
+El estado `verified` acredita integridad. Sólo la comprobación conjunta
+calcula el criterio completo de `eligibility`. En una verificación parcial
+`merits_further_testing` queda en `null`. Cualquier error devuelve código 2.
+En una medición fallida tras reservar el destino, consultar la etapa en
+`run.json` y conservar el fallo separado de todo intento posterior.
+
+### Lectura del informe
+
+En `run.json`, cada entrada de `splits` contiene las siguientes medidas.
+
+- `asr` incluye el WER condicional y con omisiones. `coverage` conserva
+  los pedidos sin entrega también por dirección y por el inicio «apagá».
+  Los controles sintéticos de nombres carecen de pedidos puntuables.
+- `groups` separa las ganancias y pérdidas por condición. Por ejemplo,
+  en `requests_apaga.metrics.name_and_apaga` se exige «Nexa, apagá»
+  al comienzo. `exact_body` admite que se haya omitido el nombre, mientras
+  que `exact_text` conserva el objetivo completo. Los grupos se superponen.
+- `direction_matrix` cuenta cambios de sentido observados. Una inversión
+  puede recuperar la referencia y a la vez contradecir A. El veto
+  `new_opposite_neutral` de TIME_ORIGIN se mantiene en ese caso.
+  `reasons` y `blocked_rows` distinguen causas y recortes afectados.
+- `drift` separa las diferencias de archivo y repeticiones de la
+  comparación principal. `timing` mide sólo el primer par de cada fila.
+  `gpu.measured` cuenta las muestras positivas de memoria del proceso.
+  Si faltan todas, `max_mib` queda en `null`. La medición no incluye
+  identificación del usuario ni nombres de otros procesos.
+
+Los archivos `<conjunto>.jsonl` conservan `id`, `clip`, `samples`,
+`sha256`, `pcm_f32le_sha256`, `original_row_sha256` y, en H90, `start`
+y `end`. Para un ensayo posterior en casa simulada, volver a comprobar
+la identidad de la publicación y usar `views.A.read` o `views.B.read`
+de forma uniforme. Las réplicas son controles. DT1 no genera una segunda
+lectura con relleno, no sustituye otras evidencias y no llama a Brain.
