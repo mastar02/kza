@@ -98,7 +98,12 @@ def signal(result, text, vocab, resample):
         result.graphemes == text
         and isinstance(phones, str)
         and 0 < len(phones) < 510
-        and all(p in vocab for p in phones),
+        # Kokoro's Spanish G2P preserves the opening question mark.
+        # KModel omits this punctuation from input_ids. Do not rewrite
+        # the source text or accept any unsupported speech symbol.
+        and phones.count("¿") == text.count("¿")
+        and any(p in vocab for p in phones)
+        and all(p in vocab or p == "¿" for p in phones),
         "ks_phones",
     )
     raw = result.audio.numpy()
@@ -189,6 +194,7 @@ def run(root, out):
             implementation=ADAPTER,
             seed=304,
             language="e",
+            ignored_punctuation=["¿"],
             cpu_threads=1,
             resample_poly=[2, 3],
             manifest=pin,
