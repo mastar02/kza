@@ -238,6 +238,9 @@ impl Archive {
         if expiry <= deadline {
             return None;
         }
+        // Cover three different originals before offering a slot to the
+        // oldest eligible extra view. A steady stream cannot exclude it.
+        let prefer_original = self.order.original_signals < 3;
         let (row, slot) = self
             .rows
             .iter_mut()
@@ -257,11 +260,15 @@ impl Archive {
                     let view = v.as_ref()?;
                     (view.check == Check::Ready).then_some((slot, view))
                 })?;
-                let key = (r.incomplete(), view.attempts, r.index);
+                let key = (
+                    (slot == 0) != prefer_original,
+                    r.idle_position(view.attempts),
+                );
                 Some((key, r, slot))
             })
             .min_by_key(|x| x.0)
             .map(|(_, r, i)| (r, i))?;
+        row.resume_after = 0;
         let series = row.signals.as_mut()?;
         let view = series.views[slot].as_mut()?;
         view.check = Check::Failed(Failure::Storage);
@@ -284,6 +291,7 @@ impl Archive {
         };
         view.attempts += 1;
         view.check = Check::Running;
+        self.order.original_signals = super::streak(self.order.original_signals, slot == 0);
         Some(Work {
             id: row.index,
             purpose: Purpose::Signal(Ticket {
@@ -335,6 +343,7 @@ impl Archive {
         }
         if matches!(response, Err(Failure::Interrupted | Failure::Busy)) && t.attempt < MAX_ATTEMPTS
         {
+            row.resume_after = self.count.saturating_add(1);
             view.check = Check::Ready;
             return;
         }

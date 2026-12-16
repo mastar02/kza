@@ -5,7 +5,7 @@ use super::*;
 use crate::pipeline::review::{ACTIVE_RPC, Purpose, Work};
 use nexa_proto::v1::ChannelComparison;
 
-fn paired(id: u64, kind: K) -> AudioUtterance {
+pub(super) fn paired(id: u64, kind: K) -> AudioUtterance {
     let mut u = clip(id, 12_000, kind);
     u.pcm_f32le = 0.0625_f32.to_le_bytes().repeat(32_000);
     let energy = 2048_u64.pow(2) * 1280;
@@ -68,7 +68,7 @@ fn pending_signal_trials_progress_during_a_conversation_backlog() {
     let mut a = Archive::new().unwrap();
     insert(&mut a, &paired(1, K::Command));
     // insert() completed both primary review jobs through next_work().
-    assert_eq!(a.passes_since_signal, 2);
+    assert_eq!(a.order.passes_since_signal, 2);
     let expiry = a.rows[0].deadline;
     for n in 2..=18 {
         let u = clip(n, 13_000, K::Ambient);

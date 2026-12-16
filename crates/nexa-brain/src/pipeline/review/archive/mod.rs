@@ -54,6 +54,9 @@ enum Source {
 
 struct Segment {
     index: u64,
+    // Only the current idle pass can be deferred. This position never
+    // changes the immutable index used for authentication or projection.
+    resume_after: u64,
     turn: [u8; 32],
     room: usize,
     at: u64,
@@ -80,6 +83,14 @@ struct Segment {
     voice: Option<u8>,
     continuation: bool,
     interrupted: bool,
+}
+
+impl Segment {
+    // Yield to queued work and one new admission, not to every future
+    // arrival. Equal positions favor the less interrupted candidate.
+    fn idle_position(&self, interruptions: u8) -> (u64, u8, u64) {
+        (self.resume_after.max(self.index), interruptions, self.index)
+    }
 }
 
 // Rehearsal only. Never retain a model error or RPC details.
@@ -134,14 +145,33 @@ pub(in crate::pipeline) struct Speech<'a> {
     pub reliable: bool,
 }
 
+// Counts dispatched idle jobs, never successful decodes. Charge even a
+// busy or interrupted dispatch. No admission, consent or live path reads
+// these counts. Only eligible work can use a reserved opportunity.
+#[derive(Default)]
+struct IdleOrder {
+    passes_since_signal: u8,
+    transcripts_since_comparison: u8,
+    published_transcripts: u8,
+    foreground_comparisons: u8,
+    original_signals: u8,
+}
+
+fn streak(count: u8, continued: bool) -> u8 {
+    if continued {
+        count.saturating_add(1)
+    } else {
+        0
+    }
+}
+
 pub(super) struct Archive {
     cipher: Cipher,
     count: u64,
     max_bytes: usize,
     used: usize,
     rows: VecDeque<Segment>,
-    // Idle review work only. No live turn, consent or admission depends on this count.
-    passes_since_signal: u8,
+    order: IdleOrder,
     talks: HashMap<usize, Talk>,
     skipped: u32,
     unverified: u32,
@@ -170,7 +200,7 @@ impl Archive {
             max_bytes: LIMIT_MIB as usize * 1024 * 1024,
             used: 0,
             rows: VecDeque::new(),
-            passes_since_signal: 0,
+            order: IdleOrder::default(),
             talks: HashMap::new(),
             skipped: 0,
             unverified: 0,
@@ -429,6 +459,7 @@ impl Archive {
             Instant::now().checked_add(Duration::from_millis(until.checked_sub(now)?))?;
         let mut row = Segment {
             index,
+            resume_after: 0,
             turn: fingerprint(&u.utterance_id),
             room,
             at: u.captured_at_unix_ms,
@@ -694,11 +725,9 @@ impl Archive {
                 purpose: Purpose::Transcript,
             })
         };
-        // Two idle slots normally cover one transcript and its independent
-        // comparison. A long conversation must not drain both queues before
-        // a ready command can get even its first same-crop measurement.
-        // Keep first passes and fresh comparisons for requests ahead of it.
-        let due = self.passes_since_signal >= 2;
+        // A ready signal normally follows two other passes. Fresh requests
+        // may defer it by one more pair, never by an unbounded stream.
+        let passes = self.order.passes_since_signal;
         let deadline = Instant::now() + COMPARISON_RPC;
         let fresh_request = |row: &Segment| {
             // Do not wait behind a longer pass that cannot run in this window.
@@ -708,12 +737,12 @@ impl Archive {
                         && row.comparison_fits(finish_by, deadline)
                         && row.fresh_comparison()))
         };
-        let signal_first = due && !self.rows.iter().any(fresh_request);
+        let signal_first = passes >= 4 || (passes >= 2 && !self.rows.iter().any(fresh_request));
         if signal_first && let Some(job) = self.next_signal(now, expiry) {
-            self.passes_since_signal = 0;
+            self.order.passes_since_signal = 0;
             return Some(job);
         }
-        let job = if self.prefer_request_comparison() {
+        let job = if expiry > deadline && self.prefer_comparison(finish_by, deadline) {
             compare(self).or_else(|| read(self))
         } else {
             read(self).or_else(|| compare(self))
@@ -727,22 +756,25 @@ impl Archive {
                 self.next_signal(now, expiry)
             }
         })?;
-        self.passes_since_signal = if matches!(job.purpose, Purpose::Signal(_)) {
-            0
-        } else {
-            self.passes_since_signal.saturating_add(1)
-        };
+        self.order.passes_since_signal = streak(passes, !matches!(job.purpose, Purpose::Signal(_)));
         Some(job)
     }
 
-    /// Drain pending attempts before long conversations. The ML worker
-    /// handles all of these as low-priority ambient tasks, including requests.
+    /// After two published reads, offer a turn to the oldest background
+    /// or diagnostic clip. All remain low-priority ambient work in ML.
     pub(super) fn next(&mut self, language: &str) -> Option<(u64, TranscribeRequest)> {
+        let prefer_published = self.order.published_transcripts < 2;
         let row = self
             .rows
             .iter_mut()
             .filter(|r| r.check == Check::Ready)
-            .min_by_key(|r| (!r.request(), r.interruptions, r.index))?;
+            .min_by_key(|r| {
+                (
+                    r.request() != prefer_published,
+                    r.idle_position(r.interruptions),
+                )
+            })?;
+        row.resume_after = 0;
         row.check = Check::Failed(Failure::Storage);
         let pcm = self
             .cipher
@@ -753,6 +785,9 @@ impl Archive {
         audio.extend_from_slice(&pcm);
         audio.resize(audio.len() + 16_000, 0);
         let command = row.request();
+        self.order.published_transcripts = streak(self.order.published_transcripts, command);
+        self.order.transcripts_since_comparison =
+            self.order.transcripts_since_comparison.saturating_add(1);
         Some((
             row.index,
             TranscribeRequest {
@@ -778,8 +813,9 @@ impl Archive {
             && r.check == Check::Running
         {
             // Barge-in and fresh speech are priority changes, not failed
-            // transcriptions. Yield to uninterrupted clips until it is quiet.
+            // transcriptions. Requeue only the interrupted pass.
             r.interruptions = r.interruptions.saturating_add(1);
+            r.resume_after = self.count.saturating_add(1);
             r.check = Check::Ready;
         }
     }
