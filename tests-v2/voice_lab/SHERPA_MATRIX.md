@@ -80,3 +80,42 @@ Los pesos se conservan fuera del repositorio y fuera de la release.
    WER agregado no justifica habilitar un procedimiento que aumente los
    errores de este tipo. No aplicar a producción ni a reglas de consenso
    ningún resultado de este ensayo.
+
+## Rectificación previa a SM1R
+
+El 16 de diciembre de 2026 el proceso original terminó sin error con
+826 diagnósticos nativos y 826 lecturas vacías de Nano, incluidas las
+29 repeticiones. Invalidar ese brazo entero. La [edición publicada
+2.0.4](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)
+antecede a la [incorporación de la segunda generación de
+Cohere](https://github.com/k2-fsa/sherpa-onnx/commit/6c0b71b67a56dfde0ceb08e41789e66419818583).
+La caché del exportador espera una dimensión final de 128. El adaptador
+anterior le pasó cero. No cambiar los pesos.
+
+Repetir la matriz completa con los mismos siete paquetes, entradas
+y opciones. Exigir que el lector de diagnósticos de la interfaz de
+comandos se cierre normalmente. Ante un fallo conocido, conservar solo
+los parciales sintéticos para investigar fuera del repositorio. Excluir
+siempre corridas sin `report.json`. El CLI informa el uso de la alternativa
+al fin de secuencia por separado. Una hipótesis vacía aislada sigue siendo
+válida. Un fallo silencioso sin ninguna señal no se puede distinguir por
+este mecanismo.
+
+Usar la edición instalada para los otros seis modelos. Para Nano construir
+en CPU la extensión Python del commit `6c0b71b67a56dfde0ceb08e41789e66419818583`.
+El tar de fuentes de GitHub se verificó por SHA-256
+`58e709e17e55518d002c5864e4e403ba6a1d547b358ebdaedac0b16eca2caf1e`.
+Activar `SHERPA_ONNX_ENABLE_PYTHON` y desactivar binarios, C API,
+WebSocket, PortAudio, GPU, pruebas y la búsqueda de un ONNX Runtime
+preinstalado. CMake de tipo Release, dos trabajos y sin optimización entre
+unidades. Mantener la extensión y las fuentes Python de esa compilación
+juntas en un directorio aislado para ese proceso. El campo de versión
+Python sigue siendo 2.0.4 y el identificador embebido en `version.cc`
+es `a6201488`. No identifica el commit de fuentes. Registrar por separado
+las huellas del módulo, del adaptador Python y del inventario empleado.
+
+Como control de compatibilidad adicional repetir el brazo de 14 idiomas
+con la nueva compilación. Contrastar sus palabras y las otras seis
+primeras lecturas válidas por ID con la corrida inicial. No agrupar el
+control con las muestras de validación. Ninguna prueba de esta serie
+habilita una acción doméstica ni altera la selección de producción.

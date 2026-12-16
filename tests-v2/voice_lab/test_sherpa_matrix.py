@@ -1,6 +1,8 @@
 """No model or network dependency. In-memory double, fake resources under tmp."""
 
 import json
+import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -175,5 +177,117 @@ def test_report_is_the_last_file(tmp_path, monkeypatch):
     )
     assert sm.main(args) == 0 and sm.main(args) == 1
     assert json.loads((out / "report.json").read_bytes()) == {
-        "production_authorized_by_report": False
+        "production_authorized_by_report": False,
+        "native_diagnostics": {"errors": 0, "non_eos_fallbacks": 0},
     }
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3, 10, None])
+def test_native_diagnostics_gate_the_last_file_only(
+    tmp_path, monkeypatch, capfd, fail_at
+):
+    """Warm-ups, first delivery and last repetition can all fail with blank text."""
+    root = tmp_path.resolve()
+    out = root / "trial"
+    args = ["--root", str(root), "--name", "moon", "--output", str(out)]
+    warning = (
+        b"Using the best non-eos token instead, otherwise the transcript "
+        b"would be empty (see issue #3919)\n"
+    )
+
+    class Native(Dummy):
+        def decode_stream(self, flow):
+            super().decode_stream(flow)
+            if len(self.inputs) == fail_at:
+                for part in (
+                    b"fake-private-detail: Caught ex",
+                    b"ception:\nGot invalid dimensions for input: "
+                    b"in_n_layer_self_k_cache for the following indices\n",
+                    b" index: 4 Got: 0 Expected: 128\n",
+                    b" Please fix either the inputs/outputs or the model.\n",
+                    b"Return an empty result. Number of input frames: 177.",
+                ):
+                    os.write(2, part)
+            elif len(self.inputs) in (1, 10):
+                os.write(2, warning)
+
+    model = Native([""] * 10)
+    monkeypatch.setattr(sm, "sys", SimpleNamespace(platform="linux", stderr=sys.stderr))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setattr(sm, "lineage", lambda: {})
+    monkeypatch.setattr(sm.build, "identify", lambda *_: {"fixture": True})
+    monkeypatch.setattr(sm.exp, "outside", lambda path: path)
+    monkeypatch.setattr(sm, "version", lambda _: "double")
+    monkeypatch.setattr(m, "verify", lambda *_: ({}, {}))
+    monkeypatch.setattr(m, "configure", lambda *_: model)
+    monkeypatch.setitem(
+        sys.modules,
+        "sherpa_onnx",
+        SimpleNamespace(__version__=m.VERSION, OfflineRecognizer=object),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sherpa_inputs",
+        SimpleNamespace(GROUPS=sm.GROUPS, load=lambda *_: ({}, *items(1))),
+    )
+    monkeypatch.setitem(
+        sys.modules, "sherpa_score", SimpleNamespace(summarize=lambda *_: {})
+    )
+    status = sm.main(args)
+    captured = capfd.readouterr()
+    assert len(model.inputs) == 10
+    assert "fake-private-detail" not in captured.out
+    for group in sm.GROUPS:
+        row = json.loads((out / (group + ".jsonl")).read_bytes())
+        assert row["reads"] == [{"text": ""}]
+        assert (out / (group + "-repeat.json")).exists()
+    report = out / "report.json"
+    if fail_at is not None:
+        assert not report.exists()
+        assert status == 1 and captured.err == "sm1_backend_error\n"
+    else:
+        assert status == 0 and captured.err == ""
+        assert json.loads(report.read_bytes())["native_diagnostics"] == {
+            "errors": 0,
+            "non_eos_fallbacks": 2,
+        }
+
+
+@pytest.mark.parametrize(
+    "fault", ["abnormal", "partial", "stuck", "exception", "exit", "closed", "replaced"]
+)
+def test_monitor_or_backend_failure_blocks_publication(
+    tmp_path, monkeypatch, capfd, fault
+):
+    root = tmp_path.resolve()
+    args = ["--root", str(root), "--name", "moon", "--output", str(root)]
+    if fault in ("abnormal", "partial", "stuck"):
+        # Even an apparently valid packet cannot mask abnormal termination.
+        packet = sm.diagnostics._scan([])
+        program = {
+            "abnormal": f"sys.stdout.buffer.write({packet!r})\nsys.exit(7)",
+            "partial": f"sys.stdout.buffer.write({packet[:-1]!r})",
+            "stuck": "time.sleep(60)",
+        }[fault]
+        reader = root / "reader.py"
+        reader.write_text("import sys, time\nsys.stdin.buffer.read()\n" + program)
+        monkeypatch.setattr(sm.diagnostics, "__file__", str(reader))
+        monkeypatch.setattr(sm.diagnostics, "_EOF_SECONDS", 1)
+
+    def finish(*_):
+        os.write(2, b"fake-private-detail")
+        if fault == "exception":
+            raise ArithmeticError("fake-private-detail")
+        if fault == "exit":
+            raise SystemExit("fake-private-detail")
+        if fault == "closed":
+            os.close(2)
+        if fault == "replaced":
+            with open(os.devnull, "wb") as other:
+                os.dup2(other.fileno(), 2)
+        return {}
+
+    monkeypatch.setattr(sm, "run", finish)
+    assert sm.main(args) == 1
+    assert capfd.readouterr() == ("", "sm1_run_failed\n")
+    assert not (root / "report.json").exists()
