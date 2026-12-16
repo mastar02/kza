@@ -146,3 +146,63 @@ plazo. Exigir al menos un caso de rival más fuerte oculto en el que el
 temporizador dé una sala clara incorrecta y el cierre por avance se
 abstenga. Sin ese contraste, la hipótesis queda sin demostrar. No elegir
 el presupuesto mirando solo aciertos ni trasladar este modelo al servicio.
+
+## Reproducción
+
+Se necesitan únicamente Python 3.13, Git y el árbol limpio de esta prueba.
+El prerregistro es `23ee3ebf`. El modelo y las escenas están congelados
+en `583bcf52`. Se comprueban las tres huellas antes de aceptar un plan.
+Usar un directorio padre nuevo y privado fuera del repositorio. El
+simulador no recibe archivos de audio.
+
+```bash
+set -eu
+umask 077
+mkdir "$D"
+export PYTHONDONTWRITEBYTECODE=1
+lab=tests-v2/voice_lab/producer_progress.py
+nice -n 10 python "$lab" plan "$D/plan"
+P=$(sha256sum "$D/plan/run.json" | cut -d' ' -f1)
+nice -n 10 python "$lab" run "$D/plan" "$P" "$D/audit"
+R=$(sha256sum "$D/audit/run.json" | cut -d' ' -f1)
+nice -n 10 python "$lab" verify "$D/plan" "$P" "$D/audit" "$R"
+```
+
+Las dos huellas deben conservarse externamente. `verify` reproduce el
+diseño y los dos desenlaces de cada fila, y compara el archivo
+`rows.jsonl` y el informe completos. El código 0 indica contraste
+consistente dentro de esta simulación. El 2 rechaza evidencia inválida
+y el 3 conserva un resultado que incumple el criterio. Si `run` devuelve
+3, registrar igualmente `R` y verificar por separado. No sobrescribir
+los directorios creados.
+
+El plan enumera 17 escenas. Dos tienen dos productores, dos tienen tres
+y trece tienen cuatro. Se esperan 1.292 entregas por condición general y
+1.248 controles adicionales en la escena de cuatro productores. Hay 672
+grupos y 14.168 entregas programadas en total, incluidas
+las permutaciones que pueden coincidir al faltar un mensaje. Cada par
+comparte el flujo completo. Cada presupuesto vuelve a usar ese flujo.
+Los 42.504 pares no representan pedidos independientes.
+
+En `by_budget` se separan los brazos `timer` y `progress`. Cada uno
+incluye `overall` y desgloses `groups` por escena, condición de transporte
+y número de productores. En `counts`, `ready` indica que toda la prueba
+existía antes del vencimiento. `ready_candidate` cuenta solo esas filas
+con una grabación esperada. `ready_exact` exige el mismo puerto, claridad
+y condición de relevo. `candidate` incluye también las oportunidades con
+fallas y vencimientos. `missing` cuenta las candidaturas sin selección.
+`wrong_clear` mide errores contra la expectativa de la escena.
+`unproved_clear` incluye cualquier claridad sin la prueba requerida, aun
+si acertó por casualidad. `protected_abstention` cuenta abstenciones ante
+evidencia ausente, tardía o cancelada. Los grupos equivalentes de orden
+se comparan dentro de la misma disponibilidad.
+
+En cada fila se registran identificación, entrega por huella, referencia,
+instantes de disponibilidad y ambas respuestas por presupuesto. La terna
+de selección indica puerto, claridad y relevo. La terna de prueba indica
+primera entrega de cierre, instante de suficiencia e invalidez. Una
+cancelación antes del primer cierre o una fila sin cierre se cuenta en el
+total y se excluye de la distribución de espera. No sumar las categorías
+de error como si fueran excluyentes. El control `limit_control` demuestra
+que asignar dos interpretaciones a resúmenes iguales no aporta la evidencia
+necesaria para diferenciarlas.

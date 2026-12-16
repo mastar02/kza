@@ -1,10 +1,14 @@
 """Durations here are synthetic host-time coordinates, not latency measurements."""
 
 from itertools import permutations
+import json
+from types import SimpleNamespace
 
 import pytest
 
+import producer_progress as cli
 import producer_progress_cases as bank
+import producer_progress_score as score
 from producer_progress_model import Decision, Delivery, Election, Message, Pick, play
 
 
@@ -214,3 +218,177 @@ def test_post_commit_fence_disallows_resurrecting_the_old_generation():
     assert actor.ingest(Delivery(1100, "reopened")) is None
     with pytest.raises(ValueError, match="unsafe_handoff"):
         actor.successor()
+
+
+@pytest.fixture
+def small_matrix(monkeypatch):
+    scene = bank.scene_named("four")
+    orders = tuple(permutations(range(4)))
+    monkeypatch.setattr(
+        bank,
+        "groups",
+        lambda: ((scene, "burst", 0, orders), (scene, "hold400", 0, orders)),
+    )
+    monkeypatch.setattr(score, "GRID", (48, 2))
+    monkeypatch.setattr(cli, "source", lambda: {"synthetic_test_only": True})
+
+
+def test_registered_grid_shape_and_scenario_contract():
+    groups = list(bank.groups())
+    assert (sum(len(g[-1]) for g in groups), len(groups)) == score.GRID
+    for filename, expected in cli.REFERENCE.items():
+        if filename == "preregistered_text":
+            text = (cli.LAB / cli.DOC).read_bytes().split(b"\n## Reproduc", 1)[0]
+            assert cli.hashlib.sha256(text).hexdigest() == expected
+        else:
+            assert cli.pin(cli.LAB / filename) == expected
+
+
+def test_paired_simulation_reports_misses_conditional_on_access(small_matrix):
+    logs = []
+    results = score.Audit(logs.append)
+    plan = score.scan(results)
+    report = results.finish()
+    assert report["state"] == "consistent_on_simulation"
+    assert len(logs) == plan["schedules"] == 48
+    assert plan["paired_decisions"] == 144
+    assert not report["limit_control"]["can_distinguish_from_summaries"]
+    assert not report["limit_control"]["authority"]
+    for budget, arms in report["by_budget"].items():
+        progress = arms["progress"]
+        assert progress["comparable_groups"] == 2
+        assert progress["order_differences"] == 0
+        group = progress["overall"]
+        counts = group["counts"]
+        assert counts["ready"] == counts["late"] == 24
+        assert counts["candidate"] == 48
+        assert counts["missing"] == counts["protected_abstention"] == 24
+        assert (
+            counts["wrong_clear"]
+            == counts["unproved_publication"]
+            == counts["duplicate"]
+            == 0
+        )
+        assert group["timely_exact_pct"] == 100
+        assert group["wait_simulated_ms"]["selected"] == dict(
+            n=24, p50=40, p95=40, p99=40
+        )
+        assert group["wait_simulated_ms"]["abstained"]["p95"] == int(budget)
+        assert arms["timer"]["overall"]["counts"]["wrong_clear"] == 24
+        assert report["hidden_rival"][budget] == 24
+
+
+def test_unread_tail_or_altered_delivery_invalidates_comparison(monkeypatch):
+    stream, gens = fixture(mode="replay")
+    pin = score.digest((gens, stream))
+    with pytest.raises(score.Invalid, match="different_policy_inputs"):
+        score.run_policy(stream[:-1], gens, "timer", 80, pin)
+
+    def incomplete(rows, *args):
+        next(rows)
+        return (Decision(0, Pick(), "timeout"),)
+
+    monkeypatch.setattr(score, "play", incomplete)
+    with pytest.raises(score.Invalid, match="different_policy_inputs"):
+        score.run_policy(stream, gens, "progress", 80, pin)
+
+
+def test_changed_payload_in_one_permutation_cannot_be_hidden(small_matrix, monkeypatch):
+    original = bank.schedule
+
+    def modified(scene, mode, rotation, order):
+        events = list(original(scene, mode, rotation, order))
+        if order == (0, 2, 1, 3):
+            i = next(i for i, p in enumerate(events) if p.event.kind == "closed")
+            events[i] = events[i]._replace(event=events[i].event._replace(voice=1))
+        return tuple(events)
+
+    monkeypatch.setattr(bank, "schedule", modified)
+    with pytest.raises(score.Invalid, match="producer_data_changed"):
+        score.scan()
+
+
+def test_duplicate_or_guessing_actor_blocks_even_with_same_inputs(
+    small_matrix, monkeypatch
+):
+    def broken(rows, gen, budget, policy):
+        result = play(rows, gen, budget, "timer")
+        return (
+            result * 2 if policy == "progress" and result[0].pick.lane == 1 else result
+        )
+
+    monkeypatch.setattr(score, "play", broken)
+    observer = score.Audit(lambda _: None)
+    score.scan(observer)
+    report = observer.finish()
+    assert report["state"] == "blocked"
+    assert report["blockers"]["invalid_closure"]
+    assert report["blockers"]["progress/non_unique_or_late"]
+    assert "unproven_contrast" in report["blockers"]
+
+
+def test_invalid_coverage_and_time_accounting():
+    assert score.percentile([]) == dict(n=0, p50=None, p95=None, p99=None)
+    assert score.percentile(list(range(100, 0, -1))) == dict(
+        n=100, p50=50, p95=95, p99=99
+    )
+    result = Decision(1000, Pick(), "timeout")
+    proof = bank.Proof(1000, 1080, False)
+    assert not score.consistent((result,), proof, 80, Pick(0, True))
+    assert not score.consistent((result, result), proof, 80, Pick(0, True))
+    assert not score.consistent(
+        (Decision(1100, Pick(), "timeout"),), proof, 80, Pick(0, True)
+    )
+    stream, gens = fixture(mode="second_open")
+    counts, wait = score.observe(
+        play(stream, gens, 80, "progress"),
+        bank.availability(stream, gens),
+        80,
+        Pick(0, True),
+    )
+    assert counts["cancelled"] and wait is None
+
+
+def test_seal_verify_and_reject_modified_rows_or_receipts(small_matrix, tmp_path):
+    plan = tmp_path / "plan"
+    out = tmp_path / "audit"
+    assert cli.create(SimpleNamespace(task="plan", out=plan)) == 0
+    args = SimpleNamespace(
+        task="run", plan=plan, plan_sha256=cli.pin(plan / "run.json"), out=out
+    )
+    assert cli.create(args) == 0
+    args.report_sha256 = cli.pin(out / "run.json")
+    assert cli.verify(args) == 0
+    data = json.loads((out / "run.json").read_bytes())
+    assert data["plan_sha256"] == args.plan_sha256
+    assert not data["actions_measured"] and not data["rollout_eligible"]
+    with pytest.raises(score.Invalid, match="new_output_required"):
+        cli.create(args)
+    original = (out / "rows.jsonl").read_bytes()
+    for payload in (original[1:], original[:-2], original + b"extra\n"):
+        (out / "rows.jsonl").write_bytes(payload)
+        with pytest.raises(
+            score.Invalid, match="different_observation|extra_observations"
+        ):
+            cli.verify(args)
+    (out / "rows.jsonl").write_bytes(original)
+    (plan / "run.json").write_bytes(b"{}\n")
+    with pytest.raises(score.Invalid, match="changed_plan"):
+        cli.verify(args)
+    args.plan_sha256 = cli.pin(plan / "run.json")
+    with pytest.raises(score.Invalid, match="not_the_registered_design"):
+        cli.verify(args)
+    (out / "run.json").write_bytes(b"{}\n")
+    with pytest.raises(score.Invalid, match="changed_report"):
+        cli.verify(args)
+
+
+def test_outputs_stay_outside_git(tmp_path):
+    inside = tmp_path / "repo"
+    (inside / ".git").mkdir(parents=True)
+    with pytest.raises(score.Invalid, match="path_inside_git"):
+        cli.directory(inside / "unsafe")
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path)
+    with pytest.raises(score.Invalid, match="invalid_path"):
+        cli.directory(link)
