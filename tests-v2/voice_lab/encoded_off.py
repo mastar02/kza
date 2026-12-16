@@ -14,6 +14,7 @@ import experiment as exp
 import forced_prefix as fa
 import measure
 import off_contrast_bank as bank
+import phase_repeat_inputs as strict
 import recognize
 from experiment import require
 from verifier_io import checked, save, sha
@@ -44,7 +45,8 @@ def provenance():
 
 def inputs(folder, prior):
     waves = fa.inputs(folder)
-    [meta] = checked(prior / "run.json", RECEIPT)
+    # Earlier OFF receipts are a single indented object without a trailing LF.
+    meta = strict.parse(bank.ctc.checked_bytes(prior / "run.json", RECEIPT))
     require(
         meta["synthetic_only"] is True
         and meta["production_authorized_by_report"] is False

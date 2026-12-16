@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -81,9 +82,14 @@ def test_reads_match_original_grid(monkeypatch, tmp_path):
         model={we.fa.MODEL: {"files": 5, "sha256": we.fa.WEIGHTS}},
     )
     row = dict(id="k", wave="same", turbo={"starts_off": True})
-    monkeypatch.setattr(
-        we, "checked", lambda _, pin: [meta] if pin == we.RECEIPT else [row]
-    )
+
+    def receipt():
+        raw = json.dumps(meta, indent=2).encode()
+        (tmp_path / "run.json").write_bytes(raw)
+        monkeypatch.setattr(we, "RECEIPT", we.sha(raw))
+
+    receipt()
+    monkeypatch.setattr(we, "checked", lambda _, pin: [row] if pin == we.READS else [])
     assert we.inputs(tmp_path, tmp_path)[1] == [dict(id="k", wave="same", turbo=True)]
     for k, v in [("id", "bad"), ("wave", "other"), ("turbo", {"starts_off": 1})]:
         saved = row[k]
@@ -92,6 +98,10 @@ def test_reads_match_original_grid(monkeypatch, tmp_path):
             we.inputs(tmp_path, tmp_path)
         row[k] = saved
     meta["production_authorized_by_report"] = True
+    with pytest.raises(Invalid):
+        (tmp_path / "run.json").write_bytes(b"{}")
+        we.inputs(tmp_path, tmp_path)
+    receipt()
     with pytest.raises(Invalid):
         we.inputs(tmp_path, tmp_path)
 
