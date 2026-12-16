@@ -230,10 +230,10 @@ fn exported_tensor_is_cleared_on_both_success_and_wrong_length() {
 }
 
 #[cfg(feature = "voice-lab")]
-#[test]
-#[ignore = "HF5-V: explicit local Silero artifact, synthetic S16LE only"]
-fn synthetic_cold_silero_matches_all_live_frame_peaks() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::traits::VadEngine;
+mod contrast;
+
+#[cfg(feature = "voice-lab")]
+fn local_model() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     use ring::digest::{SHA256, digest};
     use std::path::PathBuf;
 
@@ -247,18 +247,32 @@ fn synthetic_cold_silero_matches_all_live_frame_peaks() -> Result<(), Box<dyn st
     ];
     assert!(digest(&SHA256, &std::fs::read(&path)?).as_ref() == HASH);
     super::super::init_cpu()?;
-    for pcm in [synthetic(), vec![0; BYTES]] {
-        let mut reference = [0_f32; FRAMES];
-        {
-            let mut live = Silero::open(&path)?;
-            let mut frame = Zeroizing::new([0_f32; FRAME_SAMPLES]);
-            for (p, raw) in reference.iter_mut().zip(pcm.as_chunks::<FRAME_BYTES>().0) {
-                for (dst, pair) in frame.iter_mut().zip(raw.as_chunks::<2>().0) {
-                    *dst = f32::from(i16::from_le_bytes(*pair)) / 32_768.;
-                }
-                *p = live.speech_probability(frame.as_slice())?;
-            }
+    Ok(path)
+}
+
+#[cfg(feature = "voice-lab")]
+fn live_peaks(path: &Path, pcm: &[u8]) -> Result<[f32; FRAMES], Box<dyn std::error::Error>> {
+    use crate::traits::VadEngine;
+    assert_eq!(pcm.len(), BYTES);
+    let mut live = Silero::open(path)?;
+    let mut frame = Zeroizing::new([0_f32; FRAME_SAMPLES]);
+    let mut peaks = [0_f32; FRAMES];
+    for (p, raw) in peaks.iter_mut().zip(pcm.as_chunks::<FRAME_BYTES>().0) {
+        for (dst, pair) in frame.iter_mut().zip(raw.as_chunks::<2>().0) {
+            *dst = f32::from(i16::from_le_bytes(*pair)) / 32_768.;
         }
+        *p = live.speech_probability(frame.as_slice())?;
+    }
+    Ok(peaks)
+}
+
+#[cfg(feature = "voice-lab")]
+#[test]
+#[ignore = "HF5-V: explicit local Silero artifact, synthetic S16LE only"]
+fn synthetic_cold_silero_matches_all_live_frame_peaks() -> Result<(), Box<dyn std::error::Error>> {
+    let path = local_model()?;
+    for pcm in [synthetic(), vec![0; BYTES]] {
+        let reference = live_peaks(&path, &pcm)?;
         let expected = reference.windows(3).any(|r| r.iter().all(|&p| p >= 0.5));
         let mut actual = [0_f32; FRAMES];
         let mut n = 0;
