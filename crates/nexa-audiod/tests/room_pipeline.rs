@@ -31,6 +31,9 @@ mod guard_observation;
 mod playback;
 #[path = "room_pipeline/publication.rs"]
 mod publication;
+#[cfg(feature = "voice-lab")]
+#[path = "room_pipeline/quiet_expiry.rs"]
+mod quiet_expiry;
 #[path = "room_pipeline/quiet_pressure.rs"]
 mod quiet_pressure;
 #[path = "room_pipeline/recovery.rs"]
