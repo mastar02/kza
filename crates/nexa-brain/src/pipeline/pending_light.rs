@@ -11,6 +11,9 @@ use std::{
 };
 use tonic::Status;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Stamp {
     generation: u64,
