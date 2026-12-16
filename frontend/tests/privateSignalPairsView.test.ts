@@ -140,6 +140,67 @@ describe('page-local signal comparisons', () => {
     expect(target.querySelector('.text-pairs, .signal-pairs')).toBeNull()
   })
 
+  it('navigates ambient clips separately without exposing their text or changing command positions', async () => {
+    const marker = '<em>Conversación sintética</em>'
+    const ambient = { ...sample, kind: 'conversation', session: 1, admitted: null, channels: wire.channels,
+      evaluation: { ...sample.evaluation, origin: 'ambient' }, signal_trials: {
+        neutral: { ...active, levels, text: marker }, peak: changed, hp100: done,
+      } }
+    const { signal_trials: _, ...legacy } = ambient
+    const { target, input, load } = render(page(ambient, pair, ambient, legacy))
+    const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected request'))
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const url = location.href
+    const box = target.querySelector<HTMLDetailsElement>('details.ambient-signals')!
+    expect(box.open).toBe(false)
+    expect(box.querySelector('button')).toBeNull()
+    const title = box.querySelector('summary')!
+    expect(title.textContent).toContain('Conversaciones · 2 tramos')
+    title.click()
+    await vi.waitFor(() => expect(box.querySelectorAll('button')).toHaveLength(2))
+    expect(box.innerHTML).not.toMatch(/Nexa|sintética|fixture|730|732|data-index|probe_peak/)
+    expect(box.querySelector('input, audio, video, a, form, [id]')).toBeNull()
+    expect(target.querySelector('.text-pairs')).toBeNull()
+    const acoustic = await open(target)
+    expect(acoustic.querySelector('summary')?.textContent).toContain('Diferencias en 1 de 1')
+    const jumps = openJumps(acoustic)
+    expect(jumps[0]?.textContent).toContain('Tramo 2')
+    jumps[0]!.click()
+    const cards = target.querySelectorAll('article')
+    expect(document.activeElement).toBe(cards[1]!.querySelector('.signal-trials[open] > summary'))
+    const jump = box.querySelectorAll('button')[1]!
+    expect(jump.textContent).toContain('Tramo 3')
+    jump.click()
+    const card = cards[2]!
+    const detail = card.querySelector<HTMLDetailsElement>('.signal-trials[open]')!
+    const destination = detail.querySelector('summary')!
+    expect(document.activeElement).toBe(destination)
+    expect(detail.textContent).toContain('ni autoriza a actuar')
+    expect(detail.querySelectorAll('dt')).toHaveLength(3)
+    expect(detail.querySelector('dt')?.textContent).toContain('Canal 1 activo')
+    expect(detail.textContent).toContain(marker)
+    expect(card.textContent).toContain('Audio ambiental · Sin simulación')
+    expect(card.textContent).not.toMatch(/Casa ficticia|Ensayo|Admitido|Descartado|Canal 0 alternativo/)
+    expect(card.querySelector('em, .outcome, button, a, input, audio, video, form')).toBeNull()
+    destination.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(document.activeElement).toBe(title)
+    const measurements = card.querySelector<HTMLDetailsElement>('.signal-levels')!
+    expect(measurements.querySelector('summary')?.textContent).toContain('1 de 3 variantes')
+    measurements.querySelector('summary')!.click()
+    await vi.waitFor(() => expect(measurements.querySelector('table')).not.toBeNull())
+    expect(measurements.textContent).toContain('Cero digital')
+    expect(measurements.textContent).toContain('Sin medición')
+    expect(request).not.toHaveBeenCalled()
+    expect(storage).not.toHaveBeenCalled()
+    expect(load).not.toHaveBeenCalled()
+    expect(location.href).toBe(url)
+    input.set(page(sample))
+    await tick()
+    expect(box.isConnected).toBe(false)
+    expect(target.querySelector('.ambient-signals, .signal-levels')).toBeNull()
+    expect(target.textContent).not.toContain(marker)
+  })
+
   it('counts overlapping rows once per summary and returns to the correct comparison on Escape', async () => {
     const different = { ...done, text: changed.text }
     const item = { ...pair, signal_trials: { neutral: active, other_neutral: different, peak: changed, hp100: done } }

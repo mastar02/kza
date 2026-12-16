@@ -187,19 +187,22 @@ function signalResult(value: unknown): SignalResult {
   throw new Error('Invalid private signal reading')
 }
 
-function signalTrials(value: unknown, kind: PrivateRow['kind'], duration: number,
-  origin: Origin | undefined, channels: ChannelCard | undefined): SignalTrials {
+function signalTrials(value: unknown, row: PrivateRow): SignalTrials {
+  const { kind, duration, channels, evaluation: { origin } } = row
   const trials = record(value)
   const keys = ['neutral', 'peak', 'hp100']
   const paired = trials && Object.hasOwn(trials, 'other_neutral')
-  // channelCard already enforced an integral number of 80 ms frames.
+  // The decoded conversation already has text, a valid session and no
+  // admission. channelCard matched each complete 80 ms frame to duration.
+  const ambient = kind === 'conversation' && origin === 'ambient' && !row.continues && !row.interrupted &&
+    channels && channels.frames >= 10 && channels.frames <= 87
   if (paired) {
     if ((origin !== 'direct' && origin !== 'ambiguous') || !channels || channels.frames > 87) {
       throw new Error('Invalid paired signal trial')
     }
     keys.push('other_neutral')
   }
-  if ((kind !== 'command' && kind !== 'incomplete') || duration > 7000 || !trials || !exact(trials, keys)) {
+  if ((kind !== 'command' && kind !== 'incomplete' && !ambient) || duration > 7000 || !trials || !exact(trials, keys)) {
     throw new Error('Invalid private signal comparison')
   }
   return {
@@ -497,16 +500,16 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
     const kind = row.kind as PrivateRow['kind']
     const channels = Object.hasOwn(row, 'channels') ? channelCard(row.channels, row.duration_ms) : undefined
     const comparison = evaluation(row.evaluation, row.text, row.alternative, kind, row.duration_ms, row.admitted, row.check)
-    return {
+    const decoded: PrivateRow = {
       index: cursor, at: row.at_ms, duration: row.duration_ms, kind,
       session: row.session, voice: row.voice, text: row.text, alternative: row.alternative,
       check: row.check, changed: row.changed, admitted: row.admitted,
       ...(channels ? { channels } : {}),
-      ...(Object.hasOwn(row, 'signal_trials')
-        ? { signal_trials: signalTrials(row.signal_trials, kind, row.duration_ms, comparison.origin, channels) } : {}),
       evaluation: comparison,
       continues: row.continues, interrupted: row.interrupted,
     }
+    if (Object.hasOwn(row, 'signal_trials')) decoded.signal_trials = signalTrials(row.signal_trials, decoded)
+    return decoded
   })
   rows.sort((a, b) => a.at - b.at || a.index - b.index)
   return { private: true, room, revision, rows, older }
