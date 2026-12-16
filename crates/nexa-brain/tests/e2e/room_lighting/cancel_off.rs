@@ -186,7 +186,7 @@ async fn probe_switch(pending: &str, text: &str, cut: bool, shadow: &str) -> Res
         assert_ne!(receive(&mut h.spoken).await?, "Listo.");
         let _ = event(&mut events, Event::Tts, "c").await?;
     }
-    let recorded = reminders::observe(text, cut, &mut h, &mut events).await?;
+    let recorded = reminders::observe(text, cut, shadow, &mut h, &mut events).await?;
     let checks = h
         .tail
         .requests

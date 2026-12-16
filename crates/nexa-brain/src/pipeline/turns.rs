@@ -18,6 +18,7 @@ use tokio::{
 };
 use tonic::Status;
 
+use super::dispatch::VoiceStart;
 use super::pending_light::{Arrival, Handoff, PendingLight};
 use crate::{
     Brain,
@@ -288,6 +289,12 @@ impl ActiveTurns {
         replace: bool,
     ) -> Option<(Turn, Option<Lease>)> {
         self.start_voice(zone, parent, replace, Arrival::Other)
+    }
+
+    pub(super) fn reserve_idle(&self, zone: &str, parent: &CancellationToken) -> Option<Turn> {
+        let (turn, previous) = self.start_voice(zone, parent, false, Arrival::Other)?;
+        debug_assert!(previous.is_none());
+        Some(turn)
     }
 
     fn start_voice(
@@ -1016,23 +1023,24 @@ impl Brain {
             _ = self.shutdown.cancelled() => return,
             result = tokio::time::timeout_at(admit_by, prepare) => result,
         };
-        let mut prepared = match result {
+        let (prepared, start) = match result {
             Ok(Ok(Some(prepared))) => prepared,
             Ok(Ok(None)) => return,
             Ok(Err(error)) => return self.voice_failed(&utterance, error.code()),
             Err(_) => return self.voice_failed(&utterance, tonic::Code::DeadlineExceeded),
         };
-        let (turn, previous) = if let Some(turn) = prepared.reserved.take() {
-            (turn, None)
-        } else {
-            let arrival = prepared.arrival(self, &utterance, admission.generation);
-            let Some(started) =
-                self.active
-                    .start_voice(room, &self.shutdown, prepared.replace, arrival)
-            else {
-                return;
-            };
-            started
+        // We still own the admission lane. A second voice from this
+        // room cannot replace the reservation before drop(admission).
+        // Cross-room announcements can only claim an idle room.
+        let started = match start {
+            VoiceStart::Reserved(turn) => Some((turn, None)),
+            VoiceStart::IdleOnly => self.active.start(room, &self.shutdown, false),
+            VoiceStart::Replace(arrival) => {
+                self.active.start_voice(room, &self.shutdown, true, arrival)
+            }
+        };
+        let Some((turn, previous)) = started else {
+            return;
         };
         drop(admission);
         if let Some(previous) = previous {
@@ -1104,6 +1112,31 @@ mod tests {
     use nexa_proto::v1::{
         audio_service_client::AudioServiceClient, ml_service_client::MlServiceClient,
     };
+
+    #[test]
+    fn reserving_an_idle_room_is_exclusive_and_releases_on_drop() {
+        let zones = ActiveTurns::default();
+        let parent = CancellationToken::new();
+        let Some(first) = zones.reserve_idle("zone", &parent) else {
+            panic!("idle room was busy");
+        };
+        let start = VoiceStart::Reserved(first);
+        assert!(zones.reserve_idle("zone", &parent).is_none());
+        drop(start);
+        assert!(!zones.busy("zone"));
+        let Some(second) = zones.reserve_idle("zone", &parent) else {
+            panic!("room remained busy");
+        };
+        let Some((next, Some(previous))) = zones.start("zone", &parent, true) else {
+            panic!("explicit replacement failed");
+        };
+        assert_eq!(previous.id, second.lease.id);
+        assert!(second.lease.cancel.is_cancelled());
+        drop(second);
+        assert!(zones.busy("zone"));
+        drop(next);
+        assert!(!zones.busy("zone"));
+    }
 
     #[tokio::test]
     async fn ambient_budget_includes_queueing_and_expiry_breaks_the_chain() -> Result<(), BrainError>

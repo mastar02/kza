@@ -8,6 +8,7 @@ const QUERY: &str = "Nexa, qué recordatorios tengo";
 const PENDING: &str = "Nexa, ¿qué recordatorios tengo pendientes?";
 const UNNAMED: &str = "Qué recordatorios tengo";
 const CANCEL: &str = "Nexa, cancelá el recordatorio de agua";
+const RETRACT: &str = "Nexa, qué recordatorios tengo. No, dejala así";
 
 // The events stream is parked immediately after C's admission. The second
 // stream observes B's terminal playback independently. Neither the answer
@@ -15,11 +16,12 @@ const CANCEL: &str = "Nexa, cancelá el recordatorio de agua";
 pub(super) async fn observe(
     text: &str,
     cut: bool,
+    shadow: &str,
     h: &mut Harness,
     events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
 ) -> Result<Option<bool>> {
     let reply = match (text, cut) {
-        (QUERY | PENDING, false) => "No hay recordatorios compartidos pendientes.",
+        (QUERY | PENDING | RETRACT, false) => "No hay recordatorios compartidos pendientes.",
         (CANCEL, false) => "No encontré ese recordatorio compartido.",
         (QUERY, true) | (UNNAMED, false) => {
             assert_eq!(
@@ -29,15 +31,22 @@ pub(super) async fn observe(
             assert!(h.spoken.try_recv().is_err());
             return Ok(None);
         }
+        _ if text.contains("recordatorio") => panic!("unexpected reminder fixture"),
         _ => return Ok(None),
     };
     assert_eq!(receive(&mut h.spoken).await?, reply);
-    // Bound a missing receipt on the failing implementation. Preserve the
-    // POST list and finish the harness before asserting the missing effect.
+    // Wait for both terminal events even on withdrawal. Only positives
+    // need the asynchronous receipt. The caller checks the final mock
+    // POST list after joining the jobs, including any late submission.
+    let expect_receipt = matches!(
+        (text, shadow),
+        (QUERY, "") | (PENDING, "Nexa que recordatorios tengo pendientes")
+    );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut recorded = false;
     let mut completed = false;
-    while !completed || (matches!(text, QUERY | PENDING) && !recorded) {
+    let mut cancelled = false;
+    while !cancelled || !completed || (expect_receipt && !recorded) {
         let Ok(next) = tokio::time::timeout_at(deadline, events.message()).await else {
             break;
         };
@@ -52,11 +61,13 @@ pub(super) async fn observe(
                 assert!(!recorded, "duplicate B receipt");
                 recorded = true;
             }
+            ("b", Event::Tts, Some("cancelled")) => cancelled = true,
             ("c", Event::Tts, Some("completed")) => completed = true,
             _ => {}
         }
     }
     assert!(completed, "missing reminder playback");
+    assert!(cancelled, "pending switch still owns the speaker");
     assert!(h.spoken.try_recv().is_err());
     Ok(Some(recorded))
 }
@@ -127,6 +138,15 @@ async fn a_reminder_query_cannot_borrow_the_pending_light_authority() -> Result 
         assert_eq!(trial.checks, ["b"]);
         assert_eq!(trial.posts, ["light/turn_off"]);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reminder_with_a_retraction_is_not_a_complete_question() -> Result {
+    let trial = probe(RETRACT, false).await?;
+    autonomous(&trial);
+    assert!(trial.posts.is_empty());
+    assert_eq!(trial.recorded, Some(false));
     Ok(())
 }
 

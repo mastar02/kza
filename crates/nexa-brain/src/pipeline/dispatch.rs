@@ -148,7 +148,8 @@ fn reminder_question(raw: &str) -> bool {
     let body = body
         .strip_prefix('¿')
         .unwrap_or(body)
-        .trim_end_matches(['?', '.']);
+        .trim_end_matches(['?', '.'])
+        .trim();
     matches!(
         body.strip_prefix("qué ")
             .or_else(|| body.strip_prefix("que ")),
@@ -412,12 +413,18 @@ impl ModelActionWindow {
     }
 }
 
+// A reservation is transferred once, outside the command passed to
+// respond(). Dropping a prepared result drops the Turn and frees its zone.
+pub(super) enum VoiceStart {
+    IdleOnly,
+    Reserved(Turn),
+    Replace(Arrival),
+}
+
 pub(super) struct PreparedVoice {
     routed: RoutedTurn,
     transcript: String,
     admitted: bool,
-    pub(super) replace: bool,
-    pub(super) reserved: Option<Turn>,
     private_turn: bool,
     notice: Option<&'static str>,
     light: Option<Arc<LightTurn>>,
@@ -437,7 +444,9 @@ impl PreparedVoice {
             && !u.continues_segment
             && !u.leading_speech_cut
             && reminder_question(&self.transcript)
-            && (u.parakeet_shadow_text.trim().is_empty()
+            // Ordinary captures need not have a shadow. A supplied
+            // reading must independently be the complete question.
+            && (u.parakeet_shadow_text.is_empty()
                 || reminder_question(&u.parakeet_shadow_text))
     }
 
@@ -447,8 +456,8 @@ impl PreparedVoice {
 
     /// Only a direct local switch can need protection before enqueueing.
     /// Read-only routes cannot introduce a new effect or revive a permit.
-    pub(super) fn arrival(&self, brain: &Brain, u: &AudioUtterance, generation: u64) -> Arrival {
-        if !self.replace || !self.admitted || self.notice.is_some() {
+    fn arrival(&self, brain: &Brain, u: &AudioUtterance, generation: u64) -> Arrival {
+        if !self.admitted || self.notice.is_some() {
             return Arrival::Other;
         }
         let stamp = Stamp::of(u, generation);
@@ -555,7 +564,7 @@ impl Brain {
         &self,
         utterance: &AudioUtterance,
         generation: u64,
-    ) -> Result<Option<PreparedVoice>, Status> {
+    ) -> Result<Option<(PreparedVoice, VoiceStart)>, Status> {
         // The subscription branches before calling this method in rehearsal.
         // A future direct caller must not claim a continuation or start a turn.
         if self.config.core.audio.voice_evaluation_only {
@@ -1128,33 +1137,34 @@ impl Brain {
                     .is_none());
         let wait_for_action =
             notice.is_none() && (requests_effect(&routed.route) || potential_model_effect);
-        if admitted_route && (wait_for_action || wait_for_reply) {
-            if let Some(reason) = self
+        if admitted_route
+            && (wait_for_action || wait_for_reply)
+            && let Some(reason) = self
                 .tail_veto(utterance, generation, &previous, light_followup)
                 .await
-            {
-                silent_drop_reason = Some(reason);
-                admitted_route = false;
-            } else if wait_for_action
-                && potential_model_effect
-                && let Some(window) = &mut model_window
-            {
-                // A check performed only for a reply cannot grant a model
-                // the right to propose an operation.
-                window.quiet_generation = Some(generation);
-            }
+        {
+            silent_drop_reason = Some(reason);
+            admitted_route = false;
         }
         // Another room may have started an announcement here while we
         // waited for Quiet. Claim the idle speaker before reporting an
         // admission. A restricted turn must never displace its owner.
         let mut reserved = None;
         if admitted_route && restricted {
-            if let Some((turn, _)) = self.active.start(room, &self.shutdown, false) {
-                reserved = Some(turn);
-            } else {
+            reserved = self.active.reserve_idle(room, &self.shutdown);
+            if reserved.is_none() {
                 silent_drop_reason = Some("busy_recovery");
                 admitted_route = false;
             }
+        }
+        if admitted_route
+            && wait_for_action
+            && potential_model_effect
+            && let Some(window) = &mut model_window
+        {
+            // A check performed only for a reply cannot grant a model
+            // the right to propose an operation.
+            window.quiet_generation = Some(generation);
         }
         let now_ms = self.now();
         self.review
@@ -1324,19 +1334,25 @@ impl Brain {
                 light = pending;
             }
         }
-        Ok(Some(PreparedVoice {
+        let prepared = PreparedVoice {
             routed,
             transcript: stt.text,
             admitted,
-            replace: admitted_route && !restricted,
-            reserved,
             private_turn,
             notice,
             light,
             review_after_confirmation,
             origin,
             model_window,
-        }))
+        };
+        let start = if let Some(turn) = reserved {
+            VoiceStart::Reserved(turn)
+        } else if admitted_route && !restricted {
+            VoiceStart::Replace(prepared.arrival(self, utterance, generation))
+        } else {
+            VoiceStart::IdleOnly
+        };
+        Ok(Some((prepared, start)))
     }
 
     pub(super) async fn respond(
@@ -1694,6 +1710,82 @@ mod tests {
         ] {
             assert!(!reminder_question(text), "{text}");
         }
+    }
+
+    #[test]
+    fn reminder_handoff_requires_an_independent_direct_read() {
+        let text = "Nexa, qué recordatorios tengo";
+        let context = RouteContext {
+            acoustic_wake: true,
+            source_room: Some("living"),
+            ..Default::default()
+        };
+        let router = RouterEngine::default();
+        let mut prepared = PreparedVoice {
+            routed: router.route(text, context),
+            transcript: text.into(),
+            admitted: true,
+            private_turn: false,
+            notice: None,
+            light: None,
+            review_after_confirmation: false,
+            origin: VoiceOrigin::Command,
+            model_window: None,
+        };
+        let direct = AudioUtterance {
+            kind: UtteranceKind::Command.into(),
+            uncontested_wake: true,
+            ..Default::default()
+        };
+        assert!(prepared.independent_reminder_read(&direct));
+        assert!(prepared.independent_reminder_read(&AudioUtterance {
+            parakeet_shadow_text: "Nexa, ¿qué recordatorios tengo?".into(),
+            ..direct.clone()
+        }));
+        for denied in [
+            AudioUtterance {
+                parakeet_shadow_text: "   ".into(),
+                ..direct.clone()
+            },
+            AudioUtterance {
+                uncontested_wake: false,
+                ..direct.clone()
+            },
+            AudioUtterance {
+                ambiguous_source: true,
+                ..direct.clone()
+            },
+            AudioUtterance {
+                continues_segment: true,
+                ..direct.clone()
+            },
+            AudioUtterance {
+                leading_speech_cut: true,
+                ..direct.clone()
+            },
+            AudioUtterance {
+                kind: UtteranceKind::FollowUp.into(),
+                ..direct.clone()
+            },
+            AudioUtterance {
+                kind: UtteranceKind::MultiRateWake.into(),
+                ..direct.clone()
+            },
+            AudioUtterance {
+                parakeet_shadow_text: "Nexa, prendé la luz".into(),
+                ..direct.clone()
+            },
+        ] {
+            assert!(!prepared.independent_reminder_read(&denied));
+        }
+        prepared.origin = VoiceOrigin::Model(1.0);
+        assert!(!prepared.independent_reminder_read(&direct));
+        prepared.origin = VoiceOrigin::Command;
+        prepared.transcript = format!("{text}. No, dejala así");
+        assert!(!prepared.independent_reminder_read(&direct));
+        prepared.transcript = text.into();
+        prepared.routed = router.route("Nexa, cancelá el recordatorio de agua", context);
+        assert!(!prepared.independent_reminder_read(&direct));
     }
 
     #[test]
