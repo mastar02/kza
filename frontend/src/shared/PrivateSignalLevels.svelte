@@ -31,6 +31,7 @@
     active: 0 | 1 | undefined
   } = $props()
   let open = $state(false)
+  let windowsOpen = $state(false)
   const views = $derived([
     { label: active === undefined ? 'Canal activo' : 'Canal ' + active + ' activo', levels: trials.neutral.levels },
     ...(trials.other_neutral && active !== undefined
@@ -39,14 +40,19 @@
     { label: 'Pasaaltos 100 Hz + pico', levels: trials.hp100.levels },
   ])
   const measured = $derived(views.flatMap(({ label, levels }) => levels ? [{ label, levels }] : []))
+  const windowed = $derived(measured.filter(view => view.levels.windows).length)
 </script>
 
 {#snippet count(n: number, samples: number)}
   {number.format(n)} · {percent.format(n / samples)}
 {/snippet}
 
+{#snippet span(blocks: number)}
+  {number.format(blocks * 20)} ms · {blocks === 1 ? '1 bloque' : number.format(blocks) + ' bloques'}
+{/snippet}
+
 {#if measured.length}
-  <details class="signal-levels" bind:open>
+  <details class="signal-levels" bind:open ontoggle={event => { if (!event.currentTarget.open) windowsOpen = false }}>
     <summary>Niveles del recorte · {measured.length} de {views.length} variantes</summary>
     {#if open}
       {@const samples = measured[0]!.levels.samples}
@@ -77,6 +83,48 @@
           <p class="note"><strong>{view.label}</strong> · {note}</p>
         {/if}
       {/each}
+      {#if windowed}
+        <details class="technical windows" bind:open={windowsOpen}>
+          <summary>Bloques de 20 ms · {windowed} de {views.length} variantes</summary>
+          {#if windowsOpen}
+            {@const blocks = Math.floor(samples / 320)}
+            {#if !blocks}
+              <p>El recorte dura menos de 20 ms. No hay bloques completos para comparar.</p>
+            {:else}
+              <p>Cada porcentaje usa {blocks === 1 ? '1 bloque completo' : number.format(blocks) + ' bloques completos'} de esa variante.
+                {#if samples % 320}Se excluye el tramo final de {number.format((samples % 320) / 16)} ms.{/if}
+                Los ajustes de pico y pasaaltos se aplican al canal activo.</p>
+              <div class="grid">
+                {#each views as view}
+                  {@const w = view.levels?.windows}
+                  <div class="measure">
+                    <strong>{view.label}</strong>
+                    {#if w}
+                      <dl>
+                        <div><dt>Bloques tenues</dt><dd>{@render count(w.quiet, w.blocks)}</dd></div>
+                        <div><dt>Bloques fuertes</dt><dd>{@render count(w.strong, w.blocks)}</dd></div>
+                        <div><dt>Cerca del límite</dt><dd>{@render count(w.near_full, w.blocks)}</dd></div>
+                        <div><dt>Rachas internas</dt><dd>{number.format(w.gap_runs)}</dd></div>
+                        <div><dt>Tiempo en rachas</dt><dd>{@render span(w.gap_blocks)}</dd></div>
+                        <div><dt>Racha más larga</dt><dd>{@render span(w.max_gap)}</dd></div>
+                      </dl>
+                    {:else}
+                      <p class="muted">Sin medición por bloques</p>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+              <p>El nivel eficaz de un bloque tenue llega hasta unos −60,2 dBFS y el de uno fuerte parte de unos −36,1 dBFS.
+                Un bloque cuenta cerca del límite si alguna muestra alcanza el 99 % de la escala.</p>
+              <p>Una racha interna reúne bloques tenues seguidos con un bloque fuerte justo antes y otro justo después.
+                Un nivel intermedio interrumpe la racha. Una pausa natural o la reducción de ruido también pueden producirla.</p>
+              <p class="muted">Incluso con cero rachas pueden pasar inadvertidas variaciones breves o débiles.
+                Los recuentos no indican si ocurrieron al mismo tiempo en ambos canales, ni permiten identificar palabras,
+                personas o fallas de USB.</p>
+            {/if}
+          {/if}
+        </details>
+      {/if}
       <details class="technical">
         <summary>Ceros, repeticiones y límites</summary>
         <p>Los porcentajes usan todas las muestras de cada variante. Para calcular los dBFS de RMS y de componente

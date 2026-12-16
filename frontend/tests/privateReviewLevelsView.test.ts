@@ -26,6 +26,16 @@ const row = {
   ...sample, channels: wire.channels,
   signal_trials: { neutral: trial, other_neutral: missing, peak: { ...trial, levels: near }, hp100: { ...trial, levels: weak } },
 }
+const windows = { blocks: 100, quiet: 20, strong: 65, near_full: 0, gap_runs: 2, gap_blocks: 9, max_gap: 5 }
+const blank = { ...windows, quiet: 100, strong: 0, gap_runs: 0, gap_blocks: 0, max_gap: 0 }
+const windowed = {
+  ...row, signal_trials: {
+    ...row.signal_trials,
+    neutral: { ...trial, levels: { ...active, windows } },
+    other_neutral: { ...missing, levels: { ...silent, windows: blank } },
+    peak: { ...trial, levels: { ...near, windows: { ...windows, near_full: 1 } } },
+  },
+}
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -41,6 +51,15 @@ async function openLevels(root: HTMLElement) {
   return box
 }
 
+async function openWindows(box: HTMLElement) {
+  const detail = box.querySelector<HTMLDetailsElement>('details.windows')!
+  expect(detail.open).toBe(false)
+  expect(detail.querySelector('dl, p')).toBeNull()
+  detail.querySelector('summary')!.click()
+  await vi.waitFor(() => expect(detail.querySelector('p')).not.toBeNull())
+  return detail
+}
+
 describe('clip levels in private transcripts', () => {
   it.each([0, 1])('compares the two channels and adjustments for active channel %i without adding requests', async live => {
     const page = privatePage([{ ...row, channels: { ...wire.channels, live_channel: live } },
@@ -53,6 +72,7 @@ describe('clip levels in private transcripts', () => {
     try {
       expect(target.querySelectorAll('details.signal-levels')).toHaveLength(1)
       const box = await openLevels(target)
+      expect(box.querySelector('details.windows')).toBeNull()
       expect(box.querySelector('summary')?.textContent).toContain('4 de 4 variantes')
       expect(box.querySelector('caption')?.textContent).toContain('2.000 ms · 32.000 muestras')
       expect([...box.querySelectorAll('th[scope="col"]')].map(t => t.textContent))
@@ -91,6 +111,65 @@ describe('clip levels in private transcripts', () => {
       await unmount(view)
     }
     expect(target.textContent).toBe('')
+  })
+
+  it('isolates whole-window measurements, missing counts and digital zero by variant', async () => {
+    const page = privatePage([windowed], 'fixture', 'revision', 0)
+    const target = document.createElement('div')
+    const load = vi.fn()
+    const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected request'))
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load, close() {} } })
+    try {
+      const levels = await openLevels(target)
+      const detail = await openWindows(levels)
+      expect(detail.querySelector('summary')?.textContent).toContain('20 ms · 3 de 4 variantes')
+      expect(detail.textContent).toContain('100 bloques completos')
+      const cards = [...detail.querySelectorAll('.measure')]
+      expect(cards).toHaveLength(4)
+      expect(cards[0]?.querySelector('strong')?.textContent).toContain('activo')
+      expect([...cards[0]!.querySelectorAll('dd')].map(d => d.textContent?.trim())).toEqual([
+        '20 · 20%', '65 · 65%', '0 · 0%', '2', '180 ms · 9 bloques', '100 ms · 5 bloques',
+      ])
+      expect(cards[1]?.querySelector('strong')?.textContent).toContain('alternativo')
+      expect(cards[1]?.textContent).toContain('100 · 100%')
+      expect(cards[2]?.textContent).toContain('1 · 1%')
+      expect(cards[3]?.textContent).toContain('Sin medición por bloques')
+      expect(cards[3]?.querySelector('dl')).toBeNull()
+      expect(detail.textContent).toContain('pausa natural')
+      expect(detail.textContent).toContain('mismo tiempo')
+      expect(detail.textContent).not.toMatch(/NaN|Infinity/)
+      expect(detail.querySelector('audio, video, input, form, a, button')).toBeNull()
+      detail.querySelector('summary')!.click()
+      await vi.waitFor(() => expect(detail.querySelector('dl, p')).toBeNull())
+      await openWindows(levels)
+      levels.querySelector('summary')!.click()
+      await vi.waitFor(() => expect(levels.querySelector('.windows')).toBeNull())
+      expect(load).not.toHaveBeenCalled()
+      expect(request).not.toHaveBeenCalled()
+      expect(storage).not.toHaveBeenCalled()
+    } finally {
+      await unmount(view)
+    }
+  })
+
+  it.each([19, 21])('reports the unmeasured tail of a %i ms clip without dividing by zero', async duration_ms => {
+    const samples = duration_ms * 16
+    const blocks = Math.floor(duration_ms / 20)
+    const levels = { ...silent, samples, zeros: samples, zero_run: samples, windows: { ...blank, blocks, quiet: blocks } }
+    const page = privatePage([{ ...sample, duration_ms,
+      signal_trials: { ...sample.signal_trials, neutral: { ...trial, levels } },
+    }], 'fixture', 'revision', 0)
+    const target = document.createElement('div')
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
+    try {
+      const detail = await openWindows(await openLevels(target))
+      expect(detail.textContent).toContain(blocks ? 'tramo final de 1 ms' : 'menos de 20 ms')
+      expect(detail.querySelectorAll('dl')).toHaveLength(blocks)
+      expect(detail.textContent).not.toMatch(/NaN|Infinity/)
+    } finally {
+      await unmount(view)
+    }
   })
 
   it('keeps missing measurements separate from silence on a partial block after failed recognition', async () => {
@@ -158,7 +237,7 @@ describe('private measurements are retired with the page', () => {
       return json({ connection_id, channel, snapshot: {
         channel, event_id: crypto.randomUUID(), observed_at: now / 1000, expires_at: Math.floor(now / 1000) + 120,
         receipt: { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() },
-        rows: [{ ...row, at_ms: now, expires_at: Math.floor(now / 1000) + 60 }, {
+        rows: [{ ...windowed, at_ms: now, expires_at: Math.floor(now / 1000) + 60 }, {
           ...sample, index: 1, at_ms: now, expires_at: Math.floor(now / 1000) + 90,
           signal_trials: { ...sample.signal_trials, peak: { ...sample.signal_trials.neutral, text: 'Otra prueba.' } },
         }],
@@ -183,8 +262,17 @@ describe('private measurements are retired with the page', () => {
       clickButton(target, 'Leer transcripciones privadas')
       await vi.waitFor(() => expect(target.querySelector('.signal-levels')).not.toBeNull())
       const requests = fetcher.mock.calls.length
+      const flagged = fetcher.mock.calls.flatMap(([path, options]) => {
+        const body = JSON.parse(String(options?.body ?? '{}'))
+        return 'ambient_signals' in body || 'signal_windows' in body ? [{ path, method: options?.method, body }] : []
+      })
+      expect(flagged).toEqual([{ path: '/api/voices/captures/query', method: 'POST', body: {
+        view: 'private_review', room_id: 'fixture', revision: 'test', before: 0, ambient_signals: true, signal_windows: true,
+      } }])
       const details = await openLevels(target)
       expect(details.textContent).toContain('32.000 muestras')
+      const detail = await openWindows(details)
+      expect(detail.textContent).toContain('180 ms · 9 bloques')
       const text = target.querySelector<HTMLDetailsElement>('details.text-pairs')!
       expect(text).not.toBeNull()
       text.querySelector('summary')!.click()
@@ -204,6 +292,7 @@ describe('private measurements are retired with the page', () => {
       expect(target.querySelector('.review-text, .signal-levels, .text-pairs, .signal-pairs, audio, video')).toBeNull()
       expect(target.textContent).not.toContain('Otra prueba.')
       expect(target.textContent).not.toContain('32.000 muestras')
+      expect(target.textContent).not.toContain('180 ms · 9 bloques')
       expect(target.textContent).not.toContain(trial.text)
       expect(fetcher).toHaveBeenCalledTimes(requests)
     } finally {
