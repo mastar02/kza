@@ -1,0 +1,218 @@
+//! Synthetic transcripts after capture. No microphone, wake detector or ASR accuracy is tested.
+use super::*;
+
+const PLAIN: &str = "Nexa, apaga la luz";
+const VOSEO: &str = "Nexa, apagá la luz";
+const MODEL: &str = "/fast/v1/chat/completions";
+type Events = tonic::Streaming<v1::LiveRuntimeEvent>;
+
+async fn lit_desk() -> Result<(Harness, MockServer, Events)> {
+    let (mut h, ha) = setup_fixture(Mode::Healthy, true, 1, true).await?;
+    private_review::private_mode(&mut h, true).await?;
+    // Make a spurious OFF observable. Seed the group via the panel, never by voice.
+    let mut seed = panel("seed", "turn_on");
+    seed.entity_id = LIGHT.into();
+    let receipt = h.client.execute_home_action(seed).await?.into_inner();
+    assert_eq!(receipt.status, "confirmed");
+    assert_eq!(sent(&ha).await, ["light/turn_on"]);
+    let events = room_events(&mut h).await?;
+    Ok((h, ha, events))
+}
+
+fn primary(h: &Harness, id: &str, shadow: &str) -> v1::AudioUtterance {
+    let mut clip = multi_rate_clip(h, id, shadow);
+    clip.kind = Kind::Command.into();
+    clip.wake_score = 0.95;
+    clip
+}
+
+async fn turn(events: &mut Events, id: &str) -> Result<Value> {
+    let row = event(events, Event::Turn, id).await?;
+    Ok(serde_json::from_str(&row.payload_json)?)
+}
+
+async fn confirmed_off(mut h: Harness, ha: MockServer, events: Events, row: Value) -> Result {
+    assert_eq!(row["admitted"], true, "{row}");
+    assert_eq!(row["path"], "PATH_TYPE_FAST_DOMOTICS", "{row}");
+    let reply = receive(&mut h.spoken).await?;
+    assert_eq!(reply, "Luz apagada en el escritorio.");
+    h.playback().await?;
+    let req = v1::ListHaActionsRequest {
+        actor: Some(actor(Role::Operator, &[P::DiagnosticsRead])),
+        limit: 10,
+    };
+    let history = h.client.list_ha_actions(req).await?.into_inner().receipts;
+    let mut voice = history.iter().filter(|r| r.request_id != "seed");
+    let receipt = voice.next().ok_or("missing OFF receipt")?;
+    assert!(voice.next().is_none());
+    assert_eq!(receipt.entity_id, LIGHT);
+    assert_eq!(receipt.status, "confirmed");
+    assert_eq!(receipt.effects.len(), 1);
+    assert_eq!(receipt.effects[0].entity_id, LAMP);
+    assert_eq!(receipt.effects[0].operation, "turn_off");
+    assert_eq!(receipt.effects[0].status, "confirmed");
+    drop(events);
+    h.stop().await?;
+    // The mock records Cosmos and both model endpoints alongside lamp services.
+    assert_eq!(sent(&ha).await, ["light/turn_on", "light/turn_off"]);
+    let calls = ha.received_requests().await.ok_or("missing history")?;
+    let off = calls
+        .iter()
+        .find(|r| r.url.path() == "/api/services/light/turn_off")
+        .ok_or("missing OFF")?;
+    assert_eq!(off.body_json::<Value>()?, json!({"entity_id": LAMP}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn literal_local_off_is_a_complete_first_request() -> Result {
+    for text in [PLAIN, VOSEO] {
+        for shadow in [None, Some(PLAIN), Some(VOSEO)] {
+            let (h, ha, mut events) = lit_desk().await?;
+            let clip = match shadow {
+                Some(other) => multi_rate_clip(&h, "first", other),
+                None => primary(&h, "first", ""),
+            };
+            h.capture_clip(text, clip).await?;
+            let row = turn(&mut events, "first").await?;
+            let gate = json!(shadow.map(|_| "matched"));
+            assert_eq!(row["multi_rate_gate"], gate, "{text} {shadow:?} {row}");
+            confirmed_off(h, ha, events, row).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn matched_off_is_silent_while_busy_but_a_new_wake_can_follow_a_clock_reply() -> Result {
+    use Kind::{Command, FollowUp, MultiRateWake};
+    for (kind, interrupted) in [
+        (Command, false),
+        (Command, true),
+        (FollowUp, false),
+        (MultiRateWake, false),
+    ] {
+        let (mut h, ha, mut events) = lit_desk().await?;
+        // Hold the clock reply at the first audible chunk, before the playback receipt.
+        let stop = h.next_stop.clone();
+        let mut hold = stop.lock().await;
+        h.capture_clip("Nexa, ¿qué hora es?", primary(&h, "clock", ""))
+            .await?;
+        assert_eq!(turn(&mut events, "clock").await?["admitted"], true);
+        let reply = receive(&mut h.spoken).await?;
+        assert!(reply.starts_with("Son las ") || reply.starts_with("Es la "));
+        event(&mut events, Event::Tts, "clock").await?; // started
+        let first = receive(&mut h.played).await?;
+        assert!(!first.is_final);
+        if kind == MultiRateWake {
+            h.clock.advance(3);
+            h.capture_clip(PLAIN, multi_rate_clip(&h, "busy", VOSEO))
+                .await?;
+            let busy = turn(&mut events, "busy").await?;
+            assert_eq!(busy["multi_rate_gate"], "matched", "{busy}");
+            assert_eq!(busy["admitted"], false, "{busy}");
+            assert_eq!(busy["reason"], "busy_recovery", "{busy}");
+            assert!(h.cancelled.try_recv().is_err() && h.spoken.try_recv().is_err());
+            assert_eq!(sent(&ha).await, ["light/turn_on"]);
+        }
+        *hold = interrupted.then_some(support::PlaybackStop::BargeIn);
+        drop(hold);
+        if interrupted {
+            let cancelled = receive(&mut h.cancelled).await?;
+            assert_eq!(cancelled.barge_in_token, first.barge_in_token);
+        } else {
+            h.playback().await?;
+            let done = event(&mut events, Event::Tts, "clock").await?;
+            let status: Value = serde_json::from_str(&done.payload_json)?;
+            assert_eq!(status["status"], "completed");
+        }
+        h.clock.advance(3);
+        let mut fresh = if kind == MultiRateWake {
+            multi_rate_clip(&h, "fresh", VOSEO)
+        } else {
+            primary(&h, "fresh", "")
+        };
+        if kind == FollowUp {
+            fresh.kind = FollowUp.into();
+            fresh.wake_score = 0.0;
+        }
+        h.capture_clip(PLAIN, fresh).await?;
+        let row = turn(&mut events, "fresh").await?;
+        if kind == FollowUp {
+            assert_eq!(row["admitted"], false, "{row}");
+            assert_eq!(row["wake_gate"], "unverified_followup", "{row}");
+            drop(events);
+            h.stop().await?;
+            assert_eq!(sent(&ha).await, ["light/turn_on"]);
+            continue;
+        }
+        confirmed_off(h, ha, events, row).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_off_reading_alone_cannot_resolve_a_veto_or_choose_a_room() -> Result {
+    let (mut h, ha, mut events) = lit_desk().await?;
+    let proposal = json!({
+        "action":{"entity_id":LIGHT,"operation":"turn_off","params":{}},
+        "confidence":1.0,"reply":"Listo."
+    });
+    let chunk = json!({"choices":[{"delta":{"content":proposal.to_string()}}]});
+    let response = ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+    Mock::given(method("POST"))
+        .and(path(MODEL))
+        .respond_with(response)
+        .expect(1)
+        .mount(&ha)
+        .await;
+
+    let negated = "Nexa, no apagues la luz";
+    let disagree = "tokens_disagree";
+    let correction = "Nexa, apagá la luz, mejor no";
+    let veto = primary(&h, "veto", correction);
+    let mut cut = multi_rate_clip(&h, "cut", PLAIN);
+    cut.leading_speech_cut = true;
+    for (text, clip, reason) in [
+        (PLAIN, multi_rate_clip(&h, "absent", ""), "missing_verifier"),
+        (PLAIN, multi_rate_clip(&h, "no", negated), disagree),
+        (correction, multi_rate_clip(&h, "cancel", VOSEO), disagree),
+        (VOSEO, veto, "conflicting_action_evidence"),
+        (PLAIN, cut, "preceding_speech_cut"),
+    ] {
+        let id = clip.utterance_id.clone();
+        h.capture_clip(text, clip).await?;
+        let row = turn(&mut events, &id).await?;
+        assert_eq!(row["admitted"], false, "{id} {row}");
+        if matches!(reason, "missing_verifier" | "tokens_disagree") {
+            assert_eq!(row["reason"], "unverified_multi_rate_wake", "{id} {row}");
+            assert_eq!(row["multi_rate_gate"], reason, "{id} {row}");
+        } else {
+            assert_eq!(row["reason"], reason, "{id} {row}");
+        }
+    }
+    assert!(h.spoken.try_recv().is_err());
+    let mut tied = primary(&h, "tied", PLAIN);
+    tied.ambiguous_source = true;
+    tied.uncontested_wake = false;
+    h.capture_clip(PLAIN, tied).await?;
+    let prompt = turn(&mut events, "tied").await?;
+    assert_eq!(prompt["reason"], "ask_explicit_room");
+    let reply = receive(&mut h.spoken).await?;
+    assert_eq!(reply, "Repetí mi nombre y el pedido con la habitación.");
+    h.playback().await?;
+    assert_eq!(sent(&ha).await, ["light/turn_on"]);
+
+    // Exercise the mock model endpoint. Its proposal contradicts the spoken need.
+    h.clock.advance(12);
+    h.capture_clip("Nexa, tengo poca luz acá", primary(&h, "model", ""))
+        .await?;
+    assert_ne!(receive(&mut h.spoken).await?, "Listo.");
+    h.playback().await?;
+    drop(events);
+    h.stop().await?;
+    assert_eq!(sent(&ha).await, ["light/turn_on", MODEL]);
+    Ok(())
+}
