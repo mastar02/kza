@@ -25,6 +25,8 @@ use tonic::Request;
 mod channels;
 #[path = "room_pipeline/discontinuity.rs"]
 mod discontinuity;
+#[path = "room_pipeline/guard_observation.rs"]
+mod guard_observation;
 #[path = "room_pipeline/playback.rs"]
 mod playback;
 #[path = "room_pipeline/publication.rs"]
@@ -1309,6 +1311,9 @@ async fn strict_guard_counts_only_filtered_frames_and_preserves_a_clear_wake() {
             (counts.guard_blocked_frames, counts.playback_blocked_frames),
             (5, 0)
         );
+        assert_eq!(counts.guard_strict_blocked_frames, 5);
+        assert_eq!(counts.guard_strict_blocked_voice_frames, 0);
+        assert_eq!(counts.guard_cooldown_frames, 0);
         stop.send_replace(true);
         worker.await.unwrap().unwrap();
     })
@@ -2970,6 +2975,9 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
                 (counts.guard_blocked_frames, counts.playback_blocked_frames),
                 (0, 1)
             );
+            assert_eq!(counts.guard_strict_blocked_frames, 0);
+            assert_eq!(counts.guard_cooldown_blocked_frames, 0);
+            assert!(counts.guard_normal_frames > 0);
             let voice = u.pcm_f32le[start..]
                 .as_chunks::<4>()
                 .0

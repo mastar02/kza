@@ -285,11 +285,27 @@ async fn health_microphones_and_concurrent_revision_cas_over_uds() {
             .into_inner()
             .stale
     );
+    let wake = nexa_proto::v1::WakeCounters {
+        guard_blocked_frames: 17,
+        guard_normal_frames: 53,
+        guard_strict_frames: 32,
+        guard_cooldown_frames: 15,
+        guard_strict_blocked_frames: 11,
+        guard_cooldown_blocked_frames: 6,
+        guard_strict_blocked_voice_frames: 7,
+        guard_cooldown_blocked_voice_frames: 2,
+        guard_normal_voice_frames: 17,
+        guard_strict_voice_frames: 19,
+        guard_cooldown_voice_frames: 9,
+        ..Default::default()
+    };
     harness
         .service
         .update_microphones(vec![MicrophoneRoomStatus {
             room_id: "living".into(),
             state: MicCaptureState::Receiving as i32,
+            frames_captured: 100,
+            wake: Some(wake),
             wake_peak: Some(nexa_proto::v1::WakePeak {
                 score: 0.9,
                 threshold: 0.4,
@@ -299,6 +315,8 @@ async fn health_microphones_and_concurrent_revision_cas_over_uds() {
         }])
         .unwrap();
 
+    let before = client.get_microphones(Empty {}).await.unwrap().into_inner();
+    assert_eq!(before.microphones[0].wake, Some(wake));
     let mut transitions = harness.control.lock().unwrap().watch_transitions();
     let mut concurrent = client.clone();
     let (first, second) = tokio::join!(
@@ -363,6 +381,8 @@ async fn health_microphones_and_concurrent_revision_cas_over_uds() {
     assert!(!mics.stale);
     assert_eq!(mics.microphones[0].state(), MicCaptureState::Muted);
     assert!(mics.microphones[0].wake_peak.is_none());
+    // A sealed frame contributes neither speech activity nor guard exposure.
+    assert_eq!(mics.microphones[0].wake, before.microphones[0].wake);
     harness.shutdown().await;
 }
 

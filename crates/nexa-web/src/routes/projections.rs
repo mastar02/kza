@@ -149,6 +149,26 @@ pub(super) fn home_receipt(row: HomeActionReceipt) -> Value {
         "observation_scope": (status == "confirmed").then_some("ha_state")})
 }
 
+fn wake_counters(w: WakeCounters) -> Value {
+    json!({
+        "detected":w.detected, "no_speech":w.no_speech, "incomplete":w.incomplete,
+        "yielded":w.yielded, "selected":w.selected, "recovered":w.recovered,
+        "published":w.published, "dropped":w.dropped,
+        "guard_blocked_frames":w.guard_blocked_frames,
+        "playback_blocked_frames":w.playback_blocked_frames,
+        "guard_normal_frames":w.guard_normal_frames,
+        "guard_strict_frames":w.guard_strict_frames,
+        "guard_cooldown_frames":w.guard_cooldown_frames,
+        "guard_strict_blocked_frames":w.guard_strict_blocked_frames,
+        "guard_cooldown_blocked_frames":w.guard_cooldown_blocked_frames,
+        "guard_strict_blocked_voice_frames":w.guard_strict_blocked_voice_frames,
+        "guard_cooldown_blocked_voice_frames":w.guard_cooldown_blocked_voice_frames,
+        "guard_normal_voice_frames":w.guard_normal_voice_frames,
+        "guard_strict_voice_frames":w.guard_strict_voice_frames,
+        "guard_cooldown_voice_frames":w.guard_cooldown_voice_frames,
+    })
+}
+
 pub(super) fn microphone(row: MicrophoneRoomStatus) -> Value {
     let state = match MicCaptureState::try_from(row.state).ok() {
         Some(MicCaptureState::Receiving) if row.stale => Some(MicCaptureState::Waiting),
@@ -195,11 +215,8 @@ pub(super) fn microphone(row: MicrophoneRoomStatus) -> Value {
             "failures":row.playback_failures,"open_retries":row.playback_open_retries,
             "last_failure_at":seconds(row.last_playback_failure_unix_ms),
             "last_success_at":seconds(row.last_playback_success_unix_ms)},
-        "voice":{"state":"unknown","peak":peak,"wake":row.wake.map(|w| json!({
-            "detected":w.detected,"no_speech":w.no_speech,"incomplete":w.incomplete,"yielded":w.yielded,
-            "selected":w.selected,"recovered":w.recovered,"published":w.published,"dropped":w.dropped,
-            "guard_blocked_frames":w.guard_blocked_frames,"playback_blocked_frames":w.playback_blocked_frames
-        }))},"direction":{"state":"unknown"},"physical_validation":{"state":"pending"}})
+        "voice":{"state":"unknown","peak":peak,"wake":row.wake.map(wake_counters)},
+        "direction":{"state":"unknown"},"physical_validation":{"state":"pending"}})
 }
 
 pub(super) fn microphones(data: MicrophonesSnapshot) -> Result<Value> {
@@ -597,6 +614,16 @@ mod reliability_tests {
                         recovered: 1,
                         guard_blocked_frames: 17,
                         playback_blocked_frames: 4,
+                        guard_normal_frames: 111,
+                        guard_strict_frames: 52,
+                        guard_cooldown_frames: 39,
+                        guard_strict_blocked_frames: 11,
+                        guard_cooldown_blocked_frames: 6,
+                        guard_strict_blocked_voice_frames: 7,
+                        guard_cooldown_blocked_voice_frames: 2,
+                        guard_normal_voice_frames: 33,
+                        guard_strict_voice_frames: 19,
+                        guard_cooldown_voice_frames: 14,
                         published: 1,
                         ..Default::default()
                     }),
@@ -620,10 +647,25 @@ mod reliability_tests {
         assert_eq!(first["voice"]["wake"]["recovered"], 1);
         assert_eq!(first["voice"]["wake"]["guard_blocked_frames"], 17);
         assert_eq!(first["voice"]["wake"]["playback_blocked_frames"], 4);
+        for (name, count) in [
+            ("guard_normal_frames", 111),
+            ("guard_strict_frames", 52),
+            ("guard_cooldown_frames", 39),
+            ("guard_strict_blocked_frames", 11),
+            ("guard_cooldown_blocked_frames", 6),
+            ("guard_strict_blocked_voice_frames", 7),
+            ("guard_cooldown_blocked_voice_frames", 2),
+            ("guard_normal_voice_frames", 33),
+            ("guard_strict_voice_frames", 19),
+            ("guard_cooldown_voice_frames", 14),
+        ] {
+            assert_eq!(first["voice"]["wake"][name], count, "{name}");
+        }
         assert_eq!(first["playback"]["state"], "degraded");
         assert_eq!(first["playback"]["failures"], 2);
         assert_eq!(first["playback"]["open_retries"], 1);
         let second = &data["microphones"][1];
+        assert!(second["voice"]["wake"].is_null());
         assert_eq!(second["connection"], "reconnecting");
         assert_eq!(second["capture"]["stale"], true);
         assert_eq!(second["playback"]["state"], "ok");
