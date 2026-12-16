@@ -905,11 +905,18 @@ async fn synthetic_capture() {
         ))),
         threshold,
     };
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(out)
-        .unwrap();
+    // QD10 stages its own pair until both the bank and inputs are rechecked.
+    #[cfg(feature = "voice-lab")]
+    let direct_output = quiet.is_none();
+    #[cfg(not(feature = "voice-lab"))]
+    let direct_output = true;
+    let mut output = direct_output.then(|| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out)
+            .unwrap()
+    });
     let mut n = 0;
     #[cfg(feature = "voice-lab")]
     let waves = quiet_trigger::waves(root, quiet.as_mut());
@@ -977,11 +984,12 @@ async fn synthetic_capture() {
             }
             continue;
         }
-        writeln!(output, "{result}").unwrap();
         #[cfg(feature = "voice-lab")]
         if let Some(report) = &mut quiet {
-            report.complete(low.unwrap(), &result);
+            report.complete(low.unwrap(), &row, &result);
+            continue;
         }
+        writeln!(output.as_mut().unwrap(), "{result}").unwrap();
     }
     assert!(n > 0);
     #[cfg(feature = "voice-lab")]
@@ -991,7 +999,7 @@ async fn synthetic_capture() {
     #[cfg(feature = "voice-lab")]
     if let Some(cache) = cache {
         cache.finish(
-            output,
+            output.unwrap(),
             threshold,
             settle_ms,
             probe_delay_ms,
