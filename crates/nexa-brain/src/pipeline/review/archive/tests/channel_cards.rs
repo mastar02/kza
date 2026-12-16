@@ -228,7 +228,8 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
         ..response(&text)
     };
     for n in 1..=(MAX_PAGE + 1) {
-        let u = input(n as u64);
+        let mut u = input(n as u64);
+        u.pcm_f32le = 0.0625_f32.to_le_bytes().repeat(32_000);
         assert!(a.insert(0, 2_000, &u, 12_000, None));
         a.annotate(0, &u, &text, false);
         let (id, _) = a.next("es").unwrap();
@@ -236,10 +237,11 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
         assert_eq!(a.comparison(22_000).unwrap().0, id);
         a.finish_comparison(id, Ok(&third));
         for _ in 0..3 {
-            let work = a.next_signal(13_000, a.rows[0].deadline).unwrap();
-            let Purpose::Signal(ticket) = work.purpose else {
+            let mut work = a.next_signal(13_000, a.rows[0].deadline).unwrap();
+            let Purpose::Signal(mut ticket) = work.purpose else {
                 panic!("missing signal trial");
             };
+            assert!(ticket.prepare(&mut work.input));
             assert_eq!(id, work.id);
             a.finish_signal(id, ticket, Ok(&trial));
         }
@@ -254,6 +256,7 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
         ["neutral", "peak", "hp100"].iter().all(|key| {
             r["signal_trials"][key]["text"] == trial.text
                 && r["signal_trials"][key]["replay"]["probe_ms"] == 2800
+                && r["signal_trials"][key]["levels"]["samples"] == 32_000
         })
     }));
     assert_eq!(rows[MAX_PAGE - 1]["older"], true);

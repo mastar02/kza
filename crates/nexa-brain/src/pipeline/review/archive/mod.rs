@@ -6,6 +6,7 @@ mod incomplete;
 mod preview;
 mod seal;
 mod signal_dsp;
+mod signal_levels;
 mod signal_trials;
 
 use std::{

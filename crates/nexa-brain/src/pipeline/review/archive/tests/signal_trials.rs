@@ -232,7 +232,7 @@ fn views_are_of_one_original_and_cannot_change_the_live_record() {
         ),
     ];
     for (name, profile, text, intent) in items {
-        let (id, token, mut input) = take(&mut a);
+        let (id, mut token, mut input) = take(&mut a);
         assert!(a.next_signal(14_000, a.rows[0].deadline).is_none());
         assert_eq!(input.pcm_f32le, u.pcm_f32le);
         assert!(token.prepare(&mut input));
@@ -348,7 +348,7 @@ fn reject_non_command_missing_pairs_malformed_views_and_unexpected_models() {
         let mut u = paired(index as u64, K::Command);
         u.ambiguous_source = true;
         insert(&mut a, &u);
-        let (id, token, mut input) = take(&mut a);
+        let (id, mut token, mut input) = take(&mut a);
         input.pcm_f32le[0] = 1;
         assert!(!token.prepare(&mut input) && input.pcm_f32le.is_empty());
         a.finish_signal(id, token, Err(Failure::Quality));

@@ -1,0 +1,156 @@
+//! Clip-wide digital levels. No raw samples, time series or fingerprints
+//! leave this pass. It runs on the private review worker, off the live path.
+
+use serde::Serialize;
+
+const FRAME_BYTES: usize = 1_280 * 4;
+const MAX_SAMPLES: usize = 7 * 16_000;
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(super) struct Levels {
+    pub(super) samples: u32,
+    peak_abs: u32,
+    rms_floor: u32,
+    bias_abs: u32,
+    zeros: u32,
+    zero_run: u32,
+    repeat_frames: u32,
+    near_full: u32,
+    rails: u32,
+    x2_limit: u32,
+    x4_limit: u32,
+}
+
+impl Levels {
+    /// Measure exactly what is submitted to ML. Never retain a partial
+    /// result if an input is not canonical little-endian S16/32768.
+    pub(super) fn measure(pcm: &[u8]) -> Option<Self> {
+        let (values, tail) = pcm.as_chunks::<4>();
+        if !tail.is_empty() || !(1..=MAX_SAMPLES).contains(&values.len()) {
+            return None;
+        }
+        let mut stats = Self {
+            samples: values.len() as u32,
+            ..Self::default()
+        };
+        let mut sum = 0_i64;
+        let mut power = 0_u64;
+        let mut run = 0;
+        for &raw in values {
+            let x = (f32::from_le_bytes(raw) * 32_768.0) as i16;
+            if (f32::from(x) / 32_768.0).to_le_bytes() != raw {
+                return None;
+            }
+            let magnitude = u32::from(x.unsigned_abs());
+            sum += i64::from(x);
+            power += u64::from(magnitude * magnitude);
+            stats.peak_abs = stats.peak_abs.max(magnitude);
+            if x == 0 {
+                stats.zeros += 1;
+                run += 1;
+                stats.zero_run = stats.zero_run.max(run);
+            } else {
+                run = 0;
+            }
+            stats.near_full += u32::from(magnitude >= 32_441);
+            stats.rails += u32::from(matches!(x, i16::MIN | i16::MAX));
+            stats.x2_limit += u32::from(magnitude >= 16_384);
+            stats.x4_limit += u32::from(magnitude >= 8_192);
+        }
+        // At most 112000 * 32768^2. Both divisions truncate after
+        // accumulating the entire clip, including a final half frame.
+        let count = u64::from(stats.samples);
+        stats.rms_floor = (power / count).isqrt() as u32;
+        stats.bias_abs = (sum.unsigned_abs() / count) as u32;
+        let (frames, _) = pcm.as_chunks::<FRAME_BYTES>();
+        stats.repeat_frames = frames
+            .windows(2)
+            .filter(|pair| pair[0] == pair[1] && pair[0].iter().any(|&b| b != 0))
+            .count() as u32;
+        Some(stats)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn encode(samples: &[i16]) -> Vec<u8> {
+        samples
+            .iter()
+            .flat_map(|&x| (f32::from(x) / 32_768.0).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn digital_levels_reject_a_partial_or_noncanonical_measurement() {
+        assert!(Levels::measure(&[]).is_none());
+        assert!(Levels::measure(&[0; 3]).is_none());
+        assert!(Levels::measure(&vec![0; (MAX_SAMPLES + 1) * 4]).is_none());
+        for invalid in [
+            -0.0_f32,
+            1.0,
+            -1.0001,
+            f32::NAN,
+            f32::INFINITY,
+            0.7 / 32768.0,
+        ] {
+            let mut input = encode(&[0, 100, -1]);
+            input.extend_from_slice(&invalid.to_le_bytes());
+            assert!(Levels::measure(&input).is_none());
+        }
+    }
+
+    #[test]
+    fn digital_levels_count_asymmetric_rails_and_absolute_limits() {
+        let signal = [
+            i16::MIN,
+            -32767,
+            32767,
+            -32441,
+            32440,
+            -16384,
+            16383,
+            8192,
+            -8191,
+            0,
+            0,
+            1,
+            0,
+        ];
+        let v = Levels::measure(&encode(&signal)).unwrap();
+        assert_eq!((v.peak_abs, v.zeros, v.zero_run), (32768, 3, 2));
+        assert_eq!((v.rails, v.near_full, v.x2_limit, v.x4_limit), (2, 4, 6, 8));
+        // Compare against a floating-point calculation, not the production
+        // integer reduction or independent rounding of each sample.
+        let n = signal.len() as f64;
+        let power: f64 = signal.iter().map(|&x| f64::from(x).powi(2)).sum();
+        let sum: f64 = signal.iter().map(|&x| f64::from(x)).sum();
+        assert_eq!(v.rms_floor, (power / n).sqrt() as u32);
+        assert_eq!(v.bias_abs, (sum.abs() / n) as u32);
+    }
+
+    #[test]
+    fn digital_levels_include_cross_frame_runs_and_ignore_silent_repeats() {
+        let mut samples = vec![0_i16; 5 * 1280 + 640];
+        samples[10] = -1;
+        samples[1290] = -1;
+        samples[2570] = -1;
+        let v = Levels::measure(&encode(&samples)).unwrap();
+        assert_eq!((v.samples, v.zeros, v.zero_run), (7040, 7037, 4469));
+        assert_eq!(v.repeat_frames, 2);
+        // Matching a preceding partial prefix is not an extra frame.
+        let constant = vec![-32768; MAX_SAMPLES];
+        let v = Levels::measure(&encode(&constant)).unwrap();
+        assert_eq!(
+            (v.repeat_frames, v.rails, v.rms_floor, v.bias_abs),
+            (86, 112000, 32768, 32768)
+        );
+        let v = Levels::measure(&vec![0; MAX_SAMPLES * 4]).unwrap();
+        assert_eq!(
+            (v.zeros, v.zero_run, v.repeat_frames, v.rms_floor),
+            (112000, 112000, 0, 0)
+        );
+    }
+}

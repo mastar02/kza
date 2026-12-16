@@ -149,12 +149,22 @@ fn a_published_request_has_priority_and_only_it_uses_command_hints() {
     assert_eq!(row["evaluation"]["third_failure"], "quality");
     assert_eq!(row["admitted"], false);
     for _ in 0..3 {
-        let (id, t, mut input) = trials::take(&mut a);
+        let (id, mut t, mut input) = trials::take(&mut a);
         assert_eq!(id, 1);
         assert_eq!(input.mode(), SttMode::SignalTrial);
         assert!(t.prepare(&mut input));
         assert_eq!(input.pcm_f32le.len(), bytes().len());
-        a.finish_signal(id, t, Ok(&trials::result("Nexa, apagá la luz")));
+        let reply = TranscribeResponse {
+            wake_replay: Some(nexa_proto::v1::WakeReplay {
+                recipe: "oww-p12-v1".into(),
+                primary_peak: Some(0.0),
+                probe_peak: Some(0.99),
+                primary_frame: 1,
+                probe_frame: 8,
+            }),
+            ..trials::result("Nexa, apagá la luz")
+        };
+        a.finish_signal(id, t, Ok(&reply));
     }
     assert!(a.next_signal(NOW, a.rows[0].deadline).is_none());
     for v in trials::page(&mut a)["rows"][1]["signal_trials"]
@@ -164,6 +174,7 @@ fn a_published_request_has_priority_and_only_it_uses_command_hints() {
     {
         assert_eq!(v["status"], "done");
         assert_eq!(v["guess"]["target"], Value::Null);
+        assert_eq!(v["levels"]["samples"], 5080 * 16);
     }
 }
 
