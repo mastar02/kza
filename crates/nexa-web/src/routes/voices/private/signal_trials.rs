@@ -24,19 +24,72 @@ struct Reading {
     failure: Failure,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replay: Option<Replay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    levels: Option<Levels>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     text: Option<String>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     guess: Option<Guess>,
 }
 
+// Scalar S16 diagnostics for the exact replay input, never including its
+// trailing detector silence. See tests-v2/voice_lab/CLIP_LEVELS.md.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Levels {
+    samples: u32,
+    peak_abs: u32,
+    rms_floor: u32,
+    bias_abs: u32,
+    zeros: u32,
+    zero_run: u32,
+    repeat_frames: u32,
+    near_full: u32,
+    rails: u32,
+    x2_limit: u32,
+    x4_limit: u32,
+}
+
+impl Levels {
+    fn valid(&self, duration_ms: u32) -> bool {
+        if !(1..=112_000).contains(&self.samples)
+            || duration_ms.checked_mul(16) != Some(self.samples)
+            || self.zeros > self.samples
+        {
+            return false;
+        }
+        let nonzero = self.samples - self.zeros;
+        self.bias_abs <= self.rms_floor
+            && self.rms_floor <= self.peak_abs
+            && self.peak_abs <= 32_768
+            && self.zero_run <= self.zeros
+            && (self.zero_run == 0) == (self.zeros == 0)
+            && (nonzero != 0 || self.zero_run == self.samples)
+            && (self.peak_abs == 0) == (nonzero == 0)
+            && self.rails <= self.near_full
+            && self.near_full <= self.x2_limit
+            && self.x2_limit <= self.x4_limit
+            && self.x4_limit <= nonzero
+            && (self.near_full > 0) == (self.peak_abs >= 32_441)
+            && (self.x2_limit > 0) == (self.peak_abs >= 16_384)
+            && (self.x4_limit > 0) == (self.peak_abs >= 8192)
+            // -32767 and +32767 have the same magnitude. Only the latter
+            // touches a rail, whereas magnitude 32768 always does.
+            && (self.rails == 0 || self.peak_abs >= 32_767)
+            && (self.peak_abs != 32_768 || self.rails > 0)
+            && self.repeat_frames <= (self.samples / 1280).saturating_sub(1)
+            && (self.repeat_frames == 0 || self.repeat_frames < nonzero)
+    }
+}
+
 // Only omission is backward compatible. Serde would otherwise also decode
-// positional arrays as structs, including the reading, guess and replay.
+// positional arrays as structs, including the reading, guess, replay and levels.
 pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Trials>, D::Error> {
     let fields = serde_json::Map::deserialize(d)?;
     if fields.values().any(|reading| {
         !reading.is_object()
             || reading.get("replay").is_some_and(|r| !r.is_object())
+            || reading.get("levels").is_some_and(|l| !l.is_object())
             || !reading
                 .get("guess")
                 .is_some_and(|g| g.is_null() || g.is_object())
@@ -71,6 +124,10 @@ impl Reading {
     fn valid(&self, duration_ms: u32) -> bool {
         if !self.failure.valid(&self.status)
             || self.replay.as_ref().is_some_and(|r| !r.valid(duration_ms))
+            || self
+                .levels
+                .as_ref()
+                .is_some_and(|levels| self.replay.is_none() || !levels.valid(duration_ms))
         {
             return false;
         }
@@ -95,6 +152,8 @@ impl Reading {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::super::{Value, json, page};
+
+    mod levels;
 
     fn sample() -> Value {
         serde_json::from_str(include_str!(concat!(
@@ -231,6 +290,7 @@ mod tests {
         let mut trial = row["signal_trials"]["neutral"].clone();
         trial["text"] = json!("\"".repeat(512));
         trial["replay"] = replay();
+        trial["levels"] = levels::constant(32_000, 32_768);
         for key in ["neutral", "other_neutral", "peak", "hp100"] {
             row["signal_trials"][key] = trial.clone();
         }
