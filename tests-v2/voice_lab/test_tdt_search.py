@@ -117,3 +117,76 @@ def test_overflowing_beam_is_bounded_independently_of_zero_duration():
         lambda *a: (logits(1, 2, 3, 4), duration(0), None), True, length=4
     )
     assert calls <= 4 * 10 * 3 and hyp.tokens == () and hyp.steps == ((3, 0),) * 4
+
+
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("shift", [2**100, -(2**100)])
+def test_large_common_offsets_leave_both_head_probabilities_intact(shift, wide):
+    def step(*_):
+        return (
+            logits(*(shift for _ in range(4))),
+            logits(*(shift for _ in range(5))),
+            None,
+        )
+
+    # Duration zero. Greedy emits ten tied pieces, while the beam prefers
+    # the single blank path. Both heads are uniform on every visit.
+    path, _ = read(step, wide=wide, length=1)
+    assert len(path.steps) == (1 if wide else 10)
+    assert path.score == pytest.approx(-len(path.steps) * np.log(20))
+
+
+@pytest.mark.parametrize("head", ["tokens", "durations"])
+def test_cancellation_can_change_the_winning_transcript(head):
+    def step(at, last, _):
+        if at == 0:
+            return logits(0, 0, -100, -100), duration(), None
+        if last != 0:
+            return logits(2, 0, 0, 0), duration(), None
+        # The branch from 0 has probability 1/4 or 1/2 at its next step.
+        # A large logit offset must not turn it into certainty.
+        high = 2**100
+        if head == "tokens":
+            return logits(high, high, high, high), duration(), None
+        return logits(100, 0, 0, 0), logits(0, high, high, 0, 0), None
+
+    path, _ = read(step, wide=True)
+    assert path.tokens == (1, 0)
+
+
+def test_small_nonzero_competitors_are_not_rounded_to_certainty():
+    def step(*_):
+        return logits(0, -40, -40, -40), logits(-40, 0, -40, -40, -40), None
+
+    path, _ = read(step, length=1)
+    expected = -np.log1p(3 * np.exp(-40)) - np.log1p(4 * np.exp(-40))
+    assert path.score == pytest.approx(expected, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize("position", [0, 1])
+@pytest.mark.parametrize("dtype", [np.float16, np.float64, np.int32, np.bool_, object])
+def test_no_mixed_precision_or_type_coercion_between_heads(position, dtype):
+    heads = [logits(1, 2, 3, 4), duration()]
+    heads[position] = heads[position].astype(dtype)
+    with pytest.raises(Invalid, match="^td1_logits$"):
+        read(lambda *_: (*heads, None))
+
+
+def test_extreme_finite_fp32_heads_are_read_only_and_subtracted_in_double():
+    limit = np.finfo(np.float32).max
+    tokens = logits(-limit, limit, -limit, limit)
+    durations = logits(-limit, limit, -limit, -limit, -limit)
+    tokens.flags.writeable = durations.flags.writeable = False
+    with np.errstate(all="raise"):
+        path, _ = read(lambda *_: (tokens, durations, None), length=1)
+    assert path.tokens == (1,) and path.score == pytest.approx(-np.log(2))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [dict(vocabulary=4.0), dict(blank=True), dict(wide=1), dict(wide=np.bool_(True))],
+)
+def test_search_configuration_never_coerces_types(bad):
+    options = dict(length=1, vocabulary=4, blank=3, wide=True)
+    with pytest.raises(Invalid, match="^td1_shape$"):
+        t.decode(**(options | bad), start=(), step=lambda *_: pytest.fail())
