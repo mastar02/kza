@@ -2,13 +2,19 @@
 
 import copy
 import json
+import os
+import shutil
+import sys
+import wave
 from types import SimpleNamespace
 
 import direct_wishes_eval as cli
 import direct_wishes_evidence as evidence
 import direct_wishes_score as score
 import experiment as exp
+import numpy as np
 import pytest
+import recognize
 import test_bridge_proof as fixture
 import test_direct_wishes as generator
 import test_experiment as fake
@@ -209,6 +215,85 @@ def test_complete_pair_per_mode_and_split_including_misses(
     capsys.readouterr()
     assert cli.main(command(a)) == 0
     assert json.loads(capsys.readouterr().out) == result
+
+
+@pytest.mark.parametrize(("split", "mode"), [("tune", "h90"), ("holdout", "cur")])
+def test_recognize_cli_writes_the_expected_wire(
+    signed, tmp_path, monkeypatch, split, mode
+):
+    """Use real packing and crops, replacing device, model and optional dependencies."""
+    a = paired(signed, tmp_path, mode, split)
+    output = tmp_path / "reads.jsonl"
+    expected = iter(lines(a.base / output.name))
+
+    def read(path, dtype):
+        with wave.open(str(path)) as src:
+            assert dtype == "float32"
+            assert (src.getnchannels(), src.getsampwidth(), src.getframerate()) == (
+                1,
+                2,
+                16000,
+            )
+            assert src.getnframes() % 1280 == 0
+            pcm = np.frombuffer(src.readframes(src.getnframes()), dtype="<i2")
+            return pcm.astype(np.float32) / 32768, src.getframerate()
+
+    calls = []
+
+    def decode(pcm):
+        if not calls:
+            row = next(expected)
+            assert len(pcm) == row["samples"]
+            calls.append((row, pcm))
+            return row["reads"][0]
+        row, first = calls.pop()
+        np.testing.assert_array_equal(pcm, np.pad(first, (5120, 0)))
+        return row["reads"][1]
+
+    process = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=1 << 20))
+    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(read=read))
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(Process=lambda: process))
+    monkeypatch.setattr(
+        recognize,
+        "subprocess",
+        SimpleNamespace(check_output=lambda cmd, text: fake.HEAD),
+    )
+    monkeypatch.setattr(recognize, "load_whisper", lambda args: decode)
+    monkeypatch.setattr(recognize, "gpu_mib", lambda: None)
+    monkeypatch.setattr(recognize, "version", lambda package: "0.0.0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "recognize.py",
+            str(a.bank / split),
+            str(tmp_path / "voices"),
+            str(output),
+            "--engine",
+            "turbo",
+            "--capture",
+            str(a.base / "capture.jsonl"),
+            "--reread",
+            "320",
+        ],
+    )
+    mask = os.umask(0o077)
+    try:
+        recognize.main()
+    finally:
+        os.umask(mask)
+    assert not calls and not list(expected)
+    shutil.copyfile(output.with_suffix(".meta.json"), a.base / "reads.meta.json")
+    digest = list(bytes.fromhex(exp.digest(output)))
+    for root in (a.base, a.variant):
+        shutil.copyfile(output, root / output.name)
+        for path in root.glob("*.receipts.jsonl"):
+            fake.write(path, *(r | dict(input_sha256=digest) for r in lines(path)))
+    pins(a)
+    assert not cli.run(a)["veto"]
+    report = exp.read_json(a.output / "run.json")
+    assert report["profiles"]["silent"]["overall"]["published"] == 7
 
 
 def test_empty_publication_does_not_create_success(signed, tmp_path):
