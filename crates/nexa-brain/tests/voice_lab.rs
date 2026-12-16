@@ -12,6 +12,8 @@
 
 #[path = "voice_lab/courtesy.rs"]
 mod courtesy;
+#[path = "voice_lab/ea3_exact.rs"]
+mod ea3_exact;
 #[path = "voice_lab/local_controls.rs"]
 mod local_controls;
 #[path = "voice_lab/session.rs"]
