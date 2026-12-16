@@ -56,9 +56,10 @@ impl Windows {
 #[derive(Clone, Copy, Default, Serialize)]
 pub(super) struct Levels {
     pub(super) samples: u32,
-    peak_abs: u32,
+    // Both the peak and the absolute mean are bounded by |i16::MIN|.
+    peak_abs: u16,
     rms_floor: u32,
-    bias_abs: u32,
+    bias_abs: u16,
     zeros: u32,
     zero_run: u32,
     repeat_frames: u32,
@@ -102,7 +103,7 @@ impl Levels {
                 let magnitude = u32::from(x.unsigned_abs());
                 sum += i64::from(x);
                 power += u64::from(magnitude * magnitude);
-                stats.peak_abs = stats.peak_abs.max(magnitude);
+                stats.peak_abs = stats.peak_abs.max(x.unsigned_abs());
                 if x == 0 {
                     stats.zeros += 1;
                     run += 1;
@@ -126,7 +127,7 @@ impl Levels {
         // accumulating the entire clip, including a final half frame.
         let count = u64::from(stats.samples);
         stats.rms_floor = (power / count).isqrt() as u32;
-        stats.bias_abs = (sum.unsigned_abs() / count) as u32;
+        stats.bias_abs = u16::try_from(sum.unsigned_abs() / count).ok()?;
         let (frames, _) = pcm.as_chunks::<FRAME_BYTES>();
         stats.repeat_frames = frames
             .windows(2)
@@ -193,7 +194,7 @@ mod tests {
         let power: f64 = signal.iter().map(|&x| f64::from(x).powi(2)).sum();
         let sum: f64 = signal.iter().map(|&x| f64::from(x)).sum();
         assert_eq!(v.rms_floor, (power / n).sqrt() as u32);
-        assert_eq!(v.bias_abs, (sum.abs() / n) as u32);
+        assert_eq!(u32::from(v.bias_abs), (sum.abs() / n) as u32);
     }
 
     #[test]

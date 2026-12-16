@@ -30,6 +30,7 @@ pub(super) enum Panel {
     Timing,
     TrialVoice,
     TurnSignals,
+    VoiceBounds,
 }
 
 impl Panel {
@@ -42,7 +43,11 @@ impl Panel {
     }
 
     fn supports_trial_voice(self) -> bool {
-        matches!(self, Self::TrialVoice | Self::TurnSignals)
+        self == Self::TrialVoice || self.supports_turn_signals()
+    }
+
+    fn supports_turn_signals(self) -> bool {
+        matches!(self, Self::TurnSignals | Self::VoiceBounds)
     }
 
     /// The four original capabilities only affect the Web projection.
@@ -59,8 +64,11 @@ impl Panel {
         if self.supports_trial_voice() {
             body["trial_voice"] = json!(true);
         }
-        if self == Self::TurnSignals {
+        if self.supports_turn_signals() {
             body["turn_signals"] = json!(true);
+        }
+        if self == Self::VoiceBounds {
+            body["voice_bounds"] = json!(true);
         }
         body.to_string()
     }
@@ -80,6 +88,7 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
         ("channel_timing", Panel::Timing),
         ("trial_voice", Panel::TrialVoice),
         ("turn_signals", Panel::TurnSignals),
+        ("voice_bounds", Panel::VoiceBounds),
     ] {
         match fields.remove(name) {
             None => complete = false,
@@ -745,10 +754,15 @@ mod tests {
         }
         let mut turns = full.clone();
         turns["turn_signals"] = json!(true);
+        let mut bounds = turns.clone();
+        bounds["voice_bounds"] = json!(true);
+        assert!(authorize_query(&actor, false, &bounds).is_err());
+        assert_eq!(take_panel(&mut bounds).ok(), Some(Panel::VoiceBounds));
         assert!(authorize_query(&actor, false, &turns).is_err());
         assert_eq!(take_panel(&mut turns).ok(), Some(Panel::TurnSignals));
         assert!(authorize_query(&actor, false, &full).is_err());
         assert_eq!(take_panel(&mut full).ok(), Some(Panel::TrialVoice));
+        assert_eq!(bounds, turns);
         assert_eq!(turns, full);
         assert!(authorize_query(&actor, false, &req).is_err());
         assert_eq!(take_panel(&mut req).ok(), Some(Panel::Paired));

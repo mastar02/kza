@@ -110,16 +110,7 @@ def _valid_peak(peak: float, frame: int, last: int) -> bool:
 
 
 def _valid_activity(voice: Activity, samples: int) -> bool:
-    if type(voice) is not Activity:
-        return False
-    frames, voiced, strong, longest = voice.frames, voice.voiced, voice.strong, voice.longest
-    return (
-        all(type(n) is int for n in (frames, voiced, strong, longest))
-        and 1 <= frames <= 87
-        and frames == samples // 1280
-        and 0 <= longest <= strong <= voiced <= frames
-        and strong <= longest * (frames - strong + 1)
-    )
+    return type(voice) is Activity and voice.valid_counts() and voice.frames == samples // 1280
 
 
 def _write_replay(
@@ -142,10 +133,20 @@ def _write_replay(
         raise ValueError
     response.wake_replay.CopyFrom(ml_pb2.WakeReplay(**asdict(base)))
     if include_voice:
-        if replay.voice is not None and _valid_activity(replay.voice, samples):
-            response.wake_replay.trial_voice.CopyFrom(
-                ml_pb2.TrialVoice(recipe="silero80-v1", **asdict(replay.voice))
+        voice = replay.voice
+        if voice is not None and _valid_activity(voice, samples):
+            # Preserve valid counts, including when the optional endpoints
+            # are absent or inconsistent. Never replace unknowns with zeros.
+            result = ml_pb2.TrialVoice(
+                recipe="silero80-v1",
+                frames=voice.frames,
+                voiced=voice.voiced,
+                strong=voice.strong,
+                longest=voice.longest,
             )
+            if voice.bounds is not None and voice.valid_bounds():
+                result.bounds.CopyFrom(ml_pb2.TrialVoiceBounds(**asdict(voice.bounds)))
+            response.wake_replay.trial_voice.CopyFrom(result)
         return
 
     # Publish the complete pair atomically. A missing field on an older worker

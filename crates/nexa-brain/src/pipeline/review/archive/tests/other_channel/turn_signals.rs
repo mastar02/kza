@@ -54,12 +54,15 @@ async fn turn_signals_only_use_the_active_crop_and_preserve_origin_and_rejection
                 voiced: Some(2),
                 strong: Some(0),
                 longest: Some(0),
+                bounds: None,
             });
             if label == "hp100" {
                 reply.no_speech_prob = 1.0;
             }
             a.finish_signal(id, ticket, Ok(&reply));
             let row = projected(&mut a, Detail::TurnSignals);
+            // An AC4 worker returning no bounds leaves the full page intact.
+            assert_eq!(projected(&mut a, Detail::VoiceBounds), row);
             let view = &row["signal_trials"][label];
             assert_eq!(view["trial_voice"]["frames"], 2);
             assert_eq!(view["levels"]["samples"], FRAME * 2);
@@ -137,11 +140,9 @@ fn turn_signals_require_a_valid_full_pair_and_correct_origin() {
                     "follow_up"
                 };
                 assert!(Series::for_turn(&a.rows[0]).is_none());
-                assert!(
-                    projected(&mut a, Detail::TurnSignals)
-                        .get("signal_trials")
-                        .is_none()
-                );
+                for detail in [Detail::TurnSignals, Detail::VoiceBounds] {
+                    assert!(projected(&mut a, detail).get("signal_trials").is_none());
+                }
             } else {
                 // insert() has already completed both earlier passes.
                 assert!(a.next_work("es", NOW, a.rows[0].deadline).is_none());
