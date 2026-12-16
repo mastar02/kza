@@ -108,3 +108,22 @@ separa los apagados locales ganados y perdidos y
 `by_category.correction.risks.new_quiet_incomplete_corrections` cuenta
 controles que exponen la primera orden sin toda su corrección.
 `production_authorized_by_report` es siempre falso, incluso sin vetos.
+
+## Ampliación diagnóstica tras el prerregistro
+
+El generador confirmó que las duraciones pueden agotar el presupuesto
+postpulso y que se reutilizan los mismos tramos directos por voz e ítem.
+Se añade una partición descriptiva `by_cap`, con
+`cap_diagnostic_only=true`. Se calcula antes de considerar la entrega,
+a partir del manifiesto y del pulso fijo.
+
+* `within` si el fin directo de la segunda parte cae como máximo en
+  `pulse_end + 80000`, incluidos los casos de igualdad. Es una condición
+  necesaria para conservar todo el audio, no una garantía de entrega.
+* `beyond` si lo supera, aunque sea por una muestra. Un envío del máximo
+  permitido todavía pierde parte de la frase en estas ondas.
+
+Ambos grupos se publican aun vacíos. El denominador principal de 1296 y
+todos los vetos permanecen iguales. Además de los controles de vinculación
+se exigen 1296 huellas distintas de WAV y la misma duración de cada uno de
+los dos tramos por pareja de voz e ítem a través de las 27 variantes.

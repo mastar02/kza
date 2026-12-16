@@ -29,6 +29,7 @@ CATEGORIES = (
 )
 FRAME = 1280
 SAMPLES_MS = 16
+POST_CAP = 80000
 N = 1296
 _CLOSE = ("missing", "before_second", "during_second", "after_second")
 _TAIL = ("missing", "quiet", "continued", "unknown")
@@ -126,8 +127,8 @@ def _row(row, case, pulse):
         pulse - 25 * FRAME <= start < pulse
         and start % FRAME == 0
         and end <= case["samples"]
-        and 16000 <= end - pulse <= 80000
-        and (end % FRAME == 0 or end - pulse == 80000),
+        and 16000 <= end - pulse <= POST_CAP
+        and (end % FRAME == 0 or end - pulse == POST_CAP),
         "ea2_interval",
     )
     return clip
@@ -204,9 +205,13 @@ def _pairs(cases, baseline, candidate):
     grid = product(range(4), range(12), PAUSES, PROFILES)
     pairs = []
     sizes = {}
+    spans = {}
     for i, args in enumerate(grid):
         case, a, b = cases[i], baseline[i], candidate[i]
         pulse = _manifest(case, i, *args)
+        key = case["voice"], case["item"]
+        lengths = case["first_end"] - case["onset"], case["end"] - case["second_start"]
+        require(spans.setdefault(key, lengths) == lengths, "ea2_spans")
         ca, cb = _row(a, case, pulse), _row(b, case, pulse)
         require(a["vad_sha256"] == b["vad_sha256"], "ea2_vad")
         for clip in (ca, cb):
@@ -217,6 +222,7 @@ def _pairs(cases, baseline, candidate):
         if x.delivered and x.interval() == y.interval():
             require(ca["pcm"] == cb["pcm"], "ea2_pcm")
         pairs.append((x, y))
+    require(len({case["sha256"] for case in cases}) == N, "ea2_reused_wave")
     return pairs
 
 
@@ -401,4 +407,11 @@ def summarize(cases: list[dict], baseline: list[dict], candidate: list[dict]) ->
         for a, b in pairs:
             groups[str(a.case[field])].append((a, b))
         report["by_" + field] = {k: _slice(group) for k, group in groups.items()}
+    # A duration diagnostic only. No selection on the observed closures.
+    budget = {"within": [], "beyond": []}
+    for a, b in pairs:
+        key = "within" if a.case["end"] <= a.pulse + POST_CAP else "beyond"
+        budget[key].append((a, b))
+    report["cap_diagnostic_only"] = True
+    report["by_cap"] = {k: _slice(group) for k, group in budget.items()}
     return report

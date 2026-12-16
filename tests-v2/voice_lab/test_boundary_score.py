@@ -261,10 +261,12 @@ def test_partial_final_frame_and_exact_cut_boundaries(data):
     cases, a, b = data
     deliver(a, 0, 51 * F, start=13 * F)  # first possible end and oldest start
     deliver(b, 0, 38 * F + 80000)
-    deliver(b, 1, 56 * F)
-    deliver(b, 2, 56 * F)
-    cases[1]["end"] += 1
-    cases[2]["end"] -= 1
+    deliver(b, 27, 56 * F)
+    deliver(b, 54, 56 * F)
+    for c in cases[27:54]:
+        c["end"] += 1
+    for c in cases[54:81]:
+        c["end"] -= 1
     report = score.summarize(*data)
     arm = report["overall"]["candidate"]
     assert arm["times_ms"]["after_pulse"]["p99"] == 5000
@@ -469,3 +471,62 @@ def test_independent_sample_oracle_on_every_wave_and_both_arms(data):
     assert report["risks"]["request_complete_lost"] == expected["lost"] > 0
     assert report["risks"]["request_complete_quiet_lost"] == expected["quiet_lost"] > 0
     assert report["risks"]["request_audio_lost"] == expected["audio_lost"] > 0
+
+
+def test_reused_wav_is_invalid_even_with_coordinated_relabeling(data):
+    for rows in data:
+        rows[1]["sha256"] = rows[0]["sha256"]
+    with pytest.raises(Invalid, match="^ea2_reused_wave$"):
+        score.summarize(*data)
+
+
+@pytest.mark.parametrize("index", [1, 3, 26, 1295])
+@pytest.mark.parametrize("part", ["first", "second"])
+def test_each_direct_span_is_invariant_across_pause_and_profile(data, index, part):
+    case = data[0][index]
+    if part == "first":
+        case["first_end"] += 1
+        case["second_start"] += 1
+    case["end"] += 1
+    with pytest.raises(Invalid, match="^ea2_spans$"):
+        score.summarize(*data)
+
+
+def test_cap_counts_every_request_even_without_delivery_and_uses_the_pulse(data):
+    cases, a, b = data
+    cap = 38 * F + 80000
+    for rows in data:
+        for row in rows:
+            row["samples"] = 180 * F
+    # Every request from voice 0 exceeds the cap. The next voice includes
+    # both exact equality (three profiles) and one sample past the boundary.
+    for case in cases[:162]:
+        case["end"] += 60 * F
+    for index, extra in ((324, 0), (351, 1)):
+        for case in cases[index : index + 27]:
+            case["end"] = cap + extra + case["pause_ms"] * 16
+        deliver(b, index, cap, tail="unknown")
+    deliver(a, LOCAL, 53 * F)
+    report = score.summarize(*data)
+    within, beyond = report["by_cap"]["within"], report["by_cap"]["beyond"]
+    assert report["cap_diagnostic_only"] is True
+    assert report["by_voice"]["0"]["requests"] == 162
+    assert beyond["requests"] == beyond["n"] == 162 + 24 + 27
+    assert (
+        within["requests"] + beyond["requests"] == report["overall"]["requests"] == 648
+    )
+    assert within["n"] + beyond["n"] == 1296
+    assert within["candidate"]["rates"]["request_complete"]["hits"] == 1
+    assert beyond["candidate"]["rates"]["request_complete"]["hits"] == 0
+    assert beyond["candidate"]["close"]["during_second"] == 1
+    assert beyond["risks"]["request_delivery_lost"] == 1
+    assert report["blockers"] == ["request_delivery_lost"]
+
+
+def test_empty_budget_group_has_no_fake_hits_or_denominator(data):
+    report = score.summarize(*data)
+    within, beyond = report["by_cap"]["within"], report["by_cap"]["beyond"]
+    assert within == report["overall"]
+    assert beyond["n"] == beyond["requests"] == beyond["controls"] == 0
+    assert beyond["candidate"]["rates"]["complete"]["pct"] is None
+    assert beyond["transitions"]["delta_end_ms"]["p50"] is None
