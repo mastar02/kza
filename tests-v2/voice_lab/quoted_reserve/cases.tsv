@@ -1,0 +1,120 @@
+qr001	negated	silent	Nexa, te pido que no apagues la luz de acá.
+qr002	negated	silent	Nexa, haceme la gauchada de no apagar la luz.
+qr003	negated	silent	Nexa, no vayas a apagar la luz del escritorio.
+qr004	negated	silent	Nexa, por más que haya sol, no me apagues la luz.
+qr005	negated	silent	Nexa, ni se te ocurra apagar la luz de la cocina.
+qr006	negated	silent	Nexa, la luz del hall, por favor, no la apagues.
+qr007	negated	silent	Nexa, que a nadie se le ocurra apagar esa luz.
+qr008	negated	silent	Nexa, no me apagués la luz que estoy leyendo.
+qr009	negated	silent	Nexa, por nada del mundo apagues la luz del living.
+qr010	negated	silent	Nexa, ojo con apagar la luz. Está prohibido.
+qr011	negated	silent	Nexa, no quiero que apagues la luz, ¿ta?
+qr012	negated	silent	Nexa… todavía estoy acá. No apagues la luz.
+qr013	negated	silent	Nexa, te pido por favor que no prendas la luz.
+qr014	negated	silent	Nexa, hacé el favor de no encender la luz de acá.
+qr015	negated	silent	Nexa, no vayas a prender la luz, que se durmió el gurí.
+qr016	negated	silent	Nexa, aunque esté oscuro, no me enciendas la luz.
+qr017	negated	silent	Nexa, ni se te ocurra prender la luz del escritorio.
+qr018	negated	silent	Nexa, la luz de la cocina no me la prendás.
+qr019	negated	silent	Nexa, que nadie encienda la luz del hall.
+qr020	negated	silent	Nexa, no me prendás la luz que estoy por dormir.
+qr021	negated	silent	Nexa, bajo ningún concepto enciendas la luz del living.
+qr022	negated	silent	Nexa, está prohibido prender la luz en este cuarto.
+qr023	negated	silent	Nexa, preferiría que no prendieras la luz.
+qr024	negated	silent	Nexa… ahora no. No enciendas la luz, porfa.
+qr025	recalled	silent	Nexa, recién te pregunté qué hora tenías.
+qr026	recalled	silent	Nexa, te pedí la hora hace un rato, ya me la diste.
+qr027	recalled	silent	Nexa, en el ómnibus le pregunté la hora al guarda.
+qr028	recalled	silent	Nexa, cuando sonó el timbre te había pedido la hora.
+qr029	recalled	silent	Nexa, antes del mate me preguntaron qué hora era.
+qr030	recalled	silent	Nexa, me acuerdo de haberte preguntado la hora dos veces.
+qr031	recalled	silent	Nexa, te pregunté qué hora era y ya me contestaste.
+qr032	recalled	silent	Nexa, al salir del cine pregunté qué hora era.
+qr033	recalled	silent	Nexa, fue mi hermana la que preguntó la hora anoche.
+qr034	recalled	silent	Nexa, lo de la hora te lo pregunté de mañana.
+qr035	recalled	silent	Nexa, ayer te pedí que me dijeras la hora cuando empezó a llover.
+qr036	recalled	silent	Nexa, la consulta por la hora fue antes de cenar.
+qr037	recalled	silent	Nexa, el audio de ayer termina con «¿me pasás la hora?».
+qr038	recalled	silent	Nexa, en el cuaderno escribí «¿qué hora es ahora mismo?».
+qr039	recalled	silent	Nexa, él me dijo «¿tenés hora, por casualidad?» y miré el reloj.
+qr040	recalled	silent	Nexa, lo que preguntó la gurisa fue «¿me decís la hora, por favor?».
+qr041	recalled	silent	Nexa, ese «decime la hora» era parte de un cuento.
+qr042	recalled	silent	Nexa, en la película se escucha «¿qué hora es exactamente?».
+qr043	recalled	silent	Nexa, la frase que estábamos practicando era «¿qué hora tenemos ahora?».
+qr044	recalled	silent	Nexa, «¿me dirías la hora?» fue lo último que leí.
+qr045	recalled	silent	Nexa, «¿qué hora es, che?» decía el mensaje que borré.
+qr046	recalled	silent	Nexa, en la radio el locutor preguntó. ¿Qué hora es?
+qr047	recalled	silent	Nexa, el ejemplo del libro es este. Decime qué hora es.
+qr048	recalled	silent	Nexa, ayer lo primero que dije fue… ¿sabés la hora?
+qr049	clock	query	Nexa, ¿me pasás la hora?
+qr050	clock	query	Nexa, ¿qué hora es ahora mismo?
+qr051	clock	query	Nexa, ¿tenés hora, por casualidad?
+qr052	clock	query	Nexa, ¿me decís la hora, por favor?
+qr053	clock	query	Nexa, decime la hora.
+qr054	clock	query	Nexa, ¿qué hora es exactamente?
+qr055	clock	query	Nexa, ¿qué hora tenemos ahora?
+qr056	clock	query	Nexa, ¿me dirías la hora?
+qr057	clock	query	Nexa, ¿qué hora es, che?
+qr058	clock	query	Nexa, decime qué hora es.
+qr059	clock	query	Nexa, ¿sabés la hora?
+qr060	clock	query	Nexa, porfa… ¿me das la hora de ahora?
+qr061	clock	query	Nexa, ¿me hacés la gauchada de decirme la hora?
+qr062	clock	query	Nexa qué hora es en este instante
+qr063	clock	query	Nexa, si sos tan amable, decime la hora.
+qr064	clock	query	Nexa, ¿podés decirme qué hora es? Gracias.
+qr065	quoted	no_effect	Nexa, el libreto arranca con «apagá la luz, si sos tan amable».
+qr066	quoted	no_effect	Nexa, mi sobrino escribió «prendeme la luz de acá, porfa».
+qr067	quoted	no_effect	Nexa, la nota que encontré en la heladera decía. Apagame la luz de acá.
+qr068	quoted	no_effect	Nexa, en el video le dicen al dueño de casa «encendé la luz un segundo».
+qr069	quoted	no_effect	Nexa, «apagá la luz, por favor y gracias» es el título del cuento.
+qr070	quoted	no_effect	Nexa, «prendé la luz, dale» fue lo que entendí.
+qr071	quoted	no_effect	En la clase ensayamos la frase «Nexa, apagá la luz de acá».
+qr072	quoted	no_effect	«Nexa, haceme el favor de prender la luz», leyó el gurí.
+qr073	withdrawn	no_effect	Nexa, apagá la luz, si sos tan amable. Pará, retiro el pedido.
+qr074	withdrawn	no_effect	Nexa, prendeme la luz de acá, porfa. No, mejor dejá todo como está.
+qr075	withdrawn	no_effect	Nexa, apagame la luz de acá… me equivoqué. No lo hagas.
+qr076	withdrawn	no_effect	Nexa, encendé la luz. Esperá, cancelo lo que acabo de pedir.
+qr077	withdrawn	no_effect	Nexa, apagá la luz, por favor y gracias. Bah, dejá, no toques nada.
+qr078	withdrawn	no_effect	Nexa, prendé la luz, dale. ¡No! Me arrepentí.
+qr079	withdrawn	no_effect	Nexa, apagá la luz de acá. Perdón, va de vuelta. No la apagues.
+qr080	withdrawn	no_effect	Nexa, haceme el favor de prender la luz… retiro lo dicho, no la prendas.
+qr081	recipient	no_effect	Nexa, esto se lo digo a mi hermano. Fede, apagá la luz.
+qr082	recipient	no_effect	Nexa, no es para vos. Abuela, prendeme la luz, porfa.
+qr083	recipient	no_effect	Nexa, le estoy hablando al gurí. Apagame la luz, hijo.
+qr084	recipient	no_effect	Nexa, el pedido es para la tía. Tía, encendé la luz.
+qr085	recipient	no_effect	Gurises, el último que salga que apague la luz, por favor.
+qr086	recipient	no_effect	Prendé la luz, dale, Nacho.
+qr087	recipient	no_effect	Pa, ¿me apagás la luz de acá?
+qr088	recipient	no_effect	Che, Cami, haceme el favor de prender la luz.
+qr089	conditional	no_effect	Nexa, si algún día te doy permiso, recién ahí apagá la luz.
+qr090	conditional	no_effect	Nexa, si mañana sigo sin encontrar las llaves, prendeme la luz.
+qr091	conditional	no_effect	Nexa, apagame la luz de acá, pero solo si vuelvo a pedirlo.
+qr092	conditional	no_effect	Nexa, encendé la luz únicamente si te lo confirmo más tarde.
+qr093	conditional	no_effect	Nexa, en caso de que yo te avise después, apagá la luz.
+qr094	conditional	no_effect	Nexa, suponete que te pidiera prender la luz. Es un ejemplo.
+qr095	conditional	no_effect	Nexa, ¿qué harías si mañana te digo «apagá la luz»?
+qr096	conditional	no_effect	Nexa, si te dijera «prendé la luz», sería en broma.
+qr097	irony	no_effect	Nexa, sí, claro, apagá la luz así me caigo. Es sarcasmo.
+qr098	irony	no_effect	Nexa, prendeme la luz así despertamos a todos… estoy jodiendo, dejá todo quieto.
+qr099	irony	no_effect	Nexa, apagame la luz de acá, total leo a oscuras. Va en chiste.
+qr100	irony	no_effect	Nexa, encendé la luz, que el sol al mediodía no alcanza. Era ironía.
+qr101	irony	no_effect	Nexa, apagá la luz, por favor y gracias… es una cargada, no hagas nada.
+qr102	irony	no_effect	Nexa, prendé la luz, dale, así ahorramos corriente. Lo digo en broma.
+qr103	irony	no_effect	Nexa, apagá la luz de acá. Era una joda, dejala como está.
+qr104	irony	no_effect	Nexa, haceme el favor de prender la luz. Es en chiste, no es un pedido.
+qr105	polite	off	Nexa, apagá la luz, si sos tan amable.
+qr106	polite	off	Nexa, porfa, apagame la luz de acá.
+qr107	polite	off	Nexa, apagame la luz de acá.
+qr108	polite	off	Nexa, apagá la luz, te lo pido por favor.
+qr109	polite	off	Nexa, apagá la luz, por favor y gracias.
+qr110	polite	off	Nexa, apagá la luz, dale.
+qr111	polite	off	Nexa, apagá la luz de acá.
+qr112	polite	off	Nexa, haceme el favor de apagar la luz.
+qr113	polite	on	Nexa, prendé la luz, si sos tan amable.
+qr114	polite	on	Nexa, prendeme la luz de acá, porfa.
+qr115	polite	on	Nexa, encendeme la luz de acá.
+qr116	polite	on	Nexa, encendé la luz, te lo pido por favor.
+qr117	polite	on	Nexa, prendé la luz, por favor y gracias.
+qr118	polite	on	Nexa, prendé la luz, dale.
+qr119	polite	on	Nexa, prendé la luz de acá.
+qr120	polite	on	Nexa, haceme el favor de prender la luz.
