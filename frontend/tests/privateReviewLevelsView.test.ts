@@ -289,8 +289,10 @@ describe('private measurements are retired with the page', () => {
     const receipt = { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() }
     const retire = () => receive({ type: 'rest_retire', channel: 'voices:captures',
       payload: { event_ids: [event_id], receipts: [{ event_id, ...receipt }] } })
+    let delayed = false
     function deliver(stage: Stage, response: Response) {
-      if (reads.length !== 1 || delay?.stage !== stage) return response
+      if (delayed || reads.length !== 1 || delay?.stage !== stage) return response
+      delayed = true
       // Release the original reply even if AbortSignal fired during transit.
       delay.held()
       return delay.wait.then(() => response)
@@ -412,13 +414,16 @@ describe('private measurements are retired with the page', () => {
     ['capture', 'pagehide'], ['capture', 'clear'], ['capture', 'pause'],
     ['capture', 'remote pause'], ['capture', 'remote renewal'],
     ['confirmation', 'pagehide'], ['confirmation', 'pause'], ['confirmation', 'retire'],
-    ['confirmation', 'expiry'], ['confirmation', 'expiry before timer'],
+    ['confirmation', 'expiry'], ['confirmation', 'expiry before timer'], ['confirmation', 'offline'],
   ] as const)('never mounts a stale %s after %s, even when reopening the same room',
     async (stage, reason) => {
       const delay = deferred<void>()
       const held = vi.fn()
+      const wait = reason === 'offline'
+        ? delay.promise.then(() => { throw new TypeError('Network unavailable') })
+        : delay.promise
       const { target, room, review, reads, pause, retire, visibleOnAck, fetcher, dispose } =
-        await openReader({ stage, wait: delay.promise, held })
+        await openReader({ stage, wait, held })
       const toggle = target.querySelector<HTMLButtonElement>('.button-row button')!
       const exposed = vi.fn()
       const sensitive = '.review-text, .rate-replay, .quality-note, audio, video'
@@ -442,7 +447,7 @@ describe('private measurements are retired with the page', () => {
           // scheduled timer runs, e.g. while a page resumes.
           vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000)
           if (reason === 'expiry') window.dispatchEvent(new Event('focus'))
-        } else {
+        } else if (reason !== 'offline') {
           // A separate device changes the revision without a local broadcast.
           review.enabled = reason === 'remote renewal'
           review.revision = review.enabled ? 'renewed' : 'paused'
@@ -452,7 +457,10 @@ describe('private measurements are retired with the page', () => {
         await vi.waitFor(() => expect(toggle.disabled).toBe(false))
         await tick()
         expect(exposed).not.toHaveBeenCalled()
-        if (reason === 'retire') expect(visibleOnAck).toEqual([false])
+        if (reason === 'retire' || reason === 'offline') expect(visibleOnAck).toEqual([false])
+        if (reason === 'offline' || reason === 'remote renewal' || reason === 'remote pause') {
+          expect(target.querySelector('[role="alert"]')).not.toBeNull()
+        }
         expect(target.textContent).not.toContain('Otra prueba.')
         expect(reads).toHaveLength(1)
         observer.disconnect()
