@@ -40,6 +40,8 @@ def prepare(selected: list) -> tuple[list, dict]:
     for i, (name, pcm, archive) in enumerate(selected):
         require(
             name == PROFILES[i % 4]
+            and type(pcm) is np.ndarray
+            and pcm.flags.c_contiguous
             and (archive is None) == (name == "half")
             and 1280 <= pcm.size <= 112000,
             "ac4d_order",
@@ -119,6 +121,9 @@ def source() -> dict:
         require(Path(module.__file__).resolve().is_relative_to(worker), "ac4d_import")
     paths += [
         *worker.glob("*.py"),
+        worker / "pb/__init__.py",
+        worker / "pb/common_pb2.py",
+        worker / "pb/common_pb2_grpc.py",
         worker / "pb/ml_pb2.py",
         worker / "pb/ml_pb2_grpc.py",
     ]

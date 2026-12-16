@@ -145,16 +145,18 @@ def warmup(
     return dict(rpc=status, rpc_ns=round(elapsed_ms * 1_000_000), valid=ok)
 
 
-def duration(n: object) -> bool:
-    return type(n) is int and n >= 0
+def _uint64(n: object) -> bool:
+    return type(n) is int and 0 <= n < 2**64
 
 
 def delta(value: float | None, compared: bool, mismatch: bool) -> None:
     if compared:
         require(
-            type(value) in (int, float)
-            and math.isfinite(value)
-            and value >= 0
+            # A perfect peak match may be the integer zero from max().
+            (
+                (type(value) is int and value == 0)
+                or (type(value) is float and math.isfinite(value) and value >= 0)
+            )
             and (value > sr.EPS) == mismatch,
             "ac4d_delta",
         )
@@ -164,9 +166,12 @@ def delta(value: float | None, compared: bool, mismatch: bool) -> None:
 
 def check_arm(a: dict, profile: str, direct: dict) -> None:
     require(
-        a.keys() == ARM_KEYS
+        type(a) is dict
+        and a.keys() == ARM_KEYS
+        and type(direct) is dict
+        and direct.keys() == {"wake", "voice"}
         and a["rpc"] in RPC
-        and duration(a["rpc_ns"])
+        and _uint64(a["rpc_ns"])
         and type(a["turbo"]) is bool
         and type(a["rates"]) is bool
         and a["activity"] in ("match", "different", "absent", "malformed", "no_direct"),
@@ -184,7 +189,8 @@ def check_arm(a: dict, profile: str, direct: dict) -> None:
         )
     else:
         require(
-            duration(a["stt_ms"])
+            _uint64(a["stt_ms"])
+            and a["stt_ms"] < 2**32
             and base
             in ("absent", "malformed", "no_direct", "match", "frame", "peak", "both")
             and archive
@@ -216,11 +222,13 @@ def check_arm(a: dict, profile: str, direct: dict) -> None:
 
 def check_pair(row: dict, ref: src.Reference, i: int, order: str) -> None:
     require(
-        row.keys() == {"index", "profile", "order", "direct", "same_base", "A", "B"}
+        type(row) is dict
+        and row.keys() == {"index", "profile", "order", "direct", "same_base", "A", "B"}
         and type(row["index"]) is int
         and row["index"] == i
         and row["profile"] == ref.profile
         and row["order"] == order
+        and type(row["direct"]) is dict
         and row["direct"] == ref.status(),
         "ac4d_pair",
     )
@@ -314,32 +322,41 @@ def grouped(rows: list[dict]) -> dict:
 def summarize(data: dict, refs: list[src.Reference]) -> dict:
     """Validate the complete paired grid before rebuilding any aggregates."""
     require(
-        data.keys()
+        type(data) is dict
+        and data.keys()
         == {"review", "warm", "pairs", "diagnostics", "load_ns", "gpu_mib", "direct_ns"}
-        and duration(data["load_ns"]),
+        and _uint64(data["load_ns"]),
         "ac4d_record",
     )
     warm = data["review"]
     require(
-        warm.keys() == {"rpc", "valid", "rpc_ns"}
+        type(warm) is dict
+        and warm.keys() == {"rpc", "valid", "rpc_ns"}
         and warm["rpc"] in RPC
         and type(warm["valid"]) is bool
         and (not warm["valid"] or warm["rpc"] == "ok")
-        and duration(warm["rpc_ns"]),
+        and _uint64(warm["rpc_ns"]),
         "ac4d_warm_review",
     )
-    check_pair(data["warm"], refs[0], 0, "AB")
     rows = data["pairs"]
-    require(len(rows) == len(refs) == src.COUNT, "ac4d_pairs")
+    require(
+        type(rows) is list
+        and type(refs) is list
+        and len(rows) == len(refs) == src.COUNT,
+        "ac4d_pairs",
+    )
+    check_pair(data["warm"], refs[0], 0, "AB")
     for i, (row, ref) in enumerate(zip(rows, refs, strict=True)):
         check_pair(row, ref, i, src.order(i))
     diag = data["diagnostics"]
     require(
-        diag.keys() == {"statuses", "times_ms"}
+        type(diag) is dict
+        and diag.keys() == {"statuses", "times_ms"}
+        and type(diag["statuses"]) is dict
         and diag["statuses"].keys() <= LOG
-        and all(duration(n) for n in diag["statuses"].values())
+        and all(_uint64(n) for n in diag["statuses"].values())
         and type(diag["times_ms"]) is list
-        and all(map(duration, diag["times_ms"]))
+        and all(map(_uint64, diag["times_ms"]))
         and len(diag["times_ms"]) <= sum(diag["statuses"].values()),
         "ac4d_diagnostics",
     )
@@ -348,15 +365,19 @@ def summarize(data: dict, refs: list[src.Reference]) -> dict:
     dia_ok = diag["statuses"] == {"ok": expected} and len(diag["times_ms"]) == expected
     gpu = data["gpu_mib"]
     require(
-        gpu.keys() == {"before", "loaded", "warm", "end"}
-        and all(n is None or duration(n) for n in gpu.values()),
+        type(gpu) is dict
+        and gpu.keys() == {"before", "loaded", "warm", "end"}
+        and all(n is None or _uint64(n) for n in gpu.values()),
         "ac4d_gpu",
     )
     direct = data["direct_ns"]
     require(
-        len(direct) == len(refs)
+        type(direct) is list
+        and len(direct) == len(refs)
         and all(
-            v.keys() == {"wake_ns", "voice_ns"} and all(map(duration, v.values()))
+            type(v) is dict
+            and v.keys() == {"wake_ns", "voice_ns"}
+            and all(map(_uint64, v.values()))
             for v in direct
         ),
         "ac4d_direct_time",

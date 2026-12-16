@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import itertools
 import logging
 from dataclasses import asdict
@@ -13,8 +14,8 @@ import numpy as np
 import pytest
 
 pytest.importorskip("grpc")
-sr = pytest.importorskip("signal_rpc")
-bench = pytest.importorskip("trial_voice_rpc")
+sr = importlib.import_module("signal_rpc")
+bench = importlib.import_module("trial_voice_rpc")
 inputs = bench.inputs
 score = bench.score
 Invalid = bench.Invalid
@@ -186,6 +187,29 @@ def test_full_order_and_deterministic_verification_never_starts_another_worker(
 ):
     d = lab
     pin, result = run(d)
+    assert result["schema"] == "nexa-synthetic-trial-voice-rpc-v2"
+    assert result["synthetic_only"] is True
+    assert result["production_authorized_by_report"] is False
+    settings = result["settings"]
+    assert settings == dict(
+        profiles=["neutral", "peak", "hp100", "half"],
+        indices=list(range(0, 112, 4)),
+        epsilon=1e-4,
+        voice_recipe="silero80-v1",
+        review_s=120,
+        trial_s=2,
+        replay_s=0.350,
+        voice_s=0.080,
+        margin_s=0.100,
+        warm_order="AB",
+        beam=5,
+        order=dict(
+            ordinal_base=0,
+            by="selected_crop_ordinal_plus_profile_ordinal",
+            even_sum="AB",
+            odd_sum="BA",
+        ),
+    )
     summary = result["summary"]
     assert summary["parity"] and summary["warm_pair_valid"]
     assert summary["worker"]["complete"] and summary["worker"]["observed"] == 226
@@ -197,7 +221,13 @@ def test_full_order_and_deterministic_verification_never_starts_another_worker(
     for i, ((arm_a, pcm_a), (arm_b, pcm_b)) in enumerate(
         itertools.batched(d.stub.calls[3:], 2)
     ):
-        assert arm_a + arm_b == inputs.order(i) and pcm_a == pcm_b
+        # Reconstruct from the report, independently of the scheduling helper.
+        crop, profile = divmod(i, len(settings["profiles"]))
+        key = "even_sum" if (crop + profile) % 2 == 0 else "odd_sum"
+        row = result["observations"]["pairs"][i]
+        assert arm_a + arm_b == settings["order"][key] == row["order"]
+        assert row["profile"] == settings["profiles"][profile] and row["index"] == i
+        assert pcm_a == pcm_b
     hot = summary["hot"]
     assert hot["n"] == hot["matched"] == hot["same_base"] == 112
     assert hot["A"]["activity"] == {"absent": 112}
@@ -531,11 +561,13 @@ def test_changed_inputs_on_final_pair_abort_publication(lab):
     assert lab.loads == 1 and lab.readings == 2 and not lab.output.exists()
 
 
-@pytest.mark.parametrize("failure", [None, "wrong_mode", "during_rpc"])
+@pytest.mark.parametrize(
+    "failure", [None, "wrong_mode", "during_rpc", "gpu", "shared", "dir", "closing"]
+)
 def test_private_worker_lifecycle_without_a_listener(tmp_path, monkeypatch, failure):
     # Isolate the whole transport from gRPC, the filesystem and device APIs.
     root = MagicMock()
-    root.stat.return_value.st_mode = 0o700
+    root.stat.return_value.st_mode = 0o750 if failure == "dir" else 0o700
     sock = root.__truediv__.return_value
     sock.exists.return_value = False
     sock.is_socket.return_value = True
@@ -543,8 +575,8 @@ def test_private_worker_lifecycle_without_a_listener(tmp_path, monkeypatch, fail
     slot = NS(load=AsyncMock())
     rt = NS(
         command=NS(slot=slot),
-        ambient=NS(slot=slot),
-        close=Mock(),
+        ambient=NS(slot=object() if failure == "shared" else slot),
+        close=Mock(side_effect=Invalid("closing") if failure == "closing" else None),
         review=NS(wait_closed=AsyncMock()),
     )
     service = NS(stop=AsyncMock())
@@ -568,17 +600,25 @@ def test_private_worker_lifecycle_without_a_listener(tmp_path, monkeypatch, fail
     monkeypatch.setattr(bench, "tempfile", NS(TemporaryDirectory=MagicMock()))
     monkeypatch.setattr(bench, "Path", lambda _: root)
     monkeypatch.setattr(bench, "sys", NS(platform="linux"))
-    monkeypatch.setattr(bench, "os", NS(environ={"CUDA_VISIBLE_DEVICES": "0"}))
+    monkeypatch.setattr(
+        bench,
+        "os",
+        NS(environ={"CUDA_VISIBLE_DEVICES": "1" if failure == "gpu" else "0"}),
+    )
     job = bench.worker([], tmp_path)
     if failure:
-        with pytest.raises(Invalid):
+        code = {
+            "wrong_mode": "ac4d_socket",
+            "during_rpc": "simulated",
+            "closing": "closing",
+        }.get(failure, f"ac4d_{failure}")
+        with pytest.raises(Invalid, match=f"^{code}$"):
             asyncio.run(job)
     else:
         asyncio.run(job)
-    slot.load.assert_awaited_once_with()
-    fake.server.start_server.assert_awaited_once_with(rt, sock)
+    assert (log.level, log.propagate, log.handlers) == previous
     channel = fake.grpc.aio.insecure_channel
-    if failure == "wrong_mode":
+    if failure in ("gpu", "shared", "dir", "wrong_mode"):
         channel.assert_not_called()
         exercise.assert_not_awaited()
     else:
@@ -586,7 +626,158 @@ def test_private_worker_lifecycle_without_a_listener(tmp_path, monkeypatch, fail
             f"unix:{sock}", options=(("grpc.enable_http_proxy", 0),)
         )
         exercise.assert_awaited_once()
-    service.stop.assert_awaited_once_with(0)
-    rt.close.assert_called_once_with()
-    rt.review.wait_closed.assert_awaited_once_with()
-    assert (log.level, log.propagate, log.handlers) == previous
+    if failure in ("gpu", "shared", "dir"):
+        fake.server.start_server.assert_not_awaited()
+        service.stop.assert_not_awaited()
+    else:
+        fake.server.start_server.assert_awaited_once_with(rt, sock)
+        service.stop.assert_awaited_once_with(0)
+    if failure in ("gpu", "shared"):
+        slot.load.assert_not_awaited()
+    else:
+        slot.load.assert_awaited_once_with()
+    if failure == "gpu":
+        fake.runtime.MlRuntime.assert_not_called()
+    else:
+        rt.close.assert_called_once_with()
+        rt.review.wait_closed.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize("index", [1, 2, 3, 4])
+def test_missing_review_warm_or_hot_control_is_observed(lab, index):
+    def damage(n, response):
+        if n == index:
+            raise sr.grpc.aio.AioRpcError(sr.grpc.StatusCode.UNAVAILABLE, (), (), TEXT)
+
+    lab.stub.damage = damage
+    pin, result = run(lab)
+    assert not result["summary"]["parity"]
+    assert len(lab.stub.calls) == 227
+    obs = result["observations"]
+    missing = [obs["review"], obs["warm"]["A"], obs["warm"]["B"], obs["pairs"][0]["A"]]
+    assert [v["rpc"] for v in missing].count("rpc_error") == 1
+    assert missing[index - 1]["rpc"] == "rpc_error"
+    hot = result["summary"]["hot"]
+    assert hot["unpaired"] == int(index == 4) and hot["lost_base"] == 0
+    assert (
+        hot["B_minus_A"]["stt_ms"]["n"]
+        == hot["matched"]
+        == (111 if index == 4 else 112)
+    )
+    assert bench.run(lab.root, lab.output, pin) == pin
+
+
+def test_negative_paired_differences_and_epsilon_are_valid():
+    ref = inputs.Reference("neutral", next(signals())[1], READ, PEAKS, VOICE)
+    a, b = reply(False), reply(True)
+    a.latency_ms, b.latency_ms = 10, 1
+    pair = score.pair(ref, 0, "AB", dict(A=("ok", a, 100.0), B=("ok", b, 50.0)))
+    score.check_pair(pair, ref, 0, "AB")
+    delta = score.grouped([pair])["B_minus_A"]
+    assert delta["rpc_ns"]["p99"] == -50_000_000 and delta["stt_ms"]["p50"] == -9
+    score.delta(1e-4, True, False)
+    with pytest.raises(Invalid):
+        score.delta(1e-4, True, True)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "schema",
+        "origin",
+        "summary",
+        "reference_sha256",
+        "settings",
+        "settings.order",
+        "synthetic_only",
+        "production_authorized_by_report",
+        "observations",
+        "observations.review",
+        "observations.warm",
+        "observations.warm.A",
+        "observations.warm.B",
+        "observations.pairs",
+        "observations.pairs.0",
+        "observations.pairs.0.direct",
+        "observations.pairs.0.A",
+        "observations.pairs.0.B",
+        "observations.diagnostics",
+        "observations.diagnostics.statuses",
+        "observations.diagnostics.times_ms",
+        "observations.gpu_mib",
+        "observations.direct_ns",
+        "observations.direct_ns.0",
+    ],
+)
+def test_corrupt_report_containers_are_invalid_without_retry(lab, path):
+    _, report = run(lab)
+    field = report
+    *steps, last = path.split(".")
+    for k in steps:
+        field = field[int(k) if k.isdigit() else k]
+    key = int(last) if last.isdigit() else last
+    if type(field[key]) is bool:
+        field[key] = int(field[key])
+    else:
+        field[key] = None
+    raw = bench.encode(report)
+    lab.output.write_bytes(raw)
+    with pytest.raises(Invalid):
+        bench.run(lab.root, lab.output, bench.sha(raw))
+    assert lab.loads == 1
+
+
+@pytest.mark.parametrize("flag", ["synthetic_only", "production_authorized_by_report"])
+def test_report_cannot_reclassify_the_inputs_or_authorize_production(lab, flag):
+    _, report = run(lab)
+    report[flag] = not report[flag]
+    raw = bench.encode(report)
+    lab.output.write_bytes(raw)
+    with pytest.raises(Invalid, match="^ac4d_json$"):
+        bench.run(lab.root, lab.output, bench.sha(raw))
+    assert lab.loads == 1
+
+
+def test_delta_allows_only_the_zero_integer_from_max():
+    score.delta(0, True, False)
+    score.delta(1.0, True, True)
+    for bad in (1, 42, 2**63):
+        with pytest.raises(Invalid, match="^ac4d_delta$"):
+            score.delta(bad, True, True)
+
+
+def test_wrong_types_cannot_pass_as_numbers_or_sized_collections(lab):
+    _, result = run(lab)
+    obs = result["observations"]
+    refs, _, _ = inputs.references(inputs.load(lab.root), timed=False)
+    first = obs["pairs"][0]
+    for obj, key, bad in (
+        (obs, "pairs", {str(i): v for i, v in enumerate(obs["pairs"])}),
+        (obs, "direct_ns", tuple(obs["direct_ns"])),
+        (obs["direct_ns"][0], "wake_ns", False),
+        (obs["diagnostics"], "times_ms", tuple(obs["diagnostics"]["times_ms"])),
+        (obs["gpu_mib"], "warm", True),
+        (first, "same_base", 1),
+        (first["A"], "stt_ms", 2**32),
+        (first["B"], "rpc_ns", 2**64),
+        (first["B"], "peak_delta", 10**600),
+        (first["A"], "score_delta", False),
+    ):
+        original = obj[key]
+        obj[key] = bad
+        with pytest.raises(Invalid):
+            score.summarize(obs, refs)
+        obj[key] = original
+    assert score.summarize(obs, refs) == result["summary"]
+
+
+def test_verification_rejects_ambiguous_order_and_partial_records(lab):
+    _, result = run(lab)
+    for key in result:
+        with pytest.raises(Invalid):
+            bench._decode(bench.encode({k: v for k, v in result.items() if k != key}))
+    settings = result["settings"]
+    settings.pop("order")
+    settings.update(even_order="AB", odd_order="BA")
+    with pytest.raises(Invalid):
+        bench._decode(bench.encode(result))
