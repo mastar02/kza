@@ -13,6 +13,8 @@ use thiserror::Error;
 use crate::channel_comparison;
 use crate::dsp::FRAME_SAMPLES;
 
+mod arrival;
+
 #[derive(Debug, Default)]
 struct Signal {
     readable: AtomicWaker,
@@ -42,6 +44,7 @@ pub(crate) struct StereoSnapshot {
 #[derive(Debug)]
 pub struct CaptureProducer {
     ring: Producer<f32>,
+    arrival: arrival::Writer,
     channels: channel_comparison::Writer,
     capacity: usize,
     signal: Arc<Signal>,
@@ -50,6 +53,7 @@ pub struct CaptureProducer {
 #[derive(Debug)]
 pub struct CaptureConsumer {
     ring: Consumer<f32>,
+    arrival: arrival::Reader,
     channels: channel_comparison::Reader,
     signal: Arc<Signal>,
 }
@@ -75,6 +79,7 @@ pub fn capture_ring_with_frames(frames: usize) -> (CaptureProducer, CaptureConsu
     let capacity = FRAME_SAMPLES * frames;
     let (producer, consumer) = RingBuffer::new(capacity);
     let (measure, measurements) = channel_comparison::queue(frames);
+    let (arrival_tx, arrival_rx) = arrival::queue(frames);
     let signal = Arc::new(Signal {
         // No upstream buffering for synthetic sources. Hardware publishes
         // its own bound before starting capture and before each read.
@@ -84,12 +89,14 @@ pub fn capture_ring_with_frames(frames: usize) -> (CaptureProducer, CaptureConsu
     (
         CaptureProducer {
             ring: producer,
+            arrival: arrival_tx,
             channels: measure,
             capacity,
             signal: Arc::clone(&signal),
         },
         CaptureConsumer {
             ring: consumer,
+            arrival: arrival_rx,
             channels: measurements,
             signal,
         },
@@ -215,18 +222,20 @@ impl CaptureProducer {
         if self.ring.is_abandoned() || self.signal.consumer_closed.load(Ordering::Acquire) {
             return Err(PushError::Closed);
         }
+        // A single writer owns this space until the mono commit. Neither
+        // side queue may advance on a failed or retried write.
+        if self.ring.slots() < samples.len() {
+            return Err(PushError::Full);
+        }
+        let anchor = self.signal.frame_anchor.load(Ordering::Acquire);
+        self.arrival.record(samples.len(), anchor);
         if let Some((stereo, active, generation)) = side {
-            // Single producer: once this much space exists no competing
-            // writer can take it. A full mono queue must not advance totals.
-            if self.ring.slots() < samples.len() {
-                return Err(PushError::Full);
-            }
             self.channels.record(
                 samples,
                 stereo,
                 active,
                 generation,
-                self.signal.frame_anchor.load(Ordering::Acquire),
+                anchor,
                 self.signal.other.get().zip(ticket),
             );
         }
@@ -265,6 +274,13 @@ impl CaptureConsumer {
         }
     }
 
+    /// Producer time of the write completing this exact mono frame, before
+    /// any consumer backlog or inference. Not a device or wall-clock timestamp.
+    pub(crate) fn take_arrival(&mut self) -> Option<std::time::Instant> {
+        let anchor = self.signal.frame_anchor.load(Ordering::Acquire);
+        self.arrival.take(self.channels.consumed, anchor)
+    }
+
     pub(crate) fn take_channels(
         &mut self,
         generation: Option<u64>,
@@ -292,6 +308,10 @@ impl CaptureConsumer {
             return Ok(None);
         }
         let pending = self.pending_samples();
+        // Retire old stamps before freeing mono slots. The producer can be
+        // preparing a later write already, so never flush the entire side queue.
+        self.arrival
+            .realign(self.channels.consumed + pending as u64);
         if pending != 0 {
             self.ring.read_chunk(pending)?.commit_all();
             self.channels.consumed += pending as u64;
