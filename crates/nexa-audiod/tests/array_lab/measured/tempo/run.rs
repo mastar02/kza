@@ -293,17 +293,5 @@ async fn synthetic_array_tempo() {
     writeln!(output(&proof.join("proof.json")), "{result}").unwrap();
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn four_independent_consumers_drain_the_same_trace_through_the_final_frame() {
-    let (input, motion) = super::tests::fixture();
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        consume(
-            std::array::from_fn(|_| input.clone()),
-            [&motion; 4],
-            [3, 1, 2, 0],
-        ),
-    )
-    .await
-    .unwrap();
-}
+#[path = "run/pipeline.rs"]
+mod pipeline;
