@@ -135,6 +135,8 @@ impl RoomMaxima {
 struct MeasuredRun {
     decided: Instant,
     arrived: Instant,
+    // Commands cap at 5 s (63 frames). A counter failure must only
+    // disable the exception, never establish a shorter time interval.
     frames: u8,
     quiet: bool,
 }
@@ -802,6 +804,7 @@ impl WakeArbiter {
         state.retire_entry(&withdrawn, exit);
         state.note_activity(Instant::now());
         let invalid_endpoint = exit != Exit::Aborted;
+        let silence = silence.filter(|_| exit == Exit::NoSpeech);
         if let Some(group) = &mut state.group {
             if !group.silent && exit == Exit::NoSpeech && withdrawn.sustained_voice == 0. {
                 group.silent = true;

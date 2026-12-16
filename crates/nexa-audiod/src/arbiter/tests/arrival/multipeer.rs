@@ -551,4 +551,25 @@ fn a_fallback_clock_can_still_veto_duplicates_and_select_an_uncontested_capture(
     }
 }
 
+#[test]
+fn a_measured_late_reader_cannot_copy_a_fallback_winner() {
+    // No close starts. The only shared interval is the PCM ending
+    // 80 ms after the second trigger. Use an explicit fallback at
+    // both ends of the first capture, never a measured timestamp.
+    let arb = WakeArbiter::default();
+    let t = Instant::now();
+    let first = FrameTime::captured(at(t, 80), None, t);
+    let last = FrameTime::captured(at(t, 1120), None, at(t, 1040));
+    check(
+        arb.begin_with_lead("hall", first, 0.9, 0.08, [0.; 2]),
+        last,
+        None,
+    );
+    check(
+        delayed(&arb, t, "living", 960, 2000),
+        timer(t, 2080, 3120),
+        Some("hall"),
+    );
+}
+
 mod retired;
