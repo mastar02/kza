@@ -119,6 +119,21 @@ message PrivateWakeCoverage {
   uint64 censored_primary = 8;
   uint64 censored_probe = 9;
   uint64 censored_both = 10;
+  // Only under pc2, never on the original pc1 projection.
+  PrivateWakeStarts starts = 11;
+}
+
+// Actual primary starts with 15 continuous observations. The quiet subset
+// is included in the totals. A lost endpoint is never classified as silence.
+message PrivateWakeStarts {
+  uint64 observed = 1;
+  uint64 no_speech = 2;
+  uint64 incomplete = 3;
+  uint64 completed = 4; // Complete endpoint before arbitration, not delivery.
+  uint64 quiet_observed = 5;
+  uint64 quiet_no_speech = 6;
+  uint64 quiet_incomplete = 7;
+  uint64 quiet_completed = 8;
 }
 
 message MicrophonesSnapshot {

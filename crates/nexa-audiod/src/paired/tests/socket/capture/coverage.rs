@@ -1,12 +1,16 @@
 //! No extra wake when a warmed, eligible probe repeatedly crosses 0.90.
 use super::*;
 use nexa_proto::v1::PrivateWakeCoverage;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[derive(Clone, Default)]
-pub(super) struct Crossings(Arc<AtomicUsize>);
+pub(super) struct Crossings(Arc<AtomicUsize>, Arc<AtomicBool>);
 
 impl Crossings {
+    pub(super) fn trigger(&self) {
+        self.1.store(true, Ordering::Release);
+    }
+
     pub(super) fn count(&self) -> usize {
         self.0.load(Ordering::Acquire)
     }
@@ -14,7 +18,11 @@ impl Crossings {
 
 impl WakeEngine for Crossings {
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
-        Detector.wake_score(samples)
+        if self.1.swap(false, Ordering::AcqRel) {
+            Ok(0.9)
+        } else {
+            Detector.wake_score(samples)
+        }
     }
 
     fn review_crossing(&mut self, permit: &crate::traits::PrivateProbe) -> Option<bool> {
@@ -68,17 +76,48 @@ pub(super) async fn view(
 
 pub(super) async fn verify_views(service: &Service, socket: &UnixStream) {
     let report = view(service, Some(socket), "pc1").await.unwrap();
-    // The ordinary primary fired within the excluded warm-up.
+    // The first primary fired within the excluded warm-up. The second
+    // crosses well after it and at least 12 frames from a probe peak.
     assert_eq!(
         report,
         PrivateWakeCoverage {
             measured_frames: 750,
+            primary_frames: 1,
+            primary_alone: 1,
             probe_frames: 7,
             probe_alone: 7,
             ..Default::default()
         }
     );
     assert!(view(service, None, "pc1").await.is_none());
+    let mut expanded = view(service, Some(socket), "pc2").await.unwrap();
+    assert_eq!(
+        expanded.starts.take(),
+        Some(nexa_proto::v1::PrivateWakeStarts {
+            observed: 1,
+            quiet_observed: 1,
+            no_speech: 1,
+            quiet_no_speech: 1,
+            ..Default::default()
+        })
+    );
+    assert_eq!(expanded, report);
+    assert!(view(service, None, "pc2").await.is_none());
+    for (one, two) in [("pc1", "pc2"), ("pc2", "pc2"), ("other", "pc2")] {
+        let mut repeated = Request::new(Empty {});
+        repeated.extensions_mut().insert(socket.connect_info());
+        for value in [one, two] {
+            repeated
+                .metadata_mut()
+                .append("x-nexa-probe-coverage", value.parse().unwrap());
+        }
+        let response = service
+            .get_microphones(repeated)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(response.microphones[0].private_coverage.is_none());
+    }
     assert!(view(service, Some(socket), "other").await.is_none());
     let ordinary = service
         .get_microphones(Request::new(Empty {}))
@@ -89,7 +128,12 @@ pub(super) async fn verify_views(service: &Service, socket: &UnixStream) {
     assert!(mic.private_coverage.is_none());
     let totals = mic.wake.as_ref().unwrap();
     assert_eq!(
-        (totals.detected, totals.incomplete, totals.published),
-        (1, 1, 0)
+        (
+            totals.detected,
+            totals.incomplete,
+            totals.no_speech,
+            totals.published
+        ),
+        (2, 1, 1, 0)
     );
 }

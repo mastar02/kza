@@ -615,6 +615,13 @@ mod reliability_tests {
             censored_primary: 3,
             censored_probe: 1,
             censored_both: 4,
+            starts: Some(nexa_proto::v1::PrivateWakeStarts {
+                observed: 15,
+                quiet_observed: 2,
+                quiet_no_speech: 1,
+                no_speech: 7,
+                ..Default::default()
+            }),
         });
         assert_eq!(microphone(row), ordinary);
     }

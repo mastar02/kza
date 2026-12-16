@@ -971,10 +971,12 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let mut snapshot = self.microphone_snapshot(&capture)?;
         // The opt-in header chooses the local metric. Access itself requires
         // the owner's Unix peer credentials and a live review grant.
-        if request
-            .metadata()
-            .get("x-nexa-probe-coverage")
-            .is_some_and(|v| v == "pc1")
+        let choices = request.metadata().get_all("x-nexa-probe-coverage");
+        let mut modes = choices.iter();
+        let mode = modes.next();
+        let include_starts = mode.is_some_and(|v| v == "pc2");
+        if (include_starts || mode.is_some_and(|v| v == "pc1"))
+            && modes.next().is_none()
             && request
                 .extensions()
                 .get::<tonic::transport::server::UdsConnectInfo>()
@@ -987,6 +989,9 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
             for mic in &mut snapshot.microphones {
                 if !mic.stale && mic.state() == MicCaptureState::Receiving {
                     mic.private_coverage = hub.coverage(&mic.room_id, epoch, generation);
+                    if !include_starts && let Some(counts) = &mut mic.private_coverage {
+                        counts.starts = None;
+                    }
                 }
             }
         }
