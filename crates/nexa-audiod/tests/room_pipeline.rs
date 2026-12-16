@@ -29,6 +29,8 @@ mod discontinuity;
 mod playback;
 #[path = "room_pipeline/publication.rs"]
 mod publication;
+#[path = "room_pipeline/quiet_pressure.rs"]
+mod quiet_pressure;
 #[path = "room_pipeline/recovery.rs"]
 mod recovery;
 #[path = "room_pipeline/selection.rs"]
