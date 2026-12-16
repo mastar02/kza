@@ -29,7 +29,7 @@ const PAIRS: (&str, usize) = (
     360,
 );
 const PAIRS_CACHE: &str = "5993dd541b13ab696db18cf366fa00f1ccc54da513bf1bc412b5fdf6af87217c";
-const BANKS: [(&str, usize); 10] = [
+const BANKS: [(&str, usize); 11] = [
     (
         "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
         348,
@@ -72,6 +72,11 @@ const BANKS: [(&str, usize); 10] = [
     (
         "e22f12572b7aa76038f8fd2f869775a59bac76b396d27c0502c62994899bc85b",
         288,
+    ),
+    // MA1: 20 request/control pairs, four local voices, four profiles.
+    (
+        "657dc9b9ef2a62dfc8d090669558528c0953ca038d9953c8db49813754277e2b",
+        640,
     ),
 ];
 // Pre-registered caches. A stored probe is fine, a requested one is not.
