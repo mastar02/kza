@@ -80,3 +80,50 @@ intactos. Se publican también las exposiciones residuales, los gemelos y los
 cambios por cada pareja. Una discrepancia de procedencia, integridad o
 referencia invalida el contraste. Ningún resultado autoriza actuar ni
 informa por sí solo sobre la intención, el destino o la ejecución.
+
+## Reproducción
+
+Protocolo fijado en `ac65afd5740d21db6252d8a734051c26bf32d123`. Desde la
+raíz de una revisión limpia se usa el Python del laboratorio con NumPy y
+ONNX Runtime CPU. `L` es la raíz absoluta del laboratorio fuera de Git.
+La salida requiere un hijo nuevo y directo de `L`. Conviene conservar la
+huella por separado antes de cualquier traslado.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+tool=tests-v2/voice_lab/p12_phonetic.py
+out="$L/rc40ba3c1"
+seal=$(nice -n 10 python -B "$tool" "$L" "$out") &&
+  printf '%s\n' "$seal" &&
+  python -B "$tool" "$L" "$out" --verify "$seal"
+```
+
+Se crea únicamente `report.json` con permisos 0600 en una carpeta 0700.
+Una corrida completa devuelve su SHA-256 aun si la hipótesis falla.
+Un error de referencia o integridad invalida la corrida. La verificación
+requiere el mismo commit limpio y los mismos insumos, incluidos los pesos
+que se comprueban por huella sin abrir sesiones de inferencia. Vuelve a
+calcular la grilla, los cortes de decisión y los agregados. La autenticidad
+de las observaciones y de los relojes depende del sello externo. Para
+comprobar repetibilidad de inferencia se necesita otra corrida.
+
+* `rows` vincula cada ID sintético y su SHA-256 de PCM con los bits f32 de
+  P12 desde el primer cuadro puntuable, las masas IPA, los dos tiempos en
+  nanosegundos por etapa en orden pared y CPU, y la decisión. No se guarda
+  audio.
+* `summary.groups` separa `names` y `hf2`. Para cada grupo se puede
+  contrastar `p12_in_window`, `joint_in_window`, `timely_lost`,
+  `earliest_late` y los recuentos de exposición en cualquier instante
+  `p12`, `ipa` y `joint`. Una confirmación sobre la onda entera HF2
+  siempre sería tardía por su cola de al menos 40 cuadros. Tampoco
+  convierte un disparo prematuro en una detección oportuna.
+* `summary.controls` mantiene el desglose por contexto y recorte de
+  `name_controls`. `summary.hf2_pairs` contrasta el cruce oportuno y la
+  exposición a un rival con el mismo cuerpo en 192 parejas por voz,
+  perfil e ítem. No se deben sumar entre sí cortes por distintos atributos.
+* `summary.cost` informa pared, CPU y tiempo relativo a la duración del
+  PCM original. `ipa_on_hits` restringe el coste observado de IPA a los
+  casos que P12 detectó. No mide una segunda implementación en cascada.
+  `summary.blockers` identifica criterios incumplidos y `summary.issues`
+  señala los casos sintéticos con cruces oportunos vetados o controles
+  que aún cruzan.
