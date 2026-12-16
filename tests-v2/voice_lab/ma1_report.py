@@ -12,9 +12,9 @@ from experiment import require
 # None of these identities may be supplied by a report or by a CLI option.
 READER = "7a9143f811a0f040c51d2b98a8585d8cb17c7806bf5344b33fac574f0d947aa8"
 READ_PLAN = "3d81dc9d23cf0ebe821190e4d6d2d5227e30140bf43a188cc0d458eda301a4c2"
-CAPTURE_PIN = ""
-PRODUCER = ""
-SEAL = ""
+CAPTURE_PIN = "a2f69634330e02345a76625b8befd05326b13db9231bd68c3b0d422fbb30c2c8"
+PRODUCER = "cf978ccab90391a565a0cc40e005dbf6cd72cdc0"
+SEAL = "2255eb701ac2af6cb9dfc3c653e280316f5cb192c9d9a42a4c0a7623f4805fbd"
 BRAINS = {
     "before": "83f0ee2c2a5dfbcfb9681820572c75965d7fc87d",
     "after": "059fb388ae5df662a962dfc0d0dc10d40943809f",
