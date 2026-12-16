@@ -229,6 +229,8 @@
         transcripts = stagedPage
         stagedPage = null
       }
+      // A null snapshot has the same public status as an already
+      // retired page. Neither can be mounted or used for pagination.
       requested = true
     } catch (failure) {
       if (epoch === generation && client?.ready) {
@@ -236,7 +238,10 @@
         error = messageFor(failure)
       }
     } finally {
-      if (epoch === generation) privateRequest = false
+      if (epoch === generation) {
+        stagedPage = null
+        privateRequest = false
+      }
       busy = false
     }
   }
