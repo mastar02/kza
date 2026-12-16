@@ -79,8 +79,32 @@ def _archive(root, name):
     return bundle, source, model, runtime
 
 
+def _native_intervals(cases, native):
+    # Mock the two identifier sets separately. Rehydrate actual f32 intervals
+    # including their RMS and PCM, never just claim a different total.
+    rows = deepcopy(native)
+    pcm = original._signal().astype("<f4") / np.float32(32768)
+    for row in rows:
+        if row["gap_ms"] != 1120 or row["id"] not in {
+            "tune-0-000-0",
+            "tune-0-001-0",
+            "tune-0-056-0",
+        }:
+            continue
+        case = cases[row["id"]]
+        clip = row["clip"]
+        clip["end"] = case["end"] + 2 * original.F
+        view = pcm[clip["start"] : clip["end"]]
+        clip["pcm"] = sha(view)
+        clip["rms_bits"] = original._bits(
+            np.sqrt((view.astype(np.float64) ** 2).mean())
+        )
+    return rows
+
+
 def _setup(request, monkeypatch, name):
-    root, pin, _, rows = request.getfixturevalue("bank")
+    root, pin, cases, native_rows = request.getfixturevalue("bank")
+    rows = _native_intervals(cases, native_rows)
     calls = original._settings(monkeypatch, pin)
     native = b"".join(map(encode, rows))
     path = root / f.CAPTURE
@@ -94,7 +118,7 @@ def _setup(request, monkeypatch, name):
             lambda argv: f.READER if argv[-1] == "HEAD" else _git(argv),
         )
         f.of._run(root, baseline, (path, f.PRODUCER, sha(native)), None)
-        assert len(calls) == 72
+        assert len(calls) == 78
     monkeypatch.setattr(f, "REPORT", sha((baseline / "report.json").read_bytes()))
     monkeypatch.setattr(f.exp, "version", _git)
     bundle, source, model, runtime = _archive(root, name)
@@ -164,7 +188,7 @@ def test_full_round_trip_without_model_in_audit(request, monkeypatch, capsys, na
     args = [str(root), str(out), "--engine", name]
     assert f.main(args) == 0
     seal = capsys.readouterr().out.strip()
-    assert len(engines) == 2 and [len(e.calls) for e in engines] == [38, 38]
+    assert len(engines) == 2 and [len(e.calls) for e in engines] == [41, 41]
     assert engines[0].calls[:2] == [sha(bytes(64000)), sha(bytes(192000))]
     assert engines[0].calls[2:] == engines[1].calls[2:][::-1]
     assert seal == sha((out / "report.json").read_bytes())
@@ -174,9 +198,19 @@ def test_full_round_trip_without_model_in_audit(request, monkeypatch, capsys, na
     assert f.main([*args, "--verify", seal]) == 0
     assert report["source"]["git"] == original.GIT
     assert report["baseline"]["reader"] == f.READER
-    assert report["analysis"]["unique_intervals"] == 36
+    assert report["analysis"]["unique_intervals"] == 39
+    assert report["analysis"]["coverage"] == dict(
+        deliveries=72,
+        references=12,
+        unique_deliveries=27,
+        unique_references=12,
+        shared=0,
+        only_delivery=27,
+        only_reference=12,
+        union=39,
+    )
     assert report["analysis"]["raw_drift"] == []
-    assert len(report["analysis"]["interval_metrics"]) == 36
+    assert len(report["analysis"]["interval_metrics"]) == 39
     assert len(report["analysis"]["slots"]) == 84
     groups = report["analysis"]["groups"]
     for group, n in [("explore", 8), ("validation", 4)]:
@@ -184,7 +218,7 @@ def test_full_round_trip_without_model_in_audit(request, monkeypatch, capsys, na
         for view in f.score.VIEWS:
             reads = stats["delivered"][view]
             assert reads["n"] == 6 * n
-            assert stats["distinct"][view]["n"] == 2 * n
+            assert stats["distinct"][view]["n"] == (19 if group == "explore" else 8)
             assert stats["reference"][view]["n"] == n
             assert reads["success"]["request_exact"]["added"] == 6 * n // 4
             assert reads["success"]["request_exact"]["removed"] == 6 * n // 4
@@ -297,7 +331,7 @@ def test_order_drift_does_not_rescue_and_shared_clip_is_rebound(request, monkeyp
             lines.reverse()
         columns[order] = b"".join(map(encode, lines))
     report = f.score.evaluate(plan, columns)
-    assert report["raw_drift"] == [1, 35]
+    assert report["raw_drift"] == [1, 38]
     assert report["word_drift"] == [1]
     assert "order_changed" in report["blockers"]
     assert (
@@ -329,3 +363,26 @@ def test_negation_insertion_and_blank_are_separate():
     assert not risk["no_missing_empty"]
     bare = dict(named=False, text="Apagá la luz")
     assert f.score._lexical(bare, "bare_off", "Nexa, apagá la luz")[1]["invented_name"]
+
+
+def test_original_36_intervals_are_incompatible(request, monkeypatch):
+    root = _setup(request, monkeypatch, "nano")
+    bank_dir, cases, _, reference = f._baseline(root)[0]
+    events = f.of._events(bank_dir, cases, request.getfixturevalue("bank")[3])
+    with pytest.raises(Invalid, match="of6c_intervals"):
+        f._plan(bank_dir, cases, events, reference)
+
+
+def test_matching_union_cannot_hide_an_overlap():
+    slots = [
+        dict(id=k, arm=a, interval=j * 3 + (i % 4))
+        for j, k in enumerate(f.of.KEYS)
+        for i, a in enumerate(f.of.ARMS)
+    ]
+    assert len({r["interval"] for r in slots if r["arm"] == "reference"}) == 12
+    # The count is 39, but native intervals also overlap multiple references.
+    for r, value in zip(slots[-2:], (37, 38), strict=True):
+        r["interval"] = value
+    assert len({r["interval"] for r in slots}) == 39
+    with pytest.raises(Invalid, match="of6c_coverage"):
+        f.score._coverage(slots, 39)

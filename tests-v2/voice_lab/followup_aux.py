@@ -28,6 +28,7 @@ from phase_repeat_inputs import parse
 
 PROTOCOL = "85e12094e2039f2d0e301d615d6c572f8c6bbb22"
 PLAN = "ace89ac1de1b684f5bc11613f5db2464e4faccf3846302008b07c15344c656ca"
+UNION = 39  # All deliveries and references in the pinned OF6 archive.
 ENGINES = ("nano", "cohere", "canary")
 CAPTURE = "of6-native-rc42of6p2.jsonl"
 PRODUCER = "eb2c03247752a866c29fcf1b2f8cff83a7533b75"
@@ -39,6 +40,7 @@ FILES = (
     "followup_aux.py",
     "followup_aux_score.py",
     "FOLLOWUP_AUX.md",
+    "FOLLOWUP_AUX_COUNTS.md",
     "followup_audio.py",
     "aux_tempo.py",
     "shadow_inputs.py",
@@ -102,7 +104,7 @@ def _baseline(root):
         current, source=record["source"], assessment=of._summary(cases, events, columns)
     )
     _, totals = of.ep.compare(cases, events, bank, inputs=columns)
-    require(totals == dict(unique_pairs=36, deliveries=84, signals=12), "of6c_count")
+    require(totals == dict(unique_pairs=UNION, deliveries=84, signals=12), "of6c_count")
     files = {k: sha(raw) for k, raw in columns.items()}
     of.ep.validate(body, frozen, totals, files)
     require(of._files(out) == (columns, body), "of6c_reader_drift")
@@ -180,7 +182,8 @@ def _plan(bank, cases, events, columns):
                     interval=identities[identity],
                 )
             )
-    require(len(identities) == 36 and len(slots) == 84, "of6c_intervals")
+    require(len(identities) == UNION and len(slots) == 84, "of6c_intervals")
+    score._coverage(slots, len(descriptors))
     return (cases, slots, descriptors, pairs), payloads
 
 

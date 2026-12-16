@@ -149,9 +149,34 @@ def _column(payload, descriptors, order):
     return [r["text"] for r in rows], stats
 
 
+def _coverage(slots, n):
+    native = [s["interval"] for s in slots if s["arm"] != "reference"]
+    reference = [s["interval"] for s in slots if s["arm"] == "reference"]
+    a, b = set(native), set(reference)
+    require(
+        len(native) == 72
+        and len(reference) == len(b) == 12
+        and len(a) == 27
+        and a.isdisjoint(b)
+        and a | b == set(range(n)),
+        "of6c_coverage",
+    )
+    return dict(
+        deliveries=len(native),
+        references=len(reference),
+        unique_deliveries=len(a),
+        unique_references=len(b),
+        shared=len(a & b),
+        only_delivery=len(a - b),
+        only_reference=len(b - a),
+        union=len(a | b),
+    )
+
+
 def evaluate(plan, columns):
     """Replay only the two orders in the archive. No use of a repetition as rescue."""
     cases, slots, descriptors, pairs = plan
+    coverage = _coverage(slots, len(descriptors))
     require(columns.keys() == set(ORDERS), "of6c_orders")
     readings, costs = {}, {}
     for order in ORDERS:
@@ -193,6 +218,7 @@ def evaluate(plan, columns):
         slots=slots,
         interval_metrics=[paired[i] for i in range(len(descriptors))],
         unique_intervals=len(descriptors),
+        coverage=coverage,
         raw_drift=changes,
         word_drift=words,
         costs=costs,
