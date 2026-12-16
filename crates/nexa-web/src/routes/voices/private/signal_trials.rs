@@ -48,6 +48,50 @@ struct Levels {
     rails: u32,
     x2_limit: u32,
     x4_limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows: Option<Windows>,
+}
+
+// Aggregate counts across complete 20 ms blocks. No positions or time series.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Windows {
+    blocks: u32,
+    quiet: u32,
+    strong: u32,
+    near_full: u32,
+    gap_runs: u32,
+    gap_blocks: u32,
+    max_gap: u32,
+}
+
+impl Windows {
+    fn valid(&self, levels: &Levels) -> bool {
+        const BLOCK: u32 = 320;
+        // Levels already bounds samples and zeros. Bound each count before
+        // arithmetic, including gap products (at most 350 * 350).
+        if self.blocks != levels.samples / BLOCK
+            || self.quiet > self.blocks
+            || self.strong > self.blocks - self.quiet
+            || self.strong > levels.samples - levels.zeros
+            || (levels.peak_abs <= 32 && self.quiet != self.blocks)
+            || (levels.peak_abs < 512 && self.strong != 0)
+            || self.near_full > self.strong
+            || self.near_full > levels.near_full
+            || levels.near_full > BLOCK * self.near_full + levels.samples % BLOCK
+            || self.gap_blocks > self.quiet
+            || self.gap_runs > self.gap_blocks
+        {
+            return false;
+        }
+        if self.gap_runs == 0 {
+            return self.gap_blocks == 0 && self.max_gap == 0;
+        }
+        self.gap_runs < self.strong
+            && (1..=self.gap_blocks).contains(&self.max_gap)
+            && self.max_gap + self.gap_runs - 1 <= self.gap_blocks
+            && self.gap_blocks <= self.max_gap * self.gap_runs
+    }
 }
 
 impl Levels {
@@ -79,6 +123,7 @@ impl Levels {
             && (self.peak_abs != 32_768 || self.rails > 0)
             && self.repeat_frames <= (self.samples / 1280).saturating_sub(1)
             && (self.repeat_frames == 0 || self.repeat_frames < nonzero)
+            && self.windows.as_ref().is_none_or(|windows| windows.valid(self))
     }
 }
 
@@ -89,7 +134,9 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
     if fields.values().any(|reading| {
         !reading.is_object()
             || reading.get("replay").is_some_and(|r| !r.is_object())
-            || reading.get("levels").is_some_and(|l| !l.is_object())
+            || reading
+                .get("levels")
+                .is_some_and(|l| !l.is_object() || l.get("windows").is_some_and(|w| !w.is_object()))
             || !reading
                 .get("guess")
                 .is_some_and(|g| g.is_null() || g.is_object())
@@ -102,6 +149,20 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
 }
 
 impl Trials {
+    pub(super) fn remove_windows(&mut self) {
+        let Self {
+            neutral,
+            peak,
+            hp100,
+            other_neutral,
+        } = self;
+        for reading in [neutral, peak, hp100].into_iter().chain(other_neutral) {
+            if let Some(levels) = &mut reading.levels {
+                levels.windows = None;
+            }
+        }
+    }
+
     pub(super) fn valid(&self, row: &Row) -> bool {
         let eligible = match row.kind.as_str() {
             "command" | "incomplete" => (1..=7000).contains(&row.duration_ms),
@@ -169,6 +230,7 @@ mod tests {
 
     mod ambient;
     mod levels;
+    mod windows;
 
     fn sample() -> Value {
         serde_json::from_str(include_str!(concat!(
@@ -306,6 +368,7 @@ mod tests {
         trial["text"] = json!("\"".repeat(512));
         trial["replay"] = replay();
         trial["levels"] = levels::constant(32_000, 32_768);
+        trial["levels"]["windows"] = windows::counts(100, 0, 100, 100, [0, 0, 0]);
         for key in ["neutral", "other_neutral", "peak", "hp100"] {
             row["signal_trials"][key] = trial.clone();
         }

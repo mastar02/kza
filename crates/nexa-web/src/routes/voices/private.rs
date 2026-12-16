@@ -18,17 +18,25 @@ pub(super) const READ: &[Permission] = &[
     Permission::VoicesReview,
 ];
 
-/// Negotiated only at the panel boundary. Older strict clients cannot
-/// display a conversation with signal trials. Keep the Brain query exact.
-pub(super) fn take_ambient_opt_in(body: &mut Value) -> Result<bool> {
-    match body
-        .as_object_mut()
-        .ok_or(INVALID)?
-        .remove("ambient_signals")
-    {
-        None => Ok(false),
-        Some(Value::Bool(true)) => Ok(true),
-        Some(_) => Err(INVALID),
+/// These capabilities describe strict panel decoders, never permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Panel {
+    Legacy,
+    Ambient,
+    Windows,
+}
+
+// Remove both opt-ins before the exact private query is authorized and sent.
+pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
+    let fields = body.as_object_mut().ok_or(INVALID)?;
+    match (
+        fields.remove("ambient_signals"),
+        fields.remove("signal_windows"),
+    ) {
+        (None, None) => Ok(Panel::Legacy),
+        (Some(Value::Bool(true)), None) => Ok(Panel::Ambient),
+        (Some(Value::Bool(true)), Some(Value::Bool(true))) => Ok(Panel::Windows),
+        _ => Err(INVALID),
     }
 }
 
@@ -394,7 +402,7 @@ impl Row {
 
 #[cfg(test)]
 fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Value> {
-    page_for_panel(doc, room, before, now, true)
+    page_for_panel(doc, room, before, now, Panel::Windows)
 }
 
 pub(super) fn page_for_panel(
@@ -402,7 +410,7 @@ pub(super) fn page_for_panel(
     room: &str,
     before: u64,
     now: u64,
-    ambient_signals: bool,
+    panel: Panel,
 ) -> Result<Value> {
     let raw = doc.get("rows").ok_or(BAD_UPSTREAM)?;
     if raw.as_array().is_none_or(|items| items.len() > PAGE) {
@@ -457,10 +465,12 @@ pub(super) fn page_for_panel(
     }
     // Never hide malformed, expired or unrecognized upstream data by
     // stripping a field before validation.
-    if !ambient_signals {
+    if panel != Panel::Windows {
         for row in &mut rows {
-            if row.kind == "conversation" {
+            if panel == Panel::Legacy && row.kind == "conversation" {
                 row.signal_trials = None;
+            } else if let Some(trials) = &mut row.signal_trials {
+                trials.remove_windows();
             }
         }
     }
@@ -474,17 +484,27 @@ mod incomplete;
 mod tests {
     use super::*;
     #[test]
-    fn ambient_signals_is_an_explicit_panel_only_capability() {
+    fn signal_windows_requires_both_explicit_panel_only_capabilities() {
         let req = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
         let mut legacy = req.clone();
-        assert!(!take_ambient_opt_in(&mut legacy).unwrap());
+        assert_eq!(take_panel(&mut legacy).ok(), Some(Panel::Legacy));
         assert_eq!(legacy, req);
         let mut modern = req.clone();
         modern["ambient_signals"] = json!(true);
         assert!(query(&modern).is_err());
-        assert!(take_ambient_opt_in(&mut modern).unwrap());
+        assert_eq!(take_panel(&mut modern).ok(), Some(Panel::Ambient));
         assert_eq!(modern, req);
         assert!(query(&modern).is_ok());
+        modern["signal_windows"] = json!(true);
+        assert!(take_panel(&mut modern).is_err());
+        let mut full = req.clone();
+        full["ambient_signals"] = json!(true);
+        full["signal_windows"] = json!(true);
+        assert!(query(&full).is_err());
+        let mut rpc = full.clone();
+        assert_eq!(take_panel(&mut rpc).ok(), Some(Panel::Windows));
+        assert_eq!(rpc, req);
+        assert!(query(&rpc).is_ok());
         for bad in [
             Value::Null,
             json!(0),
@@ -494,13 +514,17 @@ mod tests {
             json!([true]),
         ] {
             let mut body = req.clone();
-            body["ambient_signals"] = bad;
-            assert!(take_ambient_opt_in(&mut body).is_err());
+            body["ambient_signals"] = bad.clone();
+            assert!(take_panel(&mut body).is_err());
+            for field in ["ambient_signals", "signal_windows"] {
+                let mut invalid = full.clone();
+                invalid[field] = bad.clone();
+                assert!(take_panel(&mut invalid).is_err());
+            }
         }
-        let mut unknown = req;
-        unknown["ambient_signals"] = json!(true);
+        let mut unknown = full;
         unknown["extra"] = json!(true);
-        assert!(take_ambient_opt_in(&mut unknown).unwrap());
+        assert_eq!(take_panel(&mut unknown).ok(), Some(Panel::Windows));
         assert!(query(&unknown).is_err());
     }
 
@@ -519,7 +543,10 @@ mod tests {
             lease_epoch: 4,
             ..Default::default()
         };
-        let req = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
+        let mut req = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0,
+                             "ambient_signals":true, "signal_windows":true});
+        assert!(authorize_query(&actor, false, &req).is_err());
+        assert_eq!(take_panel(&mut req).ok(), Some(Panel::Windows));
         assert!(authorize_query(&actor, false, &req).is_ok());
         assert_eq!(
             authorize_query(&actor, true, &req).err().map(|e| e.0),
