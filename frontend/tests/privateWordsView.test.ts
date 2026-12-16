@@ -29,9 +29,12 @@ const page = (...rows: object[]) =>
   privatePage(rows.map((row, index) => ({ ...row, index: 820 + index })).reverse(), 'fixture', 'test-revision', 0)
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
-  for (const clean of cleanup.splice(0)) await clean()
-  vi.restoreAllMocks()
-  vi.unstubAllGlobals()
+  try {
+    for (const clean of cleanup.splice(0)) await clean()
+  } finally {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
 })
 
 function render(initial: PrivatePage) {
@@ -94,13 +97,46 @@ describe('private declared reference', () => {
   })
 
   it('explains absent word segmentation without rendering a score or a phrase selector', async () => {
-    const fixture = page(single, { ...base, text: null, evaluation: { ...base.evaluation, first: null } })
-    vi.stubGlobal('Intl', Object.defineProperty(Object.create(Intl), 'Segmenter', { value: undefined }))
-    const { target } = render(fixture)
-    const rows = target.querySelectorAll('article')
-    expect(rows[0]!.textContent).toContain('El navegador no permite separar palabras')
-    expect(rows[1]!.textContent).not.toContain('El navegador no permite separar palabras')
-    expect(target.querySelector('.private-words, .private-reference')).toBeNull()
+    const absent = { ...base, text: null, evaluation: { ...base.evaluation, first: null } }
+    const onlyTrial = { ...absent, signal_trials: sample.signal_trials }
+    const rejected = { ...absent, signal_trials: { ...sample.signal_trials, neutral: sample.signal_trials.hp100 } }
+    const fixture = page(single, absent, onlyTrial, rejected, complete)
+    const original = Intl
+    try {
+      vi.stubGlobal('Intl', Object.defineProperty(Object.create(original), 'Segmenter', { value: undefined }))
+      const { target } = render(fixture)
+      const shown = [...target.querySelectorAll('article')].map(article =>
+        article.textContent?.includes('El navegador no permite separar palabras'))
+      expect(shown).toEqual([true, false, true, false, true])
+      expect(target.querySelector('.private-words, .private-reference')).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    expect(Intl).toBe(original)
+    const fresh = render(page(onlyTrial))
+    expect(fresh.target.querySelector('.private-reference')).not.toBeNull()
+  })
+
+  it('aligns all seven readings and reserves the two score cells for an actual word sequence', async () => {
+    const { target } = render(page({
+      ...complete, text: null, alternative: '¿…?', changed: false,
+      evaluation: { ...complete.evaluation, first: null, primary_status: 'empty', text: spokenPhrases['light-off'] },
+      signal_trials: { ...sample.signal_trials, neutral: { ...active, text: '🌙' },
+        other_neutral: { ...active, text: 'Nexa, la luz' } },
+    }))
+    const outer = await open(target)
+    const { detail, choose } = await openReference(outer.detail)
+    await choose('light-off')
+    const rows = [...detail.querySelectorAll('tbody tr')]
+    expect(rows.map(tr => tr.querySelector('th')?.textContent)).toEqual([
+      'Original', 'Segunda', 'Tercera', 'Activo · 1', 'Otro · 0', 'Pico', 'Pasaaltos',
+    ])
+    expect(rows.map(tr => tr.querySelector('td')?.textContent)).toEqual([
+      'Sin lectura', 'Sin palabras', expect.stringMatching(/^0\s*%$/), 'Sin palabras',
+      expect.stringMatching(/^25\s*%$/), 'Sin lectura', 'Sin lectura',
+    ])
+    expect(rows.map(tr => [...tr.querySelectorAll('td')].map(cell => cell.colSpan)))
+      .toEqual([[2], [2], [1, 1], [2], [1, 1], [2], [2]])
   })
 
   it('requires a local explicit choice and never sends, stores or repeats a reading', async () => {

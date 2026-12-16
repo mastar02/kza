@@ -1,4 +1,4 @@
-import { assert, describe, expect, it, vi } from 'vitest'
+import { assert, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { privatePage } from '../src/lib/privateReview'
 import { compareReference, spokenPhrases } from '../src/lib/privateWords'
 import sample from './privateSignalTrials.json'
@@ -88,12 +88,31 @@ describe('private WER against one declared phrase', () => {
     expect(score('… … …')).toBeNull()
     expect(score('  ')).toBeNull()
     expect(score('')).toBeNull()
-    vi.stubGlobal('Intl', { Segmenter: undefined })
+    const original = Intl
     try {
+      vi.stubGlobal('Intl', Object.defineProperty(Object.create(original), 'Segmenter', { value: undefined }))
       expect(compare(spokenPhrases.time, 'time')).toBeNull()
     } finally {
       vi.unstubAllGlobals()
     }
+    expect(Intl).toBe(original)
+    expect(score(spokenPhrases.time, 'time')).toEqual(exact)
+  })
+
+  it('keeps the two diagnostic reasons closed and exclusive to unscored readings', () => {
+    const first = compare(spokenPhrases['light-off'])!.rows[0]!
+    expectTypeOf(first.reason).toEqualTypeOf<'length' | 'wordless' | undefined>()
+    assert.isNotNull(first.errors)
+    if (first.errors !== null) expectTypeOf(first.reason).toBeUndefined()
+    expect(first).toStrictEqual({ slot: 'first', errors: exact })
+    for (const text of [null, '', '  ']) {
+      const result = compareReference({ ...row, text }, 'time')
+      expect(result?.rows[0]).toStrictEqual({ slot: 'first', errors: null })
+    }
+    for (const text of ['¿…?', '🌙', '.'.repeat(4096)]) {
+      expect(compare(text)?.rows[0]).toStrictEqual({ slot: 'first', errors: null, reason: 'wordless' })
+    }
+    expect(compare('.'.repeat(4097))?.rows[0]).toStrictEqual({ slot: 'first', errors: null, reason: 'length' })
   })
 
   it('uses the reference denominator beyond 100% and rejects oversized input', () => {
