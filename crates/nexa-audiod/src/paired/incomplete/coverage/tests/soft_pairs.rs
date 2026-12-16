@@ -15,10 +15,14 @@ struct Pair {
 }
 
 fn sample(live: usize, active: [i16; N], other: i16) -> Pair {
+    stereo_sample(live, active, [other; N])
+}
+
+fn stereo_sample(live: usize, active: [i16; N], other: [i16; N]) -> Pair {
     let mono = active.map(|x| f32::from(x) / 32768.);
-    let stereo = active.map(|x| {
-        let mut pair = [other; 2];
-        pair[live] = x;
+    let stereo: [[i16; 2]; N] = std::array::from_fn(|i| {
+        let mut pair = [other[i]; 2];
+        pair[live] = active[i];
         pair
     });
     let (mut tx, mut rx) = capture_ring();
@@ -37,9 +41,11 @@ fn sample(live: usize, active: [i16; N], other: i16) -> Pair {
     );
     // Independent RMS oracle on the original synthetic samples. A single
     // outlier above one LSB suffices, even if RMS stays below one LSB.
-    let mean = active.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / N as f64;
-    let soft = active.iter().any(|&s| s.unsigned_abs() > 1) && mean.sqrt() / 32768. <= 0.004;
-    let other = f64::from(other).abs() / 32768.;
+    let rms = |x: &[i16]| {
+        (x.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / N as f64).sqrt() / 32768.
+    };
+    let soft = active.iter().any(|&s| s.unsigned_abs() > 1) && rms(&active) <= 0.004;
+    let other = rms(&other);
     Pair {
         level: frame.floor(watchdog.at_floor()),
         frame,
@@ -76,6 +82,9 @@ fn block(pattern: &[Pair]) -> (PrivateChannelFloor, [u64; 3]) {
     }
     let counts = m.closed.unwrap().channel_floor.unwrap();
     assert_eq!(counts.paired_frames, BLOCK);
+    let soft = counts.soft.unwrap();
+    assert_eq!([soft.frames, soft.peer_raised, soft.peer_strong], expected);
+    assert!(soft.frames <= counts.paired_frames - counts.low_frames);
     (counts, expected)
 }
 
@@ -150,5 +159,86 @@ fn hf9_same_channel_totals_do_not_fix_the_count_of_simultaneous_contrasts() {
             (0, 0, 0, 0)
         );
         assert_eq!(opportunities(c), (0, 0));
+    }
+}
+
+#[test]
+fn hf9_one_unit_of_squared_energy_decides_each_edge() {
+    // Threshold energies are 21,990,232.55552 and 197,912,092.99968.
+    // A float32 rounded RMS would miss the distinction at either edge.
+    let mut weak = [0; N];
+    weak[..5].copy_from_slice(&[4689, 59, 5, 2, 1]);
+    let mut raised = weak;
+    raised[5] = 1;
+    let mut high = [0; N];
+    high[..4].copy_from_slice(&[14068, 58, 10, 2]);
+    let mut strong = high;
+    strong[4] = 1;
+    for (live, other, oracle) in [
+        (weak, weak, [750, 0, 0]),
+        (weak, raised, [750, 750, 0]),
+        (weak, high, [750, 750, 0]),
+        (weak, strong, [750; 3]),
+        (raised, strong, [0; 3]),
+    ] {
+        assert_eq!(block(&[stereo_sample(0, live, other)]).1, oracle);
+    }
+}
+
+#[test]
+fn hf9_keeps_unpaired_frames_out_and_incomplete_support_unknown() {
+    let pair = sample(1, [32; N], 394);
+    let valid = Some((pair.level, Some(pair.frame)));
+    let unsupported = Some((pair.level, None));
+    let mut m = floor::Meter::default();
+    for step in [valid, None, valid] {
+        assert!(m.interval(step).is_none());
+    }
+    assert_eq!(m.totals.paired_frames, 2);
+    assert_eq!(m.totals.soft.unwrap().frames, 2);
+    for lost in [0, 1, 2] {
+        let mut m = floor::Meter::default();
+        for i in 0..3 {
+            assert!(
+                m.interval(if i == lost { unsupported } else { valid })
+                    .is_none()
+            );
+        }
+        assert_eq!(m.totals.paired_frames, 3);
+        assert!(m.totals.soft.is_none());
+        assert_eq!(opportunities(m.totals), (0, 0));
+    }
+}
+
+#[test]
+fn hf9_saturates_and_drops_previous_evidence_at_generation_change() {
+    let pair = sample(0, [32; N], 394);
+    let input = Some((pair.level, Some(pair.frame)));
+    let mut m = Meter::default();
+    let mut p = point(0);
+    for generation in [5, 6] {
+        for _ in 0..=WARM {
+            p.number += 1;
+            let _ = m.measure(
+                generation,
+                p,
+                Some((false, false)),
+                PrimaryStep::Idle,
+                false,
+                input,
+            );
+        }
+        assert_eq!(m.floor.totals.paired_frames, 1);
+        assert_eq!(m.floor.totals.soft.unwrap().peer_strong, 1);
+        assert!(m.closed.is_none());
+        m.floor.totals.paired_frames = u64::MAX;
+        m.floor.totals.soft = Some(nexa_proto::v1::PrivateSoftPairs {
+            frames: u64::MAX,
+            peer_raised: u64::MAX,
+            peer_strong: u64::MAX,
+        });
+        let before = m.floor.totals;
+        assert!(m.floor.interval(input).is_none());
+        assert_eq!(m.floor.totals, before);
     }
 }

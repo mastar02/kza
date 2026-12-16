@@ -984,7 +984,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let choices = request.metadata().get_all("x-nexa-probe-coverage");
         let mut modes = choices.iter();
         let mode = modes.next().and_then(|v| v.to_str().ok());
-        if let Some(mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6")) = mode
+        if let Some(mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9")) = mode
             && modes.next().is_none()
             && request
                 .extensions()
@@ -1310,6 +1310,11 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
     if mode != "pc2" {
         counts.starts = None;
     }
+    if mode != "hf9"
+        && let Some(floor) = &mut counts.channel_floor
+    {
+        floor.soft = None;
+    }
     match mode {
         "pc1" | "pc2" => counts.channel_floor = None,
         "hf4" => {
@@ -1318,13 +1323,24 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
                 floor.early_voice = None;
             }
         }
-        "hf5" | "hf6" => {
+        "hf5" | "hf6" | "hf9" => {
             let floor = counts.channel_floor.as_mut()?;
             floor.peer_voice.as_ref()?;
-            if mode == "hf6" {
-                floor.early_voice.as_ref()?;
-            } else {
+            if mode == "hf5" {
                 floor.early_voice = None;
+            } else {
+                floor.early_voice.as_ref()?;
+            }
+            if mode == "hf9" {
+                let soft = floor.soft.as_ref()?;
+                if floor.paired_frames == 0
+                    || floor.paired_frames > counts.measured_frames
+                    || soft.frames > floor.paired_frames.checked_sub(floor.low_frames)?
+                    || soft.peer_raised > soft.frames
+                    || soft.peer_strong > soft.peer_raised
+                {
+                    return None;
+                }
             }
         }
         _ => return None,
@@ -1434,6 +1450,62 @@ mod tests {
         assert_eq!(project_coverage(early_only, "hf4"), Some(hf4));
         let measured_zero = with_early(zero, PrivatePeerVoice::default());
         assert_eq!(project_coverage(measured_zero, "hf6"), Some(measured_zero));
+    }
+
+    #[test]
+    fn hf9_requires_the_complete_private_prefix_and_never_changes_older_views() {
+        use nexa_proto::v1::{PrivateChannelFloor, PrivateSoftPairs};
+        let baseline = PrivateWakeCoverage {
+            measured_frames: 750,
+            starts: Some(Default::default()),
+            channel_floor: Some(PrivateChannelFloor {
+                paired_frames: 60,
+                low_frames: 10,
+                peer_voice: Some(Default::default()),
+                early_voice: Some(Default::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(project_coverage(baseline, "hf9"), None);
+        let with_soft = |frames, peer_raised, peer_strong| {
+            let mut counts = baseline;
+            counts.channel_floor.as_mut().unwrap().soft = Some(PrivateSoftPairs {
+                frames,
+                peer_raised,
+                peer_strong,
+            });
+            counts
+        };
+        for counts in [with_soft(50, 10, 3), with_soft(0, 0, 0)] {
+            for mode in ["pc1", "pc2", "hf4", "hf5", "hf6", "unknown"] {
+                assert_eq!(
+                    project_coverage(counts, mode),
+                    project_coverage(baseline, mode)
+                );
+            }
+            assert_eq!(
+                project_coverage(counts, "hf9"),
+                Some(PrivateWakeCoverage {
+                    starts: None,
+                    ..counts
+                })
+            );
+            let mut missing_late = counts;
+            missing_late.channel_floor.as_mut().unwrap().peer_voice = None;
+            assert_eq!(project_coverage(missing_late, "hf9"), None);
+            let mut missing_early = counts;
+            missing_early.channel_floor.as_mut().unwrap().early_voice = None;
+            assert_eq!(project_coverage(missing_early, "hf9"), None);
+        }
+        for counts in [with_soft(51, 0, 0), with_soft(2, 3, 0), with_soft(2, 1, 2)] {
+            assert_eq!(project_coverage(counts, "hf9"), None);
+        }
+        for paired_frames in [0, 9, 751] {
+            let mut counts = with_soft(0, 0, 0);
+            counts.channel_floor.as_mut().unwrap().paired_frames = paired_frames;
+            assert_eq!(project_coverage(counts, "hf9"), None);
+        }
     }
 
     #[test]

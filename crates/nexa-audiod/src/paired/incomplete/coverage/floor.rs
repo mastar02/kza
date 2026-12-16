@@ -39,7 +39,13 @@ impl Meter {
         const LEN: usize = 25;
         const _: () = assert!(RUN_FRAMES == 3 * LEN);
         self.observe(pair.map(|(level, _)| level));
-        let Some((_, Some(frame))) = pair else {
+        let Some((level, Some(frame))) = pair else {
+            // A missing stereo observation is outside paired_frames. In
+            // contrast, an admitted pair without HF6 support would give a
+            // partial denominator. Never resume HF9 in that grant's totals.
+            if pair.is_some() {
+                self.totals.soft = None;
+            }
             self.batch = None;
             return None;
         };
@@ -47,6 +53,7 @@ impl Meter {
         // in both bands from absence of the diagnostic.
         self.totals.peer_voice.get_or_insert_default();
         self.totals.early_voice.get_or_insert_default();
+        self.observe_soft(level, frame);
         if self.consecutive == 0 {
             self.batch = None;
             return None;
@@ -70,6 +77,25 @@ impl Meter {
         let voice = band.counter(&mut self.totals).as_mut()?;
         voice.opportunities = voice.opportunities.saturating_add(1);
         Some((band, self.batch.take()?))
+    }
+
+    // The frame's existing sums suffice. Never start a peer assessment,
+    // retain a span or affect the low-frame run from this measurement.
+    fn observe_soft(&mut self, level: Floor, frame: Frame) {
+        if self.totals.paired_frames == 1 {
+            self.totals.soft = Some(Default::default());
+        }
+        if let Some(soft) = &mut self.totals.soft
+            && let Some(peer) = frame.soft_peer(level)
+        {
+            soft.frames = soft.frames.saturating_add(1);
+            if matches!(peer, Floor::RaisedPeer | Floor::StrongPeer) {
+                soft.peer_raised = soft.peer_raised.saturating_add(1);
+            }
+            if peer == Floor::StrongPeer {
+                soft.peer_strong = soft.peer_strong.saturating_add(1);
+            }
+        }
     }
 
     pub(super) fn observe(&mut self, pair: Option<Floor>) {
@@ -139,6 +165,7 @@ mod tests {
                     peer_strong: 1,
                     peer_voice: None,
                     early_voice: None,
+                    soft: None,
                 }
             );
             m.observe(None);
@@ -208,6 +235,7 @@ mod tests {
                 peer_strong: u64::MAX,
                 peer_voice: None,
                 early_voice: None,
+                soft: None,
             },
         };
         let before = m.totals;
