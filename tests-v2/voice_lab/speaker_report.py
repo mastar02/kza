@@ -108,6 +108,7 @@ def run(root, label, capture, reader, homes, verify=None):
         root == exp.outside(root)
         and root.is_dir()
         and re.fullmatch(r"ks2-report-[a-z0-9-]{1,40}", label)
+        and re.fullmatch(r"rc40ks2a[0-9]{1,3}", capture[0])
         and re.fullmatch(r"ks2-[a-z0-9-]{1,48}", reader[0])
         and PINS.fullmatch(reader[1])
         and PINS.fullmatch(capture[1]),
@@ -125,7 +126,13 @@ def run(root, label, capture, reader, homes, verify=None):
     src = source()
     reads_dir = root / reader[0]
     verified = load_verified(root, reads_dir, tuple(capture), reader[1])
-    require(verified[3]["source"]["git"] == src["git"], "ks2_reader_commit")
+    require(
+        verified[3]["source"]["git"] == src["git"]
+        and verified[3]["schema"] == "nexa-ks2-reads-v1"
+        and verified[3]["synthetic_only"] is True
+        and verified[3]["production_authorized_by_report"] is False,
+        "ks2_reader_commit",
+    )
     bodies = _houses(root, homes, reader[1])
     reports = _matrix(verified, bodies, summarize)
     data = encode(
@@ -172,9 +179,17 @@ def main(argv=None):
         homes = {k: getattr(args, k) for k in BRAINS}
         print(run(args.root, args.label, args.capture, args.reader, homes, args.verify))
         return 0
-    except Exception:
+    except (ImportError, RuntimeError):
+        print("KS2 unavailable")
+        return 3
+    except (exp.Invalid, ValueError, OSError):
         print("KS2 rejected")
         return 2
+    except Exception:
+        # Surface a distinct internal failure without copying a path,
+        # record or third-party diagnostic to an operator's shell.
+        print("KS2 internal error")
+        return 4
 
 
 if __name__ == "__main__":

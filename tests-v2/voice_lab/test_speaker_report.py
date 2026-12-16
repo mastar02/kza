@@ -29,7 +29,11 @@ def runs(tmp_path, monkeypatch):
     }
     columns = {arm: encode(dict(id="b", clip=0, arm=arm)) for arm in report.ARMS}
     context = dict(
-        files={key: sha(v) for key, v in columns.items()}, source=dict(git="d" * 40)
+        schema="nexa-ks2-reads-v1",
+        synthetic_only=True,
+        production_authorized_by_report=False,
+        files={key: sha(v) for key, v in columns.items()},
+        source=dict(git="d" * 40),
     )
     homes = {}
     for k, producer in report.BRAINS.items():
@@ -192,4 +196,64 @@ def test_changes_during_adjudication_leave_no_certificate(runs, monkeypatch):
     monkeypatch.setattr(sys.modules["speaker_diff"], "compare", change)
     with pytest.raises(Invalid):
         report.run(*runs)
+    assert not (root / (label + ".json")).exists()
+
+
+@pytest.mark.parametrize("fault", ["tag", "schema", "synthetic", "authorized"])
+def test_rejects_an_unexpected_capture_or_reader_identity(runs, monkeypatch, fault):
+    root, label, capture, _, _ = runs
+    loader = sys.modules["speaker_reads"]
+    original = loader.load_verified
+
+    def changes(*args):
+        got = original(*args)
+        key, value = {
+            "schema": ("schema", "other"),
+            "synthetic": ("synthetic_only", 1),
+            "authorized": ("production_authorized_by_report", True),
+        }[fault]
+        got[-1][key] = value
+        return got
+
+    if fault == "tag":
+        capture[0] = "../rc40ks2a1"
+    else:
+        monkeypatch.setattr(loader, "load_verified", changes)
+    with pytest.raises(Invalid):
+        report.run(*runs)
+    assert not (root / (label + ".json")).exists()
+
+
+@pytest.mark.parametrize(
+    "error,rc,reason",
+    [
+        (ImportError, 3, "unavailable"),
+        (TypeError, 4, "internal error"),
+        (Invalid, 2, "rejected"),
+    ],
+)
+def test_cli_returns_distinct_fixed_failures(
+    runs, monkeypatch, capsys, error, rc, reason
+):
+    root, label, capture, reader, homes = runs
+
+    def fail(groups):
+        raise error("do not report me")
+
+    monkeypatch.setattr(sys.modules["speaker_diff"], "compare", fail)
+    argv = [
+        str(root),
+        label,
+        "--capture",
+        *capture,
+        "--reader",
+        *reader,
+        "--before",
+        *homes["before"],
+        "--after",
+        *homes["after"],
+    ]
+    assert report.main(argv) == rc
+    output = capsys.readouterr()
+    assert output.out == f"KS2 {reason}\n" and output.err == ""
     assert not (root / (label + ".json")).exists()
