@@ -3,11 +3,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from importlib.util import module_from_spec, spec_from_file_location
+from itertools import product
 import json
 from pathlib import Path
+import runpy
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import pytest
 
@@ -70,14 +74,14 @@ def coverage(n=750, p=11, q=8, both=3, a=4, b=1, pair=2, ca=1, cb=2, cab=1):
     return b"".join(field(i, v) for i, v in enumerate(values, 1) if v)
 
 
-def pc_client(snapshot):
+def pc_client(snapshot, version="pc1"):
     class Client:
         def unary_unary(self, path):
             assert path == "/nexa.v1.AudioService/GetMicrophones"
 
             def call(body, *, timeout, wait_for_ready, metadata):
                 assert not body and timeout == 2 and not wait_for_ready
-                assert metadata == (("x-nexa-probe-coverage", "pc1"),)
+                assert metadata == (("x-nexa-probe-coverage", version),)
                 if isinstance(snapshot, Exception):
                     raise snapshot
                 return snapshot
@@ -150,6 +154,174 @@ def test_private_wake_coverage_failure_is_silent(capsys):
     ):
         assert watch.private_coverage(pc_client(payload)) == 1
         assert capsys.readouterr() == ("", "")
+
+
+def starts(*counts):
+    return b"".join(field(i, v) for i, v in enumerate(counts, 1) if v)
+
+
+@pytest.mark.parametrize(
+    "args,version,code",
+    [
+        (["private-coverage"], "pc1", 0),
+        (["private-starts"], "pc2", 0),
+        (["private-starts", "extra"], None, 2),
+    ],
+)
+def test_private_modes_use_only_the_requested_unix_projection(
+    args, version, code, monkeypatch, capsys
+):
+    observed = {
+        "observed": 11,
+        "no_speech": 1,
+        "incomplete": 2,
+        "completed": 3,
+        "quiet_observed": 5,
+        "quiet_no_speech": 0,
+        "quiet_incomplete": 1,
+        "quiet_completed": 2,
+    }
+    data = coverage()
+    row = {
+        "measured_frames": 750,
+        "primary_frames": 11,
+        "probe_frames": 8,
+        "both_frames": 3,
+        "primary_alone": 4,
+        "probe_alone": 1,
+        "together": 2,
+        "censored_primary": 1,
+        "censored_probe": 2,
+        "censored_both": 1,
+    }
+    if version == "pc2":
+        data += field(11, starts(*observed.values()))
+        row["starts"] = observed
+    payload = b"".join(
+        mic(room, more=field(18, data)) for room in reversed(watch.ROOMS)
+    )
+    opened = []
+
+    def channel(target, *, options):
+        opened.append(target)
+        assert ("grpc.default_authority", "localhost") in options
+        return pc_client(payload, version)("audio")
+
+    monkeypatch.setitem(sys.modules, "grpc", SimpleNamespace(insecure_channel=channel))
+    monkeypatch.setattr(sys, "argv", ["watch_audio.py", *args])
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(SCRIPTS / "watch_audio.py"), run_name="__main__")
+    assert result.value.code == code
+    output = capsys.readouterr()
+    if not version:
+        assert not opened and output == ("", "")
+        return
+    assert opened == [f"unix:///run/user/{watch.os.getuid()}/nexa/audio.sock"]
+    expected = {room.decode(): row for room in watch.ROOMS}
+    assert (
+        output.err == ""
+        and output.out == json.dumps(expected, separators=(",", ":")) + "\n"
+    )
+    ordinary = b"".join(mic(room) for room in reversed(watch.ROOMS))
+    assert observe(payload + field(5, 1)) == observe(ordinary + field(5, 1))
+
+
+def test_private_starts_distinguishes_missing_rooms_empty_blocks_and_large_pending(
+    capsys,
+):
+    empty = field(18, field(1, 750) + field(11, b""))
+    count = ((1 << 64) - 1) // 750 * 750
+    maximum = field(1, count) + field(2, count)
+    pending = field(18, maximum + field(11, starts(count, 0, 0, 0, count)))
+    payload = (
+        mic(b"escritorio", more=empty)
+        + mic(b"living", more=pending)
+        + mic(b"cocina")
+        + mic(b"hall")
+    )
+    assert watch.private_coverage(pc_client(payload, "pc2"), starts=True) == 3
+    output = capsys.readouterr()
+    assert not output.err and "private" not in output.out
+    rows = json.loads(output.out)
+    assert rows["hall"] is rows["cocina"] is None
+    assert rows["escritorio"]["starts"] == dict.fromkeys(watch._STARTS, 0)
+    assert rows["living"]["starts"]["quiet_observed"] == count
+    assert watch.private_coverage(pc_client(payload)) == 1
+    assert capsys.readouterr() == ("", "")
+
+
+def test_private_starts_accepts_exactly_the_feasible_two_frame_partitions():
+    # Enumerate actual event assignments, including pending starts, independently
+    # of the decoder's arithmetic. Each event can be quiet or non-quiet.
+    possible = set()
+    for n in range(3):
+        for events in product(range(8), repeat=n):
+            counts = [0] * 8
+            for event in events:
+                quiet, outcome = divmod(event, 4)
+                for offset in (0, 4) if quiet else (0,):
+                    counts[offset] += 1
+                    if outcome:
+                        counts[offset + outcome] += 1
+            possible.add(tuple(counts))
+    for counts in product(range(3), repeat=8):
+        data = starts(*counts)
+        if counts in possible:
+            assert tuple(watch.starts_block(data, 2).values()) == counts
+        else:
+            with pytest.raises(ValueError):
+                watch.starts_block(data, 2)
+
+
+def test_private_starts_rejects_old_invalid_or_inconsistent_snapshots_silently(capsys):
+    valid = coverage() + field(11, b"")
+    block = field(18, valid)
+    rest = b"".join(mic(room, more=block) for room in watch.ROOMS[1:])
+    old = b"".join(mic(room) for room in watch.ROOMS)
+    assert watch.private_coverage(pc_client(old)) == 3
+    assert json.loads(capsys.readouterr().out) == {
+        room.decode(): None for room in watch.ROOMS
+    }
+    bad = [
+        RuntimeError("private_do_not_return"),
+        old,
+        rest,
+        mic(more=block, age=2000) + rest,
+        mic(more=block, state=4) + rest,
+        mic(more=block + block) + rest,
+        mic(more=block) + mic() + rest,
+        mic(more=block + field(19, 1)) + rest,
+        mic(more=block) + rest + field(6, 0),
+        mic(more=block) + rest + field(5, 1) * 2,
+    ]
+    for blob in [
+        coverage(),
+        coverage(n=749) + field(11, b""),
+        valid + field(11, b""),
+        valid + field(12, 1),
+        valid + field(1, 750),
+        coverage() + field(11, 1),
+        # Four bytes that would also decode as a valid starts message.
+        coverage() + encode(11 << 3 | 5) + starts(1, 1),
+    ]:
+        bad.append(mic(more=field(18, blob)) + rest)
+    for blob in [
+        starts(12),
+        starts(11, 0, 0, 10, 2),
+        field(1, b"private_do_not_return"),
+        field(1, 0) * 2,
+        field(1, 1 << 64),
+        field(8, 1 << 64),
+        field(9, 0),
+        field(0, 0),
+        field(1, 0.5),
+        bytes([8, 128]),
+        bytes([8, 129, 0]),
+    ]:
+        bad.append(mic(more=field(18, coverage() + field(11, blob))) + rest)
+    for i, payload in enumerate(bad):
+        assert watch.private_coverage(pc_client(payload, "pc2"), starts=True) == 1, i
+        assert capsys.readouterr() == ("", ""), i
 
 
 def observe(rooms, before=None, after=None, brain=None):

@@ -114,27 +114,34 @@ def process():
 
 
 # Wire types del contrato nexa.v1. Se preservan las entradas repeated.
-def varint(buf, pos):
+def varint(buf, pos, strict=False):
     value = 0
     for shift in range(0, 70, 7):
         byte = buf[pos]
         pos += 1
         value |= (byte & 127) << shift
         if byte < 128:
+            if strict and (value >= 1 << 64 or (shift and not byte)):
+                raise ValueError()
             return value, pos
     raise ValueError()
 
 
-def fields(buf):
+def fields(buf, wires=None):
+    # Only a caller requesting an exact schema rejects non-canonical varints
+    # and wrong wire types before fixed-width data could look like a message.
+    strict = wires is not None
     pos = 0
     while pos < len(buf):
-        tag, pos = varint(buf, pos)
+        tag, pos = varint(buf, pos, strict)
         wire = tag & 7
+        if strict and wires.get(tag >> 3) != wire:
+            raise ValueError()
         if wire == 0:
-            value, pos = varint(buf, pos)
+            value, pos = varint(buf, pos, strict)
         else:
             if wire == 2:
-                size, pos = varint(buf, pos)
+                size, pos = varint(buf, pos, strict)
             elif wire in (1, 5):
                 size = 8 if wire == 1 else 4
             else:
@@ -568,8 +575,48 @@ _COVERAGE = (
 )
 
 
-def coverage_block(data):
-    row = singular(fields(data))
+_STARTS = (
+    "observed",
+    "no_speech",
+    "incomplete",
+    "completed",
+    "quiet_observed",
+    "quiet_no_speech",
+    "quiet_incomplete",
+    "quiet_completed",
+)
+_PC2_SNAPSHOT = {1: 0, 2: 0, 3: 2, 4: 0, 5: 0}
+_PC2_MIC = {
+    **dict.fromkeys(range(1, 19), 0),
+    **dict.fromkeys((1, 2, 3, 16, 17, 18), 2),
+    5: 5,
+}
+_PC2_COVERAGE = {**dict.fromkeys(range(1, 11), 0), 11: 2}
+_PC2_STARTS = dict.fromkeys(range(1, 9), 0)
+
+
+def starts_block(data, primary_frames):
+    row = singular(fields(data, _PC2_STARTS))
+    counts = [number(row.get(tag, 0)) for tag in _PC2_STARTS]
+    all_starts, quiet = counts[:4], counts[4:]
+    # Unresolved attempts form a fourth outcome. A break can prevent the
+    # endpoint from ever being assigned, including across a block boundary.
+    pending = all_starts[0] - sum(all_starts[1:])
+    quiet_pending = quiet[0] - sum(quiet[1:])
+    if (
+        all_starts[0] > primary_frames
+        or any(q > n for q, n in zip(quiet, all_starts, strict=True))
+        or not 0 <= quiet_pending <= pending
+    ):
+        raise ValueError()
+    return dict(zip(_STARTS, counts, strict=True))
+
+
+def coverage_block(data, *, starts=False):
+    row = singular(fields(data, _PC2_COVERAGE if starts else None))
+    if starts and 11 not in row:
+        raise ValueError()
+    outcomes = row.pop(11) if starts else None
     if not row.keys() <= set(range(1, len(_COVERAGE) + 1)):
         raise ValueError()
     counts = [number(row.get(tag, 0)) for tag in range(1, len(_COVERAGE) + 1)]
@@ -585,22 +632,30 @@ def coverage_block(data):
         or right + c_right + pair + c_pair > q
     ):
         raise ValueError()
-    return dict(zip(_COVERAGE, counts, strict=True))
+    result = dict(zip(_COVERAGE, counts, strict=True))
+    if starts:
+        result["starts"] = starts_block(outcomes, p)
+    return result
 
 
-def coverage_snapshot(channel):
+def coverage_snapshot(channel, *, starts=False):
     call = channel.unary_unary("/nexa.v1.AudioService/GetMicrophones")
     payload = call(
         b"",
         timeout=2,
         wait_for_ready=False,
-        metadata=(("x-nexa-probe-coverage", "pc1"),),
+        metadata=(("x-nexa-probe-coverage", "pc2" if starts else "pc1"),),
     )
     rooms = {}
-    for tag, mic in fields(payload):
+    seen = set()
+    for tag, mic in fields(payload, _PC2_SNAPSHOT if starts else None):
         if tag != 3:
+            if starts:
+                if tag in seen:
+                    raise ValueError()
+                seen.add(tag)
             continue
-        data = singular(fields(mic))
+        data = singular(fields(mic, _PC2_MIC if starts else None))
         room = data[1]
         if room not in ROOMS or room in rooms:
             raise ValueError()
@@ -612,16 +667,17 @@ def coverage_snapshot(channel):
                 or number(data[10]) >= 2000
             ):
                 raise ValueError()
-            rooms[room] = coverage_block(data[18])
-    if set(rooms) != set(ROOMS):
+            rooms[room] = coverage_block(data[18], starts=starts)
+    # No witnessed block is indistinguishable from a pre-PC2 daemon.
+    if set(rooms) != set(ROOMS) or (starts and not any(rooms.values())):
         raise ValueError()
     return {name.decode("ascii"): rooms[name] for name in ROOMS}
 
 
-def private_coverage(connect):
+def private_coverage(connect, *, starts=False):
     try:
         with connect("audio") as audio:
-            result = coverage_snapshot(audio)
+            result = coverage_snapshot(audio, starts=starts)
     except Exception:
         # RPC failures and malformed payloads must not disclose their content.
         return 1
@@ -649,6 +705,8 @@ if __name__ == "__main__":
 
     if sys.argv[1:] == ["private-coverage"]:
         raise SystemExit(private_coverage(client))
+    if sys.argv[1:] == ["private-starts"]:
+        raise SystemExit(private_coverage(client, starts=True))
     if sys.argv[1:] == ["human"]:
         with client("audio") as channel:
             print(datetime.now(timezone.utc).isoformat(timespec="seconds"))
