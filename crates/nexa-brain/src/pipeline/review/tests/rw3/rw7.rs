@@ -5,15 +5,17 @@ use std::cell::Cell;
 
 mod controls;
 mod report;
+mod rw9;
 
 tokio::task_local! {
     static DEFERRED: Cell<usize>;
 }
 
-fn eligible(window: &Vault, now: u64) -> Option<usize> {
+fn eligible(window: &Vault, now: u64, inserted: bool) -> Option<usize> {
     let archive = window.archive.as_ref()?;
     if window.closed.is_cancelled()
         || !archive.rw7_running(now)
+        || !rw9::allowed(window, now, inserted)
         || window.next_expiry(now)? <= Instant::now() + COMPARISON_RPC
     {
         return None;
@@ -29,7 +31,7 @@ pub(in crate::pipeline::review) fn before(
     if !matches!(capture, Capture::Conversation(..)) {
         return None;
     }
-    DEFERRED.try_with(|_| eligible(window, now)).ok()?
+    DEFERRED.try_with(|_| eligible(window, now, false)).ok()?
 }
 
 pub(in crate::pipeline::review) fn deferred(
@@ -42,7 +44,7 @@ pub(in crate::pipeline::review) fn deferred(
     let Some(count) = before else {
         return false;
     };
-    if eligible(window, now) != Some(count + 1) {
+    if eligible(window, now, true) != Some(count + 1) {
         return false;
     }
     DEFERRED.with(|n| n.set(n.get() + 1));
@@ -73,16 +75,19 @@ fn calendar(shape: &str, period: u64) -> (Vec<Clip>, u64) {
     (clips, 24 / group * period)
 }
 
+fn plans() -> impl Iterator<Item = (&'static str, u64)> {
+    ["even", "together", "burst"]
+        .into_iter()
+        .flat_map(|shape| [6, 10, 20].map(|period| (shape, period)))
+        .chain([("talk", 9), ("quartets", 9)])
+}
+
 #[tokio::test(start_paused = true)]
 #[ignore = "RW7 synthetic paired service curve; aggregate JSON only"]
 async fn rw7_ambient_service_curve() -> Result<(), BrainError> {
     let purge_interrupted = controls::rejected().await?;
     let mut totals = report::Totals::default();
-    let plans = ["even", "together", "burst"]
-        .into_iter()
-        .flat_map(|shape| [6, 10, 20].map(|period| (shape, period)))
-        .chain([("talk", 9), ("quartets", 9)]);
-    for (shape, period) in plans {
+    for (shape, period) in plans() {
         let (clips, cutoff) = calendar(shape, period);
         for cpu in [4300, 5000] {
             for signal in [290, 400] {

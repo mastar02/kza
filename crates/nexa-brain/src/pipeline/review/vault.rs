@@ -157,6 +157,13 @@ impl Vault {
         Some(())
     }
 
+    #[cfg(test)]
+    pub(super) fn rw9_no_padding(&self) -> bool {
+        self.clips.len() < LIMIT
+            && self.erased.is_empty()
+            && self.clips.iter().all(|c| !c.trials.contains(&None))
+    }
+
     // A wall-clock step can move a different clip to the front, even when
     // admission happened in monotonic order. Never start a decode that
     // would delay either kind of expiry in this single-consumer worker.

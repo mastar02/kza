@@ -45,7 +45,7 @@ impl MlClient for AmbientLane {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Event {
+pub(super) enum Event {
     Append,
     LiveBefore,
     LiveAfter,
@@ -61,8 +61,17 @@ enum Event {
 }
 
 async fn witness(event: Event) -> Result<bool, BrainError> {
+    witness_for(event, DIRECT).await
+}
+
+pub(super) async fn witness_for(event: Event, kind: &'static str) -> Result<bool, BrainError> {
+    let cpu_ms = match kind {
+        DIRECT => 8000,
+        TALK => 6000,
+        _ => unreachable!(),
+    };
     let lane = Arc::new(Lane {
-        clips: vec![Clip::new(0, DIRECT, 0)],
+        clips: vec![Clip::new(0, kind, 0)],
         cost: [215, 215, 4300, 290],
         residual: true,
         calls: Mutex::default(),
@@ -79,7 +88,7 @@ async fn witness(event: Event) -> Result<bool, BrainError> {
     let active = || {
         let calls = lane.calls.lock().unwrap();
         let c = calls.last().unwrap();
-        assert_eq!((c.stage, c.start, c.result), (CPU, at(8000), "running"));
+        assert_eq!((c.stage, c.start, c.result), (CPU, at(cpu_ms), "running"));
         assert_eq!(review.lock().last_live, start);
     };
     let feed = async {
@@ -139,7 +148,8 @@ async fn witness(event: Event) -> Result<bool, BrainError> {
                 let status = review
                     .status(if fresh { brain.now() } else { checked })
                     .await;
-                assert_eq!(status.saved_requests, u32::from(fresh));
+                assert_eq!(status.saved_requests, u32::from(fresh && kind == DIRECT));
+                assert_eq!(status.saved_segments, u32::from(fresh && kind == TALK));
                 false
             }
             Event::PageExpiry => {
