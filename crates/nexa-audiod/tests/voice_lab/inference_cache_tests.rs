@@ -343,6 +343,78 @@ fn only_the_new_policy_carries_the_nonmerge_marker() {
     });
     let mut separate = ordinary.clone();
     separate["probe_subordinate"] = json!(true);
-    assert_eq!(policy(0.40, 0, 0, Some(0.90), false), ordinary);
-    assert_eq!(policy(0.40, 0, 0, Some(0.90), true), separate);
+    assert_eq!(policy(0.40, 0, 0, Some(0.90), false, 0), ordinary);
+    assert_eq!(policy(0.40, 0, 0, Some(0.90), true, 0), separate);
+}
+
+#[test]
+fn guard_pressure_distinguishes_both_trials_and_preserves_the_control_policy() {
+    use std::ffi::OsStr;
+
+    let mut request = key();
+    request.primary[0] = PRIMARY_HEAD.into();
+    request.probe = None;
+    for (manifest, sha) in GUARD_CACHES {
+        request.manifest = manifest.into();
+        for (flag, expected) in [("0", 0), ("3", 3), ("9", 9)] {
+            let count = guard_pressure(OsStr::new(flag), &request, Some(sha), 0.4, 0, false);
+            assert_eq!(count, expected);
+            let mut expected_policy = json!({
+                "threshold":0.40_f32, "settle_ms":0, "probe_min":null, "probe_delay_ms":0
+            });
+            if expected != 0 {
+                expected_policy["guard_rejections"] = json!(expected);
+            }
+            assert_eq!(policy(0.40, 0, 0, None, false, count), expected_policy);
+        }
+    }
+}
+
+#[test]
+fn guard_pressure_demands_canonical_flags_matching_read_cache_and_ordinary_heads() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (manifest, sha) = GUARD_CACHES[0];
+    let mut request = key();
+    request.manifest = manifest.into();
+    request.primary[0] = PRIMARY_HEAD.into();
+    request.probe = None;
+    let rejects = |flag: &OsStr, request: &Key, cache: Option<&str>, threshold, settle, paced| {
+        assert!(
+            std::panic::catch_unwind(|| {
+                guard_pressure(flag, request, cache, threshold, settle, paced)
+            })
+            .is_err()
+        );
+    };
+    for flag in ["", "00", "+3", "03", "-9", "1", "6", "10", "3 ", "0.0"] {
+        rejects(OsStr::new(flag), &request, Some(sha), 0.4, 0, false);
+    }
+    rejects(
+        OsStr::from_bytes(&[0xff]),
+        &request,
+        Some(sha),
+        0.4,
+        0,
+        false,
+    );
+    for flag in ["0", "3", "9"].map(OsStr::new) {
+        rejects(flag, &request, None, 0.4, 0, false);
+        rejects(flag, &request, Some(GUARD_CACHES[1].1), 0.4, 0, false);
+        rejects(flag, &request, Some(sha), 0.45, 0, false);
+        rejects(flag, &request, Some(sha), 0.4, 720, false);
+        rejects(flag, &request, Some(sha), 0.4, 0, true);
+        let mutations: [fn(&mut Key); 4] = [
+            |k| k.primary[0].clear(),
+            |k| k.bank = false,
+            |k| k.probe = key().probe,
+            |k| k.manifest = PAIRS.0.into(),
+        ];
+        for mutate in mutations {
+            let mut other = request.clone();
+            mutate(&mut other);
+            rejects(flag, &other, Some(sha), 0.4, 0, false);
+        }
+    }
 }

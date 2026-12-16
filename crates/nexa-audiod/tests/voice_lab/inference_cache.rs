@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 use super::RawWake;
 
 const FORMAT: &str = "nexa-synthetic-inference-v1";
-// The ordinary cache accepts arbitrary heads. Only the subordinate trial
-// binds their identities as well as checking the recorded inference key.
+// The ordinary cache accepts arbitrary heads. The subordinate and guard
+// trials also bind the reference head beyond checking the inference key.
 const PRIMARY_HEAD: &str = "9d72210e285f2b6b940b7ebd686154552fa02d70d8084b72289674d5421fac11";
 const P12_HEAD: &str = "9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184";
 const PAIRS: (&str, usize) = (
@@ -43,6 +43,21 @@ const BANKS: [(&str, usize); 4] = [
     ),
     // 72 deterministic two-utterance sequences at five fixed gaps.
     PAIRS,
+];
+// Pre-registered caches. A stored probe is fine, a requested one is not.
+const GUARD_CACHES: [(&str, &str); 3] = [
+    (
+        BANKS[0].0,
+        "bf04c1b58835283fb2e5898f8bc898c0ccdd9272b1a77201f1fec11ed5126246",
+    ),
+    (
+        BANKS[1].0,
+        "dc7d95751a90c2ec4ee28b3bcbff9c751c9d19cb7e176b9dd4019f89a15d5dde",
+    ),
+    (
+        BANKS[2].0,
+        "567af3f06d781237a154c8f6a3d89c8718750ca1711eb3655fa6dffa7cff55ae",
+    ),
 ];
 
 fn hex(bytes: &[u8]) -> String {
@@ -550,6 +565,7 @@ fn follow_report(value: Option<&std::ffi::OsStr>, replay: bool, bank: (&str, usi
 }
 
 pub(super) struct Cache {
+    guard_rejections: u8,
     cadence: Vec<Value>,
     follows: Option<Vec<Value>>,
     path: PathBuf,
@@ -567,12 +583,39 @@ pub(super) struct Cache {
     frames: usize,
 }
 
+fn guard_pressure(
+    flag: &std::ffi::OsStr,
+    key: &Key,
+    loaded: Option<&str>,
+    threshold: f32,
+    settle_ms: u64,
+    paced: bool,
+) -> u8 {
+    assert!(
+        threshold == 0.40
+            && settle_ms == 0
+            && !paced
+            && key.bank
+            && key.primary[0] == PRIMARY_HEAD
+            && key.probe.is_none()
+            && loaded.is_some_and(|sha| GUARD_CACHES.contains(&(key.manifest.as_str(), sha))),
+        "guard pressure requires a registered .40 read replay with reference heads and no probe"
+    );
+    match flag.to_str() {
+        Some("0") => 0,
+        Some("3") => 3,
+        Some("9") => 9,
+        _ => panic!("guard rejections must be exactly 0, 3 or 9"),
+    }
+}
+
 fn policy(
     threshold: f32,
     settle_ms: u64,
     probe_delay_ms: u64,
     probe_min: Option<f32>,
     subordinate: bool,
+    guard_rejections: u8,
 ) -> Value {
     let mut value = json!({
         "threshold":threshold, "settle_ms":settle_ms, "probe_min":probe_min,
@@ -581,10 +624,31 @@ fn policy(
     if subordinate {
         value["probe_subordinate"] = json!(true);
     }
+    if guard_rejections != 0 {
+        value["guard_rejections"] = json!(guard_rejections);
+    }
     value
 }
 
 impl Cache {
+    pub(super) fn configure_guard_pressure(
+        &mut self,
+        flag: &std::ffi::OsStr,
+        threshold: f32,
+        settle_ms: u64,
+        paced: bool,
+    ) -> u8 {
+        self.guard_rejections = guard_pressure(
+            flag,
+            &self.request,
+            self.loaded.as_deref(),
+            threshold,
+            settle_ms,
+            paced,
+        );
+        self.guard_rejections
+    }
+
     pub(super) fn paced_pairs_only(&self) -> bool {
         self.loaded.is_some()
             && self.follows.is_none()
@@ -670,6 +734,7 @@ impl Cache {
             )
         };
         Some(Self {
+            guard_rejections: 0,
             path,
             report,
             assets,
@@ -765,7 +830,7 @@ impl Cache {
             "schema":FORMAT,"mode":mode,"cases":self.count,"frames":self.frames,
             "capture_sha256":sha(&self.capture),"cache_sha256":cache_sha,
             "requested":self.request,"stored":stored_key,
-            "policy":policy(threshold,settle_ms,probe_delay_ms,probe_min,subordinate),
+            "policy":policy(threshold,settle_ms,probe_delay_ms,probe_min,subordinate,self.guard_rejections),
             "trace_wake_timing":trace,"recorded_wake_sum_ms":self.native_ms,
             "replay_lookup_sum_ms":replay_lookup,
             "pipeline_wall_sum_ms":self.wall_ms,"parakeet":"live",
