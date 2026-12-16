@@ -340,7 +340,6 @@ async fn simulate(
     seconds: u64,
     cpu: u64,
     signal: u64,
-    target: bool,
     residual: bool,
 ) -> Result<Run, BrainError> {
     let lane = Arc::new(Lane {
@@ -363,24 +362,11 @@ async fn simulate(
             sleep_until(start + Duration::from_secs(tick)).await;
             let grant = session.renew(&clear, brain.now()).unwrap();
             while let Some(&clip) = lane.clips.get(arrivals.len()) {
-                if target && clip.kind == CUT {
-                    // At most one authenticated incomplete capture per renewal.
-                    if !lane.calls.lock().unwrap().last().is_some_and(|c| {
-                        c.row == 0
-                            && c.stage == CPU
-                            && c.result == "running"
-                            && c.start.elapsed() >= Duration::from_millis(500)
-                    }) {
-                        break;
-                    }
-                } else if tick < clip.due {
+                if tick < clip.due {
                     break;
                 }
                 admit(&brain, &mut session, &grant, arrivals.len(), clip);
                 arrivals.push(Instant::now());
-                if target {
-                    break;
-                }
             }
             if arrivals.len() == lane.clips.len() {
                 break;
@@ -406,25 +392,32 @@ async fn simulate(
 #[tokio::test(start_paused = true)]
 async fn rw3_incomplete_notifications_can_exhaust_a_direct_comparison_in_idle_time()
 -> Result<(), BrainError> {
-    for target in [false, true] {
+    // RW4. Repeat exactly the same arrivals even if the consumer changes.
+    for (target, arrivals) in [(false, [13, 22, 31, 40]), (true, [9, 11, 18, 21])] {
         let plan = (0..5)
             .map(|i| {
                 if i == 0 {
                     Clip::new(0, DIRECT, 0)
                 } else {
-                    Clip::new(i, CUT, 13 + 9 * (i as u64 - 1))
+                    Clip::new(i, CUT, arrivals[i - 1])
                 }
             })
             .collect();
-        let run = simulate(plan, 90, 4300, 290, target, false).await?;
+        let run = simulate(plan, 90, 4300, 290, false).await?;
         let cpu = run
             .calls
             .iter()
             .filter(|c| c.row == 0 && c.stage == CPU)
             .map(|c| c.result)
             .collect::<Vec<_>>();
+        let starts = run
+            .calls
+            .iter()
+            .filter(|c| c.row == 0 && c.stage == CPU)
+            .map(|c| (c.start - run.arrivals[0]).as_millis())
+            .collect::<Vec<_>>();
         eprintln!(
-            "RW3 targeted={target} direct CPU={cpu:?} cause={:?}",
+            "RW4 incomplete_s={arrivals:?} direct_start_ms={starts:?} direct_cpu={cpu:?} cause={:?}",
             run.failures[0]
         );
         if target {
@@ -440,7 +433,7 @@ async fn rw3_incomplete_notifications_can_exhaust_a_direct_comparison_in_idle_ti
 
 #[tokio::test(start_paused = true)]
 async fn rw3_timeout_is_terminal_and_does_not_cost_the_other_passes() -> Result<(), BrainError> {
-    let run = simulate(vec![Clip::new(0, DIRECT, 0)], 40, 19000, 400, false, false).await?;
+    let run = simulate(vec![Clip::new(0, DIRECT, 0)], 40, 19000, 400, false).await?;
     assert_eq!(run.failures[0].as_deref(), Some("timeout"));
     assert_eq!(run.calls.iter().filter(|c| c.result == "done").count(), 7);
     Ok(())
@@ -465,7 +458,7 @@ async fn rw3_service_curve() -> Result<(), BrainError> {
                             Clip::new(i, [DIRECT, CUT, TALK][i % 3], due)
                         })
                         .collect();
-                    let run = simulate(clips, 24 * period, cpu, signal, false, true).await?;
+                    let run = simulate(clips, 24 * period, cpu, signal, true).await?;
                     let report = metrics::summary(&run, shape, period, cpu, signal);
                     eprintln!("RW3={report}");
                 }
