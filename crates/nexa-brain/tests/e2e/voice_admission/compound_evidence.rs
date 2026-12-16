@@ -89,3 +89,128 @@ async fn a_compound_question_is_not_two_imperatives() -> Result {
 async fn a_question_in_the_verifier_alone_can_veto_both_lamps() -> Result {
     no_dispatch(ORDER, QUESTION).await
 }
+
+// Shared-target expansion copies the verb and joins tokens that were
+// not adjacent in the transcript. The intervening text can contain the
+// opening quote, while the final token can lose the closing one.
+#[tokio::test]
+async fn elided_quoted_targets_are_not_spoken_permission() -> Result {
+    const BOTH: &str = "Nexa, prendé la luz y la luz del hall.";
+    for (open, close) in [
+        ('«', '»'),
+        ('“', '”'),
+        ('‘', '’'),
+        ('"', '"'),
+        ('\'', '\''),
+        ('`', '`'),
+        ('‹', '›'),
+    ] {
+        let quoted = format!("Nexa, prendé la luz y {open}la luz del hall{close}.");
+        no_dispatch(&quoted, BOTH).await?;
+        no_dispatch(BOTH, &quoted).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn question_boundaries_survive_in_either_reading() -> Result {
+    for (order, question) in [
+        (ORDER, "Nexa, apagá la luz del hall y ¿prende la luz?"),
+        (ORDER, "¿Nexa apaga la luz del hall y prende la luz"),
+        (
+            "Nexa, encendé la luz y apagá la luz del hall.",
+            "Nexa, encendé la luz y apagá la luz del hall?",
+        ),
+        (
+            "Nexa, apagá la luz del hall y del living.",
+            "Nexa, ¿apaga la luz del hall y del living?",
+        ),
+        (
+            "Nexa, podés apagar la luz del hall y del living.",
+            "Nexa, ¿podés? ¿Apagar la luz del hall y del living?",
+        ),
+    ] {
+        for (primary, shadow, reason) in [
+            (question, order, "non_immediate:information_request"),
+            (order, question, "conflicting_action_evidence"),
+        ] {
+            let (turn, sent) = attempt(primary, shadow).await?;
+            assert!(sent.is_empty(), "{primary} / {shadow}: {turn} {sent:?}");
+            assert_eq!(turn["admitted"], false, "{primary} / {shadow}: {turn}");
+            assert_eq!(turn["reason"], reason, "{primary} / {shadow}: {turn}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn polite_requests_address_pauses_and_shared_targets_still_reach_both_lamps() -> Result {
+    let off_hall = json!(["/api/services/light/turn_off", {"entity_id": HALL}]);
+    let on_local = json!(["/api/services/light/turn_on", {"entity_id": LIVING}]);
+    let off_local = json!(["/api/services/light/turn_off", {"entity_id": LIVING}]);
+    let on_hall = json!(["/api/services/light/turn_on", {"entity_id": HALL}]);
+    for (text, expected) in [
+        (
+            "¿Nexa? Apagá la luz del hall y prendé la luz.",
+            [&off_hall, &on_local],
+        ),
+        (
+            "Nexa? Prendé la luz y apagá la luz del hall.",
+            [&on_local, &off_hall],
+        ),
+        (
+            "Nexa, prendé la luz y la luz del hall.",
+            [&on_local, &on_hall],
+        ),
+        (
+            "Nexa, ¿podés apagar la luz del hall y del living?",
+            [&off_hall, &off_local],
+        ),
+        (
+            "Nexa, podrías encender la luz del living y del hall?",
+            [&on_local, &on_hall],
+        ),
+    ] {
+        let (turn, sent) = attempt(text, text).await?;
+        assert_eq!(turn["path"], "PATH_TYPE_COMPOUND", "{text}: {turn}");
+        assert!(sent.iter().eq(expected), "{text}: {turn} {sent:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn questions_without_a_device_plan_keep_their_routes() -> Result {
+    for (text, path) in [
+        ("Nexa, ¿cómo está la luz?", "PATH_TYPE_FAST_DOMOTICS"),
+        ("Nexa, ¿qué hora es?", "PATH_TYPE_FAST_TIME"),
+    ] {
+        let (turn, sent) = attempt(text, text).await?;
+        assert_eq!(turn["admitted"], true, "{text}: {turn}");
+        assert_eq!(turn["path"], path, "{text}: {turn}");
+        assert!(sent.is_empty(), "{text}: {sent:?}");
+    }
+    // Even if the model proposes a change, the question is still chat.
+    let phrase = "¿cómo funcionan la luz del hall y la del living?";
+    let (mut h, ha, llm) = suggested_living_actions(&[(phrase, "turn_on", 0.99)]).await?;
+    h.capture_from(
+        "living",
+        "question",
+        &format!("Nexa, {phrase}"),
+        Kind::Command,
+        0.98,
+        "",
+    )
+    .await?;
+    let reply = receive(&mut h.spoken).await?;
+    h.playback().await?;
+    assert!(reply.starts_with("No "), "{reply}");
+    assert_eq!(
+        llm.received_requests()
+            .await
+            .ok_or("missing model requests")?
+            .len(),
+        1
+    );
+    assert!(posts(&ha).await?.is_empty());
+    h.stop().await
+}
