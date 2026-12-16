@@ -46,7 +46,8 @@ def _instrument(path, pin):
         onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, 1, None])
     )
     options = ort.SessionOptions()
-    options.intra_op_num_threads = options.inter_op_num_threads = 1
+    # Match PiperVoice.load's ORT threading defaults. A different reduction
+    # order changes float bits, even when durations and lengths are identical.
     options.log_severity_level = 3
     return ort.InferenceSession(
         model.SerializeToString(),
