@@ -215,6 +215,7 @@ def test_native_diagnostics_gate_the_last_file_only(
     monkeypatch.setattr(sm, "sys", SimpleNamespace(platform="linux", stderr=sys.stderr))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setattr(sm, "lineage", lambda: {})
+    monkeypatch.setattr(sm.build, "identify", lambda *_: {"fixture": True})
     monkeypatch.setattr(sm.exp, "outside", lambda path: path)
     monkeypatch.setattr(sm, "version", lambda _: "double")
     monkeypatch.setattr(m, "verify", lambda *_: ({}, {}))

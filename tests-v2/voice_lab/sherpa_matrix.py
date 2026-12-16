@@ -15,6 +15,7 @@ from pathlib import Path
 import experiment as exp
 import measure
 import recognize
+import sherpa_build as build
 import sherpa_diagnostics as diagnostics
 import sherpa_models as models
 from corpus import digest
@@ -22,6 +23,7 @@ from experiment import require
 from verifier_io import encode, save, sha
 
 FILES = (
+    "sherpa_build.py",
     "sherpa_models.py",
     "sherpa_diagnostics.py",
     "sherpa_inputs.py",
@@ -176,6 +178,7 @@ def run(root, name, out):
         "sm1_output",
     )
     source = lineage()
+    runtime = build.identify(name, so)
     state = models.verify(folder, name)
     out.mkdir(mode=0o700)
     start = time.perf_counter_ns()
@@ -197,7 +200,10 @@ def run(root, name, out):
         groups[group] = cohort(recognizer, root, group, out)
         print("completed", group, groups[group]["stats"]["n"], flush=True)
     require(
-        models.verify(folder, name) == state and lineage() == source, "sm1_environment"
+        models.verify(folder, name) == state
+        and lineage() == source
+        and build.identify(name, so) == runtime,
+        "sm1_environment",
     )
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return dict(
@@ -213,6 +219,7 @@ def run(root, name, out):
             numpy=np.__version__,
             soundfile=version("soundfile"),
             sherpa=so.__version__,
+            runtime=runtime,
             threads=2,
             method="greedy_search",
             provider="cpu",
