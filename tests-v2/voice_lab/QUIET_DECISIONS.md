@@ -122,3 +122,43 @@ lecturas consumidas). Lo incompleto compara el intervalo de una frase con el
 clip. Los fondos no tienen intervalo. Para ellos se registran `text_on_empty`
 y `control_effect`. El recuento de una marca agrupa su aparición en cualquier
 clip salvo las que declaran explícitamente otra posición.
+
+## Informe sellado de los tres escenarios
+
+Usar el checkout limpio del evaluador y una raíz absoluta `L` fuera de Git.
+Pasar los brazos en el mismo orden con que se generó la matriz de lecturas.
+Cada `--arm` contiene la letra, el nombre de la campaña de captura, su
+commit y el SHA256 de su `output.pins`. Se admiten 2 a 4 brazos, con a y b
+obligatorios. El directorio de lecturas y el de recibos son hijos distintos
+de la raíz. Los sellos esperados provienen del registro de la campaña.
+
+```sh
+informe="$L/rc38qd9p1.json"
+python -B tests-v2/voice_lab/quiet_report.py "$L" "$informe" \
+  --arm a "$CA" "$GA" "$SA" --arm b "$CB" "$GB" "$SB" \
+  --arm c "$CC" "$GC" "$SC" \
+  --reads "$LECTURAS" "$SHA_REPORT_JSON" \
+  --house "$RECIBOS" "$SHA_OUTPUT_PINS"
+```
+
+La carpeta de recibos contiene exclusivamente `commit` (Git del productor
+del lector y de Brain) e `input` (SHA256 de `report.json` del lector), ambos
+con LF, los JSONL originales `<letra>-<modo>.jsonl` y `output.pins` en el
+orden de `sha256sum commit input *.jsonl` con `LC_ALL=C`. Esta campaña exige
+al menos una publicación por brazo. Cada onda sin publicación queda en su
+denominador. El CLI verifica las entradas otra vez antes de publicar un
+archivo privado nuevo y devuelve su SHA256. Repetir la misma invocación en
+el mismo checkout agregando `--verify "$SHA_INFORME"` vuelve a calcular y
+compara cada byte sin sobrescribir. El árbol `decisions` tiene una entrada
+por modo, `silent`, `turn_on` y `turn_off`, con la estructura anterior.
+
+**Qué lectura se cuenta.** Las marcas `first_exact`, `first_nonexact` y
+`first_empty` describen la lectura neutral del clip cero. `nonexact`,
+`partial_admission`, `partial_effect`, `nonexact_without_effect` y
+`text_on_empty` usan la neutral de cada publicación. Esa referencia fija
+permite comparar la primera transcripción aunque Brain solicite otra.
+`reread` requiere que el recibo consigne más de una lectura utilizada.
+`named_switch` sólo considera las que Brain utilizó, incluida la segunda
+cuando corresponde, para medir qué evidencia pudo llegar al decisor.
+Los aciertos se basan en el recibo del mismo clip y los criterios anteriores.
+Nunca se elige la lectura que más se parezca a la respuesta esperada.
