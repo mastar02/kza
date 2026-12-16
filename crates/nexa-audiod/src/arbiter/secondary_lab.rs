@@ -159,10 +159,27 @@ impl QuietProof {
         }
     }
 
-    pub(crate) fn secondary_publication(&self, now: Instant) -> Option<bool> {
+    #[cfg(test)]
+    fn secondary_publication(&self, now: Instant) -> Option<bool> {
+        self.secondary_publication_for("", now)
+    }
+
+    pub(crate) fn secondary_publication_for(&self, room: &str, now: Instant) -> Option<bool> {
         let mut state = self.arbiter.state.lock().ok()?;
         if state.next_id != self.generation {
             return None;
+        }
+        if let Some(scene) = &state.scene {
+            let id = self.entry?;
+            let candidate = state
+                .secondary
+                .as_ref()?
+                .candidates
+                .iter()
+                .find(|v| v.id == id)?;
+            if !scene.clear(room, candidate.span.trigger) {
+                return None;
+            }
         }
         match state.secondary.as_mut() {
             Some(election) => election.reserve(self.entry?, now),

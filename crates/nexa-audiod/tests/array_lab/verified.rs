@@ -139,12 +139,19 @@ impl Evidence {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Selection {
+    Ordinary,
+    Election,
+    RoomVeto,
+}
+
 async fn trial(
     case: Case,
     inputs: Arc<[Input; 4]>,
     arm: Arm,
     order: [usize; 4],
-    election: bool,
+    selection: Selection,
 ) -> TrialResult {
     let service = simulated_service();
     let mut events = service
@@ -158,13 +165,13 @@ async fn trial(
             tx.send((event.unwrap(), Instant::now())).unwrap();
         }
     });
-    let arbiter = if election {
-        WakeArbiter::synthetic_secondary()
-    } else {
-        WakeArbiter::default()
+    let arbiter = match selection {
+        Selection::Ordinary => WakeArbiter::default(),
+        Selection::Election => WakeArbiter::synthetic_secondary(),
+        Selection::RoomVeto => WakeArbiter::synthetic_room_veto(),
     };
     let witnesses = Evidence {
-        election,
+        election: selection != Selection::Ordinary,
         trace: Trace::default(),
         calls: Calls::default(),
         inputs,
@@ -337,17 +344,27 @@ impl Totals {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "PR2. Synthetic only. See tests-v2/voice_lab/ARRAY_VERIFIED.md"]
 async fn synthetic_array_verified() {
-    matrix(false).await;
+    matrix(Selection::Ordinary).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "PR3. Opt-in secondary selection on deterministic synthetic inputs"]
 async fn synthetic_array_election() {
-    matrix(true).await;
+    matrix(Selection::Election).await;
 }
 
-async fn matrix(election: bool) {
-    let suite = if election { "PR3" } else { "PR2" };
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "PR4. Synthetic veto, no new source or authorization"]
+async fn synthetic_array_veto() {
+    matrix(Selection::RoomVeto).await;
+}
+
+async fn matrix(selection: Selection) {
+    let suite = match selection {
+        Selection::Ordinary => "PR2",
+        Selection::Election => "PR3",
+        Selection::RoomVeto => "PR4",
+    };
     const ARMS: [Arm; 3] = [Arm::Primary, Arm::Desk, Arm::All];
     let mut totals = ARMS.map(|_| Totals::default());
     for case in grid() {
@@ -358,7 +375,7 @@ async fn matrix(election: bool) {
             for (i, arm) in ARMS.into_iter().enumerate() {
                 let row = tokio::time::timeout(
                     Duration::from_secs(8),
-                    trial(case, inputs.clone(), arm, order, election),
+                    trial(case, inputs.clone(), arm, order, selection),
                 )
                 .await
                 .unwrap();
@@ -402,7 +419,7 @@ async fn rejected_shadow_leaves_a_counted_drop_and_no_delivery() {
             Arc::new(case.inputs()),
             Arm::Desk,
             [0, 1, 2, 3],
-            false,
+            Selection::Ordinary,
         ),
     )
     .await
