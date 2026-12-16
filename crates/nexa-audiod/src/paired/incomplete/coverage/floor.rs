@@ -1,5 +1,7 @@
 //! HF4. Only totals in a complete grant-bound coverage block can be read.
 use super::Floor;
+use crate::channel_comparison::{Frame, Totals};
+use crate::dsp::FRAME_SAMPLES;
 use crate::signal_watchdog::RUN_FRAMES;
 use nexa_proto::v1::PrivateChannelFloor;
 
@@ -7,9 +9,40 @@ use nexa_proto::v1::PrivateChannelFloor;
 pub(super) struct Meter {
     consecutive: usize,
     pub(super) totals: PrivateChannelFloor,
+    batch: Option<Totals>,
 }
 
 impl Meter {
+    /// No PCM here. Retain only the authenticated span of the most recent
+    /// non-overlapping 25-frame interval within this uninterrupted run.
+    pub(super) fn interval(&mut self, pair: Option<(Floor, Option<Frame>)>) -> Option<Totals> {
+        const LEN: usize = 25;
+        const _: () = assert!(RUN_FRAMES == 3 * LEN);
+        self.observe(pair.map(|(level, _)| level));
+        let Some((_, Some(frame))) = pair else {
+            self.batch = None;
+            return None;
+        };
+        let voice = self.totals.peer_voice.get_or_insert_default();
+        if self.consecutive <= RUN_FRAMES - LEN {
+            self.batch = None;
+            return None;
+        }
+        if (self.consecutive - 1).is_multiple_of(LEN) {
+            self.batch = Some(Totals::default());
+        }
+        self.batch = self
+            .batch
+            .and_then(|batch| batch.append(frame, FRAME_SAMPLES));
+        if !self.consecutive.is_multiple_of(LEN) {
+            return None;
+        }
+        // Include expired or unavailable spans in the denominator, even
+        // when the worker is busy. Absence of an assessment is not silence.
+        voice.opportunities = voice.opportunities.saturating_add(1);
+        self.batch.take()
+    }
+
     pub(super) fn observe(&mut self, pair: Option<Floor>) {
         let Some(level) = pair else {
             self.consecutive = 0;
@@ -88,9 +121,27 @@ mod tests {
     }
 
     #[test]
+    fn opportunity_at_75_and_every_25_never_inherits_the_previous_run() {
+        for n in [0, 25, 49, 50, 74, 75, 99, 100, 101, 751] {
+            let mut m = Meter::default();
+            for gap in [None, Some((Above, Some(Frame::default())))] {
+                for i in 1..=n {
+                    let batch = m.interval(Some((StrongPeer, Some(Frame::default()))));
+                    assert_eq!(batch.is_some(), i >= 75 && i % 25 == 0, "frame {i}");
+                }
+                assert!(m.interval(gap).is_none());
+            }
+            let v = m.totals.peer_voice.unwrap_or_default();
+            assert_eq!(v.opportunities, 2 * (n as u64 / 25).saturating_sub(2));
+            assert_eq!((v.assessed, v.speech_like), (0, 0));
+        }
+    }
+
+    #[test]
     fn counters_do_not_wrap() {
         let mut m = Meter {
             consecutive: 74,
+            batch: None,
             totals: PrivateChannelFloor {
                 paired_frames: u64::MAX,
                 low_frames: u64::MAX,

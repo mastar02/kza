@@ -23,14 +23,14 @@ fn floor_requires_complete_fresh_pairs_and_a_new_run_after_any_hole() {
     use Floor::{QuietPeer, StrongPeer};
     let mut m = Meter::default();
     let w = u64::from(WARM);
-    let read = |m: &mut Meter, generation, index, level| {
+    let read = |m: &mut Meter, generation, index, level: Option<Floor>| {
         m.measure(
             generation,
             point(index),
             Some((false, false)),
             PrimaryStep::Idle,
             true,
-            level,
+            level.map(|x| (x, None)),
         );
     };
     for i in 1..=w + 74 {

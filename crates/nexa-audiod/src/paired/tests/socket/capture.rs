@@ -82,7 +82,24 @@ enum Trial {
 
 async fn run(trial: Trial) {
     let measure = matches!(trial, Trial::Mono);
-    let service = service();
+    let mut service = service();
+    let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    if let Trial::Stereo(live) = trial {
+        let called = observed.clone();
+        let hub = Arc::get_mut(&mut service).unwrap().paired.as_mut().unwrap();
+        hub.peer = Some(Arc::new(move |pcm, valid| {
+            // The 75th low frame is the *last* quiet peer. A single
+            // off-by-one, channel swap or spliced partial frame fails this.
+            assert!(valid());
+            assert_eq!(pcm.len(), 25 * N * 2);
+            for (i, raw) in pcm.chunks_exact(2 * N).enumerate() {
+                let level = if i == 24 { 1_i16 } else { 512_i16 };
+                assert!(raw.chunks_exact(2).all(|pair| pair == level.to_le_bytes()));
+            }
+            called.fetch_add(1, std::sync::atomic::Ordering::Release);
+            Some(live == 0)
+        }));
+    }
     let hub = service.paired.as_ref().unwrap();
     let mut req = Request::new(SubscribeUtterancesRequest {
         include_ambient: true,
@@ -188,11 +205,30 @@ async fn run(trial: Trial) {
     let renewed = unix_ms();
     until(|| unix_ms() > renewed).await;
     if let Some(pairs) = stereo {
+        // Give the diagnostic an unambiguous slot before the next batch
+        // of this accelerated stream. No partial block is ever visible.
+        floor::through(&service, &pairs, 250).await;
+        until(|| observed.load(std::sync::atomic::Ordering::Acquire) == 1).await;
         floor::through(&service, &pairs, 420).await;
         coverage::verify_absent(&service, &witness).await;
         let _next = renew().await;
         floor::through(&service, &pairs, 840).await;
         floor::verify(&service, &witness).await;
+        let voice = coverage::view(&service, Some(witness.connect_info()), &["hf5"])
+            .await
+            .unwrap()
+            .channel_floor
+            .unwrap()
+            .peer_voice
+            .unwrap();
+        assert_eq!(voice.opportunities, 1);
+        assert_eq!(voice.assessed, 1);
+        assert_eq!(
+            voice.speech_like,
+            u64::from(matches!(trial, Trial::Stereo(0)))
+        );
+        assert_eq!(observed.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(coverage::view(&service, None, &["hf5"]).await.is_none());
         drop(public);
         coverage::verify_absent(&service, &witness).await;
         return finish.await;

@@ -363,6 +363,16 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         self
     }
 
+    /// Only a real private transport can host this optional CPU comparison.
+    /// This does not open a session, create a subscriber or load a model.
+    #[cfg(all(target_os = "linux", feature = "hardware"))]
+    pub fn with_private_peer_vad(mut self, path: std::path::PathBuf) -> Self {
+        if let Some(hub) = self.paired.as_mut() {
+            hub.with_peer_meter(path);
+        }
+        self
+    }
+
     pub(crate) fn capture_status_receiver(&self) -> watch::Receiver<CaptureControlStatus> {
         self.capture_status.clone()
     }

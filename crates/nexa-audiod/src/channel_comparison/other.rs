@@ -196,6 +196,12 @@ impl OtherRing {
         NonZeroU64::new(self.0.incarnation.load(Ordering::Acquire))
     }
 
+    pub(crate) fn still_current(&self, totals: &Totals) -> bool {
+        totals
+            .other
+            .is_some_and(|last| self.incarnation() == Some(last.incarnation))
+    }
+
     /// A changed frame boundary must be visible even if the lock is busy.
     /// Zero is terminal on exhaustion. Counters used by AEAD never reset here.
     pub(crate) fn invalidate(&self) {

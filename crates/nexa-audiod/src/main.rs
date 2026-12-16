@@ -315,11 +315,18 @@ where
     );
     let private_comparison =
         private_comparison && socket_path.file_name() == Some(sockets::AUDIO.as_ref());
-    let service = Arc::new(
-        AudioService::new(Arc::clone(&capture), amp, output, zones)?
-            .with_barge_in(bundle.core.audio.barge_in_enabled)
-            .with_private_comparison(private_comparison),
+    let service = AudioService::new(Arc::clone(&capture), amp, output, zones)?
+        .with_barge_in(bundle.core.audio.barge_in_enabled)
+        .with_private_comparison(private_comparison);
+    #[cfg(all(target_os = "linux", feature = "hardware"))]
+    let service = service.with_private_peer_vad(
+        bundle
+            .core
+            .paths
+            .models_dir
+            .join(&bundle.core.audio.silero_vad_model),
     );
+    let service = Arc::new(service);
     let mut socket = AudioSocket::bind(&socket_path).await?;
     let incoming = socket.incoming()?;
 
