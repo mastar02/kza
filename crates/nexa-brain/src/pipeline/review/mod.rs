@@ -1317,6 +1317,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_pending_pause_revokes_signal_trials_and_all_private_reads_before_disk_io() {
+        pending_pause_with_signal_trial(false).await;
+    }
+
+    #[tokio::test]
+    async fn ambient_signals_obey_pending_pause_generation_rotation_and_erasure() {
+        pending_pause_with_signal_trial(true).await;
+    }
+
+    async fn pending_pause_with_signal_trial(ambient: bool) {
         use nexa_proto::v1::{ChannelComparison, TranscribeResponse};
         let dir = tempfile::tempdir().unwrap();
         let review = Review::open(dir.path().join("policy"), vec!["living".into()], 10_000).await;
@@ -1326,24 +1335,46 @@ mod tests {
             .configure(all_present(&prior.revision), clock.clone())
             .await
             .unwrap();
+        let frames = if ambient { 10 } else { 1 };
         let u = AudioUtterance {
             utterance_id: "fixture-signal".into(),
+            kind: if ambient {
+                UtteranceKind::Ambient
+            } else {
+                UtteranceKind::Command
+            }
+            .into(),
+            speech_ratio: 0.85,
             channels: Some(ChannelComparison {
                 live_channel: Some(0),
-                voice_frames: 1,
+                voice_frames: frames,
                 background_frames: 0,
-                energy: vec![1280; 2],
-                voice_energy: vec![1280; 2],
+                energy: vec![1280 * u64::from(frames); 2],
+                voice_energy: vec![1280 * u64::from(frames); 2],
                 background_energy: vec![0; 2],
                 clipped_samples: vec![0; 2],
                 zero_frames: vec![0; 2],
             }),
-            pcm_f32le: (1_f32 / 32768.).to_le_bytes().repeat(1280),
+            pcm_f32le: (1_f32 / 32768.)
+                .to_le_bytes()
+                .repeat(1280 * frames as usize),
             ..command()
         };
         let request=serde_json::json!({"view":"private_review","room_id":"living","revision":active.revision,"before":0}).to_string();
-        let stage = || {
-            review.attempt(&u, 12_000);
+        let stage = |generation: &str| {
+            if ambient {
+                let speech = Speech {
+                    text: "fragmento sintético",
+                    vector: &[],
+                    model: "",
+                    control: 1,
+                    interrupted: false,
+                    reliable: false,
+                };
+                assert!(review.speech(&u, 12_000, generation, speech, None));
+            } else {
+                review.attempt(&u, 12_000);
+            }
             let after = Instant::now() - IDLE;
             review.lock().last_live = after;
             let take = || review.schedule(12_000, "es", false, after).1.unwrap();
@@ -1376,7 +1407,7 @@ mod tests {
             assert!(review.signal_current(&rev, job.id, ticket, 12_000));
             (rev, job.id, ticket)
         };
-        let (rev, id, ticket) = stage();
+        let (rev, id, ticket) = stage(&active.revision);
         assert!(review.transcript_page(&request, 12_000).is_ok());
         let pending = review.register_change().unwrap();
         assert!(!review.signal_current(&rev, id, ticket, 12_000));
@@ -1399,7 +1430,9 @@ mod tests {
         assert!(review.reread(&other, "es", 12_000).is_none());
         assert_eq!(review.status(12_000).await.retained, 0);
         assert!(matches!(review.ambient_path(), AmbientPath::Paused));
-        assert_eq!(review.status(12_000).await.saved_requests, 1);
+        let saved = review.status(12_000).await;
+        assert_eq!(saved.saved_requests, u32::from(!ambient));
+        assert_eq!(saved.saved_segments, u32::from(ambient));
         assert!(!review.private_source_allowed(&other, 12_000, &rev, 0, None));
         drop(pending);
         assert!(
@@ -1417,7 +1450,7 @@ mod tests {
             .configure(all_present(&paused.revision), clock)
             .await
             .unwrap();
-        let (new_rev, new_id, new_ticket) = stage();
+        let (new_rev, new_id, new_ticket) = stage(&resumed.revision);
         assert_ne!(rev, new_rev);
         assert_eq!(id, new_id);
         review.finish_signal(&rev, id, ticket, Ok(&late), 12_000);
@@ -1431,7 +1464,8 @@ mod tests {
         assert!(review.signal_current(&new_rev, new_id, new_ticket, 12_000));
         review.forget(&u.utterance_id);
         review.finish_signal(&new_rev, new_id, new_ticket, Ok(&late), 12_000);
-        assert_eq!(review.status(12_000).await.saved_requests, 0);
+        let saved = review.status(12_000).await;
+        assert_eq!((saved.saved_requests, saved.saved_segments), (0, 0));
     }
 
     #[tokio::test]

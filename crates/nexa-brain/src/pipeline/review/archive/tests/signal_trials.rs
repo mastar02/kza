@@ -307,13 +307,14 @@ fn both_expiries_apply_and_a_retry_cannot_complete_an_older_slot() {
 }
 
 #[test]
-fn reject_non_command_missing_pairs_malformed_views_and_unexpected_models() {
+fn reject_ineligible_sources_missing_pairs_malformed_views_and_unexpected_models() {
     let mut a = Archive::new().unwrap();
     for (i, kind) in [K::Ambient, K::FollowUp, K::RecoveredCommand, K::Command]
         .into_iter()
         .enumerate()
     {
         let mut u = paired(i as u64, kind);
+        u.leading_speech_cut = kind == K::Ambient;
         if kind == K::Command {
             u.channels = None;
         }
