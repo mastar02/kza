@@ -69,7 +69,17 @@ def test_changed_audio_not_shared(calls):
     assert len(calls) == 4 and rows["a"]["samples"] == rows["c"]["samples"] + 1280
 
 
-@pytest.mark.parametrize("key", ["id", "sha256", "clip", "pulse_end", "prefix", "pcm"])
+def test_no_inference_for_missing_deliveries_and_no_shared_mutable_results(calls):
+    case, data, a = synth()
+    missing = dict(a, clip=None)
+    assert br.matrix(case, data, {"c": missing}, infer) == {} and not calls
+    rows = br.matrix(case, data, dict(a=a, b=a, c=missing), infer)
+    assert rows.keys() == {"a", "b"} and len(calls) == 2
+    rows["a"]["reads"][0]["text"] = "cambio"
+    assert rows["b"]["reads"][0]["text"] == "señal"
+
+
+@pytest.mark.parametrize("key", ["id", "sha256", "pulse_end", "prefix", "pcm"])
 def test_invalid_delivery_rejected_before_asr(key, calls):
     case, data, row = synth()
     if key == "prefix":
@@ -79,7 +89,7 @@ def test_invalid_delivery_rejected_before_asr(key, calls):
     else:
         row[key] = None
     with pytest.raises(Invalid):
-        br.matrix(case, data, {"a": row}, infer)
+        br.matrix(case, data, {"a": synth()[2], "b": row}, infer)
     assert not calls
 
 

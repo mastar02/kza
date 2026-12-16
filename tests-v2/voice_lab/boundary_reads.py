@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 import numpy as np
@@ -99,13 +100,23 @@ def cases(root, args):
 def matrix(case, data, native, infer):
     shared = {}
     output = {}
-    for arm, row in native.items():
-        spec, pcm = crop(data, case, row)
+    # The audit validates the full grid, including unpublished controls.
+    # Never fabricate recognition for a missing delivery.
+    views = {
+        arm: crop(data, case, row)
+        for arm, row in native.items()
+        if row["clip"] is not None
+    }
+    for arm, (spec, pcm) in views.items():
+        row = native[arm]
         key = (row["clip"]["pcm"], spec["start"], spec["end"])
         if key not in shared:
             shared[key] = infer(pcm)
             require(sha(pcm) == key[0], "ea2_mutation")
-        output[arm] = bind(case, spec, shared[key])
+        pair = shared[key]
+        output[arm] = bind(
+            case, spec, dict(pair, reads=[obs.copy() for obs in pair["reads"]])
+        )
     return output
 
 
@@ -149,6 +160,9 @@ def run(root, args, out):
     initial = context(root, args)
     stamps = si.weights(root)
     manifest, native = cases(root, args)
+    # Reserve the directory exclusively before inference. The report is
+    # the completion marker; partial runs never verify.
+    out.mkdir(mode=0o700)
     model, stats = fa._model(root)
     slot = fa._worker()
     telemetry = []
@@ -157,7 +171,12 @@ def run(root, args, out):
     def infer(pcm):
         nonlocal calls
         if calls % 10 == 0:
-            telemetry.append([calls, fa._sample(), recognize.gpu_mib()])
+            reading = fa._sample()
+            telemetry.append([calls, reading, recognize.gpu_mib()])
+            # Share GPU 0 with the live service. Bound thermal pressure
+            # outside the decode latency interval and retain the hard cap.
+            if reading[1] >= 74:
+                time.sleep(0.5)
         calls += 1
         return decode(model, slot, pcm)
 
@@ -175,7 +194,6 @@ def run(root, args, out):
     meta = encode(
         dict(**initial, files=pins, unique_pairs=calls, load=stats, samples=telemetry)
     )
-    out.mkdir(mode=0o700)
     for k, body in bodies.items():
         path = out / (k + ".jsonl")
         publish(path, body)
@@ -200,6 +218,9 @@ def main(argv=None):
             if type(code) is str and re.fullmatch(r"(?:ea2|fa1|si1)_[a-z_]{1,40}", code)
             else "invalid"
         )
+        return 2
+    except OSError:
+        print("ea2_io_failed")
         return 2
     except Exception:
         print("ea2_inference_failed")
