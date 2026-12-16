@@ -62,6 +62,57 @@ pub(super) fn bare_light(text: &str) -> bool {
     )
 }
 
+/// A narrow reason to ask for a new request. Return neither a repaired
+/// token nor a direction. Inspect the full normalized surface first so a
+/// question, quotation or extra clause cannot disappear during folding.
+pub(super) fn uncertain_light_verb(text: &str) -> bool {
+    let Some(body) = text
+        .strip_prefix("nexa, ")
+        .or_else(|| text.strip_prefix("nexa "))
+    else {
+        return false;
+    };
+    let Some((verb, rest)) = body.strip_suffix('.').unwrap_or(body).split_once(' ') else {
+        return false;
+    };
+    let target = rest
+        .strip_suffix(", por favor")
+        .or_else(|| rest.strip_suffix(" por favor"))
+        .unwrap_or(rest);
+    if !matches!(target, "la luz" | "las luces")
+        || !(7..=11).contains(&verb.len())
+        || !verb
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || matches!(c, 'á' | 'é'))
+    {
+        return false;
+    }
+    let verb = nexa_nlu::normalize::fold(verb);
+    let consonant = |c| !matches!(c, b'a' | b'e' | b'i' | b'o' | b'u');
+    [
+        ("apag", "ame"),
+        ("apag", "adme"),
+        ("prend", "eme"),
+        ("prend", "edme"),
+        ("encend", "eme"),
+        ("encend", "edme"),
+        ("enciend", "eme"),
+    ]
+    .into_iter()
+    .any(|(stem, ending)| {
+        let Some(root) = verb.strip_suffix(ending) else {
+            return false;
+        };
+        if root.len() != stem.len() || root.as_bytes().first() != stem.as_bytes().first() {
+            return false;
+        }
+        // Hamming distance exactly one, inside the stem, preserving vowels.
+        let mut edits = root.bytes().zip(stem.bytes()).filter(|(a, b)| a != b);
+        matches!(edits.next(), Some((a, b)) if consonant(a) && consonant(b))
+            && edits.next().is_none()
+    })
+}
+
 /// Never turn a near-match into an imperative. A local prompt is safer than
 /// sending a low-confidence light fragment to the conversational model.
 pub(super) fn unclear_light(turn: &RoutedTurn, stt: &TranscribeResponse) -> bool {
@@ -175,6 +226,105 @@ impl Brain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cv1_requires_a_single_internal_consonant_change_and_a_complete_phrase() {
+        for verb in [
+            "apalame",
+            "apaladme",
+            "prénteme",
+            "prentedme",
+            "encénteme",
+            "encentedme",
+            "enciénteme",
+            "apabame",
+            "plendéme",
+            "preldeme",
+        ] {
+            for name in ["nexa, ", "nexa "] {
+                for noun in ["la luz", "las luces"] {
+                    for polite in ["", " por favor", ", por favor"] {
+                        for end in ["", "."] {
+                            let text = format!("{name}{verb} {noun}{polite}{end}");
+                            assert!(uncertain_light_verb(&text), "{text}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cv1_keeps_existing_verbs_other_words_and_invalid_surfaces_out() {
+        for verb in [
+            "apagame",
+            "apágame",
+            "apagáme",
+            "apagadme",
+            "prendeme",
+            "prendéme",
+            "prendedme",
+            "encendeme",
+            "encendedme",
+            "enciéndeme",
+            "aprendeme",
+            "explicame",
+            "contame",
+            "mostrame",
+            "pagame",
+            "prestame",
+            "apartame",
+            "aclarame",
+            "anotame",
+            "decime",
+            "apagale",
+            "apagalo",
+            "apegame",
+            "opagame",
+            "apabeme",
+            "apagane",
+            "apaladles",
+            "apa1ame",
+            "apa!ame",
+            "apa_ame",
+            "apañame",
+            "apa’ame",
+            "apa\u{200b}ame",
+        ] {
+            assert!(
+                !uncertain_light_verb(&format!("nexa, {verb} la luz por favor.")),
+                "{verb}"
+            );
+        }
+        for text in [
+            "apalame la luz",
+            "néxa, apalame la luz",
+            "nexa,, apalame la luz",
+            "nexa,apalame la luz",
+            "nexa! apalame la luz",
+            "nexa, ¿apalame la luz?",
+            "nexa, apalame la luz?",
+            "nexa, apalame la luz por favor!",
+            "nexa, «apalame la luz»",
+            "nexa, apalame la luz...",
+            "nexa, apalame la luz,",
+            "nexa, no apalame la luz",
+            "nexa, apalame la luz, no",
+            "nexa, apalame la luz mejor no",
+            "nexa, apalame la luz y apagá el aire",
+            "nexa, apalame la luz del hall",
+            "nexa, apalame la luz amarilla",
+            "nexa, apalame la luz al 40 por ciento",
+            "nexa, apalame la luz alexa",
+            "nexa, apalame la luz mañana",
+            "nexa, apalame la luces",
+            "nexa, apalame la luz por favor por favor",
+            "nexa, cómo está la luz",
+        ] {
+            assert!(!uncertain_light_verb(text), "{text}");
+        }
+    }
+
     #[test]
     fn a_bare_light_must_be_the_entire_addressed_phrase() {
         for t in [

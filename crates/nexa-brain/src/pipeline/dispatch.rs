@@ -771,15 +771,24 @@ impl Brain {
             && !ring_open
             && (!matches!(routed.route, Route::SlowLlm)
                 || permits_weak_repeat(utterance, &stt.text));
-        // Keep the existing weak-fragment decision. A bare noun that would
-        // otherwise go to chat can only ask for a complete new command.
-        let bare_light = !fragment
+        // Keep the existing weak-fragment decision. Only consider a
+        // complete request for repetition on an otherwise admitted chat.
+        let named_chat = !fragment
             && utterance.kind() == UtteranceKind::Command
             && admitted
             && matches!(routed.route, Route::SlowLlm)
-            && name == Address::Nexa
-            && super::reread::bare_light(&routed.decision.normalized_text);
-        if bare_light {
+            && name == Address::Nexa;
+        let normalized = &routed.decision.normalized_text;
+        let bare_light = named_chat && super::reread::bare_light(normalized);
+        let uncertain_verb = named_chat
+            && super::reread::uncertain_light_verb(normalized)
+            && !self.may_propose_effect(normalized, room)
+            && self
+                .router
+                .home_state_query(&routed, query_source)
+                .is_none()
+            && self.router.requested_local_read(&routed, "").is_none();
+        if bare_light || uncertain_verb {
             let prompt = nexa_nlu::grammar::HomeClarification::LightVerb;
             routed.route = Route::HomeClarification(prompt);
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
@@ -795,8 +804,17 @@ impl Brain {
             && (utterance.continues_segment
                 || (!secondary.is_empty()
                     && !super::reread::bare_light(&normalize_utterance(secondary))));
-        let clarify_denied =
-            invalid_noun || (clarify && !(direct_command && addressed && trusted && !multi_rate));
+        // Even agreement on a malformed verb cannot select an operation.
+        // Require a single new, independent capture just to ask again.
+        let invalid_verb = uncertain_verb
+            && (ambiguous_source
+                || !utterance.uncontested_wake
+                || !secondary.is_empty()
+                || !utterance.follow_up_of.is_empty()
+                || utterance.continues_segment);
+        let clarify_denied = invalid_noun
+            || invalid_verb
+            || (clarify && !(direct_command && addressed && trusted && !multi_rate));
         // The negation was rejected by the gate. A fresh independently
         // addressed capture may receive a literal notice only. Do not
         // weaken direct_command or count this as an admitted route.
