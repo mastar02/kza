@@ -1,6 +1,7 @@
 //! RW3. Exercise the actual private review consumer on Tokio's paused clock.
 mod metrics;
 mod rw4;
+pub(in crate::pipeline::review) mod rw5;
 use super::{all_present, pair::Session, *};
 use crate::{
     BrainError, Dependencies,
@@ -26,7 +27,7 @@ const DIRECT: &str = "command";
 const CUT: &str = "incomplete";
 const TALK: &str = "conversation";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Clip {
     kind: &'static str,
     room: usize,
@@ -108,6 +109,7 @@ impl Drop for Running<'_> {
         assert_eq!(call.result, "running");
         call.end = Instant::now();
         call.result = self.outcome;
+        rw5::record(call);
     }
 }
 
@@ -365,6 +367,7 @@ async fn simulate(
     let feed = async {
         for tick in 0..seconds {
             sleep_until(start + Duration::from_secs(tick)).await;
+            rw5::pulse(&brain.review, tick);
             let grant = session.renew(&clear, brain.now()).unwrap();
             while let Some(&clip) = lane.clips.get(arrivals.len()) {
                 if tick < clip.due {
@@ -442,31 +445,43 @@ async fn rw3_timeout_is_terminal_and_does_not_cost_the_other_passes() -> Result<
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-#[ignore = "RW3 synthetic capacity grid; prints aggregate JSON only"]
-async fn rw3_service_curve() -> Result<(), BrainError> {
+fn grid() -> Vec<(&'static str, u64, u64, u64)> {
+    let mut rows = Vec::new();
     for shape in ["even", "together", "burst"] {
         for period in [20u64, 10, 6] {
             for cpu in [4300, 4600] {
                 for signal in [290, 400] {
-                    let clips = (0..24)
-                        .map(|i| {
-                            let slot = i as u64;
-                            let base = (slot / 3) * 3 * period;
-                            let due = match shape {
-                                "even" => slot * period,
-                                "together" => base,
-                                _ => base + slot % 3,
-                            };
-                            Clip::new(i, [DIRECT, CUT, TALK][i % 3], due)
-                        })
-                        .collect();
-                    let run = simulate(clips, 24 * period, cpu, signal, true).await?;
-                    let report = metrics::summary(&run, shape, period, cpu, signal);
-                    eprintln!("RW3={report}");
+                    rows.push((shape, period, cpu, signal));
                 }
             }
         }
+    }
+    rows
+}
+
+fn arrivals(shape: &str, period: u64) -> Vec<Clip> {
+    (0..24)
+        .map(|i| {
+            let slot = i as u64;
+            let base = (slot / 3) * 3 * period;
+            let due = match shape {
+                "even" => slot * period,
+                "together" => base,
+                _ => base + slot % 3,
+            };
+            Clip::new(i, [DIRECT, CUT, TALK][i % 3], due)
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "RW3 synthetic capacity grid; prints aggregate JSON only"]
+async fn rw3_service_curve() -> Result<(), BrainError> {
+    for (shape, period, cpu, signal) in grid() {
+        let clips = arrivals(shape, period);
+        let run = simulate(clips, 24 * period, cpu, signal, true).await?;
+        let report = metrics::summary(&run, shape, period, cpu, signal);
+        eprintln!("RW3={report}");
     }
     Ok(())
 }
