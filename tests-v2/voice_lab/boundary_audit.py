@@ -93,11 +93,14 @@ def check_pcm(data, case, clips):
         "ea2_wav",
     )
     pcm = np.frombuffer(data, dtype="<i2", offset=44).astype("<f4") / np.float32(32768)
-    require(pcm.dtype == np.dtype("<f4"), "ea2_host")
     for clip in clips:
         if clip is not None:
+            start, end = clip["start"], clip["end"]
             require(
-                sha(pcm[clip["start"] : clip["end"]].tobytes()) == clip["pcm"],
+                type(start) is type(end) is int
+                and 0 <= start < end <= len(pcm)
+                and sha(pcm[start:end].astype("<f4", copy=False).tobytes())
+                == clip["pcm"],
                 "ea2_pcm",
             )
 
@@ -158,6 +161,8 @@ def evaluate(root, args):
         for key, group in rows.items()
         if key != "a"
     }
+    # Only B promises identical PCM. Candidate endpoint arms may move
+    # the boundary and must report their gains AND losses against A.
     changes = invariant(rows["a"], rows["b"])
     for i, (name, case) in enumerate(zip(names, ref, strict=True)):
         wav = read(banks[0] / name, 2**20)
