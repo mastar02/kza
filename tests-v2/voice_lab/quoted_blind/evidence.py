@@ -10,7 +10,7 @@ import paired_brain_io as native
 from experiment import Invalid
 from island_reads_inputs import unique
 
-from .seals import BLIND, RESERVE, Seal
+from .seals import BLIND, RESERVE, THIRD, Seal
 
 PROFILES = {"silent": None, "turn_on": "turn_on", "turn_off": "turn_off"}
 PATHS = {
@@ -25,6 +25,8 @@ def frozen(bank: Seal) -> tuple[list[dict], dict[str, tuple[str, str]]]:
         path = Path(__file__).with_name("cases.tsv")
     elif bank is RESERVE:
         path = Path(__file__).parent.with_name("quoted_reserve") / "cases.tsv"
+    elif bank is THIRD:
+        path = Path(__file__).parent.with_name("quoted_third") / "cases.tsv"
     else:
         raise ValueError("unknown_bank")
     if path.is_symlink() or path.parent.is_symlink():
