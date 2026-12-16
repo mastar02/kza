@@ -228,8 +228,8 @@
     <button onclick={close}>Ocultar transcripciones</button>
   </div>
   <p class="muted">Las voces se numeran desde 1 en cada charla. El ruido puede separar una misma voz o dejarla sin asignar.</p>
-  <p class="muted">En un pedido directo, la casa ficticia evalúa por separado cada lectura y cada ajuste de señal.
-    Se requiere «Nexa» al inicio de esa lectura.
+  <p class="muted">En una captura directa, la casa ficticia evalúa las tres lecturas principales por separado.
+    En cada una, la gramática debe reconocer «Nexa» al inicio.
     Para un pedido local como «prendé la luz», la gramática puede usar la sala de la captura si el origen es claro.
     La simulación no verifica permisos, no predice la admisión, no ejecuta pedidos ni confirma cambios reales.
     Un pedido admitido también puede fallar.</p>
@@ -429,7 +429,10 @@
             Los dos ajustes apuntan a un pico del 75 % con una ganancia de hasta ×4.
             Esta comparación no ejecuta pedidos ni cambia la configuración del micrófono.
             {#if evaluation.origin === 'direct'}
-              «Sin simulación» indica que falta evidencia o que la casa ficticia no cubre ese caso.
+              Para simular cada ajuste se comprueban además los datos del canal, la presencia de señal
+              y que «Nexa» aparezca una sola vez, al inicio.
+              «Sin simulación» puede indicar que faltan datos, que el texto contradice el efecto
+              o que la casa ficticia no cubre ese caso.
             {/if}
           </p>
           {#if trials.neutral.replay || trials.other_neutral?.replay || trials.peak.replay || trials.hp100.replay}
