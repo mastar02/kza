@@ -153,4 +153,44 @@ mod tests {
             (112000, 112000, 0, 0)
         );
     }
+
+    #[test]
+    #[ignore = "cost of a full seven-second synthetic clip at the requested optimization level"]
+    fn digital_levels_cost() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut rng = 987_654_321_u32;
+        let noise = (0..MAX_SAMPLES)
+            .map(|_| {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (rng >> 16) as i16
+            })
+            .collect::<Vec<_>>();
+        for (name, signal) in [
+            ("silence", vec![0; MAX_SAMPLES]),
+            ("constant", vec![i16::MIN; MAX_SAMPLES]),
+            ("alternating", [0, i16::MAX].repeat(MAX_SAMPLES / 2)),
+            ("noise", noise),
+        ] {
+            let data = encode(&signal);
+            let mut times = [0_u128; 201];
+            for _ in 0..10 {
+                black_box(Levels::measure(black_box(&data))).unwrap();
+            }
+            for t in &mut times {
+                let start = Instant::now();
+                let v = black_box(Levels::measure(black_box(&data))).unwrap();
+                *t = start.elapsed().as_nanos();
+                assert_eq!(v.samples as usize, MAX_SAMPLES);
+            }
+            times.sort_unstable();
+            eprintln!(
+                "{name} samples={MAX_SAMPLES} n=201 p50_ns={} p95_ns={} p99_ns={} bytes_per_trial={}",
+                times[100],
+                times[190],
+                times[198],
+                size_of::<Option<Levels>>()
+            );
+        }
+    }
 }
