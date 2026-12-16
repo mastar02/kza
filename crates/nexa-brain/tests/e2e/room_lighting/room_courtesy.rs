@@ -6,7 +6,6 @@ use super::*;
 const EA3: &str = "Nexa, apagame el escritorio, porfa, que ya terminé";
 
 #[tokio::test]
-#[ignore = "compare the closed completion clause before and after the candidate"]
 async fn complete_request_boundary() -> Result {
     let mut misses = Vec::new();
     for (case, text, score, off) in [

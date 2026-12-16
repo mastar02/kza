@@ -420,7 +420,6 @@ fn the_oracle_requires_both_room_leaves_and_a_concrete_local_answer() -> Result 
 }
 
 #[tokio::test]
-#[ignore = "EA3 exact reference ceiling, report all 24 before asserting the target"]
 async fn perfect_primary() -> Result {
     frozen_grid()?;
     let mut misses = Vec::new();
@@ -461,5 +460,6 @@ async fn perfect_primary() -> Result {
         12 - unblocked.len()
     );
     assert!(misses.is_empty() && unblocked.is_empty());
+    assert_eq!((model_calls, invalid), (0, 0));
     Ok(())
 }
