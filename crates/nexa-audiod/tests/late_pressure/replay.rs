@@ -68,7 +68,7 @@ impl CaptureSource for Source {
         mut producer: CaptureProducer,
         _: Arc<CaptureCounters>,
     ) -> Result<(), AudioError> {
-        for frame in self.0.chunks_exact(FRAME_SAMPLES) {
+        for frame in self.0.as_chunks::<FRAME_SAMPLES>().0 {
             producer.push(frame).await.unwrap();
         }
         self.1.consumed.notified().await;

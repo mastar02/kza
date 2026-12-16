@@ -93,3 +93,104 @@ Medir los estados observados sin suponer que cambiarán.
   Registrar cualquier fallo aun si mejora el agregado. Este ensayo acelerado
   no mide frecuencia doméstica, latencia, otras salas, ASR, autorización ni
   actuación. Ningún resultado habilita promoción.
+
+## Reproducción en Linux
+
+Ejecutar como `yo` en dos checkouts limpios de la misma base con el test
+LP1 idéntico. Definir `A` y `B` como sus directorios absolutos canónicos.
+Mantener los dos commits accesibles a Git durante la auditoría. Usar el
+entorno Python del laboratorio. No se necesitan GPU, ONNX ni hardware.
+El test con datos completos es ignorado por defecto. Los archivos de trabajo
+son externos a Git, nuevos y sin enlaces simbólicos. Los únicos insumos son
+`$L/{tune,guard,holdout}/manifest.jsonl` y sus WAV registrados, más
+`$L/rc24b-cache-{tune,guard,holdout}/inference.json`. No copiar audio.
+
+```bash
+set -euo pipefail
+umask 077
+export CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
+L=/home/yo/.local/state/nexa-reliability-20261215
+D=$(mktemp -d "$L/lp1.XXXXXXXX")
+V=tests-v2/voice_lab
+GA=$(git -C "$A" rev-parse HEAD)
+GB=$(git -C "$B" rev-parse HEAD)
+cd "$A"
+python -m pytest -q -p no:cacheprovider "$V/late_pressure_test.py"
+python "$V/late_pressure.py" plan "$L" "$D/plan.json"
+PIN=$(sha256sum "$D/plan.json" | cut -d' ' -f1)
+printf '%s\n' "$D" "$GA" "$GB" "$PIN"
+```
+
+Conservar el pin fuera del directorio de resultados antes de iniciar los
+recorridos. Verificar que coincide con el devuelto por `plan`. Usar el
+mismo `PIN` en los dos checkouts. El test registra el árbol y el commit
+desde Git y coteja bytes incorporados al compilar con los archivos locales.
+
+```bash
+export NEXA_LP_ROOT="$L" NEXA_LP_PLAN="$D/plan.json" NEXA_LP_SHA256="$PIN"
+for arm in A B
+do
+    if [ "$arm" = A ]; then cd "$A"; export NEXA_LP_GIT="$GA"
+    else cd "$B"; export NEXA_LP_GIT="$GB"
+    fi
+    export NEXA_LP_RESULT="$D/$arm.jsonl" CARGO_TARGET_DIR="$PWD/target"
+    cargo test --locked --offline -p nexa-audiod --features voice-lab \
+        --test late_pressure
+    nice -n 10 cargo test --locked --offline -p nexa-audiod --features voice-lab \
+        --test late_pressure -- --ignored --exact synthetic_late_pressure
+done
+SA=$(sha256sum "$D/A.jsonl" | cut -d' ' -f1)
+SB=$(sha256sum "$D/B.jsonl" | cut -d' ' -f1)
+printf '%s\n' "$SA" "$SB"
+pair=("$L" "$D/plan.json" "$PIN" --a "$D/A.jsonl" "$SA" "$GA"
+      --b "$D/B.jsonl" "$SB" "$GB" --report "$D/report.json")
+python "$V/late_pressure.py" compare "${pair[@]}"
+SR=$(sha256sum "$D/report.json" | cut -d' ' -f1)
+python "$V/late_pressure.py" verify "${pair[@]}" --report-sha256 "$SR"
+```
+
+Conservar externamente las huellas de A, B e informe. Para revalidar más
+tarde, reconstruir `pair` con las huellas conservadas y ejecutar `verify`.
+Se vuelven a autenticar el plan, los insumos completos, cada captura, los
+productores y el informe. El auditor trabaja sólo con CPU y falla ante una
+fila, orden, etapa, pin, postura de fuente o control repetido discordante.
+
+### Lectura del informe
+
+- En `plan.json`, `first` cuenta desde el WAV. Cada `p` cuenta desde el
+  prefijo. Los tiempos anotados del manifiesto son muestras en el WAV.
+  Restar 76.800 a `start` y `end` de las publicaciones para verlas en las
+  mismas coordenadas. Se admite fin a medio cuadro si el endpoint lo limita.
+  Las huellas de `natural` y `served` corresponden a pares por cuadro de
+  enteros u32 little-endian con bits f32 de VAD y score servido.
+- `eligibility` distingue los descartes de colocación y las ventanas
+  anteriores al cruce. `cells` usa `source` para A contra B, `A_pressure`
+  y `B_pressure` para control contra pulso en cada código. `gap=0` es el
+  control sobre todas las ondas, incluidas las sin cruce. `n` es el
+  denominador de cada celda. Un contador ausente vale cero. Los grupos
+  `actions` están también en `requests`. Los estratos `prefix` y `wav` son
+  disjuntos. El corte por VAD de 0,35 se superpone a esos estratos.
+- `before_*` y `after_*` son totales en cada condición. `gain_*` y
+  `loss_*` cuentan el paso de falso a verdadero y viceversa en cada
+  indicador, incluso en indicadores de daño. `paired_clips` cuenta casos con
+  publicación en ambas condiciones. `coverage`, `prefix_samples` y
+  `tail_samples` suman muestras del primer recorte. Las ausencias aportan
+  cero a las tres sumas y se miden mediante `loss_published`. `changes`
+  conserva por onda y distancia las diferencias A/B. Los dos JSONL
+  conservan todos los recortes y los índices de sus eventos. Los estados
+  observados por cuadro se codifican como `N`, `S` y `C` para normal,
+  estricto y enfriamiento. `pulse_only_score` y `pulse_or_natural_score`
+  distinguen coincidencia única de valor y colisión con un score natural.
+  Ninguna establece por sí sola la propiedad de la captura.
+- El auditor coteja el RMS de decisión con un sufijo en límite de cuadro
+  del recorte. Tolera una unidad del último lugar f32 por la agrupación
+  de la suma de cuadrados en f64. Sigue exigiendo PCM íntegro bit a bit.
+  `issues` incluye regresiones por posición. En controles se computa como
+  exposición nueva también una ganancia de cobertura, integridad o claridad,
+  o el retiro de una marca de corte o duda en una publicación que persiste.
+  `unsupported` enumera huecos de soporte por distancia en pedidos de
+  ajuste y reserva y en controles de guard con y sin nombre.
+  `unique_requests_gaining_complete` no duplica una onda que mejoró en
+  varias distancias. `investigate_further` sólo habilita considerar más
+  pruebas. El código de salida correcto certifica la verificación aun si
+  el candidato presenta regresiones.

@@ -142,7 +142,12 @@ impl Record {
         assert_eq!(sha(&bytes), row.extended);
         assert_eq!(s.frames.len(), row.frames);
         assert_eq!(self.scores.len(), row.frames);
-        for (frame, pin) in original.chunks_exact(FRAME_SAMPLES * 4).zip(&s.frames) {
+        for (frame, pin) in original
+            .as_chunks::<{ FRAME_SAMPLES * 4 }>()
+            .0
+            .iter()
+            .zip(&s.frames)
+        {
             assert_eq!(sha(frame), *pin);
         }
         let first = self
