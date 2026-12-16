@@ -1,5 +1,7 @@
 //! In-memory authenticated synthetic delivery through the review worker gates.
 
+mod turn_wire;
+
 use super::*;
 use crate::pipeline::review::{IDLE, Purpose, archive};
 use nexa_llm::CancellationToken;

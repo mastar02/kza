@@ -225,3 +225,79 @@ fn mixed_private_page_keeps_previous_diagnostics_and_rejects_any_malformed_turn(
     expired["rows"][2]["expires_at"] = json!(80);
     assert!(decode(expired).is_err());
 }
+
+#[test]
+fn ts48_wire_brain_response_round_trips_only_through_the_negotiated_private_route() {
+    use crate::routes::voices::{
+        ActorContext, CommandReviewStatus, non_private_voice_projection,
+        private::{READ, authorize_query, confirm, take_panel},
+        projection,
+    };
+
+    // Brain asserts exact equality against Review::transcript_page, and
+    // privateTurnWire.test.ts checks this same response with the panel decoder.
+    let wire: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../frontend/tests/privateTurnSignalsWire.json"
+    )))
+    .unwrap();
+    let actor = ActorContext {
+        subject: "fixture".into(),
+        permissions: READ.iter().map(|p| *p as i32).collect(),
+        lease_epoch: 4,
+        ..Default::default()
+    };
+    for requested in [Panel::TrialVoice, Panel::TurnSignals] {
+        let mut rpc = wire["request"].clone();
+        let mut expected = wire["response"].clone();
+        if requested == Panel::TrialVoice {
+            omit(&mut rpc, "turn_signals");
+            for row in expected["rows"].as_array_mut().unwrap() {
+                omit(row, "signal_trials");
+            }
+        }
+        let mut posted = rpc.clone();
+        for flag in [
+            "ambient_signals",
+            "signal_windows",
+            "paired_windows",
+            "rate_replay",
+        ] {
+            posted[flag] = json!(true);
+        }
+        let panel = take_panel(&mut posted).ok().unwrap();
+        assert_eq!(panel, requested);
+        let (room, revision, before) = authorize_query(&actor, false, &posted).ok().unwrap();
+        assert_eq!(projection(panel.rpc(&posted)).ok(), Some(rpc));
+        let mut active = CommandReviewStatus {
+            enabled: true,
+            private_mode: true,
+            revision: revision.into(),
+            ..Default::default()
+        };
+        assert!(confirm(&actor, &actor, revision, &active).is_ok());
+        let parsed = projection(expected.to_string()).ok().unwrap();
+        assert_eq!(
+            page_for_panel(parsed, room, before, 14, panel).ok(),
+            Some(expected)
+        );
+        active.enabled = false;
+        assert!(confirm(&actor, &actor, revision, &active).is_err());
+    }
+
+    let full = &wire["response"];
+    assert!(non_private_voice_projection(full.to_string()).is_err());
+    assert!(page_for_panel(full.clone(), "living", 0, 14, Panel::TrialVoice).is_err());
+    let mut budget = full.clone();
+    budget["rows"][0]["index"] = json!(3);
+    omit(&mut budget["rows"][0], "signal_trials");
+    assert_eq!(
+        page_for_panel(budget.clone(), "living", 0, 14, Panel::TurnSignals).ok(),
+        Some(budget)
+    );
+    // Each row is valid in isolation. One expired or cross-wired row vetoes the entire page.
+    assert!(page_for_panel(full.clone(), "living", 0, 86_350, Panel::TurnSignals).is_err());
+    let mut mixed = full.clone();
+    mixed["rows"][1]["evaluation"]["origin"] = full["rows"][0]["kind"].clone();
+    assert!(page_for_panel(mixed, "living", 0, 14, Panel::TurnSignals).is_err());
+}
