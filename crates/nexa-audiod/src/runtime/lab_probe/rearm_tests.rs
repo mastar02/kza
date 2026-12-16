@@ -74,6 +74,9 @@ impl Wave<'_> {
         };
         change(&mut f);
         self.tails.frame(f.speech, f.rms, !f.available);
+        // process_frames feeds both policies the primary veto via availability.
+        // Only RA1 also checks the raw primary level when counting quiet.
+        f.available &= (0.0..0.40).contains(&f.primary);
         let voiced = f.speech >= PREROLL_VAD_THRESHOLD;
         let previous = (*f.samples, voiced, f.origin);
         let level = f.rms;
@@ -99,6 +102,7 @@ impl Wave<'_> {
     fn stop(&mut self) {
         self.blocks(true, 2);
         self.tick(true, |f| f.primary = 0.40);
+        assert!(matches!(self.probe.0, Stage::Stopped));
     }
 
     fn request(&mut self) {
@@ -113,15 +117,22 @@ impl Wave<'_> {
 
 #[test]
 fn exactly_24_new_quiet_frames_and_a_new_crossing_allow_one_more_attempt_only() {
-    for (enabled, gap) in [(false, 80), (true, 23), (true, 24)] {
+    for (enabled, gap) in [(false, 80)]
+        .into_iter()
+        .chain((0..=24).map(|gap| (true, gap)))
+    {
         replay(enabled, |w| {
             w.stop();
             w.blocks(false, gap);
             assert_eq!(w.report.frames(), [None, None]);
+            let onset = w.index + 1;
             w.request();
             if !enabled || gap < 24 {
-                assert!(w.records.is_empty());
-                assert_eq!(w.report.frames()[1], None);
+                assert!(w.records.is_empty(), "enabled={enabled}, gap={gap}");
+                // With a short gap the first possible run of 24 starts
+                // *after* the 25 voiced frames of the second request.
+                let later = enabled.then_some(onset + 25 + 24);
+                assert_eq!(w.report.frames(), [later, None], "gap={gap}");
                 return;
             }
             assert_eq!(w.records.len(), 1);
