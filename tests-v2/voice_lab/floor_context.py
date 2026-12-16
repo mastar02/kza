@@ -17,18 +17,24 @@ class _Comparable(hf7._Delta):
 def _near_only(a, b, raw):
     # Preserve all other vetoes, including a fault in a different room
     # hidden by the first reason returned by HF7.
-    projected = {}
+    projected = b["rooms"].copy()
     marked = False
     for name in health.ROOMS:
         old, new = a["rooms"].get(name), b["rooms"].get(name)
         faults = health.SignalFaults()
         faults.observe(health._room_edge("covered", old, new), raw.ms, old, new)
-        if not faults.intervals or faults.totals["clipping"] or faults.totals["frozen"]:
+        if not faults.intervals or any(
+            count for field, count in faults.totals.items() if field != "near_zero"
+        ):
             return None
-        marked |= faults.totals["near_zero"] > 0
-        # Raw monotonicity, saturation and subset checks already passed.
-        # Only near_zero may differ at this point.
-        projected[name] = new | {"signal_faults": old["signal_faults"]}
+        if faults.totals["near_zero"]:
+            marked = True
+            # Preserve every other field of the final snapshot. This check
+            # must never restore an unrelated counter from the old endpoint.
+            subset = new["signal_faults"] | {
+                "near_zero": old["signal_faults"]["near_zero"]
+            }
+            projected[name] = new | {"signal_faults": subset}
     return hf7._delta(a, b | {"rooms": projected}, False) if marked else None
 
 
@@ -73,6 +79,8 @@ class _Exposure(hf7._Totals):
             room = self.rooms[name]
             room["captured_frames"] += counts["captured_frames"]
             room["near_zero_frames"] += counts["near_zero_frames"]
+            # Audio time, not wall time. Quantization of the polling clock
+            # alone can give one more frame than observed_ms // 80.
             room["near_zero_ms"] += 80 * counts["near_zero_frames"]
 
 

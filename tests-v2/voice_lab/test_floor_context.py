@@ -255,7 +255,7 @@ def test_contradictory_raw_differences_fail_before_projection(changes):
         assess(rows)
 
 
-def test_no_legacy_and_no_pooling_either_side_of_restart():
+def test_no_legacy_and_no_pooling_either_side_of_poll_error():
     rows = series(10)
     without_faults(rows[:4])
     mark(rows, 6, n=1)
@@ -265,6 +265,55 @@ def test_no_legacy_and_no_pooling_either_side_of_restart():
     assert result["excluded"]["mixed_signal_faults"]["intervals"] == 1
     assert result["excluded"]["poll_error"]["intervals"] == 2
     assert result["windows"]["intervals"] == 0
+
+
+@pytest.mark.parametrize("clock", ["audio_ms", "brain_ms"])
+def test_positive_deltas_on_both_sides_of_uptime_reset_stay_separate(clock):
+    rows = series(9)
+    for j, row in enumerate(rows[4:]):
+        row[clock] = 12000 + j * 10000
+    for i in (2, 3, 4, 5, 6):
+        mark(rows, i)
+        add(rows, i, detected=i)
+    result = assess(rows)
+    assert result["excluded"] == {"restart": {"intervals": 1, "observed_ms": 10000}}
+    assert result["windows"]["intervals"] == 3
+    center = result["rooms"]["escritorio"]["center"]
+    assert center["near_zero_frames"] == 2
+    assert center["detected"] == 2 + 6
+
+
+def test_marked_audio_duration_is_not_capped_by_the_poll_duration():
+    rows = series(ticks=[0, 10001, 20000, 30000])
+    mark(rows, 2, n=125)
+    center = assess(rows)["rooms"]["escritorio"]["center"]
+    assert center["near_zero_ms"] == 10000
+    assert center["observed_ms"] == 9999
+
+
+@pytest.mark.parametrize("which", [1, 2])
+def test_other_endpoint_must_preserve_a_complete_signal_inventory(which):
+    rows = series()
+    mark(rows, 2)
+    del rows[which]["rooms"]["living"]["signal_faults"]["clipping"]
+    with pytest.raises(ValueError, match="^invalid_floor_context$") as error_info:
+        hf8.summarize(BytesIO(encoded(rows)))
+    assert error_info.value.__context__ is None
+
+
+def test_earlier_cut_cannot_be_reclassified_as_a_clean_guard_interval():
+    rows = series()
+    mark(rows, 2)
+    add(rows, 2, "hall", scope="guard", normal=-6)
+    snapshot = encoded(rows)
+    report = assess(rows)
+    # Preserve the first observed exclusion, even if retrying just the
+    # near-zero delta would now expose a different room's loss of cadence.
+    assert report["excluded"] == {
+        "device_fault": {"intervals": 1, "observed_ms": 10000}
+    }
+    assert report["windows"]["intervals"] == 0
+    assert encoded(rows) == snapshot
 
 
 def test_single_poll_no_marks_and_malformed_data_do_not_escape():
