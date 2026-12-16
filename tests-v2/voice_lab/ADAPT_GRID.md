@@ -71,3 +71,22 @@ exigir igualdad del resultado completo en una segunda ejecución independiente
 en orden inverso. No se devuelven textos, identificadores de casos ni
 serializaciones de señales. Estos bancos sintéticos ya se usaron en ensayos
 anteriores y sus voces y perfiles se repiten.
+
+## Lectura del resultado
+
+En `groups[nombre]` y `profiles[perfil][nombre]`, `n` es el denominador
+del grupo. `window` distingue la ausencia de ancla, la cola insuficiente y
+las decisiones posibles. `paired` distingue ambos cruces, ninguno y los
+dos casos exclusivos. `delta_ms` mide la diferencia de tiempo de señal de
+la ventana menos P12 entre los pares con ambos cruces. `both_timely` exige
+que los dos hayan sido oportunos por separado. Cada brazo informa conteos,
+incluidos `timely_gained`, `timely_lost`, `any_added` y `any_removed`
+respecto de P12. Las latencias `timely_from_onset_ms` incluyen sólo los
+cruces oportunos. Un denominador cero deja los percentiles en null.
+
+`blockers[arm]` informa todos los motivos del banco para cada alternativa.
+Un conjunto vacío en guard no prueba una mejora en pedidos. Los controles
+con nombre se cuentan en `named_nonorders` y los restantes en `unnamed`.
+Los subconjuntos `negated` y `quotes` pueden solaparse. La cantidad de
+exposiciones cuenta ondas con algún cruce y no equivale a una tasa por hora
+ni a órdenes ejecutadas.
