@@ -8,7 +8,7 @@ import measure
 import paired_brain_score as checks
 
 from . import evidence
-from .seals import BLIND, RESERVE, Seal
+from .seals import BLIND, RESERVE, THIRD, Seal
 
 # Fixed refusal notices from events.rs and dispatch.rs, never a clarification,
 # a clock answer, a model completion or a substring of a longer answer.
@@ -24,6 +24,11 @@ def plan() -> list[dict]:
 def plan_reserve() -> list[dict]:
     """Use the independently sealed 120-case set with the same input protocol."""
     return _plan(RESERVE)
+
+
+def plan_third() -> list[dict]:
+    """Freeze 144 new colloquial requests and controls without labels in the wire input."""
+    return _plan(THIRD)
 
 
 def _plan(bank: Seal) -> list[dict]:
@@ -184,6 +189,11 @@ def score(raw: bytes, profiles: dict[str, bytes]) -> dict:
 def score_reserve(raw: bytes, profiles: dict[str, bytes]) -> dict:
     """Score only the 120-case reserve, with a separate clip and digest namespace."""
     return _score(raw, profiles, RESERVE)
+
+
+def score_third(raw: bytes, profiles: dict[str, bytes]) -> dict:
+    """Compare the third text set on its own without pooling earlier adjustment sets."""
+    return _score(raw, profiles, THIRD)
 
 
 def _score(raw: bytes, profiles: dict[str, bytes], bank: Seal) -> dict:

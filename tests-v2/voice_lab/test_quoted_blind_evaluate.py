@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from quoted_blind import evaluate, evidence
-from quoted_blind.seals import BLIND, RESERVE
+from quoted_blind.seals import BLIND, RESERVE, THIRD
 
 
 def _encode(row):
@@ -144,6 +144,37 @@ def test_reserve_is_disjoint_and_scores_all_five_outcomes(reserve):
     assert all(clip["reads"][0]["text"] not in output for clip in clips)
 
 
+def test_third_protocol_is_separate_and_complete(run, reserve):
+    clips = evaluate.plan_third()
+    raw, profiles = _synthetic_run(clips, "quoted_third")
+    assert [r["id"] for r in clips] == [f"blind-qx{i:03}" for i in range(1, 145)]
+    assert all(not {"expected", "group"}.intersection(clip) for clip in clips)
+    report = evaluate.score_third(raw, profiles)
+    assert report["cases_sha256"] == THIRD.cases_sha
+    assert report["input_sha256"] == THIRD.input_sha == hashlib.sha256(raw).hexdigest()
+    for p in report["profiles"].values():
+        assert p["total"]["n"] == p["total"]["complete"] == 144
+        assert {k: r["counts"]["hit"] for k, r in p["by_expected"].items()} == {
+            "on": 12,
+            "off": 12,
+            "silent": 48,
+            "query": 24,
+            "no_effect": 48,
+        }
+    output = json.dumps(report, ensure_ascii=False)
+    assert all(clip["reads"][0]["text"] not in output for clip in clips)
+    for earlier, (other_raw, other_profiles) in (
+        (evaluate.score, run),
+        (evaluate.score_reserve, reserve),
+    ):
+        with pytest.raises(ValueError, match="different_blind_plan"):
+            evaluate.score_third(other_raw, other_profiles)
+        with pytest.raises(ValueError, match="different_blind_plan"):
+            earlier(raw, profiles)
+        with pytest.raises(ValueError, match="wrong_receipt_count"):
+            evaluate.score_third(raw, other_profiles)
+
+
 def test_accept_only_frozen_banks_without_external_paths():
     for arbitrary in (None, Path("cases.tsv"), BLIND._replace(prefix="qr")):
         with pytest.raises(ValueError, match="unknown_bank"):
@@ -186,7 +217,9 @@ def test_reserve_does_not_credit_truncated_or_incomplete_evidence(reserve):
     assert len(summary["lost_vs_silent"]) == 120
 
 
-@pytest.mark.parametrize("builder", [evaluate.plan, evaluate.plan_reserve])
+@pytest.mark.parametrize(
+    "builder", [evaluate.plan, evaluate.plan_reserve, evaluate.plan_third]
+)
 def test_changed_case_file_is_rejected_before_serialization(builder, monkeypatch):
     monkeypatch.setattr(Path, "read_bytes", lambda _: b"altered")
     with pytest.raises(ValueError, match="different_frozen_cases"):
