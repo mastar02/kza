@@ -70,6 +70,7 @@ impl VadEngine for Vad {
 
 struct Wake {
     score: f32,
+    hold_first: bool,
     since: Option<usize>,
     step: mpsc::UnboundedSender<(usize, Instant)>,
     wait: blocking::Receiver<()>,
@@ -77,6 +78,11 @@ struct Wake {
 
 impl WakeEngine for Wake {
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        if std::mem::take(&mut self.hold_first) {
+            assert!(samples.iter().all(|s| *s == 0.));
+            self.step.send((usize::MAX, Instant::now())).unwrap();
+            self.wait.recv_timeout(Duration::from_secs(4)).unwrap();
+        }
         if samples[0] == WAKE {
             self.since = Some(0);
             self.step.send((0, Instant::now())).unwrap();
@@ -122,7 +128,7 @@ impl Mic {
     }
 }
 
-async fn run(ticks: usize, fresh: bool) -> [u64; 2] {
+async fn run(ticks: usize, fresh: bool, queued: bool) -> [u64; 2] {
     let mut capture = CaptureControl::restore(CaptureState::default(), true).unwrap();
     capture.acknowledge_resumed(0).unwrap();
     let service = Arc::new(
@@ -164,6 +170,7 @@ async fn run(ticks: usize, fresh: bool) -> [u64; 2] {
         let (release, wait) = blocking::channel();
         let wake = Wake {
             score: [0.94, 0.72][i],
+            hold_first: queued && i == 1,
             since: None,
             step: tx,
             wait,
@@ -179,6 +186,13 @@ async fn run(ticks: usize, fresh: bool) -> [u64; 2] {
         }
     });
 
+    // With the earlier stall, the wake itself has not even been read from
+    // the ring when the other room wins. Give both rooms the same prefix.
+    if queued {
+        fast.push(0.).await;
+        peer.push(0.).await;
+        peer.at(usize::MAX).await;
+    }
     // Queue the first two frames before releasing any inference. In the
     // repeat control the second microphone hears only quiet until later.
     for i in 0..2 {
@@ -186,7 +200,7 @@ async fn run(ticks: usize, fresh: bool) -> [u64; 2] {
         peer.push(if fresh { 0. } else { level(i) }).await;
     }
     fast.at(0).await;
-    if !fresh {
+    if !fresh && !queued {
         peer.at(0).await;
     }
     let (first_lo, first_hi) = fast.open().await;
@@ -202,6 +216,11 @@ async fn run(ticks: usize, fresh: bool) -> [u64; 2] {
     if fresh {
         peer.push(WAKE).await;
         peer.push(VOICE).await;
+    }
+    if queued {
+        peer.release.send(()).unwrap();
+    }
+    if queued || fresh {
         peer.at(0).await;
     }
     let (second_lo, second_hi) = peer.open().await;
@@ -258,7 +277,11 @@ async fn run(ticks: usize, fresh: bool) -> [u64; 2] {
         assert!(clip.uncontested_wake && !clip.ambiguous_source);
         assert!(clip.follow_up_of.is_empty());
         let role = ROOMS.iter().position(|id| *id == clip.room_id).unwrap();
-        let expected_prefix = if fresh && role == 1 { 15 } else { 0 };
+        let expected_prefix = if fresh && role == 1 {
+            15
+        } else {
+            usize::from(queued)
+        };
         let frame_bytes = FRAME_SAMPLES * 4;
         assert_eq!(clip.pcm_f32le.len(), (expected_prefix + 14) * frame_bytes);
         assert!(
@@ -289,7 +312,7 @@ async fn run(ticks: usize, fresh: bool) -> [u64; 2] {
         );
     }
     eprintln!(
-        "ticks={ticks} fresh={fresh} start_delta={min:?}..{max:?} selected={selected:?} uncontested={published:?}"
+        "ticks={ticks} fresh={fresh} queued={queued} start_delta={min:?}..{max:?} selected={selected:?} uncontested={published:?}"
     );
     stop.send_replace(true);
     fast.task.await.unwrap().unwrap();
@@ -301,9 +324,24 @@ async fn run(ticks: usize, fresh: bool) -> [u64; 2] {
 #[ignore = "opt-in regression: one acoustic event must not win in two rooms"]
 async fn a_late_primary_is_not_a_second_acoustic_event() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        assert_eq!(run(18, false).await, [1, 0]);
-        assert_eq!(run(19, true).await, [1, 1]);
-        assert_eq!(run(19, false).await, [1, 0], "duplicate for the same PCM");
+        assert_eq!(run(18, false, false).await, [1, 0]);
+        assert_eq!(run(19, true, false).await, [1, 1]);
+        assert_eq!(
+            run(19, false, false).await,
+            [1, 0],
+            "duplicate for the same PCM"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "opt-in regression: a stalled earlier frame leaves the trigger in the ring"]
+async fn a_backlog_before_the_trigger_is_not_a_second_acoustic_event() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        assert_eq!(run(19, true, true).await, [1, 1]);
+        assert_eq!(run(19, false, true).await, [1, 0], "duplicate from backlog");
     })
     .await
     .unwrap();
