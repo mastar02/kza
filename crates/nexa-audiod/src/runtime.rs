@@ -35,6 +35,8 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
+#[cfg(feature = "voice-lab")]
+mod quiet_expiry;
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
@@ -510,6 +512,8 @@ struct RoomProcessor<V, W> {
     lab_settle_ms: u64,
     #[cfg(feature = "voice-lab")]
     lab_guard_rejections: u8,
+    #[cfg(feature = "voice-lab")]
+    lab_quiet_expiry: bool,
     follow_up_window: Duration,
     arbiter: WakeArbiter,
 }
@@ -539,6 +543,8 @@ where
                 lab_settle_ms: 0,
                 #[cfg(feature = "voice-lab")]
                 lab_guard_rejections: 0,
+                #[cfg(feature = "voice-lab")]
+                lab_quiet_expiry: option_env!("KZA_VOICE_LAB_QE1") == Some("isolated"),
                 follow_up_window: FOLLOW_UP_WINDOW,
                 arbiter: WakeArbiter::default(),
             },
@@ -573,6 +579,12 @@ where
     /// Share a multi-room wake arbiter across all configured room pipelines.
     #[must_use]
     pub fn with_arbiter(mut self, arbiter: WakeArbiter) -> Self {
+        // A point-in-time peer check cannot prove isolation through
+        // withdrawal. Always veto the trial on a shared arbiter.
+        #[cfg(feature = "voice-lab")]
+        {
+            self.processor.lab_quiet_expiry = false;
+        }
         self.processor.arbiter = arbiter;
         self
     }
@@ -1938,9 +1950,21 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         lab_settle_ms,
         #[cfg(feature = "voice-lab")]
         lab_guard_rejections,
+        #[cfg(feature = "voice-lab")]
+        lab_quiet_expiry,
         follow_up_window,
         arbiter,
     } = processor;
+    #[cfg(feature = "voice-lab")]
+    let mut expiry = quiet_expiry::Trial::new(
+        std::mem::take(lab_quiet_expiry)
+            && *wake_threshold == 0.40
+            && *lab_guard_rejections == 0
+            && *lab_settle_ms == 0
+            && room.recoveries == 0
+            && service.paired.is_none()
+            && ambient_clock.generation.is_none(),
+    );
     let tails = service.command_tails.open(
         &room.room_id,
         epoch,
@@ -1994,6 +2018,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             biased;
             _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
             Ok(()) = ambient_clock.demand.changed() => {
+                #[cfg(feature = "voice-lab")]
+                expiry.cancel();
                 let next = ambient_clock.demand.borrow_and_update().generation();
                 if next != ambient_clock.generation {
                     incomplete.exclude_through(ambient_clock.frame);
@@ -2046,7 +2072,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // release a competing room's reserve. Keep guard/cooldown state.
             tails.gap();
             #[cfg(feature = "voice-lab")]
-            probe.veto();
+            {
+                expiry.cancel();
+                probe.veto();
+            }
             let command = current.is_some() || provisional.is_some() || standby.is_some();
             let discarded_samples = filled + backlog;
             if command {
@@ -2142,7 +2171,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 incomplete.exclude_through(ambient_clock.frame + 1);
                 tails.gap();
                 #[cfg(feature = "voice-lab")]
-                probe.veto();
+                {
+                    expiry.cancel();
+                    probe.veto();
+                }
                 let busy = capture_busy.load(Ordering::Acquire);
                 if watchdog.freeze_started() {
                     service.record_frozen_signal(signal);
@@ -2325,6 +2357,43 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         } else {
             true
         };
+        #[cfg(feature = "voice-lab")]
+        let expire_background = expiry.enabled()
+            && expiry.observe(quiet_expiry::Frame {
+                origin,
+                speech,
+                rms,
+                score,
+                extra,
+                probe: lab_score,
+                level: current.as_ref().map_or_else(
+                    || noise.floor() * 1.8,
+                    |(ep, _, _)| ep.effective_level_threshold(),
+                ),
+                wake,
+                in_progress: current.is_some(),
+                permitted: !speaking
+                    && playback.is_none()
+                    && !follow_up_window_open
+                    && !follow_up_segment_active
+                    && interrupted.stream.is_none()
+                    && interrupted.frames.is_empty()
+                    && interrupted.paused.is_empty()
+                    && standby.is_none()
+                    && non_wake.is_none()
+                    && provisional.is_none()
+                    && alternate.is_none()
+                    && gate.epoch() == Some(epoch)
+                    && ambient_clock.generation.is_none()
+                    && matches!(ambient_clock.demand.has_changed(), Ok(false))
+                    && guard.observed_state(now) == crate::ambient_guard::GuardState::Normal
+                    && current
+                        .as_ref()
+                        .is_none_or(|(_, clip, _)| quiet_expiry::ordinary(clip))
+                    && (!wake
+                        || (preroll.len() == WAKE_LOOKBACK_FRAMES
+                            && continuous_prefix(&preroll, 0))),
+            });
         let mut stopped = false;
         if let Some(view) = monitored {
             let evidence = Evidence {
@@ -2406,6 +2475,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         && guard.permits_secondary(now, score)
                 },
             );
+            #[cfg(feature = "voice-lab")]
+            let decision = if expire_background && quiet_expiry::ordinary(&recording) {
+                endpoint.expire_lab_background()
+            } else {
+                decision
+            };
             if decision == EndpointDecision::Listening {
                 current = Some((endpoint, recording, claim));
             } else if decision.dispatches() {

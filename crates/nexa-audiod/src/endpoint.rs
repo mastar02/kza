@@ -179,6 +179,24 @@ impl PostWakeEndpoint {
         }
     }
 
+    /// QE1 may only reject a still-open silent endpoint. Re-check the
+    /// accumulated voice after any downward AGC replay. Never create a
+    /// completion, slide a deadline or modify the next claim.
+    #[cfg(feature = "voice-lab")]
+    pub(crate) fn expire_lab_background(&mut self) -> EndpointDecision {
+        if self.decision == EndpointDecision::Listening
+            && self.elapsed == PREROLL_ONLY_SETTLE
+            && self.late_onset == LateOnset::Eligible
+            && !self.preroll_voiced
+            && self.saw_vad
+            && self.peak_vad < STRONG_LEVEL_MIN_VAD
+            && self.voice.is_zero()
+        {
+            self.decision = EndpointDecision::NoSpeech;
+        }
+        self.decision
+    }
+
     /// Remaining audio before the cap. The caller can trim the final frame to this duration.
     #[must_use]
     pub fn remaining(&self) -> Duration {
