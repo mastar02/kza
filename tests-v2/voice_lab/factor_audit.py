@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
@@ -17,7 +18,61 @@ from experiment import Invalid, require
 from solo_island import encoded
 
 ORIGIN = "ca7ca1e4e11c9df384a753e140f5598680953cf2"
-FILES = ("factor_score.py", "factor_audit.py", "FACTOR_SCORE.md")
+# source.git identifies the checkout running the audit. ORIGIN stays pinned
+# to the earlier reader campaign. Bind the scoring and validation sources
+# themselves as well as the runners already authenticated by SI1 and FA1-R.
+FILES = (
+    "FACTOR_SCORE.md",
+    "factor_audit.py",
+    "factor_score.py",
+    "factor_reads.py",
+    "experiment.py",
+    "measure.py",
+    "corpus.py",
+    "recognize.py",
+    "nbest.py",
+    "phase_repeat_inputs.py",
+    "spanish_inputs.py",
+    "solo_island.py",
+    "solo_island_inputs.py",
+    "solo_island_score.py",
+    "solo_literal.py",
+    "solo_literal_score.py",
+    "speech_islands_stream.py",
+    "sherpa_score.py",
+    "light_losses_score.py",
+    "word_context_score.py",
+    "third_vote_report.py",
+    "rate_views.py",
+)
+
+
+def _evaluator():
+    # Do not label code imported from another checkout with local file hashes.
+    files = {}
+    for name in FILES:
+        path = exp.LAB / name
+        if path.suffix == ".py":
+            actual = (
+                __file__
+                if name == "factor_audit.py"
+                else getattr(sys.modules.get(path.stem), "__file__", None)
+            )
+            require(actual and Path(actual).resolve() == path, "fa1_evaluator_path")
+        files[name] = exp.digest(path)
+    return files
+
+
+def _recheck(folder, reference, report):
+    require(
+        si.bound_report(reference / "report.json")[0] == report["source"]
+        and all(
+            exp.digest(folder / (split + ".json")) == result["input_sha256"]
+            for split, result in report["groups"].items()
+        ),
+        "fa1_input_drift",
+    )
+    require(_evaluator() == report["evaluator"], "fa1_evaluator_drift")
 
 
 def parity(rows, grid):
@@ -59,7 +114,6 @@ def costs(meta):
 
 
 def evaluate(root, folder, reference, pins):
-    source, prior = si.bound_report(reference / "report.json")
     require(
         os.environ.get("CUDA_VISIBLE_DEVICES") == ""
         and reference.parent == root
@@ -71,6 +125,8 @@ def evaluate(root, folder, reference, pins):
         and all(re.fullmatch("[a-f0-9]{64}", s) for s in pins),
         "fa1_audit",
     )
+    source, prior = si.bound_report(reference / "report.json")
+    evaluator = _evaluator()
     audits = {}
     for split, pin in zip(fr.SPLITS, pins, strict=True):
         cases, grid, meta = fr.load(root, folder, split, pin)
@@ -95,15 +151,7 @@ def evaluate(root, folder, reference, pins):
             input_sha256=pin, baseline=match, performance=costs(meta), scores=scores
         )
         print("checked", split, match["n"], flush=True)
-    require(
-        si.bound_report(reference / "report.json")[0] == source
-        and all(
-            exp.digest(folder / (split + ".json")) == a["input_sha256"]
-            for split, a in audits.items()
-        ),
-        "fa1_input_drift",
-    )
-    return dict(
+    report = dict(
         schema="fa1-audit-v1",
         synthetic_only=True,
         production_authorized_by_report=False,
@@ -111,19 +159,50 @@ def evaluate(root, folder, reference, pins):
         producer=ORIGIN,
         protocol=fr.PROTOCOL,
         reference=si.REPORT,
-        evaluator={k: exp.digest(exp.LAB / k) for k in FILES},
+        evaluator=evaluator,
         baseline_drift=any(a["baseline"]["raw_different"] for a in audits.values()),
         groups=audits,
     )
+    _recheck(folder, reference, report)
+    return report
 
 
-def publish(path, data):
-    # Exclusive commit on the same volume, the completed report survives interruption.
-    with tempfile.NamedTemporaryFile(dir=path.parent) as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-        os.link(f.name, path)
+def _verify_file(path, pin):
+    require(
+        path.resolve() == path
+        and path.is_file()
+        and path.stat().st_nlink == 1
+        and exp.digest(path) == pin,
+        "fa1_changed",
+    )
+
+
+def publish(path, data, *, check=None):
+    # Validate the synced temporary file and repeat the input checks before
+    # the exclusive link. Never remove a concurrent publisher's file.
+    pin = hashlib.sha256(data).hexdigest()
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    linked = False
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".fa1-audit-") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            staged = os.fstat(f.fileno())
+            if check is not None:
+                check()
+            _verify_file(Path(f.name), pin)
+            os.link(f.name, path)
+            linked = True
+        _verify_file(path, pin)
+        os.fsync(directory)
+    except BaseException:
+        if linked and os.path.samestat(staged, path.lstat()):
+            path.unlink()
+            os.fsync(directory)
+        raise
+    finally:
+        os.close(directory)
 
 
 def run(root, folder, reference, pins, out, expected):
@@ -145,21 +224,18 @@ def run(root, folder, reference, pins, out, expected):
             and exp.digest(out) == expected,
             "fa1_evidence",
         )
-    data = encoded(evaluate(root, folder, reference, pins))
+    report = evaluate(root, folder, reference, pins)
+    data = encoded(report)
     pin = hashlib.sha256(data).hexdigest()
     if expected is None:
-        publish(out, data)
+        publish(out, data, check=lambda: _recheck(folder, reference, report))
     else:
         require(pin == expected, "fa1_replay")
-    require(
-        out.resolve() == out and out.stat().st_nlink == 1 and exp.digest(out) == pin,
-        "fa1_changed",
-    )
+        _verify_file(out, pin)
     print(pin)
 
 
 def main(argv=None):
-    os.umask(0o077)
     p = exp.Parser(description=__doc__, allow_abbrev=False)
     p.add_argument("root", type=Path)
     p.add_argument("folder", type=Path)
@@ -168,6 +244,7 @@ def main(argv=None):
     p.add_argument("out", type=Path)
     p.add_argument("--verify")
     a = p.parse_args(argv)
+    previous = os.umask(0o077)
     try:
         run(a.root, a.folder, a.reference, a.pins, a.out, a.verify)
     except Invalid as exc:
@@ -181,6 +258,8 @@ def main(argv=None):
     except Exception:
         print("comparison failed")
         return 2
+    finally:
+        os.umask(previous)
     return 0
 
 
