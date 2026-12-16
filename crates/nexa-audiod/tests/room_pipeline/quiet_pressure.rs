@@ -64,6 +64,9 @@ struct Trial {
     publication: Publication,
     kept: usize,
     cut: bool,
+    // The onset is context for ASR only. Keep the exact utterance from
+    // the new peak onward and the RMS that reached the arbiter.
+    decision: Option<(Vec<u8>, u32)>,
 }
 
 async fn counts(service: &AudioService<Ma1260, Simulation>) -> WakeCounters {
@@ -184,6 +187,7 @@ async fn run(track: Track, prior_score: f32, wait_s: u64, refresh: bool) -> Tria
     assert!(c.published <= 1, "{track:?} {c:?}");
     let mut kept = 0;
     let mut cut = false;
+    let mut decision = None;
     let publication = if c.published == 0 {
         Publication::None
     } else {
@@ -207,6 +211,10 @@ async fn run(track: Track, prior_score: f32, wait_s: u64, refresh: bool) -> Tria
             .take_while(|b| b.as_slice() == lead.as_slice())
             .count();
         cut = clip.leading_speech_cut;
+        decision = Some((
+            clip.pcm_f32le[offsets[0] * BYTES..].to_vec(),
+            clip.rms.to_bits(),
+        ));
         assert!(kept <= track.lead);
         let from = (offsets[0] + 1) * BYTES;
         let body = BODY.to_le_bytes().repeat(6 * FRAME_SAMPLES);
@@ -231,6 +239,7 @@ async fn run(track: Track, prior_score: f32, wait_s: u64, refresh: bool) -> Tria
         publication,
         kept,
         cut,
+        decision,
     }
 }
 
@@ -419,12 +428,69 @@ async fn count_exact_prefix_frames_when_the_word_straddles_a_rejected_claim() {
         eprintln!(
             "quiet_prefix pulses={pulses} score={score} gap_frames=31..35 lost_frames={frames_lost:?} leading_speech_cut={flagged:?}"
         );
-        if pulses == 0 {
-            assert_eq!(frames_lost, [0; 5]);
-        } else {
-            // Characterize the current boundary. These are losses, not
-            // permission to splice two turns or infer a missing prefix.
-            assert_eq!(frames_lost, [0, 0, 2, 1, 0]);
+        assert_eq!(frames_lost, [0; 5]);
+        assert_eq!(flagged, [false; 5]);
+    }
+}
+
+#[tokio::test]
+async fn rejected_onset_is_context_only_for_the_new_primary() {
+    for (pulses, score) in [(1, 0.40), (3, 0.45), (9, 0.85)] {
+        for (gap, lead) in [(33, 1), (33, 2), (34, 2)] {
+            let track = Track {
+                pulses,
+                gap,
+                lead,
+                score,
+                voice: true,
+            };
+            // Same VAD, RMS and samples on all frames starting at 33.
+            // Only the rejected endpoint's final frames differ.
+            let control = quick(Track {
+                lead: gap - 33,
+                ..track
+            })
+            .await;
+            let t = quick(track).await;
+            for clip in [&control, &t] {
+                assert_eq!(clip.publication, Publication::Own, "{track:?}");
+                assert_eq!(clip.counts.no_speech, pulses as u64, "{track:?}");
+                assert_eq!(clip.counts.detected, pulses as u64 + 1);
+                assert_eq!(clip.counts.guard_blocked_frames, 0);
+                assert!(!clip.cut);
+            }
+            assert_eq!(t.decision, control.decision, "{track:?}");
+            assert_eq!(control.kept, gap - 33, "{track:?}");
+            assert_eq!(t.kept, lead, "{track:?}");
         }
+    }
+}
+
+#[tokio::test]
+async fn rejected_onset_is_spent_after_two_frames_or_a_guard_veto() {
+    for (gap, lead) in [(34, 3), (35, 3), (35, 4)] {
+        let t = quick(Track {
+            pulses: 3,
+            gap,
+            lead,
+            score: 0.84,
+            voice: true,
+        })
+        .await;
+        assert_eq!(t.publication, Publication::Own);
+        assert_eq!(t.kept, gap - 33);
+    }
+    for score in [0.40, 0.45, 0.84] {
+        let t = quick(Track {
+            pulses: 9,
+            gap: 33,
+            lead: 2,
+            score,
+            voice: true,
+        })
+        .await;
+        assert_eq!(t.publication, Publication::None);
+        assert_eq!(t.counts.no_speech, 9);
+        assert_eq!(t.counts.guard_blocked_frames, 1);
     }
 }
