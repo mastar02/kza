@@ -29,6 +29,7 @@ pub(super) enum Panel {
     Quality,
     Timing,
     TrialVoice,
+    TurnSignals,
 }
 
 impl Panel {
@@ -37,7 +38,11 @@ impl Panel {
     }
 
     fn supports_timing(self) -> bool {
-        matches!(self, Self::Timing | Self::TrialVoice)
+        self == Self::Timing || self.supports_trial_voice()
+    }
+
+    fn supports_trial_voice(self) -> bool {
+        matches!(self, Self::TrialVoice | Self::TurnSignals)
     }
 
     /// The four original capabilities only affect the Web projection.
@@ -51,8 +56,11 @@ impl Panel {
         if self.supports_timing() {
             body["channel_timing"] = json!(true);
         }
-        if self == Self::TrialVoice {
+        if self.supports_trial_voice() {
             body["trial_voice"] = json!(true);
+        }
+        if self == Self::TurnSignals {
+            body["turn_signals"] = json!(true);
         }
         body.to_string()
     }
@@ -71,6 +79,7 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
         ("quality_reasons", Panel::Quality),
         ("channel_timing", Panel::Timing),
         ("trial_voice", Panel::TrialVoice),
+        ("turn_signals", Panel::TurnSignals),
     ] {
         match fields.remove(name) {
             None => complete = false,
@@ -470,13 +479,28 @@ impl Row {
             if evaluation.contains_key("vad_voice_ms") {
                 return false;
             }
-            if self.kind != "conversation" || self.signal_trials.is_none() {
+            if self.signal_trials.is_none() {
                 return true;
             }
+            let named = match self.kind.as_str() {
+                "conversation" => {
+                    raw.get("admitted").is_some_and(Value::is_null) && raw.get("voice").is_some()
+                }
+                "recovered" | "follow_up" => {
+                    ["session", "voice"]
+                        .into_iter()
+                        .all(|k| raw.get(k).is_some_and(Value::is_null))
+                        && raw.get("admitted").is_some()
+                        && raw.get("text").is_some()
+                        && evaluation
+                            .get("primary_status")
+                            .is_none_or(Value::is_string)
+                }
+                _ => return true,
+            };
             // Brain sends a null evaluation replay until a response arrives.
             // A trial's own replay has a separate, stricter wire contract.
-            return raw.get("admitted").is_some_and(Value::is_null)
-                && raw.get("voice").is_some()
+            return named
                 && raw.get("alternative").is_some()
                 && ["first", "second", "third"].into_iter().all(|k| {
                     evaluation
@@ -719,8 +743,13 @@ mod tests {
         ] {
             full[key] = json!(true);
         }
+        let mut turns = full.clone();
+        turns["turn_signals"] = json!(true);
+        assert!(authorize_query(&actor, false, &turns).is_err());
+        assert_eq!(take_panel(&mut turns).ok(), Some(Panel::TurnSignals));
         assert!(authorize_query(&actor, false, &full).is_err());
         assert_eq!(take_panel(&mut full).ok(), Some(Panel::TrialVoice));
+        assert_eq!(turns, full);
         assert!(authorize_query(&actor, false, &req).is_err());
         assert_eq!(take_panel(&mut req).ok(), Some(Panel::Paired));
         // Identical base query, with the same permission and lease checks.

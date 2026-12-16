@@ -1,7 +1,7 @@
 //! RC1. Reject unrequested, out-of-context and malformed indicators before projection.
 use super::{Panel, Value, json, page_for_panel, query, take_panel};
 
-const CAPABILITIES: [&str; 7] = [
+const CAPABILITIES: [&str; 8] = [
     "ambient_signals",
     "signal_windows",
     "paired_windows",
@@ -9,8 +9,9 @@ const CAPABILITIES: [&str; 7] = [
     "quality_reasons",
     "channel_timing",
     "trial_voice",
+    "turn_signals",
 ];
-const PANELS: [Panel; 8] = [
+const PANELS: [Panel; 9] = [
     Panel::Legacy,
     Panel::Ambient,
     Panel::Windows,
@@ -19,6 +20,7 @@ const PANELS: [Panel; 8] = [
     Panel::Quality,
     Panel::Timing,
     Panel::TrialVoice,
+    Panel::TurnSignals,
 ];
 const VIEWS: [&str; 4] = ["neutral", "peak", "hp100", "other_neutral"];
 
@@ -67,10 +69,12 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
             assert!(take_panel(&mut bad).is_err());
         }
     }
-    let mut nested = complete;
-    nested["room_id"] = json!({"trial_voice":true});
-    assert_eq!(take_panel(&mut nested).ok(), Some(Panel::TrialVoice));
-    assert!(query(&nested).is_err());
+    for key in ["trial_voice", "turn_signals"] {
+        let mut nested = complete.clone();
+        nested["room_id"] = json!({(key):true});
+        assert_eq!(take_panel(&mut nested).ok(), Some(Panel::TurnSignals));
+        assert!(query(&nested).is_err());
+    }
     let mut unknown = bare;
     unknown["second_quality"] = json!(1);
     assert!(take_panel(&mut unknown).is_ok());
@@ -134,8 +138,11 @@ fn quality_indicators_are_optional_and_only_exposed_to_the_asking_client() {
         for panel in PANELS {
             assert_eq!(
                 project(&r, panel),
-                matches!(panel, Panel::Quality | Panel::Timing | Panel::TrialVoice)
-                    .then_some(doc.clone())
+                matches!(
+                    panel,
+                    Panel::Quality | Panel::Timing | Panel::TrialVoice | Panel::TurnSignals
+                )
+                .then_some(doc.clone())
             );
         }
     }

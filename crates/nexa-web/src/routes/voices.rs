@@ -330,6 +330,8 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
 // Protect the measurements as well as their enclosing keys. Ordinary
 // projections may include arbitrary nested fields from an upstream service.
 const PRIVATE_KEYS: &[&str] = &[
+    "turn_signals",
+    "signal_trials",
     "trial_voice",
     "frames",
     "voiced",
@@ -378,10 +380,7 @@ fn contains_private_key(value: &Value, extra_keys: &[&str]) -> bool {
 // project signal trials, after consent checks and strict decoding of the page.
 fn non_private_voice_projection(body: String) -> Result<Value> {
     let doc = projection(body)?;
-    if contains_private_key(
-        &doc,
-        &["signal_trials", "levels", "windows", "signal_windows"],
-    ) {
+    if contains_private_key(&doc, &["levels", "windows", "signal_windows"]) {
         return Err(BAD_UPSTREAM);
     }
     Ok(doc)
@@ -456,6 +455,9 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
         json!({"rate_replay":true}),
         json!({"quality_reasons":true}),
         json!({"channel_timing":true}),
+        json!({"turn_signals":true}),
+        json!({"cursor":[{"turn_signals":null}]}),
+        json!({"room_id":{"signal_trials":{"neutral":{}}}}),
         json!({"trial_voice":true}),
         json!({"cursor":[{"trial_voice":null}]}),
         json!({"filter":{"voiced":1}}),
@@ -485,6 +487,8 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
     assert!(analysis::query(&analysis).is_err());
     let analysis = json!({"view":"analysis","room_id":"fixture","trial_voice":true});
     assert!(analysis::query(&analysis).is_err());
+    let analysis = json!({"view":"analysis","room_id":"fixture","turn_signals":true});
+    assert!(analysis::query(&analysis).is_err());
     let plain = json!({"room_id":"signal_windows", "cursor":"paired_windows"});
     assert_eq!(filter_capture_query(&plain).ok(), Some(plain));
 }
@@ -502,6 +506,7 @@ fn only_private_capture_pages_can_project_signal_levels() {
         );
     }
     for field in [
+        "turn_signals",
         "trial_voice",
         "frames",
         "voiced",
