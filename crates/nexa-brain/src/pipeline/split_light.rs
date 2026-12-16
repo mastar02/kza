@@ -91,6 +91,15 @@ fn color_request(turn: &RoutedTurn, source: Option<&str>) -> Option<HomeCommand>
     {
         return None;
     }
+    let cmd = rgb_command(body, source)?;
+    match &turn.route {
+        Route::Domotics(parsed) if parsed == &cmd => Some(cmd),
+        Route::SlowLlm if text.starts_with("¡nexa! ") || text.starts_with("nexa! ") => Some(cmd),
+        _ => None,
+    }
+}
+
+fn rgb_command(body: &str, source: Option<&str>) -> Option<HomeCommand> {
     let GrammarMatch::Command(cmd) = CommandGrammar::default().parse(body, source) else {
         return None;
     };
@@ -102,11 +111,36 @@ fn color_request(turn: &RoutedTurn, source: Option<&str>) -> Option<HomeCommand>
     {
         return None;
     }
-    match &turn.route {
-        Route::Domotics(parsed) if parsed == &cmd => Some(cmd),
-        Route::SlowLlm if text.starts_with("¡nexa! ") || text.starts_with("nexa! ") => Some(cmd),
-        _ => None,
+    Some(cmd)
+}
+
+// Only a complete primary command can fill this gap in the ordinary
+// grammar. The local suffix cannot replace a named target or a veto.
+fn here_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<HomeCommand> {
+    if u.kind() != nexa_proto::v1::UtteranceKind::Command
+        || !matches!(turn.route, Route::SlowLlm)
+        || u.continues_segment
+        || u.leading_speech_cut
+        || !u.parakeet_shadow_text.is_empty()
+    {
+        return None;
     }
+    let text = &turn.decision.normalized_text;
+    let body = ["nexa, ", "nexa ", "nexa. "]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))?;
+    let folded = fold(body.strip_suffix(['.', '!']).unwrap_or(body));
+    let core = folded
+        .strip_suffix(" de aca")
+        .or_else(|| folded.strip_suffix(" de aqui"))?;
+    if !grammar::has_preposed_light_color(core) {
+        return None;
+    }
+    let cmd = rgb_command(core, Some(&u.room_id))?;
+    (cmd.target.is_empty()
+        && cmd.operation == Operation::SetLight
+        && cmd.slots.brightness_pct.is_none())
+    .then_some(cmd)
 }
 
 /// The original syntax and signal checks can justify a local question.
@@ -118,7 +152,8 @@ pub(super) fn unscoped_color(u: &AudioUtterance, turn: &RoutedTurn) -> bool {
 
 pub(super) fn direct_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<HomeCommand> {
     let tied = u.kind() == nexa_proto::v1::UtteranceKind::Command && u.ambiguous_source;
-    let cmd = color_request(turn, (!tied).then_some(u.room_id.as_str()))?;
+    let cmd = color_request(turn, (!tied).then_some(u.room_id.as_str()))
+        .or_else(|| here_color(u, turn))?;
     let room = cmd.room.as_deref()?;
     let precise = if cmd.target.is_empty() {
         room == u.room_id
