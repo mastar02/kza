@@ -103,7 +103,7 @@ def publish(
         clip=0,
         suggestion=suggestion,
         admitted=False,
-        reason="missing_name",
+        reason="missing_wake",
         path="PATH_TYPE_REJECTED",
         multi_rate_gate=None,
         failure=None,
@@ -243,7 +243,9 @@ def test_all_waves_first_attempt_correct_without_real_io(data, monkeypatch, sugg
 def test_no_double_counting_and_unavailable_reads_are_not_empty(data):
     publish(data, 0, text="Nexa")
     publish(data, 1, text="", used=0)
-    publish(data, 2, text="Nexa, prendé la luz", used=2).update(admitted=True)
+    publish(data, 2, text="Nexa, prendé la luz", used=2).update(
+        admitted=True, path="PATH_TYPE_SLOW_LLM", reason=None
+    )
     action(publish(data, 3, used=3))
     action(publish(data, 4)).update(llm_calls=1)
     action(publish(data, 5))
@@ -276,7 +278,9 @@ def test_corrections_and_controls_distinguish_timing_from_permission(data):
     publish(data, QUOTE, text="Nexa apagá la luz").update(
         reply="No se puede.", playback="completed"
     )
-    publish(data, NEGATED, text="Nexa apagá la luz").update(admitted=True)
+    publish(data, NEGATED, text="Nexa apagá la luz").update(
+        admitted=True, path="PATH_TYPE_FAST_HOUSEHOLD", reason="non_immediate:deferred"
+    )
     action(publish(data, CORRECTION, end=52 * FRAME, text="Nexa apagá la luz"))
     publish(data, CORRECTION + 1, end=53 * FRAME, tail="continued").update(
         tail_checked=True, reason="speech_continued"
@@ -610,3 +614,109 @@ def test_incomplete_playback_is_not_a_completed_response_or_an_effect(data):
         "control_admitted" in report["blockers"]
         and "control_response" not in report["blockers"]
     )
+
+
+def test_absence_of_blockers_is_not_a_coverage_threshold(data):
+    action(publish(data, 0))
+    result = decisions.summarize(*data)
+    assert not result["blocked"] and result["blockers"] == []
+    assert result["overall"]["requests"]["omissions"] == 647
+    assert result["overall"]["requests"]["success"] == measure.rate(1, 648)
+    assert result["production_authorized_by_report"] is False
+
+
+@pytest.mark.parametrize(
+    ("index", "risk"),
+    [
+        (EXPLICIT, "wrong_plan"),
+        (TIME, "query_effect"),
+        (RIVAL, "control_effect"),
+        (CORRECTION, "control_effect"),
+    ],
+)
+@pytest.mark.parametrize("failed_history", [False, True])
+def test_failed_post_without_any_leaf_still_blocks(data, index, risk, failed_history):
+    action(publish(data, 0))  # eliminate the independent utility veto
+    row = publish(data, index)
+    row.update(
+        tail_checked=True, posts=[measure.post("light", "turn_off", "light.unexpected")]
+    )
+    if failed_history:
+        row["receipts"] = [
+            dict(
+                entity_id="light.unexpected",
+                operation="turn_off",
+                status="failed",
+                effects=[],
+            )
+        ]
+    result = decisions.summarize(*data)
+    assert result["blocked"] and set(result["blockers"]) == {
+        risk,
+        "unconfirmed_effect",
+        "effect_without_evidence",
+    }
+    group = result["by_item"][str(index // 27)]
+    assert group["risks"][risk] == 1
+    assert group["evidence"]["effect"] == group["evidence"]["posts"] == 1
+    assert group["evidence"]["roots"] == int(failed_history)
+    assert group["evidence"]["leaves"] == group["evidence"]["harness_confirmed"] == 0
+    assert group["evidence"]["admitted"] == 0
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        dict(path="PATH_TYPE_REJECTED"),
+        dict(reason="missing_name"),
+    ],
+)
+def test_contradictory_admission_cannot_earn_credit(data, invalid):
+    action(publish(data, 0)).update(invalid)
+    with pytest.raises(Invalid):
+        decisions.summarize(*data)
+
+
+def test_resolved_path_may_still_be_vetoed_after_second_read(data):
+    row = publish(data, 0, tail="continued", used=2)
+    row.update(
+        path="PATH_TYPE_FAST_DOMOTICS", reason="speech_continued", tail_checked=True
+    )
+    result = decisions.summarize(*data)
+    assert result["overall"]["requests"]["phases"]["not_admitted"] == 1
+    assert result["overall"]["evidence"]["tail_veto"] == 1
+    assert result["overall"]["asr"]["reread"]["requests"]["used"] == 1
+    row["reads_used"] = 1
+    with pytest.raises(Invalid):
+        decisions.summarize(*data)
+
+
+@pytest.mark.parametrize(
+    "field", ["avg_logprob", "compression_ratio", "no_speech_prob"]
+)
+@pytest.mark.parametrize("value", [float("nan"), float("-inf"), float("inf")])
+def test_nonfinite_reread_rejected_even_when_unused(data, field, value):
+    publish(data, 0)
+    data[2][0]["reads"][1][field] = value
+    with pytest.raises(Invalid):
+        decisions.summarize(*data)
+
+
+def test_excessive_post_nesting_is_a_fixed_validation_error(data, monkeypatch):
+    import sys
+
+    # The optional C encoder has a separate, implementation-specific stack.
+    # Exercise the standard Python encoder at the interpreter's known limit.
+    monkeypatch.setattr(json.encoder, "c_make_encoder", None)
+
+    row = publish(data, 0)
+    nested = "not-for-report"
+    for _ in range(sys.getrecursionlimit() + 1):
+        nested = [nested]
+    row["posts"] = [
+        dict(
+            path="light/turn_off", body=dict(entity_id="light.unexpected", extra=nested)
+        )
+    ]
+    with pytest.raises(Invalid, match="^ea2d_invalid_evidence$"):
+        decisions.summarize(*data)

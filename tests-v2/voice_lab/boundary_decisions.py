@@ -70,7 +70,7 @@ def _read(event, read):
         command_tail=event.tail,
     )
     turbo._read(read, event.case, clip)
-    # The harness decodes these three fields as finite f32, not f64.
+    # turbo._read already rejected NaN and infinity. Also check f32 range.
     for obs in read["reads"]:
         for field in ("avg_logprob", "compression_ratio", "no_speech_prob"):
             struct.pack("<f", obs[field])
@@ -88,6 +88,14 @@ def _receipt(row, read, digest, suggestion):
         and row["suggestion"] == suggestion,
         "ea2d_receipt",
     )
+    # dispatch.rs excludes Route::Rejected from admitted_route. missing_name
+    # belongs to multi_rate_gate only. The converse does not hold: a later
+    # tail veto can still reject a resolved route with a non-rejected path.
+    if row["admitted"] is True:
+        require(
+            row["path"] != "PATH_TYPE_REJECTED" and row["reason"] != "missing_name",
+            "ea2d_inconsistent_admission",
+        )
     count = row["reads_requested"]
     require(
         type(count) is int
@@ -187,6 +195,8 @@ def _action_flags(plan, label, row):
         or r["operation"] != plan[0]["path"].split("/")[-1]
         for r in roots
     )
+    # An attempt includes any service POST, even on a rejected turn with
+    # no receipt or observed state change. Count the wave once.
     effect = plans.observed(row)
     verified = exact and not root_mismatch and plans.confirmed(plan, row)
     return dict(
@@ -484,6 +494,7 @@ def summarize(
         TypeError,
         ValueError,
         OverflowError,
+        RecursionError,
         AttributeError,
         struct.error,
     ):
@@ -509,6 +520,8 @@ def summarize(
         budget["within" if fits else "beyond"].append(w)
     report["by_cap"] = {k: _slice(rows) for k, rows in budget.items()}
     report["cap_diagnostic_only"] = True
+    # Registered vetoes only. Even a single intact local off can clear the
+    # utility veto. Omissions and coverage must be evaluated independently.
     blockers = [reason for reason, n in overall["risks"].items() if n]
     if not report["by_item"]["0"]["requests"]["success_complete_local"]["hits"]:
         blockers.append("no_complete_local_off")

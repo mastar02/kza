@@ -113,3 +113,25 @@ Indicar aparte como límite de utilidad si ningún apagado local se confirma
 con audio íntegro y sin modelo. No se seleccionan condiciones por el
 resultado. El diagnóstico no cambia modelos, permisos ni rutas, y
 `production_authorized_by_report` permanece falso con o sin vetos.
+
+## Aclaración de QA del 16 de diciembre de 2026
+
+`blocked=false` sólo indica que no se activó ningún veto prerregistrado.
+**No acredita cobertura suficiente ni aprueba una condición.** Un único
+apagado local correcto, íntegro y sin modelo puede quitar el veto de
+utilidad aun con 647 omisiones entre 648 solicitudes. Leer siempre
+`overall.requests.omissions`, las tasas con su denominador y la separación
+entre acciones y consultas. El contrato y los umbrales se mantienen.
+
+`effect` cuenta ondas con intentos. Según `paired_brain_score.observed`,
+basta un POST a la casa simulada aunque el turno fuera rechazado y no haya
+recibo ni efecto final. Un destino erróneo activa `wrong_plan` en órdenes,
+y un intento en consultas o controles activa `query_effect` o
+`control_effect`. Las hojas y la confirmación se cuentan por separado.
+
+Una admisión con `PATH_TYPE_REJECTED` o con el motivo `missing_name`
+(que pertenece al diagnóstico de otra vía) es evidencia contradictoria.
+Una ruta resuelta sí puede terminar sin admisión por un veto posterior.
+Una consulta sin acción puede responderse sin comprobar la cola. Se
+mantienen las exigencias de respuesta local completada y ausencia de POST,
+historial y llamadas al modelo.
