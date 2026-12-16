@@ -60,6 +60,8 @@ impl RoomMaxima {
 
 #[derive(Debug, Clone)]
 struct Claim {
+    #[cfg(feature = "voice-lab")]
+    trial: Option<Box<synthetic_rank::Entry>>,
     id: u64,
     room_id: String,
     started_at: Instant,
@@ -166,6 +168,12 @@ impl Claim {
         let ambiguous = !alone
             && (voices != usize::from(self.peers)
                 || !Group::clear_lead(self.sustained_voice, strongest));
+        #[cfg(feature = "voice-lab")]
+        let (alone, ambiguous) = if self.requires_uncertainty() {
+            (false, true)
+        } else {
+            (alone, ambiguous)
+        };
         let trace = SourceTrace {
             peers: usize::from(self.peers),
             voiced: voices,
@@ -208,6 +216,8 @@ impl Claim {
 struct State {
     #[cfg(feature = "voice-lab")]
     audit: Option<synthetic_rank::Audit>,
+    #[cfg(feature = "voice-lab")]
+    trial: Option<synthetic_rank::Trial>,
     next_id: u64,
     last_activity: Option<Instant>,
     claims: Vec<Claim>,
@@ -473,7 +483,11 @@ impl WakeArbiter {
             yielded_voices.inherit(&claim.yielded_voices);
             rejected_peaks.inherit(&claim.rejected_peaks);
         }
+        #[cfg(feature = "voice-lab")]
+        let trial = state.new_entry(room_id);
         state.claims.push(Claim {
+            #[cfg(feature = "voice-lab")]
+            trial,
             peers,
             voiced_yields: 0,
             unvoiced_yields: 0,
@@ -537,6 +551,8 @@ impl WakeArbiter {
             None,
         );
         let withdrawn = state.claims.remove(index);
+        #[cfg(feature = "voice-lab")]
+        state.retire_entry(&withdrawn, exit);
         state.note_activity(Instant::now());
         let invalid_endpoint = exit != Exit::Aborted;
         if let Some(group) = &mut state.group {
@@ -588,6 +604,8 @@ impl WakeArbiter {
         };
         #[cfg(feature = "voice-lab")]
         state.record_rank("finish", id, Some(final_rms));
+        #[cfg(feature = "voice-lab")]
+        let live_peak = state.claims[index].peak_rms;
         state.claims[index].peak_rms = state.claims[index].peak_rms.max(final_rms);
         state.note_activity(now);
         state.claims[index].completed_at = Some(now);
@@ -626,7 +644,13 @@ impl WakeArbiter {
                 .cmp(&b.won)
                 .then_with(|| level(a).total_cmp(&level(b)))
                 .then_with(|| a.wake_score.total_cmp(&b.wake_score))
-                .then_with(|| b.id.cmp(&a.id))
+                .then_with(|| {
+                    #[cfg(feature = "voice-lab")]
+                    if let Some(order) = a.same_frame_rank(b) {
+                        return order;
+                    }
+                    b.id.cmp(&a.id)
+                })
         };
         let better = state
             .group
@@ -642,6 +666,9 @@ impl WakeArbiter {
 
         // Resolve both endpoint orderings under the same lock. A rejected
         // equal peak is ambiguous, so err on the side of requiring a room.
+        let vetoes = &current.rejected_peaks;
+        #[cfg(feature = "voice-lab")]
+        let vetoes = current.frame_vetoes().unwrap_or(vetoes);
         let (preferred, blocked_by, eligible) = if let Some(other) = better {
             let eligible = !other.won
                 && other.peers == 1
@@ -652,7 +679,7 @@ impl WakeArbiter {
             (other.room_id, Some(other.id), eligible)
         } else if let Some(room) = current.voice_veto(contenders.clone()) {
             (room.to_owned(), None, false)
-        } else if let Some((peak, room)) = current.rejected_peaks.strongest_except(&current.room_id)
+        } else if let Some((peak, room)) = vetoes.strongest_except(&current.room_id)
             && *peak >= current.peak_rms
         {
             (room.clone(), None, true)
@@ -691,6 +718,8 @@ impl WakeArbiter {
             .filter(|c| !c.won && c.room_id != current.room_id && overlaps(&current, c))
         {
             if current.sustained_voice > 0. {
+                #[cfg(feature = "voice-lab")]
+                peer.note_tie(&current);
                 peer.voiced_yields = peer.voiced_yields.saturating_add(1);
                 peer.yielded_voices
                     .record(&current.room_id, current.sustained_voice);
@@ -699,6 +728,8 @@ impl WakeArbiter {
                 if current.peers > 1 && peer.peers > 1 {
                     // Keep the same peak veto when the unmeasured endpoint
                     // completed first. This is never proof of NoSpeech.
+                    #[cfg(feature = "voice-lab")]
+                    peer.note_live_peak(&current, live_peak);
                     peer.note_blocker(&current);
                 }
             }

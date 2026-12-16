@@ -32,8 +32,12 @@ fn finish(
     wins
 }
 
-fn gain(order: [usize; 4], closing_rms: f32) -> Vec<(usize, SourceEvidence)> {
-    let arb = WakeArbiter::default();
+fn candidate() -> WakeArbiter {
+    WakeArbiter::synthetic_stable_rank(ROOMS)
+}
+
+fn gain(arb: WakeArbiter, order: [usize; 4], closing_rms: f32) -> Vec<(usize, SourceEvidence)> {
+    arb.synthetic_rank_frame(0, false);
     let at = Instant::now();
     // A late trigger can put a loud syllable entirely before the trigger.
     // The higher-gain room has no 240 ms of post-wake VAD evidence.
@@ -45,6 +49,7 @@ fn gain(order: [usize; 4], closing_rms: f32) -> Vec<(usize, SourceEvidence)> {
             voiced(&arb, ROOMS[i], at, [0.06, 0., 0.02, 0.01][i])
         });
     }
+    arb.synthetic_rank_frame(1, false);
     finish(
         claims,
         order,
@@ -56,24 +61,35 @@ fn gain(order: [usize; 4], closing_rms: f32) -> Vec<(usize, SourceEvidence)> {
 #[test]
 fn a_same_frame_final_rms_cannot_erase_the_only_ambiguous_recording() {
     for closing_rms in [0.02, 0.08] {
-        let first = gain([3, 2, 0, 1], closing_rms);
-        let reverse = gain([1, 0, 2, 3], closing_rms);
+        let first = gain(candidate(), [3, 2, 0, 1], closing_rms);
+        let reverse = gain(candidate(), [1, 0, 2, 3], closing_rms);
         assert_eq!(first, vec![(0, AMBIGUOUS)]);
         assert_eq!(reverse, first, "closing_rms={closing_rms}");
     }
 }
 
-fn disconnected(drop_first: bool) -> Vec<(usize, SourceEvidence)> {
-    let arb = WakeArbiter::default();
+fn disconnected(
+    arb: WakeArbiter,
+    drop_first: bool,
+    prior_frame: bool,
+) -> Vec<(usize, SourceEvidence)> {
+    arb.synthetic_rank_frame(0, false);
     let at = Instant::now();
     let mut lost = Some(voiced(&arb, ROOMS[0], at, 0.11));
     let next = at + Duration::from_millis(80);
+    if !prior_frame {
+        arb.synthetic_rank_frame(1, false);
+    }
     if drop_first {
         drop(lost.take());
+    }
+    if prior_frame {
+        arb.synthetic_rank_frame(1, false);
     }
     let winner = voiced(&arb, ROOMS[1], next, 0.08);
     let weak = voiced(&arb, ROOMS[3], next, 0.02);
     drop(lost);
+    arb.synthetic_rank_frame(2, false);
     let last = voiced(&arb, ROOMS[2], next + Duration::from_millis(80), 0.01);
     finish(
         [None, Some(winner), Some(last), Some(weak)],
@@ -85,8 +101,14 @@ fn disconnected(drop_first: bool) -> Vec<(usize, SourceEvidence)> {
 
 #[test]
 fn a_same_frame_disconnect_cannot_certify_a_clear_source() {
-    assert_eq!(disconnected(false), vec![(1, AMBIGUOUS)]);
-    assert_eq!(disconnected(true), disconnected(false));
+    assert_eq!(
+        disconnected(candidate(), false, false),
+        vec![(1, AMBIGUOUS)]
+    );
+    assert_eq!(
+        disconnected(candidate(), true, false),
+        disconnected(candidate(), false, false)
+    );
 }
 
 #[test]
@@ -94,12 +116,14 @@ fn equal_voice_and_confidence_choose_one_stable_but_ambiguous_recording() {
     let mut reference = None;
     for starts in completion_orders() {
         for ends in completion_orders() {
-            let arb = WakeArbiter::default();
+            let arb = candidate();
+            arb.synthetic_rank_frame(0, true);
             let at = Instant::now();
             let mut claims = [const { None }; 4];
             for i in starts {
                 claims[i] = Some(voiced(&arb, ROOMS[i], at, 0.05));
             }
+            arb.synthetic_rank_frame(1, true);
             let result = finish(claims, ends, [0.01; 4], at + Duration::from_millis(1_040));
             assert_eq!(result.len(), 1);
             assert_eq!(result[0].1, AMBIGUOUS);
@@ -109,5 +133,122 @@ fn equal_voice_and_confidence_choose_one_stable_but_ambiguous_recording() {
                 "{starts:?} {ends:?}"
             );
         }
+    }
+}
+
+#[test]
+fn default_and_instrumented_arbiters_keep_the_original_decisions() {
+    for make in [WakeArbiter::default, WakeArbiter::synthetic_rank_witness] {
+        assert!(gain(make(), [1, 0, 2, 3], 0.08).is_empty());
+        assert_eq!(gain(make(), [3, 2, 0, 1], 0.08), vec![(0, AMBIGUOUS)]);
+        assert!(!disconnected(make(), true, false)[0].1.ambiguous);
+        assert!(disconnected(make(), false, false)[0].1.ambiguous);
+        assert_eq!(tied(make(), "same"), vec![(3, AMBIGUOUS)]);
+    }
+    assert!(!disconnected(candidate(), true, true)[0].1.ambiguous);
+}
+
+fn tied(arb: WakeArbiter, case: &str) -> Vec<(usize, SourceEvidence)> {
+    let at = Instant::now();
+    if case != "unmarked" {
+        arb.synthetic_rank_frame(0, true);
+    }
+    let mut claims = [const { None }; 4];
+    for i in [3, 2, 1, 0] {
+        if i == 2 && case == "later" {
+            arb.synthetic_rank_frame(1, true);
+        }
+        let score = if case == "score" && i == 2 {
+            0.91
+        } else {
+            0.75
+        };
+        let rms = if case == "level" && i == 1 {
+            0.10
+        } else {
+            0.05
+        };
+        let c = arb.begin(ROOMS[i], at, score, rms);
+        for _ in 0..3 {
+            c.observe_frame(rms, 1., 0.01);
+        }
+        claims[i] = Some(c);
+    }
+    if case == "different" {
+        arb.synthetic_rank_frame(1, false);
+        arb.synthetic_rank_frame(2, true);
+    }
+    finish(
+        claims,
+        [0, 1, 2, 3],
+        [0.01; 4],
+        at + Duration::from_millis(1040),
+    )
+}
+
+#[test]
+fn distinct_start_pcm_or_acoustic_evidence_keeps_the_live_ranking() {
+    assert_eq!(tied(candidate(), "same"), vec![(0, AMBIGUOUS)]);
+    for case in ["unmarked", "later", "score", "level", "different"] {
+        let before = tied(WakeArbiter::default(), case);
+        assert_eq!(tied(candidate(), case), before, "{case}");
+        assert_eq!(
+            before[0].0,
+            match case {
+                "score" => 2,
+                "level" => 1,
+                _ => 3,
+            }
+        );
+    }
+}
+
+#[test]
+fn the_full_veto_survives_later_frames_rejections_and_cancellation() {
+    for case in [
+        "next", "empty", "loss", "new", "reject", "live", "prior", "late",
+    ] {
+        let arb = candidate();
+        arb.synthetic_rank_frame(0, false);
+        let at = Instant::now();
+        let leader = voiced(&arb, ROOMS[0], at, 0.06);
+        let third = arb.begin(
+            ROOMS[2],
+            at,
+            0.75,
+            if case == "prior" { 0.07 } else { 0.01 },
+        );
+        if case == "late" {
+            arb.synthetic_rank_frame(1, false);
+        }
+        let second = arb.begin(ROOMS[1], at, 0.82, if case == "live" { 0.06 } else { 0.02 });
+        let mut third = Some(third);
+        if case == "prior" {
+            assert!(matches!(
+                third.take().unwrap().finish(0.01, at),
+                ArbitrationOutcome::Yielded { .. }
+            ));
+        }
+        assert!(matches!(
+            second.finish(0.08, at),
+            ArbitrationOutcome::Yielded { .. }
+        ));
+        match case {
+            "next" => arb.synthetic_rank_frame(1, false),
+            "empty" => {
+                arb.synthetic_rank_frame(1, false);
+                arb.synthetic_rank_frame(2, false);
+            }
+            "loss" => drop(third.take()),
+            "new" => drop(arb.begin(ROOMS[3], at, 0.40, 0.01)),
+            "reject" => third.take().unwrap().reject_endpoint(),
+            _ => (),
+        }
+        let (decision, hold, _) = leader.finish_capture(0.01, at, true);
+        assert!(
+            matches!(decision, ArbitrationOutcome::Yielded { .. }),
+            "{case}"
+        );
+        assert!(hold.is_none());
     }
 }
