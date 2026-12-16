@@ -183,6 +183,7 @@ fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
         return Some(GrammarBlock::ReportedSpeech);
     }
     if PAST_ACTION.is_match(core)
+        || ambiguous_device_verb(core, folded)
         || PERFECT_ACTION.is_match(folded)
         || PAST_CONTEXT.is_match(folded)
     {
@@ -193,6 +194,50 @@ fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
         return Some(GrammarBlock::Future);
     }
     None
+}
+
+/// Turbo can drop the final stress in "dejé la luz al 40%". Agreement
+/// on "deje" cannot distinguish a report from a formal imperative.
+/// Check the whole turn before splitting clauses or accepting a model
+/// proposal. Keep voseo and tuteo ("dejá", "deja") distinct.
+fn ambiguous_device_verb(core: &str, folded: &str) -> bool {
+    let mut tokens = folded.split_whitespace().peekable();
+    let mut previous = "";
+    let mut ambiguous = false;
+    while let Some(word) = tokens.next() {
+        if matches!(
+            word,
+            "deje"
+                | "ajuste"
+                | "configure"
+                | "cambie"
+                | "apague"
+                | "corte"
+                | "active"
+                | "desactive"
+                | "baje"
+        ) {
+            // An informational question about "el ajuste de brillo" or
+            // "un corte de luz" stays informational. Exempt only this
+            // noun, never a second verb elsewhere in the same turn.
+            let noun = matches!(word, "ajuste" | "corte")
+                && matches!(previous, "el" | "un")
+                && tokens.peek() == Some(&"de")
+                && !folded.starts_with("tengo ")
+                && INFORMATION.is_match(folded);
+            if !noun {
+                ambiguous = true;
+                break;
+            }
+        }
+        previous = word;
+    }
+    ambiguous
+        && (core.contains('%')
+            || crate::normalize::has_phrase(folded, "por ciento")
+            || folded
+                .split_whitespace()
+                .any(|w| entity_at(w).is_some() || super::canonical_room(w).is_some()))
 }
 
 /// Additional restrictions only. No variant can authorize an action.
