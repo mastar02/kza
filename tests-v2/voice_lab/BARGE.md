@@ -400,6 +400,18 @@ El informe opcional `cancel_echo.motion` debe distinguir pedidos, controles
 habituales, menciones e invocaciones. Conserva sólo agregados, sin audio,
 coeficientes ni texto. Los formatos anteriores se mantienen sin esta opción.
 
+Dentro de cada trayectoria, `groups` separa los tipos de ensayo. `stopped`
+y `no_stop` cuentan ensayos, igual que `warned_with_publication`. En cambio
+`rejected`, `proposed`, `checked` y `warnings` cuentan bloques. La ausencia
+de una comparación válida se desglosa en `not_evaluable_by_cause`.
+`stops_without_prior_check` incluye también una primera comparación en
+el bloque del corte o después. `lead_ms` es positivo al anticiparse y
+sólo se calcula si hubo aviso y parada. `observer_ns` suma el tiempo de
+guardar y comparar ajustes en la repetición. Excluye la repetición del
+filtro, las ramas inactivas y el cotejo de las muestras. Los resultados
+`rejected`, `no_control_stops` y `study_only` separan un contraejemplo,
+la ausencia de cortes exigibles y el caso para estudiar en laboratorio.
+
 ### Contrastar los filtros causales
 
 Con `--cancel-echo`, omitir `--echo-filter` o indicar `sparse` mantiene la

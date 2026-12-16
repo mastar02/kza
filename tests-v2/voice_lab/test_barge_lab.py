@@ -86,7 +86,7 @@ def native(plan):
         }
 
 
-def native_cancel(plan, *, echo_filter="sparse"):
+def native_cancel(plan, *, echo_filter="sparse", motion=False):
     for t, row in zip(plan["trials"], native(plan), strict=True):
         sample = plan["samples"][t["source"]]
         live = deepcopy(row["observed"])
@@ -104,6 +104,17 @@ def native_cancel(plan, *, echo_filter="sparse"):
                 "output_error": 1.0 if t["gain"] else 0.0,
             },
         }
+        if motion:
+            live["cancel"]["motion"] = dict(
+                matched_samples=sample["samples"],
+                rejected=0,
+                proposed=0,
+                checked=0,
+                warnings=0,
+                first_check=None,
+                first_warning=None,
+                observer_ns=0,
+            )
         if echo_filter != "sparse":
             row["echo_filter"] = lab.FILTERS[echo_filter]
         yield {**row, "candidate": live, "shadow": None}
@@ -471,6 +482,14 @@ def test_malformed_results_never_reach_the_summary(change):
         ["--local-off", "--contrast", "--named-playback"],
         ["--contrast", "--named-playback"],
         ["--contrast", "--named-playback", "--cancel-echo"],
+        [
+            "--contrast",
+            "--named-playback",
+            "--cancel-echo",
+            "--motion",
+            "--echo-filter",
+            "predictive",
+        ],
         *[
             ["--contrast", "--named-playback", "--cancel-echo", "--echo-filter", key]
             for key in lab.FILTERS
@@ -511,10 +530,14 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
             cancel = "--cancel-echo" in options
             assert env["NEXA_BARGE_CANCEL"] == str(int(cancel))
             assert env["NEXA_BARGE_FILTER"] == name
+            motion = "--motion" in options
+            assert env.get("NEXA_BARGE_MOTION") == ("1" if motion else None)
             plan = json.loads(Path(env["NEXA_BARGE_PLAN"]).read_text())
             with Path(env["NEXA_BARGE_RESULTS"]).open("x") as handle:
                 result = (
-                    native_cancel(plan, echo_filter=name) if cancel else native(plan)
+                    native_cancel(plan, echo_filter=name, motion=motion)
+                    if cancel
+                    else native(plan)
                 )
                 handle.writelines(json.dumps(row) + "\n" for row in result)
             if changed:
@@ -544,6 +567,8 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
                 cases(), False, contrast=True, named_playback=True
             )
             assert "active_ns" not in raw
+            assert ("motion" in report["cancel_echo"]) == ("--motion" in options)
+            assert "first_warning" not in raw
         elif options:
             assert report["schema"] == "nexa-synthetic-barge-v2"
             assert report["contrast"]["no_playback"]["user"]["trials"] == 12
@@ -558,3 +583,164 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
         bad = root / "bad.json"
         assert lab.main([str(bank), str(root), str(bad), *extra]) == 2
         assert not bad.exists()
+
+
+def observed_motion(result, *, at=None, checked=32):
+    info = result["cancel"]
+    info.update(active_ns=[200] * 26)
+    info["motion"].update(
+        rejected=1,
+        proposed=1,
+        checked=int(checked is not None),
+        warnings=int(at is not None),
+        first_check=checked,
+        first_warning=at,
+        observer_ns=35,
+    )
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_motion_shadow_preserves_plan_and_score_without_a_second_credit(local):
+    plan = lab.make_plan(
+        cases(),
+        False,
+        contrast=True,
+        named_playback=True,
+        local_off=local,
+        acoustics="moving",
+    )
+    plain = lab.score_cancellation(
+        plan, native_cancel(plan, echo_filter="predictive"), echo_filter="predictive"
+    )
+    rows = list(native_cancel(plan, echo_filter="predictive", motion=True))
+    original = deepcopy(rows)
+    result = lab.score_cancellation(plan, rows, echo_filter="predictive", motion=True)
+    data = result["cancel_echo"].pop("motion")
+    assert result == plain and rows == original
+    assert data["closed_loop"] == data["same_input"]
+    assert data["closed_loop"]["outcome"] == "no_control_stops"
+    groups = data["closed_loop"]["groups"]
+    assert groups["user"]["stopped"]["not_evaluable"] == 60
+    assert groups["reference_user"]["no_stop"]["not_evaluable"] == 12
+
+
+def test_motion_counts_same_frame_as_too_late_and_keeps_shadow_separate():
+    plan = lab.make_plan(cases(), False, contrast=True, named_playback=True)
+    rows = list(native_cancel(plan, echo_filter="predictive", motion=True))
+    mentions = [
+        r
+        for r, t in zip(rows, plan["trials"], strict=True)
+        if t.get("mode") == "mention" and t["gain"]
+    ]
+    for i, at in enumerate([32, 33, 34, None, None]):
+        r = mentions[i]["candidate"]
+        mentions[i]["shadow"] = deepcopy(r)
+        r["cancel"]["same_input"] = False
+        r.update(stop_sample=33 * lab.FRAME, burst_us=5, onnx_us=4)
+        observed_motion(r, at=at, checked=None if i == 4 else at or 32)
+    observed_motion(rows[2]["candidate"], at=32)
+    observed_motion(rows[3]["candidate"], at=32)
+    data = lab.score_cancellation(plan, rows, echo_filter="predictive", motion=True)[
+        "cancel_echo"
+    ]["motion"]
+    live, fixed = data["closed_loop"], data["same_input"]
+    assert live["outcome"] == "rejected"
+    assert live["control_stops"] == 5 and live["unanticipated_control_stops"] == 4
+    assert live["warned_user_deliveries"] == 1
+    assert live["groups"]["user"]["warned_with_single_speech"] == 1
+    assert live["groups"]["control"]["no_stop"]["warning"] == 1
+    mention = live["groups"]["mention"]
+    assert mention["stopped"] == dict(
+        before=1, same=1, after=1, no_warning=1, not_evaluable=1
+    )
+    assert mention["stops_without_prior_check"] == 3
+    assert mention["lead_ms"] == dict(n=3, p50=0, p95=80, p99=80)
+    assert mention["proposed"] == 5 and mention["checked"] == 4
+    assert mention["observer_ns"] == 175
+    assert mention["not_evaluable_by_cause"] == dict(
+        no_rejection=55, no_halving=0, no_valid_next_block=1
+    )
+    assert fixed["control_stops"] == 0 and fixed["outcome"] == "rejected"
+    assert fixed["groups"]["mention"]["no_stop"]["not_evaluable"] == 60
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "count",
+        "cost",
+        "size",
+        "late",
+        "early",
+        "absent",
+        "bool",
+        "sequence",
+        "spare",
+        "missing",
+    ],
+)
+def test_motion_rejects_partial_or_impossible_reports(bad):
+    plan = lab.make_plan(cases(), False)
+    rows = list(native_cancel(plan, echo_filter="predictive", motion=True))
+    candidate = rows[2]["candidate"]
+    observed_motion(candidate, at=32)
+    data = candidate["cancel"]["motion"]
+    if bad == "missing":
+        rows[-1]["candidate"]["cancel"].pop("motion")
+    else:
+        data.update(
+            {
+                "count": dict(checked=2),
+                "cost": dict(observer_ns=-1),
+                "size": dict(matched_samples=data["matched_samples"] - 1),
+                "late": dict(first_warning=200),
+                "early": dict(first_check=1),
+                "absent": dict(first_check=None),
+                "bool": dict(checked=True),
+                "sequence": dict(first_warning=31),
+                "spare": dict(paths=[]),
+            }[bad]
+        )
+    with pytest.raises(exp.Invalid):
+        lab.score_cancellation(plan, rows, echo_filter="predictive", motion=True)
+
+
+def test_motion_cannot_run_on_another_filter_or_leak_into_a_default_report(capsys):
+    plan = lab.make_plan(cases(), False)
+    for choice in ("sparse", "robust", "guarded"):
+        assert (
+            lab.main(
+                [
+                    "bank",
+                    "models",
+                    "out",
+                    "--ort",
+                    "ort",
+                    "--cancel-echo",
+                    "--motion",
+                    "--echo-filter",
+                    choice,
+                ]
+            )
+            == 2
+        )
+        assert "motion_requires_predictive" in capsys.readouterr().err
+    with pytest.raises(exp.Invalid):
+        lab.score_cancellation(
+            plan,
+            native_cancel(plan, echo_filter="predictive", motion=True),
+            echo_filter="predictive",
+        )
+
+
+def test_only_early_warning_on_control_preserves_hypothesis_for_study():
+    plan = lab.make_plan(cases(), False)
+    rows = list(native_cancel(plan, echo_filter="predictive", motion=True))
+    control = rows[3]["candidate"]
+    control.update(stop_sample=33 * lab.FRAME, burst_us=5, onnx_us=4)
+    observed_motion(control, at=32)
+    result = lab.score_cancellation(plan, rows, echo_filter="predictive", motion=True)
+    view = result["cancel_echo"]["motion"]["closed_loop"]
+    assert view["outcome"] == "study_only"
+    assert view["control_stops"] == 1 and not view["unanticipated_control_stops"]
+    assert view["groups"]["control"]["lead_ms"]["p50"] == 80

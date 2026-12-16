@@ -549,7 +549,57 @@ def score(plan, native):
     return result
 
 
-def cancellation_record(plan, trial, native):
+def verify_motion(sample, trial, info):
+    """Check the observer against the active span and the immutable trial clock."""
+    data = info["motion"]
+    counts = {
+        "matched_samples",
+        "rejected",
+        "proposed",
+        "checked",
+        "warnings",
+        "observer_ns",
+    }
+    require(
+        isinstance(data, dict)
+        and data.keys() == counts | {"first_check", "first_warning"}
+        and all(nat(data[k]) for k in counts)
+        and data["matched_samples"] == sample["samples"]
+        and data["warnings"]
+        <= data["checked"]
+        <= data["proposed"]
+        <= data["rejected"]
+        <= max(0, len(info["active_ns"]) - 1)
+        and data["observer_ns"] < 2**64
+        and (data["rejected"] or not data["observer_ns"]),
+        "invalid_motion_counts",
+    )
+    # The first packet, written in block start (zero-based), reaches the
+    # filter one block later. A rejection requires a prior accepted fit.
+    start = sample["onset"] // FRAME - trial["lead"]
+    last = start + 1 + len(info["active_ns"])
+    for key, count in (("first_check", "checked"), ("first_warning", "warnings")):
+        at = data[key]
+        require(
+            at is None
+            if not data[count]
+            else nat(at)
+            and start + 4 <= at <= last - data[count] + 1
+            and last <= sample["samples"] // FRAME,
+            "invalid_motion_time",
+        )
+    if data["warnings"]:
+        require(
+            data["first_check"] <= data["first_warning"]
+            and (
+                data["warnings"] < data["checked"]
+                or data["first_check"] == data["first_warning"]
+            ),
+            "motion_before_check",
+        )
+
+
+def cancellation_record(plan, trial, native, *, motion=False):
     """Separate immutable microphone identity from delivery of filtered audio."""
     require(isinstance(native, dict) and "cancel" in native, "missing_cancellation")
     info = native["cancel"]
@@ -567,6 +617,7 @@ def cancellation_record(plan, trial, native):
             "same_input",
             "processed",
         }
+        | ({"motion"} if motion else set())
         and type(info["same_input"]) is bool
         and nat(info["total_ns"])
         and nat(info["modified_frames"])
@@ -578,6 +629,8 @@ def cancellation_record(plan, trial, native):
         and sum(info["active_ns"]) <= info["total_ns"],
         "invalid_cancellation_cost",
     )
+    if motion:
+        verify_motion(sample, trial, info)
     if trial.get("mode") == "reference":
         require(not info["active_ns"] and info["same_input"], "active_reference_filter")
     d = info["deviation"]
@@ -669,6 +722,106 @@ def cancellation_group(rows, user):
     return {**results, **transitions(sequences, outcomes)}
 
 
+def trial_group(trial):
+    mode = trial.get("mode")
+    if mode in NAMED:
+        return mode
+    kind = "user" if trial["user"] else "control"
+    return "reference_" + kind if mode == "reference" else kind
+
+
+def motion_group(rows, user):
+    stopped = dict.fromkeys(
+        ("before", "same", "after", "no_warning", "not_evaluable"), 0
+    )
+    running = dict.fromkeys(("warning", "no_warning", "not_evaluable"), 0)
+    leads = []
+    unavailable_before = delivered = at_risk = single_speech = exposed_speech = 0
+    skipped = dict.fromkeys(("no_rejection", "no_halving", "no_valid_next_block"), 0)
+    for r, info in rows:
+        data = info["motion"]
+        first = data["first_warning"]
+        stop = r["stop_sample"]
+        state = "no_warning" if data["checked"] else "not_evaluable"
+        if not data["checked"]:
+            if data["proposed"]:
+                skipped["no_valid_next_block"] += 1
+            elif data["rejected"]:
+                skipped["no_halving"] += 1
+            else:
+                skipped["no_rejection"] += 1
+        if stop is None:
+            running["warning" if first is not None else state] += 1
+        else:
+            check = data["first_check"]
+            unavailable_before += check is None or check * FRAME >= stop
+            if first is not None:
+                lead = (stop - first * FRAME) // PER_MS
+                leads.append(lead)
+                state = "before" if lead > 0 else "after" if lead < 0 else "same"
+            stopped[state] += 1
+        if r["published"]:
+            delivered += 1
+            at_risk += first is not None
+            if user and r["published"] == 1 and info["processed"]["speech_kept"]:
+                single_speech += 1
+                exposed_speech += first is not None
+    return dict(
+        trials=len(rows),
+        stopped=stopped,
+        no_stop=running,
+        not_evaluable_by_cause=skipped,
+        stops_without_prior_check=unavailable_before,
+        lead_ms=measure.percentiles(leads, signed=True),
+        published_trials=delivered,
+        warned_with_publication=at_risk,
+        **(
+            dict(
+                single_with_speech=single_speech,
+                warned_with_single_speech=exposed_speech,
+            )
+            if user
+            else {}
+        ),
+        **{
+            k: sum(info["motion"][k] for _, info in rows)
+            for k in (
+                "matched_samples",
+                "rejected",
+                "proposed",
+                "checked",
+                "warnings",
+                "observer_ns",
+            )
+        },
+    )
+
+
+def motion_variant(plan, records):
+    groups = defaultdict(list)
+    for trial, record in zip(plan["trials"], records, strict=True):
+        groups[trial_group(trial)].append(record)
+    summary = {
+        name: motion_group(items, name in ("user", "reference_user"))
+        for name, items in groups.items()
+    }
+    controls = [summary[k]["stopped"] for k in ("control", *NAMED) if k in summary]
+    stops = sum(sum(c.values()) for c in controls)
+    missed = stops - sum(c["before"] for c in controls)
+    risk = summary["user"]["warned_with_publication"]
+    return dict(
+        groups=summary,
+        control_stops=stops,
+        unanticipated_control_stops=missed,
+        warned_user_deliveries=risk,
+        outcome="rejected"
+        if missed or risk
+        else "no_control_stops"
+        if not stops
+        else "study_only",
+    )
+
+
 def cancellation_variant(plan, baseline, records):
     grouped = defaultdict(lambda: defaultdict(list))
     native = []
@@ -681,12 +834,7 @@ def cancellation_variant(plan, baseline, records):
                 "changed_vad_denominator",
             )
         native.append({"index": row["index"], "observed": new})
-        kind = "user" if t["user"] else "control"
-        mode = t.get("mode")
-        if mode == "reference":
-            kind = "reference_" + kind
-        elif mode in NAMED:
-            kind = mode
+        kind = trial_group(t)
         for key in ("all", f"g{t['gain']}_d{t['delay_ms']}"):
             grouped[kind][key].append((old, new, info, sample))
     return {
@@ -701,9 +849,10 @@ def cancellation_variant(plan, baseline, records):
     }
 
 
-def score_cancellation(plan, native, *, echo_filter="sparse"):
+def score_cancellation(plan, native, *, echo_filter="sparse", motion=False):
     """Compare the same trials twice. Only feedback differences require a third replay."""
     require(echo_filter in FILTERS, "unknown_echo_filter")
+    require(not motion or echo_filter == "predictive", "motion_requires_predictive")
     fields = {"index", "observed", "candidate", "shadow"}
     # Unmarked rows are the original v1 contract. Never infer the filter
     # from a filename or credit the wrong algorithm in mixed output.
@@ -725,7 +874,7 @@ def score_cancellation(plan, native, *, echo_filter="sparse"):
             "invalid_comparison",
         )
         baseline.append({"index": i, "observed": row["observed"]})
-        record = cancellation_record(plan, t, row["candidate"])
+        record = cancellation_record(plan, t, row["candidate"], motion=motion)
         info = record[1]
         elapsed.extend(info["active_ns"])
         total += info["total_ns"]
@@ -735,7 +884,7 @@ def score_cancellation(plan, native, *, echo_filter="sparse"):
             require(row["shadow"] is None, "spurious_shadow")
             fixed.append(record)
         else:
-            shadow = cancellation_record(plan, t, row["shadow"])
+            shadow = cancellation_record(plan, t, row["shadow"], motion=motion)
             require(shadow[1]["same_input"], "invalid_shadow_source")
             fixed.append(shadow)
             reruns += 1
@@ -754,12 +903,19 @@ def score_cancellation(plan, native, *, echo_filter="sparse"):
         "closed_loop": cancellation_variant(plan, baseline, live),
         "same_input": cancellation_variant(plan, baseline, fixed),
     }
+    if motion:
+        summary["cancel_echo"]["motion"] = dict(
+            observer="causal_rejected_half_twice_v1",
+            same_input=motion_variant(plan, fixed),
+            closed_loop=motion_variant(plan, live),
+        )
     return summary
 
 
 def run(a):
     require(a.cancel_echo or a.echo_filter is None, "echo_filter_requires_cancel_echo")
     echo_filter = a.echo_filter or "sparse"
+    require(not a.motion or echo_filter == "predictive", "motion_requires_predictive")
     require(not a.report.is_symlink() and not a.report.exists(), "existing_output")
     require(0.01 <= a.threshold <= 1.0, "invalid_threshold")
     bank, output = exp.outside(a.bank), exp.outside(a.report)
@@ -805,6 +961,8 @@ def run(a):
             NEXA_BARGE_WAKE=str(wake),
             ORT_DYLIB_PATH=str(files["ort"]),
         )
+        if a.motion:
+            env["NEXA_BARGE_MOTION"] = "1"
         require(exp.invoke(CARGO, env) == 0, "barge_runner_failed")
         require(
             native.is_file()
@@ -815,7 +973,7 @@ def run(a):
         with native.open(encoding="utf8") as f:
             rows = (json.loads(line) for line in f)
             metrics = (
-                score_cancellation(plan, rows, echo_filter=echo_filter)
+                score_cancellation(plan, rows, echo_filter=echo_filter, motion=a.motion)
                 if a.cancel_echo
                 else score(plan, rows)
             )
@@ -882,6 +1040,11 @@ def main(argv=None):
         "--echo-filter",
         choices=tuple(FILTERS),
         help="Con --cancel-echo, elegir sparse (por defecto), robust, guarded o predictive (validación posterior).",
+    )
+    parser.add_argument(
+        "--motion",
+        action="store_true",
+        help="Medir avisos de movimiento en sombra con --cancel-echo --echo-filter predictive.",
     )
     parser.add_argument(
         "--contrast",
