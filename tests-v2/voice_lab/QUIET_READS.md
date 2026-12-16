@@ -49,3 +49,64 @@ para el evaluador si el código que fija las lecturas y sus dependencias
 conservan sus huellas. Las latencias compartidas corresponden al trabajo
 reutilizado. El ensayo no mide concurrencia de inferencia, seguridad de
 acciones, funcionamiento en casa ni calidad sobre grabaciones reales.
+
+## Reproducción
+
+Usar el Python de FA1 y EA13 con ONNX Runtime 1.32.0 y NumPy 2.5.5,
+sin el directorio de ORT 1.24.3 en `PYTHONPATH`. En Bash, `L` es la raíz
+externa y `PY` el intérprete. Asignar a `CA`, `CB` y `CC` los commits de
+captura y a `SA`, `SB` y `SC` los SHA256 externos de cada `output.pins`.
+Los nombres de subdirectorios admiten otras versiones `rc…qd…r…`. Usar una
+o más opciones `--arm` sin repetir nombre ni subdirectorio. Cada carpeta
+debe contener su propio banco en `waves/`. El verificador usa también
+`$L/{rc38qd5r1.json,rc38qd6r1.json,tune,guard,assets}`.
+
+```bash
+set -euo pipefail
+umask 077
+O="$L/qd-reads-r1"
+runner=tests-v2/voice_lab/quiet_reads.py
+args=("$L" "$O" --arm a rc38qd7r1 "$CA" "$SA" --arm b rc38qd8r1 "$CB" "$SB"
+      --arm c rc38qd9r1 "$CC" "$SC")
+CUDA_VISIBLE_DEVICES=0 CUDA_DEVICE_ORDER=PCI_BUS_ID OMP_NUM_THREADS=2 \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 nice -n 10 "$PY" -B "$runner" "${args[@]}"
+SR=$(sha256sum "$O/report.json" | cut -d' ' -f1)
+"$PY" -B "$runner" "${args[@]}" --verify "$SR"
+```
+
+El productor imprime la huella de `report.json`. Cotejarla y conservarla
+por separado para revalidar sin GPU. No reutilizar una carpeta incompleta.
+Guardar los recibos fuera de la salida, que contiene sólo el informe y un
+JSONL por brazo, incluso si no entrega clips.
+
+```bash
+R=$(mktemp -d "$L/qd-brain.XXXXXXXX")
+(
+  for k in "${!NEXA_LAB_@}"; do unset "$k"; done
+  for arm in a b c; do
+    NEXA_LAB_DECISIONS="$O/$arm.jsonl" NEXA_LAB_RECEIPTS="$R/$arm.jsonl" \
+      NEXA_LAB_CONCURRENCY=4 cargo test --locked --offline -p nexa-brain \
+        --test voice_lab -- --ignored --exact synthetic_voice_decisions
+  done
+)
+```
+
+## Contrato de evaluación sin inferencia
+
+`quiet_reads.verified(root, out, arms, seal)` recibe rutas absolutas
+`Path`, una lista ordenada de cuádruplas como en `--arm` y la huella externa
+del informe. Revalida la procedencia y devuelve `cases, events, reads, report`.
+La evidencia sigue el orden de manifiesto y luego el índice desde cero.
+
+- `cases[id]` es la fila QD7 completa. `events[name][id]` es el evento nativo
+  completo, incluso sin publicación. `reads[name][id, index]` existe sólo
+  para publicaciones. Los extremos se obtienen de `events[name][id]["clips"]`.
+- `report["files"][name]` es el SHA256 del JSONL de entrada a Brain. En
+  `report["arms"][name]` quedan los archivos nativos y las huellas
+  `asr_input_sha256` y `capture_content_sha256` de `measure.capture_keys`.
+  `unique_pairs` cuenta intervalos valorados dentro de su onda y
+  `deliveries` suma las publicaciones de todos los brazos.
+- La versión de origen queda certificada por el sello del informe.
+  El verificador no precisa GPU ni el commit original como HEAD, pero
+  exige los mismos productores, dependencias, pesos y fuentes verificadas.
+  No valida recibos ni interpreta el resultado de las lecturas.
