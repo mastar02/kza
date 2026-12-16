@@ -348,7 +348,7 @@ impl CommandAcceptanceGate {
         if let Some(intent) = evidence.claim
             && intent.family == HouseholdFamily::Compound
             && intent.parts.iter().any(|part| part.command.is_some())
-            && let Some(reason) = compound_punctuation(text, core)
+            && let Some(reason) = compound_punctuation(text, core, intent)
         {
             return (Some(NonImmediate(reason)), false);
         }
@@ -421,11 +421,16 @@ impl CommandAcceptanceGate {
     }
 }
 
-fn compound_punctuation(text: &str, core: &str) -> Option<GrammarBlock> {
+fn compound_punctuation(text: &str, core: &str, intent: &HouseholdIntent) -> Option<GrammarBlock> {
     // Keep even an unmatched Unicode quotation mark, plus backticks
     // and ornamental quotes outside that Unicode property.
     if re!(r"[\p{Quotation_Mark}`❛-❞]").is_match(text) {
         return Some(GrammarBlock::ReportedSpeech);
+    }
+    // Width variants and compound question marks disappear during word
+    // folding. They are not evidence of an unambiguous vocative pause.
+    if text.contains(['？', '﹖', '︖', '⁇', '‽', '⁈', '⁉', '⸮', '؟', '՞']) {
+        return Some(GrammarBlock::Information);
     }
     if !text.contains(['¿', '?']) {
         return None;
@@ -449,13 +454,18 @@ fn compound_punctuation(text: &str, core: &str) -> Option<GrammarBlock> {
     let body = body
         .strip_prefix('¿')
         .unwrap_or(body)
-        .trim_end_matches(['!', '.']);
+        .trim_end_matches(['!', '.', '…']);
     let body = body.strip_suffix('?').unwrap_or(body);
     let polite = matches!(
         words(body).split_whitespace().next(),
         Some("podes" | "podrias" | "puedes" | "podras")
     );
-    (!polite || body.contains(['¿', '?'])).then_some(GrammarBlock::Information)
+    // One modal can govern coordinated infinitives and shared targets.
+    // It does not license an indicative or imperative in a new question.
+    (!polite
+        || body.contains(['¿', '?'])
+        || !intent.parts.iter().all(|p| p.starts_with_infinitive()))
+    .then_some(GrammarBlock::Information)
 }
 
 fn exempt_claim(intent: &HouseholdIntent, reason: GrammarBlock) -> bool {
