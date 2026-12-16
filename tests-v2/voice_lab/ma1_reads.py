@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import sys
 
 import endpoint_reads as ep
 import experiment as exp
@@ -48,7 +49,18 @@ def _inputs(root, capture):
     bank, cases = _bank(root)
     data, meta = _capture(root, capture)
     key = ks._cache_key(MANIFEST)
-    archive = parse(data[SCORES])["bank"]
+    try:
+        body = parse(data[SCORES])
+    except (ValueError, OverflowError, RecursionError):
+        raise exp.Invalid("ma1_archive") from None
+    archive = body.get("bank")
+    require(
+        body.keys() == {"sha256", "bank"}
+        and type(archive) is dict
+        and type(archive.get("waves")) is list
+        and len(archive["waves"]) == len(cases),
+        "ma1_archive",
+    )
     require(
         archive.keys() == {"key", "waves"} and ks.binder.same(archive["key"], key),
         "ma1_adapter",
@@ -139,9 +151,12 @@ def main(argv=None):
         report = run(a.root, a.out, tuple(a.capture), a.seal)[-1]
         print(sha(encode(report)))
         return 0
-    except Exception:
-        print("MA1 rejected")
+    except exp.Invalid:
+        print("ma1_read_rejected", file=sys.stderr)
         return 2
+    except Exception:
+        print("ma1_read_failed", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -53,6 +53,14 @@ def test_mac_bank_is_reconcilable_offline(kit, monkeypatch, capsys):
     seal = capsys.readouterr().out.strip()
     assert sha((t.out / "report.json").read_bytes()) == seal and len(t.calls) == 6
     monkeypatch.setattr(m.ks, "_decode", toy.must_not_run)
+    argv = [str(t.root), str(t.out), "--capture", *t.binding, "--seal"]
+    assert m.main([*argv, seal]) == 0
+    assert capsys.readouterr() == (seal + "\n", "")
+    for wrong in ["", "not-a-pin", "f" * 64]:
+        assert m.main([*argv, wrong]) == 2
+        assert capsys.readouterr() == ("", "ma1_read_rejected\n")
+    with pytest.raises(Invalid, match="^ma1_seal$"):
+        m.load_verified(t.root, t.out, t.binding, None)
     cases, events, columns, report = m.load_verified(t.root, t.out, t.binding, seal)
     assert report["schema"] == "nexa-ma1-reads-v1" and report["split"] == "ma1"
     assert (
@@ -116,3 +124,43 @@ def test_other_provenance_fails_before_reading(kit, monkeypatch, fault):
     with pytest.raises(Invalid):
         m._run(t.root, t.out, t.binding, None)
     assert not t.out.exists() and not t.calls
+
+
+@pytest.mark.parametrize(
+    "fault", ["empty", "null", "list", "waves", "truncated", "inner_sum"]
+)
+def test_corrupt_cache_never_reaches_inference(kit, fault):
+    path = kit.folder / m.SCORES
+    body = json.loads(path.read_bytes())
+    if fault == "waves":
+        body["bank"]["waves"].pop()
+    elif fault == "inner_sum":
+        body["sha256"] = "9" * 64
+    elif fault == "empty":
+        body = {}
+    else:
+        body["bank"] = None if fault == "null" else []
+    path.write_bytes(b"{" if fault == "truncated" else compact(body))
+    with pytest.raises(Invalid, match="^ma1_archive$"):
+        m._inputs(kit.root, repin(kit.folder))
+    assert not kit.out.exists() and not kit.calls
+
+
+@pytest.mark.parametrize(
+    "problem,code,error",
+    [
+        (Invalid("private-canary"), 2, "ma1_read_rejected"),
+        (OSError("private-canary"), 1, "ma1_read_failed"),
+        (RuntimeError("private-canary"), 1, "ma1_read_failed"),
+    ],
+)
+def test_cli_separates_rejection_and_internal_failure(
+    kit, monkeypatch, capsys, problem, code, error
+):
+    def fail(*_):
+        raise problem
+
+    monkeypatch.setattr(m, "_bank", fail)
+    assert m.main([str(kit.root), str(kit.out), "--capture", *kit.binding]) == code
+    assert capsys.readouterr() == ("", error + "\n")
+    assert not kit.out.exists() and not kit.calls
