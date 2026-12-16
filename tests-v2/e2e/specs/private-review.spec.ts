@@ -256,7 +256,10 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
     const replay = { primary_peak: 0.5, probe_peak: 0.95, primary_ms: 80, probe_ms: 480 }
     const done = { status: 'done', text: row.text, guess: row.evaluation.first, replay }
     // Alternating S16 endpoints, quiet second channel and a legacy reading with no levels.
+    expect(route.request().postDataJSON()?.signal_windows).toBe(true)
     const samples = 32000
+    const loud = { blocks: 100, quiet: 0, strong: 100, near_full: 100, gap_runs: 0, gap_blocks: 0, max_gap: 0 }
+    const quiet = { ...loud, quiet: 100, strong: 0, near_full: 0 }
     const full = { samples, peak_abs: 32768, rms_floor: 32767, bias_abs: 0, zeros: 0, zero_run: 0,
       repeat_frames: 24, near_full: samples, rails: samples, x2_limit: samples, x4_limit: samples }
     const silent = { samples, peak_abs: 0, rms_floor: 0, bias_abs: 0, zeros: samples, zero_run: samples,
@@ -266,9 +269,9 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
     row.channels = { live_channel: 0, frames: 25, voice_frames: 12, background_frames: 8,
       power_ratio_db: [0, null], clipped_samples: [samples, 0], zero_frames: [0, 25] }
     row.signal_trials = {
-      neutral: { ...done, levels: full },
+      neutral: { ...done, levels: { ...full, windows: loud } },
       other_neutral: { status: 'unavailable', failure: 'empty', text: null, guess: null,
-        replay: { ...replay, primary_peak: 0, probe_peak: 0 }, levels: silent },
+        replay: { ...replay, primary_peak: 0, probe_peak: 0 }, levels: { ...silent, windows: quiet } },
       peak: { ...done, levels: { ...full, peak_abs: 24576, rms_floor: 24575, near_full: 0, rails: 0 } },
       hp100: done,
     }
@@ -278,8 +281,10 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
   const levels = display.locator('details.signal-levels')
   const summary = levels.locator(':scope > summary')
   const table = levels.getByRole('table', { name: /Señal antes de transcribir.*32\.000 muestras/ })
-  const extra = levels.locator('details.technical > summary')
-  const cards = levels.locator('dl')
+  const windows = levels.locator('details.windows')
+  const windowSummary = windows.locator('summary')
+  const extra = levels.locator('details.technical:not(.windows) > summary')
+  const cards = levels.locator('details.technical:not(.windows) dl')
   await expect(summary).toHaveText('Niveles del recorte · 3 de 4 variantes')
   await expect(levels.locator('table, dl')).toHaveCount(0)
   const extraRequests = watchExtraRequests(page)
@@ -296,6 +301,15 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
   await expect(table.getByRole('row').filter({ hasText: 'Pasaaltos' })).toContainText('Sin medición')
   await expect(levels).toContainText('Toca un extremo digital')
   await expect(levels.locator('audio, video, a, button, form, .outcome')).toHaveCount(0)
+  await page.keyboard.press('Tab')
+  await expect(windowSummary).toBeFocused()
+  await expect(windowSummary).toHaveText('Bloques de 20 ms · 2 de 4 variantes')
+  await expect(windows.locator('dl')).toHaveCount(0)
+  await page.keyboard.press('Enter')
+  await expect(windows.locator('dl')).toHaveCount(2)
+  await expect(windows.locator('dl').first().locator('dd').nth(2)).toHaveText('100 · 100%')
+  await expect(windows.locator('dl').last().locator('dd').first()).toHaveText('100 · 100%')
+  await expect(windows.getByText('Sin medición por bloques')).toHaveCount(2)
   await page.keyboard.press('Tab')
   await expect(extra).toBeFocused()
   await expect(cards.first()).toBeHidden()
@@ -322,6 +336,7 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
   await expect(levels.locator('table, dl')).toHaveCount(0)
   await summary.click()
   await expect(table).toBeVisible()
+  await expect(windows.locator('dl')).toHaveCount(0)
   await expect(cards.first()).toBeHidden()
   await extra.click()
   await expect(cards.first()).toBeVisible()
@@ -522,6 +537,7 @@ test('Separa la señal ambiental de los pedidos, sin ensayo, y la retira al paus
   await reader.route('**' + captures, async route => {
     if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
     expect(route.request().postDataJSON()?.ambient_signals).toBe(true)
+    expect(route.request().postDataJSON()?.signal_windows).toBe(true)
     reads++
     const response = await route.fetch()
     expect(response.ok()).toBe(true)
