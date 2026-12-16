@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import { timingWindows, type ClipLevels, type PrivateRow } from '../lib/privateReview'
+  import { timingWindows, type ClipLevels, type PrivateRow, type SignalReading } from '../lib/privateReview'
 
   const number = new Intl.NumberFormat('es-UY', { maximumFractionDigits: 4 })
   const db = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
@@ -21,6 +21,10 @@
     return level < 0 && level > -0.05 ? '> ' + db.format(-0.1) : db.format(level)
   }
 
+  function signalView(label: string, reading: SignalReading) {
+    return { label, levels: reading.levels, voice: reading.trial_voice }
+  }
+
   function signs(l: ClipLevels) {
     if (!l.peak_abs) return ''
     const notes = []
@@ -39,18 +43,20 @@
     active: 0 | 1 | undefined
   } = $props()
   let open = $state(false)
+  let voiceOpen = $state(false)
   let windowsOpen = $state(false)
   let pairedOpen = $state(false)
   const paired = $derived(trials.other_neutral?.paired_windows)
   const timing = $derived(trials.other_neutral?.channel_timing)
   const views = $derived([
-    { label: active === undefined ? 'Canal activo' : 'Canal ' + active + ' activo', levels: trials.neutral.levels },
+    signalView(active === undefined ? 'Canal activo' : 'Canal ' + active + ' activo', trials.neutral),
     ...(trials.other_neutral && active !== undefined
-      ? [{ label: 'Canal ' + (1 - active) + ' alternativo', levels: trials.other_neutral.levels }] : []),
-    { label: 'Pico objetivo 75 %', levels: trials.peak.levels },
-    { label: 'Pasaaltos 100 Hz + pico', levels: trials.hp100.levels },
+      ? [signalView('Canal ' + (1 - active) + ' alternativo', trials.other_neutral)] : []),
+    signalView('Pico objetivo 75 %', trials.peak),
+    signalView('Pasaaltos 100 Hz + pico', trials.hp100),
   ])
   const measured = $derived(views.flatMap(({ label, levels }) => levels ? [{ label, levels }] : []))
+  const withVoice = $derived(views.filter(view => view.voice).length)
   const windowed = $derived(measured.filter(view => view.levels.windows).length)
 </script>
 
@@ -58,13 +64,14 @@
   {number.format(n)} · {percent.format(n / samples)}
 {/snippet}
 
-{#snippet span(blocks: number)}
-  {number.format(blocks * 20)} ms · {blocks === 1 ? '1 bloque' : number.format(blocks) + ' bloques'}
+{#snippet span(blocks: number, blockMs = 20)}
+  {number.format(blocks * blockMs)} ms · {blocks === 1 ? '1 bloque' : number.format(blocks) + ' bloques'}
 {/snippet}
 
 {#if measured.length}
   <details class="signal-levels" bind:open ontoggle={event => {
     if (!event.currentTarget.open) {
+      voiceOpen = false
       windowsOpen = false
       pairedOpen = false
     }
@@ -99,6 +106,36 @@
           <p class="note"><strong>{view.label}</strong> · {note}</p>
         {/if}
       {/each}
+      {#if withVoice}
+        <details class="technical trial-voice" bind:open={voiceOpen}>
+          <summary>Detección de voz · {withVoice} de {views.length} variantes</summary>
+          {#if voiceOpen}
+            <p>Se analizan bloques completos de 80 ms en cada variante.
+              {#if samples % 1280}Se excluye el tramo final de {number.format((samples % 1280) / 16)} ms.{/if}
+              Silero marca voz a partir de una puntuación de 0,5. Entre esos bloques se cuentan los que también alcanzan
+              un nivel eficaz (RMS) de 0,006 de la escala completa (unos −44,4 dBFS).</p>
+            <div class="grid">
+              {#each views as view}
+                {@const v = view.voice}
+                <div class="measure">
+                  <strong>{view.label}</strong>
+                  {#if v}
+                    <dl>
+                      <div><dt>Voz según Silero</dt><dd>{v.voiced} de {v.frames}</dd></div>
+                      <div><dt>De ellos, con RMS ≥ 0,006</dt><dd>{v.strong}</dd></div>
+                      <div><dt>Racha máxima con voz y nivel</dt><dd>{@render span(v.longest, 80)}</dd></div>
+                    </dl>
+                  {:else}
+                    <p class="muted">Sin medición de voz</p>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+            <p class="muted">La racha cuenta bloques seguidos que cumplen ambas condiciones.
+              Estos datos no identifican palabras ni confirman un pedido.</p>
+          {/if}
+        </details>
+      {/if}
       {#if windowed}
         <details class="technical windows" bind:open={windowsOpen}>
           <summary>Bloques de 20 ms · {windowed} de {views.length} variantes</summary>
