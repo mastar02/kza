@@ -35,6 +35,8 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
+#[cfg(feature = "voice-lab")]
+mod lab_short;
 mod onset_debt;
 mod prefix_time;
 #[cfg(feature = "voice-lab")]
@@ -2052,6 +2054,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut probe = lab_probe::Probe::new(lab_rearm.take());
     let mut provisional: Option<(PostWakeEndpoint, Recording)> = None;
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
+    #[cfg(feature = "voice-lab")]
+    let mut lab_history = lab_short::History::default();
     let mut voice_times = prefix_time::VoiceTimes::default();
     // Pre-roll accepts a softer onset than room ranking. Keep the last
     // two strict VAD decisions, synchronized with the retained frames.
@@ -2095,7 +2099,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     onset.clear();
                     incomplete.exclude_through(ambient_clock.frame);
                     #[cfg(feature = "voice-lab")]
-                    probe.veto();
+                    {
+                        probe.veto();
+                        lab_history = lab_short::History::default();
+                        if let Some((endpoint, _, _)) = &mut current {
+                            endpoint.exclude_lab_short();
+                        }
+                    }
                     // Keep the original mono command and pre-roll. Retire
                     // comparison data immediately, including a reserved turn.
                     consumer.compare_during(next);
@@ -2144,7 +2154,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             tails.gap();
             onset.clear();
             #[cfg(feature = "voice-lab")]
-            probe.veto();
+            {
+                probe.veto();
+                lab_history = lab_short::History::default();
+            }
             let command = current.is_some() || provisional.is_some() || standby.is_some();
             let discarded_samples = filled + backlog;
             if command {
@@ -2253,7 +2266,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 tails.gap();
                 onset.clear();
                 #[cfg(feature = "voice-lab")]
-                probe.veto();
+                {
+                    probe.veto();
+                    lab_history = lab_short::History::default();
+                    if let Some((endpoint, _, _)) = &mut current {
+                        endpoint.exclude_lab_short();
+                    }
+                }
                 let busy = capture_busy.load(Ordering::Acquire);
                 if watchdog.freeze_started() {
                     service.record_frozen_signal(signal);
@@ -2357,6 +2376,27 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             bound,
             channels: channels.and_then(|frame| frame.classify(speech, echo)),
         });
+        // Sample disqualifiers before a primary can retire another claim
+        // or absorb the start of an interruption. No probe or archive input.
+        #[cfg(feature = "voice-lab")]
+        let lab_level = lab_short::Level::measure(
+            !speaking
+                && !follow_up_window_open
+                && !follow_up_segment_active
+                && interrupted.stream.is_none()
+                && interrupted.frames.is_empty()
+                && interrupted.paused.is_empty()
+                && interrupted.stopped_at.is_none()
+                && provisional.is_none()
+                && standby.is_none()
+                && secondary.pending.is_none()
+                && delivered.0.load(Ordering::Acquire) == 0
+                && origin.is_some(),
+            frame,
+            speech,
+            rms,
+            score,
+        );
         // Passive LP3 evidence only. Sample exclusions before a new primary
         // can retire a provisional recording or consume a delivery receipt.
         let onset_level = if onset.active() || score >= *wake_threshold {
@@ -2564,6 +2604,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());
             recording.append_stamped(&frame[..used], origin);
+            #[cfg(feature = "voice-lab")]
+            if used != FRAME_SAMPLES || !lab_level.valid(&recording, observed) {
+                endpoint.exclude_lab_short();
+            }
             claim.observe_frame(rms, speech, endpoint.level_threshold());
             // A second peak can keep a just-started word intact. It cannot
             // change the original claim, score, parent, timing or prefix.
@@ -2782,6 +2826,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.append_stamped(&prior, stamp);
             }
             recording.append_stamped(frame, origin);
+            #[cfg(feature = "voice-lab")]
+            let endpoint = endpoint.with_lab_short_prefix(
+                std::mem::take(&mut lab_history).eligible(&recording, lab_level, observed),
+            );
             let claim = arbiter.begin_with_lead(
                 &room.room_id,
                 FrameTime::new(now, arrived).with_preroll(prefix_at),
@@ -2917,6 +2965,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             preroll.clear();
             voice_times = prefix_time::VoiceTimes::default();
             prefix_guard = PrefixGuard::default();
+            #[cfg(feature = "voice-lab")]
+            {
+                lab_history = lab_short::History::default();
+            }
         } else {
             if preroll.len() == WAKE_LOOKBACK_FRAMES {
                 preroll.pop_front();
@@ -2928,6 +2980,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             prefix_guard.push(frame_voiced, rms);
             voice_times.push(frame_voiced, arrived);
             preroll.push_back((*frame, frame_voiced, origin));
+            #[cfg(feature = "voice-lab")]
+            lab_history.push(if secondary_frame {
+                lab_short::Level::Invalid
+            } else {
+                lab_level
+            });
         }
         if secondary_frame {
             onset.clear();
