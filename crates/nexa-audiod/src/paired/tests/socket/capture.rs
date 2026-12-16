@@ -92,9 +92,14 @@ async fn run(trial: Trial) {
             // off-by-one, channel swap or spliced partial frame fails this.
             assert!(valid());
             assert_eq!(pcm.len(), 25 * N * 2);
-            for (i, raw) in pcm.chunks_exact(2 * N).enumerate() {
+            for (i, raw) in pcm.as_chunks::<{ 2 * N }>().0.iter().enumerate() {
                 let level = if i == 24 { 1_i16 } else { 512_i16 };
-                assert!(raw.chunks_exact(2).all(|pair| pair == level.to_le_bytes()));
+                assert!(
+                    raw.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|pair| *pair == level.to_le_bytes())
+                );
             }
             called.fetch_add(1, std::sync::atomic::Ordering::Release);
             Some(live == 0)
