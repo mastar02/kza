@@ -182,12 +182,8 @@ fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
     if SPOKEN_QUOTATION.is_match(folded) || recalled_question(folded) {
         return Some(GrammarBlock::ReportedSpeech);
     }
-    // Turbo can drop the final stress in "dejé la luz al 40%". A bare
-    // formal setting verb then looks like a request even on a second
-    // read. Check the full turn before splitting clauses or asking a
-    // model for a device. Keep voseo and tuteo ("dejá", "deja") distinct.
     if PAST_ACTION.is_match(core)
-        || AMBIGUOUS_SETTING.is_match(folded)
+        || ambiguous_setting(core, folded)
         || PERFECT_ACTION.is_match(folded)
         || PAST_CONTEXT.is_match(folded)
     {
@@ -198,6 +194,20 @@ fn speech_context(core: &str, folded: &str) -> Option<GrammarBlock> {
         return Some(GrammarBlock::Future);
     }
     None
+}
+
+/// Turbo can drop the final stress in "dejé la luz al 40%". Agreement
+/// on "deje" cannot distinguish a report from a formal imperative.
+/// Check the whole turn before splitting clauses or accepting a model
+/// proposal. Keep voseo and tuteo ("dejá", "deja") distinct.
+fn ambiguous_setting(core: &str, folded: &str) -> bool {
+    let mut tokens = folded.split_whitespace();
+    tokens
+        .clone()
+        .any(|w| matches!(w, "deje" | "ajuste" | "configure" | "cambie"))
+        && (core.contains('%')
+            || crate::normalize::has_phrase(folded, "por ciento")
+            || tokens.any(|w| entity_at(w).is_some() || super::canonical_room(w).is_some()))
 }
 
 /// Additional restrictions only. No variant can authorize an action.
@@ -404,7 +414,6 @@ regex_patterns! {
         r"|\b(?:estoy citando|entre comillas|fin de (?:la )?cita|(?:abro|cierro) comillas)\b"
     );
     PAST_ACTION => r"\b(?:\w+(?:aste|iste|aron|ieron|asteis|isteis)|apagué|prendí|encendí|bajé|cerré|cambié|pausé|frené|puse|puso|pusimos|apag[oó]|prendi[oó]|encendi[oó]|subi[oó]|bajó|cerró|abri[oó]|(?:ajust|configur|dej|activ|desactiv|par|cambi|levant)[éó]|reprodujo|apagaba[ns]?|prend[ií]a[ns]?|encend[ií]a[ns]?|sub[ií]a[ns]?|bajaba[ns]?|cerraba[ns]?|abr[ií]a[ns]?|pon[ií]a[ns]?)\b";
-    AMBIGUOUS_SETTING => r"\b(?:ajuste|configure|deje|cambie) (?:la|las|el|los|un|una|al|en|a|mi|mis|esa|ese|esta|este|luz|luces|brillo|temperatura|aire|clima|volumen|escena)\b";
     PERFECT_ACTION => r"\b(?:he|has|ha|hemos|han|habia[ns]?|habiamos|hubo|habras?) (?:\w+ ){0,2}(?:apagado|prendido|encendido|subido|bajado|cerrado|abierto|puesto|activado|desactivado|cambiado)\b";
     PAST_CONTEXT => r"\b(?:ayer|anteayer|anoche|recien|antes|(?:ya|yo) (?:subi|abri))\b";
     FUTURE_INFLECTED => r"\b(?:apagar|prender|encender|subir|bajar|cerrar|abrir|activar|desactivar|poner)(?:é|ás|á|emos|án)\b";
