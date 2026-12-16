@@ -2,13 +2,14 @@
 
 The activity-only rule runs once per distinct interval and level. Text and
 labels enter only after that choice. Count every publication in its own arm,
-including repeated coordinates. Wave counts use the union of source waves.
+including coordinates shared across arms. Wave counts use the source union.
 No result constitutes a decision about an appliance or permission to deploy.
 """
 
 from collections import Counter
 from typing import NamedTuple
 
+import activity_pcm as pcm
 import measure
 import q17_score as q17
 import rate_views as rate
@@ -119,20 +120,9 @@ def _inventory(rows, readings, activity):
     for row in rows:
         banks[row["suite"]].append(row)
         for arm in q17.ARMS:
-            require(type(row[arm]) is list, "ac5_arm")
-            for clip in row[arm]:
+            for clip in pcm.checked_clips(row, arm):
                 i = clip["index"]
-                require(
-                    type(clip) is dict
-                    and type(i) is int
-                    and i != row["whole"]
-                    and type(clip["kind"]) is int
-                    and clip["kind"] in (1, 5)
-                    and type(clip["complete"]) is bool
-                    and type(clip["shadow"]) is type(clip["turbo"]) is str
-                    and readings[i]["native"]["neutral"] == clip["turbo"],
-                    "ac5_clip",
-                )
+                require(readings[i]["native"]["neutral"] == clip["turbo"], "ac5_clip")
                 seen.add(i)
     require(seen == readings.keys(), "ac5_bindings")
     for suite, waves in banks.items():

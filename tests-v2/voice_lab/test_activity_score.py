@@ -478,10 +478,8 @@ def test_two_different_shared_intervals_can_have_distinct_kinds_and_shadows(benc
     for level in result["levels"].values():
         assert level["total"]["publications"] == 1366
         assert level["banks"]["ks2"]["h90"]["coverage"]["controls"]["multiple"] == 1
-    assert (
-        "different" not in encode(result).decode()
-        and CANARY not in encode(result).decode()
-    )
+    raw = encode(result).decode()
+    assert "different" not in raw and CANARY not in raw
 
 
 @pytest.mark.parametrize(
