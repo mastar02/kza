@@ -101,6 +101,18 @@ message MicrophoneRoomStatus {
   // Only on an explicit service-account UDS request with live private
   // review. Never part of the public status projection or wake counters.
   PrivateWakeCoverage private_coverage = 18;
+  // Optional local UDS diagnostic. Absent on older producers. Not for Web.
+  SignalFaultFrames signal_faults = 19;
+}
+
+// Saturating counts since room startup. Count each complete raw frame from
+// frame 75 of its own uninterrupted run, inclusive. Never backfill frames 1-74.
+// A gap, seal or reopen breaks runs but preserves totals. Frozen can overlap
+// either other count. These observations alone do not establish a fault.
+message SignalFaultFrames {
+  uint64 clipping = 1;  // At least 1% of samples with |x| >= 0.99.
+  uint64 frozen = 2;    // Bit-identical blocks, including DC and digital zero.
+  uint64 near_zero = 3; // All samples within +/-1 S16 LSB, inclusive.
 }
 
 // Paired observations at OWW 0.40 and P12 0.90. No individual scores,
