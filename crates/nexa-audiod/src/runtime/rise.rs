@@ -1,15 +1,59 @@
-//! Retain one sub-VAD onset for transcription, after election inputs are fixed.
+//! Retain one frame before the first VAD mark for transcription only.
 
-use super::{FrameOrigin, PrefixGuard, PrerollFrame, VecDeque};
+use super::{
+    BRIDGE_SPEECH_FRAMES, FrameOrigin, MAX_QUIET_PREFIX, PrefixGuard, PrerollFrame, VecDeque,
+    WAKE_LOOKBACK_FRAMES, WAKE_PREROLL_FRAMES, continuous_prefix, frame_rms,
+};
 
 pub(super) fn start(
-    _history: &VecDeque<PrerollFrame>,
+    history: &VecDeque<PrerollFrame>,
     retained: usize,
-    _floor: f32,
-    _guard: PrefixGuard,
-    _at: Option<FrameOrigin>,
+    floor: f32,
+    guard: PrefixGuard,
+    at: Option<FrameOrigin>,
 ) -> usize {
-    retained
+    // Only the unextended 1.2 s window. Never merge with an earlier clause,
+    // move a speech-cut veto out of view or repair a missing source clock.
+    if history.len() != WAKE_LOOKBACK_FRAMES
+        || retained != WAKE_LOOKBACK_FRAMES - WAKE_PREROLL_FRAMES
+        || !floor.is_finite()
+        || floor <= 0.
+        || guard.clipped_speech(WAKE_PREROLL_FRAMES)
+        || guard.clipped_speech(WAKE_PREROLL_FRAMES + 1)
+    {
+        return retained;
+    }
+    let edge = retained - 1;
+    if history[edge].1
+        || !history
+            .range(retained..retained + BRIDGE_SPEECH_FRAMES)
+            .all(|(_, voiced, _)| *voiced)
+    {
+        return retained;
+    }
+    let onset = frame_rms(&history[edge].0);
+    let quiet = (1.8 * floor).max(0.002);
+    if !(onset.is_finite() && onset > (floor * 2.).max(0.003) && onset <= 1.)
+        || !history
+            .range(edge - MAX_QUIET_PREFIX..edge)
+            .all(|(pcm, voiced, _)| {
+                let rms = frame_rms(pcm);
+                !voiced && 0. < rms && rms < quiet
+            })
+        || !continuous_prefix(history, 0)
+    {
+        return retained;
+    }
+    match (history[0].2, history[history.len() - 1].2, at) {
+        (Some(first), Some(last), Some(current))
+            if last.index.checked_add(1) == Some(current.index)
+                && current.bound.accepts(last.bound)
+                && current.bound.same_clock(first.bound) =>
+        {
+            edge
+        }
+        _ => retained,
+    }
 }
 
 #[cfg(test)]

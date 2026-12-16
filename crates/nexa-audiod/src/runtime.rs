@@ -35,7 +35,6 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
-#[cfg(test)]
 mod rise;
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
@@ -2528,6 +2527,20 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             #[cfg(feature = "voice-lab")]
             let endpoint = endpoint.with_lab_settle_ms(*lab_settle_ms);
             let mut recording = Recording::new(UtteranceKind::Command, score);
+            // Elect and close on the usual frames. A consonant just below the
+            // VAD threshold may precede the window used to identify the name.
+            let pcm_start = if !speaking
+                && monitored.is_none()
+                && interrupted.stream.is_none()
+                && interrupted.stopped_at.is_none()
+                && interrupted.frames.is_empty()
+                && !follow_up_window_open
+                && !follow_up_segment_active
+            {
+                rise::start(&preroll, start, floor, prefix_guard, origin)
+            } else {
+                start
+            };
             let interruption_frames = interrupted.prepend(&mut recording, preroll.len() - start);
             if interruption_frames != 0 {
                 incomplete.exclude_through(ambient_clock.frame);
@@ -2546,8 +2559,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 voiced_level,
                 floor,
                 level_threshold = endpoint.level_threshold(),
-                preroll_frames = preroll.len() - start,
-                onset_frames = boundary - start,
+                preroll_frames = preroll.len() - pcm_start,
+                onset_frames = boundary - pcm_start,
                 preroll_voiced_frames,
                 "wake word detected"
             );
@@ -2559,7 +2572,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 .filter(|(expires, _)| now < *expires)
                 .map(|(_, parent)| parent);
             ambient_history = AmbientHistory::default();
-            recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
+            recording.onset_samples = (interruption_frames + boundary - pcm_start) * FRAME_SAMPLES;
             let lead = if !speaking && interruption_frames == 0 && !recording.leading_speech_cut {
                 voice_lead(
                     &preroll,
@@ -2571,7 +2584,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else {
                 [0.; 2]
             };
-            for (prior, _, stamp) in preroll.drain(..).skip(start) {
+            for (prior, _, stamp) in preroll.drain(..).skip(pcm_start) {
                 recording.append_stamped(&prior, stamp);
             }
             recording.append_stamped(frame, origin);
