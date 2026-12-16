@@ -34,6 +34,8 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 
 mod incomplete;
 #[cfg(feature = "voice-lab")]
+mod lab_context;
+#[cfg(feature = "voice-lab")]
 mod lab_probe;
 mod onset_debt;
 mod prefix_time;
@@ -2067,6 +2069,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut incomplete = incomplete::Boundary::default();
     let mut onset = onset_debt::Tracker::default();
+    #[cfg(feature = "voice-lab")]
+    let mut context = lab_context::Context::default();
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
     let mut ambient_cooldown: Option<AmbientCooldown> = None;
@@ -2363,7 +2367,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         });
         // Passive LP3 evidence only. Sample exclusions before a new primary
         // can retire a provisional recording or consume a delivery receipt.
-        let onset_level = if onset.active() || score >= *wake_threshold {
+        let tracking = onset.active() || score >= *wake_threshold;
+        #[cfg(feature = "voice-lab")]
+        let tracking = tracking || context.active();
+        let onset_level = if tracking {
             let clean = !speaking
                 && !follow_up_window_open
                 && !follow_up_segment_active
@@ -2373,6 +2380,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && secondary.pending.is_none()
                 && delivered.0.load(Ordering::Acquire) == 0
                 && matches!(ambient_clock.demand.has_changed(), Ok(false));
+            #[cfg(feature = "voice-lab")]
+            context.frame(origin.filter(|_| clean));
             onset.frame(origin.filter(|_| clean).map(|o| o.index), speech, rms)
         } else {
             onset_debt::Level::Other
@@ -2583,6 +2592,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             );
             observe_primary(PrimaryStep::Capture(decision));
             let cut = onset.captured(onset_level, decision, &endpoint);
+            #[cfg(feature = "voice-lab")]
+            context.captured(decision, frame, speech, rms);
             if decision == EndpointDecision::Listening {
                 current = Some((endpoint, recording, claim));
             } else if decision.dispatches() {
@@ -2765,6 +2776,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 .map(|(_, parent)| parent);
             ambient_history = AmbientHistory::default();
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
+            #[cfg(feature = "voice-lab")]
+            {
+                let extra_frames = context.claim(
+                    &mut recording,
+                    preroll.len() - start,
+                    preroll_voiced_frames,
+                    interruption_frames == 0 && start == 0 && continuous_prefix(&preroll, 0),
+                    quiet_level(false, speech, rms) && rms > 0.0,
+                );
+                recording.onset_samples += extra_frames * FRAME_SAMPLES;
+            }
             let lead = if !speaking && interruption_frames == 0 && !recording.leading_speech_cut {
                 voice_lead(
                     &preroll,
