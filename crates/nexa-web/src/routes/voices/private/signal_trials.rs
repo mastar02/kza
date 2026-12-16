@@ -153,6 +153,7 @@ impl Reading {
 mod tests {
     use super::super::{Value, json, page};
 
+    mod ambient;
     mod levels;
 
     fn sample() -> Value {
@@ -505,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn private_signal_trials_round_trip_only_with_a_current_command() {
+    fn private_command_trials_without_a_channel_card_keep_their_legacy_bounds() {
         let mut row = sample();
         assert!(valid(&row));
         assert!(page(json!({"rows":[row]}), "fixture", 0, 100).is_err());
