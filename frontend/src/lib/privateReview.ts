@@ -65,16 +65,21 @@ type PairPhase = Record<typeof phaseKeys[number], number>
 type PairWindows = { aligned: PairPhase; shifted: PairPhase }
 export type ClipWindows = Record<typeof windowKeys[number], number>
 export type ClipLevels = Record<typeof levelKeys[number], number> & { windows?: ClipWindows }
+// RC1. Bits 1, 2 and 4 may occur together. Code 8 is exclusive.
+export type QualityCode = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8
 type ReplayFailure = 'empty' | 'quality' | 'storage'
+type Unavailable = {
+  status: 'unavailable'; text: null; guess: null; failure?: keyof typeof failures; quality?: QualityCode
+}
 type SignalResult =
   | { status: 'done'; text: string; guess: Guess }
   | { status: 'pending'; text: null; guess: null }
-  | { status: 'unavailable'; text: null; guess: null; failure?: keyof typeof failures }
+  | Unavailable
 type SignalReplay = { replay: Replay; levels?: ClipLevels }
 export type SignalReading =
   | (SignalResult & { replay?: never; levels?: never })
   | (Extract<SignalResult, { status: 'done' }> & SignalReplay)
-  | ({ status: 'unavailable'; text: null; guess: null; failure: ReplayFailure } & SignalReplay)
+  | (Unavailable & { failure: ReplayFailure } & SignalReplay)
 type OtherReading = SignalReading & { paired_windows?: PairWindows }
 type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading> & { other_neutral?: OtherReading }
 type DbPair = [number | null, number | null]
@@ -88,6 +93,8 @@ type Evaluation = {
   primary_status?: keyof typeof primaryReadings
   second_failure?: keyof typeof failures
   third_failure?: keyof typeof failures
+  second_quality?: QualityCode
+  third_quality?: QualityCode
   origin?: Origin
   vad_voice_ms?: number
   replay?: Replay
@@ -133,6 +140,11 @@ function checkedFailure(status: unknown, cause: unknown): keyof typeof failures 
     throw new Error('Invalid private reading failure')
   }
   return cause as keyof typeof failures
+}
+
+function checkedQuality(cause: keyof typeof failures, value: unknown): QualityCode {
+  if (cause !== 'quality' || !positive(value) || value > 8) throw new Error('Invalid private quality code')
+  return value as QualityCode
 }
 
 function permitsReplay(failure: keyof typeof failures): failure is ReplayFailure {
@@ -211,9 +223,16 @@ function hasInvalidSignalCharacter(text: string) {
 
 function signalResult(value: unknown): SignalResult {
   const r = record(value)
-  if (r?.status === 'unavailable' && r.text === null && r.guess === null &&
-      exact(r, ['status', 'text', 'guess', 'failure'])) {
-    return { status: r.status, text: null, guess: null, failure: checkedFailure(r.status, r.failure) }
+  if (r?.status === 'unavailable' && r.text === null && r.guess === null && Object.hasOwn(r, 'failure')) {
+    const failure = checkedFailure(r.status, r.failure)
+    const keys = ['status', 'text', 'guess', 'failure']
+    const result: Unavailable = { status: r.status, text: null, guess: null, failure }
+    if (Object.hasOwn(r, 'quality')) {
+      keys.push('quality')
+      result.quality = checkedQuality(failure, r.quality)
+    }
+    if (!exact(r, keys)) throw new Error('Invalid private signal reading')
+    return result
   }
   if (!r || !exact(r, ['status', 'text', 'guess'])) throw new Error('Invalid private signal reading')
   const { status, text } = r
@@ -323,12 +342,17 @@ function evaluation(value: unknown, original: string | null, alternative: string
   duration: number, admitted: boolean | null, check: Check): Evaluation {
   const e = record(value)
   const keys = ['status', 'text', 'changed', 'possible_miss', 'first', 'second', 'third']
-  const reasons: Pick<Evaluation, 'second_failure' | 'third_failure'> = {}
-  for (const key of ['second_failure', 'third_failure'] as const) {
+  const reasons: Pick<Evaluation, 'second_failure' | 'third_failure' | 'second_quality' | 'third_quality'> = {}
+  for (const [key, detail] of [['second_failure', 'second_quality'], ['third_failure', 'third_quality']] as const) {
     if (!e || !Object.hasOwn(e, key)) continue
     const status = key === 'second_failure' ? check : e.status
+    const failure = checkedFailure(status, e[key])
     keys.push(key)
-    reasons[key] = checkedFailure(status, e[key])
+    reasons[key] = failure
+    if (Object.hasOwn(e, detail)) {
+      keys.push(detail)
+      reasons[detail] = checkedQuality(failure, e[detail])
+    }
   }
   if (e && Object.hasOwn(e, 'origin')) keys.push('origin')
   const cap: Pick<Evaluation, 'vad_voice_ms'> = {}
@@ -569,6 +593,8 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
     if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'windows') ||
         Object.hasOwn(row, 'other_neutral') || Object.hasOwn(row, 'paired_windows') ||
         Object.hasOwn(row, 'rate_replay') || rateKeys.some(key => Object.hasOwn(row, key)) ||
+        Object.hasOwn(row, 'quality_reasons') || Object.hasOwn(row, 'quality') ||
+        Object.hasOwn(row, 'second_quality') || Object.hasOwn(row, 'third_quality') ||
         Object.hasOwn(row, 'vad_voice_ms') || row.room_id !== room || !positive(row.index) || row.index >= cursor ||
         !positive(row.at_ms) || !positive(row.duration_ms) || row.duration_ms > 12000 ||
         !positive(row.expires_at) || row.expires_at > Math.floor(row.at_ms / 1000) + 86400 ||
