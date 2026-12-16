@@ -241,6 +241,25 @@ async fn precise_switches_still_have_exactly_the_original_effect() -> Result {
 }
 
 #[tokio::test]
+async fn a_deferred_fragment_keeps_the_original_veto() -> Result {
+    let phrase = "apalame la luz mañana";
+    let (mut h, ha, llm, mut events) = proposed_switch(phrase).await?;
+    h.capture_scripted(capture(), 32_000, vec![reading(phrase)])
+        .await?;
+    denied(
+        &mut h,
+        &mut events,
+        "cv1",
+        "PATH_TYPE_REJECTED",
+        "non_immediate:deferred",
+    )
+    .await?;
+    h.stop().await?;
+    assert!(posts(&ha).await?.is_empty() && posts(&llm).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn ordinary_uses_of_light_still_reach_conversation_without_acting() -> Result {
     for phrase in [
         "explicame la luz",
@@ -250,7 +269,6 @@ async fn ordinary_uses_of_light_still_reach_conversation_without_acting() -> Res
         "mostrame la luz",
         "¿apalame la luz por favor?",
         "apalame la luz amarilla",
-        "apalame la luz mañana",
         "apalame la luz del hall",
     ] {
         let (mut h, ha, llm, mut events) = proposed_switch(phrase).await?;
