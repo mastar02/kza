@@ -1451,6 +1451,29 @@ El resto de las diferencias apareció en controles. No se cambió el
 | Lecturas fijas con cuatro salas | `d585e30a2f310178a36972f038f0dafe7900b41ee2791200a73135bae5c45247` |
 | Vetos al variar los desfases | `64c94eec449b939346fba1f8576c202ef27db82ffae29cb466dde7f01260a30a` |
 
+### Comprobación de integración
+
+En `9b9d51d7` se repitió la regresión con 18 combinaciones de método,
+banco y propuesta. La lista de resultados tiene SHA-256
+`10f1d498ee6b8e7d7877e42c31ec852be5b74cc6b9eb99b7c80f523aa99a70e7`.
+Hubo seis cambios de recibo frente a 2.5.31, todos en las dos ondas de
+primera reserva con H90 indicadas arriba. Ningún cambio de decisión en
+las nueve combinaciones de la captura habitual. Las diferencias de tiempo
+de proceso y el máximo de concurrencia se excluyeron de esa igualdad.
+
+La prueba de interrupción en modo release dio 240 / 320 / 320 ms de
+audio requerido en p50 / p95 / p99, y 276 / 423 / 654 µs desde la
+inyección en ráfaga al recibo. Incluye 100 estímulos sintéticos y 100
+controles. No mide el tiempo acústico de los parlantes.
+
+La comprobación de la vista privada en Chromium incluyó 375 y 1.366 px
+de ancho, recorrido por teclado, navegación entre recortes, uso de
+denominadores parciales, cierre y retiro de acceso. Los datos de prueba
+son sintéticos. En la captura de producción anterior, 737 sondeos cada
+10 s durante 7.360 s mostraron las cuatro salas con señal y un suscriptor
+de comandos. No se registraron intervalos sin avance de tramas ni faltas
+de respuesta de la sonda. Este dato no mide detección de órdenes.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
