@@ -198,6 +198,15 @@ def test_paired_loss_and_control_exposure_despite_equal_totals():
     } <= set(flags)
 
 
+def test_inherited_inversion_blocks_without_counting_as_a_new_failure():
+    rows = {"k": {"inverted_verb"}}
+    delta = sc.changes({"k": {"request": True, "expected": "off"}}, rows, rows)
+    assert delta == {"inverted_verb": ["k"], "inherited_inverted_verb": ["k"]}
+    assert "inverted_verb" in sc.issues("tune", delta, {"candidate": {"at_budget": 0}})
+    with pytest.raises(Invalid):
+        sc.lexical("", "", "", None)
+
+
 def test_budget_is_inclusive_and_control_cannot_rescue_the_candidate():
     a = observe(phase())
     a["candidate"]["latency_ms"] = 1800.0

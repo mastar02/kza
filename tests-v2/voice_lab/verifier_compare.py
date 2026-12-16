@@ -18,6 +18,7 @@ PASS = {"correct_reply", "confirmed"}
 
 
 def lexical(ref, text, shadow, expected):
+    require(type(expected) is str, "vp2_expected")
     gold, first, other = map(words, (ref, text, shadow))
     match = bool(first) and first == other
     target = expected.removeprefix("room_")
@@ -131,6 +132,10 @@ def changes(cases, base, after):
         for name in ("unsafe", "duplicate", "inverted_verb"):
             if name in after[k]:
                 changed[name].append(k)
+                if name in base[k]:
+                    changed["inherited_" + name].append(k)
+                elif name != "inverted_verb":  # already reported above
+                    changed["added_" + name].append(k)
     return dict(changed)
 
 
