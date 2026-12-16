@@ -2,7 +2,7 @@
   import { onMount, tick, untrack } from 'svelte'
   import ConversationAnalysis from './ConversationAnalysis.svelte'
   import PrivateTranscripts from './PrivateTranscripts.svelte'
-  import { privatePage, type PrivatePage } from '../lib/privateReview'
+  import { assertPublicCaptures, privatePage, type PrivatePage } from '../lib/privateReview'
   import { analysisFrom, type VoiceAnalysis } from '../lib/voiceAnalysis'
   import { Resource, rows, text } from '../lib/resource.svelte'
   import { SampleMedia, fingerprint, mediaRetired, sampleFrom } from '../lib/media'
@@ -49,6 +49,7 @@
   let client: ReceiptSocket | undefined
 
   function profiles(items: readonly unknown[]): Profile[] {
+    assertPublicCaptures(items)
     return items.map(item => {
       const row = record(item)
       if (typeof row?.id !== 'string' || !profileId.test(row.id) || typeof row.name !== 'string' ||
@@ -59,6 +60,7 @@
   }
 
   function captures(items: readonly unknown[]): Capture[] {
+    assertPublicCaptures(items)
     return items.map(item => {
       const row = record(item)
       const id = typeof row?.id === 'string' ? row.id
@@ -210,7 +212,7 @@
         permissions: privatePermissions, method: 'POST', verifyIdentity: true,
         body: { view: 'private_review', room_id: target, revision, before,
           ambient_signals: true, signal_windows: true, paired_windows: true, rate_replay: true,
-          quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true },
+          quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true, voice_bounds: true },
       }, items => {
         if (epoch !== generation || !canReadPrivate || document.hidden) throw new Error('Review closed')
         return privatePage(items, target, revision, before)
@@ -257,7 +259,10 @@
       await client.read('voices:captures', '/api/voices/captures/query', {
         permissions: analysisPermissions, method: 'POST', verifyIdentity: true,
         body: { view: 'analysis', room_id: target, limit: 50 },
-      }, items => analysisFrom(items, target))
+      }, items => {
+        assertPublicCaptures(items)
+        return analysisFrom(items, target)
+      })
       requested = room === target && client?.ready === true
     } catch (failure) { if (client?.ready) error = messageFor(failure) }
     finally { busy = false }
@@ -290,7 +295,10 @@
       const suffix = analyzing ? '?view=analysis&room_id=' + encodeURIComponent(room) : ''
       await client.read('voices:review', '/api/voices/captures/' + id + (format === 'audio' ? '/review' : '/transcript') + suffix,
         { permissions: analyzing ? analysisPermissions : permissions, verifyIdentity: analyzing },
-        items => sampleFrom(items, id, format))
+        items => {
+          assertPublicCaptures(items)
+          return sampleFrom(items, id, format)
+        })
     } catch (failure) { if (client?.ready) error = messageFor(failure) }
     finally { busy = false }
   }

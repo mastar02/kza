@@ -57,6 +57,7 @@
   ])
   const measured = $derived(views.flatMap(({ label, levels }) => levels ? [{ label, levels }] : []))
   const withVoice = $derived(views.filter(view => view.voice).length)
+  const hasBounds = $derived(views.some(view => view.voice?.bounds))
   const windowed = $derived(measured.filter(view => view.levels.windows).length)
 </script>
 
@@ -66,6 +67,26 @@
 
 {#snippet span(blocks: number, blockMs = 20)}
   {number.format(blocks * blockMs)} ms · {blocks === 1 ? '1 bloque' : number.format(blocks) + ' bloques'}
+{/snippet}
+
+{#snippet frame(index: number)}
+  {number.format((index - 1) * 80)}–{number.format(index * 80)} ms
+{/snippet}
+
+{#snippet edges(label: string, first: number, last: number)}
+  <div class="voice-bounds">
+    <dt>{label}</dt>
+    <dd>
+      {#if first === 0}
+        Sin bloques positivos
+      {:else if first === last}
+        Único · {@render frame(first)}
+      {:else}
+        <span>Primero · {@render frame(first)}</span>
+        <span>Último · {@render frame(last)}</span>
+      {/if}
+    </dd>
+  </div>
 {/snippet}
 
 {#if measured.length}
@@ -114,6 +135,10 @@
               {#if samples % 1280}Se excluye el tramo final de {number.format((samples % 1280) / 16)} ms.{/if}
               Silero marca voz a partir de una puntuación de 0,5. Entre esos bloques se cuentan los que también alcanzan
               un nivel eficaz (RMS) de 0,006 de la escala completa (unos −44,4 dBFS).</p>
+            {#if hasBounds}
+              <p>Los tiempos se miden desde el inicio del recorte. Cada bloque incluye el instante inicial y excluye el final.
+                Puede haber pausas entre el primero y el último. Estos límites no confirman que se haya cortado la voz.</p>
+            {/if}
             <div class="grid">
               {#each views as view}
                 {@const v = view.voice}
@@ -124,7 +149,12 @@
                       <div><dt>Voz según Silero</dt><dd>{v.voiced} de {v.frames}</dd></div>
                       <div><dt>De ellos, con RMS ≥ 0,006</dt><dd>{v.strong}</dd></div>
                       <div><dt>Racha máxima con voz y nivel</dt><dd>{@render span(v.longest, 80)}</dd></div>
+                      {#if v.bounds}
+                        {@render edges('Voz según Silero', v.bounds.first, v.bounds.last)}
+                        {@render edges('Voz y nivel', v.bounds.first_strong, v.bounds.last_strong)}
+                      {/if}
                     </dl>
+                    {#if hasBounds && !v.bounds}<p class="muted">Sin posiciones registradas</p>{/if}
                   {:else}
                     <p class="muted">Sin medición de voz</p>
                   {/if}
@@ -299,4 +329,6 @@
   .measure strong { display: block; margin-bottom: .4rem }
   dl div { flex-wrap: wrap; row-gap: .1rem }
   dd { margin-inline-start: auto }
+  .voice-bounds dd { text-align: end; min-inline-size: 0 }
+  .voice-bounds span { display: block }
 </style>

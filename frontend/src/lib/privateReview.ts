@@ -63,7 +63,12 @@ const windowKeys = ['blocks', 'quiet', 'strong', 'near_full', 'gap_runs', 'gap_b
 const phaseKeys = ['blocks', 'both_quiet', 'live_quiet_other_strong', 'other_quiet_live_strong',
   'live_gap', 'other_gap'] as const
 const trialVoiceKeys = ['frames', 'voiced', 'strong', 'longest'] as const
-type TrialVoice = Record<typeof trialVoiceKeys[number], number>
+const boundKeys = ['first', 'last', 'first_strong', 'last_strong'] as const
+const privateTrialFields = new Set(['signal_trials', 'turn_signals', 'trial_voice', ...trialVoiceKeys,
+  'voice_bounds', 'bounds', ...boundKeys])
+type TrialVoice = Record<typeof trialVoiceKeys[number], number> & {
+  bounds?: Record<typeof boundKeys[number], number>
+}
 type PairPhase = Record<typeof phaseKeys[number], number>
 type PairWindows = { aligned: PairPhase; shifted: PairPhase }
 const voteKeys = ['strong_at_zero', 'confident_halves'] as const
@@ -210,8 +215,10 @@ function clipLevels(value: unknown, duration: number): ClipLevels {
 
 function trialVoice(value: unknown, levels: ClipLevels): TrialVoice {
   const bad = () => new Error('Invalid private trial activity')
-  const r = record(value)
-  if (!r || !hasCounts(r, trialVoiceKeys)) throw bad()
+  const input = record(value)
+  if (!input) throw bad()
+  const { bounds: raw, ...r } = input
+  if (!hasCounts(r, trialVoiceKeys)) throw bad()
   const { frames, voiced, strong, longest } = r
   // Each frame outside a strong run can separate at most two runs.
   // An RMS of 0.006 needs at least one S16 magnitude of ceil(32768 × 0.006).
@@ -219,7 +226,23 @@ function trialVoice(value: unknown, levels: ClipLevels): TrialVoice {
       voiced > frames || strong > voiced || longest > strong || (longest === 0) !== (strong === 0) ||
       strong > longest * (frames - strong + 1) ||
       (strong > 0 && (levels.peak_abs < 197 || levels.samples - levels.zeros < strong))) throw bad()
-  return { ...r }
+  if (!Object.hasOwn(input, 'bounds')) return r
+  const bounds = record(raw)
+  if (!bounds || !hasCounts(bounds, boundKeys)) throw bad()
+  const { first, last, first_strong: start, last_strong: end } = bounds
+  const possible = (a: number, b: number, n: number) => n === 0
+    ? a === 0 && b === 0
+    : a >= 1 && b <= frames && b - a + 1 >= n && (a === b) === (n === 1)
+  if (!possible(first, last, voiced) || !possible(start, end, strong)) throw bad()
+  if (strong) {
+    // Outer voiced endpoints use distinct non-strong frames. Only gaps
+    // between the strong endpoints can separate the required runs.
+    const outside = Number(first < start) + Number(last > end)
+    const width = end - start + 1
+    if (start < first || end > last || voiced - strong < outside ||
+        strong > longest * (width - strong + 1) || (longest === strong) !== (width === strong)) throw bad()
+  }
+  return { ...r, bounds: { ...bounds } }
 }
 
 function signalReading(value: unknown, duration: number): SignalReading {
@@ -739,16 +762,36 @@ const incompleteFields = [
   'interrupted', 'admitted', 'text', 'alternative', 'check', 'changed', 'older', 'evaluation', 'signal_trials',
 ]
 
+// Public responses may include nested upstream fields. The private row
+// has three closed subobjects with their own decoders (evaluation.first
+// and channels.frames have unrelated meanings).
+function rejectTrialFields(value: unknown, privateRoot = false) {
+  if (Array.isArray(value)) {
+    for (const child of value) rejectTrialFields(child)
+    return
+  }
+  const row = record(value)
+  if (!row) return
+  for (const key of Object.keys(row)) {
+    if (privateRoot && (key === 'evaluation' || key === 'channels' || key === 'signal_trials')) continue
+    if (privateTrialFields.has(key)) throw new Error('Unexpected private activity')
+    rejectTrialFields(row[key])
+  }
+}
+
+export function assertPublicCaptures(items: readonly unknown[]) {
+  rejectTrialFields(items)
+}
+
 export function privatePage(items: readonly unknown[], room: string, revision: string, before: number): PrivatePage {
   if (!room || !revision || items.length > 24 || !Number.isSafeInteger(before) || before < 0) throw new Error('Invalid page')
   let cursor = before || Number.MAX_SAFE_INTEGER
   let older = 0
   const rows = items.map((item, i): PrivateRow => {
     const row = record(item)
+    rejectTrialFields(row, true)
     if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'windows') ||
         Object.hasOwn(row, 'other_neutral') || Object.hasOwn(row, 'paired_windows') ||
-        Object.hasOwn(row, 'turn_signals') || Object.hasOwn(row, 'trial_voice') ||
-        trialVoiceKeys.some(key => Object.hasOwn(row, key)) ||
         timingFields.some(key => Object.hasOwn(row, key)) ||
         Object.hasOwn(row, 'rate_replay') || rateKeys.some(key => Object.hasOwn(row, key)) ||
         Object.hasOwn(row, 'quality_reasons') || Object.hasOwn(row, 'quality') ||
