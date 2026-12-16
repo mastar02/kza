@@ -1,0 +1,249 @@
+"""Offline, four-room synthetic fixtures for the sealed order comparator."""
+
+from copy import deepcopy
+import hashlib
+import json
+
+import pytest
+
+import stable_rank as rank
+
+ROOMS = rank.SLOTS
+TRACE = {"first_frame": 9, "scores_sha256": "s"}
+CACHE = {"h": TRACE | {"p12": {"combined": TRACE}}}
+
+
+def trials(profile="tie", sample=27):
+    return [
+        dict(sample=sample, profile=profile, rotation=0, order=order)
+        for order in ([0, 1, 2, 3], [3, 2, 1, 0])
+    ]
+
+
+def view(winner, ambiguous=True, lead=False):
+    counts = {}
+    for i, room in enumerate(ROOMS):
+        won = int(i == winner)
+        counts[room] = dict.fromkeys(rank.native.lab.COUNTERS, 0) | dict(
+            detected=1, selected=won, published=won, yielded=1 - won
+        )
+    events = []
+    if winner is not None:
+        bits = [0] * 4
+        if lead:
+            bits[winner] = 0x40000000
+        clip = dict(
+            start=3,
+            limit=7,
+            present=[True] * 4,
+            peaks=[[3, v] if v else None for v in bits],
+            series=[dict(usable=True, strength=[v] * 4) for v in bits],
+        )
+        events.append(
+            dict(
+                room=ROOMS[winner],
+                solo=False,
+                ambiguous=ambiguous,
+                recovered=False,
+                witness=clip,
+            )
+        )
+    return dict(
+        counts=counts,
+        publications=events,
+        scores_sha256=["s"] * 4,
+        signals={room: {"frames": 12} for room in ROOMS},
+    )
+
+
+def rows(first, second):
+    return [
+        dict(
+            index=i,
+            observed=dict(pcm=["h"] * 4, arms={a: deepcopy(v) for a in rank.ARMS}),
+        )
+        for i, v in enumerate((first, second))
+    ]
+
+
+def compare(grid, old, new):
+    return rank.paired_results(grid, iter(old), iter(new), CACHE)
+
+
+def test_equal_pcm_can_choose_one_ambiguous_recording_without_gaining_clarity():
+    result = compare(trials(), rows(view(2), view(3)), rows(view(0), view(0)))
+    assert result["state"] == "complete"
+    for arm in rank.ARMS:
+        a = result["arms"][arm]
+        assert a["changed_rows"] == {"equal_audio": [0, 1]}
+        for phase in ("before", "after"):
+            key = f"order_mismatches_{phase}"
+            assert a["baseline"]["totals"][key] == 1
+            assert a["candidate"]["totals"][key] == 0
+            assert a["candidate"]["totals"][f"{phase}/single_ambiguous"] == 2
+
+
+@pytest.mark.parametrize("profile", rank.LEVELS)
+def test_only_the_exact_opposite_ambiguous_capture_may_return(profile):
+    old = rows(view(0), view(0))
+    old[1]["observed"]["arms"]["primary"] = view(None)
+    result = compare(trials(profile), old, rows(view(0), view(0)))
+    assert result["state"] == "complete"
+    a = result["arms"]["primary"]
+    assert a["changed_rows"] == {"retained_ambiguous": [1]}
+    assert a["baseline"]["totals"]["after/missing"] == 1
+    assert a["candidate"]["totals"]["after/correct_ambiguous"] == 2
+
+
+def test_disconnection_changes_only_the_confidence_before_external_veto():
+    old = rows(view(1), view(1))
+    old[0]["observed"]["arms"]["all_p12"] = view(1, False)
+    result = compare(trials("disconnected", 20), old, rows(view(1), view(1)))
+    assert result["state"] == "complete"
+    a = result["arms"]["all_p12"]
+    assert a["changed_rows"] == {"loss_veto": [0]}
+    assert a["baseline"]["totals"]["before/correct_clear"] == 1
+    assert a["baseline"]["totals"]["after/correct_vetoed"] == 1
+    assert a["candidate"]["totals"]["after/correct_ambiguous"] == 2
+
+
+def test_wrong_clear_and_quiet_activation_block_even_in_stable_order():
+    result = compare(
+        trials("gain_1111"),
+        rows(view(0), view(0)),
+        rows(view(2, False, True), view(2, False, True)),
+    )
+    for phase in ("before", "after"):
+        key = "new_wrong_clear_" + phase
+        assert result["arms"]["primary"]["deltas"][key] == 2
+        assert f"primary/{key}" in result["blockers"]
+    quiet = compare(
+        trials("quiet"), rows(view(None), view(None)), rows(view(0), view(0))
+    )
+    assert "primary/unexpected" in quiet["blockers"]
+
+
+@pytest.mark.parametrize(
+    "profile,n,arm",
+    [
+        ("gain_1111", 26, "primary"),
+        ("gain_0121", 27, "primary"),
+        ("gain_1102", 27, "desk_p12"),
+        ("disconnected", 21, "all_p12"),
+        ("disconnected", 20, "primary"),
+    ],
+)
+def test_out_of_scope_changes_are_blocked(profile, n, arm):
+    old = (
+        rows(view(1), view(1)) if profile == "disconnected" else rows(view(0), view(0))
+    )
+    new = deepcopy(old)
+    old[1]["observed"]["arms"][arm] = (
+        view(1, False) if profile == "disconnected" else view(None)
+    )
+    result = compare(trials(profile, n), old, new)
+    assert f"{arm}/unexpected" in result["blockers"]
+
+
+def test_swapped_room_cannot_hide_different_clip_start_counters_or_latched_voice():
+    old, new = view(1), view(0)
+    times = dict.fromkeys(ROOMS, 9)
+    assert rank.tie_only(old, new, times)
+    assert not rank.tie_only(old, new, times | {ROOMS[1]: 10})
+    assert not rank.tie_only(old, view(0, lead=True), times)
+    new["counts"][ROOMS[0]]["yielded"] = 1
+    assert not rank.tie_only(old, new, times)
+    assert (
+        rank.classify_change(
+            trials()[0], "primary", old, view(2), view(0), list("abca"), times
+        )
+        == "unexpected"
+    )
+
+
+def test_duplicates_losses_and_residual_dependency_are_rejected():
+    old = rows(view(1), view(0))
+    duplicate = view(1)
+    duplicate["publications"] *= 2
+    duplicate["counts"][ROOMS[1]]["published"] = 2
+    # Distinct objects just like two events read from JSON.
+    extra = json.loads(json.dumps(duplicate))
+    result = compare(trials(), old, rows(extra, view(None)))
+    assert {"primary/lost", "primary/duplicate"} <= set(result["blockers"])
+    stable = rows(view(1), view(0))
+    result = compare(trials(), deepcopy(stable), stable)
+    assert "primary/order_mismatches_after" in result["blockers"]
+
+
+@pytest.mark.parametrize(
+    "field,issue",
+    [
+        ("signals", "changed_evidence"),
+        ("scores_sha256", "changed_evidence"),
+        ("pcm", "different_pcm"),
+        ("index", "wrong_row"),
+        ("counts", "publication_mismatch"),
+    ],
+)
+def test_corrupt_evidence_is_not_counted_as_an_experiment(field, issue):
+    new = rows(view(1), view(0))
+    raw = new[1]["observed"]
+    arm = raw["arms"]["primary"]
+    if field == "index":
+        new[1][field] = False
+    elif field == "pcm":
+        raw[field][0] = "other"
+    elif field == "counts":
+        arm[field][ROOMS[0]]["published"] = 2
+    else:
+        arm[field] = {}
+    with pytest.raises(rank.exp.Invalid, match=issue):
+        compare(trials(), rows(view(1), view(0)), new)
+
+
+def test_missing_or_surplus_rows_and_wrong_pairing_are_invalid():
+    old = rows(view(1), view(0))
+    with pytest.raises(StopIteration):
+        compare(trials(), deepcopy(old), old[:1])
+    with pytest.raises(rank.exp.Invalid, match="extra_rows"):
+        compare(trials(), deepcopy(old), old + [None])
+    with pytest.raises(rank.exp.Invalid, match="unpaired_order"):
+        compare(trials()[:1] * 2, [], [])
+
+
+def test_metadata_pins_all_native_decision_files(monkeypatch):
+    monkeypatch.setattr(rank.exp, "source", lambda: {"runners": {}})
+    # A future release may change the measured files. Exercise the gate on
+    # fixtures, independent of the availability of the historical checkout.
+    paths = (
+        "src/arbiter.rs",
+        "src/arbiter/synthetic_rank.rs",
+        "src/runtime.rs",
+        "tests/array_lab.rs",
+        "tests/array_lab/measured.rs",
+        "tests/array_lab/measured/rank.rs",
+        "tests/array_lab/measured/witness.rs",
+    )
+    pins = {"crates/nexa-audiod/" + name: "x" for name in paths}
+    digest = hashlib.sha256(json.dumps(pins, sort_keys=True).encode()).hexdigest()
+    monkeypatch.setattr(rank, "NATIVE_SHA256", digest)
+    monkeypatch.setattr(rank.exp, "digest", lambda _: "x")
+    assert pins.items() <= rank.sources()["runners"].items()
+    monkeypatch.setattr(rank, "NATIVE_SHA256", "0" * 64)
+    with pytest.raises(rank.exp.Invalid, match="changed_native_recipe"):
+        rank.sources()
+
+
+def test_unsealed_receipt_and_duplicate_fields_do_not_create_a_report(tmp_path):
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    (baseline / "run.json").write_text("{}")
+    data = tmp_path / "record.jsonl"
+    data.write_text('{"index": 4, "index": 4}\n')
+    output = tmp_path / "audit"
+    assert (
+        rank.main([str(baseline), str(data), rank.exp.digest(data), str(output)]) == 2
+    )
+    assert not output.exists()
+    with pytest.raises(rank.exp.Invalid, match="duplicate_json_field"):
+        list(rank.native.records(data))
