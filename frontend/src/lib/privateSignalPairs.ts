@@ -1,0 +1,70 @@
+import type { PrivateRow, SignalReading } from './privateReview'
+
+const alternatives = ['other_neutral', 'peak', 'hp100'] as const
+export const primaryReference = Math.fround(0.40)
+
+type Side = 'active' | 'variant'
+export type Difference = {
+  position: number
+  text: Side | 'different' | null
+  crossing: Side | null
+}
+
+function side() {
+  return { texts: 0, exclusive: 0, measured: 0, rails: 0, zeros: 0 }
+}
+
+function observe(counts: ReturnType<typeof side>, reading: SignalReading) {
+  if (reading.status === 'done') counts.texts++
+  if (reading.levels) {
+    counts.measured++
+    if (reading.levels.rails > 0) counts.rails++
+    if (reading.levels.zero_run >= 1280) counts.zeros++
+  }
+}
+
+// Count each alternative on its own paired subset. A row can contribute to
+// several comparisons but counts only once in the page totals. Keep only page
+// positions and categories for navigation, never row IDs, scores or transcripts.
+export function signalPairs(rows: readonly PrivateRow[]) {
+  const paired = new Set<number>()
+  const different = new Set<number>()
+  const comparisons = alternatives.map(key => {
+    const active = side()
+    const variant = side()
+    const differences: Difference[] = []
+    let available = 0, pairs = 0, bothTexts = 0, changed = 0
+    rows.forEach((row, position) => {
+      const base = row.signal_trials?.neutral
+      const other = row.signal_trials?.[key]
+      if (!base || !other) return
+      available++
+      if (!base.replay || !other.replay) return
+      paired.add(position)
+      pairs++
+      observe(active, base)
+      observe(variant, other)
+      let text: Difference['text'] = null
+      if (base.status === 'done' && other.status === 'done') {
+        bothTexts++
+        if (base.text !== other.text) {
+          changed++
+          text = 'different'
+        }
+      } else if (base.status === 'done') text = 'active'
+      else if (other.status === 'done') text = 'variant'
+
+      const first = Math.fround(base.replay.primary_peak) >= primaryReference
+      const second = Math.fround(other.replay.primary_peak) >= primaryReference
+      const crossing = first === second ? null : first ? 'active' : 'variant'
+      if (crossing === 'active') active.exclusive++
+      if (crossing === 'variant') variant.exclusive++
+      if (text || crossing) {
+        differences.push({ position, text, crossing })
+        different.add(position)
+      }
+    })
+    return { key, available, pairs, active, variant, bothTexts, changed, differences }
+  }).filter(comparison => comparison.available > 0)
+  return { paired: paired.size, different: different.size, comparisons }
+}
