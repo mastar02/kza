@@ -24,6 +24,7 @@ const RESERVE_WINDOW: Duration = Duration::from_millis(2_500);
 pub(crate) struct FrameTime {
     decided: Instant,
     arrived: Instant,
+    speech_start: Instant,
 }
 
 impl FrameTime {
@@ -31,7 +32,17 @@ impl FrameTime {
         Self {
             decided,
             arrived: arrived.min(decided),
+            speech_start: arrived.min(decided),
         }
+    }
+
+    /// Only extend the captured interval. A prefix can never shift the
+    /// trigger clock, affect the live ranking, or establish a new winner.
+    pub(crate) fn with_preroll(mut self, voice: Option<Instant>) -> Self {
+        if let Some(start) = voice {
+            self.speech_start = start.min(self.arrived);
+        }
+        self
     }
 }
 
@@ -43,6 +54,7 @@ impl From<Instant> for FrameTime {
 
 #[derive(Debug, Clone, Copy)]
 struct CaptureWindow {
+    first: Instant,
     trigger: Instant,
     last: Instant,
 }
@@ -52,7 +64,7 @@ impl CaptureWindow {
         let earlier = self.trigger.min(other.trigger);
         let later = self.trigger.max(other.trigger);
         later.duration_since(earlier) <= OVERLAP_WINDOW
-            || (self.trigger <= other.last && other.trigger <= self.last)
+            || (self.first <= other.last && other.first <= self.last)
     }
 }
 
@@ -502,8 +514,10 @@ impl WakeArbiter {
         let FrameTime {
             decided: now,
             arrived,
+            speech_start,
         } = time.into();
         let capture = CaptureWindow {
+            first: speech_start,
             trigger: arrived,
             last: arrived,
         };
@@ -534,7 +548,7 @@ impl WakeArbiter {
         }
         #[cfg(feature = "voice-lab")]
         let trial = state.new_entry(room_id, now);
-        let captured_by = recorded_winner(&state.claims, room_id, capture);
+        let captured_by = recorded_winner(&state.claims, room_id, capture).map(str::to_owned);
         state.claims.push(Claim {
             #[cfg(feature = "voice-lab")]
             trial,
@@ -648,6 +662,7 @@ impl WakeArbiter {
         let FrameTime {
             decided: now,
             arrived,
+            ..
         } = time;
         let final_rms = sanitize(final_rms);
         let mut state = self
@@ -731,11 +746,11 @@ impl WakeArbiter {
         // Never re-rank a prior winner or grant a reserve on this evidence.
         let already_won = current
             .captured_by
-            .clone()
+            .as_deref()
             .or_else(|| recorded_winner(&state.claims, &current.room_id, current.capture));
         let duplicate = already_won.is_some();
         let (preferred, blocked_by, eligible) = if let Some(room) = already_won {
-            (room, None, false)
+            (room.to_owned(), None, false)
         } else if let Some(other) = better {
             let eligible = !other.won
                 && other.peers == 1
@@ -965,11 +980,11 @@ fn sanitize(value: f32) -> f32 {
     }
 }
 
-fn recorded_winner(claims: &[Claim], room: &str, capture: CaptureWindow) -> Option<String> {
+fn recorded_winner<'a>(claims: &'a [Claim], room: &str, capture: CaptureWindow) -> Option<&'a str> {
     claims
         .iter()
         .find(|other| other.won && other.room_id != room && capture.overlaps(other.capture))
-        .map(|other| other.room_id.clone())
+        .map(|other| other.room_id.as_str())
 }
 
 fn close_starts(current: &Claim, other: &Claim) -> bool {

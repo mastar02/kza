@@ -141,10 +141,12 @@ fn capture_clock_thresholds_match_the_interval_reference_on_a_small_grid() {
                 for tail in [0, 1, 7, 22] {
                     for lag in [1, 18, 19, 23, 24] {
                         let left = CaptureWindow {
+                            first: at(t, i * 80),
                             trigger: at(t, i * 80),
                             last: at(t, (i + duration) * 80),
                         };
                         let right = CaptureWindow {
+                            first: at(t, j * 80 + lag),
                             trigger: at(t, j * 80 + lag),
                             last: at(t, (j + tail) * 80 + lag),
                         };
