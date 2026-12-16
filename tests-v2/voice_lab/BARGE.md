@@ -348,6 +348,77 @@ que ya se entregaban. Si anticipa los fallos sin esas regresiones, recién
 entonces evaluar en el laboratorio una revalidación de la alineación. La
 decisión podría influir como pronto en el bloque siguiente al aviso.
 
+### BM2 · Prerregistro de avisos de movimiento del 16 de diciembre de 2026 UTC
+
+Evaluar sólo la hipótesis anterior. La prueba se activa con `--motion` junto
+a `--cancel-echo --echo-filter predictive`. Mantener la grilla breve y repetir
+con `--local-off`, ambas con `--contrast --named-playback`. Contrastar en primer
+lugar `moving` y usar `pair` y `diffuse` como controles de acústica. Usar por
+separado primaria a 0,40 y P12 aislado a 0,90, identificados por sus huellas.
+Sin cambiar ondas, semillas, detector, escala de entrada ni regla de parada.
+
+```sh
+python3 tests-v2/voice_lab/barge_lab.py "$TUNE" "$MODELS" "$OUT" \
+  --ort "$ORT" --wake "$P12" --threshold 0.90 --acoustics moving \
+  --contrast --named-playback --cancel-echo --echo-filter predictive --motion
+```
+
+1. Repetir sólo el filtro, en orden, después de finalizar cada trayectoria.
+   Usar la entrada sintética ya disponible y las escrituras efectivas del
+   bloque anterior. Comparar cada muestra de salida f32 bit a bit con la
+   que ya se entregó a la tubería. Cualquier cambio invalida la corrida.
+   Sin segunda inferencia, sin reconstruir referencias desde el plan ni
+   acceder a las etiquetas, al perfil acústico o a la parada desde el filtro.
+   Las escrituras permanecen en memoria durante esa repetición.
+2. Al rechazar una propuesta en `guarded_uncertainty`, conservar sólo sus
+   coeficientes si la suma de cuadrados del residuo ajustado es como máximo
+   la mitad de la suma del residuo de predicción. Comparar antes de la
+   supresión, con error previo positivo y finito. Al cierre del **siguiente**
+   bloque de 80 ms, antes de ajustar ese bloque, probar la misma reducción
+   con los coeficientes congelados frente a la predicción mantenida. Avisar
+   sólo si se repite. Descartar siempre la propuesta tras ese bloque, incluso
+   si la historia caducó, la entrada quedó por debajo del piso del filtro,
+   el error previo es cero o no queda un bloque. Nunca aplicar ese ajuste.
+3. Comparar el **primer** aviso con la parada de esa misma trayectoria.
+   Numerar los finales de bloque desde uno y comparar con
+   `stop_sample / 1280`. El avance en el simulador observa una decisión
+   ya tomada para el bloque precedente. Un aviso simultáneo llega tarde.
+   Separar anterior, simultáneo, posterior, sin aviso con prueba válida y
+   sin prueba evaluable. Separar los casos sin parada y las referencias sin
+   reproducción. Informar el coste instrumentado de comparar y conservar
+   coeficientes aparte del coste habitual del filtro.
+4. Puntuar por separado `same_input` y `closed_loop` de la candidata predictiva.
+   Una parada de control sin aviso estrictamente anterior refuta la hipótesis
+   para esa trayectoria. Marcar como riesgo cualquier aviso en un pedido ya
+   publicado por esa candidata, incluso si no hubo parada. Separar entregas
+   únicas con habla procesada según BM1. El tiempo exacto de publicación no
+   figura en el ensayo. No inferir que el pedido habría cambiado. Sin paradas
+   de control no hay evidencia de sensibilidad. Ningún resultado autoriza
+   supresión adicional o despliegue. No sumar repeticiones de entrada idéntica.
+
+El informe opcional `cancel_echo.motion` debe distinguir pedidos, controles
+habituales, menciones e invocaciones. Conserva sólo agregados, sin audio,
+coeficientes ni texto. Los formatos anteriores se mantienen sin esta opción.
+
+Dentro de cada trayectoria, `groups` separa los tipos de ensayo. `stopped`
+y `no_stop` cuentan ensayos, igual que `warned_with_publication`. En cambio
+`rejected`, `proposed`, `checked` y `warnings` cuentan bloques. La ausencia
+de una comparación válida se desglosa en `not_evaluable_by_cause`.
+`stops_without_prior_check` incluye también una primera comparación en
+el bloque del corte o después. `lead_ms` es positivo al anticiparse y
+sólo se calcula si hubo aviso y parada. `observer_ns` suma el tiempo de
+guardar y comparar ajustes en la repetición. Excluye la repetición del
+filtro, las ramas inactivas y el cotejo de las muestras. Los resultados
+`rejected`, `no_control_stops` y `study_only` separan un contraejemplo,
+la ausencia de cortes exigibles y el caso para estudiar en laboratorio.
+
+`warned_user_deliveries` cuenta ensayos del grupo `user` con al menos una
+publicación y un aviso. Su denominador es `groups.user.published_trials`.
+Una entrega duplicada sigue contando una vez en este indicador. Las
+menciones e invocaciones son controles. `reference_user` carece de
+reproducción y se informa aparte. La decisión de anticipación usa finales
+exactos de bloque y se expresa en milisegundos después de clasificarlos.
+
 ### Contrastar los filtros causales
 
 Con `--cancel-echo`, omitir `--echo-filter` o indicar `sparse` mantiene la

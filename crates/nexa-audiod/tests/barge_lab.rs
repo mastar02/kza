@@ -49,6 +49,7 @@ enum Filter {
     Robust,
     Guarded,
     Predictive,
+    Motion,
 }
 
 tokio::task_local! {
@@ -72,7 +73,9 @@ mod cancel {
                 Filter::Sparse => Self::Sparse(sparse::Canceller::new()),
                 Filter::Robust => Self::Robust(robust::Canceller::new()),
                 Filter::Guarded => Self::Robust(robust::Canceller::guarded()),
-                Filter::Predictive => Self::Robust(robust::Canceller::predictive()),
+                Filter::Predictive | Filter::Motion => {
+                    Self::Robust(robust::Canceller::predictive())
+                }
             }
         }
 
@@ -89,14 +92,22 @@ mod cancel {
 async fn filter_choice_is_local_to_the_requested_replay() {
     use cancel::Canceller;
     assert!(matches!(Canceller::new(), Canceller::Sparse(_)));
-    for filter in [Filter::Robust, Filter::Guarded, Filter::Predictive] {
+    for filter in [
+        Filter::Robust,
+        Filter::Guarded,
+        Filter::Predictive,
+        Filter::Motion,
+    ] {
         FILTER
             .scope(filter, async {
                 let Canceller::Robust(selected) = Canceller::new() else {
                     panic!("wrong canceller");
                 };
                 assert_eq!(selected.is_guarded(), filter != Filter::Robust);
-                assert_eq!(selected.is_predictive(), filter == Filter::Predictive);
+                assert_eq!(
+                    selected.is_predictive(),
+                    matches!(filter, Filter::Predictive | Filter::Motion)
+                );
             })
             .await;
     }
@@ -372,6 +383,11 @@ async fn synthetic_playback_interruption() {
         Ok("sparse") | Err(env::VarError::NotPresent) => Filter::Sparse,
         _ => panic!("unknown laboratory echo filter"),
     };
+    let filter = match env::var("NEXA_BARGE_MOTION").as_deref() {
+        Ok("1") if filter == Filter::Predictive => Filter::Motion,
+        Err(env::VarError::NotPresent) => filter,
+        _ => panic!("invalid motion observer"),
+    };
     assert!(compare || filter == Filter::Sparse);
     assert!(!plan.trials.is_empty());
     for (index, t) in plan.trials.iter().enumerate() {
@@ -390,7 +406,9 @@ async fn synthetic_playback_interruption() {
                 Filter::Sparse => {}
                 Filter::Robust => row["echo_filter"] = json!("causal_multipath_v2"),
                 Filter::Guarded => row["echo_filter"] = json!("causal_guarded_multipath_v3"),
-                Filter::Predictive => row["echo_filter"] = json!("causal_predictive_multipath_v4"),
+                Filter::Predictive | Filter::Motion => {
+                    row["echo_filter"] = json!("causal_predictive_multipath_v4")
+                }
             }
             let candidate = FILTER
                 .scope(
@@ -410,6 +428,16 @@ async fn synthetic_playback_interruption() {
                     )
                     .await
             };
+            // A scope lost during replay must not produce an unobserved
+            // predictive row under a request for motion evidence.
+            for result in [&candidate, &row["shadow"]] {
+                if !result.is_null() {
+                    assert_eq!(
+                        result["cancel"]["motion"].is_object(),
+                        filter == Filter::Motion
+                    );
+                }
+            }
             row["candidate"] = candidate;
         }
         writeln!(out, "{row}").unwrap();

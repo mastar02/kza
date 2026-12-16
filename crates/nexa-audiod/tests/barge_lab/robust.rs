@@ -289,6 +289,59 @@ impl Envelope {
     }
 }
 
+// Only the post-trial diagnostic replay supplies this observer. The filter
+// keeps its own prior fit on rejection. We need only the competing paths,
+// valid until the end of exactly one more microphone block.
+#[derive(Default)]
+pub(super) struct Motion {
+    alternative: Vec<Path>,
+    block: usize,
+    pub rejected: usize,
+    pub proposed: usize,
+    pub checked: usize,
+    pub warnings: usize,
+    pub first_check: Option<usize>,
+    pub first_warning: Option<usize>,
+    pub elapsed: std::time::Duration,
+}
+
+impl Motion {
+    fn halves(prediction: f32, error: f32) -> bool {
+        prediction.is_finite() && prediction > 0. && (0.0..=0.5 * prediction).contains(&error)
+    }
+
+    fn reject(&mut self, paths: &[Path], prediction: f32, error: f32) {
+        let start = std::time::Instant::now();
+        self.rejected += 1;
+        if Self::halves(prediction, error) {
+            self.alternative.extend_from_slice(paths);
+            self.proposed += 1;
+        }
+        self.elapsed += start.elapsed();
+    }
+
+    fn check(&mut self, raw: &[f32; N], history: &[f32], prediction: f32) {
+        if self.alternative.is_empty() {
+            return;
+        }
+        let start = std::time::Instant::now();
+        if prediction.is_finite() && prediction > 0. {
+            let mut residual = *raw;
+            for path in &self.alternative {
+                path.apply(history, &mut residual, -1.);
+            }
+            self.checked += 1;
+            self.first_check.get_or_insert(self.block);
+            if Self::halves(prediction, energy(&residual)) {
+                self.warnings += 1;
+                self.first_warning.get_or_insert(self.block);
+            }
+        }
+        self.alternative.clear();
+        self.elapsed += start.elapsed();
+    }
+}
+
 pub(super) struct Canceller {
     history: Vec<f32>,
     blocks: usize,
@@ -356,6 +409,28 @@ impl Canceller {
     }
 
     pub fn process(&mut self, mic: &mut [f32], previous_output: Option<&[f32]>) -> bool {
+        self.process_inner(mic, previous_output, None)
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        mic: &mut [f32],
+        previous_output: Option<&[f32]>,
+        motion: &mut Motion,
+    ) {
+        assert!(self.is_predictive());
+        motion.block += 1;
+        if !self.process_inner(mic, previous_output, Some(motion)) {
+            motion.alternative.clear();
+        }
+    }
+
+    fn process_inner(
+        &mut self,
+        mic: &mut [f32],
+        previous_output: Option<&[f32]>,
+        motion: Option<&mut Motion>,
+    ) -> bool {
         assert_eq!(mic.len(), N);
         if previous_output.is_none() && self.blocks == 0 {
             return false;
@@ -390,18 +465,24 @@ impl Canceller {
                 *x = self.envelope.suppress(*x, *r, gate);
             }
         }
-        self.learn(&raw, residual);
+        self.learn(&raw, residual, motion);
         true
     }
 
-    fn learn(&mut self, raw: &[f32; N], mut residual: [f32; N]) {
+    fn learn(&mut self, raw: &[f32; N], mut residual: [f32; N], mut motion: Option<&mut Motion>) {
         let power = energy(raw);
         if power < POWER_FLOOR {
+            if let Some(observer) = motion {
+                observer.alternative.clear();
+            }
             return;
         }
         let mut reference = None;
         let prior = self.guarded.then(|| self.paths.clone());
         let prediction = energy(&residual);
+        if let Some(observer) = motion.as_deref_mut() {
+            observer.check(raw, &self.history, prediction);
+        }
         if let Some(alignment) = &mut self.alignment {
             alignment.forecast(prediction / power);
         }
@@ -438,7 +519,8 @@ impl Canceller {
             if self.paths.len() > 1 {
                 track(&mut self.paths, &self.history, &mut residual, 0.62..=1.50);
             }
-            let error = energy(&residual) / power;
+            let fit = energy(&residual);
+            let error = fit / power;
             if let Some(bound) = guarded_uncertainty(
                 &prior,
                 &self.paths,
@@ -452,6 +534,9 @@ impl Canceller {
                     alignment.accept(&prior, self.paths[0], prediction / power, bound);
                 }
             } else {
+                if let Some(observer) = motion {
+                    observer.reject(&self.paths, prediction, fit);
+                }
                 self.paths = prior;
             }
         } else {
@@ -717,4 +802,92 @@ fn learned_filter_cannot_look_ahead_within_the_current_mic_block() {
             }
         }
     }
+}
+
+#[test]
+fn movement_needs_two_positive_errors_halved_in_successive_blocks() {
+    assert!(!Motion::halves(0., 0.));
+    assert!(!Motion::halves(f32::NAN, 0.));
+    assert!(!Motion::halves(2., f32::INFINITY));
+    assert!(!Motion::halves(2., 1.0_f32.next_up()));
+    let path = Path {
+        at: LAST - 1,
+        a: 0.,
+        b: 1.,
+    };
+    let mut motion = Motion {
+        block: 1,
+        ..Motion::default()
+    };
+    motion.reject(&[path], 2., 1.);
+    assert_eq!((motion.proposed, motion.warnings), (1, 0));
+    let mut history = [0.; HISTORY];
+    history[LAST] = 1.;
+    let mut raw = [0.; N];
+    raw[0] = 1.;
+    raw[1] = 1.;
+    motion.block = 2;
+    motion.check(&raw, &history, 2.);
+    assert_eq!((motion.checked, motion.first_warning), (1, Some(2)));
+    motion.block = 3;
+    motion.check(&raw, &history, 2.);
+    assert_eq!(motion.warnings, 1);
+    motion.reject(&[path], 2., 1.);
+    motion.block = 4;
+    motion.check(&raw, &history, 2.0_f32.next_down());
+    assert_eq!((motion.checked, motion.warnings), (2, 1));
+    assert!(motion.alternative.is_empty());
+}
+
+#[test]
+fn movement_expires_even_when_the_next_block_is_unusable() {
+    let packet = speaker(&wave(82), 1);
+    let path = Path {
+        at: LAST - 1,
+        a: 0.,
+        b: 1.,
+    };
+    for live in [true, false] {
+        let mut filter = Canceller::predictive();
+        let mut motion = Motion::default();
+        motion.reject(&[path], 2., 0.);
+        filter.observe(&mut [0.; N], live.then_some(packet.as_slice()), &mut motion);
+        assert!(motion.alternative.is_empty());
+        let mut later = [0.; N];
+        resample(&packet, &mut later);
+        filter.observe(&mut later, Some(&packet), &mut motion);
+        assert_eq!((motion.checked, motion.first_warning), (0, None));
+    }
+}
+
+#[test]
+fn observed_rejected_fit_can_warn_only_after_a_fresh_block_without_altering_output() {
+    let speaker_signal = wave(8131);
+    let other = wave(77);
+    let mut plain = Canceller::predictive();
+    let mut checked = Canceller::predictive();
+    let mut motion = Motion::default();
+    for n in 1..=5 {
+        let packet = speaker(&speaker_signal, n);
+        let mut x = [0.; N];
+        resample(&packet, &mut x);
+        if n == 3 || n == 4 {
+            for (v, independent) in x.iter_mut().zip(&other[(n - 1) * N..n * N]) {
+                *v = 0.78 * *v + 0.15 * independent;
+            }
+        }
+        let mut y = x;
+        plain.process(&mut x, Some(&packet));
+        checked.observe(&mut y, Some(&packet), &mut motion);
+        assert!(x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!(plain.paths, checked.paths);
+        if n == 3 {
+            assert_eq!((motion.proposed, motion.first_warning), (1, None));
+        }
+    }
+    assert_eq!(
+        (motion.first_check, motion.first_warning),
+        (Some(4), Some(4))
+    );
+    assert_eq!(motion.warnings, 1);
 }
