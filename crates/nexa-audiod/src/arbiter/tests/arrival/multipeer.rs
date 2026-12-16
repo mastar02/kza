@@ -187,7 +187,7 @@ fn an_end_only_overlap_is_lost_if_the_winner_retires_before_the_last_frame() {
 }
 
 // A loud trigger in hall is followed by 32 silent frames. Its last frame
-// arrived at 2560 ms but took another tick to process. At 2640 ms a fresh
+// arrived at 2560 ms and was processed at 2639 ms. At 2640 ms a fresh
 // wake with no voiced prefix starts in escritorio. Only the order of the
 // hall rejection and that wake under the arbiter mutex changes.
 fn silent_bridge(reject_first: bool, fourth_room: bool) -> ArbitrationOutcome {
@@ -195,21 +195,32 @@ fn silent_bridge(reject_first: bool, fourth_room: bool) -> ArbitrationOutcome {
     let arb = WakeArbiter::default();
     let t = Instant::now();
     let tick = Duration::from_millis(80);
+    let measured = |pcm, read| FrameTime::captured(at(t, read), Some(at(t, pcm)), at(t, read));
     let begin = |room, ms, peak, vad| {
-        let claim = arb.begin(room, at(t, ms), 0.76, peak);
+        let time = measured(ms, ms);
+        let claim = arb.begin_with_lead(room, time, 0.76, peak, [0.; 2]);
         let endpoint = PostWakeEndpoint::new(0.005);
-        claim.observe_frame(peak, vad, endpoint.level_threshold());
-        (claim, endpoint)
+        claim.observe_frame_at(peak, vad, endpoint.level_threshold(), Some(time));
+        (claim, endpoint, ms)
     };
-    let frame = |(claim, endpoint): &mut (WakeClaim, PostWakeEndpoint), level, expected| {
-        let (rms, vad) = if level > 0. {
-            (level, 0.94)
-        } else {
-            (0.001, 0.02)
+    let frame =
+        |(claim, endpoint, ms): &mut (WakeClaim, PostWakeEndpoint, u64), level, expected| {
+            *ms += 80;
+            let read = if *ms == 2560 && expected == EndpointDecision::NoSpeech {
+                2639
+            } else {
+                *ms
+            };
+            let time = measured(*ms, read);
+            let (rms, vad) = if level > 0. {
+                (level, 0.94)
+            } else {
+                (0.001, 0.02)
+            };
+            claim.observe_frame_at(rms, vad, endpoint.level_threshold(), Some(time));
+            assert_eq!(endpoint.observe(rms, Some(vad), tick), expected);
+            time
         };
-        claim.observe_frame(rms, vad, endpoint.level_threshold());
-        assert_eq!(endpoint.observe(rms, Some(vad), tick), expected);
-    };
     let mut hall = begin("hall", 0, 0.16, 0.02);
     for _ in 1..=16 {
         frame(&mut hall, 0., EndpointDecision::Listening);
@@ -221,9 +232,9 @@ fn silent_bridge(reject_first: bool, fourth_room: bool) -> ArbitrationOutcome {
     }
     frame(&mut bridge, 0., EndpointDecision::Listening);
     let retire = || {
-        frame(&mut hall, 0., EndpointDecision::NoSpeech);
+        let end = frame(&mut hall, 0., EndpointDecision::NoSpeech);
         assert!(hall.1.telemetry().peak_vad < 0.2);
-        hall.0.reject_silence();
+        hall.0.reject_silence_at(Some(end));
     };
     let mut leader = if reject_first {
         retire();
@@ -256,18 +267,18 @@ fn silent_bridge(reject_first: bool, fourth_room: bool) -> ArbitrationOutcome {
             );
         }
     }
-    bridge.0.reject_silence(); // 3840 ms, before either decision.
+    bridge.0.reject_silence_at(Some(timer(t, 3840, 3840)));
     if let Some(peer) = &mut peer {
         frame(peer, 0., EndpointDecision::Listening);
     }
-    frame(&mut leader, 0., EndpointDecision::Complete);
-    let (outcome, hold, source) = leader.0.finish_capture(0.06, at(t, 3920), true);
+    let end = frame(&mut leader, 0., EndpointDecision::Complete);
+    let (outcome, hold, source) = leader.0.finish_capture(0.06, end, true);
     assert!(hold.is_none());
     if outcome == ArbitrationOutcome::Won {
         assert!(!source.alone && source.ambiguous);
         if let Some(mut peer) = peer {
-            frame(&mut peer, 0., EndpointDecision::Complete);
-            assert_eq!(resolve(peer.0, at(t, 4000).into()), lost_to("escritorio"));
+            let end = frame(&mut peer, 0., EndpointDecision::Complete);
+            assert_eq!(resolve(peer.0, end), lost_to("escritorio"));
         }
     }
     outcome
@@ -290,42 +301,91 @@ fn a_retired_silent_peak_cannot_veto_a_disjoint_wake_through_a_live_peer() {
 // Repeat the same timing, perturbing just one witness at a time. These
 // guards exercise the arbiter independently of the endpoint classifier.
 fn bridge_case(arb: &WakeArbiter, t: Instant, case: &str) -> WakeClaim {
-    let old = timer(t, 0, if case == "old backlog" { 80 } else { 0 });
-    let hall = arb.begin_with_lead("hall", old, 0.76, 0.16, [0.; 2]);
-    let bridge = arb.begin("living", at(t, 1280), 0.76, 0.008);
+    let missing = |ms| FrameTime::captured(at(t, ms), None, at(t, ms));
+    let old_at = |n: u64| {
+        let mut ms = n * 80;
+        if n >= 16 && matches!(case, "gap" | "after gap") {
+            ms += 400;
+        }
+        match (n, case) {
+            (0, "old start missing") | (16, "mid missing") | (32, "last missing") => missing(ms),
+            (0, "old start omitted") => t.into(),
+            (0, "old backlog") => timer(t, 0, 80),
+            (1, "old backlog") => timer(t, 80, 120),
+            (16, "mid rewind") => timer(t, ms - 160, ms),
+            (16, "batched arrivals") => timer(t, ms - 80, ms),
+            (16, "decision rewind") => timer(t, ms - 80, ms - 80),
+            (32, "late decision") => timer(t, ms, 2880),
+            (32, "equal decision") => timer(t, ms, 2640),
+            (32, "inverted") => FrameTime::new(at(t, ms), at(t, ms + 1)),
+            _ => timer(t, ms, ms),
+        }
+    };
+    let hall = arb.begin_with_lead("hall", old_at(0), 0.76, 0.16, [0.; 2]);
+    let bridge = arb.begin_with_lead("living", timer(t, 1280, 1280), 0.76, 0.008, [0.; 2]);
+    for n in 0..=32 {
+        let ms = 1280 + n * 80;
+        bridge.observe_frame_at(
+            if n == 0 { 0.008 } else { 0.001 },
+            0.02,
+            0.01,
+            Some(timer(t, ms, ms)),
+        );
+    }
     if case != "unmeasured" {
         for n in 0..=32 {
+            let stamp = Some(old_at(n));
             match (n, case) {
-                (16, "muted") => hall.observe_frame(0., 0., 0.01),
+                (16, "muted") => hall.observe_frame_at(0., 0., 0.01, stamp),
                 (16, "missing vad") => hall.observe_rms(0.001),
-                (16, "invalid vad") => hall.observe_frame(0.001, f32::NAN, 0.01),
-                (16, "uncertain") => hall.observe_frame(0.001, 0.2, 0.01),
-                (0, _) => hall.observe_frame(0.16, 0.02, 0.01),
-                _ => hall.observe_frame(0.001, 0.02, 0.01),
+                (16, "invalid vad") => hall.observe_frame_at(0.001, f32::NAN, 0.01, stamp),
+                (16, "uncertain") => hall.observe_frame_at(0.001, 0.2, 0.01, stamp),
+                (16, "time omitted") => hall.observe_frame(0.001, 0.02, 0.01),
+                (0, _) => hall.observe_frame_at(0.16, 0.02, 0.01, stamp),
+                _ => hall.observe_frame_at(0.001, 0.02, 0.01, stamp),
             }
         }
     }
-    if case == "ordinary rejection" {
-        hall.reject_endpoint();
-    } else {
-        hall.reject_silence();
+    match case {
+        "ordinary rejection" => hall.reject_endpoint(),
+        "no terminal" => hall.reject_silence(),
+        "retirement mismatch" => hall.reject_silence_at(Some(old_at(31))),
+        "retirement fallback" => hall.reject_silence_at(Some(missing(2560))),
+        _ => hall.reject_silence_at(Some(old_at(32))),
     }
+    let start = if case == "after gap" { 3040 } else { 2640 };
     let new = match case {
+        "gap" | "late decision" => timer(t, 2640, 3040),
         "queued" => timer(t, 2480, 2640),
         "shared edge" => timer(t, 2560, 2640),
         "prefix" => timer(t, 2640, 2640).with_preroll(Some((at(t, 2320), at(t, 2560)))),
-        _ => timer(t, 2640, 2640),
+        "new start missing" => missing(2640),
+        "new start omitted" => at(t, 2640).into(),
+        "new inverted" => FrameTime::new(at(t, 2640), at(t, 2641)),
+        _ => timer(t, start, start),
     };
     let lead = if case == "lead" { [1., 1.] } else { [0.; 2] };
     let leader = arb.begin_with_lead("escritorio", new, 0.85, 0.08, lead);
-    if case != "no voice" {
-        speech(&leader, 0.08);
+    for n in 0..=16 {
+        let ms = start + n * 80;
+        let time = match (n, case) {
+            (0, _) => new,
+            (8, "new mid missing") | (16, "new last missing") => missing(ms),
+            (_, "gap" | "late decision") => timer(t, ms, ms.max(3040 + 40 * n)),
+            _ => timer(t, ms, ms),
+        };
+        let (rms, vad) = if case != "no voice" && n <= 8 {
+            (0.08, 0.94)
+        } else {
+            (0.001, 0.02)
+        };
+        leader.observe_frame_at(rms, vad, 0.01, Some(time));
     }
     if case == "equal rival" || case == "strong rival" {
         bridge.observe_rms(if case == "equal rival" { 0.08 } else { 0.12 });
         bridge.reject_endpoint();
     } else {
-        bridge.reject_silence();
+        bridge.reject_silence_at(Some(timer(t, 3840, 3840)));
     }
     leader
 }
@@ -334,6 +394,29 @@ fn bridge_case(arb: &WakeArbiter, t: Instant, case: &str) -> WakeClaim {
 fn only_a_fresh_measured_leader_can_outlive_a_certified_silent_peak() {
     for case in [
         "fresh",
+        "after gap",
+        "gap",
+        "late decision",
+        "equal decision",
+        "old start missing",
+        "old start omitted",
+        "batched arrivals",
+        "mid missing",
+        "last missing",
+        "mid rewind",
+        "decision rewind",
+        "inverted",
+        "time omitted",
+        "no terminal",
+        "retirement mismatch",
+        "retirement fallback",
+        "new start missing",
+        "new start omitted",
+        "new inverted",
+        "new mid missing",
+        "new last missing",
+        "new end omitted",
+        "new end mismatch",
         "unmeasured",
         "muted",
         "missing vad",
@@ -352,13 +435,23 @@ fn only_a_fresh_measured_leader_can_outlive_a_certified_silent_peak() {
         let arb = WakeArbiter::default();
         let t = Instant::now();
         let leader = bridge_case(&arb, t, case);
-        let (result, hold, source) = leader.finish_capture(0.06, at(t, 3920), true);
+        let offset = if case == "after gap" { 400 } else { 0 };
+        let end = match case {
+            "new end omitted" => at(t, 3920).into(),
+            "new end mismatch" => timer(t, 3840, 3920),
+            _ => timer(t, 3920 + offset, 3920 + offset),
+        };
+        let (result, hold, source) = leader.finish_capture(0.06, end, true);
         assert!(hold.is_none());
-        if case == "fresh" {
-            assert_eq!(result, ArbitrationOutcome::Won);
+        if matches!(case, "fresh" | "after gap") {
+            assert_eq!(result, ArbitrationOutcome::Won, "{case}");
             assert!(source.ambiguous && !source.alone);
-            let late = delayed(&arb, t, "cocina", 2640, 4000);
-            check(late, timer(t, 3920, 4320), Some("escritorio"));
+            let late = delayed(&arb, t, "cocina", 2640 + offset, 4000 + offset);
+            check(
+                late,
+                timer(t, 3920 + offset, 4320 + offset),
+                Some("escritorio"),
+            );
         } else {
             assert_eq!(result, lost_to("hall"), "{case}");
             assert_eq!(source, SourceEvidence::default());
@@ -373,7 +466,10 @@ fn a_fresh_reader_cannot_remove_the_peak_for_a_queued_reader() {
     let leader = bridge_case(&arb, t, "fresh");
     let queued = arb.begin_with_lead("cocina", timer(t, 2480, 3920), 0.87, 0.10, [0.; 2]);
     drop(leader);
-    speech(&queued, 0.10);
+    for n in 0..=16 {
+        let (rms, vad) = if n <= 8 { (0.10, 0.94) } else { (0.001, 0.02) };
+        queued.observe_frame_at(rms, vad, 0.01, Some(timer(t, 2480 + n * 80, 3920 + n * 20)));
+    }
     assert_eq!(resolve(queued, timer(t, 3760, 4240)), lost_to("hall"));
 }
 
@@ -384,8 +480,11 @@ fn a_second_measured_voice_still_needs_a_clear_lead_in_both_orders() {
         let t = Instant::now();
         let leader = bridge_case(&arb, t, "fresh");
         let peer = arb.begin_with_lead("cocina", timer(t, 2640, 3840), 0.81, 0.07, [0.; 2]);
-        speech(&peer, 0.07);
-        let end = timer(t, 3920, 4240);
+        for n in 0..=16 {
+            let (rms, vad) = if n <= 8 { (0.07, 0.94) } else { (0.001, 0.02) };
+            peer.observe_frame_at(rms, vad, 0.01, Some(timer(t, 2640 + n * 80, 3840 + n * 5)));
+        }
+        let end = timer(t, 3920, 3920);
         let mut pair = [(leader, "hall"), (peer, "escritorio")];
         if close_first {
             pair.reverse();
@@ -419,5 +518,19 @@ fn merging_silence_keeps_the_latest_tie_and_the_other_blockers_in_every_order() 
                 assert_eq!(left.other, sticky.max(0.08));
             }
         }
+    }
+}
+
+#[test]
+fn a_fallback_clock_can_still_veto_duplicates_and_select_an_uncontested_capture() {
+    for prior in [false, true] {
+        let arb = WakeArbiter::default();
+        let t = Instant::now();
+        if prior {
+            recorded(&arb, t, "living", 0, 1040);
+        }
+        let fallback = FrameTime::captured(at(t, 2000), None, at(t, 960));
+        let next = arb.begin_with_lead("hall", fallback, 0.83, 0.09, [0.; 2]);
+        check(next, timer(t, 2080, 3040), prior.then_some("living"));
     }
 }

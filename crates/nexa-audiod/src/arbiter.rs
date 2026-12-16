@@ -31,6 +31,7 @@ pub(crate) struct FrameTime {
     decided: Instant,
     arrived: Instant,
     prefix: Option<(Instant, Instant)>,
+    measured: bool,
 }
 
 impl FrameTime {
@@ -39,19 +40,29 @@ impl FrameTime {
             decided,
             arrived: arrived.min(decided),
             prefix: None,
+            measured: arrived <= decided,
         }
+    }
+
+    /// The read completion fallback can veto a duplicate but cannot
+    /// establish that two independent captures were separated.
+    pub(crate) fn captured(decided: Instant, arrival: Option<Instant>, fallback: Instant) -> Self {
+        let mut frame = Self::new(decided, arrival.unwrap_or(fallback));
+        frame.measured &= arrival.is_some();
+        frame
     }
 
     /// A prefix cannot shift the trigger clock or increase the live rank.
     pub(crate) fn with_preroll(mut self, voice: Option<(Instant, Instant)>) -> Self {
         self.prefix = voice.filter(|&(a, b)| a <= b && b <= self.arrived);
+        self.measured &= self.prefix == voice;
         self
     }
 }
 
 impl From<Instant> for FrameTime {
     fn from(at: Instant) -> Self {
-        Self::new(at, at)
+        Self::captured(at, None, at)
     }
 }
 
@@ -115,6 +126,42 @@ impl RoomMaxima {
             .iter()
             .chain(&self.second)
             .find(|(_, r)| r != room)
+    }
+}
+
+/// A missing stamp invalidates only the silent-veto exception, never
+/// the recording. Keep the two latest clocks, not a timeline or audio.
+#[derive(Debug, Clone, Copy)]
+struct MeasuredRun {
+    decided: Instant,
+    arrived: Instant,
+    frames: u8,
+    quiet: bool,
+}
+
+impl MeasuredRun {
+    fn observe(mut self, time: FrameTime, quiet: bool) -> Option<Self> {
+        let ordered = if self.frames == 0 {
+            time.arrived == self.arrived && time.decided == self.decided
+        } else {
+            time.arrived > self.arrived && time.decided > self.decided
+        };
+        if !time.measured || time.prefix.is_some() || !ordered {
+            return None;
+        }
+        self.frames = self.frames.checked_add(1)?;
+        self.decided = time.decided;
+        self.arrived = time.arrived;
+        self.quiet &= quiet;
+        Some(self)
+    }
+
+    fn ends_at(self, end: FrameTime) -> bool {
+        self.frames > 1
+            && end.measured
+            && end.prefix.is_none()
+            && self.arrived == end.arrived
+            && self.decided == end.decided
     }
 }
 
@@ -185,8 +232,7 @@ struct Claim {
     yielded_voices: RoomMaxima,
     rejected_peaks: RoomMaxima,
     silent_veto: SilentVeto,
-    no_prefix: bool,
-    quiet_frames: Option<u8>,
+    measured: Option<MeasuredRun>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -324,18 +370,23 @@ impl Claim {
             .map(|c| c.room_id.as_str())
     }
 
-    fn note_blocker(&mut self, other: &Self, silence: bool) {
+    fn note_blocker(&mut self, other: &Self, silence: Option<FrameTime>) {
         self.rejected_peaks.record(&other.room_id, other.peak_rms);
-        // NoSpeech alone cannot distinguish muted/invalid input. Require
-        // low measured VAD from the trigger through the explicit rejection.
+        // A NoSpeech decision cannot certify missing VAD or incomplete
+        // clocks. Require the actual terminal frame and the entire run.
         let until = other
-            .quiet_frames
-            .filter(|&n| silence && n > 1 && other.no_prefix && other.captured_by.is_none())
-            .and_then(|n| {
-                // The trigger itself is not a post-wake frame. Counting
-                // from decision time also covers a queued trigger.
-                let span = frame_duration(usize::from(n - 1) * FRAME_SAMPLES);
-                other.started_at.checked_add(OVERLAP_WINDOW.max(span))
+            .measured
+            .filter(|run| {
+                run.quiet
+                    && other.captured_by.is_none()
+                    && silence.is_some_and(|end| run.ends_at(end))
+            })
+            .and_then(|run| {
+                // Never infer separation from frame count alone. Queuing
+                // or a stalled microphone can make the real close later.
+                let span = frame_duration(usize::from(run.frames - 1) * FRAME_SAMPLES);
+                let earliest = other.started_at.checked_add(OVERLAP_WINDOW.max(span))?;
+                Some(earliest.max(run.decided))
             });
         self.silent_veto.record(other.peak_rms, until);
     }
@@ -343,15 +394,16 @@ impl Claim {
     fn disjoint_silence<'a>(
         &self,
         peak: f32,
+        end: FrameTime,
         mut active: impl Iterator<Item = &'a Self> + Clone,
     ) -> bool {
         let Some((silent, until)) = self.silent_veto.strongest else {
             return false;
         };
         // Arrival is no later than decision. Both clocks must clear
-        // the old trigger window and its nominal capture, strictly.
+        // the old trigger window, nominal span and actual close, strictly.
         self.peers > 1
-            && self.no_prefix
+            && self.measured.is_some_and(|run| run.ends_at(end))
             && self.capture.trigger > until
             && peak == silent
             && self.peak_rms > self.silent_veto.other
@@ -624,6 +676,7 @@ impl WakeArbiter {
             decided: now,
             arrived,
             prefix,
+            measured,
         } = time.into();
         let capture = CaptureWindow {
             prefix,
@@ -670,8 +723,12 @@ impl WakeArbiter {
             yielded_voices,
             rejected_peaks,
             silent_veto,
-            no_prefix: prefix.is_none() && lead == [0.; 2],
-            quiet_frames: Some(0),
+            measured: (measured && prefix.is_none() && lead == [0.; 2]).then_some(MeasuredRun {
+                decided: now,
+                arrived,
+                frames: 0,
+                quiet: true,
+            }),
             id,
             room_id: room_id.to_owned(),
             started_at: now,
@@ -696,7 +753,7 @@ impl WakeArbiter {
         }
     }
 
-    fn update_peak(&self, id: u64, rms: f32, voice: f32, quiet: bool) {
+    fn update_peak(&self, id: u64, rms: f32, voice: f32, quiet: bool, time: Option<FrameTime>) {
         let rms = sanitize(rms);
         let mut state = self
             .state
@@ -704,10 +761,9 @@ impl WakeArbiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(claim) = state.claims.iter_mut().find(|claim| claim.id == id) {
             claim.peak_rms = claim.peak_rms.max(rms);
-            claim.quiet_frames = claim
-                .quiet_frames
-                .filter(|_| quiet && rms > 0.)
-                .and_then(|n| n.checked_add(1));
+            claim.measured = claim
+                .measured
+                .and_then(|run| run.observe(time?, quiet && rms > 0.));
             // A knock can span two adjacent 80 ms frames. Require 240 ms
             // of speech and count only the level held across all three.
             let [a, b] = claim.last_voice;
@@ -716,7 +772,7 @@ impl WakeArbiter {
         }
     }
 
-    fn withdraw(&self, id: u64, exit: Exit) {
+    fn withdraw(&self, id: u64, exit: Exit, silence: Option<FrameTime>) {
         let mut state = self
             .state
             .lock()
@@ -753,7 +809,7 @@ impl WakeArbiter {
                     && close_starts(candidate, &withdrawn)
                 {
                     candidate.observed_rejections = candidate.observed_rejections.saturating_add(1);
-                    candidate.note_blocker(&withdrawn, exit == Exit::NoSpeech);
+                    candidate.note_blocker(&withdrawn, silence);
                 }
             }
         }
@@ -881,7 +937,7 @@ impl WakeArbiter {
             (room.to_owned(), None, false)
         } else if let Some((peak, room)) = vetoes.strongest_except(&current.room_id)
             && *peak >= current.peak_rms
-            && !current.disjoint_silence(*peak, contenders.clone())
+            && !current.disjoint_silence(*peak, time, contenders.clone())
         {
             (room.clone(), None, true)
         } else {
@@ -944,7 +1000,7 @@ impl WakeArbiter {
                     // completed first. This is never proof of NoSpeech.
                     #[cfg(feature = "voice-lab")]
                     peer.note_live_peak(&current, live_peak);
-                    peer.note_blocker(&current, false);
+                    peer.note_blocker(&current, None);
                 }
             }
         }
@@ -973,19 +1029,30 @@ impl WakeArbiter {
 impl WakeClaim {
     /// Track running voice energy while this room's endpoint is still listening.
     pub fn observe_rms(&self, rms: f32) {
-        self.arbiter.update_peak(self.id, rms, 0., false);
+        self.arbiter.update_peak(self.id, rms, 0., false, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_frame(&self, rms: f32, vad: f32, threshold: f32) {
+        self.observe_frame_at(rms, vad, threshold, None);
     }
 
     /// Use the same VAD and noise threshold as the room endpoint. Never
     /// scale the microphone samples or the wake score sent to the caller.
-    pub(crate) fn observe_frame(&self, rms: f32, vad: f32, threshold: f32) {
+    pub(crate) fn observe_frame_at(
+        &self,
+        rms: f32,
+        vad: f32,
+        threshold: f32,
+        time: Option<FrameTime>,
+    ) {
         let voice = if (0.5..=1.).contains(&vad) && threshold > 0. && rms >= threshold {
             sanitize(rms / threshold)
         } else {
             0.
         };
         self.arbiter
-            .update_peak(self.id, rms, voice, (0.0..0.2).contains(&vad));
+            .update_peak(self.id, rms, voice, (0.0..0.2).contains(&vad), time);
     }
 
     /// Resolve whether this room won the multi-room wake arbitration.
@@ -1019,12 +1086,17 @@ impl WakeClaim {
 
     pub(crate) fn reject_endpoint(mut self) {
         self.settled = true;
-        self.arbiter.withdraw(self.id, Exit::Rejected);
+        self.arbiter.withdraw(self.id, Exit::Rejected, None);
     }
 
-    pub(crate) fn reject_silence(mut self) {
+    #[cfg(test)]
+    pub(crate) fn reject_silence(self) {
+        self.reject_silence_at(None);
+    }
+
+    pub(crate) fn reject_silence_at(mut self, time: Option<FrameTime>) {
         self.settled = true;
-        self.arbiter.withdraw(self.id, Exit::NoSpeech);
+        self.arbiter.withdraw(self.id, Exit::NoSpeech, time);
     }
 }
 
@@ -1099,7 +1171,7 @@ impl Drop for PendingWake {
 impl Drop for WakeClaim {
     fn drop(&mut self) {
         if !self.settled {
-            self.arbiter.withdraw(self.id, Exit::Aborted);
+            self.arbiter.withdraw(self.id, Exit::Aborted, None);
         }
     }
 }

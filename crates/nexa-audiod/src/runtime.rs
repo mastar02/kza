@@ -2196,7 +2196,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         frame_deadline = None;
         // Retain the decision clock for all existing deadlines. If a source
         // gap broke alignment, the frame is at least here before inference.
-        let arrived = consumer.take_arrival().unwrap_or_else(|| {
+        let queued_at = consumer.take_arrival();
+        let arrived = queued_at.unwrap_or_else(|| {
             let available = Instant::now();
             missing_arrivals = missing_arrivals.saturating_add(1);
             if missing_arrivals.is_power_of_two() {
@@ -2347,6 +2348,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         tails.frame(speech, rms, speaking);
         let observed = AmbientStamp::now();
         let now = observed.at;
+        let frame_time = FrameTime::captured(now, queued_at, arrived);
         frame_stats.observe(guard.observed_state(now), speech);
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
         // Record one decision for the current frame, not a prediction from
@@ -2588,7 +2590,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());
             recording.append_stamped(&frame[..used], origin);
-            claim.observe_frame(rms, speech, endpoint.level_threshold());
+            claim.observe_frame_at(rms, speech, endpoint.level_threshold(), Some(frame_time));
             // A second peak can keep a just-started word intact. It cannot
             // change the original claim, score, parent, timing or prefix.
             let decision = endpoint.observe_primary(
@@ -2609,7 +2611,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.endpoint = Some(endpoint.telemetry());
                 let final_rms = recording.decision_rms();
                 let (decision, reserve, source) =
-                    claim.finish_capture(final_rms, FrameTime::new(now, arrived), !speaking);
+                    claim.finish_capture(final_rms, frame_time, !speaking);
                 if let Some(hold) = reserve {
                     // Observe from the original endpoint, not from the later rescue.
                     tails.begin(recording.id);
@@ -2661,7 +2663,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
             } else {
                 if decision == EndpointDecision::NoSpeech && endpoint.telemetry().peak_vad < 0.2 {
-                    claim.reject_silence();
+                    claim.reject_silence_at(Some(frame_time));
                 } else {
                     claim.reject_endpoint();
                 }
@@ -2808,12 +2810,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             recording.append_stamped(frame, origin);
             let claim = arbiter.begin_with_lead(
                 &room.room_id,
-                FrameTime::new(now, arrived).with_preroll(prefix_at),
+                frame_time.with_preroll(prefix_at),
                 score,
                 rms.max(voiced_level),
                 lead,
             );
-            claim.observe_frame(rms, speech, endpoint.level_threshold());
+            claim.observe_frame_at(rms, speech, endpoint.level_threshold(), Some(frame_time));
             onset.opened(
                 onset_level,
                 kept,
