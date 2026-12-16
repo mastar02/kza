@@ -4,6 +4,44 @@ use serde_json::{Value, json};
 use std::io::Write;
 use tracing::Level;
 
+// With just one dispatch, tracing-core 0.1.36 registers a new callsite
+// against the emitting thread's default. An unrelated election with no
+// subscriber can cache Interest::never despite our scoped subscriber.
+// Run each assertion body exactly once, with its own callsite cache.
+fn isolated(name: &str, check: impl FnOnce()) {
+    const CHILD: &str = "NEXA_TEST_SOURCE_TRACE";
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let case = format!("{module}::{name}");
+    let done = format!("{CHILD}={case}");
+    if let Some(selected) = std::env::var_os(CHILD) {
+        assert_eq!(selected, std::ffi::OsStr::new(&case));
+        check();
+        println!("{done}");
+        return;
+    }
+
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env(CHILD, &case)
+        .args(["--exact", &case, "--nocapture"])
+        .output()
+        .unwrap();
+    // libtest also exits successfully when an exact filter matches no test.
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains(&done),
+        "{result:?}"
+    );
+}
+
+macro_rules! isolated_test {
+    ($name:ident, $check:ident) => {
+        #[test]
+        fn $name() {
+            isolated(stringify!($name), $check);
+        }
+    };
+}
+
 #[derive(Clone)]
 struct Log {
     bytes: Arc<Mutex<Vec<u8>>>,
@@ -62,8 +100,11 @@ fn winner(claim: WakeClaim, at: Instant, alone: bool, ambiguous: bool) {
     assert_eq!(actual, SourceEvidence { alone, ambiguous });
 }
 
-#[test]
-fn a_fifteen_four_one_election_reports_partial_voice_in_either_order() {
+isolated_test!(
+    a_fifteen_four_one_election_reports_partial_voice_in_either_order,
+    partial_voice
+);
+fn partial_voice() {
     for yielded in [false, true] {
         let rows = capture(Level::INFO, |arb, t| {
             let lead = voiced(arb, "source_marker", t, 0.15);
@@ -88,8 +129,11 @@ fn a_fifteen_four_one_election_reports_partial_voice_in_either_order() {
     }
 }
 
-#[test]
-fn only_normal_ambiguous_wins_appear_at_info_and_no_voice_levels_escape() {
+isolated_test!(
+    only_normal_ambiguous_wins_appear_at_info_and_no_voice_levels_escape,
+    event_levels
+);
+fn event_levels() {
     for (room, peer, label, ambiguous) in [
         (0.08, 0., "solo", false),
         (0.08, 0.03, "clear_lead", false),
@@ -127,8 +171,11 @@ fn only_normal_ambiguous_wins_appear_at_info_and_no_voice_levels_escape() {
     }
 }
 
-#[test]
-fn dropped_rejected_and_replaced_claims_never_supply_localization() {
+isolated_test!(
+    dropped_rejected_and_replaced_claims_never_supply_localization,
+    retired_peers
+);
+fn retired_peers() {
     for (exit, reason, counts) in [
         ("drop", "peer_unaccounted", [1, 0, 0, 0, 1]),
         ("silent", "peer_rejected", [1, 0, 0, 1, 0]),
@@ -158,8 +205,11 @@ fn dropped_rejected_and_replaced_claims_never_supply_localization() {
     }
 }
 
-#[test]
-fn recovery_is_restricted_debug_only_and_never_claims_measured_voices() {
+isolated_test!(
+    recovery_is_restricted_debug_only_and_never_claims_measured_voices,
+    recovery
+);
+fn recovery() {
     for level in [Level::INFO, Level::DEBUG] {
         let rows = capture(level, |arb, t| {
             let (loud, hold) = competing_pair(arb, t);
