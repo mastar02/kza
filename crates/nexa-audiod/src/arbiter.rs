@@ -18,6 +18,44 @@ const RETENTION_WINDOW: Duration = Duration::from_secs(15);
 // outlive the other endpoint for a bounded time, without stopping capture.
 const RESERVE_WINDOW: Duration = Duration::from_millis(2_500);
 
+/// Trigger and endpoint have two clocks. Only decision time can age an
+/// election. Arrival at the PCM queue provides an additional duplicate veto.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameTime {
+    decided: Instant,
+    arrived: Instant,
+}
+
+impl FrameTime {
+    pub(crate) fn new(decided: Instant, arrived: Instant) -> Self {
+        Self {
+            decided,
+            arrived: arrived.min(decided),
+        }
+    }
+}
+
+impl From<Instant> for FrameTime {
+    fn from(at: Instant) -> Self {
+        Self::new(at, at)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CaptureWindow {
+    trigger: Instant,
+    last: Instant,
+}
+
+impl CaptureWindow {
+    fn overlaps(self, other: Self) -> bool {
+        let earlier = self.trigger.min(other.trigger);
+        let later = self.trigger.max(other.trigger);
+        later.duration_since(earlier) <= OVERLAP_WINDOW
+            || (self.trigger <= other.last && other.trigger <= self.last)
+    }
+}
+
 /// Each decision excludes exactly one room. The two highest levels from
 /// distinct rooms therefore suffice, including when merging open elections.
 /// Keep both through a retrigger: its own old level can still veto a later
@@ -66,6 +104,9 @@ struct Claim {
     room_id: String,
     started_at: Instant,
     completed_at: Option<Instant>,
+    capture: CaptureWindow,
+    // Keep a witnessed winner even if it ages out during a stalled endpoint.
+    captured_by: Option<String>,
     peak_rms: f32,
     last_voice: [f32; 2],
     sustained_voice: f32,
@@ -453,11 +494,19 @@ impl WakeArbiter {
     pub(crate) fn begin_with_lead(
         &self,
         room_id: &str,
-        now: Instant,
+        time: impl Into<FrameTime>,
         wake_score: f32,
         initial_rms: f32,
         lead: [f32; 2],
     ) -> WakeClaim {
+        let FrameTime {
+            decided: now,
+            arrived,
+        } = time.into();
+        let capture = CaptureWindow {
+            trigger: arrived,
+            last: arrived,
+        };
         let mut state = self
             .state
             .lock()
@@ -485,6 +534,7 @@ impl WakeArbiter {
         }
         #[cfg(feature = "voice-lab")]
         let trial = state.new_entry(room_id, now);
+        let captured_by = recorded_winner(&state.claims, room_id, capture);
         state.claims.push(Claim {
             #[cfg(feature = "voice-lab")]
             trial,
@@ -498,6 +548,8 @@ impl WakeArbiter {
             room_id: room_id.to_owned(),
             started_at: now,
             completed_at: None,
+            capture,
+            captured_by,
             peak_rms: sanitize(initial_rms),
             last_voice: lead.map(sanitize),
             sustained_voice: 0.,
@@ -590,9 +642,13 @@ impl WakeArbiter {
         &self,
         id: u64,
         final_rms: f32,
-        now: Instant,
+        time: FrameTime,
         standby: bool,
     ) -> (ArbitrationOutcome, Option<PendingWake>, SourceEvidence) {
+        let FrameTime {
+            decided: now,
+            arrived,
+        } = time;
         let final_rms = sanitize(final_rms);
         let mut state = self
             .state
@@ -609,6 +665,7 @@ impl WakeArbiter {
         state.claims[index].peak_rms = state.claims[index].peak_rms.max(final_rms);
         state.note_activity(now);
         state.claims[index].completed_at = Some(now);
+        state.claims[index].capture.last = arrived.max(state.claims[index].capture.trigger);
         let current = state.claims[index].clone();
 
         if state
@@ -669,7 +726,17 @@ impl WakeArbiter {
         let vetoes = &current.rejected_peaks;
         #[cfg(feature = "voice-lab")]
         let vetoes = current.frame_vetoes().unwrap_or(vetoes);
-        let (preferred, blocked_by, eligible) = if let Some(other) = better {
+        // The late room may have triggered first in the PCM but processed
+        // last. Its end frame then establishes overlap not visible at begin.
+        // Never re-rank a prior winner or grant a reserve on this evidence.
+        let already_won = current
+            .captured_by
+            .clone()
+            .or_else(|| recorded_winner(&state.claims, &current.room_id, current.capture));
+        let duplicate = already_won.is_some();
+        let (preferred, blocked_by, eligible) = if let Some(room) = already_won {
+            (room, None, false)
+        } else if let Some(other) = better {
             let eligible = !other.won
                 && other.peers == 1
                 && close_starts(&current, &other)
@@ -697,6 +764,7 @@ impl WakeArbiter {
         // The two-room rule is unchanged. A larger group can reserve just
         // one recording, and only behind a single non-voiced peak.
         let can_wait = standby
+            && !duplicate
             && state.reserve.is_none()
             && ((eligible && current.peers == 1)
                 || state
@@ -777,18 +845,19 @@ impl WakeClaim {
     #[must_use]
     pub fn finish(mut self, final_rms: f32, now: Instant) -> ArbitrationOutcome {
         self.settled = true;
-        self.arbiter.finish(self.id, final_rms, now, false).0
+        self.arbiter.finish(self.id, final_rms, now.into(), false).0
     }
 
     /// Decide once, under the same lock, even when standby is disabled.
     pub(crate) fn finish_capture(
         mut self,
         final_rms: f32,
-        now: Instant,
+        time: impl Into<FrameTime>,
         standby: bool,
     ) -> (ArbitrationOutcome, Option<PendingWake>, SourceEvidence) {
         self.settled = true;
-        self.arbiter.finish(self.id, final_rms, now, standby)
+        self.arbiter
+            .finish(self.id, final_rms, time.into(), standby)
     }
 
     #[cfg(test)]
@@ -894,6 +963,13 @@ fn sanitize(value: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+fn recorded_winner(claims: &[Claim], room: &str, capture: CaptureWindow) -> Option<String> {
+    claims
+        .iter()
+        .find(|other| other.won && other.room_id != room && capture.overlaps(other.capture))
+        .map(|other| other.room_id.clone())
 }
 
 fn close_starts(current: &Claim, other: &Claim) -> bool {

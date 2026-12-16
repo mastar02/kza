@@ -12,7 +12,7 @@ use nexa_proto::v1::{
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::ambient_guard::{AmbientGuard, CaptureOutcome};
-use crate::arbiter::{ArbitrationOutcome, PendingWake, WakeArbiter, WakeClaim};
+use crate::arbiter::{ArbitrationOutcome, FrameTime, PendingWake, WakeArbiter, WakeClaim};
 use crate::barge_in::Evidence;
 use crate::capture_seal::{
     CaptureError, CaptureTransition, SharedCapture, change_capture, running_epoch,
@@ -2161,6 +2161,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         filled = 0;
         frame_deadline = None;
+        // Retain the decision clock for all existing deadlines. If a source
+        // gap broke alignment, the frame is at least here before inference.
+        let arrived = consumer.take_arrival().unwrap_or_else(Instant::now);
         let channels = consumer.take_channels(ambient_clock.generation);
 
         let rms = frame_rms(&frame);
@@ -2527,7 +2530,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else if decision.dispatches() {
                 recording.endpoint = Some(endpoint.telemetry());
                 let final_rms = recording.decision_rms();
-                let (decision, reserve, source) = claim.finish_capture(final_rms, now, !speaking);
+                let (decision, reserve, source) =
+                    claim.finish_capture(final_rms, FrameTime::new(now, arrived), !speaking);
                 if let Some(hold) = reserve {
                     // Observe from the original endpoint, not from the later rescue.
                     tails.begin(recording.id);
@@ -2717,8 +2721,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.append_stamped(&prior, stamp);
             }
             recording.append_stamped(frame, origin);
-            let claim =
-                arbiter.begin_with_lead(&room.room_id, now, score, rms.max(voiced_level), lead);
+            let claim = arbiter.begin_with_lead(
+                &room.room_id,
+                FrameTime::new(now, arrived),
+                score,
+                rms.max(voiced_level),
+                lead,
+            );
             claim.observe_frame(rms, speech, endpoint.level_threshold());
             current = Some((endpoint, recording, claim));
             capture_busy.store(true, Ordering::Release);
