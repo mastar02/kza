@@ -8,6 +8,7 @@ const QUERY: &str = "Nexa, qué recordatorios tengo";
 const PENDING: &str = "Nexa, ¿qué recordatorios tengo pendientes?";
 const UNNAMED: &str = "Qué recordatorios tengo";
 const CANCEL: &str = "Nexa, cancelá el recordatorio de agua";
+const RETRACT: &str = "Nexa, qué recordatorios tengo. No, dejala así";
 
 // The events stream is parked immediately after C's admission. The second
 // stream observes B's terminal playback independently. Neither the answer
@@ -20,7 +21,7 @@ pub(super) async fn observe(
     events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
 ) -> Result<Option<bool>> {
     let reply = match (text, cut) {
-        (QUERY | PENDING, false) => "No hay recordatorios compartidos pendientes.",
+        (QUERY | PENDING | RETRACT, false) => "No hay recordatorios compartidos pendientes.",
         (CANCEL, false) => "No encontré ese recordatorio compartido.",
         (QUERY, true) | (UNNAMED, false) => {
             assert_eq!(
@@ -30,6 +31,7 @@ pub(super) async fn observe(
             assert!(h.spoken.try_recv().is_err());
             return Ok(None);
         }
+        _ if text.contains("recordatorio") => panic!("unexpected reminder fixture"),
         _ => return Ok(None),
     };
     assert_eq!(receive(&mut h.spoken).await?, reply);
@@ -136,6 +138,15 @@ async fn a_reminder_query_cannot_borrow_the_pending_light_authority() -> Result 
         assert_eq!(trial.checks, ["b"]);
         assert_eq!(trial.posts, ["light/turn_off"]);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reminder_with_a_retraction_is_not_a_complete_question() -> Result {
+    let trial = probe(RETRACT, false).await?;
+    autonomous(&trial);
+    assert!(trial.posts.is_empty());
+    assert_eq!(trial.recorded, Some(false));
     Ok(())
 }
 

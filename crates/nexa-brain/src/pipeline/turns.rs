@@ -1029,11 +1029,13 @@ impl Brain {
             Ok(Err(error)) => return self.voice_failed(&utterance, error.code()),
             Err(_) => return self.voice_failed(&utterance, tonic::Code::DeadlineExceeded),
         };
+        // We still own the admission lane. A second voice from this
+        // room cannot replace the reservation before drop(admission).
+        // Cross-room announcements can only claim an idle room.
         let started = match start {
             VoiceStart::Reserved(turn) => Some((turn, None)),
             VoiceStart::IdleOnly => self.active.start(room, &self.shutdown, false),
-            VoiceStart::Replace => {
-                let arrival = prepared.arrival(self, &utterance, admission.generation);
+            VoiceStart::Replace(arrival) => {
                 self.active.start_voice(room, &self.shutdown, true, arrival)
             }
         };

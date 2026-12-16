@@ -144,7 +144,7 @@ fn reminder_question(raw: &str) -> bool {
     let Some(body) = text.strip_prefix('¿').unwrap_or(&text).strip_prefix("nexa") else {
         return false;
     };
-    let body = body.trim_start_matches([' ', ',', '.', '!', '…', ':']);
+    let body = body.trim_start_matches([' ', ',', '.', '!', '…']);
     let body = body
         .strip_prefix('¿')
         .unwrap_or(body)
@@ -418,7 +418,7 @@ impl ModelActionWindow {
 pub(super) enum VoiceStart {
     IdleOnly,
     Reserved(Turn),
-    Replace,
+    Replace(Arrival),
 }
 
 pub(super) struct PreparedVoice {
@@ -444,7 +444,9 @@ impl PreparedVoice {
             && !u.continues_segment
             && !u.leading_speech_cut
             && reminder_question(&self.transcript)
-            && (u.parakeet_shadow_text.trim().is_empty()
+            // Ordinary captures need not have a shadow. A supplied
+            // reading must independently be the complete question.
+            && (u.parakeet_shadow_text.is_empty()
                 || reminder_question(&u.parakeet_shadow_text))
     }
 
@@ -454,7 +456,7 @@ impl PreparedVoice {
 
     /// Only a direct local switch can need protection before enqueueing.
     /// Read-only routes cannot introduce a new effect or revive a permit.
-    pub(super) fn arrival(&self, brain: &Brain, u: &AudioUtterance, generation: u64) -> Arrival {
+    fn arrival(&self, brain: &Brain, u: &AudioUtterance, generation: u64) -> Arrival {
         if !self.admitted || self.notice.is_some() {
             return Arrival::Other;
         }
@@ -1147,17 +1149,14 @@ impl Brain {
         // Another room may have started an announcement here while we
         // waited for Quiet. Claim the idle speaker before reporting an
         // admission. A restricted turn must never displace its owner.
-        let start = if !admitted_route {
-            VoiceStart::IdleOnly
-        } else if !restricted {
-            VoiceStart::Replace
-        } else if let Some(turn) = self.active.reserve_idle(room, &self.shutdown) {
-            VoiceStart::Reserved(turn)
-        } else {
-            silent_drop_reason = Some("busy_recovery");
-            admitted_route = false;
-            VoiceStart::IdleOnly
-        };
+        let mut reserved = None;
+        if admitted_route && restricted {
+            reserved = self.active.reserve_idle(room, &self.shutdown);
+            if reserved.is_none() {
+                silent_drop_reason = Some("busy_recovery");
+                admitted_route = false;
+            }
+        }
         if admitted_route
             && wait_for_action
             && potential_model_effect
@@ -1345,6 +1344,13 @@ impl Brain {
             review_after_confirmation,
             origin,
             model_window,
+        };
+        let start = if let Some(turn) = reserved {
+            VoiceStart::Reserved(turn)
+        } else if admitted_route && !restricted {
+            VoiceStart::Replace(prepared.arrival(self, utterance, generation))
+        } else {
+            VoiceStart::IdleOnly
         };
         Ok(Some((prepared, start)))
     }
@@ -1732,7 +1738,15 @@ mod tests {
             ..Default::default()
         };
         assert!(prepared.independent_reminder_read(&direct));
+        assert!(prepared.independent_reminder_read(&AudioUtterance {
+            parakeet_shadow_text: "Nexa, ¿qué recordatorios tengo?".into(),
+            ..direct.clone()
+        }));
         for denied in [
+            AudioUtterance {
+                parakeet_shadow_text: "   ".into(),
+                ..direct.clone()
+            },
             AudioUtterance {
                 uncontested_wake: false,
                 ..direct.clone()
