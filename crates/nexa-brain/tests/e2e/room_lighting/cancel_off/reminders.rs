@@ -15,6 +15,7 @@ const CANCEL: &str = "Nexa, cancelá el recordatorio de agua";
 pub(super) async fn observe(
     text: &str,
     cut: bool,
+    shadow: &str,
     h: &mut Harness,
     events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
 ) -> Result<Option<bool>> {
@@ -32,12 +33,18 @@ pub(super) async fn observe(
         _ => return Ok(None),
     };
     assert_eq!(receive(&mut h.spoken).await?, reply);
-    // Bound a missing receipt on the failing implementation. Preserve the
-    // POST list and finish the harness before asserting the missing effect.
+    // Wait for both terminal events even on withdrawal. Only positives
+    // need the asynchronous receipt. The caller checks the final mock
+    // POST list after joining the jobs, including any late submission.
+    let expect_receipt = matches!(
+        (text, shadow),
+        (QUERY, "") | (PENDING, "Nexa que recordatorios tengo pendientes")
+    );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut recorded = false;
     let mut completed = false;
-    while !completed || (matches!(text, QUERY | PENDING) && !recorded) {
+    let mut cancelled = false;
+    while !cancelled || !completed || (expect_receipt && !recorded) {
         let Ok(next) = tokio::time::timeout_at(deadline, events.message()).await else {
             break;
         };
@@ -52,11 +59,13 @@ pub(super) async fn observe(
                 assert!(!recorded, "duplicate B receipt");
                 recorded = true;
             }
+            ("b", Event::Tts, Some("cancelled")) => cancelled = true,
             ("c", Event::Tts, Some("completed")) => completed = true,
             _ => {}
         }
     }
     assert!(completed, "missing reminder playback");
+    assert!(cancelled, "pending switch still owns the speaker");
     assert!(h.spoken.try_recv().is_err());
     Ok(Some(recorded))
 }
