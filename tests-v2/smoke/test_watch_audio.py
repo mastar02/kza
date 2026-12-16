@@ -1,11 +1,13 @@
-"""Only artificial protobufs and loop-free stubs for the passive, read-only probe."""
+"""Artificial protobufs and isolated transports for the passive read-only probe."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
 import struct
 import subprocess
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -246,6 +248,70 @@ def test_each_poll_reconnects_and_exposes_only_closed_error_causes(capsys, cause
     assert failed["cause"] == cause and failed["error"] is True
     assert recovered["connected"] and recovered["rooms"]["escritorio"]["state"] == 2
     assert opened == ["audio", "brain"] * 2 and closed == ["brain", "audio"] * 2
+
+
+@pytest.mark.parametrize("failed", ["audio", "brain"])
+def test_unix_reconnects_on_the_next_poll_without_waiting_for_backoff(capsys, failed):
+    grpc = pytest.importorskip("grpc")
+    # A real, private Unix socket is absent for just the first poll. Keep
+    # a stale channel alive as if another client were still using this UDS.
+    with TemporaryDirectory(dir="/tmp") as d, ThreadPoolExecutor(2) as pool:
+        paths = {name: Path(d) / name for name in ("audio", "brain")}
+        servers = {}
+        calls = []
+
+        def handler(name, reply):
+            def read(request, context):
+                calls.append((name, request))
+                return reply
+
+            return grpc.unary_unary_rpc_method_handler(read)
+
+        def start(name):
+            server = grpc.server(pool)
+            routes = {
+                "GetHealth": handler(
+                    name,
+                    health(b"nexa-" + (b"audiod" if name == "audio" else b"brain")),
+                )
+            }
+            if name == "audio":
+                routes["GetMicrophones"] = handler("mic", mic() + field(5, 1))
+            service = "AudioService" if name == "audio" else "BrainControlService"
+            server.add_generic_rpc_handlers(
+                (grpc.method_handlers_generic_handler("nexa.v1." + service, routes),)
+            )
+            assert server.add_insecure_port("unix://" + str(paths[name]))
+            server.start()
+            servers[name] = server
+
+        opened = 0
+
+        @contextmanager
+        def connect(name):
+            nonlocal opened
+            opened += 1
+            if opened == 3:
+                start(failed)
+            with watch.local_channel(grpc, paths[name]) as channel:
+                yield channel
+
+        try:
+            start("audio" if failed == "brain" else "brain")
+            with grpc.insecure_channel("unix://" + str(paths[failed])) as stale:
+                with pytest.raises(grpc.RpcError):
+                    stale.unary_unary("/test/Health")(b"", timeout=1)
+                assert watch.collect(2, 0, connect) == 3
+        finally:
+            for server in servers.values():
+                server.stop(0).wait(timeout=2)
+    output = capsys.readouterr()
+    assert "private_do_not_return" not in output.out
+    previous, current = map(json.loads, output.out.splitlines())
+    assert previous["cause"] == failed + "_rpc"
+    assert current["connected"] and current["rooms"]["escritorio"]["frames"] == 123456
+    expected = [(name, b"") for name in ("audio", "mic", "audio", "brain")]
+    assert calls == (expected[:-1] if failed == "brain" else []) + expected
 
 
 @pytest.mark.parametrize(

@@ -394,6 +394,8 @@ class Room:
     def report(self):
         p = self.polls
         covered = self.intervals.ms["covered"]
+        # Unknown polls cannot certify the path. Exclude only observed pauses.
+        nonmuted = p["eligible"] + p["poll_error"] + p["missing"]
         return dict(
             polls=p,
             states=self.states,
@@ -401,6 +403,7 @@ class Room:
             fresh_age_ms=_stats(self.fresh_age),
             fresh_pct=_pct(p["fresh"], p["eligible"]),
             fresh_signal_path_pct=_pct(p["fresh_signal_path"], p["eligible"]),
+            verified_path_pct_excluding_mute=_pct(p["fresh_signal_path"], nonmuted),
             intervals=self.intervals.report(),
             advancing_ms=covered - self.flat_ms,
             no_advance_ms=self.flat_ms,

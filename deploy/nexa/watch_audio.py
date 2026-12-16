@@ -522,16 +522,23 @@ def collect(count, interval, connect):
     return series(count, interval, read)
 
 
+def local_channel(grpc, path):
+    return grpc.insecure_channel(
+        "unix://" + str(path),
+        options=[
+            ("grpc.default_authority", "localhost"),
+            ("grpc.use_local_subchannel_pool", 1),
+        ],
+    )
+
+
 if __name__ == "__main__":
     import grpc
 
     directory = Path("/run/user") / str(os.getuid()) / "nexa"
 
     def client(name):
-        return grpc.insecure_channel(
-            "unix://" + str(directory / (name + ".sock")),
-            options=[("grpc.default_authority", "localhost")],
-        )
+        return local_channel(grpc, directory / (name + ".sock"))
 
     if sys.argv[1:] == ["human"]:
         with client("audio") as channel:

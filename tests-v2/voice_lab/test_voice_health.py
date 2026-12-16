@@ -130,6 +130,7 @@ def test_intentional_mute_and_missing_room_are_excluded_only_where_applicable():
     assert desk["intervals"]["unobserved_ms"] == 20000
     assert desk["intervals"]["covered_ms"] == 0
     assert desk["fresh_pct"] == 100 and desk["age_ms"]["max"] == 12
+    assert desk["verified_path_pct_excluding_mute"] == 75
     assert desk["advancing_pct_of_covered_ms"] is None
     assert desk["deltas"]["frames"] == desk["not_fresh"]["episodes"] == 0
     assert result["rooms"]["hall"]["deltas"]["frames"] == 250
@@ -235,7 +236,20 @@ def test_unbounded_start_and_empty_denominators():
         assert result["path"]["polls"]["eligible"] == 0
         for room in result["rooms"].values():
             assert room["fresh_pct"] is room["fresh_signal_path_pct"] is None
+            assert room["verified_path_pct_excluding_mute"] == 0
             assert room["age_ms"]["median"] is None
+
+
+def test_only_verified_path_counts_across_unknown_polls():
+    rows = [snap(0), error(1000), snap(2000), snap(3000, rooms={})]
+    rows[0]["rooms"]["living"]["state"] = 4
+    result = summary(rows)
+    desk = result["rooms"]["escritorio"]
+    assert desk["fresh_signal_path_pct"] == 100
+    assert desk["verified_path_pct_excluding_mute"] == 50
+    assert result["rooms"]["living"]["verified_path_pct_excluding_mute"] == 33.3333
+    muted = summary(rows[:1])["rooms"]["living"]
+    assert muted["verified_path_pct_excluding_mute"] is None
 
 
 def test_nearest_rank_tails_and_true_median():

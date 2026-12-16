@@ -9,9 +9,16 @@ Para recoger una sesión usar el procedimiento operativo de KZA. Reservar
 en el entorno autorizado de Nexa. El lector puede trabajar sin conexión.
 
 ```sh
+(
 umask 077
-bash deploy/nexa/watch-audiod-arch.sh --samples 121 --interval 10 > "$FILE"
-python3 -B tests-v2/voice_lab/voice_health.py "$FILE" --max-gap-ms 15000
+set -C
+rc=0
+bash deploy/nexa/watch-audiod-arch.sh --samples 121 --interval 10 > "$FILE" || rc=$?
+case "$rc" in 0|1|3) ;; *) exit "$rc" ;; esac
+test -s "$FILE" || exit 2
+python3 -B tests-v2/voice_lab/voice_health.py "$FILE" --max-gap-ms 15000 || exit 2
+exit "$rc"
+)
 ```
 
 Usar `-` para leer la entrada estándar. Una ejecución válida emite un único
@@ -33,6 +40,13 @@ de las series anteriores en `unspecified`. Todos dejan indeterminada la salud
 de los micrófonos. La sonda puede terminar con código 0 para una serie completa,
 3 para una parcial o 1 si fallaron todos los sondeos. El lector devuelve 0
 para cualquiera de las tres series válidas.
+
+El ejemplo devuelve al llamador el resultado de la sonda. Ejecutarlo en un
+script con un archivo nuevo y un directorio privado. Confirmar que
+`polls.total` coincide con la cantidad solicitada. Una interrupción de SSH
+puede dejar una serie válida pero truncada. El JSONL revela actividad por
+sala aunque no contenga audio. Conservarlo solo durante la validación local,
+fuera de Git y del índice. Para comparar ensayos guardar únicamente agregados.
 
 Un éxito exige todos los campos definidos
 en `SUCCESS`, `AUDIO` y `BRAIN` del lector. `rooms` admite cualquier subconjunto
@@ -85,6 +99,13 @@ un suscriptor y conexión de Brain. `path` distingue falta de suscriptor,
 suscriptores múltiples y falta de conexión con alguna sala presente sin pausa.
 El último estado incluye conexión en curso. Un suscriptor puede ser ajeno a
 Brain. Las observaciones de los procesos no son atómicas.
+
+Informar también `verified_path_pct_excluding_mute`. Divide los sondeos
+con señal fresca, suscriptor y conexión por **todos** los sondeos salvo la
+pausa observada. Con 90 errores y 10 lecturas buenas, la fracción verificada
+es 10 % y la calculada sobre lecturas elegibles es 100 %. Los errores y las
+salas ausentes siguen siendo desconocidos. Ninguna cifra mide por sí sola
+el tiempo disponible ni permite atribuir el corte al micrófono.
 
 `no_advance_ms` suma intervalos cubiertos donde no cambió el contador.
 `advancing_ms` acepta cualquier incremento. `fresh_advancing_ms` exige además
