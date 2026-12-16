@@ -51,9 +51,9 @@ async fn trial(old: &[f32], fresh: &[f32], peak: f32) -> bool {
     input.extend_from_slice(fresh);
     input.push(peak);
     input.extend([BODY; 6]);
-    // Four retained voiced frames permit the regular pre-roll endpoint:
-    // nine trailing quiet frames complete its 650 ms deadline.
-    let end = input.len() + 9;
+    // The simultaneous VAD and level drop meets the 600 ms AGC rule
+    // after eight frames, earlier than the 650 ms level-only deadline.
+    let end = input.len() + 8;
     input.extend([QUIET; 36]);
     for &sample in &input {
         frames(&tx, 1, sample).await;
