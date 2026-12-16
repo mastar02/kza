@@ -32,14 +32,23 @@ function turn(kind: typeof turnKinds[number], frames = activity.frames) {
 }
 
 describe('private trial activity bounds', () => {
-  it('rejects private bounds in a public receipt before projection', () => {
-    const ordinary = { id: '1'.repeat(32), room_id: 'fixture', duration_s: 2, preview: 'voice_bounds' }
+  it('matches the Web exclusions for public rows without treating generic metadata or values as keys', () => {
+    const ordinary = { id: '1'.repeat(32), room_id: 'levels', duration_s: 2, preview: 'voice_bounds',
+      extra: [{ samples: 32000, blocks: 25, text: 'signal_trials', first_seen: 1, last_seen: 2 }] }
     expect(() => assertPublicCaptures([ordinary])).not.toThrow()
-    for (const extra of [
-      { signal_trials: entry(full).signal_trials }, { trial_voice: { ...activity, bounds } },
-      { voice_bounds: false }, { bounds }, { bounds: null }, ...Object.keys(bounds).map(key => ({ [key]: 1 })),
+    // Independent list from nexa-web's non_private_voice_projection contract.
+    for (const key of [
+      'voice_bounds', 'bounds', 'first', 'last', 'first_strong', 'last_strong', 'turn_signals',
+      'signal_trials', 'trial_voice', 'frames', 'voiced', 'strong', 'longest', 'channel_timing',
+      'strong_at_zero', 'confident_halves', 'contrast', 'ticks_10ms', 'live_zero', 'live_corrected',
+      'other_zero', 'other_corrected', 'quality_reasons', 'quality', 'second_quality', 'third_quality',
+      'levels', 'windows', 'signal_windows', 'rate_replay', 'peak_11', 'frame_11', 'peak_12', 'frame_12',
+      'paired_windows', 'both_quiet', 'live_quiet_other_strong', 'other_quiet_live_strong', 'live_gap', 'other_gap',
     ]) {
-      expect(() => assertPublicCaptures([ordinary, { ...ordinary, ...extra }])).toThrow()
+      expect(() => assertPublicCaptures([ordinary, { ...ordinary, [key]: null }]), key).toThrow()
+      expect(() => assertPublicCaptures([{ ...ordinary, extra: [{ detail: [{ [key]: false }] }] }]), key).toThrow()
+    }
+    for (const extra of [{ signal_trials: entry(full).signal_trials }, { trial_voice: { ...activity, bounds } }, { bounds }]) {
       expect(() => assertPublicCaptures([{ ...ordinary, extra: [extra] }])).toThrow()
     }
   })

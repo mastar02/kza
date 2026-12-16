@@ -60,8 +60,8 @@ type RateReplay = Record<typeof rateKeys[number], number>
 const levelKeys = ['samples', 'peak_abs', 'rms_floor', 'bias_abs', 'zeros', 'zero_run', 'repeat_frames',
   'near_full', 'rails', 'x2_limit', 'x4_limit'] as const
 const windowKeys = ['blocks', 'quiet', 'strong', 'near_full', 'gap_runs', 'gap_blocks', 'max_gap'] as const
-const phaseKeys = ['blocks', 'both_quiet', 'live_quiet_other_strong', 'other_quiet_live_strong',
-  'live_gap', 'other_gap'] as const
+const pairedFields = ['both_quiet', 'live_quiet_other_strong', 'other_quiet_live_strong', 'live_gap', 'other_gap'] as const
+const phaseKeys = ['blocks', ...pairedFields] as const
 const trialVoiceKeys = ['frames', 'voiced', 'strong', 'longest'] as const
 const boundKeys = ['first', 'last', 'first_strong', 'last_strong'] as const
 const privateTrialFields = new Set(['signal_trials', 'turn_signals', 'trial_voice', ...trialVoiceKeys,
@@ -762,25 +762,30 @@ const incompleteFields = [
   'interrupted', 'admitted', 'text', 'alternative', 'check', 'changed', 'older', 'evaluation', 'signal_trials',
 ]
 
-// Public responses may include nested upstream fields. The private row
-// has three closed subobjects with their own decoders (evaluation.first
-// and channels.frames have unrelated meanings).
-function rejectTrialFields(value: unknown, privateRoot = false) {
+// ReceiptSocket projects only snapshot.rows. Match Web's non_private_voice_projection
+// for every nested key in those rows. Generic metadata such as blocks is allowed.
+const nonPublicFields = new Set([...privateTrialFields, ...timingFields, ...rateKeys, ...pairedFields,
+  'levels', 'windows', 'signal_windows', 'paired_windows', 'rate_replay',
+  'quality_reasons', 'quality', 'second_quality', 'third_quality'])
+
+// Private rows have three closed subobjects with their own decoders
+// (evaluation.first and channels.frames have unrelated meanings).
+function rejectTrialFields(value: unknown, forbidden: ReadonlySet<string>, privateRoot = false) {
   if (Array.isArray(value)) {
-    for (const child of value) rejectTrialFields(child)
+    for (const child of value) rejectTrialFields(child, forbidden)
     return
   }
   const row = record(value)
   if (!row) return
   for (const key of Object.keys(row)) {
     if (privateRoot && (key === 'evaluation' || key === 'channels' || key === 'signal_trials')) continue
-    if (privateTrialFields.has(key)) throw new Error('Unexpected private activity')
-    rejectTrialFields(row[key])
+    if (forbidden.has(key)) throw new Error('Unexpected private activity')
+    rejectTrialFields(row[key], forbidden)
   }
 }
 
 export function assertPublicCaptures(items: readonly unknown[]) {
-  rejectTrialFields(items)
+  rejectTrialFields(items, nonPublicFields)
 }
 
 export function privatePage(items: readonly unknown[], room: string, revision: string, before: number): PrivatePage {
@@ -789,7 +794,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
   let older = 0
   const rows = items.map((item, i): PrivateRow => {
     const row = record(item)
-    rejectTrialFields(row, true)
+    rejectTrialFields(row, privateTrialFields, true)
     if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'windows') ||
         Object.hasOwn(row, 'other_neutral') || Object.hasOwn(row, 'paired_windows') ||
         timingFields.some(key => Object.hasOwn(row, key)) ||

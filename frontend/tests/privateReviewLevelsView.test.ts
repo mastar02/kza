@@ -228,6 +228,31 @@ describe('clip levels in private transcripts', () => {
     } finally { await unmount(view) }
   })
 
+  it('labels counted blocks and time ranges separately when Silero alone detects voice', async () => {
+    const activity = { frames: 25, voiced: 2, strong: 0, longest: 0,
+      bounds: { first: 3, last: 10, first_strong: 0, last_strong: 0 } }
+    const source = { ...row, signal_trials: { ...row.signal_trials,
+      neutral: { ...trial, trial_voice: activity } } }
+    const page = privatePage([source], 'fixture', 'revision', 0)
+    const target = document.createElement('div')
+    const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load() {}, close() {} } })
+    try {
+      const detail = await openVoice(await openLevels(target))
+      const card = detail.querySelector('.measure')!
+      expect([...card.querySelectorAll('dt')].map(t => t.textContent)).toEqual([
+        'Voz según Silero', 'De ellos, con RMS ≥ 0,006', 'Racha máxima con voz y nivel',
+        'Límites de voz', 'Límites de voz y nivel',
+      ])
+      expect([...card.querySelectorAll('dd')].slice(0, 3).map(t => t.textContent?.trim()))
+        .toEqual(['2 de 25', '0', '0 ms · 0 bloques'])
+      const positions = card.querySelectorAll('.voice-bounds dd')
+      expect([...positions[0]!.children].map(el => el.textContent?.trim()))
+        .toEqual(['Primero · 160–240 ms', 'Último · 720–800 ms'])
+      expect(positions[1]?.textContent?.trim()).toBe('Sin bloques positivos')
+      expect(card.textContent).not.toMatch(/Sin medición|Sin posiciones/)
+    } finally { await unmount(view) }
+  })
+
   it('isolates whole-window measurements, missing counts and digital zero by variant', async () => {
     const page = privatePage([windowed], 'fixture', 'revision', 0)
     const target = document.createElement('div')
@@ -408,7 +433,11 @@ describe('clip levels in private transcripts', () => {
 // notifications are replaced, so the release barrier is exercised as well.
 describe('private measurements are retired with the page', () => {
   type Stage = 'capture' | 'confirmation'
-  async function openReader(delay?: { stage: Stage; wait: Promise<void>; held: () => void }) {
+  type PublicView = 'profiles' | 'captures' | 'groups' | 'preview' | 'transcript'
+  async function openReader(delay?: { stage: Stage; wait: Promise<void>; held: () => void },
+    ordinary: Partial<Record<PublicView, object[]>> = {}) {
+    const issued = new Map<PublicView, string>()
+    const acknowledged: string[] = []
     const review = { enabled: true, private_mode: true, persistence_failed: false, revision: 'test' }
     const reads: {
       revision: string; rate_replay: boolean; quality_reasons: boolean; channel_timing: boolean
@@ -428,7 +457,8 @@ describe('private measurements are retired with the page', () => {
       addEventListener = live.addEventListener.bind(live)
       close() { this.readyState = 3 }
       send(data: string) {
-        const type = JSON.parse(data).type
+        const { type, receipts } = JSON.parse(data)
+        if (type === 'live_ack') for (const item of receipts) acknowledged.push(item.ticket)
         frames.push(type)
         if (type === 'live_ack') visibleOnAck.push(!!target.querySelector(
           '.signal-levels, .text-pairs, .signal-pairs, .rate-replay, .signal-guide, .paired-guide, .signal-step, .quality-note, .trial-voice, .channel-timing'))
@@ -449,16 +479,30 @@ describe('private measurements are retired with the page', () => {
       delay.held()
       return delay.wait.then(() => response)
     }
+    function publicPage(view: PublicView, channel: string) {
+      const rows = ordinary[view]
+      if (!rows) return json({ connection_id, channel, snapshot: null })
+      const ticket = crypto.randomUUID()
+      issued.set(view, ticket)
+      const now = Math.floor(Date.now() / 1000)
+      return json({ connection_id, channel, next_cursor: null, snapshot: {
+        channel, observed_at: now, expires_at: now + 120, event_id: crypto.randomUUID(),
+        receipt: { ticket, nonce: crypto.randomUUID() }, rows, next_cursor: null,
+      } })
+    }
     const who = identity(['home:read', 'voices:read', 'voices:review', 'admin:manage', 'conversations:read'], 'operator')
     const fetcher = transport((path, options) => {
       if (path === '/api/admin/auth/whoami') return who()
       if (path === '/api/home/catalog') return json({ rooms: [{ room_id: 'fixture', name: 'Prueba' }] })
       if (path === '/api/admin/command-review') return deliver('confirmation', json(review))
-      if (path === '/api/voices/profiles') return json({ connection_id, channel: 'voices:profiles', snapshot: null })
+      if (path === '/api/voices/profiles') return publicPage('profiles', 'voices:profiles')
+      if (path.startsWith('/api/voices/captures/' + '2'.repeat(32) + '/transcript')) {
+        return publicPage(path.endsWith('?view=analysis&room_id=fixture') ? 'preview' : 'transcript', 'voices:review')
+      }
       if (path !== '/api/voices/captures/query') throw new Error('Unexpected path')
       const channel = 'voices:captures'
       const request = JSON.parse(String(options.body))
-      if (request.view !== 'private_review') return json({ connection_id, channel, snapshot: null })
+      if (request.view !== 'private_review') return publicPage(request.view === 'analysis' ? 'groups' : 'captures', channel)
       reads.push(request)
       const now = Date.now()
       const response = json({ connection_id, channel, snapshot: {
@@ -510,12 +554,57 @@ describe('private measurements are retired with the page', () => {
       room.value = 'fixture'
       room.dispatchEvent(new Event('change', { bubbles: true }))
       await vi.waitFor(() => expect(target.textContent).toContain('Limpiar vista'))
-      return { target, room, review, reads, pause, retire, visibleOnAck, fetcher, subscribed, dispose }
+      return { target, room, review, reads, pause, retire, visibleOnAck, fetcher, subscribed, dispose, issued, acknowledged }
     } catch (error) {
       await dispose()
       throw error
     }
   }
+
+  it.each([
+    ['profiles', 'voice_bounds', 'Perfil de prueba'], ['captures', 'channel_timing', 'Captura 1'],
+    ['groups', 'first_strong', 'Grupo 1'], ['preview', 'trial_voice', 'Vista de prueba'],
+    ['transcript', 'quality_reasons', 'Texto de prueba'],
+  ] as const)('retires %s and rejects the entire receipt on nested %s', async (scope, key, visible) => {
+    const id = '2'.repeat(32)
+    const data: Record<PublicView, object[]> = {
+      profiles: [{ id: '1'.repeat(32), name: 'Perfil de prueba', revision: 1 }],
+      captures: [{ id, room_id: 'fixture', duration_s: 2, review_available: false }],
+      groups: [{ id, room_id: 'fixture', captured_at_unix_ms: Date.now(), conversation_index: 1, pattern_index: null }],
+      preview: [{ id, transcript: 'Vista de prueba', transcript_scope: 'preview' }],
+      transcript: [{ id, transcript: 'Texto de prueba', transcript_scope: 'preview' }],
+    }
+    const { target, reads, issued, acknowledged, dispose } = await openReader(undefined, data)
+    try {
+      const analysis = scope === 'groups' || scope === 'preview'
+      const reading = scope === 'preview' || scope === 'transcript'
+      clickButton(target, analysis ? 'Consultar grupos' : 'Volver a perfiles')
+      await vi.waitFor(() => expect(target.textContent).toContain(analysis ? 'Grupo 1' : 'Captura 1'))
+      if (reading || scope === 'captures') clickButton(target, 'Leer')
+      if (scope === 'captures') await vi.waitFor(() => expect(target.textContent).toContain('Texto de prueba'))
+      await vi.waitFor(() => expect(target.textContent).toContain(visible))
+      const prior = issued.get(scope)
+      expect(prior).toBeDefined()
+      if (reading) {
+        clickButton(target, analysis ? 'Cerrar texto' : 'Cerrar muestra')
+        await tick()
+      }
+      // For lists, keep one valid row before the bad one. Samples always have exactly one row.
+      const extra = { detail: [{ [key]: { note: 'Dato reservado' } }] }
+      if (reading) data[scope] = [{ ...data[scope][0], ...extra, transcript: 'Dato reservado' }]
+      else data[scope].push({ ...data[scope][0], id: '3'.repeat(32), ...extra })
+      clickButton(target, reading ? 'Leer' : analysis ? 'Consultar grupos' : 'Actualizar voces')
+      await vi.waitFor(() => expect(target.querySelector('[role=alert]')?.textContent)
+        .toBe('No se pudo verificar la respuesta del servidor.'))
+      const rejected = issued.get(scope)
+      expect(rejected).not.toBe(prior)
+      await vi.waitFor(() => expect(acknowledged).toEqual(expect.arrayContaining([prior, rejected])))
+      expect(target.textContent).not.toContain(visible)
+      expect(target.textContent).not.toMatch(/Dato reservado|Texto de prueba|Vista de prueba/)
+      expect(target.querySelector('.signal-levels, .voice-bounds, audio')).toBeNull()
+      expect(reads).toHaveLength(0)
+    } finally { await dispose() }
+  })
 
   it('never negotiates private activity on the capture list or group analysis', async () => {
     const { target, reads, fetcher, dispose } = await openReader()
