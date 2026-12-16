@@ -137,7 +137,7 @@ describe('private measurements are retired with the page', () => {
       send(data: string) {
         const type = JSON.parse(data).type
         frames.push(type)
-        if (type === 'live_ack') visibleOnAck.push(!!target.querySelector('.signal-levels'))
+        if (type === 'live_ack') visibleOnAck.push(!!target.querySelector('.signal-levels, .text-pairs, .signal-pairs'))
       }
     })
     const receive = (value: object) => live.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(value) }))
@@ -158,7 +158,10 @@ describe('private measurements are retired with the page', () => {
       return json({ connection_id, channel, snapshot: {
         channel, event_id: crypto.randomUUID(), observed_at: now / 1000, expires_at: Math.floor(now / 1000) + 120,
         receipt: { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() },
-        rows: [{ ...row, at_ms: now, expires_at: Math.floor(now / 1000) + 60 }],
+        rows: [{ ...row, at_ms: now, expires_at: Math.floor(now / 1000) + 60 }, {
+          ...sample, index: 1, at_ms: now, expires_at: Math.floor(now / 1000) + 90,
+          signal_trials: { ...sample.signal_trials, peak: { ...sample.signal_trials.neutral, text: 'Otra prueba.' } },
+        }],
       } })
     })
     const session = new Session(fetcher)
@@ -182,6 +185,12 @@ describe('private measurements are retired with the page', () => {
       const requests = fetcher.mock.calls.length
       const details = await openLevels(target)
       expect(details.textContent).toContain('32.000 muestras')
+      const text = target.querySelector<HTMLDetailsElement>('details.text-pairs')
+      expect(text).not.toBeNull()
+      text!.querySelector('summary')!.click()
+      await vi.waitFor(() => expect(text!.querySelector('.jumps')).not.toBeNull())
+      text!.querySelector('details summary')!.click()
+      expect(text!.querySelector('button')).not.toBeNull()
       expect(target.textContent).toContain(trial.text)
       expect(subscribed).toContain('nexa-review-pause')
       if (reason === 'pause') pause.onmessage!()
@@ -192,7 +201,8 @@ describe('private measurements are retired with the page', () => {
       } else if (reason === 'close') clickButton(target, 'Ocultar transcripciones')
       else window.dispatchEvent(new Event('pagehide'))
       await vi.waitFor(() => expect(visibleOnAck).toEqual([false]))
-      expect(target.querySelector('.review-text, .signal-levels, audio, video')).toBeNull()
+      expect(target.querySelector('.review-text, .signal-levels, .text-pairs, .signal-pairs, audio, video')).toBeNull()
+      expect(target.textContent).not.toContain('Otra prueba.')
       expect(target.textContent).not.toContain('32.000 muestras')
       expect(target.textContent).not.toContain(trial.text)
       expect(fetcher).toHaveBeenCalledTimes(requests)

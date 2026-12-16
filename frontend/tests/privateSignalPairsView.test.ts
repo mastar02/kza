@@ -52,6 +52,114 @@ async function open(target: HTMLElement) {
 }
 
 describe('page-local signal comparisons', () => {
+  const withoutReplay = (i: number) => ({ ...sample, signal_trials: {
+    ...sample.signal_trials, peak: i < 12 ? done : { ...done, text: changed.text },
+  } })
+
+  it('finds 12 different texts in 24 completed pairs with no detector results, then discards the page', async () => {
+    const { target, input, load } = render(page(...Array.from({ length: 24 }, (_, i) => withoutReplay(i))))
+    const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected request'))
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const url = location.href
+    expect(target.querySelector('.signal-pairs')).toBeNull()
+    const box = target.querySelector<HTMLDetailsElement>('details.text-pairs')
+    expect(box).not.toBeNull()
+    const title = box!.querySelector('summary')!
+    expect(title.textContent).toContain('Diferencias en 12 de 24')
+    expect(box!.querySelector('button')).toBeNull()
+    title.click()
+    await vi.waitFor(() => expect(box!.querySelector('.jumps')).not.toBeNull())
+    expect(box!.textContent).toContain('Textos distintos · 12 de 24')
+    expect(box!.innerHTML).not.toMatch(/Nexa|Muestra de contraste|Prueba sintética|fixture|730|753|data-index/)
+    expect(box!.querySelector('audio, video, form, a, [id], input, table')).toBeNull()
+    box!.querySelector('details summary')!.click()
+    const jumps = box!.querySelectorAll('button')
+    expect(jumps).toHaveLength(12)
+    expect(jumps[0]?.textContent).toContain('Tramo 13')
+    expect(jumps[11]?.textContent).toContain('Tramo 24')
+    jumps[11]!.click()
+    const rows = target.querySelectorAll('article')
+    expect(rows).toHaveLength(24)
+    const destination = rows[23]?.querySelector('details.signal-trials[open] > summary')
+    expect(document.activeElement).toBe(destination)
+    destination!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(document.activeElement).toBe(title)
+    title.click()
+    await vi.waitFor(() => expect(box!.querySelector('button, .grid')).toBeNull())
+    expect(request).not.toHaveBeenCalled()
+    expect(storage).not.toHaveBeenCalled()
+    expect(load).not.toHaveBeenCalled()
+    expect(location.href).toBe(url)
+    input.set(page(sample))
+    await tick()
+    expect(target.querySelector('.text-pairs, .signal-pairs')).toBeNull()
+    expect(box!.isConnected).toBe(false)
+  })
+
+  it.each(['active', 'variant', 'both'])('keeps the original OWW counts with missing replay on %s', async side => {
+    // Same 24 text pairs. Only the last 12 differ, all outside the paired OWW subset.
+    const rows = Array.from({ length: 24 }, (_, i) => ({
+      ...sample, signal_trials: {
+        neutral: i < 12 || side === 'variant' ? active : done,
+        peak: i < 12 ? active : side === 'active' ? changed : { ...done, text: changed.text },
+        hp100: pending,
+      },
+    }))
+    const { target } = render(page(...rows))
+    const acoustic = await open(target)
+    expect(acoustic.querySelector('summary')?.textContent).toContain('Diferencias en 0 de 12')
+    expect(acoustic.textContent).toContain('Textos distintos · 0 de 12')
+    expect(acoustic.querySelector('button')).toBeNull()
+    const text = target.querySelector<HTMLDetailsElement>('details.text-pairs')
+    expect(text).not.toBeNull()
+    const title = text!.querySelector('summary')!
+    expect(title.textContent).toContain('Diferencias en 12 de 12')
+    title.click()
+    await vi.waitFor(() => expect(text!.querySelectorAll('button')).toHaveLength(12))
+    text!.querySelector('details summary')!.click()
+    text!.querySelector('button')!.click()
+    const destination = target.querySelectorAll('article')[12]?.querySelector('details.signal-trials[open] > summary')
+    expect(document.activeElement).toBe(destination)
+    destination!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(document.activeElement).toBe(title)
+    expect(acoustic.open).toBe(true)
+  })
+
+  it('does not compare an unreadable result or a missing trial as text when OWW is absent', () => {
+    const invalid = [pending, unavailable, { ...unavailable, failure: 'quality' }, other]
+    const rows = invalid.flatMap(value => [
+      { ...sample, signal_trials: { neutral: done, peak: value, hp100: pending } },
+      { ...sample, signal_trials: { neutral: value, peak: done, hp100: pending } },
+    ])
+    const { target } = render(page(...rows))
+    expect(target.querySelector('.text-pairs, .signal-pairs')).toBeNull()
+  })
+
+  it('counts overlapping rows once per summary and returns to the correct comparison on Escape', async () => {
+    const different = { ...done, text: changed.text }
+    const item = { ...pair, signal_trials: { neutral: active, other_neutral: different, peak: changed, hp100: done } }
+    const { target } = render(page(item))
+    const acoustic = await open(target)
+    expect(acoustic.querySelector('summary')?.textContent).toContain('Diferencias en 1 de 1')
+    const text = target.querySelector<HTMLDetailsElement>('details.text-pairs')!
+    expect(text).not.toBeNull()
+    expect(text.querySelector('summary')?.textContent).toContain('Diferencias en 1 de 1')
+    text.querySelector('summary')!.click()
+    await vi.waitFor(() => expect(text.querySelectorAll('.pair')).toHaveLength(2))
+    expect(text.querySelectorAll('button')).toHaveLength(1)
+    expect(text.textContent).toContain('Textos distintos · 0 de 1')
+    expect(text.textContent).toContain('Textos distintos · 1 de 1')
+    expect(text.textContent).not.toContain('Pico al 75 %')
+    for (const panel of [text, acoustic]) {
+      panel.querySelector('details summary')!.click()
+      panel.querySelector('button')!.click()
+      const destination = target.querySelector('.signal-trials[open] > summary')!
+      expect(document.activeElement).toBe(destination)
+      destination.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      expect(document.activeElement).toBe(panel.querySelector('summary'))
+    }
+  })
+
   it('hides legacy or one-sided trials and shows only counts and differences when a pair exists', async () => {
     const { target, input } = render(page(sample, { ...sample, signal_trials: { ...sample.signal_trials, neutral: active } }))
     expect(target.querySelector('.signal-pairs')).toBeNull()
