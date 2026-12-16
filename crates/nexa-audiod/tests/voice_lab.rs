@@ -52,6 +52,10 @@ mod probe_input;
 mod cadence;
 
 #[cfg(feature = "voice-lab")]
+#[path = "voice_lab/verifier_phase.rs"]
+mod verifier_phase;
+
+#[cfg(feature = "voice-lab")]
 #[path = "voice_lab/early_tail.rs"]
 mod early_tail;
 
@@ -473,9 +477,18 @@ impl Lab {
 }
 
 fn cases(root: PathBuf) -> impl Iterator<Item = (Value, Vec<f32>)> {
+    let manifest = File::open(root.join("manifest.jsonl")).unwrap();
+    cases_from(root, manifest)
+}
+
+fn cases_from(
+    root: PathBuf,
+    manifest: impl std::io::Read,
+) -> impl Iterator<Item = (Value, Vec<f32>)> {
     let mut ids = HashSet::new();
-    BufReader::new(File::open(root.join("manifest.jsonl")).unwrap())
+    BufReader::new(manifest)
         .lines()
+        // Verify every WAV, including cases with no published clip.
         .map(move |line| {
             let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
             assert_eq!(row["schema"], "nexa-synthetic-v1");
@@ -608,6 +621,13 @@ fn synthetic_replay_reference() {
         }
         writeln!(output, "{result}").unwrap();
     }
+}
+
+#[cfg(feature = "voice-lab")]
+#[test]
+#[ignore = "VP2, CPU verifier on pinned synthetic H90 crops only"]
+fn synthetic_verifier_phase() {
+    verifier_phase::run();
 }
 
 #[test]
