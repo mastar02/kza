@@ -101,3 +101,65 @@ El simulador da contadores agregados por onda. No adjudicar cada NoSpeech
 a un índice por inferencia. Esta comparación mide la intervención acústica
 completa, incluido el borde de salida y cualquier memoria de VAD o ruido.
 No prueba por sí sola una causa interna ni justifica un cambio de producción.
+
+## Reproducción y auditoría
+
+Bash desde el árbol limpio, con el directorio de laboratorio externo en `L`
+y su Python en `PY`. Se vuelven a validar ambos bancos de origen completos
+y los informes QD5 y QD6 sin reinferirlos. Puede generarse en `c2c113de`
+y puntuarse en el commit del evaluador conservando el mismo manifiesto.
+El operador debe verificar los pesos y la biblioteca nativa de QD6 antes
+de lanzar Rust. El JSONL no identifica por sí solo esos binarios.
+
+```bash
+set -euo pipefail
+umask 077
+D=$(mktemp -d "$L/qd7.XXXXXXXX")
+v=tests-v2/voice_lab
+args=(--root "$L" --qd5 "$L/rc38qd5r1.json" --qd6 "$L/rc38qd6r1.json" --dir "$D/waves")
+"$PY" -B "$v/quiet_follow.py" generate "${args[@]}"
+SM=$(sha256sum "$D/waves/manifest.jsonl" | cut -d' ' -f1)
+"$PY" -B "$v/quiet_follow.py" check "${args[@]}" --manifest "$SM"
+(
+  for key in "${!NEXA_LAB_@}"; do unset "$key"; done
+  export NEXA_LAB_BANK="$D/waves" NEXA_LAB_MODELS="$L/assets/models"
+  export ORT_DYLIB_PATH="$L/assets/lib/libonnxruntime.so"
+  native=(cargo test --locked --offline -p nexa-audiod --features hardware --test voice_lab -- --ignored --exact)
+  NEXA_LAB_ACTIVITY="$D/activity.jsonl" "${native[@]}" synthetic_activity
+  NEXA_LAB_CAPTURE="$D/capture.jsonl" NEXA_LAB_PRIMARY_ONLY=1 NEXA_LAB_THRESHOLD=0.40 \
+    "${native[@]}" synthetic_capture
+)
+SA=$(sha256sum "$D/activity.jsonl" | cut -d' ' -f1)
+SC=$(sha256sum "$D/capture.jsonl" | cut -d' ' -f1)
+score=("${args[@]}" --manifest "$SM" --activity "$D/activity.jsonl" "$SA"
+       --capture "$D/capture.jsonl" "$SC" --report "$D/qd7.json")
+"$PY" -B "$v/quiet_follow_score.py" "${score[@]}"
+SR=$(sha256sum "$D/qd7.json" | cut -d' ' -f1)
+"$PY" -B "$v/quiet_follow_score.py" "${score[@]}" --verify "$SR"
+```
+
+Conservar los cuatro SHA256 aparte. La verificación reconstruye las ondas
+y el informe, incluidos los casos sin entrega. Comparar `measurements_sha256`
+en repeticiones nativas para omitir el tiempo de inferencia. No se usa caché
+de producción, permisos privados ni la red. Se ejecuta el simulador acelerado.
+La entrega no prueba que el dispositivo real haya oído o ejecutado una orden.
+
+- `cells[].arms` informa cada brazo. Las posiciones de cuadros y muestras
+  son absolutas desde cero. El fin es exclusivo. `score_frames` contiene
+  coincidencias con el puntaje de la publicación dentro de ese clip. Puede
+  haber varias. No identifica un cruce ganador de manera general.
+- En `summary` usar `request`, `control`, `empty` y los desgloses
+  `request/gap/31`, `request/slot/0`, `source/tune-0-001-0` o
+  `source/tune-0-001-0/gap/32`. Los sufijos `/clean` exigen controles
+  sin alto antes del cuadro anotado, o en todo el tramo para los vacíos.
+  No excluyen que el brazo de tono haya vuelto a cruzar.
+- `first_ready` combina intervalo íntegro, cola quiet y ausencia de marca.
+  `first_full` y `any_full` miden geometría. `late` y `short` registran,
+  en cualquiera de las publicaciones, un inicio o un fin estrictamente
+  dentro de la frase. `causal_late` usa en cambio el primer cuadro con
+  actividad y nivel suficientes. `missing` separa la ausencia de publicación.
+  El contador `multiple` cuenta ondas con varias publicaciones.
+- `lost_vs_both` exige que la propiedad esté presente en los dos controles
+  y ausente en el tono. `added_vs_both` exige lo inverso. Interpretar según
+  la propiedad, una nueva publicación en controles o un nuevo corte
+  requieren revisión aunque existan más pedidos íntegros en el total.
