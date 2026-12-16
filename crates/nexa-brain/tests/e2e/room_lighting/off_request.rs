@@ -84,6 +84,82 @@ async fn literal_local_off_is_a_complete_first_request() -> Result {
     Ok(())
 }
 
+// A new utterance without another acoustic trigger can still contain the
+// speaker's literal "Nexa". Audiod then delivers a native FollowUp carrying
+// the parent's ID. Compare it only within the already confirmed local switch
+// window. This is not an independent wake or a proposed general permission.
+#[tokio::test]
+async fn a_named_off_after_a_confirmed_local_on_uses_the_same_single_permit() -> Result {
+    for (text, delay, cut, shadow, epoch, expected) in [
+        (VOSEO, 3, true, "", 7, false),
+        (VOSEO, 8, false, "", 7, false),
+        (VOSEO, 1, false, "", 7, false), // The clip can overlap the previous reply.
+        (VOSEO, 3, false, "Nexa, prendé la luz", 7, false),
+        (VOSEO, 3, false, "Nexa, ¿apagá la luz?", 7, false),
+        ("Nexa, apagá el escritorio", 3, false, "", 7, false),
+        ("Nexa, apagá la luz del living", 3, false, "", 7, false),
+        ("Nexa, apagá la luz y el aire", 3, false, "", 7, false),
+        ("Apagá la luz", 3, false, "", 7, true),
+        (VOSEO, 3, false, "", 7, true),
+        (PLAIN, 3, false, VOSEO, 0, true),
+        ("NEXA APAGÁ LA LUZ.", 3, false, "", 7, true),
+    ] {
+        let (mut h, ha) = setup_fixture(Mode::Healthy, true, 1, true).await?;
+        private_review::private_mode(&mut h, true).await?;
+        let mut events = room_events(&mut h).await?;
+        let mut first = primary(&h, "first", "");
+        first.capture_epoch = epoch;
+        h.capture_clip("Nexa, prendé la luz", first).await?;
+        assert_eq!(turn(&mut events, "first").await?["admitted"], true);
+        assert_eq!(
+            receive(&mut h.spoken).await?,
+            "Luz encendida en el escritorio."
+        );
+        h.playback().await?;
+        for status in ["started", "completed"] {
+            let msg = event(&mut events, Event::Tts, "first").await?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&msg.payload_json)?["status"],
+                status
+            );
+        }
+        h.clock.advance(delay);
+        let mut clip = primary(&h, "second", shadow);
+        clip.capture_epoch = epoch;
+        clip.kind = Kind::FollowUp.into();
+        clip.uncontested_wake = false;
+        clip.wake_score = 0.0;
+        clip.follow_up_of = "first".into();
+        clip.leading_speech_cut = cut;
+        h.capture_clip(text, clip).await?;
+        let row = turn(&mut events, "second").await?;
+        if row["admitted"] == true {
+            assert_eq!(row["reason"], "confirmed_light_followup", "{row}");
+            assert!(row["transcript"].is_null() && row["normalized"].is_null());
+            assert_eq!(
+                receive(&mut h.spoken).await?,
+                "Luz apagada en el escritorio."
+            );
+            h.playback().await?;
+        }
+        let checks = h.tail.requests.lock().await.len();
+        drop(events);
+        h.stop().await?;
+        let requests = sent(&ha).await;
+        assert_eq!(
+            row["admitted"], expected,
+            "{text:?} delay={delay} cut={cut} shadow={shadow:?} epoch={epoch}: {row}, tail checks={checks}, POST={requests:?}"
+        );
+        let mut plan = vec!["light/turn_on"];
+        if expected {
+            plan.push("light/turn_off");
+        }
+        assert_eq!(requests, plan);
+        assert_eq!(checks, plan.len());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_the_fresh_wake_succeeds_after_the_clock_and_busy_secondary_is_silent() -> Result {
     use Kind::{Command, FollowUp, MultiRateWake};

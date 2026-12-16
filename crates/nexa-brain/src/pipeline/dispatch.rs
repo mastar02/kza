@@ -653,15 +653,24 @@ impl Brain {
             routed.route = Route::HomeState(query);
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
         }
-        let light_attempt = after_light
-            && !private_query
-            && !matches!(routed.route, Route::Time(_) | Route::HomeState(_));
+        // A named continuation is still a continuation, never a wake.
+        // Keep the typed route and every check on the original reading.
+        let named_body =
+            if protected && follow_up && addressed && matches!(routed.route, Route::Domotics(_)) {
+                previous.addressed_light(utterance, &stt.text)
+            } else {
+                None
+            };
+        let light_attempt = named_body.is_some()
+            || (after_light
+                && !private_query
+                && !matches!(routed.route, Route::Time(_) | Route::HomeState(_)));
         let light_followup = light_attempt
             && !ambiguous_source
             && admitted
             && clear
             && previous.permits_light(self.clock.monotonic(), now_ms)
-            && self.local_light_followup(&routed, &stt.text, room);
+            && self.local_light_followup(&routed, named_body.unwrap_or(&stt.text), room);
         if light_followup {
             routed.decision.reason = Some("confirmed_light_followup".into());
             state_check = None;

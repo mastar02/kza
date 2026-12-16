@@ -4,6 +4,8 @@
 mod ambiguous_source;
 #[path = "room_lighting/direct_wishes.rs"]
 mod direct_wishes;
+#[path = "room_lighting/local_off.rs"]
+mod local_off;
 #[path = "room_lighting/multi_rate_queries.rs"]
 mod multi_rate_queries;
 #[path = "room_lighting/multi_rate_switches.rs"]
