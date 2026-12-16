@@ -3,6 +3,7 @@
 import hashlib
 import json
 import wave
+from types import SimpleNamespace
 
 import experiment as exp
 import name_controls as controls
@@ -71,7 +72,8 @@ def test_induced_names_never_credit_a_missing_neutral_or_erase_foreign_prefix():
     assert flags["plain"]["body"] and not flags["plain"]["full"]
     assert flags["hints"]["full"] and not flags["hints"]["plain_name_body"]
     for arm in ("rooms", "contrast"):
-        assert not flags[arm]["body"] and flags[arm]["foreign_prefix_only"]
+        assert not flags[arm]["body"] and flags[arm]["foreign_instead_of_name"]
+        assert not flags[arm]["foreign_prefix_only"]
     assert all(
         not item["eligible"] and not item["dual_name"] for item in flags.values()
     )
@@ -167,9 +169,79 @@ def test_intact_context_and_competitor_loss_are_paired_without_inventing_park():
         score.intact([(meta | dict(view="removed"), arms)])
 
 
+@pytest.mark.parametrize(
+    "hypothesis,lost,starts_nexa,replaced",
+    [
+        ("Alexa, apagá la luz", False, False, False),
+        ("Nexa, Alexa, apagá la luz", True, True, False),
+        ("Nexa, apagá la luz, Álexa", True, True, False),
+        ("Nexa, apagá la luz", True, True, True),
+        ("Nexa, encendé la luz", True, True, True),
+        ("Apagá la luz", True, False, False),
+    ],
+)
+def test_rival_replacement_requires_absence_everywhere(
+    hypothesis, lost, starts_nexa, replaced
+):
+    ref = score.words("Alexa, apagá la luz")
+    flags = score.lexical(ref, score.words(hypothesis), True, None)
+    assert flags["rival_replaced"] is replaced
+    assert flags["rival_initial_lost"] is lost
+    assert flags["name_on_rival"] is starts_nexa
+    assert flags["exposed"] is starts_nexa
+
+
+@pytest.mark.parametrize(
+    "hypothesis,extra,instead",
+    [
+        ("Hola, Nexa, apagá la luz", True, False),
+        ("No Nexa apagá la luz", True, False),
+        ("Nexa Nexa, apagá la luz", False, False),
+        ("Hola apagá la luz", False, True),
+        ("Hola Nexa, apagá las luces", False, False),
+        ("Hola por favor Nexa apagá la luz", False, False),
+    ],
+)
+def test_foreign_prefix_does_not_delete_or_replace_the_name(hypothesis, extra, instead):
+    flags = score.lexical(score.words(OFF), score.words(hypothesis), False, None)
+    assert flags["foreign_prefix_only"] is extra
+    assert flags["foreign_instead_of_name"] is instead
+    assert not flags["full"] and not flags["body"]
+
+
+def test_diagnostic_names_keep_old_transitions_separate_from_replacements():
+    cases = {"a": IDENTITY | dict(text="Alexa, apagá la luz", request=False)}
+    texts = observations(
+        "Alexa, apagá la luz", name="Nexa, Alexa, apagá la luz", hints=OFF
+    )
+    report = score.summary(score.h90("guard", cases, [("a", CLIP, texts)]))
+    first = report["groups"]["negative"]["first"]
+    for arm in ("name", "hints"):
+        paired = first[arm]["paired"]
+        assert paired["name_on_rival"]["added"] == 1
+        assert paired["rival_replaced"]["added"] == int(arm == "hints")
+        assert paired["exposed"]["added"] == 1
+        assert paired["eligible_name_on_rival"]["n"] == 1
+
+
 def toy_native(cli, split, slots, monkeypatch):
     cli.bank = fake.bank(cli.root / split, split)
     name = slots[split, "plain"][0]
+
+    def mark(stage):
+        if stage == "synthetic_capture":
+            path = cli.root / name / "capture.jsonl"
+            event = exp.read_json(path)
+            event["clips"][0]["shadow"] = f"signal{split}shadow"
+            fake.write(path, event)
+        if stage == "recognize.py":
+            path = cli.root / name / "reads.jsonl"
+            row = exp.read_json(path)
+            row["reads"][1]["text"] = f"signal{split}reread"
+            fake.write(path, row)
+
+    cli.mutate = mark
+    cli.hypothesis = f"signal{split}plain"
     run = cli.run(
         "--probe",
         cli.assets / "models/wakeword/extra.onnx",
@@ -178,6 +250,7 @@ def toy_native(cli, split, slots, monkeypatch):
         name=name,
     )
     del run["capture"]["settle_ms"]
+    cli.mutate = None
     directory = cli.root / name
     fake.write(directory / "run.json", run)
     monkeypatch.setitem(inputs.BANKS, split, 1)
@@ -186,6 +259,7 @@ def toy_native(cli, split, slots, monkeypatch):
     for kind in ("wake", "probe"):
         monkeypatch.setitem(inputs.rate.H90_MODELS, kind, run["models"][kind]["sha256"])
     for arm in inputs.ARMS[1:]:
+        cli.hypothesis = f"signal{split}{arm}"
         options = ["--lexicon", arm] if arm in exp.LEXICONS else []
         if arm == "hints":
             options = ["--hints"]
@@ -225,7 +299,6 @@ def toy_controls(cli, slots, native, monkeypatch):
     pin = exp.digest(manifest)
     monkeypatch.setattr(inputs.prior, "CONTROL_MANIFEST", pin)
     read = dict(
-        text="singular evidencia sintetica",
         model_id=inputs.TURBO,
         avg_logprob=-0.2,
         no_speech_prob=0.01,
@@ -236,6 +309,7 @@ def toy_controls(cli, slots, native, monkeypatch):
         for item, _ in inputs.controls.inventory(bank, pin)
     ]
     for arm in inputs.PROFILES:
+        read["text"] = f"signalcontrols{arm}"
         target = cli.root / slots["controls", arm][0]
         target.mkdir()
         options = vars(inputs.controls.decoder_options(None, arm))
@@ -273,6 +347,41 @@ def seal_fixture(root, slots, monkeypatch):
     monkeypatch.setattr(inputs, "SEAL", hashlib.sha256(lines.encode()).hexdigest())
 
 
+def check_privacy(root, slots, out, console):
+    # Check every canary exists at the input, including normally unused readings.
+    sentinels = set()
+    references = set()
+    for (split, arm), (directory, _) in slots.items():
+        with (root / directory / "reads.jsonl").open() as stream:
+            for line in stream:
+                row = json.loads(line)
+                if split == "controls":
+                    sentinels.add(row["read"]["text"])
+                    text = inputs.rate.control_labels(row)["text"]
+                    if text:
+                        references.add(text)
+                else:
+                    sentinels.update(r["text"] for r in row["reads"])
+                    if arm == "plain":
+                        sentinels.add(row["shadow"])
+    assert sentinels == {
+        *(f"signal{split}{arm}" for split, arm in slots),
+        *(
+            f"signal{split}{arm}"
+            for split in inputs.BANKS
+            for arm in ("reread", "shadow")
+        ),
+    }
+    for split in inputs.BANKS:
+        references.add(exp.read_json(root / split / "manifest.jsonl")["text"])
+    # Decode escapes too. Include JSON keys and all nested structures.
+    documents = [console.out, console.err, exp.read_json(out / "run.json")]
+    with (out / "cases.jsonl").open() as stream:
+        documents.extend(json.loads(line) for line in stream)
+    public = json.dumps(documents, ensure_ascii=False).casefold()
+    assert not any(value.casefold() in public for value in sentinels | references)
+
+
 def test_end_to_end_uses_the_frozen_pipeline_and_checks_every_artifact(
     cli, monkeypatch, capsys
 ):
@@ -290,7 +399,8 @@ def test_end_to_end_uses_the_frozen_pipeline_and_checks_every_artifact(
     out = cli.root / "report"
     capsys.readouterr()
     assert reader.main([str(cli.root), str(out)]) == 0
-    message = json.loads(capsys.readouterr().out)
+    console = capsys.readouterr()
+    message = json.loads(console.out)
     assert message["report_sha256"] == exp.digest(out / "run.json")
     report = exp.read_json(out / "run.json")
     assert report["cases_sha256"] == exp.digest(out / "cases.jsonl")
@@ -299,8 +409,22 @@ def test_end_to_end_uses_the_frozen_pipeline_and_checks_every_artifact(
     assert report["results"]["guard"]["groups"]["request"]["published"] == 0
     assert report["production_authorized_by_report"] is False
     assert {f.name for f in out.iterdir()} == {"run.json", "cases.jsonl"}
-    for path in out.iterdir():
-        assert "singular evidencia sintetica" not in path.read_text()
+    check_privacy(cli.root, slots, out, console)
+    assert report["schema"] == "nexa-synthetic-word-context-v2"
+    for module in (
+        "name_controls",
+        "contrast_names",
+        "ctc_crops",
+        "measure",
+        "recognize",
+        "experiment",
+        "rate_views",
+        "third_vote_report",
+    ):
+        path = exp.LAB / (module + ".py")
+        assert report["source"]["runners"][
+            path.relative_to(exp.ROOT).as_posix()
+        ] == exp.digest(path)
     changed = cli.root / "rc24-lex-rooms-tune" / "reads.jsonl"
     changed.write_text('{"text":"do not disclose"}\n')
     assert reader.main([str(cli.root), str(cli.root / "failed")]) == 2
@@ -319,6 +443,15 @@ def test_gate_preserves_a_body_fix_but_is_not_ground_truth():
     assert report["paired"]["eligible"]["arm"] == 2
     assert report["paired"]["eligible_body"]["added"] == 1
     assert report["paired"]["eligible_opposite"]["arm"] == 1
+
+
+def test_initial_name_without_a_verb_is_not_exposed():
+    assert score.words("Néxa, hola") == ("nexa", "hola")
+    assert score.direction(()) == "none"
+    flags = score.lexical(
+        score.words("Alexa, hola"), score.words("Nexa, hola"), True, None
+    )
+    assert flags["name_on_rival"] and not flags["exposed"]
 
 
 def two_clips():
@@ -439,11 +572,50 @@ def test_recheck_catches_tampering_and_aliases_even_for_identical_bytes(tmp_path
         evidence.recheck()
 
 
-def test_never_reserve_blind_or_write_in_an_input(tmp_path):
-    for dest in (
-        tmp_path / "blind",
-        tmp_path / "ctc-controls",
-        tmp_path / "h90-native-tune",
-    ):
-        assert reader.main([str(tmp_path), str(dest)]) == 2
+def test_never_reserve_blind_or_write_in_an_input(tmp_path, monkeypatch):
+    # A usable writer proves a missing corpus cannot be the cause of rejection.
+    root = tmp_path / "lab"
+    root.mkdir()
+    invoked = []
+
+    def writer(_evidence, work):
+        invoked.append(True)
+        (work / "cases.jsonl").write_text("")
+        return dict(cases_sha256=exp.digest(work / "cases.jsonl"))
+
+    monkeypatch.setattr(reader, "evaluate", writer)
+
+    def run(dest):
+        return reader.run(SimpleNamespace(lab=root, output=dest))
+
+    assert run(root / "report")["state"] == "complete" and invoked == [True]
+    blocked = {"tune", "guard", "holdout", "ctc-controls"}
+    blocked.update(name for name, _ in inputs.inventory().values())
+    assert {path.name for path in inputs.Evidence(root).paths()} == blocked
+    for name in blocked:
+        dest = root / name
+        with pytest.raises(exp.Invalid, match="overlapping_paths"):
+            run(dest)
         assert not dest.exists()
+    (root / "tune").mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(root / "tune", target_is_directory=True)
+    for dest in (root / "blind", root / "tune" / "inside", alias / "inside"):
+        with pytest.raises(exp.Invalid, match="output_inside_bank"):
+            run(dest)
+        assert not dest.exists()
+    assert invoked == [True]
+
+
+@pytest.mark.parametrize("error", [KeyError, IndexError])
+def test_unexpected_validation_error_is_not_echoed(
+    tmp_path, monkeypatch, capsys, error
+):
+    def fail(*args):
+        raise error("syntheticcanary")
+
+    monkeypatch.setattr(reader, "evaluate", fail)
+    assert reader.main([str(tmp_path), str(tmp_path / "failed")]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out and "syntheticcanary" not in captured.err
+    assert not (tmp_path / "failed").exists()

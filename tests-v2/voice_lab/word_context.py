@@ -10,7 +10,7 @@ import word_context_inputs as inputs
 import word_context_score as score
 from experiment import require
 
-SCHEMA = "nexa-synthetic-word-context-v1"
+SCHEMA = "nexa-synthetic-word-context-v2"
 
 
 def source():

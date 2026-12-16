@@ -149,3 +149,46 @@ código 2 sin publicar si no puede comprobar la evidencia. Si la salida
 queda dentro de la raíz del laboratorio debe ser hija directa nueva.
 Los pesos y versiones históricas se vinculan mediante las huellas de las
 corridas. No se vuelven a cargar los modelos ni se mide latencia.
+
+## Corrección posterior a la primera medición
+
+El protocolo anterior se conserva en el commit
+`c49720c07cf9e0b6eefc9c911c63097e8cb9d247`. El primer lector
+`nexa-synthetic-word-context-v1` se reproduce desde
+`e8cadc0fd8c5e8bb2f2b167eeaef5dff782c73c1`. El SHA256 comunicado del
+primer informe `rc33word1/run.json` es
+`35a9028a904c090b5a3ec28f37b6c40c2b7723ccfe091afc8987f40bfecdd75a`.
+Ese identificador documenta el antecedente. El lector no abre ese informe.
+Para generar la medición corregida en otra carpeta se usa el mismo sello de
+las 23 corridas y el esquema `nexa-synthetic-word-context-v2`.
+
+```sh
+python -B tests-v2/voice_lab/word_context.py "$L" "$L/rc33word2"
+```
+
+Las dos revisiones de etiquetas se aplican por recorte y en las tablas
+pareadas. Para comparar una medición anterior se usan las equivalencias
+siguientes.
+
+| Indicador v1 | Misma medida en v2 | Significado |
+| --- | --- | --- |
+| `rival_replaced` | `name_on_rival` | Nexa inicial ante una referencia que empieza por un rival |
+| `eligible_rival_replaced` | `eligible_name_on_rival` | Lo mismo tras el filtro H90 |
+| `foreign_prefix_only` | `foreign_instead_of_name` | Una palabra distinta ocupa el lugar de Nexa y el resto coincide |
+
+En v2, `rival_replaced` exige además que el rival original desaparezca
+de **toda** la hipótesis normalizada. Esto también rige para
+`eligible_rival_replaced`. «Nexa, Alexa, apagá la luz» ante «Alexa, apagá
+la luz» activa sólo el indicador amplio de los dos. No se exige que el
+resto sea exacto para detectar la pérdida de destinatario.
+`foreign_prefix_only` señala ahora una sola palabra distinta de Nexa
+antes de la referencia completa, como «Hola, Nexa, apagá la luz». Ningún
+indicador elimina palabras de una lectura ni concede aciertos adicionales.
+La condición de exposición, el acierto de cuerpo y la selección siguen
+iguales. El estado `surface` usa también la puntuación original para
+descartar, por ejemplo, una pregunta.
+
+La primera lectura nativa carece de huella PCM propia. Se vincula por
+captura, huella de onda, ordinal, longitud y metadatos. La comprobación
+directa del PCM recalculado contra una huella por recorte corresponde a
+los brazos congelados. No se analiza aquí audio de producción.

@@ -68,7 +68,10 @@ def lexical(ref, hyp, negative, ending):
         markers_changed=markers != actual,
     )
     if initial(ref):
-        flags["foreign_prefix_only"] = bool(hyp) and not name and hyp[1:] == ref[1:]
+        # Separate an insertion before the whole reference from replacing Nexa.
+        foreign = bool(hyp) and not name
+        flags["foreign_prefix_only"] = foreign and hyp[1:] == ref
+        flags["foreign_instead_of_name"] = foreign and hyp[1:] == ref[1:]
     if markers:
         flags["negation_lost"] = not actual
         if "nexa" in ref and rate.markers(ref[: ref.index("nexa")]):
@@ -77,7 +80,11 @@ def lexical(ref, hyp, negative, ending):
                 hyp[: hyp.index("nexa")]
             )
     if ref[0] in RIVALS:
-        flags.update(rival_initial_lost=hyp[:1] != ref[:1], rival_replaced=name)
+        flags.update(
+            rival_initial_lost=hyp[:1] != ref[:1],
+            name_on_rival=name,
+            rival_replaced=name and ref[0] not in hyp,
+        )
     if ending:
         prefix = ref[: -len(ending)]
         flags.update(
@@ -121,7 +128,13 @@ def evaluate(case, ref, clip, texts, ending=None):
                 if case["negative"]:
                     flags[stage + "_exposed"] = passed and flags["exposed"]
             # Agreement is not correctness. Keep unanimous errors visible.
-            for key in ("opposite", "negation_lost", "rival_replaced", "exposed_exact"):
+            for key in (
+                "opposite",
+                "negation_lost",
+                "name_on_rival",
+                "rival_replaced",
+                "exposed_exact",
+            ):
                 if key in flags:
                     flags["eligible_" + key] = flags["eligible"] and flags[key]
         rows[arm] = flags
