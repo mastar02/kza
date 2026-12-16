@@ -72,6 +72,8 @@ impl Observation {
 struct Room {
     owner: Arc<()>,
     epoch: u64,
+    // Boundary context for a veto, never a counted frame of a new window.
+    last_voiced: bool,
     closed: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
     entries: Vec<Observation>,
@@ -111,6 +113,7 @@ impl CommandTails {
                 Room {
                     owner: owner.clone(),
                     epoch,
+                    last_voiced: false,
                     closed,
                     shutdown,
                     entries: Vec::new(),
@@ -187,17 +190,18 @@ impl CommandTails {
 }
 
 impl Monitor<'_> {
-    fn update(&self, apply: impl FnOnce(&mut Vec<Observation>)) {
+    fn update(&self, apply: impl FnOnce(&mut Room)) {
         if let Ok(mut rooms) = self.registry.0.lock()
             && let Some(room) = rooms.get_mut(&self.room)
             && Arc::ptr_eq(&room.owner, &self.owner)
         {
-            apply(&mut room.entries);
+            apply(room);
         }
     }
 
     pub(crate) fn begin(&self, id: Uuid) {
-        self.update(|entries| {
+        self.update(|room| {
+            let entries = &mut room.entries;
             let now = Instant::now();
             entries.retain(|entry| now < entry.deadline);
             if entries.len() < PER_ROOM && !entries.iter().any(|entry| entry.id == id) {
@@ -205,7 +209,10 @@ impl Monitor<'_> {
                     id,
                     deadline: now + PENDING,
                     frames: 0,
-                    voiced: false,
+                    // The closing frame and the first subsequent frame can
+                    // straddle a word. Only two adjacent positives can veto.
+                    // Quiet still requires all 24 subsequent observations.
+                    voiced: room.last_voiced,
                     digital_blank: false,
                     done: watch::Sender::default(),
                 });
@@ -213,27 +220,32 @@ impl Monitor<'_> {
         });
     }
 
-    /// Exactly one call per *subsequent* full frame, before any routing branch.
+    /// Called once per complete input frame, before routing or begin().
     /// A masked echo cannot prove that no one was speaking.
     pub(crate) fn frame(&self, vad: f32, rms: f32, masked: bool) {
         let voiced = (!masked && (0.0..=1.0).contains(&vad) && rms.is_finite() && rms >= 0.0)
             .then_some(vad >= 0.35 && rms >= 0.002);
-        self.update(|entries| {
+        self.update(|room| {
             let now = Instant::now();
-            entries.retain_mut(|entry| entry.observe(now, voiced, rms == 0.0));
+            room.last_voiced = voiced == Some(true);
+            room.entries
+                .retain_mut(|entry| entry.observe(now, voiced, rms == 0.0));
         });
     }
 
     pub(crate) fn gap(&self) {
-        self.update(Vec::clear);
+        self.update(|room| {
+            room.last_voiced = false;
+            room.entries.clear();
+        });
     }
 
     /// Inspect an existing terminal verdict without waiting on the capture thread.
     #[cfg(feature = "voice-lab")]
     pub(crate) fn lab_quiet(&self, id: Uuid) -> bool {
         let mut quiet = false;
-        self.update(|entries| {
-            quiet = entries.iter().any(|entry| {
+        self.update(|room| {
+            quiet = room.entries.iter().any(|entry| {
                 entry.id == id
                     && entry
                         .done
