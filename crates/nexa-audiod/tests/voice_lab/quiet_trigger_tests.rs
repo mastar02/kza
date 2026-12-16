@@ -1,0 +1,258 @@
+//! Generated frame values, no model or bank access.
+use super::*;
+use crate::{
+    AudioError, Engine, Measured, Observation, VadEngine, WakeEngine, delayed_probe, probe_input,
+};
+use std::panic::catch_unwind;
+
+type Frame = (f32, f32, f32); // RMS (constant frame), VAD, primary
+const HIGH: Frame = (0.004, 0.20_f32.next_down(), GATE);
+
+struct Head(std::vec::IntoIter<f32>);
+impl VadEngine for Head {
+    fn speech_probability(&mut self, _: &[f32]) -> Result<f32, AudioError> {
+        Ok(self.0.next().unwrap())
+    }
+}
+impl WakeEngine for Head {
+    fn wake_score(&mut self, _: &[f32]) -> Result<f32, AudioError> {
+        Ok(self.0.next().unwrap())
+    }
+}
+
+fn run(data: &[Frame], active: bool) -> (Vec<f32>, Option<Value>) {
+    let pcm: Arc<[f32]> = data.iter().flat_map(|f| [f.0; FRAME_SAMPLES]).collect();
+    let low = active.then(|| Cursor::new(pcm.clone()));
+    let cursor = low.clone().map(Observation::Quiet);
+    let make = |values: Vec<f32>| Arc::new(Mutex::new(Head(values.into_iter())));
+    let mut vad = Engine {
+        model: make(data.iter().map(|f| f.1).collect()),
+        cursor: cursor.clone(),
+    };
+    let mut wake = Measured::<Head, Head> {
+        input: probe_input::Input::Mixed,
+        delay: delayed_probe::Delay::new(0),
+        engine: make(data.iter().map(|f| f.2).collect()),
+        probe: None,
+        additional: None,
+        trace: Arc::default(),
+        cursor,
+    };
+    vad.reset();
+    wake.reset();
+    let mut visible = Vec::new();
+    for (samples, &(_, v, _)) in pcm.as_chunks::<FRAME_SAMPLES>().0.iter().zip(data) {
+        assert_eq!(vad.speech_probability(samples).unwrap(), v);
+        visible.push(wake.wake_score(samples).unwrap());
+        assert!(wake.additional_score().is_none() && wake.lab_probe_score().is_none());
+    }
+    assert!(vad.model.lock().unwrap().0.next().is_none());
+    assert!(wake.engine.lock().unwrap().0.next().is_none());
+    let trace = wake.trace.lock().unwrap().clone();
+    drop((vad, wake));
+    assert_eq!(trace.len(), data.len());
+    for (&[score, extra, ms], frame) in trace.iter().zip(data) {
+        assert_eq!([score, extra], [frame.2, 0.]);
+        assert!(ms.is_finite() && ms >= 0.);
+    }
+    let record = low.map(|c| {
+        c.finish(
+            12,
+            &json!({
+                "id":"tune-0", "sha256":"wave", "frames":data.len(), "trace":trace,
+                "shadow":"synthetic-sentinel"
+            }),
+        )
+    });
+    (visible, record)
+}
+
+#[test]
+fn exactly_the_26th_and_later_highs_are_hidden_without_editing_the_trace() {
+    let mut data = [HIGH; 30];
+    data[26].2 = GATE.next_down();
+    data[27].2 = 1.;
+    data[28].1 = 0.20;
+    let (mut expected, baseline) = run(&data, false);
+    assert!(baseline.is_none());
+    assert_eq!(expected, data.map(|f| f.2));
+    expected[25] = 0.;
+    expected[27] = 0.;
+    let (scores, record) = run(&data, true);
+    assert_eq!(scores, expected);
+    assert_eq!(
+        record,
+        Some(json!({
+            "schema":"nexa-synthetic-quiet-trigger-v1", "id":"tune-0", "sha256":"wave",
+            "index":12, "frames":30, "low26":3, "raw":29, "masked":2, "valid":27
+        }))
+    );
+}
+
+#[test]
+fn a_false_start_does_not_hide_a_new_loud_or_voiced_trigger() {
+    for (level, speech) in [(0.004_f32.next_up(), 0.), (0., 0.20)] {
+        let mut data = [(0., 0., 0.); 53];
+        data[25] = (0., 0., 0.9);
+        data[26] = (level, speech, 0.8);
+        data[51] = HIGH;
+        data[52] = HIGH;
+        let (scores, record) = run(&data, true);
+        assert_eq!(
+            [scores[25], scores[26], scores[51], scores[52]],
+            [0., 0.8, GATE, 0.]
+        );
+        assert_eq!(record.unwrap()["low26"], 2);
+    }
+    // Neither the old run nor a preceding voice activity crosses case boundaries.
+    assert_eq!(run(&[HIGH; 25], true).0, [GATE; 25]);
+}
+
+#[test]
+fn controls_include_digital_silence_and_never_create_a_crossing() {
+    for score in [0., GATE.next_down()] {
+        let (visible, row) = run(&[(0., 0., score); 300], true);
+        assert_eq!(visible, [score; 300]);
+        let row = row.unwrap();
+        assert_eq!(row["low26"], 275);
+        for name in ["raw", "masked", "valid"] {
+            assert_eq!(row[name], 0);
+        }
+    }
+}
+
+#[test]
+fn malformed_missing_reordered_or_restarted_inference_is_fatal() {
+    for bad in 0..17 {
+        let result = catch_unwind(|| {
+            let frame = [0.; FRAME_SAMPLES];
+            let other = [0.1; FRAME_SAMPLES];
+            let c = Cursor::new(Arc::from(frame));
+            let mut raw = RawWake {
+                primary: GATE,
+                bank: None,
+                probe: None,
+                native_ms: 1.,
+            };
+            if bad != 0 {
+                c.reset_vad();
+            }
+            c.reset_wake();
+            match bad {
+                1 => c.reset_vad(),
+                2 => c.vad(&frame, f32::NAN),
+                3 => c.vad(&other, 0.),
+                4 => c.vad(&frame[..10], 0.),
+                5 => (),
+                6 => c.vad(&frame, 1.1),
+                _ => c.vad(&frame, 0.),
+            }
+            match bad {
+                7 => c.vad(&frame, 0.),
+                8 => raw.bank = Some(0.),
+                9 => raw.probe = Some(0.),
+                10 => raw.primary = -0.1,
+                11 => raw.native_ms = f32::INFINITY,
+                12 => {
+                    c.finish(0, &json!({"trace":[],"frames":0}));
+                    return;
+                }
+                _ => (),
+            }
+            c.wake(if bad == 13 { &other } else { &frame }, raw);
+            match bad {
+                14 => {
+                    c.wake(&frame, raw);
+                }
+                15 => c.vad(&frame, 0.),
+                16 => {
+                    c.finish(0, &json!({"trace":[[0.0]],"frames":1}));
+                }
+                _ => (),
+            };
+        });
+        assert!(result.is_err(), "bad observation {bad}");
+    }
+}
+
+#[test]
+fn options_are_exclusive_and_fail_before_loading_models_or_creating_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for (name, value) in [
+        ("QUIET_TRIGGER", "1"),
+        ("QUIET_TRIGGER", ""),
+        ("PRIMARY_ONLY", "0"),
+        ("THRESHOLD", "0.401"),
+        ("WAKE", "alternate"),
+        ("CACHE_READ", "unused"),
+        ("CACHE_WRITE", "unused"),
+        ("PROBE", "probe"),
+        ("PROBE_MIN", "0.90"),
+        ("PROBE_SUBORDINATE", "1"),
+        ("PROBE_REARM", "1"),
+        ("PROBE_DELAY_MS", "0"),
+        ("SETTLE_MS", "0"),
+        ("GUARD_REJECTIONS", "1"),
+        ("TAIL_REPORT", "1"),
+        ("PACED", "1"),
+        ("FOLLOW_REPORT", "1"),
+        ("UNKNOWN", "1"),
+    ] {
+        let output = command(&root, "synthetic_capture")
+            .env(format!("NEXA_LAB_{name}"), value)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("QD10 requires qd10"),
+            "{name}"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+}
+
+fn command(root: &Path, entry: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(env::current_exe().unwrap());
+    cmd.args(["--ignored", "--exact", entry, "--nocapture"])
+        .env_clear()
+        .env("NEXA_LAB_BANK", root)
+        .env("NEXA_LAB_MODELS", root)
+        .env("NEXA_LAB_CAPTURE", root.join("capture.jsonl"))
+        .env("NEXA_LAB_PRIMARY_ONLY", "1")
+        .env("NEXA_LAB_THRESHOLD", "0.40")
+        .env("NEXA_LAB_QUIET_TRIGGER", "qd10");
+    cmd
+}
+
+#[test]
+fn correct_flags_still_require_the_exact_bank_and_two_new_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let reject = |entry, reason: &str| {
+        let out = command(&root, entry).output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{entry}: {reason}"
+        );
+    };
+    for entry in [
+        "synthetic_activity",
+        "synthetic_replay_reference",
+        "synthetic_verifier_phase",
+        "synthetic_parakeet",
+    ] {
+        reject(entry, "QD10 requires synthetic_capture");
+    }
+    fs::write(root.join("manifest.jsonl"), b"synthetic sentinel").unwrap();
+    reject("synthetic_capture", "unexpected QD10 input");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    for name in ["capture.jsonl.qd10.jsonl", "capture.jsonl"] {
+        let path = root.join(name);
+        fs::write(&path, b"previous").unwrap();
+        reject("synthetic_capture", "QD10 requires new output files");
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        fs::remove_file(path).unwrap();
+    }
+}
