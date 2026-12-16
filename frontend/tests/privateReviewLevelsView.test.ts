@@ -275,7 +275,8 @@ describe('private measurements are retired with the page', () => {
       send(data: string) {
         const type = JSON.parse(data).type
         frames.push(type)
-        if (type === 'live_ack') visibleOnAck.push(!!target.querySelector('.signal-levels, .text-pairs, .signal-pairs, .rate-replay'))
+        if (type === 'live_ack') visibleOnAck.push(!!target.querySelector(
+          '.signal-levels, .text-pairs, .signal-pairs, .rate-replay, .signal-guide, .signal-step'))
       }
     })
     const receive = (value: object) => live.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(value) }))
@@ -346,6 +347,9 @@ describe('private measurements are retired with the page', () => {
       text.querySelector<HTMLElement>('.jumps > summary')!.click()
       expect(text.querySelector('details.jumps[open] button')).not.toBeNull()
       expect(target.textContent).toContain(trial.text)
+      target.querySelector<HTMLElement>('.signal-guide > summary')!.click()
+      target.querySelector<HTMLButtonElement>('.signal-guide button')!.click()
+      expect(target.querySelector('.signal-step')?.textContent).toContain('racha tenue')
       expect(subscribed).toContain('nexa-review-pause')
       if (reason === 'pause') pause.onmessage!()
       else if (reason === 'expiry') {
@@ -356,6 +360,7 @@ describe('private measurements are retired with the page', () => {
       else window.dispatchEvent(new Event('pagehide'))
       await vi.waitFor(() => expect(visibleOnAck).toEqual([false]))
       expect(target.querySelector('.review-text, .signal-levels, .text-pairs, .signal-pairs, .rate-replay, audio, video')).toBeNull()
+      expect(target.querySelector('.signal-guide, .signal-step')).toBeNull()
       expect(target.textContent).not.toContain('duración ×1,1')
       expect(target.textContent).not.toContain('Otra prueba.')
       expect(target.textContent).not.toContain('32.000 muestras')

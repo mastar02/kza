@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { flushSync } from 'svelte'
+  import { signalGuide, type SignalRoute } from '../lib/privateSignalGuide'
   import PrivateWords from './PrivateWords.svelte'
   import PrivateSignalLevels from './PrivateSignalLevels.svelte'
   import PrivateSignalPairs from './PrivateSignalPairs.svelte'
@@ -48,7 +50,35 @@
   })
   let review: HTMLElement
   let jumpSource: SignalSection = 'signal'
+  const routes = $derived(signalGuide(page.rows))
+  const paths = ['requests', 'ambient'] as const
+  const labels = { requests: 'Pedidos y audios incompletos', ambient: 'Conversaciones' }
+  let cursor = $state<{ route: SignalRoute; index: number }>()
+  const step = $derived(cursor && routes[cursor.route][cursor.index])
+  $effect.pre(() => {
+    // Positions and open comparisons belong to exactly one private page.
+    void page
+    cursor = undefined
+    jumpSource = 'signal'
+  })
+  function visit(route: SignalRoute, index: number) {
+    if (!routes[route][index]) return
+    flushSync(() => { cursor = { route, index } })
+    focusStep()
+  }
+  function focusStep() {
+    review.querySelector<HTMLElement>('.signal-step > p')?.focus()
+  }
+  function finish() {
+    cursor = undefined
+    const guide = review.querySelector<HTMLDetailsElement>('.signal-guide')
+    if (guide) {
+      guide.open = false
+      guide.querySelector('summary')?.focus()
+    }
+  }
   function jump(position: number, source: SignalSection) {
+    cursor = undefined
     const article = review.querySelectorAll(':scope > article')[position]
     const detail = article?.querySelector<HTMLDetailsElement>('.signal-trials')
     if (detail) {
@@ -59,6 +89,7 @@
   }
   function returnToPairs(event: KeyboardEvent) {
     if (event.key !== 'Escape') return
+    if (step) return focusStep()
     const active = review.querySelector<HTMLElement>('.signal-pairs[open] > summary')
     const text = review.querySelector<HTMLElement>('.text-pairs[open] > summary')
     const ambient = review.querySelector<HTMLElement>('.ambient-signals[open] > summary')
@@ -159,14 +190,51 @@
     <button disabled={busy} onclick={() => load(0)}>Ver los más recientes</button>
   </div>
   {#key page}
+    {#if routes.requests.length || routes.ambient.length}
+      <details class="signal-guide" ontoggle={event => { if (!event.currentTarget.open) cursor = undefined }}>
+        <summary>Recorrer indicios de señal de esta página</summary>
+        <p>Se recorre cada tramo señalado una vez y en el orden de la página.
+          Revisá los canales, los niveles sin ajustes y el ensayo OWW cuando estén disponibles.</p>
+        <p class="muted">Se omiten las mediciones ausentes. Un indicio puede deberse a una pausa, al ruido o al procesamiento.
+          Por sí solo no confirma una falla, una voz ni una activación.</p>
+        <div class="button-row">
+          {#each paths as path}
+            {@const total = routes[path].length}
+            {#if total}
+              <button type="button" onclick={() => visit(path, 0)}>{labels[path]} · {total} {total === 1 ? 'tramo' : 'tramos'}</button>
+            {/if}
+          {/each}
+        </div>
+      </details>
+    {/if}
     <PrivateSignalPairs rows={page.rows} {jump} />
   {/key}
-  {#each groups as entry (entry.row.index)}
+  {#each groups as entry, position (entry)}
     {@const row = entry.row}
     {@const evaluation = row.evaluation}
     {@const precise = row.kind === 'incomplete' || (row.kind === 'conversation' && !!row.signal_trials)}
     {#if entry.first}
       <h5>{row.session === row.index ? 'Inicio de charla' : 'Charla en curso'} · {time.format(row.at)}</h5>
+    {/if}
+    {#if cursor && step?.position === position}
+      {@const route = cursor.route}
+      {@const index = cursor.index}
+      {@const total = routes[route].length}
+      <div class="signal-step">
+        <p tabindex="-1">
+          <strong>Tramo {position + 1} · {labels[route]} · {index + 1} de {total}</strong>
+          {#each step.notes as note}
+            <span>{note}</span>
+          {/each}
+        </p>
+        <div class="button-row">
+          {#if total > 1}
+            <button type="button" disabled={index === 0} onclick={() => visit(route, index - 1)}>Anterior</button>
+            <button type="button" disabled={index + 1 === total} onclick={() => visit(route, index + 1)}>Siguiente</button>
+          {/if}
+          <button type="button" onclick={finish}>Terminar recorrido</button>
+        </div>
+      </div>
     {/if}
     <article class:attempt={row.kind !== 'conversation'}>
       <header>
@@ -293,15 +361,19 @@
           </dl>
         </details>
       {/if}
-      {#key page}
-        <PrivateWords {row} />
-      {/key}
+      <PrivateWords {row} />
     </article>
   {/each}
 </section>
 
 <style>
   .review-text { margin-block: 1rem; min-width: 0; container-type: inline-size }
+  .signal-guide, .signal-step { margin-block: .65rem; overflow-wrap: anywhere; font-size: .88rem }
+  .signal-guide summary { cursor: pointer; padding-block: .55rem; min-block-size: 2.6rem; color: var(--accent); font-size: 1rem }
+  .signal-guide button { min-inline-size: 0; text-align: start }
+  .signal-step { padding: .6rem .8rem; border-inline-start: 3px solid var(--accent); background: var(--raised); border-radius: .4rem }
+  .signal-step p { scroll-margin-block: 6rem; margin-block: 0 .6rem }
+  .signal-step span { display: block; margin-block-start: .25rem }
   h4, h5 { font-size: 1rem; margin-block: 1.3rem .65rem }
   article { padding: .85rem 1rem; border-inline-start: 2px solid var(--line); margin: .55rem 0; overflow-wrap: anywhere }
   article.attempt { border: 1px solid var(--line); border-radius: .65rem }

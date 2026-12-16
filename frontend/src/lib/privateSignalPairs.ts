@@ -11,6 +11,14 @@ export type Difference = {
   crossing: Side | null
 }
 
+// Compare the same head in two measured views, before display rounding.
+export function exclusiveCrossing(base?: SignalReading, other?: SignalReading): Side | null {
+  if (!base?.replay || !other?.replay) return null
+  const first = Math.fround(base.replay.primary_peak) >= primaryReference
+  const second = Math.fround(other.replay.primary_peak) >= primaryReference
+  return first === second ? null : first ? 'active' : 'variant'
+}
+
 function side() {
   return { texts: 0, exclusive: 0, measured: 0, rails: 0, zeros: 0 }
 }
@@ -56,9 +64,7 @@ export function signalPairs(rows: readonly PrivateRow[]) {
       } else if (base.status === 'done') text = 'active'
       else if (other.status === 'done') text = 'variant'
 
-      const first = Math.fround(base.replay.primary_peak) >= primaryReference
-      const second = Math.fround(other.replay.primary_peak) >= primaryReference
-      const crossing = first === second ? null : first ? 'active' : 'variant'
+      const crossing = exclusiveCrossing(base, other)
       if (crossing === 'active') active.exclusive++
       if (crossing === 'variant') variant.exclusive++
       if (text || crossing) {
