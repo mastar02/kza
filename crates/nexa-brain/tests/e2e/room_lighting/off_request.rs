@@ -160,6 +160,103 @@ async fn a_named_off_after_a_confirmed_local_on_uses_the_same_single_permit() ->
     Ok(())
 }
 
+// OF5-R. Consume the real one-shot opportunity created by a confirmed
+// switch, with both model URLs and every service call confined to this mock.
+async fn after_confirmed_switch(
+    on: bool,
+    text: &str,
+) -> Result<(Value, Vec<String>, Option<String>)> {
+    let (mut h, ha, mut events) = if on {
+        let (mut h, ha) = setup_fixture(Mode::Healthy, false, 1, true).await?;
+        private_review::private_mode(&mut h, true).await?;
+        let events = room_events(&mut h).await?;
+        (h, ha, events)
+    } else {
+        lit_desk().await?
+    };
+    let chunk = json!({"choices":[{"delta":{"content":"Respuesta del modelo de prueba."}}]});
+    Mock::given(method("POST"))
+        .and(path(MODEL))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
+        )
+        .mount(&ha)
+        .await;
+    let first = if on { "Nexa, prendé la luz" } else { VOSEO };
+    h.capture_clip(first, primary(&h, "prime", "")).await?;
+    assert_eq!(turn(&mut events, "prime").await?["admitted"], true);
+    let state = if on { "encendida" } else { "apagada" };
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        format!("Luz {state} en el escritorio.")
+    );
+    h.playback().await?;
+    for status in ["started", "completed"] {
+        let msg = event(&mut events, Event::Tts, "prime").await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&msg.payload_json)?["status"],
+            status
+        );
+    }
+    let before = sent(&ha).await.len();
+    h.clock.advance(3);
+    let mut clip = primary(&h, "next", "");
+    clip.kind = Kind::FollowUp.into();
+    clip.wake_score = 0.0;
+    clip.uncontested_wake = false;
+    clip.follow_up_of = "prime".into();
+    h.capture_clip(text, clip).await?;
+    let row = turn(&mut events, "next").await?;
+    let reply = if row["admitted"] == true {
+        let reply = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        Some(reply)
+    } else {
+        assert!(matches!(h.spoken.try_recv(), Err(Empty)));
+        None
+    };
+    assert_eq!(h.tail.requests.lock().await.len(), 1);
+    drop(events);
+    h.stop().await?;
+    Ok((
+        row,
+        sent(&ha).await.into_iter().skip(before).collect(),
+        reply,
+    ))
+}
+
+#[tokio::test]
+async fn a_retracted_native_switch_never_reaches_the_model_or_the_house() -> Result {
+    let mut leaked = Vec::new();
+    for (on, text) in [
+        (true, "Nexa, apagá la luz, mejor no"),
+        (false, "Nexa, prendé la luz, mejor no"),
+    ] {
+        let (row, posts, reply) = after_confirmed_switch(on, text).await?;
+        if row["admitted"] != false || !posts.is_empty() || reply.is_some() {
+            leaked.push((text, row, posts, reply));
+        }
+    }
+    assert!(leaked.is_empty(), "{leaked:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_native_switch_veto_preserves_a_question_and_ordinary_chat() -> Result {
+    let (row, posts, reply) = after_confirmed_switch(true, "Nexa, ¿qué hora es?").await?;
+    assert_eq!(row["path"], "PATH_TYPE_FAST_TIME", "{row}");
+    assert!(posts.is_empty());
+    assert!(reply.is_some_and(|text| text.starts_with("Son las")));
+    let (row, posts, reply) =
+        after_confirmed_switch(true, "Nexa, explicame qué significa mejor no").await?;
+    assert_eq!(row["path"], "PATH_TYPE_SLOW_LLM", "{row}");
+    assert_eq!(posts, [MODEL]);
+    assert!(reply.is_some());
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_the_fresh_wake_succeeds_after_the_clock_and_busy_secondary_is_silent() -> Result {
     use Kind::{Command, FollowUp, MultiRateWake};
