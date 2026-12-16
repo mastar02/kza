@@ -203,21 +203,20 @@ impl Brain {
             return false;
         };
         let end = body.strip_suffix(['.', '!']).unwrap_or(body);
-        let Some(core) = ["por favor, ", "por favor ", "porfa, ", "porfa "]
+        let leading = ["por favor, ", "por favor ", "porfa, ", "porfa "]
             .into_iter()
-            .find_map(|prefix| end.strip_prefix(prefix))
-            .or_else(|| {
-                [", por favor", " por favor", ", porfa", " porfa"]
-                    .into_iter()
-                    .find_map(|suffix| end.strip_suffix(suffix))
-            })
-        else {
+            .find_map(|prefix| end.strip_prefix(prefix));
+        let core = leading.unwrap_or_else(|| without_terminal_courtesy(body));
+        if core == body {
             return false;
-        };
+        }
         let Some((verb, target)) = core.split_once(' ') else {
             return false;
         };
+        // A leading courtesy and an attached pronoun are admitted for a
+        // named lamp only. Do not extend that shortcut to the room plan.
         location(room) == Some(target)
+            && !(leading.is_some() && verb.ends_with("me"))
             && matches!(
                 (command.operation, verb),
                 (
