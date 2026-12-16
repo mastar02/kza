@@ -1,0 +1,192 @@
+//! A slow CancelPlayback reply for A can overlap two queued, independent
+//! captures. B is a valid OFF with a quiet tail. C asks for the time (or is
+//! cut and rejected). The bug is B being reported as admitted, then cancelled
+//! before it submits anything, even when C never asks to undo or replace B.
+//! This probe never resends B or treats cancelling speech as a permission.
+
+use super::*;
+use nexa_brain::clients::{AudioClient, StreamOf, UdsAudio};
+use tokio::sync::{Mutex, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::Status;
+
+type Rpc<T> = std::result::Result<T, Status>;
+
+#[derive(Debug)]
+struct SlowFirstAck {
+    inner: UdsAudio,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[tonic::async_trait]
+impl AudioClient for SlowFirstAck {
+    async fn wait_for_command_tail(
+        &self,
+        request: v1::WaitForCommandTailRequest,
+    ) -> Rpc<v1::CommandTailResult> {
+        self.inner.wait_for_command_tail(request).await
+    }
+
+    async fn subscribe(&self, ambient: bool) -> Rpc<StreamOf<Rpc<v1::AudioUtterance>>> {
+        self.inner.subscribe(ambient).await
+    }
+
+    async fn play(&self, chunks: ReceiverStream<v1::PlayAudioChunk>) -> Rpc<v1::PlayAudioReceipt> {
+        self.inner.play(chunks).await
+    }
+
+    async fn cancel(&self, request: v1::CancelPlaybackRequest) -> Rpc<()> {
+        let hold = self.release.lock().await.take();
+        self.inner.cancel(request).await?;
+        if let Some(ack) = hold {
+            ack.await.map_err(|_| Status::cancelled("probe released"))?;
+        }
+        Ok(())
+    }
+}
+
+const TIME: &str = "Nexa, ¿qué hora es?";
+const ON: &str = "Nexa, prendé la luz";
+
+#[derive(Debug)]
+struct Trial {
+    later: Value,
+    playback: Value,
+    posts: Vec<String>,
+    checks: Vec<String>,
+}
+
+async fn probe(text: &str, cut: bool) -> Result<Trial> {
+    let (release, hold) = oneshot::channel();
+    let (mut h, ha) = setup_with_audio(
+        Mode::Healthy,
+        false,
+        1,
+        true,
+        |_| {},
+        |inner| {
+            Arc::new(SlowFirstAck {
+                inner,
+                release: Mutex::new(Some(hold)),
+            })
+        },
+    )
+    .await?;
+    private_review::private_mode(&mut h, true).await?;
+    let mut seed = panel("seed", "turn_on");
+    seed.entity_id = LIGHT.into();
+    let receipt = h.client.execute_home_action(seed).await?.into_inner();
+    assert_eq!(receipt.status, "confirmed");
+    assert_eq!(sent(&ha).await, ["light/turn_on"]);
+
+    let direct = |id: &str| v1::AudioUtterance {
+        utterance_id: id.into(),
+        room_id: "escritorio".into(),
+        kind: Kind::Command.into(),
+        wake_score: 0.8,
+        uncontested_wake: true,
+        capture_epoch: 1,
+        ..Default::default()
+    };
+    let mut events = room_events(&mut h).await?;
+    let mut outcome = room_events(&mut h).await?;
+    let speaker = h.next_stop.clone();
+    let playing = speaker.lock().await;
+    h.capture_clip(TIME, direct("a")).await?;
+    let _ = event(&mut events, Event::Tts, "a").await?;
+    assert!(receive(&mut h.spoken).await?.starts_with("Son las"));
+    let audio = receive(&mut h.played).await?;
+
+    // A backlog can deliver two distinct commands in quick succession.
+    // Keep separate capture times in the fake clock and a valid quiet
+    // result for B. Only the first cancellation acknowledgement is gated.
+    h.clock.advance(4);
+    h.tail.answer("b", v1::CommandTailState::Quiet).await;
+    h.capture_clip("Nexa, apagá la luz", direct("b")).await?;
+    h.clock.advance(4);
+    let mut next = direct("c");
+    next.leading_speech_cut = cut;
+    h.capture_clip(text, next).await?;
+    h.clock.advance(2);
+    let first = event(&mut events, Event::Turn, "b").await?;
+    let off: Value = serde_json::from_str(&first.payload_json)?;
+    assert_eq!(off["admitted"], true, "{off}");
+    assert_eq!(off["path"], "PATH_TYPE_FAST_DOMOTICS");
+    let cancel = receive(&mut h.cancelled).await?;
+    assert_eq!(cancel.barge_in_token, audio.barge_in_token);
+    let second = event(&mut events, Event::Turn, "c").await?;
+    let later: Value = serde_json::from_str(&second.payload_json)?;
+    assert!(
+        release.send(()).is_ok(),
+        "CancelPlayback deadline hit before the probe"
+    );
+    drop(playing);
+
+    // Observe B through its terminal event, even if it never started speaking.
+    let playback = loop {
+        let tts = event(&mut outcome, Event::Tts, "b").await?;
+        let data: Value = serde_json::from_str(&tts.payload_json)?;
+        if data["status"] != "started" {
+            break data;
+        }
+    };
+    if text == TIME || text == ON {
+        let spoken = receive(&mut h.spoken).await?;
+        if cut {
+            assert_eq!(spoken, "Luz apagada en el escritorio.");
+        } else if text == TIME {
+            assert!(spoken.starts_with("Son las"));
+        } else {
+            assert_eq!(spoken, "Luz encendida en el escritorio.");
+        }
+    }
+    let checks = h
+        .tail
+        .requests
+        .lock()
+        .await
+        .iter()
+        .map(|r| r.utterance_id.clone())
+        .collect();
+    drop((events, outcome));
+    h.stop().await?;
+    // Omit only the verified panel seed. Keep model requests visible too.
+    let posts = sent(&ha).await.into_iter().skip(1).collect();
+    Ok(Trial {
+        later,
+        playback,
+        posts,
+        checks,
+    })
+}
+
+#[tokio::test]
+#[ignore = "Product probe: a queued clock query cancels an admitted OFF before its first POST"]
+async fn a_later_clock_query_while_cancelling_speech_keeps_the_admitted_off() -> Result {
+    for cut in [true, false] {
+        let trial = probe(TIME, cut).await?;
+        assert_eq!(trial.later["admitted"], !cut, "{trial:?}");
+        if cut {
+            assert_eq!(trial.later["reason"], "preceding_speech_cut");
+            assert_eq!(trial.playback["status"], "completed");
+        } else {
+            assert_eq!(trial.later["path"], "PATH_TYPE_FAST_TIME");
+        }
+        assert_eq!(trial.checks, ["b"]);
+        assert_eq!(trial.posts, ["light/turn_off"], "cut={cut}, {trial:?}");
+    }
+    Ok(())
+}
+
+// An independently authorised opposite command must not also send the
+// stale OFF. It has its own Quiet result and targets the same simulated lamp.
+#[tokio::test]
+async fn opposite_request_supersedes_the_pending_off() -> Result {
+    let trial = probe(ON, false).await?;
+    assert_eq!(trial.later["admitted"], true, "{trial:?}");
+    assert_eq!(trial.later["path"], "PATH_TYPE_FAST_DOMOTICS");
+    assert_eq!(trial.checks, ["b", "c"]);
+    assert_eq!(trial.playback["status"], "cancelled");
+    assert_eq!(trial.posts, ["light/turn_on"]);
+    Ok(())
+}

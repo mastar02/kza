@@ -767,7 +767,7 @@ impl Harness {
         Self::start_options(|_| {}, false, Vec::new(), false, frames, client).await
     }
 
-    async fn start_options(
+    pub(super) async fn start_options(
         configure: impl FnOnce(&mut LoadedBundle),
         ha: bool,
         hits: Vec<MemorySearchHit>,
