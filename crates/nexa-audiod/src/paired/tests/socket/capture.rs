@@ -15,6 +15,7 @@ use tokio_stream::StreamExt;
 
 mod coverage;
 mod floor;
+mod peer;
 
 struct Mic(mpsc::Receiver<f32>);
 

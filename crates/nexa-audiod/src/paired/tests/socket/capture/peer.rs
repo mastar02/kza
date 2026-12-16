@@ -1,0 +1,255 @@
+//! HF5 races at the capture / private worker boundary. The signal, listener
+//! and review grant are synthetic. Use the real encrypted ring and worker.
+use super::*;
+use crate::grpc::AmbientDemand;
+use crate::runtime::{AmbientStamp, PrimaryStep};
+use nexa_proto::v1::PrivatePeerVoice;
+use std::sync::mpsc as sync;
+
+const GENERATION: u64 = 9;
+const PID: i32 = 123;
+
+// The worker acknowledges each barrier from *inside* the native call.
+// Some(bit) deliberately returns that result even if consent has vanished.
+struct Gate(sync::Sender<(Option<bool>, oneshot::Sender<bool>)>);
+
+impl Gate {
+    async fn step(&self, finish: Option<bool>) -> bool {
+        let (tx, rx) = oneshot::channel();
+        self.0.send((finish, tx)).unwrap();
+        rx.await.unwrap()
+    }
+}
+
+fn prior(ms: u64) -> AmbientStamp {
+    let mut stamp = AmbientStamp::now();
+    stamp.at -= Duration::from_millis(ms);
+    stamp.unix_ms -= ms;
+    stamp.source_bound_ms = stamp.unix_ms;
+    stamp
+}
+
+struct InputFrames {
+    tx: CaptureProducer,
+    rx: CaptureConsumer,
+    source: Registration,
+    _room: watch::Sender<bool>,
+    demand: watch::Sender<AmbientDemand>,
+    entered: mpsc::UnboundedReceiver<Gate>,
+    number: u64,
+}
+
+impl InputFrames {
+    fn new() -> Self {
+        let (entered, pending) = mpsc::unbounded_channel();
+        let hub = Hub {
+            peer: Some(Arc::new(move |pcm, valid| {
+                assert!(valid());
+                assert_eq!(pcm.len(), 25 * N * 2);
+                assert!(
+                    pcm.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|x| *x == 512_i16.to_le_bytes())
+                );
+                let (tx, rx) = sync::channel();
+                entered.send(Gate(tx)).unwrap();
+                loop {
+                    // Bound even a regression that blocks the capture thread.
+                    let (finish, checked) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    checked.send(valid()).unwrap();
+                    if finish.is_some() {
+                        return finish;
+                    }
+                }
+            })),
+            ..Default::default()
+        };
+        let (mut tx, mut rx) = capture_ring();
+        let (room, closed) = watch::channel(false);
+        let source = hub.register(&mut tx, ROOM, 0, closed).unwrap();
+        rx.compare_during(Some(GENERATION));
+        Self {
+            tx,
+            rx,
+            source,
+            _room: room,
+            demand: watch::channel(AmbientDemand::for_test(GENERATION)).0,
+            entered: pending,
+            number: 0,
+        }
+    }
+
+    // Hold the listener, open stream, status and keys for exactly this window.
+    fn open(&self, nonce: u8) -> impl Send + 'static + use<> {
+        let hub = &self.source.hub;
+        let subscription = hub.add(PID).unwrap();
+        let (state, status) = watch::channel(CaptureControlStatus {
+            phase: CapturePhase::Running.into(),
+            ..Default::default()
+        });
+        let (tx, rx) = mpsc::channel(1);
+        let (mut sink, output) = incomplete::outgoing(rx, || true);
+        sink.scope = Some(incomplete::Scope::new(
+            subscription.instance.clone(),
+            status,
+        ));
+        let mut window = Window::new(hub.clone(), 0);
+        window.incomplete = Some(sink);
+        // Leave room for a frame already 500 ms old, still inside its
+        // 2 s frame and grant budgets, with both clocks kept in sync.
+        let opened = prior(750);
+        let mut permit = ReviewGrant {
+            session: vec![nonce; 16],
+            since_unix_ms: opened.unix_ms - 1,
+            issued_at_unix_ms: opened.unix_ms,
+            ..grant()
+        };
+        let keys = pair::incomplete::issue(&mut permit).unwrap();
+        window.refresh_at(permit, opened.unix_ms, opened).unwrap();
+        (window, subscription, tx, output, state, keys)
+    }
+
+    // Only the measured low streak needs stereo PCM. Other eligible frames
+    // advance the real permit, warm-up and block counter without a pair.
+    fn frames(&mut self, n: usize, low: bool, bound: AmbientStamp) {
+        let demand = self.demand.subscribe();
+        for _ in 0..n {
+            self.number += 1;
+            let position = Position {
+                number: self.number,
+                span: 1,
+                bound,
+            };
+            let probe = self.source.probe(position, 0, GENERATION, &demand).unwrap();
+            if !low {
+                probe.finish(Some(bound), 0., Some(false));
+                continue;
+            }
+            assert!(probe.active());
+            let before = self.tx.stereo_snapshot(Some(0));
+            self.tx
+                .try_push_compared(&[0.; N], [[0, 512]; N].as_flattened(), 0, before)
+                .unwrap();
+            assert_eq!(self.rx.try_read(&mut [0.; N]), N);
+            let pair = self.rx.take_channels(Some(GENERATION)).unwrap();
+            probe.finish_frame(
+                Some(bound),
+                0.,
+                Some(false),
+                PrimaryStep::Idle,
+                true,
+                Some((pair.floor(true), pair, &self.source)),
+            );
+        }
+    }
+
+    async fn gate(&mut self) -> Gate {
+        timeout(Duration::from_secs(2), self.entered.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn joined(&mut self) {
+        // Poll exactly once to completion, without holding the lock across
+        // await. Only capture itself can reclaim the finished slot.
+        let job = std::future::poll_fn(|cx| {
+            let mut slot = self.source.peer_job.lock().unwrap();
+            std::pin::Pin::new(slot.as_mut().unwrap()).poll(cx)
+        });
+        timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
+        assert!(self.entered.try_recv().is_err());
+    }
+
+    fn closed(&self, frames: u64, opportunities: u64, assessed: u64, speech_like: u64) {
+        let current = self.source.hub.coverage(ROOM, 0, GENERATION).unwrap();
+        assert_eq!(current.measured_frames, frames);
+        assert_eq!(
+            current.channel_floor.unwrap().peer_voice,
+            Some(PrivatePeerVoice {
+                opportunities,
+                assessed,
+                speech_like,
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn busy_slot_does_not_queue_or_block_capture_or_rewrite_a_closed_block() {
+    let mut input = InputFrames::new();
+    let _grant = input.open(7);
+    input.frames(32, false, prior(0));
+    input.frames(75, true, prior(0));
+    let gate = input.gate().await;
+    input.frames(25, true, prior(0));
+    input.frames(650, false, prior(0));
+    input.closed(750, 2, 0, 0);
+    assert!(gate.step(Some(true)).await);
+    input.joined().await;
+    input.closed(750, 2, 0, 0);
+    input.frames(750, false, prior(0));
+    input.closed(1500, 2, 1, 1);
+}
+
+#[tokio::test]
+async fn revoked_in_flight_cannot_charge_an_opportunity_of_the_next_grant() {
+    let mut input = InputFrames::new();
+    let old = input.open(7);
+    input.frames(32 + 675, false, prior(0));
+    let bound = prior(0);
+    input.frames(75, true, bound);
+    let gate = input.gate().await;
+    input.closed(750, 1, 0, 0);
+    assert!(gate.step(None).await);
+    // Remove just the witness first. The epoch, demand, lease and task
+    // are unchanged, so the clock and the ring cannot explain this veto.
+    let _replacement = input.source.hub.add(PID).unwrap();
+    assert!(!gate.step(None).await);
+    assert!(bound.at.elapsed() < Duration::from_millis(500));
+    assert!(input.source.hub.coverage(ROOM, 0, GENERATION).is_none());
+    drop(old);
+    let _new = input.open(8);
+    assert!(input.source.hub.coverage(ROOM, 0, GENERATION).is_none());
+    input.frames(32 + 675, false, prior(0));
+    input.frames(75, true, prior(0));
+    input.closed(750, 1, 0, 0);
+    assert!(!gate.step(Some(true)).await);
+    input.joined().await;
+
+    input.frames(25, true, prior(0));
+    let fresh = input.gate().await;
+    assert!(fresh.step(Some(false)).await);
+    input.joined().await;
+    input.frames(725, false, prior(0));
+    input.closed(1500, 2, 1, 0);
+}
+
+#[tokio::test]
+async fn deadline_is_charged_to_the_source_before_and_during_the_call() {
+    let mut input = InputFrames::new();
+    let _grant = input.open(7);
+    let aged = prior(500);
+    input.frames(32, false, aged);
+    input.frames(75, true, aged);
+    // A worker ran and returned without entering the model.
+    input.joined().await;
+    let bound = prior(0);
+    input.frames(25, true, bound);
+    let gate = input.gate().await;
+    assert!(gate.step(None).await);
+    // Wait only for the absolute deadline under test. The grant stays live.
+    let deadline = bound.at + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        tokio::time::sleep_until(deadline.into()).await;
+    }
+    assert!(!gate.step(Some(true)).await);
+    input.joined().await;
+    input.frames(25, true, prior(0));
+    let fresh = input.gate().await;
+    assert!(fresh.step(Some(true)).await);
+    input.joined().await;
+    input.frames(625, false, prior(0));
+    input.closed(750, 3, 1, 1);
+}
