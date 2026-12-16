@@ -550,3 +550,5 @@ fn a_fallback_clock_can_still_veto_duplicates_and_select_an_uncontested_capture(
         check(next, timer(t, 2080, 3040), prior.then_some("living"));
     }
 }
+
+mod retired;
