@@ -5,6 +5,9 @@ use v1::CommandTailState as Tail;
 
 const ID: &str = "punctuation";
 
+#[path = "named_courtesy.rs"]
+mod named_courtesy;
+
 fn clip(score: f32) -> v1::AudioUtterance {
     v1::AudioUtterance {
         room_id: "escritorio".into(),
