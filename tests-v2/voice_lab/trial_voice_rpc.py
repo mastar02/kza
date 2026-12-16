@@ -25,6 +25,18 @@ from hybrid_run import encode, sha
 from phase_repeat_inputs import parse
 
 
+REPORT_LIMIT = 2**20
+# Never print strings supplied by files, exceptions or model packages.
+PUBLIC_CODES = frozenset(
+    """ac4d_arm ac4d_changed ac4d_changed_reference ac4d_comparison ac4d_delta
+    ac4d_destination ac4d_diagnostics ac4d_dir ac4d_direct_time ac4d_environment
+    ac4d_gpu ac4d_half ac4d_import ac4d_json ac4d_mismatch ac4d_no_reply ac4d_order
+    ac4d_origin ac4d_pair ac4d_pairs ac4d_pcm ac4d_protocol ac4d_publish ac4d_record
+    ac4d_reference ac4d_reply ac4d_report ac4d_root ac4d_seal ac4d_shared ac4d_silero
+    ac4d_size ac4d_socket ac4d_spurious_delta ac4d_warm_review""".split()
+)
+
+
 class Arm:
     """Reuse the original request and deadlines. Only B asks for activity."""
 
@@ -130,8 +142,10 @@ async def worker(refs: list[inputs.Reference], models: Path) -> dict:
         log.removeHandler(diag)
         log.setLevel(level)
         log.propagate = propagate
-        rt.close()
-        await rt.review.wait_closed()
+        try:
+            rt.close()
+        finally:
+            await rt.review.wait_closed()
     return dict(
         **results,
         load_ns=load_ns,
@@ -140,18 +154,15 @@ async def worker(refs: list[inputs.Reference], models: Path) -> dict:
     )
 
 
-def report(
-    meta: dict, reference_sha256: str, refs: list[inputs.Reference], observed: dict
-) -> dict:
-    """Rebuild a deterministic report from sealed transport observations."""
+def _contract() -> dict:
+    # v1 reported ambiguous even/odd labels. The actual order and pinned
+    # preregistration have always used the sum of both zero-based ordinals.
     return dict(
-        schema="nexa-synthetic-trial-voice-rpc-v1",
+        schema="nexa-synthetic-trial-voice-rpc-v2",
         synthetic_only=True,
         production_authorized_by_report=False,
-        origin=meta,
-        reference_sha256=reference_sha256,
         settings=dict(
-            profiles=inputs.PROFILES,
+            profiles=list(inputs.PROFILES),
             indices=list(sr.INDICES),
             epsilon=sr.EPS,
             voice_recipe="silero80-v1",
@@ -161,29 +172,106 @@ def report(
             voice_s=inputs.review._TRIAL_VOICE_MAX_S,
             margin_s=inputs.review._REPLY_MARGIN_S,
             warm_order="AB",
-            even_order="AB",
-            odd_order="BA",
+            order=dict(
+                ordinal_base=0,
+                by="selected_crop_ordinal_plus_profile_ordinal",
+                even_sum="AB",
+                odd_sum="BA",
+            ),
             beam=5,
         ),
+    )
+
+
+def report(
+    meta: dict, reference_sha256: str, refs: list[inputs.Reference], observed: dict
+) -> dict:
+    """Rebuild a deterministic report from sealed transport observations."""
+    return dict(
+        **_contract(),
+        origin=meta,
+        reference_sha256=reference_sha256,
         observations=observed,
         summary=score.summarize(observed, refs),
     )
 
 
-def read(path: Path, digest: str) -> bytes:
-    """Read a private single-link report and check the external seal."""
-    require(
-        re.fullmatch("[a-f0-9]{64}", digest)
-        and path.is_file()
-        and path == exp.outside(path)
-        and stat.S_IMODE(path.stat().st_mode) == 0o600
-        and path.stat().st_nlink == 1
-        and 0 < path.stat().st_size < 2**20,
-        "ac4d_report",
+def _identity(info: os.stat_result) -> tuple:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_uid,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
     )
-    raw = path.read_bytes()
+
+
+def read(path: Path, digest: str) -> bytes:
+    """Read only the checked regular file, even if the name is replaced."""
+    try:
+        require(
+            type(digest) is str
+            and re.fullmatch("[a-f0-9]{64}", digest)
+            and not path.is_symlink()
+            and path == exp.outside(path),
+            "ac4d_report",
+        )
+        named = path.lstat()
+        require(stat.S_ISREG(named.st_mode), "ac4d_report")
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            require(
+                _identity(info) == _identity(named)
+                and stat.S_ISREG(info.st_mode)
+                and stat.S_IMODE(info.st_mode) == 0o600
+                and info.st_uid == os.geteuid()
+                and info.st_nlink == 1
+                and 0 < info.st_size < REPORT_LIMIT,
+                "ac4d_report",
+            )
+            with os.fdopen(fd, "rb", buffering=0, closefd=False) as handle:
+                raw = handle.read(info.st_size + 1)
+            require(
+                len(raw) == info.st_size
+                and path == exp.outside(path)
+                and _identity(os.fstat(fd))
+                == _identity(info)
+                == _identity(path.lstat()),
+                "ac4d_report",
+            )
+        finally:
+            os.close(fd)
+    except OSError:
+        raise Invalid("ac4d_report") from None
     require(sha(raw) == digest, "ac4d_seal")
     return raw
+
+
+def _decode(raw: bytes) -> dict:
+    contract = _contract()
+    try:
+        previous = parse(raw)
+        require(
+            type(previous) is dict
+            and previous.keys()
+            == contract.keys()
+            | {"origin", "reference_sha256", "observations", "summary"}
+            and all(
+                type(previous[k]) is dict for k in ("origin", "observations", "summary")
+            )
+            and type(previous["reference_sha256"]) is str
+            and re.fullmatch("[a-f0-9]{64}", previous["reference_sha256"])
+            and encode({k: previous[k] for k in contract}) == encode(contract)
+            and encode(previous) == raw,
+            "ac4d_record",
+        )
+    except (Invalid, ValueError, RecursionError, OverflowError):
+        raise Invalid("ac4d_json") from None
+    return previous
 
 
 def run(root: Path, output: Path, verify: str | None = None) -> str:
@@ -197,14 +285,12 @@ def run(root: Path, output: Path, verify: str | None = None) -> str:
         "ac4d_destination",
     )
     saved = read(output, verify) if verify is not None else None
+    previous = _decode(saved) if saved is not None else None
     bank = inputs.load(root)
-    if saved is not None:
-        previous = parse(saved)
-        require(
-            encode(previous) == saved and previous["origin"] == bank.meta, "ac4d_origin"
-        )
+    if previous is not None:
+        require(encode(previous["origin"]) == encode(bank.meta), "ac4d_origin")
     refs, times, pin = inputs.references(bank, timed=saved is None)
-    if saved is None:
+    if previous is None:
         observed = dict(**asyncio.run(worker(refs, bank.models)), direct_ns=times)
     else:
         observed = previous["observations"]
@@ -212,7 +298,7 @@ def run(root: Path, output: Path, verify: str | None = None) -> str:
     after = inputs.load(root)
     require(after.meta == bank.meta and after.stamps == bank.stamps, "ac4d_changed")
     if saved is None:
-        require(0 < len(raw) < 2**20, "ac4d_size")
+        require(0 < len(raw) < REPORT_LIMIT, "ac4d_size")
         publish(output, raw)
     else:
         require(raw == saved, "ac4d_mismatch")
@@ -248,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
     except Invalid as exc:
         code = str(exc)
         print(
-            code if re.fullmatch("[a-z0-9_]{1,64}", code) else "ac4d_invalid",
+            code if code in PUBLIC_CODES else "ac4d_invalid",
             file=sys.stderr,
         )
     except (Exception, KeyboardInterrupt):
