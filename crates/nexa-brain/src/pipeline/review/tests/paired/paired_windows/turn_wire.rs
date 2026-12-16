@@ -182,3 +182,85 @@ async fn ts48_wire_no_spare_budget_hides_only_the_new_trials() {
         wire["response"]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn voice_bounds_require_explicit_contiguous_capabilities_and_live_consent() {
+    let (_dir, r) = opened(true).await;
+    let mut body = exchange()["request"].take();
+    let rev = r.status(AT).await.revision;
+    body["revision"] = json!(rev);
+    body["voice_bounds"] = json!(true);
+    let wire = body.to_string();
+    let denied = |s: &str, code| assert_eq!(r.transcript_page(s, AT).unwrap_err().code(), code);
+    let invalid = tonic::Code::InvalidArgument;
+    let prefix = [
+        "quality_reasons",
+        "channel_timing",
+        "trial_voice",
+        "turn_signals",
+    ];
+    for missing in prefix {
+        let mut altered = body.clone();
+        altered.as_object_mut().unwrap().remove(missing).unwrap();
+        denied(&altered.to_string(), invalid);
+    }
+    for bad in [
+        json!(false),
+        Value::Null,
+        json!("true"),
+        json!(1),
+        json!({}),
+        json!([]),
+    ] {
+        body["voice_bounds"] = bad;
+        denied(&body.to_string(), invalid);
+    }
+    denied(
+        &format!(r#"{},"voice_bounds":true}}"#, wire.trim_end_matches('}')),
+        invalid,
+    );
+    denied(
+        &json!([
+            "private_review",
+            "living",
+            rev,
+            0,
+            true,
+            true,
+            true,
+            true,
+            true
+        ])
+        .to_string(),
+        invalid,
+    );
+    assert!(r.transcript_page(&wire, AT).is_ok());
+    let _changing = r.register_change().unwrap();
+    denied(&wire, tonic::Code::FailedPrecondition);
+}
+
+#[tokio::test(start_paused = true)]
+async fn voice_bounds_on_recovered_and_follow_up_turns_only_extend_measured_views() {
+    let (_dir, r) = opened(true).await;
+    stage_turn(&r, UtteranceKind::RecoveredCommand, true);
+    stage_turn(&r, UtteranceKind::FollowUp, true);
+    let before = r.status(AT).await;
+    let mut wire = exchange();
+    wire["request"]["revision"] = json!(before.revision);
+    wire["request"]["voice_bounds"] = json!(true);
+    let body = wire["request"].to_string();
+    let read = |at| serde_json::from_str::<Value>(&r.transcript_page(&body, at).unwrap()).unwrap();
+    // The older TS48 exchange includes a quality failure and a timeout.
+    // Only the quality failure has a valid replay and its own measurements.
+    for row in wire["response"]["rows"].as_array_mut().unwrap() {
+        for profile in ["neutral", "peak"] {
+            row["signal_trials"][profile]["trial_voice"]["bounds"] =
+                json!({"first":1,"last":1,"first_strong":1,"last_strong":1});
+        }
+    }
+    assert_eq!(read(AT), wire["response"]);
+    assert_eq!(r.status(AT).await, before);
+    r.forget(&turn().utterance_id);
+    assert_eq!(read(AT), json!({"rows":[wire["response"]["rows"][0]]}));
+    assert_eq!(read(86_352_000), json!({"rows":[]}));
+}
