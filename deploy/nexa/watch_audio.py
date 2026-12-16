@@ -627,6 +627,18 @@ _FLOOR = (
     "runs",
 )
 _HF4_FLOOR = dict.fromkeys(range(1, len(_FLOOR) + 1), 0)
+_HF5_FLOOR = {**_HF4_FLOOR, 8: 2}
+_PEER_VOICE = ("opportunities", "assessed", "speech_like")
+_HF5_PEER = dict.fromkeys(range(1, len(_PEER_VOICE) + 1), 0)
+
+
+def _coverage_version(starts, floor, peer_voice):
+    modes = (starts, floor, peer_voice)
+    if any(type(flag) is not bool for flag in modes) or sum(modes) > 1:
+        raise ValueError()
+    if peer_voice:
+        return "hf5"
+    return "hf4" if floor else "pc2" if starts else "pc1"
 
 
 def starts_block(data, primary_frames):
@@ -646,8 +658,24 @@ def starts_block(data, primary_frames):
     return dict(zip(_STARTS, counts, strict=True))
 
 
-def _floor_counts(data, n):
-    row = singular(fields(data, _HF4_FLOOR))
+def _peer_counts(data, sustained, runs):
+    row = singular(fields(data, _HF5_PEER))
+    counts = [number(row.get(tag, 0)) for tag in _HF5_PEER]
+    opportunities, assessed, speech_like = counts
+    # Each run of s sustained frames contributes ceil(s / 25) opportunities.
+    # The first in every run costs one frame, all additional ones cost 25.
+    lower = max(runs, (sustained + 24) // 25)
+    upper = runs + (sustained - runs) // 25
+    if (
+        not lower <= opportunities <= upper
+        or not speech_like <= assessed <= opportunities
+    ):
+        raise ValueError()
+    return dict(zip(_PEER_VOICE, counts, strict=True))
+
+
+def _floor_counts(data, n, *, peer_voice):
+    row = singular(fields(data, _HF5_FLOOR if peer_voice else _HF4_FLOOR))
     counts = [number(row.get(tag, 0)) for tag in _HF4_FLOOR]
     paired, low, sustained, quiet, raised, strong, runs = counts
     # Every sustained run consumes 74 earlier low frames. Discontinuities
@@ -661,12 +689,16 @@ def _floor_counts(data, n):
         or strong > raised
     ):
         raise ValueError()
-    return {"measured_frames": n, **dict(zip(_FLOOR, counts, strict=True))}
+    result = {"measured_frames": n, **dict(zip(_FLOOR, counts, strict=True))}
+    if peer_voice:
+        if 8 not in row:
+            raise ValueError()
+        result.update(_peer_counts(row[8], sustained, runs))
+    return result
 
 
-def coverage_block(data, *, starts=False, floor=False):
-    if starts and floor:
-        raise ValueError()
+def coverage_block(data, *, starts=False, floor=False, peer_voice=False):
+    floor = _coverage_version(starts, floor, peer_voice) in ("hf4", "hf5")
     wires = _HF4_COVERAGE if floor else _PC2_COVERAGE if starts else None
     row = singular(fields(data, wires))
     if (starts and 11 not in row) or (floor and 12 not in row):
@@ -689,18 +721,17 @@ def coverage_block(data, *, starts=False, floor=False):
     ):
         raise ValueError()
     if floor:
-        return _floor_counts(paired, n)
+        return _floor_counts(paired, n, peer_voice=peer_voice)
     result = dict(zip(_COVERAGE, counts, strict=True))
     if starts:
         result["starts"] = starts_block(outcomes, p)
     return result
 
 
-def coverage_snapshot(channel, *, starts=False, floor=False):
-    if starts and floor:
-        raise ValueError()
-    strict = starts or floor
-    version = "hf4" if floor else "pc2" if starts else "pc1"
+def coverage_snapshot(channel, *, starts=False, floor=False, peer_voice=False):
+    version = _coverage_version(starts, floor, peer_voice)
+    strict = version != "pc1"
+    has_floor = version in ("hf4", "hf5")
     call = channel.unary_unary("/nexa.v1.AudioService/GetMicrophones")
     payload = call(
         b"",
@@ -716,11 +747,11 @@ def coverage_snapshot(channel, *, starts=False, floor=False):
                 if tag in seen:
                     raise ValueError()
                 seen.add(tag)
-            if floor and tag in (2, 5):
+            if has_floor and tag in (2, 5):
                 number(mic, 1 if tag == 2 else (1 << 32) - 1)
             continue
         data = microphone_fields(mic) if strict else singular(fields(mic))
-        if floor:
+        if has_floor:
             number(data.get(4, 0), 5)
             number(data.get(9, 0), 1)
             number(data.get(14, 0), 1)
@@ -737,8 +768,10 @@ def coverage_snapshot(channel, *, starts=False, floor=False):
                 or number(data[10]) >= 2000
             ):
                 raise ValueError()
-            block = coverage_block(data[18], starts=starts, floor=floor)
-            if floor and block["measured_frames"] > number(data.get(6, 0)):
+            block = coverage_block(
+                data[18], starts=starts, floor=floor, peer_voice=peer_voice
+            )
+            if has_floor and block["measured_frames"] > number(data.get(6, 0)):
                 raise ValueError()
             rooms[room] = block
     # Without a witnessed block, an old producer is indistinguishable.
@@ -747,10 +780,12 @@ def coverage_snapshot(channel, *, starts=False, floor=False):
     return {name.decode("ascii"): rooms[name] for name in ROOMS}
 
 
-def private_coverage(connect, *, starts=False, floor=False):
+def private_coverage(connect, *, starts=False, floor=False, peer_voice=False):
     try:
         with connect("audio") as audio:
-            result = coverage_snapshot(audio, starts=starts, floor=floor)
+            result = coverage_snapshot(
+                audio, starts=starts, floor=floor, peer_voice=peer_voice
+            )
     except Exception:
         # RPC failures and malformed payloads must not disclose their content.
         return 1
@@ -769,10 +804,12 @@ def local_channel(grpc, path):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["private-peer-voice"] and len(sys.argv) != 2:
+        raise SystemExit(2)
     try:
         import grpc
     except Exception:
-        if sys.argv[1:] == ["private-floor"]:
+        if sys.argv[1:] in (["private-floor"], ["private-peer-voice"]):
             raise SystemExit(1) from None
         raise
 
@@ -787,6 +824,8 @@ if __name__ == "__main__":
         raise SystemExit(private_coverage(client, starts=True))
     if sys.argv[1:] == ["private-floor"]:
         raise SystemExit(private_coverage(client, floor=True))
+    if sys.argv[1:] == ["private-peer-voice"]:
+        raise SystemExit(private_coverage(client, peer_voice=True))
     if sys.argv[1:] == ["human"]:
         with client("audio") as channel:
             print(datetime.now(timezone.utc).isoformat(timespec="seconds"))
