@@ -34,6 +34,12 @@ REASONS = set(
     speech_tail_unavailable speech_tail_expired verified_multi_rate_wake
     verified_multi_rate_query confirmed_light_followup exclaimed_light_switch
     direct_light_color local_home_state_query named_local_read
+    ask_explicit_room acoustic_state_query weak_named_fragment missing_scene_name
+    invalid_brightness_percentage invalid_temperature non_immediate:negation
+    non_immediate:subjunctive_cond non_immediate:report_of_speech
+    non_immediate:past_action non_immediate:future_action non_immediate:information_request
+    non_immediate:deferred non_immediate:reminder_request security_order
+    incomplete_home_command unresolved_room
 """.split()
 )
 COHORTS = ("lamp", "room", "other", "control")
@@ -326,7 +332,11 @@ def variants(group, mode, profile, field):
     for name, rows in subsets.items():
         item = counts(rows)
         if field == "tags":
-            item["sources_waves"] = evidence(rows)["sources_waves"]
+            signals = evidence(rows)
+            item.update(
+                signs_waves=signals["signs_waves"],
+                sources_waves=signals["sources_waves"],
+            )
         else:
             item["stage"] = hist(rows, "stage")
             item["failed_first_read"] = hist(

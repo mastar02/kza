@@ -59,6 +59,7 @@ def evaluate(root, work):
         state="complete",
         scope="synthetic_mock_only",
         brain_git=src.BRAIN,
+        release_contracts_sha256=src.RELEASE_CONTRACTS,
         production_authorized_by_report=False,
         physical_actions_measured=False,
         asr_measured=False,

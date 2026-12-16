@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-from pathlib import PurePosixPath
+import sys
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import experiment as exp
@@ -35,17 +36,40 @@ INPUT = {
     "h90-holdout": "67af9d428ac23c74987382cf3c033f9d786f0a8b8e15896cf28a4b27fa0ca265",
     "h90-tune": "76fb2f9c38504b2b24621e88277aac4dfc3e8976b28b1bf9606d66154aa47045",
 }
-HELPERS = (
-    "experiment corpus recognize measure rebind_reads ablate_transcript ctc_crops "
-    "initial_ctc nbest rate_views third_vote_inputs third_vote_report phase_repeat_inputs "
-    "word_context_score word_context_inputs paired_brain paired_brain_io "
-    "paired_brain_score pair_failure name_cover"
-).split()
-HELPERS_SHA = "d3063941c02e37b01cf22ecdee752642f94b89465f1fe3adc09685ba1618e94a"
+# The full set of local Python helpers imported by the CLI at BRAIN.
+HELPERS = """
+ablate_transcript bridge_proof bridge_proof_inputs causal_cover_cache contrast_names
+corpus ctc_crops experiment flow_pairs flow_pairs_analysis flow_pairs_bank
+flow_pairs_inputs flow_pairs_score initial_ctc island_reads island_reads_inputs
+island_reads_score measure name_controls name_cover nbest paced_brain
+paced_brain_inputs paced_tail paced_tail_score pair_failure pair_failure_inputs
+pair_failure_score paired_brain paired_brain_io paired_brain_score
+phase_repeat_inputs rate_views rebind_reads recognize session_brain session_inputs
+session_receipts session_score session_tail session_tail_inputs session_tail_score
+signal_views speech_islands speech_islands_report speech_islands_stream
+third_vote_inputs third_vote_report time_origin time_origin_score word_context_inputs
+word_context_score
+""".split()
+HELPERS_SHA = "842b10d06cfe07f83f44353e3932dbe3a784798e4575144348da8f760827d8a8"
+# Reference values from BRAIN. Never infer what ran from a future checkout.
+RELEASE_CONTRACTS = {
+    "crates/nexa-brain/tests/voice_lab.rs": "8f7815db80c3ced61d042cbf6b3aa47addaec88a02ec023198ad41eef0869e1b",
+    "crates/nexa-brain/src/pipeline/dispatch.rs": "a95c1697609e9a1bf602f9c7269d8c17001d3cf01465bfb704f5b589104ff039",
+    "crates/nexa-nlu/src/gate.rs": "f12d0e95384ee9038bd5a6e10532274e189366627dee2064698d1f7db99e91e5",
+    "crates/nexa-nlu/src/grammar/mod.rs": "73b9ee15a9a92daded0edc42dd50ab6eb486c719af0bbf93282c4afa2428a1fa",
+    "crates/nexa-proto/proto/nexa/v1/common.proto": "6ce888c4b8a9f7e2befe9f9fb2772eedd5dbbe3e0660e90e64e7f36536f7e9db",
+}
 SWITCHES = ("on", "off", "room_on", "room_off")
 
 
 def source():
+    require(
+        all(
+            Path(sys.modules[k].__file__).resolve() == exp.LAB / f"{k}.py"
+            for k in HELPERS
+        ),
+        "foreign_helpers",
+    )
     helpers = {f"{k}.py": exp.digest(exp.LAB / f"{k}.py") for k in HELPERS}
     require(fingerprint(helpers) == HELPERS_SHA, "wrong_helpers")
     files = (
@@ -179,6 +203,19 @@ def check_rebind(link, info, mode, events, reads, hashes):
                 link["cache_report_sha256"],
             )
         )
+        and all(
+            re.fullmatch("[0-9a-f]{64}", link["models"][k]["sha256"])
+            for k in ("vad", "onnxruntime", binder.MODEL, exp.PARAKEET)
+        )
+        and all(
+            re.fullmatch("[0-9a-f]{64}", native[key + "_sha256"])
+            and native[key + "_sha256"] == native["artifacts"][file]
+            for key, file in (
+                ("capture", "capture.jsonl"),
+                ("reads", "reads.jsonl"),
+                ("report", "report.json"),
+            )
+        )
         and ("probe" in link["models"]) == probe
         and all(
             same(link["models"][k], dict(files=3, sha256=v))
@@ -194,6 +231,8 @@ def check_rebind(link, info, mode, events, reads, hashes):
         == ref["capture_keys"]["asr_input_sha256"]
         == native["asr_input_sha256"]
         and same(link["clips"], len(reads))
+        and type(link["changed_onset_flags"]) is int
+        and 0 <= link["changed_onset_flags"] <= len(reads)
         and same(
             link["command_tail"],
             {
