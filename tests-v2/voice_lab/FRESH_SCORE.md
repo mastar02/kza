@@ -69,3 +69,29 @@ El informe omite textos, audio y series. Mide cruces acústicos. No observa
 órdenes admitidas, acciones, falsos positivos por hora ni resultados de una
 casa real. Aun sin bloqueos mantiene `opens_reserve=false` y
 `production_authorized_by_report=false`.
+
+### Lectura del informe
+
+- Cada corte de población contiene `arms.p12`, `arms.supplement` y
+  `arms.lm1`. Las tasas de `crossed`, `premature`, `in_window` y `late`
+  usan todos los ID del corte. `request_crossed` y `timely_requests`
+  usan sólo pedidos. El porcentaje queda nulo si el denominador es cero.
+  Los recuentos de `name` suman el total del corte, incluidos `missing`
+  y `no_name` para ausencia de cruce y cruce sin marca, respectivamente.
+- `timely_after_onset_ms` usa sólo pedidos oportunos de cada brazo.
+  `timely_delta_ms` calcula candidato menos referencia sobre los pedidos
+  oportunos comunes. Un valor negativo indica un cierre anterior.
+- `changes` lista ID por tipo de cambio. `paired` cuenta esas mismas
+  categorías en cada corte. `timely_gained` reúne `new_timely` y
+  `late_to_timely`. El bloqueo global `no_new_timely` carece de ID propio.
+  Una misma fila puede tener varios motivos. Consultar `by_id` para
+  identificar sus tiempos y marcas. `by_voice` usa índices de voz de
+  `"0"` a `"3"` según el inventario de síntesis.
+- `rival_pairs` contrasta un pedido oportuno con cualquier primer cruce
+  del rival fonético emparejado. Las cuatro categorías disjuntas son
+  `request_only`, `rival_only`, `both` y `neither`. Suman 192 por brazo.
+
+Desde `tests-v2/voice_lab`, ejecutar
+`python -B -m pytest -q test_fresh_score.py test_fresh_wake.py test_hybrid_wake.py`
+para comprobar con síntesis y puntuaciones ficticias la generación, las
+reglas causales y la comparación sin cargar modelos.
