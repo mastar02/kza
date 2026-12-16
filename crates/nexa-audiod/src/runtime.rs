@@ -1338,6 +1338,9 @@ struct Recording {
     // Keep transcription context out of arbitration and earcon eligibility.
     onset_samples: usize,
     leading_speech_cut: bool,
+    // A veto at publication only. Never change endpoint timing or move
+    // a primary claim to another room based on a preceding secondary.
+    disputed_tail_cut: bool,
     // An earlier, still pending secondary may own the omitted clause.
     // It can only retire the veto by publishing that exact endpoint.
     cut_owned_by: Option<u64>,
@@ -1367,6 +1370,7 @@ impl Recording {
             samples: Vec::new(),
             onset_samples: 0,
             leading_speech_cut: false,
+            disputed_tail_cut: false,
             cut_owned_by: None,
             ambiguous_source: false,
             score,
@@ -1436,6 +1440,10 @@ impl Recording {
         frame_rms(&self.samples[self.onset_samples..])
     }
 
+    fn clipped_prefix(&self) -> bool {
+        self.leading_speech_cut || self.disputed_tail_cut
+    }
+
     fn secondary_prefix(
         &mut self,
         mut guard: PrefixGuard,
@@ -1449,8 +1457,8 @@ impl Recording {
                 return false;
             }
             let newer = usize::try_from(frame - through - 1).unwrap_or(usize::MAX);
-            guard.retain_latest(newer);
-            newer >= kept && !guard.clipped_speech(kept)
+            let disputed = guard.retire_secondary(newer);
+            newer >= kept && !guard.clipped_speech(kept) && !disputed.clipped_tail(kept)
         });
     }
 
@@ -1472,6 +1480,7 @@ impl Recording {
         generation: Option<u64>,
     ) -> AudioUtterance {
         let start = self.audio_start_bound(AmbientStamp::now());
+        let leading_speech_cut = self.clipped_prefix();
         AudioUtterance {
             channels: self
                 .channels
@@ -1507,7 +1516,7 @@ impl Recording {
             speech_ratio: self.speech_ratio,
             continues_segment: self.continues_segment,
             uncontested_wake: self.uncontested_wake,
-            leading_speech_cut: self.leading_speech_cut,
+            leading_speech_cut,
             ambiguous_source: self.ambiguous_source,
         }
     }
@@ -1925,10 +1934,10 @@ impl SecondaryDelivery {
         frame: u64,
         preroll: &mut VecDeque<PrerollFrame>,
         guard: &mut PrefixGuard,
-    ) {
+    ) -> PrefixGuard {
         let through = self.0.swap(0, Ordering::Acquire);
         if through == 0 {
-            return;
+            return PrefixGuard::default();
         }
         // The verifier may finish many frames after the endpoint. Preserve
         // everything since then, even if a clock change removed its stamp.
@@ -1936,7 +1945,7 @@ impl SecondaryDelivery {
         let newer =
             usize::try_from(frame.saturating_sub(through).saturating_sub(1)).unwrap_or(usize::MAX);
         preroll.drain(..preroll.len().saturating_sub(newer));
-        guard.retain_latest(newer);
+        guard.retire_secondary(newer)
     }
 }
 
@@ -2560,7 +2569,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // Only crop when taking the primary. Until then, retain the
             // original quiet evidence for another independent onset.
             // This runs after the last await before the primary claim.
-            delivered.consume_before(ambient_clock.frame, &mut preroll, &mut prefix_guard);
+            let disputed =
+                delivered.consume_before(ambient_clock.frame, &mut preroll, &mut prefix_guard);
             service.record_wake(&room.room_id, WakeEvent::Detected);
             let floor = noise.floor();
             // Endpoint evidence always comes from the original 15-frame window.
@@ -2598,9 +2608,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             if interruption_frames != 0 {
                 incomplete.exclude_through(ambient_clock.frame);
             }
-            recording.leading_speech_cut = !speaking
-                && interruption_frames == 0
-                && prefix_guard.clipped_speech(preroll.len() - start);
+            if !speaking && interruption_frames == 0 {
+                let kept = preroll.len() - start;
+                recording.leading_speech_cut = prefix_guard.clipped_speech(kept);
+                recording.disputed_tail_cut = disputed.clipped_tail(kept);
+            }
             prefix_guard = PrefixGuard::default();
             tracing::info!(
                 room_id = %room.room_id,
@@ -2608,7 +2620,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 threshold = *wake_threshold,
                 rms,
                 interruption_frames,
-                leading_speech_cut = recording.leading_speech_cut,
+                leading_speech_cut = recording.clipped_prefix(),
                 voiced_level,
                 floor,
                 level_threshold = endpoint.level_threshold(),
@@ -4040,6 +4052,29 @@ mod onset_tests {
                     .eq(markers[start..].iter().copied())
             );
             // A consumed acknowledgement cannot affect a later primary.
+            assert_eq!(delivered.0.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn an_unstamped_primary_keeps_local_tail_evidence_but_never_crosses_a_capture_gap() {
+        for (receipt, gap) in [(0, false), (9, false), (9, true)] {
+            let mut history = VecDeque::new();
+            let mut guard = PrefixGuard::default();
+            // Four audible frames at the old endpoint, then 15 quiet
+            // frames. The last trial starts afresh after a capture loss.
+            for index in (if gap { 10 } else { 1 })..=24 {
+                let voiced = (6..=9).contains(&index);
+                let level = if voiced { 0.012 } else { 0.001 };
+                history.push_back(([level; FRAME_SAMPLES], voiced, None));
+                guard.push(voiced, level);
+            }
+            let delivered = SecondaryDelivery::default();
+            delivered.0.store(receipt, Ordering::Release);
+            let tail = delivered.consume_before(25, &mut history, &mut guard);
+            assert_eq!(history.len(), if receipt == 0 { 24 } else { 15 });
+            assert_eq!(guard.clipped_speech(15), receipt == 0);
+            assert_eq!(tail.clipped_tail(15), receipt == 9 && !gap);
             assert_eq!(delivered.0.load(Ordering::Acquire), 0);
         }
     }

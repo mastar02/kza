@@ -155,6 +155,9 @@ fn reject_followups_truncation_stalls_and_discontinuous_clocks() {
     a.clip.leading_speech_cut = true;
     assert!(a.candidate().is_none());
     a.clip.leading_speech_cut = false;
+    a.clip.disputed_tail_cut = true;
+    assert!(a.candidate().is_none());
+    a.clip.disputed_tail_cut = false;
     a.clip.continues_segment = true;
     assert!(a.candidate().is_none());
     a.clip.continues_segment = false;

@@ -41,7 +41,7 @@ impl Boundary {
             || recording.kind != UtteranceKind::Command
             || recording.follow_up_of.is_some()
             || recording.continues_segment
-            || recording.leading_speech_cut
+            || recording.clipped_prefix()
             || !prefix.is_multiple_of(FRAME_SAMPLES)
             || !(1..=WAKE_LOOKBACK_FRAMES + 1).contains(&(prefix / FRAME_SAMPLES))
             || last.index != frame
