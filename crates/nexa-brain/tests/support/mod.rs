@@ -298,6 +298,11 @@ impl MlService for Ml {
                 "tempo views outside private review",
             ));
         }
+        if request.include_trial_voice != (request.mode() == SttMode::SignalTrial) {
+            return Err(Status::invalid_argument(
+                "unexpected trial activity request",
+            ));
+        }
         if request.mode() == SttMode::SignalTrial {
             if request.pcm_f32le.len() != mono.len()
                 || request.language != "es"

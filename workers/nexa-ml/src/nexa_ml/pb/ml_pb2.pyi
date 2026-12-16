@@ -47,7 +47,7 @@ class MlHealthResponse(_message.Message):
     def __init__(self, base: _Optional[_Union[_common_pb2.HealthResponse, _Mapping]] = ..., models: _Optional[_Iterable[_Union[ModelSlotHealth, _Mapping]]] = ...) -> None: ...
 
 class TranscribeRequest(_message.Message):
-    __slots__ = ("pcm_f32le", "sample_rate", "language", "mode", "initial_prompt", "hotwords", "beam_size", "include_wake_rates")
+    __slots__ = ("pcm_f32le", "sample_rate", "language", "mode", "initial_prompt", "hotwords", "beam_size", "include_wake_rates", "include_trial_voice")
     PCM_F32LE_FIELD_NUMBER: _ClassVar[int]
     SAMPLE_RATE_FIELD_NUMBER: _ClassVar[int]
     LANGUAGE_FIELD_NUMBER: _ClassVar[int]
@@ -56,6 +56,7 @@ class TranscribeRequest(_message.Message):
     HOTWORDS_FIELD_NUMBER: _ClassVar[int]
     BEAM_SIZE_FIELD_NUMBER: _ClassVar[int]
     INCLUDE_WAKE_RATES_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_TRIAL_VOICE_FIELD_NUMBER: _ClassVar[int]
     pcm_f32le: bytes
     sample_rate: int
     language: str
@@ -64,7 +65,8 @@ class TranscribeRequest(_message.Message):
     hotwords: str
     beam_size: int
     include_wake_rates: bool
-    def __init__(self, pcm_f32le: _Optional[bytes] = ..., sample_rate: _Optional[int] = ..., language: _Optional[str] = ..., mode: _Optional[_Union[SttMode, str]] = ..., initial_prompt: _Optional[str] = ..., hotwords: _Optional[str] = ..., beam_size: _Optional[int] = ..., include_wake_rates: _Optional[bool] = ...) -> None: ...
+    include_trial_voice: bool
+    def __init__(self, pcm_f32le: _Optional[bytes] = ..., sample_rate: _Optional[int] = ..., language: _Optional[str] = ..., mode: _Optional[_Union[SttMode, str]] = ..., initial_prompt: _Optional[str] = ..., hotwords: _Optional[str] = ..., beam_size: _Optional[int] = ..., include_wake_rates: _Optional[bool] = ..., include_trial_voice: _Optional[bool] = ...) -> None: ...
 
 class TranscribeResponse(_message.Message):
     __slots__ = ("text", "compression_ratio", "avg_logprob", "no_speech_prob", "latency_ms", "model_id", "wake_replay")

@@ -50,6 +50,8 @@ message TranscribeRequest {
   uint32 beam_size = 7;
   // Opt in only for a private STT_MODE_REVIEW comparison. Never a live wake.
   bool include_wake_rates = 8;
+  // Only for the current private SIGNAL_TRIAL, never a live VAD score.
+  bool include_trial_voice = 9;
 }
 
 message TranscribeResponse {

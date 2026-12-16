@@ -420,6 +420,7 @@ impl Archive {
                 sample_rate: 16_000,
                 language: "es".into(),
                 mode: SttMode::SignalTrial.into(),
+                include_trial_voice: true,
                 beam_size: 5,
                 ..Default::default()
             },

@@ -240,6 +240,7 @@ fn both_directions_are_neutral_same_crop_readings_on_the_one_unmodified_row() {
                 sample_rate: 16_000,
                 pcm_f32le: expected,
                 mode: SttMode::SignalTrial.into(),
+                include_trial_voice: true,
                 language: "es".into(),
                 beam_size: 5,
                 ..Default::default()

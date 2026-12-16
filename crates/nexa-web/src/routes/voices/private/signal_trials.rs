@@ -59,6 +59,9 @@ struct TrialVoice {
 
 impl TrialVoice {
     fn valid(&self, levels: &Levels) -> bool {
+        let Some(nonzero) = levels.samples.checked_sub(levels.zeros) else {
+            return false;
+        };
         (1..=87).contains(&self.frames)
             && self.frames == levels.samples / 1280
             && self.voiced <= self.frames
@@ -67,8 +70,7 @@ impl TrialVoice {
             && (self.longest == 0) == (self.strong == 0)
             // Each non-strong frame can separate at most two runs.
             && self.strong <= self.longest * (self.frames - self.strong + 1)
-            && (self.strong == 0
-                || (levels.peak_abs >= 197 && self.strong <= levels.samples - levels.zeros))
+            && (self.strong == 0 || (levels.peak_abs >= 197 && self.strong <= nonzero))
     }
 }
 
