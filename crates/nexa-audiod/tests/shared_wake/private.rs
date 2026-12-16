@@ -45,14 +45,14 @@ fn synthetic_private_crossings() {
     fs::write(&bad, [0; 4837]).unwrap();
     std::os::unix::fs::symlink(&p12, &link).unwrap();
     for path in [&bad, &link, &main, &invalid.path().join("absent")] {
-        measured.enable_private_meter(path);
+        assert!(!measured.enable_private_meter(path));
         assert!(measured.lab_private_crossing().is_none());
         assert_eq!(
             measured.wake_score(&filler).unwrap(),
             base.wake_score(&filler).unwrap()
         );
     }
-    measured.enable_private_meter(&p12);
+    assert!(measured.enable_private_meter(&p12));
     assert!(measured.lab_private_crossing().is_some());
     let mut n = 0;
     let mut primary = 0;

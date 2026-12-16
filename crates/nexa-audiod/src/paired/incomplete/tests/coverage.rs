@@ -124,6 +124,50 @@ fn revocation_in_flight_or_expired_grant_drops_the_final_frame() {
 }
 
 #[test]
+fn an_expiry_and_reconnect_on_the_same_subscription_cannot_restore_a_block() {
+    let mut c = Case::new();
+    let (state, capture) = watch::channel(running());
+    let (_tx, demand) = watch::channel(AmbientDemand::for_test(3));
+    let listener = authorize(&mut c, capture);
+    let one = |c: &Case, n| {
+        let p = position(c, n);
+        let work = c.source.probe(p, 42, 3, &demand).unwrap();
+        let active = work.active();
+        work.finish(Some(p.bound), 0.0, Some(n == 60));
+        active
+    };
+    for n in 1..=782 {
+        one(&c, n);
+    }
+    let view = |c: &Case| c.window.hub.coverage(ROOMS[0], 42, 3);
+    assert_eq!(view(&c).unwrap().probe_alone, 1);
+    // The last renewal is backdated 1000 ms, so the next one is at
+    // exactly the refused 2000 ms boundary. No real-time delay required.
+    let mut stamp = c.end;
+    stamp.at += Duration::from_millis(1_000);
+    stamp.unix_ms += 1_000;
+    let mut g = c.grant(0);
+    g.issued_at_unix_ms = stamp.unix_ms;
+    let _keys = incomplete::issue(&mut g).unwrap();
+    c.window.refresh_at(g, stamp.unix_ms, stamp).unwrap();
+    assert!(c.window.incomplete.is_none());
+    assert!(view(&c).is_none());
+    // A different connection, even with identical public parameters
+    // and listener, starts without a past history or any complete block.
+    c.window = Window::new(c.window.hub.clone(), 42);
+    let (_sender, rx) = mpsc::channel(1);
+    let (mut sink, output) = outgoing(rx, || true);
+    c.output = Box::pin(output);
+    sink.scope = Some(Scope::new(listener, state.subscribe()));
+    c.window.incomplete = Some(sink);
+    c.open();
+    for n in 783..=815 {
+        assert_eq!(one(&c, n), n == 815);
+    }
+    assert!(view(&c).is_none());
+}
+
+#[test]
 fn renewal_preserves_a_block_and_reports_do_not_borrow_the_submission_locks() {
     let mut c = Case::new();
     let (_state, capture) = watch::channel(running());

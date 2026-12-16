@@ -97,6 +97,7 @@ pub(super) struct Meter {
     totals: PrivateWakeCoverage,
     closed: Option<PrivateWakeCoverage>,
     group: u8,
+    left_missing: bool,
     quiet: u8,
 }
 
@@ -134,6 +135,22 @@ impl Meter {
         self.current(generation, p.bound) && self.contiguous(p) && self.warm == WARM
     }
 
+    fn close(&mut self, right_missing: bool) {
+        let partial = self.left_missing || right_missing;
+        self.left_missing = false;
+        let t = &mut self.totals;
+        let observed = match (std::mem::take(&mut self.group), partial) {
+            (1, false) => &mut t.primary_alone,
+            (2, false) => &mut t.probe_alone,
+            (3, false) => &mut t.together,
+            (1, true) => &mut t.censored_primary,
+            (2, true) => &mut t.censored_probe,
+            (3, true) => &mut t.censored_both,
+            _ => return,
+        };
+        *observed = observed.saturating_add(1);
+    }
+
     fn advance(&mut self, generation: u64, p: Position, pair: Option<(bool, bool)>) {
         if !self.current(generation, p.bound) {
             *self = Self {
@@ -144,7 +161,7 @@ impl Meter {
         if !self.contiguous(p) {
             self.warm = 0;
             self.quiet = 0;
-            self.group = 0;
+            self.close(true);
         }
         self.last = Some(p);
         if self.warm < WARM {
@@ -152,7 +169,7 @@ impl Meter {
             return;
         }
         let Some((primary, probe)) = pair else {
-            self.group = 0;
+            self.close(true);
             self.quiet = 0;
             self.warm = 0;
             return;
@@ -165,21 +182,19 @@ impl Meter {
         add(&mut t.both_frames, primary && probe);
         let bits = u8::from(primary) | (u8::from(probe) << 1);
         if bits != 0 {
-            if self.quiet == QUIET || self.group != 0 {
-                self.group |= bits;
+            if self.group == 0 {
+                self.left_missing = self.quiet < QUIET;
             }
+            self.group |= bits;
             self.quiet = 0;
         } else if self.quiet < QUIET {
             self.quiet += 1;
             if self.quiet == QUIET {
-                add(&mut t.primary_alone, self.group == 1);
-                add(&mut t.probe_alone, self.group == 2);
-                add(&mut t.together, self.group == 3);
-                self.group = 0;
+                self.close(false);
             }
         }
-        if t.measured_frames.is_multiple_of(BLOCK) {
-            self.closed = Some(*t);
+        if self.totals.measured_frames.is_multiple_of(BLOCK) {
+            self.closed = Some(self.totals);
         }
     }
 }

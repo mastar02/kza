@@ -612,6 +612,9 @@ mod reliability_tests {
             primary_alone: 4,
             probe_alone: 7,
             together: 2,
+            censored_primary: 3,
+            censored_probe: 1,
+            censored_both: 4,
         });
         assert_eq!(microphone(row), ordinary);
     }
