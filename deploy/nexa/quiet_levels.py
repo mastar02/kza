@@ -80,8 +80,8 @@ class _Histogram:
 
 
 def _room(raw, previous_ms):
-    data = watch.singular(watch.fields(raw, watch._PC2_MIC))
-    room, metrics = watch.room_metrics(raw)
+    data = watch.microphone_fields(raw)
+    room, metrics = watch.room_metrics_from_fields(data)
     wake = watch.singular(watch.fields(data[16], _WAKE))
     counters = tuple(wake.get(k, 0) for k in _WAKE) + (
         metrics["failed"],

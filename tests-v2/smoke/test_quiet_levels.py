@@ -139,8 +139,13 @@ class Channel:
         return qd.main(ARGS, connect=lambda: nullcontext(self), clock=self.clock)
 
 
-def test_one_opt_in_rpc_per_tick_and_only_final_room_aggregates(capsys):
-    channel = Channel(snapshot)
+@pytest.mark.parametrize("with_faults", [False, True])
+def test_one_opt_in_rpc_per_tick_and_only_final_room_aggregates(capsys, with_faults):
+    def extend(_, rows):
+        for k, row in enumerate(rows):
+            row[19] = {1: 13, 2: 1, 3: 2} if k else {}
+
+    channel = Channel(lambda i: snapshot(i, extend if with_faults else None))
     assert channel.run() == 0
     assert (channel.methods, channel.calls, channel.clock.sleeps) == (1, 601, 600)
     out, err = capsys.readouterr()
@@ -221,6 +226,11 @@ def test_one_opt_in_rpc_per_tick_and_only_final_room_aggregates(capsys):
         lambda h, r: r[0][16].update({1: (1 << 64) - 1}),
         lambda h, r: r[0][17].update({1: float("nan")}),
         lambda h, r: r[0][17].update({3: 15000}),
+        lambda h, r: r[0].update({19: {1: 300_000, 3: 300_000}}),
+        lambda h, r: r[0].update({19: {2: 500_033}}),
+        lambda h, r: r[0].update({19: {4: 1}}),
+        lambda h, r: r[0].update({19: 1}),
+        lambda h, r: r[0].update({20: 0}),
         lambda h, r: r[3].pop(18),
         lambda h, r: r[3][18].pop(11),
         lambda h, r: r[3][18].update({11: SECRET}),

@@ -438,8 +438,16 @@ def signal_faults(raw, frames):
     return dict(clipping=clipped, frozen=frozen, near_zero=near)
 
 
+def microphone_fields(raw, *, allow_unknown=False):
+    """Use one wire contract for QD1, PC2 and the forward-compatible monitor."""
+    return singular(fields(raw, _MIC_WIRES, allow_unknown=allow_unknown))
+
+
 def room_metrics(raw):
-    status = singular(fields(raw, _MIC_WIRES, allow_unknown=True))
+    return room_metrics_from_fields(microphone_fields(raw, allow_unknown=True))
+
+
+def room_metrics_from_fields(status):
     room = status[1]
     if room not in ROOMS:
         raise ValueError()
@@ -670,7 +678,7 @@ def coverage_snapshot(channel, *, starts=False):
                     raise ValueError()
                 seen.add(tag)
             continue
-        data = singular(fields(mic, _MIC_WIRES if starts else None))
+        data = microphone_fields(mic) if starts else singular(fields(mic))
         if starts and 19 in data:
             signal_faults(data[19], number(data.get(6, 0)))
         room = data[1]
