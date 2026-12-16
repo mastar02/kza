@@ -1,0 +1,374 @@
+"""HF6-S. Synthetic phase contrast with cold per-window HF5 state."""
+
+from __future__ import annotations
+
+from functools import cache
+import hashlib
+from pathlib import Path
+import re
+import struct
+
+import numpy as np
+
+import experiment as exp
+import peer_phase_events as ev
+import peer_voice as hf
+import speaker_reads as ks
+from boundary_audit import read
+from experiment import require
+from fresh_bank import publish
+from hybrid_run import encode, sha
+from phase_repeat_inputs import parse
+
+PROTOCOL = "674d25f805acbad30628b5e169ef3cbcbdbe77de74e8bdafcecc21bc7a5baf45"
+SERIES = "628493071efafbbd670e42ab670f533aac3f65bb7fadd6ef5bebb10f386ab100"
+BASE = "3e01a9008032380f48d8d0ba5b0b7836642ead42fd99009b05d641180f3e2fdf"
+ORT = "1.24.3"
+ITEMS = {
+    0: "on",
+    1: "off",
+    18: "bare",
+    43: "conversation",
+    55: "mention",
+    56: "negated",
+}
+STRIDE = hf.FRAMES * 4
+LIMIT = 8 * 2**20
+PATTERN = r"hf6-phase-[a-z0-9-]{1,48}"
+
+
+def _source():
+    source = hf._source()
+    require(
+        exp.digest(exp.LAB / "PEER_PHASE.md") == PROTOCOL and ev.TAIL == 256,
+        "hf6_protocol",
+    )
+    base = exp.ROOT / "crates/nexa-audiod/src"
+    paths = [
+        base / n
+        for n in (
+            "paired/incomplete/coverage.rs",
+            "paired/incomplete/coverage/floor.rs",
+            "paired/incomplete/coverage/peer.rs",
+            "signal_watchdog.rs",
+            "hw/onnx/peer.rs",
+        )
+    ]
+    paths.extend([exp.LAB / "peer_voice.py", exp.LAB / "PEER_VOICE.md"])
+    baseline = {p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in paths}
+    require(sha(encode(baseline)) == BASE, "hf6_hf5")
+    paths.extend(
+        exp.LAB / n
+        for n in (
+            "peer_phase.py",
+            "peer_phase_events.py",
+            "PEER_PHASE.md",
+            "fresh_bank.py",
+            "speaker_reads.py",
+            "speaker_reserve.py",
+        )
+    )
+    source["hf6"] = {p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in paths}
+    return source
+
+
+def _catalog(root):
+    pins, controls, anchors = [], [], {}
+    for pin, x, m in hf.windows(root):
+        pins.append(pin)
+        if m["group"] == "control":
+            controls.append((x, m))
+        if m["group"] == "main":
+            anchors[m["voice"], m["content"], m["profile"], m["level"]] = pin
+    require(
+        hf._seal(pins) == SERIES and len(controls) == 40 and len(anchors) == 48,
+        "hf6_series",
+    )
+    bank = root / "tune"
+    cases, fingerprint = hf.ep.grid(bank, "tune")
+    require(fingerprint == hf.TUNE, "hf6_tune")
+    sources = []
+    for v in range(3):
+        for item in ITEMS:
+            for p, profile in enumerate(("near", "far")):
+                k = f"tune-{v}-{item:03}-{p}"
+                row = cases[k]
+                require(
+                    row["id"] == k
+                    and row["split"] == "tune"
+                    and row["profile"] == profile
+                    and row["schema"] == "nexa-synthetic-v1"
+                    and 29440 <= row["onset"] <= row["end"] - 2560
+                    and row["end"] + 29440 <= row["samples"],
+                    "hf6_source",
+                )
+                src = hf.ep.pcm(read(bank / (k + ".wav"), hf.LIMIT), row)
+                sources.append((v, item, profile, row, src))
+    return sources, controls, anchors
+
+
+class Pool:
+    """Hash-identical S16LE only. A new zero state for every distinct window."""
+
+    def __init__(self, session=None, prior=None):
+        require((session is None) != (prior is None), "hf6_stage")
+        self.session = session
+        self.prior = prior
+        self.entries = {}
+        self.scores = bytearray()
+        self.trace = hashlib.sha256()
+
+    def observe(self, wave, delta, pcm, padded=False):
+        pin = sha(pcm.tobytes())
+        self.trace.update(struct.pack("<Iq", wave, delta) + bytes.fromhex(pin))
+        if pin not in self.entries:
+            if self.prior is None:
+                x = hf.peaks(self.session, pcm)
+            else:
+                offset = len(self.scores)
+                require(offset + STRIDE <= len(self.prior), "hf6_missing")
+                x = np.frombuffer(
+                    self.prior, dtype="<f4", count=hf.FRAMES, offset=offset
+                )
+            require(
+                x.dtype == np.dtype("<f4")
+                and x.shape == (hf.FRAMES,)
+                and np.all((x >= 0) & (x <= 1)),
+                "hf6_scores",
+            )
+            self.entries[pin] = hf._run_length(x) >= 3
+            self.scores.extend(x.tobytes())
+        return ev.Check(self.entries[pin], padded, not bool(np.any(pcm)))
+
+    def receipt(self, logical):
+        require(self.prior is None or self.prior == self.scores, "hf6_unused")
+        n = len(self.entries)
+        require(
+            0 < n <= logical and len(self.scores) == n * STRIDE <= LIMIT, "hf6_count"
+        )
+        return dict(
+            unique_windows=n,
+            calls=n * (hf.N // hf.BLOCK),
+            reused=logical - n,
+            windows_in_both_runs=logical,
+            pcm_order=hf._seal(self.entries),
+            lookup=self.trace.hexdigest(),
+            peaks=sha(self.scores),
+        )
+
+
+def _voice(pool, index, src, mark, gain):
+    padded = np.pad(src, hf.N)
+
+    @cache
+    def lookup(delta):
+        end = mark + delta
+        # Padding places source offset zero at N. This slice is [end-N,end).
+        offset = end if 0 < end < len(src) + hf.N else 0
+        pcm = hf._s16(padded[offset : offset + hf.N], gain)
+        return pool.observe(index, delta, pcm, end < hf.N or end > len(src))
+
+    return lookup
+
+
+def _control(pool, index, pcm):
+    repeated = np.tile(pcm, 2)
+
+    @cache
+    def phase(offset):
+        return pool.observe(index, offset, repeated[offset : offset + hf.N])
+
+    return lambda delta: phase(delta % hf.N)
+
+
+def _main(sources, anchors, pool):
+    spoken, edges, whole = ev.Table(), ev.Table(), ev.Table()
+    expected = wave = 0
+    for v, item, profile, row, src in sources:
+        mark = row["onset"]
+        length = row["end"] - mark
+        view = src[mark - 1600 : mark - 1600 + hf.N]
+        for level in hf.LEVELS:
+            gain = hf._gain(view, level)
+            if item in hf.ITEMS:
+                require(
+                    sha(hf._s16(view, gain).tobytes())
+                    == anchors[v, hf.ITEMS[item], profile, level],
+                    "hf6_anchor",
+                )
+            lookup = _voice(pool, wave, src, mark, gain)
+            wave += 1
+            for n in ev.LENGTHS:
+                expected += n + (length - 1) // hf.FRAME
+                for start, placement in ev.placements(n, length):
+                    tally = ev.classify(n, start, length, lookup)
+                    intact = placement["bounds"] == "whole"
+                    target = item in (0, 1) and intact and n >= 75
+                    if target:
+                        whole.add(
+                            tally,
+                            n=n,
+                            content=ITEMS[item],
+                            onset=placement["onset"],
+                            phase=placement["phase"],
+                            trailing=placement["trailing"],
+                            end_phase=((start + length - 1) // hf.FRAME) % hf.FRAMES,
+                            voice=v,
+                            level=level,
+                            profile=profile,
+                        )
+                    spoken.add(
+                        tally,
+                        **placement,
+                        n=n,
+                        content=ITEMS[item],
+                        voice=v,
+                        profile=profile,
+                        level=level,
+                        cohort="whole_requests_75" if target else "other",
+                    )
+            for where, start in ev.boundaries(length).items():
+                edges.add(
+                    ev.classify(75, start, length, lookup),
+                    position=where,
+                    content=ITEMS[item],
+                )
+    require(
+        wave == 72
+        and spoken.total["events"] == expected
+        and edges.total["events"] == 288,
+        "hf6_trials",
+    )
+    return spoken.report(), edges.report(), whole.report()
+
+
+def _evaluate(catalog, pool):
+    sources, controls, anchors = catalog
+    spoken, edges, whole = _main(sources, anchors, pool)
+    control = ev.Table()
+    for index, (pcm, meta) in enumerate(controls, start=72):
+        lookup = _control(pool, index, pcm)
+        for n in ev.LENGTHS:
+            control.add(
+                ev.classify(n, 0, 0, lookup),
+                n=n,
+                family=meta["family"],
+                level=meta["level"],
+            )
+    require(control.total["events"] == 40 * len(ev.LENGTHS), "hf6_controls")
+    negatives = control.report()
+    groups = (spoken, edges, negatives)
+    logical = sum(d["total"][a]["opportunities"] for d in groups for a in ev.BOTH)
+    require(all(not d["total"]["lost"] for d in groups), "hf6_loss")
+    interest = spoken["by_cohort"]["whole_requests_75"]
+    require(whole["total"] == interest, "hf6_whole")
+    blockers = []
+    if not interest["gained"]:
+        blockers.append("no_whole_request_gain")
+    if negatives["total"]["gained"]:
+        blockers.append("new_speech_free_exposure")
+    return dict(
+        spoken=spoken,
+        whole_requests=whole,
+        boundaries=edges,
+        controls=negatives,
+        cost=pool.receipt(logical),
+        blockers=blockers,
+    )
+
+
+def _files(out):
+    mark = ks.ks._directory(out)
+    require(
+        {p.name for p in out.iterdir()} == {"report.json", "peaks.f32le"}, "hf6_output"
+    )
+    result = read(out / "report.json", LIMIT), read(out / "peaks.f32le", LIMIT)
+    require(mark == ks.ks._directory(out), "hf6_directory")
+    return result
+
+
+def _inputs(root):
+    model = root / "assets/models/vad/silero_vad.onnx"
+    require(sha(read(model, LIMIT)) == hf.VAD, "hf6_model")
+    return _source(), exp.stamps({"model": model}), model
+
+
+def run(root: Path, out: Path, seal=None):
+    with ks._destination(root, out, seal, PATTERN):
+        if seal is not None:
+            require(
+                type(seal) is str and re.fullmatch("[a-f0-9]{64}", seal), "hf6_seal"
+            )
+            body, raw = _files(out)
+            require(
+                sha(body) == seal and sha(raw) == parse(body)["cost"]["peaks"],
+                "hf6_pin",
+            )
+        source, marks, model = _inputs(root)
+        catalog = _catalog(root)
+        if seal is None:
+            session, version = hf._engine(model)
+            require(version == ORT, "hf6_version")
+            pool = Pool(session=session)
+        else:
+            pool = Pool(prior=raw)
+        report = dict(
+            schema="nexa-hf6-s-v1",
+            synthetic_only=True,
+            production_authorized_by_report=False,
+            source=source,
+            protocol=PROTOCOL,
+            hf5=SERIES,
+            tune=hf.TUNE,
+            silero=hf.VAD,
+            numpy=np.__version__,
+            onnxruntime=ORT,
+            lengths=list(ev.LENGTHS),
+            **_evaluate(catalog, pool),
+        )
+        data = encode(report)
+        require(
+            len(data) <= LIMIT and (source, marks, model) == _inputs(root), "hf6_drift"
+        )
+        for _, _, _, row, _ in catalog[0]:
+            require(
+                sha(read(root / "tune" / (row["id"] + ".wav"), hf.LIMIT))
+                == row["sha256"],
+                "hf6_wav_drift",
+            )
+        require(
+            sha(read(root / "tune/manifest.jsonl", hf.LIMIT)) == hf.TUNE,
+            "hf6_manifest_drift",
+        )
+        expected = (data, bytes(pool.scores))
+        if seal is None:
+            out.mkdir(mode=0o700)
+            publish(out / "peaks.f32le", expected[1])
+            publish(out / "report.json", data)
+        else:
+            require(expected == (body, raw), "hf6_replay")
+        require(_files(out) == expected, "hf6_recheck")
+        return report
+
+
+def main(argv=None):
+    p = exp.Parser(description=__doc__, allow_abbrev=False)
+    p.add_argument("root", type=Path)
+    p.add_argument("out", type=Path)
+    p.add_argument("--verify", metavar="REPORT_SHA256")
+    args = p.parse_args(argv)
+    try:
+        print(sha(encode(run(args.root, args.out, args.verify))))
+        return 0
+    except exp.Invalid as exc:
+        print(
+            "HF6-S rejected",
+            str(exc) if re.fullmatch("[a-z0-9_]{1,48}", str(exc)) else "invalid",
+        )
+    except Exception:
+        print("HF6-S rejected")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
