@@ -2,7 +2,7 @@ import type { PrivateRow } from './privateReview'
 import { exclusiveCrossing } from './privateSignalPairs'
 
 type Entry = { position: number; notes: string[] }
-export type SignalRoute = 'requests' | 'ambient' | 'liveQuiet' | 'otherQuiet'
+export type SignalRoute = 'requests' | 'ambient' | 'recovered' | 'follow_up' | 'liveQuiet' | 'otherQuiet'
 
 const counts = () => ({ both: 0, alignedOnly: 0, shiftedOnly: 0, nearFull: 0 })
 const phases = {
@@ -14,7 +14,9 @@ const phases = {
 // Index the displayed order only. Keep no private identifiers or readings.
 // Compare the two original signals, never a digital adjustment or another room.
 export function signalGuide(rows: readonly PrivateRow[]) {
-  const routes: Record<SignalRoute, Entry[]> = { requests: [], ambient: [], liveQuiet: [], otherQuiet: [] }
+  const routes: Record<SignalRoute, Entry[]> = {
+    requests: [], ambient: [], recovered: [], follow_up: [], liveQuiet: [], otherQuiet: [],
+  }
   const comparison = {
     measured: 0, liveQuiet: counts(), otherQuiet: counts(),
     missing: 0, abstained: 0, atZero: 0, nonzero: 0,
@@ -73,7 +75,9 @@ export function signalGuide(rows: readonly PrivateRow[]) {
         notes.push(label + ' · ' + flags.join(' · '))
       }
     }
-    if (notes.length) routes[kind === 'conversation' ? 'ambient' : 'requests'].push(entry)
+    const route = kind === 'conversation' ? 'ambient'
+      : kind === 'recovered' || kind === 'follow_up' ? kind : 'requests'
+    if (notes.length) routes[route].push(entry)
   })
   return { ...routes, comparison }
 }

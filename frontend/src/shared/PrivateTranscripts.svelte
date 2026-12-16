@@ -51,10 +51,11 @@
   let review: HTMLElement
   let jumpSource: SignalSection = 'signal'
   const routes = $derived(signalGuide(page.rows))
-  const paths = ['requests', 'ambient'] as const
+  const paths = ['requests', 'recovered', 'follow_up', 'ambient'] as const
   const sides = ['liveQuiet', 'otherQuiet'] as const
   const labels = {
     requests: 'Pedidos y audios incompletos', ambient: 'Conversaciones',
+    recovered: 'Capturas recuperadas', follow_up: 'Seguimientos',
     liveQuiet: 'Activo tenue', otherQuiet: 'Alternativo tenue',
   }
   const comparisons = [
@@ -221,7 +222,7 @@
   </div>
   {#key page}
     {@const stats = routes.comparison}
-    {@const canVisit = routes.requests.length || routes.ambient.length}
+    {@const canVisit = paths.some(path => routes[path].length > 0)}
     {#if canVisit || stats.measured}
       <details class="signal-guide" ontoggle={event => {
         guideOpen = event.currentTarget.open
@@ -275,7 +276,8 @@
   {#each groups as entry, position (entry)}
     {@const row = entry.row}
     {@const evaluation = row.evaluation}
-    {@const precise = row.kind === 'incomplete' || (row.kind === 'conversation' && !!row.signal_trials)}
+    {@const turnSignals = (row.kind === 'recovered' || row.kind === 'follow_up') && !!row.signal_trials}
+    {@const precise = row.kind === 'incomplete' || (row.kind === 'conversation' && !!row.signal_trials) || turnSignals}
     {#if entry.first}
       <h5>{row.session === row.index ? 'Inicio de charla' : 'Charla en curso'} · {time.format(row.at)}</h5>
     {/if}
@@ -302,8 +304,8 @@
     <article class:attempt={row.kind !== 'conversation'}>
       <header>
         <strong>{voiceLabel(row)}</strong>
-        <time datetime={new Date(row.at).toISOString()}>{time.format(row.at)}</time>
-        <span>{(row.duration / 1000).toLocaleString('es-UY', { maximumFractionDigits: precise ? 2 : 1 })} s</span>
+        <time datetime={new Date(row.at).toISOString()}>{turnSignals ? 'Registro · ' : ''}{time.format(row.at)}</time>
+        <span>{turnSignals ? 'Duración · ' : ''}{(row.duration / 1000).toLocaleString('es-UY', { maximumFractionDigits: precise ? 2 : 1 })} s</span>
         <span class="muted">{describeOrigin(row)}</span>
         {#if row.kind === 'incomplete'}
           <span class="pill">Solo revisión privada</span>
@@ -399,6 +401,11 @@
               Que el detector alcance la referencia durante una charla no prueba que alguien haya hecho un pedido ni autoriza a actuar.
             {:else if row.kind === 'incomplete'}
               Turbo local analiza en privado el tramo hasta el límite, en español y sin pistas.
+            {:else if turnSignals}
+              Turbo local compara solo el canal activo {row.kind === 'recovered' ? 'de la captura recuperada' : 'del seguimiento'}
+              en español y sin pistas. Los tiempos de los detectores se miden desde el inicio del recorte.
+              La sala identifica al micrófono y no determina la ubicación de quien habló.
+              Este tramo queda fuera de los recuentos de pedidos y audios incompletos.
             {:else}
               Turbo local vuelve a transcribir las mismas muestras del canal activo en español, sin pistas.
             {/if}
@@ -413,7 +420,7 @@
               {@render signal('Canal ' + active + ' activo · Sin ajustes', trials.neutral)}
               {@render signal('Canal ' + (1 - active) + ' alternativo · Sin ajustes', trials.other_neutral,
                 sameText(row, trials.other_neutral.text))}
-            {:else if row.kind === 'conversation' && active !== undefined}
+            {:else if (row.kind === 'conversation' || turnSignals) && active !== undefined}
               {@render signal('Canal ' + active + ' activo · Sin ajustes', trials.neutral)}
             {:else}
               {@render signal(row.kind === 'incomplete' ? 'Sin ajustes · lectura de control' : 'Original · lectura de control', trials.neutral)}
