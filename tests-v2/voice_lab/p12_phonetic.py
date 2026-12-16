@@ -116,6 +116,7 @@ def _add_bank(paths, root, bank, rows):
     metadata = {"manifest.json", "run.json"} if bank == NAMES else {"manifest.json"}
     require(
         folder.resolve() == folder
+        and folder.is_dir()
         and {p.name for p in folder.iterdir()}
         == metadata | {key + ".wav" for key in rows},
         "inventory",

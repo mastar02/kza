@@ -358,6 +358,18 @@ def test_wrong_earlier_ipa_never_qualifies(campaign):
 
 
 @pytest.mark.parametrize("bank", [lab.NAMES, lab.HF])
+@pytest.mark.parametrize("as_file", [False, True])
+def test_bank_must_be_a_directory(tmp_path, bank, as_file):
+    root = tmp_path.resolve()
+    folder = root / bank
+    if as_file:
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        folder.write_bytes(b"")
+    with pytest.raises(Invalid, match="^inventory$"):
+        lab._add_bank({}, root, bank, {})
+
+
+@pytest.mark.parametrize("bank", [lab.NAMES, lab.HF])
 def test_closed_bank_inventory_checks_extra_files_metadata_and_collisions(
     tmp_path, monkeypatch, bank
 ):
