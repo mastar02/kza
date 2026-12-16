@@ -57,7 +57,7 @@ pub(super) async fn through(
         let next = (n + 8).min(end);
         for i in n..next {
             let input = match i {
-                100..174 | 175..249 | 251 | 254..328 | 329..403 => Some((1, 512)),
+                100..=173 | 175..=248 | 251 | 254..=327 | 329..=402 => Some((1, 512)),
                 // Frames 75..78 of the only qualifying run. A one-frame
                 // shift loses a quiet peer and incorrectly gains a strong one.
                 249 | 252 => Some((-1, 1)),
