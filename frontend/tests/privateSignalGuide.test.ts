@@ -28,12 +28,33 @@ const page = (...items: object[]) => privatePage(items.map((row, i) => ({ ...row
   'fixture', 'private-revision', 0)
 const guide = (...items: object[]) => signalGuide(page(...items).rows)
 
+// No internal gap or OWW disagreement. Bits 1 and 2 independently mark
+// the 0 and 10 ms grids. Multiple matching blocks still count as one clip.
+function contrast(live: number, other: number, timing?: number | null, near = false) {
+  const blocks = (mask: number) => ({
+    ...phase, blocks: mask === 1 ? 120 : 119,
+    live_quiet_other_strong: live & mask ? 3 : 0, other_quiet_live_strong: other & mask ? 2 : 0,
+  })
+  const reading = (high: boolean) => ({ ...above, levels: { ...(high ? close : levels), samples: 38400,
+    windows: { ...windows, blocks: 120, near_full: Number(high), gap_runs: 0, gap_blocks: 0, max_gap: 0 } } })
+  const votes = timing === undefined ? {} : { channel_timing: {
+    confident_halves: timing === null ? 0 : 2, strong_at_zero: timing === 0 ? 2 : 0,
+    contrast: timing === null ? null : {
+      ticks_10ms: timing, live_zero: 0, live_corrected: timing ? 5 : 0, other_zero: 0, other_corrected: 0,
+    },
+  } }
+  return { ...sample, channels: { ...channels, frames: 30, clipped_samples: [0, Number(near)] }, duration_ms: 2400,
+    signal_trials: { ...trials, neutral: reading(near), other_neutral: {
+      ...reading(false), paired_windows: { aligned: blocks(1), shifted: blocks(2) }, ...votes,
+    } } }
+}
+
 describe('private signal itinerary', () => {
   it('requires two measured neutral views for OWW, including failed readings with peaks', () => {
     expect(guide(legacy, sample, pair(above, trials.peak), pair(trials.neutral, below), pair(above, above),
       pair(below, { ...below, replay: { ...below.replay, probe_peak: 0 } }),
       { ...sample, signal_trials: { neutral: above, peak: { ...below, levels: close }, hp100: below } }))
-      .toEqual({ requests: [], ambient: [] })
+      .toMatchObject({ requests: [], ambient: [], liveQuiet: [], otherQuiet: [], comparison: { measured: 0 } })
     for (const live of [0, 1]) {
       const { requests } = guide(pair(above, below, live), pair(below, above, live))
       expect(requests.map(r => r.notes)).toEqual([
@@ -64,11 +85,118 @@ describe('private signal itinerary', () => {
       { ...incomplete, signal_trials: { ...incomplete.signal_trials, neutral: { ...above,
         levels: { ...levels, samples: 81280, windows: { ...windows, blocks: 254 } } } } })
     expect(requests.map(r => r.notes)).toEqual([
-      ['Canal 1 activo · racha tenue con el otro canal fuerte durante 100 ms',
-        'Canal 0 alternativo · racha tenue con el otro canal fuerte durante 100 ms'],
-      ['Canal 1 activo · racha tenue entre bloques fuertes', 'Canal 0 alternativo · racha tenue entre bloques fuertes'],
+      ['Canal 1 activo', 'Canal 0 alternativo'].map(label =>
+        label + ' · tenue con el otro canal fuerte en ambas cuadrículas · racha tenue con el otro canal fuerte durante 100 ms'),
+      ['Canal 1 activo', 'Canal 0 alternativo'].map(label =>
+        label + ' · tenue con el otro canal fuerte en ambas cuadrículas · racha tenue entre bloques fuertes'),
       ['Canal activo · racha tenue entre bloques fuertes'],
     ])
+  })
+
+  it('keeps the actual intersection of each pair of grids apart from peaks and central timing', () => {
+    // Both directions have 6/12 aligned, 5/12 shifted. They overlap on 3 vs 0 clips.
+    const rows = Array.from({ length: 12 }, (_, i) => contrast(
+      Number(i < 6) + 2 * Number(i >= 3 && i < 8), Number(i >= 1 && i < 7) + 2 * Number(i >= 7),
+      i < 3 ? null : i < 6 ? 0 : i < 9 ? -10 : undefined, i < 3))
+    const { requests, ambient: conversations, comparison, liveQuiet, otherQuiet } =
+      guide(...rows, legacy, pair(above, above), ambient, incomplete)
+    expect(comparison).toEqual({
+      measured: 12, liveQuiet: { both: 3, alignedOnly: 3, shiftedOnly: 2, nearFull: 3 },
+      otherQuiet: { both: 0, alignedOnly: 6, shiftedOnly: 5, nearFull: 0 },
+      atZero: 3, nonzero: 3, abstained: 3, missing: 3,
+    })
+    expect(liveQuiet.map(entry => entry.position)).toEqual([0, 1, 2, 3, 4, 5, 6, 7])
+    expect(otherQuiet.map(entry => entry.position)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    expect(requests).toHaveLength(12)
+    expect(conversations).toHaveLength(1)
+    expect(requests[4]).toBe(liveQuiet[4])
+    expect(requests[4]).toBe(otherQuiet[3])
+    expect(JSON.stringify(comparison)).not.toMatch(/fixture|Nexa|827\d|index/)
+  })
+
+  it('keeps measured zeros, without turning a corrected difference or a peak into a quiet-channel mark', () => {
+    const result = guide(contrast(0, 0, 10), contrast(0, 0, undefined, true), contrast(0, 0, 0))
+    expect(result.liveQuiet).toHaveLength(0)
+    expect(result.otherQuiet).toHaveLength(0)
+    expect(result.requests).toEqual([{ position: 1, notes: ['Canal 1 activo · al menos 99 % de escala'] }])
+    expect(result.comparison).toMatchObject({ measured: 3, nonzero: 1, atZero: 1, missing: 1 })
+    const flipped = contrast(1, 0, undefined, true)
+    flipped.channels.live_channel = 0
+    flipped.channels.clipped_samples = [1, 0]
+    flipped.evaluation = { ...sample.evaluation, origin: 'ambiguous' }
+    const reversed = guide(flipped)
+    expect(reversed.liveQuiet[0]?.notes[0]).toContain('Canal 0 activo')
+    expect(reversed.comparison).toMatchObject({ measured: 1, liveQuiet: { alignedOnly: 1, nearFull: 1 },
+      otherQuiet: { nearFull: 0 } })
+  })
+
+  it('navigates edge-compatible differences by direction and clears them on close and page replacement', async () => {
+    const input = writable(page(contrast(0, 1), legacy, contrast(2, 3, 0), contrast(3, 0, null)))
+    const current = fromStore(input)
+    const target = document.createElement('div')
+    document.body.append(target)
+    const load = vi.fn()
+    const view = mount(PrivateTranscripts, {
+      target, props: { get page() { return current.current }, busy: false, load, close() {} },
+    })
+    const step = () => target.querySelector<HTMLElement>('.signal-step')!
+    const table = () => target.querySelector<HTMLElement>('.paired-guide')!
+    const open = async () => {
+      target.querySelector<HTMLElement>('.signal-guide > summary')!.click()
+      await vi.waitFor(() => expect(table()).not.toBeNull())
+    }
+    try {
+      await tick()
+      expect(table()).toBeNull()
+      await open()
+      expect(table().querySelector('caption')?.textContent).toContain('medidos · 3')
+      expect([...table().querySelectorAll('td')].map(cell => cell.textContent))
+        .toEqual(['1', '1', '0', '1', '1', '0', '0', '0'])
+      expect(table().textContent).toContain('sin estimación en 1 · sin datos en 1')
+      const buttons = () => table().querySelectorAll('button')
+      expect([...buttons()].map(button => button.textContent)).toEqual(['Activo tenue · 2 recortes', 'Alternativo tenue · 2 recortes'])
+      const cards = target.querySelectorAll('article')
+      buttons()[0]!.click()
+      expect(document.activeElement).toBe(step().querySelector('p'))
+      expect(step().nextElementSibling).toBe(cards[2])
+      expect(step().textContent).toContain('solo en la cuadrícula de 10 ms')
+      expect(step().textContent).not.toMatch(/racha|falla|borde/)
+      step().querySelectorAll('button')[1]!.click()
+      expect(step().nextElementSibling).toBe(cards[3])
+      expect(step().textContent).toContain('en ambas cuadrículas')
+      step().querySelectorAll('button')[2]!.click()
+      await vi.waitFor(() => expect(table()).toBeNull())
+      expect(step()).toBeNull()
+      expect(document.activeElement).toBe(target.querySelector('.signal-guide > summary'))
+      await open()
+      buttons()[1]!.click()
+      expect(step().nextElementSibling).toBe(cards[0])
+      expect(step().textContent).toContain('solo en la cuadrícula de 0 ms')
+      for (const block of [table(), step()]) {
+        expect(block.innerHTML).not.toMatch(/Prueba sintética|Nexa|fixture|revision|827\d|data-index/)
+        expect(block.querySelector('audio, video, a, input, form, [id]')).toBeNull()
+      }
+      const old = table()
+      input.set(page(contrast(0, 0)))
+      await tick()
+      expect(old.isConnected).toBe(false)
+      expect(target.querySelector('.signal-guide[open], .signal-step, .paired-guide')).toBeNull()
+      expect(target.contains(document.activeElement)).toBe(false)
+      await open()
+      expect(table().querySelector('caption')?.textContent).toContain('medidos · 1')
+      expect([...table().querySelectorAll('td')].every(cell => cell.textContent === '0')).toBe(true)
+      expect(buttons()).toHaveLength(0)
+      input.set(page(ambient))
+      await tick()
+      target.querySelector<HTMLElement>('.signal-guide > summary')!.click()
+      await tick()
+      expect(table()).toBeNull()
+      expect(load).not.toHaveBeenCalled()
+    } finally {
+      await unmount(view)
+      target.remove()
+    }
+    expect(target.textContent).toBe('')
   })
 
   it('visits only flagged positions in order, separately from conversations, without copying or requesting anything', async () => {

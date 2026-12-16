@@ -571,7 +571,16 @@ test('Contrasta el desfase privado al abrir el detalle y lo retira al pausar', a
       signal_trials: { neutral: measured, other_neutral: { ...measured, paired_windows,
         ...(timing ? { channel_timing: timing } : {}) }, peak: failed, hp100: failed },
     })
-    json.snapshot.rows = [capture(4, 0), capture(3, 1, { ...timed, contrast: null }),
+    // Only one shifted block differs. There is no supported gap in this crop.
+    const edge = capture(4, 0)
+    const raw = { ...measured, levels: { ...measured.levels,
+      windows: { ...measured.levels.windows, gap_runs: 0, gap_blocks: 0, max_gap: 0 } } }
+    const quiet = { ...paired_windows.aligned, live_quiet_other_strong: 0, other_quiet_live_strong: 0, live_gap: 0, other_gap: 0 }
+    edge.signal_trials.neutral = raw
+    edge.signal_trials.other_neutral = { ...raw, paired_windows: {
+      aligned: quiet, shifted: { ...quiet, blocks: 119, other_quiet_live_strong: 1 },
+    } }
+    json.snapshot.rows = [edge, capture(3, 1, { ...timed, contrast: null }),
       capture(2, 1, { ...timed, contrast: { ...contrast, ticks_10ms: -12 } }), capture(1, 0, timed)]
     await route.fulfill({ response, json })
   })
@@ -589,6 +598,23 @@ test('Contrasta el desfase privado al abrir el detalle y lo retira al pausar', a
   const extra = watchExtraRequests(reader)
   const url = reader.url()
   await reader.setViewportSize({ width: 375, height: 840 })
+  const guide = display.locator('.paired-guide')
+  const point = display.locator('.signal-step p')
+  await expect(guide).toHaveCount(0)
+  await display.locator('.signal-guide > summary').press('Enter')
+  await expect(guide.locator('caption')).toContainText('medidos · 4')
+  await expect(guide.locator('td')).toHaveText(['3', '3', '0', '0', '0', '1', '0', '0'])
+  await expect(guide).toContainText('0 ms en 0 · distinto de cero en 2 · sin estimación en 1 · sin datos en 1')
+  await expect(guide).not.toContainText(marker)
+  await expect(guide.locator('[id], a, input, audio, video, form')).toHaveCount(0)
+  await guide.getByRole('button', { name: 'Alternativo tenue · 4 recortes' }).press('Enter')
+  await expect(point).toBeFocused()
+  for (let i = 0; i < 3; i++) await display.getByRole('button', { name: 'Siguiente', exact: true }).press('Space')
+  await expect(point).toBeFocused()
+  await expect(point).toContainText('Tramo 4 · Alternativo tenue · 4 de 4')
+  await expect(point).toContainText('Canal 1 alternativo · tenue con el otro canal fuerte solo en la cuadrícula de 10 ms')
+  await expect(point).not.toContainText('racha')
+  await expect(detailText).toHaveCount(0)
   for (let i = 0; i < 4; i++) {
     const level = levels.nth(i)
     await level.locator(':scope > summary').press('Enter')
@@ -626,8 +652,8 @@ test('Contrasta el desfase privado al abrir el detalle y lo retira al pausar', a
   await expect(evidence).toHaveCount(4)
   for (const width of [375, 1366]) {
     await reader.setViewportSize({ width, height: 840 })
-    expect(await evidence.evaluateAll(cards => cards.every(node =>
-      [node, ...node.querySelectorAll('table, caption, th, td, p')].every(el => {
+    expect(await evidence.or(guide).evaluateAll(cards => cards.every(node =>
+      [node, ...node.querySelectorAll('table, caption, th, td, p, button')].every(el => {
         const bounds = el.getBoundingClientRect()
         return bounds.left >= 0 && bounds.right <= innerWidth && el.scrollWidth <= el.clientWidth
       })))).toBe(true)
@@ -643,7 +669,7 @@ test('Contrasta el desfase privado al abrir el detalle y lo retira al pausar', a
   await page.getByRole('button', { name: 'Pausar y borrar audios' }).click()
   await expect(display).toHaveCount(0, { timeout: 7_000 })
   await expect(evidence).toHaveCount(0)
-  await expect(reader.locator('.paired-windows, .signal-levels')).toHaveCount(0)
+  await expect(reader.locator('.paired-windows, .signal-levels, .paired-guide, .signal-step')).toHaveCount(0)
   await expect(reader.getByText(marker, { exact: true })).toHaveCount(0)
   await expect(detailText).toHaveCount(0)
   expect(reads).toBe(1)
