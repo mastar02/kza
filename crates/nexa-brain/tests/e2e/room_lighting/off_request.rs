@@ -84,6 +84,73 @@ async fn literal_local_off_is_a_complete_first_request() -> Result {
     Ok(())
 }
 
+// A new utterance without another acoustic trigger can still contain the
+// speaker's literal "Nexa". Audiod then delivers a native FollowUp carrying
+// the parent's ID. Compare it only within the already confirmed local switch
+// window. This is not an independent wake or a proposed general permission.
+#[tokio::test]
+#[ignore = "Product probe: a literal name currently defeats the valid local follow-up"]
+async fn a_named_off_after_a_confirmed_local_on_uses_the_same_single_permit() -> Result {
+    for (text, delay, cut, expected) in [
+        (VOSEO, 3, true, false),
+        (VOSEO, 8, false, false),
+        ("Apagá la luz", 3, false, true),
+        (VOSEO, 3, false, true),
+    ] {
+        let (mut h, ha) = setup_fixture(Mode::Healthy, true, 1, true).await?;
+        private_review::private_mode(&mut h, true).await?;
+        let mut events = room_events(&mut h).await?;
+        h.capture_clip("Nexa, prendé la luz", primary(&h, "first", ""))
+            .await?;
+        assert_eq!(turn(&mut events, "first").await?["admitted"], true);
+        assert_eq!(
+            receive(&mut h.spoken).await?,
+            "Luz encendida en el escritorio."
+        );
+        h.playback().await?;
+        for status in ["started", "completed"] {
+            let msg = event(&mut events, Event::Tts, "first").await?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&msg.payload_json)?["status"],
+                status
+            );
+        }
+        h.clock.advance(delay);
+        let mut clip = primary(&h, "second", "");
+        clip.kind = Kind::FollowUp.into();
+        clip.uncontested_wake = false;
+        clip.wake_score = 0.0;
+        clip.follow_up_of = "first".into();
+        clip.leading_speech_cut = cut;
+        h.capture_clip(text, clip).await?;
+        let row = turn(&mut events, "second").await?;
+        if row["admitted"] == true {
+            assert_eq!(row["reason"], "confirmed_light_followup", "{row}");
+            assert!(row["transcript"].is_null() && row["normalized"].is_null());
+            assert_eq!(
+                receive(&mut h.spoken).await?,
+                "Luz apagada en el escritorio."
+            );
+            h.playback().await?;
+        }
+        let checks = h.tail.requests.lock().await.len();
+        drop(events);
+        h.stop().await?;
+        let requests = sent(&ha).await;
+        assert_eq!(
+            row["admitted"], expected,
+            "{text:?} delay={delay} cut={cut}: {row}, tail checks={checks}, POST={requests:?}"
+        );
+        let mut plan = vec!["light/turn_on"];
+        if expected {
+            plan.push("light/turn_off");
+        }
+        assert_eq!(requests, plan);
+        assert_eq!(checks, plan.len());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_the_fresh_wake_succeeds_after_the_clock_and_busy_secondary_is_silent() -> Result {
     use Kind::{Command, FollowUp, MultiRateWake};
