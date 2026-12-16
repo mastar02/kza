@@ -23,6 +23,8 @@ use tracing_subscriber::layer::SubscriberExt;
 
 #[path = "pipeline/approval.rs"]
 mod approval;
+#[path = "pipeline/noise.rs"]
+mod noise;
 #[path = "pipeline/witness.rs"]
 mod witness;
 
