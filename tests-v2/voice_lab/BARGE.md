@@ -412,6 +412,13 @@ filtro, las ramas inactivas y el cotejo de las muestras. Los resultados
 `rejected`, `no_control_stops` y `study_only` separan un contraejemplo,
 la ausencia de cortes exigibles y el caso para estudiar en laboratorio.
 
+`warned_user_deliveries` cuenta ensayos del grupo `user` con al menos una
+publicación y un aviso. Su denominador es `groups.user.published_trials`.
+Una entrega duplicada sigue contando una vez en este indicador. Las
+menciones e invocaciones son controles. `reference_user` carece de
+reproducción y se informa aparte. La decisión de anticipación usa finales
+exactos de bloque y se expresa en milisegundos después de clasificarlos.
+
 ### Contrastar los filtros causales
 
 Con `--cancel-echo`, omitir `--echo-filter` o indicar `sparse` mantiene la

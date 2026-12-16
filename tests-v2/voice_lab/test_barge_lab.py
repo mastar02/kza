@@ -500,6 +500,7 @@ def test_cli_records_model_identity_and_rejects_a_change_during_measurement(
     monkeypatch,
     options,
 ):
+    monkeypatch.setenv("NEXA_BARGE_MOTION", "inherited-must-not-reach-runner")
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         bank = root / "bank"
@@ -744,3 +745,67 @@ def test_only_early_warning_on_control_preserves_hypothesis_for_study():
     assert view["outcome"] == "study_only"
     assert view["control_stops"] == 1 and not view["unanticipated_control_stops"]
     assert view["groups"]["control"]["lead_ms"]["p50"] == 80
+
+
+@pytest.mark.parametrize("users", [[], [False], [True], [True, False, True]])
+def test_incomplete_motion_helper_must_not_infer_missing_groups(users):
+    plan = lab.make_plan(cases(), False)
+    rows = list(native_cancel(plan, echo_filter="predictive", motion=True))
+    records = []
+    for user in users:
+        candidate = rows[0 if user else 1]["candidate"]
+        records.append((candidate, candidate["cancel"]))
+    with pytest.raises(exp.Invalid, match="missing_motion_pair"):
+        lab.motion_variant(dict(trials=[dict(user=x) for x in users]), records)
+
+
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_motion_rejects_subframe_stops_even_one_sample_from_a_warning(offset):
+    plan = lab.make_plan(cases(), False)
+    rows = list(native_cancel(plan, echo_filter="predictive", motion=True))
+    candidate = rows[2]["candidate"]
+    observed_motion(candidate, at=32)
+    candidate["stop_sample"] = 32 * lab.FRAME + offset
+    with pytest.raises(exp.Invalid, match="invalid_stop"):
+        lab.score_cancellation(plan, rows, echo_filter="predictive", motion=True)
+    with pytest.raises(exp.Invalid, match="invalid_stop"):
+        lab.motion_group([(candidate, candidate["cancel"])], True)
+
+
+def test_motion_risk_counts_only_ordinary_user_trials_with_publications():
+    plan = lab.make_plan(cases(), False, contrast=True, named_playback=True)
+    rows = list(native_cancel(plan, echo_filter="predictive", motion=True))
+    mention = next(
+        r["candidate"]
+        for r, t in zip(rows, plan["trials"], strict=True)
+        if t.get("mode") == "mention" and t["gain"]
+    )
+    mention.update(published=1, detected=1, threshold_frames=1)
+    observed_motion(mention, at=32)
+    # A repeated publication in a user trial counts as a single exposed trial.
+    user = rows[2]["candidate"]
+    user.update(published=2, detected=2, threshold_frames=2)
+    observed_motion(user, at=32)
+    result = lab.score_cancellation(plan, rows, echo_filter="predictive", motion=True)
+    live = result["cancel_echo"]["motion"]["closed_loop"]
+    groups = live["groups"]
+    assert groups["mention"]["warned_with_publication"] == 1
+    assert groups["reference_user"]["published_trials"] == 12
+    assert groups["reference_user"]["warned_with_publication"] == 0
+    assert groups["user"]["published_trials"] == 60
+    assert groups["user"]["warned_with_single_speech"] == 0
+    assert (
+        live["warned_user_deliveries"] == groups["user"]["warned_with_publication"] == 1
+    )
+
+
+@pytest.mark.parametrize("which", ["candidate", "shadow"])
+def test_motion_requested_but_missing_invalidates_the_comparison(which):
+    plan = lab.make_plan(cases(), False)
+    rows = list(native_cancel(plan, echo_filter="predictive", motion=True))
+    row = rows[2]
+    row["shadow"] = deepcopy(row["candidate"])
+    row["candidate"]["cancel"]["same_input"] = False
+    row[which]["cancel"].pop("motion")
+    with pytest.raises(exp.Invalid, match="invalid_cancellation_cost"):
+        lab.score_cancellation(plan, rows, echo_filter="predictive", motion=True)

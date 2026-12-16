@@ -428,6 +428,16 @@ async fn synthetic_playback_interruption() {
                     )
                     .await
             };
+            // A scope lost during replay must not produce an unobserved
+            // predictive row under a request for motion evidence.
+            for result in [&candidate, &row["shadow"]] {
+                if !result.is_null() {
+                    assert_eq!(
+                        result["cancel"]["motion"].is_object(),
+                        filter == Filter::Motion
+                    );
+                }
+            }
             row["candidate"] = candidate;
         }
         writeln!(out, "{row}").unwrap();

@@ -162,3 +162,19 @@ impl<'a> Pass<'a> {
         result
     }
 }
+
+#[tokio::test]
+async fn motion_observer_follows_the_selector_across_await_for_both_routes() {
+    for filter in [Filter::Predictive, Filter::Motion] {
+        FILTER
+            .scope(filter, async {
+                tokio::task::yield_now().await;
+                for route in [Route::Live(&[]), Route::Shadow(&[])] {
+                    let pass = Pass::new(route);
+                    assert_eq!(pass.motion_writes.is_some(), filter == Filter::Motion);
+                }
+            })
+            .await;
+    }
+    assert!(Pass::new(Route::Baseline(None)).motion_writes.is_none());
+}

@@ -753,12 +753,13 @@ def motion_group(rows, user):
         if stop is None:
             running["warning" if first is not None else state] += 1
         else:
+            require(nat(stop) and stop > 0 and stop % FRAME == 0, "invalid_stop")
             check = data["first_check"]
             unavailable_before += check is None or check * FRAME >= stop
             if first is not None:
-                lead = (stop - first * FRAME) // PER_MS
-                leads.append(lead)
-                state = "before" if lead > 0 else "after" if lead < 0 else "same"
+                delta = stop - first * FRAME
+                state = "before" if delta > 0 else "after" if delta < 0 else "same"
+                leads.append(delta // PER_MS)
             stopped[state] += 1
         if r["published"]:
             delivered += 1
@@ -801,6 +802,12 @@ def motion_variant(plan, records):
     groups = defaultdict(list)
     for trial, record in zip(plan["trials"], records, strict=True):
         groups[trial_group(trial)].append(record)
+    require(
+        "user" in groups
+        and "control" in groups
+        and len(groups["user"]) == len(groups["control"]),
+        "missing_motion_pair",
+    )
     summary = {
         name: motion_group(items, name in ("user", "reference_user"))
         for name, items in groups.items()
