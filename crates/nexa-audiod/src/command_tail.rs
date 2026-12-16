@@ -72,6 +72,8 @@ impl Observation {
 struct Room {
     owner: Arc<()>,
     epoch: u64,
+    // Boundary context for a veto, never a counted frame of a new window.
+    last_voiced: bool,
     closed: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
     entries: Vec<Observation>,
@@ -111,6 +113,7 @@ impl CommandTails {
                 Room {
                     owner: owner.clone(),
                     epoch,
+                    last_voiced: false,
                     closed,
                     shutdown,
                     entries: Vec::new(),
@@ -187,17 +190,18 @@ impl CommandTails {
 }
 
 impl Monitor<'_> {
-    fn update(&self, apply: impl FnOnce(&mut Vec<Observation>)) {
+    fn update(&self, apply: impl FnOnce(&mut Room)) {
         if let Ok(mut rooms) = self.registry.0.lock()
             && let Some(room) = rooms.get_mut(&self.room)
             && Arc::ptr_eq(&room.owner, &self.owner)
         {
-            apply(&mut room.entries);
+            apply(room);
         }
     }
 
     pub(crate) fn begin(&self, id: Uuid) {
-        self.update(|entries| {
+        self.update(|room| {
+            let entries = &mut room.entries;
             let now = Instant::now();
             entries.retain(|entry| now < entry.deadline);
             if entries.len() < PER_ROOM && !entries.iter().any(|entry| entry.id == id) {
@@ -205,7 +209,10 @@ impl Monitor<'_> {
                     id,
                     deadline: now + PENDING,
                     frames: 0,
-                    voiced: false,
+                    // The closing frame and the first subsequent frame can
+                    // straddle a word. Only two adjacent positives can veto.
+                    // Quiet still requires all 24 subsequent observations.
+                    voiced: room.last_voiced,
                     digital_blank: false,
                     done: watch::Sender::default(),
                 });
@@ -213,27 +220,32 @@ impl Monitor<'_> {
         });
     }
 
-    /// Exactly one call per *subsequent* full frame, before any routing branch.
+    /// Called once per complete input frame, before routing or begin().
     /// A masked echo cannot prove that no one was speaking.
     pub(crate) fn frame(&self, vad: f32, rms: f32, masked: bool) {
         let voiced = (!masked && (0.0..=1.0).contains(&vad) && rms.is_finite() && rms >= 0.0)
             .then_some(vad >= 0.35 && rms >= 0.002);
-        self.update(|entries| {
+        self.update(|room| {
             let now = Instant::now();
-            entries.retain_mut(|entry| entry.observe(now, voiced, rms == 0.0));
+            room.last_voiced = voiced == Some(true);
+            room.entries
+                .retain_mut(|entry| entry.observe(now, voiced, rms == 0.0));
         });
     }
 
     pub(crate) fn gap(&self) {
-        self.update(Vec::clear);
+        self.update(|room| {
+            room.last_voiced = false;
+            room.entries.clear();
+        });
     }
 
     /// Inspect an existing terminal verdict without waiting on the capture thread.
     #[cfg(feature = "voice-lab")]
     pub(crate) fn lab_quiet(&self, id: Uuid) -> bool {
         let mut quiet = false;
-        self.update(|entries| {
-            quiet = entries.iter().any(|entry| {
+        self.update(|room| {
+            quiet = room.entries.iter().any(|entry| {
                 entry.id == id
                     && entry
                         .done
@@ -353,6 +365,74 @@ mod tests {
         assert_eq!(lab.wait(&request).await, State::Quiet);
         assert_eq!(lab.wait(&next).await, State::Continued);
         assert_eq!(Instant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn crossing_the_endpoint_can_only_veto_and_does_not_shorten_the_window() {
+        let lab = Lab::new();
+        let capture = lab.open();
+        for (vad, rms, masked, pair) in [
+            (0.35, 0.002, false, true),
+            (1.0, 0.05, false, true),
+            (0.3499, 0.04, false, false),
+            (0.9, 0.00199, false, false),
+            (f32::NAN, 0.02, false, false),
+            (1.1, 0.02, false, false),
+            (0.9, f32::INFINITY, false, false),
+            (0.9, 0.02, true, false),
+        ] {
+            capture.frame(vad, rms, masked);
+            let request = begin(&capture);
+            let mut wait = pin!(lab.wait(&request));
+            assert_pending(wait.as_mut());
+            capture.frame(0.35, 0.002, false);
+            if pair {
+                assert_eq!(wait.await, State::Continued);
+            } else {
+                quiet(&capture, 22);
+                assert_pending(wait.as_mut());
+                quiet(&capture, 1);
+                assert_eq!(wait.await, State::Quiet);
+            }
+        }
+        // A single high frame at closure is insufficient on its own.
+        capture.frame(0.95, 0.01, false);
+        let request = begin(&capture);
+        quiet(&capture, 23);
+        let mut wait = pin!(lab.wait(&request));
+        assert_pending(wait.as_mut());
+        quiet(&capture, 1);
+        assert_eq!(wait.await, State::Quiet);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boundary_is_local_to_one_continuous_room_and_the_most_recent_frame() {
+        let lab = Lab::new();
+        let old = lab.open();
+        for interrupt in [false, true] {
+            old.frame(0.8, 0.004, false);
+            if interrupt {
+                old.gap();
+            } else {
+                quiet(&old, 1);
+            }
+            let request = begin(&old);
+            old.frame(0.8, 0.004, false);
+            quiet(&old, 23);
+            assert_eq!(lab.wait(&request).await, State::Quiet);
+        }
+        old.frame(0.8, 0.004, false);
+        let new = lab.open();
+        old.frame(0.8, 0.004, false);
+        let request = begin(&new);
+        new.frame(0.8, 0.004, false);
+        quiet(&new, 23);
+        assert_eq!(lab.wait(&request).await, State::Quiet);
+        new.frame(0.8, 0.004, false);
+        let lost = begin(&new);
+        new.frame(0.8, 0.004, false);
+        new.gap();
+        assert_eq!(lab.wait(&lost).await, State::Unspecified);
     }
 
     #[tokio::test(start_paused = true)]
