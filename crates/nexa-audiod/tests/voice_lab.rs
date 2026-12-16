@@ -266,6 +266,8 @@ impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
 
 struct Lab {
     #[cfg(feature = "voice-lab")]
+    guard_rejections: u8,
+    #[cfg(feature = "voice-lab")]
     input: probe_input::Input,
     #[cfg(feature = "voice-lab")]
     probe_delay_ms: u64,
@@ -348,7 +350,9 @@ impl Lab {
             self.threshold,
         );
         #[cfg(feature = "voice-lab")]
-        let pipe = pipe.with_lab_settle_ms(self.settle_ms);
+        let pipe = pipe
+            .with_lab_settle_ms(self.settle_ms)
+            .with_lab_guard_rejections(self.guard_rejections);
         let worker = tokio::spawn(pipe.run(service.clone(), self.verifier.clone(), shutdown));
         let frames = pcm.len() / FRAME_SAMPLES;
         let mut clips = Vec::new();
@@ -714,6 +718,7 @@ async fn synthetic_capture() {
         minimum
     });
     let subordinate = env::var_os("NEXA_LAB_PROBE_SUBORDINATE");
+    let guard_trial = env::var_os("NEXA_LAB_GUARD_REJECTIONS");
     #[cfg(not(feature = "voice-lab"))]
     assert!(
         subordinate.is_none(),
@@ -748,6 +753,7 @@ async fn synthetic_capture() {
         env::var_os("NEXA_LAB_CACHE_WRITE").is_none()
             && env::var_os("NEXA_LAB_CACHE_READ").is_none()
             && env::var_os("NEXA_LAB_FOLLOW_REPORT").is_none()
+            && guard_trial.is_none()
             && env::var_os("NEXA_LAB_TAIL_REPORT").is_none(),
         "inference cache and reports require voice-lab"
     );
@@ -755,6 +761,13 @@ async fn synthetic_capture() {
         env::var_os("NEXA_LAB_PACED").as_deref(),
         cfg!(feature = "voice-lab") && env::var_os("NEXA_LAB_CACHE_READ").is_some(),
     );
+    #[cfg(feature = "voice-lab")]
+    let guard_rejections = guard_trial.map_or(0, |flag| {
+        cache
+            .as_mut()
+            .unwrap_or_else(|| panic!("guard pressure requires a read cache"))
+            .configure_guard_pressure(&flag, threshold, settle_ms, paced)
+    });
     #[cfg(feature = "voice-lab")]
     let mut report = early_tail::open(&out, paced, cache.as_ref());
     init_cpu().unwrap();
@@ -767,6 +780,8 @@ async fn synthetic_capture() {
         )
     });
     let lab = Lab {
+        #[cfg(feature = "voice-lab")]
+        guard_rejections,
         #[cfg(feature = "voice-lab")]
         input,
         #[cfg(feature = "voice-lab")]

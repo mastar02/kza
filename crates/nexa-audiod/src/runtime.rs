@@ -508,6 +508,8 @@ struct RoomProcessor<V, W> {
     wake_threshold: f32,
     #[cfg(feature = "voice-lab")]
     lab_settle_ms: u64,
+    #[cfg(feature = "voice-lab")]
+    lab_guard_rejections: u8,
     follow_up_window: Duration,
     arbiter: WakeArbiter,
 }
@@ -535,6 +537,8 @@ where
                 wake_threshold,
                 #[cfg(feature = "voice-lab")]
                 lab_settle_ms: 0,
+                #[cfg(feature = "voice-lab")]
+                lab_guard_rejections: 0,
                 follow_up_window: FOLLOW_UP_WINDOW,
                 arbiter: WakeArbiter::default(),
             },
@@ -547,6 +551,15 @@ where
     pub fn with_lab_settle_ms(mut self, ms: u64) -> Self {
         assert!(matches!(ms, 0 | 720 | 800 | 880));
         self.processor.lab_settle_ms = ms;
+        self
+    }
+
+    /// Seed the guard once before the first frame of this synthetic wave.
+    #[cfg(feature = "voice-lab")]
+    #[must_use]
+    pub fn with_lab_guard_rejections(mut self, count: u8) -> Self {
+        assert!(matches!(count, 0 | 3 | 9));
+        self.processor.lab_guard_rejections = count;
         self
     }
 
@@ -1923,6 +1936,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         wake_threshold,
         #[cfg(feature = "voice-lab")]
         lab_settle_ms,
+        #[cfg(feature = "voice-lab")]
+        lab_guard_rejections,
         follow_up_window,
         arbiter,
     } = processor;
@@ -1936,6 +1951,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
 
     let mut noise = NoiseFloorTracker::default();
     let mut guard = AmbientGuard::default();
+    #[cfg(feature = "voice-lab")]
+    seed_lab_guard(&mut guard, lab_guard_rejections);
     let mut secondary = SecondaryWake::default();
     #[cfg(feature = "voice-lab")]
     let mut probe = lab_probe::Probe::default();
@@ -2980,12 +2997,45 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
     }
 }
 
+#[cfg(feature = "voice-lab")]
+fn seed_lab_guard(guard: &mut AmbientGuard, pending: &mut u8) {
+    if *pending != 0 {
+        let now = Instant::now();
+        for _ in 0..std::mem::take(pending) {
+            guard.record(now, CaptureOutcome::Rejected);
+        }
+    }
+}
+
 #[cfg(test)]
 mod verification_tests;
 
 #[cfg(test)]
 mod onset_tests {
     use super::*;
+
+    #[cfg(feature = "voice-lab")]
+    #[test]
+    fn guard_pressure_starts_each_wave_once_without_changing_the_real_floors() {
+        use crate::ambient_guard::GuardState;
+        for (mut count, expected, floor) in [
+            (0, GuardState::Normal, 0.40),
+            (3, GuardState::Strict, 0.45),
+            (9, GuardState::Cooldown, 0.85),
+        ] {
+            let mut guard = AmbientGuard::default();
+            seed_lab_guard(&mut guard, &mut count);
+            assert_eq!(count, 0);
+            let now = Instant::now();
+            assert_eq!(guard.state(now), expected);
+            for score in [0.40, 0.44, 0.45, 0.84, 0.85] {
+                assert_eq!(guard.allow_wake(now, score), score >= floor);
+            }
+            let mut restarted = AmbientGuard::default();
+            seed_lab_guard(&mut restarted, &mut count);
+            assert_eq!(restarted.state(now), GuardState::Normal);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_missing_device_retries_with_backoff_and_cannot_exhaust_reset_slots() {
