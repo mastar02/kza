@@ -124,7 +124,7 @@ fn discontinuity_censors_pending_groups_and_requires_all_new_context() {
         if case != 4 {
             m.advance(5, p, Some((true, true)))
         }
-        for j in 1..32 {
+        for _ in 1..32 {
             p.number += 1;
             m.advance(5, p, Some((false, true)));
         }
