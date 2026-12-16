@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -144,3 +145,18 @@ def test_cannot_emit_error_input(exc, reason, status, monkeypatch, capsys):
     assert run.main([".", "tag"]) == status
     captured = capsys.readouterr()
     assert captured.out == reason + "\n" and not captured.err
+
+
+def test_cli_flushes_progress_only_to_stderr(fixture, monkeypatch, capsys):
+    root, _ = fixture
+    progress = Mock(wraps=print)
+    monkeypatch.setattr(run, "print", progress, raising=False)
+    monkeypatch.setattr(run.resource, "setrlimit", lambda *args: None)
+    assert run.main([str(root), LABEL.removesuffix(".json")]) == 0
+    lines = [(order, n) for order in ("forward", "reverse") for n in range(0, 637, 50)]
+    captured = capsys.readouterr()
+    assert captured.out == sha((root / LABEL).read_bytes()) + "\n"
+    assert captured.err == "".join(f"{order} {n}\n" for order, n in lines)
+    assert progress.call_args_list[:-1] == [
+        call(order, n, file=run.sys.stderr, flush=True) for order, n in lines
+    ]

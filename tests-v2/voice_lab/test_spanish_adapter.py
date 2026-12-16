@@ -3,6 +3,7 @@
 import json
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -12,6 +13,8 @@ from hybrid_run import encode, sha
 
 OUT = "sc2-report-test.json"
 CANARY = "invented-phrase-must-stay-private"
+TRAINING = (0, 1, 2) * 720
+EVALUATION = (8,) + (9,) * 2118
 
 
 class Encoder:
@@ -31,15 +34,17 @@ def setup(monkeypatch, tmp_path):
     root = tmp_path.resolve()
     net = Encoder(root)
     training = (
-        tuple(range(3)),
-        tuple(CANARY for _ in range(3)),
-        (0, 1, 0),
-        {"train": 3},
+        TRAINING,
+        (CANARY,) * len(TRAINING),
+        (0, 1, 0) * 720,
+        {"train": len(TRAINING)},
     )
-    data = SimpleNamespace(pcm=(8, 9), rows=("r1", "r2"), meta={"n": 2})
+    data = SimpleNamespace(
+        pcm=EVALUATION,
+        rows=("r1",) + ("r2",) * (len(EVALUATION) - 1),
+        meta={"n": len(EVALUATION)},
+    )
     fits = []
-    monkeypatch.setattr(run, "EVAL", len(data.pcm))
-    monkeypatch.setattr(run.model, "TRAIN", len(training[0]))
     monkeypatch.setattr(run, "source", lambda: {"code": "ref"})
     monkeypatch.setattr(run.model.sc, "identity", lambda: {"engine": "cpu"})
     monkeypatch.setattr(run.model, "runtime", lambda: SimpleNamespace(__version__="v"))
@@ -51,7 +56,8 @@ def setup(monkeypatch, tmp_path):
     monkeypatch.setattr(run.model, "targets", lambda text, tokens: [[1, 0]] * len(text))
 
     def fit(torch, steps, labels, neg):
-        assert steps == [0, 1, 2] and neg == training[2] and labels == [[1, 0]] * 3
+        assert tuple(steps) == TRAINING and neg == training[2]
+        assert labels == [[1, 0]] * len(TRAINING)
         fits.append(len(fits))
         return (CANARY, CANARY), {"weights_sha256": [sha(b"a"), sha(b"b")]}
 
@@ -61,10 +67,8 @@ def setup(monkeypatch, tmp_path):
 
     def summarize(rows, base, adapted):
         assert rows == data.rows
-        assert base == (CANARY + "8", CANARY + "9") and adapted == (
-            CANARY + "9",
-            CANARY + "9",
-        )
+        assert base == tuple(CANARY + str(i) for i in EVALUATION)
+        assert adapted == (CANARY + "9",) * len(EVALUATION)
         return {"production_authorized_by_report": False}
 
     monkeypatch.setattr(run.model, "fit", fit)
@@ -73,7 +77,7 @@ def setup(monkeypatch, tmp_path):
     return root, net, fits
 
 
-def test_recompute_everything_except_measurements(setup):
+def test_recompute_everything_except_exact_clock_values(setup):
     root, net, fits = setup
     out = root / OUT
     pin = run.run(root, out)
@@ -86,9 +90,10 @@ def test_recompute_everything_except_measurements(setup):
     assert report["evidence"]["observed"]["changed_between_engines"] == 1
     assert report["evidence"]["observed"]["max_absolute_delta"] == 0.09
     assert report["evidence"]["fit"]["max_absolute_delta"] == 0.02
-    assert report["measurements"]["reverse"]["encoder"]["n"] == 2
+    assert report["measurements"]["reverse"]["encoder"]["n"] == len(EVALUATION)
     assert run.run(root, out, pin) == pin and out.read_bytes() == raw
-    assert net.seen == [0, 1, 2, 8, 9, 9, 8] * 2 and len(fits) == 4
+    assert tuple(net.seen) == (TRAINING + EVALUATION + EVALUATION[::-1]) * 2
+    assert len(fits) == 4
     with pytest.raises(Invalid, match="q17_existing"):
         run.run(root, out)
     with pytest.raises(Invalid, match="q17_pin"):
@@ -108,7 +113,9 @@ def test_any_mismatch_prevents_publication(setup, edge, monkeypatch):
         monkeypatch.setattr(
             run.model,
             "predict",
-            lambda *a: predict(*a) if len(net.seen) < 7 else ("", ""),
+            lambda *a: predict(*a)
+            if len(net.seen) <= len(TRAINING) + len(EVALUATION)
+            else ("", ""),
         )
     elif edge == "metadata":
         data = run.signals.evaluation(root)
@@ -182,3 +189,27 @@ def test_rank_and_cli_sanitization(monkeypatch, capsys):
     assert run.main([".", "test"]) == 2
     captured = capsys.readouterr()
     assert captured.out == "sc2_rejected\n" and not captured.err
+
+
+def test_cli_flushes_progress_only_to_stderr(setup, monkeypatch, capsys):
+    root, _, _ = setup
+    progress = Mock(wraps=print)
+    monkeypatch.setattr(run, "print", progress, raising=False)
+    monkeypatch.setattr(run.resource, "setrlimit", lambda *args: None)
+    assert run.main([str(root), OUT.removesuffix(".json")]) == 0
+    lines = [
+        *(("features", n) for n in range(0, len(TRAINING), 500)),
+        ("fit_0", 0),
+        ("fit_1", 0),
+        *(
+            (order, n)
+            for order in ("forward", "reverse")
+            for n in range(0, len(EVALUATION), 500)
+        ),
+    ]
+    captured = capsys.readouterr()
+    assert captured.out == sha((root / OUT).read_bytes()) + "\n"
+    assert captured.err == "".join(f"{order} {n}\n" for order, n in lines)
+    assert progress.call_args_list[:-1] == [
+        call(order, n, file=run.sys.stderr, flush=True) for order, n in lines
+    ]

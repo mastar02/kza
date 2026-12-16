@@ -9,6 +9,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import experiment as exp
+import measurement_check
 import q17_tape as tape
 import spanish_adapter_inputs as inputs
 import tdt_engine as model
@@ -37,7 +38,12 @@ def measure(net, data, expected, reverse):
         indices.reverse()
     for position, i in enumerate(indices):
         if not position % 50:
-            print("reverse" if reverse else "forward", position, flush=True)
+            print(
+                "reverse" if reverse else "forward",
+                position,
+                file=sys.stderr,
+                flush=True,
+            )
         matrix, encoding = net.features(data.pcm[i], data.keys[i])
         values["encoder"].append(encoding)
         row = {"steps": len(matrix)}
@@ -129,6 +135,7 @@ def experiment(root):
 def run(root, out, verify=None):
     prior = tape.location(root, out, TARGET, verify)
     report = experiment(root)
+    measurement_check.td1(report.get("measurements"))
     raw = encode(report)
     require(
         report["production_authorized_by_report"] is False and len(raw) <= tape.LIMIT,
@@ -139,9 +146,9 @@ def run(root, out, verify=None):
         pin = sha(raw)
     else:
         previous = parse(prior)
+        measurement_check.td1(previous.get("measurements"))
         require(
             encode(previous) == prior
-            and type(previous.get("measurements")) is dict
             and encode(dict(previous, measurements=report["measurements"])) == raw,
             "td1_recompute",
         )
@@ -170,6 +177,7 @@ def main(argv=None):
             "td1_score",
             "td1_recompute",
             "td1_result",
+            "td1_measurements",
             "td1_drift",
             "td1_file",
             "td1_dir",
