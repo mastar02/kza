@@ -12,11 +12,16 @@ const ORDER: &str = "Nexa, apagá la luz del hall y prendé la luz.";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Signal {
     Clear,
+    Guest,
+    Legacy,
     SharedLamp,
     Tied,
+    Ambiguous,
+    Contested,
     Cut,
     Compressed,
     Recovered,
+    MultiRate,
     Configured,
     Attempted,
     WeakWake,
@@ -92,7 +97,9 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
         true,
     )
     .await?;
-    private_review::private_mode(&mut h, true).await?;
+    if signal != Signal::Legacy {
+        private_review::private_mode(&mut h, signal != Signal::Guest).await?;
+    }
     let mut events = h
         .client
         .subscribe_live_events(v1::SubscribeLiveEventsRequest {
@@ -110,10 +117,10 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
         _ => Tail::Quiet,
     };
     h.tail.answer(id, tail).await;
-    let kind = if signal == Signal::Recovered {
-        Kind::RecoveredCommand
-    } else {
-        Kind::Command
+    let kind = match signal {
+        Signal::Recovered => Kind::RecoveredCommand,
+        Signal::MultiRate => Kind::MultiRateWake,
+        _ => Kind::Command,
     };
     h.capture_scripted(
         v1::AudioUtterance {
@@ -127,8 +134,8 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
             } else {
                 0.99
             },
-            uncontested_wake: signal != Signal::Tied,
-            ambiguous_source: signal == Signal::Tied,
+            uncontested_wake: !matches!(signal, Signal::Tied | Signal::Contested),
+            ambiguous_source: matches!(signal, Signal::Tied | Signal::Ambiguous),
             leading_speech_cut: signal == Signal::Cut,
             continues_segment: signal == Signal::Segmented,
             follow_up_of: if signal == Signal::Window {
@@ -160,16 +167,34 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
     .await?;
     let turn: Value =
         serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
-    let answer = if turn["admitted"].as_bool().ok_or("missing verdict")? {
-        let spoken = receive(&mut h.spoken).await?;
+    if turn["admitted"].as_bool().ok_or("missing verdict")? {
         h.playback().await?;
-        Some(spoken)
-    } else {
-        None
-    };
-    let tails = h.tail.requests.lock().await.len();
+    }
+    if matches!(signal, Signal::Guest | Signal::Legacy) {
+        // The scripted fixture does not infer the parent. Supply its exact
+        // ID and epoch so a mismatched parent cannot hide an open window.
+        h.capture_clip(
+            "Apagá la luz",
+            v1::AudioUtterance {
+                utterance_id: "after".into(),
+                room_id: "living".into(),
+                capture_epoch: 7,
+                kind: Kind::FollowUp.into(),
+                follow_up_of: id.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        wait_for_expired_followup(&mut h).await?;
+    }
+    // Observe attempted synthesis independently of admission. Keep this
+    // receiver and the tail ledger alive until the mock services stop.
+    let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
+    let requests = h.tail.requests.clone();
     drop(events);
     h.stop().await?;
+    let answer = spoken.try_recv().ok();
+    let tails = requests.lock().await.len();
     Ok(Observation {
         turn,
         answer,
@@ -179,10 +204,19 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
     })
 }
 
+fn redacted(got: &Observation) {
+    for key in ["transcript", "normalized"] {
+        assert_eq!(got.turn.get(key), Some(&Value::Null), "{got:?}");
+    }
+}
+
 async fn two_lamps(text: &str, shadow: &str, reverse: bool) -> Result {
     let got = exercise(text, shadow, Signal::Clear).await?;
     assert_eq!(got.turn["path"], "PATH_TYPE_COMPOUND", "{text}: {got:?}");
     assert_eq!(got.turn["admitted"], true, "{text}: {got:?}");
+    if text != ORDER {
+        redacted(&got);
+    }
     let mut expected = [
         json!(["/api/services/light/turn_off", {"entity_id":HALL}]),
         json!(["/api/services/light/turn_on", {"entity_id":LIVING}]),
@@ -211,7 +245,55 @@ async fn no_effect(primary: &str, shadow: &str, signal: Signal) -> Result<Observ
         got.turn["admitted"] == false || got.turn["path"] != "PATH_TYPE_COMPOUND",
         "{primary} / {shadow} {signal:?}: {got:?}"
     );
+    // Non-modal inputs can still be rejected by the old grammar, be
+    // clarified locally, or go to chat. A denied device plan is silent.
+    if got.turn["admitted"] == false {
+        redacted(&got);
+        assert!(
+            got.answer.is_none(),
+            "{primary} / {shadow} {signal:?}: {got:?}"
+        );
+        let waited = matches!(signal, Signal::Unknown | Signal::Continued);
+        assert_eq!(
+            (got.tails, got.model_requests),
+            (usize::from(waited), 0),
+            "{primary} / {shadow} {signal:?}: {got:?}"
+        );
+    }
     Ok(got)
+}
+
+#[tokio::test]
+async fn guest_and_legacy_modes_never_bypass_verification_or_grant_followup() -> Result {
+    for signal in [Signal::Guest, Signal::Legacy] {
+        let got = exercise(REQUEST, REQUEST, signal).await?;
+        redacted(&got);
+        assert_eq!(
+            got.turn["path"], "PATH_TYPE_COMPOUND",
+            "{signal:?}: {got:?}"
+        );
+        assert_eq!(got.turn["admitted"], true, "{signal:?}: {got:?}");
+        assert_eq!(
+            got.sent,
+            [
+                json!(["/api/services/light/turn_off", {"entity_id":HALL}]),
+                json!(["/api/services/light/turn_on", {"entity_id":LIVING}]),
+            ],
+            "{signal:?}: {got:?}"
+        );
+        assert_eq!(
+            (got.tails, got.model_requests),
+            (1, 0),
+            "{signal:?}: {got:?}"
+        );
+        let got = no_effect(REQUEST, "", signal).await?;
+        assert_eq!(got.turn["admitted"], false, "{signal:?}: {got:?}");
+        assert_eq!(
+            got.turn["reason"], "unverified_modal_lights",
+            "{signal:?}: {got:?}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -303,6 +385,11 @@ async fn distinct_rooms_sharing_one_lamp_keep_the_existing_physical_checks() -> 
         "{blocked:?}"
     );
     assert_eq!((blocked.tails, blocked.model_requests), (0, 0));
+    // Both readings would reduce to exactly one identical physical send.
+    // Disagreement on the logical rooms must veto before that reduction.
+    let swapped = "Nexa, ¿podés prender la luz del living y encender la luz del hall?";
+    let got = no_effect(both, swapped, Signal::SharedLamp).await?;
+    assert_eq!(got.turn["reason"], "conflicting_action_evidence", "{got:?}");
     Ok(())
 }
 
@@ -320,9 +407,13 @@ async fn both_infinitives_need_independent_targets_before_either_send() -> Resul
     ] {
         no_effect(text, text, Signal::Clear).await?;
     }
-    let tied = no_effect(REQUEST, REQUEST, Signal::Tied).await?;
-    if tied.turn["admitted"] == true {
-        assert_eq!(tied.turn["reason"], "ask_explicit_room", "{tied:?}");
+    for signal in [Signal::Tied, Signal::Contested, Signal::Ambiguous] {
+        let got = no_effect(REQUEST, REQUEST, signal).await?;
+        assert_eq!(got.turn["admitted"], false, "{signal:?}: {got:?}");
+        assert_eq!(
+            got.turn["reason"], "unverified_modal_lights",
+            "{signal:?}: {got:?}"
+        );
     }
     Ok(())
 }
@@ -331,6 +422,10 @@ async fn both_infinitives_need_independent_targets_before_either_send() -> Resul
 async fn literal_evidence_must_describe_a_request_in_both_readings() -> Result {
     for text in [
         "Nexa, ¿podés apagar la luz del hall y ‘prender la luz’?",
+        "Nexa, ¿podés apagar la luz del hall y prender'la luz?",
+        "Nexa, ¿podés apagar la luz del hall y ＇prender la luz＇?",
+        "Nexa, ¿podés apagar la luz del hall y prender la luz？",
+        "Nexa, ¿podés apagar la luz del hall y ¿prender la luz?",
         "Nexa, ¿podés «apagar la luz del hall y prender la luz»?",
         "Nexa, ¿podés? ¿Apagar la luz del hall y prender la luz?",
         "Nexa, ¿podés ver si se apagó la luz del hall y prendió la luz?",
@@ -345,6 +440,12 @@ async fn literal_evidence_must_describe_a_request_in_both_readings() -> Result {
     ] {
         no_effect(text, text, Signal::Clear).await?;
         no_effect(text, REQUEST, Signal::Clear).await?;
+        let got = no_effect(REQUEST, text, Signal::Clear).await?;
+        assert_eq!(got.turn["path"], "PATH_TYPE_COMPOUND", "{text}: {got:?}");
+        assert_eq!(
+            got.turn["reason"], "conflicting_action_evidence",
+            "{text}: {got:?}"
+        );
     }
     Ok(())
 }
@@ -407,6 +508,7 @@ async fn the_modal_cannot_bypass_the_stop_or_quality_checks() -> Result {
         (Signal::Cut, "preceding_speech_cut"),
         (Signal::Compressed, "high_compression"),
         (Signal::Recovered, "unverified_recovery"),
+        (Signal::MultiRate, "unverified_multi_rate_wake"),
     ] {
         let got = no_effect(REQUEST, REQUEST, signal).await?;
         assert_eq!(got.turn["reason"], reason, "{signal:?}: {got:?}");
