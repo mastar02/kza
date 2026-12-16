@@ -22,6 +22,7 @@ fn answer() -> TranscribeResponse {
             probe_peak: Some(0.9),
             primary_frame: 1,
             probe_frame: 35,
+            trial_voice: None,
             rates: Some(fixture()),
         }),
         ..response("una prueba")

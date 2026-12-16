@@ -70,6 +70,12 @@ pub(super) struct Levels {
 }
 
 impl Levels {
+    /// A strong block at RMS >= .006 needs a peak of at least
+    /// ceil(.006 * 32768) and a nonzero sample of its own.
+    pub(super) fn permits_strong(&self, blocks: u32) -> bool {
+        blocks == 0 || (self.peak_abs >= 197 && self.samples.saturating_sub(self.zeros) >= blocks)
+    }
+
     /// Measure exactly what is submitted to ML. Never retain a partial
     /// result if an input is not canonical little-endian S16/32768.
     pub(super) fn measure(pcm: &[u8]) -> Option<Self> {

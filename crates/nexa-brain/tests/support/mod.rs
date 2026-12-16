@@ -298,6 +298,11 @@ impl MlService for Ml {
                 "tempo views outside private review",
             ));
         }
+        if request.include_trial_voice != (request.mode() == SttMode::SignalTrial) {
+            return Err(Status::invalid_argument(
+                "unexpected trial activity request",
+            ));
+        }
         if request.mode() == SttMode::SignalTrial {
             if request.pcm_f32le.len() != mono.len()
                 || request.language != "es"
@@ -344,6 +349,7 @@ impl MlService for Ml {
                 model_id: "whisper-v3-turbo".into(),
                 // Keep the shortest fixture on the pre-replay contract.
                 wake_replay: (samples > 1280).then_some(nexa_proto::v1::WakeReplay {
+                    trial_voice: None,
                     rates: None,
                     recipe: "oww-p12-v1".into(),
                     primary_peak: Some(0.5),
@@ -427,6 +433,7 @@ impl MlService for Ml {
                     probe_peak: Some(0.25),
                     primary_frame: 2,
                     probe_frame: 3,
+                    trial_voice: None,
                     rates: Some(nexa_proto::v1::WakeRates {
                         recipe: "oww-tempo-v1".into(),
                         peak_11: Some(0.625),

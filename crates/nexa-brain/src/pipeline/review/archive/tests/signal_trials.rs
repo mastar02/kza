@@ -241,6 +241,7 @@ fn views_are_of_one_original_and_cannot_change_the_live_record() {
             TranscribeRequest {
                 pcm_f32le: signal_dsp::render(&u.pcm_f32le, profile).unwrap(),
                 mode: SttMode::SignalTrial.into(),
+                include_trial_voice: true,
                 sample_rate: 16_000,
                 beam_size: 5,
                 language: "es".into(),

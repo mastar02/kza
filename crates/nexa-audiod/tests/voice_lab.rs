@@ -63,6 +63,24 @@ mod verifier_phase;
 #[path = "voice_lab/early_tail.rs"]
 mod early_tail;
 
+#[cfg(feature = "voice-lab")]
+#[path = "voice_lab/quiet_trigger.rs"]
+mod quiet_trigger;
+
+#[cfg(feature = "voice-lab")]
+#[derive(Clone)]
+enum Observation {
+    Cache(inference_cache::Cursor),
+    Quiet(quiet_trigger::Cursor),
+}
+
+fn reject_quiet_trigger() {
+    assert!(
+        env::var_os("NEXA_LAB_QUIET_TRIGGER").is_none(),
+        "QD10 requires synthetic_capture and voice-lab"
+    );
+}
+
 async fn tail_state(
     service: &AudioService<Ma1260, Simulation>,
     request: WaitForCommandTailRequest,
@@ -135,14 +153,17 @@ impl ShadowStt for Verifier {
 struct Engine<T> {
     model: Arc<Mutex<T>>,
     #[cfg(feature = "voice-lab")]
-    cursor: Option<inference_cache::Cursor>,
+    cursor: Option<Observation>,
 }
 
 impl<T: VadEngine> VadEngine for Engine<T> {
     fn reset(&mut self) {
         #[cfg(feature = "voice-lab")]
         if let Some(cursor) = &self.cursor {
-            cursor.reset_vad();
+            match cursor {
+                Observation::Cache(cache) => cache.reset_vad(),
+                Observation::Quiet(q) => q.reset_vad(),
+            }
         }
         self.model.lock().unwrap().reset();
     }
@@ -151,7 +172,14 @@ impl<T: VadEngine> VadEngine for Engine<T> {
         let infer = || self.model.lock().unwrap().speech_probability(samples);
         #[cfg(feature = "voice-lab")]
         if let Some(cursor) = &self.cursor {
-            return cursor.vad(samples, infer);
+            return match cursor {
+                Observation::Cache(cache) => cache.vad(samples, infer),
+                Observation::Quiet(q) => {
+                    let value = infer()?;
+                    q.vad(samples, value);
+                    Ok(value)
+                }
+            };
         }
         infer()
     }
@@ -192,7 +220,7 @@ struct Measured<W, P> {
     additional: Option<f32>,
     trace: Arc<Mutex<Vec<[f32; 3]>>>,
     #[cfg(feature = "voice-lab")]
-    cursor: Option<inference_cache::Cursor>,
+    cursor: Option<Observation>,
 }
 
 impl<W: WakeEngine, P: WakeEngine> Measured<W, P> {
@@ -224,7 +252,10 @@ impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
         }
         #[cfg(feature = "voice-lab")]
         if let Some(cursor) = &self.cursor {
-            cursor.reset_wake();
+            match cursor {
+                Observation::Cache(cache) => cache.reset_wake(),
+                Observation::Quiet(q) => q.reset_wake(),
+            }
         }
         self.engine.lock().unwrap().reset();
         if let Some((probe, _)) = &self.probe {
@@ -242,8 +273,8 @@ impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
         }
         #[cfg(feature = "voice-lab")]
         let raw = match &self.cursor {
-            Some(cursor) => cursor.wake(samples, || self.infer(samples))?,
-            None => self.infer(samples)?,
+            Some(Observation::Cache(cache)) => cache.wake(samples, || self.infer(samples))?,
+            Some(Observation::Quiet(_)) | None => self.infer(samples)?,
         };
         #[cfg(not(feature = "voice-lab"))]
         let raw = self.infer(samples)?;
@@ -261,6 +292,11 @@ impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
             self.additional.unwrap_or_default(),
             raw.native_ms,
         ]);
+        // QD10 changes only the consumer-facing score, after the ordinary trace.
+        #[cfg(feature = "voice-lab")]
+        if let Some(Observation::Quiet(q)) = &self.cursor {
+            return Ok(q.wake(samples, raw));
+        }
         Ok(raw.primary)
     }
 
@@ -315,7 +351,7 @@ impl Lab {
         pcm: Arc<[f32]>,
         clock: Option<cadence::Cadence>,
         #[cfg(feature = "voice-lab")] mut readings: Option<&mut early_tail::Readings>,
-        #[cfg(feature = "voice-lab")] cursor: Option<inference_cache::Cursor>,
+        #[cfg(feature = "voice-lab")] cursor: Option<Observation>,
         #[cfg(feature = "voice-lab")] mut observer: Option<ambient::Observer<'_>>,
         #[cfg(feature = "voice-lab")] rearm: Option<Arc<LabProbeRearm>>,
     ) -> Value {
@@ -555,6 +591,7 @@ fn cases_from(
 #[test]
 #[ignore = "silero activity on known synthetic frames only, no device access"]
 fn synthetic_activity() {
+    reject_quiet_trigger();
     let root = PathBuf::from(env::var_os("NEXA_LAB_BANK").unwrap());
     let models = PathBuf::from(env::var_os("NEXA_LAB_MODELS").unwrap());
     let out = PathBuf::from(env::var_os("NEXA_LAB_ACTIVITY").unwrap());
@@ -589,6 +626,7 @@ fn synthetic_activity() {
 #[test]
 #[ignore = "numerical reference for the private review pair, synthetic inputs only"]
 fn synthetic_replay_reference() {
+    reject_quiet_trigger();
     let root = PathBuf::from(env::var_os("NEXA_LAB_BANK").unwrap());
     let models = PathBuf::from(env::var_os("NEXA_LAB_MODELS").unwrap());
     let out = PathBuf::from(env::var_os("NEXA_LAB_REFERENCE").unwrap());
@@ -652,6 +690,7 @@ fn synthetic_replay_reference() {
 #[test]
 #[ignore = "VP2, CPU verifier on pinned synthetic H90 crops only"]
 fn synthetic_verifier_phase() {
+    reject_quiet_trigger();
     verifier_phase::run();
 }
 
@@ -659,6 +698,8 @@ fn synthetic_verifier_phase() {
 #[ignore = "ASR only on oracle or frozen synthetic crops, no detection or device access"]
 fn synthetic_parakeet() {
     use std::fmt::Write as _;
+
+    reject_quiet_trigger();
 
     let root = PathBuf::from(env::var_os("NEXA_LAB_BANK").unwrap());
     let models = PathBuf::from(env::var_os("NEXA_LAB_MODELS").unwrap());
@@ -731,6 +772,8 @@ fn synthetic_parakeet() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires synthetic manifest and local ONNX assets, no hardware access"]
 async fn synthetic_capture() {
+    #[cfg(not(feature = "voice-lab"))]
+    reject_quiet_trigger();
     let root = PathBuf::from(env::var_os("NEXA_LAB_BANK").unwrap());
     let models = PathBuf::from(env::var_os("NEXA_LAB_MODELS").unwrap());
     let out = PathBuf::from(env::var_os("NEXA_LAB_CAPTURE").unwrap());
@@ -751,6 +794,8 @@ async fn synthetic_capture() {
         .map(PathBuf::from)
         .unwrap_or_else(|| models.join("wakeword/nexa.onnx"));
     let with_bank = env::var("NEXA_LAB_PRIMARY_ONLY").as_deref() != Ok("1");
+    #[cfg(feature = "voice-lab")]
+    let mut quiet = quiet_trigger::Trial::open(&root, &models, &out, threshold, with_bank);
     let probe_path = env::var_os("NEXA_LAB_PROBE").map(PathBuf::from);
     let probe_delay_ms = env::var_os("NEXA_LAB_PROBE_DELAY_MS")
         .map(|s| s.into_string().unwrap().parse::<u64>().unwrap())
@@ -866,7 +911,11 @@ async fn synthetic_capture() {
         .open(out)
         .unwrap();
     let mut n = 0;
-    for (row, pcm) in cases(root) {
+    #[cfg(feature = "voice-lab")]
+    let waves = quiet_trigger::waves(root, quiet.as_mut());
+    #[cfg(not(feature = "voice-lab"))]
+    let waves = cases(root);
+    for (row, pcm) in waves {
         let id = row["id"].as_str().unwrap();
         let frames = pcm.len() / FRAME_SAMPLES;
         let limit = Duration::from_secs(12)
@@ -880,6 +929,10 @@ async fn synthetic_capture() {
         #[cfg(feature = "voice-lab")]
         let cursor = cache.as_mut().map(|c| c.start(&row, Arc::clone(&pcm)));
         #[cfg(feature = "voice-lab")]
+        let low = quiet
+            .as_ref()
+            .map(|_| quiet_trigger::Cursor::new(Arc::clone(&pcm)));
+        #[cfg(feature = "voice-lab")]
         let mut follows = cache.as_ref().and_then(inference_cache::Cache::follows);
         #[cfg(feature = "voice-lab")]
         let rearm = cache.as_ref().and_then(inference_cache::Cache::rearm);
@@ -890,7 +943,10 @@ async fn synthetic_capture() {
             pcm,
             clock.clone(),
             readings.as_mut(),
-            cursor.clone(),
+            cursor
+                .clone()
+                .map(Observation::Cache)
+                .or_else(|| low.clone().map(Observation::Quiet)),
             follows.as_mut().map(ambient::Observer::Follows),
             rearm.clone(),
         );
@@ -922,8 +978,16 @@ async fn synthetic_capture() {
             continue;
         }
         writeln!(output, "{result}").unwrap();
+        #[cfg(feature = "voice-lab")]
+        if let Some(report) = &mut quiet {
+            report.complete(low.unwrap(), &result);
+        }
     }
     assert!(n > 0);
+    #[cfg(feature = "voice-lab")]
+    if let Some(report) = quiet {
+        report.finish(n);
+    }
     #[cfg(feature = "voice-lab")]
     if let Some(cache) = cache {
         cache.finish(

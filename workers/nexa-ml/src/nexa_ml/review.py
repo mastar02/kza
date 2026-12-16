@@ -18,6 +18,7 @@ import numpy as np
 from nexa_ml.observability import InferenceTiming
 from nexa_ml.offline import OfflineViolationError, assert_offline_effective, reject_remote_source
 from nexa_ml.slot import InvalidInputError, ResourceExhaustedError, SlotUnavailableError
+from nexa_ml.trial_voice import Activity, TrialVoice
 from nexa_ml.wake_replay import Peaks, RatePeaks, WakeReplay
 from nexa_ml.whisper_slot import TranscribeOptions, Transcription, transcribe_blocking
 
@@ -31,6 +32,7 @@ REVIEW_MAX_SECONDS = 12
 _DRAIN_WARN_S = 7.0
 _REPLAY_MAX_S = 2.0
 _TRIAL_REPLAY_MAX_S = 0.350
+_TRIAL_VOICE_MAX_S = 0.080
 _REPLY_MARGIN_S = 0.1
 _OPTIONS = TranscribeOptions(language="es", beam_size=1, vad_filter=False, initial_prompt=None, hotwords=None)
 
@@ -50,9 +52,12 @@ class ReplayRequest:
     include_rates: bool = False
     rates: RatePeaks | None = None
     revoked: threading.Event | None = None
+    include_voice: bool = False
+    voice: Activity | None = None
 
     def reset(self) -> None:
         self.result = self.rates = self.elapsed_ms = None
+        self.voice = None
         self.status = "not_run"
 
 
@@ -103,9 +108,12 @@ def review_loader(models_dir: str | None, *, offline: bool) -> Callable[[], Any]
 class ReviewWhisper:
     """Load once on first use, outside live slot health, reload and admission."""
 
-    def __init__(self, loader: Callable[[], Any], wake: WakeReplay | None = None) -> None:
+    def __init__(
+        self, loader: Callable[[], Any], wake: WakeReplay | None = None, voice: TrialVoice | None = None
+    ) -> None:
         self._loader = loader
         self._wake = wake
+        self._voice = voice
         self._executor: ThreadPoolExecutor | None = None
         self._model: Any = None
         self._permit = threading.Lock()
@@ -196,14 +204,16 @@ class ReviewWhisper:
             return result
 
     async def trial_replay(self, audio: np.ndarray, replay: ReplayRequest) -> None:
-        """Borrow only idle, warm CPU sessions. Never load Large or queue behind it."""
+        """Borrow the warm CPU lane. Never load Large or queue behind it."""
         replay.reset()
         try:
             with self._operation() as work:
                 if self._executor is None or self._wake is None or not self._wake.warm:
                     replay.status = "not_ready"
                     return
-                await self._replay(work, audio, replay, _TRIAL_REPLAY_MAX_S)
+                await self._replay(
+                    work, audio, replay, _TRIAL_REPLAY_MAX_S, include_voice=replay.include_voice is True
+                )
         except ResourceExhaustedError:
             replay.status = "busy"
         except SlotUnavailableError:
@@ -217,6 +227,7 @@ class ReviewWhisper:
         limit: float,
         *,
         include_rates: bool = False,
+        include_voice: bool = False,
     ) -> None:
         stopped = threading.Event()
         revoked = replay.revoked
@@ -251,7 +262,26 @@ class ReviewWhisper:
                 replay.status = "unavailable"
                 return
 
-            if include_rates:
+            if include_voice and self._voice is not None and len(audio) >= 1280:
+                # Fit the optional cold VAD in the existing deadline. No
+                # submission behind the next live request, no second permit.
+                now = time.monotonic()
+                deadline = min(deadline, now + _TRIAL_VOICE_MAX_S)
+                if remaining is not None:
+                    deadline = min(deadline, now + remaining - _REPLY_MARGIN_S)
+                if not stop():
+                    try:
+                        work.native = self._executor.submit(self._voice.evaluate, audio, stop=stop)
+                        async with asyncio.timeout(deadline - time.monotonic()):
+                            voice = await asyncio.wrap_future(work.native)
+                    except Exception:  # noqa: BLE001 - keep the base pair after a native failure or timeout
+                        voice = None
+                    remaining = replay.remaining()
+                    if remaining is not None and not remaining > 0:
+                        return
+                    if not stop() and (remaining is None or remaining > _REPLY_MARGIN_S):
+                        replay.voice = voice
+            elif include_rates:
                 # Keep the base local until cancellation/consent is checked after
                 # each view. Losing the optional budget alone must not lose it.
                 views = []
@@ -290,11 +320,13 @@ class ReviewWhisper:
             stopped.set()
             if withdrawn():
                 replay.result = replay.rates = None
+                replay.voice = None
                 replay.status = "closing" if self._closed else "cancelled"
             replay.elapsed_ms = int((time.monotonic() - started) * 1000)
 
     def _unload(self) -> float:
         self._wake = None
+        self._voice = None
         model, self._model = self._model, None
         if model is not None:
             try:

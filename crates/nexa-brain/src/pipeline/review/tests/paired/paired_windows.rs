@@ -17,6 +17,7 @@ fn replay() -> TranscribeResponse {
         compression_ratio: 1.0,
         no_speech_prob: 0.03,
         wake_replay: Some(WakeReplay {
+            trial_voice: None,
             rates: None,
             recipe: "oww-p12-v1".into(),
             primary_peak: Some(0.0),
@@ -67,6 +68,67 @@ async fn stage(r: &Arc<Review>) -> (String, u64, archive::SignalTicket) {
 
 fn query(generation: &str) -> String {
     json!({"view":"private_review","room_id":"living","before":0,"revision":generation}).to_string()
+}
+
+#[tokio::test]
+async fn trial_voice_is_opt_in_for_one_attempt_and_never_admits_text() {
+    let (_dir, r) = opened(true).await;
+    let (rev, id, ticket) = stage(&r).await;
+    let mut request: Value = serde_json::from_str(&query(&rev)).unwrap();
+    let read = |s: &str| r.transcript_page(s, NOW);
+    let invalid =
+        |s: String| assert_eq!(read(&s).unwrap_err().code(), tonic::Code::InvalidArgument);
+    request["trial_voice"] = json!(true);
+    invalid(request.to_string());
+    request["quality_reasons"] = json!(true);
+    invalid(request.to_string());
+    request["channel_timing"] = json!(true);
+    let wire = request.to_string();
+    for bad in [
+        json!(false),
+        Value::Null,
+        json!(1),
+        json!("true"),
+        json!({}),
+        json!([true]),
+    ] {
+        request["trial_voice"] = bad;
+        invalid(request.to_string());
+    }
+    invalid(format!(
+        r#"{},"trial_voice":true}}"#,
+        wire.trim_end_matches('}')
+    ));
+    invalid(json!(["private_review", "living", rev, 0, true, true, true]).to_string());
+    assert!(!read(&wire).unwrap().contains("trial_voice"));
+    let mut reply = replay();
+    reply.no_speech_prob = 1.0;
+    reply.wake_replay.as_mut().unwrap().trial_voice = Some(nexa_proto::v1::TrialVoice {
+        recipe: "silero80-v1".into(),
+        frames: Some(1),
+        voiced: Some(1),
+        strong: Some(1),
+        longest: Some(1),
+    });
+    let checked = r
+        .measure_signal_pair(&rev, id, ticket, &reply, || NOW, &CancellationToken::new())
+        .unwrap();
+    r.finish_signal(&rev, id, checked, Ok(&reply), NOW);
+    let encoded = read(&wire).unwrap();
+    assert_eq!(encoded.matches("trial_voice").count(), 1);
+    let mut doc: Value = serde_json::from_str(&encoded).unwrap();
+    let other = &mut doc["rows"][0]["signal_trials"]["other_neutral"];
+    assert!(other["text"].is_null());
+    assert!(other["channel_timing"].is_object());
+    assert_eq!(
+        other.as_object_mut().unwrap().remove("trial_voice"),
+        Some(json!({"frames":1,"voiced":1,"strong":1,"longest":1}))
+    );
+    request.as_object_mut().unwrap().remove("trial_voice");
+    assert_eq!(doc.to_string(), read(&request.to_string()).unwrap());
+    assert!(!read(&query(&rev)).unwrap().contains("trial_voice"));
+    r.forget(&turn().utterance_id);
+    assert!(!read(&wire).unwrap().contains("trial_voice"));
 }
 
 #[tokio::test]

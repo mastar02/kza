@@ -164,6 +164,7 @@ fn only_the_active_crop_reaches_the_trials_and_the_results_stay_private() {
     assert!(reference["admitted"].is_null());
     let response = TranscribeResponse {
         wake_replay: Some(nexa_proto::v1::WakeReplay {
+            trial_voice: None,
             rates: None,
             recipe: "oww-p12-v1".into(),
             primary_peak: Some(0.3),

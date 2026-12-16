@@ -255,6 +255,7 @@ fn path(key: &str) -> PathBuf {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "PC4-A: sealed synthetic pairs and local inference assets, no hardware"]
 async fn synthetic_ambient() {
+    super::reject_quiet_trigger();
     for key in [
         "CACHE_WRITE",
         "FOLLOW_REPORT",
@@ -313,7 +314,7 @@ async fn synthetic_ambient() {
                 pcm,
                 Some(clock.clone()),
                 None,
-                Some(cursor.clone()),
+                Some(super::Observation::Cache(cursor.clone())),
                 Some(Observer::All(&mut capture)),
                 None,
             );

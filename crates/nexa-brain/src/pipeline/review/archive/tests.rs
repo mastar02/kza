@@ -380,6 +380,7 @@ fn private_decoder_requires_both_budgets_and_retires_repeated_interruptions() {
 fn same_clip_wake_diagnostics_are_bounded_and_never_confer_intent_or_admission() {
     use nexa_proto::v1::WakeReplay;
     let pair = WakeReplay {
+        trial_voice: None,
         rates: None,
         recipe: "oww-p12-v1".into(),
         primary_peak: Some(0.125),

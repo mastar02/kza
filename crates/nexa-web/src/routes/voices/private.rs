@@ -28,11 +28,16 @@ pub(super) enum Panel {
     Rates,
     Quality,
     Timing,
+    TrialVoice,
 }
 
 impl Panel {
     fn supports_quality(self) -> bool {
-        matches!(self, Self::Quality | Self::Timing)
+        self == Self::Quality || self.supports_timing()
+    }
+
+    fn supports_timing(self) -> bool {
+        matches!(self, Self::Timing | Self::TrialVoice)
     }
 
     /// The four original capabilities only affect the Web projection.
@@ -43,8 +48,11 @@ impl Panel {
         }
         let mut body = query.clone();
         body["quality_reasons"] = json!(true);
-        if self == Self::Timing {
+        if self.supports_timing() {
             body["channel_timing"] = json!(true);
+        }
+        if self == Self::TrialVoice {
+            body["trial_voice"] = json!(true);
         }
         body.to_string()
     }
@@ -62,6 +70,7 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
         ("rate_replay", Panel::Rates),
         ("quality_reasons", Panel::Quality),
         ("channel_timing", Panel::Timing),
+        ("trial_voice", Panel::TrialVoice),
     ] {
         match fields.remove(name) {
             None => complete = false,
@@ -701,8 +710,21 @@ mod tests {
         };
         let mut req = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0,
                              "ambient_signals":true, "signal_windows":true,"paired_windows":true});
+        let mut full = req.clone();
+        for key in [
+            "rate_replay",
+            "quality_reasons",
+            "channel_timing",
+            "trial_voice",
+        ] {
+            full[key] = json!(true);
+        }
+        assert!(authorize_query(&actor, false, &full).is_err());
+        assert_eq!(take_panel(&mut full).ok(), Some(Panel::TrialVoice));
         assert!(authorize_query(&actor, false, &req).is_err());
         assert_eq!(take_panel(&mut req).ok(), Some(Panel::Paired));
+        // Identical base query, with the same permission and lease checks.
+        assert_eq!(full, req);
         assert!(authorize_query(&actor, false, &req).is_ok());
         assert_eq!(
             authorize_query(&actor, true, &req).err().map(|e| e.0),
