@@ -1,5 +1,7 @@
 //! OF5-S. See tests-v2/voice_lab/FOLLOWUP_ROOMS.md for the frozen grid.
 //! Each row owns its state, playback, capture stream and HA receipt history.
+#[path = "followup_rooms/audio.rs"]
+mod audio;
 use super::*;
 use nexa_household::Clock;
 
@@ -260,16 +262,26 @@ impl Step {
 
 impl Lab {
     async fn run(&mut self, text: &str, u: &v1::AudioUtterance, on: bool) -> Result<Step> {
+        let before = self.state();
+        self.h.capture_clip(text, u.clone()).await?;
+        self.observe(u, on, before).await
+    }
+
+    async fn observe(
+        &mut self,
+        u: &v1::AudioUtterance,
+        on: bool,
+        before: [bool; 4],
+    ) -> Result<Step> {
         let id = &u.utterance_id;
         let room = ROOMS
             .iter()
             .position(|(key, _, _)| *key == u.room_id)
             .ok_or("missing room")?;
         let mut step = Step {
-            before: self.state(),
+            before,
             ..Default::default()
         };
-        self.h.capture_clip(text, u.clone()).await?;
         step.decision = tokio::time::timeout(Duration::from_secs(6), self.decision()).await??;
         if matches!(step.decision, "voice_admitted" | "voice_rejected") {
             let msg = event(&mut self.events, Event::Turn, id).await?;
@@ -358,6 +370,27 @@ impl Lab {
         self.posts += step.posts.len();
         step.after = self.state();
         Ok(step)
+    }
+
+    async fn close(self) -> Result {
+        let Lab {
+            mut h,
+            events,
+            ha,
+            posts,
+            ..
+        } = self;
+        assert!(h.cancelled.try_recv().is_err());
+        assert!(
+            h.spoken.try_recv().is_err(),
+            "unattributed synthesized reply"
+        );
+        assert!(h.played.try_recv().is_err(), "unattributed playback frame");
+        drop(events);
+        h.stop().await?;
+        assert_eq!(sent(&ha).await.len(), posts, "late dispatch");
+
+        Ok(())
     }
 }
 
@@ -456,22 +489,7 @@ async fn case(room: usize, on: bool, variant: &str, replay: bool) -> Result<Valu
     // so the +7s positive cannot pass a consumption check by timing out.
     let probe = followup(&lab.h, room, "probe");
     let witness = lab.run(body(on), &probe, on).await?;
-    let Lab {
-        mut h,
-        events,
-        ha,
-        posts,
-        ..
-    } = lab;
-    assert!(h.cancelled.try_recv().is_err());
-    assert!(
-        h.spoken.try_recv().is_err(),
-        "unattributed synthesized reply"
-    );
-    assert!(h.played.try_recv().is_err(), "unattributed playback frame");
-    drop(events);
-    h.stop().await?;
-    assert_eq!(sent(&ha).await.len(), posts, "late dispatch");
+    lab.close().await?;
 
     let request = matches!(
         variant,
