@@ -47,3 +47,25 @@ Una mejora de cobertura sin ganancia funcional no justifica usar el
 cambio. Un veto invalida la propuesta aunque el saldo sea positivo.
 Con un fallo de integridad no usar resultados parciales. Un resultado
 favorable sólo permite otra prueba con voces tenues y ruido no tonal.
+
+## Reproducción
+
+Para cada directorio de brazo, exigir las cuatro entradas de
+`quiet_reads.inventory` en el orden original de QD7. Los dos brazos
+deben citar el mismo productor limpio. B incluye además el archivo
+auxiliar de QD10-A. Verificar su suma por separado. El identificador
+de informe es nuevo en cada ensayo.
+
+```sh
+args=(--arm a rc45qd10r1 "$PRODUCER" "$LEFT"
+      --arm b rc45qd10r2 "$PRODUCER" "$RIGHT")
+cmd=(python -B tests-v2/voice_lab/quiet_trigger_score.py "$L"
+     "$L/qd10s-example.json" "${args[@]}" --side "$SIDE")
+pin=$("${cmd[@]}") && "${cmd[@]}" --verify "$pin"
+```
+
+La salida de captura sólo mide la entrega. `capture_vetoes` conserva
+los vetos de esa etapa incluso si un error posterior anula un efecto.
+Pasar las mismas columnas `--arm` a [la lectura](QUIET_READS.md) y
+[el simulador](QUIET_DECISIONS.md). Contrastar los resultados por
+identificador antes de atribuir una ventaja a la hipótesis.
