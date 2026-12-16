@@ -51,7 +51,7 @@ fn validation(shape: &str, period: u64) -> (Vec<Clip>, u64) {
 
 fn verify_grid(clips: &[Clip]) {
     assert_eq!(clips.len(), 24);
-    for chunk in clips.chunks_exact(4) {
+    for chunk in clips.as_chunks::<4>().0 {
         for room in 0..ROOMS.len() {
             assert_eq!(chunk.iter().filter(|c| c.room == room).count(), 1);
         }
