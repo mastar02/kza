@@ -293,6 +293,11 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
     let black = "Nexa, poné la luz negra.";
     let temperature = "Nexa, poné la luz cálida.";
     for (id, text, solo, score, second, send) in [
+        // A contradictory solo bit cannot undo the source veto. A
+        // literal room is independent of the microphone that won.
+        ("explicit-tie", named, true, 0.55, named, true),
+        ("preposed-tie", front, true, 0.90, front, false),
+        ("implicit-tie", local, true, 0.90, local, false),
         ("extra-ambiguous", local, false, 0.9, local, false),
         (
             "extra-disagree",
@@ -328,6 +333,7 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
                 kind: Kind::MultiRateWake.into(),
                 wake_score: score,
                 uncontested_wake: solo,
+                ambiguous_source: id.ends_with("-tie"),
                 parakeet_shadow_text: second.into(),
                 audio_start_bound_unix_ms: h.clock.now() as u64 - 2050,
                 ..Default::default()
@@ -336,13 +342,14 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
         .await?;
         let turn: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
-        assert_eq!(turn["admitted"], send, "{id}: {turn}");
-        if send {
+        if turn["admitted"] == true {
             assert_eq!(
                 receive(&mut h.spoken).await?,
                 "En el escritorio, la luz está amarilla."
             );
             h.playback().await?;
+        }
+        if send {
             expected.push(json!({"entity_id":"light.escritorio","rgb_color":[255,255,0]}));
         }
         let posted = ha
@@ -354,6 +361,7 @@ async fn direct_colors_dispatch_only_the_verified_room_and_never_fall_back_to_on
             .map(|r| serde_json::from_slice::<Value>(&r.body))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         assert_eq!(posted, expected, "{id}");
+        assert_eq!(turn["admitted"], send, "{id}: {turn}");
     }
     h.stop().await?;
     Ok(())

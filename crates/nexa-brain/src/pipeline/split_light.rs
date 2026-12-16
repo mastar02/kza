@@ -121,7 +121,10 @@ pub(super) fn direct_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<Home
     let cmd = color_request(turn, (!tied).then_some(u.room_id.as_str()))?;
     let room = cmd.room.as_deref()?;
     let precise = if cmd.target.is_empty() {
-        room == u.room_id && u.uncontested_wake && (LOCAL_FLOOR..=1.0).contains(&u.wake_score)
+        room == u.room_id
+            && !u.ambiguous_source
+            && u.uncontested_wake
+            && (LOCAL_FLOOR..=1.0).contains(&u.wake_score)
     } else {
         let target = ["de la ", "de el ", "en el ", "en la ", "del ", "de ", "en "]
             .iter()
