@@ -36,7 +36,9 @@ fn modal_light_join(utt: &Utterance<'_>, verb: Verb<'_>) -> Option<usize> {
         .strip_prefix("nexa, ")
         .or_else(|| text.strip_prefix("nexa "))?;
     let body = match body.strip_prefix('¿') {
-        Some(question) => question.strip_suffix('?')?,
+        // A recognizer can omit the final question mark. All other
+        // punctuation in either clause still fails the literal check.
+        Some(question) => question.strip_suffix('?').unwrap_or(question),
         None => body.strip_suffix(['?', '.']).unwrap_or(body),
     };
     let (modal, pair) = body.split_once(' ')?;
@@ -297,6 +299,17 @@ pub(super) fn compound(
             command,
             security_refusal,
         });
+    }
+    if rule == MODAL_LIGHT_PAIR {
+        // The device parser has now resolved an implicit room. Leave
+        // repetitions of that same logical target on their original
+        // route. Physical overlap across rooms is checked by Brain.
+        let [left, right] = parts.as_slice() else {
+            return None;
+        };
+        if left.command.as_ref()?.room == right.command.as_ref()?.room {
+            return None;
+        }
     }
     if conflicts(&parts) {
         return Some(clarify("conflicting_parts"));

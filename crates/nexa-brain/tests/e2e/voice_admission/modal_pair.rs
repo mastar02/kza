@@ -275,6 +275,11 @@ async fn identical_logical_targets_do_not_form_a_two_lamp_request() -> Result {
         "Nexa, ¿podés encender la luz y prender la luz?",
     ] {
         let got = no_effect(text, text, Signal::Clear).await?;
+        assert_eq!(got.turn["admitted"], false, "{text}: {got:?}");
+        assert_eq!(
+            got.turn["reason"], "incomplete_home_command",
+            "{text}: {got:?}"
+        );
         assert_eq!((got.tails, got.model_requests), (0, 0), "{text}: {got:?}");
     }
     Ok(())
