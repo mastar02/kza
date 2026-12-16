@@ -95,3 +95,55 @@ primera publicación tanto en `tune` como en `holdout`. No compensar con
 Superar estas condiciones solo justificaría estudiar otra prueba independiente.
 La selección, los segmentos, las voces y los contextos sintéticos limitan
 la generalización. Los ejemplos correlacionados no son ensayos independientes.
+
+## Integración y lectura del resultado
+
+El protocolo anterior quedó fijado en `89f95d95bd25469e9e60a13e8810b8499cdeec12`.
+El llamador reúne las referencias ya verificadas antes de pasar las
+predicciones independientes al evaluador. El evaluador carece de CLI.
+
+```python
+from polarity_score import report
+
+references = {
+    split: (anchor[1], anchor[3]) for split, anchor in verified_references.items()
+}
+result = report(predictions, references)
+off = result["by_bank"]["holdout"]["by_origin"]["off"]["first"]
+```
+
+- `rows` conserva las publicaciones de cada banco en el orden recibido.
+  `flags` y `vetoes` identifican los indicios y motivos de descarte por
+  publicación. Las huellas de `predictions` y `references` cubren ambas
+  entradas completas mediante `nbest.fingerprint`. El llamador debe
+  conservar los artefactos originales para poder contrastarlas.
+- `by_bank` separa `all` y `first`. Las mismas vistas se desglosan por
+  `by_origin` y por `by_task`. Las tareas son `switch` para pedidos H90
+  de luz o ambiente, `auxiliary` para Nexa entero con verbo de encendido
+  o apagado, `control`, `outside` y `removed`. El grupo `control` excluye
+  los contextos retirados. Los denominadores de los grupos no se solapan.
+- En cada vista, `matrix` cruza lectura neutral con propuesta. La clave
+  `unpublished->unpublished` de `first` separa WAV ausentes de cualquier
+  abstención. `without_publication_ids` conserva sus identificadores.
+  `correct` usa todas las referencias positivas de esa vista,
+  `correct_published` solo las publicadas. Cada tasa contiene numerador
+  `hits`, denominador `n` y proporción `rate` entre 0 y 1 o `null` si
+  no hay denominador. La ausencia de un indicio o una transición significa
+  cero casos.
+- Los desgloses de `by_signal` se superponen. Permiten comprobar, por
+  ejemplo, qué fracción de las ganancias incluye `name_without_verb` o
+  `dubious_segment`. Una decisión contraria al neutral puede corregir un
+  error suyo. Solo `inversion` contradice una etiqueta positiva conocida.
+- El mapa superior `vetoes` registra los motivos activos en todas las
+  publicaciones y las condiciones de ganancia incumplidas por banco.
+  Un caso puede tener varios motivos. `off_first_gains` muestra las dos
+  ganancias exigidas. `passes` refleja únicamente este criterio sintético.
+  `production_authorized_by_report` siempre es falso.
+
+Pruebas en CPU desde la raíz del checkout, sin datos externos ni inferencia.
+
+```sh
+python3 -B -m pytest -p no:cacheprovider -q tests-v2/voice_lab/test_polarity_score.py
+ruff check --no-cache tests-v2/voice_lab/{polarity_score,test_polarity_score}.py
+ruff format --check --no-cache tests-v2/voice_lab/{polarity_score,test_polarity_score}.py
+```
