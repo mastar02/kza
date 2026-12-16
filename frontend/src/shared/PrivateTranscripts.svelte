@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PrivateSignalLevels from './PrivateSignalLevels.svelte'
   import { describeGuess, describeMissing, describeMissingSignal, describeOrigin, describePrimary, simulatedOutcome,
     voiceLabel, type PrivatePage, type PrivateRow, type Replay, type SignalReading } from '../lib/privateReview'
 
@@ -210,6 +211,7 @@
       {#if row.signal_trials}
         {@const trials = row.signal_trials}
         {@const active = row.channels?.live_channel}
+        <PrivateSignalLevels {trials} {active} />
         <details>
           <summary>Comparar ajustes de señal · Turbo local{#if trials.other_neutral} · Ambos canales{/if}</summary>
           <p>

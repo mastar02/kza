@@ -54,12 +54,19 @@ export type Guess = {
   named: boolean; intent: keyof typeof intents; target: keyof typeof targets | null; percent: number | null
 }
 export type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
+const levelKeys = ['samples', 'peak_abs', 'rms_floor', 'bias_abs', 'zeros', 'zero_run', 'repeat_frames',
+  'near_full', 'rails', 'x2_limit', 'x4_limit'] as const
+export type ClipLevels = Record<typeof levelKeys[number], number>
 type ReplayFailure = 'empty' | 'quality' | 'storage'
+type SignalResult =
+  | { status: 'done'; text: string; guess: Guess }
+  | { status: 'pending'; text: null; guess: null }
+  | { status: 'unavailable'; text: null; guess: null; failure?: keyof typeof failures }
+type SignalReplay = { replay: Replay; levels?: ClipLevels }
 export type SignalReading =
-  | { status: 'done'; text: string; guess: Guess; replay?: Replay }
-  | { status: 'pending'; text: null; guess: null; replay?: never }
-  | { status: 'unavailable'; text: null; guess: null; failure?: keyof typeof failures; replay?: never }
-  | { status: 'unavailable'; text: null; guess: null; failure: ReplayFailure; replay: Replay }
+  | (SignalResult & { replay?: never; levels?: never })
+  | (Extract<SignalResult, { status: 'done' }> & SignalReplay)
+  | ({ status: 'unavailable'; text: null; guess: null; failure: ReplayFailure } & SignalReplay)
 type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading> & { other_neutral?: SignalReading }
 type DbPair = [number | null, number | null]
 type ChannelLevels = { voice: DbPair; background: DbPair }
@@ -95,7 +102,7 @@ const positive = (n: unknown): n is number => typeof n === 'number' && Number.is
 const encoder = new TextEncoder()
 const content = (s: unknown): s is string | null =>
   s === null || (typeof s === 'string' && s.trim().length > 0 && s.length <= 4096 && encoder.encode(s).length <= 4096)
-const exact = (value: Record<string, unknown>, keys: string[]) =>
+const exact = (value: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k))
 
 function guess(value: unknown, text: string | null): Guess | null {
@@ -122,19 +129,45 @@ function permitsReplay(failure: keyof typeof failures): failure is ReplayFailure
   return failure === 'empty' || failure === 'quality' || failure === 'storage'
 }
 
+function hasLevelFields(value: Record<string, unknown>): value is ClipLevels {
+  return exact(value, levelKeys) && levelKeys.every(key => count(value[key]) && !Object.is(value[key], -0))
+}
+
+function clipLevels(value: unknown, duration: number): ClipLevels {
+  const bad = () => new Error('Invalid private clip levels')
+  const r = record(value)
+  if (!r || !hasLevelFields(r)) throw bad()
+  const { samples, peak_abs: peak, rms_floor: rms, bias_abs: bias, zeros, zero_run: run,
+    repeat_frames: repeats, near_full: near, rails, x2_limit: x2, x4_limit: x4 } = r
+  // S16 mono at 16 kHz. Only complete 80 ms blocks participate in repeats.
+  const nonzero = samples - zeros
+  if (samples !== duration * 16 || samples < 1 || samples > 112000 ||
+      peak > 32768 || bias > rms || rms > peak ||
+      run > zeros || zeros > samples || (run === 0) !== (zeros === 0) ||
+      (zeros === samples && run !== samples) || (zeros === samples) !== (peak === 0) ||
+      rails > near || near > x2 || x2 > x4 || x4 > nonzero ||
+      (near > 0) !== (peak >= 32441) || (x2 > 0) !== (peak >= 16384) || (x4 > 0) !== (peak >= 8192) ||
+      (rails > 0 && peak < 32767) || (peak === 32768 && rails === 0) ||
+      repeats > Math.max(0, Math.floor(samples / 1280) - 1) ||
+      (repeats > 0 && nonzero < repeats + 1)) throw bad()
+  return { ...r }
+}
+
 function signalReading(value: unknown, duration: number): SignalReading {
   const r = record(value)
   if (!r || !Object.hasOwn(r, 'replay')) return signalResult(value)
-  const { replay: raw, ...result } = r
+  const { replay: raw, levels, ...result } = r
   const trial = signalResult(result)
-  if (trial.status === 'done') return { ...trial, replay: replay(raw, duration) }
+  const diagnostic: SignalReplay = { replay: replay(raw, duration) }
+  if (Object.hasOwn(r, 'levels')) diagnostic.levels = clipLevels(levels, duration)
+  if (trial.status === 'done') return { ...trial, ...diagnostic }
   if (trial.status === 'unavailable' && trial.failure && permitsReplay(trial.failure)) {
-    return { ...trial, failure: trial.failure, replay: replay(raw, duration) }
+    return { ...trial, failure: trial.failure, ...diagnostic }
   }
   throw new Error('Invalid private signal replay')
 }
 
-function signalResult(value: unknown): Exclude<SignalReading, { replay: Replay }> {
+function signalResult(value: unknown): SignalResult {
   const r = record(value)
   if (r?.status === 'unavailable' && r.text === null && r.guess === null &&
       exact(r, ['status', 'text', 'guess', 'failure'])) {
@@ -438,7 +471,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
   let older = 0
   const rows = items.map((item, i): PrivateRow => {
     const row = record(item)
-    if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'other_neutral') ||
+    if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'other_neutral') ||
         Object.hasOwn(row, 'vad_voice_ms') || row.room_id !== room || !positive(row.index) || row.index >= cursor ||
         !positive(row.at_ms) || !positive(row.duration_ms) || row.duration_ms > 12000 ||
         !positive(row.expires_at) || row.expires_at > Math.floor(row.at_ms / 1000) + 86400 ||
