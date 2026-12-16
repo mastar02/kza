@@ -1908,6 +1908,36 @@ No se reproducen audios históricos. El retorno previsto desde este
 paquete es 2.5.42 mediante el instalador de usuario, una vez terminadas
 las comparaciones y verificadas la configuración y las sumas.
 
+### Reconocer una comparación interrumpida por vencimiento
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.45.
+
+1. Si una lectura se interrumpe, empezar por el estado de la ventana
+   privada. Comprobar pausa, vigencia, cambios de sala, errores de
+   persistencia y entradas que acaban de vencer. No reabrir una ventana
+   pausada ni reinyectar un audio.
+2. Una consulta, una anotación rechazada o una captura que no llegó a
+   guardarse también pueden retirar de memoria una fila vencida. El
+   consumidor cancela el trabajo pendiente al recibir ese aviso. Sólo
+   otra selección vigente puede iniciar una lectura. El registro de una
+   cancelación por sí solo no identifica el recorte afectado.
+3. El procesador puede tardar en liberar una operación nativa después
+   de cancelar su llamada. Una variante sin medición de detector puede
+   conservar un texto, y una lectura descartada por calidad puede tener
+   mediciones acústicas. Contar por separado estado de lectura, motivo
+   y presencia de señal. Evitar reintentos manuales y cambios de plazos.
+4. Antes de sustituir una release, revisar cuántas lecturas iniciales,
+   comparaciones y variantes siguen pendientes. Los totales de lecturas
+   terminadas y fallidas deben cubrir los recortes guardados para cada
+   etapa aplicable. Repetir la comprobación inmediatamente antes de
+   detener Brain. Un reinicio destruye la clave de la ventana anterior.
+   Una copia de la configuración no recupera esos audios.
+
+Reproducir los casos de caducidad en el entorno de desarrollo con
+`cargo test --locked --offline -p nexa-brain --lib pipeline::review::`.
+Para evaluar un cambio del orden de espera, separar el resultado por
+sala y etapa. [Ensayos y límites de 2.5.45](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2545).
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación

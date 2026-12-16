@@ -4296,6 +4296,225 @@ de la casa y 210 llamadas al doble del modelo.
 | OF10-R, lecturas cruzadas | `ceff045ffd94476b74e0af7025e6224614a4dcfe063e51d09e03e6f091a8b5d9` |
 | Manifiesto de regresión | `0bb249259e77309a12578739cd6179d2651277245740219c8122c8d310e05fbc` |
 
+## Mediciones de la candidata 2.5.45
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC. La instalación
+siguió en 2.5.42 para conservar la ventana de evaluación. Se prepararon
+y comprobaron 2.5.43 y 2.5.44 sin reiniciar la captura. Esta candidata
+incluye esas dos entregas y corrige la interrupción del trabajo privado
+al vencer un recorte. Los ajustes de detección, reconocimiento y orden
+de las colas se evaluaron por separado y quedaron fuera del servicio.
+
+### Señal por intervalo y canal en 2.5.42
+
+Corte de las 18:50 UTC. La ventana contenía 288 recortes. El origen
+técnico era un pedido en 65, una continuación en 16 y una captura
+ambiental en 207. La clasificación corresponde a la ruta que los
+publicó. Se conservaron los audios en la memoria cifrada de KZA y sólo
+se consultaron agregados. No se reprodujeron en ninguna sala.
+
+Hubo 646 variantes con 614 lecturas aceptadas y 32 descartadas por
+calidad. Había medidas de detector y nivel en 645. Una repetición no
+obtuvo el turno de CPU. Una lectura descartada aún puede tener señal
+medible. Sobre el mismo intervalo, frente a la preparación neutral
+del canal activo, se observaron estas diferencias.
+
+| Otra preparación | Pares con ambas lecturas | Texto distinto | Intención estimada distinta |
+| --- | ---: | ---: | ---: |
+| Otro canal sin ajuste | 38 | 22 | 5 |
+| Ajuste de pico | 188 | 46 | 8 |
+| Filtro de 100 Hz | 188 | 56 | 7 |
+
+En las 40 parejas de canales, la otra salida perdió 16 cruces del
+detector primario y aportó uno en la repetición privada. Cada ajuste
+de la señal activa perdió dos y aportó cinco. En 14 de las 40 parejas
+hubo al menos un bloque con nivel muy bajo en la salida activa y alto
+en la otra. En 13 ocurrió en ambas fases de medición. Fueron 302 de
+8.140 bloques sin desplazar y 298 de 8.100 al desplazar el inicio 10 ms.
+Las fases se solapan. No sumar las cantidades para estimar tiempo.
+El contraste inverso no apareció en esas dos series.
+
+El mismo micrófono puede tener una segunda salida con más señal en un
+tramo y, a la vez, perder cruces al cambiar de canal. Sin una referencia
+independiente del pedido no se sabe qué texto es correcto ni se puede
+estimar WER. No cambiar la salida activa ni la ganancia con esta muestra.
+
+En llamadas completas al servicio ML se observaron los siguientes
+tiempos. Son tiempos del servicio, sin incluir el inicio de escucha,
+el cierre de la frase ni la confirmación doméstica.
+
+| Vía | Completas | p50 / p95 / p99 en ms | Canceladas |
+| --- | ---: | ---: | ---: |
+| Pedido | 65 | 202 / 302 / 395 | 0 |
+| Revisión Large en CPU | 285 | 4.573 / 6.553 / 7.580 | 93 |
+| Variantes de señal | 646 | 287 / 383 / 570 | 9 |
+
+Las cancelaciones son intentos de trabajo. Un recorte puede repetirse.
+En las terceras lecturas se registraron 72 rechazos de calidad, 55 por
+probabilidad de ausencia de voz, diez por probabilidad del texto y siete
+por ambas causas. Hubo además tres interrupciones.
+
+### Interrumpir el trabajo sobre audio vencido
+
+Dos pruebas de `2d1f3172` adelantaron el reloj civil 24 horas sin adelantar
+el reloj monotónico. Al depurar una fila vencida durante una consulta o
+un intento fallido de inserción, su resultado se descartaba pero podía
+seguir en curso la llamada de reconocimiento. RW8 avisa al consumidor
+cuando una de estas rutas retira audio de la ventana. La selección de
+trabajo y la entrega de una llamada ya finalizada distinguen ese caso
+de una llamada pendiente. Una entrega tardía no debe cancelar al
+siguiente lector.
+
+Se cubrieron la consulta privada, el rechazo de una captura o de su
+anotación y la llegada tardía de datos del otro canal. Se exige tratar
+el resultado de cada depuración. La cancelación de la RPC no detiene
+una operación nativa indivisible ya en ejecución. El permiso de CPU
+sigue ocupado hasta que acaba y su resultado carece de autoridad.
+No se prolonga la retención.
+
+Para investigar las cancelaciones por carga se ensayaron con reloj
+virtual otras formas de aplazar la interrupción de una comparación
+ambiental. Los pares contraponen dos políticas con idénticas llegadas.
+Se distinguen los vetos de espera en cada sala del total de intentos
+cancelados.
+
+| Ensayo | Pares | Cancelaciones de referencia | Alternativa | Pares vetados |
+| --- | ---: | ---: | ---: | ---: |
+| RW7 | 44 | 167 | 48 | 4 |
+| [RW9](../../tests-v2/voice_lab/REVIEW_AMBIENT_ONLY.md), mismos calendarios | 44 | 167 | 67 | 0 |
+| RW9, mezcla adicional | 8 | 28 | 14 | 2 |
+| [RW10](../../tests-v2/voice_lab/REVIEW_IDLE_CPU.md), conjunto ampliado | 56 | 199 | 103 | 0 |
+| [RW11](../../tests-v2/voice_lab/REVIEW_IDLE_VALIDATION.md), validación de RW10 | 16 | 138 | 122 | 8 |
+
+RW9 empeoró el p95 de espera de señales de cocina en las dos mezclas
+de ráfaga con periodo de 31 s y coste de 5 s en CPU. RW10 limitó el
+aplazamiento a una comparación sin cola previa. Al ensayarlo con nuevos
+calendarios y tiempos observados en la instalación, se completaron las
+mismas 378 comparaciones y 1.824 operaciones en GPU. Ocho pares elevaron
+el p95 de CPU o de señales de al menos una sala por encima del criterio.
+Se conservó el orden previo. Se corrigió la comprobación del final de
+los seis ciclos de 43 s de RW11 en `bf6748b5` y se verificaron de nuevo
+las 17 líneas del informe tras el cambio de estilo de `38074100`.
+
+### Cuánta frase queda fuera de la activación
+
+[PX1](../../tests-v2/voice_lab/PREFIX_CAUSES.md) recorrió 409.363 casos
+de prefijo, silencio, retiro de un cierre y recibos acumulados. Hubo
+1.043 vetos adicionales con menos de ocho cuadros de historia y cero
+omisiones frente a la referencia. No se identificó un recorrido
+ordinario que produzca ese inicio de historia. Se conserva la guarda.
+
+En el escenario construido de [PC5-V](../../tests-v2/voice_lab/PRIVATE_PROBE_VETO.md)
+hubo seis grupos atribuidos sólo a la sonda P12. Tras excluir competencia
+con otros detectores o capturas y falta de evidencia de la cola,
+quedaron dos aislados y sólo uno primero en su tramo. La ausencia de
+un testigo de cola libre impide afirmar que había una oportunidad.
+
+[PC4-A](../../tests-v2/voice_lab/AMBIENT_CAPTURE.md) reprodujo 360 ondas
+sintéticas de dos posiciones, en doce lotes de treinta a intervalos de
+80 ms. Se midieron 5.545,32 s de tiempo de las ondas. El mayor atraso
+fue 4,38 ms y ningún cuadro acumuló un periodo de retraso. Se contaron
+319 activaciones, 310 selecciones, cinco descartes y cuatro incompletas.
+Hubo 299 entregas ambientales en 208 ondas. Se observaron 250 entregas
+parciales y 21 mixtas. Estos conteos por entrega difieren de los de
+posición, que pueden incluir más de un contacto.
+
+[PC4-C](../../tests-v2/voice_lab/AMBIENT_CONTRAST.md) exigió un solo
+recorte ambiental completo, sin tocar la otra posición, y contrastó
+el detector reiniciado y el continuo en el mismo intervalo.
+
+| Posiciones | Total | Elegibles | Cruce reiniciado | Cruce continuo | Adicionales estrictas |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pedidos | 480 | 18 | 18 | 18 | 3 |
+| De ellos, apagados locales | 30 | 0 | 0 | 0 | 0 |
+| Controles | 240 | 10 | 1 | 0 | 0 |
+
+En los apagados hubo 26 posiciones sin toma ambiental, tres parciales
+y una mixta. Hay 26 contactos de otro tipo en ese grupo. Las tres
+oportunidades estrictas son intersecciones entre corridas sin alertas
+y sin contacto técnico previo. No miden recuperación de órdenes.
+No se habilita el control de dispositivos desde el ambiente.
+
+El primer intento conservaba adaptadores de la preparación anterior.
+Se repitieron las 69.284 inferencias y se cotejaron todas las señales
+y decisiones contra PC3. Sólo cambiaron los tres adaptadores declarados
+y los tiempos de inferencia. El lector rechazó por inventario el primer
+directorio de resultados porque incluía también la salida JSONL de
+compilación. Se verificaron los 26 archivos sellados, se copiaron sin
+cambios a un directorio exclusivo y se repitió el cotejo de huellas.
+
+### Distinguir encendido y apagado
+
+[VP3](../../tests-v2/voice_lab/TEMPORAL_POLARITY.md) contrastó 2.160
+plantillas mediante alineación temporal de coeficientes cepstrales.
+Se leyeron 905 señales distintas en ambos órdenes y se contaron 977
+filas con sus referencias. En CPU, para el orden directo, el coste de la
+consulta fue de 14,39 / 17,06 / 19,72 ms en p50 / p95 / p99 y el pico
+de memoria residente fue de 999 MiB. El coste por consulta excluye
+carga y preparación.
+
+En los 54 casos positivos de ajuste los aciertos pasaron de 41 a 37.
+En los 42 positivos de primera reserva bajaron de 20 a dos. En el
+conjunto hubo 32 pérdidas y 84 exposiciones nuevas, 60 de ellas en
+señales con marca de corte. Se descarta esa clasificación.
+
+[BA7-P](../../tests-v2/voice_lab/BRIDGE_COURTESY.md) contrastó el
+vocabulario adicional de cortesías y pedidos directos con el filtro
+anterior, sin cambiar la decisión doméstica. En el perfil silencioso
+del modelo simulado hubo 61 aciertos ordinarios, 72 con BA5 y 80 con
+BA7 de los mismos 222 pedidos. Se conservaron los aciertos de la
+proyección de P12. Los ocho recuperados se concentran en una voz
+sintética de una reserva ya examinada. Ningún control extra se publicó,
+pero los 60 controles extra pasaron por el procesamiento interno.
+Es una medición retrospectiva y no autoriza un cambio del detector.
+
+### Integración y referencias de 2.5.45
+
+En el primer recorrido integrado falló la prueba de identidad de HF6-S.
+El único cambio de los siete archivos fijados fue la declaración del
+módulo de pruebas PC5-V en `coverage.rs`. Se agregó la huella conjunta
+de ese árbol en `413366a7`, se repitió el estudio en Linux y se
+verificó el archivo de picos byte a byte. Los 44 casos pasaron y sólo
+cambió la procedencia del informe. Los límites de los detectores y los
+datos de evaluación no se tocaron.
+
+La cuenta `yo` ejecutó de nuevo las suites sobre el árbol integrado.
+Hay pruebas compartidas entre las filas de la tabla.
+
+| Verificación | Pasaron | Omitidas |
+| --- | ---: | ---: |
+| Nextest del espacio de trabajo | 1.353 | 44 |
+| Nextest de audio con soporte de hardware | 473 | 20 |
+| Nextest de Web en modo de prueba | 106 | 0 |
+| Laboratorio Rust del servicio de audio | 46 | 6 |
+| Simulador Rust de micrófonos | 43 | 12 |
+| Smoke, laboratorio y migración | 7.993 | 10 |
+| Laboratorio Python separado | 7.730 | 10 |
+| Trabajador ML | 417 | 1 |
+| Vitest | 276 | 0 |
+| Chromium | 45 | 0 |
+
+Las pruebas optimizadas y la comparación de la casa usaron `e6d39ecb`,
+anterior al ajuste del verificador de HF6-S. En cien interrupciones
+sintéticas la señal necesaria fue de 240 / 320 / 320 ms en p50 / p95 /
+p99. En ejecución acelerada el comprobante llegó en 279 / 458 / 565 µs.
+No hay una medición de salida física. Se repitieron las 18 combinaciones
+de detector, banco y perfil y se verificaron las huellas de ambas
+versiones. En 7.224 casos se conservaron los 2.283 comprobantes, las
+705 admisiones, las 345 solicitudes al simulador y las 210 llamadas al
+doble del modelo de 2.5.44. La repetición completa corrigió una
+referencia obsoleta del comparador externo.
+
+| Insumo o resultado | SHA-256 |
+| --- | --- |
+| HF6-S, repetición con PC5-V en pruebas | `6073c8d00a74c883ee73f33f6780e7a4f549375c82ececde394cdc218a20f3b9` |
+| PC4, inferencias y adaptadores | `8d3c6d722fb28a0cbff61ab7c48af5078a4dff10f26a8e16cc813a24dc4d89bb` |
+| PC4-A, inventario de los doce lotes | `acdc5b259cd7048f5657a9dc49504c6d75e45c54e200847bb099ad196f0b3b78` |
+| PC4-C, contraste ambiental | `15f884cae701583fc181ddc293b2b211a159372518c5cce9391d3a2d51ed5352` |
+| VP3, alineación temporal | `91d0cc67fe05c58a0f28f8db345a2789d10c2073bc785cfe45cca4a3f58af123` |
+| BA7-P, proyección de cortesías | `30428efc5d5b6f69df05e4c4f3fbe1c136866c187886d653faadfa6412382071` |
+| Regresión, inventario de 18 combinaciones | `330f0afa65000a3612748621615cb64ef2b0459cebc094bc6d3fef9029487493` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
