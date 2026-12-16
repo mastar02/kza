@@ -96,3 +96,54 @@ TR1 y efecto adicional. La publicación de un control se cuenta incluso
 si después se deniega. Los totales no compensan una pérdida de otro ID.
 La salida será exclusivamente agregada, sin texto, PCM ni identificadores
 de casos. No simula una cola nativa ni prueba comportamiento doméstico.
+
+## Reproducción del protocolo 8095ecf6
+
+Usar desde el mismo checkout limpio la raíz absoluta `L` del laboratorio,
+fuera de Git. Se requieren ambos bancos sintéticos ya cerrados, las dos
+capturas, los dos lectores y las dos casas originales. El destino debe ser
+nuevo, directamente bajo `L`. El comando devuelve sólo la huella del informe.
+
+```bash
+cmd=(python -B tests-v2/voice_lab/bridge_reserves.py "$L" "$L/ba9r-rc45ba9r1.json")
+pin=$("${cmd[@]}") && "${cmd[@]}" --verify "$pin"
+```
+
+Cada modo reconstruye dos veces todos los agregados. La verificación exige
+también que la huella indicada y cada byte del archivo coincidan. La clave de
+la caché se reconstruye con la misma terna ordenada de adaptadores de
+`61e9d9ab` y `2c8f452f`. Ambos inventarios originales la confirman. El código
+actual de captura cambió después. El lector autentica esa clave histórica,
+ambos archivos laterales, el archivo de inferencia completo y su vínculo
+cuadro a cuadro con el PCM sintético y las trazas. El texto de la sombra
+nunca sustituye la evidencia acústica.
+
+### Lectura del informe
+
+- En `banks.ks2` y `banks.lq1`, `evidence` identifica los originales.
+  `coverage` muestra la selección por grupo, independiente de estado y perfil.
+  `status` particiona la grilla antes de contrastar rutas. `abstentions`
+  incluye además toda deriva de recibos, aun en una sola celda.
+  `diagnostics.with_witness` cuenta ondas con algún incremento estricto.
+  `h90_secondaries_without_witness` cuenta recortes secundarios sin tal
+  incremento en la onda. Un incremento por sí solo tampoco basta para
+  identificar un aporte. Las consultas internas sin publicación carecen de
+  recibo y no se deducen de la diferencia entre selección y publicación.
+- `states.on_off.silent.off_here`, por ejemplo, mide el apagado local con
+  luz encendida, Cosmos apagado y sin propuesta. `off_literal` acota a la
+  formulación literal. Los grupos se superponen. No sumar estados, perfiles
+  ni grupos. Los contadores son dispersos y una métrica ausente vale cero
+  dentro del denominador indicado por `n`.
+- `cur` y `h90` son los resultados medidos completos. En `h90_vs_cur` leer
+  `gained.first_full_hit` y `lost.first_full_hit` por separado y contrastar
+  `first_full_hit_by_status`. `paired_cur`, `paired_h90` y `ba7` comparten
+  sólo las ondas comparables. `ba7_vs_cur` y `ba7_vs_h90` usan ese mismo
+  denominador. El recuento acreditable de la proyección en toda la grilla
+  es `ba7.waves.first_full_hit`, con `abstained` huecos expresos. Consultar
+  `unresolved_cur` y `unresolved_h90` para sus resultados observados.
+- `isolated_kept` e `isolated_rejected` conservan los recibos H90 antes
+  del cribado. En controles distinguir `waves.published` de `waves.attempted`,
+  `waves.changed` y `totals.effects`. Los totales suman contactos de cada
+  publicación, incluidas acciones individuales dentro de un mismo plan.
+  `blocked_by` conserva alertas de todas las ramas, incluso ante un control
+  finalmente rechazado. Una lista vacía tampoco autoriza despliegue.
