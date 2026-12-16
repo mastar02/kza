@@ -91,3 +91,48 @@ exacto. La ausencia de la variable conserva el funcionamiento habitual.
 4. No invocar ASR sobre los recortes ni enviar órdenes a Brain o a la casa.
    Estos contrastes describen el costo de cada estado inicial. No habilitan
    cambios en producción ni justifican reducir los umbrales.
+
+## Lectura del ensayo
+
+La implementación de captura del protocolo GP1 está en
+`eafd0fb18662fbd9657c6bb5a0b5d68817863443`. El informe de caché no certifica
+el binario ejecutado ni los pesos de Parakeet. Registrar el SHA de compilación
+junto con cada corrida. El lector registra por separado su propio Git limpio,
+las huellas del código y las políticas observadas.
+
+Pasar por cada brazo la ruta absoluta de la captura, su SHA-256 y el del
+informe adyacente `.cache.json`, en ese orden. Obtener las huellas de cada
+corrida al producirla. El lector no sigue rutas guardadas en archivos de
+sumas. Además de los argumentos contrasta las seis huellas originales de
+`rc32base1` y las tres de caché fijadas. Las cuatro capturas y sus informes
+deben ser archivos diferentes aun si se repiten exactamente los bytes.
+
+```sh
+python tests-v2/voice_lab/guard_pressure.py "$LAB/$BANK" "$OUT" \
+    --original "$BASE/$BANK.jsonl" "$BASE_SHA" "$BASE_SIDE_SHA" \
+    --normal "$NEW/$BANK-g0.jsonl" "$A_SHA" "$A_SIDE_SHA" \
+    --strict "$NEW/$BANK-g3.jsonl" "$B_SHA" "$B_SIDE_SHA" \
+    --cooldown "$NEW/$BANK-g9.jsonl" "$C_SHA" "$C_SIDE_SHA"
+```
+
+El destino `OUT` debe ser nuevo y externo al banco y a Git. Para cada banco
+`run.json` agrupa por ondas totales, pedidos, acciones, nombre, ausencia de
+nombre y ausencia de pedido. Estas categorías se solapan. Cada grupo tiene
+`arms` y `vs_normal`. El último registra las cuatro celdas de cada contraste
+pareado. Los desplazamientos de corte sólo incluyen ondas publicadas en ambos
+brazos. Un signo positivo indica un corte posterior. Los intervalos de Wilson
+son descriptivos porque varias ondas comparten voces o textos sintéticos.
+Las tasas horarias usan la duración integral sin nombre. Un denominador vacío
+da un valor nulo. `cases.jsonl` conserva identificadores, contadores,
+geometría y huellas, sin texto de verificación ni PCM.
+
+| Salida | Significado |
+| --- | --- |
+| 0 | Comparación completa con control estable |
+| 2 | Evidencia inválida o destino inadecuado |
+| 3 | Control discordante, comparación descriptiva sin atribución |
+
+Una traza alterada invalida la entrada. Si sólo cambia una decisión estable
+del control, revisar `result.control_drift_ids`. El contador `guard` mide
+cuadros bloqueados de la vía principal. Un veto en la vía multivelocidad
+puede causar una pérdida sin sumar cuadros a ese contador.
