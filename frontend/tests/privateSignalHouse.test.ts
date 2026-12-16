@@ -144,6 +144,66 @@ describe('hypothetical signal trials within one direct crop', () => {
     expect(simulatedOutcome(inspect(done('Nexa, prendé el living', 'room_on', 'living')), 'other_neutral')).toBeNull()
   })
 
+  it.each([
+    done('Nexa, apagá la luz', 'yellow', 'living'),
+    done('Nexa, apagá la luz', 'brightness', 'living', 40),
+    done('Nexa, apagá la luz', 'light_on', 'living'),
+    done('Nexa, encendé las luces', 'brightness', 'living', 0),
+    done('Nexa, prendé la luz', 'yellow', 'living'),
+    done('Nexa, apagá la luz del escritorio', 'room_off', 'escritorio'),
+    done('Nexa, prendé las luces del escritorio', 'room_on', 'escritorio'),
+    done('Nexa, apagá la luz del escritorio', 'light_off', 'hall'),
+    done('Nexa, apagá la luz del living y del hall', 'light_off', 'hall'),
+    done('Nexa, poné la luz de la cocina amarilla', 'yellow', 'living'),
+    done('Nexa, ¿qué significa apagar la luz?', 'light_off', 'living'),
+    done('Nexa, ¿podés explicarme cómo apagar la luz?', 'light_off', 'living'),
+    done('Nexa, apagá la luz?!.', 'light_off', 'living'),
+    done('Nexa, «apagá la luz»', 'light_off', 'living'),
+  ])('abstains on a contradiction in any signal slot without rewriting the reading (%#)', trial => {
+    for (const slot of slots) {
+      const item = row({ ...direct, signal_trials: { ...direct.signal_trials, [slot]: trial } })
+      expect(simulatedOutcome(item, slot)).toBeNull()
+      expect(item.signal_trials?.[slot]).toEqual(trial)
+      expect(simulatedOutcome(item, 'first')).toBe(outcomes[3])
+    }
+  })
+
+  it('keeps questions and clarification distinct from effects and preserves polite requests and settings', () => {
+    for (const [trial, result] of [
+      [done('Nexa, ¿cómo se apaga la luz?', 'clarify', null), 'aclaración'],
+      [done('Nexa, ¿cómo está la luz?', 'light_state', 'living'), 'Consulta sin cambios'],
+      [done('Nexa, ¿podés apagar la luz?!', 'light_off', 'living'), 'Se apagaría la luz del living.'],
+      [done('Nexa? Apagá la luz!', 'light_off', 'living'), 'Se apagaría la luz del living.'],
+      [done('Nexa, ¿podrías poner la luz amarilla?', 'yellow', 'living'), '#FFFF00'],
+      [done('Nexa, poné amarillas las luces del escritorio', 'yellow', 'escritorio'), 'Cosmos seguiría igual'],
+      [done('Nexa, subí el brillo al cuarenta por ciento', 'brightness', 'hall', 40), '40 % de brillo'],
+      [done('Nexa, encendé la luz al 40 %', 'light_on', 'living'), outcomes[3]],
+    ] as const) expect(simulatedOutcome(inspect(trial), 'other_neutral')).toContain(result)
+  })
+
+  it('keeps all three principal projections independent of the additional signal veto', () => {
+    const text = 'Nexa, apagá la luz'
+    const yellow = done(text, 'yellow', 'living')
+    const light = done(text, 'brightness', 'living', 40)
+    const item = row({ ...direct, text, alternative: text, check: 'done',
+      evaluation: { ...direct.evaluation, text, status: 'done', first: yellow.guess,
+        second: light.guess, third: local.guess },
+      signal_trials: { neutral: yellow, peak: light, hp100: { ...local, text } },
+    })
+    expect(simulatedOutcome(item, 'first')).toContain('#FFFF00')
+    expect(simulatedOutcome(item, 'second')).toContain('40 % de brillo')
+    expect(simulatedOutcome(item, 'third')).toBe(outcomes[3])
+    for (const slot of slots) expect(simulatedOutcome(item, slot)).toBeNull()
+  })
+
+  it('keeps conflicting questions out of legacy regular expression state', () => {
+    const text = 'Nexa, ¿podés explicarme cómo apagar la luz de CentinelaSintética?'
+    const result = simulatedOutcome(inspect(done(text, 'light_off', 'living')), 'other_neutral')
+    const exposed = String(Reflect.get(RegExp, 'input')).toLowerCase()
+    expect(result).toBeNull()
+    expect(exposed.includes('centinela')).toBe(false)
+  })
+
   it('refuses missing channels, absent slots and every non-direct origin', () => {
     const { channels: __, ...legacy } = direct
     const { origin: ___, ...old } = direct.evaluation
@@ -191,6 +251,9 @@ it('shows each conditional effect only in its expanded slot and retires it with 
     await toggle(initial)
     expect(results()).toEqual(outcomes.map(effect => 'Casa ficticia' + effect))
     expect(initial.querySelector('button, a, form, input, audio, video')).toBeNull()
+    expect(target.textContent).toContain('las tres lecturas principales por separado')
+    expect(initial.textContent).toContain('se comprueban además los datos del canal')
+    expect(initial.textContent).toContain('que el texto contradice el efecto')
     expect(target.textContent).toContain('no predice la admisión')
     expect(target.textContent).toContain('no verifica permisos')
     await toggle(initial)
@@ -213,6 +276,17 @@ it('shows each conditional effect only in its expanded slot and retires it with 
     expect(readings[2]?.textContent).toContain('Pedido bloqueado')
     expect(readings[3]?.textContent).toBe('Sin resultado')
     expect(results()).toEqual(['Casa ficticia' + outcomes[3], undefined, expect.stringContaining('Sin cambios'), undefined])
+
+    const contrary = done('Nexa, apagá la luz', 'brightness', 'living', 40)
+    source.set(page({ ...direct, signal_trials: { ...direct.signal_trials, peak: contrary } }))
+    await tick()
+    await toggle(panel())
+    const contradicted = panel().querySelectorAll('dd')[2]!
+    expect(contradicted.textContent).toContain(contrary.text)
+    expect(contradicted.textContent).toContain('Ajustar brillo al 40 %')
+    expect(contradicted.textContent).toContain('Sin simulación para esta lectura')
+    expect(contradicted.textContent).not.toContain('Se ajustaría')
+    expect(results()).toEqual(outcomes.map((effect, i) => i === 2 ? undefined : 'Casa ficticia' + effect))
 
     source.set(page({ ...direct, channels: card(25, 0, 0) }))
     await tick()

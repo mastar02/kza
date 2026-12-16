@@ -509,6 +509,27 @@ const lights = {
   living: 'la luz del living', cocina: 'la luz de la cocina',
 }
 
+// Surface vetoes only. A question about an order can contain the same
+// switch verb. Keep the polite question forms accepted by Brain, and a
+// question mark on the name alone. Avoid RegExp's retained input.
+function quotedOrQuestioned(text: string) {
+  if ([...'"\'«»“”‘’'].some(mark => text.includes(mark))) return true
+  if (!text.includes('?') && !text.includes('¿')) return false
+  const folded = text.toLowerCase().normalize('NFD').replaceAll('\u0301', '').normalize('NFC')
+  const afterName = folded.slice(folded.indexOf('nexa') + 4).trimStart()
+  const body = afterName.startsWith('?') ? afterName.slice(1) : afterName
+  if (!body.includes('?') && !folded.includes('¿')) return false
+  const segments = new Intl.Segmenter('es-UY', { granularity: 'word' }).segment(body)
+  let first = true
+  for (const { segment, isWordLike } of segments) {
+    if (!isWordLike) continue
+    if (first && !['podes', 'puedes', 'podrias', 'podria', 'podre'].includes(segment)) return true
+    if (['que', 'quien', 'como', 'cuando', 'donde', 'cual', 'si'].includes(segment)) return true
+    first = false
+  }
+  return first
+}
+
 function signalGuess(row: PrivateRow, slot: SignalSlot): Guess | null {
   // Brain binds the alternate channel to this same crop and computes each
   // guess from its own text. Paired windows and detector peaks are optional
@@ -532,9 +553,20 @@ function signalGuess(row: PrivateRow, slot: SignalSlot): Guess | null {
   const { intent, target } = trial.guess
   if (intent === 'blocked') return trial.guess
   if (target === 'other' || ((intent === 'light_state' || intent === 'climate_state') && target === null)) return null
-  if (words.negations.length || words.both ||
-      ((intent === 'light_on' || intent === 'room_on') && words.verbs.includes('Apagar')) ||
-      ((intent === 'light_off' || intent === 'room_off') && words.verbs.some(v => v !== 'Apagar'))) return null
+  if (words.negations.length || words.both) return null
+  const on = intent === 'light_on' || intent === 'room_on'
+  const off = intent === 'light_off' || intent === 'room_off'
+  if (on || off || intent === 'yellow' || intent === 'brightness') {
+    // SetLight is distinct from both switch operations. An explicit light
+    // also rules out a room-only effect (including Cosmos in the office).
+    const roomOnly = intent === 'room_on' || intent === 'room_off'
+    if (!target || words.verbs.some(verb => verb === 'Apagar' ? !off : !on)) return null
+    // Absence of a light marker does not identify the whole room. A named
+    // fixture can have the same room marker as a room-only command.
+    if ((roomOnly && words.references.includes('Luz')) ||
+        words.references.some(place => place !== 'Luz' && place !== 'Sala' && place !== targets[target]) ||
+        quotedOrQuestioned(trial.text)) return null
+  }
   return trial.guess
 }
 
