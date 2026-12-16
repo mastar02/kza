@@ -2,6 +2,8 @@
 use super::{Failure, Guess, Origin, Replay, Row, string_variant};
 use serde::{Deserialize, Serialize};
 
+mod paired_windows;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Trials {
@@ -26,6 +28,8 @@ struct Reading {
     replay: Option<Replay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     levels: Option<Levels>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paired_windows: Option<paired_windows::Pair>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     text: Option<String>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -131,9 +135,15 @@ impl Levels {
 // positional arrays as structs, including the reading, guess, replay and levels.
 pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Trials>, D::Error> {
     let fields = serde_json::Map::deserialize(d)?;
-    if fields.values().any(|reading| {
+    if fields.iter().any(|(name, reading)| {
         !reading.is_object()
             || reading.get("replay").is_some_and(|r| !r.is_object())
+            || reading.get("paired_windows").is_some_and(|pair| {
+                name != "other_neutral"
+                    || !pair.is_object()
+                    || !pair["aligned"].is_object()
+                    || !pair["shifted"].is_object()
+            })
             || reading
                 .get("levels")
                 .is_some_and(|l| !l.is_object() || l.get("windows").is_some_and(|w| !w.is_object()))
@@ -149,6 +159,12 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
 }
 
 impl Trials {
+    pub(super) fn remove_paired_windows(&mut self) {
+        if let Some(other) = &mut self.other_neutral {
+            other.paired_windows = None;
+        }
+    }
+
     pub(super) fn remove_windows(&mut self) {
         let Self {
             neutral,
@@ -180,18 +196,23 @@ impl Trials {
             _ => false,
         };
         eligible
+            && [&self.neutral, &self.peak, &self.hp100]
+                .into_iter()
+                .all(|reading| reading.valid(row.duration_ms))
             && self.other_neutral.as_ref().is_none_or(|other| {
                 // The winning microphone can supply both channels even when
                 // the room is uncertain. The channel card binds both sides
                 // to the same whole 80 ms frames (1280 samples each at 16 kHz).
-                matches!(row.evaluation.origin, Origin::Direct | Origin::Ambiguous)
+                row.kind == "command"
+                    && matches!(row.evaluation.origin, Origin::Direct | Origin::Ambiguous)
                     && row.channels.is_some()
                     && row.duration_ms <= 87 * 80
                     && other.valid(row.duration_ms)
+                    && other
+                        .paired_windows
+                        .as_ref()
+                        .is_none_or(|pair| pair.valid(&self.neutral, other))
             })
-            && [&self.neutral, &self.peak, &self.hp100]
-                .into_iter()
-                .all(|reading| reading.valid(row.duration_ms))
     }
 }
 
@@ -230,6 +251,7 @@ mod tests {
 
     mod ambient;
     mod levels;
+    mod paired_windows;
     mod windows;
 
     fn sample() -> Value {
@@ -372,6 +394,7 @@ mod tests {
         for key in ["neutral", "other_neutral", "peak", "hp100"] {
             row["signal_trials"][key] = trial.clone();
         }
+        row["signal_trials"]["other_neutral"]["paired_windows"] = paired_windows::empty(100);
         let rows: Vec<_> = (1..=24)
             .rev()
             .map(|index| {

@@ -34,6 +34,13 @@ pub(super) async fn execute(
     let memory = &state.clients.memory;
     let id = fields.id();
     let body = &fields.body;
+    // This opt-in belongs only to the private capture POST. In particular,
+    // never ignore it as an extra URL parameter or an unrelated body field.
+    if PAIR_KEYS.iter().any(|&key| fields.query.contains_key(key))
+        || (!matches!(op, VoiceCaptures) && contains_private_key(body, &[]))
+    {
+        return Err(INVALID);
+    }
     let actor = || Some(lease.actor());
     let actor_request = || ActorRequest { actor: actor() };
     let mut status = StatusCode::OK;
@@ -318,12 +325,25 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
     Ok(())
 }
 
-fn contains_any_key(value: &Value, keys: &[&str]) -> bool {
+// Guard the PW1-specific counters as well as the enclosing key. Ordinary
+// projections may include arbitrary nested fields from an upstream service.
+const PAIR_KEYS: &[&str] = &[
+    "paired_windows",
+    "both_quiet",
+    "live_quiet_other_strong",
+    "other_quiet_live_strong",
+    "live_gap",
+    "other_gap",
+];
+
+fn contains_private_key(value: &Value, extra_keys: &[&str]) -> bool {
     match value {
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(key, v)| keys.contains(&key.as_str()) || contains_any_key(v, keys)),
-        Value::Array(rows) => rows.iter().any(|v| contains_any_key(v, keys)),
+        Value::Object(fields) => fields.iter().any(|(key, v)| {
+            PAIR_KEYS.contains(&key.as_str())
+                || extra_keys.contains(&key.as_str())
+                || contains_private_key(v, extra_keys)
+        }),
+        Value::Array(rows) => rows.iter().any(|v| contains_private_key(v, extra_keys)),
         _ => false,
     }
 }
@@ -333,7 +353,7 @@ fn contains_any_key(value: &Value, keys: &[&str]) -> bool {
 // project signal trials, after consent checks and strict decoding of the page.
 fn non_private_voice_projection(body: String) -> Result<Value> {
     let doc = projection(body)?;
-    if contains_any_key(
+    if contains_private_key(
         &doc,
         &["signal_trials", "levels", "windows", "signal_windows"],
     ) {
@@ -345,7 +365,7 @@ fn non_private_voice_projection(body: String) -> Result<Value> {
 fn filter_capture_query(raw: &Value) -> Result<Value> {
     // Unlike unknown list filters, a private capability is never silently
     // ignored here. A nested key in a forwarded filter must not reach Brain.
-    if contains_any_key(raw, &["signal_windows"]) {
+    if contains_private_key(raw, &["signal_windows"]) {
         return Err(INVALID);
     }
     let Some(obj) = raw.as_object() else {
@@ -408,12 +428,20 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
         json!({"ambient_signals":true,"signal_windows":true}),
         json!({"room":{"signal_windows":true}}),
         json!({"cursor":[{"signal_windows":true}]}),
+        json!({"paired_windows":true}),
+        json!({"paired_windows":null}),
+        json!({"room_id":{"paired_windows":true}}),
+        json!({"filter":[{"paired_windows":false}]}),
+        json!({"cursor":{"aligned":{"live_gap":1}}}),
+        json!({"ambient_signals":true,"signal_windows":true,"paired_windows":true}),
     ] {
         assert!(filter_capture_query(&query).is_err());
     }
     let analysis = json!({"view":"analysis","room_id":"fixture","signal_windows":true});
     assert!(analysis::query(&analysis).is_err());
-    let plain = json!({"room_id":"signal_windows"});
+    let analysis = json!({"view":"analysis","room_id":"fixture","paired_windows":true});
+    assert!(analysis::query(&analysis).is_err());
+    let plain = json!({"room_id":"signal_windows", "cursor":"paired_windows"});
     assert_eq!(filter_capture_query(&plain).ok(), Some(plain));
 }
 
@@ -429,7 +457,18 @@ fn only_private_capture_pages_can_project_signal_levels() {
             Some(row)
         );
     }
-    for field in ["signal_trials", "levels", "windows", "signal_windows"] {
+    for field in [
+        "signal_trials",
+        "levels",
+        "windows",
+        "signal_windows",
+        "paired_windows",
+        "both_quiet",
+        "live_quiet_other_strong",
+        "other_quiet_live_strong",
+        "live_gap",
+        "other_gap",
+    ] {
         let reading = json!({(field): {"samples":32000}});
         for doc in [
             reading.clone(),
