@@ -3417,6 +3417,267 @@ la latencia acústica doméstica.
 | EA4, comparación completa | `e9748f67c3fe78800eed6806064d6ba6dc0427ad93a38799619361d221212b94` |
 | Comprobantes históricos | `94d0c1491fb21bbe19df1c7fbe9176a0ef7d37334d6ce4675c54670d8b87d3c6` |
 
+## Mediciones de la candidata 2.5.41
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC. Se propone completar
+la revisión de los tramos ya autorizados y distinguir una caída del canal
+activo de una falta de voz en ambas salidas. Se mantiene el recorrido del
+pedido en vivo, incluido el verificador. La comparación del detector queda
+en la memoria privada del turno. No se cambian firmware, permisos, campos
+de autorización, niveles ni umbrales de ejecución.
+
+### Antes de vaciar la memoria de 2.5.39
+
+Entre las 13:34 y las 15:58 UTC, antes del pase a 2.5.40, se comprobó
+dentro de KZA la lectura de las cuatro salas. Al último corte había
+566 tramos, de los cuales 252 eran candidatos a pedido, 238 ambientales,
+11 incompletos y 65 de continuación. Se resolvieron las colas de segunda
+y tercera lectura y de pruebas de señal, incluidos los fallos terminales.
+No se trasladaron audios, transcripciones ni claves a la versión siguiente.
+
+| Comparación local | Universo | Resultado |
+| --- | ---: | --- |
+| Ajuste de pico frente al original, mismo lector | 379 pares legibles | 139 cambios de texto normalizado y 18 de intención hipotética |
+| Pasaaltos y pico frente al original | 378 pares legibles | 163 cambios de texto y 20 de intención hipotética |
+| Canal alternativo frente al activo sin ajustes | 114 pares legibles | 68 cambios de texto y 13 de intención hipotética |
+| Cruce de al menos un umbral del diagnóstico | 125 pares acústicos | 39 sólo en el activo y seis sólo en el alternativo |
+
+De 188 candidatos con suficiente voz y fondo en la máscara común, el
+contraste de potencia del activo superó al otro en al menos 3 dB en 159.
+La ventaja fue inversa en dos. La mediana de la diferencia a favor del
+activo fue de 11,9 dB. La máscara usa la voz del activo, por lo que esta
+métrica puede favorecerlo. En 125 pares hubo 219 de 22.756 bloques de
+20 ms con nivel casi nulo en el activo y fuerte en el otro. Al desplazar
+el origen 10 ms fueron 223 de 22.631. Ambas mediciones se solapan.
+
+En 564 relecturas con diagnóstico acústico válido, la primaria cruzó
+en 188/251 candidatos, 46/238 ambientales, 10/10 incompletos y 8/65
+continuaciones. Los cortes empiezan en frío. No prueban que se haya
+dicho el nombre ni que hubiera una orden. Sin referencia humana
+sincronizada no hay aquí WER, falsos positivos por hora ni porcentaje
+real de pedidos omitidos. Tampoco es posible decidir si un cambio de
+lectura es una corrección. Se conserva el canal cero.
+
+En los últimos sondeos de minutos completos, HF4 midió en escritorio,
+cocina, living y hall respectivamente 0, 8, 20 y 100 cuadros sostenidos
+sobre 93.750, 103.500, 105.750 y 102.750 pares. Fueron 0, 1, 2 y 2
+rachas. En 0, 8, 9 y 100 cuadros el otro canal estaba elevado, y en 0,
+1, 7 y 6 era fuerte. PC2, a las 15:57:23 UTC, unos 31 s antes de HF4,
+contó 774, 423, 337 y 630 cuadros de cruce de la primaria y ninguno de
+P12 a 0,90. Son poblaciones de cuadros de diagnóstico, con otro corte
+en cocina. No sumar los dos sondeos ni confundir cuadros y pedidos.
+
+### Una lectura que no debe reiniciarse
+
+En producción con 2.5.39, las 252 llamadas de órdenes que terminaron
+bien tardaron 205 / 269 / 371 ms en p50 / p95 / p99. Las 564 relecturas
+de CPU completadas tardaron 4.221 / 5.296 / 6.676 ms. El trabajador vio
+163 cancelaciones de revisión. En el archivo quedaron dos interrupciones
+terminales del tercer lector. Una llamada cancelada se puede reintentar
+y una respuesta válida de transporte puede fallar el filtro de calidad.
+Ninguna de esas duraciones mide el tiempo hasta el efecto en la casa.
+
+[RW3](../../tests-v2/voice_lab/REVIEW_SERVICE_CURVE.md) reprodujo las
+llegadas con el consumidor real, reloj virtual y servicios simulados.
+Con avisos de recortes incompletos a los 9, 11, 18 y 21 segundos se
+interrumpían los cuatro intentos iniciados a los 8, 10, 17,3 y 20,3 s.
+La inserción de una muestra de diagnóstico ahora despierta al lector
+sin cancelar su trabajo. El primer intento termina a los 13 s. Las demás
+lecturas terminan a los 22, 31 y 40 s como en el control. Se completaron
+las 28 llamadas del caso dirigido. Una petición en vivo conserva la
+prioridad. El vencimiento que se detecta al insertar, incluso si falla
+la inserción, el borrado y la revocación siguen cancelando el trabajo.
+
+En la curva RW4, 32 de 36 escenarios conservaron el resultado exacto.
+En los cuatro con 10 s de servicio de CPU, se pasó de 23 a 24 lecturas
+completas sobre 24 y de 80 a 80 sobre 80 en ajustes de señal. En uno
+se interrumpió y se repitió una prueba de señal adicional. El p95 desde la llegada hasta completar la
+lectura de CPU de esos escenarios pasó de 315–319 s a 234–275 s. Son
+tiempos de revisión en una simulación bajo presión.
+
+### Comparar ritmos y actividad en la otra salida
+
+[RW2](../../tests-v2/voice_lab/WAKE_TEMPO_ONNX.md) repite la primaria,
+la sonda y las vistas de duración ×1,1 y ×1,2 sobre el mismo recorte.
+El nuevo campo opcional sólo se solicita en la tercera lectura privada.
+El estado nuevo parte de 30 bloques mudos, añade diez al final y excluye
+del máximo los 33 y 36 bloques de calentamiento transformados. Los
+índices empiezan en uno. La versión de la receta es `oww-tempo-v1`.
+Si se agota el plazo compartido se conservan las vistas ya acreditadas
+de la base. Un par de ritmos incompleto se descarta entero.
+
+Se contrastaron 64 recortes sintéticos con la referencia Rust. Con
+ONNX Runtime 1.24.3 coincidieron todos los picos y posiciones bit a bit.
+Con 1.32.0 la diferencia absoluta máxima fue 1,79 × 10⁻⁷, sin cambios
+de bloque ni de cruce. En 1.24.3 la mediana, p95 y p99 de la medida
+original fueron 95, 199 y 206 ms. Con los ritmos incluidos fueron 316,
+658 y 659 ms. El máximo en ambas versiones fue 689 ms redondeado hacia
+arriba, por debajo de los dos segundos de este ensayo. Falta medir el
+costo bajo carga real. El camino de órdenes y las comparaciones de
+ajustes de señal no calculan las dos vistas adicionales.
+
+[HF5](../../tests-v2/voice_lab/PEER_VOICE.md) usa una sesión independiente
+de Silero en CPU sobre dos segundos del canal alternativo cuando el
+activo lleva seis segundos casi nulo. Usa los 25 últimos cuadros del par
+cifrado. Examina 62 bloques completos de 512 muestras, deja los últimos
+16 ms sin inferencia y pide tres cuadros consecutivos con pico ≥ 0,50.
+No pone trabajo en cola. Descarta el resultado ante cambio de fuente,
+falta de permiso o vencimiento del plazo de 500 ms. Si no se puede
+acreditar el modelo, la sonda queda fuera de servicio. No se altera el
+VAD de la captura. Se borran los buffers propios al terminar. No se ha
+verificado el borrado inmediato de cada buffer interno de ONNX Runtime.
+
+En 184 ventanas sintéticas se contrastaron 4.600 picos con Python en
+ambas versiones de ONNX Runtime, sin diferencias. Hubo señal compatible
+con habla en 48/48 ventanas principales, 0/40 controles, 0/48 recortes
+con sólo los primeros 160 ms y 11/48 con sólo los últimos 160 ms. No se
+pueden descartar palabras cortas con un resultado negativo. En la prueba
+nativa se midieron 35,0 / 41,9 / 44,4 ms en p50 / p95 / p99 y 44,5 ms
+de máximo. Se comprobaron también la ocupación del puesto único, el
+plazo y la revocación durante el procesamiento. Sólo se publican totales
+en la consulta privada específica.
+
+### Cuándo elegir otra sala cuesta un pedido
+
+[PR5-B](../../tests-v2/voice_lab/ARRAY_TEMPO_MATRIX.md) repitió 72 ondas
+de ajuste, cuatro mezclas, dos asignaciones de sala y dos órdenes de
+llegada por cada política. Son 4.608 cronologías dependientes. Se fijaron
+las 792 señales y 137.504 cuadros distintos de PR5-A. El verificador de
+laboratorio acepta **todo** recorte secundario con relleno. El resultado
+mide la elección del origen bajo ese supuesto, sin acreditar el nombre
+ni interpretar órdenes.
+
+| Ritmos y elección | Sala correcta / 408 pedidos dirigidos | Elección equivocada en todo el banco | Exposiciones / 540 controles | Duplicados |
+| --- | ---: | ---: | ---: | ---: |
+| Escritorio | 176 | 134 | 56 | 0 |
+| Escritorio y veto PR4 | 88 | 0 | 50 | 0 |
+| Todas las salas, PR3 | 216 | 56 | 56 | 0 |
+| Todas las salas, PR4 | 108 | 0 | 52 | 0 |
+
+Los 204 empates también forman parte de las 1.152 cronologías por brazo.
+No se suman las exposiciones como acciones. Con las cuatro salas, PR4
+conservó los 108 aciertos de 204 pedidos con ventaja clara y perdió
+los 108 del grupo con ganancias diferentes. No se promueve esa regla.
+
+[PR6](../../tests-v2/voice_lab/ARRAY_CONTRAST.md) quitó exclusivamente
+el requisito de ventaja en potencia absoluta en 1.152 pares. Se
+recuperaron 108 aciertos. Fue posible atribuir directamente 106 mediante
+las mismas entradas del veto, 67 en la primaria y 39 en ritmos. En dos
+cambió el recorrido de comprobación. Se añadieron 20 publicaciones en
+controles, con cuatro exposiciones nuevas, sin nuevas salas erróneas ni
+duplicados en este banco. El ensayo no separa la ganancia de voz de
+la de ruido. Se conserva la política de producción.
+
+### Tres formas de intentar recuperar el apagado
+
+**Anticipar el comienzo.** [OF2](../../tests-v2/voice_lab/ONSET_PAIRS.md)
+comprobó los pesos, los intervalos y los resultados del ensayo OF1-B
+(`1df5c602`, fuera del servicio). El prefijo suma 1.280 muestras,
+80 ms. Cambiaron 81 recortes de EA3, 29 de ajuste, 17 de guardia y
+siete de la primera reserva. En EA3 con la decisión de 2.5.40 los
+primeros recortes completos subieron de 161 a 163 con `cur` y de
+280 a 282 con H90. Se mantuvieron 18 y 25 aciertos completos de 384.
+En ajuste se ganó un caso y se perdió otro con `cur`. Se mantuvieron
+39 y 48 aciertos sobre 102, y en la primera reserva 22 y 32 sobre 120.
+En guardia se observaron 20 en vez de 23 admisiones, 17 en vez de 19
+llamadas al doble del modelo y 23 en vez de 26 respuestas. No hubo
+efectos en controles. No se prolonga el prefijo de captura.
+
+**Cambiar el verificador.** [SV2](../../tests-v2/voice_lab/AUX_TEMPO.md)
+mantuvo la primera lectura. Sólo sustituyó Parakeet en las entregas
+de tipo 5 por Nano en CPU con dos hilos sin los 320 ms de relleno.
+Se repitieron los intervalos también en orden inverso. Las lecturas
+de 110 señales distintas de KS2 y 137 de LQ1 coincidieron en ambas
+pasadas. Las latencias p50 / p95 / p99 de Nano fueron 191 / 250 / 270 ms
+y 208 / 302 / 336 ms respectivamente. Las marcas antiguas de Parakeet
+no son medidas de Nano bajo concurrencia.
+
+La [comparación entre estados](../../tests-v2/voice_lab/AUX_STATES.md)
+usó dobles de la casa y del modelo, incluidos los tres perfiles de
+respuesta. Para el estado con luz apagada y Cosmos activo, sin propuesta
+del modelo, los aciertos completos de KS2 pasaron de 54 a 53 sobre 108
+con `cur` y de 85 a 83 con H90. En sus 36 pedidos de apagar la luz
+se pasó de 20 a 20 y de 31 a 29. En LQ1, el total pasó de 15 a 14
+y de 29 a 33 sobre 144. Esa ganancia neta oculta pérdidas individuales
+y nuevos controles con acuerdo incorrecto de los lectores. Se descarta
+el reemplazo.
+
+**Pedir más pruebas acústicas.** [BA2](../../tests-v2/voice_lab/BRIDGE_FRONT.md)
+verificó 1.204 ondas y preservó las 312 entregas ordinarias. Se proyectó
+el subconjunto conservado de las 117 publicaciones extra de P12 a 0,90.
+No se vuelve a ejecutar la captura ni se entrena con la reserva.
+
+| Evidencia requerida | Aciertos adicionales de ajuste | Aciertos adicionales de reserva | Controles adicionales entre los tres bancos |
+| --- | ---: | ---: | ---: |
+| Todos los aportes | 9 | 10 | 60 |
+| Actividad de voz | 9 | 10 | 60 |
+| Cruce sostenido | 9 | 9 | 56 |
+| Apoyo simultáneo | 1 | 0 | 6 |
+| Apoyo fuerte | 1 | 0 | 0 |
+
+Los 60 controles adicionales comenzaban con el nombre en la referencia.
+La fonética del nombre por sí sola no determina si corresponde actuar.
+Ninguna regla cumplió a la vez los criterios de conservar aciertos,
+mejorar ambos bancos y evitar exposiciones nuevas. Se mantienen separados
+el diagnóstico de P12 y la autorización de órdenes.
+
+Para repetir BA2 en el árbol de `6b8b2734` con los insumos sintéticos
+sellados en `$L`, fuera del proyecto, usar una etiqueta libre. La
+segunda invocación reconstruye la proyección y compara todos los bytes.
+
+```sh
+tool=tests-v2/voice_lab/bridge_front.py
+label=ba2-report-nueva1
+pin="$(python -B "$tool" "$L" "$label")" &&
+  python -B "$tool" "$L" "$label" --verify "$pin"
+```
+
+### Integración y referencias de 2.5.41
+
+Se verificó `79ec300a` en Linux. El primer ciclo descubrió una prueba
+que fabricaba un pico entero para cero. El productor convierte
+explícitamente a flotante. Se corrigió el dato artificial y se conservó
+el rechazo de enteros y booleanos. Se repitieron las pruebas por socket
+y la campaña completa.
+
+| Prueba | Pasaron | Omitidas |
+| --- | ---: | ---: |
+| Rust | 1.250 | 31 |
+| Rust con hardware | 452 | 18 |
+| Web Rust | 95 | 0 |
+| Python, conjunto general | 7.318 | 10 |
+| Python, laboratorio incluido en la fila anterior | 7.063 | 10 |
+| Trabajador ML | 417 | 1 |
+| Vitest | 244 | 0 |
+| Chromium | 42 | 0 |
+
+Se comprobaron aparte 15 casos de evaluación privada, 40 de captura
+pareada y seis de competencia y continuidad con y sin hardware. Los
+2.283 comprobantes históricos de 7.224 filas mantuvieron las mismas
+decisiones que en 2.5.40, con 705 admisiones, 345 envíos al simulador y
+210 llamadas al doble del modelo. Los ensayos se solapan. Estos recuentos
+no miden tasas de éxito en la casa.
+
+En modo optimizado, el p99 máximo del cálculo pareado fue 0,322 ms y el
+de los niveles 0,598 ms, redondeados hacia arriba. Para 100 interrupciones
+sintéticas se necesitaron 240 / 320 / 320 ms de señal y 283 / 578 / 654 µs
+de cómputo hasta el recibo en p50 / p95 / p99. La simulación no mide la
+demora audible ni la salida física del parlante.
+
+| Evidencia sintética | SHA-256 |
+| --- | --- |
+| RW2, contraste con la referencia nativa | `2c7939b9db3ba1b70a1503dfaf44d5a20f37f1fe47e303e9e6133858a4adb0b3` |
+| RW3, referencia de revisión | `aa5bf008f1f9848cb26e741ed7e7a0920d14092532e058c5d0c370c65f7e6f09` |
+| RW4, comparación tras cubrir el vencimiento | `790cccdaaaa246e15e2bd4cf16b40bf9fcd31f87741b27b5ade74d7c91db9f76` |
+| HF5, banco S16 | `628493071efafbbd670e42ab670f533aac3f65bb7fadd6ef5bebb10f386ab100` |
+| HF5, picos y tiempos del observador | `0365f9ee86a5cd992100b4700f7d9ce4700f1e634a69618bf78cf5cc4020c10b` |
+| PR5-B, elección de sala | `6476805583bfdf99c0744cf138db1028117c2a977813f70cf47066313ff4bb36` |
+| PR6, requisito de potencia absoluta | `4598703dd32af5953dc767fa9c73b079248fbb6eda6753e4d237c199f50a31d1` |
+| SV2, KS2 | `e87610f58ca36c35560cfb7c63350bb1eb735c66b07a6eb8dcebe20f845083d5` |
+| SV2, LQ1 | `40aa5b7ee3a76d856101e75b1a9cf54db6ac87ce4bbbbe213c8a9ab2378bf5f3` |
+| BA2, aportes por evidencia | `b2c618944aebe6f08cb38b2b29d7e8e35ec74a2a71a5770998ff7997dd7b1e08` |
+| Comprobantes históricos | `348bd1a9d77be276283a86e35f9b109b51f92d0babb056c19d2cf97b675ae4ac` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

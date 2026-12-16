@@ -1706,6 +1706,65 @@ Si aparece una acción indebida, inmovilizar la candidata y volver a
 la release y configuración verificadas de 2.5.39. La revisión anterior
 al reinicio debe terminar dentro de su plazo original.
 
+### Distinguir un cambio de ritmo de una caída del canal activo
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.41.
+Estas consultas requieren la revisión privada vigente, la sala
+autorizada y la pausa para visitas desactivada. Nunca desactivar una
+pausa para obtener datos. Las cifras son diagnósticas. No habilitan
+un pedido, una promoción de modelo ni la ejecución de una acción.
+
+1. En **Analizar conversaciones**, elegir la sala y un único tramo.
+   Comprobar el tipo de captura y los estados de sus lecturas. Si se
+   recibió un aviso de recorte incompleto mientras se revisaba otra
+   entrada, la lectura en curso puede terminar. Una petición en vivo
+   sigue teniendo prioridad. El borrado y el vencimiento invalidan el
+   trabajo aunque no hubieran llegado más pedidos.
+2. En **Detección de «Nexa» en el mismo recorte** comparar los picos y
+   la posición de la primaria con las dos duraciones alargadas. Los
+   ritmos se calculan durante la tercera lectura privada y se solicitan
+   juntos. Si faltan, comprobar el plazo disponible, la duración y las
+   versiones de ML, Brain y Web. La ausencia no es un cero. Las pruebas
+   de pico, pasaaltos y canal alternativo conservan la comparación básica.
+3. Los índices de ×1,1 y ×1,2 cuentan bloques de sus propios relojes.
+   El panel estima el fin de bloque original como índice × 800 / 11 o
+   índice × 800 / 12 en ms. Hay relleno al final. La prueba empieza en
+   frío, sin conversación anterior ni arbitraje. Un cruce nuevo puede
+   explicar una diferencia de ritmo. No demuestra por sí solo que se
+   haya invocado a Nexa. Separar los casos con nombre, verbo, negación
+   o sala distintos según el [contraste de palabras](#comparar-palabras-y-reconocer-un-inicio-recortado).
+4. Si se observaron rachas de señal casi nula, desde el checkout de
+   la misma versión, con el acceso de operación de `nexa`, consultar
+   una sola vez la proyección privada HF5 del socket local. No redirigir
+   la respuesta a un archivo ni pegarla en un informe compartido.
+
+```sh
+ssh -o BatchMode=yes nexa /opt/nexa/ml-venv/bin/python -IB - private-peer-voice < deploy/nexa/watch_audio.py
+```
+
+En cada sala, `opportunities` cuenta ventanas elegibles de dos segundos
+a partir del cuadro 75 casi nulo del canal activo y cada 25 cuadros
+posteriores de la misma racha. `assessed` cuenta las que se completaron
+en plazo con permiso, fuente y modelo válidos. `speech_like` cuenta
+las positivas entre las completadas. Comparar los tres contadores en
+el mismo sondeo y generación. Las cifras se consolidan en bloques
+completos. Puede faltar la última medida. Un campo ausente, un cero
+de oportunidades y un cero con evaluaciones válidas son situaciones
+distintas.
+
+Si hubo voz probable en el otro canal, contrastar primero la continuidad
+USB y el resto de los indicadores HF4, la configuración de salidas y
+los pares disponibles en la ficha privada. La sonda no identifica al
+hablante ni distingue una orden de la televisión. No reiniciar el
+micrófono ni modificar su ganancia por el solo resultado. Una frase
+parcial puede no activar la sonda. Se mantienen el tope de 24 horas,
+el borrado al pausar y la pérdida de memoria al reiniciar. Antes de
+un cambio de versión comprobar todas las colas de revisión y separar
+los fallos terminales de los tramos todavía en espera.
+
+Ver las [medidas y límites del ensayo](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2541)
+y el [contraste sintético de HF5](../../tests-v2/voice_lab/PEER_VOICE.md).
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación
