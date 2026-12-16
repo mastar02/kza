@@ -153,6 +153,9 @@ def inputs(tmp_path):
         (tmp_path / folder).mkdir()
     for name in BINARIES:
         shutil.copy("/usr/bin/true", tmp_path / "bin" / name)
+    # Native-shaped fixture for the packager. It is never run as a daemon.
+    with (tmp_path / "bin/nexa-audiod").open("ab") as stream:
+        stream.write(b"nexa-audiod capture=linux-hardware\n")
     (tmp_path / "ml/worker.py").write_text("pass\n")
     (tmp_path / "dist/index.html").touch()
     for folder in (".venv", "__pycache__", ".pytest_cache", "tests"):
@@ -175,6 +178,24 @@ def package(inputs, version="v1", *extra, ok=True):
     return out
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux production package")
+@pytest.mark.parametrize("backend", [
+    b"", b"simulation-only", b"voice-lab", b"linux-hardware-extra",
+    b"linux-hardware\nnexa-audiod capture=voice-lab",
+    b"simulation-only\nnexa-audiod capture=linux-hardware",
+    b"linux-hardware\nuse --simulation or build the daemon on Linux with --features hardware",
+])
+def test_packager_refuses_missing_or_nonproduction_capture(inputs, backend):
+    binary = inputs / "bin/nexa-audiod"
+    shutil.copy("/usr/bin/true", binary)
+    if backend:
+        with binary.open("ab") as stream:
+            stream.write(b"nexa-audiod capture=" + backend + b"\n")
+    rejected = run_packager(inputs, DEPLOY, "v1", inputs / "bad-alsa", "--allow-dirty", ok=False)
+    assert "nexa-audiod" in rejected.stderr and "hardware" in rejected.stderr
+    assert not (inputs / "bad-alsa").exists()
+
+
 def test_release_provenance_and_reproducibility(inputs, monkeypatch):
     repo = inputs / "repo"
     deploy = repo / "deploy/nexa"
@@ -193,6 +214,17 @@ def test_release_provenance_and_reproducibility(inputs, monkeypatch):
     manifest = json.loads((first / "release-manifest.json").read_text())
     assert manifest["git_dirty"] is False
     assert manifest["timestamp_utc"] == "2024-01-01T00:00:00+00:00"
+
+    # A clean commit must not make a simulation artifact publishable.
+    if sys.platform.startswith("linux"):
+        audio = inputs / "bin/nexa-audiod"
+        previous = audio.read_bytes()
+        shutil.copy("/usr/bin/true", audio)
+        out = inputs / "missing-mode"
+        rejected = run_packager(inputs, deploy, "v1", out, ok=False)
+        assert "nexa-audiod" in rejected.stderr and "hardware" in rejected.stderr
+        assert not out.exists()
+        audio.write_bytes(previous)
 
     (repo / "untracked").touch()
     dirty = inputs / "dirty"

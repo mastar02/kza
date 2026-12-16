@@ -1081,6 +1081,129 @@ ejecución de estos pedidos. La comparación no vuelve a capturar el audio.
 | Manifiesto de recibos de 2.5.28 | `e51a789b4368cb7568f53ef5d0447a0e05de5e22e8a57f1644f1877adb6e7399` |
 | Manifiesto de recibos de la candidata | `51bb8c845633f936ee8d39cb77f20200b2349daf6671d78bd48d5beb91ea52f8` |
 
+## Mediciones de la candidata 2.5.30
+
+### Observación en la instalación
+
+En una ventana de 2190 s de la versión 2.5.29 se consultó el estado cada
+10 s. Cada sala estuvo recibiendo en las 220 observaciones y avanzó a
+12,50 tramas/s. Hubo un suscriptor de pedidos en cada consulta. No se
+observaron reinicios, pérdidas del flujo ni desbordes. La antigüedad p99
+del último bloque fue 44 ms en escritorio, 48 en living, 62 en cocina y
+66 en hall. El sondeo no mide la disponibilidad entre observaciones ni
+la calidad de las palabras.
+
+Las dos activaciones publicadas fueron rechazadas por falta de verificación
+del nombre. La revisión privada local incluyó esas activaciones y tres
+tramos de ambiente. En ninguno de los cinco apareció el nombre literal
+al inicio de una lectura disponible. No hay verdad de referencia para
+asignarles intención o contar falsos positivos. De los cinco pares de
+canales, solo dos tenían al menos tres cuadros de voz y tres de fondo.
+En ambos el cociente entre voz y fondo del otro canal fue inferior al
+del activo en al menos 3 dB, según el VAD del canal activo. Hubo 109 de
+316160 muestras a partir del 99 % de escala en el canal activo y cero
+en el otro. Es un indicador de nivel alto. No prueba saturación ni
+justifica cambiar la ganancia. No se incluyen textos, audio, huellas de
+las grabaciones ni perfiles de quienes hablaron.
+
+En la ventana anterior de 2.5.28 se observaron 127 cierres sin voz y
+11 por duración. En 126 de los primeros el máximo del VAD quedó por
+debajo de 0,20. En nueve de los once por duración hubo al menos 240 ms
+de voz estimada. El registro no permite saber si se perdió una orden
+concreta. En 2.5.30 se separa la revisión privada de estos descartes de
+la publicación de órdenes. Se prueban por separado los límites de señal,
+la renovación, el transporte y el archivo cifrado. En la integración con
+sockets locales y casa simulada se reenvió un mismo descarte sintético de
+7 s con la ejecución por voz habilitada. Apareció una sola ficha, sin
+acciones, historial de órdenes ni respuesta. La pausa para visitas la
+eliminó e invalidó la vista anterior. El [procedimiento de revisión](../runbooks/2026-12-13-confiabilidad-voz-y-casa.md#revisar-un-descarte-por-duración)
+explica qué se puede inferir de las fichas.
+
+### Espacio después del nombre
+
+En los [pares de texto](../../crates/nexa-brain/tests/e2e/room_lighting/punctuation.rs)
+se comparó la misma orden con y sin espacio tras el signo que separa
+«Nexa» del resto. Con `6914fac9` difirieron 8/12 pares. Cuatro pedidos del
+conjunto del escritorio terminaron en repetición y cuatro exclamaciones
+se desviaron al modelo simulado. Los pedidos de luz simple tras coma o
+punto ya funcionaban. Con `00cdf43e` coincidieron los 12 pares incluidos
+los efectos de Cosmos, y se conservaron 39 controles de texto y 13 de
+admisión. No se observó ese patrón en las primeras lecturas archivadas
+de los pedidos sintéticos de ajuste y primera reserva. No atribuirle un
+fallo doméstico.
+
+Al repetir 18 cruces de entrada, detector y propuesta de modelo con
+`24fc7a86`, sobre las mismas capturas y lecturas de la regresión de
+2.5.29, se mantuvieron los 2283 recibos de 7224 casos ponderados, salvo
+tiempos y máximo de concurrencia observado. Se verificaron también los
+resultados por caso. Hubo 705 admisiones, 216 llamadas al modelo de prueba
+y 339 envíos simulados en cada versión. La ganancia de los pares no se
+observó en ese banco.
+
+### Repeticiones neutrales y pausa entre palabras
+
+La [repetición contrabalanceada](../../tests-v2/voice_lab/PHASE_REPEAT.md)
+de `0d442a94` incluyó 3908 decodificaciones de Turbo sobre los mismos
+977 recortes sintéticos. Las dos lecturas neutrales coincidieron entre
+sí y con la archivada, tanto en palabras como en puntuaciones. Tampoco
+se alteró el descarte de los prefijos de 5 y 250 ms ni de la mayoría de
+dos sobre tres. En primera reserva la primera lectura neutral llevó
+194,46 / 203,53 / 207,81 ms en p50, p95 y p99. No incluye la espera para
+cerrar una frase.
+
+En el [contraste fonético](../../tests-v2/voice_lab/WORD_GAP.md) de
+`07aaa177` se comparó el audio intacto con agregar 160 ms de silencio
+al principio o en un valle entre dos vocales detectadas tras alinear el
+nombre. No se quitó señal. Ante una abstención se mantuvo la lectura
+neutral. Se localizaron 2 posiciones sobre 112 recortes de ajuste, 7/152
+de primera reserva, 4/185 de seguridad y 9/528 de confusores. En total
+se efectuaron 1021 decodificaciones, además de los calentamientos.
+
+| Pedidos entregados | Exactos sin cambios | Con prefijo | Con pausa interna | WER sin cambios y con pausa |
+| --- | ---: | ---: | ---: | ---: |
+| Ajuste, 98 | 61 | 61 | 61 | 14,54 % y 14,54 % |
+| Primera reserva, 91 | 39 | 40 | 38 | 11,87 % y 12,26 % |
+
+En los apagados el método tuvo oportunidad de intervenir en 0/24 y 3/18.
+No ganó ninguno. Los textos exactos se mantuvieron en 12/24 y 6/18.
+En la primera reserva se perdió una frase exacta de otro tipo. Solo la
+ubicación del valle costó 356 / 460 / 528 ms en p50, p95 y p99 en ese
+banco. Se descartó el método. No se recomienda modificar la pronunciación.
+
+### Persistencia del nivel entre salas
+
+La [prueba de persistencia](../../tests-v2/voice_lab/ARRAY_PERSISTENCE.md)
+de `a0b544e1` exige que la ventaja sobre el resto se observe en al menos
+tres cuadros y abarque más de una terna contigua. Solo puede aumentar
+la ambigüedad. Se mantiene la misma matriz de ajuste de 3264 elecciones
+por brazo. De las 2040 con origen conocido por brazo se conservaron las
+siguientes elecciones claras.
+
+| Detector experimental | Aciertos iniciales | Errores iniciales | Aciertos conservados | Errores claros restantes |
+| --- | ---: | ---: | ---: | ---: |
+| Primario | 672 | 200 | 672 | 0 |
+| P12 adicional en escritorio | 986 | 828 | 984 | 0 |
+| P12 adicional en las cuatro | 2000 | 32 | 1984 | 0 |
+
+Las demás posiciones carecen de ganador claro. Superar la condición de
+ajuste permite estudiar la regla con otras voces. Este banco ya se usó
+para diseñarla y la llegada más temprana se asigna al origen por
+construcción. No se modifica la elección en producción. La
+[validación por perfil](../../tests-v2/voice_lab/ARRAY_VALIDATION.md)
+y el [contraste de decisiones](../../tests-v2/voice_lab/ARRAY_DECISIONS.md)
+separan el resultado acústico de lo que haría la casa simulada con una
+lectura fija. Los tiempos físicos de llegada no se conocen a partir de
+la hora en que el proceso terminó una inferencia.
+
+### Huellas de esta comparación
+
+| Serie sintética | SHA-256 |
+| --- | --- |
+| Recibos y métricas, lista de sumas | `1ded8a5059d0ee08af029716361e509728c89f259824e48007eef274c5aa610a` |
+| Repetición neutral | `9d524029343c9251f93cb36ec1c5757c8121921af0b0976cf5c52a850a625304` |
+| Valle entre vocales | `57d670d5238c32714f4da99562e9c5f0162d68a143b83bad6e7555545709e741` |
+| Persistencia en ajuste | `e91dad12f28522e963724206f9a8f5f4aaac18ed98d009a3aa73446da2205a88` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

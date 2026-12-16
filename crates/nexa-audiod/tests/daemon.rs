@@ -24,6 +24,34 @@ const ROOMS: &str = include_str!("../../../config/nexa/rooms.example.toml");
 // even with CLOEXEC. Only exclude that window from stale-socket assertions.
 static SOCKET_LIFETIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[test]
+fn packaged_capture_mode_matches_this_build_without_opening_devices() {
+    let path = env!("CARGO_BIN_EXE_nexa-audiod");
+    let output = Command::new(path)
+        .arg("--help")
+        .env("NEXA_CONFIG_DIR", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mode = if cfg!(feature = "voice-lab") {
+        "voice-lab"
+    } else if cfg!(all(target_os = "linux", feature = "hardware")) {
+        "linux-hardware"
+    } else {
+        "simulation-only"
+    };
+    let expected = format!("nexa-audiod capture={mode}\n");
+    assert!(output.stdout.ends_with(expected.as_bytes()));
+    let bytes = fs::read(path).unwrap();
+    for variant in ["simulation-only", "linux-hardware", "voice-lab"] {
+        let marker = format!("nexa-audiod capture={variant}\n");
+        assert_eq!(
+            bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
+            mode == variant
+        );
+    }
+}
+
 struct TestProcess(Child);
 
 impl Drop for TestProcess {

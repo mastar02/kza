@@ -52,6 +52,24 @@ def copy_file(source, dest):
     shutil.copy(source, dest)
 
 
+def check_capture_mode(path):
+    """Catch wrong Cargo features in the actual copy without executing it.
+
+    This is a build consistency check, not proof of integrity or device health.
+    Development Mach-O packages do not target the Linux capture host.
+    """
+    data = path.read_bytes()
+    elf = data.startswith(b"\x7fELF")
+    if not elf and platform.system() != "Linux":
+        return
+    if (not elf
+            or b"nexa-audiod capture=linux-hardware\n" not in data
+            or b"nexa-audiod capture=simulation-only\n" in data
+            or b"use --simulation or build the daemon on Linux with --features hardware" in data
+            or b"nexa-audiod capture=voice-lab\n" in data):
+        raise ValueError("nexa-audiod requires a Linux --features hardware build without voice-lab")
+
+
 def copy_tree(source, dest, ignore=None):
     if source.is_symlink() or not source.is_dir():
         raise ValueError(f"expected a directory: {source}")
@@ -86,6 +104,8 @@ def assemble(args, stage, git_dirty):
         copy_file(source, dest)
         if not native_executable(dest):
             raise ValueError(f"expected a native executable: {source}")
+        if name == "nexa-audiod":
+            check_capture_mode(dest)
     copy_tree(args.ml_src, stage / "ml", ML_IGNORE)
     if args.frontend_dist.exists() or args.frontend_dist.is_symlink() or not args.allow_missing_frontend:
         copy_tree(args.frontend_dist, stage / "frontend")

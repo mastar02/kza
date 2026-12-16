@@ -12,6 +12,8 @@ mod private_review;
 mod resilience;
 #[path = "e2e/room_lighting.rs"]
 mod room_lighting;
+#[path = "e2e/spoken_contract.rs"]
+mod spoken_contract;
 mod support;
 #[path = "e2e/voice_admission.rs"]
 mod voice_admission;
