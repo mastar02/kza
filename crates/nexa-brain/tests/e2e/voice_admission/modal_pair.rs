@@ -12,6 +12,7 @@ const ORDER: &str = "Nexa, apagá la luz del hall y prendé la luz.";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Signal {
     Clear,
+    SharedLamp,
     Tied,
     Cut,
     Compressed,
@@ -76,7 +77,12 @@ async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observa
             }
             for (room, entity) in [("living", LIVING), ("hall", HALL)] {
                 if let Some(r) = cfg.rooms.rooms.iter_mut().find(|r| r.room_id == room) {
-                    r.default_light = Some(entity.into());
+                    let target = if signal == Signal::SharedLamp {
+                        LIVING
+                    } else {
+                        entity
+                    };
+                    r.default_light = Some(target.into());
                 }
                 cfg.ha_controls
                     .entities
@@ -228,6 +234,71 @@ async fn one_modal_governs_two_lamp_infinitives_and_one_tail_check() -> Result {
 #[tokio::test]
 async fn explicit_rooms_keep_the_reversed_order_under_one_modal() -> Result {
     two_lamps(REVERSE, REVERSE, true).await
+}
+
+#[tokio::test]
+async fn an_absent_closing_mark_still_requires_every_word_in_both_readings() -> Result {
+    let open = "Nexa ¿podés apagar la luz del hall y prender la luz";
+    two_lamps(open, open, false).await?;
+    two_lamps(open, REQUEST, false).await?;
+    two_lamps(REQUEST, open, false).await?;
+    for shadow in [
+        "Nexa ¿podés apagar la luz del hall y la luz",
+        "Nexa ¿podés apagar la luz y prender la luz",
+        "Nexa ¿podés apagar la luz del hall y no prender la luz",
+        "Nexa ¿podés apagar la luz del hall y ‘prender la luz’",
+        "Nexa ¿podés apagar la luz del hall y ¿prender la luz",
+        "Nexa ¿podés? apagar la luz del hall y prender la luz",
+        "Nexa ¿podés apagar la luz del hall y apagar la luz del hall",
+    ] {
+        let got = no_effect(open, shadow, Signal::Clear).await?;
+        assert_eq!(
+            got.turn["reason"], "conflicting_action_evidence",
+            "{shadow}: {got:?}"
+        );
+    }
+    for signal in [Signal::Clear, Signal::Configured, Signal::Attempted] {
+        let got = no_effect(open, "", signal).await?;
+        assert_eq!(
+            got.turn["reason"], "unverified_modal_lights",
+            "{signal:?}: {got:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn identical_logical_targets_do_not_form_a_two_lamp_request() -> Result {
+    for text in [
+        "Nexa, ¿podés apagar la luz del living y apagar la luz?",
+        "Nexa, ¿podés prender la luz del hall y encender las luces del hall?",
+        "Nexa, ¿podés encender la luz y prender la luz?",
+    ] {
+        let got = no_effect(text, text, Signal::Clear).await?;
+        assert_eq!((got.tails, got.model_requests), (0, 0), "{text}: {got:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_rooms_sharing_one_lamp_keep_the_existing_physical_checks() -> Result {
+    let both = "Nexa, ¿podés prender la luz del hall y encender la luz del living?";
+    let got = exercise(both, both, Signal::SharedLamp).await?;
+    assert_eq!(got.turn["reason"], "duplicate_effect_collapsed", "{got:?}");
+    assert_eq!(
+        got.sent,
+        [json!(["/api/services/light/turn_on", {"entity_id":LIVING}])]
+    );
+    assert_eq!(got.answer.as_deref(), Some("Mandé la orden."));
+    assert_eq!((got.tails, got.model_requests), (1, 0));
+
+    let blocked = no_effect(REQUEST, REQUEST, Signal::SharedLamp).await?;
+    assert_eq!(
+        blocked.turn["reason"], "overlapping_device_effects",
+        "{blocked:?}"
+    );
+    assert_eq!((blocked.tails, blocked.model_requests), (0, 0));
+    Ok(())
 }
 
 #[tokio::test]
