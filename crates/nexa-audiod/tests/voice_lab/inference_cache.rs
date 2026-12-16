@@ -29,7 +29,7 @@ const PAIRS: (&str, usize) = (
     360,
 );
 const PAIRS_CACHE: &str = "5993dd541b13ab696db18cf366fa00f1ccc54da513bf1bc412b5fdf6af87217c";
-const BANKS: [(&str, usize); 7] = [
+const BANKS: [(&str, usize); 8] = [
     (
         "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
         348,
@@ -57,6 +57,11 @@ const BANKS: [(&str, usize); 7] = [
     (
         "9d7a376bf9e82b86b55bd4c3fd0dfa3c9a8e245e7b48fdea71b88ad1b0ef952a",
         288,
+    ),
+    // EA3: 12 request/control pairs, four voices, four pauses, two profiles.
+    (
+        "7584e56358d37552ebdb1ffc8212f70cf1c4f8d0e87bd4ae3c553edb6c314d3b",
+        768,
     ),
 ];
 // Pre-registered caches. A stored probe is fine, a requested one is not.
