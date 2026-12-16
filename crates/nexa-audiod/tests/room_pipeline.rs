@@ -31,6 +31,8 @@ mod playback;
 mod publication;
 #[path = "room_pipeline/recovery.rs"]
 mod recovery;
+#[path = "room_pipeline/rise_boundary.rs"]
+mod rise_boundary;
 #[path = "room_pipeline/selection.rs"]
 mod selection;
 #[path = "room_pipeline/vad_mask.rs"]
