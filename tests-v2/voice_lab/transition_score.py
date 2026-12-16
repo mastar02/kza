@@ -45,7 +45,7 @@ def _state(state):
     )
 
 
-def _validate(manifest, capture, reads, receipts, initial, profile):
+def _project(receipts, initial, profile):
     require(
         type(initial) is str
         and initial in INITIALS
@@ -69,6 +69,11 @@ def _validate(manifest, capture, reads, receipts, initial, profile):
         _state(transition["after"])
         require(transition["before"] == before, "mixed_tr1_initial")
         projected[slot] = {k: v for k, v in receipt.items() if k != "transition"}
+    return before, projected
+
+
+def _validate(manifest, capture, reads, receipts, initial, profile):
+    before, projected = _project(receipts, initial, profile)
     # KS2 verifies the ordered grid, both readings, input digest consistency,
     # actual concurrency, status of each effect and the Rust confirmation bit.
     canonical = ks2._validate(manifest, capture, reads, projected, profile)
@@ -291,17 +296,21 @@ def _report(manifest, cases, details, initial, profile):
     )
 
 
+def _waves(manifest, capture, reads, receipts, validated):
+    before, projected, canonical = validated
+    cases, details = {}, {}
+    for key, case in manifest.items():
+        cases[key], details[key] = _wave(
+            case, capture[key], before, reads, projected, receipts, canonical
+        )
+    return cases, details
+
+
 def summarize(manifest, capture, reads, receipts, *, initial, profile):
     """Score a complete authenticated KS2 grid carrying TR1 observations."""
     try:
-        before, projected, canonical = _validate(
-            manifest, capture, reads, receipts, initial, profile
-        )
-        cases, details = {}, {}
-        for key, case in manifest.items():
-            cases[key], details[key] = _wave(
-                case, capture[key], before, reads, projected, receipts, canonical
-            )
+        validated = _validate(manifest, capture, reads, receipts, initial, profile)
+        cases, details = _waves(manifest, capture, reads, receipts, validated)
         return _report(manifest, cases, details, initial, profile)
     except (
         Invalid,
