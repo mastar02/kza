@@ -484,7 +484,7 @@ impl WakeArbiter {
             rejected_peaks.inherit(&claim.rejected_peaks);
         }
         #[cfg(feature = "voice-lab")]
-        let trial = state.new_entry(room_id);
+        let trial = state.new_entry(room_id, now);
         state.claims.push(Claim {
             #[cfg(feature = "voice-lab")]
             trial,
@@ -646,7 +646,7 @@ impl WakeArbiter {
                 .then_with(|| a.wake_score.total_cmp(&b.wake_score))
                 .then_with(|| {
                     #[cfg(feature = "voice-lab")]
-                    if let Some(order) = a.same_frame_rank(b) {
+                    if sustained && let Some(order) = a.same_frame_rank(b) {
                         return order;
                     }
                     b.id.cmp(&a.id)

@@ -347,3 +347,35 @@ fn a_later_stronger_winner_must_keep_the_same_frame_disconnect_uncertainty() {
         assert_eq!(later_leader(true, order), known, "{order:?}");
     }
 }
+
+#[test]
+fn overlapping_starts_cannot_renew_the_original_loss_forever() {
+    let arb = candidate();
+    let t = Instant::now();
+    arb.synthetic_rank_frame(0, false);
+    drop(voiced(&arb, ROOMS[0], t, 0.09));
+    let weak = voiced(&arb, ROOMS[1], t, 0.02);
+    arb.synthetic_rank_frame(1, false);
+    let near_limit = t + RETENTION_WINDOW - Duration::from_millis(80);
+    let recent = voiced(&arb, ROOMS[2], near_limit, 0.04);
+    {
+        let state = arb.state.lock().unwrap();
+        assert_eq!(state.claims.len(), 2);
+        assert!(state.claims.iter().all(Claim::requires_uncertainty));
+    }
+    arb.synthetic_rank_frame(2, false);
+    let expired = near_limit + Duration::from_millis(160);
+    let latest = voiced(&arb, ROOMS[3], expired, 0.10);
+    {
+        let state = arb.state.lock().unwrap();
+        assert_eq!(state.claims.len(), 2);
+        assert!(state.claims[0].requires_uncertainty());
+        assert!(!state.claims[1].requires_uncertainty());
+    }
+    // The expired marker does not authorize clearing an unaccounted peer.
+    let (result, pending, source) = latest.finish_capture(0., expired, true);
+    assert_eq!(result, ArbitrationOutcome::Won);
+    assert!(pending.is_none());
+    assert_eq!(source, AMBIGUOUS);
+    drop((recent, weak));
+}

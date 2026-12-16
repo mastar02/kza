@@ -93,7 +93,8 @@ pub(super) struct Entry {
     started: usize,
     slot: usize,
     identical: bool,
-    uncertain: bool,
+    tied: bool,
+    loss_seen: Option<Instant>,
     live: Option<RoomMaxima>,
 }
 
@@ -152,7 +153,7 @@ impl State {
         }
     }
 
-    pub(super) fn new_entry(&mut self, room: &str) -> Option<Box<Entry>> {
+    pub(super) fn new_entry(&mut self, room: &str, now: Instant) -> Option<Box<Entry>> {
         let started = self.trial.as_ref()?.frame?;
         self.expire_peaks();
         let trial = self.trial.as_ref()?;
@@ -161,11 +162,25 @@ impl State {
             .iter()
             .position(|r| r == room)
             .unwrap_or_else(|| panic!("unexpected synthetic room"));
+        // A stronger entrant may arrive a frame later and inherit too few
+        // counted peers. Carry only the unresolved loss, not a tie among
+        // weaker voices. Never renew a loss through repeated activations.
+        let loss_seen = if trial.aborted & !(1 << slot) != 0 {
+            Some(now)
+        } else {
+            self.claims
+                .iter()
+                .filter(|c| !c.won)
+                .filter_map(|c| c.trial.as_ref()?.loss_seen)
+                .max()
+                .filter(|t| now.saturating_duration_since(*t) <= RETENTION_WINDOW)
+        };
         Some(Box::new(Entry {
             started,
             slot,
             identical: trial.identical,
-            uncertain: trial.aborted & !(1 << slot) != 0,
+            tied: false,
+            loss_seen,
             live: None,
         }))
     }
@@ -199,7 +214,7 @@ impl Claim {
             && self.same_frame_rank(other).is_some()
             && let Some(e) = &mut self.trial
         {
-            e.uncertain = true;
+            e.tied = true;
         }
     }
 
@@ -228,6 +243,6 @@ impl Claim {
     pub(super) fn requires_uncertainty(&self) -> bool {
         self.trial
             .as_ref()
-            .is_some_and(|e| e.uncertain || e.live.is_some())
+            .is_some_and(|e| e.tied || e.loss_seen.is_some() || e.live.is_some())
     }
 }
