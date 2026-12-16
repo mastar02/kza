@@ -40,6 +40,8 @@ def test_mock_pin_binds_exact_bytes_and_strict_json_types():
     for bad in (
         dict(row, suggestion="turn_on"),
         dict(row, concurrency=1),
+        dict(row, concurrency=4.0),
+        {k: v for k, v in row.items() if k != "suggestion"},
         dict(row, input_sha256=[float(n) for n in row["input_sha256"]]),
     ):
         with pytest.raises(Invalid):
@@ -99,6 +101,27 @@ def test_transitions_count_losses_even_with_net_gains():
     )
 
 
+def test_replay_allows_only_the_later_git_id():
+    old = "9" * 40
+    before = dict(
+        source=dict(checkout=dict(git=old, dirty=False), files={"x": "a"}),
+        result={"orders": 1},
+    )
+    pin = sha(encode(before))
+    after = deepcopy(before)
+    after["source"]["checkout"]["git"] = "a" * 40
+    p.check_original(after, old, pin)
+    assert before != after
+    for obj in [
+        dict(after, result={"orders": 2}),
+        dict(after, source=dict(after["source"], files={"x": "b"})),
+    ]:
+        with pytest.raises(Invalid, match="ea2_original_audit"):
+            p.check_original(obj, old, pin)
+    with pytest.raises(Invalid, match="ea2_original_audit"):
+        p.check_original(after, old, None)
+
+
 def test_publish_verify_and_reject_path_or_change(tmp_path, monkeypatch):
     out = tmp_path / "ea2-proof-r1.json"
     args = ["rc38ea2r1", "2" * 64, "a" * 40]
@@ -114,4 +137,9 @@ def test_publish_verify_and_reject_path_or_change(tmp_path, monkeypatch):
     result["changed"] = True
     assert p.main([*opts, "--verify", pin]) == 2
     assert p.main([*opts[:3], "../bad", *opts[4:]]) == 2
+    link = out.with_name("ea2-proof-link.json")
+    link.symlink_to(out)
+    for bad in (link, out.parent.parent / out.name, tmp_path / "ea2-wrong.json"):
+        with pytest.raises(Invalid, match="ea2_paths"):
+            p.run(tmp_path, args, args, bad, pin)
     assert sha(out.read_bytes()) == pin

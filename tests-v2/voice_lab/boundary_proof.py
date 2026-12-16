@@ -69,9 +69,11 @@ def bind_receipts(body, rows, suggestion):
     expected = list(bytes.fromhex(sha(body)))
     require(
         all(
-            r["suggestion"] == suggestion
+            "suggestion" in r
+            and r["suggestion"] == suggestion
+            and type(r.get("concurrency")) is int
             and r["concurrency"] == 4
-            and encode(r["input_sha256"]) == encode(expected)
+            and encode(r.get("input_sha256")) == encode(expected)
             for r in rows
         ),
         "ea2_receipt_pin",
@@ -117,6 +119,19 @@ def transitions(cases, reference, candidate):
     return result
 
 
+def check_original(audit_result, reader, pin):
+    """Reproduce the hash at the ASR checkout; verify every other byte.
+
+    The proof runner may live at a later commit. Rebind only the Git ID.
+    A change in a runner, dependency, trial or score must not be excused
+    by the later checkout, even with the very same native trial inputs.
+    """
+    source = audit_result["source"]
+    checkout = dict(source["checkout"], git=reader)
+    original = dict(audit_result, source=dict(source, checkout=checkout))
+    require(sha(encode(original)) == pin, "ea2_original_audit")
+
+
 def checked_inputs(root, reader, seal, source):
     path = root / ("ea2-reads-" + reader)
     raw = audit.read(path / "report.json", 2**20)
@@ -150,6 +165,7 @@ def checked_inputs(root, reader, seal, source):
     ]
     evaluation = audit.evaluate(root, args)
     require(evaluation["trials"] == meta["trials"], "ea2_inputs")
+    check_original(evaluation, source, meta.get("audit_sha256"))
     cases, native = br.cases(root, args)
     payloads = {k: audit.read(path / (k + ".jsonl"), 16 * 2**20) for k in native}
     require({k: sha(v) for k, v in payloads.items()} == meta["files"], "ea2_read_pins")
