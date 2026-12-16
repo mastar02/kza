@@ -189,3 +189,47 @@ fn new_neutrals_cannot_exclude_variants_forever() {
     assert_eq!(ids[..3], [1, 2, 3]);
     assert_eq!(ids.iter().filter(|&&id| id == 1).count(), 3);
 }
+
+// Complete preceding stages directly to offer exactly one fresh competitor
+// for the selected class in every slot. Only the first job is interrupted.
+fn compete(a: &mut Archive, mode: SttMode, n: u64) -> u64 {
+    assert!(a.insert(0, 1_000, &trials::paired(n, K::Command), NOW, None));
+    let (id, _) = a.next("es").unwrap();
+    if n == 1 && mode == SttMode::Ambient {
+        a.interrupted(id);
+    } else {
+        a.finish(id, Err(Failure::Operation));
+    }
+    if mode == SttMode::Ambient {
+        return id;
+    }
+    let (id, _) = a.comparison(NOW).unwrap();
+    if n == 1 && mode == SttMode::Review {
+        a.defer_comparison(id, false);
+    } else {
+        a.finish_comparison(id, Err(Failure::Operation));
+    }
+    if mode == SttMode::Review {
+        return id;
+    }
+    let (id, ticket, _) = trials::take(a);
+    let failure = if n == 1 {
+        Failure::Interrupted
+    } else {
+        Failure::Operation
+    };
+    a.finish_signal(id, ticket, Err(failure));
+    id
+}
+
+#[test]
+fn interrupted_work_yields_to_new_clips_without_being_excluded_by_them() {
+    let positions = [SttMode::Ambient, SttMode::Review, SttMode::SignalTrial].map(|mode| {
+        let mut a = Archive::new().unwrap();
+        assert_eq!(compete(&mut a, mode, 1), 1);
+        assert_eq!(compete(&mut a, mode, 2), 2);
+        (3..=12).find(|&n| compete(&mut a, mode, n) == 1)
+    });
+    eprintln!("interrupted clip resumed [short, long, neutral]: {positions:?}");
+    assert!(positions.iter().all(Option::is_some));
+}
