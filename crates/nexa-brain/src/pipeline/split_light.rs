@@ -146,6 +146,58 @@ pub(super) fn has_color_action(route: &Route) -> bool {
 }
 
 impl Brain {
+    /// An isolated courtesy can follow ONE complete local imperative in
+    /// the same direct capture. Never search between sentences, strip an
+    /// arbitrary second clause or rely on the model for an operation.
+    pub(super) fn courteous_light(
+        &self,
+        u: &AudioUtterance,
+        turn: &RoutedTurn,
+    ) -> Option<HomeCommand> {
+        if !matches!(turn.route, Route::SlowLlm)
+            || !u.uncontested_wake
+            || !(LOCAL_FLOOR..=1.0).contains(&u.wake_score)
+            || u.continues_segment
+            || u.leading_speech_cut
+            || !u.parakeet_shadow_text.is_empty()
+        {
+            return None;
+        }
+        let text = &turn.decision.normalized_text;
+        let body = ["nexa, ", "nexa ", "nexa. "]
+            .iter()
+            .find_map(|prefix| text.strip_prefix(prefix))?;
+        let body = body.strip_suffix(['.', '!']).unwrap_or(body);
+        let instruction = body
+            .strip_suffix(". por favor")
+            .or_else(|| body.strip_suffix(". porfa"))?;
+        let normalized = fold(instruction);
+        let (verb, noun) = normalized.split_once(' ')?;
+        if !matches!(noun, "la luz" | "las luces") {
+            return None;
+        }
+        let operation = match verb {
+            "apaga" | "apagame" => Operation::Off,
+            "prende" | "prendeme" | "encende" | "encendeme" | "enciende" => Operation::On,
+            _ => return None,
+        };
+        let room = u.room_id.as_str();
+        let GrammarMatch::Command(command) =
+            CommandGrammar::default().parse(instruction, Some(room))
+        else {
+            return None;
+        };
+        if command.room_only
+            || command.domain != Domain::Light
+            || command.operation != operation
+            || command.room.as_deref() != Some(room)
+        {
+            return None;
+        }
+        let action = self.resolve_voice_action(&command, room)?;
+        self.local_light_switch(&action, room).then_some(command)
+    }
+
     /// An exclamation after the exact name can hide an otherwise complete
     /// switch from the ordinary grammar. Preserve the original transcript.
     /// Never widen wake stripping for other intents or aliases.

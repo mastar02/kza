@@ -681,6 +681,19 @@ impl Brain {
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
             routed.decision.reason = Some("exclaimed_light_switch".into());
         }
+        // Keep the narrow, separately punctuated courtesy local. Require
+        // the same tail, stream and exclusive room checks as other effects.
+        let courtesy = if independent && addressed && trusted && !ambiguous_source {
+            self.courteous_light(utterance, &routed)
+        } else {
+            None
+        };
+        let local_courtesy = courtesy.is_some();
+        if let Some(command) = courtesy {
+            routed.route = Route::Domotics(command);
+            routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+            routed.decision.reason = Some("local_light_courtesy".into());
+        }
         let tied_color = ambiguous_source
             && direct_command
             && trusted
@@ -827,6 +840,7 @@ impl Brain {
             && !routed.acceptance.refusal_only
             && !light_attempt;
         let private_turn = multi_rate
+            || local_courtesy
             || room_prompt
             || private_query
             || light_followup
