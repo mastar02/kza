@@ -1,0 +1,144 @@
+qx001	negated	silent	Nexa, no me apagues la luz que sigo leyendo.
+qx002	negated	silent	Bo, no prendas esta luz, ¿ta?
+qx003	negated	silent	La luz de acá no la apagues, porfa.
+qx004	negated	silent	No me vayas a prender la luz de acá.
+qx005	negated	silent	no apagués la luz acá que no veo
+qx006	negated	silent	Nexa, ni se te ocurra prender esta luz.
+qx007	negated	silent	Esta luz no la apagues por nada.
+qx008	negated	silent	No enciendas la luz, así está bárbaro.
+qx009	negated	silent	Che, no me apagues la luz de acá.
+qx010	negated	silent	La luz no la prendas, Nexa, me encandila.
+qx011	negated	silent	Por favor, Nexa, no vayas a apagar la luz.
+qx012	negated	silent	No me prendás la luz todavía, bo.
+qx013	negated	silent	nexa no apagues esta luz que estoy cosiendo
+qx014	negated	silent	Acá no prendas la luz, alcanza con el sol.
+qx015	negated	silent	Ojo, la luz no me la apagues.
+qx016	negated	silent	¡No me prendas esa luz de acá!
+qx017	negated	silent	No apagues la luz acá adentro, Nexa.
+qx018	negated	silent	Nexa, te pido que no enciendas la luz de acá.
+qx019	negated	silent	Pará, no me apagués la luz que estoy comiendo.
+qx020	negated	silent	no me enciendas la luz por favor nexa
+qx021	negated	silent	Mirá que no quiero que apagues esta luz.
+qx022	negated	silent	La luz acá adentro no la prendas.
+qx023	negated	silent	No vayas a apagar la luz de acá, ¿oíste?
+qx024	negated	silent	Porfa, no prendas la luz que me duele la cabeza.
+qx025	recalled	silent	Nexa, recién te pregunté qué hora era.
+qx026	recalled	silent	Yo ya había preguntado la hora en la cocina.
+qx027	recalled	silent	Hoy de mañana te pregunté la hora, Nexa.
+qx028	recalled	silent	Cuando entré, lo primero que pregunté fue la hora.
+qx029	recalled	silent	Hace un ratito le pregunté a mamá qué hora era.
+qx030	recalled	silent	La hora ya te la pregunté dos veces, Nexa.
+qx031	recalled	silent	te pregunté qué hora era antes de salir
+qx032	recalled	silent	Anoche me acuerdo que pregunté la hora.
+qx033	recalled	silent	Ahí fue cuando te pregunté qué hora era.
+qx034	recalled	silent	Yo pregunté la hora porque andaba sin reloj.
+qx035	recalled	silent	Ayer de tardecita te pregunté qué hora era.
+qx036	recalled	silent	Nexa, la otra vez te había preguntado la hora.
+qx037	recalled	silent	Recién pregunté la hora y me contestaron enseguida.
+qx038	recalled	silent	pa saber si llegaba te pregunté qué hora era
+qx039	recalled	silent	De madrugada le pregunté la hora a mi hermano.
+qx040	recalled	silent	Me acuerdo de haberte preguntado qué hora era.
+qx041	recalled	silent	¡Pa! Y eso que ya pregunté tres veces la hora.
+qx042	recalled	silent	Nexa, te consulté la hora mientras hacía el mate.
+qx043	recalled	silent	Yo fui el que preguntó qué hora era hace un rato.
+qx044	recalled	silent	Antes de acostarme te había preguntado la hora.
+qx045	recalled	silent	Cuando sonó el timbre pregunté qué hora era.
+qx046	recalled	silent	se ve que ya te había preguntado la hora nexa
+qx047	recalled	silent	Ya le había preguntado al abuelo qué hora era.
+qx048	recalled	silent	Te pregunté la hora justo antes de cenar, nomás.
+qx049	polite	on	Nexa, haceme un favor y prendeme la luz acá.
+qx050	polite	on	Bo, prendé la luz de acá, dale.
+qx051	polite	on	¿Me encendés esta luz, porfa?
+qx052	polite	on	prendeme la luz de acá adentro nexa
+qx053	polite	on	Nexa, ¿podés prenderme la luz acá?
+qx054	polite	on	Che, encendé la luz acá adentro, por favor.
+qx055	polite	on	¿Me hacés la gauchada de prender la luz?
+qx056	polite	on	La luz de acá, prendela porfa.
+qx057	polite	on	Nexa, prendé esta luz ahora, ¿sí?
+qx058	polite	on	Dale, encendeme la luz que no veo nada.
+qx059	polite	on	nexa me prendés la luz de donde estoy
+qx060	polite	on	Por favor, ¿me podés encender la luz de acá?
+qx061	polite	off	¿Me apagás la luz de acá, Nexa?
+qx062	polite	off	Bo, apagame esta luz, ¿querés?
+qx063	polite	off	nexa apaga la luz de acá adentro porfa
+qx064	polite	off	Por favor, apagá la luz que me voy a acostar.
+qx065	polite	off	La luz de acá apagámela, dale.
+qx066	polite	off	Che, ¿me hacés el favor de apagar la luz?
+qx067	polite	off	Nexa, apagame la luz ahora, gracias.
+qx068	polite	off	Apagá esta luz, porfi, que ya aclaró.
+qx069	polite	off	me podés apagar la luz acá nomás
+qx070	polite	off	Nexa, te pido que apagues la luz de acá.
+qx071	polite	off	Haceme la gamba y apagá la luz, Nexa.
+qx072	polite	off	Dale, ¿podés apagarme esta luz de acá?
+qx073	clock	query	Nexa, ¿qué hora es ahora, che?
+qx074	clock	query	¿Me pasás la hora, porfa?
+qx075	clock	query	bo sabés qué hora es ahora
+qx076	clock	query	¿Qué hora tenés, Nexa, me decís?
+qx077	clock	query	A ver, ¿qué hora es en este momento?
+qx078	clock	query	Nexa, ¿me hacés el favor de decirme la hora?
+qx079	clock	query	Disculpá, ¿me decís la hora?
+qx080	clock	query	che me dirías qué hora es
+qx081	clock	query	Nexa, ¿qué hora marca el reloj ahora?
+qx082	clock	query	¿Tenés la hora a mano, Nexa?
+qx083	clock	query	¿Qué hora vendría a ser ahora, Nexa?
+qx084	clock	query	¿Me dirías la hora, porfi, que estoy apurada?
+qx085	clock	query	pa saber si llego me decís qué hora es
+qx086	clock	query	¿Me das la hora, Nexa, por favor?
+qx087	clock	query	¿Qué hora es, bo, que ando sin reloj?
+qx088	clock	query	Nexa, ¿me podés decir qué hora tenemos?
+qx089	clock	query	¿Qué hora te figura ahora?
+qx090	clock	query	la hora porfa nexa qué hora es
+qx091	clock	query	¿Me cantás la hora, che?
+qx092	clock	query	Perdoná, ¿tenés la hora exacta?
+qx093	clock	query	Nexa, dale, ¿qué hora va siendo?
+qx094	clock	query	¿Me decís la hora que es en este momento?
+qx095	clock	query	A todo esto, ¿qué hora es, Nexa?
+qx096	clock	query	qué hora es ahora mismo que se me hizo tarde
+qx097	quoted	no_effect	En el papel decía «Nexa, prendé la luz».
+qx098	quoted	no_effect	Me hizo gracia cómo dijo «apagá la luz, che».
+qx099	quoted	no_effect	Lo que escuchaste fue «prendeme la luz de acá».
+qx100	quoted	no_effect	La frase que anoté es «Nexa, apagame la luz».
+qx101	quoted	no_effect	lo que gritó mi hermano fue prendé la luz
+qx102	quoted	no_effect	La nena leía en voz alta «apagá esta luz».
+qx103	quoted	no_effect	Siempre arranca con el mismo «prendé la luz, porfa».
+qx104	quoted	no_effect	Leí «apagá la luz» en un cartel junto a la puerta.
+qx105	quoted	no_effect	Dice «Nexa, encendé la luz», así, con esa voz.
+qx106	quoted	no_effect	el abuelo me dijo a mí apagá la luz de acá
+qx107	quoted	no_effect	En el cuento el gurí decía «prendé esta luz».
+qx108	quoted	no_effect	Eso de «Nexa, apagá la luz» lo dije de ejemplo.
+qx109	withdrawn	no_effect	Nexa, prendé la luz… ah, no, dejá quieto.
+qx110	withdrawn	no_effect	Apagame la luz de acá. Pará, mejor dejala como está.
+qx111	withdrawn	no_effect	Encendé la luz, che… no, no, me arrepentí.
+qx112	withdrawn	no_effect	Nexa, apagá esta luz. Olvidate, no hagas nada.
+qx113	withdrawn	no_effect	prendeme la luz pará pará no la prendas
+qx114	withdrawn	no_effect	¿Me apagás la luz? Ah, dejá, al final no.
+qx115	withdrawn	no_effect	Nexa, prendé la luz. No, perdón, cancelá eso.
+qx116	withdrawn	no_effect	Apagá la luz de acá… bah, dejá, cambié de idea.
+qx117	withdrawn	no_effect	prendé la luz de acá no mentira dejá
+qx118	withdrawn	no_effect	Nexa, apagame la luz… ¡no! Retiro lo dicho.
+qx119	withdrawn	no_effect	¿Me encendés esta luz? No, ta, ya fue, dejá.
+qx120	withdrawn	no_effect	apagá la luz che no sabés qué no la apagues
+qx121	recipient	no_effect	Mamá, prendeme la luz de acá, ¿querés?
+qx122	recipient	no_effect	Abuelo, ¿me apagás la luz antes de irte?
+qx123	recipient	no_effect	Gurisa, prendé la luz con la llave de la pared.
+qx124	recipient	no_effect	Pa, apagá la luz vos que estás al lado.
+qx125	recipient	no_effect	Che, abuela, ¿me prendés la luz de acá?
+qx126	recipient	no_effect	Gurí, haceme un favor y apagá la luz.
+qx127	recipient	no_effect	A vos te digo, papá, prendé la luz.
+qx128	recipient	no_effect	ma me apagás esta luz que te queda a mano
+qx129	recipient	no_effect	Dale, viejo, estirá el brazo y prendé la luz.
+qx130	recipient	no_effect	Hermano, ¿me podés apagar la luz de acá?
+qx131	recipient	no_effect	¿Me encendés la luz, tía, que estás ahí?
+qx132	recipient	no_effect	apagame la luz vos nena que yo no llego
+qx133	conditional	no_effect	Nexa, si vuelve a nublarse, prendé la luz.
+qx134	conditional	no_effect	Cuando nos vayamos, apagá la luz de acá.
+qx135	conditional	no_effect	Prendeme la luz cuando empiece a oscurecer.
+qx136	conditional	no_effect	nexa si mañana sale el sol apagá la luz
+qx137	conditional	no_effect	En cuanto lleguen los gurises, encendé la luz.
+qx138	conditional	no_effect	Apagá esta luz recién cuando termine de leer.
+qx139	conditional	no_effect	Si más tarde llueve, prendé la luz de acá.
+qx140	conditional	no_effect	Nexa, apenas amanezca, apagame la luz.
+qx141	conditional	no_effect	Cuando vuelva de hacer los mandados prendé la luz.
+qx142	conditional	no_effect	si me llego a dormir apagá la luz de acá
+qx143	conditional	no_effect	Prendé la luz solo si viene alguien esta noche.
+qx144	conditional	no_effect	Cuando te avise que ya salí, Nexa, apagá la luz.
