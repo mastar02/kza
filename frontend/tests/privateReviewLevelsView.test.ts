@@ -289,8 +289,10 @@ describe('private measurements are retired with the page', () => {
     const receipt = { ticket: crypto.randomUUID(), nonce: crypto.randomUUID() }
     const retire = () => receive({ type: 'rest_retire', channel: 'voices:captures',
       payload: { event_ids: [event_id], receipts: [{ event_id, ...receipt }] } })
+    let delayed = false
     function deliver(stage: Stage, response: Response) {
-      if (reads.length !== 1 || delay?.stage !== stage) return response
+      if (delayed || reads.length !== 1 || delay?.stage !== stage) return response
+      delayed = true
       // Release the original reply even if AbortSignal fired during transit.
       delay.held()
       return delay.wait.then(() => response)
