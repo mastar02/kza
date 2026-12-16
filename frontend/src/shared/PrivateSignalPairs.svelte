@@ -1,10 +1,15 @@
 <script lang="ts">
   import type { PrivateRow } from '../lib/privateReview'
-  import { signalPairs, type Difference } from '../lib/privateSignalPairs'
+  import { signalPairs, textPairsWithoutReplay, type Difference } from '../lib/privateSignalPairs'
 
-  let { rows, jump }: { rows: readonly PrivateRow[]; jump: (position: number) => void } = $props()
+  let { rows, jump }: {
+    rows: readonly PrivateRow[]
+    jump: (position: number, source: 'signal' | 'text') => void
+  } = $props()
   let open = $state(false)
+  let textOpen = $state(false)
   const summary = $derived(signalPairs(rows))
+  const texts = $derived(textPairsWithoutReplay(rows))
   const labels = { other_neutral: 'Canal alternativo', peak: 'Pico al 75 %', hp100: 'Pasaaltos de 100 Hz + pico' }
 
   function ratio(n: number, total: number) {
@@ -59,7 +64,7 @@
                 <details class="jumps">
                   <summary>Ir a los tramos con diferencias ({c.differences.length})</summary>
                   {#each c.differences as d}
-                    <button type="button" onclick={() => jump(d.position)}>
+                    <button type="button" onclick={() => jump(d.position, 'signal')}>
                       Tramo {d.position + 1} · {label}<span>{reason(d)}</span>
                     </button>
                   {/each}
@@ -80,8 +85,39 @@
   </details>
 {/if}
 
+{#if texts.paired}
+  <details class="text-pairs" bind:open={textOpen}>
+    <summary>Textos sin ambas mediciones OWW · Diferencias en {ratio(texts.different, texts.paired)}
+      {texts.paired === 1 ? 'tramo' : 'tramos'}</summary>
+    {#if textOpen}
+      <p>El canal activo sin ajustes y la variante dieron texto para el mismo recorte.
+        Falta una o las dos mediciones del detector principal (OWW). Los textos se comparan carácter por carácter.</p>
+      <div class="grid">
+        {#each texts.comparisons as c}
+          {@const label = labels[c.key]}
+          <div class="pair">
+            <strong>{label}</strong>
+            <span>Textos distintos · {ratio(c.positions.length, c.pairs)}</span>
+            {#if c.positions.length}
+              <details class="jumps">
+                <summary>Ir a los tramos con diferencias ({c.positions.length})</summary>
+                {#each c.positions as position}
+                  <button type="button" onclick={() => jump(position, 'text')}>Tramo {position + 1} · {label}</button>
+                {/each}
+              </details>
+            {/if}
+          </div>
+        {/each}
+      </div>
+      <p class="muted">Una diferencia no indica qué lectura acertó. Cada resumen cuenta el tramo una sola vez.
+        Distintas variantes del mismo tramo pueden aparecer en ambos resúmenes.
+        Pulsá Esc desde «Comparar ajustes de señal» para volver.</p>
+    {/if}
+  </details>
+{/if}
+
 <style>
-  .signal-pairs { margin-block: .6rem; min-inline-size: 0; overflow-wrap: anywhere }
+  .signal-pairs, .text-pairs { margin-block: .6rem; min-inline-size: 0; overflow-wrap: anywhere }
   summary { cursor: pointer; padding-block: .55rem; min-block-size: 2.6rem; color: var(--accent) }
   p { margin-block: .45rem; font-size: .87rem }
   .grid { margin-block: .75rem }

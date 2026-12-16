@@ -16,6 +16,10 @@ use tokio::sync::{Notify, oneshot};
 
 use super::{Input, Plan, Trial, replay, synthesize};
 
+#[cfg(feature = "voice-lab")]
+#[path = "measured/rank.rs"]
+mod rank;
+
 #[path = "measured/witness.rs"]
 pub(super) mod witness;
 

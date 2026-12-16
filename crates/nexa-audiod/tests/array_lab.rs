@@ -432,6 +432,22 @@ impl Driver {
 }
 
 async fn replay(t: &Trial, profile: &Profile, inputs: [Input; 4]) -> Value {
+    let arbiter = match std::env::var("NEXA_ARRAY_RECOVERY").as_deref() {
+        Ok("pair") | Err(_) => WakeArbiter::default(),
+        #[cfg(feature = "voice-lab")]
+        Ok("group") => WakeArbiter::synthetic_group(),
+        _ => panic!("unsupported synthetic recovery policy"),
+    };
+    replay_with(t, profile, inputs, arbiter, |_| {}).await
+}
+
+async fn replay_with(
+    t: &Trial,
+    profile: &Profile,
+    inputs: [Input; 4],
+    arbiter: WakeArbiter,
+    mut before_frame: impl FnMut(usize),
+) -> Value {
     let mut order = t.order;
     order.sort_unstable();
     assert_eq!(order, [0, 1, 2, 3]);
@@ -451,12 +467,6 @@ async fn replay(t: &Trial, profile: &Profile, inputs: [Input; 4]) -> Value {
         .await
         .unwrap()
         .into_inner();
-    let arbiter = match std::env::var("NEXA_ARRAY_RECOVERY").as_deref() {
-        Ok("pair") | Err(_) => WakeArbiter::default(),
-        #[cfg(feature = "voice-lab")]
-        Ok("group") => WakeArbiter::synthetic_group(),
-        _ => panic!("unsupported synthetic recovery policy"),
-    };
     let mut signals = BTreeMap::new();
     let measured = inputs[0].feed.is_some();
     let witnesses = measured::witness::Streams::optional(&inputs, t.rotation);
@@ -473,6 +483,7 @@ async fn replay(t: &Trial, profile: &Profile, inputs: [Input; 4]) -> Value {
     }
     let start = Instant::now();
     for n in 0..frames - usize::from(!measured) {
+        before_frame(n);
         for role in t.order {
             drivers[role].advance(n, profile.loss == Some(role)).await;
         }

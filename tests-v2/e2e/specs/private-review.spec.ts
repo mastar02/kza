@@ -80,6 +80,17 @@ test('Separa consentimiento, lectura anónima, borrado y nueva confirmación', a
 const review = '/api/admin/command-review'
 const captures = '/api/voices/captures/query'
 
+function watchExtraRequests(page: Page) {
+  // Consent and identity still renew while the panel is open.
+  const renewals = [review, '/api/admin/auth/whoami'].map(path => new URL(path, page.url()).href)
+  const extra: string[] = []
+  page.on('request', r => {
+    if (r.method() !== 'GET' || !renewals.includes(r.url())) extra.push(r.method() + ' ' + r.resourceType())
+  })
+  page.on('websocket', () => extra.push('websocket'))
+  return extra
+}
+
 async function startPrivate(page: Page) {
   await login(page, 'OPERATOR')
   await page.getByRole('button', { name: 'Acceso y sistema' }).click()
@@ -271,13 +282,7 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
   const cards = levels.locator('dl')
   await expect(summary).toHaveText('Niveles del recorte · 3 de 4 variantes')
   await expect(levels.locator('table, dl')).toHaveCount(0)
-  // Consent and identity still renew while the panel is open.
-  const renewals = [review, '/api/admin/auth/whoami'].map(path => new URL(path, page.url()).href)
-  const extraRequests: string[] = []
-  page.on('request', r => {
-    if (r.method() !== 'GET' || !renewals.includes(r.url())) extraRequests.push(r.method() + ' ' + r.resourceType())
-  })
-  page.on('websocket', () => extraRequests.push('websocket'))
+  const extraRequests = watchExtraRequests(page)
   await page.setViewportSize({ width: 375, height: 840 })
   await summary.focus()
   await expect(summary).toBeFocused()
@@ -365,12 +370,7 @@ test('Compara pares de esta página y salta a las diferencias sin copiar lectura
   const cards = display.getByRole('article')
   const count = await cards.count()
   const url = page.url()
-  const renewals = [review, '/api/admin/auth/whoami'].map(path => new URL(path, url).href)
-  const extra: string[] = []
-  page.on('request', r => {
-    if (r.method() !== 'GET' || !renewals.includes(r.url())) extra.push(r.method() + ' ' + r.resourceType())
-  })
-  page.on('websocket', () => extra.push('websocket'))
+  const extra = watchExtraRequests(page)
   await page.setViewportSize({ width: 375, height: 840 })
   await summary.press('Enter')
   const table = box.getByRole('table', { name: /Canal alternativo/ })
@@ -426,6 +426,87 @@ test('Compara pares de esta página y salta a las diferencias sin copiar lectura
   await page.evaluate(async () => { await fetch('/api/admin/auth/logout', { method: 'POST' }) })
   await expect(display).toHaveCount(0, { timeout: 8_000 })
   await expect(page.locator('.signal-pairs, .signal-trials')).toHaveCount(0)
+})
+
+test('Compara 24 pares de textos sin mediciones OWW y navega a la última diferencia', async ({ page }) => {
+  test.setTimeout(30_000)
+  await startPrivate(page)
+  await page.goto('/obs')
+  const { read, display } = await openRoom(page)
+  const phrase = 'Nexa, prendé la luz de prueba.'
+  let reads = 0
+  await page.route('**' + captures, async route => {
+    if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
+    reads++
+    const response = await route.fetch()
+    const json = await response.json()
+    const row = json.snapshot.rows[0]
+    delete row.evaluation.replay
+    row.duration_ms = 2000
+    row.evaluation.origin = 'ambiguous'
+    row.channels = { live_channel: 0, frames: 25, voice_frames: 12, background_frames: 8,
+      power_ratio_db: [12, 10], clipped_samples: [0, 0], zero_frames: [0, 0] }
+    const done = { status: 'done', text: row.text, guess: row.evaluation.first }
+    const changed = { status: 'done', text: phrase,
+      guess: { named: true, intent: 'light_on', target: null, percent: null } }
+    json.snapshot.rows = Array.from({ length: 24 }, (_, i) => ({
+      ...row, index: 524 - i, older: false, signal_trials: {
+        neutral: done, peak: i < 12 ? changed : done, hp100: done,
+      },
+    }))
+    await route.fulfill({ response, json })
+  })
+  await read.click()
+  const box = display.locator('details.text-pairs')
+  const summary = box.locator(':scope > summary')
+  const cards = display.getByRole('article')
+  await expect(summary).toContainText('Diferencias en 12 de 24')
+  await expect(cards).toHaveCount(24)
+  await expect(display.locator('.signal-pairs, .signal-levels')).toHaveCount(0)
+  const url = page.url()
+  const extra = watchExtraRequests(page)
+  await page.setViewportSize({ width: 375, height: 840 })
+  await summary.press('Enter')
+  await expect(box).toContainText('Textos distintos · 12 de 24')
+  await expect(box).toContainText('Textos distintos · 0 de 24')
+  await expect(box).not.toContainText(phrase)
+  await expect(box.locator('audio, video, a, table, form, [id]')).toHaveCount(0)
+  await page.keyboard.press('Tab')
+  await expect(box.locator('.jumps > summary')).toBeFocused()
+  await page.keyboard.press('Space')
+  const jumps = box.getByRole('button')
+  await expect(jumps).toHaveCount(12)
+  await page.keyboard.press('Tab')
+  await expect(jumps.first()).toBeFocused()
+  await expect(jumps.first()).toHaveAccessibleName('Tramo 13 · Pico al 75 %')
+  await expect(jumps.last()).toHaveAccessibleName('Tramo 24 · Pico al 75 %')
+  for (const width of [1366, 375]) {
+    await page.setViewportSize({ width, height: 840 })
+    await expect(jumps.last()).toBeVisible()
+    expect(await box.evaluate(node => {
+      const parts = [node, ...node.querySelectorAll('summary, .pair, button, span')]
+      return parts.every(el => {
+        const bounds = el.getBoundingClientRect()
+        return bounds.left >= 0 && bounds.right <= window.innerWidth && el.scrollWidth <= el.clientWidth
+      })
+    })).toBe(true)
+  }
+  await jumps.last().press('Enter')
+  await expect(cards.last().locator('details.signal-trials[open] > summary')).toBeFocused()
+  await expect(cards.last().getByText(phrase, { exact: true })).toBeVisible()
+  await expect(cards).toHaveCount(24)
+  await page.keyboard.press('Escape')
+  await expect(summary).toBeFocused()
+  await summary.press('Space')
+  await expect(box.locator('button, .grid')).toHaveCount(0)
+  await summary.click()
+  await expect(box.locator('.jumps > summary')).toBeVisible()
+  await display.getByRole('button', { name: 'Ocultar transcripciones' }).click()
+  await expect(page.locator('.text-pairs, .signal-trials')).toHaveCount(0)
+  await expect(page.getByText(phrase)).toHaveCount(0)
+  expect(page.url()).toBe(url)
+  expect(reads).toBe(1)
+  expect(extra).toEqual([])
 })
 
 test('Un audio al límite solo admite revisión privada y un dato inválido retira la página', async ({ page }) => {

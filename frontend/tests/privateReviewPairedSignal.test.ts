@@ -111,7 +111,7 @@ describe('private neutral reading of the paired channel', () => {
     try {
       const view = mount(PrivateTranscripts, { target, props: { page, busy: false, load, close() {} } })
       try {
-        const detail = target.querySelectorAll('details')[1]!
+        const detail = target.querySelector<HTMLDetailsElement>('article details.signal-trials')!
         expect(detail.open).toBe(false)
         detail.querySelector('summary')?.click()
         expect(detail.open).toBe(true)
