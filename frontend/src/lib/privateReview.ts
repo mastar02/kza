@@ -54,6 +54,8 @@ export type Guess = {
   named: boolean; intent: keyof typeof intents; target: keyof typeof targets | null; percent: number | null
 }
 export type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
+const rateKeys = ['peak_11', 'frame_11', 'peak_12', 'frame_12'] as const
+type RateReplay = Record<typeof rateKeys[number], number>
 const levelKeys = ['samples', 'peak_abs', 'rms_floor', 'bias_abs', 'zeros', 'zero_run', 'repeat_frames',
   'near_full', 'rails', 'x2_limit', 'x4_limit'] as const
 const windowKeys = ['blocks', 'quiet', 'strong', 'near_full', 'gap_runs', 'gap_blocks', 'max_gap'] as const
@@ -89,6 +91,7 @@ type Evaluation = {
   origin?: Origin
   vad_voice_ms?: number
   replay?: Replay
+  rate_replay?: RateReplay
   status: Check; text: string | null; changed: boolean; possible_miss: boolean
   first: Guess | null; second: Guess | null; third: Guess | null
 }
@@ -288,9 +291,19 @@ function signalTrials(value: unknown, row: PrivateRow): SignalTrials {
   }
 }
 
+const score = (p: unknown): p is number => typeof p === 'number' && Number.isFinite(p) && p >= 0 && p <= 1
+
+function rateReplay(value: unknown, duration: number): RateReplay {
+  const r = record(value)
+  const source = Math.ceil(duration / 80) + 10
+  const frame = (n: unknown, rate: 11 | 12): n is number => positive(n) && n <= Math.floor(source * rate / 10)
+  if (!r || !exact(r, rateKeys) || !score(r.peak_11) || !frame(r.frame_11, 11) ||
+      !score(r.peak_12) || !frame(r.frame_12, 12)) throw new Error('Invalid private rate replay')
+  return { peak_11: r.peak_11, frame_11: r.frame_11, peak_12: r.peak_12, frame_12: r.frame_12 }
+}
+
 function replay(value: unknown, duration: number): Replay {
   const r = record(value)
-  const score = (p: unknown): p is number => typeof p === 'number' && p >= 0 && p <= 1
   const frame = (n: unknown): n is number => positive(n) && n % 80 === 0 && n / 80 <= Math.ceil(duration / 80) + 10
   if (!r || !exact(r, ['primary_peak', 'probe_peak', 'primary_ms', 'probe_ms']) ||
       !score(r.primary_peak) || !score(r.probe_peak) || !frame(r.primary_ms) || !frame(r.probe_ms)) {
@@ -334,7 +347,10 @@ function evaluation(value: unknown, original: string | null, alternative: string
     keys.push('primary_status')
   }
   if (e && Object.hasOwn(e, 'replay') && e.status !== 'pending' &&
-      (!reasons.third_failure || permitsReplay(reasons.third_failure))) keys.push('replay')
+      (!reasons.third_failure || permitsReplay(reasons.third_failure))) {
+    keys.push('replay')
+    if (Object.hasOwn(e, 'rate_replay')) keys.push('rate_replay')
+  }
   if (!e || !exact(e, keys) ||
       !content(e.text) || (e.status !== 'done' && e.status !== 'pending' && e.status !== 'unavailable') ||
       (e.status === 'done') !== (e.text !== null) || typeof e.changed !== 'boolean' ||
@@ -347,10 +363,11 @@ function evaluation(value: unknown, original: string | null, alternative: string
     throw new Error('Invalid wake indicator')
   }
   const diagnostic = keys.includes('replay') ? { replay: replay(e.replay, duration) } : {}
+  const rates = keys.includes('rate_replay') ? { rate_replay: rateReplay(e.rate_replay, duration) } : {}
   const source = keys.includes('origin') ? { origin: checkedOrigin(e.origin, kind) } : {}
   const primary = keys.includes('primary_status') ? { primary_status: e.primary_status as keyof typeof primaryReadings } : {}
   return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss,
-    first, second, third, ...diagnostic, ...source, ...primary, ...reasons, ...cap }
+    first, second, third, ...diagnostic, ...rates, ...source, ...primary, ...reasons, ...cap }
 }
 
 export function describePrimary(row: PrivateRow): string {
@@ -551,6 +568,7 @@ export function privatePage(items: readonly unknown[], room: string, revision: s
     const row = record(item)
     if (!row || Object.hasOwn(row, 'levels_dbfs') || Object.hasOwn(row, 'levels') || Object.hasOwn(row, 'windows') ||
         Object.hasOwn(row, 'other_neutral') || Object.hasOwn(row, 'paired_windows') ||
+        Object.hasOwn(row, 'rate_replay') || rateKeys.some(key => Object.hasOwn(row, key)) ||
         Object.hasOwn(row, 'vad_voice_ms') || row.room_id !== room || !positive(row.index) || row.index >= cursor ||
         !positive(row.at_ms) || !positive(row.duration_ms) || row.duration_ms > 12000 ||
         !positive(row.expires_at) || row.expires_at > Math.floor(row.at_ms / 1000) + 86400 ||
