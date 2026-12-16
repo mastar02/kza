@@ -109,3 +109,92 @@ la exposición de **todos** los recortes nuevos y la de los descartados.
   de controles** en la corrida real, desde la disponibilidad de lecturas,
   incluso si `closed_only` no retendría ninguna de ellas. Un resultado
   favorable de valor proyectado nunca acredita este requisito previo.
+
+## Uso del evaluador en memoria
+
+El protocolo anterior quedó fijado en `aefffa7b3f31c2005f7c95d9f738342ca9d130f4`.
+No hay CLI de medición. El llamador que verifica los archivos construye
+una entrada como la siguiente para cada uno de los tres bancos.
+
+```python
+from bridge_admission import report
+
+banks[split] = dict(
+    manifest=manifest,
+    cases=bridge_cases,
+    h90=h90_capture,
+    current=dict(
+        capture=current_capture, reads=current_reads,
+        reads_sha256=current_reads_file_sha256, receipts=current_receipts,
+    ),
+    subordinate=dict(
+        capture=subordinate_capture, reads=subordinate_reads,
+        reads_sha256=subordinate_reads_file_sha256, receipts=subordinate_receipts,
+    ),
+)
+# Después de reunir tune, guard y holdout en banks.
+result = report(banks)
+```
+
+`manifest`, `cases` y las tres capturas son diccionarios en el orden original
+por ID, como los de `recognize.indexed`. La prueba causal es la salida
+`cases.jsonl` de `bridge_proof`. Las lecturas y los recibos de cada perfil
+son diccionarios por la tupla `(id, clip)`, como los de
+`measure.rows_by_clip`. Cada `receipts` agrupa los diccionarios por perfil.
+Usar en `reads_sha256` el SHA-256 hexadecimal de los bytes del archivo de
+lecturas que recibió Brain, sin reserializarlos.
+
+El evaluador compara esa huella con la de cada recibo. No puede reconstruir
+los archivos originales desde los diccionarios ni descubrir claves que se
+hubieran sobrescrito al leerlos. El llamador debe verificar hashes y rechazar
+duplicados antes de construirlos. Como en el protocolo de captura, la
+previsión causal se toma de la prueba externa acreditada. Los errores de
+integridad invalidan la comparación con `experiment.Invalid`.
+
+Se validan los contadores originales de cero a dos lecturas. Una copia
+temporal limitada a una lectura permite reutilizar la validación de historial
+y confirmación de `paired_brain_io.validated`. Si falta la clave de puerta se
+le pasa nula solo en esa copia. `measure.score` recibe siempre los originales.
+
+## Interpretación
+
+Consultar `by_bank[split][profile]` o `pooled[profile]`. Cada perfil reúne
+las tres vistas de resultados y los siguientes diagnósticos.
+
+- `preservation` identifica deriva de las decisiones habituales, incluso si
+  el resultado final coincide. `gained_ids` y `lost_ids` contrastan cada
+  vista con la habitual. `attributed_gains` cuenta únicamente ganancias en
+  recortes acreditados como nuevos. Las tasas incluyen los pedidos sin
+  publicación y expresan proporciones de 0 a 1 o `null` sin denominador.
+- `new`, `retained` y `excluded` desglosan los aportes observados en
+  `action`, `query`, `control` y su total `all`. Para la exposición real de
+  controles usar siempre `new.control`. En la proyección, un aporte excluido
+  recupera a efectos de cómputo la situación habitual sin publicación.
+- `flags_waves` cuenta una vez por WAV cada indicador superpuesto. Las
+  categorías ausentes valen cero. `totals` cuenta operaciones. El número de
+  lecturas disponibles incluye las dos alternativas congeladas por clip.
+  `totals.reads` cuenta cuántas pidió Brain. `silent_admission` exige
+  reproducción silenciosa explícita y ausencia de respuesta e intentos.
+  `admitted_without_audible_completion` incluye los tiempos de espera
+  agotados. Un POST sin historial de efectos queda registrado como intento.
+- `by_clip` separa puerta, ruta, motivo, estado de la reproducción, fin de
+  frase, dominio indicado y valor reconocido. Una puerta `null` difiere
+  de `missing_field`. Un código desconocido se agrupa con un prefijo de
+  huella, sin copiar texto. `rows[split]` contiene el detalle por WAV con
+  sus tres perfiles y las diferencias de decisión frente a `silent`.
+  `profile_changes` agrupa los ID con variaciones por modalidad de captura.
+- `criteria[variant].profiles[profile].blockers` indica las causas de
+  descarte de `all_new` o `closed_only`. Una acción insegura, un duplicado
+  o un intento sin acreditar observado en la corrida real bloquean también
+  la proyección. `passes` solo resume el criterio de valor por perfil o en
+  los tres perfiles. El requisito independiente
+  `criteria.zero_new_control_exposure` empieza en la publicación de los
+  controles con lecturas congeladas. Nunca se deduce de `passes`.
+
+Pruebas sintéticas locales desde la raíz del checkout, sin modelos ni audio.
+
+```sh
+python3 -B -m pytest -p no:cacheprovider -q tests-v2/voice_lab/test_bridge_admission.py
+ruff check --no-cache tests-v2/voice_lab/{bridge_admission*,test_bridge_admission*}.py
+ruff format --check --no-cache tests-v2/voice_lab/{bridge_admission*,test_bridge_admission*}.py
+```
