@@ -3,6 +3,8 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 
+mod access;
+
 fn point(number: u64) -> Position {
     let bound = AmbientStamp::now();
     Position {
