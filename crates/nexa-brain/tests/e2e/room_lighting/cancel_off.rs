@@ -71,13 +71,27 @@ async fn probe(text: &str, cut: bool) -> Result<Trial> {
 }
 
 async fn probe_switch(pending: &str, text: &str, cut: bool, shadow: &str) -> Result<Trial> {
+    probe_verifier(pending, text, cut, shadow, false).await
+}
+
+async fn probe_verifier(
+    pending: &str,
+    text: &str,
+    cut: bool,
+    shadow: &str,
+    ordinary: bool,
+) -> Result<Trial> {
     let (release, hold) = oneshot::channel();
     let (mut h, ha) = setup_with_audio(
         Mode::Healthy,
         false,
         1,
         true,
-        |_| {},
+        |cfg| {
+            if ordinary {
+                cfg.core.audio.parakeet_model = "stt/fixture".into();
+            }
+        },
         |inner| {
             Arc::new(SlowFirstAck {
                 inner,
@@ -141,7 +155,11 @@ async fn probe_switch(pending: &str, text: &str, cut: bool, shadow: &str) -> Res
     // result for B. Only the first cancellation acknowledgement is gated.
     h.clock.advance(4);
     h.tail.answer("b", v1::CommandTailState::Quiet).await;
-    h.capture_clip(pending, direct("b")).await?;
+    let mut switch = direct("b");
+    if ordinary {
+        switch.parakeet_shadow_text = pending.into();
+    }
+    h.capture_clip(pending, switch).await?;
     h.clock.advance(4);
     let mut next = direct("c");
     next.leading_speech_cut = cut;
@@ -186,7 +204,7 @@ async fn probe_switch(pending: &str, text: &str, cut: bool, shadow: &str) -> Res
         assert_ne!(receive(&mut h.spoken).await?, "Listo.");
         let _ = event(&mut events, Event::Tts, "c").await?;
     }
-    let recorded = reminders::observe(text, cut, shadow, &mut h, &mut events).await?;
+    let recorded = reminders::observe(text, cut, shadow, ordinary, &mut h, &mut events).await?;
     let checks = h
         .tail
         .requests
