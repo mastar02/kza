@@ -214,6 +214,15 @@ impl Archive {
         })
     }
 
+    pub(super) fn retained_rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cap_at_current_usage(&mut self) {
+        self.max_bytes = self.used;
+    }
+
     pub(super) fn purge(&mut self, now: u64) {
         let clock = Instant::now();
         self.talks
