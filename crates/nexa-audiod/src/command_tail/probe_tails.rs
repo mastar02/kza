@@ -1,11 +1,13 @@
 //! PC7. Only CommandTails mutates the ledger, under its existing room lock.
 //! The meter retains no utterance IDs, decisions or media. Only test builds.
-use super::{CaptureControlStatus, Instant, Monitor, PER_ROOM, running_epoch, watch};
+use super::{CaptureControlStatus, CommandTails, Instant, Monitor, PER_ROOM, running_epoch, watch};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 // Counts accepted starts above the bitset. A slot may be reused, but the
 // same word cannot recur across any admission, even after immediate closure.
+// Keep at least 32 serial bits. A larger registry needs a new packing.
+const _: () = assert!(PER_ROOM > 0 && PER_ROOM <= 32);
 const STEP: u64 = 1 << PER_ROOM;
 const SLOTS: u64 = STEP - 1;
 const UNKNOWN: u64 = u64::MAX;
@@ -59,32 +61,38 @@ impl Ledger {
 }
 
 #[derive(Debug)]
-pub(super) struct Owner(Arc<Ledger>);
+pub(super) struct Owner {
+    ledger: Arc<Ledger>,
+    source: Option<watch::Receiver<CaptureControlStatus>>,
+}
 
 impl Default for Owner {
     fn default() -> Self {
-        Self(Arc::new(Ledger {
-            opened: Instant::now(),
-            word: AtomicU64::default(),
-            until: Default::default(),
-        }))
+        Self {
+            ledger: Arc::new(Ledger {
+                opened: Instant::now(),
+                word: AtomicU64::default(),
+                until: Default::default(),
+            }),
+            source: None,
+        }
     }
 }
 
 impl Owner {
     pub(super) fn admit(&self, deadline: Instant) -> Ticket {
-        let bit = self.0.insert(deadline).unwrap_or_else(|| {
+        let bit = self.ledger.insert(deadline).unwrap_or_else(|| {
             self.invalidate();
             0
         });
         Ticket {
-            ledger: Arc::clone(&self.0),
+            ledger: Arc::clone(&self.ledger),
             bit,
         }
     }
 
     pub(super) fn invalidate(&self) {
-        self.0.word.store(UNKNOWN, SeqCst);
+        self.ledger.word.store(UNKNOWN, SeqCst);
     }
 }
 
@@ -136,6 +144,36 @@ pub(super) struct Meter {
     previous: Option<(u64, u64)>,
 }
 
+impl CommandTails {
+    // The ordinary open() has no capture source. Only this test setup can
+    // establish it, before the monitor is handed to any writer or observer.
+    pub(super) fn open_metered(
+        &self,
+        name: &str,
+        epoch: u64,
+        capture: &watch::Sender<CaptureControlStatus>,
+        closed: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Option<Monitor<'_>> {
+        // Acknowledge Running once before opening. Never advance the
+        // registered receiver when attaching a reader or during sampling.
+        let mut source = capture.subscribe();
+        if running_epoch(&source.borrow_and_update()) != Some(epoch) {
+            return None;
+        }
+        let monitor = self.open(name, epoch, closed, shutdown);
+        {
+            let mut rooms = self.0.try_lock().ok()?;
+            let room = rooms.get_mut(name)?;
+            if !Arc::ptr_eq(&room.owner, &monitor.owner) {
+                return None;
+            }
+            room.activity.source = Some(source);
+        }
+        Some(monitor)
+    }
+}
+
 impl Meter {
     /// One setup before sampling. Use the actual monitor owner, not an
     /// inferred identity based on room name, epoch or a client's request.
@@ -145,13 +183,17 @@ impl Meter {
     ) -> Option<Self> {
         let rooms = monitor.registry.0.try_lock().ok()?;
         let room = rooms.get(&monitor.room)?;
-        if !Arc::ptr_eq(&room.owner, &monitor.owner) {
+        let source = room.activity.source.as_ref()?;
+        if !Arc::ptr_eq(&room.owner, &monitor.owner) || !source.same_channel(&capture) {
             return None;
         }
         let epoch = room.epoch;
         let mut meter = Self {
-            ledger: Arc::clone(&room.activity.0),
-            capture,
+            ledger: Arc::clone(&room.activity.ledger),
+            // Start at registration, not the caller's subscription version.
+            // A pre-Running clone is fine. A fresh subscription after an ABA
+            // transition cannot acknowledge it on the registered receiver.
+            capture: source.clone(),
             closed: room.closed.clone(),
             shutdown: room.shutdown.clone(),
             previous: None,
@@ -200,10 +242,30 @@ impl Meter {
 #[tokio::test(start_paused = true)]
 async fn serial_exhaustion_cannot_mimic_an_empty_interval() {
     let owner = Owner::default();
-    owner.0.word.store(!SLOTS - STEP, SeqCst);
-    assert!(owner.0.read(Instant::now).is_some());
+    owner.ledger.word.store(!SLOTS - STEP, SeqCst);
+    assert!(owner.ledger.read(Instant::now).is_some());
     let mut ticket = owner.admit(Instant::now() + super::PENDING);
-    assert_eq!(owner.0.read(Instant::now), None);
+    assert_eq!(owner.ledger.read(Instant::now), None);
     ticket.finish();
-    assert_eq!(owner.0.read(Instant::now), None);
+    assert_eq!(owner.ledger.read(Instant::now), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pc7b_slot_overflow_stays_unknown_after_all_releases() {
+    // The real registry rejects #33 upstream. Exercise the ledger directly
+    // in case its capacity and the admission rule ever become inconsistent.
+    let owner = Owner::default();
+    let deadline = Instant::now() + super::PENDING;
+    let mut tickets: Vec<_> = (0..PER_ROOM).map(|_| owner.admit(deadline)).collect();
+    assert_eq!(
+        owner.ledger.read(Instant::now).map(|word| word & SLOTS),
+        Some(SLOTS)
+    );
+    let mut excess = owner.admit(deadline);
+    assert_eq!(owner.ledger.read(Instant::now), None);
+    excess.finish();
+    for ticket in &mut tickets {
+        ticket.finish();
+    }
+    assert_eq!(owner.ledger.read(Instant::now), None);
 }

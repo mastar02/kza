@@ -11,6 +11,19 @@ fn key(id: u128) -> WaitForCommandTailRequest {
     }
 }
 
+fn open<'a>(lab: &'a Lab, name: &str) -> Monitor<'a> {
+    let Some(monitor) = lab.tails.open_metered(
+        name,
+        EPOCH,
+        &lab.status,
+        lab.room.subscribe(),
+        lab.shutdown.subscribe(),
+    ) else {
+        panic!("missing source at registration")
+    };
+    monitor
+}
+
 fn attach(lab: &Lab, monitor: &Monitor<'_>) -> Meter {
     let Some(meter) = Meter::attach(monitor, lab.status.subscribe()) else {
         panic!("missing initial proof")
@@ -28,7 +41,7 @@ fn check(meter: &mut Meter, index: u64, pending: u32, occupied: bool) {
 #[tokio::test(start_paused = true)]
 async fn cancelled_reader_does_not_end_a_tail_and_a_late_reader_does_not_hold_it() {
     let lab = Lab::new();
-    let monitor = lab.open();
+    let monitor = open(&lab, ROOM);
     let mut meter = attach(&lab, &monitor);
     let request = key(1);
     check(&mut meter, 1, 0, false);
@@ -57,7 +70,7 @@ async fn cancelled_reader_does_not_end_a_tail_and_a_late_reader_does_not_hold_it
 #[tokio::test(start_paused = true)]
 async fn a_never_polled_wait_can_bind_to_a_replacement_but_the_meter_cannot() {
     let lab = Lab::new();
-    let old = lab.open();
+    let old = open(&lab, ROOM);
     let mut first = attach(&lab, &old);
     let request = key(1);
     old.begin(Uuid::from_u128(1));
@@ -66,7 +79,7 @@ async fn a_never_polled_wait_can_bind_to_a_replacement_but_the_meter_cannot() {
     assert_pending(watching.as_mut());
     check(&mut first, 1, 1, true);
 
-    let new = lab.open();
+    let new = open(&lab, ROOM);
     assert!(Meter::attach(&old, lab.status.subscribe()).is_none());
     let mut second = attach(&lab, &new);
     new.begin(Uuid::from_u128(1));
@@ -94,7 +107,7 @@ async fn a_never_polled_wait_can_bind_to_a_replacement_but_the_meter_cannot() {
 #[tokio::test(start_paused = true)]
 async fn capacity_rejects_instead_of_evicting_and_expired_decisions_free_slots() {
     let lab = Lab::new();
-    let room = lab.open();
+    let room = open(&lab, ROOM);
     let mut meter = attach(&lab, &room);
     assert_eq!(PER_ROOM, 32);
     for id in 1..=32 {
@@ -129,13 +142,8 @@ async fn capacity_rejects_instead_of_evicting_and_expired_decisions_free_slots()
 #[tokio::test(start_paused = true)]
 async fn per_room_lifetimes_survive_opposite_completion_and_read_orders() {
     let lab = Lab::new();
-    let first = lab.open();
-    let other = lab.tails.open(
-        "fixture",
-        EPOCH,
-        lab.room.subscribe(),
-        lab.shutdown.subscribe(),
-    );
+    let first = open(&lab, ROOM);
+    let other = open(&lab, "fixture");
     let mut a = attach(&lab, &first);
     let mut b = attach(&lab, &other);
     first.begin(Uuid::from_u128(7));
@@ -173,7 +181,7 @@ async fn expiry_without_a_frame_and_every_lazy_purge_fail_closed() {
     use Expiry::*;
     for action in [Uncollected, Lookup, NextFrame, NextAdmission] {
         let lab = Lab::new();
-        let room = lab.open();
+        let room = open(&lab, ROOM);
         let mut meter = attach(&lab, &room);
         room.begin(Uuid::from_u128(1));
         advance(PENDING - Duration::from_millis(1)).await;
@@ -210,7 +218,7 @@ async fn gaps_revocations_replaced_epochs_and_unknown_endings_are_not_free() {
     use Loss::*;
     for action in [Gap, Mask, Blank, Pause, Epoch, Closed, Shutdown, Monitor] {
         let lab = Lab::new();
-        let room = lab.open();
+        let room = open(&lab, ROOM);
         let mut meter = attach(&lab, &room);
         if !matches!(action, Gap) {
             room.begin(Uuid::from_u128(1));
@@ -248,7 +256,7 @@ async fn gaps_revocations_replaced_epochs_and_unknown_endings_are_not_free() {
 #[tokio::test(start_paused = true)]
 async fn sampling_never_needs_the_registry_lock_and_detects_interleavings() {
     let lab = Lab::new();
-    let room = lab.open();
+    let room = open(&lab, ROOM);
     let mut meter = attach(&lab, &room);
     {
         let Ok(_registry) = lab.tails.0.try_lock() else {
@@ -289,7 +297,7 @@ async fn interval_oracle_counts_one_lifetime_per_accepted_start_only() {
                 for stride in [1, 8, 80] {
                     cases += 1;
                     let lab = Lab::new();
-                    let room = lab.open();
+                    let room = open(&lab, ROOM);
                     let mut meter = attach(&lab, &room);
                     let starts = [1, 1 + offset];
                     let mut index = 0;
@@ -341,7 +349,7 @@ async fn interval_oracle_counts_one_lifetime_per_accepted_start_only() {
 async fn pc7b_same_epoch_from_another_source_cannot_prove_free() {
     let lab = Lab::new();
     let foreign = Lab::new();
-    let room = lab.open();
+    let room = open(&lab, ROOM);
     // Try the wrong channel first. The first observer must not choose the
     // capture authority of this room, even with identical initial status.
     let mut wrong = Meter::attach(&room, foreign.status.subscribe());
@@ -365,7 +373,7 @@ async fn pc7b_clone_before_running_covers_capacity_and_close() {
     let observer = early.clone();
     lab.status
         .send_modify(|s| s.phase = CapturePhase::Running as i32);
-    let room = lab.open();
+    let room = open(&lab, ROOM);
     let Some(mut meter) = Meter::attach(&room, observer) else {
         panic!("same source, running before this registration")
     };
@@ -389,13 +397,71 @@ async fn pc7b_clone_before_running_covers_capacity_and_close() {
 #[tokio::test(start_paused = true)]
 async fn pc7b_fresh_subscription_cannot_hide_a_pause_since_room_open() {
     let lab = Lab::new();
-    let room = lab.open();
+    let room = open(&lab, ROOM);
     lab.status
         .send_modify(|s| s.phase = CapturePhase::Muting as i32);
     lab.status
         .send_modify(|s| s.phase = CapturePhase::Running as i32);
     assert!(Meter::attach(&room, lab.status.subscribe()).is_none());
-    let next = lab.open();
+    let next = open(&lab, ROOM);
     let mut meter = attach(&lab, &next);
     check(&mut meter, 1, 0, false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pc7b_unbound_room_can_decide_but_has_no_capture_proof() {
+    let lab = Lab::new();
+    // Normal registry API. A matching epoch and even the intended source
+    // supplied on attachment cannot retroactively bind the registration.
+    let plain = lab.open();
+    assert!(Meter::attach(&plain, lab.status.subscribe()).is_none());
+    let request = begin(&plain);
+    quiet(&plain, usize::from(FRAMES));
+    assert_eq!(lab.wait(&request).await, State::Quiet);
+    assert!(Meter::attach(&plain, lab.status.subscribe()).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pc7b_mismatched_epoch_or_inactive_source_cannot_register() {
+    let lab = Lab::new();
+    let try_open = |epoch| {
+        lab.tails.open_metered(
+            ROOM,
+            epoch,
+            &lab.status,
+            lab.room.subscribe(),
+            lab.shutdown.subscribe(),
+        )
+    };
+    assert!(try_open(EPOCH + 1).is_none());
+    lab.status
+        .send_modify(|s| s.phase = CapturePhase::Muting as i32);
+    assert!(try_open(EPOCH).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pc7b_capture_sender_closed_during_read_invalidates_attachments() {
+    let lab = Lab::new();
+    let Some(monitor) = lab.tails.open_metered(
+        ROOM,
+        EPOCH,
+        &lab.status,
+        lab.room.subscribe(),
+        lab.shutdown.subscribe(),
+    ) else {
+        panic!("missing source at registration")
+    };
+    let mut meter = attach(&lab, &monitor);
+    let clone = lab.status.subscribe();
+    check(&mut meter, 1, 0, false);
+    let status = lab.status;
+    assert_eq!(
+        meter.observe(2, || {
+            drop(status);
+            Instant::now()
+        }),
+        None
+    );
+    assert_eq!(meter.observe(3, Instant::now), None);
+    assert!(Meter::attach(&monitor, clone).is_none());
 }
