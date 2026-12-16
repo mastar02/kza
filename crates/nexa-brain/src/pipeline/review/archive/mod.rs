@@ -756,7 +756,7 @@ impl Archive {
             .rows
             .iter_mut()
             .filter(|r| r.check == Check::Ready)
-            .min_by_key(|r| (r.interruptions, r.request() != prefer_published, r.index))?;
+            .min_by_key(|r| (r.request() != prefer_published, r.interruptions, r.index))?;
         row.check = Check::Failed(Failure::Storage);
         let pcm = self
             .cipher
