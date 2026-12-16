@@ -76,19 +76,22 @@ impl Hub {
         }
         let pid = peer.pid().filter(|p| *p > 0)?;
         let mut listeners = self.listeners.subscribe();
-        let witness = *listeners.borrow().get(&pid)?;
+        let witness = listeners.borrow().get(&pid)?.clone();
         // The client body can be polled independently of the read side.
         // Recheck the exact subscription and epoch before yielding diagnostics.
         let observed = listeners.clone();
+        let expected = witness.clone();
+        let scope = incomplete::Scope::new(witness.clone(), capture.clone());
         let live = move || {
-            capture.has_changed().is_ok()
+            expected.live()
+                && capture.has_changed().is_ok()
                 && running_epoch(&capture.borrow()) == Some(epoch)
-                && observed.borrow().get(&pid) == Some(&witness)
+                && observed.borrow().get(&pid) == Some(&expected)
         };
         tokio::select! {
             biased;
             _=listeners.wait_for(|map|map.get(&pid)!=Some(&witness))=>None,
-            result=self.exchange(socket,epoch,live)=>result,
+            result=self.exchange(socket,epoch,live,scope)=>result,
         }
     }
 
@@ -97,6 +100,7 @@ impl Hub {
         socket: UnixStream,
         epoch: u64,
         live: impl Fn() -> bool + Send + Sync + 'static,
+        scope: incomplete::Scope,
     ) -> Option<()> {
         // Never allow an automatic reconnect by path behind a verified
         // peer. Re-admission always requires a fresh credential check.
@@ -119,7 +123,8 @@ impl Hub {
         // Even four concurrent pairs of requests have bounded space. A
         // slow consumer never stalls the capture or the renewal timer.
         let (tx, rx) = mpsc::channel(super::ROOMS.len() * nexa_proto::pair::IN_FLIGHT_PER_ROOM);
-        let (sink, outgoing) = incomplete::outgoing(rx, live);
+        let (mut sink, outgoing) = incomplete::outgoing(rx, live);
+        sink.scope = Some(scope);
         tx.try_send(ReviewFrame {
             body: Some(Frame::Hello(ReviewHello {
                 capture_epoch: Some(epoch),

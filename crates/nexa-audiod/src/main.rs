@@ -213,7 +213,9 @@ async fn run(options: Options) -> DaemonResult<()> {
                 && audio.wake_threshold == 0.40
                 && let Some(root) = models.parent()
             {
-                primary.enable_private_meter(&root.join("review-models/probe-12.onnx"));
+                // Independently installed. The ordinary offline comparison
+                // uses a different path and never opts a room in here.
+                primary.enable_private_meter(&root.join("review-models/pc1.onnx"));
             }
             let extra = if shadow.additional_only()
                 && audio

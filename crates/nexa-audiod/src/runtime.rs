@@ -2187,7 +2187,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
 
         let beam = BeamReading::take(&mut latest_azimuth);
-        let observation = if speaking || *wake_threshold != 0.40 {
+        // PC1 compares explicit-name opportunities. Do not include a
+        // continuation window, even before its first voiced frame.
+        let observation = if speaking
+            || follow_up_window_open
+            || follow_up_segment_active
+            || *wake_threshold != 0.40
+        {
             None
         } else {
             ambient_clock.probe(registration, epoch)

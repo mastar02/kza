@@ -1,9 +1,45 @@
 //! Optional operational counts on a private grant. There is no path from
 //! these values to a recording, a detector decision or a public snapshot.
-use super::super::Hub;
+use super::super::{Hub, Witness};
 use super::{AmbientStamp, Arc, Duration, Mutex, Permit, Registration, Weak, watch};
 use crate::grpc::AmbientDemand;
-use nexa_proto::v1::PrivateWakeCoverage;
+use nexa_proto::v1::{CaptureControlStatus, PrivateWakeCoverage};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone)]
+pub(in crate::paired) struct Scope {
+    listener: Witness,
+    state: watch::Receiver<CaptureControlStatus>,
+}
+
+impl Scope {
+    pub(in crate::paired) fn new(
+        listener: Witness,
+        state: watch::Receiver<CaptureControlStatus>,
+    ) -> Self {
+        Self { listener, state }
+    }
+
+    fn live(&self, epoch: u64) -> bool {
+        self.listener.live() && self.state.has_changed().is_ok() && {
+            let state = self.state.borrow();
+            !state.ingress_sealed && crate::capture_seal::running_epoch(&state) == Some(epoch)
+        }
+    }
+}
+
+impl Permit {
+    fn comparator_active(&self) -> bool {
+        self.valid()
+            && !self.tx.is_closed()
+            && self
+                .grant
+                .capture_epoch
+                .is_some_and(|epoch| self.scope.as_ref().is_some_and(|scope| scope.live(epoch)))
+    }
+}
 
 const WARM: u8 = 32;
 const QUIET: u8 = 12;
@@ -125,8 +161,7 @@ impl std::fmt::Debug for PrivateProbe {
 impl PrivateProbe {
     fn permit(&self) -> Option<Arc<Permit>> {
         let p = self.grant.upgrade()?;
-        (p.valid()
-            && !p.tx.is_closed()
+        (p.comparator_active()
             && self.demand.borrow().generation() == Some(self.generation)
             && AmbientStamp::now().accepts(self.position.bound))
         .then_some(p)
@@ -168,8 +203,7 @@ impl Registration {
             || p.bound.at <= permit.opened.at
             || p.since <= permit.opened.unix_ms.max(permit.grant.since_unix_ms)
             || !p.bound.same_clock(permit.opened)
-            || !permit.valid()
-            || permit.tx.is_closed()
+            || !permit.comparator_active()
             || demand.borrow().generation() != Some(generation)
         {
             return None;
@@ -197,8 +231,7 @@ impl Hub {
         let permit = &source.incomplete.current.as_ref()?.0;
         if source.epoch != epoch
             || permit.grant.capture_epoch != Some(epoch)
-            || !permit.valid()
-            || permit.tx.is_closed()
+            || !permit.comparator_active()
         {
             return None;
         }
