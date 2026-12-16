@@ -101,3 +101,62 @@ objetivo. Una diferencia por sí sola no identifica cuál de ambos la causa.
 | Controles, manifiesto | `38983081721c13b084cd6492dda8d7ff9251b50d0e3e135aae32be53bafc922c` |
 | Ajuste v1, informe | `f5bd4950e1f20c75cbe9136d53ba2514df3967f1999f8ba54d4a4d02e33217a6` |
 | Ajuste v2, informe | `a3f2ed2a5b0140507b2413b82fcc2cde7c58e5d16a3cdba3ef08bfa24db2d4a3` |
+
+## Reproducción
+
+En Linux, ejecutar como `yo` desde el checkout limpio y el entorno local de
+v2 con NumPy, SciPy, Piper, ONNX y ONNX Runtime. No se usa GPU. El proceso
+limita BLAS a dos hilos y cada sesión ONNX a uno. Fijar `LAB`, `D`, `CONTROLS`,
+`V1_TUNE` y `V2_TUNE` a directorios externos a Git. Los dos últimos contienen
+los respectivos `run.json` históricos. Todas las salidas deben ser nuevas.
+
+El código de salida 0 indica que terminó la etapa, 3 que la comparación
+terminó bloqueada y 2 que la evidencia es inválida o hubo un error. Guardar
+los SHA-256 de los informes al terminar cada etapa. La comparación copia el
+manifiesto sintético para poder recalcular aciertos, tiempos y bloqueos desde
+cada fila antes de abrir otra etapa. El ajuste guarda solo los picos de
+calibración sintéticos en orden de inventario para volver a calcular el
+corte sin abrir las ondas ni entrenar. El modelo lo incorpora una sola vez. El archivo se llama `wake-nonlinear.onnx`.
+
+```sh
+set -eu
+umask 077
+export PYTHONDONTWRITEBYTECODE=1
+RUNNER=tests-v2/voice_lab/wake_nonlinear.py
+FIT="$D/nonlinear-fit"
+TUNE="$D/nonlinear-tune"
+GUARD="$D/nonlinear-guard"
+TUNE_MANIFEST=c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da
+GUARD_MANIFEST=c1b3df9278ca225cbcd10097857fd03c091d2142f2427bb300ac518f861dbf07
+HOLDOUT_MANIFEST=ad400c763e6d2f5cc6a01317599c561d5547d952b5348172f25b8420a6cc3140
+CONTROL_MANIFEST=38983081721c13b084cd6492dda8d7ff9251b50d0e3e135aae32be53bafc922c
+nice -n 10 python "$RUNNER" fit "$LAB/assets" "$FIT"
+FIT_SHA=$(sha256sum "$FIT/run.json" | cut -d' ' -f1)
+TUNE_STATUS=0
+nice -n 10 python "$RUNNER" compare "$LAB/assets" "$TUNE" \
+  --fit "$FIT/run.json" "$FIT_SHA" --bank "$LAB/tune" "$TUNE_MANIFEST" \
+  || TUNE_STATUS=$?
+case "$TUNE_STATUS" in 0|3) true ;; *) exit "$TUNE_STATUS" ;; esac
+TUNE_SHA=$(sha256sum "$TUNE/run.json" | cut -d' ' -f1)
+nice -n 10 python "$RUNNER" controls "$LAB/assets" "$D/nonlinear-controls" \
+  --fit "$FIT/run.json" "$FIT_SHA" --controls "$CONTROLS" "$CONTROL_MANIFEST"
+nice -n 10 python "$RUNNER" history "$D/nonlinear-history" \
+  --fit "$FIT/run.json" "$FIT_SHA" --tune "$TUNE/run.json" "$TUNE_SHA" \
+  --v1 "$V1_TUNE/run.json" --v2 "$V2_TUNE/run.json"
+if [ "$TUNE_STATUS" -ne 0 ]; then exit "$TUNE_STATUS"; fi
+nice -n 10 python "$RUNNER" compare "$LAB/assets" "$GUARD" \
+  --fit "$FIT/run.json" "$FIT_SHA" --qualified "$TUNE/run.json" "$TUNE_SHA" \
+  --bank "$LAB/guard" "$GUARD_MANIFEST"
+GUARD_SHA=$(sha256sum "$GUARD/run.json" | cut -d' ' -f1)
+nice -n 10 python "$RUNNER" compare "$LAB/assets" "$D/nonlinear-holdout" \
+  --fit "$FIT/run.json" "$FIT_SHA" --qualified "$TUNE/run.json" "$TUNE_SHA" \
+  --guard "$GUARD/run.json" "$GUARD_SHA" --bank "$LAB/holdout" "$HOLDOUT_MANIFEST"
+```
+
+`history` no vuelve a inferir. Reconstruye las métricas de los tres informes
+contra el manifiesto fijado, exige igualdad del primer cruce y del pico P12
+por WAV y calcula las diferencias del candidato contra cada cabeza en
+`comparisons`. La condición `improved` es descriptiva. Consultar siempre
+`candidate_blockers`. Los cruces en controles son conteos de señales
+sintéticas con voces compartidas. No permiten inferir falsos positivos por
+hora de escucha ni rendimiento en una sala real.
