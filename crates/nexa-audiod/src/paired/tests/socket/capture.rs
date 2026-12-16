@@ -157,19 +157,12 @@ async fn run(measure: bool) {
     // Health advances *before* inference. Observing the second frame
     // proves the first post-grant ring boundary was already sampled
     // while at most two frames were in flight.
-    feed.send(0.).await.unwrap();
-    feed.send(0.).await.unwrap();
-    loop {
-        let snapshot = service
-            .get_microphones(Request::new(Empty {}))
-            .await
-            .unwrap()
-            .into_inner();
-        if snapshot.microphones[0].frames_captured >= 2 {
-            break;
-        }
-        sleep(Duration::from_millis(2)).await;
-    }
+    // Use a relative count. The private test already fed 48 frames
+    // before the grant. An absolute wait for two frames returns early
+    // and can let the whole pre-roll enter the ring before its boundary.
+    let renewed = unix_ms();
+    until(|| unix_ms() > renewed).await;
+    coverage::silence(&service, &feed, 2).await;
     for _ in 0..25 {
         feed.send(0.).await.unwrap();
     }
