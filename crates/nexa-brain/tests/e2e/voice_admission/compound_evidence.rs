@@ -11,6 +11,38 @@ const QUOTE_VETO: &str = "non_immediate:report_of_speech";
 const QUESTION_VETO: &str = "non_immediate:information_request";
 const CONFLICT: &str = "conflicting_action_evidence";
 
+#[tokio::test]
+async fn courtesy_for_one_light_cannot_turn_a_question_into_a_second_switch() -> Result {
+    let mixed = "Nexa, ¿podés apagar la luz del hall y prende la luz?";
+    vetoed(mixed, mixed, QUESTION_VETO).await?;
+    either_reading(ORDER, mixed, QUESTION_VETO).await
+}
+
+#[tokio::test]
+async fn punctuation_in_the_second_clause_survives_unicode_width() -> Result {
+    for mark in ["？", "﹖", "︖", "⁇", "‽", "⁈", "⁉", "⸮", "؟", "՞"] {
+        let question = format!("Nexa, apagá la luz del hall y prendé la luz{mark}");
+        vetoed(&question, &question, QUESTION_VETO).await?;
+        either_reading(ORDER, &question, QUESTION_VETO).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checking_whether_the_other_light_is_on_cannot_send_a_partial_plan() -> Result {
+    for check in [
+        "Nexa, ¿podés apagar la luz del hall y está prendida la del living?",
+        "Nexa, ¿podés o no podés apagar la luz del hall y la del living?",
+    ] {
+        for (a, b) in [(check, check), (check, ORDER), (ORDER, check)] {
+            let (turn, sent) = attempt(a, b).await?;
+            assert!(sent.is_empty(), "{a} / {b}: {turn} {sent:?}");
+            assert_eq!(turn["admitted"], false, "{a} / {b}: {turn}");
+        }
+    }
+    Ok(())
+}
+
 async fn attempt(primary: &str, shadow: &str) -> Result<(Value, Vec<Value>)> {
     let (mut h, ha, mut events) = setup().await?;
     private_review::private_mode(&mut h, true).await?;
@@ -184,6 +216,10 @@ async fn polite_requests_address_pauses_and_shared_targets_still_reach_both_lamp
         ),
         (
             "Nexa, ¿podés apagar la luz del hall y del living?",
+            [&off_hall, &off_local],
+        ),
+        (
+            "Nexa, ¿podés apagar la luz del hall y del living?…",
             [&off_hall, &off_local],
         ),
         (
