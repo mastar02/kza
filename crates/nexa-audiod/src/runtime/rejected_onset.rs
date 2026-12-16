@@ -8,6 +8,9 @@ use super::{
 use crate::arbiter::Adjacent;
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy)]
 pub(super) struct Observation {
     pub(super) origin: FrameOrigin,
