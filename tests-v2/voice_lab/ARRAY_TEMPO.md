@@ -78,3 +78,62 @@ controlado de una lectura independiente de Parakeet, conservar todas las
 ausencias y esperar la resolución completa antes de medir vetos, entregas
 o duplicados. Cambiar el árbitro no habilita a cambiar mezclas o inferencia.
 Ninguna métrica de esta etapa abre una ruta de control doméstico.
+
+## Reproducción después del prerregistro
+
+El protocolo se fijó en `1eb6c4ea`. Desde el checkout limpio en Linux como
+`yo`, usar una salida nueva directamente bajo la raíz privada de laboratorio.
+Se necesitan `tune/manifest.jsonl`, los WAV de esa grilla,
+`assets/models/wakeword/{nexa,melspectrogram,embedding_model}.onnx`,
+`assets/models/vad/silero_vad.onnx` y `assets/lib/libonnxruntime.so`.
+El lanzador coteja las huellas del banco, de los modelos y de ORT con
+`array_onnx.verify`, `array_validation_plan` y `rebind_reads`.
+
+```sh
+umask 077
+L=/home/yo/.local/state/nexa-reliability-20261215
+OUT="$L/rc40pr5a1"
+SEAL=$(nice -n 10 python -B tests-v2/voice_lab/array_tempo.py "$L" "$OUT") || exit 1
+printf '%s\n' "$SEAL"
+python -B tests-v2/voice_lab/array_tempo.py "$L" "$OUT" --verify "$SEAL"
+nice -n 10 python -B tests-v2/voice_lab/array_tempo.py "$L" "$OUT" --replay "$SEAL"
+```
+
+La creación invoca `measured::tempo::run::synthetic_array_tempo` en
+`--test array_lab --features hardware,voice-lab`. Primero ejecuta los
+adaptadores CPU sobre cada mezcla distinta. Luego relee los archivos y
+comprueba una vez las 288 escenas de cuatro salas en memoria. Se habilita
+tempo en las cuatro para comprobar ambos cursores incluso donde después
+solo se habilitará la primaria. No se esperan las verificaciones de texto.
+Se exige salida cero de Cargo y prueba positiva de consumo. El sello
+externo es el SHA-256 de `run.json` y debe conservarse por separado.
+
+- `--verify` comprueba el sello, el inventario cerrado, las fuentes, los
+  insumos y la reconstrucción del informe en Python. No arranca Cargo.
+- `--replay` agrega el consumo en Rust con `--features voice-lab`, sin
+  inferencia. Se recalculan las mezclas, los bloques interpolados y sus
+  huellas. La prueba de consumo debe ser idéntica byte a byte. Solo usa
+  un directorio temporal propio para esa prueba y deja intacta la corrida.
+- `plan.json` registra las muestras y perfiles. `links.jsonl` liga el índice
+  del ensayo con cuatro SHA de PCM por rol. `trace.jsonl` registra una fila
+  por SHA en orden de primera aparición, con campos `pcm_sha256`, `vad`,
+  `primary`, `tempo11`, `tempo12` y `extra`. Cada una de las tres cabezas
+  contiene `frames_sha256` y `scores`. `proof.json` certifica los conteos de
+  consumo y las huellas del plan, de los enlaces y de las trayectorias.
+  El informe no contiene el texto de las frases ni copias del audio.
+- `array_tempo.load_verified(root, out, seal)` devuelve el plan, los tiempos
+  y conteos por clave PCM, los enlaces ordenados y el informe. Los índices
+  de `primary` y `extra` están en cuadros fuente. Los de `tempo11` y
+  `tempo12` siguen el reloj de cada vista. Los grupos `scene_both` incluyen
+  cruces en distintas salas. `channel_both` exige ambas vías en un canal.
+  `multi_tempo_no_primary` cuenta escenarios con al menos dos salas con
+  cruce de tempo y ninguna primaria, sin exigir simultaneidad.
+- Para PR5-B se pueden añadir consumidores en
+  `tests/array_lab/measured/tempo/run/pipeline.rs`. Al leer una revisión
+  distinta se conserva `source.git` del productor y se cotejan los mismos
+  archivos de inferencia y análisis. El ensayo de selección debe sellar
+  su propio código, árbitro, versión y configuración. Reutilizar
+  `Matrix::channels`, `Motion::bind`, `Motion::playback` y `Audit::verify`
+  en los canales con tempo. Donde solo corresponde primaria se conserva
+  el `TimedWake` con la trayectoria medida y sin vistas adicionales.
+  Revalidar en todos los casos la unión exacta entre enlaces, PCM y filas.
