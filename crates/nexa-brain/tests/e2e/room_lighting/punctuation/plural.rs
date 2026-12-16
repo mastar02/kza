@@ -345,13 +345,13 @@ async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
         let view = catalog(&mut h).await?;
         assert!(!view.stale);
         let state = if case == "lamp_reference" { on } else { !on };
-        let entity = view
-            .entities
-            .iter()
-            .find(|e| e.entity_id == LIGHT && e.available);
+        let mut matching = view.entities.iter().filter(|e| e.entity_id == LIGHT);
+        let entity = matching.next().ok_or("missing default light")?;
+        assert!(matching.next().is_none(), "duplicate {LIGHT} in {case}");
+        assert!(entity.available, "{text} {case}");
         assert_eq!(
-            entity.map(|e| e.state.as_str()),
-            Some(if state { "on" } else { "off" }),
+            entity.state,
+            if state { "on" } else { "off" },
             "{text} {case}"
         );
     } else {
@@ -400,8 +400,8 @@ fn check_veto(trial: &Trial, text: &str, case: &str) {
         assert_eq!(trial.reply, "No pude enviar la orden.");
         assert!(trial.posts.is_empty());
     } else if !secondary {
-        // Here the model route gets two 404s. A separate trial mounts
-        // the same endpoint with an actionable reply.
+        // Count the two model requests. A separate trial mounts the
+        // same endpoint with an actionable reply.
         assert_eq!(
             trial.turn["path"], "PATH_TYPE_SLOW_LLM",
             "{text} {case} {trial:?}"
@@ -413,6 +413,12 @@ fn check_veto(trial: &Trial, text: &str, case: &str) {
             "{text} {case}"
         );
     } else {
+        // This is the router's proposed path. The gate vetoes it before
+        // dispatch, so the model must receive no request.
+        assert_eq!(
+            trial.turn["path"], "PATH_TYPE_SLOW_LLM",
+            "{text} {case} {trial:?}"
+        );
         assert_eq!(trial.turn["reason"], "unverified_multi_rate_wake");
         assert!(
             trial.posts.is_empty() && trial.reply.is_empty(),
@@ -469,10 +475,12 @@ async fn enabling_secondary_detection_never_turns_a_plural_into_a_paired_switch(
             } else {
                 check_veto(&trial, text, case);
             }
-            if gate.is_some() {
-                assert_eq!(trial.turn["admitted"], false, "{text} {case}");
-                assert_eq!(trial.turn["reason"], "unverified_multi_rate_wake");
-            }
+            let kind = if gate.is_some() {
+                Kind::MultiRateWake
+            } else {
+                Kind::Command
+            };
+            assert_eq!(trial.turn["kind"], kind.as_str_name(), "{text} {case}");
         }
     }
     Ok(())
