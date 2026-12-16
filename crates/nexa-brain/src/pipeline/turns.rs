@@ -1016,18 +1016,23 @@ impl Brain {
             _ = self.shutdown.cancelled() => return,
             result = tokio::time::timeout_at(admit_by, prepare) => result,
         };
-        let prepared = match result {
+        let mut prepared = match result {
             Ok(Ok(Some(prepared))) => prepared,
             Ok(Ok(None)) => return,
             Ok(Err(error)) => return self.voice_failed(&utterance, error.code()),
             Err(_) => return self.voice_failed(&utterance, tonic::Code::DeadlineExceeded),
         };
-        let arrival = prepared.arrival(self, &utterance, admission.generation);
-        let Some((turn, previous)) =
-            self.active
-                .start_voice(room, &self.shutdown, prepared.replace, arrival)
-        else {
-            return;
+        let (turn, previous) = if let Some(turn) = prepared.reserved.take() {
+            (turn, None)
+        } else {
+            let arrival = prepared.arrival(self, &utterance, admission.generation);
+            let Some(started) =
+                self.active
+                    .start_voice(room, &self.shutdown, prepared.replace, arrival)
+            else {
+                return;
+            };
+            started
         };
         drop(admission);
         if let Some(previous) = previous {
