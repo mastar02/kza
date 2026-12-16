@@ -1,13 +1,16 @@
 <script lang="ts">
   import type { PrivateRow } from '../lib/privateReview'
-  import { signalPairs, textPairsWithoutReplay, type Difference } from '../lib/privateSignalPairs'
+  import { signalPairs, textPairsWithoutReplay, type Difference, type SignalSection } from '../lib/privateSignalPairs'
 
   let { rows, jump }: {
     rows: readonly PrivateRow[]
-    jump: (position: number, source: 'signal' | 'text') => void
+    jump: (position: number, source: SignalSection) => void
   } = $props()
   let open = $state(false)
   let textOpen = $state(false)
+  let ambientOpen = $state(false)
+  const ambient = $derived(rows.flatMap((row, position) =>
+    row.kind === 'conversation' && row.signal_trials ? [position] : []))
   const summary = $derived(signalPairs(rows))
   const texts = $derived(textPairsWithoutReplay(rows))
   const labels = { other_neutral: 'Canal alternativo', peak: 'Pico al 75 %', hp100: 'Pasaaltos de 100 Hz + pico' }
@@ -26,6 +29,21 @@
     return parts.join(' · ')
   }
 </script>
+
+{#if ambient.length}
+  <details class="ambient-signals" bind:open={ambientOpen}>
+    <summary>Conversaciones · {ambient.length} {ambient.length === 1 ? 'tramo' : 'tramos'} con análisis de señal</summary>
+    {#if ambientOpen}
+      <p>Elegí un tramo para comparar los ajustes del canal activo. Pulsá Esc desde el título de la comparación para volver.</p>
+      <div class="grid">
+        {#each ambient as position}
+          <button type="button" onclick={() => jump(position, 'ambient')}>Tramo {position + 1} · Conversación</button>
+        {/each}
+      </div>
+    {/if}
+  </details>
+  <p class="muted">Los tramos de conversación quedan fuera de los recuentos de pedidos y audios incompletos.</p>
+{/if}
 
 {#if summary.paired}
   <details class="signal-pairs" bind:open>
@@ -117,7 +135,7 @@
 {/if}
 
 <style>
-  .signal-pairs, .text-pairs { margin-block: .6rem; min-inline-size: 0; overflow-wrap: anywhere }
+  .signal-pairs, .text-pairs, .ambient-signals { margin-block: .6rem; min-inline-size: 0; overflow-wrap: anywhere }
   summary { cursor: pointer; padding-block: .55rem; min-block-size: 2.6rem; color: var(--accent) }
   p { margin-block: .45rem; font-size: .87rem }
   .grid { margin-block: .75rem }

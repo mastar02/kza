@@ -1,7 +1,7 @@
 <script lang="ts">
   import PrivateSignalLevels from './PrivateSignalLevels.svelte'
   import PrivateSignalPairs from './PrivateSignalPairs.svelte'
-  import { primaryReference } from '../lib/privateSignalPairs'
+  import { primaryReference, type SignalSection } from '../lib/privateSignalPairs'
   import { describeGuess, describeMissing, describeMissingSignal, describeOrigin, describePrimary, simulatedOutcome,
     voiceLabel, type PrivatePage, type PrivateRow, type Replay, type SignalReading } from '../lib/privateReview'
 
@@ -44,8 +44,8 @@
     })
   })
   let review: HTMLElement
-  let jumpSource: 'signal' | 'text' = 'signal'
-  function jump(position: number, source: 'signal' | 'text') {
+  let jumpSource: SignalSection = 'signal'
+  function jump(position: number, source: SignalSection) {
     const article = review.querySelectorAll(':scope > article')[position]
     const detail = article?.querySelector<HTMLDetailsElement>('.signal-trials')
     if (detail) {
@@ -58,8 +58,10 @@
     if (event.key !== 'Escape') return
     const active = review.querySelector<HTMLElement>('.signal-pairs[open] > summary')
     const text = review.querySelector<HTMLElement>('.text-pairs[open] > summary')
-    const origin = jumpSource === 'text' ? text ?? active : active ?? text
-    origin?.focus()
+    const ambient = review.querySelector<HTMLElement>('.ambient-signals[open] > summary')
+    const origin = { signal: active, text, ambient }[jumpSource]
+    const target = origin ?? active ?? text ?? ambient
+    target?.focus()
   }
 </script>
 
@@ -155,6 +157,7 @@
   {#each groups as entry (entry.row.index)}
     {@const row = entry.row}
     {@const evaluation = row.evaluation}
+    {@const precise = row.kind === 'incomplete' || (row.kind === 'conversation' && !!row.signal_trials)}
     {#if entry.first}
       <h5>{row.session === row.index ? 'Inicio de charla' : 'Charla en curso'} · {time.format(row.at)}</h5>
     {/if}
@@ -162,7 +165,7 @@
       <header>
         <strong>{voiceLabel(row)}</strong>
         <time datetime={new Date(row.at).toISOString()}>{time.format(row.at)}</time>
-        <span>{(row.duration / 1000).toLocaleString('es-UY', { maximumFractionDigits: row.kind === 'incomplete' ? 2 : 1 })} s</span>
+        <span>{(row.duration / 1000).toLocaleString('es-UY', { maximumFractionDigits: precise ? 2 : 1 })} s</span>
         <span class="muted">{describeOrigin(row)}</span>
         {#if row.kind === 'incomplete'}
           <span class="pill">Solo revisión privada</span>
@@ -242,6 +245,9 @@
               Los canales no representan salas distintas ni indican la ubicación de quien habló.
               Las dos lecturas sin ajustes usan la misma preparación neutra.
               El pico y el filtro se prueban solo en el canal activo.
+            {:else if row.kind === 'conversation'}
+              Turbo local analiza el mismo tramo de conversación del canal activo en español, sin pistas.
+              Que el detector alcance la referencia durante una charla no prueba que alguien haya hecho un pedido ni autoriza a actuar.
             {:else if row.kind === 'incomplete'}
               Turbo local analiza en privado el tramo hasta el límite, en español y sin pistas.
             {:else}
@@ -258,6 +264,8 @@
               {@render signal('Canal ' + active + ' activo · Sin ajustes', trials.neutral)}
               {@render signal('Canal ' + (1 - active) + ' alternativo · Sin ajustes', trials.other_neutral,
                 sameText(row, trials.other_neutral.text))}
+            {:else if row.kind === 'conversation' && active !== undefined}
+              {@render signal('Canal ' + active + ' activo · Sin ajustes', trials.neutral)}
             {:else}
               {@render signal(row.kind === 'incomplete' ? 'Sin ajustes · lectura de control' : 'Original · lectura de control', trials.neutral)}
             {/if}

@@ -509,6 +509,97 @@ test('Compara 24 pares de textos sin mediciones OWW y navega a la última difere
   expect(extra).toEqual([])
 })
 
+test('Separa la señal ambiental de los pedidos, sin ensayo, y la retira al pausar', async ({ page, context }) => {
+  test.setTimeout(35_000)
+  await startPrivate(page)
+  await page.getByRole('button', { name: 'Casa', exact: true }).click()
+  const reader = await context.newPage()
+  await reader.goto('/obs')
+  const { read, display } = await openRoom(reader)
+  const phrase = 'Nexa, prendé la luz del hall.'
+  const marker = 'Variante ambiental sintética.'
+  let reads = 0
+  await reader.route('**' + captures, async route => {
+    if (route.request().postDataJSON()?.view !== 'private_review') return route.continue()
+    reads++
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    const json = await response.json()
+    const row = json.snapshot.rows[0]
+    const guess = { named: true, intent: 'light_on', target: 'hall', percent: null }
+    const replay = { primary_peak: 0.99, probe_peak: 1, primary_ms: 80, probe_ms: 160 }
+    const done = { status: 'done', text: phrase, guess, replay }
+    const levels = { samples: 12800, peak_abs: 1000, rms_floor: 500, bias_abs: 0, zeros: 0,
+      zero_run: 0, repeat_frames: 0, near_full: 0, rails: 0, x2_limit: 0, x4_limit: 0 }
+    const evaluation = { status: 'pending', text: null, changed: false, possible_miss: false,
+      first: guess, second: null, third: null }
+    const base = { room_id: row.room_id, at_ms: row.at_ms, expires_at: row.expires_at, duration_ms: 800,
+      older: false, continues: false, interrupted: false, text: phrase, voice: null, alternative: null,
+      changed: false, check: 'pending' }
+    json.snapshot.rows = [
+      { ...base, index: 302, kind: 'command', session: null, admitted: false, evaluation: { ...evaluation, origin: 'direct' },
+        signal_trials: { neutral: done, peak: done, hp100: done } },
+      { ...base, index: 301, kind: 'conversation', session: 301, admitted: null,
+        evaluation: { ...evaluation, origin: 'ambient' },
+        channels: { live_channel: 1, frames: 10, voice_frames: 6, background_frames: 2,
+          power_ratio_db: [4, 8], clipped_samples: [0, 0], zero_frames: [0, 0] },
+        signal_trials: { neutral: { ...done, levels }, peak: { ...done, text: marker, levels },
+          hp100: { status: 'done', text: marker, guess } } },
+    ]
+    await route.fulfill({ response, json })
+  })
+  await read.click()
+  const summary = display.locator('.ambient-signals > summary')
+  await expect(summary).toHaveText('Conversaciones · 1 tramo con análisis de señal')
+  await expect(display.locator('.signal-pairs > summary')).toContainText('Diferencias en 0 de 1')
+  await expect(display.locator('.text-pairs')).toHaveCount(0)
+  const url = reader.url()
+  const extra = watchExtraRequests(reader)
+  await reader.setViewportSize({ width: 375, height: 840 })
+  await summary.press('Enter')
+  const jump = display.getByRole('button', { name: 'Tramo 1 · Conversación' })
+  await expect(jump).toBeVisible()
+  await expect(display.locator('.ambient-signals')).not.toContainText(marker)
+  await jump.press('Enter')
+  const card = display.getByRole('article').first()
+  const destination = card.locator('.signal-trials[open] > summary')
+  await expect(destination).toBeFocused()
+  await expect(card).toContainText('Audio ambiental · Sin simulación')
+  await expect(card).toContainText('ni autoriza a actuar')
+  await expect(card.locator('dt')).toHaveCount(3)
+  await expect(card.locator('dt').first()).toHaveText('Canal 1 activo · Sin ajustes')
+  await expect(card.getByText(marker, { exact: true }).first()).toBeVisible()
+  await expect(card.locator('.outcome, input, a, audio, video, button, form')).toHaveCount(0)
+  await expect(card).not.toContainText(/Ensayo|Casa ficticia|Admitido|Descartado/)
+  await expect(display.getByRole('article').last().locator('.outcome')).toHaveCount(1)
+  await reader.keyboard.press('Escape')
+  await expect(summary).toBeFocused()
+  const measurements = card.locator('.signal-levels')
+  await measurements.locator(':scope > summary').press('Enter')
+  await expect(measurements.locator('caption')).toContainText('800 ms · 12.800 muestras')
+  await expect(measurements).toContainText('Sin medición')
+  for (const width of [375, 1366]) {
+    await reader.setViewportSize({ width, height: 840 })
+    await expect(destination).toBeVisible()
+    await expect(measurements.getByRole('table')).toBeVisible()
+    expect(await card.evaluate(node => {
+      const parts = [node, ...node.querySelectorAll('.signal-trials, .signal-levels, .signal-levels table, .signal-trials dd')]
+      return parts.every(el => {
+        const bounds = el.getBoundingClientRect()
+        return bounds.left >= 0 && bounds.right <= innerWidth && el.scrollWidth <= el.clientWidth
+      })
+    })).toBe(true)
+  }
+  expect(reader.url()).toBe(url)
+  expect(reads).toBe(1)
+  expect(extra).toEqual([])
+  await page.getByRole('button', { name: 'Pausar y borrar audios' }).click()
+  await expect(display).toHaveCount(0, { timeout: 7_000 })
+  await expect(reader.locator('.ambient-signals, .signal-levels, .signal-trials')).toHaveCount(0)
+  await expect(reader.getByText(marker, { exact: true })).toHaveCount(0)
+  expect(reads).toBe(1)
+})
+
 test('Un audio al límite solo admite revisión privada y un dato inválido retira la página', async ({ page }) => {
   test.setTimeout(30_000)
   await startPrivate(page)

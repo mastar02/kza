@@ -3,6 +3,7 @@ import type { PrivateRow, SignalReading } from './privateReview'
 const alternatives = ['other_neutral', 'peak', 'hp100'] as const
 export const primaryReference = Math.fround(0.40)
 
+export type SignalSection = 'signal' | 'text' | 'ambient'
 type Side = 'active' | 'variant'
 export type Difference = {
   position: number
@@ -23,9 +24,9 @@ function observe(counts: ReturnType<typeof side>, reading: SignalReading) {
   }
 }
 
-// Count each alternative on its own paired subset. A row can contribute to
-// several comparisons but counts only once in the page totals. Keep only page
-// positions and categories for navigation, never row IDs, scores or transcripts.
+// Skip ambient clips in place in both summaries to preserve card positions.
+// Count each alternative on its own paired subset and each card once in the
+// page totals. Keep only positions and categories, never IDs, scores or text.
 export function signalPairs(rows: readonly PrivateRow[]) {
   const paired = new Set<number>()
   const different = new Set<number>()
@@ -35,6 +36,7 @@ export function signalPairs(rows: readonly PrivateRow[]) {
     const differences: Difference[] = []
     let available = 0, pairs = 0, bothTexts = 0, changed = 0
     rows.forEach((row, position) => {
+      if (row.kind === 'conversation') return
       const base = row.signal_trials?.neutral
       const other = row.signal_trials?.[key]
       if (!base || !other) return
@@ -79,6 +81,7 @@ export function textPairsWithoutReplay(rows: readonly PrivateRow[]) {
     const positions: number[] = []
     let pairs = 0
     rows.forEach((row, position) => {
+      if (row.kind === 'conversation') return
       const base = row.signal_trials?.neutral
       const other = row.signal_trials?.[key]
       if (base?.status !== 'done' || other?.status !== 'done' || (base.replay && other.replay)) return
