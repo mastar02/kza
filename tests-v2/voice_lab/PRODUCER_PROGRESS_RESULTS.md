@@ -148,6 +148,11 @@ El resultado del modelo es idéntico por construcción. La energía, la
 confianza y el progreso no resuelven esa ambigüedad semántica. Aun una
 clasificación acústica clara carece de autoridad para actuar.
 
+El control anterior repite el mismo mensaje de entrada. El
+[contraejemplo de dos escenas](SUMMARY_COLLISION.md) construye trazas
+distintas y verifica la igualdad del resumen que consume el modelo.
+Permite distinguir esta limitación de una mera prueba de determinismo.
+
 ## Evidencia y repetición
 
 Usar exactamente el árbol de ejecución y los comandos de

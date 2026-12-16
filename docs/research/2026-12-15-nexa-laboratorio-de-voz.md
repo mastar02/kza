@@ -1474,6 +1474,171 @@ son sintéticos. En la captura de producción anterior, 737 sondeos cada
 de comandos. No se registraron intervalos sin avance de tramas ni faltas
 de respuesta de la sonda. Este dato no mide detección de órdenes.
 
+## Mediciones de la candidata 2.5.33
+
+**16 de diciembre de 2026 UTC. Estado propuesto.** Se evaluaron por
+separado la oportunidad de observar el audio, la interpretación de
+consultas ya admitidas y las decisiones que tomaría la casa simulada.
+
+### Cobertura de la instalación anterior
+
+Al cierre de 2.5.31 se revisaron localmente 506 intervalos. Había 134
+pedidos publicados, 49 continuaciones, 319 tramos ambientales y cuatro
+descartes por duración. Alguno de los motores produjo texto en 500.
+Solo una continuación tuvo nombre inicial literal en una segunda lectura,
+sin confirmación independiente ni intención inequívoca. No hubo admisiones
+en esa ventana. No se dispone de un recuento independiente de pedidos
+reales. Las publicaciones por sí solas tampoco son órdenes.
+
+Entre los 396 recortes con al menos tres cuadros de habla y tres de fondo
+en la misma máscara, la diferencia entre habla y fondo fue al menos 3 dB
+mayor en el canal activo en 350, similar en 42 y al menos 3 dB mayor en
+el otro en cuatro. Al repetir el detector desde cero, el otro canal ganó
+tres cruces de 0,40 y perdió 21. Tanto el pico como el pasaaltos con pico
+ganaron cuatro y perdieron dos frente a los 136 originales comparables.
+No se cambió de canal. Estos pares incluyen las observaciones parciales
+ya descritas para 2.5.32.
+
+En los primeros 5.010 s observados de 2.5.32 respondieron 502 de 502
+sondeos a intervalos de diez segundos. En las cuatro salas avanzaron las
+tramas y hubo un único suscriptor de pedidos. A las 03:56 UTC se contaron
+100 finales sin habla, 99 con máximo VAD inferior a 0,20, ninguno con
+240 ms de voz. Había seis tramos ambientales y cero ensayos de ajuste
+del micrófono en esa ventana. La cobertura ambiental se amplía solo sobre
+intervalos ya autorizados y completos. Se mantiene separada de los pedidos.
+
+### Comparar el mismo instante
+
+[PC1](../../tests-v2/voice_lab/PRIVATE_WAKE_COVERAGE.md) cuenta en memoria
+los cruces de dos detectores sobre la misma trama y el mismo historial
+activo. Su [prueba de coste](../../tests-v2/voice_lab/PRIVATE_WAKE_COST.md)
+alterna cuatro salas en tiempo real con y sin la medición. En cada una de
+dos corridas hubo 6.000 observaciones por condición, cero vencimientos,
+9.384 puntajes primarios idénticos bit a bit y 6.000 decisiones secundarias
+idénticas al cálculo independiente. Se midió audio sintético.
+
+| Repetición | Finalización p99 sin PC1 | Finalización p99 con PC1 | Cómputo adicional p99 | Máximo adicional |
+| --- | ---: | ---: | ---: | ---: |
+| Primera | 2,561 ms | 2,647 ms | 26,300 µs | 73,532 µs |
+| Segunda | 2,607 ms | 2,589 ms | 23,706 µs | 124,440 µs |
+
+Por separado, en 43.253 cuadros medidos de 348 ondas sintéticas, cruzaron
+el umbral 86 cuadros del primario y 615 del secundario. En uno coincidieron.
+La segunda evaluación costó 17.006 ns en p99. La coincidencia por cuadro
+es diferente de la coincidencia en un grupo acústico. No se autoriza usar
+P12 para responder o cambiar el estado de dispositivos. Una prueba de la
+conexión local falló tres veces en doce corridas cuando la lectura competía
+con la concesión inicial. Al esperar la concesión comprobada en el montaje
+sintético pasó cien veces consecutivas.
+
+Para el [análisis del canal activo](../runbooks/2026-12-13-confiabilidad-voz-y-casa.md#comparar-conversaciones-completas-y-detectar-cruces-fuera-de-los-pedidos)
+se comprobaron los límites del intervalo, las lecturas tras una interrupción,
+el presupuesto cifrado y el orden de servicio bajo carga. En el cliente
+se separan las diferencias de texto de los cruces con detector comparable.
+El ejemplo sintético con 24 recortes muestra 12 diferencias aun si falta
+un detector. El resumen de conversaciones no comparte denominador con
+pedidos y descartes.
+
+### Sensibilidad a la selección de cuadros
+
+Se compararon [cuatro pares de mezclas](../../tests-v2/voice_lab/MIC_MASKS.md)
+sobre 388 entradas cercanas. Se obtuvo [paridad con Rust](../../tests-v2/voice_lab/MIC_MASKS_PARITY.md)
+con 1.552 variantes, 4.656 comparaciones y 9.312 cocientes contrastados.
+En el par A/B cambiar la máscara de habla cambió la clasificación en 0 de
+174 filas de ajuste, 4 de 144 controles y 0 de 70 filas de primera reserva.
+Los dos lados discrepaban en 436 etiquetas de cuadro. No hubo inversión
+estricta ni cambio de cobertura en el par A/B. Al quitar artificialmente
+los primeros 160 ms de la fuente de A y conservar su fondo, el cambio
+mediano al intercambiar máscaras fue de −3,7, −4,8 y −4,7 dB, respectivamente.
+El resultado depende de dónde se mida el habla. No usar esa diferencia
+como prueba de proximidad o de fallo del USB.
+
+En [la prueba de permutaciones](../../tests-v2/voice_lab/STABLE_RANK.md)
+el número de pares discordantes al invertir el orden de entrega pasó de
+84 a cero con el primario, de ocho a cero con P12 solo en escritorio y de
+128 a cero con P12 en todas las salas. Son 3.480 pares por perfil. El
+[contraejemplo de dos escenas](../../tests-v2/voice_lab/SUMMARY_COLLISION.md)
+produjo los mismos doce mensajes con un reflejo o una segunda fuente
+independiente. En ambos casos se eligió el mismo origen a los 145 ms
+simulados. Se descartó usar el orden estable como evidencia de ubicación.
+
+### Recortes, pausas y presión de rechazos
+
+En la [prueba de un cuadro de adelanto](../../tests-v2/voice_lab/RISE_READS.md)
+cambiaron nueve de 1.564 ondas. Al volver a transcribir y pasar por la casa
+simulada se conservaron cuatro aciertos por perfil del modelo. No hubo
+ventaja que justificara promover el cambio. El primer ensayo de
+[presión tardía](../../tests-v2/voice_lab/LATE_PRESSURE_RESULTS.md)
+no cambió las 1.204 trazas ordinarias.
+
+La alternativa de caducar la presión al primer silencio de 1,2 s se
+conserva como ensayo en el commit `75c89d46`. Para repetirlo consultar
+`git show 75c89d46:tests-v2/voice_lab/QUIET_EXPIRY.md`. Al variar cinco
+pausas sobre 63 pedidos de primera reserva, las publicaciones múltiples
+pasaron de 60 a cero en 315 repeticiones. Se ganaron 63 publicaciones
+íntegras y se perdieron 22 que correspondían a cinco ondas distintas.
+Hubo además 157 alertas de exposición en 34 controles. En 23 repeticiones
+de controles de primera reserva y 47 del banco de negativos apareció
+una publicación antes ausente. La ejecución ordinaria de 1.204 ondas
+no cambió. El código experimental queda fuera de la captura de la release.
+Estas pruebas no envían acciones.
+
+### Texto sugerido e interpretación de consultas
+
+La [medición corregida de contexto](../../tests-v2/voice_lab/WORD_CONTEXT.md)
+preserva los números al comparar. Se usa la primera publicación H90 por
+onda. La pista léxica mejora el texto completo, en especial cuando induce
+el nombre. Un criterio que exige evidencia neutral del nombre y del sentido
+de la orden deja casi toda esa mejora fuera. El filtro solo caracteriza
+el texto. No otorga permisos ni mide ejecución.
+
+| Partición y condición | Sin pistas | Con pistas |
+| --- | ---: | ---: |
+| Ajuste, texto completo | 61/98 | 74/98 |
+| Ajuste, nombre neutral de Turbo y cuerpo exacto | 61/98 | 64/98 |
+| Ajuste, cuerpo exacto tras el filtro | 16/98 | 16/98 |
+| Primera reserva, texto completo | 33/91 | 68/91 |
+| Primera reserva, nombre neutral de Turbo y cuerpo exacto | 33/91 | 34/91 |
+| Primera reserva, cuerpo exacto tras el filtro | 6/91 | 6/91 |
+| Controles de guard con exposición en alguna publicación | 52/185 | 68/185 |
+
+En apagados quedaron 5/24 y 2/18 tras el filtro, respectivamente, en ambos
+brazos. Se mantiene la prohibición de deducir el verbo de una sugerencia.
+
+Se amplió la [respuesta local a preguntas explícitas](../../tests-v2/voice_lab/NATURAL_QUERIES.md)
+cuando Brain ya admitió un pedido directo y las lecturas no discrepan.
+La mejora se limita a la ruta que iba al modelo, sin tocar el permiso
+de actuación. En la prueba de ajuste, con ocho textos de cada tipo,
+las respuestas correctas de hora y estado de luz pasaron de seis y
+cuatro a ocho y cinco. En la primera reserva de ese ensayo pasaron de
+cinco y cuatro a siete y cinco. Los 16 controles por partición mantuvieron
+el veto previsto.
+
+Otro autor fijó 88 textos en `da2cc6e2` sin ver la variante. Conocía el
+alcance lingüístico, por lo que esta selección tampoco es independiente
+de la tarea. Entre `cf05dc0d` y `7c336954`, las respuestas de hora pasaron
+de 13 a 18 sobre 24 y las de luz de ocho a nueve sobre 24. Se recuperaron
+seis omisiones, sin pérdidas ni lecturas indebidas en 40 controles. El
+parser inicial conservó los mismos resultados. Estas cifras comienzan
+con texto disponible y no representan el desempeño acústico.
+
+### Huellas de los ensayos de 2.5.33
+
+| Informe | SHA-256 |
+| --- | --- |
+| Coste simultáneo | `c68eaef3fcf20c698f00985526cce9c874cd64c98b7692e1c72764f99aa40183` |
+| Repetición del coste | `b239e1c208758ca2fafac25b4ec6a3a8439c8199383d6b3f3ac6944446eb8c92` |
+| Cuadros del detector | `3e33d4a489defd27254226daa5705af6d1d5511f645b665b246e274b83e5e755` |
+| Máscaras | `35d13cade6c4785c20cee43190e52a296db5acb259c295fef83903a510b3925d` |
+| Paridad de máscaras | `35ebfc6c736e58279326d82e2a06abb028b61278132f156e263a32efc3d8f8fa` |
+| Adelanto de 80 ms | `d00e752775f38018b9156d92f82e643224df7254eaf39a0b3b8889ae2ec7848a` |
+| Observaciones de presión A | `f593acd6279a52b8c38caef605c5613d7640a9e5e95197436d759c4081815b17` |
+| Observaciones de presión B | `ed59b24985e9fa29f2768264b87e376b28f7744abf99876649e5dbd5cfb44bfd` |
+| Caducidad de presión | `8e6919f69dd7cfeafefb437acf56c579082d459d2db2d5c4ba95bc3b2261492a` |
+| Nombre y cuerpo v2 | `04d65b829c4f0d031cfbdd9e24f08502db3b16d1fc91c50b54d4f437ee0c1937` |
+| 88 textos de referencia | `b2e685fa6bb7e438dddffe8797b856e5affcb04ef9e8594caf10c504660aa7c6` |
+| 88 textos de candidata | `b120affaa9f543c8e3cbe81c2517b3b6619eb50e670b8eee9c76383147f49620` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

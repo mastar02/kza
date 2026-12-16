@@ -1271,6 +1271,90 @@ privada de 2.5.29 y usar como `nexa`
 las siete unidades, el suscriptor y el progreso de las cuatro capturas.
 No se cambia Home Assistant. Ver [pruebas y límites](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2530).
 
+### Comparar conversaciones completas y detectar cruces fuera de los pedidos
+
+**Estado propuesto · 2.5.33 · 16 de diciembre de 2026 UTC.** Conserva el
+[consentimiento de revisión](#pedidos-y-conversaciones-con-voces-anónimas),
+los límites de las cuatro salas y la pausa para visitas. En 2.5.32 una
+conversación podía tener dos lecturas y ninguna comparación de preparación
+del micrófono. Además, repetir el detector sobre el recorte empezaba con un
+historial distinto al de la escucha continua. Se separan las dos mediciones.
+
+**Revisión de un recorte ya archivado**
+
+1. En la vista privada de la sala, abrir **Conversaciones** en el resumen de
+   la página y elegir el tramo. El nombre de voz solo vale para la conversación
+   actual. Saltar al ajuste y volver con Escape. Revisar las lecturas originales,
+   el estado de cada prueba y los niveles. Un hueco significa que falta una
+   observación. Una divergencia entre lecturas no prueba cuál entendió bien.
+2. Solo se comparan conversaciones completas con ficha de canales válida,
+   de 10 a 87 cuadros de 80 ms. Se excluyen origen dudoso, corte de comienzo,
+   continuación, interrupción incluida la asignada al final, seguimiento y
+   marca de invocación inequívoca. Se usa el mismo canal archivado, sin
+   solicitar el canal opuesto. El original sin pistas, la normalización de pico
+   y el pasaaltos de 100 Hz con normalización comparten el intervalo. Ver
+   [niveles y límites](../../tests-v2/voice_lab/CLIP_LEVELS.md).
+3. Las tres vistas solo caben si sobra espacio de la reserva de 4.096 bytes
+   tras cifrar la primera lectura, contando capacidad, etiquetas y estructura.
+   La falta de espacio omite las pruebas de esa fila. Se conservan la antigüedad,
+   el presupuesto de audio, el orden de descarte y la pausa que borra la
+   ventana. Dentro de los turnos de señal se favorecen los pedidos tres a uno
+   mientras ambas clases están listas. La espera de la conversación no bloquea
+   el reconocimiento en vivo.
+4. Solo el panel con la capacidad explícita `ambient_signals: true` en el
+   cuerpo de la consulta privada recibe esas variantes ambientales. El servidor
+   retira la clave antes del RPC y valida la página completa incluso cuando
+   contesta a clientes previos. Se mantienen los permisos conjuntos, el control
+   de sesión y revisión y la prohibición de consultas privadas por URL. Actualizar
+   el panel al cambiar de versión. No hay simulación para conversaciones.
+   Una lectura ambiental, incluso si coincide con una orden, jamás permite
+   actuar. Ni el resumen ni la repetición habilitan reenvío de órdenes.
+
+**Cobertura acústica sin conservar recortes adicionales**
+
+La [sonda PC1](../../tests-v2/voice_lab/PRIVATE_WAKE_COVERAGE.md) usa las
+representaciones que calcula la vía primaria. Solo la activa la presencia
+del recurso privado validado `/opt/nexa/review-models/pc1.onnx`, una copia
+independiente de `probe-12.onnx` de 4.837 bytes, SHA-256
+`9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184`.
+Debe pertenecer a la cuenta de servicio con modo 0400. Verificar el recurso
+antes de instalar y al respaldar. No modificar los pesos activos del detector.
+Los modelos y los inventarios privados quedan fuera del repositorio.
+
+Desde el checkout verificado de la misma versión, una consulta puntual puede
+ejecutarse con la identidad de servicio mediante el socket privado.
+
+```sh
+ssh -o BatchMode=yes nexa /opt/nexa/ml-venv/bin/python -IB - private-coverage < deploy/nexa/watch_audio.py
+```
+
+Esperar 32 tramas consecutivas y al menos 750 tramas medibles por sala.
+Usar la exposición informada, que ya excluye las interrupciones. Solo cuentan bloques
+completos de 60 s de señal. Leer por separado OWW ≥0,40, P12 ≥0,90,
+coincidencias en un cuadro, grupos con doce cuadros sin cruce a cada lado
+y bordes censurados. No sumar sondeos acumulados ni unir ventanas al
+reconectar. Un valor ausente indica falta de cobertura comprobada. El
+monitor ordinario no solicita esa proyección. No guardar la salida privada
+en historiales, índices ni tickets.
+
+La sonda requiere fuente, reloj y concesión vigentes, sin reproducción,
+eco ni continuación. Una discontinuidad, pausa o pérdida de autorización
+invalida la comparación. El acumulado en RAM vence a las seis horas como
+máximo. Los cruces carecen de capacidad de respuesta, elección de sala
+y autorización. Para estimar omisiones de pedidos hace falta una referencia
+externa al detector. Un exceso de cruces por hora de señal elegible no
+constituye por sí solo una tasa de activaciones falsas.
+
+**Reversión.** Antes de cualquier reinicio, comprobar la ventana cifrada y
+agotar las comparaciones pendientes mientras exista consentimiento. Respetar
+la pausa y el vencimiento aun cuando falten resultados. Para retirar solo
+PC1, retirar exclusivamente la copia opcional verificada y reiniciar la
+captura con el GO aplicable. Para volver de 2.5.33 a 2.5.32 usar el instalador
+de KZA con la versión e inventarios verificados y volver a cargar el panel.
+La versión anterior ignora la copia opcional. No usar 2.5.30. Las mejoras
+de consultas y las alternativas de laboratorio se distinguen en
+[las mediciones](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2533).
+
 ### Comprobar el modo de captura antes de promover
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.31. El paquete de 2.5.30
