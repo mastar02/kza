@@ -1144,6 +1144,68 @@ fn punctuation_does_not_make_a_disconnected_prohibition_immediate() {
 }
 
 #[test]
+fn reported_clock_phrases_do_not_request_the_present_time() {
+    let router = RouterEngine::default();
+    for text in [
+        "Nexa, la consulta del lunes era qué hora tenés",
+        "Nexa, la pregunta del otro día fue «¿qué hora es?»",
+        "Nexa, me acuerdo de la pregunta de anoche, qué hora era",
+        "Nexa, en la prueba pasada dije ¿qué hora es?",
+        "Nexa, el correo de la mañana decía. Qué hora es.",
+        "Nexa, en esa reunión preguntaron la hora.",
+        "Nexa, ayer tuviste que contestar ¿qué hora es?",
+        "Nexa, ni se te ocurra. Encender la luz del living.",
+        "Nexa, ni se les ocurra apagar el aire.",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert_eq!(turn.route, Route::Rejected, "{text}");
+        assert!(!turn.acceptance.accept);
+        assert!(router.requested_local_read(&turn, "").is_none());
+        assert!(router.inferred_home_command(text, "living").is_none());
+    }
+    for text in [
+        "Nexa, la pregunta es cómo se cocina la acelga",
+        "Nexa, ¿qué hora es en Santiago?",
+        "Nexa, me acordé de una canción",
+        "Nexa, ¿qué te preguntaron hoy?",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert_eq!(turn.route, Route::SlowLlm, "{text}");
+        assert!(router.requested_local_read(&turn, "").is_none());
+    }
+}
+
+#[test]
+fn a_polite_clock_question_requires_a_complete_addressed_surface() {
+    let router = RouterEngine::default();
+    for phrase in [
+        "Nexa, por favor, ¿qué hora tenemos?",
+        "Nexa porfa ¿qué hora es?",
+        "Nexa, por favor ¿qué horas son?",
+    ] {
+        let turn = router.route(phrase, clear_wake());
+        assert_eq!(turn.route, Route::SlowLlm);
+        let expected = Some((PathType::FastTime, Route::Time(ClockQuery::Time)));
+        assert_eq!(router.requested_local_read(&turn, ""), expected, "{phrase}");
+        assert_eq!(router.requested_local_read(&turn, phrase), expected);
+        for other in ["Nexa, no pregunté qué hora es", &format!("«{phrase}»")] {
+            assert!(router.requested_local_read(&turn, other).is_none());
+        }
+    }
+    for text in [
+        "Nexa, por favor, ¿qué hora tenemos? Cancelá.",
+        "Nexa, por favor, ¿qué hora tenemos en Madrid?",
+        "Nexa, por favor. Qué hora es.",
+        "Nexa, por favor, «¿qué hora tenemos?»",
+        "Nexa, por favor, ¿qué hora tenemos",
+        "Nexa, porfa, preguntá qué hora es",
+    ] {
+        let turn = router.route(text, clear_wake());
+        assert!(router.requested_local_read(&turn, "").is_none(), "{text}");
+    }
+}
+
+#[test]
 fn unrelated_negations_and_live_questions_keep_their_routes() {
     let router = RouterEngine::default();
     for phrase in [
