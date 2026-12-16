@@ -219,12 +219,15 @@ async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
                 .insert(LIGHT.into(), vec![opposite.into()]);
         }
         if case == "shared" {
-            cfg.rooms
+            let Some(living) = cfg
+                .rooms
                 .rooms
                 .iter_mut()
                 .find(|room| room.room_id == "living")
-                .unwrap()
-                .default_light = Some(LIGHT.into());
+            else {
+                panic!("expected a second room to test shared lights");
+            };
+            living.default_light = Some(LIGHT.into());
         }
         if matches!(case, "verifier_failed" | "verifier_matched") {
             cfg.core.audio.parakeet_model = "stt/verifier".into();
