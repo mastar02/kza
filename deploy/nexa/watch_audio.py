@@ -830,6 +830,7 @@ def private_coverage(
     soft=False,
 ):
     try:
+        _coverage_version(starts, floor, peer_voice, early_voice, soft)
         with connect("audio") as audio:
             result = coverage_snapshot(
                 audio,
@@ -857,11 +858,7 @@ def local_channel(grpc, path):
 
 
 if __name__ == "__main__":
-    if (
-        sys.argv[1:2]
-        in (["private-peer-voice"], ["private-early-voice"], ["private-soft"])
-        and len(sys.argv) != 2
-    ):
+    if len(sys.argv) != 2 and any(arg.startswith("private-") for arg in sys.argv[1:]):
         raise SystemExit(2)
     try:
         import grpc

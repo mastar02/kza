@@ -60,6 +60,37 @@ def test_hf9_cli_is_exclusive_and_reuses_one_local_snapshot(extra, monkeypatch, 
     assert out.out == json.dumps(expected, separators=(",", ":")) + "\n"
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["private-starts", "private-soft"],
+        ["human", "private-soft"],
+        ["2", "private-soft"],
+        ["private-soft", "1"],
+        ["private-floor", "private-soft"],
+    ],
+)
+def test_extra_mode_fails_before_importing_transport(monkeypatch, capsys, args):
+    monkeypatch.setitem(sys.modules, "grpc", None)
+    monkeypatch.setattr(sys, "argv", ["watch_audio.py", *args])
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(SCRIPTS / "watch_audio.py"), run_name="__main__")
+    assert result.value.code == 2 and capsys.readouterr() == ("", "")
+
+
+def test_no_transport_for_inconsistent_private_mode(capsys):
+    for invalid in (
+        {"soft": 1},
+        {"soft": True, "early_voice": True},
+        {"starts": True, "floor": True},
+    ):
+        assert (
+            watch.private_coverage(lambda _: pytest.fail("transport opened"), **invalid)
+            == 1
+        )
+    assert capsys.readouterr() == ("", "")
+
+
 def test_hf9_missing_transport_is_silent(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "grpc", None)
     monkeypatch.setattr(sys, "argv", ["watch_audio.py", "private-soft"])
