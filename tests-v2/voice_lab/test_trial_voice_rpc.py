@@ -729,11 +729,29 @@ def test_corrupt_report_containers_are_invalid_without_retry(lab, path):
 
 @pytest.mark.parametrize("flag", ["synthetic_only", "production_authorized_by_report"])
 def test_report_cannot_reclassify_the_inputs_or_authorize_production(lab, flag):
+    pin, report = run(lab)
+    assert report["synthetic_only"] is True
+    assert report["production_authorized_by_report"] is False
+    assert bench.run(lab.root, lab.output, pin) == pin
+    readings = lab.readings
+    expected = report.pop(flag)
+    # First omit the flag. Then reseal a single substitution, including
+    # integers that compare equal to a bool but have different JSON types.
+    substitutions = ({flag: v} for v in (not expected, 0, 1, "true", "false", None))
+    for change in ({}, *substitutions):
+        raw = bench.encode(report | change)
+        lab.output.write_bytes(raw)
+        with pytest.raises(Invalid, match="^ac4d_json$"):
+            bench.run(lab.root, lab.output, bench.sha(raw))
+        assert lab.readings == readings and lab.loads == 1
+
+
+def test_malformed_observations_are_rejected_as_a_record_even_when_resealed(lab):
     _, report = run(lab)
-    report[flag] = not report[flag]
+    report["observations"]["load_ns"] = False
     raw = bench.encode(report)
     lab.output.write_bytes(raw)
-    with pytest.raises(Invalid, match="^ac4d_json$"):
+    with pytest.raises(Invalid, match="^ac4d_record$"):
         bench.run(lab.root, lab.output, bench.sha(raw))
     assert lab.loads == 1
 
@@ -741,9 +759,35 @@ def test_report_cannot_reclassify_the_inputs_or_authorize_production(lab, flag):
 def test_delta_allows_only_the_zero_integer_from_max():
     score.delta(0, True, False)
     score.delta(1.0, True, True)
-    for bad in (1, 42, 2**63):
+    for bad, mismatch in (
+        (False, False),
+        (True, True),
+        (0, True),
+        (-1, False),
+        (1, True),
+        (42, True),
+        (2**63, True),
+        (float("inf"), True),
+        (float("nan"), False),
+    ):
         with pytest.raises(Invalid, match="^ac4d_delta$"):
-            score.delta(bad, True, True)
+            score.delta(bad, True, mismatch)
+
+
+def test_peak_delta_zero_requires_an_actual_comparison():
+    ref = inputs.Reference("neutral", next(signals())[1], READ, PEAKS, VOICE)
+    answer = reply(False)
+    arm = score.arm(ref, "ok", answer, 1.0)
+    assert arm["base"] == "match"
+    assert type(arm["peak_delta"]) is int and arm["peak_delta"] == 0
+    score.check_arm(arm, ref.profile, ref.status())
+
+    answer.ClearField("wake_replay")
+    missing = score.arm(ref, "ok", answer, 1.0)
+    assert missing["base"] == "absent" and missing["peak_delta"] is None
+    score.check_arm(missing, ref.profile, ref.status())
+    with pytest.raises(Invalid, match="^ac4d_spurious_delta$"):
+        score.check_arm(dict(missing, peak_delta=0), ref.profile, ref.status())
 
 
 def test_wrong_types_cannot_pass_as_numbers_or_sized_collections(lab):
