@@ -67,3 +67,59 @@ una apertura privada ni se propone una regla de autorización.
    selección. En +15 quedan sólo 25 cuadros, dos segundos, insuficientes
    para el vencimiento ordinario de 2,5 segundos. Un cierre ausente no
    acredita silencio. No estimar frecuencia doméstica, ASR o acciones.
+
+## Reproducción en Linux
+
+Desde la raíz limpia del ensayo, con Bash, entorno Python del laboratorio y
+`L` absoluto y externo a Git. La primera generación de `72095875` fijó
+la huella SM del manifiesto. Usar el mismo material y el mismo evaluador
+para emitir y verificar el informe. Ejecutar el banco nativo en un
+directorio nuevo con modelos locales verificados. La característica
+`hardware` compila ONNX. Estas dos pruebas leen únicamente las ondas
+sintéticas del banco.
+
+```bash
+set -euo pipefail
+umask 077
+D=$(mktemp -d "$L/qd3.XXXXXXXX")
+SM=c1c6b80ccff5915086bea9ab700f020b5e73f35815dc1e3dc77b7c02ce451ba6
+SQ=020a4c476f49d168413157e4072587ef0f93ef9cc463d38a65b7e4080e39017a
+runner=tests-v2/voice_lab/quiet_replay.py
+python -B "$runner" generate --bank "$L/tune" --dir "$D/waves"
+python -B "$runner" check --bank "$L/tune" --dir "$D/waves" --manifest "$SM"
+(
+  for key in "${!NEXA_LAB_@}"; do unset "$key"; done
+  export NEXA_LAB_BANK="$D/waves" NEXA_LAB_MODELS="$L/assets/models"
+  export ORT_DYLIB_PATH="$L/assets/lib/libonnxruntime.so"
+  native=(cargo test --locked --offline -p nexa-audiod --features hardware --test voice_lab -- --ignored --exact)
+  NEXA_LAB_ACTIVITY="$D/activity.jsonl" "${native[@]}" synthetic_activity
+  NEXA_LAB_CAPTURE="$D/capture.jsonl" NEXA_LAB_PRIMARY_ONLY=1 NEXA_LAB_THRESHOLD=0.40 \
+    "${native[@]}" synthetic_capture
+)
+SA=$(sha256sum "$D/activity.jsonl" | cut -d' ' -f1)
+SC=$(sha256sum "$D/capture.jsonl" | cut -d' ' -f1)
+args=(score --bank "$L/tune" --dir "$D/waves" --manifest "$SM"
+      --activity "$D/activity.jsonl" "$SA" --capture "$D/capture.jsonl" "$SC"
+      --qd2 "$L/rc37qd2r1-first.json" "$SQ" --report "$D/qd3.json")
+python -B "$runner" "${args[@]}"
+SR=$(sha256sum "$D/qd3.json" | cut -d' ' -f1)
+python -B "$runner" "${args[@]}" --verify "$SR"
+```
+
+Guardar SA, SC y la huella emitida del informe por separado y comprobar
+que coincida con SR. Para auditar después, reutilizar esas huellas
+guardadas y el último comando. `--verify` reconstruye las entradas y
+exige identidad del informe completo, incluido el árbol fuente, sin
+volver a ejecutar ONNX. La identidad de modelos y del binario nativo
+se comprueba en el lanzamiento. El JSONL sólo permite verificar el
+material, su integridad y las observaciones registradas.
+
+`criterion` cuenta los primeros cruces exclusivos y su condición
+acústica. `first_in_band` incluye el primer cuadro alto en la banda
+aunque ya hubiera uno previo. `first_since_start` exige que no lo
+hubiera. En `late_waves` cada elemento de `late` indica cuántos cuadros
+incumplen cada condición, con índices desde +1 para la cola. Las
+sumas de calidad cuentan eventos con al menos un incumplimiento.
+`exact_control_scores` compara huellas de puntajes de los 18 controles
+con QD2. `measurements_sha256` cubre los resultados y separa su
+repetibilidad del tiempo registrado en los ficheros nativos.
