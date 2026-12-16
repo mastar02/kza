@@ -110,3 +110,57 @@ antes de evaluar predicciones.
   parámetros, versiones y código en destino nuevo externo a Git. Sin WAV
   adicionales ni textos. Verificación posterior con huella externa y
   sin inferencia. Este estudio no habilita cambios en producción.
+
+## Reproducción
+
+Protocolo registrado en `779db07b8a955dcfea052e547114e93cd90c4f25`.
+Usar el checkout limpio en la raíz de KZA. `L` contiene los directorios
+`tune`, `guard`, `holdout`, sus respectivos
+`rc24b-cache-<banco>/inference.json` y `assets/models/vad/silero_vad.onnx`.
+Todo fuera de Git. Elegir un destino nuevo `OUT` fuera de los insumos.
+Se procesan 1940 ventanas consecutivas con una sesión CPU y 420 980
+llamadas al modelo. Cada ventana parte de estado vacío.
+
+```bash
+set -euo pipefail
+umask 077
+RUNNER=tests-v2/voice_lab/mic_masks.py
+CUDA_VISIBLE_DEVICES='' python -B "$RUNNER" "$OUT" --lab "$L"
+```
+
+Guardar en `PIN` el valor `sha256` que se imprime al completar la corrida.
+Mantener el mismo checkout, Python y NumPy. En otro proceso verificar
+el informe contra esa huella y sus archivos de origen. El lector revisa
+también los bytes de los pesos sin cargar ONNX Runtime. Regenera las
+mezclas y rótulos a partir de las probabilidades F32 archivadas. Volver
+a medir esas probabilidades requiere otra ejecución y un destino nuevo.
+
+```bash
+python -B "$RUNNER" "$OUT" --lab "$L" --verify "$PIN"
+```
+
+El informe `run.json` enlaza un archivo JSONL por banco. Cada fila de
+síntesis contiene la huella de la onda y de los enteros S16 por vista,
+los bits de probabilidades, las etiquetas de bloques y las comparaciones.
+El resumen de cada banco está en `banks.<banco>`.
+
+- `parity` compara el prefijo original con los bloques de GP1. Se validan
+  tanto la huella del WAV completo como los bytes F32LE de cada bloque
+  usado. `bits_changed` cuenta probabilidades cuya representación difiere.
+- En `pairs["A/B"]`, `views` detalla cada máscara por separado y `role`
+  compara la máscara A con la B en los mismos PCM. Las columnas de
+  `ranks` y `frames` son el resultado después del cambio, las filas
+  corresponden al anterior. `first` y `second` identifican siempre las
+  posiciones físicas fijas del par. `V`, `B` y `U` indican voz, fondo
+  y bloque omitido.
+- `changes` incluye cruces hacia o desde empate. `flips` exige saltar
+  de un lado al otro. Ambos comparten el denominador `total` con datos
+  suficientes en las dos máscaras. `coverage_lost` y `coverage_gained`
+  cuentan transiciones desde y hacia una clasificación disponible.
+  `shift_tenths` usa la diferencia posterior menos la anterior y
+  percentiles de rango superior más próximo, en décimas de dB.
+- `first_to_window` y `second_to_window` comparan cada máscara contra
+  la referencia sintética. `suppress_first_160_ms` compara A/B con
+  A160/B, donde cambia el PCM de la primera posición. La vista
+  `first` puede cambiar también de máscara. Las vistas `second` y
+  `window` mantienen sus etiquetas fijas.
