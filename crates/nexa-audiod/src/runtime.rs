@@ -35,6 +35,8 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
+#[cfg(feature = "voice-lab")]
+mod lab_quiet;
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
@@ -1957,6 +1959,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut secondary = SecondaryWake::default();
     #[cfg(feature = "voice-lab")]
     let mut probe = lab_probe::Probe::default();
+    #[cfg(feature = "voice-lab")]
+    let mut quiet_run = lab_quiet::QuietRun::default();
     let mut provisional: Option<(PostWakeEndpoint, Recording)> = None;
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
     // Pre-roll accepts a softer onset than room ranking. Keep the last
@@ -2062,6 +2066,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             continuation = None;
             non_wake = None;
             preroll.clear();
+            #[cfg(feature = "voice-lab")]
+            {
+                quiet_run = lab_quiet::QuietRun::default();
+            }
             prefix_guard = PrefixGuard::default();
             interrupted.clear();
             if let Err(error) = service.reset_barge_in_after_loss(&zone, epoch) {
@@ -2198,6 +2206,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let observed = AmbientStamp::now();
         let now = observed.at;
         frame_stats.observe(guard.observed_state(now), speech);
+        #[cfg(feature = "voice-lab")]
+        let unsupported = quiet_run.update(
+            speaking
+                || current.is_some()
+                || standby.is_some()
+                || provisional.is_some()
+                || follow_up_window_open
+                || follow_up_segment_active,
+            speech,
+            rms,
+        );
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
         if speaking || follow_up_window_open || follow_up_segment_active {
             incomplete.exclude_through(ambient_clock.frame);
@@ -2312,6 +2331,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     .map(|proof| (score, proof, start))
             });
         let candidate = current.is_none() && !echo && score >= *wake_threshold;
+        #[cfg(feature = "voice-lab")]
+        let candidate = candidate && !unsupported;
         let wake = if !candidate {
             false
         } else if !interrupted.permits_wake(monitored.map(|view| &view.identity), score, speech) {
