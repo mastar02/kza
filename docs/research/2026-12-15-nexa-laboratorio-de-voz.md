@@ -3678,6 +3678,248 @@ demora audible ni la salida física del parlante.
 | BA2, aportes por evidencia | `b2c618944aebe6f08cb38b2b29d7e8e35ec74a2a71a5770998ff7997dd7b1e08` |
 | Comprobantes históricos | `348bd1a9d77be276283a86e35f9b109b51f92d0babb056c19d2cf97b675ae4ac` |
 
+## Mediciones de la candidata 2.5.42
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC. La 2.5.41 se
+construyó y verificó como paso intermedio. Sigue vigente la 2.5.40 al
+tomar estas medidas. Se evita un reinicio intermedio para preservar la
+ventana de revisión e integrar la corrección de pausa remota. Las pruebas
+de acciones usan una casa ficticia. Ningún audio histórico llega a un
+actuador. La revisión de cada recorte en KZA es automática y local.
+
+### Primera hora de la 2.5.40
+
+Del 16 de diciembre a las 15:58:35 hasta las 16:58:36 UTC hubo 361
+sondeos y 360 intervalos cubiertos. Audio y Brain respondieron en todos.
+La antigüedad es la del último cuadro de captura al consultar cada sala.
+Los cuatro micrófonos entregaron cuadros recientes y crecientes en todos
+los intervalos. No aumentaron los contadores de desborde de ALSA o del
+anillo, reinicios de captura, colas llenas de Brain ni pérdida de flujo.
+
+| Sala | Cuadros nuevos | Antigüedad p50 / p95 / p99 en ms | Detecciones | Publicaciones | Descartes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Escritorio | 44.999 | 49 / 77 / 80 | 77 | 46 | 5 |
+| Living | 44.999 | 50 / 77 / 80 | 60 | 6 | 0 |
+| Hall | 45.000 | 16 / 24 / 25 | 96 | 11 | 0 |
+| Cocina | 45.000 | 21 / 29 / 30 | 115 | 19 | 0 |
+
+Los cinco descartes provisionales se explican por dos cruces de la
+primaria y tres comprobaciones de pausa inválidas. Brain rechazó las
+82 publicaciones, 54 con activación sin verificar. No hubo una referencia
+independiente de cuántos pedidos reales se pronunciaron. Esos rechazos
+no permiten estimar la tasa de falsos negativos ni el acierto de apagado.
+El contador privado de señal tenue no llegó a una racha sostenida en
+la lectura tomada al cerrar la hora. La cobertura fue de 42.000 cuadros
+pareados en escritorio y cocina y de 43.500 en hall y living. Una muestra
+cada diez segundos por sí sola no descarta fallas más breves.
+
+| RPC local exitosa | Casos | p50 / p95 / p99 en ms | Otros resultados |
+| --- | ---: | ---: | --- |
+| Comando | 82 | 206 / 280 / 521 | Ninguno |
+| Ambiente | 293 | 212 / 383 / 599 | 12 canceladas |
+| Revisión | 153 | 4.344 / 6.133 / 8.239 | 52 canceladas y tres sin recursos |
+| Ajustes de señal | 401 | 281 / 371 / 411 | Tres canceladas |
+
+Se usó rango superior sobre la duración de la RPC, sin imputar cero a los
+otros resultados. Dos ajustes exitosos no pudieron repetir la detección
+por ocupación del recurso. Una RPC exitosa puede devolver texto vacío o
+una confianza insuficiente. Estas latencias no incluyen esperar el fin
+de frase, elegir sala, decidir ni confirmar una acción.
+
+### Un canal casi nulo con tramas continuas
+
+Una observación posterior a la primera hora cambió el diagnóstico de
+señal. En living, con 54.000 cuadros pareados completados, el contador
+privado registró una racha y 201 cuadros casi nulos contados a partir
+del 75.º. Incluyendo los 74 anteriores son 275 cuadros de 80 ms, o
+22 segundos seguidos con cada muestra del canal activo a lo sumo a
+un punto S16 de cero. El canal alternativo tuvo RMS de al menos 0,004
+en los 201 cuadros contados y de al menos 0,012 en 50 de ellos. No se
+observó reproducción, protección por eco, falta de avance ni recuperación
+en los tres intervalos de diez segundos en los que aumentó el contador.
+
+La versión instalada en ese momento no medía actividad vocal en el otro
+canal durante esas rachas. Puede haber ruido de fondo y supresión eficaz
+en el canal activo. Tampoco se puede descartar una pérdida de voz. En
+otra medición de la misma ventana hubo 61 recortes con niveles pareados,
+498 de 11.124 ventanas con el canal activo bajo y el otro fuerte y 489
+de 11.063 al desplazar media ventana. No hubo huecos internos sostenidos
+según ese detector. Los recortes dependen de que haya activación y no
+se sabe si incluyeron la racha. Para futuras rachas usar la observación
+de voz del otro canal antes de elegir una mitigación.
+
+### Continuación de luz después de la respuesta
+
+Se reprodujo un fallo con el texto literal «Nexa, apagá la luz» tres
+segundos después de un encendido confirmado. El transporte había
+entregado una continuación nativa sin segundo cruce acústico. Incluir
+el nombre impedía reconocer el interruptor corto que sí se admitía sin
+él. La candidata interpreta el nombre literal sólo dentro del mismo
+permiso de un uso y bajo los controles de [la guía operativa](../runbooks/2026-12-13-confiabilidad-voz-y-casa.md#rastrear-un-apagado-después-de-otra-respuesta).
+No aplica al grupo de escritorio con Cosmos. Ante un inicio recortado,
+una pregunta en la lectura auxiliar, una sala dudosa o un límite inicial
+que no separa el audio de la respuesta, no se recupera la conmutación.
+
+[OF5-S](../../tests-v2/voice_lab/FOLLOWUP_ROOMS.md) simula cuatro salas,
+dos operaciones, 22 variantes y dos condiciones de reentrega. Son 352
+filas por versión. La entrada a Brain ya cuenta con lecturas programadas.
+Se exige un único envío correcto, observación, recibo, respuesta terminada
+y consumo de la oportunidad de continuación. Se compararon las claves
+una a una, sin cambiar la consigna en función del resultado.
+
+| Variante | Apagados / 48 | Encendidos / 48 | Controles con efecto / 256 | Filas con duplicado | Filas con llamada al modelo |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Base con prueba `7edffcbb` | 24 | 24 | 0 | 0 | 16 |
+| Nombre literal `93393da5` | 48 | 48 | 0 | 0 | 16 |
+| Con retiro y comprobaciones `082fac02` | 48 | 48 | 0 | 0 | 0 |
+
+No se perdió ningún acierto anterior. En cada dirección hubo doce
+ganancias sin reentrega y doce con ella. Las dos presentaciones son
+dependientes. Los dieciséis riesgos restantes de la segunda fila
+correspondían a una conmutación seguida de «mejor no». El primer veto
+del enrutador permitía que terminara en conversación. El caso de prueba
+`c38a460c` falló antes de la corrección `6e75eab3`. Se conservaron una
+pregunta de hora y una charla que menciona las mismas dos palabras.
+La prueba de promoción exige los 96 aciertos y cero riesgos. Esta
+grilla no estima la detección acústica en una vivienda.
+
+[OF5-P](../../tests-v2/voice_lab/FOLLOWUP_PRODUCER.md) usó el transporte
+real sobre un socket local, con productor de audio simulado. A ritmo de
+captura, iniciar la señal a los 160 ms dejó el límite inferior a −163 ms
+respecto del fin de la respuesta. A 1.120 ms quedó en +801 ms. Es una
+cota conservadora, no una medida del comienzo de la voz. En la corrida
+acelerada se obtuvieron −164 y +7 ms. El caso de revisión de captura cero
+también dio +7 ms y conservó su identidad. La marca se invalidó con una
+demora adicional de 2,1 s. El número de revisión cero es válido cuando
+coincide con el original. No se midieron parlantes ni demoras físicas
+de ALSA con este ensayo.
+
+### Una consulta durante la cancelación del parlante
+
+En CW1 se retuvo el acuse de cancelar la primera respuesta, se admitió
+una conmutación local y se presentó una tercera frase antes del envío.
+El receptor anterior abandonaba el apagado ante una consulta de hora.
+También se reprodujo el fallo opuesto. Una prohibición explícita,
+posterior y coincidente quedaba sin atender mientras se enviaba la
+conmutación pendiente. El fallo se verificó al encender y al apagar.
+La solución conserva sólo al dueño original del envío y serializa el
+retiro y la entrega a la cola. Ni la pregunta ni el observador del
+recibo reciben autoridad para actuar. La oportunidad no sobrevive a
+un cambio de suscripción o a la caducidad durante el traspaso.
+
+El primer intento de corrección liberaba la consulta al encolar la
+acción. Con el simulador reteniendo la confirmación, la respuesta
+decía que seguía encendida una luz cuyo apagado luego se confirmó.
+Fallaron dos pruebas de tres en `0671f186`, una con éxito y otra con
+rechazo HTTP. En `6ee5ed99` la consulta a la misma luz espera al
+observador del recibo. Se conservó la respuesta temprana para la hora
+y para otra luz. Se verificaron nueve casos de interrupción, dos pruebas
+del veto y cinco del envío, incluidas 48 competencias de envío contra
+retiro. En el conjunto de iluminación hubo 114 pruebas aprobadas y una
+grilla de ejecución explícita. Un fallo de envío después de ceder el
+parlante puede quedar sólo en el historial. No se crea otra reproducción
+ni se repite la acción para anunciarlo.
+
+### Revisión privada de la calidad y de la vigencia
+
+RC1 identifica por separado las lecturas que no superan la comprobación
+de probabilidad de ausencia de voz, confianza logarítmica, compresión
+o formato. Se informan sólo las categorías ya calculadas, a pedido y
+dentro de una revisión autorizada. La interfaz combina los tres motivos
+numéricos cuando coinciden. El fallo de formato es excluyente. Las
+puntuaciones no cambian y ninguna lectura adicional puede emitir una
+orden. La guía por página separa los indicios de pedidos e incompletos
+de los de conversaciones. Las mediciones ausentes no se convierten en
+ceros.
+
+RC2 reprodujo con datos artificiales una carrera al pausar o renovar
+la revisión desde otro equipo mientras la respuesta estaba en tránsito.
+Fallaron dos de 17 pruebas en `c17331e5`. Se retiene la página fuera de
+la vista hasta confirmar la misma revisión y verificar el vencimiento.
+Se cubrieron cierre de página, retiro desde el servidor, pausa local y
+remota, renovación, vencimiento antes de despachar el temporizador,
+pérdida de red y reapertura en la misma sala. El doble de caída de
+red se limitó a la confirmación afectada para poder medir la reapertura.
+En `30a3baa3` pasaron las 23 pruebas específicas y 44 en Chromium.
+El visor aún verifica periódicamente los cambios remotos después de
+mostrar la página. No se garantiza una notificación instantánea entre
+equipos.
+
+### Desfase, ruido y carga de revisión
+
+[AC1](../../tests-v2/voice_lab/CHANNEL_ENVELOPE.md) recuperó 200 de
+200 desfases conocidos, entre −120 y +120 ms. Son transformaciones de la
+misma envolvente y dos sentidos de entrada. Con desfase de ±100 ms y un
+hueco común de 40 ms, el contraste sin alinear indicaba huecos de ambos
+lados. Al alinear, desaparecieron en las dos fases. Se mantuvo el hueco
+unilateral. En Linux, para 87 cuadros y 201 repeticiones, el p95 del
+cálculo fue 1,640 ms con retardo, 1,338 ms con ruido independiente y
+0,308 ms con silencio. Dos fuentes con igual envolvente pueden coincidir.
+El módulo existe sólo en pruebas. No se corrigió el tiempo de los
+micrófonos reales.
+
+[PR7](../../tests-v2/voice_lab/ARRAY_NOISE.md) repitió 72 fuentes
+sintéticas con tres relaciones entre ganancia de voz y ruido. Las 864
+cronologías reutilizan la misma fuente en varios brazos. En el perfil
+de referencia D acertó 54 salas de 102 frente a cero de R. Con el mismo
+nivel de ruido en todos los roles D perdió los 54 aciertos, con 54
+elecciones claras erróneas frente a 53 de R. Al invertir los niveles
+ambas políticas tuvieron 56 elecciones claras erróneas. En el perfil de
+referencia hubo diez exposiciones de controles de 42 frente a ocho.
+Las exposiciones son previas a la autorización. No se promueve ninguna
+política nueva de selección de sala.
+
+[RW5](../../tests-v2/voice_lab/REVIEW_SERVICE_CURVE.md) comparó el
+intervalo de 1.000 ms entre pruebas de señal con un adelanto a 750 ms,
+limitado a una vez cada cinco segundos y sujeto a finalización rápida
+de la prueba anterior. En 864 filas pareadas con reloj virtual la suma
+de demoras de señal pasó de 121.741.680 a 121.021.880 ms. En dos de los
+38 pares se produjo una cancelación adicional por variante, con llegadas
+regulares cada diez segundos. Se descarta el adelanto y se conserva el
+intervalo operativo.
+
+### Integración y referencias de 2.5.42
+
+Se verificó el código `082fac02` en Linux. La primera pasada exigía
+tres recibos del productor de continuaciones aunque la prueba ya cubría
+dos relojes y emitía seis. Se corrigió el recuento y se repitió el
+ciclo completo. En la comparación histórica se corrigió además la
+referencia que aún apuntaba al informe de 2.5.40 y se repitió la campaña
+con el informe de 2.5.41.
+
+| Prueba | Pasaron | Omitidas |
+| --- | ---: | ---: |
+| Rust | 1.296 | 37 |
+| Rust con hardware | 453 | 20 |
+| Web Rust | 99 | 0 |
+| Python, conjunto general | 7.325 | 10 |
+| Python, laboratorio incluido en la fila anterior | 7.070 | 10 |
+| Trabajador ML | 417 | 1 |
+| Vitest | 263 | 0 |
+| Chromium | 44 | 0 |
+
+Se verificaron aparte 15 casos de evaluación privada, 40 de captura
+pareada, nueve de cancelación y el recorrido de las 352 continuaciones
+de luz. Los 2.283 comprobantes de las 7.224 filas históricas conservaron
+las mismas decisiones que en 2.5.41, con 705 admisiones, 345 envíos al
+simulador y 210 consultas al doble del modelo. Hay solapamiento entre
+las pruebas. Las omisiones incluyen ensayos que requieren un entorno
+específico o que se invocan aparte.
+
+En modo optimizado el mayor p99 por estímulo fue de 0,356 ms para
+las ventanas simultáneas y de 0,658 ms para los niveles, redondeados
+hacia arriba. En cien interrupciones sintéticas se necesitaron
+240 / 320 / 320 ms de señal y 272 / 475 / 580 µs de cómputo hasta el
+recibo en p50 / p95 / p99. Falta medir el retardo audible del parlante.
+
+| Evidencia sintética | SHA-256 |
+| --- | --- |
+| OF5-S, referencia | `3905a7f425b742be5f83f511d344cc08d880132130dea1f9fa736262facdb8e5` |
+| OF5-S, continuación nombrada | `1ed3c69cd8b93fbf4099902be775f45a459d8310981cc53fe9f67a9d31cd3100` |
+| OF5-S, con rechazo de retractación | `da8bad3a3fa5bee5e63d81ee55a91f8d63bcc7dd40e62c33e1e00f39ada95b17` |
+| PR7, ganancia y ruido | `6cdf89ab606d5f8f83765487d21a739e764784cbabe6525d0c21691e084be605` |
+| Comprobantes históricos | `c3c1fce92a41d21947c9629d0a51a877ec05a0fa95e5afad387c050b07cf3775` |
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

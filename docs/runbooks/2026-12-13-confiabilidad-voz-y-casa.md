@@ -1765,6 +1765,71 @@ los fallos terminales de los tramos todavía en espera.
 Ver las [medidas y límites del ensayo](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2541)
 y el [contraste sintético de HF5](../../tests-v2/voice_lab/PEER_VOICE.md).
 
+### Rastrear un apagado después de otra respuesta
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.42.
+Al pasar de 2.5.40 a esta versión se incorporan también las mediciones
+de ritmos y del otro canal descritas en la sección anterior. El orden
+de las observaciones importa. Una lámpara apagada antes de la prueba
+tampoco demuestra que el pedido haya llegado.
+
+1. **¿Hubo una entrega?** Contrastar el incremento de `detected`,
+   `selected` y `published` en el mismo micrófono con el veredicto del
+   receptor. Un descarte de etapa `provisional` con
+   `primary_threshold_met` indica que ya se alcanzó el umbral principal.
+   No contarlo automáticamente como una orden perdida. Si figura
+   `quiet_proof_invalid` faltó una pausa válida para ese intento.
+   No relajar la pausa, el umbral ni el veto para reconstruir la frase.
+2. **¿Qué recibió cada lector?** Con revisión vigente y sin visitas,
+   usar **Recorrer indicios de señal de esta página** en el visor privado.
+   Elegir **Pedidos y audios incompletos** o **Conversaciones**.
+   La guía recorre los tramos con indicios disponibles y se reinicia
+   al cambiar la página. Los demás tramos siguen en la lista. Comparar
+   nombre, verbo, negación y destino en la misma entrada. Verificar
+   primero el canal activo sin ajustes, después la misma señal con pico
+   y pasaaltos y el otro canal sin ajustes, cuando existan. El indicador
+   **Rechazo de calidad** señala una o más medidas fuera de su intervalo,
+   o la imposibilidad de evaluarlas. Un rechazo por probabilidad de
+   ausencia de voz no demuestra silencio. Una relectura tampoco valida
+   una orden que no recibió el sistema en vivo.
+3. **¿Era la segunda frase?** Una continuación nativa puede traer el
+   nombre literal sin otra activación acústica. Para una conmutación
+   local se exige que el turno anterior haya confirmado la luz y acabado
+   su respuesta. Se preservan sala, captura, suscripción, referencia al
+   turno anterior, pausa final y plazo vigente. El límite inferior del
+   audio de esta variante debe ser posterior al fin de la respuesta.
+   Si el búfer incluye tiempo anterior, no se infiere que la persona
+   interrumpió ni se adelanta ese límite. Buscar
+   `confirmed_light_followup` o el motivo de rechazo. En esta vía se
+   consume la oportunidad una sola vez. Una retractación terminal como
+   «mejor no» tras un interruptor nombrado no debe llegar al modelo.
+4. **¿Llegó a la casa?** Si una consulta de hora interrumpió el
+   apagado durante la cancelación del parlante, el envío original
+   autorizado puede seguir. El estado de TTS `cancelled` por sí solo
+   no dice si hubo envío. Comprobar el resultado del turno y el recibo.
+   Una pregunta por la misma lámpara espera ese recibo antes de consultar
+   el estado disponible. Una pregunta de hora puede contestarse antes.
+   `withdrawn_pending_light` identifica una prohibición explícita,
+   coincidente y posterior que retiró una conmutación local **aún sin
+   enviar**. No invierte un envío ni autoriza otra operación. Si ya hay
+   un recibo tardío no repetir la orden automáticamente.
+5. **¿Se puede seguir viendo la página?** El visor consulta de nuevo la
+   revisión después de recibir los datos, antes de mostrarlos. Si cambió
+   la revisión, venció el tramo o no se puede confirmar el permiso, no
+   usar lo leído antes. Al pausar por visitas, dejar la pausa vigente.
+   La reevaluación periódica de una vista abierta sigue siendo necesaria
+   para cambios hechos desde otro dispositivo.
+
+La comparación privada se hace en KZA con el audio cifrado durante la
+ventana autorizada. No guardar transcripciones, audio, huellas de voz ni
+contenidos del panel fuera de ese circuito. Los ensayos de
+[cuatro salas](../../tests-v2/voice_lab/FOLLOWUP_ROOMS.md) y
+[tiempos de captura](../../tests-v2/voice_lab/FOLLOWUP_PRODUCER.md)
+usan dobles locales. Para volver desde esta instalación, comprobar el
+manifiesto, el respaldo y las colas pendientes, y usar el instalador KZA
+con la versión anterior verificada 2.5.40. La 2.5.41 intermedia no se
+promovió. El reinicio pierde los recortes cifrados en memoria.
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación
