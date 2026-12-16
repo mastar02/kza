@@ -14,6 +14,7 @@ use nexa_proto::v1::{
 use tokio_stream::StreamExt;
 
 mod coverage;
+mod floor;
 
 struct Mic(mpsc::Receiver<f32>);
 
@@ -73,7 +74,14 @@ fn service() -> Arc<AudioService<Ma1260, Simulation>> {
     )
 }
 
-async fn run(measure: bool) {
+enum Trial {
+    Rejected,
+    Mono,
+    Stereo(u8),
+}
+
+async fn run(trial: Trial) {
+    let measure = matches!(trial, Trial::Mono);
     let service = service();
     let hub = service.paired.as_ref().unwrap();
     let mut req = Request::new(SubscribeUtterancesRequest {
@@ -88,7 +96,7 @@ async fn run(measure: bool) {
         .into_inner();
     let (feed, samples) = mpsc::channel(10);
     let (stop, shutdown) = watch::channel(false);
-    let room = RoomDefinition {
+    let mut room = RoomDefinition {
         room_id: ROOM.into(),
         name: ROOM.into(),
         mic_usb_port: None,
@@ -105,13 +113,23 @@ async fn run(measure: bool) {
         },
     };
     let meter = coverage::Crossings::default();
-    let worker = tokio::spawn(
-        RoomPipeline::new(&room, Mic(samples), Detector, meter.clone(), 0.4).run(
-            service.clone(),
-            Arc::new(SharedShadow::new(Detector)),
-            shutdown.clone(),
-        ),
-    );
+    let shadow = Arc::new(SharedShadow::new(Detector));
+    let (worker, stereo) = if let Trial::Stereo(live) = trial {
+        room.mic_channel = live;
+        let (pairs, input) = mpsc::channel(8);
+        let mic = floor::Stereo(live, input);
+        let pipeline = RoomPipeline::new(&room, mic, Detector, meter.clone(), 0.4);
+        (
+            tokio::spawn(pipeline.run(service.clone(), shadow, shutdown.clone())),
+            Some(pairs),
+        )
+    } else {
+        let pipeline = RoomPipeline::new(&room, Mic(samples), Detector, meter.clone(), 0.4);
+        (
+            tokio::spawn(pipeline.run(service.clone(), shadow, shutdown.clone())),
+            None,
+        )
+    };
     until(|| hub.sources.lock().unwrap().contains_key(ROOM)).await;
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("brain.sock");
@@ -127,6 +145,13 @@ async fn run(measure: bool) {
     );
     let client = service.clone();
     let client = tokio::spawn(async move { client.review_pairs(path, shutdown).await });
+    let finish = async move {
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        client.await.unwrap();
+        server.abort();
+        let _ = server.await;
+    };
     let mut stream = incoming.await.unwrap();
     assert!(matches!(
         stream.message().await.unwrap().unwrap().body,
@@ -162,6 +187,16 @@ async fn run(measure: bool) {
     // and can let the whole pre-roll enter the ring before its boundary.
     let renewed = unix_ms();
     until(|| unix_ms() > renewed).await;
+    if let Some(pairs) = stereo {
+        floor::through(&service, &pairs, 420).await;
+        coverage::verify_absent(&service, &witness).await;
+        let _next = renew().await;
+        floor::through(&service, &pairs, 840).await;
+        floor::verify(&service, &witness).await;
+        drop(public);
+        coverage::verify_absent(&service, &witness).await;
+        return finish.await;
+    }
     coverage::silence(&service, &feed, 2).await;
     for _ in 0..25 {
         feed.send(0.).await.unwrap();
@@ -254,19 +289,28 @@ async fn run(measure: bool) {
         coverage::silence(&service, &feed, 60).await;
         assert_eq!(meter.count(), before);
     }
-    stop.send(true).unwrap();
-    worker.await.unwrap().unwrap();
-    client.await.unwrap();
-    server.abort();
-    let _ = server.await;
+    finish.await;
 }
 
 #[tokio::test]
 async fn a_rejected_primary_travels_only_on_the_private_socket() {
-    timeout(Duration::from_secs(5), run(false)).await.unwrap();
+    timeout(Duration::from_secs(5), run(Trial::Rejected))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn private_meter_is_not_a_detector_or_a_public_or_durable_snapshot() {
-    timeout(Duration::from_secs(8), run(true)).await.unwrap();
+    timeout(Duration::from_secs(8), run(Trial::Mono))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stereo_capture_reports_the_current_frame_only_in_private_floor_blocks() {
+    for live in [0, 1] {
+        timeout(Duration::from_secs(8), run(Trial::Stereo(live)))
+            .await
+            .unwrap();
+    }
 }
