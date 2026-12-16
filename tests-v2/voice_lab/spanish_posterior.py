@@ -73,8 +73,8 @@ def paths(clock, model, pcm):
     from spanish_lattice import score
 
     p = clock.run("frontend_encoder", model.logprobs, pcm)
-    greedy = front.decode(p.argmax(axis=1), model.tokens)
     mass = clock.run("lattice", score, p, model.tokens)
+    greedy = front.decode(p.argmax(axis=1), model.tokens)
     return greedy, mass
 
 
@@ -161,6 +161,25 @@ def destination(root, si1, out, expected):
     return obj["evidence"]
 
 
+def verdict(groups):
+    require(list(groups) == list(COUNTS), "sc1_split")
+    reasons = defaultdict(set)
+    for key, n in COUNTS.items():
+        require(groups[key]["n"] == n, "sc1_rows")
+        result = groups[key]["results"]
+        if key != "tune":
+            require(set(reasons) == set(result["blockers"]), "sc1_candidates")
+        for method, codes in result["blockers"].items():
+            reasons[method].update(codes)
+    require(bool(reasons), "sc1_methods")
+    return dict(
+        attribution_blocked=any(
+            g["results"]["parity"]["attribution_blocked"] for g in groups.values()
+        ),
+        blockers={k: sorted(v) for k, v in reasons.items()},
+    )
+
+
 def run(root, si1, out, expected):
     prior = destination(root, si1, out, expected)
     reverse = expected is not None
@@ -186,6 +205,7 @@ def run(root, si1, out, expected):
         weights=model.verify(),
         reference=si.REPORT,
         groups=groups,
+        verdict=verdict(groups),
     )
     require(
         a == front.identity() and si.bound_report(si1 / "report.json")[0] == src,

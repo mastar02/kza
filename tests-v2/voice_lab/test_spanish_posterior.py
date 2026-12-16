@@ -91,7 +91,10 @@ def test_no_raw_hypotheses_in_output(tmp_path, monkeypatch):
     def fake(root, si1, split, prior, loaded, reverse):
         assert loaded is model and si1 == folder
         history.append((split, reverse))
-        return dict(n=sc.COUNTS[split]), dict(wall=1 + int(reverse))
+        return dict(
+            n=sc.COUNTS[split],
+            results={"parity": {"attribution_blocked": False}, "blockers": {"ctc": []}},
+        ), dict(wall=1 + int(reverse))
 
     monkeypatch.setattr(sc, "evaluate", fake)
     sc.run(tmp_path, folder, out, None)
@@ -105,10 +108,36 @@ def test_no_raw_hypotheses_in_output(tmp_path, monkeypatch):
         sc.run(tmp_path, folder, out, None)
     with pytest.raises(Invalid):
         sc.run(tmp_path, folder, out, "1" * 64)
-    monkeypatch.setattr(sc, "evaluate", lambda *a: ({"n": 0}, {}))
+
+    def drift(*a):
+        g, perf = fake(*a)
+        g["results"]["blockers"]["ctc"] = ["regression"]
+        return g, perf
+
+    monkeypatch.setattr(sc, "evaluate", drift)
     with pytest.raises(Invalid):
         sc.run(tmp_path, folder, out, pin)
     assert data == out.read_bytes()
+
+
+def test_verdict_pools_reasons_and_is_strict_about_method_coverage():
+    groups = {
+        k: dict(
+            n=n,
+            results={
+                "parity": {"attribution_blocked": k == "holdout"},
+                "blockers": {"ctc": [k], "sherpa": []},
+            },
+        )
+        for k, n in sc.COUNTS.items()
+    }
+    assert sc.verdict(groups) == {
+        "attribution_blocked": True,
+        "blockers": {"ctc": sorted(sc.COUNTS), "sherpa": []},
+    }
+    del groups["guard"]["results"]["blockers"]["ctc"]
+    with pytest.raises(Invalid):
+        sc.verdict(groups)
 
 
 def test_no_nested_write_or_link(tmp_path):
