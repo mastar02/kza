@@ -377,13 +377,13 @@ async fn trial(case: &Case, pcm: Arc<[f32]>, model: &Path, paced: bool, gap: usi
     let clip = delivered.map(|d| d.clip(&turn.command, &pcm, origin, completed));
     // frames_captured advances just before inference. Fence the last
     // native call before retiring this room, even on a missing delivery.
-    timeout(Duration::from_secs(2), async {
+    let fence = timeout(Duration::from_secs(2), async {
         while trace.0.lock().unwrap().len() < WARM + frames.len() {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .expect("last native VAD frame missing");
+    .await;
+    assert!(fence.is_ok(), "last native VAD frame missing");
     close(&mut lab, turn, BEFORE + frames.len() as u64, clip.is_some()).await;
     lab.stop().await;
     let vad = trace.0.lock().unwrap();
