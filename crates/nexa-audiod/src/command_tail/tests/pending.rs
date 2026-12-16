@@ -440,6 +440,35 @@ async fn pc7b_mismatched_epoch_or_inactive_source_cannot_register() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pc7c_contended_registration_does_not_replace_or_detach_the_current_room() {
+    let lab = Lab::new();
+    let room = open(&lab, ROOM);
+    let request = begin(&room);
+    {
+        let Ok(_busy) = lab.tails.0.try_lock() else {
+            panic!("expected free registry")
+        };
+        assert!(
+            lab.tails
+                .open_metered(
+                    ROOM,
+                    EPOCH,
+                    &lab.status,
+                    lab.room.subscribe(),
+                    lab.shutdown.subscribe()
+                )
+                .is_none()
+        );
+    }
+    let mut meter = attach(&lab, &room);
+    check(&mut meter, 1, 1, true);
+    quiet(&room, usize::from(FRAMES));
+    assert_eq!(lab.wait(&request).await, State::Quiet);
+    check(&mut meter, 2, 0, true);
+    check(&mut meter, 3, 0, false);
+}
+
+#[tokio::test(start_paused = true)]
 async fn pc7c_invalid_replacement_cannot_evict_a_live_tail() {
     for which in 0..6 {
         let lab = Lab::new();
