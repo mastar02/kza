@@ -12,7 +12,7 @@ use nexa_proto::v1::{
     ActorContext, AudioUtterance, CancelPlaybackRequest, CaptureControlStatus, CommandTailResult,
     Empty, ForgetCarriedOwnersRequest, ForgetCarriedOwnersResponse, HealthResponse, HealthState,
     MicCaptureState, MicrophoneRoomStatus, MicrophonesSnapshot, Permission, PlayAudioChunk,
-    PlayAudioReceipt, Role, SetCaptureMuteRequest, SetZoneVolumeRequest,
+    PlayAudioReceipt, PrivateWakeCoverage, Role, SetCaptureMuteRequest, SetZoneVolumeRequest,
     SubscribeUtterancesRequest, UtteranceKind, WaitForCommandTailRequest, WakeCounters, ZoneState,
     ZonesSnapshot,
 };
@@ -974,7 +974,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let choices = request.metadata().get_all("x-nexa-probe-coverage");
         let mut modes = choices.iter();
         let mode = modes.next().and_then(|v| v.to_str().ok());
-        if let Some(mode @ ("pc1" | "pc2" | "hf4")) = mode
+        if let Some(mode @ ("pc1" | "pc2" | "hf4" | "hf5")) = mode
             && modes.next().is_none()
             && request
                 .extensions()
@@ -987,16 +987,9 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         {
             for mic in &mut snapshot.microphones {
                 if !mic.stale && mic.state() == MicCaptureState::Receiving {
-                    mic.private_coverage = hub.coverage(&mic.room_id, epoch, generation);
-                    if let Some(counts) = &mut mic.private_coverage {
-                        // Only project the requested extension of the shared block.
-                        if mode != "pc2" {
-                            counts.starts = None;
-                        }
-                        if mode != "hf4" {
-                            counts.channel_floor = None;
-                        }
-                    }
+                    mic.private_coverage = hub
+                        .coverage(&mic.room_id, epoch, generation)
+                        .and_then(|counts| project_coverage(counts, mode));
                 }
             }
         }
@@ -1301,6 +1294,27 @@ fn audio_status(error: AudioError) -> Status {
     }
 }
 
+// Only project the requested extension of the shared private block.
+// An explicit empty peer message witnesses a measurement with zero opportunities.
+fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<PrivateWakeCoverage> {
+    if mode != "pc2" {
+        counts.starts = None;
+    }
+    match mode {
+        "pc1" | "pc2" => counts.channel_floor = None,
+        "hf4" => {
+            if let Some(floor) = &mut counts.channel_floor {
+                floor.peer_voice = None;
+            }
+        }
+        "hf5" => {
+            counts.channel_floor.as_ref()?.peer_voice.as_ref()?;
+        }
+        _ => return None,
+    }
+    Some(counts)
+}
+
 fn millis_u32(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
@@ -1312,6 +1326,67 @@ mod tests {
     use crate::capture_seal::{CaptureControl, CaptureState};
     use crate::hw::{amp::Ma1260, simulation::Simulation};
     use nexa_config::Ma1260Connection;
+
+    #[test]
+    fn peer_voice_requires_an_explicit_hf5_view_and_measurement() {
+        use nexa_proto::v1::{PrivateChannelFloor, PrivatePeerVoice, PrivateWakeStarts};
+        let common = PrivateWakeCoverage {
+            measured_frames: 750,
+            primary_frames: 4,
+            ..Default::default()
+        };
+        let pc2 = PrivateWakeCoverage {
+            starts: Some(PrivateWakeStarts {
+                observed: 3,
+                ..Default::default()
+            }),
+            ..common
+        };
+        let floor = PrivateChannelFloor {
+            paired_frames: 750,
+            low_frames: 125,
+            sustained: 51,
+            runs: 1,
+            ..Default::default()
+        };
+        let hf4 = PrivateWakeCoverage {
+            channel_floor: Some(floor),
+            ..common
+        };
+        let full = PrivateWakeCoverage {
+            channel_floor: Some(PrivateChannelFloor {
+                peer_voice: Some(PrivatePeerVoice {
+                    opportunities: 3,
+                    assessed: 2,
+                    speech_like: 1,
+                }),
+                ..floor
+            }),
+            ..pc2
+        };
+        for (mode, expected) in [("pc1", common), ("pc2", pc2), ("hf4", hf4)] {
+            assert_eq!(project_coverage(full, mode), Some(expected));
+        }
+        assert_eq!(
+            project_coverage(full, "hf5"),
+            Some(PrivateWakeCoverage {
+                starts: None,
+                ..full
+            })
+        );
+        assert_eq!(project_coverage(full, "unknown"), None);
+        for absent in [pc2, hf4] {
+            assert_eq!(project_coverage(absent, "hf5"), None);
+        }
+        let zero = PrivateWakeCoverage {
+            channel_floor: Some(PrivateChannelFloor {
+                peer_voice: Some(Default::default()),
+                ..Default::default()
+            }),
+            ..common
+        };
+        assert_eq!(project_coverage(zero, "hf5"), Some(zero));
+    }
 
     #[test]
     fn stale_voice_evidence_cannot_interrupt_reused_stream_ids_other_rooms_or_muted_epochs() {
