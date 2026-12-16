@@ -151,8 +151,35 @@ async fn history(h: &mut Harness) -> Result<Vec<v1::HomeActionReceipt>> {
         .receipts)
 }
 
+// A fixture without permission to change the light would mask a routing
+// failure. Check both the group and its leaf before exercising the veto.
+fn check_grants(h: &Harness) {
+    for id in [LIGHT, LAMP] {
+        for operation in ["turn_off", "brightness"] {
+            assert!(
+                h.config.ha_controls.allows(id, operation),
+                "{id} {operation}"
+            );
+        }
+    }
+}
+
+fn check_no_inference(text: &str) {
+    let router = nexa_nlu::RouterEngine::default();
+    assert_eq!(
+        router.inferred_action_limit(text),
+        nexa_nlu::grammar::InferredActionLimit::Block,
+        "{text}"
+    );
+    assert!(
+        router.inferred_home_command(text, "escritorio").is_none(),
+        "{text}"
+    );
+}
+
 async fn run(text: &str, input: Input, rejection: Option<&str>) -> Result {
     let (mut h, ha) = dimmer(input).await?;
+    check_grants(&h);
     check_level(&catalog(&mut h).await?, 100)?;
     let mut events = room_events(&mut h).await?;
     let mut packet = clip(0.99);
@@ -262,6 +289,7 @@ async fn run(text: &str, input: Input, rejection: Option<&str>) -> Result {
             "{label}"
         );
         assert_eq!(tails, 0, "{label}");
+        check_no_inference(text);
     } else {
         assert_eq!(posts, ["light/turn_on"], "{label}");
         assert_eq!(turn["admitted"], true, "{label}");
@@ -311,6 +339,80 @@ async fn reported_brightness_never_requests_an_effect_or_a_model() -> Result {
 }
 
 #[tokio::test]
+async fn switch_reports_block_the_whole_turn_even_with_an_imperative() -> Result {
+    for text in [
+        "Nexa, corté la luz.",
+        "Nexa, corte la luz.",
+        "Nexa, apague la luz.",
+        "Nexa, baje la luz al 40%.",
+        // The first clause alone would switch off the fixture's lamp.
+        "Nexa, apagá la luz y baje la luz del hall al 40%.",
+        // A preceding informational noun cannot exempt the later verb.
+        "Nexa, ¿qué es un corte de luz? Apague la luz.",
+    ] {
+        run(text, Input::Direct, Some(PAST)).await?;
+    }
+    run("Nexa, corte la luz.", Input::Verified, Some(PAST)).await
+}
+
+#[tokio::test]
+async fn informational_nouns_admit_chat_but_deny_a_model_proposed_setting() -> Result {
+    const DENIAL: &str = "No hice cambios en la casa.";
+    for text in [
+        "Nexa, ¿cómo funciona el ajuste de brillo automático?",
+        "Nexa, ¿qué es un corte de luz?",
+    ] {
+        let (mut h, ha) = dimmer(Input::Direct).await?;
+        check_grants(&h);
+        check_level(&catalog(&mut h).await?, 100)?;
+        let mut events = room_events(&mut h).await?;
+        h.tail.answer(ID, Tail::Quiet).await;
+        h.capture_clip(text, clip(0.99)).await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, ID).await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{text} {turn}");
+        assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM", "{text} {turn}");
+        assert_eq!(receive(&mut h.spoken).await?, DENIAL, "{text}");
+        h.playback().await?;
+        for status in ["started", "completed"] {
+            let tts = event(&mut events, Event::Tts, ID).await?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&tts.payload_json)?["status"],
+                status
+            );
+        }
+        // Require the explicit early denial of the proposal. Its "Listo."
+        // and brightness=40 must never become a reply or an operation.
+        let snapshot = h
+            .client
+            .list_conversations(v1::ListConversationsRequest {
+                actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+                room_id: "escritorio".into(),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let rows: Vec<Value> = serde_json::from_str(&snapshot.payload_json)?;
+        let [row] = rows.as_slice() else {
+            panic!("expected one conversation for {text}");
+        };
+        assert_eq!(row["conversation_id"], ID);
+        let route = &row["routing"];
+        assert_eq!(route["executed_status"], "denied_action", "{text} {route}");
+        assert!(route["executed_operation"].is_null() && route["executed_entity"].is_null());
+        assert_eq!(route["reply"], DENIAL, "{text} {route}");
+        assert!(h.tail.requests.lock().await.is_empty(), "{text}");
+        assert!(history(&mut h).await?.is_empty(), "{text}");
+        check_level(&catalog(&mut h).await?, 100)?;
+        drop(events);
+        h.stop().await?;
+        assert_eq!(sent(&ha).await, [MODEL], "{text}");
+        check_no_inference(text);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn agreement_a_pause_or_compact_address_cannot_turn_a_report_into_an_order() -> Result {
     for text in [
         REPORT,
@@ -340,8 +442,17 @@ async fn a_confirmed_switch_does_not_authorize_a_reported_setting() -> Result {
 
 #[tokio::test]
 async fn explicit_imperatives_still_change_and_confirm_exactly_once() -> Result {
-    for verb in ["poné", "dejá", "ajustá", "configurá"] {
+    for verb in ["poné", "dejá", "ajustá", "configurá", "bajá"] {
         run(&format!("Nexa, {verb} la luz al 40%."), Input::Direct, None).await?;
     }
+    let trial = observe_with_state(
+        "Nexa, cortá la luz.",
+        clip(0.99),
+        true,
+        Tail::Quiet,
+        Some(false),
+    )
+    .await?;
+    assert!(trial.confirmed(false, false), "{trial:?}");
     Ok(())
 }
