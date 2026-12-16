@@ -104,11 +104,19 @@ def test_complete_schedule_no_retry_blank_and_capped_preserved(lab, capsys):
         ({"cpu_ns": True}, "q17_timing"),
         ({"wall_ns": 0}, "q17_timing"),
         ({"status": "error"}, "q17_error"),
+        ({"status": "error", "tokens": []}, "q17_error"),
+        ({"status": "error", "text": ""}, "q17_error"),
+        ({"tokens": [], "text": ""}, "q17_tokens"),
+        ({"tokens": None}, "q17_text"),
+        ({"text": None}, "q17_text"),
+        ({"text": "á" * 4097}, "q17_text"),
         ({"status": "skipped"}, "q17_tokens"),
         ({"text": "2"}, "q17_tokens"),
         ({"tokens": [1]}, "q17_tokens"),
         ({"tokens": [1, EOS, EOS]}, "q17_tokens"),
         ({"tokens": [True, EOS], "text": "True"}, "q17_tokens"),
+        ({"tokens": [-1, EOS], "text": "-1"}, "q17_tokens"),
+        ({"tokens": [1.0, EOS], "text": "1.0"}, "q17_tokens"),
         ({"tokens": [151646, EOS], "text": "151646"}, "q17_tokens"),
         ({"tokens": [1] * 65, "text": "1" * 65}, "q17_tokens"),
     ],
@@ -124,7 +132,16 @@ def test_reverse_row_is_checked_even_with_recomputed_pin(lab, change, reason):
 
 @pytest.mark.parametrize(
     "fault",
-    ["remove", "duplicate", "replace", "context", "wire", "source", "config", "inputs"],
+    [
+        "remove",
+        "duplicate",
+        "replace",
+        "no_status",
+        "wire",
+        "source",
+        "config",
+        "inputs",
+    ],
 )
 def test_no_omissions_replacements_or_context_changes(lab, fault):
     _, obj, _ = tape.run(*lab)
@@ -140,8 +157,10 @@ def test_no_omissions_replacements_or_context_changes(lab, fault):
         # Same PCM and index at the turn, different position and pass.
         rows[3] = rows[2]
         reason = "q17_schedule"
-    elif fault == "context":
-        obj["production_authorized_by_report"] = 0
+    elif fault == "no_status":
+        # A failed read with no tokens or text still needs its explicit status.
+        del rows[1]["status"]
+        reason = "q17_schedule"
     elif fault in ("source", "config", "inputs"):
         obj[fault] = {}
     raw = encode(obj) + (b" " if fault == "wire" else b"")
@@ -150,20 +169,41 @@ def test_no_omissions_replacements_or_context_changes(lab, fault):
         tape.run(*lab, verify=sha(raw))
 
 
-def test_pcm_verified_before_and_after_even_on_reader_failure():
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("production_authorized_by_report", True),
+        ("production_authorized_by_report", 0),
+        ("synthetic_only", False),
+        ("synthetic_only", 1),
+    ],
+)
+def test_resealed_tape_requires_exact_synthetic_only_booleans(lab, key, value):
+    _, obj, _ = tape.run(*lab)
+    raw = encode(obj | {key: value})
+    lab[-1].write_bytes(raw)
+    with pytest.raises(Invalid, match="q17_context"):
+        tape.run(*lab, verify=sha(raw))
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_pcm_verified_before_and_after_even_on_reader_failure(fail, capsys):
     pcm = signal(0.25).copy()
     data = tape.bank.Inputs((pcm,), (sha(pcm),), (), {})
 
-    def fail(array):
+    def mutate(array):
         array[0] = 0
-        raise ValueError(SECRET)
+        if fail:
+            raise ValueError(SECRET)
+        return [EOS], ""
 
-    reader = Mock(side_effect=fail)
-    with pytest.raises(Invalid, match="q17_changed"):
+    reader = Mock(side_effect=mutate)
+    with pytest.raises(Invalid, match=r"\Aq17_changed\Z"):
         tape.collect(data, reader)
-    with pytest.raises(Invalid, match="q17_signal"):
+    with pytest.raises(Invalid, match=r"\Aq17_signal\Z"):
         tape.collect(data, reader)
     assert reader.call_count == 1
+    assert capsys.readouterr() == ("", "")
 
 
 def test_inventory_count_and_digest_are_both_required(monkeypatch):
@@ -192,8 +232,9 @@ def test_no_publication_before_final_checks(lab, fault):
     else:
         cpu.Reader.return_value.processor.decode = Mock(return_value="mismatch")
         reason = "q17_tokens"
-    with pytest.raises(Invalid, match=reason):
+    with pytest.raises(Invalid) as exc:
         tape.run(*lab)
+    assert str(exc.value) == reason
     assert not lab[-1].exists()
 
 
@@ -238,6 +279,8 @@ def test_dangling_marker_or_output_alias_fails_before_loading(lab):
     [
         (ValueError(SECRET), "q17_failed"),
         (Invalid(SECRET), "q17_failed"),
+        (Invalid("q17_load: " + SECRET), "q17_failed"),
+        (Invalid("q17_changed\n" + SECRET), "q17_failed"),
         (RuntimeError("q17_tokens"), "q17_failed"),
         (Invalid("q17_tokens"), "q17_tokens"),
     ],
@@ -247,9 +290,15 @@ def test_cli_redacts_everything_but_public_invalid_codes(lab, failure, reason, c
     args = list(map(str, lab))
     assert tape.main(args) == 1
     assert capsys.readouterr() == ("", reason + "\n")
+    assert not lab[-1].exists()
+
+
+def test_unknown_cli_option_never_repeats_its_value(lab, capsys):
     with pytest.raises(SystemExit) as exc:
-        tape.main([*args, "--" + SECRET])
-    assert exc.value.code == 2 and SECRET not in capsys.readouterr().err
+        tape.main([*map(str, lab), "--" + SECRET])
+    out, err = capsys.readouterr()
+    assert exc.value.code == 2 and out == "" and SECRET not in err
+    cpu.Reader.assert_not_called()
     assert not lab[-1].exists()
 
 
@@ -292,7 +341,7 @@ def test_offline_cpu_contract_requires_exact_files_and_environment(
         cpu.contract(model)
 
 
-def test_reader_cpu_only_fresh_anonymous_audio_and_exact_prefix(monkeypatch):
+def test_reader_cpu_only_fresh_anonymous_audio_and_exact_prefix(monkeypatch, capsys):
     # Invoke the real Reader, replacing even the imports of the heavyweight modules.
     torch, transformers, model, processor = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setitem(sys.modules, "torch", torch)
@@ -355,9 +404,22 @@ def test_reader_cpu_only_fresh_anonymous_audio_and_exact_prefix(monkeypatch):
             audio=audio, language="Spanish", prompt=None, return_tensors="pt"
         )
     assert requests[0].kwargs["audio"] is not requests[1].kwargs["audio"]
-    for bad in [pcm.copy(), signal(np.nan), pcm.reshape(1, 1)]:
+    for bad in [
+        pcm.copy(),
+        signal(0.25, np.nan),
+        signal(0.25, np.inf),
+        signal(-np.inf, 0.25),
+        pcm.reshape(1, 1),
+        pcm.view("<i2"),
+        pcm.view(">f4"),
+        signal(0.25, 0.125).view("<f8"),
+    ]:
         with pytest.raises(Invalid, match="q17_pcm"):
             reader(bad)
-    info["missing_keys"].append(SECRET)
-    with pytest.raises(Invalid, match="q17_load"):
-        cpu.Reader("stub")
+    assert processor.apply_transcription_request.call_count == 2
+    for issues in info.values():
+        issues.append(SECRET)
+        with pytest.raises(Invalid, match=r"\Aq17_load\Z"):
+            cpu.Reader("stub")
+        issues.clear()
+    assert capsys.readouterr() == ("", "")
