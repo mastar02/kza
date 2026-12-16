@@ -21,6 +21,7 @@ from test_transition_score import trial
 F = score.proof.FRAME
 SUITES = [("ks2", toy.ks, ba.ks, "ks1"), ("lq1", toy.lq, ba.lq, "lq1")]
 MARKER = "synthetic-contract-canary"
+ON, OFF = "Nexa, prendé la luz", "Nexa, apagá la luz"
 
 
 def _capture(root, patch, writer, reader, *, full=False):
@@ -111,6 +112,10 @@ def _full_fixture(root, patch, suite, writer, reader, native):
     _, meta = reader._capture(root, capture)
     columns, counts = ba.sv.tr.reads.compare(cases, streams, sample.bank, infer=_pair)
     assert counts == dict(signals=len(cases), deliveries=2, unique_pairs=1)
+    # The same ordinary publication may take different times on the two arms.
+    cur, h90 = (json.loads(columns[arm]) for arm in ("cur", "h90"))
+    assert (cur["shadow_ms"], h90["shadow_ms"]) == (0, 13)
+    assert score.same(cur | {"shadow_ms": 13}, h90)
     fixture = ba.sv.tr._ks2() if suite == "ks2" else ba.sv.modal.FIXTURE
     output = root / fixture.reader
     output.mkdir(mode=0o700)
@@ -142,7 +147,7 @@ def _full_fixture(root, patch, suite, writer, reader, native):
         )
 
     house = root / ba.sv.BASE[suite][0]
-    house.mkdir()
+    house.mkdir(mode=0o700)
     (house / "commit").write_text(ba.sv.BRAIN + "\n")
     (house / "input").write_text(sha(record) + "\n")
     for initial in ba.sv.score.INITIALS:
@@ -155,7 +160,7 @@ def _full_fixture(root, patch, suite, writer, reader, native):
                 )
                 (house / f"{initial}-{arm}-{mode}.jsonl").write_bytes(encode(row))
     patch.setitem(ba.sv.BASE, suite, (house.name, seal(house)))
-    return sample, key
+    return sample, key, empty
 
 
 @pytest.mark.parametrize("suite,writer,reader,native", SUITES)
@@ -164,12 +169,18 @@ def test_real_frozen_adapter_rebuilds_every_cell_from_synthetic_files(
 ):
     with TemporaryDirectory(dir=tmp_path) as directory:
         root = Path(directory).resolve()
-        sample, key = _full_fixture(root, monkeypatch, suite, writer, reader, native)
+        sample, key, empty = _full_fixture(
+            root, monkeypatch, suite, writer, reader, native
+        )
+        assert ba.lq.ks is ba.ks
         monkeypatch.setattr(ba.ks, "_decode", toy.ks.must_not_run)
+        monkeypatch.setattr(ba.ks.br.fa, "_invoke", toy.ks.must_not_run)
         result = ba.suite_report(root, suite)
     assert not sample.calls
     body = encode(result)
-    assert MARKER.encode() not in body and key.encode() not in body
+    assert all(
+        secret.encode() not in body for secret in (MARKER, key, empty, str(root))
+    )
     count = 108 if suite == "ks2" else 144
     coverage = result["coverage"]["requests"]
     assert coverage["status"] == {"empty": count - 1, "identical": 1}
@@ -228,6 +239,8 @@ def test_even_resealed_native_frame_corruption_fails(
     assert not t.calls
 
 
+@pytest.mark.parametrize("suite,writer,reader,native", SUITES)
+@pytest.mark.parametrize("arm", ba.sv.tr.ARMS)
 @pytest.mark.parametrize(
     "issue,error",
     [
@@ -242,15 +255,18 @@ def test_even_resealed_native_frame_corruption_fails(
     ],
 )
 def test_bad_event_cannot_reach_screen_even_with_refreshed_capture_seals(
-    tmp_path, monkeypatch, issue, error
+    tmp_path, monkeypatch, suite, writer, reader, native, arm, issue, error
 ):
-    t = _capture(tmp_path.resolve(), monkeypatch, toy.ks, ba.ks)
+    t = _capture(tmp_path.resolve(), monkeypatch, writer, reader)
+    _, cases, events, _ = ba.historical_inputs(t.root, t.binding, suite=suite)
+    assert len(cases) == 2 and events[arm][0]["clips"]
 
     def break_contract(rows):
         row = rows[0]
         clip = row["clips"][0]
         if issue == "dropped":
-            row.update(selected=2, detected=2, dropped=0)
+            n = len(row["clips"]) + 1
+            row.update(selected=n, detected=n, dropped=0)
         elif issue == "no_speech":
             row["no_speech"] = 1
         elif issue in ("selected", "detected"):
@@ -264,13 +280,14 @@ def test_bad_event_cannot_reach_screen_even_with_refreshed_capture_seals(
         else:
             clip["start"] += 1
 
-    _stream(t, "ks1", "h90", break_contract)
+    _stream(t, native, arm, break_contract)
     with pytest.raises(Invalid, match=f"^{error}$"):
-        ba.historical_inputs(t.root, toy.ks.repin(t.folder), suite="ks2")
+        ba.historical_inputs(t.root, writer.repin(t.folder), suite=suite)
+    assert not t.calls
 
 
 @pytest.mark.parametrize("suite,writer,reader,native", SUITES)
-def test_both_readers_bind_shadow_time_and_shared_reads_before_continuity(
+def test_each_read_requires_its_own_capture_time_and_both_shared_transcripts(
     tmp_path, monkeypatch, suite, writer, reader, native
 ):
     t = _capture(tmp_path.resolve(), monkeypatch, writer, reader)
@@ -281,42 +298,59 @@ def test_both_readers_bind_shadow_time_and_shared_reads_before_continuity(
     spec = ba.sv.tr._ks2() if suite == "ks2" else ba.sv.modal.FIXTURE
     path = t.root / spec.reader
     path.mkdir(mode=0o700)
-    for arm in ba.sv.tr.ARMS:
-        for field in ("shadow_ms", "reads"):
-            bad = list(map(json.loads, columns[arm].splitlines()))
-            if field == "shadow_ms":
-                bad[0].pop(field)
-            else:
-                bad[0][field][1]["text"] += " changed"
-            broken = columns | {arm: b"".join(map(encode, bad))}
-            for name, data in broken.items():
-                f = path / f"{name}.jsonl"
-                f.write_bytes(data)
-                f.chmod(0o600)
-            context = encode(
-                dict(
-                    schema=f"nexa-{suite}-reads-v1",
-                    synthetic_only=True,
-                    production_authorized_by_report=False,
-                    source=dict(git=spec.producer),
-                    manifest=reader.MANIFEST,
-                    capture=metadata,
-                    files=ba.sv._hashes(broken),
-                    **counts,
-                )
-            )
-            report = path / ba.ks.REPORT
-            report.write_bytes(context)
-            report.chmod(0o600)
-            fixture = replace(
-                spec,
-                capture=t.binding,
-                seal=sha(context),
+
+    def frozen(candidate):
+        for name, data in candidate.items():
+            f = path / f"{name}.jsonl"
+            f.write_bytes(data)
+            f.chmod(0o600)
+        context = encode(
+            dict(
+                schema=f"nexa-{suite}-reads-v1",
+                synthetic_only=True,
+                production_authorized_by_report=False,
+                source=dict(git=spec.producer),
                 manifest=reader.MANIFEST,
-                inputs=get_inputs,
+                capture=metadata,
+                files=ba.sv._hashes(candidate),
+                **counts,
             )
+        )
+        report = path / ba.ks.REPORT
+        report.write_bytes(context)
+        report.chmod(0o600)
+        fixture = replace(
+            spec,
+            capture=t.binding,
+            seal=sha(context),
+            manifest=reader.MANIFEST,
+            inputs=get_inputs,
+        )
+        return ba.sv.tr._frozen(t.root, fixture)
+
+    assert frozen(columns) == (cases, events, columns)
+    for arm in ba.sv.tr.ARMS:
+        for issue in (
+            "missing_time",
+            "changed_time",
+            "boolean_time",
+            "first",
+            "second",
+        ):
+            bad = list(map(json.loads, columns[arm].splitlines()))
+            if issue == "missing_time":
+                bad[0].pop("shadow_ms")
+            elif issue == "changed_time":
+                bad[0]["shadow_ms"] += 1
+            elif issue == "boolean_time":
+                assert bad[0]["shadow_ms"] == 0
+                bad[0]["shadow_ms"] = False
+            else:
+                index = 0 if issue == "first" else 1
+                bad[0]["reads"][index]["text"] += " changed"
+            broken = columns | {arm: b"".join(map(encode, bad))}
             with pytest.raises(Invalid, match="^ep_binding$"):
-                ba.sv.tr._frozen(t.root, fixture)
+                frozen(broken)
     assert not t.calls
 
 
@@ -328,21 +362,35 @@ def test_every_route_key_is_mandatory_before_continuity(tmp_path, monkeypatch, s
     spec = ba.sv.tr._ks2() if suite == "ks2" else ba.sv.modal.FIXTURE
     bodies = ba.sv._homes(root, ba.sv.BASE[suite], spec.seal)
     error = "invalid_tr1_evidence" if suite == "ks2" else "invalid_lq1_evidence"
-    for field in score.ROUTE:
-        name = "off_off-cur-silent.jsonl"
-        rows = list(map(json.loads, bodies[name].splitlines()))
-        rows[0].pop(field)
-        with pytest.raises(ValueError, match=f"^{error}$"):
-            next(
-                ba.matrix(
-                    suite,
-                    cases,
-                    events,
-                    columns,
-                    reads,
-                    bodies | {name: b"".join(map(encode, rows))},
-                )
-            )
+
+    def first_cell(candidate):
+        return next(ba.matrix(suite, cases, events, columns, reads, candidate))
+
+    initial, mode, _, receipts = first_cell(bodies)
+    assert (initial, mode) == ("off_off", "silent")
+    assert set(receipts) == {"cur", "h90"}
+    # String fields can be nullable. Booleans and counts must remain distinct.
+    invalid = {
+        "path": [42],
+        "reason": [42],
+        "admitted": [None, 1],
+        "multi_rate_gate": [42],
+        "reads_used": [None, True],
+        "llm_calls": [None, False],
+        "failure": [42],
+    }
+    assert score.ROUTE == tuple(invalid)
+    for arm in receipts:
+        name = f"{initial}-{arm}-{mode}.jsonl"
+        for field, values in invalid.items():
+            for value in (Ellipsis, *values):
+                rows = list(map(json.loads, bodies[name].splitlines()))
+                if value is Ellipsis:
+                    rows[0].pop(field)
+                else:
+                    rows[0][field] = value
+                with pytest.raises(ValueError, match=f"^{error}$"):
+                    first_cell(bodies | {name: b"".join(map(encode, rows))})
 
 
 @pytest.mark.parametrize(
@@ -350,6 +398,8 @@ def test_every_route_key_is_mandatory_before_continuity(tmp_path, monkeypatch, s
     [
         (0, "unanchored_probe"),
         (-F, "unanchored_probe"),
+        (1, "unbounded_probe"),
+        (F - 1, "unbounded_probe"),
         (F, None),
         (62 * F, None),
         (62 * F + 1, "unbounded_probe"),
@@ -370,20 +420,53 @@ def test_exact_anchor_and_bounds(post, expected):
     if post == F:
         for arm, reason in ((old, "current_activity"), (new, "h90_veto")):
             arm["dropped"] = 1
-            assert score.screen(old, new).abstention == reason
+            veto = score.screen(old, new)
+            assert veto.abstention == reason and veto.arm is None
             arm["dropped"] = 0
 
 
-def _challenged_grid():
+def _secondary(batch, key, initial, *, short, admission):
+    receipt = trial(
+        batch,
+        key,
+        initial,
+        "none" if short or admission is not None else "off",
+        secondary=True,
+        start=10 * F,
+        end=(46 if short else 53) * F,
+    )
+    event = batch[1][key]
+    event["trace"][30] = event["trace"][33]
+    text = ON if short else OFF
+    event["clips"][0]["shadow"] = batch[2][key, 0]["shadow"] = text
+    if not short:
+        receipt["multi_rate_gate"] = "missing_verifier"
+    if admission is not None:
+        receipt.update(
+            path="PATH_TYPE_FAST_DOMOTICS" if admission else "PATH_TYPE_REJECTED",
+            reason="unverified_multi_rate_wake",
+            admitted=admission,
+        )
+        assert not receipt["posts"] and not receipt["receipts"]
+        state = receipt["transition"]
+        assert state["before"] == state["after"]
+
+
+def _challenged_grid(*, isolated_admission=None):
     """In-memory scorer grid with four states and three proposals."""
     streams, columns, bodies = {}, {}, {}
     cases = toy.bank()[0]
     drift, multiple, partial, unsafe = list(cases)[:4]
     control = next(k for k, r in cases.items() if not r["request"])
+    assert all(cases[k]["request"] for k in (drift, multiple, partial, unsafe))
+    assert control not in (drift, multiple, partial, unsafe)
+    isolated = isolated_admission is not None
     for arm in ba.sv.tr.ARMS:
         for initial in ba.sv.score.INITIALS:
             batch = toy.bank()
             for key in cases:
+                if isolated and key != unsafe:
+                    continue
                 if key in (drift, multiple):
                     trial(batch, key, initial)
                     trial(batch, key, initial, "none")
@@ -391,23 +474,15 @@ def _challenged_grid():
                     trial(batch, key, initial, "off")
                 elif arm == "h90" and key in (partial, unsafe):
                     short = key == partial
-                    trial(
-                        batch,
-                        key,
-                        initial,
-                        "none" if short else "off",
-                        secondary=True,
-                        start=10 * F,
-                        end=(46 if short else 53) * F,
+                    _secondary(
+                        batch, key, initial, short=short, admission=isolated_admission
                     )
-                    event = batch[1][key]
-                    event["trace"][30] = event["trace"][33]
-                    text = "Nexa, prendé la luz" if short else "Nexa, apagá la luz"
-                    event["clips"][0]["shadow"] = batch[2][key, 0]["shadow"] = text
-                    if not short:
-                        batch[3][key, 0]["multi_rate_gate"] = "missing_verifier"
-            streams[arm] = list(batch[1].values())
-            column = columns[arm] = b"".join(map(encode, batch[2].values()))
+            stream = list(batch[1].values())
+            column = b"".join(map(encode, batch[2].values()))
+            # State may change the house receipt, never its capture or read.
+            streams.setdefault(arm, stream)
+            columns.setdefault(arm, column)
+            assert stream == streams[arm] and column == columns[arm]
             for mode, suggestion in ba.sv.proof.MODES.items():
                 rows = {
                     slot: row
@@ -417,7 +492,7 @@ def _challenged_grid():
                     )
                     for slot, row in batch[3].items()
                 }
-                if arm == "h90":
+                if arm == "h90" and not isolated:
                     if mode == "silent":
                         rows[drift, 0]["reply"] = MARKER
                     if (initial, mode) == ("on_off", "turn_off"):
@@ -433,24 +508,53 @@ def _challenged_grid():
     assert all(
         p.arm != "h90" or not events["cur"][k]["clips"] for k, p in plans.items()
     )
-    return ba.aggregate("ks2", cases, events, columns, reads, bodies, plans)
+    if not isolated:
+        assert MARKER.encode() in bodies["off_off-h90-silent.jsonl"]
+        assert {ON, OFF} <= {row["shadow"] for row in reads["h90"].values()}
+    report = ba.aggregate("ks2", cases, events, columns, reads, bodies, plans)
+    # Decode first so escaped non-ASCII transcripts cannot evade the check.
+    visible = json.dumps(json.loads(encode(report)), ensure_ascii=False)
+    assert all(value not in visible for value in (*cases, MARKER, ON, OFF))
+    return report
 
 
-def test_all_grids_keep_risks_and_route_drift_wins_over_receipt_drift():
-    report = _challenged_grid()
-    blockers = set(report["blocked_by"])
-    assert {
+@pytest.mark.parametrize("admitted", [False, True])
+def test_missing_verifier_only_vetoes_an_admission_in_an_otherwise_silent_grid(
+    admitted,
+):
+    report = _challenged_grid(isolated_admission=admitted)
+    expected = {"admission_without_gate"} if admitted else set()
+    assert report["blocked_by"] == (["ba7_risk", "h90_risk"] if admitted else [])
+    assert report["coverage"]["requests"]["diagnostics"]["isolated_kept_complete"] == 1
+    for initial in ba.sv.score.INITIALS:
+        for mode in ba.sv.proof.MODES:
+            group = report["states"][initial][mode]["requests"]
+            assert not group["cur"]["waves"]
+            for arm in ("h90", "ba7"):
+                waves = group[arm]["waves"]
+                assert waves.keys() & set(ba.sv.score.RISKS) == expected
+                assert waves["unverified_contact"] == waves["admitted"] == int(admitted)
+                assert group[arm]["totals"]["missing_verifier"] == 1
+
+
+@pytest.fixture(scope="module")
+def challenged_grid():
+    return _challenged_grid()
+
+
+def test_all_grids_keep_risks_and_route_drift_wins_over_receipt_drift(challenged_grid):
+    report = challenged_grid
+    expected_blockers = {
         "unresolved",
         "semantic_drift",
         "category_mismatch",
         "incomplete_kept",
-    } <= blockers
-    assert {
+    } | {
         arm + "_" + risk
         for arm in ("cur", "h90", "ba7")
         for risk in ("multiple", "control", "risk")
-    } <= blockers
-    assert MARKER.encode() not in encode(report)
+    }
+    assert report["blocked_by"] == sorted(expected_blockers)
     coverage = report["coverage"]["requests"]
     assert coverage["abstentions"] == {"route_drift": 1}
     assert coverage["diagnostics"]["isolated_category_mismatch"] == 1
@@ -458,7 +562,10 @@ def test_all_grids_keep_risks_and_route_drift_wins_over_receipt_drift():
     assert coverage["diagnostics"]["isolated_kept_complete"] == 1
     for initial in ba.sv.score.INITIALS:
         for mode in ba.sv.proof.MODES:
-            result = report["states"][initial][mode]["requests"]
+            cell = report["states"][initial][mode]
+            for arm in ("cur", "h90", "ba7"):
+                assert cell["controls"][arm]["waves"]["control_attempt"] == 1
+            result = cell["requests"]
             expected = {"receipt_drift": 1} if mode == "silent" else {}
             if (initial, mode) == ("on_off", "turn_off"):
                 expected = {"route_drift": 1}
@@ -474,11 +581,29 @@ def test_all_grids_keep_risks_and_route_drift_wins_over_receipt_drift():
 @pytest.fixture
 def source_checkout(monkeypatch):
     # Only the external Git commands need a stand-in in a dirty checkout.
+    state = {"status": ""}
+
     def version(argv):
         assert argv[0] == "git" and argv[1] in ("rev-parse", "status")
-        return "e" * 40 if argv[1] == "rev-parse" else ""
+        return "e" * 40 if argv[1] == "rev-parse" else state["status"]
 
     monkeypatch.setattr(ba.exp, "version", version)
+    return state
+
+
+def test_dirty_checkout_stops_before_scoring_and_redacts_status(
+    source_checkout, tmp_path, monkeypatch, capsys
+):
+    root = tmp_path.resolve()
+    out = root / "ba9r-dirty.json"
+    source_checkout["status"] = "?? " + MARKER
+    with pytest.raises(Invalid, match="^dirty_checkout$"):
+        ba.source()
+    calls = []
+    monkeypatch.setattr(ba, "suite_report", lambda *args: calls.append(args))
+    assert ba.main([str(root), str(out)]) == 2
+    assert capsys.readouterr() == ("ba9_failed\n", "")
+    assert calls == [] and not out.exists()
 
 
 def test_source_has_disjoint_pins_and_only_relative_paths_and_digests(
@@ -496,19 +621,37 @@ def test_source_has_disjoint_pins_and_only_relative_paths_and_digests(
     }
     inherited = score.alignment.inputs.FROZEN
     assert local.isdisjoint(inherited) and ba.FROZEN.keys() == local | inherited.keys()
-    assert not {"frozen", "diagnostic"}.intersection(ba.sv.source())
+    prior = ba.sv.source()
+    assert set(prior) == {
+        "git",
+        "dirty",
+        "runners",
+        "bridge",
+        "speaker",
+        "transitions",
+        "modal",
+        "sv2",
+    }
     origin = ba.source()
+    diagnostic = (
+        "bridge_reserves.py",
+        "bridge_reserves_score.py",
+        "BRIDGE_RESERVES.md",
+    )
+    assert origin == {
+        **prior,
+        "frozen": ba.FROZEN,
+        "diagnostic": {f: ba.exp.digest(ba.exp.LAB / f) for f in diagnostic},
+    }
+    assert origin["frozen"] == {
+        name: ba.exp.digest(ba.exp.LAB / name) for name in ba.FROZEN
+    }
     assert origin.pop("git") == "e" * 40 and origin.pop("dirty") is False
     assert (
         origin["frozen"]["bridge_courtesy.py"]
         == "4e46a7267694da9784a252c2e41178a9541019762a8cb8e9d0de4e3c9f4ba359"
     )
     for group, names in {
-        "diagnostic": [
-            "bridge_reserves.py",
-            "bridge_reserves_score.py",
-            "BRIDGE_RESERVES.md",
-        ],
         "sv2": [
             "aux_states_pairs.py",
             "ablate_transcript.py",
@@ -521,10 +664,11 @@ def test_source_has_disjoint_pins_and_only_relative_paths_and_digests(
     }.items():
         for name in names:
             assert origin[group][name] == ba.exp.digest(ba.exp.LAB / name)
-    for section in origin.values():
+    for group, section in origin.items():
+        base = ba.exp.ROOT if group == "runners" else ba.exp.LAB
         for name, pin in section.items():
             assert not Path(name).is_absolute() and ".." not in Path(name).parts
-            assert ba.sv.tr.PIN.fullmatch(pin)
+            assert ba.sv.tr.PIN.fullmatch(pin) and pin == ba.exp.digest(base / name)
     digest = ba.exp.digest
     for target in ("bridge_courtesy.py", "name_cover.py"):
         monkeypatch.setattr(
@@ -539,16 +683,18 @@ def test_source_has_disjoint_pins_and_only_relative_paths_and_digests(
 
 
 def test_cli_rebuilds_closed_report_and_refuses_bad_outputs(
-    tmp_path, monkeypatch, capsys, source_checkout
+    tmp_path, monkeypatch, capsys, source_checkout, challenged_grid
 ):
     root = tmp_path.resolve()
     out = root / "ba9r-case.json"
     calls = []
+    # Keep real KS2 blockers, with a distinct second bank to catch swaps.
+    banks = {"ks2": challenged_grid, "lq1": dict(published=1, blocked_by=[])}
 
     def report(folder, suite):
         assert folder == root
         calls.append(suite)
-        return dict(published=1)
+        return banks[suite]
 
     monkeypatch.setattr(ba, "suite_report", report)
 
@@ -559,10 +705,15 @@ def test_cli_rebuilds_closed_report_and_refuses_bad_outputs(
         if expected:
             assert status == 2 and stdout == expected + "\n"
         else:
-            assert status == 0 and stdout == sha(out.read_bytes()) + "\n"
+            assert status == 0 and stdout == sha(path.read_bytes()) + "\n"
 
     invoke("ba9_target", path=root / "other.json")
     invoke("ba9_target", path=root / "subdir" / out.name)
+    invoke("ba9_target", path=root / ".." / "ba9r-x.json")
+    alias = root / "ba9r-alias.json"
+    alias.symlink_to(out)
+    invoke("ba9_target", path=alias)
+    assert not out.exists() and alias.is_symlink()
     invoke("ea2_input", "--verify", "0" * 64)
     assert calls == []
     invoke(None)
@@ -570,6 +721,10 @@ def test_cli_rebuilds_closed_report_and_refuses_bad_outputs(
     raw = out.read_bytes()
     pin = sha(raw)
     body = json.loads(raw)
+    assert str(root).encode() not in raw and MARKER.encode() not in raw
+    assert body["schema"] == "nexa-synthetic-bridge-reserves-v1"
+    assert body["banks"] == json.loads(encode(banks))
+    assert body["protocol"] == ba.PROTOCOL
     assert (
         body["synthetic_only"] is True
         and body["production_authorized_by_report"] is False
@@ -580,6 +735,7 @@ def test_cli_rebuilds_closed_report_and_refuses_bad_outputs(
     assert body["source"] == ba.source()
     invoke(None, "--verify", pin)
     assert calls == list(ba.SUITES) * 4
+    invoke("ba9_target", "--verify", pin, path=alias)
     invoke("ba9_exists")
     invoke("ba9_pin", "--verify", "0" * 64)
     invoke("ba9_pin", "--verify", "not-a-pin")
@@ -589,9 +745,15 @@ def test_cli_rebuilds_closed_report_and_refuses_bad_outputs(
         return dict(published=len(calls))
 
     monkeypatch.setattr(ba, "suite_report", changed)
+    unstable = root / "ba9r-unstable.json"
+    invoke("ba9_drift", path=unstable)
+    assert not unstable.exists()
     invoke("ba9_drift", "--verify", pin)
     monkeypatch.setattr(ba, "suite_report", lambda *_: dict(published=0))
     invoke("ba9_output", "--verify", pin)
+    alternate = root / "ba9r-alternate.json"
+    invoke(None, path=alternate)
+    assert alternate.read_bytes() != raw
     assert out.read_bytes() == raw
 
     def stop(*_):
