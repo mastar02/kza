@@ -3002,7 +3002,7 @@ async fn local_playback_stops_before_endpoint_and_keeps_only_the_interrupted_com
 async fn resumed_vad_at_the_level_cut_can_split_the_first_command_and_its_tail_check() {
     use nexa_proto::v1::{CommandTailState, WaitForCommandTailRequest};
 
-    // After a quiet run, retain even a low first block of resumed speech. The
+    // Characterize the cut and require a veto on a split VAD pair. The
     // returning VAD follows eight inactive frames, not continuous hangover.
     // Its first block alone straddles the 0.0036 RMS release gate by one
     // S16 step. The loud post-trigger tail had VAD < 0.5, so even with the
@@ -3092,8 +3092,14 @@ async fn resumed_vad_at_the_level_cut_can_split_the_first_command_and_its_tail_c
                         kept + 1,
                         rest + 1
                     );
-                    assert_eq!(kept, rest);
-                    assert_eq!(tail, CommandTailState::Quiet);
+                    if level == 117 {
+                        // A 1+1 split must veto just as a 1+7 split does.
+                        assert_eq!(levels.len(), 29);
+                        assert_eq!(tail, CommandTailState::Continued);
+                    } else {
+                        assert_eq!(kept, rest);
+                        assert_eq!(tail, CommandTailState::Quiet);
+                    }
                 } else {
                     assert_quiet(&mut events).await;
                 }
