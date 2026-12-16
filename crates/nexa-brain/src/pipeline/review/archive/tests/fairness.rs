@@ -171,6 +171,55 @@ fn fresh_commands_at_every_slot_leave_room_for_background_and_diagnostics() {
 }
 
 #[test]
+fn ambient_signals_share_idle_slots_with_published_and_incomplete_reads() {
+    use SttMode::{Ambient, Review, SignalTrial};
+    let mut a = Archive::new().unwrap();
+    let diagnostic = diagnostic(&mut a);
+    let mut first = Vec::new();
+    let mut incomplete = Vec::new();
+    // Same pressure as the unpaired stream above. Pair every conversation,
+    // then inspect dispatches before either producer stops. Count scheduler
+    // opportunities only, independent of decode duration and wall time.
+    for window in 0_u64..2 {
+        let mut counts = [0; 6];
+        for offset in 0..96 {
+            let n = window * 96 + offset;
+            if n.is_multiple_of(4) {
+                let u = trials::paired(100 + n, K::Ambient);
+                assert!(a.insert(0, 1_000, &u, NOW, Some(speech(&[]))));
+            }
+            assert!(a.insert(0, 1_000, &trials::paired(1_000 + n, K::Command), NOW, None));
+            let (id, mode) = step(&mut a).unwrap();
+            if id == diagnostic {
+                incomplete.push(mode);
+                continue;
+            }
+            let row = a.rows.iter().find(|row| row.index == id).unwrap();
+            if id == 3 {
+                assert!(row.request());
+                first.push(mode);
+            }
+            let base = if row.request() { 0 } else { 3 };
+            let stage = match mode {
+                Ambient => 0,
+                Review => 1,
+                SignalTrial => 2,
+                _ => panic!("unexpected mode"),
+            };
+            counts[base + stage] += 1;
+        }
+        eprintln!(
+            "paired stream {window}, 96 slots [request short/long/views, conversation short/long/views]: {counts:?}"
+        );
+        assert!(counts.into_iter().all(|jobs| jobs > 0));
+        assert!(counts[2] > counts[5]);
+        let all = [Ambient, Review, SignalTrial, SignalTrial, SignalTrial];
+        assert_eq!(first, all);
+        assert_eq!(incomplete, all);
+    }
+}
+
+#[test]
 fn new_neutrals_cannot_exclude_variants_forever() {
     let mut a = Archive::new().unwrap();
     let mut ids = Vec::new();
