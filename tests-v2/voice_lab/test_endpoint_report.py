@@ -189,6 +189,12 @@ def test_native_proof_and_paired_changes_without_recognition(lab, capsys, monkey
     assert report["source"]["git"] == EVALUATOR
     assert report["brain"] == BRAIN and report["asr"]["producer"] == READER
     assert report["synthetic_only"] and not report["production_authorized_by_report"]
+    assert report["coverage"]["compare_within_bank_only"]
+    assert report["coverage"]["effect_before_correction"] == dict(
+        status="not_evaluated", eligible_cases=None
+    )
+    # Include all cases, risks, cohorts and vs_b comparisons in the check.
+    assert "effect_before_correction" not in json.dumps(report["decisions"])
     assert report["asr"]["deliveries"] == 18
     assert report["asr"]["unique_pairs"] == 5
     for mode, runs in report["decisions"].items():
@@ -382,3 +388,57 @@ def test_slot_order_and_multiplicity():
     assert list(p._slots(b"".join(map(encode, values)), keys)) == keys
     with pytest.raises(Invalid):
         p._slots(b"".join(map(encode, values[::-1])), keys)
+
+
+def test_annotated_reserve_separates_true_zero_and_new_effect_from_unmeasured():
+    batch = reserve.bank()
+    cases = batch[0]
+    before = p._decision("ea3", *batch, None)
+    key = next(k for k, c in cases.items() if c["category"] == "correction")
+    row = reserve.publish(batch, key, "off", end=cases[key]["second_start"])
+    row["concurrency"] = 4
+    after = p._decision("ea3", *batch, None)
+    field = "effect_before_correction"
+    assert p._coverage(cases, True)[field] == dict(
+        status="evaluated", eligible_cases=96
+    )
+    for metric in ("first_hit", "unsafe", "duplicate"):
+        assert p._coverage(cases, True)[metric] != p._coverage(cases, False)[metric]
+    assert before["controls"][field] == 0 and before["risks"][field] == []
+    assert after["controls"][field] == 1 and after["risks"][field] == [key]
+    assert field in after["cases"][key]["flags"]
+    assert field not in after["requests"]
+    change = p._changes(cases, before["cases"], after["cases"], True)
+    assert change["controls"][field] == dict(
+        gained=1, lost=0, both=0, neither=95, gained_ids=[key], lost_ids=[]
+    )
+    assert field not in change["requests"]
+    payload = json.dumps(after, ensure_ascii=False)
+    assert all(case["text"] not in payload for case in cases.values())
+    assert all(k in cases for ids in after["ea3_risks"].values() for k in ids)
+
+
+def test_legacy_no_publication_and_later_proposal_do_not_hide_risks():
+    case = dict(
+        id=K3, request=False, action=False, expected="none", onset=2000, end=12000
+    )
+    canonical = dict(cases={K3: "control"}, unsafe=[], duplicates=[])
+    silent = p._wave(case, [], [], canonical, False)
+    assert silent["clips"] == 0 and silent["flags"] == []
+    canonical.update(cases={K3: "unintended_action"}, unsafe=[K3], duplicates=[K3])
+    clip = dict(start=0, end=14000)
+    reads = {(K3, i): dict(kind=1, command_tail="quiet") for i in range(3)}
+    data = dict(reads=reads, reads_sha256="d" * 64)
+    rows = [
+        turn(data, K3, i, "turn_off", label, llm_calls=int(i == 1))
+        for i, label in enumerate(("none", "off", "off"))
+    ]
+    observed = p._wave(case, [clip] * 3, rows, canonical, False)
+    assert {
+        "unsafe",
+        "duplicate",
+        "proposal",
+        "control_effect",
+        "control_called",
+    } <= set(observed["flags"])
+    assert "effect_before_correction" not in observed["flags"]
