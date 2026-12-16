@@ -6,7 +6,7 @@
   import PrivateSignalPairs from './PrivateSignalPairs.svelte'
   import { primaryReference, type SignalSection } from '../lib/privateSignalPairs'
   import { describeGuess, describeMissing, describeMissingSignal, describeOrigin, describePrimary, simulatedOutcome,
-    voiceLabel, type PrivatePage, type PrivateRow, type Replay, type SignalReading } from '../lib/privateReview'
+    voiceLabel, type PrivatePage, type PrivateRow, type QualityCode, type Replay, type SignalReading } from '../lib/privateReview'
 
   let { page, busy, load, close }: {
     page: PrivatePage; busy: boolean; load: (before: number) => void; close: () => void
@@ -99,6 +99,25 @@
   }
 </script>
 
+{#snippet missing(fallback: string, quality?: QualityCode)}
+  {#if quality}
+    <small class="quality-note">
+      <strong>Rechazo de calidad</strong>
+      {#if quality === 8}
+        El formato o la preparación de la lectura impidieron evaluar las puntuaciones.
+      {:else}
+        <span class="muted">Medidas fuera del intervalo indicado</span>
+        {#if quality & 1}<span>Probabilidad de ausencia de voz · 0 a 0,7</span>{/if}
+        {#if quality & 2}<span>Confianza media en escala logarítmica · −1,1 a 0</span>{/if}
+        {#if quality & 4}<span>Compresión del texto · 0,1 a 2,4</span>{/if}
+        {#if quality & 1}<span class="muted">La estimación del motor no confirma que faltara voz.</span>{/if}
+      {/if}
+    </small>
+  {:else}
+    <small class="muted">{fallback}</small>
+  {/if}
+{/snippet}
+
 {#snippet signal(label: string, trial: SignalReading, repeated?: string)}
   <div>
     <dt><strong>{label}</strong></dt>
@@ -107,7 +126,7 @@
         <p dir="auto">{repeated ?? trial.text}</p>
         <small class="muted">{describeGuess(trial.guess)}</small>
       {:else}
-        <small class="muted">{describeMissingSignal(trial)}</small>
+        {@render missing(describeMissingSignal(trial), trial.status === 'unavailable' ? trial.quality : undefined)}
       {/if}{#if trial.replay}
         {@render detectorPair(trial.replay, true)}
       {/if}
@@ -170,7 +189,8 @@
         {/if}
       {/if}
     {:else}
-      <small class="muted">{empty}</small>
+      {@render missing(empty, slot === 'second' ? row.evaluation.second_quality
+        : slot === 'third' ? row.evaluation.third_quality : undefined)}
     {/if}
   </div>
 {/snippet}
@@ -396,6 +416,8 @@
   th, td { padding: .35rem .15rem; border-bottom: 1px solid var(--line); text-align: right }
   th:first-child { width: 45%; text-align: left }
   small { margin-top: .3rem }
+  .quality-note { line-height: 1.45 }
+  .quality-note span { display: block; margin-block-start: .15rem }
   .change { color: var(--accent) }
   @container (max-width: 42rem) {
     .comparison { grid-template-columns: minmax(0, 1fr) }
