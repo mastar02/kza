@@ -32,10 +32,10 @@ function withPronouns(base: string) {
 }
 
 const verbs = [
-  ['Prender', ...withPronouns('prende'), ...withPronouns('prender'), 'prendes', 'prenda', 'prendas', 'prendan'],
+  ['Prender', ...withPronouns('prende'), ...withPronouns('prender'), 'prendes', 'prenda', 'prendas', 'prendan', 'prended'],
   ['Encender', ...withPronouns('encende'), ...withPronouns('enciende'), ...withPronouns('encender'),
-    'encendes', 'enciendes', 'encienda', 'enciendas', 'enciendan'],
-  ['Apagar', ...withPronouns('apaga'), ...withPronouns('apagar'), 'apagas', 'apague', 'apagues', 'apaguen'],
+    'encendes', 'enciendes', 'encienda', 'enciendas', 'enciendan', 'encended'],
+  ['Apagar', ...withPronouns('apaga'), ...withPronouns('apagar'), 'apagas', 'apague', 'apagues', 'apaguen', 'apagad'],
 ] as const
 
 const references = [

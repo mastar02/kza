@@ -509,25 +509,42 @@ const lights = {
   living: 'la luz del living', cocina: 'la luz de la cocina',
 }
 
-// Surface vetoes only. A question about an order can contain the same
-// switch verb. Keep the polite question forms accepted by Brain, and a
-// question mark on the name alone. Avoid RegExp's retained input.
-function quotedOrQuestioned(text: string) {
+// Surface vetoes only, after checking the literal initial name. Avoid
+// RegExp's retained input and never supply a verb or target from this text.
+const polite = new Set(['podes', 'puedes', 'podrias', 'podria', 'podre'])
+const interrogatives = new Set(['que', 'quien', 'quienes', 'como', 'cuando', 'donde', 'adonde',
+  'cual', 'cuales', 'cuanto', 'cuanta', 'cuantos', 'cuantas', 'si'])
+
+function unsupportedEffectText(text: string) {
   if ([...'"\'«»“”‘’'].some(mark => text.includes(mark))) return true
-  if (!text.includes('?') && !text.includes('¿')) return false
   const folded = text.toLowerCase().normalize('NFD').replaceAll('\u0301', '').normalize('NFC')
   const afterName = folded.slice(folded.indexOf('nexa') + 4).trimStart()
-  const body = afterName.startsWith('?') ? afterName.slice(1) : afterName
-  if (!body.includes('?') && !folded.includes('¿')) return false
-  const segments = new Intl.Segmenter('es-UY', { granularity: 'word' }).segment(body)
-  let first = true
+  // Only an immediate closing mark can isolate "¿Nexa?" from its body.
+  const closesName = afterName.startsWith('?')
+  const body = closesName ? afterName.slice(1) : afterName
+  const question = body.includes('?') || (closesName ? body : folded).includes('¿')
+  const segments = new Intl.Segmenter('es-UY', { granularity: 'word' }).segment(body.replaceAll('.', ' '))
+  let first = true, courtesy = false, closed = false, content = false
   for (const { segment, isWordLike } of segments) {
-    if (!isWordLike) continue
-    if (first && !['podes', 'puedes', 'podrias', 'podria', 'podre'].includes(segment)) return true
-    if (['que', 'quien', 'como', 'cuando', 'donde', 'cual', 'si'].includes(segment)) return true
-    first = false
+    if (!isWordLike) {
+      if (!first && segment.includes('¿')) return true
+      if (segment.includes('?')) closed = true
+      continue
+    }
+    // A polite opening cannot carry across a second question or clause.
+    if (closed) return true
+    if ((first || courtesy) && interrogatives.has(segment)) return true
+    if (first) {
+      first = false
+      courtesy = polite.has(segment)
+      if (question && !courtesy) return true
+      if (courtesy) continue
+    }
+    // A prohibition or an explicit request to pay cannot support a light effect.
+    if (['nadie', 'nada', 'paga', 'pagad', 'pagar'].includes(segment)) return true
+    if (!['por', 'favor', 'porfa'].includes(segment)) content = true
   }
-  return first
+  return !content
 }
 
 function signalGuess(row: PrivateRow, slot: SignalSlot): Guess | null {
@@ -565,7 +582,7 @@ function signalGuess(row: PrivateRow, slot: SignalSlot): Guess | null {
     // fixture can have the same room marker as a room-only command.
     if ((roomOnly && words.references.includes('Luz')) ||
         words.references.some(place => place !== 'Luz' && place !== 'Sala' && place !== targets[target]) ||
-        quotedOrQuestioned(trial.text)) return null
+        unsupportedEffectText(trial.text)) return null
   }
   return trial.guess
 }
