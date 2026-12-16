@@ -101,3 +101,54 @@ ternarias de ocho cuadros. Añadir 0, 7, 31, 52 o 53 cuadros de silencio y
 conservar hasta 24. Los 32.805 resultados deben ser idénticos en ambas
 rutas. Estos controles prueban la contabilidad por cuadros, sin ejecutar
 arbitraje real ni afirmar que todas las secuencias superen el verificador.
+
+## Resultado sintético y límites
+
+Contraste local en Mac arm64 con `rustc --test` sobre el módulo de
+`86dc7dad` y la longitud de prefijo tomada de `runtime.rs`. Se ejecutaron
+las siete pruebas nuevas y las seis previas. Los 409.363 casos de barrido
+se distribuyeron así.
+
+| Serie | Casos | Diferencias con la referencia o el control |
+| --- | ---: | ---: |
+| Prefijos y pausas | 109.200 | 0 |
+| Retiro de un cierre completo | 118.098 | 0 |
+| Historia inicial menor de ocho cuadros | 26.240 | 1.043 vetos adicionales, 0 ausentes |
+| Recibo anterior a la limpieza | 123.020 | 0 |
+| Dos recibos acumulados | 32.805 | 0 |
+
+En los prefijos ordinarios, a 560 ms de separación hubo 807 marcas sólo
+por continuidad y 684 por ambas causas. A 640 ms hubo 752, todas por
+cláusula. A 2.480 ms hubo 1.296 por cláusula y a 2.560 ms ninguna.
+El número de divisiones posibles depende de la pausa. No comparar estas
+cantidades como tasas. Tras retirar un cierre completo hubo 16.574 casos
+con marca sólo disputada, 1.326 sólo ordinaria y 4.861 con ambas.
+
+**Diferencia de API**. La prueba
+`unobserved_startup_is_indistinguishable_from_an_observed_pause_in_the_api`
+reproduce el mínimo. Al recibir sólo `###`, retirar con cero cuadros
+posteriores y consultar `clipped_tail(0)`, se obtiene el mismo veto que
+para `.....###`. La referencia exige una pausa observada y sólo marcaría
+el segundo. En `prefix_guard.rs:43–60`, el número de cuadros disponibles
+se limita por la capacidad aún representable en los 60 bits. Al arrancar,
+una posición nunca observada puede parecer una pausa. La prueba conserva
+el contraejemplo sin modificar la decisión actual.
+
+**Alcance de la ruta**. En `runtime.rs:1190–1214,2835–2858,2957–2974`,
+la vía secundaria normal requiere 24 cuadros previos y sigue incorporando
+cuadros hasta el cierre. El mínimo de escucha de un segundo implica al
+menos 13 cuadros posteriores al disparo (`endpoint.rs:7–10,299–312`).
+La pérdida de captura limpia y cancela el provisional, y reproducción o
+primario también lo vetan (`runtime.rs:2154–2177,2411–2422,2474–2487`).
+El primario consume el recibo y limpia al abrir, aun si luego cede la
+selección (`runtime.rs:2646,2718,2763,2805`). La entrega y el nuevo
+reclamo tienen secciones síncronas en la misma tarea y sólo se registra
+el cierre secundario publicado (`runtime.rs:734–737,3246–3263`).
+
+Tras una limpieza, el índice de cuadro sigue avanzando
+(`runtime.rs:1699–1704,1743–1749`). Para cualquier recibo anterior, los
+cuadros posteriores calculados por `consume_before` en
+`runtime.rs:1996–2006` cubren toda la historia aún observable. El barrido
+no demuestra que el contraejemplo corto ocurra en captura. Tampoco permite
+inferir que el verbo quedara fuera por ver una marca. El servicio une
+ambos vetos en `runtime.rs:1484–1486,1524` y puede marcar también por LP3.

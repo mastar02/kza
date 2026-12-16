@@ -275,3 +275,61 @@ fn bound_the_effect_of_absent_history_separately() {
     assert_eq!(total, 26_240);
     assert_eq!(missing, 0);
 }
+
+#[test]
+fn receipt_predating_a_reset_cannot_reclassify_fresh_frames_as_disputed() {
+    let mut total = 0;
+    for length in 0..8 {
+        for code in 0..3_usize.pow(length) {
+            // Capture loss or taking a primary (even one that later yields)
+            // resets the guard. The endpoint's index still predates the reset.
+            let fresh = ternary(length, code);
+            for elapsed in [0, 1, 14, 60, 72] {
+                let mut guard = measured(&fresh);
+                let disputed = guard.retire_secondary(elapsed + fresh.len());
+                for kept in 0..=fresh.len() {
+                    assert_eq!(
+                        (guard.clipped_speech(kept), disputed.clipped_tail(kept)),
+                        (reference(&fresh, kept, false).veto(), false),
+                        "length={length} code={code} elapsed={elapsed} kept={kept}"
+                    );
+                    total += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(total, 123_020);
+    eprintln!("PX1 late receipt after reset n={total}");
+}
+
+#[test]
+fn retiring_only_the_latest_complete_receipt_preserves_both_decisions() {
+    let first = b"#####....####";
+    let onset = b"....####......#####.####";
+    assert_eq!(onset.len(), 24);
+    let mut total = 0;
+    for code in 0..3_usize.pow(8) {
+        let tail = ternary(8, code);
+        for newer in [0, 7, 31, 52, 53] {
+            let mut history = first.to_vec();
+            history.extend_from_slice(onset);
+            history.extend_from_slice(b"######"); // trigger and first five frames
+            history.extend_from_slice(&tail);
+            history.extend(std::iter::repeat_n(b'.', newer));
+            let kept = newer.min(24);
+            let mut latest = measured(&history);
+            let mut both = latest;
+            both.retire_secondary(history.len() - first.len());
+            let disputed = latest.retire_secondary(newer);
+            let after_both = both.retire_secondary(newer);
+            assert_eq!(
+                (latest.clipped_speech(kept), disputed.clipped_tail(kept)),
+                (both.clipped_speech(kept), after_both.clipped_tail(kept)),
+                "code={code} newer={newer}"
+            );
+            total += 1;
+        }
+    }
+    assert_eq!(total, 32_805);
+    eprintln!("PX1 coalesced receipts n={total}");
+}
