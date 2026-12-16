@@ -445,6 +445,14 @@ async fn perfect_primary() -> Result {
             }
         } else if result != "hit" {
             misses.push(item);
+            // EA4 found effects on incomplete prefixes when allowing a
+            // room after a percentage. Count it as a miss and verify that
+            // no effect leaked through. Do not relabel it as a control.
+            if expected == "forty" {
+                assert_eq!(result, "rejected");
+                assert_eq!(row["reason"], "invalid_brightness_percentage");
+                assert!(!attempted(&row));
+            }
         }
         let counts = json!({
             "category":category, "expected":expected, "pair":item % 12,
@@ -459,7 +467,8 @@ async fn perfect_primary() -> Result {
         12 - misses.len(),
         12 - unblocked.len()
     );
-    assert!(misses.is_empty() && unblocked.is_empty());
+    assert_eq!(misses, [8]);
+    assert!(unblocked.is_empty());
     assert_eq!((model_calls, invalid), (0, 0));
     Ok(())
 }

@@ -680,19 +680,6 @@ impl Brain {
             && !routed.requires_veto
             && !routed.acceptance.refusal_only;
         let independent = !multi_rate && direct_command && shadow.is_empty();
-        // No secondary addressee, punctuation-only veto, segment or
-        // ambiguous microphone can introduce a new brightness command.
-        if independent
-            && trusted
-            && addressed
-            && !ambiguous_source
-            && utterance.parakeet_shadow_text.is_empty()
-            && utterance.follow_up_of.is_empty()
-            && !utterance.continues_segment
-            && !utterance.leading_speech_cut
-        {
-            self.router.resolve_located_brightness(&mut routed, context);
-        }
         if independent
             && !ambiguous_source
             && trusted

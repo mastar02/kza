@@ -16,8 +16,6 @@ use crate::normalize::{
 };
 use crate::world::{self, ClockQuery, WeatherHorizon};
 
-mod brightness;
-
 const MAX_UTTERANCE_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,7 +232,6 @@ impl RouterEngine {
     /// Prepare the rule tables before the first transcript arrives.
     pub fn new(mut settings: RouterSettings) -> Self {
         grammar::prepare_patterns();
-        brightness::prepare_patterns();
         HouseholdIntentClassifier::prepare();
         world::prepare_patterns();
         let mut wakes: Vec<_> = settings

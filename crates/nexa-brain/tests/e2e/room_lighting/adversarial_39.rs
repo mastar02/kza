@@ -1,4 +1,4 @@
-//! The new trailing-room order is the primary. A room-first shadow can
+//! The held-back trailing-room order is the primary. A room-first shadow can
 //! describe the same effect but contradict the recipient or the imperative.
 use super::*;
 
@@ -49,13 +49,15 @@ async fn a_matching_level_must_not_erase_a_question_or_another_addressee() -> Re
     }]);
     let mut failures = Vec::new();
     for private in [false, true] {
-        let (turn, posts) = attempts(private, "").await?;
+        let (turn, posts) = dispatch(private, "Nexa, poné la luz en el living al 40%", "").await?;
         assert_eq!(
             posts.as_slice(),
             std::slice::from_ref(&expected),
             "{private}: {turn}"
         );
         for (case, shadow) in [
+            ("no-independent-prefix-check", ""),
+            ("identical", PRIMARY),
             ("level", "Nexa, poné la luz en el living al 80%"),
             ("room", "Nexa, poné la luz en el escritorio al 40%"),
             ("negative", "Nexa, no pongas la luz en el living al 40%"),
