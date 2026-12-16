@@ -1,0 +1,127 @@
+//! Replay only synthetic inputs. Count eligible scheduler slots, not seconds
+//! or decoder throughput. Never exercise a model or an action API here.
+#![allow(clippy::unwrap_used)]
+use super::{incomplete, signal_trials as trials, *};
+use crate::pipeline::review::{Purpose, Work};
+
+const NOW: u64 = 14_000;
+
+fn ambient(a: &mut Archive, n: u64) {
+    let u = clip(100 + n, 13_000, K::Ambient);
+    assert!(a.insert(0, 1_000, &u, NOW, Some(speech(&[]))));
+}
+
+fn diagnostic(a: &mut Archive) -> u64 {
+    assert!(a.insert_incomplete(0, 1_000, &incomplete::meta(1), &incomplete::bytes(), NOW));
+    a.rows.back().unwrap().index
+}
+
+// One result per idle opportunity. Leave no retry pending, even when a
+// transcript fails. Every non-published clip must stay unprompted.
+fn step(a: &mut Archive) -> Option<(u64, SttMode)> {
+    let expiry = a.next_deadline(NOW, Instant::now()).unwrap();
+    let Work { id, purpose, input } = a.next_work("es", NOW, expiry)?;
+    let mode = input.mode();
+    let request = a.rows.iter().find(|r| r.index == id).unwrap().request();
+    assert_eq!(
+        !input.hotwords.is_empty(),
+        request && mode == SttMode::Ambient
+    );
+    match purpose {
+        Purpose::Transcript => a.finish(id, Err(Failure::Quality)),
+        Purpose::Comparison => a.finish_comparison(
+            id,
+            Ok(&TranscribeResponse {
+                model_id: comparison::MODEL.into(),
+                ..response("frase de prueba")
+            }),
+        ),
+        Purpose::Signal(ticket) => {
+            assert!(a.signal_current(id, ticket, NOW));
+            a.finish_signal(id, ticket, Ok(&trials::result("frase de prueba")));
+        }
+        Purpose::Padding { .. } => panic!("not an archive job"),
+    }
+    Some((id, mode))
+}
+
+#[test]
+fn continuous_ambient_input_cannot_block_command_comparisons() {
+    use SttMode::{Ambient, Review, SignalTrial};
+    // A short queue that never empties, then an existing backlog with
+    // older ambient rows ahead of the diagnostic. Replenish before every
+    // decision, including the ones that perform a long comparison.
+    let positions = [0, 8].map(|backlog| {
+        let mut a = Archive::new().unwrap();
+        assert!(a.insert(0, 1_000, &trials::paired(1, K::Command), NOW, None));
+        for n in 0..backlog {
+            ambient(&mut a, n);
+        }
+        let incomplete_id = diagnostic(&mut a);
+        let mut seen = Vec::new();
+        for n in backlog..backlog + 32 {
+            ambient(&mut a, n);
+            seen.push(step(&mut a).unwrap());
+        }
+        let slots = [1, incomplete_id].map(|id| {
+            seen.iter()
+                .enumerate()
+                .filter_map(|(n, &(row, _))| (row == id).then_some(n + 1))
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            seen.iter()
+                .any(|&(id, mode)| id != 1 && id != incomplete_id && mode == Ambient)
+        );
+        // Stop the producer and drain. The total number of jobs per row
+        // must stay unchanged, including after a failed short pass.
+        for _ in seen.len()..2 * a.rows.len() + 6 {
+            seen.push(step(&mut a).unwrap());
+        }
+        assert!(step(&mut a).is_none());
+        for row in &a.rows {
+            let jobs: Vec<_> = seen
+                .iter()
+                .filter_map(|&(id, mode)| (id == row.index).then_some(mode))
+                .collect();
+            if row.session.is_some() {
+                assert_eq!(jobs, [Ambient, Review]);
+            } else {
+                assert_eq!(
+                    jobs,
+                    [Ambient, Review, SignalTrial, SignalTrial, SignalTrial]
+                );
+            }
+            assert!(row.comparison.check == Check::Done);
+        }
+        slots
+    });
+    // All five jobs for each request must already have run before the
+    // producer stops. A successful drain alone would hide starvation.
+    assert!(
+        positions.iter().flatten().all(|slots| slots.len() == 5),
+        "32 slots per stream, [published, incomplete]: {positions:?}"
+    );
+}
+
+#[test]
+fn every_fresh_neutral_precedes_variants_of_an_older_clip() {
+    let mut a = Archive::new().unwrap();
+    for id in [1, 2] {
+        trials::insert(&mut a, &trials::paired(id, K::Command));
+    }
+    let id = diagnostic(&mut a);
+    // Stage the last two primary passes directly to isolate signal ordering.
+    assert_eq!(a.next("es").unwrap().0, id);
+    a.finish(id, Err(Failure::Quality));
+    assert_eq!(a.comparison(NOW).unwrap().0, id);
+    a.finish_comparison(id, Err(Failure::Quality));
+    let first = [(); 3].map(|()| step(&mut a).unwrap());
+    assert_eq!(first, [1, 2, id].map(|row| (row, SttMode::SignalTrial)));
+    for row in trials::page(&mut a)["rows"].as_array().unwrap() {
+        let views = &row["signal_trials"];
+        assert_eq!(views["neutral"]["status"], "done");
+        assert_eq!(views["peak"]["status"], "pending");
+        assert_eq!(views["hp100"]["status"], "pending");
+    }
+}

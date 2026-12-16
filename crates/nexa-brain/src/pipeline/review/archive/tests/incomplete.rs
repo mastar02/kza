@@ -6,7 +6,7 @@ use nexa_proto::v1::ReviewIncomplete;
 const SINCE: u64 = 1_000;
 const NOW: u64 = 14_000;
 
-fn meta(id: u64) -> ReviewIncomplete {
+pub(super) fn meta(id: u64) -> ReviewIncomplete {
     ReviewIncomplete {
         room_id: "fixture".into(),
         utterance_id: format!("5f80a145-b96e-426c-8b5c-b487a17245{id:02}"),
@@ -19,7 +19,7 @@ fn meta(id: u64) -> ReviewIncomplete {
     }
 }
 
-fn bytes() -> Vec<u8> {
+pub(super) fn bytes() -> Vec<u8> {
     0.0625_f32.to_le_bytes().repeat(5080 * 16)
 }
 
