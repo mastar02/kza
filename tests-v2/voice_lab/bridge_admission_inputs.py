@@ -97,6 +97,7 @@ def _slots(rows, order):
         and list(rows) == order
         and all(
             type(i) is int
+            and i == 0
             and value["id"] == k
             and type(value["clip"]) is int
             and value["clip"] == i
@@ -157,6 +158,9 @@ def _receipt(row, read, sha):
         and (read["kind"] == 5 or row.get("multi_rate_gate") is None),
         "invalid_receipt_evidence",
     )
+    # All 2.5.33 receipts must carry multi_rate_gate, including null for
+    # kind 1. Preserve a missing key in the original for the integrity veto
+    # and the exposure report even when no multi-rate gate was applicable.
     # Reuse the existing one-read harness validation for effects and history.
     # Only this temporary copy uses the one-read convention. The original
     # counters are also revalidated by measure.score, including rereads.

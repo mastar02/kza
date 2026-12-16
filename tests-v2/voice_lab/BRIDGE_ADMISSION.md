@@ -198,3 +198,39 @@ python3 -B -m pytest -p no:cacheprovider -q tests-v2/voice_lab/test_bridge_admis
 ruff check --no-cache tests-v2/voice_lab/{bridge_admission*,test_bridge_admission*}.py
 ruff format --check --no-cache tests-v2/voice_lab/{bridge_admission*,test_bridge_admission*}.py
 ```
+## Contrato del esquema v1
+
+Estas precisiones conservan el protocolo y la interfaz `report(banks)`.
+
+- Todos los recibos de este simulador incluyen la clave `multi_rate_gate`
+  (`crates/nexa-brain/tests/voice_lab.rs`, construcción del recibo en
+  `observe`). En un recorte habitual de tipo 1 el valor debe ser nulo.
+  La clave ausente es una anomalía de integridad en **cualquier** recibo,
+  aun en una negativa o cuando ambas vías omitieron el campo. Se informa
+  `missing_field` y se bloquean ambas comparaciones del perfil afectado.
+  Esto también impide que pase el criterio conjunto de los tres perfiles.
+  En tipo 5, una admisión sin `matched` suma el bloqueo de verificación,
+  incluso si la clave existe con valor nulo.
+- `preservation.same_inputs` es el número entero de posiciones habituales
+  cuya captura y lecturas se verificaron en ambas vías. Se coteja el conjunto
+  de posiciones con los WAV de origen habitual. La prueba de captura rechaza
+  cualquier desaparición o sustitución de un recorte habitual y cualquier
+  segunda publicación subordinada. Ambas vías puntuadas admiten únicamente
+  índice de recorte cero. Si difieren los insumos, no se publica un conteo
+  parcial. Por eso `same_inputs` coincide con `ordinary` en informes válidos,
+  aunque `same_decisions` puede ser menor.
+- En `requests`, tanto `hits` como `n` suman únicamente acciones y consultas.
+  Los controles se conservan para medir exposición y riesgo. No aportan
+  ganancias, pérdidas ni aciertos de pedidos.
+- `criteria` es un objeto con tres campos de tipos definidos. Solo
+  `all_new` y `closed_only` son objetos con `passes` booleano y `profiles`.
+  Cada entrada de `profiles` tiene `passes` booleano y `blockers` como lista de
+  códigos. El tercer campo, `zero_new_control_exposure`, es un booleano
+  independiente. Para recorrer las comparaciones usar las dos claves de
+  escenario, no todos los valores de `criteria`.
+- `control_interaction` es un indicador conservador de riesgo. La reproducción
+  `cancelled`, `unconfirmed` o `timeout` impide certificar silencio, incluso
+  sin admisión ni texto. Solo `audible` acredita respuesta con texto y
+  reproducción completada. Los valores de `playback` están limitados a
+  `silent`, `completed` y esos tres estados inciertos. Los de `tail` se
+  validan contra `measure.TAIL_STATES` en captura, lectura y recibo.

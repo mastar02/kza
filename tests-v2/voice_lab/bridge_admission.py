@@ -61,6 +61,8 @@ def _scenario(rows, profile, variant):
         observed.append(decision)
         if row["cohort"] == "control":
             controls.append(decision)
+            # A control can carry risk indicators, never a request gain or loss.
+            continue
         if decision["correct"]:
             successes[row["cohort"]] += 1
         if baseline["correct"] != decision["correct"]:
@@ -70,7 +72,10 @@ def _scenario(rows, profile, variant):
         waves=len(rows),
         actions=_rate(successes["action"], cohorts["action"]),
         queries=_rate(successes["query"], cohorts["query"]),
-        requests=_rate(successes.total(), cohorts["action"] + cohorts["query"]),
+        requests=_rate(
+            successes["action"] + successes["query"],
+            cohorts["action"] + cohorts["query"],
+        ),
         gained_ids=gained,
         lost_ids=lost,
         attributed_gains=sum(r["origin"] == "new" and r["id"] in gained for r in rows),
@@ -79,8 +84,11 @@ def _scenario(rows, profile, variant):
     )
 
 
-def _profile(rows, profile):
+def _profile(rows, profile, validated_slots):
     ordinary = [r for r in rows if r["origin"] == "ordinary"]
+    # The proof labels must describe exactly the ordinary ASR pairs checked
+    # by validate(). BA1 only supports a single clip per observed WAV.
+    require(validated_slots == {(r["id"], 0) for r in ordinary}, "wrong_ordinary_pairs")
     drift = [r for r in ordinary if r["profiles"][profile]["drift"]]
     added = [r for r in rows if r["origin"] == "new"]
     kept = [r for r in added if r["profiles"][profile]["retained"]]
@@ -93,7 +101,7 @@ def _profile(rows, profile):
         excluded=_details(excluded, profile),
         preservation=dict(
             ordinary=len(ordinary),
-            same_inputs=len(ordinary),
+            same_inputs=len(validated_slots),
             same_decisions=len(ordinary) - len(drift),
             drift_ids=[r["id"] for r in drift],
             fields=dict(
@@ -138,25 +146,30 @@ def _run(banks):
     require(type(banks) is dict and banks.keys() == GRID.keys(), "wrong_bridge_banks")
     rows = {}
     by_bank = {}
+    all_slots = set()
     for split in GRID:
         bundle = banks[split]
         reports = validate(split, bundle)
+        # Every current slot has passed the full input comparison by now.
+        slots = frozenset(bundle["current"]["reads"])
+        all_slots.update(slots)
         rows[split] = [
             wave(k, case, bundle, reports) for k, case in bundle["manifest"].items()
         ]
-        by_bank[split] = {p: _profile(rows[split], p) for p in PROFILES}
+        by_bank[split] = {p: _profile(rows[split], p, slots) for p in PROFILES}
     waves = [r for group in rows.values() for r in group]
     require(
         len(waves) == len({r["id"] for r in waves}) == sum(v[0] for v in GRID.values()),
         "wrong_bridge_grid",
     )
-    pooled = {p: _profile(waves, p) for p in PROFILES}
+    pooled = {p: _profile(waves, p, all_slots) for p in PROFILES}
     criteria = {}
     for variant in SCENARIOS:
         profiles = {p: _criteria(by_bank, pooled, p, variant) for p in PROFILES}
         criteria[variant] = dict(
             profiles=profiles, passes=all(v["passes"] for v in profiles.values())
         )
+    # v1 has two scenario objects and one independent exposure boolean.
     criteria["zero_new_control_exposure"] = all(
         not v["new"]["control"]["publications"] for v in pooled.values()
     )

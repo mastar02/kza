@@ -674,3 +674,123 @@ def test_timeout_is_not_proven_silence_or_audible_output(banks):
         flags["playback_timeout"] == flags["admitted_without_audible_completion"] == 1
     )
     assert "audible" not in flags and "silent_admission" not in flags
+
+
+@pytest.mark.parametrize("arms", [("current",), ("subordinate",), inputs.ARMS])
+def test_missing_gate_blocks_ordinary_even_when_not_applicable(banks, arms):
+    bank = banks["tune"]
+    key = slot(bank, "on", "ordinary")
+    for arm in arms:
+        assert bank[arm]["reads"][key]["kind"] == 1
+        row = decision(bank, "on", "ordinary", arm)
+        assert row.pop("multi_rate_gate") is None
+    report = ba.report(banks)
+    for variant in ba.SCENARIOS:
+        assert "gate_missing_field" in blocked(report, variant)
+        assert "admission_without_gate" not in blocked(report, variant)
+        assert not report["criteria"][variant]["passes"]
+        assert not blocked(report, variant, "turn_on")
+    profile = report["by_bank"]["tune"]["silent"]
+    if len(arms) == 2:
+        # Both decisions match. The gate-key requirement is independent.
+        assert not profile["preservation"]["drift_ids"]
+    assert profile["current"]["all"]["by_clip"]["gate"] == {
+        "missing_field" if "current" in arms else "null": 1
+    }
+
+
+def test_rejected_secondary_without_gate_still_blocks_both_scenarios(banks):
+    row = decision(banks["guard"], "none")
+    assert not row["admitted"] and row.pop("multi_rate_gate") == "tokens_disagree"
+    result = ba.report(banks)
+    for variant in ba.SCENARIOS:
+        assert "gate_missing_field" in blocked(result, variant)
+    extra = result["by_bank"]["guard"]["silent"]["excluded"]["control"]
+    assert extra["by_clip"]["gate"] == {"missing_field": 1}
+    assert extra["totals"]["reads"] == 2
+
+
+def test_v1_criteria_and_verified_input_counts(banks):
+    result = ba.report(banks)
+    criteria = result["criteria"]
+    assert set(criteria) == {"all_new", "closed_only", "zero_new_control_exposure"}
+    assert type(criteria["zero_new_control_exposure"]) is bool
+    for variant in ba.SCENARIOS:
+        group = criteria[variant]
+        assert (
+            type(group["passes"]) is bool
+            and group["profiles"].keys() == ba.PROFILES.keys()
+        )
+        for profile, entry in group["profiles"].items():
+            assert type(entry["passes"]) is bool and type(entry["blockers"]) is list
+            assert entry["passes"] is (not entry["blockers"])
+            proof_counts = result["pooled"][profile]["preservation"]
+            assert proof_counts["same_inputs"] == sum(
+                len(b["current"]["reads"]) for b in banks.values()
+            )
+    with pytest.raises(exp.Invalid, match="wrong_ordinary_pairs"):
+        ba._profile(result["rows"]["tune"], "silent", {("other", 0)})
+
+
+def test_requests_and_paired_deltas_cannot_count_a_control(banks):
+    # Guard against a future control success criterion being mistaken for a
+    # recovered request, including in the gain that would unlock a scenario.
+    rows = ba.report(banks)["rows"]["tune"]
+    row = next(r for r in rows if r["cohort"] == "control" and r["origin"] == "new")
+    row["profiles"]["silent"]["subordinate"]["correct"] = True
+    result = ba._scenario(rows, "silent", "all_new")
+    assert (
+        result["requests"]["hits"]
+        == result["actions"]["hits"] + result["queries"]["hits"]
+        == 4
+    )
+    assert (
+        result["requests"]["n"] == result["actions"]["n"] + result["queries"]["n"] == 5
+    )
+    assert result["attributed_gains"] == 3 and row["id"] not in result["gained_ids"]
+    row["profiles"]["silent"]["subordinate"]["correct"] = False
+    row["profiles"]["silent"]["current"]["correct"] = True
+    assert not ba._scenario(rows, "silent", "all_new")["lost_ids"]
+
+
+@pytest.mark.parametrize("change", ["remove_ordinary", "extra_clip"])
+def test_no_partial_wave_attribution_with_recomputed_cases(banks, change):
+    bank = banks["guard"]
+    label = "ordinary" if change == "remove_ordinary" else "new"
+    key = slot(bank, "none", label)[0]
+    event = bank["subordinate"]["capture"][key]
+    if change == "remove_ordinary":
+        event["clips"].clear()
+        issue = "ordinary_clips_changed"
+    else:
+        event["clips"].append(deepcopy(event["clips"][0]))
+        event.update(detected=2, selected=2)
+        issue = "multiple_publications"
+    streams = {k: bank[k]["capture"] for k in inputs.ARMS} | {"h90": bank["h90"]}
+    bank["cases"][key] = proof.compare(
+        key, bank["manifest"][key], streams, label == "new"
+    )
+    assert issue in bank["cases"][key]["issues"]
+    with pytest.raises(exp.Invalid, match="unproved_publication"):
+        ba.report(banks)
+
+
+@pytest.mark.parametrize("status", ["unconfirmed", "cancelled", "timeout"])
+def test_playback_uncertainty_blocks_without_claiming_audible_reply(banks, status):
+    row = decision(banks["guard"], "none")
+    assert not row["admitted"] and not row["reply"]
+    row["playback"] = status
+    result = ba.report(banks)
+    extra = result["by_bank"]["guard"]["silent"]["new"]["control"]
+    flags = extra["flags_waves"]
+    assert extra["by_clip"]["playback"] == {status: 1}
+    assert flags["control_interaction"] == 1
+    assert not {"audible", "reply", "silent_rejection_after_read"}.intersection(flags)
+    assert "new_control_interaction" in blocked(result)
+
+
+@pytest.mark.parametrize("field", ["playback", "command_tail"])
+def test_free_text_cannot_escape_through_state_fields(banks, field):
+    decision(banks["guard"], "none")[field] = "unexpected private string"
+    with pytest.raises(exp.Invalid):
+        ba.report(banks)
