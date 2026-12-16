@@ -134,6 +134,7 @@ def configure(name, root, factory):
     )
     if name == "rnnte":
         return factory.from_transducer(
+            model_type="nemo_transducer",
             joiner=local("joiner.int8.onnx"),
             sample_rate=16000,
             feature_dim=80,

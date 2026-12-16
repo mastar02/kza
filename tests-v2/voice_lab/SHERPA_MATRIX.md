@@ -35,6 +35,12 @@ CPU, dos hilos y decodificación voraz. Sin GPU ni acceso administrativo.
 Audio mono a 16 kHz, sin nuevo preprocesamiento, VAD, indicaciones, palabras
 favorecidas ni cambio de vocabulario. Los dos FastConformer españoles
 usan 80 bandas y Canary 128. Para Canary fijar origen y destino `es`.
+El transductor de NeMo requiere `model_type="nemo_transducer"` para
+[seleccionar su adaptador](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/sherpa-onnx/csrc/offline-recognizer-impl.cc).
+En la puesta a punto con ceros el adaptador genérico se detuvo al
+buscar `vocab_size` en el decodificador. El metadato de este paquete
+está en el codificador. Se corrigió el adaptador antes del primer ensayo
+con frases, sin tocar los pesos, las señales ni la forma de puntuarlas.
 Para Cohere fijar `es` con puntuación y normalización inversa por defecto.
 Mantener la configuración del exportador si el modelo es monolingüe o
 no admite idioma. Ningún otro audio se pasa a un flujo de reconocimiento.
