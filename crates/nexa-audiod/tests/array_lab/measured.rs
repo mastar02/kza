@@ -20,6 +20,10 @@ use super::{Input, Plan, Trial, replay, synthesize};
 #[path = "measured/rank.rs"]
 mod rank;
 
+#[cfg(all(feature = "voice-lab", unix))]
+#[path = "measured/tempo.rs"]
+mod tempo;
+
 #[path = "measured/witness.rs"]
 pub(super) mod witness;
 
