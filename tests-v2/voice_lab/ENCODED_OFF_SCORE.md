@@ -82,3 +82,32 @@ esa mejora. Con contexto perdido dos ondas idénticas no permiten conocer
 la intención. Las variantes de una voz están correlacionadas. El informe
 es agregado, sin identificadores de ejemplos, frases, huellas ni vectores.
 Este ensayo no transcribe, no concede permisos y no autoriza acciones.
+
+## Cómo leer el informe
+
+En `leave_one_template_out` y `all_fit` hay dos bancos, `fit` y
+`validation`. En cada uno, `primary` y `extras` contienen `pairs`,
+`ranking`, `methods` y `changes`. Los desgloses `by_group`, `by_form`,
+`by_profile` y `controls` conservan estas mismas métricas para cada
+categoría presente. Las claves de forma y grupo pertenecen al repertorio
+fijo del banco. En `controls`, `negations` incluye la corrección final,
+`quotes` incluye cita y mención audibles y `removed_quote` mantiene aparte
+los gemelos sin contexto.
+
+- `ranking.positive_higher` cuenta pares con margen mayor para el objetivo.
+  Los otros resultados son `negative_higher` y `ties`.
+- Dentro de `methods`, `margin_and_turbo` y `strict_and_turbo` representan
+  las intersecciones. Para cada método, `target_only`, `both`,
+  `control_only` y `neither` suman `pairs`. Tanto `sensitivity_pct` como
+  `false_alarm_pct` usan ese denominador y se redondean a dos decimales.
+- En `changes`, el primer término de cada clave se compara contra el
+  segundo. `pairs_gained` y `pairs_lost` cuentan entradas y salidas de
+  `target_only`. `target_gained` y `target_lost` cuentan cambios en el
+  lado objetivo, y `contrast_added` y `contrast_removed` en el distractor.
+
+Pruebas sin pesos ni audio desde la raíz del proyecto, con un hilo de BLAS.
+
+```sh
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python -B -m pytest -p no:cacheprovider -q tests-v2/voice_lab/test_encoded_off_score.py
+```
