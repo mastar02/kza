@@ -1005,7 +1005,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let choices = request.metadata().get_all("x-nexa-probe-coverage");
         let mut modes = choices.iter();
         let mode = modes.next().and_then(|v| v.to_str().ok());
-        if let Some(mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9" | "hf10")) = mode
+        if let Some(mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9" | "hf10" | "hf12")) = mode
             && modes.next().is_none()
             && request
                 .extensions()
@@ -1325,18 +1325,108 @@ fn audio_status(error: AudioError) -> Status {
     }
 }
 
+// HF12 compares S16 and the post-ring flag rather than requiring agreement.
+// Widen before every sum or product. The differences below are guarded by
+// the joint bounds on frames and by component-wise subset checks.
+fn valid_raw_pairs(floor: &nexa_proto::v1::PrivateChannelFloor) -> bool {
+    let Some(r) = floor.raw_pairs.as_ref() else {
+        return false;
+    };
+    let [t, low, z, unit, pz, pu, both, mismatch] = [
+        floor.paired_frames,
+        floor.low_frames,
+        r.live_zero,
+        r.live_unit,
+        r.peer_zero,
+        r.peer_unit,
+        r.both_floor,
+        r.mismatch,
+    ]
+    .map(u128::from);
+    let live = z + unit;
+    let peer = pz + pu;
+    if t == 0
+        || low > t
+        || live > t
+        || peer > t
+        || both > live.min(peer)
+        || live + peer > t + both
+        || mismatch < live.abs_diff(low)
+        || mismatch > (live + low).min(2 * t - live - low)
+        || mismatch % 2 != (live + low) % 2
+    {
+        return false;
+    }
+    let possible = |[varying, raised, strong]: [u128; 3], nonzero: u128, above: u128| {
+        strong <= raised && raised <= varying && varying <= 4 * nonzero && raised <= 4 * above
+    };
+    let left = [r.live_varying, r.live_raised, r.live_strong].map(u128::from);
+    let all = [r.peer_varying, r.peer_raised, r.peer_strong].map(u128::from);
+    let inside = [
+        r.during_floor_varying,
+        r.during_floor_raised,
+        r.during_floor_strong,
+    ]
+    .map(u128::from);
+    if !possible(left, t - z, t - live)
+        || !possible(all, t - pz, t - peer)
+        || !possible(inside, live, live - both)
+        || inside.iter().zip(all).any(|(&i, n)| i > n)
+    {
+        return false;
+    }
+    let outside = std::array::from_fn(|i| all[i] - inside[i]);
+    let during_zero = u128::from(r.during_zero_varying);
+    if !possible(outside, t - live, t - live - (peer - both))
+        || during_zero > 4 * z
+        || during_zero > inside[0]
+        || inside[0] - during_zero > 4 * unit
+    {
+        return false;
+    }
+
+    // The number of zero peer frames inside the live floor is unknown.
+    // Bound it from both sides. Variable blocks during zero and unit live
+    // frames need disjoint nonzero peer frames, even at partial occupancy.
+    // These tests are necessary conditions, not a full reconstruction.
+    let lower = both
+        .saturating_sub(pu)
+        .max((pz + outside[0].div_ceil(4)).saturating_sub(t - live));
+    let during_unit = inside[0] - during_zero;
+    let required = during_zero.div_ceil(4) + during_unit.div_ceil(4);
+    if required > live || lower > both.min(pz).min(live - required) {
+        return false;
+    }
+
+    // Raised blocks need peers above the floor. Fill those frames with
+    // groups of four, then at most one remainder from each live stratum.
+    let slots = live - both;
+    let full = during_zero / 4 + during_unit / 4;
+    let capacity = if slots <= full {
+        4 * slots
+    } else if slots == full + 1 {
+        4 * full + (during_zero % 4).max(during_unit % 4)
+    } else {
+        inside[0]
+    };
+    inside[1] <= capacity
+}
+
 // Only project the requested extension of the shared private block.
 // An explicit empty peer message witnesses a measurement with zero opportunities.
 fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<PrivateWakeCoverage> {
     if mode != "pc2" {
         counts.starts = None;
     }
-    if mode != "hf10"
-        && let Some(floor) = &mut counts.channel_floor
+    if let Some(floor) = &mut counts.channel_floor
+        && mode != "hf12"
     {
-        floor.soft_voice = None;
-        if mode != "hf9" {
-            floor.soft = None;
+        floor.raw_pairs = None;
+        if mode != "hf10" {
+            floor.soft_voice = None;
+            if mode != "hf9" {
+                floor.soft = None;
+            }
         }
     }
     match mode {
@@ -1347,7 +1437,7 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
                 floor.early_voice = None;
             }
         }
-        "hf5" | "hf6" | "hf9" | "hf10" => {
+        "hf5" | "hf6" | "hf9" | "hf10" | "hf12" => {
             let floor = counts.channel_floor.as_mut()?;
             floor.peer_voice.as_ref()?;
             if mode == "hf5" {
@@ -1355,7 +1445,7 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
             } else {
                 floor.early_voice.as_ref()?;
             }
-            if matches!(mode, "hf9" | "hf10") {
+            if matches!(mode, "hf9" | "hf10" | "hf12") {
                 let soft = floor.soft.as_ref()?;
                 if floor.paired_frames == 0
                     || floor.paired_frames > counts.measured_frames
@@ -1365,13 +1455,14 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
                 {
                     return None;
                 }
-                if mode == "hf10" {
+                if matches!(mode, "hf10" | "hf12") {
                     // Every window spends 25 different soft pairs. A
                     // discontinuity can discard a partially filled window.
                     let voice = floor.soft_voice.as_ref()?;
                     if voice.opportunities > soft.frames / 25
                         || voice.assessed > voice.opportunities
                         || voice.speech_like > voice.assessed
+                        || (mode == "hf12" && !valid_raw_pairs(floor))
                     {
                         return None;
                     }
@@ -1663,6 +1754,223 @@ mod tests {
             project_coverage(PrivateWakeCoverage::default(), "hf10"),
             None
         );
+    }
+
+    fn hf12_report() -> PrivateWakeCoverage {
+        use nexa_proto::v1::{PrivateChannelFloor, PrivateRawPairs};
+        PrivateWakeCoverage {
+            measured_frames: 750,
+            starts: Some(Default::default()),
+            channel_floor: Some(PrivateChannelFloor {
+                paired_frames: 6,
+                low_frames: 4,
+                peer_voice: Some(Default::default()),
+                early_voice: Some(Default::default()),
+                soft: Some(Default::default()),
+                soft_voice: Some(Default::default()),
+                // Same hand-counted aggregate as the mixed S16 meter test.
+                raw_pairs: Some(PrivateRawPairs {
+                    live_zero: 2,
+                    live_unit: 2,
+                    peer_zero: 2,
+                    peer_unit: 1,
+                    both_floor: 2,
+                    mismatch: 2,
+                    live_varying: 10,
+                    live_raised: 2,
+                    live_strong: 1,
+                    peer_varying: 12,
+                    peer_raised: 9,
+                    peer_strong: 6,
+                    during_floor_varying: 8,
+                    during_floor_raised: 5,
+                    during_floor_strong: 2,
+                    during_zero_varying: 3,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hf12_is_opt_in_only_and_requires_all_hf10_fields_and_checks() {
+        let full = hf12_report();
+        let mut previous = full;
+        previous.channel_floor.as_mut().unwrap().raw_pairs = None;
+        assert!(project_coverage(previous, "hf12").is_none());
+        assert_eq!(
+            project_coverage(full, "hf12"),
+            Some(PrivateWakeCoverage {
+                starts: None,
+                ..full
+            })
+        );
+        for mode in ["pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10"] {
+            let old = project_coverage(previous, mode).unwrap();
+            assert_eq!(project_coverage(full, mode), Some(old));
+        }
+        assert_eq!(project_coverage(full, "hf11"), None);
+        for i in 0..8 {
+            let mut broken = full;
+            let f = broken.channel_floor.as_mut().unwrap();
+            match i {
+                0 => f.peer_voice = None,
+                1 => f.early_voice = None,
+                2 => f.soft = None,
+                3 => f.soft_voice = None,
+                4 => f.soft_voice.as_mut().unwrap().opportunities = 1,
+                5 => f.paired_frames = 751,
+                6 => f.soft.as_mut().unwrap().frames = 3,
+                _ => broken.channel_floor = None,
+            }
+            assert_eq!(project_coverage(broken, "hf12"), None);
+        }
+        // A measured all-zero message is retained only with a denominator.
+        let mut empty = full;
+        let f = empty.channel_floor.as_mut().unwrap();
+        f.raw_pairs = Some(Default::default());
+        f.low_frames = 0;
+        assert!(project_coverage(empty, "hf12").is_some());
+        empty.channel_floor.as_mut().unwrap().paired_frames = 0;
+        assert!(project_coverage(empty, "hf12").is_none());
+    }
+
+    #[test]
+    fn hf12_rejects_impossible_raw_partitions_without_hiding_older_views() {
+        let full = hf12_report();
+        for i in 0..22 {
+            let mut broken = full;
+            let f = broken.channel_floor.as_mut().unwrap();
+            let r = f.raw_pairs.as_mut().unwrap();
+            match i {
+                0 => r.live_unit = u64::MAX,
+                1 => r.peer_zero = u64::MAX,
+                2 => r.both_floor = 0,
+                3 => r.both_floor = 4,
+                4 => r.mismatch = 1, // incompatible parity
+                5 => r.mismatch = 6, // intersection too small
+                6 => {
+                    f.low_frames = 2;
+                    r.mismatch = 0;
+                }
+                7 => r.live_strong = 3,
+                8 => r.live_raised = 9,
+                9 => r.live_varying = 17,
+                10 => r.peer_strong = 10,
+                11 => r.peer_raised = 13,
+                12 => r.peer_varying = 17,
+                13 => r.during_floor_varying = 13,
+                14 => r.during_floor_raised = 4, // five raised blocks outside, at most four
+                15 => r.during_floor_strong = 0, // more strong than raised outside
+                16 => r.during_floor_strong = 6,
+                17 => r.during_zero_varying = 9,
+                18 => r.during_floor_varying = 10, // outside: two varying, four raised
+                19 => {
+                    r.live_zero = 0;
+                    r.live_unit = 4;
+                    r.live_raised = 0;
+                    r.live_strong = 0;
+                }
+                20 => {
+                    r.live_zero = 3;
+                    r.live_unit = 1;
+                } // five varying during one unit frame
+                _ => r.during_floor_raised = u64::MAX,
+            }
+            assert_eq!(project_coverage(broken, "hf12"), None, "mutation {i}");
+            let mut legacy = broken;
+            legacy.channel_floor.as_mut().unwrap().raw_pairs = None;
+            assert_eq!(
+                project_coverage(broken, "hf10"),
+                project_coverage(legacy, "hf10")
+            );
+            assert!(project_coverage(broken, "hf10").is_some());
+        }
+    }
+
+    #[test]
+    fn hf12_zeros_and_variable_blocks_must_fit_the_same_joint_partition() {
+        use nexa_proto::v1::PrivateRawPairs;
+        let check = |total, live, units, during, zero, outside| {
+            let mut report = hf12_report();
+            let f = report.channel_floor.as_mut().unwrap();
+            f.paired_frames = total;
+            f.low_frames = live;
+            f.raw_pairs = Some(PrivateRawPairs {
+                live_zero: 1,
+                live_unit: live - 1,
+                peer_zero: 1,
+                peer_unit: units,
+                both_floor: 1,
+                peer_varying: during + outside,
+                during_floor_varying: during,
+                during_zero_varying: zero,
+                ..Default::default()
+            });
+            project_coverage(report, "hf12").is_some()
+        };
+        // The only shared floor must have a zero peer, unless a unit exists.
+        assert!(!check(2, 1, 0, 1, 1, 0));
+        assert!(check(2, 1, 1, 1, 1, 0));
+        // Two blocks may fit one frame, except across the zero/unit split.
+        assert!(check(3, 2, 0, 2, 0, 0));
+        assert!(check(3, 2, 0, 2, 2, 0));
+        assert!(!check(3, 2, 0, 2, 1, 0));
+        // A fifth block outside rules out the last placement of the zero.
+        assert!(check(4, 2, 1, 2, 1, 4));
+        assert!(!check(4, 2, 1, 2, 1, 5));
+    }
+
+    #[test]
+    fn hf12_raised_blocks_cannot_borrow_a_slot_across_zero_and_unit_frames() {
+        use nexa_proto::v1::PrivateRawPairs;
+        let check = |raised, both| {
+            let mut report = hf12_report();
+            let f = report.channel_floor.as_mut().unwrap();
+            f.paired_frames = 2;
+            f.low_frames = 2;
+            f.raw_pairs = Some(PrivateRawPairs {
+                live_zero: 1,
+                live_unit: 1,
+                peer_unit: both,
+                both_floor: both,
+                peer_varying: 2,
+                peer_raised: raised,
+                during_floor_varying: 2,
+                during_floor_raised: raised,
+                during_zero_varying: 1,
+                ..Default::default()
+            });
+            project_coverage(report, "hf12").is_some()
+        };
+        assert!(check(1, 1));
+        assert!(!check(2, 1));
+        assert!(check(2, 0));
+    }
+
+    #[test]
+    fn hf12_accepts_maximum_intersections_and_uses_widened_frame_bounds() {
+        use nexa_proto::v1::PrivateRawPairs;
+        let mut full = hf12_report();
+        full.measured_frames = u64::MAX;
+        let f = full.channel_floor.as_mut().unwrap();
+        f.paired_frames = u64::MAX;
+        f.low_frames = u64::MAX;
+        f.raw_pairs = Some(PrivateRawPairs {
+            live_unit: u64::MAX,
+            peer_unit: u64::MAX,
+            both_floor: u64::MAX,
+            live_varying: u64::MAX,
+            peer_varying: u64::MAX,
+            during_floor_varying: u64::MAX,
+            ..Default::default()
+        });
+        assert!(project_coverage(full, "hf12").is_some());
+        let f = full.channel_floor.as_mut().unwrap();
+        let r = f.raw_pairs.as_mut().unwrap();
+        r.both_floor -= 1;
+        assert!(project_coverage(full, "hf12").is_none());
     }
 
     #[test]

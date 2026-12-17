@@ -1,9 +1,11 @@
-//! HF4–HF10. Only totals in a complete grant-bound coverage block can be read.
+//! HF4–HF12. Only totals in a complete grant-bound coverage block can be read.
 use super::Floor;
 use crate::channel_comparison::{Frame, Totals};
 use crate::dsp::FRAME_SAMPLES;
 use crate::signal_watchdog::RUN_FRAMES;
 use nexa_proto::v1::{PrivateChannelFloor, PrivatePeerVoice};
+
+mod raw;
 
 /// Travel with the authenticated span. By completion the live streak may
 /// have ended or moved to a different band.
@@ -45,15 +47,18 @@ impl Meter {
         let Some((level, Some(frame))) = pair else {
             // A missing stereo observation is outside paired_frames. In
             // contrast, an admitted pair without HF6 support would give a
-            // partial denominator. Never resume HF9/HF10 in those totals.
+            // partial denominator. Never resume HF9/HF10/HF12 in those totals.
             if pair.is_some() {
                 self.totals.soft = None;
                 self.totals.soft_voice = None;
+                self.totals.raw_pairs = None;
             }
             self.soft_consecutive = 0;
             self.batch = None;
             return None;
         };
+        // Account for every admitted pair before either band selects a window.
+        raw::observe(&mut self.totals, frame.s16(level));
         // A valid pair and a configured peer distinguish a measured zero
         // in each band from absence of the diagnostic.
         self.totals.peer_voice.get_or_insert_default();
@@ -198,6 +203,7 @@ mod tests {
                     early_voice: None,
                     soft: None,
                     soft_voice: None,
+                    raw_pairs: None,
                 }
             );
             m.observe(None);
@@ -270,6 +276,7 @@ mod tests {
                 early_voice: None,
                 soft: None,
                 soft_voice: None,
+                raw_pairs: None,
             },
         };
         let before = m.totals;
