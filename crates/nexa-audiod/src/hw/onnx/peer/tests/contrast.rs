@@ -14,9 +14,14 @@ fn sha256(bytes: &[u8]) -> Result<String, std::fmt::Error> {
     Ok(output)
 }
 
-#[test]
-#[ignore = "HF5-C: pinned synthetic grid, local Python and local Silero required"]
-fn measured_peer_windows() -> Result<(), Box<dyn std::error::Error>> {
+mod context;
+
+struct Grid {
+    pcm: Vec<u8>,
+    hashes: Vec<String>,
+}
+
+fn sealed_grid() -> Result<Grid, Box<dyn std::error::Error>> {
     let root = std::env::var_os("NEXA_LAB_ROOT").ok_or("missing lab")?;
     let python = std::env::var_os("NEXA_LAB_PYTHON").ok_or("missing interpreter")?;
     let lab = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests-v2/voice_lab");
@@ -42,6 +47,17 @@ for _, raw, _ in windows(Path(sys.argv[2])):
         .collect::<Result<Vec<_>, _>>()?;
     let order = hashes.join("\n") + "\n";
     assert_eq!(sha256(order.as_bytes())?, ORDER);
+    Ok(Grid {
+        pcm: output.stdout,
+        hashes,
+    })
+}
+
+#[test]
+#[ignore = "HF5-C: pinned synthetic grid, local Python and local Silero required"]
+fn measured_peer_windows() -> Result<(), Box<dyn std::error::Error>> {
+    let Grid { pcm, hashes } = sealed_grid()?;
+    let data = pcm.as_chunks::<BYTES>().0.iter();
     let model = local_model()?;
     let observer = Model::load(&model).ok_or("calibration mismatch")?;
     let mut costs = Vec::with_capacity(WINDOWS);
