@@ -62,6 +62,14 @@ LIVE_FILES = {
     "paired/incomplete/coverage/floor/activity.rs": "9765128ff55f946350eb96cd8dfda6d19e78cb76561e9438c9d2b189f355443d",
     "runtime.rs": "3f2ffd18e7f1d0e157e9ddb72e13a0576458b01f639dd2a99f62d077d9b48883",
 }
+# 1553dd2a. HW17 may inspect a filled queue without consuming its PCM.
+# Bind both the read cursor and the point where recovery uses its witness.
+QUEUE_BASE = "c3ed2787663ffd773b39c8b767e551542398a43bdc3a66ce5beec119f2f07a7e"
+QUEUE_FILES = {
+    **LIVE_FILES,
+    "runtime.rs": "74fb8cfed3e6b9818cd55b090fe1ca52c95de30905d2a6dd454add0e1f91dd49",
+    "ring.rs": "c44b23cb5e3cb35f270cf4d661905e4e3c8696cdb6be55d551705fcd3c1d9d0b",
+}
 ORT = "1.24.3"
 ITEMS = {
     0: "on",
@@ -96,7 +104,12 @@ def _source():
     paths.extend([exp.LAB / "peer_voice.py", exp.LAB / "PEER_VOICE.md"])
     baseline = {p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in paths}
     signature = sha(encode(baseline))
-    additions = {RAW_BASE: RAW_FILES, MIXED_BASE: MIXED_FILES, LIVE_BASE: LIVE_FILES}
+    additions = {
+        RAW_BASE: RAW_FILES,
+        MIXED_BASE: MIXED_FILES,
+        LIVE_BASE: LIVE_FILES,
+        QUEUE_BASE: QUEUE_FILES,
+    }
     if signature in additions:
         files = additions[signature]
         for relative, pin in files.items():

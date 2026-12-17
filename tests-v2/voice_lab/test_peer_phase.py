@@ -225,13 +225,32 @@ def test_soft_counter_requires_the_exact_channel_floor(monkeypatch, floor):
 
 
 @pytest.mark.parametrize(
-    "legacy,target",
-    [(False, k) for k in study.LIVE_FILES] + [(True, k) for k in study.MIXED_FILES],
+    "version,target",
+    [
+        (v, k)
+        for v, files in [
+            (16, study.MIXED_FILES),
+            (18, study.LIVE_FILES),
+            (19, study.QUEUE_FILES),
+        ]
+        for k in files
+    ],
 )
-def test_new_floor_requires_all_the_paired_s16_sources(monkeypatch, legacy, target):
-    if legacy:
+def test_new_floor_requires_all_the_paired_s16_sources(monkeypatch, version, target):
+    if version == 16:
         legacy_readers(monkeypatch)
-    expected = study.MIXED_FILES if legacy else study.LIVE_FILES
+    elif version == 18:
+        old = {
+            "signal_watchdog.rs": "3e12674f560daa3db5b568b42aff19f63b9672e431c4d2cc838c50624646b26d",
+            "runtime.rs": study.LIVE_FILES["runtime.rs"],
+        }
+        actual = study.exp.digest
+        monkeypatch.setattr(
+            study.exp, "digest", lambda path: old.get(path.name) or actual(path)
+        )
+    expected = {16: study.MIXED_FILES, 18: study.LIVE_FILES, 19: study.QUEUE_FILES}[
+        version
+    ]
     monkeypatch.setattr(hf, "_source", dict)
     base = study.exp.ROOT / "crates/nexa-audiod/src"
     info = study._source()["hf6"]
