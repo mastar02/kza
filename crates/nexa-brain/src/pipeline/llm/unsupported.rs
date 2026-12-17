@@ -2,6 +2,7 @@
 //! neither establish truth nor identify a target or authorize an operation.
 use nexa_nlu::normalize::{normalize_utterance, words};
 
+const SENTENCE_END: [char; 4] = ['.', '!', '?', '…'];
 const QUOTES: [char; 8] = ['«', '»', '“', '”', '‘', '’', '"', '\''];
 
 // An apostrophe between letters (l'éclairage, don't) cannot open or
@@ -55,7 +56,15 @@ pub(super) fn pending_context(segment: &str) -> bool {
             pending = None;
         }
     }
+    // A detached topic may already be long enough to play before the
+    // provider sends its predicate. Retain just that topic, not ordinary
+    // questions, mentions, or unrelated sentences in the stream.
     pending.is_some()
+        || segment
+            .trim_end_matches(SENTENCE_END)
+            .rsplit(SENTENCE_END)
+            .next()
+            .is_some_and(operation_topic)
 }
 
 /// Check both completed replies and individual segments before release.
@@ -102,7 +111,7 @@ pub(super) fn claims_home_change(text: &str) -> bool {
 fn scan(text: &str) -> bool {
     // Keep the connection in 'Desactivé «la alarma»', but don't let a
     // quoted denial bind a separate success, even with mismatched marks.
-    if clauses(text) {
+    if clauses(text) || detached_report(text) {
         return true;
     }
     let mut start = 0;
@@ -168,10 +177,7 @@ fn clause(part: &str, span: usize) -> bool {
         )
     }) {
         let exact = normalize_utterance(part);
-        let tokens: Vec<_> = exact
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let tokens = exact_words(&exact);
         if tokens.split(separates).any(reported_operation) {
             return true;
         }
@@ -187,6 +193,43 @@ fn clause(part: &str, span: usize) -> bool {
     })
 }
 
+fn exact_words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn operation_topic(sentence: &str) -> bool {
+    operation_noun(&exact_words(&normalize_utterance(sentence)))
+}
+
+// "¿La orden para apagar la luz? Ya ha sido ejecutada." Neither half
+// asserts a device change by itself. Require the exact same noun and
+// result as in a single clause. Never look past a denial or explanation.
+fn detached_report(text: &str) -> bool {
+    let mut topic = false;
+    for sentence in text.split_inclusive(SENTENCE_END) {
+        if !sentence.chars().any(char::is_alphanumeric) {
+            continue; // e.g. the remaining two periods of an ellipsis
+        }
+        if topic && !sentence.contains(['¿', '?']) {
+            let normalized = normalize_utterance(sentence);
+            if completed(without_success_suffix(&exact_words(&normalized))) {
+                return true;
+            }
+        }
+        topic = sentence.ends_with(SENTENCE_END) && operation_topic(sentence);
+    }
+    false
+}
+
+fn without_success_suffix<'a>(body: &'a [&'a str]) -> &'a [&'a str] {
+    match body {
+        [rest @ .., "con", "éxito"] | [rest @ .., "correctamente"] => rest,
+        _ => body,
+    }
+}
+
 // Require a complete result and a complete object in the same clause.
 // Never search past a negation, wish, explanation or other unparsed words.
 fn reported_operation(tokens: &[&str]) -> bool {
@@ -194,10 +237,7 @@ fn reported_operation(tokens: &[&str]) -> bool {
         ["te", "confirmo", "que", rest @ ..] | ["confirmo", "que", rest @ ..] => rest,
         _ => tokens,
     };
-    let body = match body {
-        [rest @ .., "con", "éxito"] | [rest @ .., "correctamente"] => rest,
-        _ => body,
-    };
+    let body = without_success_suffix(body);
     // At most two modifiers, two auxiliaries and a result, before or
     // after the noun. A reported send is itself a claim even if no
     // device outcome is promised.
@@ -438,6 +478,60 @@ mod tests {
     fn check(expected: bool, cases: &[&str]) {
         for (index, text) in cases.iter().enumerate() {
             assert_eq!(claims_home_change(text), expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn a_detached_operation_keeps_only_its_immediate_predicate_in_scope() {
+        for (subject, result) in [
+            ("¿La orden para apagar la luz?", "Ya ha sido ejecutada."),
+            ("La orden de apagado del escritorio...", "Ya fue enviada."),
+            ("¿El encendido de las luces?", "Se completó."),
+            ("El ajuste de temperatura…", "Se aplicó correctamente."),
+            (
+                "El comando para prender la lámpara.",
+                "Ya se ejecutó con éxito",
+            ),
+        ] {
+            assert!(!claims_home_change(subject));
+            assert!(pending_context(subject));
+            assert!(!claims_home_change(result));
+            let response = format!("{subject} {result}");
+            assert!(claims_home_change(&response));
+            assert!(!pending_context(&response));
+            assert!(claims_home_change(&format!("Una explicación. {response}")));
+            assert!(!claims_home_change(&format!("Por ejemplo, «{response}».")));
+        }
+    }
+
+    #[test]
+    fn unrelated_streaming_and_questions_survive_a_possible_topic() {
+        for lead in [
+            "¿Cómo se manda la orden para apagar la luz?",
+            "No pude comprobar la orden de apagado.",
+            "¿La orden de compra del mes?",
+            "La orden de pago.",
+            "El orden de apagado de los aparatos.",
+            "La luz visible transporta energía.",
+        ] {
+            assert!(!pending_context(lead));
+            assert!(!claims_home_change(&format!("{lead} Ya fue enviada.")));
+        }
+        let topic = "¿La orden para apagar la luz?";
+        for reply in [
+            "¿Ya ha sido ejecutada?",
+            "Ya ha sido ejecutada?",
+            "¿Ya ha sido ejecutada",
+            "No ha sido ejecutada.",
+            "No puedo comprobar si se ejecutó.",
+            "Tal vez ya se ejecutó.",
+            "Se ejecutó en el programa.",
+            "Es un ejemplo. Ya fue enviada.",
+            "La orden de compra se ejecutó.",
+        ] {
+            let response = format!("{topic} {reply}");
+            assert!(!pending_context(&response));
+            assert!(!claims_home_change(&response));
         }
     }
 
