@@ -1,0 +1,318 @@
+//! FJ1-R. Native capture and ordinary Brain in one test process. Commands
+//! alone use the isolated recognizer. The rest of the house is a fixture.
+#[path = "journey/array.rs"]
+mod array;
+#[path = "journey/house.rs"]
+mod house;
+#[path = "journey/input.rs"]
+mod input;
+#[path = "journey/links.rs"]
+mod links;
+
+use super::{Event, Harness, Result, configure, operator, prepare, v1};
+use array::Rig;
+use futures_util::StreamExt;
+use input::{Case, Source};
+use links::{Audio, Speech, Trace};
+use nexa_brain::clients::{UdsMl, channel};
+use nexa_household::Clock;
+use nexa_proto::v1::ml_service_client::MlServiceClient;
+use ring::digest::{SHA256, digest};
+use serde_json::{Value, json};
+use std::{collections::HashSet, io::Write, sync::Arc, time::Duration};
+use tokio::time::{Instant, sleep_until, timeout};
+
+fn sha(data: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for b in digest(&SHA256, data).as_ref() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+async fn review(h: &mut Harness) -> Result<String> {
+    let state = h
+        .client
+        .get_command_review(v1::ActorRequest {
+            actor: Some(operator()),
+        })
+        .await?
+        .into_inner();
+    if !state.enabled
+        || !state.private_mode
+        || state.persistence_failed
+        || state.revision.is_empty()
+        || h.config.core.audio.voice_evaluation_only
+        || state.voice_evaluation_only == Some(true)
+    {
+        return Err("expected ordinary synthetic private dispatch".into());
+    }
+    Ok(state.revision)
+}
+
+async fn catalog(h: &mut Harness) -> Result<Value> {
+    let c = h
+        .client
+        .get_home_catalog(v1::GetHomeCatalogRequest {
+            actor: Some(super::actor(super::Role::Home, &[super::P::HomeRead])),
+        })
+        .await?
+        .into_inner();
+    let entities: Vec<_> = c
+        .entities
+        .iter()
+        .map(|e| {
+            json!({
+                "id":e.entity_id,"state":e.state,"available":e.available,
+                "brightness_pct":e.brightness_pct,"at":e.observed_at_unix_ms,
+            })
+        })
+        .collect();
+    Ok(
+        json!({"stale":c.stale,"entities":entities,"age_ms":c.snapshot_age_ms,
+        "valid_for_ms":c.valid_for_ms,"observed_ms":c.observed_at_unix_ms}),
+    )
+}
+
+async fn receipts(h: &mut Harness) -> Result<Value> {
+    let items = h
+        .client
+        .list_ha_actions(v1::ListHaActionsRequest {
+            actor: Some(operator()),
+            limit: 128,
+        })
+        .await?
+        .into_inner()
+        .receipts;
+    if items.len() >= 128 {
+        return Err("possible truncation of synthetic actions".into());
+    }
+    let mut receipts = Vec::new();
+    let mut roots = Vec::new();
+    for r in items {
+        let effects: Vec<_> = r
+            .effects
+            .iter()
+            .map(|e| {
+                json!({
+                    "entity_id":e.entity_id,"operation":e.operation,"status":e.status,
+                })
+            })
+            .collect();
+        receipts.push(json!({"entity_id":r.entity_id,"operation":r.operation,"status":r.status,"effects":effects}));
+        roots.push(json!({"request_id":r.request_id,"at":r.completed_at_unix_ms}));
+    }
+    Ok(json!({"receipts":receipts,"roots":roots}))
+}
+
+#[derive(Default)]
+struct Events {
+    turns: HashSet<String>,
+    accepted: HashSet<String>,
+    ended: HashSet<String>,
+}
+
+impl Events {
+    fn note(&mut self, trace: &Trace, event: v1::LiveRuntimeEvent) -> Result {
+        let kind = event.kind();
+        if !matches!(kind, Event::Turn | Event::Tts | Event::Wake) {
+            return Ok(());
+        }
+        let body: Value = serde_json::from_str(&event.payload_json)?;
+        let id = event.conversation_id;
+        let key = if kind == Event::Turn {
+            self.turns.insert(id.clone());
+            if body["admitted"] == true {
+                self.accepted.insert(id.clone());
+            }
+            "turn"
+        } else if kind == Event::Tts {
+            // Closing an observation is distinct from proving successful playback.
+            if matches!(
+                body["status"].as_str(),
+                Some("completed" | "cancelled" | "unconfirmed")
+            ) {
+                self.ended.insert(id.clone());
+            }
+            "tts"
+        } else {
+            "wake"
+        };
+        trace.record(key,json!({"id":id,"room":event.room_id,"emitted_ms":event.emitted_at_unix_ms,"value":body}));
+        Ok(())
+    }
+
+    fn observed(&self, commands: &[String]) -> bool {
+        commands.iter().all(|id| self.turns.contains(id)) && self.accepted.is_subset(&self.ended)
+    }
+}
+
+// Read concurrently with the native feed, including control replies and
+// rejected turns. A grace period is never used as evidence of a success.
+async fn listen(
+    rig: &Rig,
+    service: Arc<array::Service>,
+    waves: array::Waves,
+    trace: &Trace,
+    mut stream: tonic::Streaming<v1::LiveRuntimeEvent>,
+) -> Result<(Value, bool)> {
+    let feed = rig.play(service, waves);
+    tokio::pin!(feed);
+    let mut events = Events::default();
+    let report = loop {
+        tokio::select! {
+            result = &mut feed => break result?,
+            next = stream.next()=>events.note(trace,next.ok_or("disconnected listener")??)?,
+        }
+    };
+    trace.record("feed_end", Value::Null);
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let mut grace = Instant::now() + Duration::from_millis(275);
+    loop {
+        let now = Instant::now();
+        let complete = events.observed(&trace.commands()?);
+        if complete && now >= grace {
+            return Ok((report, false));
+        }
+        if now >= deadline {
+            return Ok((report, true));
+        }
+        let by = if complete {
+            grace.min(deadline)
+        } else {
+            deadline
+        };
+        tokio::select! {
+            _ = sleep_until(by)=>{},
+            next = stream.next()=>{
+                let ev=next.ok_or("disconnected at drain")??;
+                if matches!(ev.kind(), Event::Turn|Event::Tts|Event::Wake) {
+                    grace=Instant::now()+Duration::from_millis(275);
+                }
+                events.note(trace,ev)?;
+            },
+        }
+    }
+}
+
+async fn run(source: &Source, rig: &Rig, case: &Case) -> Result<Value> {
+    let waves = source.input(case)?;
+    let house = house::LabHouse::start(&case.initial, &case.model, &case.fault).await?;
+    let server = house.server();
+    let service = array::service();
+    let trace = Arc::new(Trace::default());
+    let command = UdsMl(MlServiceClient::new(channel(&source.socket())));
+    let mut h = Harness::start_clients(
+        |cfg| configure(cfg, server),
+        true,
+        Vec::new(),
+        true,
+        1,
+        |playback, mock| {
+            (
+                Arc::new(Audio {
+                    service: service.clone(),
+                    playback,
+                    trace: trace.clone(),
+                }),
+                Arc::new(Speech {
+                    command,
+                    mock,
+                    trace: trace.clone(),
+                }),
+            )
+        },
+    )
+    .await?;
+    prepare(&mut h).await?;
+    let rev = review(&mut h).await?;
+    let before = catalog(&mut h).await?;
+    let stream = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(operator()),
+        })
+        .await?
+        .into_inner();
+    trace.ready().await?;
+    let offset = h.clock.start_ticking()?;
+    trace.start(offset)?;
+    let origin = h.clock.now();
+    let (audio, drain_timeout) = listen(rig, service, waves, &trace, stream).await?;
+    let clock_ms = h.clock.now();
+    let still_valid = rev == review(&mut h).await?;
+    let after = catalog(&mut h).await?;
+    let history = receipts(&mut h).await?;
+    let mut played = std::mem::replace(&mut h.played, tokio::sync::mpsc::unbounded_channel().1);
+    let mut speech = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
+    h.stop().await?;
+    let mut chunks = Vec::new();
+    while let Ok(c) = played.try_recv() {
+        chunks.push(json!({"id":c.playback_id,"zone":c.zone_id,"samples":c.pcm_f32le.len()/4,"end":c.is_final,"rate":c.sample_rate}));
+    }
+    let mut spoken = Vec::new();
+    while let Ok(part) = speech.try_recv() {
+        spoken.push(part);
+    }
+    Ok(json!({
+        "schema":"nexa-synthetic-journey-r1", "case":case,
+        "origin_ms":origin, "offset_ms":offset, "end_ms":clock_ms,
+        "consent_continuous":still_valid, "drain_timeout":drain_timeout,
+        "audio":audio, "events":trace.finish()?,
+        "speech":spoken, "chunks":chunks, "history":history,
+        "catalog":{"before":before,"after":after}, "house":house.report().await?,
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "FJ1-R, locally verified synthetic audio and temporary ASR only"]
+async fn live_synthetic_house() -> Result {
+    let source = Source::open()?;
+    let models = source.models()?;
+    nexa_audiod::hw::onnx::init_cpu()?;
+    let rig = Rig::open(&models)?;
+    let mut out = source.output()?;
+    for (i, case) in source.rows.iter().enumerate() {
+        let row = timeout(Duration::from_secs(55), run(&source, &rig, case)).await??;
+        serde_json::to_writer(&mut out, &row)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        println!("FJ1 complete {}", i + 1);
+    }
+    out.sync_all()?;
+    Ok(())
+}
+
+#[test]
+fn completion_needs_a_matching_response_and_every_turn() -> Result {
+    let mut events = Events::default();
+    let trace = Trace::default();
+    let record = |id: &str, event: Event, payload: Value| v1::LiveRuntimeEvent {
+        conversation_id: id.into(),
+        kind: event.into(),
+        payload_json: payload.to_string(),
+        ..Default::default()
+    };
+    let first = String::from("a");
+    let one = std::slice::from_ref(&first);
+    assert!(events.observed(&[]));
+    assert!(!events.observed(one));
+    events.note(&trace, record("a", Event::Turn, json!({"admitted":true})))?;
+    events.note(&trace, record("a", Event::Tts, json!({"status":"started"})))?;
+    events.note(
+        &trace,
+        record("b", Event::Tts, json!({"status":"completed"})),
+    )?;
+    events.note(&trace, record("a", Event::Tts, json!({"status":"unknown"})))?;
+    assert!(!events.observed(one));
+    events.note(
+        &trace,
+        record("a", Event::Tts, json!({"status":"cancelled"})),
+    )?;
+    assert!(events.observed(one));
+    assert!(!events.observed(&["b".to_owned()]));
+    assert!(!events.observed(&[first, "b".to_owned()]));
+    assert_eq!(trace.finish()?.len(), 5);
+    Ok(())
+}

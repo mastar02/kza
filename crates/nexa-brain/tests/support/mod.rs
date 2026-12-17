@@ -14,7 +14,9 @@ use std::{
 
 use nexa_brain::{
     Brain, Dependencies, HomeDependencies,
-    clients::{AudioClient, StreamOf, UdsAudio, UdsMemory, UdsMl, audio_channel, channel},
+    clients::{
+        AudioClient, MlClient, StreamOf, UdsAudio, UdsMemory, UdsMl, audio_channel, channel,
+    },
     control::BoundControl,
 };
 use nexa_config::{LoadedBundle, NexaConfig};
@@ -46,7 +48,7 @@ type Reply<T> = std::result::Result<Response<T>, Status>;
 type Stream<T> = StreamOf<std::result::Result<T, Status>>;
 
 #[derive(Debug)]
-pub struct TestClock(AtomicI64);
+pub struct TestClock(AtomicI64, std::sync::OnceLock<std::time::Instant>);
 
 impl TestClock {
     pub fn advance(&self, seconds: i64) {
@@ -56,11 +58,28 @@ impl TestClock {
     pub fn advance_ms(&self, milliseconds: i64) {
         self.0.fetch_add(milliseconds, Ordering::SeqCst);
     }
+
+    /// Start real elapsed time once, after test consent. The offset maps
+    /// both audio timestamps into the same clock without refreshing them.
+    #[cfg(all(target_os = "linux", feature = "journey-lab"))]
+    #[allow(dead_code)]
+    pub fn start_ticking(&self) -> Result<i64> {
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+        let value = self.now();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        self.1
+            .set(Instant::now())
+            .map_err(|_| "clock already advancing")?;
+        Ok(value - i64::try_from(wall.as_millis())?)
+    }
 }
 
 impl Clock for TestClock {
     fn now(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
+        let elapsed = self.1.get().map_or(0, |start| {
+            i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX)
+        });
+        self.0.load(Ordering::SeqCst).saturating_add(elapsed)
     }
 
     fn monotonic(&self) -> Duration {
@@ -786,6 +805,20 @@ impl Harness {
         frames: u32,
         client: impl FnOnce(UdsAudio) -> Arc<dyn AudioClient>,
     ) -> Result<Self> {
+        Self::start_clients(configure, ha, hits, sync, frames, |audio, ml| {
+            (client(audio), Arc::new(ml))
+        })
+        .await
+    }
+
+    pub(super) async fn start_clients(
+        configure: impl FnOnce(&mut LoadedBundle),
+        ha: bool,
+        hits: Vec<MemorySearchHit>,
+        sync: bool,
+        frames: u32,
+        clients: impl FnOnce(UdsAudio, UdsMl) -> (Arc<dyn AudioClient>, Arc<dyn MlClient>),
+    ) -> Result<Self> {
         // The short base keeps UDS paths within sun_path on both macOS and Linux.
         let dir = tempfile::tempdir_in("/tmp")?;
         let mut config = bundle(dir.path())?;
@@ -870,14 +903,21 @@ impl Harness {
                 .await?;
             Ok(())
         });
-        let clock = Arc::new(TestClock(AtomicI64::new(1_800_000_000_000)));
-        let deps = Dependencies {
-            audio: client(UdsAudio(v1::audio_service_client::AudioServiceClient::new(
+        let clock = Arc::new(TestClock(
+            AtomicI64::new(1_800_000_000_000),
+            Default::default(),
+        ));
+        let (audio, ml) = clients(
+            UdsAudio(v1::audio_service_client::AudioServiceClient::new(
                 audio_channel(&runtime.join("audio.sock")),
-            ))),
-            ml: Arc::new(UdsMl(v1::ml_service_client::MlServiceClient::new(channel(
+            )),
+            UdsMl(v1::ml_service_client::MlServiceClient::new(channel(
                 &runtime.join("ml.sock"),
-            )))),
+            ))),
+        );
+        let deps = Dependencies {
+            audio,
+            ml,
             memory: Some(Arc::new(UdsMemory(
                 v1::memory_service_client::MemoryServiceClient::new(channel(
                     &runtime.join("memory.sock"),
