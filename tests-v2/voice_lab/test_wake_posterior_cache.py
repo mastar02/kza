@@ -80,7 +80,7 @@ def test_reject_non_grid_before_encoder(x):
     ],
 )
 def test_wrong_encoder(outputs):
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^wn6_logits$" if outputs else "^wn6_output$"):
         c.posterior(NS(run=lambda *_: outputs), clip())
 
 
@@ -96,8 +96,57 @@ def test_wrong_encoder(outputs):
     ],
 )
 def test_raw_categorical_rejection(x):
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^wn6_probability$"):
         c._prob(x, len(x))
+
+
+@pytest.mark.parametrize(
+    "frames,pattern",
+    [
+        (1, "floor"),
+        (2, "constant"),
+        (3, "alternating"),
+        (11, "random"),
+        (103, "random"),
+    ],
+)
+def test_encoder_agrees_with_original_s16_reader(frames, pattern):
+    n = 1280 * frames
+    if pattern == "floor":
+        raw = np.resize(np.array([-1, 0, 1], dtype="<i2"), n)
+    elif pattern == "constant":
+        raw = np.zeros(n, dtype="<i2")
+    elif pattern == "alternating":
+        raw = np.resize(np.array([-32768, 32767], dtype="<i2"), n)
+    else:
+        raw = np.random.default_rng(602).integers(-32768, 32768, size=n, dtype="<i2")
+    visits = []
+
+    def run(names, feed):
+        assert names == ["logits"]
+        visits.append(feed["input_values"].tobytes())
+        values = (
+            np.random.default_rng(260)
+            .normal(size=(1, 4 * frames - 1, 41))
+            .astype(np.float32)
+        )
+        return [values]
+
+    session = NS(run=run)
+    prefix = NS(
+        columns=list(range(41)),
+        posterior=lambda rows: np.array(
+            [list(row.values()) for row in rows], dtype=np.float32
+        ),
+        greedy=list,
+    )
+    engine = NS(np=np, session=session, width=41, prefix=prefix)
+    dist, greedy = c.char.Engine.__call__(engine, raw.tobytes())
+    result = c.posterior(session, raw.astype(np.float32) / np.float32(32768))
+    assert len(visits) == 2 and visits[0] == visits[1]
+    assert dist.tobytes() == result.tobytes()
+    assert greedy == result.argmax(1).tolist()
+    assert result.shape == (4 * frames - 1, 41)
 
 
 def fixture():
