@@ -179,7 +179,15 @@ def test_no_cache_substitution(tmp_path, monkeypatch, bad):
         pin = "3" * 64
     if bad == "link":
         (tmp_path / "other").hardlink_to(path)
-    with pytest.raises(Invalid):
+    reason = {
+        "index": "wn8_link",
+        "feature": "ac7_seal",
+        "extra": "wn8_files",
+        "pcm": "wn8_link",
+        "pin": "ac7_seal",
+        "link": "ac7_private",
+    }.get(bad, "wn8_receipt")
+    with pytest.raises(Invalid, match=f"^{reason}$"):
         c._inspect(folder, pin, ident, slots, True)
 
 
@@ -219,15 +227,68 @@ def test_load_and_encode_receipts_are_bounded(bad):
     if bad == "free":
         perf["samples"][0][1][0] = 1321
     if bad == "delay":
-        load["load_ms"] = -1
+        load["load_ms"] = -1.0
     if bad == "nan":
         perf["encode_ms"]["p95"] = float("nan")
     if bad == "p50":
         perf["encode_ms"]["p50"] = 0
     if bad == "p99":
         perf["encode_ms"]["p99"] = 3.0
-    with pytest.raises(Invalid):
+    reason = {
+        "temperature": "fa1_gpu_budget",
+        "free": "fa1_gpu_budget",
+        "busy": "fa1_preflight",
+        "rss": "wn8_cost",
+        "cadence": "wn8_sample",
+        "samples": "wn8_cadence",
+        "delay": "wn8_load",
+    }.get(bad, "wn8_times")
+    with pytest.raises(Invalid, match=f"^{reason}$"):
         c._cost(20, load, perf)
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"rss_kib": 0}, "wn8_cost"),
+        ({"rss_kib": -2}, "wn8_cost"),
+        ({"junk": 1}, "wn8_cost"),
+        ({"samples": {}}, "wn8_cadence"),
+        ({"encode_ms": dict(n=2, p50=1, p95=1, p99=1)}, "wn8_count"),
+        ({"encode_ms": dict(n=1, p50=3, p95=2, p99=4)}, "wn8_times"),
+    ],
+)
+def test_cost_fields_require_valid_shape_and_range(change, reason):
+    perf = dict(
+        encode_ms=dict(n=1, p50=2.0, p95=3.0, p99=4.0),
+        rss_kib=3,
+        samples=[[0, _meter()], [1, _meter()]],
+    )
+    c._cost(1, _load(), perf)
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        c._cost(1, _load(), perf | change)
+
+
+@pytest.mark.parametrize(
+    "error,code,status",
+    [
+        (Invalid("wn8_slice"), "wn8_slice", 2),
+        (Invalid("wn8_history"), "wn8_history", 2),
+        (Invalid("wn8_changed"), "wn8_changed", 2),
+        (Invalid("unrecognized data"), "wn8_inputs_failed", 2),
+        (ValueError("do not show"), "wn8_inputs_failed", 2),
+        (KeyboardInterrupt(), "wn8_interrupted", 130),
+    ],
+)
+def test_preflight_explains_only_closed_reasons(
+    monkeypatch, capsys, error, code, status
+):
+    def stop(*args):
+        raise error
+
+    monkeypatch.setattr(c.inputs.exp, "source", stop)
+    assert c.inputs.main(["ignored", "fit"]) == status
+    assert capsys.readouterr() == ("", code + "\n")
 
 
 @pytest.mark.parametrize("keep", [None, 1, 2])

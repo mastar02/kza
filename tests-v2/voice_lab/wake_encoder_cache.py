@@ -327,7 +327,10 @@ def main():
             print(
                 verified(args.root, args.purpose, agenda, args.verify, args.producer)[2]
             )
-    except (Exception, KeyboardInterrupt) as error:
+    except KeyboardInterrupt:
+        print("wn8_interrupted", file=sys.stderr)
+        return 130
+    except Exception as error:
         safe = isinstance(error, exp.Invalid) and re.fullmatch(
             r"(?:wn8|fa1)_[a-z0-9_]{1,32}", str(error)
         )

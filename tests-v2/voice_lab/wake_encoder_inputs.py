@@ -153,9 +153,7 @@ def unchanged(root):
 
 
 def main(argv=None):
-    import argparse
-
-    p = argparse.ArgumentParser(description=__doc__)
+    p = exp.Parser(description=__doc__, allow_abbrev=False)
     p.add_argument("root", type=Path)
     p.add_argument("purpose", choices=COUNTS)
     args = p.parse_args(argv)
@@ -165,7 +163,10 @@ def main(argv=None):
         unchanged(args.root)
         require(exp.source() == git and source() == plan, "wn8_changed")
         print(encode(inventory).decode().strip())
-    except (Exception, KeyboardInterrupt) as error:
+    except KeyboardInterrupt:
+        print("wn8_interrupted", file=sys.stderr)
+        return 130
+    except Exception as error:
         reason = str(error) if isinstance(error, exp.Invalid) else ""
         print(
             reason
@@ -180,6 +181,9 @@ def main(argv=None):
                 "wn8_clip",
                 "wn8_train",
                 "wn8_journey",
+                "wn8_history",
+                "wn8_slice",
+                "wn8_changed",
             }
             else "wn8_inputs_failed",
             file=sys.stderr,
