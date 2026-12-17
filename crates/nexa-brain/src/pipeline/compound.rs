@@ -197,6 +197,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_joint_preflight_cannot_be_used_for_a_different_first_request() {
+        let original = HomeCommand {
+            domain: Domain::Light,
+            operation: Verb::Off,
+            room: Some("cocina".into()),
+            target: "de la cocina".into(),
+            room_only: false,
+            slots: Slots::default(),
+        };
+        let checked = || JointLamp {
+            first: original.clone(),
+            effect: EffectIntent {
+                entity_id: "light.unica".into(),
+                operation: Operation::TurnOff,
+            },
+        };
+        assert!(checked().into_effect(&original).is_some());
+        let mut variants = std::array::from_fn::<_, 6, _>(|_| original.clone());
+        variants[0].target.clear();
+        variants[1].operation = Verb::On;
+        variants[2].room_only = true;
+        variants[3].room = Some("living".into());
+        variants[4].slots.brightness_pct = Some(40);
+        variants[5].domain = Domain::Climate;
+        for other in variants {
+            assert!(checked().into_effect(&other).is_none());
+        }
+    }
+
+    #[test]
     fn one_climate_device_can_receive_a_mode_and_temperature_but_not_conflicting_values() {
         let air = |operation| EffectIntent {
             entity_id: "climate.living".into(),
