@@ -633,6 +633,7 @@ _HF9_FLOOR = {**_HF6_FLOOR, 10: 2}
 _HF10_FLOOR = {**_HF9_FLOOR, 11: 2}
 _HF12_FLOOR = {**_HF10_FLOOR, 12: 2}
 _HF16_FLOOR = {**_HF12_FLOOR, 13: 2}
+_HF18_FLOOR = {**_HF16_FLOOR, 14: 2}
 _FLOOR_WIRES = {
     "hf4": _HF4_FLOOR,
     "hf5": _HF5_FLOOR,
@@ -641,7 +642,8 @@ _FLOOR_WIRES = {
     "hf10": _HF10_FLOOR,
     "hf12": _HF12_FLOOR,
     "hf16": _HF16_FLOOR,
-    "hf18": {**_HF16_FLOOR, 14: 2},
+    "hf18": _HF18_FLOOR,
+    "hf20": {**_HF18_FLOOR, 15: 2},
 }
 _PEER_VOICE = ("opportunities", "assessed", "speech_like")
 _SOFT_PAIRS = ("soft_frames", "soft_peer_raised", "soft_peer_strong")
@@ -669,6 +671,10 @@ _PAIR_BANDS = ("early", "sustained", "soft", "mixed")
 _PAIR_MATCH = ("known", "quiet", "sustained", "peer_known", "peer_quiet", "both")
 _PAIR_BAND_WIRES = dict.fromkeys(range(1, len(_PAIR_BANDS) + 1), 2)
 _PAIR_MATCH_WIRES = dict.fromkeys(range(1, len(_PAIR_MATCH) + 1), 0)
+_RESET_ROWS = ("quiet", "brief", "sustained")
+_RESET_CELL = ("known", "peer_known", "active", "both")
+_RESET_TABLE_WIRES = dict.fromkeys((1, 2, 3), 2)
+_RESET_CELL_WIRES = dict.fromkeys(range(1, len(_RESET_CELL) + 1), 0)
 
 
 def _coverage_version(
@@ -681,6 +687,7 @@ def _coverage_version(
     raw_pairs=False,
     mixed_voice=False,
     voice_pairs=False,
+    reset_pairs=False,
 ):
     modes = (
         starts,
@@ -692,9 +699,12 @@ def _coverage_version(
         raw_pairs,
         mixed_voice,
         voice_pairs,
+        reset_pairs,
     )
     if any(type(flag) is not bool for flag in modes) or sum(modes) > 1:
         raise ValueError()
+    if reset_pairs:
+        return "hf20"
     if voice_pairs:
         return "hf18"
     if mixed_voice:
@@ -794,11 +804,49 @@ def _raw_pair_counts(data, paired, low):
     return {"raw_" + k: v for k, v in zip(_RAW_PAIRS, counts, strict=True)}
 
 
-def _voice_pair_counts(data, counts):
+def _reset_table(data):
+    # Both nested message levels require exactly three explicit children.
+    rows = singular(fields(data, _RESET_TABLE_WIRES))
+    if rows.keys() != _RESET_TABLE_WIRES.keys():
+        raise ValueError()
+    return rows
+
+
+def _reset_counts(data, band, cells):
+    rows = _reset_table(data)
+    result = {}
+    for tag, (label, (total, positive)) in enumerate(
+        zip(_RESET_ROWS, cells, strict=True), 1
+    ):
+        row = singular(fields(rows[tag], _RESET_CELL_WIRES))
+        values = [number(row.get(k, 0)) for k in _RESET_CELL_WIRES]
+        known, peer, active, both = values
+        # Each live reset outcome (positive, negative, unavailable) splits
+        # the same HF18 category by peer sign. Python subtracts without wrap.
+        parts = (
+            both,
+            active - both,
+            peer - both,
+            known - active - peer + both,
+            positive - peer,
+            total - positive - known + peer,
+        )
+        if min(parts) < 0:
+            raise ValueError()
+        result.update(
+            (f"reset_{band}_{label}_{name}", value)
+            for name, value in zip(_RESET_CELL, values, strict=True)
+        )
+    return result
+
+
+def _voice_pair_counts(data, counts, reset=None):
     bands = singular(fields(data, _PAIR_BAND_WIRES))
     if bands.keys() != _PAIR_BAND_WIRES.keys():
         raise ValueError()
+    resets = _reset_table(reset) if reset is not None else {}
     result = {}
+    extra = {}
     for tag, band in enumerate(_PAIR_BANDS, 1):
         row = singular(fields(bands[tag], _PAIR_MATCH_WIRES))
         values = [number(row.get(k, 0)) for k in _PAIR_MATCH_WIRES]
@@ -809,8 +857,8 @@ def _voice_pair_counts(data, counts):
         # silence from unknown live VAD or from an unassessed opportunity.
         cells = (
             (quiet, peer_quiet),
-            (sustained, both),
             (known - quiet - sustained, peer_known - peer_quiet - both),
+            (sustained, both),
             (
                 counts[prefix + "assessed"] - known,
                 counts[prefix + "speech_like"] - peer_known,
@@ -822,6 +870,11 @@ def _voice_pair_counts(data, counts):
             (f"pair_{band}_{name}", value)
             for name, value in zip(_PAIR_MATCH, values, strict=True)
         )
+        # Only early, sustained and soft have a reset. Unknown continuous
+        # VAD is not a fourth live category and cannot supply any evidence.
+        if tag in resets:
+            extra.update(_reset_counts(resets[tag], band, cells[:3]))
+    result.update(extra)
     return result
 
 
@@ -883,7 +936,7 @@ def _floor_counts(data, n, version):
         voice = _peer_counts(row[13], 0, limit)
         result.update(("mixed_" + key, value) for key, value in voice.items())
     if 14 in row:
-        result.update(_voice_pair_counts(row[14], result))
+        result.update(_voice_pair_counts(row[14], result, row.get(15)))
     return result
 
 
@@ -899,6 +952,7 @@ def coverage_block(
     raw_pairs=False,
     mixed_voice=False,
     voice_pairs=False,
+    reset_pairs=False,
 ):
     version = _coverage_version(
         starts,
@@ -910,6 +964,7 @@ def coverage_block(
         raw_pairs,
         mixed_voice,
         voice_pairs,
+        reset_pairs,
     )
     floor = version in _FLOOR_WIRES
     wires = _HF4_COVERAGE if floor else _PC2_COVERAGE if starts else None
@@ -953,6 +1008,7 @@ def coverage_snapshot(
     raw_pairs=False,
     mixed_voice=False,
     voice_pairs=False,
+    reset_pairs=False,
 ):
     version = _coverage_version(
         starts,
@@ -964,6 +1020,7 @@ def coverage_snapshot(
         raw_pairs,
         mixed_voice,
         voice_pairs,
+        reset_pairs,
     )
     strict = version != "pc1"
     has_floor = version in _FLOOR_WIRES
@@ -1014,6 +1071,7 @@ def coverage_snapshot(
                 raw_pairs=raw_pairs,
                 mixed_voice=mixed_voice,
                 voice_pairs=voice_pairs,
+                reset_pairs=reset_pairs,
             )
             if has_floor and block["measured_frames"] > number(data.get(6, 0)):
                 raise ValueError()
@@ -1036,6 +1094,7 @@ def private_coverage(
     raw_pairs=False,
     mixed_voice=False,
     voice_pairs=False,
+    reset_pairs=False,
 ):
     try:
         _coverage_version(
@@ -1048,6 +1107,7 @@ def private_coverage(
             raw_pairs,
             mixed_voice,
             voice_pairs,
+            reset_pairs,
         )
         with connect("audio") as audio:
             result = coverage_snapshot(
@@ -1061,6 +1121,7 @@ def private_coverage(
                 raw_pairs=raw_pairs,
                 mixed_voice=mixed_voice,
                 voice_pairs=voice_pairs,
+                reset_pairs=reset_pairs,
             )
     except Exception:
         # RPC failures and malformed payloads must not disclose their content.
