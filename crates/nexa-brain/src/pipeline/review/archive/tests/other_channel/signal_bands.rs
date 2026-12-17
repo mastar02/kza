@@ -95,7 +95,11 @@ fn signal_bands_require_both_a_valid_replay_and_nonzero_levels() {
         let mut u = paired(1, K::Command);
         if silent {
             u.pcm_f32le.fill(0);
-            u.channels = None;
+            let channels = u.channels.as_mut().unwrap();
+            channels.energy[0] = 0;
+            channels.voice_energy[0] = 0;
+            channels.background_energy[0] = 0;
+            channels.zero_frames[0] = 25;
         }
         insert(&mut a, &u);
         let (id, mut t, mut input) = take(&mut a);
