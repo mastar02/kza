@@ -174,3 +174,92 @@ fn reject_followups_truncation_stalls_and_discontinuous_clocks() {
     a.clip.samples.pop();
     assert!(a.candidate().is_none());
 }
+
+// HF24 characterization. All source frames are real stereo pairs in the
+// synthetic ring. Only the endpoint decides how many live samples to append.
+#[test]
+fn hf24_sealed_peer_blocks_do_not_imply_a_pair_for_a_half_frame_endpoint() {
+    for prefix in 1..=25 {
+        for live in 0..2 {
+            check_sealed_cap(prefix, live);
+        }
+    }
+}
+
+fn check_sealed_cap(prefix: usize, live: usize) {
+    use crate::channel_comparison::{OtherRing, Totals};
+    use crate::ring::capture_ring;
+
+    const N: usize = FRAME_SAMPLES;
+    const LEASE: u64 = 93;
+    const GENERATION: Option<u64> = Some(12);
+    let mut a = Attempt::at_limit(prefix, 63, None);
+    let first = a.clip.sample_span.unwrap().0;
+    let expected = std::mem::replace(&mut a.clip, Recording::new(UtteranceKind::Command, 0.9));
+    a.clip.time = expected.time;
+    let (mut tx, mut rx) = capture_ring();
+    let ring = OtherRing::default();
+    tx.set_other(ring.clone());
+    rx.compare_during(GENERATION);
+    assert!(ring.grant(LEASE));
+
+    for (i, chunk) in expected.samples.chunks(N).enumerate() {
+        // Deliberately distinguish the second half of the last physical
+        // block. Rounding up would include samples after the rejected clip.
+        let before = tx.stereo_snapshot(Some(0));
+        let mut active = [0.5; N];
+        active[..chunk.len()].copy_from_slice(chunk);
+        let mut stereo = [[0_i16; 2]; N];
+        let mark = i as i16 + 1;
+        for (j, pair) in stereo.iter_mut().enumerate() {
+            pair[live] = (active[j] * 32768.) as i16;
+            pair[1 - live] = if j < chunk.len() { mark } else { -mark };
+        }
+        tx.try_push_compared(&active, stereo.as_flattened(), live, before)
+            .unwrap();
+        let mut received = [0.; N];
+        assert_eq!(rx.try_read(&mut received), N);
+        let channels = rx
+            .take_channels(GENERATION)
+            .unwrap()
+            .classify(0.9, false)
+            .unwrap();
+        let origin = FrameOrigin {
+            index: i as u64 + 1,
+            bound: later(first, (i * 80) as u64),
+            channels: Some(channels),
+        };
+        let prior = a.clip.channels.unwrap();
+        a.clip
+            .append_stamped(&received[..chunk.len()], Some(origin));
+        if chunk.len() == N {
+            continue;
+        }
+        assert_eq!((i, chunk.len()), (prefix + 62, N / 2));
+        assert!(prior.report(i * N).is_some());
+        let preceding = ring.read(prior, LEASE).unwrap();
+        assert_eq!(preceding.len(), i * N * 2);
+        for (j, block) in preceding.as_chunks::<{ N * 2 }>().0.iter().enumerate() {
+            assert!(
+                block
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|v| i16::from_le_bytes(*v) == j as i16 + 1)
+            );
+        }
+        let last = Totals::default().append(channels, N).unwrap();
+        let physical = ring.read(last, LEASE).unwrap();
+        assert!(physical[..N] == mark.to_le_bytes().repeat(N / 2));
+        assert!(physical[N..] == (-mark).to_le_bytes().repeat(N / 2));
+        let rounded = prior.append(channels, N).unwrap();
+        assert!(rounded.report(expected.samples.len()).is_none());
+        // The 7000 ms endpoint alone spans 88 physical blocks. Earlier
+        // durations fit in 87 but the rounded interval is always wrong.
+        assert_eq!(ring.read(rounded, LEASE).is_some(), prefix < 25);
+        assert!(a.clip.channels.is_none());
+        assert!(a.candidate().unwrap().pcm == expected.samples);
+        ring.clear();
+        assert!(ring.read(last, LEASE).is_none());
+    }
+}
