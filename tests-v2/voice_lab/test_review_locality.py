@@ -123,6 +123,7 @@ def test_block_thresholds_are_inclusive_except_for_rpc_budget():
         (("rw6_block", "affinity"), 48),
         (("rw6_block", "backend"), "int8"),
         (("rw6_block", "calls", 4, "peak_kib"), 11),
+        (("rw6_block", "load", "wall_ns"), None),
         (("rw6_block", "warmup", "wall_ns"), None),
         (("rw6_block", "calls", 0, "wall_ns"), "100"),
         (("rw6_block", "calls", 1, "pcm_sha256"), "1" * 64),
@@ -138,6 +139,34 @@ def test_bad_receipt_rejected_even_with_rebuilt_block_seal(records, path, bad):
     reseal(records, 1)
     with pytest.raises(Invalid):
         summarize(records)
+
+
+def test_invalid_input_timer_does_not_hide_an_unrelated_validator_error(
+    records, monkeypatch
+):
+    perf = records[1]["rw6_block"]
+    perf["calls"][3]["wall_ns"] = []
+    reseal(records, 1)
+    with pytest.raises(Invalid, match="^rw13_receipt$"):
+        score.validate(records[1], 1, prior.GRID, PIN)
+
+    def bug(*args):
+        raise TypeError(prior.SECRET)
+
+    monkeypatch.setattr(score.rw6, "validate", bug)
+    with pytest.raises(TypeError):
+        score.validate(fixture(1), 1, prior.GRID, PIN)
+
+
+@pytest.mark.parametrize("key", ["load", "calls", "warmup"])
+def test_incomplete_rw6_objects_keep_their_original_rejection(records, key):
+    perf = records[1]["rw6_block"]
+    read = perf["calls"][1] if key == "calls" else perf[key]
+    del read["cpu_ns"]
+    reseal(records, 1)
+    reason = "rw6_block" if key == "load" else "rw6_read"
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        score.validate(records[1], 1, prior.GRID, PIN)
 
 
 def test_missing_repeated_reversed_and_tampered_blocks(records):
@@ -223,7 +252,13 @@ def test_an_output_created_during_execution_is_never_replaced(
     setup_run(monkeypatch, lambda: path.write_bytes(other))
     monkeypatch.setattr(sys, "argv", ["rw13", str(root), str(path)])
     assert run.main() == 1
-    assert capsys.readouterr().out == ""
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        f"RW13_PLAN {PIN}",
+        *(f"RW13_DONE {i}" for i in range(1, 13)),
+        "RW13 unavailable",
+    ]
     assert list(root.iterdir()) == [path] and path.read_bytes() == other
 
 
@@ -291,6 +326,9 @@ def test_internal_measurement_timeout_checks_every_stage(records, part):
         ("missing", "rw13_replay"),
         ("null", "rw13_replay"),
         ("duplicate", "rw13_replay"),
+        ("non_utf8", "rw13_replay"),
+        ("null_records", "rw13_count"),
+        ("scalar_records", "rw13_count"),
     ],
 )
 def test_cold_replay_rejects_invalid_file_or_document(
@@ -304,9 +342,12 @@ def test_cold_replay_rejects_invalid_file_or_document(
     monkeypatch.setattr(run, "launch", lambda *_: pytest.fail("inferred during verify"))
     data = {
         "malformed": b"{",
-        "list": b"[]",
-        "null": b"null",
-        "duplicate": b'{"records":[],"records":[]}',
+        "list": encode([]),
+        "null": encode(None),
+        "duplicate": b'{"records":[],"records":[]}\n',
+        "non_utf8": b'{"records":"\xff"}\n',
+        "null_records": encode({"records": None}),
+        "scalar_records": encode({"records": 123}),
     }.get(fault, encode({}))
     if fault == "directory":
         path.mkdir()
@@ -326,6 +367,82 @@ def test_cold_replay_rejects_invalid_file_or_document(
     finally:
         if fault == "directory":
             path.chmod(0o700)
+
+
+@pytest.mark.parametrize("reason", ["rw13_replay", "rw13_output"])
+def test_recursion_exhausted_in_decoder_is_a_closed_error(monkeypatch, reason):
+    def reject(_):
+        raise RecursionError(prior.SECRET)
+
+    monkeypatch.setattr(run, "parse", reject)
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        run._object(encode({}), reason)
+
+
+@pytest.mark.parametrize(
+    "pin", ["", "0" * 63, "f" * 65, "A" * 64, "g" * 64, False, "0" * 64]
+)
+def test_verify_requires_the_external_lowercase_digest_before_parsing(
+    tmp_path, monkeypatch, pin
+):
+    root = tmp_path.resolve()
+    path = root / "report.json"
+    path.write_bytes(encode({}))
+    path.chmod(0o600)
+    setup_run(monkeypatch, lambda: pytest.fail("unexpected recheck"))
+    monkeypatch.setattr(
+        run, "_object", lambda *_: pytest.fail("parsed an unsealed file")
+    )
+    with pytest.raises(Invalid, match="^rw13_seal$"):
+        run.run(root, path, verify=pin)
+
+
+@pytest.mark.parametrize("kind", ["git", "alias"])
+def test_both_rw6_and_the_report_reject_untrusted_verify_roots(
+    tmp_path, monkeypatch, kind
+):
+    real = tmp_path.resolve() / "laboratory"
+    real.mkdir()
+    root = real
+    if kind == "alias":
+        root = real.parent / "alias"
+        root.symlink_to(real, target_is_directory=True)
+    else:
+        (root / ".git").touch()
+    output = root / "report.json"
+    raw = encode({})
+    output.write_bytes(raw)
+    output.chmod(0o600)
+    monkeypatch.setattr(run, "parent", lambda: None)
+    monkeypatch.setattr(inp, "provenance", lambda: {})
+    monkeypatch.setattr(inp.rw6, "crops", lambda *_: pytest.fail("opened inputs"))
+    # The normal verifier binds the canonical external root before the bank.
+    expected = "rw6_root" if kind == "alias" else "path_inside_git"
+    with pytest.raises(Invalid, match=f"^{expected}$"):
+        run.run(root, output, verify=sha(raw))
+    # Even independently of RW6, each report read checks the whole path.
+    with pytest.raises(Invalid, match="^rw13_seal$"):
+        run._sealed(output, sha(raw))
+
+
+def test_programmatic_run_cannot_combine_verification_and_preflight(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    monkeypatch.setattr(run, "parent", lambda: pytest.fail("ambiguous mode"))
+    with pytest.raises(Invalid, match="^rw13_mode$"):
+        run.run(root, root / "report.json", preflight=True, verify=PIN)
+
+
+@pytest.mark.parametrize(
+    "extra", [["--" + prior.SECRET], ["--verify", PIN, "--preflight"]]
+)
+def test_invalid_cli_modes_cannot_print_arguments(monkeypatch, capsys, extra):
+    monkeypatch.setattr(sys, "argv", ["rw13", prior.SECRET, "report.json", *extra])
+    with pytest.raises(SystemExit) as stop:
+        run.main()
+    assert stop.value.code == 2
+    assert capsys.readouterr() == ("", "Opciones inválidas. Consultá --help.\n")
 
 
 @pytest.mark.parametrize("when", ["first", "closing"])
@@ -352,7 +469,15 @@ def test_mode_check_is_bound_to_the_inode_read_and_rechecked(
 
 
 @pytest.mark.parametrize(
-    "code", [Invalid("rw13_drift"), Invalid(prior.SECRET), ValueError(prior.SECRET)]
+    "code",
+    [
+        Invalid("rw13_drift"),
+        Invalid("rw13_drift", prior.SECRET),
+        Invalid(prior.SECRET),
+        ValueError(prior.SECRET),
+        SystemExit(0),
+        SystemExit(prior.SECRET),
+    ],
 )
 def test_failed_cli_reports_only_closed_reasons(tmp_path, monkeypatch, capsys, code):
     def fail(*a, **kw):
@@ -363,5 +488,5 @@ def test_failed_cli_reports_only_closed_reasons(tmp_path, monkeypatch, capsys, c
     assert run.main() == 1
     assert capsys.readouterr() == (
         "",
-        "RW13 rw13_drift\n" if code.args[0] == "rw13_drift" else "RW13 unavailable\n",
+        "RW13 rw13_drift\n" if code.args == ("rw13_drift",) else "RW13 unavailable\n",
     )

@@ -2,10 +2,11 @@
 
 import review_locality_boot as boot
 import review_perf_score as rw6
-from experiment import Invalid, require
+from experiment import require
 from verifier_io import encode, sha
 
 ARMS = ("free", "local", "spread")
+CONFIGURED_THREADS = 4  # Pinned review_loader cpu_threads, not the process task count.
 
 
 def receipt(n, pin, perf, mask, checks):
@@ -23,14 +24,18 @@ def validate(record, n, grid, pin):
     spec = boot.job(n)
     require(type(record) is dict and "rw6_block" in record, "rw13_receipt")
     perf = record["rw6_block"]
-    try:
-        rw6.validate(perf, spec["rw6_ordinal"], grid)
-    except TypeError:
-        # Frozen RW6 compares worker_ms to wall_ns // 1_000_000 before
-        # checking the latter's type. Reject a malformed timer here.
-        raise Invalid("rw13_receipt") from None
+    # Frozen RW6 divides each read's wall_ns before validating its type.
+    # Guard only that operation. Other errors inside RW6 are not necessarily
+    # caused by the worker receipt (the caller also supplies the grid).
+    if type(perf) is dict:
+        calls = perf.get("calls")
+        if type(calls) is list and len(calls) == rw6.WARM:
+            for read in (perf.get("warmup"), *calls):
+                if type(read) is dict and "wall_ns" in read:
+                    require(type(read["wall_ns"]) is int, "rw13_receipt")
+    rw6.validate(perf, spec["rw6_ordinal"], grid)
     require(
-        perf["threads"] == 4
+        perf["threads"] == CONFIGURED_THREADS
         and perf["nice"] == 13
         and perf["affinity"] == len(spec["cpus"]),
         "rw13_settings",

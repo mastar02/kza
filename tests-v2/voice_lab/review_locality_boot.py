@@ -28,6 +28,10 @@ FIXED = dict(
 STRIP = ("OMP_", "KMP_", "GOMP_", "CT2_")
 
 
+class _Failure(RuntimeError):
+    """Only explicit startup rejections and the child's Invalid may use codes."""
+
+
 def job(n):
     group, reverse, arm, cpus = SCHEDULE[n]
     return dict(
@@ -54,17 +58,17 @@ def _prepare(n):
         and len(os.listdir("/proc/self/task")) == 1
         and os.sched_getaffinity(0) == set(FREE)
     ):
-        raise RuntimeError("rw13_startup")
+        raise _Failure("rw13_startup")
     nice = os.getpriority(os.PRIO_PROCESS, 0)
     if nice > 13:
-        raise RuntimeError("rw13_priority")
+        raise _Failure("rw13_priority")
     if nice < 13:
         os.nice(13 - nice)
     cpus = set(SCHEDULE[n][3])
     if cpus != set(FREE):
         os.sched_setaffinity(0, cpus)
     if os.getpriority(os.PRIO_PROCESS, 0) != 13 or os.sched_getaffinity(0) != cpus:
-        raise RuntimeError("rw13_mask")
+        raise _Failure("rw13_mask")
 
 
 def main():
@@ -74,9 +78,13 @@ def main():
     import site
 
     site.main()
+    from experiment import Invalid
     from review_locality import child
 
-    child(root, n, pin)
+    try:
+        child(root, n, pin)
+    except Invalid as error:
+        raise _Failure(*error.args) from None
 
 
 # No diagnostic stream crosses the worker boundary. Parent and child use
@@ -100,11 +108,15 @@ FAILURES = dict(
 def entry():
     try:
         main()
-    except Exception as error:
+    except _Failure as error:
         if len(error.args) == 1 and type(error.args[0]) is str:
             for code, reason in FAILURES.items():
                 if error.args[0] == reason:
                     return code
+        return 1
+    except (Exception, SystemExit):
+        # A dependency exiting, even with zero or one of our reserved
+        # numbers, did not return a complete worker result.
         return 1
     return 0
 

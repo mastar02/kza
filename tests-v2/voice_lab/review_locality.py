@@ -21,17 +21,21 @@ from verifier_io import encode, sha
 class Audit:
     """RW6 samples threads on both sides of each timer. Check only our own."""
 
-    def __init__(self, process, cpus):
+    def __init__(self, process, cpus, *process_errors):
         require(process.pid == os.getpid(), "rw13_process")
         self.process = process
         self.allowed = set(cpus)
+        self.enumeration_errors = (OSError, *process_errors)
         self.checks = []
 
     def memory_info(self):
         return self.process.memory_info()
 
     def threads(self):
-        rows = self.process.threads()
+        try:
+            rows = self.process.threads()
+        except self.enumeration_errors:
+            raise exp.Invalid("rw13_threads") from None
         tids = {row.id for row in rows}
         require(len(tids) == len(rows) and self.process.pid in tids, "rw13_threads")
         try:
@@ -64,6 +68,8 @@ def child(directory, n, pin):
     )
     plan, signals, recheck, known = inp.bind(root)
     require(pin == known, "rw13_plan")
+    threads = inp.rw6.RUNS[spec["rw6_ordinal"]]
+    require(threads == score.CONFIGURED_THREADS, "rw13_settings")
 
     from nexa_ml import offline, review, whisper_slot
 
@@ -85,7 +91,7 @@ def child(directory, n, pin):
         opts == whisper_slot.TranscribeOptions("es", 1, False, None, None),
         "rw13_options",
     )
-    meter = Audit(psutil.Process(), mask)
+    meter = Audit(psutil.Process(), mask, psutil.Error)
     models = root / "assets/models"
     loaded = None
 
@@ -100,6 +106,7 @@ def child(directory, n, pin):
             raise exp.Invalid("rw13_backend") from None
         return loaded
 
+    validated = False
     try:
         model, usage = rw6.measure(meter, load)
         backend = model.model.compute_type
@@ -119,7 +126,7 @@ def child(directory, n, pin):
             ordinal=spec["rw6_ordinal"],
             # Configured CT2 cpu_threads in the pinned review_loader.
             # checked_threads separately counts observed process tasks.
-            threads=inp.rw6.RUNS[spec["rw6_ordinal"]],
+            threads=threads,
             nice=meter.process.nice(),
             affinity=len(os.sched_getaffinity(0)),
             backend=backend,
@@ -129,9 +136,16 @@ def child(directory, n, pin):
         )
         record = score.receipt(n, pin, perf, mask, meter.checks)
         score.validate(record, n, plan["rw6"]["grid"], pin)
+        validated = True
     finally:
         if loaded is not None:
-            loaded.model.unload_model()
+            try:
+                loaded.model.unload_model()
+            except (Exception, SystemExit):
+                # Never publish after a failed unload. If validation already
+                # failed, preserve the original cause across this cleanup.
+                if validated:
+                    raise
     recheck()
     sys.stdout.buffer.write(encode(record))
 
@@ -220,6 +234,7 @@ def _sealed(output, pin):
 
 
 def run(root, output, *, verify=None, preflight=False):
+    require(verify is None or not preflight, "rw13_mode")
     require(
         output.parent == root
         and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}\.json", output.name)
@@ -273,6 +288,7 @@ def main():
     except exp.Invalid as error:
         known = {
             *boot.FAILURES.values(),
+            "rw13_mode",
             "rw13_location",
             "rw13_seal",
             "rw13_replay",
@@ -288,7 +304,9 @@ def main():
             file=sys.stderr,
         )
         return 1
-    except Exception:
+    except (Exception, SystemExit):
+        # An exit inside run() cannot succeed or print its own diagnostics.
+        # The CLI parser above keeps its normal exit codes for help and usage.
         print("RW13 unavailable", file=sys.stderr)
         return 1
     print(pin)

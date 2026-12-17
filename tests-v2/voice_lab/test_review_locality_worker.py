@@ -17,6 +17,10 @@ from experiment import Invalid
 from verifier_io import encode, sha
 
 
+class ProcessError(Exception):
+    """Stand-in for psutil.Error without importing a process inspector."""
+
+
 def system(monkeypatch, tmp_path):
     root = tmp_path.resolve()
     values = {root / "online": "0-47", root / "present": "0-47"}
@@ -82,6 +86,21 @@ def test_linux_topology_checked_on_every_logical_cpu_and_at_close(
 def test_invalid_cpu_lists(value):
     with pytest.raises(Invalid):
         inp.cpulist(value)
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("0-x", "rw13_cpulist"),
+        ("0-48", "rw13_cpu_range"),
+        ("1,1", "rw13_duplicate_cpu"),
+    ],
+)
+def test_sysfs_keeps_distinct_cpulist_failures(tmp_path, monkeypatch, value, expected):
+    values = system(monkeypatch, tmp_path)
+    values[inp.SYSFS / "online"] = value
+    with pytest.raises(Invalid, match=f"^{expected}$"):
+        inp.topology()
 
 
 def test_protocol_and_worker_hashes_are_checked_before_any_loader(monkeypatch):
@@ -227,6 +246,34 @@ def test_check_every_thread_not_just_the_leader_or_cpu_count(monkeypatch):
     assert audit.checks == [2]
 
 
+@pytest.mark.parametrize("n", [1, 4])
+def test_both_rw6_ordinals_must_match_loader_configuration(monkeypatch, tmp_path, n):
+    spec = boot.job(n)
+    process(monkeypatch, spec["cpus"])
+    monkeypatch.setattr(app, "sys", Obj(platform="linux"))
+    monkeypatch.setattr(inp, "bind", lambda _: ({}, [], lambda: None, prior.PIN))
+    runs = list(inp.rw6.RUNS)
+    runs[spec["rw6_ordinal"]] = 3
+    monkeypatch.setattr(inp.rw6, "RUNS", tuple(runs))
+    monkeypatch.setitem(sys.modules, "nexa_ml", None)
+    with pytest.raises(Invalid, match="^rw13_settings$"):
+        app.child(str(tmp_path), n, prior.PIN)
+
+
+@pytest.mark.parametrize("error", [OSError, ProcessError])
+def test_failed_thread_enumeration_never_records_a_scan(monkeypatch, error):
+    proc = process(monkeypatch, [1, 2, 3, 4])
+    audit = app.Audit(proc, [1, 2, 3, 4], ProcessError)
+
+    def fail():
+        raise error(prior.SECRET)
+
+    proc.threads = fail
+    with pytest.raises(Invalid, match="^rw13_threads$"):
+        audit.threads()
+    assert not audit.checks
+
+
 @pytest.mark.parametrize(
     "n,fault",
     [
@@ -236,6 +283,8 @@ def test_check_every_thread_not_just_the_leader_or_cpu_count(monkeypatch):
         (9, None),
         (1, "backend"),
         (1, "post_load"),
+        (1, "post_load_and_unload"),
+        (1, "unload"),
         (1, "warmup"),
         (1, "decode"),
     ],
@@ -263,6 +312,11 @@ def test_real_loader_measure_and_decoder_contract_without_model(
     plan = {"rw6": prior.PLAN}
     pin = sha(encode(plan))
 
+    def unload():
+        log.append("unload")
+        if fault in ("unload", "post_load_and_unload"):
+            raise RuntimeError(prior.SECRET)
+
     def fake_model(path, **opts):
         assert path == str(model)
         assert opts == dict(
@@ -277,11 +331,11 @@ def test_real_loader_measure_and_decoder_contract_without_model(
             model=Obj(
                 device="cpu",
                 compute_type="float32" if fault == "backend" else "int8",
-                unload_model=lambda: log.append("unload"),
+                unload_model=unload,
             )
         )
 
-    if fault == "post_load":
+    if fault in ("post_load", "post_load_and_unload"):
         # The final thread read in RW6.measure happens after construction
         # and before that helper returns the model to its caller.
         app.os.getpriority = lambda _, tid: 12 if log else 13
@@ -306,7 +360,9 @@ def test_real_loader_measure_and_decoder_contract_without_model(
         inp, "bind", lambda _: (plan, prior.SIGNALS, lambda: log.append("seal"), pin)
     )
     monkeypatch.setitem(sys.modules, "faster_whisper", Obj(WhisperModel=fake_model))
-    monkeypatch.setitem(sys.modules, "psutil", Obj(Process=lambda: proc))
+    monkeypatch.setitem(
+        sys.modules, "psutil", Obj(Process=lambda: proc, Error=ProcessError)
+    )
     monkeypatch.setattr(whisper_slot, "transcribe_blocking", transcribe)
     stream = io.BytesIO()
     monkeypatch.setattr(app, "sys", Obj(platform="linux", stdout=Obj(buffer=stream)))
@@ -323,11 +379,14 @@ def test_real_loader_measure_and_decoder_contract_without_model(
         expected = {
             "backend": "rw13_backend",
             "post_load": "rw13_thread_policy",
+            "post_load_and_unload": "rw13_thread_policy",
+            "unload": prior.SECRET,
             "decode": "rw6_decode",
             "warmup": prior.SECRET,
         }[fault]
         with pytest.raises(
-            RuntimeError if fault == "warmup" else Invalid, match=f"^{expected}$"
+            RuntimeError if fault in ("warmup", "unload") else Invalid,
+            match=f"^{expected}$",
         ):
             app.child(str(tmp_path), n, pin)
         assert log[0] == "load" and log[-1] == "unload" and log.count("unload") == 1
@@ -418,10 +477,18 @@ def test_observed_thread_disappearing_aborts_instead_of_skipping_it(monkeypatch)
 def test_worker_returns_only_a_closed_exit_code_to_launcher(
     monkeypatch, tmp_path, capsys, reason
 ):
-    def failure():
-        raise RuntimeError(reason)
+    startup(monkeypatch, 1, 14 if reason == "rw13_priority" else 13)
+    if reason == "rw13_startup":
+        boot.os.allowed.remove(47)
+    if reason == "rw13_mask":
+        boot.os.sched_setaffinity = lambda *_: None
 
-    monkeypatch.setattr(boot, "main", failure)
+    def failure(*args):
+        if reason in ("rw13_startup", "rw13_priority", "rw13_mask"):
+            pytest.fail("child reached after rejected setup")
+        raise Invalid(reason)
+
+    monkeypatch.setattr(app, "child", failure)
     status = boot.entry()
     assert type(status) is int and 0 < status < 126
 
@@ -437,6 +504,30 @@ def test_worker_returns_only_a_closed_exit_code_to_launcher(
     assert err.value.args == (
         ("rw13_child_exit" if reason == prior.SECRET else reason),
     )
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("rw13_backend"),
+        KeyError("rw13_plan"),
+        SystemExit(0),
+        SystemExit(64),
+        SystemExit(max(boot.FAILURES)),
+        SystemExit(prior.SECRET),
+        Invalid("rw13_plan", prior.SECRET),
+        Invalid("rw13_backend " + prior.SECRET),
+    ],
+)
+def test_child_cannot_borrow_a_reserved_exit_status(monkeypatch, capsys, error):
+    startup(monkeypatch, 1, 13)
+
+    def fail(*args):
+        raise error
+
+    monkeypatch.setattr(app, "child", fail)
+    assert boot.entry() == 1
     assert capsys.readouterr() == ("", "")
 
 
@@ -459,7 +550,7 @@ def test_launcher_discards_untrusted_diagnostics(
             )
         if fault == "missing":
             raise FileNotFoundError(prior.SECRET)
-        return Obj(stdout=b"[]\n" if fault == "nonobject" else prior.SECRET.encode())
+        return Obj(stdout=encode([]) if fault == "nonobject" else prior.SECRET.encode())
 
     monkeypatch.setattr(app.subprocess, "run", fail)
     with pytest.raises(Invalid, match=f"^{reason}$"):
