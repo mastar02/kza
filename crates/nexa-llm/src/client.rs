@@ -110,6 +110,9 @@ pub enum LlmError {
     Http(#[from] reqwest::Error),
     #[error("invalid or incomplete completion stream")]
     Protocol,
+    /// A declared model limit or filter ends this request without retry or cooldown.
+    #[error("provider ended completion early")]
+    Incomplete,
     #[error("no available endpoint")]
     Unavailable,
     #[error("I/O failure: {0}")]
@@ -146,6 +149,7 @@ impl LlmError {
             Self::Status(_) => "http_status",
             Self::Http(_) => "http_transport",
             Self::Protocol => "protocol",
+            Self::Incomplete => "incomplete",
             Self::Unavailable => "unavailable",
             Self::Io(_) => "io",
         }
@@ -176,6 +180,7 @@ struct Usage {
 #[derive(Deserialize)]
 struct Choice {
     delta: Option<Delta>,
+    finish_reason: Option<String>,
 }
 #[derive(Deserialize)]
 struct Delta {
@@ -362,11 +367,20 @@ impl OpenAiClient {
                 if let Some(usage) = frame.usage {
                     tokens = Some(usage.completion_tokens);
                 }
-                if let Some(delta) = frame
-                    .choices
-                    .into_iter()
-                    .next()
-                    .and_then(|choice| choice.delta?.content)
+                let Some(choice) = frame.choices.into_iter().next() else {
+                    continue;
+                };
+                // The terminal frame may carry text itself. Reject it before
+                // exposing that delta or flushing a pending tag on [DONE].
+                if matches!(
+                    choice.finish_reason.as_deref(),
+                    Some("length" | "content_filter")
+                ) {
+                    return Err(LlmError::Incomplete);
+                }
+                if let Some(delta) = choice
+                    .delta
+                    .and_then(|delta| delta.content)
                     .filter(|content| !content.is_empty())
                 {
                     first_token.store(true, Ordering::Relaxed);

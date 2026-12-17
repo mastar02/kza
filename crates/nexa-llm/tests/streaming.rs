@@ -737,3 +737,135 @@ async fn stream_local_with_history_sends_prior_turns_and_refuses_cloud_failover(
     assert_eq!(body["messages"][3]["content"], "como seguimos?");
     Ok(())
 }
+
+// Both a second local endpoint and a consented gateway are reachable on
+// loopback. An incomplete answer must stop before either receives a POST.
+async fn finish_fixture(body: String) -> Result<(FailoverRouter, MockServer, MockServer)> {
+    let fast = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({"model":"test","stream":true})))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .expect(1)
+        .mount(&fast)
+        .await;
+    let reserve = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&reserve)
+        .await;
+    let mut spare = endpoint(&reserve.uri(), false);
+    spare.id = "spare".into();
+    spare.priority = 2;
+    let r = router(
+        vec![
+            endpoint(&fast.uri(), false),
+            spare,
+            endpoint(&reserve.uri(), true),
+        ],
+        None,
+    )
+    .await?;
+    Ok((r, fast, reserve))
+}
+
+fn ended_reply(prefix: &str, last: serde_json::Value) -> String {
+    let mut body = String::new();
+    if !prefix.is_empty() {
+        let first = json!({"choices":[{"delta":{"content":prefix}}]});
+        body.push_str(&format!("data: {first}\n\n"));
+    }
+    format!("{body}data: {last}\n\ndata: [DONE]\n\n")
+}
+
+async fn assert_incomplete(r: &FailoverRouter, error: LlmError) {
+    assert!(matches!(error, LlmError::Incomplete));
+    assert_eq!(error.code(), "incomplete");
+    assert_eq!(r.consecutive_errors("fast").await, 0);
+    assert_eq!(r.cooldown_remaining("fast").await, Duration::ZERO);
+    assert!(r.metrics("fast").await.is_none());
+}
+
+#[tokio::test]
+async fn declared_incomplete_skips_terminal_delta_before_or_after_visible_text() -> Result {
+    for reason in ["length", "content_filter"] {
+        for prefix in ["", "avance<th"] {
+            // An unresolved tag prefix must not be flushed by the later [DONE].
+            let last =
+                json!({"choices":[{"delta":{"content":"descartar"},"finish_reason":reason}]});
+            let (r, _fast, _reserve) = finish_fixture(ended_reply(prefix, last)).await?;
+            let mut output = String::new();
+            let error = r
+                .stream("hola", 12, &CancellationToken::new(), |s| {
+                    output.push_str(s)
+                })
+                .await
+                .err()
+                .ok_or("accepted a truncated stream")?;
+            assert_eq!(output, if prefix.is_empty() { "" } else { "avance" });
+            assert_incomplete(&r, error).await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn declared_incomplete_rejects_even_parseable_local_output_and_empty_refusals() -> Result {
+    for reason in ["length", "content_filter"] {
+        for prefix in ["", r#"{"action":null,"reply":"ok"}"#] {
+            let last = json!({"choices":[{"finish_reason":reason}]});
+            let (r, _fast, _reserve) = finish_fixture(ended_reply(prefix, last)).await?;
+            let error = r
+                .complete_local_with_system("local", "hola", 140, 0.15, &CancellationToken::new())
+                .await
+                .err()
+                .ok_or("accepted incomplete local output")?;
+            assert_incomplete(&r, error).await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn finish_reason_only_applies_to_selected_choice_and_preserves_separate_usage() -> Result {
+    let first = json!({"choices":[{"delta":{"content":"a"}},{"delta":{"content":"other"},"finish_reason":"length"}]});
+    let next = json!({"choices":[{"delta":{"content":"b"},"finish_reason":null}]});
+    let last = json!({"choices":[{"delta":{"content":"c"},"finish_reason":"stop"}]});
+    let usage = json!({"choices":[],"usage":{"completion_tokens":7}});
+    let body = format!(
+        "data: {first}\n\ndata: {next}\n\ndata: {last}\n\ndata: {usage}\n\ndata: [DONE]\n\n"
+    );
+    let (r, _fast, _reserve) = finish_fixture(body).await?;
+    let mut output = String::new();
+    let ep = r
+        .stream("hola", 12, &CancellationToken::new(), |s| {
+            output.push_str(s)
+        })
+        .await?;
+    assert_eq!(ep, "fast");
+    assert_eq!(output, "abc");
+    assert_eq!(
+        r.metrics("fast")
+            .await
+            .ok_or("missing usage")?
+            .completion_tokens,
+        7
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn finish_reason_stop_still_requires_done() -> Result {
+    let last = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]});
+    let (r, _fast, _reserve) = finish_fixture(format!("data: {last}\n\n")).await?;
+    let mut output = String::new();
+    let result = r
+        .stream("hola", 12, &CancellationToken::new(), |s| {
+            output.push_str(s)
+        })
+        .await;
+    assert!(matches!(result, Err(LlmError::Protocol)));
+    assert_eq!(output, "ok");
+    Ok(())
+}
