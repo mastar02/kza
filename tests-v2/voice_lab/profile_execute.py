@@ -1,7 +1,10 @@
 """Run only the frozen voice_lab synthetic transitions harness for AC7."""
 
+from contextlib import suppress
 import os
 from pathlib import Path
+import re
+import signal
 import subprocess
 import sys
 import time
@@ -32,6 +35,26 @@ CARGO = (
     "synthetic_voice_transitions",
 )
 TIMEOUT = 900
+SUMMARY = re.compile(
+    rb"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out"
+    rb"(?:; finished in [0-9]+(?:\.[0-9]+)?s)?"
+)
+
+
+def _environment(*extra):
+    # Keep the offline toolchain and the explicit build budget. No inherited
+    # Rust flags, target runners, wrappers, loader hooks or laboratory options.
+    keep = ("HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", *extra)
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        # Git also reads the default XDG ignore list without a global config.
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="core.excludesFile",
+        GIT_CONFIG_VALUE_0=os.devnull,
+    )
+    return env
 
 
 def brain_ok(brain):
@@ -39,7 +62,7 @@ def brain_ok(brain):
         return subprocess.run(
             ("git", *args),
             cwd=brain,
-            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            env=_environment(),
             check=True,
             timeout=20,
             stdin=subprocess.DEVNULL,
@@ -76,7 +99,16 @@ def order(which):
 
 
 def trial(brain, src, output, initial, mode):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("NEXA_", "GIT_"))}
+    env = _environment(
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_JOBS",
+        "CARGO_PROFILE_TEST_DEBUG",
+        "CARGO_PROFILE_DEV_DEBUG",
+        "CARGO_INCREMENTAL",
+    )
+    env.setdefault("CARGO_TARGET_DIR", str(brain / "target"))
     env.update(
         NEXA_LAB_INITIAL=initial,
         NEXA_LAB_CONCURRENCY="4",
@@ -88,26 +120,32 @@ def trial(brain, src, output, initial, mode):
     if proof.MODES[mode] is not None:
         env["NEXA_LAB_SUGGESTION"] = proof.MODES[mode]
     try:
-        proc = subprocess.run(
+        with subprocess.Popen(
             CARGO,
             cwd=brain,
             env=env,
-            timeout=TIMEOUT,
+            start_new_session=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-        )
+        ) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=TIMEOUT)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                # The harness also writes receipts. Stop this invocation's
+                # entire group before pending() removes its private staging.
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
     except subprocess.TimeoutExpired:
         raise exp.Invalid("ac7_elapsed") from None
     except (OSError, subprocess.SubprocessError):
         raise exp.Invalid("ac7_runner") from None
     results = [
-        line for line in proc.stdout.splitlines() if line.startswith(b"test result: ")
+        line for line in stdout.splitlines() if line.startswith(b"test result: ")
     ]
     require(
-        proc.returncode == 0
-        and len(results) == 1
-        and results[0].startswith(b"test result: ok. 1 passed; 0 failed;"),
+        proc.returncode == 0 and len(results) == 1 and SUMMARY.fullmatch(results[0]),
         "ac7_runner",
     )
 
@@ -125,7 +163,7 @@ def validate_output(column, raw, initial, mode):
         for key, row in projected.items():
             inputs_io._receipt(row, reads[key], pin)
             require(
-                all(type(p["body"]["entity_id"]) is str for p in row["posts"])
+                all(type(p["body"].get("entity_id")) is str for p in row["posts"])
                 and not (row["admitted"] and row["path"] == "PATH_TYPE_REJECTED"),
                 "ac7_receipt",
             )
@@ -138,12 +176,17 @@ def run(root, brain, suite, pin):
     brain_ok(brain)
     inputs = stage.inspect(root, pin)
     with stage.pending(root, root / f"ac7-house-{suite}") as folder:
-        return _dispatch(root, brain, suite, pin, inputs, folder)
+        seal, progress = _dispatch(root, brain, suite, pin, inputs, folder)
+    # Keep stderr to one closed reason on failure, including a late failure
+    # in pending(). Publish the fixed 24 milestones only once installed.
+    print(*progress, sep="\n", flush=True, file=sys.stderr)
+    return seal
 
 
 def _dispatch(root, brain, suite, pin, inputs, folder):
     source = stage.tape.source()
     schedule = []
+    progress = []
     dest = set()
     for which in stage.PASSES:
         for index, (p, i, m, a) in enumerate(order(which)):
@@ -178,7 +221,7 @@ def _dispatch(root, brain, suite, pin, inputs, folder):
                 )
             )
             if (index + 1) % 6 == 0:
-                print(which, index + 1, flush=True, file=sys.stderr)
+                progress.append(f"{which} {index + 1}")
     brain_ok(brain)
     require(
         stage.inspect(root, pin) == inputs and stage.tape.source() == source,
@@ -206,7 +249,7 @@ def _dispatch(root, brain, suite, pin, inputs, folder):
     stage.private(folder, folder=True)
     publish(folder / "index.json", raw)
     require(stage.locked(folder / "index.json") == raw, "ac7_publication")
-    return sha(raw)
+    return sha(raw), progress
 
 
 def main(argv=None):

@@ -1,10 +1,10 @@
 """AC7. Rebuild all inputs from the sealed synthetic acquisition, outside Git."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
+import shutil
 import stat
-import tempfile
 
 import activity_pcm as pcm
 import activity_run as ac5
@@ -37,11 +37,15 @@ NAMES = {
 LIMIT = 16 << 20
 
 
-def private(path: Path, *, folder=False):
+def _outside(path):
     try:
         require(path == exp.outside(path), "ac7_outside")
-    except exp.Invalid:
+    except (exp.Invalid, OSError):
         raise exp.Invalid("ac7_outside") from None
+
+
+def private(path: Path, *, folder=False):
+    _outside(path)
     try:
         info = path.lstat()
     except OSError:
@@ -56,6 +60,7 @@ def private(path: Path, *, folder=False):
         ),
         "ac7_private",
     )
+    return info
 
 
 def locked(path, pin=None):
@@ -67,26 +72,55 @@ def locked(path, pin=None):
 
 
 @contextmanager
+def _scratch(root, parent):
+    path = root / (".ac7-" + os.urandom(16).hex())
+    os.mkdir(path.name, 0o700, dir_fd=parent)
+    with ks._directory(path.name, parent) as child:
+        # Keep the original inode alive through cleanup, even after a move.
+        node = os.fstat(child)
+        try:
+            yield path, node
+        finally:
+            # A path-based TemporaryDirectory could now name someone else's
+            # staging tree. Only clean our original, uninstalled directory.
+            with suppress(FileNotFoundError):
+                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                if os.path.samestat(current, node):
+                    shutil.rmtree(path.name, dir_fd=parent)
+
+
+@contextmanager
 def pending(root, out):
     """Expose neither partial schedules nor individual inputs at their final path."""
-    private(root, folder=True)
+    base = private(root, folder=True)
     require(
-        out.parent == root and not os.path.lexists(out) and out == exp.outside(out),
+        out.parent == root
+        and out.name not in ("", ".", "..", ".git")
+        and not os.path.lexists(out),
         "ac7_new",
     )
-    with ks._directory(root) as parent, tempfile.TemporaryDirectory(dir=root) as raw:
-        path = Path(raw)
-        node = path.lstat()
-        private(path, folder=True)
-        yield path
-        private(root, folder=True)
-        private(path, folder=True)
-        try:
-            # The KS2 installer binds the original inode and never replaces
-            # even an empty competing directory. No lock across Cargo runs.
-            ks._install(parent, path.name, out.name, node)
-        except (OSError, exp.Invalid):
-            raise exp.Invalid("ac7_race") from None
+    _outside(out)
+    with ks._directory(root) as parent:
+        require(os.path.samestat(base, os.fstat(parent)), "ac7_race")
+        with _scratch(root, parent) as (path, node):
+
+            def bound(current):
+                require(
+                    os.path.samestat(base, private(root, folder=True))
+                    and os.path.samestat(node, private(current, folder=True)),
+                    "ac7_race",
+                )
+
+            bound(path)
+            yield path
+            bound(path)
+            try:
+                # The KS2 installer binds the source inode and never replaces
+                # a competing directory. Check both names across the rename.
+                ks._install(parent, path.name, out.name, node)
+            except (OSError, exp.Invalid):
+                raise exp.Invalid("ac7_race") from None
+            bound(out)
 
 
 def store_new(root, out, files):

@@ -1,9 +1,12 @@
 """Synthetic-only staging and dispatch, without model files, Cargo or a live house."""
 
+from contextlib import contextmanager
 from functools import cache
 import os
 from pathlib import Path
+import signal
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 import profile_execute as job
@@ -240,10 +243,73 @@ def test_invalid_rebinding_never_published(staged, monkeypatch, fault, reason):
     assert not (root / "ac7-columns").exists()
 
 
+OK = (
+    b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+    b"1 filtered out; finished in 0.35s\n"
+)
+
+
+def _fake_cargo(monkeypatch, invoke):
+    events = []
+
+    @contextmanager
+    def start(argv, **options):
+        assert options["start_new_session"] is True
+        assert options["stderr"] is options["stdin"] is subprocess.DEVNULL
+        assert options["stdout"] is subprocess.PIPE
+
+        def communicate(*, timeout):
+            assert timeout == 900
+            proc = invoke(argv, **options)
+            child.returncode = proc.returncode
+            return proc.stdout, None
+
+        child = SimpleNamespace(communicate=communicate, pid=1234)
+        try:
+            yield child
+        finally:
+            events.append("closed")
+
+    monkeypatch.setattr(job.subprocess, "Popen", start)
+    monkeypatch.setattr(job.os, "killpg", lambda pid, sig: events.append((pid, sig)))
+    return events
+
+
 @pytest.mark.parametrize("mode", ("silent", "turn_on", "turn_off"))
 def test_request_only_exact_cargo_harness(monkeypatch, root, mode):
     monkeypatch.setenv("NEXA_LAB_SUGGESTION", "turn_off")
     monkeypatch.setenv("NEXA_LAB_FAKE", "bad")
+    allowed = dict(
+        HOME=str(root),
+        PATH="/synthetic/bin",
+        RUSTUP_HOME=str(root / "rustup"),
+        CARGO_HOME=str(root / "cargo"),
+        CARGO_TARGET_DIR=str(root / "target-other"),
+        CARGO_PROFILE_TEST_DEBUG="0",
+        CARGO_PROFILE_DEV_DEBUG="0",
+        CARGO_INCREMENTAL="0",
+        CARGO_BUILD_JOBS="2",
+    )
+    rejected = [
+        "GIT_DIR",
+        "HA_URL",
+        "HASS_TOKEN",
+        "HOME_ASSISTANT_URL",
+        "XDG_CONFIG_HOME",
+        "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTFLAGS",
+        "RUSTC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+    ]
+    for key, value in allowed.items():
+        monkeypatch.setenv(key, value)
+    for key in rejected:
+        monkeypatch.setenv(key, "not-inherited")
 
     def invoke(argv, **kw):
         assert argv == (
@@ -273,18 +339,18 @@ def test_request_only_exact_cargo_harness(monkeypatch, root, mode):
         if mode != "silent":
             expected["NEXA_LAB_SUGGESTION"] = mode
         assert env == expected
-        assert kw["cwd"] == root and kw["timeout"] == 900
-        return subprocess.CompletedProcess(
-            argv, 0, b"test result: ok. 1 passed; 0 failed; 1 filtered out"
-        )
+        assert kw["cwd"] == root
+        assert allowed.items() <= kw["env"].items()
+        assert not set(rejected).intersection(kw["env"])
+        return subprocess.CompletedProcess(argv, 0, OK)
 
-    monkeypatch.setattr(job.subprocess, "run", invoke)
+    events = _fake_cargo(monkeypatch, invoke)
     job.trial(root, Path("reads"), Path("out"), "on_off", mode)
-    monkeypatch.setattr(
-        job.subprocess,
-        "run",
-        lambda *args, **kw: subprocess.CompletedProcess((), 0, b"0 passed"),
+    assert events == ["closed"]
+    _fake_cargo(
+        monkeypatch, lambda *args, **kw: subprocess.CompletedProcess((), 0, b"0 passed")
     )
+
     with pytest.raises(Invalid, match="ac7_runner"):
         job.trial(root, Path("reads"), Path("out"), "on_off", mode)
 
@@ -392,12 +458,31 @@ def test_acquisition_schema_fails_before_decoding(staged, monkeypatch, data):
     "fault", ["revision", "dirty", "other_root", "timeout", "failure"]
 )
 def test_brain_identity_requires_a_clean_exact_checkout(root, monkeypatch, fault):
-    monkeypatch.setenv("GIT_DIR", "somewhere")
+    for key in (
+        "GIT_DIR",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_KEY_1",
+        "GIT_CONFIG_VALUE_1",
+        "GIT_CONFIG_COUNT",
+        "XDG_CONFIG_HOME",
+        "LD_PRELOAD",
+    ):
+        monkeypatch.setenv(key, "somewhere")
     fail = False
 
     def invoke(cmd, **options):
         assert options["cwd"] == root and options["check"]
-        assert options["timeout"] == 20 and "GIT_DIR" not in options["env"]
+        assert options["timeout"] == 20
+        env = options["env"]
+        assert "XDG_CONFIG_HOME" not in env and "LD_PRELOAD" not in env
+        assert {k: v for k, v in env.items() if k.startswith("GIT_")} == {
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.excludesFile",
+            "GIT_CONFIG_VALUE_0": os.devnull,
+        }
         if fail and fault == "timeout":
             raise subprocess.TimeoutExpired(cmd, 20)
         if fail and fault == "failure":
@@ -437,6 +522,10 @@ def test_brain_identity_requires_a_clean_exact_checkout(root, monkeypatch, fault
         ("prefix", "ac7_runner"),
         ("conflicting", "ac7_runner"),
         ("absent", "ac7_runner"),
+        ("ignored", "ac7_runner"),
+        ("measured", "ac7_runner"),
+        ("incomplete", "ac7_runner"),
+        ("appended", "ac7_runner"),
     ],
 )
 def test_runner_failure_never_accepted_by_success_substring(
@@ -445,7 +534,15 @@ def test_runner_failure_never_accepted_by_success_substring(
     def invoke(cmd, **options):
         if fault == "timeout":
             raise subprocess.TimeoutExpired(cmd, 900)
-        raw = b"test result: ok. 1 passed; 0 failed; 1 filtered out\n"
+        raw = OK
+        if fault == "ignored":
+            raw = raw.replace(b"0 ignored", b"1 ignored")
+        if fault == "measured":
+            raw = raw.replace(b"0 measured", b"1 measured")
+        if fault == "incomplete":
+            raw = b"test result: ok. 1 passed; 0 failed;"
+        if fault == "appended":
+            raw = raw.rstrip() + b"; 1 ignored"
         if fault == "prefix":
             raw = b"diagnostic: " + raw
         if fault == "conflicting":
@@ -456,9 +553,26 @@ def test_runner_failure_never_accepted_by_success_substring(
             cmd, 1 if fault == "exit" else 0, raw * (2 if fault == "multiple" else 1)
         )
 
-    monkeypatch.setattr(job.subprocess, "run", invoke)
+    events = _fake_cargo(monkeypatch, invoke)
     with pytest.raises(Invalid, match=f"^{reason}$"):
         job.trial(root, Path("reads"), Path("out"), "on_off", "silent")
+    stopped = [(1234, signal.SIGKILL)] if fault == "timeout" else []
+    assert events == [*stopped, "closed"]
+
+
+def test_cancel_stops_only_the_owned_group_before_leaving_the_context(
+    root, monkeypatch
+):
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+
+    def interrupt(cmd, **options):
+        assert options["env"]["CARGO_TARGET_DIR"] == str(root / "target")
+        raise KeyboardInterrupt
+
+    events = _fake_cargo(monkeypatch, interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        job.trial(root, Path("reads"), Path("out"), "off_off", "silent")
+    assert events == [(1234, signal.SIGKILL), "closed"]
 
 
 @pytest.mark.parametrize(
@@ -583,12 +697,23 @@ def test_cli_house_stdout_has_one_seal_after_retry(staged, monkeypatch, capsys):
         os.umask(old)
     stdout, progress = capsys.readouterr()
     assert stdout == sha(s.locked(root / "ac7-house-ks2" / "index.json")) + "\n"
-    assert len(progress.splitlines()) == 24
+    assert progress.splitlines() == [
+        f"{side} {n}" for side in ("forward", "reverse") for n in range(6, 73, 6)
+    ]
 
 
 @pytest.mark.parametrize(
     "reason",
-    ["ac7_outside", "ac7_arms", "ac7_race", "ac7_publication", "ac7_pass", "ac7_suite"],
+    [
+        "ac7_outside",
+        "ac7_arms",
+        "ac7_race",
+        "ac7_publication",
+        "ac7_pass",
+        "ac7_suite",
+        "ac7_content",
+        "ac7_private",
+    ],
 )
 def test_cli_preserves_closed_reasons_only(monkeypatch, root, capsys, reason):
     def fail(*_):
@@ -623,7 +748,9 @@ def test_ac5_must_stay_private_during_binding(staged, monkeypatch, late):
     assert not (root / "ac7-columns").exists()
 
 
-@pytest.mark.parametrize("malformed", ("duplicate", "nonfinite", "utf16"))
+@pytest.mark.parametrize(
+    "malformed", ("duplicate", "nonfinite", "utf16", "bom", "invalid_utf8")
+)
 def test_jsonl_receipts_are_utf8_unique_and_finite(malformed):
     original = column("ks2")
     row = receipts(original, "off_off", "silent").removesuffix(b"\n")
@@ -633,5 +760,161 @@ def test_jsonl_receipts_are_utf8_unique_and_finite(malformed):
         row = row.replace(b'"observation_ms":3', b'"observation_ms":1e999')
     if malformed == "utf16":
         row = row.decode().encode("utf-16le")
+    if malformed == "bom":
+        row = row.decode().encode("utf-16")
+    if malformed == "invalid_utf8":
+        row = row.replace(b"blind", b"bl\xffnd")
+        with pytest.raises(UnicodeDecodeError):
+            row.decode("utf-8")
     with pytest.raises(Invalid, match="^ac7_receipt$"):
         job.validate_output(original, row + b"\n", "off_off", "silent")
+
+
+@pytest.mark.parametrize("late", (False, True))
+def test_publication_stays_bound_to_the_private_parent(root, monkeypatch, late):
+    base = root / "lab"
+    base.mkdir(mode=0o700)
+    moved = root / "displaced"
+    target = base / "sealed"
+    install = s.ks._install
+
+    def displace(name):
+        base.rename(moved)
+        base.mkdir(mode=0o700)
+        # Another pending operation at the original path must not be cleaned.
+        (base / name).mkdir(mode=0o700)
+        (base / name / "unrelated").write_bytes(b"other")
+
+    def publish(*args):
+        install(*args)
+        if late:
+            displace(args[1])
+
+    monkeypatch.setattr(s.ks, "_install", publish)
+    with pytest.raises(Invalid, match="^ac7_race$"):
+        with s.pending(base, target) as part:
+            s.publish(part / "result", b"mine")
+            if not late:
+                displace(part.name)
+    assert not target.exists()
+    assert (part / "unrelated").read_bytes() == b"other"
+    assert not (moved / part.name).exists()
+    # A completed rename is never undone, even if its parent moved just after.
+    assert (moved / target.name).exists() is late
+
+
+def test_replaced_staging_directory_is_neither_used_nor_cleaned(root):
+    out = root / "result"
+    with pytest.raises(Invalid, match="^ac7_race$"):
+        with s.pending(root, out) as part:
+            part.rename(root / "moved")
+            part.mkdir(mode=0o700)
+            (part / "unrelated").write_bytes(b"other")
+    assert not out.exists()
+    assert (part / "unrelated").read_bytes() == b"other"
+
+
+def test_new_directory_rejects_reserved_names_and_normalizes_outside(root, monkeypatch):
+    target = root / "sealed"
+    outside = s.exp.outside
+
+    def nested(path):
+        if path == target:
+            raise Invalid("path_inside_git")
+        return outside(path)
+
+    monkeypatch.setattr(s.exp, "outside", nested)
+    with pytest.raises(Invalid, match="^ac7_outside$"):
+        s.store_new(root, target, {})
+    with pytest.raises(Invalid, match="^ac7_new$"):
+        s.store_new(root, root / ".git", {})
+    assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("seventh", "ac7_receipt"),
+        ("prior_body", "ac7_seal"),
+        ("prior_mode", "ac7_private"),
+        ("install", "ac7_race"),
+    ],
+)
+def test_late_failure_has_only_one_cli_diagnostic(
+    staged, monkeypatch, capsys, fault, reason
+):
+    root, _, _ = staged
+    monkeypatch.setattr(s, "NAMES", dict.fromkeys(s.NAMES, 1))
+    pin = s.prepare(root)
+    monkeypatch.setattr(job, "brain_ok", lambda _: None)
+    target = root / "ac7-house-ks2"
+    outputs = []
+
+    def trial(brain, src, out, i, m):
+        outputs.append(out)
+        if fault == "seventh" and len(outputs) == 7:
+            s.publish(out, b"null\n")
+            return
+        s.publish(out, receipts(s.locked(src), i, m))
+        if len(outputs) == 144:
+            if fault == "prior_body":
+                outputs[0].write_bytes(b"changed")
+            if fault == "prior_mode":
+                outputs[0].chmod(0o644)
+            if fault == "install":
+                target.mkdir(mode=0o700)
+
+    monkeypatch.setattr(job, "trial", trial)
+    old = os.umask(0o077)
+    try:
+        assert job.main([str(root), "house", str(root), "ks2", pin]) == 2
+    finally:
+        os.umask(old)
+    assert len(outputs) == (7 if fault == "seventh" else 144)
+    assert capsys.readouterr() == ("", reason + "\n")
+    assert not (target / "index.json").exists()
+    assert not outputs[0].parent.exists()
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ("synthetic_only", "production_authorized_by_report", "independent_validation"),
+)
+def test_resealed_numeric_authorization_is_not_boolean(staged, flag):
+    root, example, write = staged
+    example[flag] = int(example[flag])
+    write()
+    with pytest.raises(Invalid, match="^ac7_acquisition$"):
+        s.seal(root)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(admitted=True, path="PATH_TYPE_REJECTED"),
+        *[
+            dict(posts=[dict(path="light/turn_off", body=body)])
+            for body in ({}, dict(entity_id=123), dict(entity_id=None))
+        ],
+    ],
+)
+def test_dispatch_checks_beyond_base_receipt_validation(change):
+    src = column("ks2")
+    body = receipts(src, "off_off", "silent")
+    bad = encode(parse(body) | change)
+    rows, projected, pin, _ = job.repeat.checked(bad, "off_off", "silent")
+    job.proof.bind_receipts(src, rows.values(), None)
+    reads = job.ep._slots(src, rows)
+    assert tuple(projected) == tuple(reads) == tuple(rows)
+    for key, row in projected.items():
+        job.inputs_io._receipt(row, reads[key], pin)
+    with pytest.raises(Invalid, match="^ac7_receipt$"):
+        job.validate_output(src, bad, "off_off", "silent")
+
+
+def test_no_short_verify_option_for_prepare(root, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        job.main([str(root), "prepare", "--ver", "x-debug"])
+    assert stopped.value.code == 2
+    assert capsys.readouterr() == ("", "Opciones inválidas. Consultá --help.\n")
+    assert not list(root.iterdir())

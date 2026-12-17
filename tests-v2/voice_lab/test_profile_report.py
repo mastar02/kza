@@ -129,11 +129,15 @@ def test_complete_report_second_pass_is_verified(run):
         ("revision", "ac7_dispatch"),
         ("threads", "ac7_dispatch"),
         ("consent", "ac7_dispatch"),
+        ("synthetic_only", "ac7_dispatch"),
+        ("production_authorized_by_report", "ac7_dispatch"),
+        ("independent_validation", "ac7_dispatch"),
+        ("index", "ac7_index"),
         ("hash", "ac7_run"),
         ("suite", "ac7_dispatch"),
     ],
 )
-def test_resealed_schedule_rejected(run, fault, reason):
+def test_resealed_schedule_rejected(run, fault, reason, capsys):
     root, pin, pins, data, source = run
     folder = root / "ac7-house-ks2"
     path = folder / "index.json"
@@ -198,6 +202,14 @@ def test_resealed_schedule_rejected(run, fault, reason):
         index["concurrency"] = 4.0
     if fault == "consent":
         index["production_authorized_by_report"] = True
+    if fault in (
+        "synthetic_only",
+        "production_authorized_by_report",
+        "independent_validation",
+    ):
+        index[fault] = int(index[fault])
+    if fault == "index":
+        (root / "ac7-columns" / "extra").touch()
     if fault == "hash":
         rows[1]["output_sha256"] = None
     if fault == "suite":
@@ -206,6 +218,10 @@ def test_resealed_schedule_rejected(run, fault, reason):
     pins["ks2"] = sha(encode(index))
     with pytest.raises(Invalid, match=f"^{reason}$"):
         report.report(root, pin, pins)
+    if fault in ("mode", "private", "link", "index"):
+        args = [str(root), pin, *[pins[s] for s in stage.SUITES]]
+        assert report.main(args) == 2
+        assert capsys.readouterr() == ("", reason + "\n")
     assert not (root / report.REPORT).exists()
 
 
