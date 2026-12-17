@@ -94,15 +94,15 @@ def _direction(goal, hyp):
     return {k: int(k == state) for k in DIRECTIONS}
 
 
-def _direction_counts(rows, keys, delivered):
-    # VX only. Unpublished references have no observed lexical direction.
+def _direction_counts(rows, keys, delivered, kind):
+    # Unpublished references have no observed lexical direction.
     eligible = keys & rows["turbo"].keys()
     observed = eligible & delivered
     return dict(
         n=len(eligible),
         published=len(observed),
         unpublished=len(eligible) - len(observed),
-        paired=_paired(rows, observed, "vx", ("opposite", "conflict")),
+        paired=_paired(rows, observed, kind, ("opposite", "conflict")),
         **{
             engine: {f: sum(column[k][f] for k in observed) for f in DIRECTIONS}
             for engine, column in rows.items()
@@ -110,8 +110,7 @@ def _direction_counts(rows, keys, delivered):
     )
 
 
-def _arm(cases, groups, events, reads, candidates, intervals, kind):
-    decoded = words._column(cases, events, reads)
+def _arm(cases, groups, events, decoded, candidates, intervals, kind, *, lexical):
     require(
         type(candidates) is dict
         and candidates.keys() == decoded.keys()
@@ -142,7 +141,7 @@ def _arm(cases, groups, events, reads, candidates, intervals, kind):
         for name, text in (("turbo", first), (kind, alternative)):
             hyp = measure.words(text)
             scores[name][k] = _score(ref, hyp, not case["request"])
-            if kind == "vx" and case["expected"] in (
+            if lexical and case["expected"] in (
                 "on",
                 "off",
                 "room_on",
@@ -166,8 +165,10 @@ def _arm(cases, groups, events, reads, candidates, intervals, kind):
                 empty=len(empty[name] & delivered),
                 **{k: words._summed(rows, ids) for k, ids in populations.items()},
             )
-        if kind == "vx":
-            result["lexical_direction"] = _direction_counts(directions, keys, delivered)
+        if lexical:
+            result["lexical_direction"] = _direction_counts(
+                directions, keys, delivered, kind
+            )
         return result
 
     def section(field, values):
@@ -192,33 +193,58 @@ def _arm(cases, groups, events, reads, candidates, intervals, kind):
     return totals, strata
 
 
+def _prepare(cases, runs, tables):
+    """Validate the acquisition once when comparing several readers in memory."""
+    for table in (runs, tables):
+        live.diff._keys(table, live.ARMS)
+    groups = effects._groups(cases)
+    groups["all"] = set(cases)
+    require(len({c["sha256"] for c in cases.values()}) == len(cases), "gr5_duplicate")
+    return groups, {a: words._column(cases, runs[a], tables[a]) for a in live.ARMS}
+
+
+def _report(cases, runs, groups, columns, candidates, *, kind, schema, lexical):
+    live.diff._keys(candidates, live.ARMS)
+    intervals, arms, strata = {}, {}, {}
+    for a in live.ARMS:
+        arms[a], strata[a] = _arm(
+            cases,
+            groups,
+            runs[a],
+            columns[a],
+            candidates[a],
+            intervals,
+            kind,
+            lexical=lexical,
+        )
+    return dict(
+        schema=schema,
+        waves=len(cases),
+        distinct_intervals=len(intervals),
+        synthetic_only=True,
+        independent_validation=False,
+        production_authorized_by_report=False,
+        physical_actions_measured=False,
+        internal_checks_measured=False,
+        arms=arms,
+        strata=strata,
+    )
+
+
 def summarize(cases, runs, tables, candidates, *, kind="ctc"):
     """Compare corresponding publications in memory. Never select a reading."""
     try:
         require(type(kind) is str and kind in SCHEMAS, "granite_candidate")
-        for table in (runs, tables, candidates):
-            live.diff._keys(table, live.ARMS)
-        groups = effects._groups(cases)
-        groups["all"] = set(cases)
-        require(
-            len({c["sha256"] for c in cases.values()}) == len(cases), "gr5_duplicate"
-        )
-        intervals, arms, strata = {}, {}, {}
-        for a in live.ARMS:
-            arms[a], strata[a] = _arm(
-                cases, groups, runs[a], tables[a], candidates[a], intervals, kind
-            )
-        return dict(
+        groups, columns = _prepare(cases, runs, tables)
+        return _report(
+            cases,
+            runs,
+            groups,
+            columns,
+            candidates,
+            kind=kind,
             schema=SCHEMAS[kind],
-            waves=len(cases),
-            distinct_intervals=len(intervals),
-            synthetic_only=True,
-            independent_validation=False,
-            production_authorized_by_report=False,
-            physical_actions_measured=False,
-            internal_checks_measured=False,
-            arms=arms,
-            strata=strata,
+            lexical=kind == "vx",
         )
     except ERRORS:
         raise Invalid("granite_score") from None
