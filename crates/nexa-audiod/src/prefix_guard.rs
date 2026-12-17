@@ -26,6 +26,29 @@ pub(super) struct PrefixGuard {
     audible: u64,
 }
 
+/// The only projection of the initial marks for tracing. No activity masks,
+/// durations or identifiers survive in the value.
+pub(super) struct InitialPrefix {
+    connected: bool,
+    clause: bool,
+    disputed: bool,
+}
+
+impl InitialPrefix {
+    pub(super) fn code(self) -> &'static str {
+        match (self.connected, self.clause, self.disputed) {
+            (false, false, false) => "none",
+            (true, false, false) => "connected",
+            (false, true, false) => "clause",
+            (true, true, false) => "connected_clause",
+            (false, false, true) => "disputed",
+            (true, false, true) => "connected_disputed",
+            (false, true, true) => "clause_disputed",
+            (true, true, true) => "connected_clause_disputed",
+        }
+    }
+}
+
 impl PrefixGuard {
     /// Match a delivered prefix without losing newer look-behind evidence
     /// outside the PCM ring, such as speech leading into a quoted wake.
@@ -82,18 +105,46 @@ impl PrefixGuard {
         if kept > MAX_PREFIX {
             return false;
         }
+        let (head, connected) = self.connection(kept);
+        connected || self.clause(kept, head, disputed)
+    }
+
+    /// Explain the two bits already assigned at primary wake. Never infer a
+    /// mark when speaking or interruption bypassed the ordinary check.
+    pub(super) fn initial_prefix(
+        &self,
+        kept: usize,
+        ordinary: bool,
+        disputed: bool,
+    ) -> InitialPrefix {
+        let (connected, clause) = if ordinary && (1..=MAX_PREFIX).contains(&kept) {
+            let (head, connected) = self.connection(kept);
+            // With no connection the ordinary hit already proves a clause.
+            // Only a connection short-circuited that check in clipped().
+            (connected, !connected || self.clause(kept, head, false))
+        } else {
+            (false, false)
+        };
+        InitialPrefix {
+            connected,
+            clause,
+            disputed,
+        }
+    }
+
+    fn connection(&self, kept: usize) -> (usize, bool) {
         let voiced = |n: &usize| (self.speech >> n) & 1 != 0;
         let head = (0..kept).rev().take_while(|n| !voiced(n)).count();
         let history = kept..kept + CONTIGUOUS;
         let tail = history.clone().take_while(|n| !voiced(n)).count();
         let prior = history.skip(tail).take_while(voiced);
-        if head + tail < GAP
+        let connected = head + tail < GAP
             && prior.clone().count() >= MIN_VOICE
-            && prior.filter(|n| (self.audible >> n) & 1 != 0).count() >= MIN_AUDIBLE
-        {
-            return true;
-        }
+            && prior.filter(|n| (self.audible >> n) & 1 != 0).count() >= MIN_AUDIBLE;
+        (head, connected)
+    }
 
+    fn clause(&self, kept: usize, head: usize, disputed: bool) -> bool {
         // The first syllable can straddle the cut. A stray voiced frame
         // there must not hide the earlier clause. Scan only omitted frames.
         (kept..kept + CLAUSE_GAP.saturating_sub(head)).any(|offset| {

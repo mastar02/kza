@@ -27,6 +27,9 @@ mod channels;
 mod discontinuity;
 #[path = "room_pipeline/guard_observation.rs"]
 mod guard_observation;
+#[cfg(feature = "voice-lab")]
+#[path = "room_pipeline/late_prefix.rs"]
+mod late_prefix;
 #[path = "room_pipeline/onset_debt.rs"]
 mod onset_debt;
 #[path = "room_pipeline/playback.rs"]
