@@ -256,6 +256,14 @@ pub(super) async fn setup_with(
     goal: Goal,
     change: impl FnOnce(&mut nexa_config::LoadedBundle),
 ) -> Result<(Harness, MockServer, Shared)> {
+    setup_with_mode(goal, change, true).await
+}
+
+pub(super) async fn setup_with_mode(
+    goal: Goal,
+    change: impl FnOnce(&mut nexa_config::LoadedBundle),
+    private: bool,
+) -> Result<(Harness, MockServer, Shared)> {
     let ha = MockServer::start().await;
     let initial = House::initial(goal);
     let state = Arc::new(Mutex::new(initial));
@@ -343,7 +351,10 @@ pub(super) async fn setup_with(
         change(cfg);
     })
     .await?;
-    private_review::private_mode(&mut h, true).await?;
+    // A fresh fixture starts in Legacy. Pausing private review would select Guests.
+    if private {
+        private_review::private_mode(&mut h, true).await?;
+    }
     let before = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let current = catalog(&mut h).await?;
