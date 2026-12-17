@@ -19,6 +19,10 @@
   // Match the detector's single-precision comparison before display rounding.
   const probeReference = Math.fround(0.90)
   const rateReference = Math.fround(0.55)
+  const phrases = {
+    1: 'Encendido de la luz', 2: 'Apagado de la luz', 3: 'Encendido del escritorio', 4: 'Apagado del escritorio',
+  }
+  const massFloor = { 1: '0,0001', 2: '0,01', 3: '0,1' }
   type Timing = { frame: number; duration: number }
   const adjustments = [
     ['peak', 'Pico objetivo del 75 %'],
@@ -45,6 +49,7 @@
   // crop only. Even a page with identical row numbers gets fresh panels.
   class TrialPanel {
     open = $state(false)
+    phraseOpen = $state(false)
   }
   const groups = $derived.by(() => {
     const seen = new Set<number>()
@@ -394,6 +399,21 @@
           {@render replayNote()}
         </details>
       {/if}
+      {#if evaluation.literal_probe}
+        {@const result = evaluation.literal_probe}
+        <details class="literal-probe" bind:open={entry.trials.phraseOpen}>
+          <summary>Frase completa · Comparación local</summary>
+          {#if entry.trials.phraseOpen}
+            {#if result.label === 0}
+              <p>El modelo se abstuvo por falta de una coincidencia clara.</p>
+            {:else}
+              <p>Mejor coincidencia · <strong>{phrases[result.label]}</strong> · Puntaje desde {massFloor[result.band]}.</p>
+            {/if}
+            <p class="muted replay-note">Se compara todo el recorte con cuatro frases.
+              Esta medida no confirma la intención ni autoriza pedidos.</p>
+          {/if}
+        </details>
+      {/if}
       <div class="comparison">
         {@render reading(row, 'first', 'Lectura original', row.text, false, describePrimary(row))}
         {@render reading(row, 'second', 'Segunda lectura · ajuste local', row.alternative, row.changed,
@@ -485,6 +505,7 @@
   .detector { display: grid; gap: .2rem; font-size: .86rem }
   .compact { grid-template-columns: repeat(auto-fit, minmax(min(9rem, 100%), 1fr)) }
   .compact .detector { align-content: start; font-variant-numeric: tabular-nums; gap: .1rem; padding: .4rem .5rem }
+  .literal-probe summary { cursor: pointer; padding-block: .35rem; min-block-size: 2.4rem }
   .replay-note { font-size: .86rem }
   table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: .84rem; font-variant-numeric: tabular-nums }
   th, td { padding: .35rem .15rem; border-bottom: 1px solid var(--line); text-align: right }

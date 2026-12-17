@@ -57,6 +57,7 @@ export type Guess = {
 export type Replay = { primary_peak: number; probe_peak: number; primary_ms: number; probe_ms: number }
 const rateKeys = ['peak_11', 'frame_11', 'peak_12', 'frame_12'] as const
 type RateReplay = Record<typeof rateKeys[number], number>
+type LiteralProbe = { label: 0; band: 0 } | { label: 1 | 2 | 3 | 4; band: 1 | 2 | 3 }
 const levelKeys = ['samples', 'peak_abs', 'rms_floor', 'bias_abs', 'zeros', 'zero_run', 'repeat_frames',
   'near_full', 'rails', 'x2_limit', 'x4_limit'] as const
 const windowKeys = ['blocks', 'quiet', 'strong', 'near_full', 'gap_runs', 'gap_blocks', 'max_gap'] as const
@@ -65,8 +66,9 @@ const phaseKeys = ['blocks', ...pairedFields] as const
 const trialVoiceKeys = ['frames', 'voiced', 'strong', 'longest'] as const
 const boundKeys = ['first', 'last', 'first_strong', 'last_strong'] as const
 const bandFields = new Set(['signal_bands', 'bands'])
+const literalFields = new Set(['literal_probe', 'label', 'band'])
 const privateTrialFields = new Set(['signal_trials', 'turn_signals', 'trial_voice', ...trialVoiceKeys,
-  'voice_bounds', 'bounds', ...boundKeys, ...bandFields])
+  'voice_bounds', 'bounds', ...boundKeys, ...bandFields, ...literalFields])
 type TrialVoice = Record<typeof trialVoiceKeys[number], number> & {
   bounds?: Record<typeof boundKeys[number], number>
 }
@@ -121,6 +123,7 @@ type Evaluation = {
   vad_voice_ms?: number
   replay?: Replay
   rate_replay?: RateReplay
+  literal_probe?: LiteralProbe
   status: Check; text: string | null; changed: boolean; possible_miss: boolean
   first: Guess | null; second: Guess | null; third: Guess | null
 }
@@ -432,6 +435,17 @@ function rateReplay(value: unknown, duration: number): RateReplay {
   return { peak_11: r.peak_11, frame_11: r.frame_11, peak_12: r.peak_12, frame_12: r.frame_12 }
 }
 
+function literalProbe(value: unknown, duration: number): LiteralProbe {
+  const r = record(value)
+  if (duration >= 320 && duration <= 7000 && r && hasCounts(r, ['label', 'band'])) {
+    const { label, band } = r
+    if (label === 0 && band === 0) return { label, band }
+    if ((label === 1 || label === 2 || label === 3 || label === 4) &&
+        (band === 1 || band === 2 || band === 3)) return { label, band }
+  }
+  throw new Error('Invalid private phrase measurement')
+}
+
 function replay(value: unknown, duration: number): Replay {
   const r = record(value)
   const frame = (n: unknown): n is number => positive(n) && n % 80 === 0 && n / 80 <= Math.ceil(duration / 80) + 10
@@ -484,7 +498,10 @@ function evaluation(value: unknown, original: string | null, alternative: string
   if (e && Object.hasOwn(e, 'replay') && e.status !== 'pending' &&
       (!reasons.third_failure || permitsReplay(reasons.third_failure))) {
     keys.push('replay')
-    if (Object.hasOwn(e, 'rate_replay')) keys.push('rate_replay')
+    if (Object.hasOwn(e, 'rate_replay')) {
+      keys.push('rate_replay')
+      if (Object.hasOwn(e, 'literal_probe')) keys.push('literal_probe')
+    }
   }
   if (!e || !exact(e, keys) ||
       !content(e.text) || (e.status !== 'done' && e.status !== 'pending' && e.status !== 'unavailable') ||
@@ -499,10 +516,11 @@ function evaluation(value: unknown, original: string | null, alternative: string
   }
   const diagnostic = keys.includes('replay') ? { replay: replay(e.replay, duration) } : {}
   const rates = keys.includes('rate_replay') ? { rate_replay: rateReplay(e.rate_replay, duration) } : {}
+  const phrase = keys.includes('literal_probe') ? { literal_probe: literalProbe(e.literal_probe, duration) } : {}
   const source = keys.includes('origin') ? { origin: checkedOrigin(e.origin, kind) } : {}
   const primary = keys.includes('primary_status') ? { primary_status: e.primary_status as keyof typeof primaryReadings } : {}
   return { status: e.status, text: e.text, changed: e.changed, possible_miss: e.possible_miss,
-    first, second, third, ...diagnostic, ...rates, ...source, ...primary, ...reasons, ...cap }
+    first, second, third, ...diagnostic, ...rates, ...phrase, ...source, ...primary, ...reasons, ...cap }
 }
 
 export function describePrimary(row: PrivateRow): string {
@@ -801,20 +819,22 @@ export function assertPublicCaptures(items: readonly unknown[]) {
   rejectTrialFields(items, nonPublicFields)
 }
 
-// One private request and one matching decoder. Earlier callers have no
-// permission to receive band measurements, even in an otherwise valid trial.
-export const privateReviewDetails = Object.freeze({
+// Keep each earlier projection closed, including in nested metadata.
+const signalBandDetails = Object.freeze({
   ambient_signals: true, signal_windows: true, paired_windows: true, rate_replay: true,
   quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true,
   voice_bounds: true, signal_bands: true,
 })
+export const privateReviewDetails = Object.freeze({ ...signalBandDetails, literal_probe: true })
 
 export function privatePage(items: readonly unknown[], room: string, revision: string, before: number,
-  details?: typeof privateReviewDetails): PrivatePage {
+  details?: typeof signalBandDetails | typeof privateReviewDetails): PrivatePage {
   if (!room || !revision || items.length > 24 || !Number.isSafeInteger(before) || before < 0) throw new Error('Invalid page')
+  const withLiteral = details && Object.hasOwn(details, 'literal_probe')
   if (details === undefined) rejectTrialFields(items, bandFields)
-  else if (!record(details) || !exact(details, Object.keys(privateReviewDetails)) ||
+  else if (!record(details) || !exact(details, Object.keys(withLiteral ? privateReviewDetails : signalBandDetails)) ||
     !Object.values(details).every(flag => flag === true)) throw new Error('Invalid private capabilities')
+  if (!withLiteral) rejectTrialFields(items, literalFields)
   let cursor = before || Number.MAX_SAFE_INTEGER
   let older = 0
   const rows = items.map((item, i): PrivateRow => {

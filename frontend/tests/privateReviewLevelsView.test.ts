@@ -539,7 +539,7 @@ describe('private measurements are retired with the page', () => {
     const review = { enabled: true, private_mode: true, persistence_failed: false, revision: 'test' }
     const reads: {
       revision: string; rate_replay: boolean; quality_reasons: boolean; channel_timing: boolean
-      trial_voice: boolean; turn_signals: boolean; voice_bounds: boolean; signal_bands: boolean
+      trial_voice: boolean; turn_signals: boolean; voice_bounds: boolean; signal_bands: boolean; literal_probe: boolean
     }[] = []
     const target = document.createElement('div')
     const live = new EventTarget()
@@ -559,7 +559,7 @@ describe('private measurements are retired with the page', () => {
         if (type === 'live_ack') for (const item of receipts) acknowledged.push(item.ticket)
         frames.push(type)
         if (type === 'live_ack') visibleOnAck.push(!!target.querySelector(
-          '.signal-levels, .text-pairs, .signal-pairs, .rate-replay, .signal-guide, .paired-guide, .signal-step, .quality-note, .trial-voice, .signal-bands, .channel-timing'))
+          '.signal-levels, .text-pairs, .signal-pairs, .rate-replay, .literal-probe, .signal-guide, .paired-guide, .signal-step, .quality-note, .trial-voice, .signal-bands, .channel-timing'))
       }
     })
     const receive = (value: object) => live.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(value) }))
@@ -624,7 +624,8 @@ describe('private measurements are retired with the page', () => {
           } },
           evaluation: { ...paired.evaluation, second_failure: 'quality', second_quality: 1,
             status: 'unavailable', third_failure: 'empty', replay,
-            rate_replay: { peak_11: 0.56, frame_11: 11, peak_12: 0.1, frame_12: 12 } },
+            rate_replay: { peak_11: 0.56, frame_11: 11, peak_12: 0.1, frame_12: 12 },
+            literal_probe: { label: 4, band: 2 } },
         }, {
           ...sample, index: 1, at_ms: now, expires_at: Math.floor(now / 1000) + 90,
           signal_trials: { ...sample.signal_trials, peak: { ...sample.signal_trials.neutral, text: 'Otra prueba.' } },
@@ -670,6 +671,9 @@ describe('private measurements are retired with the page', () => {
     ['profiles', 'signal_bands', 'Perfil de prueba'], ['captures', 'bands', 'Captura 1'],
     ['groups', 'signal_bands', 'Grupo 1'], ['preview', 'bands', 'Vista de prueba'],
     ['transcript', 'signal_bands', 'Texto de prueba'],
+    ['profiles', 'literal_probe', 'Perfil de prueba'], ['captures', 'literal_probe', 'Captura 1'],
+    ['groups', 'literal_probe', 'Grupo 1'], ['preview', 'literal_probe', 'Vista de prueba'],
+    ['transcript', 'literal_probe', 'Texto de prueba'],
   ] as const)('retires %s and rejects the entire receipt on nested %s', async (scope, key, visible) => {
     const id = '2'.repeat(32)
     const data: Record<PublicView, object[]> = {
@@ -732,12 +736,16 @@ describe('private measurements are retired with the page', () => {
       clickButton(target, 'Leer transcripciones privadas')
       await vi.waitFor(() => expect(target.querySelector('.signal-levels')).not.toBeNull())
       expect(target.querySelectorAll('.rate-replay .detector')).toHaveLength(2)
+      expect(target.querySelectorAll('.literal-probe')).toHaveLength(1)
+      const phrase = target.querySelector('details.literal-probe')!
+      phrase.querySelector('summary')!.click()
+      await vi.waitFor(() => expect(phrase.textContent).toContain('Apagado del escritorio'))
       expect(target.querySelectorAll('.quality-note')).toHaveLength(2)
       const requests = fetcher.mock.calls.length
       const flagged = fetcher.mock.calls.flatMap(([path, options]) => {
         const body = JSON.parse(String(options?.body ?? '{}'))
         return ['ambient_signals', 'signal_windows', 'paired_windows', 'rate_replay', 'quality_reasons',
-          'channel_timing', 'trial_voice', 'turn_signals', 'voice_bounds', 'signal_bands']
+          'channel_timing', 'trial_voice', 'turn_signals', 'voice_bounds', 'signal_bands', 'literal_probe']
           .some(key => key in body)
           ? [{ path, method: options?.method, body }] : []
       })
@@ -745,9 +753,9 @@ describe('private measurements are retired with the page', () => {
         view: 'private_review', room_id: 'fixture', revision: 'test', before: 0,
         ambient_signals: true, signal_windows: true, paired_windows: true, rate_replay: true,
         quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true, voice_bounds: true,
-        signal_bands: true,
+        signal_bands: true, literal_probe: true,
       } }])
-      expect(Object.keys(flagged[0]!.body).slice(-3)).toEqual(['turn_signals', 'voice_bounds', 'signal_bands'])
+      expect(Object.keys(flagged[0]!.body).slice(-4)).toEqual(['turn_signals', 'voice_bounds', 'signal_bands', 'literal_probe'])
       expect(target.textContent).toContain('Recuperada sintética.')
       const details = await openLevels(target)
       expect(details.textContent).toContain('32.000 muestras')
@@ -782,7 +790,7 @@ describe('private measurements are retired with the page', () => {
       } else if (reason === 'close') clickButton(target, 'Ocultar transcripciones')
       else window.dispatchEvent(new Event('pagehide'))
       await vi.waitFor(() => expect(visibleOnAck).toEqual([false]))
-      expect(target.querySelector('.review-text, .signal-levels, .text-pairs, .signal-pairs, .rate-replay, audio, video')).toBeNull()
+      expect(target.querySelector('.review-text, .signal-levels, .text-pairs, .signal-pairs, .rate-replay, .literal-probe, audio, video')).toBeNull()
       expect(target.querySelector('.signal-guide, .paired-guide, .signal-step, .quality-note, .trial-voice, .signal-bands, .channel-timing')).toBeNull()
       expect(target.textContent).not.toContain('Rechazo de calidad')
       expect(target.textContent).not.toContain('duración ×1,1')
@@ -818,7 +826,7 @@ describe('private measurements are retired with the page', () => {
         await openReader({ stage, wait, held })
       const toggle = target.querySelector<HTMLButtonElement>('.button-row button')!
       const exposed = vi.fn()
-      const sensitive = '.review-text, .rate-replay, .quality-note, .trial-voice, .signal-bands, .channel-timing, .paired-guide, audio, video'
+      const sensitive = '.review-text, .rate-replay, .literal-probe, .quality-note, .trial-voice, .signal-bands, .channel-timing, .paired-guide, audio, video'
       const observer = new MutationObserver(records => {
         // Also catch a page that was attached and then synchronously removed.
         for (const change of records) for (const node of change.addedNodes) {
@@ -831,7 +839,7 @@ describe('private measurements are retired with the page', () => {
         await vi.waitFor(() => expect(held).toHaveBeenCalledOnce())
         expect(reads[0]).toMatchObject({ revision: 'test', rate_replay: true,
           quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true, voice_bounds: true,
-          signal_bands: true })
+          signal_bands: true, literal_probe: true })
         expect(toggle.disabled).toBe(true)
         if (reason === 'pagehide') window.dispatchEvent(new Event('pagehide'))
         else if (reason === 'clear') clickButton(target, 'Limpiar vista')
@@ -870,7 +878,7 @@ describe('private measurements are retired with the page', () => {
         expect(target.textContent).not.toContain('Recuperada sintética.')
         expect(target.textContent).not.toContain('Otra prueba.')
         expect(target.textContent).not.toContain(trial.text)
-        expect(target.querySelector('.rate-replay, .quality-note, .trial-voice, .signal-bands, .channel-timing, .paired-guide, audio, video')).toBeNull()
+        expect(target.querySelector('.rate-replay, .literal-probe, .quality-note, .trial-voice, .signal-bands, .channel-timing, .paired-guide, audio, video')).toBeNull()
         expect(fetcher.mock.calls.some(([path]) => String(path).startsWith('/api/voices/captures/') &&
           path !== '/api/voices/captures/query')).toBe(false)
       } finally {

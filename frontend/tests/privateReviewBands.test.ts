@@ -29,7 +29,8 @@ describe('SB1 private energy bands', () => {
     for (const key of Object.keys(privateReviewDetails)) {
       const partial = { ...privateReviewDetails }
       Reflect.deleteProperty(partial, key)
-      expect(() => decode(partial), key).toThrow()
+      if (key === 'literal_probe') expect(decode(partial).rows).toEqual(read(entry(full)))
+      else expect(() => decode(partial), key).toThrow()
       for (const value of [null, false, 1, 'true']) expect(() => decode({ ...partial, [key]: value }), key).toThrow()
     }
     for (const flags of [null, true, { ...privateReviewDetails, extra: true }]) expect(() => decode(flags)).toThrow()
