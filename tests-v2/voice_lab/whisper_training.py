@@ -118,11 +118,10 @@ def _attempt(history):
 
 
 def _check(report, context, raw):
+    require(type(raw) is bytes and len(raw) == 4 * COUNT, "wla1_fit_record")
     digest = sha(raw)
     require(
-        type(raw) is bytes
-        and len(raw) == 4 * COUNT
-        and np.isfinite(np.frombuffer(raw, dtype="<f4")).all()
+        np.isfinite(np.frombuffer(raw, dtype="<f4")).all()
         and encode(report["context"]) == encode(context)
         and report.keys()
         == {"context", "passes", "sha256", "wall_ns", "cpu_ns", "peak_rss_kib"}

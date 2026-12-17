@@ -36,6 +36,13 @@ def receipt(monkeypatch):
     ), raw
 
 
+@pytest.mark.parametrize("value", [None, [], bytearray(24), "0" * 24])
+def test_no_digest_of_untyped_or_mutable_data(value, receipt):
+    obj, _ = receipt
+    with pytest.raises(Invalid, match="wla1_fit_record"):
+        fit._check(obj, obj["context"], value)
+
+
 def test_checks_both_fits_without_assuming_identical_timings(tmp_path, receipt):
     obj, raw = receipt
     ctx = obj["context"]
