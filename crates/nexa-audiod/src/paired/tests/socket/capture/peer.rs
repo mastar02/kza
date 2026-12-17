@@ -8,6 +8,7 @@ use std::sync::mpsc as sync;
 
 mod activity;
 mod mixed;
+mod reset;
 mod soft;
 
 const GENERATION: u64 = 9;
@@ -53,7 +54,7 @@ struct InputFrames {
     source: Arc<Registration>,
     _room: watch::Sender<bool>,
     demand: watch::Sender<AmbientDemand>,
-    entered: mpsc::UnboundedReceiver<Gate>,
+    entered: mpsc::UnboundedReceiver<(i16, Gate)>,
     peer: i16,
     number: u64,
 }
@@ -67,6 +68,15 @@ impl InputFrames {
     // One hub and callback for all rooms. A distinct constant on the
     // paired channel routes each authenticated read to its own barrier.
     fn install<const COUNT: usize>(rooms: [(&str, i16); COUNT]) -> [Self; COUNT] {
+        Self::install_signals(rooms, None)
+    }
+
+    // Only HF20 supplies an independent check for the second PCM. Its
+    // single-room fixture must also verify which reader reached each gate.
+    fn install_signals<const COUNT: usize>(
+        rooms: [(&str, i16); COUNT],
+        active: Option<fn(&[u8])>,
+    ) -> [Self; COUNT] {
         let mut readers = Vec::new();
         let pending = rooms.map(|(id, peer)| {
             let (entered, pending) = mpsc::unbounded_channel();
@@ -78,15 +88,23 @@ impl InputFrames {
                 assert!(valid());
                 assert_eq!(pcm.len(), 25 * N * 2);
                 let sample = i16::from_le_bytes(*pcm.first_chunk().unwrap());
-                let (_, entered) = readers.iter().find(|(level, _)| *level == sample).unwrap();
-                assert!(
-                    pcm.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .all(|x| *x == sample.to_le_bytes())
-                );
+                let entered = if let Some((_, entered)) =
+                    readers.iter().find(|(level, _)| *level == sample)
+                {
+                    assert!(
+                        pcm.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .all(|x| *x == sample.to_le_bytes())
+                    );
+                    entered
+                } else {
+                    assert_eq!(COUNT, 1);
+                    active.unwrap()(pcm);
+                    &readers[0].1
+                };
                 let (tx, rx) = sync::channel();
-                entered.send(Gate(tx)).unwrap();
+                entered.send((sample, Gate(tx))).unwrap();
                 loop {
                     // Bound even a regression that blocks the capture thread.
                     let (action, checked) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -202,6 +220,10 @@ impl InputFrames {
     }
 
     fn stereo(&mut self, live: i16) -> crate::channel_comparison::Frame {
+        self.stereo_samples(live).0
+    }
+
+    fn stereo_samples(&mut self, live: i16) -> (crate::channel_comparison::Frame, [f32; N]) {
         let before = self.tx.stereo_snapshot(Some(0));
         self.tx
             .try_push_compared(
@@ -211,15 +233,22 @@ impl InputFrames {
                 before,
             )
             .unwrap();
-        assert_eq!(self.rx.try_read(&mut [0.; N]), N);
-        self.rx.take_channels(Some(GENERATION)).unwrap()
+        let mut pcm = [0.; N];
+        assert_eq!(self.rx.try_read(&mut pcm), N);
+        (self.rx.take_channels(Some(GENERATION)).unwrap(), pcm)
     }
 
     async fn gate(&mut self) -> Gate {
-        timeout(Duration::from_secs(2), self.entered.recv())
+        self.gate_for(self.peer).await
+    }
+
+    async fn gate_for(&mut self, expected: i16) -> Gate {
+        let (sample, gate) = timeout(Duration::from_secs(2), self.entered.recv())
             .await
             .unwrap()
-            .unwrap()
+            .unwrap();
+        assert_eq!(sample, expected, "wrong channel or read order");
+        gate
     }
 
     async fn joined(&mut self) {
