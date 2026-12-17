@@ -1,7 +1,10 @@
 """AC8. Only artificial signals and doubles. Never open a model or device."""
 
+import inspect
 import json
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -67,6 +70,9 @@ def bank(tmp_path, monkeypatch):
     monkeypatch.setattr(t.inputs, "evaluation", lambda _: data)
     monkeypatch.setattr(t.pcm, "inventory", lambda _: indices)
     monkeypatch.setattr(t, "decoder", lambda _: recognize)
+    # No native library is loaded in this fixture. The descriptor policy
+    # itself is exercised in a separate interpreter below, never in pytest.
+    monkeypatch.setattr(t, "_isolated", lambda: True)
     monkeypatch.setattr(t, "comparison", compare)
     monkeypatch.setattr(t.ac5, "sample", lambda n: [n, 3000, 62, 7, 2056])
     monkeypatch.setattr(t.resource, "setrlimit", lambda *_: None)
@@ -122,6 +128,140 @@ def test_percentile_upper_rank():
     assert R._percentiles(range(103, 0, -1)) == dict(
         n=103, p50=52, p95=98, p99=102, total=5356, maximum=103
     )
+
+
+def test_import_cannot_start_collection_or_change_descriptors(monkeypatch):
+    monkeypatch.setattr(t, "decoder", lambda _: pytest.fail("opened engine"))
+    with pytest.raises(Invalid, match="^ac8_process$"):
+        t.collect(None, None, None)
+    with pytest.raises(Invalid, match="^ac8_process$"):
+        t._private_console(None)
+
+
+@pytest.mark.parametrize("threads,tasks", [(2, 1), (1, 2)])
+def test_exclusivity_before_duplicating_any_descriptor(monkeypatch, threads, tasks):
+    monkeypatch.setattr(t, "__name__", "__main__")
+    monkeypatch.setattr(
+        t,
+        "threading",
+        SimpleNamespace(
+            current_thread=lambda: None,
+            main_thread=lambda: None,
+            active_count=lambda: threads,
+        ),
+    )
+    monkeypatch.setattr(t, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(
+        t,
+        "os",
+        SimpleNamespace(
+            listdir=lambda path: range(tasks),
+            dup=lambda _: pytest.fail("opened a descriptor"),
+        ),
+    )
+    with pytest.raises(Invalid, match="^ac8_process$"):
+        t._private_console(None)
+
+
+def _native_double():
+    """Executed only in the dedicated test process."""
+    import atexit
+    import logging
+    import os
+    import sys
+    import threading
+
+    import tempo_run as run
+
+    log = logging.getLogger("fixture")
+    log.addHandler(logging.StreamHandler())
+
+    def noise(tag):
+        print(tag)
+        print(tag, file=sys.stderr)
+        log.error(tag)
+        os.write(1, tag.encode())
+        os.write(2, tag.encode())
+
+    def recognize(_):
+        noise("private-decode")
+        if sys.argv[1] == "failure":
+            raise run.Invalid("ac8_identity")
+
+    def decoder(_):
+        noise("private-load")
+        if sys.argv[1] == "exit":
+            raise SystemExit("private-exit")
+        return recognize
+
+    def acquire(_, __, read, progress):
+        print("forward 0", file=progress, flush=True)
+        read(None)
+        return [], []
+
+    def simulate(*, progress, **_):
+        run.collect(None, None, None, progress)
+        noise("private-after")
+        return "a" * 64
+
+    # Only this short-lived process owns its descriptors. Model successful
+    # Linux task enumeration on a Mac, but exercise the real fds on both.
+    if sys.platform != "linux":
+        run._single_native_task = lambda: True
+    run.__name__ = "__main__"
+    run.decoder = decoder
+    run.acquire = acquire
+    run.run = simulate
+    args = [".", "ac8-synthetic-fixture", "--signals", "a" * 64]
+    if sys.argv[1] == "busy":
+        release = threading.Event()
+
+        def independent():
+            release.wait()
+            os.write(1, b"other-thread\n")
+
+        worker = threading.Thread(target=independent)
+        worker.start()
+        try:
+            result = run.main(args)
+        finally:
+            release.set()
+            worker.join()
+        sys.exit(result)
+    atexit.register(noise, "private-shutdown")
+    sys.exit(run.main(args))
+
+
+@pytest.mark.parametrize(
+    "case,code,output,progress",
+    [
+        ("warning", 0, "a" * 64 + "\n", "forward 0\n"),
+        ("failure", 1, "", "forward 0\nac8_identity\n"),
+        ("exit", 1, "", "ac8_failed\n"),
+        ("busy", 1, "other-thread\n", "ac8_process\n"),
+    ],
+)
+def test_native_and_cached_logging_remain_private_until_process_exit(
+    case, code, output, progress
+):
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            inspect.getsource(_native_double) + "\n_native_double()",
+            case,
+        ],
+        cwd=Path(t.__file__).resolve().parent,
+        env={"PYTHONNOUSERSITE": "1", **dict.fromkeys(t.THREADS, "1")},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert child.returncode == code
+    assert child.stdout == output
+    assert child.stderr == progress
 
 
 @pytest.mark.parametrize(
@@ -217,6 +357,8 @@ def test_anomalies(bank, fault, code):
         ("gpu", "ac8_failed"),
         ("approval", "ac8_verdict"),
         ("claims", "ac8_verdict"),
+        ("profile", "ac8_profile"),
+        ("suffix", "ac8_failed"),
         ("late", "ac8_copy"),
         ("error", "ac8_failed"),
         ("foreign", "ac8_target"),
@@ -247,8 +389,18 @@ def test_closed_and_opaque_failure(bank, monkeypatch, capsys, how, expected):
         )
     if how == "claims":
         monkeypatch.setattr(
-            t, "comparison", lambda *_: dict(production_authorized_by_report=False)
+            t,
+            "comparison",
+            lambda *_: dict(production_authorized_by_report=False, synthetic_only=True),
         )
+    if how == "profile":
+        monkeypatch.setattr(R, "schedule", lambda *_: [(0, "private-canary")])
+    if how == "suffix":
+
+        def contaminated(*_):
+            raise Invalid("ac8_profile/private-canary")
+
+        monkeypatch.setattr(t, "decoder", contaminated)
     if how == "late":
         monkeypatch.setattr(sys.modules["tempo_late"], "render", lambda x: (x, 0))
     if how == "error":
@@ -272,8 +424,73 @@ def test_closed_and_opaque_failure(bank, monkeypatch, capsys, how, expected):
     assert lines[:-1] in ([], ["forward 0"])
     assert out == "" and lines[-1] == expected
     assert not list(bank.root.iterdir())
-    if how in ("foreign", "mode", "prior", "late"):
+    if how in ("foreign", "mode", "prior", "late", "profile", "suffix"):
         assert not bank.calls
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["production_authorized_by_report", "synthetic_only", "independent_validation"],
+)
+@pytest.mark.parametrize("fault", ["missing", "opposite", "integer"])
+def test_independent_verdict_guards(bank, monkeypatch, flag, fault):
+    flags = dict(
+        production_authorized_by_report=False,
+        synthetic_only=True,
+        independent_validation=False,
+    )
+    if fault == "missing":
+        del flags[flag]
+    elif fault == "opposite":
+        flags[flag] = not flags[flag]
+    else:
+        flags[flag] = int(flags[flag])
+    monkeypatch.setattr(t, "comparison", lambda *_: flags)
+    with pytest.raises(Invalid, match="^ac8_verdict$"):
+        t.run(bank.root, LABEL, signals=bank.pin)
+    assert not bank.path.exists()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_verdict_only_accepts_a_plain_dictionary(bank, monkeypatch, missing):
+    class Disguised(dict):
+        def get(self, key, *_):
+            return key == "synthetic_only"
+
+    value = None if missing else Disguised(production_authorized_by_report=True)
+    monkeypatch.setattr(t, "comparison", lambda *_: value)
+    with pytest.raises(Invalid, match="^ac8_verdict$"):
+        t.run(bank.root, LABEL, signals=bank.pin)
+    assert not bank.path.exists()
+
+
+@pytest.mark.parametrize("which", ["original", "closing"])
+def test_closing_rechecks_both_pcm_inventories_with_unchanged_keys(
+    bank, monkeypatch, which
+):
+    opening = bank.data
+    opening.keys = t.inputs._keys(opening.pcm)
+    closing = SimpleNamespace(**vars(opening))
+    loads = iter([opening, closing])
+    monkeypatch.setattr(t.inputs, "evaluation", lambda _: next(loads))
+    compare = t.comparison
+
+    def changed(*args):
+        victim = opening if which == "original" else closing
+        victim.pcm = (signal(9), *victim.pcm[1:])
+        assert opening.keys == closing.keys
+        return compare(*args)
+
+    def inventory(data):
+        if t.inputs._keys(data.pcm) != data.keys:
+            raise Invalid("ac5_keys")
+        return bank.indices
+
+    monkeypatch.setattr(t, "comparison", changed)
+    monkeypatch.setattr(t.pcm, "inventory", inventory)
+    with pytest.raises(Invalid, match="^ac5_keys$"):
+        t.run(bank.root, LABEL, signals=bank.pin)
+    assert not bank.path.exists()
 
 
 def test_verify_requires_recomputable_pcm(bank, monkeypatch):
@@ -289,13 +506,15 @@ def test_verify_requires_recomputable_pcm(bank, monkeypatch):
         ("mutable", "ac8_pcm"),
         ("negative_zero", "ac8_pcm"),
         ("short", "ac8_length"),
-        ("subview", "ac8_pcm"),
+        ("misaligned", "ac8_pcm"),
+        ("aligned_offset", "ac8_pcm"),
+        ("aligned_prefix", "ac8_pcm"),
         ("out_of_range", "invalid_input_pcm"),
         ("rounding", "not_pcm16"),
     ],
 )
 def test_worker_signal_is_canonical_before_any_inference(
-    bank, monkeypatch, fault, code
+    bank, monkeypatch, capsys, fault, code
 ):
     raw = signal().copy()
     if fault == "negative_zero":
@@ -306,11 +525,28 @@ def test_worker_signal_is_canonical_before_any_inference(
         raw[0] = 0.1
     elif fault == "short":
         raw = raw[1:]
-    if fault == "subview":
+    if fault == "misaligned":
         raw = np.frombuffer(b"\0" + raw.tobytes(), "<f4", offset=1)
+        assert not raw.flags.aligned
+    elif fault in ("aligned_offset", "aligned_prefix"):
+        offset = 4 if fault == "aligned_offset" else 0
+        raw = np.frombuffer(
+            bytes(offset) + raw.tobytes() + bytes(4 - offset),
+            "<f4",
+            count=N,
+            offset=offset,
+        )
+        assert raw.flags.aligned and raw.flags.c_contiguous and not raw.flags.writeable
+        assert type(raw.base) is bytes and len(raw.base) == raw.nbytes + 4
+        assert raw.tobytes() == signal().tobytes()
     elif fault != "mutable":
         raw = np.frombuffer(raw.tobytes(), "<f4")
     monkeypatch.setattr(sys.modules["tempo_late"], "render", lambda x: (raw, 0))
     with pytest.raises(Invalid, match=f"^{code}$"):
         t.run(bank.root, LABEL, signals=bank.pin)
+    assert t.main([str(bank.root), LABEL, "--signals", bank.pin]) == 1
+    out, err = capsys.readouterr()
+    # Lower-layer signal checks stay internal. Only AC8 diagnoses cross the CLI.
+    expected = "ac8_failed" if fault in ("out_of_range", "rounding") else code
+    assert out == "" and err == expected + "\n"
     assert not bank.calls and not bank.path.exists()
