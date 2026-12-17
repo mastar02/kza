@@ -88,6 +88,20 @@ RESET_FILES = {
     "paired/incomplete/coverage/floor/activity.rs": "46a5b85e8f5504240fb6a1752616136139a4d89694746fb66b45ef13c8a0ab14",
     "runtime.rs": "73746599bb0d31d1f302989c2d4d62cbd588ae6d0c5ac8e9d87752a03563695c",
     "runtime/reset.rs": "4bd7002a55e20fa0dbaad87fbe52b9c732fd6413380167ea386b8736aae9eb1a",
+    "dsp.rs": "ea6e2a945f55c9b186a47b581be7fc2b2e96cb436374d00a26e0934a9526cc90",
+    "prefix_guard.rs": "f9516938a2f87a3b72aa1f434958939fb509f2131e0454b20993b34b1b89b663",
+    "prefix_guard/causes.rs": "8d17d34138cffd12ee806795255a5d40e2ac5d8a9020b479b6d05ba1006c2512",
+}
+# a0f2d274 keeps the HF21 core. Bind its new runtime to the same release
+# of the prefix veto, the noise estimate and the lab-only margin reader.
+# HF6 cannot evaluate the margin itself or microphone selection.
+MARGIN_FILES = {
+    **RESET_FILES,
+    "runtime.rs": "d292a6e7151a282f4f4f141902dd55fc991d7b07b8cfedde75bbbf3a0a396de8",
+    "runtime/late_prefix.rs": "d225daff91838bfd692d52d6800f734d95714de1c6e1021f0dbdd4b82fac9920",
+    "dsp.rs": "3eed5daaa2961b88cd0045acacd591de0c73c26d8838ae3ea4a9c267761540ab",
+    "prefix_guard.rs": "112640540ad8128fd2d042825e31e54ef4fa1dcd4120dd2414e5d919d601a1d4",
+    "prefix_guard/causes.rs": "5c13e632ca4bb1dcdc9c9a577a11fd55fb25089455e443d657532478b67c10c2",
 }
 ORT = "1.24.3"
 ITEMS = {
@@ -133,6 +147,11 @@ def _source():
     }
     if signature in additions:
         files = additions[signature]
+        if signature == RECHECK_BASE:
+            runtime = base / "runtime.rs"
+            require(runtime.is_file() and not runtime.is_symlink(), "hf6_raw")
+            if exp.digest(runtime) == MARGIN_FILES["runtime.rs"]:
+                files = MARGIN_FILES
         for relative, pin in files.items():
             path = base / relative
             require(

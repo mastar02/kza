@@ -273,9 +273,19 @@ def _references():
         "channel_comparison/other.rs",
         "channel_comparison/other/live.rs",
         "channel_comparison/other/credential.rs",
+        "dsp.rs",
+        "prefix_guard.rs",
+        "prefix_guard/causes.rs",
     )
-    yield "8a5ccc40", {COVERAGE: HF20_COVERAGE}, reset
-    yield "166c7fc6", {}, reset
+    without_margin = {
+        "runtime.rs": "73746599bb0d31d1f302989c2d4d62cbd588ae6d0c5ac8e9d87752a03563695c",
+        "dsp.rs": "ea6e2a945f55c9b186a47b581be7fc2b2e96cb436374d00a26e0934a9526cc90",
+        "prefix_guard.rs": "f9516938a2f87a3b72aa1f434958939fb509f2131e0454b20993b34b1b89b663",
+        "prefix_guard/causes.rs": "8d17d34138cffd12ee806795255a5d40e2ac5d8a9020b479b6d05ba1006c2512",
+    }
+    yield "8a5ccc40", {**without_margin, COVERAGE: HF20_COVERAGE}, reset
+    yield "166c7fc6", without_margin, reset
+    yield "a0f2d274", {}, (*reset, "runtime/late_prefix.rs")
 
 
 @pytest.mark.parametrize(
@@ -314,14 +324,12 @@ def test_new_floor_requires_all_the_paired_s16_sources(
                 "6457b81d92a196e27ba6c5a955f607cb858fca58ec0024ed9fd02b5bffe6d875"
             )
     elif not overlay:
-        # HF21 only changed coverage. Restoring that one known digest
-        # reconstructs the complete, independently tested HF20 producer.
+        # HF20 coverage requires the entire pre-margin runtime.
         wrong.update(old[target] for _, old, _ in _references() if target in old)
-        if target == COVERAGE:
-            wrong.discard(HF20_COVERAGE)
     for replacement in sorted(wrong - {info[key]}):
         pins[root / key] = replacement
-        with pytest.raises(Invalid, match=code):
+        expected_code = "hf6_raw" if replacement == HF20_COVERAGE else code
+        with pytest.raises(Invalid, match=expected_code):
             study._source()
 
 
