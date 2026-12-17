@@ -426,3 +426,26 @@ def test_mismatch_in_only_the_last_receipt_fails(lab, fault, why):
     with pytest.raises(Invalid, match=f"^{why}$"):
         execute(lab)
     assert len(lab.calls) == 1
+
+
+@pytest.mark.parametrize("fault", ["permuted_ids", "clip", "boolean_clip"])
+def test_matching_batch_hash_does_not_authenticate_another_delivery(lab, fault):
+    rows = ft.proof.records(lab.output, False)
+    a, b = rows
+    assert a["id"] != b["id"] and a["clip"] == b["clip"] == 0
+    if fault == "permuted_ids":
+        a["id"], b["id"] = b["id"], a["id"]
+    elif fault == "clip":
+        b["clip"] = 1
+    else:
+        b["clip"] = False
+    # Keep the valid batch, control, concurrency and initial state. Only
+    # the binding between a receipt and its ordered (id, clip) has changed.
+    ft.proof.bind_receipts(lab.src.read_bytes(), rows, None)
+    lab.output = b"".join(map(encode, rows))
+    keys = [(r["id"], r["clip"]) for r in ft.proof.records(lab.src.read_bytes(), True)]
+    with pytest.raises(Invalid, match="^ep_key$"):
+        ft.trial.ep._slots(lab.output, keys)
+    with pytest.raises(Invalid):
+        execute(lab)
+    assert len(lab.calls) == 1
