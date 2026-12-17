@@ -1,6 +1,20 @@
-# WN5-X · Contrastes de frase completa para ajuste sintético
+# WN5-X2 · Contrastes de frase completa para ajuste sintético
 
-## Propuesta previa del 17 de diciembre de 2026 UTC
+## Propuesta sustitutiva del 17 de diciembre de 2026 UTC
+
+Se descarta **íntegra** la primera propuesta de `777b120d`. Antes de
+sintetizar, sus 864 frases normalizadas únicas coincidieron siete veces
+con las exclusiones públicas de VP1-D de `off_contrast_bank.PAIRS`. No
+hubo coincidencias con las frases de ajuste de VP1-D, WLA2, WN2, BA15
+ni WN4-V2. No se generó audio ni se leyó ninguna reserva para decidirlo.
+
+La segunda propuesta sustituye todos los destinos que también figuren
+entre los complementos de cualquiera de las dos columnas de esa tabla
+pública, aunque una formulación particular no coincida. Son las filas
+0, 3, 5, 8, 14 y 16. Mantener artículos, género y número. No variar el
+resto de los textos, marcos, roles, orden, parámetros ni semillas.
+Verificar además SciPy 1.18.1, la misma versión del ajuste WLA2. Este
+protocolo se fija antes de cualquier síntesis.
 
 Sólo ajuste. Las etiquetas corresponden a frases completas inventadas. Un
 prefijo idéntico puede acabar en un pedido, una retractación o una condición
@@ -16,23 +30,23 @@ los destinos completos, no cada sustantivo ni cada habitación por separado.
 
 | g | T |
 |---|---|
-| 0 | la luz del corredor |
+| 0 | la luz del entrepiso |
 | 1 | el farol del frente |
 | 2 | las luces del cerco |
-| 3 | la lámpara de pie |
+| 3 | la lámpara de sal |
 | 4 | el foco de la rampa |
-| 5 | la luz del sótano |
+| 5 | la luz del pasaje |
 | 6 | los focos del parque |
 | 7 | la luz del horno |
-| 8 | el velador azul |
+| 8 | el velador verde |
 | 9 | la luz de la campana |
 | 10 | la tira del estante |
 | 11 | el tubo del local |
 | 12 | las luces del árbol |
 | 13 | el aplique del sillón |
-| 14 | la lámpara de lectura |
+| 14 | la lámpara de techo |
 | 15 | la luz de la bodega |
-| 16 | el reflector del fondo |
+| 16 | el reflector del club |
 | 17 | la luz del cuarto chico |
 | 18 | el farol de la esquina |
 | 19 | la luz del mostrador |
