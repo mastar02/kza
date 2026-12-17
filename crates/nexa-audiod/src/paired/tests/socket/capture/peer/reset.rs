@@ -28,7 +28,7 @@ fn signal(first: i16) -> [i16; 25] {
 
 fn check_active(pcm: &[u8]) {
     let marker = i16::from_le_bytes(*pcm.first_chunk().unwrap());
-    for (frame, expected) in pcm.chunks_exact(2 * N).zip(signal(marker)) {
+    for (frame, expected) in pcm.as_chunks::<{ 2 * N }>().0.iter().zip(signal(marker)) {
         assert!(
             frame
                 .as_chunks::<2>()
