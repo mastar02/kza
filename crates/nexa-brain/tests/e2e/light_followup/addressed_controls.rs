@@ -14,6 +14,10 @@ enum Reply {
     Silent,
     Clock,
     Contents,
+    ListItem,
+    Remaining,
+    NotFound,
+    StateUnavailable,
     Acknowledged,
     NoChange,
 }
@@ -70,6 +74,19 @@ async fn spoken(h: &mut Harness, feed: &mut Feed, id: &str) -> Result<Reply> {
     Ok(match text.as_str() {
         "No hice cambios en la casa." => Reply::NoChange,
         "Entendido." => Reply::Acknowledged,
+        "yerba" => Reply::ListItem,
+        "No encontré la lista compartida." | "No encontré ese temporizador." => Reply::NotFound,
+        "No tengo un estado reciente de ese dispositivo." => Reply::StateUnavailable,
+        // Eight 10 s advances and eight 100 ms probes at most. Never
+        // equate a failed lookup with a read of the running timer.
+        s if s
+            .strip_prefix("Quedan ")
+            .and_then(|n| n.strip_suffix(" segundos."))
+            .and_then(|n| n.parse::<u64>().ok())
+            .is_some_and(|n| (500..600).contains(&n)) =>
+        {
+            Reply::Remaining
+        }
         s if s == format!("Recordatorios compartidos: {CANARY}.") => Reply::Contents,
         s if !s.contains(CANARY) && (s.starts_with("Son las ") || s.starts_with("Es la ")) => {
             Reply::Clock
@@ -126,6 +143,32 @@ async fn probe(
     Ok(open)
 }
 
+// Set up an actual shared item or a running timer through a separate
+// confirmed voice turn. Account for its sole tail request before the reads.
+async fn household_write(h: &mut Harness, id: &str, text: &str, replies: &[&str]) -> Result {
+    let mut feed = h.brain.events.subscribe();
+    h.capture_from(ROOM, id, text, Kind::Command, 0.98, text)
+        .await?;
+    next(&mut feed, id, Event::Wake).await?;
+    let turn = next(&mut feed, id, Event::Turn).await?;
+    assert_eq!(turn["admitted"], true);
+    assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD");
+    assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    for expected in replies {
+        assert_eq!(receive(&mut h.spoken).await?, *expected);
+        let chunks = h.playback().await?;
+        assert!(chunks.iter().all(|c| c.zone_id == "zone_living"));
+        assert!(chunks.iter().any(|c| !c.pcm_f32le.is_empty()));
+        for status in ["started", "completed"] {
+            assert_eq!(next(&mut feed, id, Event::Tts).await?["status"], status);
+        }
+    }
+    let calls = std::mem::take(&mut *h.tail.requests.lock().await);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].utterance_id, id);
+    Ok(())
+}
+
 async fn check(direct: &str, correct: Reply, variants: [&str; 2], withdrawal: bool) -> Result {
     let mut violations = Vec::new();
     assert!(
@@ -135,6 +178,27 @@ async fn check(direct: &str, correct: Reply, variants: [&str; 2], withdrawal: bo
     );
     for guest in [false, true] {
         let (mut h, server) = household(guest).await?;
+        match correct {
+            Reply::ListItem => {
+                household_write(
+                    &mut h,
+                    "seed-list",
+                    "Nexa, agregá yerba a la lista",
+                    &["Lo agregué a la lista."],
+                )
+                .await?
+            }
+            Reply::Remaining => {
+                household_write(
+                    &mut h,
+                    "seed-timer",
+                    "Nexa, poné un temporizador de diez minutos",
+                    &["Temporizador de 600 segundos iniciado."],
+                )
+                .await?
+            }
+            _ => {}
+        }
         let mut feed = h.brain.events.subscribe();
         let mut expired = 0;
         for (i, control) in variants.into_iter().enumerate() {
@@ -184,6 +248,10 @@ async fn check(direct: &str, correct: Reply, variants: [&str; 2], withdrawal: bo
                 }
                 let observed = (admitted, answer, open);
                 if positive {
+                    if correct == Reply::StateUnavailable {
+                        assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
+                        assert_eq!(turn["reason"], "local_home_state_query");
+                    }
                     let read = correct != Reply::NoChange;
                     assert_eq!(observed, (read, correct, read), "{id}");
                 } else {
@@ -274,6 +342,150 @@ async fn a_foreign_recipient_before_courtesy_cannot_trigger_a_prohibition_notice
         [
             "Nexa, no apagues la luz, Nexia, por favor.",
             "Nexa no apagues la luz Nexia por favor",
+        ],
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn withdrawing_a_read_aloud_request_cannot_reveal_reminders() -> Result {
+    check(
+        "Nexa, leeme los recordatorios.",
+        Reply::Contents,
+        [
+            "Nexa, leeme los recordatorios, no, cancelá.",
+            "Nexa leeme los recordatorios no cancelá",
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_courtesy_before_withdrawal_cannot_keep_the_reminder_read_alive() -> Result {
+    check(
+        REMINDERS,
+        Reply::Contents,
+        [
+            "Nexa, por favor, ¿qué recordatorios tengo? No, cancelá.",
+            "Nexa qué recordatorios tengo por favor no cancelá",
+        ],
+        true,
+    )
+    .await
+}
+
+// With both transcripts withdrawn the suffix can be misread as a label.
+// With only the second withdrawn, the first still names a real shared
+// resource. Neither a disclosure nor a new listening window is safe.
+#[tokio::test]
+async fn a_withdrawn_list_read_cannot_reveal_items_or_continue() -> Result {
+    check(
+        "Nexa, leeme la lista.",
+        Reply::ListItem,
+        [
+            "Nexa, leeme la lista, no, cancelá.",
+            "Nexa leeme la lista no cancelá",
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_withdrawn_timer_query_cannot_reveal_remaining_time_or_continue() -> Result {
+    check(
+        "Nexa, ¿cuánto queda del temporizador?",
+        Reply::Remaining,
+        [
+            "Nexa, ¿cuánto queda del temporizador? No, cancelá.",
+            "Nexa cuánto queda del temporizador no cancelá",
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_late_local_state_route_still_checks_the_recipient() -> Result {
+    // No HA snapshot in this fixture. A valid local query should report
+    // that limitation. Even that reply would reopen the wrong listener.
+    check(
+        "Nexa, ¿cómo está la luz del living?",
+        Reply::StateUnavailable,
+        [
+            "Nexa, cómo está la luz del living, Nexia, por favor.",
+            "Nexa cómo está la luz del living Nexia por favor",
+        ],
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_recipient_name_in_a_title_or_quoted_body_remains_literal_content() -> Result {
+    for guest in [false, true] {
+        let (mut h, server) = household(guest).await?;
+        household_write(
+            &mut h,
+            "named-title",
+            "Nexa, recordame en diez minutos llamar a Nexia",
+            &["Agendé el recordatorio compartido."],
+        )
+        .await?;
+        let records = h
+            .client
+            .list_reminders(v1::ListRemindersRequest {
+                actor: Some(actor(Role::Operator, &[P::TasksRead])),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(records.reminders.len(), 2);
+        assert!(
+            records
+                .reminders
+                .iter()
+                .any(|r| r.title == "llamar a nexia")
+        );
+        h.clock.advance(10);
+        household_write(
+            &mut h,
+            "named-body",
+            "Nexa, anunciá en el living: «Llamá a Nexia, por favor»",
+            &["Llamá a Nexia, por favor", "Aviso enviado."],
+        )
+        .await?;
+        assert!(h.queries.is_empty() && h.spoken.is_empty() && h.played.is_empty());
+        h.stop().await?;
+        assert!(posts(&server).await.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_foreign_recipient_before_courtesy_cannot_read_a_named_list() -> Result {
+    check(
+        "Nexa, leeme la lista de compras.",
+        Reply::ListItem,
+        [
+            "Nexa, leeme la lista de compras, Alexa, por favor.",
+            "Nexa leeme la lista de compras Alexa por favor",
+        ],
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_foreign_recipient_before_courtesy_cannot_query_the_timer() -> Result {
+    check(
+        "Nexa, ¿cuánto le queda al temporizador?",
+        Reply::Remaining,
+        [
+            "Nexa, ¿cuánto le queda al temporizador, Siri, por favor?",
+            "Nexa cuánto le queda al temporizador Siri por favor",
         ],
         false,
     )
