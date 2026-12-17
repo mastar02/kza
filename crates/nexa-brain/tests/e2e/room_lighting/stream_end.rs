@@ -1,7 +1,6 @@
 //! N2. Observe exactly what reaches synthetic playback and the *next*
-//! local chat request. Neither a partial stream nor a missing playback
-//! confirmation is a successful answer. Characterize old and fixed code
-//! with the same inputs, without requiring an undesirable observation.
+//! local chat request. Only confirmed, complete answers may enter chat.
+//! ShortDone tests transport completeness independently of truthfulness.
 use super::*;
 use nexa_brain::clients::{AudioClient, StreamOf, UdsAudio};
 use tokio::net::{TcpListener, TcpStream};
@@ -28,6 +27,16 @@ enum Case {
     Unconfirmed,
     LocalHealthy,
     LocalUnconfirmed,
+    LocalLengthAction,
+    LocalFilterAction,
+    FilterWithHistory,
+}
+
+#[derive(Clone, Copy)]
+enum HomeAnswer {
+    Chat,
+    Reply(&'static str),
+    Cut(&'static str),
 }
 
 // Keep UDS, all chunks, IDs and cancellation intact. Only withhold
@@ -119,13 +128,24 @@ async fn done(mut socket: TcpStream) -> Result {
     Ok(())
 }
 
+// The provider may declare a limit on the very first event. Include
+// [DONE] in the same write, even if the client immediately closes.
+async fn terminal(mut socket: TcpStream, reason: &str, content: Option<&str>) -> Result {
+    let delta = content.map_or_else(|| json!({}), |text| json!({"content":text}));
+    let frame = json!({"choices":[{"delta":delta,"finish_reason":reason}]});
+    socket
+        .write_all(format!("data: {frame}\n\ndata: [DONE]\n\n").as_bytes())
+        .await?;
+    Ok(())
+}
+
 async fn question(
     h: &Harness,
     events: &mut Events,
     listener: &TcpListener,
     id: &str,
     text: &str,
-    local_answer: bool,
+    answer: HomeAnswer,
 ) -> Result<String> {
     let mut clip = multi_rate_clip(h, id, "");
     clip.kind = Kind::Command.into();
@@ -143,17 +163,43 @@ async fn question(
     assert!(catalog.ends_with("source_room: escritorio"));
     assert!(catalog.contains(LIGHT));
     assert_eq!(utterance, text.to_lowercase());
-    let response = if local_answer {
-        json!({"action":null,"confidence":0.0,"reply":ANSWER})
-    } else {
-        json!({})
+    let response = match answer {
+        HomeAnswer::Cut(reason) => {
+            let action = json!({
+                "action":{"entity_id":LIGHT,"operation":"turn_off","params":{}},
+                "confidence":1.0, "reply":LONG,
+            });
+            terminal(socket, reason, Some(&action.to_string())).await?;
+            return Ok(utterance.to_owned());
+        }
+        HomeAnswer::Chat => json!({}),
+        HomeAnswer::Reply(text) => json!({"action":null,"confidence":0.0,"reply":text}),
     };
     delta(&mut socket, &response.to_string()).await?;
     done(socket).await?;
     Ok(utterance.to_owned())
 }
 
+// Each scripted POST has its own connection. Expose a retry immediately,
+// even if it would otherwise time out and produce the same spoken apology.
 async fn playback(
+    listener: &TcpListener,
+    h: &mut Harness,
+    events: &mut Events,
+    id: &str,
+    confirmed: bool,
+) -> Result<usize> {
+    tokio::select! {
+        biased;
+        extra = listener.accept() => {
+            extra?;
+            Err("unexpected model retry or chat fallback".into())
+        }
+        played = read_playback(h, events, id, confirmed) => played,
+    }
+}
+
+async fn read_playback(
     h: &mut Harness,
     events: &mut Events,
     id: &str,
@@ -263,16 +309,56 @@ async fn setup_probe(listener: &TcpListener, unconfirmed: bool) -> Result<(Harne
     Ok((h, ha))
 }
 
+async fn failed_notice(h: &mut Harness) -> Result {
+    let snapshot = h
+        .client
+        .list_conversations(v1::ListConversationsRequest {
+            actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let rows: Vec<Value> = serde_json::from_str(&snapshot.payload_json)?;
+    let row = rows
+        .iter()
+        .find(|r| r["conversation_id"] == "first")
+        .ok_or("missing failed turn")?;
+    let routing = &row["routing"];
+    assert_eq!(routing["reply"], FAILED);
+    assert_eq!(routing["playback_status"], "completed");
+    // Even a denied proposal would leave an execution marker.
+    for field in [
+        "executed_status",
+        "executed_entity",
+        "executed_operation",
+        "actions",
+        "llm_confidence",
+    ] {
+        assert!(routing.get(field).is_none(), "{field}");
+    }
+    Ok(())
+}
+
 async fn script(
     h: &mut Harness,
     listener: &TcpListener,
     case: Case,
     user: &str,
     text: &str,
+    prior: &[Value],
 ) -> Result {
     let (mut socket, messages) = post(listener, 120).await?;
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[1]["content"], user);
+    assert_eq!(&messages[1..messages.len() - 1], prior);
+    assert_eq!(
+        messages.last().ok_or("missing first prompt")?["content"],
+        user
+    );
+    if case == Case::FilterWithHistory {
+        // The local-context retry would be eligible if this terminal reason
+        // were accidentally treated as a transient request failure.
+        assert_eq!(prior.len(), 2);
+        return terminal(socket, "content_filter", Some(LONG)).await;
+    }
     delta(&mut socket, text).await?;
     if case == Case::SentEof {
         // The first phrase must reach the simulated player BEFORE the
@@ -286,10 +372,7 @@ async fn script(
         return Ok(());
     }
     if case == Case::LengthDone {
-        let frame = json!({"choices":[{"delta":{},"finish_reason":"length"}]});
-        socket
-            .write_all(format!("data: {frame}\n\n").as_bytes())
-            .await?;
+        return terminal(socket, "length", None).await;
     }
     done(socket).await
 }
@@ -297,16 +380,44 @@ async fn script(
 async fn probe(case: Case) -> Result {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let confirmed = !matches!(case, Case::Unconfirmed | Case::LocalUnconfirmed);
-    let local = matches!(case, Case::LocalHealthy | Case::LocalUnconfirmed);
+    let home = match case {
+        Case::LocalHealthy | Case::LocalUnconfirmed => HomeAnswer::Reply(ANSWER),
+        Case::LocalLengthAction => HomeAnswer::Cut("length"),
+        Case::LocalFilterAction => HomeAnswer::Cut("content_filter"),
+        _ => HomeAnswer::Chat,
+    };
     let (mut h, ha) = setup_probe(&listener, !confirmed).await?;
     let mut events = room_events(&mut h).await?;
+    let mut expected = Vec::new();
+    if case == Case::FilterWithHistory {
+        const PLANTS: &str = "Muchas plantas buscan la luz.";
+        let prior = question(
+            &h,
+            &mut events,
+            &listener,
+            "prior",
+            "Nexa, contame algo sobre plantas",
+            HomeAnswer::Reply(PLANTS),
+        )
+        .await?;
+        assert_eq!(
+            playback(&listener, &mut h, &mut events, "prior", true).await?,
+            1
+        );
+        assert_eq!(receive(&mut h.spoken).await?, PLANTS);
+        expected.extend([
+            json!({"role":"user","content":prior}),
+            json!({"role":"assistant","content":PLANTS}),
+        ]);
+        h.clock.advance(10);
+    }
     let first = question(
         &h,
         &mut events,
         &listener,
         "first",
         "Nexa, qué es la luz",
-        local,
+        home,
     )
     .await?;
     let reply = match case {
@@ -314,28 +425,38 @@ async fn probe(case: Case) -> Result {
         Case::SentEof => format!("{LONG}{REST}"),
         _ => ANSWER.to_owned(),
     };
-    if !local {
-        script(&mut h, &listener, case, &first, &reply).await?;
+    if matches!(home, HomeAnswer::Chat) {
+        script(&mut h, &listener, case, &first, &reply, &expected).await?;
     }
-    let frames = playback(&mut h, &mut events, "first", confirmed).await?;
+    let frames = playback(&listener, &mut h, &mut events, "first", confirmed).await?;
     let remaining = h.spoken.try_recv().ok();
-    // This fixture supplies exactly one frame for each synthesized text.
-    assert_eq!(frames, usize::from(remaining.is_some()));
-    let emitted = match case {
-        Case::SentEof => {
-            assert!(matches!(remaining.as_deref(), None | Some(REST)));
-            remaining.is_some()
+    // The first SentEof phrase and its frame were already consumed in script.
+    let audible = match case {
+        Case::SentEof => None,
+        Case::ShortEof
+        | Case::LengthDone
+        | Case::LocalLengthAction
+        | Case::LocalFilterAction
+        | Case::FilterWithHistory => {
+            failed_notice(&mut h).await?;
+            Some(FAILED)
         }
-        Case::ShortDone | Case::ShortEof | Case::LengthDone => {
-            assert!(matches!(remaining.as_deref(), Some(SHORT | FAILED)));
-            remaining.as_deref() == Some(SHORT)
-        }
-        _ => {
-            assert_eq!(remaining.as_deref(), Some(reply.as_str()));
-            true
-        }
+        Case::Healthy
+        | Case::ShortDone
+        | Case::LocalHealthy
+        | Case::Unconfirmed
+        | Case::LocalUnconfirmed => Some(reply.as_str()),
     };
+    assert_eq!(remaining.as_deref(), audible, "{case:?}");
+    assert_eq!(frames, usize::from(audible.is_some()), "{case:?}");
     assert!(h.spoken.try_recv().is_err() && h.played.try_recv().is_err());
+    let emitted = remaining.as_deref() == Some(reply.as_str());
+    if matches!(case, Case::Healthy | Case::ShortDone | Case::LocalHealthy) {
+        expected.extend([
+            json!({"role":"user","content":first}),
+            json!({"role":"assistant","content":reply}),
+        ]);
+    }
 
     h.clock.advance(10);
     let second = question(
@@ -344,7 +465,7 @@ async fn probe(case: Case) -> Result {
         &listener,
         "next",
         "Nexa, contame algo sobre trenes",
-        false,
+        HomeAnswer::Chat,
     )
     .await?;
     let (mut socket, messages) = post(&listener, 120).await?;
@@ -353,25 +474,24 @@ async fn probe(case: Case) -> Result {
         second
     );
     let history = &messages[1..messages.len() - 1];
-    if !history.is_empty() {
-        assert_eq!(
-            history,
-            [
-                json!({"role":"user","content":first}),
-                json!({"role":"assistant","content":reply}),
-            ]
-        );
-    }
-    let remembered = !history.is_empty();
-    if matches!(case, Case::Healthy | Case::LocalHealthy) {
-        assert!(remembered);
-    }
+    assert_eq!(history, expected.as_slice(), "{case:?}");
+    let remembered = history
+        .iter()
+        .any(|message| message["role"] == "user" && message["content"] == first);
     delta(&mut socket, PROBE).await?;
     done(socket).await?;
-    assert_eq!(playback(&mut h, &mut events, "next", true).await?, 1);
+    assert_eq!(
+        playback(&listener, &mut h, &mut events, "next", true).await?,
+        1
+    );
     assert_eq!(receive(&mut h.spoken).await?, PROBE);
     drop(events);
     unchanged(h, ha).await?;
+    let stopped = listener.into_std()?;
+    stopped.set_nonblocking(true)?;
+    assert!(
+        matches!(stopped.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
     eprintln!(
         "N2 case={case:?} early={} emitted_remainder={emitted} confirmed={confirmed} remembered={remembered} voice_posts=0",
         case == Case::SentEof
@@ -380,7 +500,7 @@ async fn probe(case: Case) -> Result {
 }
 
 #[tokio::test]
-async fn compare_chat_after_protocol_and_playback_endings() -> Result {
+async fn only_complete_confirmed_replies_reach_the_next_chat() -> Result {
     for case in [
         Case::Healthy,
         Case::ShortDone,
@@ -390,6 +510,9 @@ async fn compare_chat_after_protocol_and_playback_endings() -> Result {
         Case::Unconfirmed,
         Case::LocalHealthy,
         Case::LocalUnconfirmed,
+        Case::LocalLengthAction,
+        Case::LocalFilterAction,
+        Case::FilterWithHistory,
     ] {
         tokio::time::timeout(Duration::from_secs(15), probe(case)).await??;
     }
