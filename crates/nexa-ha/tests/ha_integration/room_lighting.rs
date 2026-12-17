@@ -4,6 +4,7 @@ use super::*;
 use nexa_ha::{ActionReceipt, MembershipSource, PendingReceipt, ReviewedGroup};
 use std::sync::atomic::AtomicUsize;
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio_tungstenite::WebSocketStream;
 
 const ROOM: &str = "nexa_room.taller";
@@ -55,6 +56,7 @@ struct House {
     ha: HaClient,
     control: ControlService,
     deny: Arc<AtomicBool>,
+    tick: u64,
 }
 
 impl House {
@@ -129,6 +131,7 @@ impl House {
             ha,
             control,
             deny,
+            tick: 0,
         }
     }
 
@@ -181,6 +184,27 @@ impl House {
                 .is_ok_and(|e| e.attributes().get("tag") == Some(&json!(tag)))
         })
         .await;
+    }
+
+    // The POST can reach wiremock before its response reaches the caller
+    // and starts the WS grace timer. Advance only with acknowledged WS
+    // traffic unrelated to this room, then freeze on the actual GET gate.
+    async fn await_read(&mut self, mut arrived: oneshot::Receiver<()>) {
+        let limit = Instant::now() + Duration::from_millis(500);
+        loop {
+            match arrived.try_recv() {
+                Ok(()) => return,
+                Err(oneshot::error::TryRecvError::Closed) => panic!("GET gate closed"),
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            assert!(
+                Instant::now() < limit,
+                "expected a pending confirmation GET"
+            );
+            self.tick += 1;
+            self.publish("sensor.f52_clock", "ok", self.tick).await;
+            time::advance(Duration::from_millis(9)).await;
+        }
     }
 }
 
@@ -261,7 +285,6 @@ async fn both_ws_updates_release_cosmos_once_without_timer_or_point_reads() {
         let retry = house.submit(Operation::TurnOn);
         house.sent("turn_on", &[A, B]).await;
         house.publish(B, "on", 1).await;
-        house.sent("turn_on", &[A, B]).await;
         house.publish(A, "on", 2).await;
         house.sent("turn_on", &[A, B, COSMOS]).await;
         house.publish(COSMOS, "on", 3).await;
@@ -284,6 +307,50 @@ async fn both_ws_updates_release_cosmos_once_without_timer_or_point_reads() {
                 .iter()
                 .all(|r| r.method.as_str() != "GET" || r.url.path() == "/api/states")
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn b_alone_never_starts_cosmos_even_at_the_deadline() {
+    paused(async {
+        let mut house = House::start(false, 60).await;
+        let (pending_a, _hold) = house.origin.hold_next(&format!("/api/states/{A}"));
+        let start = Instant::now();
+        let request = house.submit(Operation::TurnOn);
+        house.sent("turn_on", &[A, B]).await;
+        house.publish(B, "on", 1).await;
+        // Processing has reached the point-read stage with A unresolved.
+        house.await_read(pending_a).await;
+        assert!(frame_has(&house.ha, B, "on"));
+        assert!(frame_has(&house.ha, A, "off"));
+        let mut receipt = Box::pin(request.wait());
+        time::advance(LIMIT - start.elapsed() - Duration::from_millis(1)).await;
+        assert!(poll!(&mut receipt).is_pending());
+        house.sent("turn_on", &[A, B]).await;
+        time::advance(Duration::from_millis(2)).await;
+        let receipt = receipt.await.expect("deadline");
+        assert_eq!(receipt.status, ActionStatus::Partial);
+        effects(
+            &receipt,
+            "turn_on",
+            [
+                ActionStatus::Accepted,
+                ActionStatus::Confirmed,
+                ActionStatus::NotSent(NotSentReason::StateUnverified),
+            ],
+        );
+        // Even resolving A later cannot reopen this request or replay it.
+        house.publish(A, "on", 2).await;
+        assert_eq!(
+            house
+                .submit(Operation::TurnOn)
+                .wait()
+                .await
+                .expect("replay"),
+            receipt
+        );
+        house.sent("turn_on", &[A, B]).await;
     })
     .await;
 }
@@ -372,41 +439,42 @@ async fn uncertain_cosmos_stop_cannot_dispatch_either_lamp_or_repeat_the_stop() 
 
 #[tokio::test]
 async fn late_ws_during_point_reads_can_release_cosmos_but_cannot_freeze_the_first_phase() {
-    time::timeout(LIMIT, async {
+    paused(async {
         let mut house = House::start(false, 60).await;
-        house.control = ControlService::with_confirmation(
-            house.ha.clone(),
-            policy(),
-            Duration::from_millis(1_500),
-        );
+        let budget = Duration::from_millis(1_500);
+        house.control = ControlService::with_confirmation(house.ha.clone(), policy(), budget);
         let hold = |id| house.origin.hold_next(&format!("/api/states/{id}"));
         let (first, _a) = hold(A);
         let (second, _b) = hold(B);
         let (last, _switch) = hold(COSMOS);
+        let start = Instant::now();
         let pending = house.submit(Operation::TurnOn);
-        first.await.expect("A point");
-        second.await.expect("B point");
         house.sent("turn_on", &[A, B]).await;
-        for id in [A, B] {
-            delta(&mut house.ws, id, entity(id, "on", json!({}))).await;
-        }
-        last.await.expect("Cosmos point");
+        house.await_read(first).await;
+        second.await.expect("B point");
+        house.publish(A, "on", 1).await;
+        house.publish(B, "on", 2).await;
         house.sent("turn_on", &[A, B, COSMOS]).await;
+        house.await_read(last).await;
         // Lose A after the second phase was sent. The final frame cannot
         // contain a stale confirmation for A or a success for the room.
-        delta(&mut house.ws, A, entity(A, "off", json!({}))).await;
-        wait_for(|| frame_has(&house.ha, A, "off")).await;
-        delta(&mut house.ws, COSMOS, entity(COSMOS, "on", json!({}))).await;
-        wait_for(|| frame_has(&house.ha, COSMOS, "on")).await;
-        let receipt = pending.wait().await.expect("receipt");
+        house.publish(A, "off", 3).await;
+        house.publish(COSMOS, "on", 4).await;
+        house.publish("sensor.f52_end", "ok", 5).await;
+        let mut receipt = Box::pin(pending.wait());
+        time::advance(budget - start.elapsed() - Duration::from_millis(1)).await;
+        assert!(poll!(&mut receipt).is_pending());
+        time::advance(Duration::from_millis(2)).await;
+        let receipt = receipt.await.expect("receipt");
         assert_eq!(receipt.status, ActionStatus::Accepted);
-        assert_eq!(
-            receipt.effects.iter().map(|e| e.status).collect::<Vec<_>>(),
+        effects(
+            &receipt,
+            "turn_on",
             [
                 ActionStatus::Accepted,
                 ActionStatus::Confirmed,
-                ActionStatus::Confirmed
-            ]
+                ActionStatus::Confirmed,
+            ],
         );
         house.sent("turn_on", &[A, B, COSMOS]).await;
         let trace = house.origin.http.received_requests().await.expect("trace");
@@ -418,8 +486,7 @@ async fn late_ws_during_point_reads_can_release_cosmos_but_cannot_freeze_the_fir
             );
         }
     })
-    .await
-    .expect("observation deadline");
+    .await;
 }
 
 #[tokio::test]
@@ -427,6 +494,7 @@ async fn each_dependent_preflight_rechecks_the_stop_membership_deadline_and_epoc
     paused(async {
         for case in ["resumed", "second", "membership", "timeout", "epoch"] {
             let mut house = House::start(true, if case == "epoch" { 1 } else { 60 }).await;
+            let start = Instant::now();
             let pending = house.submit(Operation::TurnOff);
             house.sent("turn_off", &[COSMOS]).await;
             // Initial preflight is over. Hold only the dependent's last GET.
@@ -435,9 +503,10 @@ async fn each_dependent_preflight_rechecks_the_stop_membership_deadline_and_epoc
             // Spend part of the same budget on the prerequisite. A fresh
             // four seconds for stage two would incorrectly admit the GET.
             let _hold = if case == "timeout" {
-                let hold = house.origin.hold_next(&format!("/api/states/{COSMOS}"));
-                time::advance(Duration::from_millis(1_100)).await;
-                Some(hold)
+                let (arrived, gate) = house.origin.hold_next(&format!("/api/states/{COSMOS}"));
+                house.await_read(arrived).await;
+                time::advance(Duration::from_millis(1_100) - start.elapsed()).await;
+                Some(gate)
             } else {
                 None
             };
@@ -456,7 +525,15 @@ async fn each_dependent_preflight_rechecks_the_stop_membership_deadline_and_epoc
                     wait_for(|| house.ha.frame().access_denied()).await;
                     house.deny.store(false, Ordering::SeqCst);
                     time::advance(Duration::from_millis(1001)).await;
-                    wait_for(|| frame_has(&house.ha, COSMOS, "off")).await;
+                    wait_for(|| {
+                        let frame = house.ha.frame();
+                        !frame.access_denied()
+                            && frame
+                                .entity(GROUP, Instant::now())
+                                .is_ok_and(|e| e.attributes()["revision"] == 3)
+                    })
+                    .await;
+                    assert!(frame_has(&house.ha, COSMOS, "off"));
                     NotSentReason::AccessDenied
                 }
                 "membership" => {
@@ -475,16 +552,19 @@ async fn each_dependent_preflight_rechecks_the_stop_membership_deadline_and_epoc
             let _ = release.send(());
             let receipt = pending.wait().await.expect("partial");
             assert_eq!(receipt.status, ActionStatus::Partial, "{case}");
-            assert_eq!(
-                receipt.effects[sent.len()].status,
-                ActionStatus::NotSent(reason),
-                "{case}"
-            );
-            assert!(
-                receipt.effects[sent.len()..]
-                    .iter()
-                    .all(|e| matches!(e.status, ActionStatus::NotSent(_)))
-            );
+            let blocked = ActionStatus::NotSent(reason);
+            let accepted = ActionStatus::Accepted;
+            let expected = match case {
+                "second" => [accepted, accepted, blocked],
+                "membership" => [
+                    accepted,
+                    blocked,
+                    ActionStatus::NotSent(NotSentReason::PriorFailure),
+                ],
+                "timeout" => [ActionStatus::Confirmed, blocked, blocked],
+                _ => [accepted, blocked, blocked],
+            };
+            effects(&receipt, "turn_off", expected);
             assert_eq!(
                 house
                     .submit(Operation::TurnOff)
