@@ -369,14 +369,14 @@ impl Plan {
                     assert_eq!(effect.detail, "PriorFailure")
                 }
                 "not_sent" => assert_eq!(effect.detail, "StateUnverified"),
-                _ => (),
+                _ => assert!(effect.detail.is_empty()),
             }
         }
     }
 }
 
-// Ignore preflight GETs. With no WS, the first GET following the prerequisite
-// POST is the earliest possible observation. Missing evidence is not a wait.
+// Without WS only an intervening GET can provide evidence. Missing or
+// inverted prerequisites count as early. None means no dependent POST.
 fn precedes_observation(
     requests: &[wiremock::Request],
     prerequisite: &str,
@@ -389,13 +389,18 @@ fn precedes_observation(
                     .is_ok_and(|v| v["entity_id"] == target)
         })
     };
-    let sent = post(prerequisite)?;
     let next = post(dependent)?;
+    let Some(sent) = post(prerequisite) else {
+        return Some(true);
+    };
     let path = format!("/api/states/{prerequisite}");
-    let (first, _) = requests.iter().enumerate().skip(sent + 1).find(|(_, r)| {
-        r.method.as_str() == "GET" && (r.url.path() == path || r.url.path() == "/api/states")
-    })?;
-    Some(sent < next && next < first)
+    Some(
+        sent >= next
+            || !requests[sent + 1..next].iter().any(|r| {
+                r.method.as_str() == "GET"
+                    && (r.url.path() == path || r.url.path() == "/api/states")
+            }),
+    )
 }
 
 async fn check(label: &str, goal: Goal, text: &str) -> Result {
@@ -428,10 +433,6 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
     let event_turn = event(&mut events, Event::Turn, ID).await?;
     assert_eq!(event_turn.room_id, goal.source());
     let turn: Value = serde_json::from_str(&event_turn.payload_json)?;
-    let mut reads = 0;
-    while let Ok(mode) = h.modes.try_recv() {
-        reads += usize::from(mode == SttMode::Command);
-    }
     let admitted = turn["admitted"].as_bool().ok_or("missing verdict")?;
     let mut completed = false;
     if admitted {
@@ -461,17 +462,35 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
         .into_inner()
         .receipts;
     let snapshot = catalog(&mut h).await?;
-    let tails = h.tail.requests.lock().await.len();
+    let tail_log = h.tail.requests.clone();
+    let mut modes = std::mem::replace(&mut h.modes, tokio::sync::mpsc::unbounded_channel().1);
     let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
     drop(events);
     h.stop().await?;
+    let tails = tail_log.lock().await.len();
+    // Idle diagnostic reads cannot consume an STT fixture. Count them
+    // separately and keep observing command attempts through TTS teardown.
+    let (mut reads, mut ambient, mut review, mut trials) = (0, 0, 0, 0);
+    while let Ok(mode) = modes.try_recv() {
+        match mode {
+            SttMode::Command => reads += 1,
+            SttMode::Ambient => ambient += 1,
+            SttMode::Review => review += 1,
+            SttMode::SignalTrial => trials += 1,
+            SttMode::Unspecified => return Err("missing recognition mode".into()),
+        }
+    }
     let answer = spoken.try_recv().ok();
     let requests = ha.received_requests().await.ok_or("missing POST log")?;
+    assert!(
+        requests.iter().all(house::expected_transport),
+        "unexpected request for {label}"
+    );
     let started_early = match goal {
         RoomOn => precedes_observation(&requests, LAMP, EFFECT),
         UnobservedSecond => precedes_observation(&requests, LAMP, EFFECT)
             .zip(precedes_observation(&requests, SECOND, EFFECT))
-            .map(|(first, second)| first && second),
+            .map(|(first, second)| first || second),
         _ => None,
     };
     let first_lamp_early = if matches!(goal, UnobservedStop | RoomOff) {
@@ -486,11 +505,6 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
         .into_iter()
         .filter(|r| r.method.as_str() == "POST")
         .map(|r| {
-            // Count any unexpected model call as a failure without
-            // reproducing its prompt or any unrelated request payload.
-            if !r.url.path().starts_with("/api/services/") {
-                return Ok(json!(["unexpected_post", null]));
-            }
             r.body_json::<Value>()
                 .map(|body| json!([r.url.path(), body]))
         })
@@ -498,6 +512,12 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
     let reply = goal.reply();
     let plan = goal.plan();
     let expected = plan.as_ref().map(Plan::posts).unwrap_or_default();
+    // Background review races normal shutdown. It is not a command read
+    // or part of the reproducible decision summary.
+    eprintln!(
+        "F52_AUX {}",
+        json!({"case":label,"ambient":ambient,"review":review,"signal_trial":trials})
+    );
     eprintln!(
         "F51 {}",
         json!({

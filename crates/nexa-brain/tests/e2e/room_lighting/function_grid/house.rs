@@ -8,6 +8,34 @@ pub(super) const AIR: &str = "climate.aire_living";
 pub(super) const SCENE: &str = "scene.living_lectura";
 pub(super) const SECOND: &str = "light.fixture_second";
 
+// Both model endpoints share the double's address. Reject any unexpected
+// method, path or query without logging its URL, headers or payload.
+pub(super) fn expected_transport(r: &wiremock::Request) -> bool {
+    if r.url.query().is_some() {
+        return false;
+    }
+    match (r.method.as_str(), r.url.path()) {
+        ("GET", "/api/config" | "/api/states" | "/api/websocket") => true,
+        ("GET", path) => path.strip_prefix("/api/states/").is_some_and(|id| {
+            matches!(
+                id,
+                LIGHT | LAMP | SECOND | EFFECT | LIVING | AIR | SCENE | "weather.fixture"
+            )
+        }),
+        ("POST", path) => path.strip_prefix("/api/services/").is_some_and(|service| {
+            matches!(
+                service,
+                "light/turn_on"
+                    | "light/turn_off"
+                    | "switch/turn_on"
+                    | "switch/turn_off"
+                    | "climate/set_hvac_mode"
+            )
+        }),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct House {
     desk: bool,
@@ -86,13 +114,18 @@ impl House {
         }
     }
 
-    fn post(&mut self, req: &wiremock::Request, fault: Option<(&str, u16)>) -> ResponseTemplate {
+    fn post(
+        &mut self,
+        req: &wiremock::Request,
+        fault: Option<(&str, &str, u16)>,
+    ) -> ResponseTemplate {
         let Ok(args) = req.body_json::<Value>() else {
             return ResponseTemplate::new(400);
         };
         // The affected device never changes, even when its service accepts.
-        if let Some((target, status)) = fault
-            && args["entity_id"] == target
+        if let Some((target, path, status)) = fault
+            && req.url.path() == path
+            && args == json!({"entity_id":target})
         {
             return ResponseTemplate::new(status).set_body_json(json!([]));
         }
@@ -177,15 +210,16 @@ pub(super) fn check(
     ];
     if let Some(second) = expected.second {
         states.push((SECOND, power(second)));
-        // The virtual room compares its three observed leaves. It can be
-        // mixed even when HA's own group display has become indeterminate.
-        let room = if observed_desk == second && second == expected.cosmos {
-            power(second)
+    }
+    // The virtual room compares all observed leaves, including Cosmos.
+    // It can be mixed even when HA's group display is indeterminate.
+    let room =
+        if observed_desk == expected.cosmos && expected.second.is_none_or(|s| s == observed_desk) {
+            power(observed_desk)
         } else {
             "mixed"
         };
-        states.push((ROOM, room));
-    }
+    states.push((ROOM, room));
     for (id, value) in states {
         let Some(entity) = snapshot.entities.iter().find(|e| e.entity_id == id) else {
             return Err(format!("missing fixture {id}").into());
@@ -214,11 +248,11 @@ pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
         .await;
     let updates = state.clone();
     let fault = match goal {
-        Unobserved => Some((LAMP, 200)),
-        RejectSecond => Some((SECOND, 400)),
-        RejectStop => Some((EFFECT, 400)),
-        UnobservedSecond => Some((SECOND, 200)),
-        UnobservedStop => Some((EFFECT, 200)),
+        Unobserved => Some((LAMP, "/api/services/light/turn_on", 200)),
+        RejectSecond => Some((SECOND, "/api/services/light/turn_on", 400)),
+        RejectStop => Some((EFFECT, "/api/services/switch/turn_off", 400)),
+        UnobservedSecond => Some((SECOND, "/api/services/light/turn_on", 200)),
+        UnobservedStop => Some((EFFECT, "/api/services/switch/turn_off", 200)),
         _ => None,
     };
     Mock::given(method("POST"))
@@ -294,7 +328,7 @@ pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
             if !current.stale {
                 return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(current);
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await??;
