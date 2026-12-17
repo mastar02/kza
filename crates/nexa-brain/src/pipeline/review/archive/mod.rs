@@ -37,6 +37,7 @@ const LIFETIME: Duration = Duration::from_secs(MAX_HOURS as u64 * 3600 - 60);
 const NEWEST_UNIX_MS: u64 = 45_000;
 const MAX_PCM_BYTES: usize = 12 * 16_000 * 4;
 const MAX_PAGE: usize = 24;
+const PAGE_MARGIN: Duration = Duration::from_secs(5);
 
 /// Requested fields on one private page, independent of access checks.
 /// Each level requires the full prefix of preceding capabilities.
@@ -104,8 +105,8 @@ impl Segment {
         self.room == room
             && now >= self.at
             && (before == 0 || self.index < before)
-            && self.until > now.saturating_add(5_000)
-            && self.deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(5)
+            && self.until > now.saturating_add(PAGE_MARGIN.as_millis() as u64)
+            && self.deadline.saturating_duration_since(Instant::now()) > PAGE_MARGIN
     }
 
     fn page_kind(&self) -> Option<&'static str> {

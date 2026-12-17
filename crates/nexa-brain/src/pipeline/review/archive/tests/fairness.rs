@@ -358,3 +358,32 @@ fn rw16_oldest_ambient_variant_has_a_turn_even_with_two_contested_rotations() {
     // peak. Three new originals can then precede hp100, but never four.
     assert_eq!(positions, [12, 28]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn rw16_each_clock_hides_only_its_own_row_before_the_shared_expiry() {
+    // Vary just one clock on the first row. A 2 s shared reservation
+    // still blocks both. One millisecond more can serve the second.
+    for civil in [false, true] {
+        for (ms, expected) in [
+            (2000, None),
+            (2001, Some(2)),
+            (5000, Some(2)),
+            (5001, Some(1)),
+        ] {
+            let mut a = Archive::new().unwrap();
+            for id in [1, 2] {
+                trials::insert(&mut a, &trials::paired(id, K::Command));
+            }
+            let clock = Instant::now();
+            if civil {
+                a.rows[0].until = NOW + ms;
+            } else {
+                a.rows[0].deadline = clock + Duration::from_millis(ms);
+            }
+            let expiry = a.next_deadline(NOW, clock).unwrap();
+            assert_eq!(a.rows[0].on_page(0, 0, NOW), ms > 5000);
+            let winner = a.next_signal(NOW, expiry).map(|w| w.id);
+            assert_eq!(winner, expected, "civil={civil} ms={ms}");
+        }
+    }
+}
