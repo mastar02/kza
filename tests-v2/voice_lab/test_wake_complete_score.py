@@ -49,6 +49,10 @@ def _row(i, frames, voice, profile, item, category):
 
 @pytest.fixture
 def grouped():
+    return synthetic_grid()
+
+
+def synthetic_grid():
     # Freeze the historic denominators, without using any archive or historical score.
     ba = []
     profiles = ("near", "far", "pause", "overlap")
