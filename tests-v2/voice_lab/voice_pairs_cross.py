@@ -78,7 +78,7 @@ def _cases():
             yield "inherited", row[:i] + (raw.MAX,) + row[i + 1 :], False
 
 
-def _accepted(reader, row):
+def _message_parts(row):
     if len(row) != mixed.SIZE + 24:
         raise ValueError("width")
     chunks = []
@@ -95,9 +95,14 @@ def _accepted(reader, row):
         + b"".join(mixed._message(i, v) for i, v in enumerate(chunks[2:], 8))
         + mixed._message(14, bands)
     )
+    return chunks[0], floor
+
+
+def _accepted(reader, row):
+    coverage, floor = _message_parts(row)
     try:
         data = reader["coverage_block"](
-            chunks[0] + mixed._message(12, floor), voice_pairs=True
+            coverage + mixed._message(12, floor), voice_pairs=True
         )
     except ValueError:
         return False
