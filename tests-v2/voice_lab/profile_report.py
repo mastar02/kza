@@ -12,7 +12,6 @@ import profile_stage as stage
 from experiment import require
 from fresh_bank import publish
 from hybrid_run import encode, sha
-from phase_repeat_inputs import parse
 
 REPORT = "ac7-comparison.json"
 
@@ -25,8 +24,8 @@ def load(root, suite, inputs, source, pin):
     folder = root / f"ac7-house-{suite}"
     stage.private(folder, folder=True)
     raw = stage.locked(folder / "index.json", pin)
-    index = parse(raw)
-    runs = index.pop("schedule")
+    index = stage.record(raw, "ac7_dispatch")
+    runs = index.pop("schedule", None)
     require(
         type(runs) is list
         and len(runs) == 144
@@ -52,7 +51,7 @@ def load(root, suite, inputs, source, pin):
     rows = iter(runs)
     for which in stage.PASSES:
         for p, i, m, a in job.order(which):
-            r = next(rows)
+            r = next(rows, None)
             label, name = job.path_for(suite, which, p, i, m, a)
             require(
                 type(r) is dict
@@ -72,8 +71,10 @@ def load(root, suite, inputs, source, pin):
                 raw.endswith(b"\n") and raw.count(b"\n") == stage.NAMES[label],
                 "ac7_publications",
             )
+            job.validate_output(inputs[label], raw, i, m)
             receipts[which][p][f"{i}-{a}-{m}.jsonl"] = raw
             costs[which] += r["elapsed_ns"]
+    require(not list(rows), "ac7_dispatch")
     require({p.name for p in folder.iterdir()} == files, "ac7_schedule_files")
     stage.locked(folder / "index.json", pin)
     return receipts, costs
@@ -93,7 +94,13 @@ def compare(root, suite, inputs, source, pin):
     ]
     require(encode(scores[0]) == encode(scores[1]), "ac7_disagreement")
     timing = repeat.compare(runs["forward"], runs["reverse"])
-    require(timing["suite"] == suite and timing["conditions"] == 72, "ac7_repeat_suite")
+    require(
+        type(timing) is dict
+        and timing.get("suite") == suite
+        and type(timing.get("conditions")) is int
+        and timing["conditions"] == 72,
+        "ac7_repeat_suite",
+    )
     require(
         load(root, suite, inputs, source, pin) == (runs, time), "ac7_result_changed"
     )
@@ -102,6 +109,7 @@ def compare(root, suite, inputs, source, pin):
 
 def report(root, columns, pins, verify=None):
     require(type(pins) is dict and set(pins) == set(stage.SUITES), "ac7_banks")
+    stage.private(root, folder=True)
     target = root / REPORT
     if verify is None:
         require(not os.path.lexists(target), "ac7_existing")
@@ -160,6 +168,10 @@ def main(argv=None):
             "ac7_schedule_pin",
             "ac7_dispatch",
             "ac7_run",
+            "ac7_receipt",
+            "ac7_private",
+            "ac7_outside",
+            "ac7_index",
             "ac7_publications",
             "ac7_schedule_files",
             "ac7_neutral",

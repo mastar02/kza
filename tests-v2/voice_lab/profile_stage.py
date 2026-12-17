@@ -1,5 +1,6 @@
 """AC7. Rebuild all inputs from the sealed synthetic acquisition, outside Git."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import stat
@@ -11,6 +12,7 @@ import experiment as exp
 import profile_bind as binding
 import profile_reads as turbo
 import q17_tape as tape
+import speaker_reads as ks
 import trial_bounds as ac6
 from boundary_audit import read
 from experiment import require
@@ -36,8 +38,14 @@ LIMIT = 16 << 20
 
 
 def private(path: Path, *, folder=False):
-    require(path == exp.outside(path), "ac7_outside")
-    info = path.lstat()
+    try:
+        require(path == exp.outside(path), "ac7_outside")
+    except exp.Invalid:
+        raise exp.Invalid("ac7_outside") from None
+    try:
+        info = path.lstat()
+    except OSError:
+        raise exp.Invalid("ac7_private") from None
     require(
         info.st_uid == os.getuid()
         and stat.S_IMODE(info.st_mode) == (0o700 if folder else 0o600)
@@ -58,41 +66,64 @@ def locked(path, pin=None):
     return raw
 
 
-def store_new(root, out, files):
-    """Publish a closed directory, never individual inputs under a live name."""
+@contextmanager
+def pending(root, out):
+    """Expose neither partial schedules nor individual inputs at their final path."""
     private(root, folder=True)
     require(
-        out.parent == root
-        and not os.path.lexists(out)
-        and out == exp.outside(out)
-        and all(Path(n).name == n and n not in ("", ".", "..", ".git") for n in files),
+        out.parent == root and not os.path.lexists(out) and out == exp.outside(out),
         "ac7_new",
     )
-    with tempfile.TemporaryDirectory(dir=root) as raw:
+    with ks._directory(root) as parent, tempfile.TemporaryDirectory(dir=root) as raw:
         path = Path(raw)
+        node = path.lstat()
+        private(path, folder=True)
+        yield path
+        private(root, folder=True)
+        private(path, folder=True)
+        try:
+            # The KS2 installer binds the original inode and never replaces
+            # even an empty competing directory. No lock across Cargo runs.
+            ks._install(parent, path.name, out.name, node)
+        except (OSError, exp.Invalid):
+            raise exp.Invalid("ac7_race") from None
+
+
+def store_new(root, out, files):
+    require(
+        all(Path(n).name == n and n not in ("", ".", "..", ".git") for n in files),
+        "ac7_new",
+    )
+    with pending(root, out) as path:
         for name, body in files.items():
             publish(path / name, body)
             require(locked(path / name) == body, "ac7_publish")
-        require(not os.path.lexists(out), "ac7_race")
-        path.rename(out)
+
+
+def record(raw, reason):
+    try:
+        return parse(raw.decode("utf-8"))  # Unique keys and finite values.
+    except (exp.Invalid, ValueError, RecursionError):
+        raise exp.Invalid(reason) from None
 
 
 def seal(root):
     private(root, folder=True)
     private(root / READ_FILE)
     raw = tape.location(root, root / READ_FILE, turbo.TARGET, READ_PIN)
-    old = parse(raw)
-    source = old["source"]
+    old = record(raw, "ac7_acquisition")
+    source = old.get("source")
     require(
-        old["synthetic_only"] is True
-        and old["production_authorized_by_report"] is False
-        and old["independent_validation"] is False
-        and source["git"] == PRODUCER
-        and source["dirty"] is False
-        and source["ac7"] == turbo.PLAN == exp.digest(exp.LAB / "PROFILE_HOME.md")
-        and source["ac5_seal"] == ac6.AC5_PIN
-        and source["silero"] == ac5.VAD
-        and source["turbo"] == turbo.fa.si.TURBO
+        type(source) is dict
+        and old.get("synthetic_only") is True
+        and old.get("production_authorized_by_report") is False
+        and old.get("independent_validation") is False
+        and source.get("git") == PRODUCER
+        and source.get("dirty") is False
+        and source.get("ac7") == turbo.PLAN == exp.digest(exp.LAB / "PROFILE_HOME.md")
+        and source.get("ac5_seal") == ac6.AC5_PIN
+        and source.get("silero") == ac5.VAD
+        and source.get("turbo") == turbo.fa.si.TURBO
         and turbo.PROFILES == PROFILES == pcm.PROFILES,
         "ac7_acquisition",
     )
@@ -100,6 +131,7 @@ def seal(root):
 
 
 def columns(suite, profiles):
+    require(suite in SUITES, "ac7_suite")
     require(type(profiles) is dict and set(profiles) == set(PROFILES), "ac7_arms")
     files = {}
     for p in PROFILES:
@@ -115,7 +147,7 @@ def columns(suite, profiles):
                 "ac7_size",
             )
             for line in body.splitlines(keepends=True):
-                row = parse(line)
+                row = record(line, "ac7_synthetic")
                 require(
                     row.get("schema") == "nexa-synthetic-v1" and encode(row) == line,
                     "ac7_synthetic",
@@ -127,14 +159,15 @@ def columns(suite, profiles):
 def build(root):
     raw, source = seal(root)
     origin = tape.source()
+    private(root / ac6.AC5_FILE)
     dataset = ac6.evidence(root)
     observations = turbo.restore(raw, source, dataset)
     files = {}
     for s in SUITES:
         history = binding.historical(root, s)
         variants = binding.rebind(dataset[0], s, history, observations)
-        require(variants["neutral"] == history[2], "ac7_neutral")
         files.update(columns(s, variants))
+        require(variants["neutral"] == history[2], "ac7_neutral")
     require(
         seal(root) == (raw, source)
         and pcm.inventory(dataset[0]) == dataset[1]
@@ -142,6 +175,7 @@ def build(root):
         and set(files) == set(NAMES),
         "ac7_close",
     )
+    private(root / ac6.AC5_FILE)
     tape.location(root, root / ac6.AC5_FILE, ac5.TARGET, ac6.AC5_PIN)
     index = dict(
         schema="nexa-ac7-columns-v1",

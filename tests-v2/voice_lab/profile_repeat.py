@@ -31,7 +31,8 @@ FIELDS = io.RECEIPT | {"transition"}
 BLIND = re.compile(r"blind-[0-9]{1,2}-[0-9]{3}-[0-3]")
 
 
-def _rows(raw, initial, mode):
+def checked(raw, initial, mode):
+    """Validate one TR1 result before sealing and again before comparison."""
     require(
         type(raw) is bytes
         and len(raw) <= proof.MAX
@@ -44,7 +45,8 @@ def _rows(raw, initial, mode):
     pin = None
     for line in raw[:-1].split(b"\n"):
         require(line, "ac7_repeat_file")
-        r = parse(line)
+        # serde_json emits UTF-8. json.loads(bytes) also accepts UTF-16/32.
+        r = parse(line.decode("utf-8"))
         diff._keys(r, FIELDS)
         key, i = r["id"], r["clip"]
         ordinal = ordinal + 1 if key == previous else 0
@@ -76,7 +78,12 @@ def _rows(raw, initial, mode):
         rows[key, i] = r
     mock = (4, proof.MODES[mode])
     load = measure.mock_load(rows, mock, require_peak=True)
-    tr._project(rows, initial, mock)
+    _, projected = tr._project(rows, initial, mock)
+    return rows, projected, pin, load
+
+
+def _rows(raw, initial, mode):
+    rows, _, pin, load = checked(raw, initial, mode)
     timing = {k: proof.latencies(rows.values(), k) for k in TIMES}
     timing["max_in_flight"] = load["max_in_flight"]
     semantic = b"".join(
