@@ -1,4 +1,4 @@
-//! VT4-A. Force the order at the commit boundary, not a guessed model latency.
+//! VT4-A/B. Force the order at the commit boundary, not a guessed model latency.
 //! This characterizes publication, not speaker identity or an action.
 use super::*;
 use std::sync::mpsc as blocking;
@@ -10,12 +10,20 @@ const LIVING_END: usize = CROSS + 14;
 const FRAMES: usize = LIVING_END + 24 + 1; // Complete tail plus a fence.
 const GUARD: Duration = Duration::from_secs(4);
 
-fn signals(prefix: usize) -> Waves {
+const CONTACT: &[usize] = &[35, 36, 37];
+const SEPARATE: &[usize] = &[39, 40, 41];
+const PREFIX_BUDGET: Duration = Duration::from_millis(1280);
+// Zero-based opening frame 24 plus the unchanged 1,500 ms priority window.
+const EARLIEST: Duration = Duration::from_millis(25 * 80 + 1500);
+
+fn signals(marks: &[usize]) -> Waves {
     let mut waves: Waves = std::array::from_fn(|_| vec![0.001; FRAMES * FRAME_SAMPLES].into());
     let desk = Arc::get_mut(&mut waves[0]).unwrap();
     desk[4 * FRAME_SAMPLES..29 * FRAME_SAMPLES].fill(0.125);
     let living = Arc::get_mut(&mut waves[1]).unwrap();
-    living[prefix * FRAME_SAMPLES..(prefix + 3) * FRAME_SAMPLES].fill(0.1875);
+    for &i in marks {
+        living[i * FRAME_SAMPLES..(i + 1) * FRAME_SAMPLES].fill(0.1875);
+    }
     living[CROSS * FRAME_SAMPLES..(CROSS + 5) * FRAME_SAMPLES].fill(0.1875);
     waves
 }
@@ -110,7 +118,13 @@ async fn check_clip(service: &Service, u: &AudioUtterance) {
     assert_eq!(tail_state(service, request, 500).await, "quiet");
 }
 
-fn counters(mic: &MicrophoneRoomStatus, meter: &Meter, i: usize, seen: u64) -> Value {
+fn counters(
+    mic: &MicrophoneRoomStatus,
+    meter: &Meter,
+    i: usize,
+    seen: u64,
+    guarded: bool,
+) -> Value {
     let report = room_report(mic, meter, FRAMES, seen);
     let max_lag_us = report["lag_us"]
         .as_array()
@@ -127,19 +141,32 @@ fn counters(mic: &MicrophoneRoomStatus, meter: &Meter, i: usize, seen: u64) -> V
     }
     let w = mic.wake.as_ref().unwrap();
     assert_eq!((w.no_speech, w.incomplete, w.recovered), (0, 0, 0));
-    json!({
+    let mut room = json!({
         "room":i, "frames":mic.frames_captured, "max_lag_us":max_lag_us,
         "detected":w.detected, "selected":w.selected, "yielded":w.yielded,
         "published":w.published, "dropped":w.dropped,
-    })
+    });
+    if guarded && i == 0 {
+        // Cadence records the producer immediately after the ring push.
+        // Anchor the VT4-B upper bound to this insertion, not the last
+        // frame of the entire wave or a verifier callback.
+        let lag = report["lag_us"][DESK_END - 1].as_u64().unwrap();
+        let close = cadence::PERIOD * DESK_END as u32 + Duration::from_micros(lag);
+        room["close_us"] = json!(close.as_micros());
+    }
+    room
 }
 
-async fn exercise(contact: bool, desk_first: bool) {
-    // The triggers are 1,600 ms apart (desk open 24, living 44). Only the
-    // three voiced marks change: 35..=37 intersect desk, 39..=41 do not.
-    // Unvoiced pre-roll still overlaps in both conditions.
-    let prefix = if contact { 35 } else { 39 };
-    let waves = signals(prefix);
+// All variants preserve the two trigger times (desk 24, living 44).
+// Living's full 15-frame prefix starts at 29, including quiet 29 and 30.
+// The longer onset cannot extend it: those boundary frames stay unvoiced.
+async fn exercise(marks: &[usize], desk_first: bool, candidate: Option<&str>) {
+    let prefix = marks[0];
+    let contact = prefix < DESK_END;
+    let guarded = candidate.is_some();
+    let must_wait = guarded && desk_first && contact;
+    let desk_published = desk_first && !must_wait;
+    let waves = signals(marks);
     let (entered, verified_input) = oneshot::channel();
     let (allow_verify, verify) = blocking::channel();
     let verifier = Arc::new(SharedShadow::new(Verify {
@@ -161,7 +188,11 @@ async fn exercise(contact: bool, desk_first: bool) {
         .unwrap()
         .into_inner();
     let gate = Arc::new(Launch::new());
-    let arbiter = WakeArbiter::default();
+    let arbiter = if guarded {
+        WakeArbiter::synthetic_prefix_guard(&ROOMS)
+    } else {
+        WakeArbiter::default()
+    };
     let meters: [Meter; 4] = Default::default();
     let (stop, shutdown) = watch::channel(false);
     let mut workers = JoinSet::new();
@@ -208,15 +239,37 @@ async fn exercise(contact: bool, desk_first: bool) {
         allow_verify.send(()).unwrap();
         time
     };
+    // Watchdog only. A valid run has less than one frame of source
+    // jitter. Check the tighter bound against the measured lag below.
+    let deadline = origin + cadence::PERIOD * (DESK_END + 1) as u32 + PREFIX_BUDGET;
     let early = desk_first.then(release);
+    let mut wait_us = None;
     if desk_first {
-        let u = events.next().await.unwrap().unwrap();
-        assert_eq!(u.room_id, ROOMS[0]);
-        clips.push((u, origin.elapsed()));
-        assert_eq!(
-            snapshot(&service).await[1].wake.as_ref().unwrap().detected,
-            0
-        );
+        if must_wait {
+            timeout_at(deadline, async {
+                while arbiter.synthetic_prefix_waits() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("VT4-B: no wait before living at {marks:?}"));
+            let elapsed = origin.elapsed();
+            assert!(elapsed >= EARLIEST);
+            wait_us = Some(elapsed.as_micros());
+        } else {
+            let u = events.next().await.unwrap().unwrap();
+            assert_eq!(u.room_id, ROOMS[0]);
+            clips.push((u, origin.elapsed()));
+        }
+        let before = snapshot(&service).await;
+        assert_eq!(before[1].wake.as_ref().unwrap().detected, 0);
+        if guarded {
+            let w = before[0].wake.as_ref().unwrap();
+            assert_eq!(
+                (w.selected, w.published, w.dropped),
+                (1, u64::from(desk_published), 0)
+            );
+        }
     }
     allow_primary.send(()).unwrap();
     fence.await.unwrap();
@@ -224,10 +277,34 @@ async fn exercise(contact: bool, desk_first: bool) {
     let at_fence = snapshot(&service).await;
     assert_eq!(
         at_fence[0].wake.as_ref().unwrap().published,
-        u64::from(desk_first)
+        u64::from(desk_published)
     );
     assert_eq!(at_fence[1].wake.as_ref().unwrap().detected, 1);
     let release_us = early.unwrap_or_else(release);
+    let mut desk_us = None;
+    if guarded {
+        // A pre-empted verifier emits no clip. Observe the actual drop
+        // independently of the final drain or any timeout of the verifier.
+        let decision = if desk_published {
+            clips[0].1
+        } else {
+            timeout_at(deadline, async {
+                loop {
+                    let state = snapshot(&service).await;
+                    let w = state[0].wake.as_ref().unwrap();
+                    assert_eq!(w.published, 0);
+                    if w.dropped == 1 {
+                        break origin.elapsed();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("VT4-B: no desk decision at {marks:?}"))
+        };
+        assert!(decision >= EARLIEST);
+        desk_us = Some(decision.as_micros());
+    }
 
     // Drain through the same complete-frame barrier as VT3. Do not infer
     // which room won from an empty poll or wait for a presumed winner.
@@ -270,17 +347,39 @@ async fn exercise(contact: bool, desk_first: bool) {
     let rooms: Vec<_> = state
         .iter()
         .enumerate()
-        .map(|(i, mic)| counters(mic, &meters[i], i, log.counts[i]))
+        .map(|(i, mic)| counters(mic, &meters[i], i, log.counts[i], guarded))
         .collect();
-    println!(
-        "VT4A {}",
-        json!({
-            "contact":contact, "desk_first":desk_first, "prefix":prefix,
-            "cross":CROSS, "release_us":release_us, "fence_us":fence_us,
-            "rooms":rooms, "clips":log.clips,
-        })
-    );
-    let yields = desk_first && contact;
+    let mut row = json!({
+        "contact":contact, "desk_first":desk_first, "prefix":prefix,
+        "cross":CROSS, "release_us":release_us, "fence_us":fence_us,
+        "rooms":rooms, "clips":log.clips,
+    });
+    if let Some(case) = candidate {
+        let waits = arbiter.synthetic_prefix_waits();
+        row["case"] = json!(case);
+        row["marks"] = json!(marks);
+        row["waits"] = json!(waits);
+        row["wait_us"] = json!(wait_us);
+        row["desk_us"] = json!(desk_us);
+        println!("VT4B {row}");
+        let close_us = u128::from(rooms[0]["close_us"].as_u64().unwrap());
+        assert!(desk_us.unwrap() <= close_us + PREFIX_BUDGET.as_micros());
+        assert_eq!(waits, u64::from(must_wait));
+        assert_eq!(log.counts, [u64::from(desk_published), 1, 0, 0]);
+        for (mic, voiced) in state.iter().zip([25, marks.len() as u64 + 5, 0, 0]) {
+            let w = mic.wake.as_ref().unwrap();
+            assert_eq!((w.guard_blocked_frames, w.playback_blocked_frames), (0, 0));
+            assert_eq!(
+                w.guard_normal_voice_frames
+                    + w.guard_strict_voice_frames
+                    + w.guard_cooldown_voice_frames,
+                voiced
+            );
+        }
+    } else {
+        println!("VT4A {row}");
+    }
+    let yields = desk_published && contact;
     let observed = state.map(|m| {
         let w = m.wake.unwrap();
         [w.detected, w.selected, w.yielded, w.published, w.dropped]
@@ -288,7 +387,13 @@ async fn exercise(contact: bool, desk_first: bool) {
     assert_eq!(
         observed,
         [
-            [1, 1, 0, u64::from(desk_first), u64::from(!desk_first)],
+            [
+                1,
+                1,
+                0,
+                u64::from(desk_published),
+                u64::from(!desk_published)
+            ],
             [
                 1,
                 u64::from(!yields),
@@ -307,11 +412,35 @@ async fn exercise(contact: bool, desk_first: bool) {
 async fn synthetic_verifier_clash() {
     for contact in [true, false] {
         for desk_first in [false, true] {
-            timeout(Duration::from_secs(14), exercise(contact, desk_first))
+            let marks = if contact { CONTACT } else { SEPARATE };
+            timeout(Duration::from_secs(14), exercise(marks, desk_first, None))
                 .await
                 .unwrap_or_else(|_| {
                     panic!("VT4-A timeout contact={contact} desk_first={desk_first}")
                 });
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "VT4-B: eight paced scenes, no devices or models"]
+async fn synthetic_verifier_contact() {
+    const SCENES: [(&str, &[usize]); 4] = [
+        ("contact", CONTACT),
+        // The three most recent marks alone would miss this overlap.
+        ("continuous", &[35, 36, 37, 38, 39, 40, 41, 42, 43]),
+        // Just one mark before closure must suffice to wait.
+        ("split", &[36, 39, 40]),
+        ("separate", SEPARATE),
+    ];
+    for (case, marks) in SCENES {
+        for desk_first in [false, true] {
+            timeout(
+                Duration::from_secs(14),
+                exercise(marks, desk_first, Some(case)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("VT4-B timeout case={case} desk_first={desk_first}"));
         }
     }
 }
