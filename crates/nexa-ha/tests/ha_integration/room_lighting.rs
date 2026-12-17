@@ -1,8 +1,8 @@
 //! F52. Exercise the real snapshot, WS, service and point-read paths behind
 //! one synthetic origin. All scheduling boundaries are observed explicitly.
 use super::*;
-use nexa_ha::{MembershipSource, PendingReceipt, ReviewedGroup};
-use std::sync::{Mutex, atomic::AtomicUsize};
+use nexa_ha::{ActionReceipt, MembershipSource, PendingReceipt, ReviewedGroup};
+use std::sync::atomic::AtomicUsize;
 use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
 
@@ -14,8 +14,15 @@ const COSMOS: &str = "switch.taller_cosmos";
 const LIMIT: Duration = Duration::from_secs(4);
 
 fn policy() -> ControlPolicy {
+    policy_except(None)
+}
+
+fn policy_except(omit: Option<&str>) -> ControlPolicy {
     let mut rules = HaControlPolicyConfig::default();
     for id in [A, B, GROUP, COSMOS] {
+        if omit == Some(id) {
+            continue;
+        }
         rules
             .entities
             .insert(id.into(), vec!["turn_on".into(), "turn_off".into()]);
@@ -48,7 +55,6 @@ struct House {
     ha: HaClient,
     control: ControlService,
     deny: Arc<AtomicBool>,
-    posts: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl House {
@@ -58,7 +64,6 @@ impl House {
 
     async fn with_status(point_precheck: bool, refresh_s: u64, service_status: u16) -> Self {
         let mut origin = HaOrigin::start().await;
-        let posts = Arc::new(Mutex::new(Vec::new()));
         let deny = Arc::new(AtomicBool::new(false));
         let blocked = deny.clone();
         let revision = AtomicUsize::new(0);
@@ -96,13 +101,9 @@ impl House {
             .await;
         for (id, domain) in [(A, "light"), (B, "light"), (COSMOS, "switch")] {
             for action in ["turn_on", "turn_off"] {
-                let sent = posts.clone();
                 authenticated("POST", &format!("/api/services/{domain}/{action}"))
                     .and(body_json(json!({"entity_id":id})))
-                    .respond_with(move |_: &wiremock::Request| {
-                        sent.lock().expect("posts").push(id);
-                        response(service_status)
-                    })
+                    .respond_with(response(service_status))
                     .mount(&origin.http)
                     .await;
             }
@@ -128,7 +129,6 @@ impl House {
             ha,
             control,
             deny,
-            posts,
         }
     }
 
@@ -138,9 +138,33 @@ impl House {
             .expect("submit")
     }
 
-    async fn sent(&self, ids: &[&str]) {
-        wait_for(|| self.posts.lock().expect("posts").len() >= ids.len()).await;
-        assert_eq!(self.posts.lock().expect("posts").as_slice(), ids);
+    async fn sent(&self, action: &str, ids: &[&str]) {
+        // Inspect every POST, including attempts that missed a registered
+        // mock. A correct entity alone does not establish the requested action.
+        loop {
+            let trace = self.origin.http.received_requests().await.expect("trace");
+            let posts = trace
+                .iter()
+                .filter(|r| r.method == "POST")
+                .collect::<Vec<_>>();
+            if posts.len() >= ids.len() {
+                assert_eq!(posts.len(), ids.len());
+                for (request, &id) in posts.into_iter().zip(ids) {
+                    let domain = if id == COSMOS { "switch" } else { "light" };
+                    assert_eq!(
+                        request.url.path(),
+                        format!("/api/services/{domain}/{action}")
+                    );
+                    assert_eq!(request.url.query(), None);
+                    assert_eq!(
+                        request.body_json::<Value>().expect("service body"),
+                        json!({"entity_id":id})
+                    );
+                }
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
     }
 
     async fn publish(&mut self, id: &str, state: &str, tag: u64) {
@@ -160,6 +184,22 @@ impl House {
     }
 }
 
+fn effects(receipt: &ActionReceipt, action: &str, expected: [ActionStatus; 3]) {
+    assert_eq!(receipt.entity_id, ROOM);
+    assert_eq!(receipt.operation, action);
+    let order = match action {
+        "turn_on" => [A, B, COSMOS],
+        "turn_off" => [COSMOS, A, B],
+        _ => panic!("unexpected action"),
+    };
+    assert_eq!(receipt.effects.len(), order.len());
+    for ((effect, id), status) in receipt.effects.iter().zip(order).zip(expected) {
+        assert_eq!(effect.entity_id, id);
+        assert_eq!(effect.operation, action);
+        assert_eq!(effect.status, status, "{id}");
+    }
+}
+
 #[tokio::test]
 async fn unavailable_observation_stops_only_the_explicit_room_before_dispatch() {
     paused(async {
@@ -172,18 +212,43 @@ async fn unavailable_observation_stops_only_the_explicit_room_before_dispatch() 
                 ActionStatus::NotSent(NotSentReason::StateUnverified)
             );
         }
-        drop(house.sync.take());
-        tokio::task::yield_now().await;
+        house.sync.take().expect("running").stop().await;
         assert_eq!(
             status(&house.control, "stopped", ROOM, Operation::TurnOff).await,
             ActionStatus::NotSent(NotSentReason::StateUnverified)
         );
-        assert!(house.posts.lock().expect("posts").is_empty());
+        house.sent("turn_on", &[]).await;
         assert_eq!(
             status(&plain, "group", GROUP, Operation::TurnOn).await,
             ActionStatus::Accepted
         );
-        house.sent(&[A, B]).await;
+        house.sent("turn_on", &[A, B]).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn missing_any_grant_blocks_the_entire_room_in_either_direction() {
+    paused(async {
+        let house = House::start(false, 60).await;
+        for omit in [A, B, GROUP, COSMOS] {
+            let service = ControlService::with_confirmation(
+                house.ha.clone(),
+                policy_except(Some(omit)),
+                LIMIT,
+            );
+            for op in [Operation::TurnOn, Operation::TurnOff] {
+                let request = req(op.name(), ROOM, op);
+                let receipt = service.execute(request).await.expect("receipt");
+                assert_eq!(
+                    receipt.status,
+                    ActionStatus::NotSent(NotSentReason::Policy(PlanError::Denied)),
+                    "{omit}"
+                );
+                assert!(receipt.effects.is_empty());
+            }
+        }
+        house.sent("turn_off", &[]).await;
     })
     .await;
 }
@@ -194,20 +259,15 @@ async fn both_ws_updates_release_cosmos_once_without_timer_or_point_reads() {
         let mut house = House::start(false, 60).await;
         let pending = house.submit(Operation::TurnOn);
         let retry = house.submit(Operation::TurnOn);
-        house.sent(&[A, B]).await;
+        house.sent("turn_on", &[A, B]).await;
         house.publish(B, "on", 1).await;
-        house.sent(&[A, B]).await;
+        house.sent("turn_on", &[A, B]).await;
         house.publish(A, "on", 2).await;
-        house.sent(&[A, B, COSMOS]).await;
+        house.sent("turn_on", &[A, B, COSMOS]).await;
         house.publish(COSMOS, "on", 3).await;
         let receipt = pending.wait().await.expect("receipt");
         assert_eq!(receipt.status, ActionStatus::Confirmed);
-        assert!(
-            receipt
-                .effects
-                .iter()
-                .all(|e| e.status == ActionStatus::Confirmed)
-        );
+        effects(&receipt, "turn_on", [ActionStatus::Confirmed; 3]);
         assert_eq!(retry.wait().await.expect("joined"), receipt);
         assert_eq!(
             house
@@ -217,7 +277,7 @@ async fn both_ws_updates_release_cosmos_once_without_timer_or_point_reads() {
                 .expect("replay"),
             receipt
         );
-        house.sent(&[A, B, COSMOS]).await;
+        house.sent("turn_on", &[A, B, COSMOS]).await;
         let trace = house.origin.http.received_requests().await.expect("trace");
         assert!(
             trace
@@ -233,7 +293,7 @@ async fn changed_group_at_the_dispatch_tick_cannot_confirm_the_prefix() {
     paused(async {
         let mut house = House::start(false, 60).await;
         let pending = house.submit(Operation::TurnOn);
-        house.sent(&[A, B]).await;
+        house.sent("turn_on", &[A, B]).await;
         // A WS change can be published after dispatch yet carry the same
         // monotonic instant. Keep Tokio frozen until the new frame is visible.
         delta(
@@ -255,21 +315,15 @@ async fn changed_group_at_the_dispatch_tick_cannot_confirm_the_prefix() {
         house.publish(B, "on", 2).await;
         let receipt = pending.wait().await.expect("partial");
         assert_eq!(receipt.status, ActionStatus::Partial);
-        house.sent(&[A, B]).await;
-        assert_eq!(
-            receipt
-                .effects
-                .iter()
-                .map(|e| (e.entity_id.as_str(), e.status))
-                .collect::<Vec<_>>(),
+        house.sent("turn_on", &[A, B]).await;
+        effects(
+            &receipt,
+            "turn_on",
             [
-                (A, ActionStatus::Accepted),
-                (B, ActionStatus::Accepted),
-                (
-                    COSMOS,
-                    ActionStatus::NotSent(NotSentReason::Policy(PlanError::MembershipChanged))
-                ),
-            ]
+                ActionStatus::Accepted,
+                ActionStatus::Accepted,
+                ActionStatus::NotSent(NotSentReason::Policy(PlanError::MembershipChanged)),
+            ],
         );
     })
     .await;
@@ -278,7 +332,7 @@ async fn changed_group_at_the_dispatch_tick_cannot_confirm_the_prefix() {
 #[tokio::test]
 async fn uncertain_cosmos_stop_cannot_dispatch_either_lamp_or_repeat_the_stop() {
     paused(async {
-        for status in [503, 200] {
+        for status in [400, 503, 200] {
             let house = House::with_status(false, 60, status).await;
             // In the 200 case the fake accepted the POST but the reply never
             // reached the caller. Keep the connection held past its HTTP timeout.
@@ -287,21 +341,21 @@ async fn uncertain_cosmos_stop_cannot_dispatch_either_lamp_or_repeat_the_stop() 
             let pending = house.submit(Operation::TurnOff);
             let _held = if let Some((arrived, release)) = lost {
                 arrived.await.expect("stop in flight");
-                house.sent(&[COSMOS]).await;
+                house.sent("turn_off", &[COSMOS]).await;
                 time::advance(Duration::from_millis(10_001)).await;
                 Some(release)
             } else {
                 None
             };
             let receipt = pending.wait().await.expect("receipt");
-            assert_eq!(receipt.status, ActionStatus::Uncertain);
-            assert_eq!(receipt.effects.len(), 3);
-            assert_eq!(receipt.effects[0].status, ActionStatus::Uncertain);
-            assert!(
-                receipt.effects[1..]
-                    .iter()
-                    .all(|e| e.status == ActionStatus::NotSent(NotSentReason::PriorFailure))
-            );
+            let failure = if status == 400 {
+                ActionStatus::Rejected(400)
+            } else {
+                ActionStatus::Uncertain
+            };
+            assert_eq!(receipt.status, failure);
+            let skipped = ActionStatus::NotSent(NotSentReason::PriorFailure);
+            effects(&receipt, "turn_off", [failure, skipped, skipped]);
             assert_eq!(
                 house
                     .submit(Operation::TurnOff)
@@ -310,7 +364,7 @@ async fn uncertain_cosmos_stop_cannot_dispatch_either_lamp_or_repeat_the_stop() 
                     .expect("retry"),
                 receipt
             );
-            house.sent(&[COSMOS]).await;
+            house.sent("turn_off", &[COSMOS]).await;
         }
     })
     .await;
@@ -332,12 +386,12 @@ async fn late_ws_during_point_reads_can_release_cosmos_but_cannot_freeze_the_fir
         let pending = house.submit(Operation::TurnOn);
         first.await.expect("A point");
         second.await.expect("B point");
-        house.sent(&[A, B]).await;
+        house.sent("turn_on", &[A, B]).await;
         for id in [A, B] {
             delta(&mut house.ws, id, entity(id, "on", json!({}))).await;
         }
         last.await.expect("Cosmos point");
-        house.sent(&[A, B, COSMOS]).await;
+        house.sent("turn_on", &[A, B, COSMOS]).await;
         // Lose A after the second phase was sent. The final frame cannot
         // contain a stale confirmation for A or a success for the room.
         delta(&mut house.ws, A, entity(A, "off", json!({}))).await;
@@ -354,7 +408,7 @@ async fn late_ws_during_point_reads_can_release_cosmos_but_cannot_freeze_the_fir
                 ActionStatus::Confirmed
             ]
         );
-        house.sent(&[A, B, COSMOS]).await;
+        house.sent("turn_on", &[A, B, COSMOS]).await;
         let trace = house.origin.http.received_requests().await.expect("trace");
         for id in [A, B, COSMOS] {
             let target = format!("/api/states/{id}");
@@ -374,7 +428,7 @@ async fn each_dependent_preflight_rechecks_the_stop_membership_deadline_and_epoc
         for case in ["resumed", "second", "membership", "timeout", "epoch"] {
             let mut house = House::start(true, if case == "epoch" { 1 } else { 60 }).await;
             let pending = house.submit(Operation::TurnOff);
-            house.sent(&[COSMOS]).await;
+            house.sent("turn_off", &[COSMOS]).await;
             // Initial preflight is over. Hold only the dependent's last GET.
             let dependent = if case == "second" { B } else { A };
             let (arrived, release) = house.origin.hold_next(&format!("/api/states/{dependent}"));
@@ -394,7 +448,7 @@ async fn each_dependent_preflight_rechecks_the_stop_membership_deadline_and_epoc
             } else {
                 &[COSMOS]
             };
-            house.sent(sent).await;
+            house.sent("turn_off", sent).await;
             let reason = match case {
                 "epoch" => {
                     house.deny.store(true, Ordering::SeqCst);
@@ -439,7 +493,7 @@ async fn each_dependent_preflight_rechecks_the_stop_membership_deadline_and_epoc
                     .expect("retry"),
                 receipt
             );
-            house.sent(sent).await;
+            house.sent("turn_off", sent).await;
         }
     })
     .await;
