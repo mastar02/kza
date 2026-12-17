@@ -2,6 +2,8 @@
 //! local chat request. Only confirmed, complete answers may enter chat.
 //! ShortDone isolates transport with a harmless reply. The truth module
 //! tests the same completed transport with unsupported claims.
+#[path = "stream_end/interrupt.rs"]
+mod interrupt;
 #[path = "stream_end/truth.rs"]
 mod truth;
 

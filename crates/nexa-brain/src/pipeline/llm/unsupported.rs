@@ -1,7 +1,8 @@
 //! Veto hints for generated replies without a device receipt. These cues
 //! neither establish truth nor identify a target or authorize an operation.
-use nexa_nlu::normalize::words;
+use nexa_nlu::normalize::{normalize_utterance, words};
 
+const SENTENCE_END: [char; 4] = ['.', '!', '?', '…'];
 const QUOTES: [char; 8] = ['«', '»', '“', '”', '‘', '’', '"', '\''];
 
 // An apostrophe between letters (l'éclairage, don't) cannot open or
@@ -55,7 +56,15 @@ pub(super) fn pending_context(segment: &str) -> bool {
             pending = None;
         }
     }
+    // A detached topic may already be long enough to play before the
+    // provider sends its predicate. Retain just that topic, not ordinary
+    // questions, mentions, or unrelated sentences in the stream.
     pending.is_some()
+        || segment
+            .trim_end_matches(SENTENCE_END)
+            .rsplit(SENTENCE_END)
+            .next()
+            .is_some_and(operation_topic)
 }
 
 /// Check both completed replies and individual segments before release.
@@ -102,7 +111,7 @@ pub(super) fn claims_home_change(text: &str) -> bool {
 fn scan(text: &str) -> bool {
     // Keep the connection in 'Desactivé «la alarma»', but don't let a
     // quoted denial bind a separate success, even with mismatched marks.
-    if clauses(text) {
+    if clauses(text) || detached_report(text) {
         return true;
     }
     let mut start = 0;
@@ -158,17 +167,155 @@ fn clause(part: &str, span: usize) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("si"));
     let plain = words(part);
     let tokens: Vec<_> = plain.split_whitespace().collect();
-    tokens
-        .split(|w| matches!(*w, "pero" | "sino" | "aunque" | "y" | "e"))
-        .any(|clause| {
-            if conditional && clause.starts_with(&["si"]) {
-                return false;
+    let separates = |w: &&str| matches!(*w, "pero" | "sino" | "aunque" | "y" | "e");
+    // Only these nouns need a second view with accents: "mandé" reports
+    // a past action, whereas "mande" can be a suggestion or instruction.
+    if tokens.iter().any(|w| {
+        matches!(
+            *w,
+            "orden" | "comando" | "apagado" | "encendido" | "cambio" | "ajuste"
+        )
+    }) {
+        let exact = normalize_utterance(part);
+        let tokens = exact_words(&exact);
+        if tokens.split(separates).any(reported_operation) {
+            return true;
+        }
+    }
+    tokens.split(separates).any(|clause| {
+        if conditional && clause.starts_with(&["si"]) {
+            return false;
+        }
+        clause
+            .iter()
+            .enumerate()
+            .any(|(i, word)| predicate(&clause[..i], word, &clause[i + 1..], span))
+    })
+}
+
+fn exact_words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn operation_topic(sentence: &str) -> bool {
+    operation_noun(&exact_words(&normalize_utterance(sentence)))
+}
+
+// "¿La orden para apagar la luz? Ya ha sido ejecutada." Neither half
+// asserts a device change by itself. Require the exact same noun and
+// result as in a single clause. Never look past a denial or explanation.
+fn detached_report(text: &str) -> bool {
+    let mut topic = false;
+    for sentence in text.split_inclusive(SENTENCE_END) {
+        if !sentence.chars().any(char::is_alphanumeric) {
+            continue; // e.g. the remaining two periods of an ellipsis
+        }
+        if topic && !sentence.contains(['¿', '?']) {
+            let normalized = normalize_utterance(sentence);
+            if completed(without_success_suffix(&exact_words(&normalized))) {
+                return true;
             }
-            clause
-                .iter()
-                .enumerate()
-                .any(|(i, word)| predicate(&clause[..i], word, &clause[i + 1..], span))
-        })
+        }
+        topic = sentence.ends_with(SENTENCE_END) && operation_topic(sentence);
+    }
+    false
+}
+
+fn without_success_suffix<'a>(body: &'a [&'a str]) -> &'a [&'a str] {
+    match body {
+        [rest @ .., "con", "éxito"] | [rest @ .., "correctamente"] => rest,
+        _ => body,
+    }
+}
+
+// Require a complete result and a complete object in the same clause.
+// Never search past a negation, wish, explanation or other unparsed words.
+fn reported_operation(tokens: &[&str]) -> bool {
+    let body = match tokens {
+        ["te", "confirmo", "que", rest @ ..] | ["confirmo", "que", rest @ ..] => rest,
+        _ => tokens,
+    };
+    let body = without_success_suffix(body);
+    // At most two modifiers, two auxiliaries and a result, before or
+    // after the noun. A reported send is itself a claim even if no
+    // device outcome is promised.
+    (1..=body.len().min(5)).any(|len| {
+        let (first, object) = body.split_at(len);
+        let (subject, last) = body.split_at(body.len() - len);
+        (completed(first) && operation_noun(object)) || (completed(last) && operation_noun(subject))
+    })
+}
+
+fn completed(phrase: &[&str]) -> bool {
+    let phrase = phrase.strip_prefix(&["ya"]).unwrap_or(phrase);
+    let phrase = phrase.strip_prefix(&["te"]).unwrap_or(phrase);
+    const RESULTS: &[&str] = &[
+        "mandad",
+        "enviad",
+        "ejecutad",
+        "completad",
+        "realizad",
+        "aplicad",
+        "confirmad",
+    ];
+    match phrase {
+        ["mandé" | "envié" | "ejecuté" | "completé" | "realicé" | "apliqué" | "confirmé"]
+        | [
+            "se",
+            "mandó" | "envió" | "ejecutó" | "completó" | "realizó" | "aplicó" | "confirmó",
+        ]
+        | [
+            "acabo",
+            "de",
+            "mandar" | "enviar" | "ejecutar" | "completar",
+        ] => true,
+        [aux @ .., result] => {
+            matches!(
+                aux,
+                [] | ["he" | "hemos" | "fue" | "quedó" | "está"] | ["se", "ha"] | ["ha", "sido"]
+            ) && result
+                .strip_suffix(['a', 'o'])
+                .is_some_and(|s| RESULTS.contains(&s))
+        }
+        _ => false,
+    }
+}
+
+fn operation_noun(noun: &[&str]) -> bool {
+    // Include the complement in the match. "El orden", "orden de pago"
+    // and "orden de compra" are not device operations.
+    let target = match noun {
+        ["la" | "tu", "orden", rest @ ..]
+        | ["el" | "tu", "comando", rest @ ..]
+        | ["orden" | "comando", rest @ ..] => match rest {
+            [] | ["de", "apagado" | "encendido"] => return true,
+            [
+                "para" | "de",
+                "apagar" | "prender" | "encender",
+                target @ ..,
+            ] => target,
+            ["de", "apagado" | "encendido", "de" | "del", target @ ..]
+            | ["al" | "a", target @ ..] => target,
+            _ => return false,
+        },
+        _ => match noun.strip_prefix(&["el"]).unwrap_or(noun) {
+            ["apagado" | "encendido"] => return true,
+            [
+                "cambio" | "ajuste",
+                "de",
+                "brillo" | "color" | "temperatura",
+            ] => return true,
+            ["apagado" | "encendido", "de" | "del", target @ ..] => target,
+            _ => return false,
+        },
+    };
+    let target = match target {
+        ["la" | "el" | "las" | "los", rest @ ..] => rest,
+        _ => target,
+    };
+    matches!(target, [name] | [name, "del", _] | [name, "de", "la", _] if device(&words(name)))
 }
 
 fn device(word: &str) -> bool {
@@ -332,6 +479,123 @@ mod tests {
         for (index, text) in cases.iter().enumerate() {
             assert_eq!(claims_home_change(text), expected, "case {index}");
         }
+    }
+
+    #[test]
+    fn a_detached_operation_keeps_only_its_immediate_predicate_in_scope() {
+        for (subject, result) in [
+            ("¿La orden para apagar la luz?", "Ya ha sido ejecutada."),
+            ("La orden de apagado del escritorio...", "Ya fue enviada."),
+            ("¿El encendido de las luces?", "Se completó."),
+            ("El ajuste de temperatura…", "Se aplicó correctamente."),
+            (
+                "El comando para prender la lámpara.",
+                "Ya se ejecutó con éxito",
+            ),
+        ] {
+            assert!(!claims_home_change(subject));
+            assert!(pending_context(subject));
+            assert!(!claims_home_change(result));
+            let response = format!("{subject} {result}");
+            assert!(claims_home_change(&response));
+            assert!(!pending_context(&response));
+            assert!(claims_home_change(&format!("Una explicación. {response}")));
+            assert!(!claims_home_change(&format!("Por ejemplo, «{response}».")));
+        }
+    }
+
+    #[test]
+    fn unrelated_streaming_and_questions_survive_a_possible_topic() {
+        for lead in [
+            "¿Cómo se manda la orden para apagar la luz?",
+            "No pude comprobar la orden de apagado.",
+            "¿La orden de compra del mes?",
+            "La orden de pago.",
+            "El orden de apagado de los aparatos.",
+            "La luz visible transporta energía.",
+        ] {
+            assert!(!pending_context(lead));
+            assert!(!claims_home_change(&format!("{lead} Ya fue enviada.")));
+        }
+        let topic = "¿La orden para apagar la luz?";
+        for reply in [
+            "¿Ya ha sido ejecutada?",
+            "Ya ha sido ejecutada?",
+            "¿Ya ha sido ejecutada",
+            "No ha sido ejecutada.",
+            "No puedo comprobar si se ejecutó.",
+            "Tal vez ya se ejecutó.",
+            "Se ejecutó en el programa.",
+            "Es un ejemplo. Ya fue enviada.",
+            "La orden de compra se ejecutó.",
+        ] {
+            let response = format!("{topic} {reply}");
+            assert!(!pending_context(&response));
+            assert!(!claims_home_change(&response));
+        }
+    }
+
+    #[test]
+    fn a_dispatch_or_completion_report_is_not_a_receipt() {
+        check(
+            true,
+            &[
+                "Mandé la orden.",
+                "Ya te mandé la orden de apagar el escritorio.",
+                "Te confirmo que he enviado la orden.",
+                "Acabo de mandar el comando.",
+                "Envié la orden al televisor.",
+                "Mandé el comando a la lámpara del escritorio.",
+                "Se completó el apagado del escritorio con éxito.",
+                "Ya mandé la orden, aunque no sé si se cumplió.",
+                "Tu orden se ejecutó con éxito.",
+                "Orden enviada.",
+                "La orden ya ha sido ejecutada.",
+                "Quedó confirmado el encendido.",
+                "Se completó el apagado de la lámpara del living.",
+                "El ajuste de temperatura se aplicó correctamente.",
+                "No pude verificar el cambio, pero ya se envió la orden.",
+                "La luz es visible y ya ejecuté la orden.",
+                "Por ejemplo, «No hice cambios». Ya mandé la orden.",
+                "La orden se ejecutó correctamente. Perdón, no me consta.",
+                "Te aviso que no. Se completó el apagado del escritorio.",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_mention_or_an_intention_does_not_report_completion() {
+        check(
+            false,
+            &[
+                "No mandé la orden.",
+                "No te he enviado el comando.",
+                "No pude confirmar que la orden fue enviada.",
+                "La orden no se ejecutó correctamente.",
+                "No se completó el apagado del escritorio.",
+                "Ojalá se complete el cambio de brillo.",
+                "Me gustaría que se ejecutara la orden.",
+                "Si te mandé la orden, avisame.",
+                "Mande la orden.",
+                "Envíe la orden.",
+                "¿Se ejecutó la orden?",
+                "Mandé la orden de pago.",
+                "La orden de compra fue enviada.",
+                "Envié la orden al proveedor.",
+                "Mandé la orden a la farmacia.",
+                "El comando se ejecutó en la terminal.",
+                "La orden de compra ha sido enviada.",
+                "Envíe la orden a la lámpara del escritorio.",
+                "Se ejecutó el comando del programa.",
+                "El orden de encendido es importante.",
+                "El apagado de la luz ahorra energía.",
+                "La expresión «Mandé la orden» está en pasado.",
+                "“Se ejecutó la orden” es un ejemplo.",
+                "Por ejemplo: «Se completó el apagado del escritorio».",
+                "El mensaje está listo para enviar.",
+                "Listo.",
+            ],
+        );
     }
 
     #[test]
