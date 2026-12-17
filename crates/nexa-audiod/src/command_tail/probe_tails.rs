@@ -249,11 +249,13 @@ impl Meter {
         .then_some(())
     }
 
-    /// Return pending now and occupied anywhere in the interval. Each
-    /// successful observation calls `now` once, between the two SeqCst
-    /// word loads in Ledger::read. PC8 samples the delivery inside that
-    /// bracket. A changed word invalidates the interval even if both ends
-    /// had zero pending tickets. No lock, wait, retry or allocation here.
+    /// Return pending now and occupied anywhere in the interval. A valid
+    /// observation calls `now` exactly once, between the two SeqCst word
+    /// loads in Ledger::read. A failed observation can reject before `now`
+    /// (e.g. discontinuity or invalid ledger) or after it (e.g. expiry,
+    /// membership change or cancellation), even with no tickets at either
+    /// endpoint. Outside the caller's callback the meter needs no registry
+    /// lock, wait, retry or allocation. Injected test actors may use all four.
     pub(crate) fn observe(
         &mut self,
         frame: u64,
