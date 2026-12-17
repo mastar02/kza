@@ -404,6 +404,32 @@ def cpu():
         torch.set_num_threads(threads)
 
 
+def test_fractional_positions_move_unequal_features_into_adjacent_slots(cpu):
+    p = np.zeros((24, 41), np.float32)
+    for t in range(len(p)):
+        p[t, 0] = 0.25 if t % 2 else 0.5
+        p[t, 1 + t % 5] = 1 - p[t, 0]
+    x = np.arange(48, dtype=np.float32).reshape(24, 2) / 8
+    q, left, right = m._clocks(cpu, cpu.from_numpy(p[None]))
+    # Consecutive steps never use the same nonblank symbol in this test.
+    mass = 1 - p[:, 0]
+    for positions, clock, end in [
+        (m.INITIAL, left, False),
+        (m.SENSE, left, False),
+        (m.ENDING, right, True),
+    ]:
+        actual = m._slots(cpu, cpu.from_numpy(x[None]), q, clock, positions)[0].numpy()
+        for i, rank in enumerate(positions):
+            result = np.zeros(2)
+            denom = 0
+            for t, value in enumerate(mass):
+                at = sum(mass[t + 1 :]) if end else sum(mass[:t])
+                w = value * max(0, 1 - abs(at - rank))
+                result += w * x[t]
+                denom += w
+            np.testing.assert_allclose(actual[i, :2], result / max(1, denom), atol=1e-6)
+
+
 def test_padding_length_order_and_gradients(cpu):
     net = m.network(cpu)
     assert sum(p.numel() for p in net.parameters()) == 59299
@@ -415,6 +441,8 @@ def test_padding_length_order_and_gradients(cpu):
     with cpu.no_grad():
         other = net(p.masked_fill(mask[:, :, None], -1e6), n)
         assert cpu.equal(logits, other)
+        for padding in (float("nan"), float("inf")):
+            assert cpu.equal(logits, net(p.masked_fill(mask[:, :, None], padding), n))
         rev = net(p.flip((0,)), n.flip((0,))).flip((0,))
         cpu.testing.assert_close(logits, rev, atol=3e-5, rtol=2e-5)
         for i, k in enumerate(n.tolist()):
