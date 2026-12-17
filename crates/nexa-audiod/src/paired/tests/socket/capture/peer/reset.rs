@@ -5,6 +5,7 @@ use crate::runtime::reset::ResetFixture;
 use nexa_proto::v1::{PrivateResetCell, PrivateVoiceMatch};
 
 mod directory;
+mod expiry;
 
 const LOW: i16 = 1;
 const SOFT: i16 = -131;
