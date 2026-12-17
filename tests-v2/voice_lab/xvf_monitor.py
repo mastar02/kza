@@ -69,6 +69,10 @@ def delta(watch, left, right, raw):
         <= out["soft_frames"]
         <= FRAMES - low
     )
+    # Inference may settle a previous block's outstanding opportunity.
+    # Only the two counters advanced by the same callback move in lockstep.
+    for prefix in ("", "early_", "soft_") if raw else ("", "early_"):
+        _need(out[prefix + "speech_like"] <= out[prefix + "assessed"])
     if raw:
         payload = b"".join(
             _wire(tag << 3) + _wire(out["raw_" + key])
