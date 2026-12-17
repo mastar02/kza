@@ -155,3 +155,95 @@ async fn acoustic_only_never_survives_guest_mode_or_a_reused_index() {
         tonic::Code::FailedPrecondition
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn acoustic_only_full_pages_are_scoped_text_free_and_purge_only_expired_rows() {
+    let (_dir, r) = opened(true).await;
+    let source = |i: u64| {
+        let mut u = turn();
+        if i == 0 {
+            u.room_id = "other".into();
+        }
+        u.utterance_id = format!("acoustic-fixture-{i}");
+        u.audio_start_bound_unix_ms = 11_000 + 80 * i;
+        u.captured_at_unix_ms = 12_000 + 80 * i;
+        u
+    };
+    // The only older row belongs to the other room. It must not set older
+    // on a full page or be reachable by continuing the living cursor.
+    for i in 0..=24 {
+        r.attempt(&source(i), AT);
+    }
+    let mut body = sample()["request"].take();
+    let status = r.status(AT).await;
+    assert_eq!(status.saved_requests, 25);
+    body["revision"] = json!(status.revision);
+    let first = body.to_string();
+    let before = r.transcript_page(&first, AT).unwrap();
+    let rows = page(&r, &body)["rows"].take();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 24);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["index"], 25 - i);
+        assert_eq!(row["room_id"], "living");
+        assert_eq!(row["older"], false);
+    }
+    body["before"] = json!(2);
+    assert_eq!(page(&r, &body), json!({"rows":[]}));
+    body["before"] = json!(0);
+    let text = "ñ".repeat(2048); // 4096 bytes per accepted first reading.
+    for i in 1..=24 {
+        r.annotate(&source(i), &text, false, AT);
+    }
+    let mut ordinary = body.clone();
+    ordinary
+        .as_object_mut()
+        .unwrap()
+        .remove("acoustic_only")
+        .unwrap();
+    let full = page(&r, &ordinary);
+    let full_rows = full["rows"].as_array().unwrap();
+    assert_eq!(full_rows.len(), 24);
+    assert!(
+        full_rows
+            .iter()
+            .all(|row| row["text"].as_str() == Some(text.as_str()))
+    );
+    // Bound this fixture's serialized bytes, independent of 96 KiB of text.
+    assert!(before.len() < 16 * 1024);
+    assert_eq!(r.transcript_page(&first, AT).unwrap(), before);
+    assert_eq!(r.status(AT).await, status);
+    assert_eq!(page(&r, &ordinary), full);
+
+    r.attempt(&source(25), AT);
+    assert_eq!(r.status(AT).await.saved_requests, 26);
+    let next = page(&r, &body);
+    let rows = next["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 24);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["index"], 26 - i);
+        assert_eq!(row["older"], i == 23);
+    }
+    body["before"] = json!(3);
+    let remainder = page(&r, &body);
+    assert_eq!(remainder["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(remainder["rows"][0]["index"], 2);
+    assert_eq!(remainder["rows"][0]["older"], false);
+    body["before"] = json!(0);
+    body["room_id"] = json!("other");
+    let other = page(&r, &body);
+    assert_eq!(other["rows"][0]["index"], 1);
+
+    // Its deadline is on an exact second. The other 25 rows are inside
+    // the five-second safety margin, hidden but not yet expired. A wall
+    // clock rewind must bring back only those rows.
+    let expiry = 1000 * other["rows"][0]["expires_at"].as_u64().unwrap();
+    assert_eq!(
+        r.transcript_page(&first, expiry).unwrap(),
+        json!({"rows":[]}).to_string()
+    );
+    assert_eq!(r.status(AT).await.saved_requests, 25);
+    assert_eq!(page(&r, &body), json!({"rows":[]}));
+    body["room_id"] = json!("living");
+    assert_eq!(page(&r, &body), next);
+}
