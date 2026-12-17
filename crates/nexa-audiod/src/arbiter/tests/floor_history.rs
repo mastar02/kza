@@ -269,3 +269,18 @@ fn peer_at_one_times_background_prevents_a_clear_origin() {
         }
     }
 }
+
+// A historical gain change in just the rival microphone predates even
+// the retained prefix. Keep the winner unconstrained, but a higher ratio
+// caused solely by the old denominator should not imply a clear origin.
+#[test]
+fn an_eightfold_step_before_the_command_must_not_relabel_its_origin() {
+    let counts = sweep(History::Step(26), WIDE);
+    assert_eq!(counts.wrong, 0);
+}
+
+#[test]
+fn a_threefold_ramp_before_the_command_must_not_relabel_its_origin() {
+    let counts = sweep(History::Ramp, CLOSER);
+    assert_eq!(counts.wrong, 0);
+}
