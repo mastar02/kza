@@ -28,8 +28,8 @@ const RETENTION_WINDOW: Duration = Duration::from_secs(15);
 // Never wait on the normal path. A completed second microphone can only
 // outlive the other endpoint for a bounded time, without stopping capture.
 const RESERVE_WINDOW: Duration = Duration::from_millis(2_500);
-// More than four complete turnovers of the installation within one
-// reserve window. Lose confidence, not a competing voice, under pressure.
+// At most four rooms over four complete turnovers, including both
+// members of replaced pairs. Lose confidence on overflow, not a veto.
 const REPLACEMENT_LIMIT: usize = 16;
 
 /// Trigger and endpoint have two clocks. Only decision time can age an
@@ -92,9 +92,10 @@ impl CaptureWindow {
     fn overlaps(self, other: Self) -> bool {
         let earlier = self.trigger.min(other.trigger);
         let later = self.trigger.max(other.trigger);
-        if later.duration_since(earlier) <= OVERLAP_WINDOW {
-            return true;
-        }
+        later.duration_since(earlier) <= OVERLAP_WINDOW || self.intersects(other)
+    }
+
+    fn intersects(self, other: Self) -> bool {
         // A detector may cross on silence after the entire order was
         // spoken. Keep the actual voiced prefix separate from the trigger.
         // A pause (or a blocked verifier) does not turn the intervening
@@ -275,7 +276,10 @@ struct Claim {
     capture: CaptureWindow,
     // Keep a witnessed winner even if it ages out during a stalled endpoint.
     captured_by: Option<String>,
-    replaced: Option<Vec<(CaptureWindow, f32)>>,
+    replaced: Option<Vec<OriginVoice>>,
+    // A new room may replace the reserve before this blocker retires.
+    // Keep only its original deadline, never a right to release the hold.
+    blocker_until: Option<Instant>,
     transfers: delivery::Witnesses,
     peak_rms: f32,
     last_voice: [f32; 2],
@@ -479,10 +483,10 @@ impl Claim {
                 trace,
             );
         };
-        for &(span, level) in replaced {
-            if self.capture.overlaps(span) {
+        for voice in replaced {
+            if voice.overlaps(self.capture) {
                 source.alone = false;
-                if !Group::clear_lead(self.source_voice(), level) {
+                if !Group::clear_lead(self.source_voice(), voice.level) {
                     trace.replaced_voice = !source.ambiguous;
                     source.ambiguous = true;
                     break;
@@ -762,6 +766,33 @@ enum Exit {
 }
 
 impl State {
+    // One shared bound for both sides of the pair. Each record describes
+    // one microphone only. Never copy inherited evidence or renew a lease.
+    fn remember_voice(&mut self, claim: Claim, expires: Instant, now: Instant, direct_only: bool) {
+        if now >= expires || claim.sustained_voice <= 0. {
+            return;
+        }
+        if self.replaced.len() == REPLACEMENT_LIMIT {
+            // A long capture can outlast older pairs since its last begin.
+            self.replaced.retain(|r| now < r.expires);
+            if self.replaced.len() == REPLACEMENT_LIMIT {
+                self.overflow_until =
+                    Some(self.overflow_until.map_or(expires, |at| at.max(expires)));
+                return;
+            }
+        }
+        self.replaced.push(ReplacedVoice {
+            room: claim.room_id,
+            epoch: claim.epoch,
+            expires,
+            voice: OriginVoice {
+                span: claim.capture,
+                level: claim.sustained_voice,
+                direct_only,
+            },
+        });
+    }
+
     /// A third room may begin after the first two claims left the list
     /// but before the next standby poll. Keep the evidence available to
     /// the fourth room too, even if the third room drops before it begins.
@@ -771,27 +802,10 @@ impl State {
         epoch: u64,
         now: Instant,
         capture: CaptureWindow,
-    ) -> Option<Vec<(CaptureWindow, f32)>> {
+    ) -> Option<Vec<OriginVoice>> {
         self.replaced.retain(|r| now < r.expires);
-        if let Some(r) = self.reserve.take()
-            && now < r.expires
-            && r.candidate.sustained_voice > 0.
-        {
-            let old = r.candidate;
-            if self.replaced.len() == REPLACEMENT_LIMIT {
-                self.overflow_until = Some(
-                    self.overflow_until
-                        .map_or(r.expires, |at| at.max(r.expires)),
-                );
-                return None;
-            }
-            self.replaced.push(ReplacedVoice {
-                room: old.room_id,
-                epoch: old.epoch,
-                expires: r.expires,
-                span: old.capture,
-                level: old.sustained_voice,
-            });
+        if let Some(r) = self.reserve.take() {
+            self.remember_voice(r.candidate, r.expires, now, false);
         }
         if self.overflow_until.is_some_and(|until| now < until) {
             return None;
@@ -800,8 +814,8 @@ impl State {
             self.replaced
                 .iter()
                 .filter(|r| r.epoch == epoch && r.room != room)
-                .filter(|r| capture.trigger <= r.span.last || capture.overlaps(r.span))
-                .map(|r| (r.span, r.level))
+                .map(|r| r.voice)
+                .filter(|voice| capture.trigger <= voice.span.last || voice.overlaps(capture))
                 .collect(),
         )
     }
@@ -825,8 +839,26 @@ struct ReplacedVoice {
     room: String,
     epoch: u64,
     expires: Instant,
+    voice: OriginVoice,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OriginVoice {
     span: CaptureWindow,
     level: f32,
+    direct_only: bool,
+}
+
+impl OriginVoice {
+    fn overlaps(self, capture: CaptureWindow) -> bool {
+        // A lost pair cannot veto a separate phrase merely because its
+        // trigger was nearby. Preserve the existing standby rule otherwise.
+        if self.direct_only {
+            self.span.intersects(capture)
+        } else {
+            self.span.overlaps(capture)
+        }
+    }
 }
 
 // There is only one reserve across the entire arbiter. No samples are shared.
@@ -1041,6 +1073,7 @@ impl WakeArbiter {
             capture,
             captured_by,
             replaced,
+            blocker_until: None,
             transfers,
             peak_rms: sanitize(initial_rms),
             last_voice: lead.map(sanitize),
@@ -1070,6 +1103,13 @@ impl WakeArbiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(claim) = state.claims.iter_mut().find(|claim| claim.id == id) {
             claim.peak_rms = claim.peak_rms.max(rms);
+            // Withdrawal never calls finish. Its last observed frame can
+            // be much earlier than the decision to discard the microphone.
+            if let Some(stamp) = time
+                && stamp.epoch == claim.epoch
+            {
+                claim.capture.last = claim.capture.last.max(stamp.arrived);
+            }
             claim.measured = claim
                 .measured
                 .and_then(|run| run.observe(time?, quiet && rms > 0.));
@@ -1102,7 +1142,8 @@ impl WakeArbiter {
         let withdrawn = state.claims.remove(index);
         #[cfg(feature = "voice-lab")]
         state.retire_entry(&withdrawn, exit);
-        state.note_activity(Instant::now());
+        let now = Instant::now();
+        state.note_activity(now);
         let invalid_endpoint = exit != Exit::Aborted;
         let silence = silence.filter(|_| exit == Exit::NoSpeech);
         if let Some(group) = &mut state.group {
@@ -1139,10 +1180,15 @@ impl WakeArbiter {
             if !withdrawn.won && invalid_endpoint {
                 // Only an explicit NoSpeech/IncompleteAtMax can release it.
                 reserve.blocked_by = None;
-            } else {
-                // A mute, shutdown or failed device is not a speech decision.
-                state.reserve = None;
+            } else if let Some(r) = state.reserve.take() {
+                // A transport failure retires the recording immediately.
+                state.remember_voice(r.candidate, r.expires, now, true);
             }
+        }
+        if !withdrawn.won
+            && let Some(until) = withdrawn.blocker_until
+        {
+            state.remember_voice(withdrawn, until, now, true);
         }
     }
 
@@ -1302,12 +1348,17 @@ impl WakeArbiter {
                 state.cancel_group();
             }
         }
+        let expiry = can_wait
+            .then(|| (now + RESERVE_WINDOW).min(current.started_at + Duration::from_secs(8)));
         state.claims.remove(index);
         for peer in state
             .claims
             .iter_mut()
             .filter(|c| !c.won && c.room_id != current.room_id && overlaps(&current, c))
         {
+            if current.peers == 1 && Some(peer.id) == blocked_by && expiry.is_some() {
+                peer.blocker_until = expiry;
+            }
             if current.sustained_voice > 0. {
                 #[cfg(feature = "voice-lab")]
                 peer.note_tie(&current);
@@ -1325,9 +1376,9 @@ impl WakeArbiter {
                 }
             }
         }
-        let pending = can_wait.then(|| {
+        let pending = expiry.map(|expires| {
             state.reserve = Some(Reserve {
-                expires: (now + RESERVE_WINDOW).min(current.started_at + Duration::from_secs(8)),
+                expires,
                 candidate: current,
                 blocked_by,
             });

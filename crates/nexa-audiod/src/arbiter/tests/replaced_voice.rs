@@ -124,12 +124,15 @@ fn saturation_is_bounded_and_never_opens_a_local_action_or_a_second_standby() {
                 room: "living".into(),
                 epoch: 1,
                 expires: until,
-                span: CaptureWindow {
-                    prefix: None,
-                    trigger: t,
-                    last: t,
+                voice: OriginVoice {
+                    span: CaptureWindow {
+                        prefix: None,
+                        trigger: t,
+                        last: t,
+                    },
+                    level: 1.,
+                    direct_only: false,
                 },
-                level: 1.,
             });
         }
     }
