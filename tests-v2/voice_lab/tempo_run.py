@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import resource
 import sys
+import threading
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 
 import activity_pcm as pcm
@@ -70,10 +72,86 @@ def acquire(data, indices, recognize, progress):
     return passes, samples
 
 
-def collect(root, data, indices):
+def _single_native_task():
+    try:
+        return sys.platform == "linux" and len(os.listdir("/proc/self/task")) == 1
+    except OSError:
+        return False
+
+
+def _writer(stream, original, fd):
+    try:
+        return (
+            stream is not None
+            and stream is original
+            and stream.fileno() == fd
+            and stream.writable()
+            and (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE)
+            in (os.O_WRONLY, os.O_RDWR)
+        )
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _exclusive():
+    return (
+        __name__ == "__main__"
+        and threading.current_thread() is threading.main_thread()
+        and threading.active_count() == 1
+        and _single_native_task()
+        and _writer(sys.stdout, sys.__stdout__, 1)
+        and _writer(sys.stderr, sys.__stderr__, 2)
+    )
+
+
+def _save(stack, fd):
+    saved = os.dup(fd)
+    try:
+        writer = os.fdopen(saved, "w", encoding="utf-8")
+    except (OSError, ValueError):
+        with suppress(OSError):
+            os.close(saved)
+        raise
+    return stack.enter_context(writer)
+
+
+def _private_console(stack):
+    """Claim standard descriptors only for this dedicated CLI process.
+
+    The saved handles are non-inheritable and carry only the final digest,
+    closed diagnostics and schedule counters. Never restore 1 or 2: native
+    libraries can still have workers or flush output at interpreter exit.
+    """
+    require(_exclusive(), "ac8_process")
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        output = _save(stack, 1)
+        progress = _save(stack, 2)
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+    except (OSError, ValueError):
+        raise Invalid("ac8_process") from None
+    return output, progress
+
+
+def _isolated():
+    if not _exclusive():
+        return False
+    try:
+        null = os.stat(os.devnull)
+        return all(os.path.samestat(os.fstat(fd), null) for fd in (1, 2))
+    except OSError:
+        return False
+
+
+def collect(root, data, indices, progress=None):
+    require(_isolated(), "ac8_process")
     start = time.perf_counter_ns()
     cpu = time.process_time_ns()
-    progress = sys.stderr
+    if progress is None:
+        progress = sys.stderr
     with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
         recognize = decoder(root)
         loading = time.perf_counter_ns() - start
@@ -135,7 +213,7 @@ def report(origin, data, indices, pin, observations, samples, usage):
     )
 
 
-def run(root, label, *, signals=None, verify=None, preflight=False):
+def run(root, label, *, signals=None, verify=None, preflight=False, progress=None):
     require(type(label) is str and re.fullmatch(TARGET, label + ".json"), "ac8_target")
     out = root / (label + ".json")
     require(
@@ -170,7 +248,7 @@ def run(root, label, *, signals=None, verify=None, preflight=False):
     require(pin == signals, "ac8_signals")
 
     if prior is None:
-        records = collect(root, data, indices)
+        records = collect(root, data, indices, progress)
     else:
         saved = parse(prior)
         keys = ("observations", "samples", "usage")
@@ -190,7 +268,7 @@ def run(root, label, *, signals=None, verify=None, preflight=False):
 
 PUBLIC = frozenset(
     """
-ac8_protocol ac8_blas ac8_mode ac8_target ac8_signals ac8_passes ac8_schedule ac8_pcm ac8_profile
+ac8_protocol ac8_blas ac8_mode ac8_target ac8_signals ac8_passes ac8_schedule ac8_pcm ac8_profile ac8_process
 ac8_identity ac8_repeat ac8_digest ac8_text ac8_length ac8_row ac8_usage ac8_size
 ac8_mutation ac8_drift ac8_recompute ac8_verdict ac8_copy ac8_records ac8_published ac8_score
 ac5_samples ac5_measurement ac5_inventory ac5_pcm ac5_protocol
@@ -208,20 +286,37 @@ def main(argv=None):
     p.add_argument("--verify")
     p.add_argument("--preflight", action="store_true")
     args = p.parse_args(argv)
-    try:
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        print(run(**vars(args)))
-    except (Exception, SystemExit) as error:
-        code = (
-            error.args[0]
-            if isinstance(error, Invalid) and len(error.args) == 1
-            else None
-        )
-        print(
-            code if type(code) is str and code in PUBLIC else "ac8_failed",
-            file=sys.stderr,
-        )
-        return 1
+    with ExitStack() as stack:
+        output, progress = sys.stdout, sys.stderr
+        # print(file=None) falls back to stdout. Never send a diagnostic
+        # to the digest stream when stderr was absent or is unusable.
+        if progress is None or (
+            __name__ == "__main__" and not _writer(progress, sys.__stderr__, 2)
+        ):
+            return 1
+        try:
+            require(
+                output is not None
+                and (__name__ != "__main__" or _writer(output, sys.__stdout__, 1)),
+                "ac8_process",
+            )
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            if __name__ == "__main__" and not args.preflight and args.verify is None:
+                output, progress = _private_console(stack)
+            print(run(**vars(args), progress=progress), file=output, flush=True)
+        except (Exception, SystemExit) as error:
+            code = (
+                error.args[0]
+                if isinstance(error, Invalid) and len(error.args) == 1
+                else None
+            )
+            with suppress(OSError, ValueError):
+                print(
+                    code if type(code) is str and code in PUBLIC else "ac8_failed",
+                    file=progress,
+                    flush=True,
+                )
+            return 1
     return 0
 
 

@@ -5,6 +5,7 @@ import platform
 import re
 import stat
 import sys
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -36,6 +37,15 @@ MODULES = (
     "phase_repeat_inputs.py",
     "sherpa_inputs.py",
     "verifier_io.py",
+)
+PUBLIC_ERRORS = frozenset(
+    """
+    dirty_checkout unknown_checkout path_inside_git hf2_partial
+    pr8b_baseline pr8b_changed pr8b_cost pr8b_design pr8b_empty pr8b_inventory
+    pr8b_json pr8b_location pr8b_mode pr8b_mutation pr8b_new_vote pr8b_order
+    pr8b_plan pr8b_protocol pr8b_replay pr8b_seal pr8b_sign pr8b_signal
+    pr8b_timing_count
+    """.split()
 )
 
 
@@ -71,6 +81,7 @@ def report(bound, saved=None):
     if saved is not None:
         require(type(saved) is list and len(saved) == len(cases), "pr8b_inventory")
         for row in saved:
+            require(type(row) is dict and "elapsed_ns" in row, "pr8b_inventory")
             probe._costs(row["elapsed_ns"])
     rows = []
     for i, (s, meta) in enumerate(zip(cases, bound["scenes"], strict=True)):
@@ -90,33 +101,75 @@ def report(bound, saved=None):
     )
 
 
-def run(output, *, preflight=False, verify=None):
+@contextmanager
+def _sealed(output, pin):
+    require(type(pin) is str and re.fullmatch("[0-9a-f]{64}", pin), "pr8b_seal")
+    files = _Files()
+    try:
+        # bind requires a canonical path outside Git and one regular file.
+        # Pin its inode and ctime before checking mode and opening for read.
+        entry = files.bind(output, pin)
+        require(stat.S_IMODE(entry.st_mode) == 0o600, "pr8b_seal")
+        raw = files.read(output, pin)
+    except (OSError, RuntimeError, ValueError, exp.Invalid):
+        raise exp.Invalid("pr8b_seal") from None
+    yield raw
+    try:
+        files.verify()
+        # _Files pins ctime. Also check permissions explicitly on filesystems
+        # where consecutive metadata changes can share the same timestamp.
+        require(stat.S_IMODE(files.bind(output, pin).st_mode) == 0o600, "pr8b_seal")
+    except (OSError, RuntimeError, ValueError, exp.Invalid):
+        raise exp.Invalid("pr8b_seal") from None
+
+
+def _location(output, *, creating):
     require(
-        output.is_absolute()
-        and output == exp.outside(output)
-        and output.parent.is_dir()
-        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}\.json", output.name)
-        and (verify is not None or not os.path.lexists(output)),
+        isinstance(output, Path)
+        and output.is_absolute()
+        and "\x00" not in str(output)
+        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}\.json", output.name),
         "pr8b_location",
     )
+    try:
+        # Check the directory before probing the leaf. A forbidden directory
+        # must give the same result even when the leaf is a link out of Git.
+        require(output.parent == exp.outside(output.parent), "pr8b_location")
+        if creating:
+            require(
+                output == exp.outside(output)
+                and output.parent.is_dir()
+                and not os.path.lexists(output),
+                "pr8b_location",
+            )
+    except (OSError, RuntimeError, ValueError):
+        raise exp.Invalid("pr8b_location") from None
+
+
+def run(output, *, preflight=False, verify=None):
+    require(
+        type(preflight) is bool and not (preflight and verify is not None), "pr8b_mode"
+    )
+    _location(output, creating=verify is None)
+    if verify is not None:
+        with _sealed(output, verify) as raw:
+            try:
+                doc = parse(raw)
+            except (ValueError, RecursionError, exp.Invalid):
+                raise exp.Invalid("pr8b_json") from None
+            bound = plan()
+            pin = sha(encode(bound))
+            require(
+                doc.get("plan_sha256") == pin and type(doc.get("rows")) is list,
+                "pr8b_plan",
+            )
+            require(encode(report(bound, doc["rows"])) == raw, "pr8b_replay")
+            require(sha(encode(plan())) == pin, "pr8b_changed")
+        return verify
     bound = plan()
     pin = sha(encode(bound))
     if preflight:
         return pin
-    if verify is not None:
-        require(
-            re.fullmatch("[0-9a-f]{64}", verify)
-            and stat.S_IMODE(output.lstat().st_mode) == 0o600,
-            "pr8b_seal",
-        )
-        files = _Files()
-        raw = files.read(output, verify)
-        doc = parse(raw)
-        require(doc["plan_sha256"] == pin and type(doc["rows"]) is list, "pr8b_plan")
-        require(encode(report(bound, doc["rows"])) == raw, "pr8b_replay")
-        require(sha(encode(plan())) == pin, "pr8b_changed")
-        files.verify()
-        return verify
     print("PR8B_PLAN", pin, file=sys.stderr, flush=True)
     raw = encode(report(bound))
     require(sha(encode(plan())) == pin, "pr8b_changed")
@@ -124,17 +177,22 @@ def run(output, *, preflight=False, verify=None):
     return sha(raw)
 
 
-def main():
-    p = exp.Parser(description=__doc__, allow_abbrev=False)
+def main(argv=None):
+    p = exp.Parser(prog="arrival_stress.py", description=__doc__, allow_abbrev=False)
     p.add_argument("output", type=Path)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true")
     mode.add_argument("--verify", metavar="SHA256")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     try:
         digest = run(**vars(args))
     except exp.Invalid as error:
-        print("PR8B", str(error), file=sys.stderr)
+        code = error.args[0] if len(error.args) == 1 else None
+        print(
+            "PR8B",
+            code if type(code) is str and code in PUBLIC_ERRORS else "invalid",
+            file=sys.stderr,
+        )
         return 1
     except Exception:
         print("PR8B invalid", file=sys.stderr)

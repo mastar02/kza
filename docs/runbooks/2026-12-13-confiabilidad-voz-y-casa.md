@@ -2103,6 +2103,48 @@ y [las mediciones de 2.5.46](../research/2026-12-15-nexa-laboratorio-de-voz.md#m
 
 [Comparación de señales, confirmaciones y límites de 2.5.49](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2549).
 
+### Distinguir una segunda publicación y comparar bandas por recorte
+
+**Estado** `proposed` · Nexa 2.5.50 · 17 de diciembre de 2026 UTC.
+
+1. En la revisión privada de la sala, localizar el tramo y comprobar la
+   vigencia de la autorización. En **Comparar ajustes de señal**, abrir
+   **Niveles del recorte** y **Energía por banda de frecuencia**. Leer
+   activo, alternativo si existe, pico y pasaaltos de ese mismo recorte.
+   Las cuatro cifras de cada variante suman 100. Una señal nula puede
+   carecer del dato. El reparto no mide el volumen.
+2. Comparar el RMS y el pico junto con los bloques de voz y el margen en
+   los extremos. Si una variante tiene pocas muestras útiles, la energía
+   relativa del ruido puede dominar toda la tabla. Contrastar también
+   el nombre, la negación, el verbo y el destino en cada lectura. Una
+   banda más intensa no determina por sí sola la claridad o la distancia.
+   Nunca convertir una relectura de un pedido anterior en una orden.
+3. Si dos salas parecen responder juntas, revisar las entregas y después
+   los recibos. Dos cruces de activación pueden corresponder a una sola
+   entrega. Si una primaria llega tarde desde otra sala, comprobar si
+   cedió el intervalo a una secundaria ya publicada. Un nuevo episodio
+   tras el silencio debe seguir siendo posible. Para reproducir el caso
+   usar `secondary_commit::` de `room_pipeline`, con las fuentes de
+   prueba. Distinguir la repetición de la voz de los envíos previstos
+   para varias lámparas de un mismo grupo.
+4. Si una pregunta pide dos luces en orden, comprobar el texto completo
+   de ambas lecturas, la modalidad, los dos destinos y los permisos de
+   las hojas. El ensayo `voice_admission::modal_pair::` de `e2e` usa
+   sólo servicios simulados. Una diferencia de destino, una negación o
+   una segunda cláusula incompleta debe impedir el envío por esta vía.
+5. Si se sospecha una diferencia de reloj, seguir
+   [PR9](../../tests-v2/voice_lab/CAPTURE_CLOCKS.md) en el servidor con
+   la cuenta de ejecución. Usar sólo la lectura de contadores. Conservar
+   el número de relecturas y el mayor desfase observado junto al ajuste.
+   Una serie inválida se repite completa. La deriva estimada no permite
+   asignar una habitación.
+6. Antes de revertir la versión, verificar los pendientes de todas las
+   comparaciones y la copia de seguridad. El reinicio vacía el archivo
+   cifrado en memoria. Para volver con el instalador KZA, usar
+   `--user rollback v2.5.49` y volver a verificar los servicios y la
+   captura. En esa versión se pierde la protección de publicación tardía,
+   la nueva forma de pedir dos luces y la distribución por bandas.
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación

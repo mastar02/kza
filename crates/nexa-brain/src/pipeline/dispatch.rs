@@ -34,6 +34,7 @@ const RECOVERY_COMPRESSION: std::ops::RangeInclusive<f32> = 0.1..=2.0;
 // Local state questions are independent of the one-use light continuation.
 const LOCAL_STATE_WAKE_FLOOR: f32 = 0.60;
 const SAME_ROOM_LIGHT_FLOOR: f32 = 0.55;
+const MODAL_LIGHT_WAKE_FLOOR: f32 = 0.60;
 
 // Additional requirements below the ordinary state floor. Check the whole
 // transcript before any name or prefix can be stripped by the router.
@@ -575,7 +576,10 @@ impl Brain {
                 !same_household_action(a, primary, b, shadow)
             }
             (Route::Compound(a), Route::Compound(b)) => {
-                a.parts.len() != b.parts.len()
+                // A new reading must not corroborate an older form
+                // solely because the expanded device effects coincide.
+                a.is_modal_light_pair() != b.is_modal_light_pair()
+                    || a.parts.len() != b.parts.len()
                     || a.parts.iter().zip(&b.parts).any(|(a, b)| {
                         a.security_refusal != b.security_refusal
                             || match (&a.intent, &b.intent) {
@@ -982,7 +986,10 @@ impl Brain {
             && routed.acceptance.accept
             && !routed.acceptance.refusal_only
             && !light_attempt;
+        let modal_lights =
+            matches!(&routed.route, Route::Compound(plan) if plan.is_modal_light_pair());
         let private_turn = multi_rate
+            || modal_lights
             || local_courtesy
             || room_prompt
             || private_query
@@ -1097,6 +1104,20 @@ impl Brain {
             && self.conflicting_action_evidence(utterance, &stt.text, &routed.route, context)
         {
             Some("conflicting_action_evidence")
+        } else if modal_lights
+            && !(utterance.kind() == UtteranceKind::Command
+                && addressed
+                && trusted
+                // Ordinary shadow_veto_ok permits absence. This form
+                // needs a matching reading as well as the typed check above.
+                && corroborated
+                && utterance.wake_score >= MODAL_LIGHT_WAKE_FLOOR
+                && utterance.uncontested_wake
+                && !ambiguous_source
+                && !utterance.continues_segment
+                && utterance.follow_up_of.is_empty())
+        {
+            Some("unverified_modal_lights")
         } else if needs_room && !room_prompt {
             Some("ambiguous_source")
         } else {
