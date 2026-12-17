@@ -103,3 +103,24 @@ atribuirles autoridad. Cualquier error de sala, dependencia del orden
 de presentación o pérdida de cobertura impide recomendar la estimación
 como reemplazo del árbitro. Una coincidencia bajo reloj común no
 prueba que los USB estén sincronizados en producción.
+
+## Reproducción previa del control
+
+Antes de medir las cinco condiciones, el validador del control original
+`rc40pr5a2` rechazó el nuevo árbol. De los archivos fijados por PR5-A
+sólo cambió `hw/onnx/mod.rs`, con el módulo `peer` y la extracción
+de `Silero::from_session`. Se repite PR5-A en `e7b27822` y se exige
+que plan, índices, trazas, prueba de consumo, banco de ondas, modelos
+y resumen concuerden íntegramente con el informe histórico fijado en
+`array_contrast.CACHE`. No se permite ignorar el sello del adaptador
+ni cambiar el validador viejo. Ejecutar PR8 sólo si la nueva producción
+y su repetición pasan. Usar el validador vigente sobre ese nuevo sello.
+
+Cada escena produce una sola estimación ciega. Medir su tiempo de pared
+con el reloj monotónico de alta resolución, sin contar la mezcla, el
+detector ni el acceso a archivos. Al verificar, rehacer la estimación
+y exigir las mismas seis parejas, residuos y decisión. Sólo validar
+el formato y el sello del coste original. Informar aparte el primer
+cruce admitido por canal, empates dentro del cuadro, primera sala
+publicada, cobertura de la voz directa sin las reflexiones y decisión
+de sala. Mantener las rotaciones y las inversiones emparejadas.
