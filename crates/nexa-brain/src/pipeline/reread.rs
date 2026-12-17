@@ -39,27 +39,43 @@ pub(super) fn missing_room(turn: &RoutedTurn) -> bool {
     )
 }
 
-/// Match a complete nominal phrase in an already normalized transcript.
-/// Preserve punctuation: neither an echoed quote nor a question can stand
-/// in for a missing verb. A room qualifier is syntax only, never a target.
-pub(super) fn bare_light(text: &str) -> bool {
-    let Some(body) = text
-        .strip_prefix("nexa, ")
-        .or_else(|| text.strip_prefix("nexa "))
-    else {
-        return false;
+/// A complete noun phrase or an unresolved modifier, never an instruction.
+/// Keep punctuation inside the request: a quote, question or second phrase
+/// cannot supply a missing verb. The returned surface is only for agreement
+/// between two readings before asking for a complete new request.
+pub(super) fn unresolved_light(text: &str) -> Option<&str> {
+    let address = text.strip_prefix("nexa")?;
+    let body = if let Some(after) = address.strip_prefix([',', '.']) {
+        after.strip_prefix(' ').unwrap_or(after)
+    } else {
+        address.strip_prefix(' ')?
     };
     let body = body.strip_suffix('.').unwrap_or(body);
-    let Some(tail) = ["la luz", "luz", "las luces", "luces"]
+    // "Pagá" may be about a bill. Neither that nor a split word or
+    // adjective is evidence of a switch. Never join them into a verb.
+    let noun = [
+        "pagá ",
+        "paga ",
+        "a pagá ",
+        "a paga ",
+        "apagada ",
+        "apagadas ",
+        "apagado ",
+        "encendida ",
+        "encendidas ",
+        "encendido ",
+    ]
+    .into_iter()
+    .find_map(|modifier| body.strip_prefix(modifier))
+    .unwrap_or(body);
+    let tail = ["la luz", "luz", "las luces", "luces"]
         .iter()
-        .find_map(|noun| body.strip_prefix(noun))
-    else {
-        return false;
-    };
+        .find_map(|subject| noun.strip_prefix(subject))?;
     matches!(
         tail,
         "" | " del escritorio" | " del living" | " del hall" | " de la cocina"
     )
+    .then_some(body)
 }
 
 /// Never turn a near-match into an imperative. A local prompt is safer than
@@ -184,8 +200,16 @@ mod tests {
             "nexa, luz del hall",
             "nexa, luces de la cocina",
             "nexa, la luz del escritorio",
+            "nexa. la luz.",
+            "nexa.la luz",
+            "nexa,luz del hall",
+            "nexa, pagá la luz.",
+            "nexa, paga la luz",
+            "nexa, a paga la luz del escritorio",
+            "nexa, apagada la luz",
+            "nexa, encendidas las luces del living",
         ] {
-            assert!(bare_light(t), "{t}");
+            assert!(unresolved_light(t).is_some(), "{t}");
         }
         for t in [
             "la luz",
@@ -207,8 +231,18 @@ mod tests {
             "nexa, la luz está encendida",
             "nexa, qué es la luz",
             "nexa, el escritorio",
+            "nexa... la luz",
+            "nexala luz",
+            "nexa. ¿la luz?",
+            "nexa, no pagues la luz",
+            "nexa, cómo se paga la luz",
+            "nexa, a paga la luz, mejor no",
+            "nexa, paga la luz con tarjeta",
+            "nexa, ¿está apagada la luz?",
+            "nexa, la luz del pago",
+            "nexa, apagá la luz",
         ] {
-            assert!(!bare_light(t), "{t}");
+            assert_eq!(unresolved_light(t), None, "{t}");
         }
     }
 

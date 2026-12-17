@@ -137,6 +137,14 @@ fn cost() -> &'static regex::Regex {
     )
 }
 
+// Only the complete expression asks for a definition. Keep amounts,
+// billing periods and additional clauses under the existing scope rules.
+fn payment_definition() -> &'static regex::Regex {
+    re!(
+        r"^(?:decime )?que (?:significa|quiere decir) pagar (?:la |la factura de (?:la )?)(?:luz|electricidad)$"
+    )
+}
+
 fn spend() -> &'static regex::Regex {
     re!(concat!(
         r"\bgast\w* (?:",
@@ -190,7 +198,7 @@ pub(super) fn measurement(utt: &Utterance<'_>, text: &str) -> Option<&'static st
         }
     }
     if (electricity || energy || (household && power)) && cost().is_match(text) {
-        return Some("cost");
+        return (!payment_definition().is_match(text)).then_some("cost");
     }
     if !(energy || power || quantity().is_match(text)) && spend().is_match(text) {
         return Some("cost");
@@ -217,6 +225,7 @@ pub(super) fn prepare_patterns() {
     meter_reading();
     accumulated_reading();
     cost();
+    payment_definition();
     spend();
     quantity();
     query();

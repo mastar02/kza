@@ -222,6 +222,10 @@ async fn finish(mut h: Harness, admitted: bool, label: &str) -> Result<String> {
 }
 
 async fn routing(h: &mut Harness) -> Result<Value> {
+    find_route(h).await?.ok_or_else(|| "missing turn".into())
+}
+
+async fn find_route(h: &mut Harness) -> Result<Option<Value>> {
     let snapshot = h
         .client
         .list_conversations(v1::ListConversationsRequest {
@@ -233,9 +237,9 @@ async fn routing(h: &mut Harness) -> Result<Value> {
         .into_inner();
     let rows: Vec<Value> = serde_json::from_str(&snapshot.payload_json)?;
     let mut matching = rows.iter().filter(|row| row["conversation_id"] == ID);
-    let row = matching.next().ok_or("missing turn")?;
+    let row = matching.next();
     assert!(matching.next().is_none(), "duplicate turn");
-    Ok(row["routing"].clone())
+    Ok(row.map(|r| r["routing"].clone()))
 }
 
 async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
@@ -486,7 +490,10 @@ async fn enabling_secondary_detection_never_turns_a_plural_into_a_paired_switch(
     Ok(())
 }
 
-async fn local_denial(h: &mut Harness, events: &mut Events, text: &str) -> Result {
+const ADJECTIVE: &str = "Nexa, apagada la luz.";
+const REPEAT: &str = "No entendí bien. Repetí mi nombre y el pedido.";
+
+async fn local_response(h: &mut Harness, events: &mut Events, text: &str) -> Result {
     let frames = h.playback().await?;
     assert!(frames.iter().any(|chunk| !chunk.pcm_f32le.is_empty()));
     assert!(
@@ -501,8 +508,12 @@ async fn local_denial(h: &mut Harness, events: &mut Events, text: &str) -> Resul
             state
         );
     }
-    // These are rejected OFF proposals, not requests to read device state.
-    // Require the actual denial in history, separately from the mock's text.
+    if text == ADJECTIVE {
+        // A private clarification must not appear in ordinary history.
+        // The caller checks the actual speech, posts and every receipt.
+        assert!(find_route(h).await?.is_none());
+        return Ok(());
+    }
     let route = routing(h).await?;
     assert_eq!(route["executed_status"], "denied_action", "{text} {route}");
     assert_eq!(route["executed_entity"], LIGHT);
@@ -516,11 +527,12 @@ async fn local_denial(h: &mut Harness, events: &mut Events, text: &str) -> Resul
 async fn an_actionable_model_reply_never_completes_the_verb_or_restores_a_veto() -> Result {
     // As a positive control for the mock, an existing indirect request
     // reaches it. Its proposed OFF is deliberately opposite to that request.
-    // A rejected quote or continued utterance must be silent. Other cases
-    // get one successful local model response, so no stream retry is needed.
+    // A quote or continued utterance must be silent. Only a complete
+    // unresolved adjective should get the local clarification here.
     for (text, score, tail, silent) in [
         ("Nexa, tengo poca luz acá", 0.95, Tail::Quiet, None),
-        ("Nexa, apagada la luz.", 0.95, Tail::Quiet, None),
+        (ADJECTIVE, 0.95, Tail::Quiet, None),
+        ("Nexa, ha pagado la luz.", 0.95, Tail::Quiet, None),
         (
             "Nexa, «apagad la luz».",
             0.95,
@@ -555,9 +567,16 @@ async fn an_actionable_model_reply_never_completes_the_verb_or_restores_a_veto()
         let expected: &[&str] = if let Some(reason) = silent {
             assert_eq!(verdict["reason"], reason, "{text} {verdict}");
             &["light/turn_on"]
+        } else if text == ADJECTIVE {
+            assert_eq!(verdict["path"], "PATH_TYPE_FAST_DOMOTICS");
+            assert_eq!(verdict["reason"], "weak_named_fragment");
+            assert!(verdict["transcript"].is_null() && verdict["normalized"].is_null());
+            assert!(verdict["executed_status"].is_null() && verdict["executed_entity"].is_null());
+            local_response(&mut h, &mut events, text).await?;
+            &["light/turn_on"]
         } else {
             assert_eq!(verdict["path"], "PATH_TYPE_SLOW_LLM", "{text} {verdict}");
-            local_denial(&mut h, &mut events, text).await?;
+            local_response(&mut h, &mut events, text).await?;
             &["light/turn_on", MODEL]
         };
         let receipts = history(&mut h).await?;
@@ -567,7 +586,11 @@ async fn an_actionable_model_reply_never_completes_the_verb_or_restores_a_veto()
         drop(events);
         let reply = finish(h, silent.is_none(), text).await?;
         if silent.is_none() {
-            assert_eq!(reply, DENIED, "{text} {verdict}");
+            assert_eq!(
+                reply,
+                if text == ADJECTIVE { REPEAT } else { DENIED },
+                "{text} {verdict}"
+            );
         }
         // Exact inventory excludes the cloud gateway, Cosmos and retries.
         assert_eq!(sent(&ha).await, expected, "{text} {verdict}");
