@@ -78,6 +78,19 @@ pub(super) struct Levels {
 }
 
 impl Levels {
+    // Limit counters include reaching the magnitude boundary on either sign.
+    pub(super) fn trial_margin(&self) -> &'static str {
+        if self.rails != 0 {
+            "rail"
+        } else if self.x2_limit != 0 {
+            "below_two"
+        } else if self.x4_limit != 0 {
+            "below_four"
+        } else {
+            "four"
+        }
+    }
+
     pub(super) fn for_trial(pcm: &[u8]) -> Option<Self> {
         let mut stats = Self::measure(pcm)?;
         if stats.peak_abs > 0 && stats.zeros < stats.samples {

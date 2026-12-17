@@ -100,6 +100,43 @@ struct Segment {
 }
 
 impl Segment {
+    fn on_page(&self, room: usize, before: u64, now: u64) -> bool {
+        self.room == room
+            && now >= self.at
+            && (before == 0 || self.index < before)
+            && self.until > now.saturating_add(5_000)
+            && self.deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(5)
+    }
+
+    fn page_kind(&self) -> Option<&'static str> {
+        Some(match self.kind {
+            Source::Incomplete { .. } => "incomplete",
+            Source::Published(UtteranceKind::Ambient) => "conversation",
+            Source::Published(UtteranceKind::Command | UtteranceKind::MultiRateWake) => "command",
+            Source::Published(UtteranceKind::FollowUp) => "follow_up",
+            Source::Published(UtteranceKind::RecoveredCommand) => "recovered",
+            _ => return None,
+        })
+    }
+
+    fn show_trials(&self, kind: &str, detail: Detail) -> bool {
+        let turn = matches!(
+            self.kind,
+            Source::Published(UtteranceKind::RecoveredCommand | UtteranceKind::FollowUp)
+        );
+        !turn || (detail >= Detail::TurnSignals && self.origin == kind)
+    }
+
+    fn page_expiry(&self, now: u64) -> u64 {
+        self.until.min(
+            now.saturating_add(
+                self.deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64,
+            ),
+        ) / 1000
+    }
+
     // Yield to queued work and one new admission, not to every future
     // arrival. Equal positions favor the less interrupted candidate.
     fn idle_position(&self, interruptions: u8) -> (u64, u8, u64) {
@@ -960,6 +997,42 @@ impl Archive {
         self.private_page(room, room_id, before, now, Detail::Basic)
     }
 
+    /// Same private window and cursor as the full page. Do not call the
+    /// full projection here: even a rejected reading can have valid measures.
+    pub(super) fn acoustic_page(
+        &self,
+        room: usize,
+        room_id: &str,
+        before: u64,
+        now: u64,
+    ) -> Option<Value> {
+        let mut rows = Vec::new();
+        let mut candidates = self
+            .rows
+            .iter()
+            .rev()
+            .filter(|row| row.on_page(room, before, now))
+            .peekable();
+        while let Some(row) = candidates.next() {
+            let kind = row.page_kind()?;
+            if row.signals.is_some() && !row.show_trials(kind, Detail::SignalBands) {
+                return None;
+            }
+            let (coverage, pair_available) = signal_trials::acoustic_coverage(row)?;
+            let last = rows.len() + 1 == MAX_PAGE;
+            rows.push(json!({
+                "room_id":room_id, "index":row.index, "kind":kind, "at_ms":row.at,
+                "expires_at":row.page_expiry(now), "older":last && candidates.peek().is_some(),
+                "channel_contrast":row.channels.as_ref().map_or("missing", channels::Paired::contrast),
+                "trial_coverage":coverage, "pair_available":pair_available,
+            }));
+            if last {
+                break;
+            }
+        }
+        Some(json!({"rows":rows}))
+    }
+
     /// Page by immutable, window-relative sequence. Never serve keys,
     /// voice vectors, raw IDs, confidence fingerprints or audio.
     pub(super) fn private_page(
@@ -977,14 +1050,7 @@ impl Archive {
             .rows
             .iter()
             .rev()
-            .filter(|row| {
-                row.room == room
-                    && now >= row.at
-                    && (before == 0 || row.index < before)
-                    && row.until > now.saturating_add(5_000)
-                    && row.deadline.saturating_duration_since(Instant::now())
-                        > Duration::from_secs(5)
-            })
+            .filter(|row| row.on_page(room, before, now))
             .peekable();
         while let Some(row) = candidates.next() {
             let read = |field: &Option<Sealed>, part| -> Option<Option<String>> {
@@ -1005,24 +1071,9 @@ impl Archive {
                 unreadable.insert(row.index);
                 continue;
             };
-            let kind = match row.kind {
-                Source::Incomplete { .. } => "incomplete",
-                Source::Published(UtteranceKind::Ambient) => "conversation",
-                Source::Published(UtteranceKind::Command | UtteranceKind::MultiRateWake) => {
-                    "command"
-                }
-                Source::Published(UtteranceKind::FollowUp) => "follow_up",
-                Source::Published(UtteranceKind::RecoveredCommand) => "recovered",
-                _ => return None,
-            };
+            let kind = row.page_kind()?;
             let check = row.check.label();
-            let expires_at = row.until.min(
-                now.saturating_add(
-                    row.deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u64,
-                ),
-            ) / 1000;
+            let expires_at = row.page_expiry(now);
             let last = rows.len() + 1 == MAX_PAGE;
             let mut item = json!({
                 "room_id":room_id,"index":row.index,"kind":kind,"at_ms":row.at,
@@ -1073,12 +1124,8 @@ impl Archive {
             if let Some(pair) = &row.channels {
                 item["channels"] = pair.card();
             }
-            let turn = matches!(
-                row.kind,
-                Source::Published(UtteranceKind::RecoveredCommand | UtteranceKind::FollowUp)
-            );
             if let Some(series) = &row.signals
-                && (!turn || (detail >= Detail::TurnSignals && row.origin == kind))
+                && row.show_trials(kind, detail)
             {
                 item["signal_trials"] = series.card(&self.cipher, row, detail);
             }

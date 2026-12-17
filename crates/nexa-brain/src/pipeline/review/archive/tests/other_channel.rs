@@ -1,6 +1,7 @@
 //! Signal-only fixtures. No requests, wall-clock sleeps or real microphones.
 #![allow(clippy::unwrap_used)]
 
+mod acoustic;
 mod paired_windows;
 mod quality;
 mod signal_bands;

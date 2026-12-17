@@ -125,6 +125,25 @@ impl Paired {
         (energy, near, zero) == (self.energy[other], self.clipped[other], self.zero[other])
     }
 
+    /// Contrast a single crop, before display rounding. The frame counts for
+    /// each class are shared by the two channels and cancel in the products.
+    pub(super) fn contrast(&self) -> &'static str {
+        if self.voice == 0 || self.background == 0 {
+            return "unclassified";
+        }
+        if self.speech_energy.contains(&0) || self.floor_energy.contains(&0) {
+            return "zero";
+        }
+        let cross =
+            |i: usize| u128::from(self.speech_energy[i]) * u128::from(self.floor_energy[1 - i]);
+        let live = self.live as usize;
+        match cross(live).cmp(&cross(1 - live)) {
+            std::cmp::Ordering::Greater => "live",
+            std::cmp::Ordering::Less => "other",
+            std::cmp::Ordering::Equal => "equal",
+        }
+    }
+
     /// Project only rounded mean powers and their ratio, never energy sums.
     /// Both classes come from the live VAD, even for the other channel.
     pub(super) fn card(&self) -> serde_json::Value {
