@@ -252,3 +252,167 @@ def test_cli_uses_only_a_closed_error_code(synthetic, monkeypatch, capsys):
     stream = capsys.readouterr()
     assert not stream.out and stream.err == "ba14_matrix_failed\n"
     assert not calls
+
+
+def test_single_changed_receipt_without_any_arm_total_change_vetoes_the_real_comparison():
+    from test_live_effects import _batch
+
+    # All 72 files are invented in memory. Use the real receipt comparator
+    # and scorer, including their independent binding to the column hash.
+    files = {}
+    for initial, mode in product(trial.tr.INITIALS, trial.proof.MODES):
+        data = _batch(initial=initial, profile=mode)
+        for arm, rows in data["receipts"].items():
+            files["forward", initial, mode, arm] = trial._content(rows)
+            for row in rows:
+                row.update(decision_ms=12, observation_ms=13, max_in_flight=2)
+            if (initial, mode, arm) == ("on_on", "turn_off", "observe"):
+                rows[0]["reason"] = "synthetic drift"
+            files["reverse", initial, mode, arm] = trial._content(rows)
+    batch = data["cases"], data["events"], data["reads"]
+    result = trial._compare(batch, files)
+    assert result["divergent"] == 1
+    assert result["blocked_by"] == ["repeat_receipt", "repeat_score"]
+    for initial, mode in product(trial.tr.INITIALS, trial.proof.MODES):
+        measured = result["measurements"][initial][mode]
+        if (initial, mode) == ("on_on", "turn_off"):
+            assert measured["forward"]["arms"] == measured["reverse"]["arms"]
+            assert result["repeated"][initial][mode]["observe"]["divergent"] == 1
+            pair = measured["reverse"]["paired"]["observe_vs_current"]
+            assert pair["shared_receipt_drift"] == 1
+        else:
+            assert measured["reverse"] is None
+    assert b"synthetic drift" not in trial.encode(result)
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("synthetic_only", 1),
+        ("production_authorized_by_report", 0),
+        ("independent_validation", 0),
+        ("physical_actions_measured", 0),
+    ],
+)
+def test_one_scope_mutation_on_last_reverse_score_prevents_publication(
+    synthetic, monkeypatch, flag, value
+):
+    root, calls = synthetic
+    score = trial.effects.summarize
+    n = 0
+
+    def altered(*args, **kw):
+        nonlocal n
+        n += 1
+        result = score(*args, **kw)
+        if n == 24:
+            result[flag] = value
+        return result
+
+    monkeypatch.setattr(trial.effects, "summarize", altered)
+    with pytest.raises(Invalid, match="^matrix_scope$"):
+        trial.run(root, "50", "holdout", brain=root)
+    assert len(calls) == 72 and n == 24
+    assert not (root / "ba14-house-50-holdout").exists()
+
+
+@pytest.mark.parametrize(
+    "fault,split,expected",
+    [
+        ("score", "tune", ["repeat_score"]),
+        ("loss", "guard", ["lost_first_full_hit"]),
+        ("tie", "guard", []),
+        ("tie", "holdout", ["no_primary_gain"]),
+    ],
+)
+def test_one_score_change_needs_no_receipt_drift_to_block(
+    synthetic, monkeypatch, fault, split, expected
+):
+    root, _ = synthetic
+    score = trial.effects.summarize
+    visits = 0
+
+    def changed(*args, **kw):
+        nonlocal visits
+        result = score(*args, **kw)
+        if (kw["initial"], kw["profile"]) == ("on_off", "silent"):
+            visits += 1
+            if fault == "loss":
+                result["paired"]["veto_vs_current"]["blocked_by"] = [
+                    "lost_first_full_hit"
+                ]
+            elif fault == "tie" or visits == 2:
+                result["arms"]["veto"]["requests"]["first_full_hit"] = 0
+        return result
+
+    monkeypatch.setattr(trial.effects, "summarize", changed)
+    trial.run(root, "49", split, brain=root)
+    result = json.loads((root / f"ba14-house-49-{split}/index.json").read_bytes())
+    assert visits == 2 and result["outcome"]["divergent"] == 0
+    assert result["outcome"]["blocked_by"] == expected
+    assert result["blockers"] == sorted(["internal_control", *expected])
+    reverse = result["outcome"]["measurements"]["on_off"]["silent"]["reverse"]
+    assert (reverse is not None) is (fault == "score")
+    assert result["production_authorized_by_report"] is False
+
+
+@pytest.mark.parametrize(
+    "fault,reason,count",
+    [
+        ("collision", "matrix_target", 0),
+        ("input", "matrix_changed", 1),
+        ("missing", "matrix_files", 72),
+        ("seal", "ac7_seal", 72),
+        ("source", "matrix_changed", 72),
+        ("index", "matrix_write", 72),
+    ],
+)
+def test_one_file_or_checkout_drift_prevents_publishing_the_matrix(
+    synthetic, monkeypatch, fault, reason, count
+):
+    root, calls = synthetic
+    write = trial.publish
+    execute = trial.executor.trial
+    first = "forward-off_off-silent-current.jsonl"
+
+    def publish(path, body):
+        write(path, body)
+        if fault == "collision" and path.name == "input-current.jsonl":
+            write(path.parent / first, b"collision")
+        if fault == "index" and path.name == trial.REPORT:
+            path.write_bytes(body + b" ")
+
+    def dispatch(brain, src, dest, initial, mode):
+        execute(brain, src, dest, initial, mode)
+        if fault == "input":
+            src.write_bytes(src.read_bytes() + b" ")
+        if len(calls) == 72:
+            if fault == "missing":
+                (dest.parent / first).unlink()
+            elif fault == "seal":
+                (dest.parent / first).write_bytes(b"changed")
+
+    if fault == "source":
+        monkeypatch.setattr(
+            trial, "_source", lambda: {"git": "late" if calls else "original"}
+        )
+    monkeypatch.setattr(trial, "publish", publish)
+    monkeypatch.setattr(trial.executor, "trial", dispatch)
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        trial.run(root, "49", "guard", brain=root)
+    assert len(calls) == count
+    assert not (root / "ba14-house-49-guard").exists()
+    if fault == "collision":
+        assert (root / "staging" / first).read_bytes() == b"collision"
+
+
+def test_checkout_change_during_offline_verification_is_rejected_without_dispatch(
+    synthetic, monkeypatch
+):
+    root, calls = synthetic
+    pin = trial.run(root, "50", "tune", brain=root)
+    identities = iter([{"seal": "test"}, {"seal": "changed"}])
+    monkeypatch.setattr(trial, "_source", lambda: next(identities))
+    with pytest.raises(Invalid, match="^matrix_replay$"):
+        trial.run(root, "50", "tune", verify=pin)
+    assert len(calls) == 72
