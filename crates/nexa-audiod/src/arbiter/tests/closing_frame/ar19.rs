@@ -10,6 +10,11 @@ enum Condition {
     MissingA(u64),
     TransportB,
     EarlierA(u64),
+    VoicedLeadB,
+    RepeatedB,
+    ShortClockB,
+    MissingObservationB,
+    OtherEndA,
 }
 
 #[derive(Debug, PartialEq)]
@@ -19,29 +24,33 @@ enum Route {
     Blocked,
 }
 
-fn opening(arb: &WakeArbiter, time: FrameTime, voices: usize) -> Mic {
+fn opening(
+    arb: &WakeArbiter,
+    room: &str,
+    time: FrameTime,
+    (rms, vad): (f32, f32),
+    voices: usize,
+) -> Mic {
     if voices == 0 {
-        return Mic::open(arb, SHORT, time, MEDIUM);
+        return Mic::open(arb, room, time, (rms, vad));
     }
-    // Two voiced frames contribute a lead. The third qualifies the retained
+    // Up to two adjacent frames seed the rank. The third qualifies the retained
     // interval as a voiced prefix, as in runtime::prefix_time::VoiceTimes.
-    assert!((2..=3).contains(&voices));
+    assert!((1..=3).contains(&voices));
     let prefix = (voices == 3).then_some((
         time.arrived - Duration::from_millis(240),
         time.arrived - Duration::from_millis(80),
     ));
     let endpoint = PostWakeEndpoint::with_preroll_speech(NOISE_FLOOR_DEFAULT, prefix.is_some());
     let threshold = endpoint.level_threshold();
-    let claim = arb.begin_with_lead(
-        SHORT,
-        time.with_preroll(prefix),
-        0.8,
-        MEDIUM.0,
-        [MEDIUM.0 / threshold; 2],
-    );
-    claim.observe_frame_at(MEDIUM.0, MEDIUM.1, threshold, Some(time));
+    let mut lead = [rms / threshold; 2];
+    if voices == 1 {
+        lead[0] = 0.;
+    }
+    let claim = arb.begin_with_lead(room, time.with_preroll(prefix), 0.8, rms, lead);
+    claim.observe_frame_at(rms, vad, threshold, Some(time));
     let mut levels = vec![NOISE_FLOOR_DEFAULT; 16];
-    levels[15 - voices..].fill(MEDIUM.0);
+    levels[15 - voices..].fill(rms);
     Mic {
         endpoint,
         claim,
@@ -65,11 +74,19 @@ fn scene(
         let decided = arrival + Duration::from_millis(80 * delay + room);
         let earlier = match (room, condition) {
             (2, Condition::EarlierA(ms)) => Duration::from_millis(ms),
+            (1, Condition::RepeatedB) if pcm == 32 => Duration::from_millis(80),
+            (1, Condition::ShortClockB) => Duration::from_millis(pcm),
             _ => Duration::ZERO,
         };
         FrameTime::captured(decided, (!missing).then_some(arrival - earlier), decided)
     };
-    let mut b = Some(Mic::open(&arb, LONG, stamp(0, 0, 1, false), STRONG));
+    let mut b = Some(opening(
+        &arb,
+        LONG,
+        stamp(0, 0, 1, condition == Condition::MissingB(0)),
+        STRONG,
+        usize::from(condition == Condition::VoicedLeadB),
+    ));
     let mut a = None;
     let mut c = None;
     let start = first + lag_a;
@@ -79,6 +96,14 @@ fn scene(
         if n == 61 && condition == Condition::TransportB {
             // A ring discontinuity discards the claim, not just a stamp.
             drop(b.take().expect("live B"));
+        } else if n == 32 && condition == Condition::MissingObservationB {
+            // Fault injection: the audio endpoint advances but the arbiter
+            // never sees this frame. All remaining stamps still increase.
+            let endpoint = &mut b.as_mut().expect("live B").endpoint;
+            assert_eq!(
+                endpoint.observe(STRONG.0, Some(STRONG.1), frame_duration(FRAME_SAMPLES)),
+                Listening
+            );
         } else if n < 63
             && let Some(b) = &mut b
         {
@@ -98,14 +123,19 @@ fn scene(
             let pcm = n - lag_a;
             let time = stamp(pcm, lag_a, 2, condition == Condition::MissingA(pcm));
             if n == start {
-                a = Some(opening(&arb, time, voices));
+                a = Some(opening(&arb, SHORT, time, MEDIUM, voices));
             } else if n < start + 13 {
                 let level = if n <= start + 5 { MEDIUM } else { BACKGROUND };
                 a.as_mut().expect("live A").step(time, level, Listening);
             } else {
                 let mut complete = a.take().expect("live A");
                 complete.step(time, BACKGROUND, Complete);
-                let (out, hold, source) = complete.finish(time);
+                let end = if condition == Condition::OtherEndA {
+                    stamp(pcm, lag_a, 3, false)
+                } else {
+                    time
+                };
+                let (out, hold, source) = complete.finish(end);
                 assert!(
                     hold.is_none(),
                     "distant triggers or a third room preclude a reserve"
@@ -171,13 +201,13 @@ fn a_pair_cannot_claim_separation_on_shared_frames_or_voiced_lead() {
         );
     }
     // The last-sample marks alone cannot separate two frames by 1 ms.
-    for ms in [79, 80] {
+    for ms in 1..=80 {
         assert_eq!(
             scene(64, [0, 2], 0, false, Condition::EarlierA(ms)),
             Route::Blocked
         );
     }
-    for voices in [2, 3] {
+    for voices in [1, 2, 3] {
         assert_eq!(
             scene(64, [0, 2], voices, false, Condition::None),
             Route::Blocked
@@ -187,13 +217,17 @@ fn a_pair_cannot_claim_separation_on_shared_frames_or_voiced_lead() {
 
 #[test]
 fn losing_a_stamp_never_proves_pair_separation() {
-    for loss in [
-        Condition::MissingB(32),
-        Condition::MissingB(63),
-        Condition::MissingA(64),
-        Condition::MissingA(70),
-        Condition::MissingA(77),
-    ] {
+    for loss in (0..=63)
+        .map(Condition::MissingB)
+        .chain((64..=77).map(Condition::MissingA))
+        .chain([
+            Condition::VoicedLeadB,
+            Condition::RepeatedB,
+            Condition::ShortClockB,
+            Condition::MissingObservationB,
+            Condition::OtherEndA,
+        ])
+    {
         assert_eq!(scene(64, [0, 2], 0, false, loss), Route::Blocked);
     }
 }
@@ -217,4 +251,38 @@ fn a_third_room_requires_positive_overlap_evidence_not_a_transport_loss() {
             Route::Ambiguous
         );
     }
+}
+
+#[test]
+fn only_a_complete_later_order_can_outlive_two_independent_queue_delays() {
+    let mut counts = [0_usize; 3];
+    for first in 64..=67 {
+        for lag_a in 0..=2 {
+            for lag_b in 0..=6 {
+                // For equal scheduler ticks B retires 1 ms before A starts.
+                let after = 63 + lag_b > first + lag_a;
+                for voices in 0..=3 {
+                    let route = scene(first, [lag_a, lag_b], voices, false, Condition::None);
+                    let expected = if !after {
+                        Route::Solo
+                    } else if voices == 0 {
+                        Route::Ambiguous
+                    } else {
+                        Route::Blocked
+                    };
+                    assert_eq!(route, expected, "{first}/{lag_a}/{lag_b}/{voices}");
+                    counts[match route {
+                        Route::Solo => 0,
+                        Route::Ambiguous => 1,
+                        Route::Blocked => 2,
+                    }] += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "AR19 solo={} ambiguous={} blocked={}",
+        counts[0], counts[1], counts[2]
+    );
+    assert_eq!(counts, [216, 30, 90]);
 }
