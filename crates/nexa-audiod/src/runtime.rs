@@ -37,6 +37,8 @@ mod incomplete;
 mod lab_probe;
 #[cfg(feature = "voice-lab")]
 mod lab_screen;
+#[cfg(feature = "voice-lab")]
+mod lab_verifier;
 mod onset_debt;
 mod prefix_time;
 #[cfg(test)]
@@ -45,6 +47,8 @@ mod probe_queue;
 pub use lab_probe::LabProbeRearm;
 #[cfg(feature = "voice-lab")]
 pub use lab_screen::LabProbeScreen;
+#[cfg(feature = "voice-lab")]
+pub use lab_verifier::LabBurst;
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
