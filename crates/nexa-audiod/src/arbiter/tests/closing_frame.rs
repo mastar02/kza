@@ -8,6 +8,8 @@ use crate::endpoint::{
     PostWakeEndpoint,
 };
 
+mod grid;
+
 const LONG: &str = "escritorio";
 const SHORT: &str = "living";
 const WEAK: (f32, f32) = (0.020, 0.90);
