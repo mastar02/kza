@@ -1,5 +1,7 @@
 //! Statistics for exactly the samples admitted to the private archive. This
 //! module cannot access audio devices or select the live input channel.
+// mic_masks also includes this file by path from the audiod test crate.
+#[path = "channels/rounding.rs"]
 mod rounding;
 
 use nexa_proto::v1::{AudioUtterance, ChannelTotals, CommandReviewStatus};
