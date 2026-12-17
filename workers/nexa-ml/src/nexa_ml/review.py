@@ -15,11 +15,12 @@ from typing import Any
 
 import numpy as np
 
+from nexa_ml.literal_probe import LiteralProbe, LiteralReading
 from nexa_ml.observability import InferenceTiming
 from nexa_ml.offline import OfflineViolationError, assert_offline_effective, reject_remote_source
 from nexa_ml.slot import InvalidInputError, ResourceExhaustedError, SlotUnavailableError
 from nexa_ml.trial_voice import Activity, TrialVoice
-from nexa_ml.wake_replay import Peaks, RatePeaks, WakeReplay
+from nexa_ml.wake_replay import Peaks, RatePeaks, WakeReplay, valid_base, valid_rates
 from nexa_ml.whisper_slot import TranscribeOptions, Transcription, transcribe_blocking
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ _DRAIN_WARN_S = 7.0
 _REPLAY_MAX_S = 2.0
 _TRIAL_REPLAY_MAX_S = 0.350
 _TRIAL_VOICE_MAX_S = 0.080
+_LITERAL_MAX_S = 0.900
 _REPLY_MARGIN_S = 0.1
 _OPTIONS = TranscribeOptions(language="es", beam_size=1, vad_filter=False, initial_prompt=None, hotwords=None)
 
@@ -54,10 +56,13 @@ class ReplayRequest:
     revoked: threading.Event | None = None
     include_voice: bool = False
     voice: Activity | None = None
+    include_literal: bool = False
+    literal: LiteralReading | None = None
 
     def reset(self) -> None:
         self.result = self.rates = self.elapsed_ms = None
         self.voice = None
+        self.literal = None
         self.status = "not_run"
 
 
@@ -109,11 +114,17 @@ class ReviewWhisper:
     """Load once on first use, outside live slot health, reload and admission."""
 
     def __init__(
-        self, loader: Callable[[], Any], wake: WakeReplay | None = None, voice: TrialVoice | None = None
+        self,
+        loader: Callable[[], Any],
+        wake: WakeReplay | None = None,
+        voice: TrialVoice | None = None,
+        *,
+        literal: LiteralProbe | None = None,
     ) -> None:
         self._loader = loader
         self._wake = wake
         self._voice = voice
+        self._literal = literal
         self._executor: ThreadPoolExecutor | None = None
         self._model: Any = None
         self._permit = threading.Lock()
@@ -305,7 +316,35 @@ class ReviewWhisper:
                         break
                     views.append(view)
                 if len(views) == 2 and (remaining is None or remaining > _REPLY_MARGIN_S):
-                    replay.rates = RatePeaks(*views[0], *views[1])
+                    rates = RatePeaks(*views[0], *views[1])
+                    if (
+                        replay.include_literal is True
+                        and replay.include_voice is False
+                        and revoked is not None
+                        and self._literal is not None
+                        and 5120 <= len(audio) <= 112000
+                        and valid_base(peaks, len(audio))
+                        and valid_rates(rates, len(audio))
+                    ):
+                        # Admit only after both views. Work retains ownership
+                        # of its native future even on a coroutine timeout.
+                        now = time.monotonic()
+                        deadline = min(deadline, now + _LITERAL_MAX_S)
+                        if remaining is not None:
+                            deadline = min(deadline, now + remaining - _REPLY_MARGIN_S)
+                        if not stop():
+                            try:
+                                work.native = self._executor.submit(self._literal.evaluate, audio, stop=stop)
+                                async with asyncio.timeout(deadline - time.monotonic()):
+                                    reading = await asyncio.wrap_future(work.native)
+                            except Exception:  # Keep the two completed rates on optional failure.
+                                reading = None
+                            remaining = replay.remaining()
+                            if remaining is not None and not remaining > 0:
+                                return
+                            if not stop() and (remaining is None or remaining > _REPLY_MARGIN_S):
+                                replay.literal = reading
+                    replay.rates = rates
 
             replay.result = peaks
             replay.status = "ok"
@@ -321,12 +360,14 @@ class ReviewWhisper:
             if withdrawn():
                 replay.result = replay.rates = None
                 replay.voice = None
+                replay.literal = None
                 replay.status = "closing" if self._closed else "cancelled"
             replay.elapsed_ms = int((time.monotonic() - started) * 1000)
 
     def _unload(self) -> float:
         self._wake = None
         self._voice = None
+        self._literal = None
         model, self._model = self._model, None
         if model is not None:
             try:

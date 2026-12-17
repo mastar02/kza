@@ -60,6 +60,7 @@ fn with_replay(text: &str, frame: u32) -> TranscribeResponse {
     TranscribeResponse {
         wake_replay: Some(nexa_proto::v1::WakeReplay {
             trial_voice: None,
+            literal_probe: None,
             rates: None,
             recipe: "oww-p12-v1".into(),
             primary_peak: Some(0.0),

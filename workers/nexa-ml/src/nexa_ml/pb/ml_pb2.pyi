@@ -47,7 +47,7 @@ class MlHealthResponse(_message.Message):
     def __init__(self, base: _Optional[_Union[_common_pb2.HealthResponse, _Mapping]] = ..., models: _Optional[_Iterable[_Union[ModelSlotHealth, _Mapping]]] = ...) -> None: ...
 
 class TranscribeRequest(_message.Message):
-    __slots__ = ("pcm_f32le", "sample_rate", "language", "mode", "initial_prompt", "hotwords", "beam_size", "include_wake_rates", "include_trial_voice")
+    __slots__ = ("pcm_f32le", "sample_rate", "language", "mode", "initial_prompt", "hotwords", "beam_size", "include_wake_rates", "include_trial_voice", "include_literal_probe")
     PCM_F32LE_FIELD_NUMBER: _ClassVar[int]
     SAMPLE_RATE_FIELD_NUMBER: _ClassVar[int]
     LANGUAGE_FIELD_NUMBER: _ClassVar[int]
@@ -57,6 +57,7 @@ class TranscribeRequest(_message.Message):
     BEAM_SIZE_FIELD_NUMBER: _ClassVar[int]
     INCLUDE_WAKE_RATES_FIELD_NUMBER: _ClassVar[int]
     INCLUDE_TRIAL_VOICE_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_LITERAL_PROBE_FIELD_NUMBER: _ClassVar[int]
     pcm_f32le: bytes
     sample_rate: int
     language: str
@@ -66,7 +67,8 @@ class TranscribeRequest(_message.Message):
     beam_size: int
     include_wake_rates: bool
     include_trial_voice: bool
-    def __init__(self, pcm_f32le: _Optional[bytes] = ..., sample_rate: _Optional[int] = ..., language: _Optional[str] = ..., mode: _Optional[_Union[SttMode, str]] = ..., initial_prompt: _Optional[str] = ..., hotwords: _Optional[str] = ..., beam_size: _Optional[int] = ..., include_wake_rates: _Optional[bool] = ..., include_trial_voice: _Optional[bool] = ...) -> None: ...
+    include_literal_probe: bool
+    def __init__(self, pcm_f32le: _Optional[bytes] = ..., sample_rate: _Optional[int] = ..., language: _Optional[str] = ..., mode: _Optional[_Union[SttMode, str]] = ..., initial_prompt: _Optional[str] = ..., hotwords: _Optional[str] = ..., beam_size: _Optional[int] = ..., include_wake_rates: _Optional[bool] = ..., include_trial_voice: _Optional[bool] = ..., include_literal_probe: _Optional[bool] = ...) -> None: ...
 
 class TranscribeResponse(_message.Message):
     __slots__ = ("text", "compression_ratio", "avg_logprob", "no_speech_prob", "latency_ms", "model_id", "wake_replay")
@@ -87,7 +89,7 @@ class TranscribeResponse(_message.Message):
     def __init__(self, text: _Optional[str] = ..., compression_ratio: _Optional[float] = ..., avg_logprob: _Optional[float] = ..., no_speech_prob: _Optional[float] = ..., latency_ms: _Optional[int] = ..., model_id: _Optional[str] = ..., wake_replay: _Optional[_Union[WakeReplay, _Mapping]] = ...) -> None: ...
 
 class WakeReplay(_message.Message):
-    __slots__ = ("recipe", "primary_peak", "probe_peak", "primary_frame", "probe_frame", "rates", "trial_voice")
+    __slots__ = ("recipe", "primary_peak", "probe_peak", "primary_frame", "probe_frame", "rates", "trial_voice", "literal_probe")
     RECIPE_FIELD_NUMBER: _ClassVar[int]
     PRIMARY_PEAK_FIELD_NUMBER: _ClassVar[int]
     PROBE_PEAK_FIELD_NUMBER: _ClassVar[int]
@@ -95,6 +97,7 @@ class WakeReplay(_message.Message):
     PROBE_FRAME_FIELD_NUMBER: _ClassVar[int]
     RATES_FIELD_NUMBER: _ClassVar[int]
     TRIAL_VOICE_FIELD_NUMBER: _ClassVar[int]
+    LITERAL_PROBE_FIELD_NUMBER: _ClassVar[int]
     recipe: str
     primary_peak: float
     probe_peak: float
@@ -102,7 +105,20 @@ class WakeReplay(_message.Message):
     probe_frame: int
     rates: WakeRates
     trial_voice: TrialVoice
-    def __init__(self, recipe: _Optional[str] = ..., primary_peak: _Optional[float] = ..., probe_peak: _Optional[float] = ..., primary_frame: _Optional[int] = ..., probe_frame: _Optional[int] = ..., rates: _Optional[_Union[WakeRates, _Mapping]] = ..., trial_voice: _Optional[_Union[TrialVoice, _Mapping]] = ...) -> None: ...
+    literal_probe: LiteralProbe
+    def __init__(self, recipe: _Optional[str] = ..., primary_peak: _Optional[float] = ..., probe_peak: _Optional[float] = ..., primary_frame: _Optional[int] = ..., probe_frame: _Optional[int] = ..., rates: _Optional[_Union[WakeRates, _Mapping]] = ..., trial_voice: _Optional[_Union[TrialVoice, _Mapping]] = ..., literal_probe: _Optional[_Union[LiteralProbe, _Mapping]] = ...) -> None: ...
+
+class LiteralProbe(_message.Message):
+    __slots__ = ("recipe", "samples", "label", "band")
+    RECIPE_FIELD_NUMBER: _ClassVar[int]
+    SAMPLES_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    BAND_FIELD_NUMBER: _ClassVar[int]
+    recipe: str
+    samples: int
+    label: int
+    band: int
+    def __init__(self, recipe: _Optional[str] = ..., samples: _Optional[int] = ..., label: _Optional[int] = ..., band: _Optional[int] = ...) -> None: ...
 
 class TrialVoice(_message.Message):
     __slots__ = ("recipe", "frames", "voiced", "strong", "longest", "bounds")
