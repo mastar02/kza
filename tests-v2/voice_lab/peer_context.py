@@ -33,7 +33,6 @@ ARMS = (
     "edge24",
     "edge25",
 )
-LIMIT = 4 << 20
 
 
 def _inputs(root, path, pin):
@@ -44,8 +43,9 @@ def _inputs(root, path, pin):
         "hf19_input",
     )
     private(root, folder=True)
-    private(path)
-    raw = phase.read(path, LIMIT)
+    info = private(path)
+    require(0 < info.st_size <= ledger.MAX_BYTES, "hf19_size")
+    raw = phase.read(path, ledger.MAX_BYTES)
     require(sha(raw) == pin, "hf19_ledger")
     source, stamps, model = phase._inputs(root)
     source["hf19"] = {

@@ -22,7 +22,7 @@ ARMS = (
     "edge25",
 )
 _FIELDS = {"order", "index", "pcm_sha256", "peer", "peaks"}
-_LIMIT = 2**21  # 368 rows of 250 decimal u32 values can exceed one MiB.
+MAX_BYTES = 2**21  # 368 rows of 250 decimal u32 values can exceed one MiB.
 
 
 def _row(line, order, index, pin):
@@ -71,7 +71,7 @@ def load(raw: bytes, digest: str, pins: tuple[str, ...]) -> dict[str, np.ndarray
     """
     require(
         type(raw) is bytes
-        and 0 < len(raw) <= _LIMIT
+        and 0 < len(raw) <= MAX_BYTES
         and type(digest) is str
         and hashlib.sha256(raw).hexdigest() == digest,
         "hf19_digest",
