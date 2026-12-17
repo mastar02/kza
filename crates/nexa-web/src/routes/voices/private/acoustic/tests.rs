@@ -31,7 +31,9 @@ fn acoustic_only_round_trip_from_two_authenticated_synthetic_brain_rows() {
     );
     let raw = wire["response"].take();
     let mut out = raw.clone();
+    assert_eq!(out["rows"].as_array().unwrap().len(), 2);
     for item in out["rows"].as_array_mut().unwrap() {
+        assert_eq!(item["rounding_contrast"], "unclassified");
         let fields = item.as_object_mut().unwrap();
         fields.remove("room_id").unwrap();
         fields.remove("at_ms").unwrap();
@@ -52,6 +54,7 @@ fn row() -> Value {
     json!({
         "room_id":"fixture", "index":41, "older":false, "at_ms":80_000,
         "expires_at":100, "kind":"command", "channel_contrast":"live",
+        "rounding_contrast":"indeterminate",
         "trial_coverage":[
             trial("done","sustained","rail"), trial("unavailable","quiet","four"),
             trial("done","brief","below_two"), trial("done","levels","below_four")
@@ -78,7 +81,8 @@ fn acoustic_is_disjoint_from_every_text_page_and_omits_room_and_time() {
     let doc = json!({"rows":[row()]});
     let expected = json!({"rows":[{
         "index":41, "older":false, "expires_at":100, "kind":"command",
-        "channel_contrast":"live", "trial_coverage":doc["rows"][0]["trial_coverage"],
+        "channel_contrast":"live", "rounding_contrast":"indeterminate",
+        "trial_coverage":doc["rows"][0]["trial_coverage"],
         "pair_available":true
     }]});
     assert_eq!(
@@ -97,6 +101,56 @@ fn acoustic_is_disjoint_from_every_text_page_and_omits_room_and_time() {
     );
     assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), doc);
     assert!(projection(duplicate).is_err());
+    let duplicate = doc.to_string().replacen(
+        "\"rounding_contrast\":",
+        r#""rounding_\u0063ontrast":"other","rounding_contrast":"#,
+        1,
+    );
+    assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), doc);
+    assert!(projection(duplicate).is_err());
+}
+
+#[test]
+fn rounding_can_only_withhold_the_observed_sign() {
+    let expected: [(&str, &[&str]); 6] = [
+        ("missing", &["missing"]),
+        ("unclassified", &["unclassified"]),
+        ("zero", &["zero"]),
+        ("live", &["live", "clipped", "indeterminate"]),
+        ("other", &["other", "clipped", "indeterminate"]),
+        ("equal", &["clipped", "indeterminate"]),
+    ];
+    // A command without trials is a valid control for every contrast,
+    // including a missing pair. Vary only the two fields under test.
+    let mut r = row();
+    r["pair_available"] = json!(false);
+    r["trial_coverage"] = json!(vec![trial("absent", "none", "unknown"); 4]);
+    for (contrast, allowed) in expected {
+        r["channel_contrast"] = json!(contrast);
+        for rounding in [
+            "missing",
+            "unclassified",
+            "zero",
+            "live",
+            "other",
+            "equal",
+            "clipped",
+            "indeterminate",
+            "",
+            "Live",
+            "live ",
+        ] {
+            r["rounding_contrast"] = json!(rounding);
+            let doc = json!({"rows":[r]});
+            if allowed.contains(&rounding) {
+                let out = project(doc).unwrap();
+                assert_eq!(out["rows"][0]["channel_contrast"], contrast);
+                assert_eq!(out["rows"][0]["rounding_contrast"], rounding);
+            } else {
+                reject(doc);
+            }
+        }
+    }
 }
 
 #[test]
@@ -121,6 +175,11 @@ fn presence_and_pair_require_their_own_origin_and_matching_channels() {
                 let mut r = row();
                 r["kind"] = json!(kind);
                 r["channel_contrast"] = json!(contrast);
+                r["rounding_contrast"] = json!(if contrast == "equal" {
+                    "indeterminate"
+                } else {
+                    contrast
+                });
                 for slot in 0usize..4 {
                     if mask & (1 << slot) == 0 {
                         r["trial_coverage"][slot] = trial("absent", "none", "unknown");
@@ -228,7 +287,16 @@ fn reject_partial_null_positional_or_extended_data_at_every_depth() {
     }
     let trials = &doc["rows"][0]["trial_coverage"];
     let positional = json!([
-        "fixture", 41, false, 80_000, 100, "command", "live", trials, true
+        "fixture",
+        41,
+        false,
+        80_000,
+        100,
+        "command",
+        "live",
+        "indeterminate",
+        trials,
+        true
     ]);
     reject(json!({"rows":[positional]}));
     reject(json!([[row()]]));
@@ -236,6 +304,10 @@ fn reject_partial_null_positional_or_extended_data_at_every_depth() {
         ("/rows/0/kind", json!("ambient")),
         ("/rows/0/channel_contrast", json!("winner")),
         ("/rows/0/channel_contrast", json!({"live":null})),
+        ("/rows/0/rounding_contrast", json!(true)),
+        ("/rows/0/rounding_contrast", json!(1)),
+        ("/rows/0/rounding_contrast", json!(["live"])),
+        ("/rows/0/rounding_contrast", json!({"live":null})),
         ("/rows/0/pair_available", json!(1)),
         ("/rows/0/index", json!(41.0)),
         ("/rows/0/older", json!("false")),
@@ -260,6 +332,11 @@ fn reject_partial_null_positional_or_extended_data_at_every_depth() {
         let mut bad = doc.clone();
         *bad.pointer_mut(path).unwrap() = bad_value;
         reject(bad);
+    }
+    for path in ["", "/rows/0/trial_coverage/0"] {
+        let mut misplaced = doc.clone();
+        misplaced.pointer_mut(path).unwrap()["rounding_contrast"] = json!("live");
+        reject(misplaced);
     }
 }
 
@@ -303,6 +380,7 @@ fn validate_the_last_row_and_order_before_any_projection() {
         ("at_ms", json!(81_000)),
         ("expires_at", json!(80)),
         ("expires_at", json!(86_481)),
+        ("rounding_contrast", json!("other")),
         ("text", json!("fixture")),
     ] {
         let mut bad = doc.clone();
@@ -338,12 +416,24 @@ fn exclusive_boundaries_for_cursor_and_expiration() {
 
 #[test]
 fn no_acoustic_metadata_even_nested_in_an_older_panel_envelope() {
+    let text_row: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../frontend/tests/privateSignalTrials.json"
+    )))
+    .unwrap();
     for panel in PANELS {
         let read = |doc| page_for_panel(doc, "fixture", 0, 80, panel).is_ok();
+        assert!(read(json!({"rows":[text_row]})));
+        for path in ["", "/evaluation", "/signal_trials/neutral"] {
+            let mut bad = text_row.clone();
+            bad.pointer_mut(path).unwrap()["rounding_contrast"] = json!("live");
+            assert!(!read(json!({"rows":[bad]})));
+        }
         assert!(read(json!({"rows":[], "info":[{"diagnostic":1}]})));
         for name in [
             "acoustic_only",
             "channel_contrast",
+            "rounding_contrast",
             "trial_coverage",
             "trial_state",
             "trial_margin",
