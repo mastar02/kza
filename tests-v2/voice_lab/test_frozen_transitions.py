@@ -449,3 +449,28 @@ def test_matching_batch_hash_does_not_authenticate_another_delivery(lab, fault):
     with pytest.raises(Invalid):
         execute(lab)
     assert len(lab.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("brightness", 254, "mixed_tr1_initial"),
+        ("rgb", [0, 0, 254], "mixed_tr1_initial"),
+        ("brightness", True, "invalid_tr1_state"),
+        ("rgb", [False, 0, 255], "invalid_tr1_state"),
+        ("extra", 0, "invalid_tr1_state"),
+    ],
+)
+def test_entire_initial_state_must_match_fixed_house(lab, field, value, reason):
+    rows = ft.proof.records(lab.output, False)
+    baseline = {(r["id"], r["clip"]): r for r in rows}
+    profile = (4, None)
+    ft.tr._project(baseline, lab.initial, profile)
+    rows[-1]["transition"]["before"][field] = value
+    # Confirm the downstream scoring contract would reject this exact receipt.
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        ft.tr._project(baseline, lab.initial, profile)
+    lab.output = b"".join(map(encode, rows))
+    with pytest.raises(Invalid):
+        execute(lab)
+    assert len(lab.calls) == 1
