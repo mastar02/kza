@@ -5,6 +5,8 @@
 mod house;
 #[path = "function_grid/rioplatense.rs"]
 mod rioplatense;
+#[path = "function_grid/room_on.rs"]
+mod room_on;
 #[path = "function_grid/state_disagreement.rs"]
 mod state_disagreement;
 #[path = "function_grid/state_evidence.rs"]
