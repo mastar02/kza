@@ -416,12 +416,32 @@ fn expected_history(
             .is_some()
     );
     for field in ["reason", "wake_gate", "multi_rate_gate"] {
+        if field == "reason" {
+            use nexa_nlu::grammar::GrammarBlock;
+            // Only the non-immediate grammar codes carry a colon. Do not
+            // accept an arbitrary prefix or suffix in a private event.
+            if [
+                GrammarBlock::Negation,
+                GrammarBlock::Conditional,
+                GrammarBlock::ReportedSpeech,
+                GrammarBlock::Past,
+                GrammarBlock::Future,
+                GrammarBlock::Information,
+                GrammarBlock::Deferred,
+                GrammarBlock::Reminder,
+            ]
+            .iter()
+            .any(|reason| turn[field] == reason.code())
+            {
+                continue;
+            }
+        }
         assert!(
             turn[field].is_null()
                 || turn[field].as_str().is_some_and(|s| !s.is_empty()
                     && s.bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')),
-            "unexpected event value in {field}: {}", turn[field]
+            "unexpected event value in {field}"
         );
     }
     let mut routing = json!({
