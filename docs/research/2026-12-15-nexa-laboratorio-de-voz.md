@@ -5595,6 +5595,357 @@ es `c9f7b59a1b7b074797ab9952803ec11596b179d4fe79535f707ed5c0cba82a08`.
 La cobertura adicional de citas y preguntas compuestas se comprobó
 por separado. No se reprodujeron pedidos históricos en la casa.
 
+## Mediciones de la candidata 2.5.49
+
+**Estado** `proposed` · 17 de diciembre de 2026 UTC. El primer
+experimento separa lo que hace el sistema con una frase ya escrita de lo
+que oye. La comparación acústica parte de las señales congeladas en AC5.
+Los efectos de estos ensayos sólo llegaron a casas simuladas.
+
+### La frase escrita y la confirmación del escritorio
+
+Se inyectaron las doce peticiones de referencia y doce variantes en
+[la prueba de voz](../../crates/nexa-brain/tests/e2e/room_lighting/function_grid.rs).
+El texto sustituye al reconocedor. Se mantuvieron el recorrido de Brain,
+la decisión, la respuesta y los recibos. Al par de cada frase le
+corresponden los mismos resultados. Las siete acciones por serie fueron
+encender y apagar la luz local, tres formulaciones para el escritorio,
+amarillo RGB y brillo al 40 %. Las tres consultas fueron estado de la luz,
+hora y temperatura. Sin modo para el aire ni nombre de escena, la casa
+de prueba requiere dos aclaraciones. Hay otros tres controles, incluido
+un envío aceptado que no llegó a observarse.
+
+| Escenario en dos luces y Cosmos | Solicitudes HTTP | Resultado comprobado |
+| --- | ---: | --- |
+| La segunda lámpara rechaza el encendido | 2 | Parcial, sin iniciar Cosmos |
+| Cosmos rechaza la parada | 1 | Rechazado, no se apagan las luces |
+| Se acepta la segunda lámpara pero no se la observa encendida | 2 | Parcial, sin iniciar Cosmos |
+| Se acepta la parada pero Cosmos sigue activo | 1 | Parcial, sin apagar luces |
+
+En el primer escenario basta un rechazo para impedir que continúe el
+plan. En los dos últimos, confiar en la aceptación del servicio podía
+iniciar el paso siguiente sin haber visto el efecto anterior. F52
+separa el plan de sala en dos partes con un plazo de confirmación común.
+Para encender, primero se observan todas las lámparas y después se
+autoriza el envío a Cosmos. Para apagar, primero se observa detenida la
+animación. Un envío en curso sigue sujeto al límite normal de HTTP.
+No se lo repite ni se intenta compensar un resultado parcial actuando
+sobre la casa.
+
+La observación debe corresponder a las hojas esperadas y al grupo
+vigente, con permiso, época y estado válidos. Se vuelve a comprobar
+antes de cada envío dependiente. Un cambio de miembros en el mismo
+instante que el envío arrojaba dos falsas confirmaciones en
+`f535efb2`, aunque ya impedía enviar a Cosmos. En `9dbfc4ad` se
+corrigió el recibo. Se repitió con grupo no disponible y ausente en
+una lectura iniciada antes del despacho, y sin avance de reloj ni
+nuevo refresco tras liberar la última respuesta. Las recomendaciones
+de [revisión y permisos](../../crates/nexa-ha/tests/ha_integration/room_lighting.rs)
+se ejercitaron en ambos sentidos, incluida la retirada de una concesión,
+la respuesta perdida, el POST tardío y la reentrega. En `532df8d7`
+hay un control positivo con las mismas barreras y el grupo válido. Las
+dos secuencias terminan confirmadas a 3 ms de reloj virtual. En los
+casos de rechazo se comprueban también los recuentos de lecturas antes
+y después, los métodos enviados y que el reloj no avance mientras se
+resuelve la respuesta retenida. Los doce ensayos, incluidos 56 casos
+de autorización insuficiente, pasaron en serie y cinco veces con ocho
+hilos. Pasaron además las 66 pruebas de `nexa-ha` y Clippy.
+
+En la matriz F51–52 pasaron 31/31, incluidas las dos series, los tres
+controles y los cuatro fallos de la tabla. Ejecutar `room_lighting::function_grid::`
+en el test `e2e` de `nexa-brain` con `--show-output`, tomar las líneas
+`F51 ` sin el prefijo y ordenarlas con `LC_ALL=C sort`. SHA-256
+`a4ed9cdc306255464326ca3a89388b938d03a178217aafd9a185f1130bfa7500`.
+Se descartaron las primeras capturas en paralelo con `--nocapture` por
+mezcla de líneas. Las dos versiones que aceptan estos textos pueden
+fallar antes de llegar a ellos. Esta matriz no estima reconocimiento.
+
+### Brillo y color observados
+
+En `rc53aliasq1` la pregunta por el estado de una lámpara devolvía
+70 % con brillo nativo 102 y 40 % con brillo nativo 128. La propiedad
+porcentual secundaria podía estar desactualizada o repetir el último
+pedido. Ahora el panel y la respuesta convierten el entero nativo con
+el mismo redondeo que el recibo, respectivamente 40 % y 50 %. Un
+nativo presente pero mal formado no admite sustitución. Si falta el
+nativo, se puede mostrar el porcentaje auxiliar válido, sin que eso
+baste para confirmar una acción.
+
+Se recorrieron los 256 valores nativos y los bordes de amarillo, con
+brillo correcto y color equivocado, y viceversa. Para confirmar una
+operación que pide ambos se usa la misma observación en cada lámpara.
+En `rc53aliasq4` y la integración se comprobaron diez casos F53 de
+voz simulada junto con las pruebas unitarias de ambas proyecciones.
+
+### Primer y último cuadro de voz
+
+[AC6](../../tests-v2/voice_lab/TRIAL_BOUNDS.md) registra el primer y
+último cuadro con positivo de Silero y repite la cuenta para positivos
+con RMS al menos 0,006. Son bloques completos de 80 ms. Se compararon
+975 recortes sintéticos en dos niveles y tres variantes en ambos
+órdenes. Los 11.700 recorridos por ejecución concordaron con la
+referencia. El tiempo del medidor local en la primera ejecución fue
+9,739 / 12,635 / 14,690 ms p50 / p95 / p99.
+
+En nivel nativo los 975 recortes ya tenían actividad fuerte. La ganancia
+extendió el último positivo fuerte al menos 160 ms en 316 y el filtro
+con ganancia en 300. A un dieciseisavo del nivel nativo, 963 de 975
+dejaron de tener actividad fuerte sin ajuste. Un cambio de amplitud puede
+mover ese borde sin recuperar una sola palabra.
+
+| Primer positivo fuerte frente a la referencia nativa | Menos errores de palabra | Igual | Más | Cambio neto de errores |
+| --- | ---: | ---: | ---: | ---: |
+| Ganancia, mismo cuadro | 50 | 611 | 23 | −34 |
+| Ganancia, antes | 4 | 51 | 4 | −6 |
+| Ganancia, después | 0 | 21 | 0 | 0 |
+| Pasaaltos y ganancia, mismo cuadro | 39 | 609 | 21 | −24 |
+| Pasaaltos y ganancia, antes | 6 | 72 | 3 | −6 |
+| Pasaaltos y ganancia, después | 0 | 14 | 0 | 0 |
+
+El denominador de cada variante son las mismas 764 publicaciones de
+pedidos completos entre 1.366 apariciones de KS2, LQ1 y MA1. Hay 546
+controles y 56 entregas parciales. Las dos capturas comparten señales.
+Entre los 53 apagados literales, con ganancia cambiaron los errores
+de cinco de los 44 con igual comienzo, cuatro a favor y uno en contra.
+En los otros nueve no hubo mejora. Con filtro cambiaron tres de los
+47 con igual comienzo, dos a favor y uno en contra. Tampoco mejoraron
+los otros seis. No elegir canal o ajuste por el momento de ese primer
+positivo.
+
+En Linux como `yo`, usar `trial_bounds.py` del árbol `8bda6106`
+según el protocolo. Pasaron 313 pruebas de AC5 y AC6. Se comprobaron
+los informes de las dos series. Los tiempos varían al repetir.
+
+| Evidencia | SHA-256 |
+| --- | --- |
+| AC6, primera | `3514424130c685d66438d3a9904ff51720386b3fe54ec4517f25d85934bc6447` |
+| AC6, repetición | `f148b4a250335249ec141bdbec378e5efff8ac6424ae9cfdc2d65db325c2acce` |
+| Concordancia de ambas lecturas | `6b6acbf425235d2bd1dfc07faf68d24cbd9173d8af183c6e9b61a00a9034552a` |
+
+### Separar nivel tenue de piso digital
+
+En 2.5.47 los primeros 721 sondeos del ensayo largo cubrieron dos
+horas hasta las 00:38:26 UTC del 17. Incluyen la primera hora publicada
+en 2.5.48. Edad máxima observada de 80 ms y ningún corte registrado.
+La llegada continua de cuadros es compatible con falta de señal útil.
+
+| Sala | Cuadros | Detecciones | Entregas |
+| --- | ---: | ---: | ---: |
+| Escritorio | 89.999 | 32 | 13 |
+| Living | 89.999 | 121 | 41 |
+| Cocina | 90.001 | 111 | 15 |
+| Hall | 90.000 | 112 | 34 |
+
+Hubo 103 rechazos, 50 con activación no verificada. No se dispone de
+referencia humana de las invocaciones de ese período. En la lectura
+de nivel de escritorio, con su propio denominador, hubo 6.311 cuadros
+de piso entre 89.250, siete rachas, 231 ventanas evaluadas y ninguna
+con indicio de habla en la otra salida. Sello del corte de dos horas
+`30cb48b459a76de5df1cb76f56f7b3b131af248132b063e48e533cb38b514e36`.
+
+HF9 separa la señal tenue del piso digital usando las sumas ya
+calculadas. No abre otro reconocedor. Se contrastó HF6-S al integrar
+este contador. La primera suite rechazó el cambio de fuente nativa con
+`hf6_hf5`. Se revisaron el cálculo de energía extraído, el paso de
+discontinuidades y las oportunidades anteriores. Se fijó la pareja
+exacta del productor y `channel_comparison.rs`, y se comprobó que
+sustituir sólo el segundo archivo por la versión anterior se rechaza.
+En `rc49hf6s1`, 45 pruebas en verde. Con el ONNX Runtime original
+1.24.3 se reprodujeron byte por byte los picos de
+`hf6-phase-rc44hf6s1`. Sólo difirió la identificación de fuentes del
+informe, cuyo nuevo sello es
+`37ac455d686603d5a1935d8322f64bc1d850f0ad18f57410573694e447c8b414`.
+
+### Coste y colas
+
+[PC8](../../tests-v2/voice_lab/PRIVATE_PROBE_UNION.md) compara el
+muestreo consecutivo de dos colas con una lectura común. Los 18.900
+órdenes de eventos aportaron 56.700 intervalos. El muestreo consecutivo
+clasificó erróneamente 450 como libres y 2.100 como ocupados. La lectura
+común contó 9.030 libres y 13.650 ocupados, sin errores observados, pero
+dejó 34.020 indeterminados. Sólo se usa en pruebas.
+
+[RW12](../../tests-v2/voice_lab/REVIEW_OVERLAP.md) superpuso el primer
+repaso con una comparación en CPU en reloj virtual. En 384 segundas
+lecturas de validación no se produjo ningún solapamiento. La suma de
+tiempos fue idéntica. Bajo presión, en otras 96 segundas lecturas, hubo
+14 solapamientos y la suma bajó de 751.648 a 665.746 ms. Al aparecer
+actividad quedó trabajo de GPU por 115 ms frente a cero. Se rechazó el
+cambio por ese coste residual. Son simulaciones del planificador, sin
+medición de la GPU doméstica en ese ensayo.
+
+### Estado observado en la casa con 2.5.47
+
+La supervisión de diez segundos desde el arranque controlado de la
+2.5.47 registró 1.210 observaciones consecutivas, 12.090,098 s, hasta
+aproximadamente las 02:00 UTC del 17 de diciembre. En cada observación
+había un suscriptor, conexión a Brain y cuatro fuentes sin marca de
+atraso. El mayor tiempo desde un cuadro fue de 93 ms en living, 92 en
+escritorio y 80 en cocina y hall. El incremento de cuadros por fuente
+estuvo entre 151.123 y 151.126. No se puede descartar una interrupción
+más breve que el intervalo entre controles.
+
+Los contadores de diagnóstico del audio cierran sus propias ventanas.
+A las 02:00:16 UTC se observó lo siguiente. El denominador es el número
+de cuadros emparejados, distinto por sala. Una racha es un episodio de
+señal casi nula sostenida del canal activo. Las dos últimas columnas son
+comprobaciones de actividad de voz con el otro canal.
+
+| Sala | Cuadros | Nivel casi nulo | Sostenidos | Rachas | Tempranas | Posteriores |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Escritorio | 149.250 | 10.869 | 5.803 | 8 | 17/17 | 234/235 |
+| Cocina | 147.000 | 1.631 | 152 | 3 | 20/20 | 8/8 |
+| Living | 147.000 | 720 | 31 | 1 | 6/6 | 2/2 |
+| Hall | 146.250 | 1.403 | 168 | 4 | 17/17 | 9/9 |
+
+Ninguna de las 60 comprobaciones tempranas ni de las 253 posteriores
+con resultado detectó voz en la otra salida. Hubo cuatro cuadros de
+nivel fuerte en esa salida durante la señal casi nula sostenida en
+escritorio. Una medida de nivel no distingue habla de ruido. Una
+consulta de sólo lectura a las cuatro placas XVF3800 de las 01:45 UTC
+confirmó 2.0.6, canal activo 0, salidas `[8,0]` y `[7,3]`, ASR activo
+y límite de AGC 16. El AEC indicaba convergencia en living y cocina.
+Se mantienen las selecciones y ganancias del dispositivo.
+
+### Cierre de la comparación local de 2.5.47
+
+Antes del reinicio de las 02:02 UTC se hizo una revisión automática por
+recorte dentro de KZA. Se comprobaron otra vez el inventario y las
+colas antes de sustituir la versión. El modo privado continuaba activo
+y la ejecución normal seguía separada del diagnóstico. Se conservaron
+sólo agregados. La evaluación no incluyó escucha humana ni etiquetas
+individuales de intención. Al reiniciar se vació la memoria cifrada.
+
+De 743 registros y 3.859 segundos en archivo hubo 147 entregas técnicas,
+540 tramos ambientales, 44 seguimientos y 12 incompletos. Los resultados
+del segundo y tercer lector fueron 667 y 566 disponibles. En el segundo
+faltaron 57 por calidad, 18 por lectura vacía y una por tiempo. En el
+tercero faltaron 169 por calidad y ocho por interrupción. En 734 registros
+había alguna lectura. En una entrega apareció el nombre literal al inicio.
+No hubo entrega con el nombre inicial en una lectura y apagado con objeto
+luz en la misma u otra. No se pudo vincular ninguna con el pedido
+informado. Ningún registro se marcó admitido. Estos recuentos no
+proporcionan un denominador de órdenes reales, ni una tasa de falsos
+positivos o de falsos negativos.
+
+Para el cociente de potencia se pidieron al menos tres cuadros de voz y
+tres de fondo, y valores numéricos para los dos canales. La ventaja del
+canal 0 requiere al menos 3 dB en el mismo recorte. La diferencia de la
+última columna es la mediana de canal 1 menos canal 0, calculada sobre
+las entregas con información suficiente. Las columnas de todos los
+recortes incluyen actividad fuera de las entregas.
+
+| Sala | Registros | Ventaja de 0 / pares suficientes | Entregas | Ventaja de 0 / entregas suficientes | Diferencia |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Escritorio | 89 | 65/69 | 18 | 14/14 | −13,7 dB |
+| Living | 391 | 297/307 | 54 | 45/48 | −10,5 dB |
+| Cocina | 86 | 49/63 | 28 | 11/14 | −8,0 dB |
+| Hall | 177 | 126/138 | 47 | 28/30 | −9,4 dB |
+
+En los 577 pares suficientes, la ventaja de 0 apareció en 537, la de
+1 en tres y los restantes 37 difirieron menos de 3 dB. En 146 de las
+147 entregas hubo niveles de ambos canales. De esas 146, 44 tuvieron
+a lo sumo tres cuadros clasificados como voz. Entre las 147 hubo 56
+indicadores de recorte y 31 de ubicación ambigua. No se suman como
+fallos independientes. En la nueva inferencia del detector, 96 de
+142 entregas cruzaron la referencia primaria. Otros 25 cruzaron en
+alguna versión de ritmo sin hacerlo en primaria. En 540 tramos
+ambientales hubo 52 cruces de primaria y 158 adicionales al considerar
+ritmo. Ninguna de estas 682 evaluaciones cruzó 0,90 en la sonda P12.
+El estado del detector continuo puede diferir del reiniciado por toma.
+
+Se completó el procesamiento de 1.424 variantes de 450 recortes.
+Hubo 1.335 con texto y 89 sin texto por calidad. Hubo 1.423 mediciones
+de señal y una repetición del detector no disponible por ocupación.
+En las 450 originales se contaron 2.389 muestras en un extremo digital
+de 24.084.480. En 203 recortes duplicar la amplitud habría requerido
+limitar alguna muestra. Cuadruplicarla habría afectado a 318. No se
+encontraron huecos internos según el criterio de bloques en las
+239.012 ventanas evaluadas, que incluyen señales derivadas.
+
+| Comparación con la original | Texto distinto / pares legibles | Cambió la intención estimada | Cruces sólo nuevos / perdidos | Pares acústicos |
+| --- | ---: | ---: | ---: | ---: |
+| Ajuste por pico | 123/421 | 19 | 12 / 3 | 449 |
+| Pasaaltos de 100 Hz | 145/413 | 19 | 13 / 3 | 450 |
+| Otra salida sin ajuste | 32/59 | 8 | 5 / 19 | 74 |
+
+En la regla de AC5 sobre 139 entregas con tres mediciones completas
+se habría elegido pico en once. Una cambió de texto, ninguna cambió de
+intención estimada ni recuperó el nombre. Con los dos canales sobre
+74 intervalos hubo seis con un bloque tenue en el activo y fuerte en
+el otro, cinco de ellos también al desplazar la rejilla. Las
+variaciones que cambian el texto no indican por sí mismas una mejora.
+
+Hasta las 02:00 UTC ML registró 147 llamadas de orden con estado OK.
+Los percentiles 50, 95 y 99 fueron 3.520 / 5.760 / 6.280 ms de audio,
+220 / 607 / 803 ms de llamada y 207 / 438 / 581 ms de inferencia.
+Son tiempos de etapas, sin medida de respuesta física. En la misma
+ventana hubo tres descartes identificados en escritorio, dos candidatos
+provisionales superados por la primaria y una verificación vacía. La
+tercera lectura de diagnóstico en CPU tenía 4.716 / 7.316 / 7.929 ms de
+llamada entre 736 operaciones atendidas. Hubo 203 cancelaciones y dos
+respuestas de capacidad agotada. Las operaciones incluyen reintentos
+y no coinciden con el inventario final de registros.
+
+### Despliegue observado de 2.5.48
+
+La sustitución por `f3831f72` comenzó el 17 de diciembre a las
+02:02:46 UTC. El control de instalación terminó a las 02:03:01.
+Se comprobaron paquete, dependencias, copia de seguridad y ruta de
+retorno a 2.5.47. Los siete servicios quedaron activos sin reinicios.
+Del control por segundo durante el cambio, tres muestras fallaron en
+audio y doce en Brain. El monitor terminó con código 3, como corresponde
+a una ventana que incluye la interrupción. En las 43 lecturas siguientes
+hubo 525 cuadros adicionales en cada sala a lo largo de 42 segundos,
+sin atraso ni pérdidas de entrega registradas. No contar ese tramo como
+un ensayo de estabilidad prolongada.
+
+| Evidencia verificada | SHA-256 |
+| --- | --- |
+| Inventario del paquete 2.5.48 | `8a053fe6045ccb08530fea40452a484020bd605f5fe146ce54361e4d6290c8f9` |
+| Inventario de la copia de seguridad 2.5.48 | `f8c0ddb2e44b0e5dd6cadc673879bc81fe17f37c528af3876d715d231e568a34` |
+
+### Integración de 2.5.49
+
+Se comprobó la revisión `e0cbc011` en Linux como `yo` en
+`rc49g2` y `rc49rel1`. La diferencia de código posterior en
+`532df8d7` está limitada al test de confirmación de sala. Se ensayó
+por separado en `rc49seqq3`. Se revisaron los parches también
+con otra familia de modelos, sin enviar datos de la casa.
+
+| Verificación de la candidata | Pasaron | Omitidas |
+| --- | ---: | ---: |
+| Nextest del espacio de trabajo | 1.568 | 45 |
+| Nextest de audio con soporte de hardware | 536 | 20 |
+| Nextest de Web en modo de prueba | 121 | 0 |
+| Laboratorio Rust del servicio de audio | 62 | 6 |
+| Simulador Rust de los cuatro micrófonos | 43 | 12 |
+| Smoke, laboratorio y migración | 9.663 | 11 |
+| Laboratorio Python separado | 9.385 | 11 |
+| Trabajador ML sin GPU | 537 | 1 |
+| Vitest | 406 | 0 |
+| Chromium | 45 | 0 |
+
+La comprobación Svelte terminó sin errores ni avisos. Hubo suites
+superpuestas, con cobertura de aspectos diferentes de una misma orden.
+En el binario optimizado se necesitaron 240 / 320 / 320 ms de señal
+en p50 / p95 / p99 de 100 interrupciones sintéticas. El comprobante
+en reproducción acelerada tardó 295 / 501 / 585 µs, con 100 controles
+de eco y de límite inferior. No se midió el sonido de salida.
+En recortes de 111.360 muestras sintéticas se midieron 201 veces el
+desfase de las envolventes y las ventanas de pares. En el peor p99
+entre perfiles de cada prueba se necesitaron 2,243 y 0,227 ms,
+respectivamente.
+
+En `rc49repair1`, revisión `21c7601c`, se contrastaron las mismas
+18 combinaciones que en `rc48repair1`. Los 7.224 casos produjeron los
+mismos 2.283 comprobantes, 705 admisiones, 345 solicitudes al simulador
+y 210 llamadas al doble del modelo. Coincidieron los resultados de
+cada caso y las métricas. Esta comparación no incluye los fallos de
+confirmación de F52, que se probaron por separado. El sello es
+`d24b2cc52d4c88b764f84b67b7826ea644c375404699be4ffa9e2c04d43f90e9`. No usar las cifras de admisión
+de un conjunto con controles negativos como tasa de éxito por voz.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas

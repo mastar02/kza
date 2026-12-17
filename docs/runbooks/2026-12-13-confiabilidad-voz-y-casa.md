@@ -2058,6 +2058,51 @@ y [las mediciones de 2.5.46](../research/2026-12-15-nexa-laboratorio-de-voz.md#m
 
 [Mediciones, límites y sellos de 2.5.48](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2548).
 
+### Verificar el inicio de la voz y los pasos de una escena con Cosmos
+
+**Estado** `proposed` · 17 de diciembre de 2026 UTC · Nexa 2.5.49.
+
+1. Para cada recorte autorizado, abrir **Detección de voz** en la
+   revisión privada. Comparar el primer y el último bloque de 80 ms
+   con puntuación de Silero de al menos 0,5. Repetir la comparación
+   con el requisito adicional de nivel RMS de 0,006 de la escala
+   completa. Se excluye el resto final menor que un bloque. Si no hay
+   bloques positivos, distinguirlo de un análisis ausente.
+2. Leer los tiempos desde el comienzo de ese recorte. El extremo
+   izquierdo del intervalo está incluido y el derecho queda fuera.
+   Puede haber pausas. Un positivo en el último bloque deja poco
+   margen observable al final. Por sí solo no prueba pérdida de voz.
+   Comparar las palabras con una referencia independiente antes de
+   atribuir una mejora al nivel, al filtro o al canal.
+3. Para examinar los canales sin exponer contenido, distinguir el piso
+   digital de un cuadro con actividad tenue. La lectura local
+   `private-soft` de `deploy/nexa/watch_audio.py` requiere el cliente
+   de la cuenta de ejecución y el protocolo HF9. En el contador `soft`
+   entran pares fuera del piso cuyo canal activo tiene RMS de hasta
+   0,004. Del otro canal, `peer_raised` cuenta los de al menos 0,004
+   y `peer_strong` los de al menos 0,012. El último es un subconjunto
+   del anterior. Una generación faltante o sin cobertura no da un cero
+   válido. Ningún contador determina por sí mismo un cambio de canal.
+4. Si el texto del pedido de escritorio era correcto, comparar el plan
+   con los estados observados y los recibos. El encendido exige observar
+   las lámparas encendidas antes de iniciar Cosmos. El apagado exige
+   observar la parada de Cosmos antes de apagar las lámparas. Revisar
+   también los permisos de todas las hojas y si cambió la composición
+   del grupo durante la espera. Una petición HTTP aceptada puede dejar
+   el resultado parcial. No reenviar ni compensar automáticamente.
+5. Para brillo en Home Assistant, tomar el valor nativo entero de
+   0 a 255. Por ejemplo, 102 equivale a 40 %. Un porcentaje auxiliar
+   aislado no confirma la acción. Cuando se pidieron brillo y color,
+   exigir ambos en la misma observación de cada luz compatible.
+6. Probar las variantes de la frase con los dobles de
+   `room_lighting::function_grid` y los fallos de grupo con las pruebas
+   de integración de `nexa-ha`. No ejecutar en la casa las acciones de
+   esos ejemplos. Antes de revertir a 2.5.48, comprobar las colas
+   privadas y recordar que se pierde el detalle de límites y la
+   comprobación intermedia reforzada de Cosmos.
+
+[Comparación de señales, confirmaciones y límites de 2.5.49](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2549).
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación
