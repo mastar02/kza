@@ -3,6 +3,9 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
+#[path = "watchdog/held_read.rs"]
+mod held_read;
+
 #[derive(Default)]
 pub(super) struct Events {
     starts: AtomicUsize,
@@ -11,6 +14,7 @@ pub(super) struct Events {
     allow_recovery: AtomicBool,
     pub(super) checks: AtomicUsize,
     veto_first: AtomicUsize,
+    held: Mutex<Option<held_read::Pins>>,
     attempts: Mutex<Vec<tokio::time::Instant>>,
 }
 
@@ -31,6 +35,10 @@ impl DspProbe for Events {
 
     async fn unmuted_for_recovery(&self) -> bool {
         self.checks.fetch_add(1, Ordering::Relaxed);
+        let held = self.held.lock().unwrap().take();
+        if let Some(pins) = held {
+            pins.answer().await;
+        }
         self.allow_recovery.load(Ordering::Relaxed)
     }
 }
