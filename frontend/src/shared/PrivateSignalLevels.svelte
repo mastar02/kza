@@ -4,6 +4,9 @@
   const number = new Intl.NumberFormat('es-UY', { maximumFractionDigits: 4 })
   const db = new Intl.NumberFormat('es-UY', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   const percent = new Intl.NumberFormat('es-UY', { style: 'percent', maximumFractionDigits: 4 })
+  const bandLabels = [
+    'Menos de 125 Hz', '125 a menos de 1.000 Hz', '1.000 a menos de 4.000 Hz', '4.000 a 8.000 Hz',
+  ] as const
   const pairedRows = [
     ['blocks', 'Bloques completos'],
     ['both_quiet', 'Ambos tenues'],
@@ -43,6 +46,7 @@
     active: 0 | 1 | undefined
   } = $props()
   let open = $state(false)
+  let bandsOpen = $state(false)
   let voiceOpen = $state(false)
   let windowsOpen = $state(false)
   let pairedOpen = $state(false)
@@ -56,6 +60,7 @@
     signalView('Pasaaltos 100 Hz + pico', trials.hp100),
   ])
   const measured = $derived(views.flatMap(({ label, levels }) => levels ? [{ label, levels }] : []))
+  const withBands = $derived(measured.filter(view => view.levels.bands).length)
   const withVoice = $derived(views.filter(view => view.voice).length)
   const hasBounds = $derived(views.some(view => view.voice?.bounds))
   const windowed = $derived(measured.filter(view => view.levels.windows).length)
@@ -92,6 +97,7 @@
 {#if measured.length}
   <details class="signal-levels" bind:open ontoggle={event => {
     if (!event.currentTarget.open) {
+      bandsOpen = false
       voiceOpen = false
       windowsOpen = false
       pairedOpen = false
@@ -127,6 +133,44 @@
           <p class="note"><strong>{view.label}</strong> · {note}</p>
         {/if}
       {/each}
+      {#if withBands}
+        <details class="technical signal-bands" bind:open={bandsOpen}>
+          <summary>Energía por banda de frecuencia · {withBands} de {views.length} variantes</summary>
+          {#if bandsOpen}
+            <p>Compará el mismo recorte antes de transcribir. Cada variante reparte el 100 % de su energía
+              entre las cuatro bandas. Para comparar la amplitud, mirá el RMS y el pico.</p>
+            <div class="grid">
+              {#each views as view}
+                <div class="measure">
+                  <strong>{view.label}</strong>
+                  {#if view.levels?.bands}
+                    <dl aria-label={view.label}>
+                      {#each view.levels.bands as share, i}
+                        <div>
+                          <dt>{bandLabels[i]}</dt>
+                          <dd>
+                            <svg aria-hidden="true" viewBox="0 0 100 4" preserveAspectRatio="none">
+                              <rect width={share} height="4" />
+                            </svg>
+                            {share} %
+                          </dd>
+                        </div>
+                      {/each}
+                    </dl>
+                    {#if !view.levels.rms_floor}<p>Señal muy tenue · RMS inferior a −90,3 dBFS.</p>{/if}
+                  {:else if view.levels?.peak_abs === 0}
+                    <p>Cero digital · Sin energía para repartir</p>
+                  {:else}
+                    <p class="muted">Sin medición por banda</p>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+            <p class="muted">En señales muy tenues, cambios mínimos pueden alterar mucho los porcentajes.
+              El reparto por sí solo no indica si hay voz ni qué ajuste funciona mejor.</p>
+          {/if}
+        </details>
+      {/if}
       {#if withVoice}
         <details class="technical trial-voice" bind:open={voiceOpen}>
           <summary>Detección de voz · {withVoice} de {views.length} variantes</summary>
@@ -329,6 +373,8 @@
   .measure strong { display: block; margin-bottom: .4rem }
   dl div { flex-wrap: wrap; row-gap: .1rem }
   dd { margin-inline-start: auto }
+  .signal-bands dd { display: flex; align-items: center; gap: .5rem; min-inline-size: 0 }
+  .signal-bands svg { inline-size: 3rem; block-size: .35rem; background: var(--line); fill: var(--accent) }
   .voice-bounds dd { text-align: end; min-inline-size: 0 }
   .voice-bounds span { display: block }
 </style>
