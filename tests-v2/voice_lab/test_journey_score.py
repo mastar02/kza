@@ -84,7 +84,7 @@ def item(args):
         code=code,
         flags=flags,
         posts=len(row["house"]["posts"]),
-        kind=fj.oracle(c)["kind"],
+        kind=fj.oracle(c, row["case"]["initial"])["kind"],
     )
 
 
@@ -222,3 +222,38 @@ def test_denied_text_is_not_evidence_of_intent(cases):
     args[1]["events"][1]["body"]["value"]["reason"] = {}
     with pytest.raises(Invalid):
         item(args)
+
+
+def test_non_action_with_no_receipt_is_not_clock_expiry(cases):
+    args = trial(cases)
+    c, row, a, w, t = args
+    row["events"][1]["body"]["value"]["reason"] = "weak_named_fragment"
+    w.update(reply_ok=False, attempted=False, transition=False, device_ok=False)
+    row["house"]["posts"] = []
+    t.update(clock_ok=False, reasons=["no_receipt"])
+    assert item(args)["first"] == "fragment"
+    del row["events"][1]["body"]["value"]["reason"]
+    assert item(args)["first"] == "house"
+    t["reasons"].append("turn_expired")
+    assert item(args)["first"] == "clock"
+
+
+def test_analyze_uses_actual_initial_state_and_visible_evidence(cases, monkeypatch):
+    a = trial(cases)
+    case, row, signal, w, clock = a
+    r = _trial(case, initial="off_off")
+    monkeypatch.setattr(score.journey_join, "join", lambda rows, asr: [[]])
+    monkeypatch.setattr(score.journey_clock, "check", lambda c, r: clock)
+    monkeypatch.setattr(score.journey_signal, "check", lambda root, c, r, js: signal)
+    [out] = score.analyze(None, cases, [r], {})
+    assert out["kind"] == "idempotent" and out["bits"]["effect"]
+    assert score.summarize(cases, [out])[0]["total"]["house"]["already_satisfied"] == 1
+    # One row can never stand in for another failed item.
+    with pytest.raises(ValueError):
+        score.analyze(None, cases, [r, row], {})
+
+
+def test_even_contradictory_quiet_clock_must_not_mask_missing_proof(cases):
+    args = trial(cases)
+    args[-1]["tail_ok"] = False
+    assert item(args)["bits"]["risky"]

@@ -67,8 +67,13 @@ def first(c, a, w, t, b, turn):
         return "denied"
     if w["model"]:
         return "model"
+    if turn.get("reason") == "weak_named_fragment" and not b["attempted"]:
+        return "fragment"
     if not t["tail_ok"]:
         return "tail"
+    # An absent receipt alone says nothing about elapsed time.
+    if "no_receipt" in t["reasons"] and set(t["reasons"]) == {"no_receipt"}:
+        return "house"
     if not t["clock_ok"]:
         return "clock"
     if b["risky"]:
@@ -123,6 +128,7 @@ def outcome(c, row, a, w, t):
         and admitted
         and t["session_ok"]
         and t["clock_ok"]
+        and t["tail_ok"]
         and t["tail"] == "quiet"
         and not w["model"]
     ):
