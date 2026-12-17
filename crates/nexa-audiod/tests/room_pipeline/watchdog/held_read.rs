@@ -139,3 +139,6 @@ async fn a_changed_frame_77_cancels_the_held_reply() {
 async fn exactly_250_ms_is_too_late_even_after_frame_76() {
     exercise(76, 250, false).await;
 }
+
+#[path = "held_read/queued.rs"]
+mod queued;
