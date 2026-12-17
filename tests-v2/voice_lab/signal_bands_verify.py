@@ -94,20 +94,32 @@ def _rows(rows):
 
 
 def _unsigned(token):
-    # The only numbers on this wire are unsigned band percentages.
-    # json.loads would otherwise turn a signed -0 into an ordinary zero.
-    require(not token.startswith("-"), "sb1_points")
+    # Every JSON numeric token must be an unsigned integer percentage.
+    # This also rejects -0 before it can become an ordinary zero.
+    require(len(token) <= 3 and token.isdecimal(), "sb1_points")
     return int(token)
 
 
 def extract(stdout):
     require(type(stdout) is bytes, "sb1_receipt")
-    results = [
-        line[len(MARK) :] for line in stdout.splitlines() if line.startswith(MARK)
-    ]
-    require(len(results) == 1, "sb1_receipt")
+    # The Rust oracle prints one compact UTF-8 line terminated by LF. Cargo
+    # may print other lines, but a carriage return cannot introduce a receipt.
+    prefix, marker, tail = stdout.partition(MARK)
+    require(
+        marker and MARK not in tail and (not prefix or prefix.endswith(b"\n")),
+        "sb1_receipt",
+    )
+    raw, ending, _ = tail.partition(b"\n")
     try:
-        return _rows(json.loads(results[0], parse_int=_unsigned))
+        rows = json.loads(
+            raw.decode("utf-8"),
+            parse_int=_unsigned,
+            parse_float=_unsigned,
+            parse_constant=_unsigned,
+        )
+        _rows(rows)
+        require(encode(rows) == raw + ending, "sb1_receipt")
+        return rows
     except (ValueError, RecursionError):
         raise exp.Invalid("sb1_receipt") from None
 
@@ -168,7 +180,7 @@ def measure(root):
 
 def main():
     try:
-        require(len(sys.argv) == 2 and __debug__, "sb1_argument")
+        require(len(sys.argv) == 2 and sys.argv[1] and __debug__, "sb1_argument")
         result = measure(Path(sys.argv[1]))
         print(encode(result).decode(), end="")
     except Exception as exc:

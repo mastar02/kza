@@ -3,6 +3,7 @@
 import hashlib
 import inspect
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -88,30 +89,78 @@ def test_schema_does_not_coerce_values_or_missing_measurements():
         verify.validate([sb.digest(x), [100, 0, 0, 0]], x)
 
 
-def test_native_receipt_count_and_uniqueness():
+@pytest.fixture(scope="module")
+def receipt():
     row = [sb.digest(np.ones(16000, dtype="<f4") / 2), [100, 0, 0, 0]]
-    line = (
-        verify.MARK + json.dumps([row] * 6306, separators=(",", ":")).encode() + b"\n"
-    )
-    assert len(verify.extract(line)) == 6306
-    signed = line.replace(b"[100,0,", b"[100,-0,", 1)
-    assert signed != line
-    with pytest.raises(Invalid, match="^sb1_points$"):
-        verify.extract(signed)
-    for invalid in (b"", line + line, verify.MARK + b"[]", verify.MARK + b"null"):
-        with pytest.raises(Invalid):
+    return json.dumps([row] * 6306, separators=(",", ":")).encode() + b"\n"
+
+
+def test_native_receipt_count_and_uniqueness(receipt):
+    line = verify.MARK + receipt
+    assert len(verify.extract(b"test harness\n" + line + b"ok\n")) == 6306
+    for invalid in (b"", line + line, line.decode(), bytearray(line), None):
+        with pytest.raises(Invalid, match="^sb1_receipt$"):
             verify.extract(invalid)
-    for n in (6305, 6307):
+    for rows in (None, [], [[]] * 6305, [[]] * 6307):
         with pytest.raises(Invalid, match="^sb1_rows$"):
-            verify.extract(verify.MARK + json.dumps([[]] * n).encode())
-    for raw in (b"{", b"[] trailing", b"\xff"):
+            verify.extract(verify.MARK + verify.encode(rows))
+    for raw in (b"{\n", b"[] trailing\n", b"\xff\n"):
         with pytest.raises(Invalid, match="^sb1_receipt$"):
             verify.extract(verify.MARK + raw)
+
+
+@pytest.mark.parametrize(
+    "token",
+    [b"-0", b"-1", b"-0.0", b"100.0", b"1e2", b"NaN", b"Infinity", b"-Infinity"],
+)
+def test_wire_accepts_only_unsigned_decimal_integer_tokens(receipt, token):
+    if token in (b"100.0", b"1e2"):
+        raw = receipt.replace(b"[100,", b"[" + token + b",", 1)
+    else:
+        raw = receipt.replace(b"[100,0,", b"[100," + token + b",", 1)
+    assert raw != receipt
+    with pytest.raises(Invalid, match="^sb1_points$"):
+        verify.extract(verify.MARK + raw)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-be", "utf-16-le", "utf-32", "utf-8-sig"])
+def test_wire_rejects_alternate_encodings_of_the_same_rows(receipt, encoding):
+    other = receipt[:-1].decode().encode(encoding)
+    with pytest.raises(Invalid, match="^sb1_receipt$"):
+        verify.extract(verify.MARK + other + b"\n")
+
+
+def test_only_one_complete_canonical_line_is_evidence(receipt):
+    line = verify.MARK + receipt
+    for invalid in (
+        b"noise\r" + line,
+        line[:-1] + b"\r",
+        line[:-1] + b"\r\n",
+        line[:-1],
+        verify.MARK + b" " + receipt,
+        line.replace(b"[100,", b"[100, ", 1),
+        line + b"noise\r" + line,
+    ):
+        with pytest.raises(Invalid, match="^sb1_receipt$"):
+            verify.extract(invalid)
+
+
+def test_receipt_decoder_exhaustion_is_a_closed_error(monkeypatch):
+    def fail(*args, **kwargs):
+        raise RecursionError("canary")
+
+    monkeypatch.setattr(verify, "json", SimpleNamespace(loads=fail))
+    with pytest.raises(Invalid, match="^sb1_receipt$"):
+        verify.extract(verify.MARK + b"[]\n")
 
 
 def test_fractional_ties_go_to_the_lower_band_first():
     assert sb._distribute(np.array([1.0, 1, 1, 5])) == [13, 13, 12, 62]
     assert sb._distribute(np.array([0.0, 1, 1, 1])) == [0, 34, 33, 33]
+    # At float64 precision 5 * (100 / 150) has a slightly smaller
+    # fractional remainder than 2 * (100 / 150). Only the two 2s tie.
+    assert sb._distribute(np.array([2.0, 5, 2, 141])) == [2, 3, 1, 94]
+    assert sb._distribute(np.array([5.0, 2, 2, 141])) == [3, 2, 1, 94]
 
 
 def test_matching_hash_cannot_authorize_a_different_pcm_representation():
@@ -156,9 +205,10 @@ def test_bank_requires_inventory_and_checks_each_variant_before_narrowing(monkey
     # The real AC5 verifier must still reject an unsealed external object.
     with pytest.raises(Invalid, match="^ac5_inventory$"):
         next(sb.bank(None))
-    monkeypatch.setattr(sb.ac, "inventory", lambda _: dict.fromkeys(range(974)))
-    with pytest.raises(Invalid, match="^sb1_inventory$"):
-        next(sb.bank(None))
+    for wrong in (dict.fromkeys(range(974)), tuple(range(975))):
+        monkeypatch.setattr(sb.ac, "inventory", lambda _, wrong=wrong: wrong)
+        with pytest.raises(Invalid, match="^sb1_inventory$"):
+            next(sb.bank(None))
     monkeypatch.setattr(sb.ac, "inventory", lambda _: dict.fromkeys(reversed(data.pcm)))
     calls = []
 
@@ -177,9 +227,10 @@ def test_bank_requires_inventory_and_checks_each_variant_before_narrowing(monkey
         (0, "quiet", "neutral"),
         (1, "native", "neutral"),
     ]
-    monkeypatch.setattr(sb.ac, "LEVELS", ("quiet", "native"))
-    with pytest.raises(Invalid, match="^sb1_levels$"):
-        next(sb.bank(None))
+    for levels in [("quiet", "native"), list(sb.LEVELS)]:
+        monkeypatch.setattr(sb.ac, "LEVELS", levels)
+        with pytest.raises(Invalid, match="^sb1_levels$"):
+            next(sb.bank(None))
 
 
 @pytest.fixture
@@ -210,6 +261,7 @@ def test_native_rejects_changed_stdin_before_starting_a_process(tiny, monkeypatc
     packet = verify.inputs(bank)
     pos = sb.HEADER.size * len(bank)
     for bad, code in [
+        (bytearray(packet), "sb1_size"),
         (packet[: pos - 1], "sb1_size"),
         (b"\x00" + packet[1:], "sb1_table"),
         (packet[:-1], "sb1_payload"),
@@ -239,17 +291,29 @@ def test_full_count_and_private_aggregate_with_fake_child(tiny, monkeypatch, cap
     calls = []
 
     def run(cmd, **kwargs):
-        assert cmd[:5] == ["cargo", "test", "--release", "--offline", "--locked"]
-        assert cmd[-6:] == [
-            verify.TEST,
+        assert cmd == [
+            "cargo",
+            "test",
+            "--release",
+            "--offline",
+            "--locked",
+            "-p",
+            "nexa-brain",
+            "--lib",
+            "pipeline::review::archive::signal_levels::oracle::sb1_pinned_bank",
             "--",
             "--ignored",
             "--exact",
             "--test-threads=1",
             "--nocapture",
         ]
-        assert kwargs["input"] == verify.inputs(bank)
-        assert kwargs["capture_output"] and kwargs["timeout"] == 600
+        assert kwargs == dict(
+            cwd=Path(__file__).resolve().parents[2],
+            input=verify.inputs(bank),
+            capture_output=True,
+            timeout=600,
+            check=False,
+        )
         calls.append(True)
         return child
 
@@ -284,6 +348,7 @@ def test_full_count_and_private_aggregate_with_fake_child(tiny, monkeypatch, cap
 def test_recheck_counts_profiles_order_and_late_mutation(tiny, monkeypatch):
     bank, rows = tiny
     for profiles in [
+        list(sb.PROFILES),
         ("neutral", "hp100", "peak"),
         (*sb.PROFILES, "extra"),
         sb.PROFILES[:-1],
@@ -323,7 +388,7 @@ def test_cli_rejects_unexpected_arguments_optimization_and_error_details(
     monkeypatch, capsys
 ):
     monkeypatch.setattr(verify, "measure", lambda root: pytest.fail("unexpected read"))
-    for argv in (["verify"], ["verify", "canary", "extra"]):
+    for argv in (["verify"], ["verify", ""], ["verify", "canary", "extra"]):
         monkeypatch.setattr(verify.sys, "argv", argv)
         assert verify.main() == 1
         assert capsys.readouterr() == ("", "sb1_argument\n")
@@ -334,8 +399,14 @@ def test_cli_rejects_unexpected_arguments_optimization_and_error_details(
     )
     assert optimized["main"]() == 1
     assert capsys.readouterr() == ("", "sb1_argument\n")
+
+    class Alias(str):
+        pass
+
     for cause in (
         Invalid("sb1_pcm canary"),
+        Invalid("sb1_pcm", "canary"),
+        Invalid(Alias("sb1_pcm")),
         Invalid("sb1_canary"),
         IndexError("canary"),
     ):

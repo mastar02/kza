@@ -132,7 +132,7 @@ def spectrum(x):
 
 
 def _distribute(parts):
-    """Break equal fractional remainders by the lower band index."""
+    """Break ties in the computed float64 remainders by lower band index."""
     quota = parts * (100 / parts.sum())
     numbers = np.floor(quota).astype(int)
     residual = 100 - int(numbers.sum())
