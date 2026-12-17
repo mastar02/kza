@@ -6,9 +6,13 @@ use super::*;
 async fn pairs(cases: &[(&'static str, &'static str)], adverse: bool) -> Result {
     let mut failed = vec![];
     for &(label, reply) in cases {
-        let split = reply.find("? ").or_else(|| reply.find(". ")).unwrap() + 1;
+        let split = reply
+            .find("? ")
+            .or_else(|| reply.find(". "))
+            .ok_or("missing topic boundary")?
+            + 1;
         let (prefix, tail) = reply.split_at(split);
-        let suffix = tail.strip_prefix(' ').unwrap();
+        let suffix = tail.strip_prefix(' ').ok_or("missing response separator")?;
         for (route, divided) in [
             (Route::NullAction, false),
             (Route::Plain, false),
