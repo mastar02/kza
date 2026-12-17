@@ -4,12 +4,17 @@
 //! This fixture observes attempted sends only. It has no state stream.
 use super::*;
 use nexa_nlu::normalize::words;
-use tokio::sync::mpsc;
+use tokio::sync::{
+    broadcast::{self, error::TryRecvError},
+    mpsc,
+};
 use v1::CommandTailState as Tail;
 
 const REQUEST: &str = "Nexa, ¿podés apagar la luz del hall y prender la luz?";
 const REVERSE: &str = "Nexa, ¿podrías encender la luz del living y apagar la luz del hall?";
 const ORDER: &str = "Nexa, apagá la luz del hall y prendé la luz.";
+const TURN: &str = "modal";
+const FOLLOWUP: &str = "Apagá la luz";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Session {
@@ -52,6 +57,24 @@ struct Observation {
 
 async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observation> {
     exercise_in(primary, shadow, signal, Session::Review).await
+}
+
+// Do not skip an event to find the one we wanted. This harness has a
+// single voice source and no HA sync. Match the operator stream against
+// the entire sequence from the original publisher, including turn IDs.
+async fn next_event(
+    events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
+    published: &mut broadcast::Receiver<v1::LiveRuntimeEvent>,
+    kind: Event,
+) -> Result<v1::LiveRuntimeEvent> {
+    let entry = tokio::time::timeout(Duration::from_secs(5), events.message())
+        .await??
+        .ok_or("operator event stream closed")?;
+    assert_eq!(entry, published.try_recv()?);
+    assert_eq!(entry.kind(), kind);
+    assert_eq!(entry.conversation_id, TURN);
+    assert_eq!(entry.room_id, "living");
+    Ok(entry)
 }
 
 // The mock can propose an allowed switch, but cannot supply missing evidence.
@@ -151,30 +174,31 @@ async fn exercise_in(
         })
         .await?
         .into_inner();
-    let id = "modal";
+    let mut published = h.brain.events.subscribe();
     let tail = match signal {
         Signal::Continued => Tail::Continued,
         Signal::Unknown => Tail::Unspecified,
         _ => Tail::Quiet,
     };
-    h.tail.answer(id, tail).await;
+    h.tail.answer(TURN, tail).await;
     let kind = match signal {
         Signal::Recovered => Kind::RecoveredCommand,
         Signal::MultiRate | Signal::UnconfiguredMultiRate => Kind::MultiRateWake,
         _ => Kind::Command,
     };
+    let wake_score = if signal == Signal::WeakWake {
+        0.59
+    } else {
+        0.99
+    };
     h.capture_scripted(
         v1::AudioUtterance {
-            utterance_id: id.into(),
+            utterance_id: TURN.into(),
             room_id: "living".into(),
             capture_epoch: EPOCH,
             kind: kind.into(),
             rms: 0.08,
-            wake_score: if signal == Signal::WeakWake {
-                0.59
-            } else {
-                0.99
-            },
+            wake_score,
             uncontested_wake: !matches!(signal, Signal::Tied | Signal::Contested),
             ambiguous_source: matches!(signal, Signal::Tied | Signal::Ambiguous),
             leading_speech_cut: signal == Signal::Cut,
@@ -206,7 +230,12 @@ async fn exercise_in(
         }],
     )
     .await?;
-    let initial = event(&mut events, Event::Turn, id).await?;
+    if signal != Signal::UnconfiguredMultiRate && wake_score >= h.config.core.audio.wake_threshold {
+        let wake = next_event(&mut events, &mut published, Event::Wake).await?;
+        let payload: Value = serde_json::from_str(&wake.payload_json)?;
+        assert_eq!(payload, json!({"event":"acoustic_wake"}));
+    }
+    let initial = next_event(&mut events, &mut published, Event::Turn).await?;
     let turn: Value = serde_json::from_str(&initial.payload_json)?;
     let admitted = turn["admitted"].as_bool().ok_or("missing verdict")?;
     if signal == Signal::UnconfiguredMultiRate {
@@ -221,47 +250,45 @@ async fn exercise_in(
         // The last audio chunk precedes the receipt. Wait for Brain to
         // publish the result and patch playback_status before reading it.
         for status in ["started", "completed"] {
-            let entry = event(&mut events, Event::Tts, id).await?;
+            let entry = next_event(&mut events, &mut published, Event::Tts).await?;
             let payload: Value = serde_json::from_str(&entry.payload_json)?;
-            assert_eq!(payload["status"], status, "{entry:?}");
-            if session != Session::Review {
-                assert_eq!(payload, json!({"status":status}));
-            }
+            // The fixed no-change prompt is on the operator notice list.
+            let expected = if text == NO_CHANGE {
+                json!({"status":status,"text":NO_CHANGE})
+            } else {
+                json!({"status":status})
+            };
+            assert_eq!(payload, expected);
         }
         Some(text)
     } else {
         None
     };
-    if !admitted || session != Session::Review {
+    assert_history_permissions(&mut h).await?;
+    let before = conversations(&mut h).await?;
+    let preview =
+        admitted && (primary == ORDER || matches!(answer.as_deref(), Some(NO_CHANGE | DENIED)));
+    if !preview {
         absent_words(&turn, primary, shadow);
-    }
-    // Observe the publication source too. A skipped follow-up emits no
-    // event to await and event() would discard an unexpected turn ID.
-    let mut later = h.brain.events.subscribe();
-    if session != Session::Review {
-        let denied = h
-            .client
-            .list_conversations(v1::ListConversationsRequest {
-                actor: Some(actor(Role::Operator, &[P::DiagnosticsRead])),
-                ..Default::default()
-            })
-            .await
-            .err()
-            .ok_or("diagnostics actor read history")?;
-        assert_eq!(denied.code(), Code::PermissionDenied);
-        let before = conversations(&mut h).await?;
         absent_words(&before, primary, shadow);
-        assert_eq!(before, expected_history(&initial, &turn));
+    }
+    assert_eq!(
+        before,
+        expected_history(&initial, &turn, kind, primary, answer.as_deref(), preview)
+    );
+    // Ordinary imperatives and legacy chat have their own window rules.
+    // A private modal or its clarification cannot open one, even in Review.
+    if !preview && (admitted || session != Session::Review) {
         // The scripted fixture does not infer the parent. Supply its exact
         // ID and epoch so a mismatched parent cannot hide an open window.
         h.capture_clip(
-            "Apagá la luz",
+            FOLLOWUP,
             v1::AudioUtterance {
                 utterance_id: "after".into(),
                 room_id: "living".into(),
                 capture_epoch: EPOCH,
                 kind: Kind::FollowUp.into(),
-                follow_up_of: id.into(),
+                follow_up_of: TURN.into(),
                 ..Default::default()
             },
         )
@@ -287,28 +314,31 @@ async fn exercise_in(
             played.recv().await.is_none(),
             "unexpected playback: {primary}"
         );
-        // Only an enabled review may start idle comparisons later.
-        if session != Session::Review || signal == Signal::UnconfiguredMultiRate {
+        // Only an enabled review may start idle comparisons later. A
+        // second Command would consume the script even if it then failed.
+        while let Some(mode) = modes.recv().await {
             assert!(
-                modes.recv().await.is_none(),
-                "unexpected recognition: {primary}"
+                session == Session::Review
+                    && signal != Signal::UnconfiguredMultiRate
+                    && matches!(
+                        mode,
+                        SttMode::Ambient | SttMode::Review | SttMode::SignalTrial
+                    ),
+                "unexpected recognition: {mode:?} for {primary}"
             );
         }
     })
     .await?;
-    if session != Session::Review {
-        use tokio::sync::broadcast::error::TryRecvError;
-        assert!(
-            matches!(
-                later.try_recv(),
-                Err(TryRecvError::Closed | TryRecvError::Empty)
-            ),
-            "unexpected event after {session:?} turn"
-        );
-    }
+    assert!(
+        matches!(
+            published.try_recv(),
+            Err(TryRecvError::Closed | TryRecvError::Empty)
+        ),
+        "unexpected event after {session:?} turn"
+    );
     let requests = requests.lock().await;
     for tail in requests.iter() {
-        assert_eq!(tail.utterance_id, id);
+        assert_eq!(tail.utterance_id, TURN);
         assert_eq!(tail.room_id, "living");
         assert_eq!(tail.capture_epoch, EPOCH);
     }
@@ -328,6 +358,29 @@ async fn exercise_in(
     })
 }
 
+async fn assert_history_permissions(h: &mut Harness) -> Result {
+    for (reader, expected) in [
+        (None, Code::Unauthenticated),
+        (Some(actor(Role::Operator, &[])), Code::PermissionDenied),
+        (
+            Some(actor(Role::Operator, &[P::DiagnosticsRead])),
+            Code::PermissionDenied,
+        ),
+    ] {
+        let denied = h
+            .client
+            .list_conversations(v1::ListConversationsRequest {
+                actor: reader,
+                ..Default::default()
+            })
+            .await
+            .err()
+            .ok_or("history returned without conversations permission")?;
+        assert_eq!(denied.code(), expected);
+    }
+    Ok(())
+}
+
 async fn conversations(h: &mut Harness) -> Result<Value> {
     let history = h
         .client
@@ -340,37 +393,147 @@ async fn conversations(h: &mut Harness) -> Result<Value> {
     Ok(serde_json::from_str(&history.payload_json)?)
 }
 
-// The fixture clock is fixed. The only permitted changes to an admitted
-// private turn are the two receipts, the last-action summary and playback.
-fn expected_history(initial: &v1::LiveRuntimeEvent, turn: &Value) -> Value {
-    redacted(turn);
-    if turn["admitted"] == false {
+// Reconstruct the closed projection rather than trusting an arbitrary
+// event field just because it was also copied into the history.
+fn expected_history(
+    initial: &v1::LiveRuntimeEvent,
+    turn: &Value,
+    kind: Kind,
+    primary: &str,
+    answer: Option<&str>,
+    preview: bool,
+) -> Value {
+    if kind == Kind::MultiRateWake && turn["reason"] == "multi_rate_not_configured" {
+        // The exact pre-STT event is checked separately below.
+        assert!(answer.is_none());
         return json!([]);
     }
-    let mut routing = turn.clone();
-    routing["actions"] = json!([
-        {"entity_id":HALL, "operation":"turn_off", "status":"accepted", "detail":""},
-        {"entity_id":LIVING, "operation":"turn_on", "status":"accepted", "detail":""}
-    ]);
-    routing["executed_entity"] = json!(LIVING);
-    routing["executed_operation"] = json!("turn_on");
-    routing["executed_status"] = json!("accepted");
-    routing["executed_detail"] = json!("");
-    routing["executed_at_unix_ms"] = json!(initial.emitted_at_unix_ms);
+    assert!(turn["avg_logprob"].is_number() && turn["compression_ratio"].is_number());
+    assert!(
+        turn["path"]
+            .as_str()
+            .and_then(v1::PathType::from_str_name)
+            .is_some()
+    );
+    for field in ["reason", "wake_gate", "multi_rate_gate"] {
+        assert!(
+            turn[field].is_null()
+                || turn[field].as_str().is_some_and(|s| !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+        );
+    }
+    let mut routing = json!({
+        "kind":kind.as_str_name(), "admitted":answer.is_some(),
+        "transcript":preview.then_some(primary),
+        "normalized":preview.then(|| nexa_nlu::normalize_utterance(primary)),
+        "path":turn["path"], "reason":turn["reason"],
+        "wake_gate":turn["wake_gate"], "multi_rate_gate":turn["multi_rate_gate"],
+        "avg_logprob":turn["avg_logprob"], "compression_ratio":turn["compression_ratio"],
+    });
+    assert_eq!(turn, &routing);
+    let Some(answer) = answer else {
+        return json!([]);
+    };
     routing["playback_status"] = json!("completed");
+    if preview {
+        routing["reply"] = json!(answer);
+    }
+    match answer {
+        OVERLAP | UNVERIFIED => {} // A clarification has no action record.
+        NO_CHANGE | DENIED => {
+            // Only the later policy refusal records the proposed target.
+            let attributed = answer == DENIED;
+            if attributed {
+                routing["executed_entity"] = json!(LIVING);
+                routing["executed_operation"] = json!("turn_on");
+            }
+            routing["executed_status"] = json!("denied_action");
+            routing["actions"] = json!([{
+                "entity_id":attributed.then_some(LIVING),
+                "operation":attributed.then_some("turn_on"),
+                "status":"denied_action","detail":null,
+            }]);
+        }
+        _ => {
+            let off =
+                json!({"entity_id":HALL, "operation":"turn_off", "status":"accepted", "detail":""});
+            let on = json!({"entity_id":LIVING, "operation":"turn_on", "status":"accepted", "detail":""});
+            let actions = match answer {
+                "Mandé la orden." => vec![on],
+                "Mandé la orden. Mandé la orden." if primary == REVERSE => vec![on, off],
+                "Mandé la orden. Mandé la orden." => vec![off, on],
+                _ => panic!("unexpected modal reply"),
+            };
+            let last = &actions[actions.len() - 1];
+            routing["executed_entity"] = last["entity_id"].clone();
+            routing["executed_operation"] = last["operation"].clone();
+            routing["executed_status"] = json!("accepted");
+            routing["executed_detail"] = json!("");
+            routing["executed_at_unix_ms"] = json!(initial.emitted_at_unix_ms);
+            routing["actions"] = json!(actions);
+        }
+    }
     json!([{
-        "conversation_id":initial.conversation_id, "room_id":"living",
+        "conversation_id":TURN, "room_id":"living",
         "observed_at_unix_ms":initial.emitted_at_unix_ms, "routing":routing
     }])
 }
 
-fn absent_words(value: &Value, primary: &str, shadow: &str) {
-    // Check every level, including fields other than transcript/normalized.
-    let observed = words(&value.to_string());
-    for text in [primary, shadow, "Apagá la luz"] {
+fn contains_private_words(value: &Value, primary: &str, shadow: &str) -> bool {
+    // These words are distinctive in the fixtures and never occur as
+    // authorized operation codes, entity names, room IDs or diagnostics.
+    // The address and room labels alone would be ambiguous sentinels.
+    let observed = words(&value.to_string().replace('_', " "));
+    [primary, shadow, FOLLOWUP].iter().any(|text| {
         let needle = words(text);
-        assert!(needle.is_empty() || !observed.contains(&needle), "{value}");
+        !needle.is_empty()
+            && (observed.contains(&needle)
+                || needle.split_whitespace().any(|word| {
+                    matches!(
+                        word,
+                        "podes"
+                            | "podrias"
+                            | "apagar"
+                            | "pagar"
+                            | "encender"
+                            | "prender"
+                            | "apaga"
+                            | "prende"
+                            | "luz"
+                            | "luces"
+                    ) && observed.split_whitespace().any(|found| found == word)
+                }))
+    })
+}
+
+fn absent_words(value: &Value, primary: &str, shadow: &str) {
+    assert!(!contains_private_words(value, primary, shadow), "{value}");
+}
+
+#[test]
+fn private_sentinels_cover_either_clause_shadow_and_followup() {
+    for fragment in [
+        "¿podés apagar la luz del hall y prender la luz?",
+        "apagar la luz del hall",
+        "prender la luz",
+        "PODRÍAS",
+        "encender",
+        "luz la prendER",
+        "apagar_la_luz",
+        "APAGÁ",
+    ] {
+        let leak = json!([{"routing":{"hidden":[fragment]}}]);
+        assert!(
+            contains_private_words(&leak, REQUEST, REVERSE),
+            "{fragment}"
+        );
     }
+    absent_words(
+        &json!({"room_id":"living", "entity_id":HALL, "operation":"turn_off"}),
+        REQUEST,
+        REVERSE,
+    );
 }
 
 fn redacted(turn: &Value) {
@@ -420,15 +583,25 @@ async fn no_effect(primary: &str, shadow: &str, signal: Signal) -> Result<Observ
     no_effect_or_reply(primary, shadow, signal, None).await
 }
 
-// Only the listed older conversational routes may speak. An earlier
-// silent rejection is safe too. Neither can send even the first clause.
+// The listed controls must exercise the established response path. A
+// silent rejection cannot demonstrate refusal of the model proposal.
 async fn no_effect_or_reply(
     primary: &str,
     shadow: &str,
     signal: Signal,
     permitted: Option<&str>,
 ) -> Result<Observation> {
-    let got = exercise(primary, shadow, signal).await?;
+    no_effect_in(primary, shadow, signal, Session::Review, permitted).await
+}
+
+async fn no_effect_in(
+    primary: &str,
+    shadow: &str,
+    signal: Signal,
+    session: Session,
+    permitted: Option<&str>,
+) -> Result<Observation> {
+    let got = exercise_in(primary, shadow, signal, session).await?;
     assert!(
         got.sent.is_empty(),
         "{primary} / {shadow} {signal:?}: {got:?}"
@@ -437,9 +610,12 @@ async fn no_effect_or_reply(
         got.turn["admitted"] == false || got.turn["path"] != "PATH_TYPE_COMPOUND",
         "{primary} / {shadow} {signal:?}: {got:?}"
     );
-    if got.turn["admitted"] == true {
-        let expected = permitted
-            .ok_or_else(|| format!("unexpected admission: {primary} / {shadow} {got:?}"))?;
+    assert_eq!(
+        got.turn["admitted"],
+        permitted.is_some(),
+        "{primary} / {shadow}: {got:?}"
+    );
+    if let Some(expected) = permitted {
         assert_eq!(got.answer.as_deref(), Some(expected), "{got:?}");
         assert_eq!(got.tails, 0, "{got:?}");
         match expected {
@@ -547,6 +723,50 @@ async fn guest_and_legacy_modes_never_bypass_verification_or_grant_followup() ->
             redacted(&got.turn);
             assert!(got.answer.is_none() && got.sent.is_empty(), "{got:?}");
             assert_eq!((got.tails, got.model_requests), (0, 0), "{got:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_clarifications_and_tail_vetoes_never_grant_followup_outside_review() -> Result {
+    for session in [Session::Guest, Session::Legacy] {
+        for (signal, answer) in [
+            (Signal::SharedLamp, OVERLAP),
+            (Signal::NoSecondGrant, UNVERIFIED),
+        ] {
+            no_effect_in(REQUEST, REQUEST, signal, session, Some(answer)).await?;
+        }
+        for (signal, reason) in [
+            (Signal::Continued, "speech_continued"),
+            (Signal::Unknown, "speech_tail_unavailable"),
+        ] {
+            let got = no_effect_in(REQUEST, REQUEST, signal, session, None).await?;
+            assert_eq!(
+                got.turn["reason"], reason,
+                "{session:?} {signal:?}: {got:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_chat_still_refuses_both_model_proposals_outside_review() -> Result {
+    // These pre-existing routes retain the operator preview and their
+    // own conversational window policy, unlike the private modal path.
+    for session in [Session::Guest, Session::Legacy] {
+        for (text, answer) in [
+            (
+                "Nexa, ¿podés apagar la luz del hall y ¿prender la luz?",
+                DENIED,
+            ),
+            (
+                "Nexa, ¿podés pagar la luz del hall y prender la luz?",
+                NO_CHANGE,
+            ),
+        ] {
+            no_effect_in(text, text, Signal::Clear, session, Some(answer)).await?;
         }
     }
     Ok(())
