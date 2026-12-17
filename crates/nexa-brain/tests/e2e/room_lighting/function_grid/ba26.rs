@@ -39,6 +39,7 @@ enum Outcome {
     Clarify,
     Silent(&'static str),
     NoChange,
+    NoPlan,
     Query,
     Denied,
 }
@@ -200,6 +201,25 @@ async fn probe(
             assert_eq!(r.detail, "Policy(Denied)");
             assert!(r.effects.is_empty());
         }
+        Outcome::NoPlan => {
+            // An explicit request for the pair is not permission to
+            // silently downgrade it to just the otherwise-granted lamp.
+            assert!(receipts.is_empty());
+            assert_eq!(model, 0);
+            if admitted {
+                assert!(matches!(
+                    reply,
+                    Some(
+                        "¿A qué dispositivo te referís?"
+                            | REPEAT
+                            | "No hice cambios en la casa."
+                            | "No pude enviar la orden."
+                    )
+                ));
+            } else {
+                assert!(turn["reason"].as_str().is_some_and(|r| !r.is_empty()));
+            }
+        }
         Outcome::Clarify => {
             assert!(admitted && receipts.is_empty());
             assert_eq!(turn["path"], LightOff.path());
@@ -319,3 +339,8 @@ case!(
     Office,
     Silent("non_immediate:negation")
 );
+
+// Only the virtual binding changes relative to bound_off and bound_on.
+// The individual lamp still works under the same grants in unbound_lamp.
+case!(unbound_off, OFF, RoomOff, Unbound, NoPlan);
+case!(unbound_on, ON, RoomOn, Unbound, NoPlan);
