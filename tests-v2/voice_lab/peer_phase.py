@@ -37,6 +37,14 @@ SOFT_BASE = "f8503a22d862d7a63005a9c36b518c3e827e81965667d127a77da9ffa29b1a86"
 # measures the HF6 inputs only. It cannot measure contention between bands.
 SOFT_VOICE_BASE = "b75d380e9bd5c710fe01c18adaeeeebe00d64d4b709a99a156c874251aa959c8"
 SOFT_CHANNEL = "dc28b4fed137df2fe945439d5e195f84ec0a980cf653ab252ee5e55cb1b4278e"
+# 812fd75d. A second measurement on the same S16 input must not change
+# HF6 selection. Pin its counter, the raw reader and their shared writer.
+RAW_BASE = "0097fe71f6b72cf379787c7a3f518dcd043755b4a2e0ad143cdddc0bf072219f"
+RAW_FILES = {
+    "channel_comparison.rs": "54cc870042da6f530adbb87a7c57999968939d3dbeb544f34b06a58c14b3bf05",
+    "channel_comparison/s16.rs": "3b8e3251b541db51b5711a8fe834c30f4c4da435c58e469054ad35dbe682ae3a",
+    "paired/incomplete/coverage/floor/raw.rs": "9633e35d3b3406610a9d14335c258a3a772cac1404f656ef85dae4f1e77acd35",
+}
 ORT = "1.24.3"
 ITEMS = {
     0: "on",
@@ -71,7 +79,15 @@ def _source():
     paths.extend([exp.LAB / "peer_voice.py", exp.LAB / "PEER_VOICE.md"])
     baseline = {p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in paths}
     signature = sha(encode(baseline))
-    if signature in (SOFT_BASE, SOFT_VOICE_BASE):
+    if signature == RAW_BASE:
+        for relative, pin in RAW_FILES.items():
+            path = base / relative
+            require(
+                path.is_file() and not path.is_symlink() and exp.digest(path) == pin,
+                "hf6_raw",
+            )
+            baseline[path.relative_to(exp.ROOT).as_posix()] = pin
+    elif signature in (SOFT_BASE, SOFT_VOICE_BASE):
         channel = base / "channel_comparison.rs"
         key = channel.relative_to(exp.ROOT).as_posix()
         baseline[key] = exp.digest(channel)
