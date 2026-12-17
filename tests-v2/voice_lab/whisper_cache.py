@@ -260,6 +260,7 @@ def main(argv=None):
     try:
         print(run(args.root, args.out, args.seal))
     except (
+        ImportError,
         Invalid,
         ValueError,
         TypeError,
