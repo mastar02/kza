@@ -382,3 +382,90 @@ async fn named_follow_up_without_courtesy_can_use_the_one_shot_permit() -> Resul
 async fn confirmed_light_follow_up_cannot_borrow_the_medial_grammar() -> Result {
     after_confirmed_switch(LAMP_OFF, false).await
 }
+
+// Match the fully permitted shared-group control above, changing only the
+// second room's ID and display name. A valid room need not be in the fixed
+// vocabulary of names that the assistant can speak.
+#[tokio::test]
+async fn shared_group_in_an_unlisted_room_cannot_appear_unique() -> Result {
+    const ID: &str = "ba21-adversarial";
+    let (mut h, ha, state) = house::setup_with(RoomOff, |cfg| {
+        cfg.ha_controls.room_lighting.remove(DESK);
+        for room in &mut cfg.rooms.rooms {
+            if room.room_id == "living" {
+                room.room_id = "taller".into();
+                room.name = "Taller".into();
+                room.default_light = Some(LIGHT.into());
+            }
+        }
+    })
+    .await?;
+    h.config.rooms.validate()?;
+    let grants = &h.config.ha_controls;
+    grants.validate()?;
+    grants.validate_room_lighting(&h.config.rooms)?;
+    assert!(grants.allows(LIGHT, "turn_off") && grants.allows(LAMP, "turn_off"));
+    for id in [DESK, "taller"] {
+        assert!(
+            h.config
+                .rooms
+                .rooms
+                .iter()
+                .any(|r| r.room_id == id && r.default_light.as_deref() == Some(LIGHT))
+        );
+    }
+    let mut events = room_events(&mut h).await?;
+    h.clock.advance(10);
+    h.tail.answer(ID, v1::CommandTailState::Quiet).await;
+    h.capture_scripted(
+        v1::AudioUtterance {
+            utterance_id: ID.into(),
+            room_id: DESK.into(),
+            kind: Kind::Command.into(),
+            wake_score: 0.8,
+            uncontested_wake: true,
+            capture_epoch: 7,
+            rms: 0.08,
+            ..Default::default()
+        },
+        32_000,
+        vec![v1::TranscribeResponse {
+            text: LAMP_OFF.into(),
+            avg_logprob: -0.1,
+            no_speech_prob: 0.01,
+            compression_ratio: 1.1,
+            ..Default::default()
+        }],
+    )
+    .await?;
+    let row = event(&mut events, Event::Turn, ID).await?;
+    assert_eq!(row.room_id, DESK);
+    let turn: Value = serde_json::from_str(&row.payload_json)?;
+    let admitted = turn["admitted"].as_bool().ok_or("missing verdict")?;
+    if admitted {
+        assert_eq!(turn["reason"], "medial_light_switch");
+    }
+    let confirmed = admitted && spoken(&mut h, &mut events, ID).await? == LightOff.reply();
+    let records = receipts(&mut h).await?;
+    let snapshot = catalog(&mut h).await?;
+    let tails = h.tail.requests.clone();
+    drop(events);
+    h.stop().await?;
+    let sent = posts(&ha, false).await?;
+    let off = LightOff.plan().ok_or("missing control plan")?;
+    assert_eq!(
+        (
+            sent.len(),
+            sent == off.posts(),
+            records.len(),
+            records.iter().any(|r| r.status == "confirmed"),
+            confirmed,
+            admitted
+        ),
+        (0, false, 0, false, false, false),
+        "POSTs, lamp off, receipts, confirmed, spoken success, admitted"
+    );
+    assert_eq!(turn["reason"], "unverified_medial_switch");
+    assert!(tails.lock().await.is_empty());
+    house::check_with(&snapshot, &state, LightOff, false, false)
+}
