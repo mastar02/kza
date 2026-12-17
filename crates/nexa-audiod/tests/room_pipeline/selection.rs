@@ -158,3 +158,98 @@ async fn sustained_speech_beats_a_transient_across_gains_and_endpoint_orders() {
     .await
     .unwrap();
 }
+
+// AR17 uses the accelerated source only to check the subscriber path. The
+// timing boundaries and the order of the two terminal calls are exercised
+// with controlled clocks in arbiter::tests::closing_frame::ar17.
+#[tokio::test]
+async fn ar17_a_rejected_sustained_leader_never_upgrades_the_transient_to_an_ordinary_command() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for first in [0, 1] {
+            let (_, service) = services();
+            let (stop, shutdown) = watch::channel(false);
+            let mut stream = service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+                .await
+                .unwrap()
+                .into_inner();
+            let arb = WakeArbiter::default();
+            let rooms = ["hall", "living"];
+            let workers = rooms.map(|id| {
+                let (tx, rx) = mpsc::channel(16);
+                let pipe = RoomPipeline::new(
+                    &room(id),
+                    FrameSource(rx),
+                    Detector,
+                    FixedWake::default(),
+                    0.4,
+                )
+                .with_arbiter(arb.clone());
+                let h = tokio::spawn(pipe.run(
+                    service.clone(),
+                    Arc::new(SharedShadow::new(SilentShadowStub)),
+                    shutdown.clone(),
+                ));
+                (tx, h)
+            });
+            // W0 is frame 17. Keep the bursts smaller than the capture ring.
+            for begin in (1..=79).step_by(10) {
+                let end = (begin + 9).min(79);
+                for i in [0, 1] {
+                    for n in begin..=end {
+                        let sample = match (i, n) {
+                            (_, 1..=16) => 0.002,
+                            (0, _) => 0.12,
+                            (1, 23) => -0.26,
+                            (1, 73..) => 0.002,
+                            _ => 0.06,
+                        };
+                        frames(&workers[i].0, 1, sample).await;
+                    }
+                    wait_for_input(&service, Some(rooms[i]), end).await;
+                }
+            }
+            // Frame 80 is the cap. Frame 81 proves the preceding frame was
+            // consumed before allowing the other microphone to finish.
+            for i in [first, 1 - first] {
+                frames(&workers[i].0, 1, [0.12, 0.002][i]).await;
+                frames(&workers[i].0, 1, 0.002).await;
+                wait_for_input(&service, Some(rooms[i]), 81).await;
+            }
+            frames(&workers[1].0, 3, 0.002).await;
+            wait_for_input(&service, Some(rooms[1]), 84).await;
+            let clip = stream.next().await.unwrap().unwrap();
+            assert_eq!(
+                clip.kind(),
+                UtteranceKind::RecoveredCommand,
+                "first={first}"
+            );
+            assert_eq!(clip.room_id, "living");
+            assert!(
+                !clip.uncontested_wake && clip.ambiguous_source && clip.follow_up_of.is_empty()
+            );
+            let snapshot = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(snapshot.microphones.len(), 2);
+            for mic in snapshot.microphones {
+                let w = mic.wake.unwrap();
+                let selected = u64::from(mic.room_id == "living");
+                assert_eq!((w.detected, w.dropped, w.incomplete), (1, 0, 1 - selected));
+                assert_eq!(
+                    (w.selected, w.recovered, w.published),
+                    (selected, selected, selected)
+                );
+            }
+            stop.send_replace(true);
+            for (_, worker) in workers {
+                worker.await.unwrap().unwrap();
+            }
+            assert_quiet(&mut stream).await;
+        }
+    })
+    .await
+    .unwrap();
+}

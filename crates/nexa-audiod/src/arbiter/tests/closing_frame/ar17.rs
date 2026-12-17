@@ -223,3 +223,79 @@ fn new_measured_speech_can_overtake_a_rejected_leader_but_not_localize() {
     assert_eq!(result, ArbitrationOutcome::Won);
     assert!(hold.is_none() && evidence.ambiguous && !evidence.alone);
 }
+
+#[test]
+fn unmeasured_distant_noise_retains_the_existing_non_rescue_policy() {
+    // No sustained voice in the capped room. Beyond 1500 ms its peak only
+    // participates in the live comparison, never in a late recovery.
+    for offset in [1501, 1520] {
+        for early in [false, true] {
+            let route = clash(
+                [LONG, SHORT],
+                offset,
+                (STRONG.0, 0.3),
+                0,
+                early,
+                Standby::Available,
+            );
+            let expected = if early {
+                Route::Ordinary(SourceEvidence {
+                    alone: false,
+                    ambiguous: true,
+                })
+            } else {
+                Route::Suppressed
+            };
+            assert_eq!(route, expected);
+        }
+    }
+}
+
+#[test]
+fn a_higher_wake_score_can_win_the_voice_tie_despite_registering_last() {
+    for reject_first in [true, false] {
+        let arb = WakeArbiter::default();
+        let t = Instant::now();
+        let capped = voiced(&arb, LONG, t, MEDIUM.0);
+        let short = arb.begin(SHORT, t, 0.95, 0.26);
+        for _ in 0..3 {
+            short.observe_frame(MEDIUM.0, MEDIUM.1, 0.01);
+        }
+        let mut peer = Some(capped);
+        if reject_first {
+            peer.take().expect("live claim").reject_endpoint();
+        }
+        let (outcome, hold, evidence) =
+            short.finish_capture(MEDIUM.0, t + Duration::from_secs(5), true);
+        assert_eq!(outcome, ArbitrationOutcome::Won);
+        assert!(evidence.ambiguous && !evidence.alone && hold.is_none());
+        if let Some(peer) = peer {
+            peer.reject_endpoint();
+        }
+    }
+}
+
+#[test]
+fn neither_device_loss_nor_a_third_room_can_release_a_two_room_reserve() {
+    for third in [true, false] {
+        let arb = WakeArbiter::default();
+        let t = Instant::now();
+        let peer = voiced(&arb, LONG, t, STRONG.0);
+        let short = voiced(&arb, SHORT, t, MEDIUM.0);
+        short.observe_frame(0.26, 0.02, 0.01);
+        let end = t + Duration::from_secs(4);
+        let (outcome, hold, _) = short.finish_capture(MEDIUM.0, end, true);
+        assert_eq!(outcome, yielded_to(LONG));
+        let hold = hold.expect("two live rooms");
+        if third {
+            peer.reject_endpoint();
+            drop(arb.begin("hall", end, 0.81, 0.03));
+        } else {
+            drop(peer);
+        }
+        assert_eq!(
+            hold.poll(end + Duration::from_millis(80), false),
+            Some(yielded_to(LONG))
+        );
+    }
+}
