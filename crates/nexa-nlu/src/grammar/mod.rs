@@ -2,6 +2,7 @@
 
 use crate::normalize::{strip_head, words};
 
+pub use explicit_settings::direct_light_color;
 pub use guards::InferredActionLimit;
 pub(crate) use guards::{
     has_deferral_time, inferred_action_limit, inferred_home_command, negative_light_switch,
@@ -16,6 +17,7 @@ pub(crate) use rooms::ROOM_PREPS;
 
 use rooms::ROOMS;
 
+mod explicit_settings;
 mod guards;
 mod lexicon;
 mod light;
@@ -211,6 +213,19 @@ impl CommandGrammar {
     /// Parse a device command with explicit targets taking precedence over capturing room.
     pub fn parse(&self, text: &str, source_room: Option<&str>) -> GrammarMatch {
         parse_core(&strip_head(text, &self.wake_words), source_room)
+    }
+}
+
+/// The router retains the complete normalized surface. Compound clauses
+/// and model proposals only use `parse_core`, never this additional rule.
+pub(crate) fn parse_direct(
+    normalized_text: &str,
+    core: &str,
+    source_room: Option<&str>,
+) -> GrammarMatch {
+    match parse_core(core, source_room) {
+        GrammarMatch::Unclaimed => explicit_settings::parse(normalized_text, core, source_room),
+        prior => prior,
     }
 }
 
