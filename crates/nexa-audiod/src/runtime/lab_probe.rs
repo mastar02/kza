@@ -23,6 +23,7 @@ pub(super) struct Frame<'a> {
     pub prefix: PrefixGuard,
     pub origin: Option<FrameOrigin>,
     pub observed: AmbientStamp,
+    pub time: FrameTime,
     pub arbiter: &'a WakeArbiter,
     pub guard: &'a AmbientGuard,
     pub tails: &'a Monitor<'a>,
@@ -126,6 +127,7 @@ impl Probe {
                 }
                 rec.append_stamped(f.samples, Some(origin));
                 rec.sample_span?;
+                rec.quiet_proof.as_mut()?.extend_capture(f.time);
                 let d = endpoint.observe(f.rms, Some(f.speech), duration);
                 if d == EndpointDecision::Listening {
                     Stage::Listening(clip)
@@ -190,7 +192,7 @@ impl Frame<'_> {
         if rec.leading_speech_cut {
             return None;
         }
-        rec.quiet_proof = Some(proof);
+        rec.quiet_proof = Some(proof.with_capture(self.time));
         rec.onset_samples = kept.saturating_sub(WAKE_PREROLL_FRAMES) * FRAME_SAMPLES;
         for (prior, _, stamp) in self.history {
             rec.append_stamped(prior, *stamp);

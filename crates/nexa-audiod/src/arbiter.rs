@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::dsp::{FRAME_SAMPLES, frame_duration};
 
+mod delivery;
 #[cfg(feature = "voice-lab")]
 mod room_veto_lab;
 #[cfg(feature = "voice-lab")]
@@ -28,6 +29,7 @@ const RESERVE_WINDOW: Duration = Duration::from_millis(2_500);
 /// election. Arrival at the PCM queue provides an additional duplicate veto.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameTime {
+    epoch: u64,
     decided: Instant,
     arrived: Instant,
     prefix: Option<(Instant, Instant)>,
@@ -37,6 +39,7 @@ pub(crate) struct FrameTime {
 impl FrameTime {
     pub(crate) fn new(decided: Instant, arrived: Instant) -> Self {
         Self {
+            epoch: 0,
             decided,
             arrived: arrived.min(decided),
             prefix: None,
@@ -50,6 +53,11 @@ impl FrameTime {
         let mut frame = Self::new(decided, arrival.unwrap_or(fallback));
         frame.measured &= arrival.is_some();
         frame
+    }
+
+    pub(crate) fn in_epoch(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
     }
 
     /// A prefix cannot shift the trigger clock or increase the live rank.
@@ -224,6 +232,7 @@ struct Claim {
     capture: CaptureWindow,
     // Keep a witnessed winner even if it ages out during a stalled endpoint.
     captured_by: Option<String>,
+    transfers: delivery::Witnesses,
     peak_rms: f32,
     last_voice: [f32; 2],
     sustained_voice: f32,
@@ -440,6 +449,7 @@ struct State {
     next_id: u64,
     last_activity: Option<Instant>,
     claims: Vec<Claim>,
+    deliveries: delivery::History,
     reserve: Option<Reserve>,
     group: Option<Group>,
 }
@@ -598,10 +608,11 @@ pub struct WakeClaim {
     arbiter: WakeArbiter,
     id: u64,
     settled: bool,
+    in_flight: Option<Box<delivery::InFlight>>,
 }
 
-/// Read-only evidence for a secondary detector. It is never registered
-/// as a claim, cannot cancel a reserve and cannot make a primary yield.
+/// Evidence for a secondary detector. Never a contender or a reserve.
+/// Only the final handoff can veto a second delivery of the same capture.
 #[derive(Debug)]
 pub(crate) struct QuietProof {
     #[cfg(feature = "voice-lab")]
@@ -609,6 +620,7 @@ pub(crate) struct QuietProof {
     arbiter: WakeArbiter,
     generation: u64,
     started: Instant,
+    capture: Option<(u64, CaptureWindow)>,
 }
 
 impl QuietProof {
@@ -656,6 +668,7 @@ impl WakeArbiter {
             arbiter: self.clone(),
             generation: state.next_id,
             started: now,
+            capture: None,
         })
     }
 
@@ -682,6 +695,7 @@ impl WakeArbiter {
         lead: [f32; 2],
     ) -> WakeClaim {
         let FrameTime {
+            epoch,
             decided: now,
             arrived,
             prefix,
@@ -722,6 +736,8 @@ impl WakeArbiter {
         #[cfg(feature = "voice-lab")]
         let trial = state.new_entry(room_id, now);
         let captured_by = recorded_winner(&state.claims, room_id, capture).map(str::to_owned);
+        let transfers = state.deliveries.snapshot(room_id, epoch, now, capture);
+        let in_flight = transfers.pending(capture);
         state.claims.push(Claim {
             #[cfg(feature = "voice-lab")]
             trial,
@@ -744,6 +760,7 @@ impl WakeArbiter {
             completed_at: None,
             capture,
             captured_by,
+            transfers,
             peak_rms: sanitize(initial_rms),
             last_voice: lead.map(sanitize),
             sustained_voice: 0.,
@@ -759,6 +776,7 @@ impl WakeArbiter {
             arbiter: self.clone(),
             id,
             settled: false,
+            in_flight,
         }
     }
 
@@ -938,7 +956,8 @@ impl WakeArbiter {
         let already_won = current
             .captured_by
             .as_deref()
-            .or_else(|| recorded_winner(&state.claims, &current.room_id, current.capture));
+            .or_else(|| recorded_winner(&state.claims, &current.room_id, current.capture))
+            .or_else(|| current.transfers.winner(current.capture));
         let duplicate = already_won.is_some();
         let (preferred, blocked_by, eligible) = if let Some(room) = already_won {
             (room.to_owned(), None, false)
@@ -1077,6 +1096,14 @@ impl WakeClaim {
     pub fn finish(mut self, final_rms: f32, now: Instant) -> ArbitrationOutcome {
         self.settled = true;
         self.arbiter.finish(self.id, final_rms, now.into(), false).0
+    }
+
+    /// Only a synchronous publication already in progress when we began
+    /// can still fail. Do not hold the arbiter while resolving that case.
+    pub(crate) async fn settle_delivery(&mut self, end: FrameTime) {
+        if let Some(transfer) = self.in_flight.take() {
+            transfer.settle(end.arrived).await;
+        }
     }
 
     /// Decide once, under the same lock, even when standby is disabled.

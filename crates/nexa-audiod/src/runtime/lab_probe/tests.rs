@@ -97,6 +97,7 @@ fn simulate(count: u64, mut edit: impl FnMut(u64, &mut Tick)) -> Option<Result> 
             prefix,
             origin,
             observed,
+            time: observed.at.into(),
             arbiter: &arbiter,
             guard: &guard,
             tails: &tails,

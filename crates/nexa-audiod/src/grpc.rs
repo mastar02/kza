@@ -22,6 +22,7 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::arbiter::QuietProof;
 use crate::barge_in::{BargeIn, Evidence};
 use crate::capture_seal::{
     CaptureError, CapturePhase, SharedCapture, change_capture, running_epoch,
@@ -390,6 +391,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         generation: Option<u64>,
         mut utterance: AudioUtterance,
         totals: Option<crate::channel_comparison::Totals>,
+        verified: Option<QuietProof>,
     ) -> Result<bool, Status> {
         let demand = self.ambient_demand.borrow();
         if generation.is_none() || demand.generation() != generation {
@@ -401,7 +403,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         } else if let (Some(hub), Some(pair)) = (&self.paired, totals) {
             hub.note(&utterance, pair);
         }
-        self.publish_utterance(utterance)
+        self.publish_checked(utterance, verified)
     }
 
     pub(crate) fn capture_counters(&self) -> Arc<CaptureCounters> {
@@ -622,6 +624,14 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
 
     /// Publish only while the capture's original ingress epoch remains open.
     pub fn publish_utterance(&self, utterance: AudioUtterance) -> Result<bool, Status> {
+        self.publish_checked(utterance, None)
+    }
+
+    fn publish_checked(
+        &self,
+        utterance: AudioUtterance,
+        verified: Option<QuietProof>,
+    ) -> Result<bool, Status> {
         let room_id = utterance.room_id.clone();
         let utterance_id = utterance.utterance_id.clone();
         let origin = utterance.kind();
@@ -646,7 +656,18 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         } else {
             &self.utterances
         };
-        let sent = channel.send(utterance);
+        let sent = if let Some(proof) = verified {
+            let Some(result) = proof.send_if_current(&room_id, utterance.capture_epoch, || {
+                channel.send(utterance)
+            }) else {
+                drop(capture);
+                self.drop_command(&room_id, WakeDrop::InvalidProof);
+                return Ok(false);
+            };
+            result
+        } else {
+            channel.send(utterance)
+        };
         drop(capture);
         match sent {
             Ok(subscribers) => {

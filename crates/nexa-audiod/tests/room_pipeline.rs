@@ -37,6 +37,8 @@ mod publication;
 mod quiet_pressure;
 #[path = "room_pipeline/recovery.rs"]
 mod recovery;
+#[path = "room_pipeline/secondary_commit.rs"]
+mod secondary_commit;
 #[path = "room_pipeline/selection.rs"]
 mod selection;
 #[path = "room_pipeline/vad_mask.rs"]
