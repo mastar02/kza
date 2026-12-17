@@ -122,6 +122,8 @@ def test_exact_replicas_reload_and_keep_exclusions(example):
     "case",
     [
         "transfer",
+        "cases",
+        "journey_rows",
         "slots",
         "diagnostics",
         "agenda",
@@ -141,6 +143,8 @@ def test_invalid_input_is_never_published(example, case):
     inputs = PINS
     if case == "transfer":
         e.bank.before = {}
+    elif case in ("cases", "journey_rows"):
+        setattr(e.bank, case, [])
     elif case == "slots":
         e.bank.slots.pop()
     elif case == "diagnostics":
@@ -163,7 +167,16 @@ def test_invalid_input_is_never_published(example, case):
         replica = True
     elif case == "pins":
         inputs = (PINS[0], PINS[0])
-    with pytest.raises(Invalid):
+    code = {
+        "index": "wn8f_replica",
+        "pins": "wn6f_pins",
+        "targets": "wn6_label",
+        "order": "wn6_offset",
+        "history": "wn8f_parameters",
+        "nan": "wn8f_parameters",
+        "bool": "wn8f_parameters",
+    }.get(case, "wn8f_population")
+    with pytest.raises(Invalid, match=f"^{code}$"):
         fit.run("cpu", e.root, inputs, replica)
     assert not list(e.root.iterdir())
 
@@ -196,3 +209,62 @@ def test_tampered_evidence(example, kind, monkeypatch):
         monkeypatch.setattr(fit.model, "dump", lambda *_: b"changed")
     with pytest.raises(Invalid):
         fit.verified("cpu", e.root, PINS, digest, GIT)
+
+
+@pytest.mark.parametrize("drift", [None, 1, 2, "code"])
+def test_real_end_checks_both_encoder_receipts(tmp_path, monkeypatch, drift):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    runner = fit.source()
+    stamps = []
+    monkeypatch.setattr(
+        fit.cache.inputs, "unchanged", lambda root: stamps.append("bank")
+    )
+    monkeypatch.setattr(
+        fit.cache.fa.si, "weights", lambda root: stamps.append("assets")
+    )
+    monkeypatch.setattr(fit.cache, "runtime", lambda root: stamps.append("env"))
+    digests = []
+    for i in (1, 2):
+        folder = fit.cache._folder(root, "fit", i)
+        folder.mkdir(mode=0o700)
+        p = folder / fit.cache.REPORT
+        raw = encode({"replica": i})
+        digests.append(sha(raw))
+        p.write_bytes(b"replaced" if drift == i else raw)
+        p.chmod(0o600)
+    if drift == "code":
+        runner["network"] = "5" * 64
+    if drift is None:
+        fit._unchanged(root, digests, runner)
+    else:
+        with pytest.raises(
+            Invalid, match="wn8f_changed" if drift == "code" else "ac7_seal"
+        ):
+            fit._unchanged(root, digests, runner)
+    assert stamps == ["bank", "assets", "env"]
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_keep_selects_retained_memory_only(tmp_path, monkeypatch, drift):
+    # Even --verify with keep=1 inspects the *other* matrix receipt.
+    e = NS(slots=["one"])
+    seen = []
+
+    def inspect(folder, pin, identity, slots, keep):
+        i = identity[-1]
+        assert slots is e.slots
+        seen.append((i, keep))
+        return ("7" * 64 if drift and i == 2 else SEAL), ([i] if keep else [])
+
+    monkeypatch.setattr(fit.cache, "_start", lambda *_: ((), {}, {}, {}, e))
+    monkeypatch.setattr(fit.cache, "_inspect", inspect)
+    monkeypatch.setattr(fit.cache, "_end", lambda *_: None)
+    monkeypatch.setattr(fit.store, "locked", lambda *_: None)
+    args = (tmp_path, "fit", fit.AGENDA, PINS, fit.CACHED_BY)
+    if drift:
+        with pytest.raises(Invalid, match="wn8_drift"):
+            fit.cache.verified(*args, keep=1)
+    else:
+        assert fit.cache.verified(*args, keep=1) == (e, [1], SEAL)
+    assert seen == [(1, True), (2, False)]
