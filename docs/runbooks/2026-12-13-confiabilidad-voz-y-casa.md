@@ -2145,6 +2145,74 @@ y [las mediciones de 2.5.46](../research/2026-12-15-nexa-laboratorio-de-voz.md#m
    captura. En esa versión se pierde la protección de publicación tardía,
    la nueva forma de pedir dos luces y la distribución por bandas.
 
+### Explicar un pedido incompleto y el nivel de ambos canales
+
+**Estado** `proposed` · Nexa 2.5.51 · 17 de diciembre de 2026 UTC.
+
+Si Nexa contesta que no puede confirmar el cambio, mirar el recibo de la
+orden y el estado de la luz antes de interpretar la respuesta. En esta
+versión, «No puedo confirmar ese cambio» puede sustituir una afirmación
+del modelo que no estaba respaldada por la ejecución. Una primera frase
+ya emitida no se puede retirar. La protección es lingüística y parcial.
+
+1. En **Casa**, distinguir el nombre oído, el verbo, el destino y el
+   estado final de cada dispositivo. Si el texto dice «pagá la luz» o
+   sólo hay un adjetivo, puede haber una aclaración o un descarte. Una
+   factura también es una interpretación posible. Nunca unir fragmentos,
+   convertir el adjetivo en una orden, relanzar un pedido anterior o
+   utilizar una conversación para autorizar una acción.
+2. Si la respuesta se corta, comprobar el fin de generación y el recibo
+   de reproducción. Un cierre por límite de longitud o filtro, una
+   desconexión o una cancelación pueden dejar fuera del próximo turno el
+   intercambio completo. No concluir que el parlante emitió sonido sólo
+   porque hay una respuesta generada. Para ensayos locales usar las
+   pruebas `off_request::unbacked` y `room_lighting::stream_end` con
+   dobles, sin acceso a los dispositivos.
+3. Si no hubo captura del pedido, comprobar primero la revisión privada y
+   la pausa para visitas. No habilitar nada a partir de una lectura fallida.
+   Con la revisión autorizada, desde el checkout exacto de esta versión
+   consultar un bloque cerrado de cada sala con el cliente de ejecución.
+
+```sh
+ssh -o BatchMode=yes nexa /opt/nexa/ml-venv/bin/python -IB - private-raw-pairs < deploy/nexa/watch_audio.py
+```
+
+El modo incluye los contadores anteriores. Si sólo interesa la voz ante
+señal tenue, usar `private-soft-voice` en su lugar. Los modos son
+excluyentes. Esperar al cierre de otro minuto y verificar el reloj del
+bloque antes de acumular lecturas. Un bloque ausente, incompleto o
+repetido no cuenta como silencio.
+
+| Indicio privado | Cómo interpretarlo |
+| --- | --- |
+| `raw_live_zero` y `raw_live_unit` | Cuadros de 80 ms enteros a cero y cuadros de magnitud máxima uno, respectivamente. Son categorías disjuntas. |
+| `raw_both_floor` | Ambos canales entre −1 y 1 durante todo el cuadro. |
+| `raw_mismatch` | Diferencias entre la clasificación S16 de entrada y la anterior del canal activo. Revisar el recorrido de conversión. |
+| `raw_during_floor_raised` o `raw_during_floor_strong` | Subbloques de 20 ms con energía en el otro canal al quitar la componente continua, durante piso del activo. Hay cuatro por cuadro. |
+| `soft_opportunities`, `soft_assessed` y `soft_speech_like` | Oportunidades, evaluaciones y actividad de voz en el otro canal durante señal tenue. Calcular cada proporción con su propio denominador. |
+
+Si hay recortes vigentes, [AC9 y AC10](../../tests-v2/voice_lab/ACOUSTIC_ONLY.md)
+permiten compararlos de a uno en la vista privada. El lector
+`deploy/nexa/acoustic_counts.py` requiere el cliente local autenticado
+y la conexión viva del panel. Llamar a `collect(api, ws)` desde ese
+cliente. Pedir la vista exclusiva `acoustic_only` sólo con el protocolo
+completo. Descartar todo ante caducidad, relevo de sesión, cambio de
+inventario o repetición de una entrega. Informar sólo los conteos finales.
+No registrar las respuestas, el canal de control ni las credenciales.
+
+Una ventaja en nivel puede ser ruido o una diferencia de ganancia.
+Si el resultado pasa a `indeterminate` al acotar el redondeo, no hay
+una preferencia robusta. Si aparece `clipped`, revisar la cercanía al
+límite digital. En ambos casos, mantener la configuración hasta contar
+con mediciones de voz comparable. Los recuentos por sí solos no eligen
+canal, sala, firmware ni ganancia.
+
+Antes de revertir, verificar el inventario y los pendientes de revisión,
+la copia y el estado de la versión anterior. El reinicio vacía la memoria
+cifrada. Usar `/opt/nexa/deploy/install-release.sh --user rollback v2.5.50`
+con la cuenta de ejecución y verificar de nuevo los servicios y las cuatro
+salas. Se pierden los contrastes nuevos y las salvaguardas de respuesta.
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación

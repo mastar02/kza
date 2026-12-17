@@ -6314,6 +6314,284 @@ de ejecución una prueba del árbitro. También se modificaron el
 laboratorio y el lector de contadores para diagnóstico. El simulador
 no valida la audición de una voz humana por un micrófono instalado.
 
+## Mediciones de la candidata 2.5.51
+
+**Estado** `proposed` · 17 de diciembre de 2026 UTC. Se conserva la
+configuración de los XVF3800, los detectores, el modelo de transcripción,
+el arbitraje y la autorización de acciones de la instalación. Las mejoras
+probadas aquí afectan al diagnóstico y las respuestas sin recibo. No hay
+evidencia de una mejora en el reconocimiento de un pedido real de apagado.
+
+### Dónde se pierde el verbo de apagado
+
+En [BA15](../../tests-v2/voice_lab/ADDRESSED_CONTROLS.md) se sintetizaron
+dos veces los mismos 1.152 casos. Se compararon las huellas del audio,
+los cruces de activación, el recorte entregado, la lectura neutral y la
+casa simulada. Los 192 pedidos se distinguen de 384 controles dirigidos a
+Nexa y 576 sin invocación directa. Cada frase de pedido aporta 16 ondas.
+No son 16 personas. La comparación usa las mismas entradas por brazo,
+incluidos los errores y las ondas sin publicación.
+
+| BA15 · una pasada por brazo | Actual | Sonda P12 | Sonda con descarte |
+| --- | ---: | ---: | ---: |
+| Pedidos publicados de 192 | 90 | 134 | 109 |
+| Primeras lecturas exactas de 192 | 40 | 63 | 54 |
+| Primer resultado completo de 192 | 36 | 48 | 48 |
+| Acciones correctas completas de 160 | 33 | 42 | 42 |
+| Consultas correctas completas de 32 | 3 | 6 | 6 |
+| Apagado literal publicado de 16 | 9 | 10 | 9 |
+| Apagado literal transcrito exacto de 16 | 2 | 2 | 2 |
+| Apagado literal con resultado completo de 16 | 3 | 3 | 3 |
+| Controles sin invocación publicados de 576 | 48 | 107 | 48 |
+| Respuestas audibles a controles de 960 | 38 | 38 | 38 |
+
+Para el apagado literal del brazo actual hubo siete pérdidas antes de la
+detección, una primera entrega parcial y cinco frenos por evidencia de
+voz. Las últimas cinco incluyen lecturas que conservan el nombre y
+sustituyen el verbo, y otras en que falla el nombre. Una transcripción
+puede conservar el sentido sin ser exacta. Con la luz encendida y Cosmos
+apagado hubo tres transiciones correctas. Las alternativas no mejoran
+este resultado. No se convierte otro destinatario en una autorización.
+
+La sonda con descarte recupera doce resultados en el total, pero el
+verificador adicional ya intervino en 59 controles sin invocación directa
+y 76 controles dirigidos. El descarte evita publicar las 59 primeras
+propuestas adicionales. No evita leerlas. Hubo once admisiones entre los
+controles y ninguna modificación simulada ni acción duplicada observada.
+Se descartan los dos brazos por las comprobaciones internas fuera del
+objetivo, aun si el efecto de un control no llega a un dispositivo.
+
+Las dos pasadas de Turbo abarcaron 521 intervalos únicos en ambos
+sentidos sin divergencia. Se comprobó por separado el resultado de
+2.5.49 y de la compilación candidata de 2.5.50 en cuatro estados iniciales
+y tres conductas del doble del modelo. Las cifras de la tabla se mantienen.
+Para reproducir la comparación usar [BA15-W](../../tests-v2/voice_lab/ADDRESSED_READS.md)
+y `addressed_audit.py` con los inventarios precintados y los recibos del
+mismo productor. Sellos SHA-256 abreviados para correlación, en orden
+2.5.49 y 2.5.50, de las matrices `242d2f44` y `e652f9b4`, y de las
+atribuciones de etapas `56c01297` y `2506fa18`. Usar las huellas
+completas del experimento para la comprobación.
+
+### Publicar menos no evita comprobar conversaciones
+
+El contraste anterior responde a una debilidad que apareció en
+[BA14](../../tests-v2/voice_lab/LIVE_SCREEN.md). En la captura ordinaria
+y en las dos variantes se reprodujo el banco anterior de BA1. Se comprobó
+la correspondencia del filtro con la regla literal de la sonda antes de
+pasar por la casa. En la siguiente tabla se cuenta el primer acierto
+completo. No se aceptan las parciales. Los controles cuentan publicaciones.
+
+| BA14 · conjunto | Actual | Sonda P12 | Sonda con descarte |
+| --- | ---: | ---: | ---: |
+| Ajuste, 102 pedidos | 38 | 47 | 47 |
+| Contraste previo, 120 pedidos | 20 | 30 | 30 |
+| Apagado local en ese contraste, 8 pedidos | 3 | 3 | 3 |
+| Controles del ajuste, 246 ondas | 11 | 14 | 11 |
+| Controles del contraste, 160 ondas | 49 | 61 | 49 |
+| Controles adicionales, 576 ondas | 120 | 165 | 120 |
+
+Se conserva el veto por comprobaciones internas en los tres conjuntos.
+En los controles del contraste hubo 14 interacciones en cada brazo.
+Los 576 adicionales dieron 26 por brazo. No hubo cambios de estado en
+los controles. Estos bancos ya se conocían. No se abrió una reserva nueva.
+
+**Aislamiento de las compilaciones.** Se detectó la reutilización de
+un artefacto de otro árbol al probar dos revisiones con un directorio
+de Cargo compartido. Se invalidó la medición `rc51n1c2`. Se repitió
+con destinos independientes y se exigió a [TR1](../../tests-v2/voice_lab/PAIRED_BRAIN.md)
+construir en el directorio del árbol que se está midiendo. En
+`rc51ba14i1` se comprobaron de nuevo las 25.776 entregas de cada
+versión en seis matrices, con ejecutables distintos `ac53068f` y
+`5a806ee4`. Los recibos cotejados dieron cero divergencias frente a la
+repetición anterior. No comparar únicamente la suma de aciertos.
+
+### Reconocimiento CTC en CPU
+
+[GR5](../../tests-v2/voice_lab/GRANITE_CTC.md) probó Granite Speech 5
+470M TurboCTC, revisión `b8e0718e`, sobre los 521 intervalos de BA15.
+Se comprobó que cada token elegido fuera realmente el máximo en los
+pasos sin relleno. Un ensayo negativo reprodujo una ruta incorrecta que
+no se detectaba al comprobar sólo los tokens ya elegidos. Con la
+corrección se repitieron ambos órdenes y se cotejaron 44.316 pasos.
+Sellos de las campañas `9f139a94` y `1d142e2e`. No hubo divergencias
+de texto, estado o tokens entre sentidos.
+
+En los 90 pedidos publicados del brazo ordinario, Turbo dio 40 textos
+exactos y un WER de 17,97 %. CTC dio 18 y 28,11 %. En los nueve apagados
+literales publicados pasaron de dos a uno los textos exactos. Entre los
+controles publicados se perdió «no» tres veces con Turbo y seis con CTC.
+Las pérdidas de «cancelá» pasaron de diez a 28. Se descarta el reemplazo.
+
+En la repetición de CTC con cuatro hilos y BF16, p50, p95 y p99 del
+sentido directo fueron 108,83 / 132,05 / 140,88 ms. En sentido inverso,
+116,31 / 135,99 / 144,53 ms. El pico de memoria del proceso alcanzó
+1.893.012 KiB. La lectura de Turbo en GPU FP16 había necesitado
+193,36 / 205,95 / 211,66 ms en el contraste de referencia. Son tiempos
+de motores sobre recortes y entornos distintos, sin incluir la captura.
+
+### Qué puede afirmarse antes de recibir respuesta de la casa
+
+**N1.** Ante 18 entradas sintéticas con verbo ausente, dividido o
+sustituido por un adjetivo o una expresión de pago, el modelo de prueba
+podía confirmar el cambio diez veces sin un solo envío de voz a HA.
+Con la candidata, en los 18 casos de `rc51n1c5` se evita la propuesta
+del modelo. Se permite una aclaración breve sólo bajo las condiciones
+de una orden completa dirigida a Nexa, sin completar el supuesto verbo.
+Se mantiene el descarte cuando hay conflicto, continuación, prohibición
+o riesgo de eco. El contraste positivo exige un recibo confirmado. Una
+definición de «pagar la luz» se distinguió de una consulta de costo.
+La protección de eco aún puede impedir la respuesta a una pregunta de
+definición que contiene el estado literal de la luz.
+
+**N2.** Antes del cambio los ocho intercambios del ensayo aparecían
+en el contexto del turno siguiente, incluso ante cierre prematuro o
+reproducción no confirmada. En la matriz ampliada quedaron tres de once.
+Son cierres normales con reproducción confirmada. El cliente conserva el
+texto del cierre válido, rechaza finales por longitud o filtro y detecta
+propuestas de herramienta y datos incompatibles con un final. No se
+guarda la mitad de un intercambio ni se reintenta una propuesta truncada.
+En el contraste hubo cero envíos a HA derivados de voz. Una terminación
+normal no garantiza que el contenido de una respuesta sea cierto.
+
+**N3.** En el ensayo inicial `rc52n3b1`, treinta afirmaciones falsas de
+cambio llegaron a voz e historial y veinte también al panel. No hubo POST
+a la casa. Se retienen afirmaciones de éxito sin recibo antes de dividir
+la oración para síntesis. En el camino conversacional se conserva la
+respuesta progresiva cuando se puede revisar el contexto. Se limita el
+prefijo de envío inmediato a 1.024 bytes y se trata el resto con espera
+asíncrona. El límite corta en frontera UTF-8. La protección de texto es
+heurística. Puede perder una variante nueva o demorar una oración larga.
+
+Se ampliaron los casos a puertas, alarma, televisor, elipsis, incisos,
+abreviaturas, apóstrofos y citas. En `rc52n3c4` se reprodujeron seis
+afirmaciones que pasaban y cuatro controles legítimos afectados. Después
+de corregir el alcance de los incisos y esperar el cierre de la cita,
+`rc52n3c6` contrastó 69 casos adversos y 51 controles entre respuesta
+estructurada sin acción, texto simple y conversación. Ninguna de esas
+afirmaciones adversas se entregó como confirmación. Se conservaron los
+controles. En dos ensayos más, 1.025 bytes benignos llegaron completos en
+cuatro partes y un texto de 1.060 bytes con afirmación tardía produjo sólo
+el aviso. No se deduce de estas frases la tasa de errores en conversación
+libre. Una frase previa que ya salió por el parlante no puede retirarse.
+
+### Comparación por recorte sin abrir el contenido
+
+[AC9 y AC10](../../tests-v2/voice_lab/ACOUSTIC_ONLY.md) usan una vista
+privada exclusiva sobre los metadatos vigentes. Cada recorte da un voto,
+aunque su duración o volumen sean distintos. Se compara el cociente entre
+potencia en voz y fondo de cada canal con las mismas clases. Se registra
+si la preferencia se mantiene bajo un error ideal de medio paso de S16.
+Se separan falta de datos, clase vacía, energía nula, cercanía al límite y
+resultado indeterminado. La máscara del canal activo sesga la medición.
+No es una medida física de señal a ruido ni un selector de sala.
+
+Se cuentan aparte las coberturas, actividad y margen de cada perfil.
+El lector coteja dos inventarios completos con la misma autorización.
+Se reprodujeron siete errores con reaprovechamiento de entregas. Ahora
+una entrega repetida incluso entre barridos invalida el contraste. El
+cliente no imprime textos, identificadores o resultados por recorte.
+No se incorporó audio a los artefactos de pruebas ni se cambió la
+retención o la pausa para visitas.
+
+### Señal tenue y comparación de los dos canales de entrada
+
+[HF10](../../tests-v2/voice_lab/SOFT_VOICE.md) añade un denominador
+separado para los cuadros tenues del activo. Son cuadros de magnitud
+máxima superior a uno y RMS de hasta 0,004 de escala completa. Por cada
+25 cuadros consecutivos se intenta evaluar en el otro canal una ventana
+disjunta de dos segundos. Contar sólo evaluaciones terminadas dentro del
+permiso y conservar las oportunidades sin resultado. No se forma una
+nueva cola. Se mantienen los recuentos tempranos y sostenidos de piso.
+
+HF12 compara los dos canales S16 en la entrada, antes del anillo.
+Para cada cuadro de 1.280 muestras distingue ceros exactos, magnitud
+máxima uno y señal por encima. Cruza ambos pisos y compara el piso del
+activo con el contador anterior. Para cada bloque de 320 muestras con
+suma S y suma de cuadrados E se usa `320 × E − S²`. Así se separa una
+continua fija de una variación sin dividir ni promediar ventanas. Se
+cuentan variación positiva y los umbrales de RMS 0,004 y 0,012 después
+de retirar la continua. Una variación por sí sola puede ser ruido.
+
+La comparación privada exige el bloque anterior completo. El ensayo por
+socket local ejercita los dos canales y la ausencia del agregado en las
+otras vistas. En `rc51g4-h12diff`, Rust y Python coincidieron en 37.906
+vectores, 37.894 distintos, sin divergencias ni errores de evaluación.
+La huella común fue `2ebacf4c99f9430fda25cb7d924b998c09cacbb4f0c9a2aff476273387ceafe2`.
+Las pruebas de contadores no validan la sensibilidad acústica del equipo.
+
+En `rc51hf12measure1`, tras doce rondas previas se midieron cien series
+alternadas con 768 cuadros por serie en compilaciones de biblioteca
+aisladas. Con medición activa y fragmentos de 320 muestras la mediana
+pasó de 1.369 a 2.147 ns por cuadro. Con 1.280, de 1.312 a 2.084 ns.
+Sin medición activa fueron 237 y 239 ns con 320, y 206 y 203 ns con
+1.280. El coste corresponde al medidor. No incluye ALSA, USB o inferencia.
+
+### Observación de producción con 2.5.50
+
+El 17 de diciembre a las 07:42 UTC se habían cotejado 205 bloques
+completos de un minuto por sala. En escritorio, 153.699 de 153.750
+cuadros del activo estaban en el piso. El otro canal llegó al primer
+umbral en 96.212 cuadros de piso. No se detectó la racha de voz exigida
+en las 6.120 ventanas sostenidas evaluadas de 6.124 oportunidades ni
+en las 19 tempranas evaluadas. En living hubo 137.635 cuadros tenues,
+137.556 de ellos con nivel elevado en el otro canal. Esta versión no
+evaluaba todavía la voz en la banda tenue. No había pedidos o segmentos
+guardados al consultar el inventario. No se conoce cuántas personas
+intentaron hablar, si alguna lo hizo, en estos intervalos. No tratar
+el piso como prueba de micrófono averiado ni el nivel como prueba de voz.
+
+En la observación continua de 02:03:12 a 08:03:12 UTC se obtuvieron
+2.159 respuestas de 2.161 intentos cada diez segundos. Las dos consultas
+a Brain que no respondieron coinciden con los cambios a 2.5.49 y 2.5.50
+a las 03:03:32 y 04:17:32 UTC. Hubo dos reinicios de contador por sala.
+En las lecturas válidas siempre hubo un consumidor conectado, sin señal
+vencida y sin pérdidas contabilizadas en el transporte. La edad máxima
+observada fue 100 ms en cocina y 80 en las demás. La serie de 2.5.50
+desde las 04:17:47 hasta las 08:03:47 dio 1.357 lecturas seguidas sin
+reinicios del contador. Las series se superponen. No demuestran que se
+hayan oído todos los pedidos entre dos consultas.
+
+### Integración de 2.5.51
+
+Se probó `9a1ed0ce` en Linux como `yo` con `rc51g4` y `rc51rel1`.
+La primera campaña duró 61 min 39 s. Las rutas nuevas pasaron revisión
+adicional de otra familia de modelos sobre cambios de código. El paso
+posterior para incluir este registro sólo modifica documentación.
+
+| Verificación de la candidata | Pasaron | Omitidas |
+| --- | ---: | ---: |
+| Nextest del espacio de trabajo | 1.748 | 47 |
+| Nextest de audio con soporte de hardware | 595 | 20 |
+| Nextest de Web en modo de prueba | 136 | 0 |
+| Laboratorio Rust del servicio de audio | 69 | 7 |
+| Simulador Rust de los cuatro micrófonos | 49 | 13 |
+| Smoke, laboratorio y migración | 11.538 | 11 |
+| Laboratorio Python separado | 11.073 | 11 |
+| Trabajador ML sin GPU | 537 | 1 |
+| Vitest | 433 | 0 |
+| Chromium | 45 | 0 |
+
+Svelte dio cero errores y cero advertencias. Hay superposición entre
+conjuntos. Se ejecutaron aparte las tres pruebas optativas de sesión e
+integración y se comprobaron las huellas de 352, 72 y 260 seguimientos
+en OF5, OF6 y OF7E. En la compilación optimizada, SB1 sobre 112.000
+muestras dio 1,760 / 2,032 / 2,170 ms para p50 / p95 / p99 y máximo
+2,344 ms. En cien interrupciones y cien controles de eco o umbral, se
+necesitaron 240 / 320 / 320 ms de señal. El tiempo desde la ráfaga
+acelerada hasta el comprobante fue de 285 / 591 / 629 µs. No incluye
+propagación, salida de parlante ni pausa perceptible en una habitación.
+
+**Control cruzado de BA15.** `rc52ba16r1`, ejecutado desde el banco
+externo a esta versión en `ab4f2965`, comparó `4af7fe0d` y `9a1ed0ce`
+sobre las mismas 342, 521 y 361 entregas de cada brazo. Se cotejaron
+29.376 entregas en 72 condiciones, con sello completo verificado
+`542742d9fac90ee01fd083e9c79f6dcbf5d5df6be8a9aa89ebffea781eca6664`.
+No se observaron cambios de decisión o efecto, resultados perdidos ni
+exposiciones nuevas. Se conservaron las once exposiciones anteriores.
+Siguen vigentes los vetos de BA15. El doble del modelo tiene salidas
+fijas y este contraste no cubre las respuestas libres de N3. Tampoco
+se generaron órdenes a dispositivos reales.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
