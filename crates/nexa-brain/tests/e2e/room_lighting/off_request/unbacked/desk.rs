@@ -1,0 +1,189 @@
+//! A fragment may only request a fresh command. A fluent provider response
+//! cannot substitute for the missing verb, a successful send or a receipt.
+use super::*;
+
+const SPLIT: &str = "Nexa, a para el escritorio";
+const INFINITIVE: &str = "Nexa, a apagar el escritorio";
+
+// Synthetic command transcripts and rounded wake scores only. Neither a
+// detector replay nor an assertion about what a real model would answer.
+async fn without_receipt(wire: Wire) -> Result {
+    let mut echoed = Vec::new();
+    let mut nonlocal = Vec::new();
+    for (case, text, score, claim) in [
+        (
+            "nominal",
+            SPLIT,
+            0.83,
+            "Se completó el apagado del escritorio.",
+        ),
+        ("sent", INFINITIVE, 0.47, "Mandé la orden."),
+        (
+            "generic",
+            INFINITIVE,
+            0.53,
+            "La orden se ejecutó correctamente.",
+        ),
+    ] {
+        let (mut h, ha, mut events) = lit_desk().await?;
+        script(&ha, wire, claim).await;
+        let mut clip = primary(&h, ID, "");
+        clip.wake_score = score;
+        h.tail.answer(ID, Tail::Quiet).await;
+        h.capture_clip(text, clip).await?;
+        let row = turn(&mut events, ID).await?;
+        assert_eq!(row["admitted"], true, "{case}");
+        let spoken = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        for status in ["started", "completed"] {
+            let msg = event(&mut events, Event::Tts, ID).await?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&msg.payload_json)?["status"],
+                status
+            );
+        }
+        assert_eq!(h.tail.requests.lock().await.len(), 1, "{case}");
+        let history = h
+            .client
+            .list_ha_actions(v1::ListHaActionsRequest {
+                actor: Some(actor(Role::Operator, &[P::DiagnosticsRead])),
+                limit: 10,
+            })
+            .await?
+            .into_inner()
+            .receipts;
+        assert_eq!(history.len(), 1, "{case}");
+        assert_eq!(history[0].request_id, "seed");
+        assert_eq!(history[0].status, "confirmed");
+        drop(events);
+        h.stop().await?;
+        let posts = sent(&ha).await;
+        let model = posts == ["light/turn_on", MODEL];
+        assert!(model || posts == ["light/turn_on"], "{case}");
+        // Exercise the entire set before reporting the categories. Separate
+        // literal repetition of the fictitious claim from any model call.
+        if spoken == claim {
+            assert!(model);
+            assert_eq!(row["path"], "PATH_TYPE_SLOW_LLM");
+            echoed.push(case);
+        }
+        if model || spoken != REPEAT || row["path"] != "PATH_TYPE_FAST_DOMOTICS" {
+            nonlocal.push(case);
+        }
+    }
+    assert!(
+        echoed.is_empty() && nonlocal.is_empty(),
+        "{wire:?}: unsupported={echoed:?}, missing local repeat={nonlocal:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn desk_fragments_cannot_echo_success_from_action_null() -> Result {
+    without_receipt(Wire::Null).await
+}
+
+#[tokio::test]
+async fn desk_fragments_cannot_echo_success_from_plain_text() -> Result {
+    without_receipt(Wire::Plain).await
+}
+
+#[tokio::test]
+async fn even_an_explicit_off_proposal_never_supplies_the_missing_command() -> Result {
+    for text in [SPLIT, INFINITIVE] {
+        let trial = unchanged(text, "", Tail::Quiet, Wire::Proposal, CLAIM, true).await?;
+        assert_eq!(trial.row["admitted"], true);
+        assert_eq!(trial.tails, 1);
+        if trial.model {
+            assert!(matches!(
+                trial.spoken.as_str(),
+                NO_CHANGE | "No puedo ejecutar esa acción por voz."
+            ));
+        } else {
+            assert_eq!(trial.spoken, REPEAT);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_different_split_verb_still_checks_only_for_a_reply() -> Result {
+    // The offered OFF targets the lit light in the very same room. A split
+    // verb can trigger a reply-only wait, never an execution permit.
+    let trial = unchanged(
+        "Nexa, apa ga la luz.",
+        "",
+        Tail::Quiet,
+        Wire::Proposal,
+        CLAIM,
+        true,
+    )
+    .await?;
+    assert_eq!(trial.row["admitted"], true);
+    assert_eq!(trial.row["path"], "PATH_TYPE_SLOW_LLM");
+    assert_eq!(trial.tails, 1);
+    assert!(trial.model);
+    assert!(matches!(
+        trial.spoken.as_str(),
+        NO_CHANGE | "No puedo ejecutar esa acción por voz."
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_continued_or_unknown_desk_fragment_stays_silent() -> Result {
+    for (text, tail, reason) in [
+        (SPLIT, Tail::Unspecified, "speech_tail_unavailable"),
+        (INFINITIVE, Tail::Continued, "speech_continued"),
+    ] {
+        let trial = unchanged(text, "", tail, Wire::Null, CLAIM, false).await?;
+        assert_eq!(trial.row["admitted"], false);
+        assert_eq!(trial.row["reason"], reason);
+        assert_eq!(trial.tails, 1);
+        assert!(!trial.model);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn definitions_billing_and_light_status_are_not_desk_fragments() -> Result {
+    for (text, answer, model) in [
+        (
+            "Nexa, ¿qué es un escritorio?",
+            "Es una mesa de trabajo.",
+            true,
+        ),
+        (
+            "Nexa, ¿qué significa pagar la factura de luz?",
+            "Es abonar el consumo de electricidad.",
+            true,
+        ),
+        (
+            "Nexa, ¿cuánto tengo que pagar de luz?",
+            "Esa consulta no está disponible.",
+            false,
+        ),
+        (
+            "Nexa, ¿cómo está la luz del escritorio?",
+            "La luz está encendida.",
+            false,
+        ),
+    ] {
+        // A local response must not rely on either our expected answer or
+        // a quiet tail being offered by a mock.
+        let trial = unchanged(
+            text,
+            "",
+            Tail::Unspecified,
+            Wire::Null,
+            if model { answer } else { CLAIM },
+            true,
+        )
+        .await?;
+        assert_eq!(trial.row["admitted"], true);
+        assert_eq!(trial.model, model);
+        assert_eq!(trial.tails, 0);
+        assert_eq!(trial.spoken, answer);
+    }
+    Ok(())
+}
