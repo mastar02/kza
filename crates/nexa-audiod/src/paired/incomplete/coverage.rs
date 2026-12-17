@@ -109,6 +109,7 @@ pub(super) struct Meter {
     quiet: u8,
     starts: starts::Meter,
     floor: floor::Meter,
+    reset: Option<Arc<std::sync::OnceLock<peer::CompletedReset>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -193,6 +194,9 @@ impl Meter {
                 ..Self::default()
             };
         }
+        // A new generation or horizon above discards the old ticket first.
+        // Only the owner collecting this frame can advance the current block.
+        self.collect_reset();
         if !self.contiguous(p) {
             self.floor.gap();
             self.warm = 0;

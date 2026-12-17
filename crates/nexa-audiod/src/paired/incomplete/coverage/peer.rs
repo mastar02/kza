@@ -3,11 +3,32 @@
 use super::{AmbientStamp, Arc, Duration, PrivateProbe, Registration, Totals, floor::Band};
 use crate::channel_comparison::{OtherRing, SealedLive};
 use crate::runtime::reset::LiveWindow;
-use nexa_proto::v1::PrivateChannelFloor;
+use std::sync::OnceLock;
 
 // At 16 kHz a new opportunity is two seconds away. Late work must not
 // borrow the age budget of a later observation, even during grant renewal.
 const DEADLINE: Duration = Duration::from_millis(500);
+
+/// A worker never competes for a second turn on the capture meter.
+/// A single assignment is bound to the exact HF18 assessment via its
+/// own ticket. It holds no samples, source, permit or reference to a meter.
+#[derive(Clone, Copy)]
+pub(super) struct CompletedReset {
+    band: Band,
+    activity: super::floor::Activity,
+    speech: bool,
+    active: bool,
+}
+
+impl super::Meter {
+    pub(super) fn collect_reset(&mut self) {
+        if let Some(&vote) = self.reset.as_ref().and_then(|slot| slot.get()) {
+            vote.activity
+                .update_reset(&mut self.floor.totals, vote.band, vote.speech, vote.active);
+            self.reset = None;
+        }
+    }
+}
 
 impl PrivateProbe {
     /// This is the only copy of the active interval. Seal before scheduling,
@@ -42,7 +63,7 @@ impl PrivateProbe {
     fn with_floor(
         &self,
         valid: &dyn Fn() -> bool,
-        commit: impl FnOnce(&mut PrivateChannelFloor) -> Option<()>,
+        commit: impl FnOnce(&mut super::Meter) -> Option<()>,
     ) -> Option<()> {
         let grant = self.permit()?;
         let mut meter = grant.coverage.try_lock().ok()?;
@@ -54,7 +75,7 @@ impl PrivateProbe {
         {
             return None;
         }
-        commit(&mut meter.floor.totals)
+        commit(&mut meter)
     }
 }
 
@@ -129,7 +150,12 @@ impl Registration {
                 check(&pcm, &valid)
             };
             let Some(speech) = result else { return };
-            let Some(()) = probe.with_floor(&valid, |floor| {
+            let ticket = snapshot.as_ref().map(|_| Arc::new(OnceLock::new()));
+            let Some(()) = probe.with_floor(&valid, |meter| {
+                // The previous job can complete between measure() and
+                // accepting the next job. There is only one job per source.
+                meter.collect_reset();
+                let floor = &mut meter.floor.totals;
                 let counts = band.counter(floor).as_mut()?;
                 if counts.assessed >= counts.opportunities {
                     return None;
@@ -139,13 +165,14 @@ impl Registration {
                 if let Some(activity) = live {
                     activity.update(floor, band, speech);
                 }
+                meter.reset = ticket.clone();
                 Some(())
             }) else {
                 return;
             };
             // HF18 always has first claim on the deadline. A slow or
             // revoked second read can only remove the extra comparison.
-            let (Some(activity), Some(sealed)) = (live, snapshot) else {
+            let (Some(activity), Some(sealed), Some(ticket)) = (live, snapshot, ticket) else {
                 return;
             };
             if !valid() {
@@ -160,10 +187,16 @@ impl Registration {
                 }
                 check(&pcm, &valid)
             };
-            if let Some(active) = reset {
-                let _ = probe.with_floor(&valid, |floor| {
-                    activity.update_reset(floor, band, speech, active);
-                    Some(())
+            if let Some(active) = reset
+                && valid()
+            {
+                // Complete the observation before its deadline. A block
+                // already closed cannot be changed even by a valid vote.
+                let _ = ticket.set(CompletedReset {
+                    band,
+                    activity,
+                    speech,
+                    active,
                 });
             }
         }));
