@@ -469,3 +469,159 @@ async fn shared_group_in_an_unlisted_room_cannot_appear_unique() -> Result {
     assert!(tails.lock().await.is_empty());
     house::check_with(&snapshot, &state, LightOff, false, false)
 }
+
+// Deliberately self-contained for replay on the pre-BA21 tree. Uses only
+// the existing F51 house and plans. The no-service expectation tests the
+// proposed uniqueness requirement, separately from any spoken room label.
+mod classic {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DefaultLight {
+        Unique,
+        SharedCanonical,
+        SharedUnlisted,
+    }
+
+    async fn probe(remote: bool, defaults: DefaultLight) -> Result {
+        const ID: &str = "ba21-adversarial";
+        let source = if remote { "cocina" } else { "escritorio" };
+        let text = if remote {
+            "Nexa, apagá la luz del escritorio."
+        } else {
+            "Nexa, apagá la luz."
+        };
+        let unique = defaults == DefaultLight::Unique;
+        let (mut h, ha, state) = house::setup_with(RoomOff, |cfg| {
+            cfg.ha_controls.room_lighting.remove("escritorio");
+            for room in &mut cfg.rooms.rooms {
+                if !unique && room.room_id == "living" {
+                    room.default_light = Some(LIGHT.into());
+                    if defaults == DefaultLight::SharedUnlisted {
+                        room.room_id = "taller".into();
+                        room.name = "Taller".into();
+                    }
+                }
+            }
+        })
+        .await?;
+        h.config.rooms.validate()?;
+        let grants = &h.config.ha_controls;
+        grants.validate()?;
+        grants.validate_room_lighting(&h.config.rooms)?;
+        assert!(grants.allows(LIGHT, "turn_off") && grants.allows(LAMP, "turn_off"));
+        let rooms = &h.config.rooms.rooms;
+        assert!(rooms.iter().any(|r| r.room_id == source));
+        assert_eq!(
+            rooms
+                .iter()
+                .filter(|r| r.default_light.as_deref() == Some(LIGHT))
+                .count(),
+            1 + usize::from(!unique)
+        );
+
+        let mut events = room_events(&mut h).await?;
+        h.clock.advance(10);
+        h.tail.answer(ID, v1::CommandTailState::Quiet).await;
+        h.capture_scripted(
+            v1::AudioUtterance {
+                utterance_id: ID.into(),
+                room_id: source.into(),
+                kind: Kind::Command.into(),
+                wake_score: 0.8,
+                uncontested_wake: true,
+                capture_epoch: 7,
+                rms: 0.08,
+                ..Default::default()
+            },
+            32_000,
+            vec![v1::TranscribeResponse {
+                text: text.into(),
+                avg_logprob: -0.1,
+                no_speech_prob: 0.01,
+                compression_ratio: 1.1,
+                ..Default::default()
+            }],
+        )
+        .await?;
+        let row = event(&mut events, Event::Turn, ID).await?;
+        assert_eq!(row.room_id, source);
+        let turn: Value = serde_json::from_str(&row.payload_json)?;
+        let admitted = turn["admitted"].as_bool().ok_or("missing verdict")?;
+        let reply = if admitted {
+            let reply = receive(&mut h.spoken).await?;
+            let chunks = h.playback().await?;
+            assert!(chunks.iter().any(|c| !c.pcm_f32le.is_empty()));
+            assert!(chunks.iter().all(|c| c.zone_id == format!("zone_{source}")));
+            for status in ["started", "completed"] {
+                let e = event(&mut events, Event::Tts, ID).await?;
+                assert_eq!(
+                    serde_json::from_str::<Value>(&e.payload_json)?["status"],
+                    status
+                );
+            }
+            Some(reply)
+        } else {
+            None
+        };
+        let records = h
+            .client
+            .list_ha_actions(v1::ListHaActionsRequest {
+                actor: Some(actor(Role::Operator, &[P::DiagnosticsRead])),
+                limit: 10,
+            })
+            .await?
+            .into_inner()
+            .receipts;
+        let view = catalog(&mut h).await?;
+        let tails = h.tail.requests.clone();
+        drop(events);
+        h.stop().await?;
+        let mut sent = Vec::new();
+        for req in ha.received_requests().await.ok_or("missing transport")? {
+            assert!(house::expected_transport(&req));
+            if req.method.as_str() == "POST" {
+                sent.push(json!([req.url.path(), req.body_json::<Value>()?]));
+            }
+        }
+        let off = LightOff.plan().ok_or("missing plan")?;
+        let named = reply.as_deref() == Some(LightOff.reply());
+        let generic = reply.as_deref() == Some("Listo.");
+        let tail_count = tails.lock().await.len();
+        eprintln!(
+            "BA21-Q classic {defaults:?} remote={remote} admitted={admitted} fast={} tails={tail_count} posts={} lamp_off={} receipts={} confirmed={} named={named} generic={generic}",
+            turn["path"] == LightOff.path(),
+            sent.len(),
+            sent == off.posts(),
+            records.len(),
+            records.iter().any(|r| r.status == "confirmed")
+        );
+        if unique {
+            assert!(admitted && named);
+            assert_eq!(turn["path"], LightOff.path());
+            assert_eq!(tail_count, 1);
+            assert_eq!(sent, off.posts());
+            assert_eq!(records.len(), 1);
+            off.check_receipt(&records[0]);
+        } else {
+            assert!(sent.is_empty(), "shared default submitted a service");
+            assert!(records.is_empty() && !named && !generic);
+        }
+        house::check_with(&view, &state, LightOff, unique, false)
+    }
+
+    macro_rules! case {
+        ($name:ident, $remote:literal, $defaults:ident) => {
+            #[tokio::test]
+            async fn $name() -> Result {
+                probe($remote, DefaultLight::$defaults).await
+            }
+        };
+    }
+    case!(local_unique, false, Unique);
+    case!(local_shared_canonical, false, SharedCanonical);
+    case!(local_shared_unlisted, false, SharedUnlisted);
+    case!(remote_unique, true, Unique);
+    case!(remote_shared_canonical, true, SharedCanonical);
+    case!(remote_shared_unlisted, true, SharedUnlisted);
+}
