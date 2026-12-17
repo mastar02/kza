@@ -1,0 +1,85 @@
+{
+  "request": {
+    "view": "private_review",
+    "room_id": "living",
+    "revision": "ac9",
+    "before": 0,
+    "quality_reasons": true,
+    "channel_timing": true,
+    "trial_voice": true,
+    "turn_signals": true,
+    "voice_bounds": true,
+    "signal_bands": true,
+    "acoustic_only": true
+  },
+  "response": {
+    "rows": [
+      {
+        "index": 2,
+        "at_ms": 13000,
+        "room_id": "living",
+        "kind": "follow_up",
+        "expires_at": 86351,
+        "older": false,
+        "channel_contrast": "unclassified",
+        "rounding_contrast": "unclassified",
+        "pair_available": false,
+        "trial_coverage": [
+          {
+            "trial_state": "done",
+            "trial_signal": "brief",
+            "trial_margin": "four"
+          },
+          {
+            "trial_state": "absent",
+            "trial_signal": "none",
+            "trial_margin": "unknown"
+          },
+          {
+            "trial_state": "unavailable",
+            "trial_signal": "brief",
+            "trial_margin": "four"
+          },
+          {
+            "trial_state": "unavailable",
+            "trial_signal": "none",
+            "trial_margin": "unknown"
+          }
+        ]
+      },
+      {
+        "index": 1,
+        "at_ms": 12000,
+        "room_id": "living",
+        "kind": "recovered",
+        "expires_at": 86350,
+        "older": false,
+        "channel_contrast": "unclassified",
+        "rounding_contrast": "unclassified",
+        "pair_available": false,
+        "trial_coverage": [
+          {
+            "trial_state": "done",
+            "trial_signal": "brief",
+            "trial_margin": "four"
+          },
+          {
+            "trial_state": "absent",
+            "trial_signal": "none",
+            "trial_margin": "unknown"
+          },
+          {
+            "trial_state": "unavailable",
+            "trial_signal": "brief",
+            "trial_margin": "below_four"
+          },
+          {
+            "trial_state": "unavailable",
+            "trial_signal": "none",
+            "trial_margin": "unknown"
+          }
+        ]
+      }
+    ]
+  }
+}

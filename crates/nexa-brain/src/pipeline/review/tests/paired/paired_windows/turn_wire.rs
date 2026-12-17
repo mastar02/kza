@@ -1,4 +1,5 @@
 //! TS48. One synthetic exchange checked by Brain, the Web route and the panel.
+mod acoustic_only;
 mod signal_bands;
 use super::*;
 use nexa_proto::v1::TrialVoice;

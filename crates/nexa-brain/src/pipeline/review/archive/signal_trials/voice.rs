@@ -71,6 +71,16 @@ impl Bounds {
 }
 
 impl Activity {
+    pub(super) fn trial_signal(&self) -> &'static str {
+        if self.voiced == 0 {
+            "quiet"
+        } else if self.longest < 3 {
+            "brief"
+        } else {
+            "sustained"
+        }
+    }
+
     pub(super) fn card(&self, include_bounds: bool) -> Value {
         let mut card = json!(self);
         if include_bounds && let Some(bounds) = &self.bounds {

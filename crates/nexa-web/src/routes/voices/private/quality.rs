@@ -2,7 +2,7 @@
 use super::{Panel, Value, json, page_for_panel, query, take_panel};
 use crate::routes::voices::filter_capture_query;
 
-const CAPABILITIES: [&str; 10] = [
+const CAPABILITIES: [&str; 11] = [
     "ambient_signals",
     "signal_windows",
     "paired_windows",
@@ -13,7 +13,9 @@ const CAPABILITIES: [&str; 10] = [
     "turn_signals",
     "voice_bounds",
     "signal_bands",
+    "acoustic_only",
 ];
+// Readers of the full page. AcousticOnly has a disjoint response schema.
 pub(super) const PANELS: [Panel; 11] = [
     Panel::Legacy,
     Panel::Ambient,
@@ -32,6 +34,7 @@ const VIEWS: [&str; 4] = ["neutral", "peak", "hp100", "other_neutral"];
 #[test]
 fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
     let bare = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
+    let negotiated: Vec<_> = PANELS.into_iter().chain([Panel::AcousticOnly]).collect();
     for mask in 0u32..(1 << CAPABILITIES.len()) {
         let mut body = bare.clone();
         for (i, key) in CAPABILITIES.iter().enumerate() {
@@ -44,7 +47,7 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
             continue;
         };
         assert!((mask + 1).is_power_of_two());
-        assert_eq!(panel, PANELS[mask.count_ones() as usize]);
+        assert_eq!(panel, negotiated[mask.count_ones() as usize]);
         assert_eq!(body, bare);
         assert!(query(&body).is_ok());
         let mut expected = bare.clone();
@@ -76,14 +79,29 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
     }
     // Private queries accept only scalar fields. An object in room_id
     // tests the type check, not detection of a private key at depth.
-    let mut malformed = complete.clone();
-    malformed["room_id"] = json!({"fixture":true});
-    assert_eq!(take_panel(&mut malformed).ok(), Some(Panel::SignalBands));
-    assert!(query(&malformed).is_err());
-    let mut unrecognized = complete;
-    unrecognized["bands"] = json!([100, 0, 0, 0]);
-    assert_eq!(take_panel(&mut unrecognized).ok(), Some(Panel::SignalBands));
-    assert!(query(&unrecognized).is_err());
+    for panel in [Panel::AcousticOnly, Panel::SignalBands] {
+        if panel == Panel::SignalBands
+            && let Some(fields) = complete.as_object_mut()
+        {
+            fields.remove("acoustic_only");
+        }
+        let mut malformed = complete.clone();
+        malformed["room_id"] = json!({"fixture":true});
+        assert_eq!(take_panel(&mut malformed).ok(), Some(panel));
+        assert!(query(&malformed).is_err());
+        let mut unrecognized = complete.clone();
+        unrecognized["bands"] = json!([100, 0, 0, 0]);
+        assert_eq!(take_panel(&mut unrecognized).ok(), Some(panel));
+        assert!(query(&unrecognized).is_err());
+    }
+    let mut positional = vec![
+        json!("private_review"),
+        json!("fixture"),
+        json!("rev"),
+        json!(0),
+    ];
+    positional.extend(CAPABILITIES.map(|_| Value::Bool(true)));
+    assert!(take_panel(&mut Value::Array(positional)).is_err());
     let mut unknown = bare;
     unknown["second_quality"] = json!(1);
     assert!(take_panel(&mut unknown).is_ok());
@@ -104,6 +122,7 @@ fn ordinary_filters_reject_private_keys_even_in_otherwise_ignored_metadata() {
         "turn_signals",
         "voice_bounds",
         "signal_bands",
+        "acoustic_only",
         "bands",
     ] {
         let mut nested = plain.clone();
@@ -163,6 +182,7 @@ fn quality_indicators_are_optional_and_only_exposed_to_the_asking_client() {
     for panel in PANELS {
         assert_eq!(project(&r, panel), Some(json!({"rows":[r]})));
     }
+    assert!(project(&r, Panel::AcousticOnly).is_none());
     for n in 1..=8 {
         let r = with_code(&json!(n));
         let doc = json!({"rows":[r]});

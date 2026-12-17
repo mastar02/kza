@@ -65,6 +65,80 @@ async fn fetch(
     Ok(h.client.query_voice_captures(request).await?.into_inner())
 }
 
+async fn acoustic_query(
+    h: &mut Harness,
+    revision: &str,
+    live: &Value,
+    talk: &Value,
+) -> Result<v1::VoiceCaptureQueryRequest> {
+    let mut v: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests-v2/voice_lab/acoustic_only_wire.json"
+    )))?;
+    let mut request = query(revision, "living");
+    v["request"]["revision"] = json!(revision);
+    request.query_json = v["request"].to_string();
+
+    for permission in [
+        P::AdminManage,
+        P::ConversationsRead,
+        P::VoicesRead,
+        P::VoicesReview,
+    ] {
+        let mut denied = request.clone();
+        denied
+            .actor
+            .as_mut()
+            .ok_or("missing actor")?
+            .permissions
+            .retain(|p| *p != permission as i32);
+        assert_eq!(
+            fetch(h, denied).await.err().map(|s| s.code()),
+            Some(Code::PermissionDenied)
+        );
+    }
+    // Both rooms have real rows in this synthetic archive. Changing the filter
+    // on the same connection must not reuse another room's previous result.
+    let command = &live["rows"][0];
+    let conversation = &talk["rows"][0];
+    assert_ne!(command["index"], conversation["index"]);
+    let absent = json!({"trial_state":"absent","trial_signal":"none","trial_margin":"unknown"});
+    for _ in 0..2 {
+        for (room, kind, full) in [
+            ("living", "command", command),
+            ("escritorio", "conversation", conversation),
+        ] {
+            let mut scoped = request.clone();
+            v["request"]["room_id"] = json!(room);
+            scoped.query_json = v["request"].to_string();
+            let reply = fetch(h, scoped).await?;
+            let body: Value = serde_json::from_str(&reply.payload_json)?;
+            // Reject even a duplicate key carrying text before a safe value.
+            assert_eq!(reply.payload_json, body.to_string());
+            let index = full["index"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("invalid index")?;
+            let at = full["at_ms"].as_u64().ok_or("missing capture time")?;
+            let expires = body["rows"][0]["expires_at"]
+                .as_u64()
+                .ok_or("missing deadline")?;
+            // The monotonic deadline still advances while the test wall clock is fixed.
+            assert!(expires > at / 1000 && expires <= at / 1000 + 86_400);
+            assert_eq!(
+                body,
+                json!({"rows":[{
+                    "room_id":room,"kind":kind,"index":index,"at_ms":at,
+                    "expires_at":expires,"older":false,"channel_contrast":"missing",
+                    "rounding_contrast":"missing",
+                    "pair_available":false,"trial_coverage":[absent,absent,absent,absent]
+                }]})
+            );
+        }
+    }
+    Ok(request)
+}
+
 pub(super) async fn assert_closed(h: &mut Harness, revision: &str) {
     assert_eq!(
         fetch(h, query(revision, "living"))
@@ -249,6 +323,9 @@ async fn local_speech_attempts_anonymous_conversations_and_guest_pause_across_ud
     assert_eq!(talk["rows"][0]["voice"], 1);
     assert_eq!(talk["rows"][0]["text"], "un tramo de prueba");
     assert!(!talk.to_string().contains("amarilla"));
+    let acoustic = acoustic_query(&mut h, &active.revision, &live, &talk).await?;
+    assert_eq!(status(&mut h).await?, checked);
+    assert!(h.modes.try_recv().is_err());
     h.clock.advance(2);
     h.capture_clip("sin etiqueta de prueba", ambient("encoder-down"))
         .await?;
@@ -293,6 +370,10 @@ async fn local_speech_attempts_anonymous_conversations_and_guest_pause_across_ud
         .await?
         .into_inner();
     assert!(!paused.enabled && paused.private_mode && !paused.persistence_failed);
+    assert_eq!(
+        fetch(&mut h, acoustic).await.err().map(|s| s.code()),
+        Some(Code::FailedPrecondition)
+    );
     assert_eq!(paused.comparison_completed, 0);
     assert_eq!(paused.comparison_changed, 0);
     assert_eq!(paused.possible_wake_misses, 0);

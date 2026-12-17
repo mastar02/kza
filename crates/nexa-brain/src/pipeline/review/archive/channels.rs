@@ -1,5 +1,9 @@
 //! Statistics for exactly the samples admitted to the private archive. This
 //! module cannot access audio devices or select the live input channel.
+// mic_masks also includes this file by path from the audiod test crate.
+#[path = "channels/rounding.rs"]
+mod rounding;
+
 use nexa_proto::v1::{AudioUtterance, ChannelTotals, CommandReviewStatus};
 
 const FRAME: u32 = 1280;
@@ -123,6 +127,38 @@ impl Paired {
         }
         let other = 1 - self.live as usize;
         (energy, near, zero) == (self.energy[other], self.clipped[other], self.zero[other])
+    }
+
+    /// Contrast a single crop, before display rounding. The frame counts for
+    /// each class are shared by the two channels and cancel in the products.
+    pub(super) fn contrast(&self) -> &'static str {
+        if self.voice == 0 || self.background == 0 {
+            return "unclassified";
+        }
+        if self.speech_energy.contains(&0) || self.floor_energy.contains(&0) {
+            return "zero";
+        }
+        let cross =
+            |i: usize| u128::from(self.speech_energy[i]) * u128::from(self.floor_energy[1 - i]);
+        let live = self.live as usize;
+        match cross(live).cmp(&cross(1 - live)) {
+            std::cmp::Ordering::Greater => "live",
+            std::cmp::Ordering::Less => "other",
+            std::cmp::Ordering::Equal => "equal",
+        }
+    }
+
+    /// Is the observed sign stable under ideal S16 rounding? The near-limit
+    /// count covers the whole crop, without attribution to either VAD class.
+    pub(super) fn rounding_contrast(&self) -> &'static str {
+        let live = self.live as usize;
+        match self.contrast() {
+            cause @ ("unclassified" | "zero") => cause,
+            _ if self.clipped != [0, 0] => "clipped",
+            "live" if rounding::survives(self, live) => "live",
+            "other" if rounding::survives(self, 1 - live) => "other",
+            _ => "indeterminate",
+        }
     }
 
     /// Project only rounded mean powers and their ratio, never energy sums.
