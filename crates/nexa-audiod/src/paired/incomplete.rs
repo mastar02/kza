@@ -34,6 +34,8 @@ pub(crate) struct Rejected<'a> {
     pub captured: u64,
     pub vad_voice_ms: u32,
     pub pcm: &'a [f32],
+    // Capture-time evidence only. Revalidate the grant before any use.
+    pub energy: Option<(u64, u8, [u64; 2])>,
 }
 
 pub(super) struct Sink {

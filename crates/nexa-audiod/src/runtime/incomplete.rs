@@ -3,10 +3,14 @@
 //! which covers the unmodified fragment as well as the original pre-roll.
 
 use super::{
-    AmbientStamp, EndpointDecision, FRAME_SAMPLES, PostWakeEndpoint, Recording, SAMPLE_RATE,
-    UtteranceKind, WAKE_LOOKBACK_FRAMES,
+    AmbientClock, AmbientStamp, EndpointDecision, FRAME_SAMPLES, FrameOrigin, PostWakeEndpoint,
+    Recording, SAMPLE_RATE, UtteranceKind, WAKE_LOOKBACK_FRAMES,
 };
-use crate::{endpoint::MAX_CAPTURE, paired::Rejected};
+use crate::{
+    channel_comparison::{Frame, Totals},
+    endpoint::MAX_CAPTURE,
+    paired::Rejected,
+};
 
 #[cfg(test)]
 mod tests;
@@ -59,6 +63,69 @@ impl Boundary {
             captured: recording.time,
             vad_voice_ms,
             pcm: &recording.samples,
+            energy: None,
         })
+    }
+}
+
+/// One iteration only. Appending the half frame invalidates the ordinary
+/// comparison, so capture its prefix before the append. Do not carry this
+/// into a recording, a later frame, or a different audience.
+pub(super) struct Tail {
+    prefix: Totals,
+    last: Frame,
+    samples: usize,
+    index: u64,
+    id: uuid::Uuid,
+}
+
+impl Tail {
+    pub(super) fn capture(
+        recording: &Recording,
+        length: usize,
+        origin: Option<&FrameOrigin>,
+        clock: &AmbientClock,
+    ) -> Option<Self> {
+        if length != FRAME_SAMPLES / 2 || clock.demand.has_changed().ok()? {
+            return None;
+        }
+        let end = origin?;
+        let prefix = recording.channels?;
+        if prefix.generation == 0
+            || clock.generation != Some(prefix.generation)
+            || end.index != clock.frame
+            || recording.sample_span?.1.index.checked_add(1)? != end.index
+        {
+            return None;
+        }
+        Some(Self {
+            prefix,
+            last: end.channels?,
+            samples: recording.samples.len(),
+            index: end.index,
+            id: recording.id,
+        })
+    }
+}
+
+impl Rejected<'_> {
+    /// Only a previously accepted private diagnostic can receive totals.
+    /// Missing stereo evidence never changes the original mono observation.
+    pub(super) fn with_cap(mut self, cap: Option<Tail>, clock: &AmbientClock) -> Self {
+        self.energy = cap.and_then(|end| {
+            if self.id != end.id
+                || end.index != clock.frame
+                || clock.generation != Some(end.prefix.generation)
+                || clock.demand.has_changed().ok()?
+            {
+                return None;
+            }
+            end.prefix.capped_energy(
+                end.last,
+                end.samples,
+                self.pcm.len().checked_sub(end.samples)?,
+            )
+        });
+        self
     }
 }

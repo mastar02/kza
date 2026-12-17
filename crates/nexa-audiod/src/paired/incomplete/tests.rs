@@ -90,6 +90,7 @@ impl Case {
             captured: self.end.unix_ms - 5_000,
             vad_voice_ms: 240,
             pcm: &self.pcm,
+            energy: None,
         }
     }
 

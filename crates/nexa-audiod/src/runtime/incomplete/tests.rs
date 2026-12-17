@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use crate::runtime::{FRAME_TIMEOUT, FrameOrigin};
+use crate::{grpc::AmbientDemand, runtime::FRAME_TIMEOUT};
 use std::time::Duration;
 
 fn later(mut stamp: AmbientStamp, ms: u64) -> AmbientStamp {
@@ -80,6 +80,7 @@ fn min_vad_and_full_length_retain_exact_half_frame_and_no_new_audio() {
         assert_eq!(r.pcm.len(), prefix * FRAME_SAMPLES + 80_000);
         assert!(r.pcm.ends_with(&[-0.25; FRAME_SAMPLES / 2]));
         assert_eq!(r.pcm.as_ptr(), a.clip.samples.as_ptr());
+        assert!(r.energy.is_none());
     }
     for (prefix, voiced) in [(0, 3), (26, 3), (16, 2)] {
         assert!(
@@ -173,4 +174,196 @@ fn reject_followups_truncation_stalls_and_discontinuous_clocks() {
     assert!(a.candidate().is_some());
     a.clip.samples.pop();
     assert!(a.candidate().is_none());
+}
+
+// HF24 characterization. All source frames are real stereo pairs in the
+// synthetic ring. Only the endpoint decides how many live samples to append.
+#[test]
+fn hf24_sealed_peer_blocks_do_not_imply_a_pair_for_a_half_frame_endpoint() {
+    for prefix in 1..=25 {
+        for live in 0..2 {
+            check_sealed_cap(prefix, live, Fault::None);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    None,
+    MissingTail,
+    MissingPrefix,
+    DuplicateBlock,
+    WrongIndex,
+    GenerationBefore,
+    PausedBefore,
+    PausedAfter,
+    NewDemand,
+    DemandClosed,
+    SubscriberChange,
+    NewAttempt,
+    NextFrame,
+}
+
+#[test]
+fn hf25_only_matching_evidence_can_augment_an_eligible_mono_observation() {
+    // Exercise the second guard on the observation by itself. The caller's
+    // earlier gate still rejects a changed audience for the whole archive.
+    for fault in [
+        Fault::MissingTail,
+        Fault::MissingPrefix,
+        Fault::DuplicateBlock,
+        Fault::WrongIndex,
+        Fault::GenerationBefore,
+        Fault::PausedBefore,
+        Fault::PausedAfter,
+        Fault::NewDemand,
+        Fault::DemandClosed,
+        Fault::SubscriberChange,
+        Fault::NewAttempt,
+        Fault::NextFrame,
+    ] {
+        check_sealed_cap(16, 1, fault);
+    }
+}
+
+fn check_sealed_cap(prefix: usize, live: usize, fault: Fault) {
+    use crate::channel_comparison::{OtherRing, Totals};
+    use crate::ring::capture_ring;
+
+    const N: usize = FRAME_SAMPLES;
+    const LEASE: u64 = 93;
+    const GENERATION: Option<u64> = Some(12);
+    let mut a = Attempt::at_limit(prefix, 63, None);
+    let first = a.clip.sample_span.unwrap().0;
+    let expected = std::mem::replace(&mut a.clip, Recording::new(UtteranceKind::Command, 0.9));
+    let (demand, receiver) = tokio::sync::watch::channel(AmbientDemand::for_test(12));
+    let mut clock = AmbientClock::new(receiver);
+    let mut power = [0_u64; 2];
+    a.clip.time = expected.time;
+    let (mut tx, mut rx) = capture_ring();
+    let ring = OtherRing::default();
+    tx.set_other(ring.clone());
+    rx.compare_during(GENERATION);
+    assert!(ring.grant(LEASE));
+
+    for (i, chunk) in expected.samples.chunks(N).enumerate() {
+        // Deliberately distinguish the second half of the last physical
+        // block. Rounding up would include samples after the rejected clip.
+        let before = tx.stereo_snapshot(Some(0));
+        let mut active = [0.5; N];
+        active[..chunk.len()].copy_from_slice(chunk);
+        let mut stereo = [[0_i16; 2]; N];
+        let mark = i as i16 + 1;
+        for (j, pair) in stereo.iter_mut().enumerate() {
+            pair[live] = (active[j] * 32768.) as i16;
+            pair[1 - live] = if j < chunk.len() { mark } else { -mark - 101 };
+            if j < chunk.len() {
+                for side in 0..2 {
+                    power[side] += i64::from(pair[side]).pow(2) as u64;
+                }
+            }
+        }
+        tx.try_push_compared(&active, stereo.as_flattened(), live, before)
+            .unwrap();
+        let mut received = [0.; N];
+        assert_eq!(rx.try_read(&mut received), N);
+        let channels = rx
+            .take_channels(GENERATION)
+            .unwrap()
+            .classify(0.9, false)
+            .unwrap();
+        let mut origin = FrameOrigin {
+            index: i as u64 + 1,
+            bound: later(first, (i * 80) as u64),
+            channels: Some(channels),
+        };
+        clock.frame = origin.index;
+        if chunk.len() == N {
+            assert!(Tail::capture(&a.clip, N, Some(&origin), &clock).is_none());
+            a.clip.append_stamped(&received, Some(origin));
+            continue;
+        }
+        let prior = a.clip.channels.unwrap();
+        match fault {
+            Fault::MissingTail => origin.channels = None,
+            Fault::MissingPrefix => a.clip.channels = None,
+            Fault::DuplicateBlock => a.clip.channels = prior.append(channels, N),
+            Fault::WrongIndex => clock.frame += 1,
+            Fault::GenerationBefore => {
+                demand.send(AmbientDemand::for_test(13)).unwrap();
+                clock.generation = clock.demand.borrow_and_update().generation();
+            }
+            Fault::PausedBefore => demand.send(AmbientDemand::default()).unwrap(),
+            _ => (),
+        }
+        let cap = Tail::capture(&a.clip, chunk.len(), Some(&origin), &clock);
+        assert_eq!(
+            cap.is_none(),
+            matches!(
+                fault,
+                Fault::MissingTail
+                    | Fault::MissingPrefix
+                    | Fault::WrongIndex
+                    | Fault::GenerationBefore
+                    | Fault::PausedBefore
+            ),
+            "{fault:?}"
+        );
+        a.clip
+            .append_stamped(&received[..chunk.len()], Some(origin));
+        match fault {
+            Fault::WrongIndex => clock.frame -= 1,
+            Fault::PausedAfter => demand.send(AmbientDemand::default()).unwrap(),
+            Fault::NewDemand => {
+                demand.send(AmbientDemand::default()).unwrap();
+                demand.send(AmbientDemand::for_test(13)).unwrap();
+            }
+            Fault::DemandClosed => drop(demand),
+            Fault::SubscriberChange => demand.send(AmbientDemand::for_test(12)).unwrap(),
+            Fault::NewAttempt => a.clip.id = uuid::Uuid::new_v4(),
+            Fault::NextFrame => clock.frame += 1,
+            _ => (),
+        }
+        assert_eq!((i, chunk.len()), (prefix + 62, N / 2));
+        assert!(a.clip.channels.is_none());
+        let reviewed = a.candidate().unwrap().with_cap(cap, &clock);
+        assert!(reviewed.pcm == expected.samples);
+        assert_eq!(reviewed.pcm.as_ptr(), a.clip.samples.as_ptr());
+        assert_eq!(
+            reviewed.energy,
+            (fault == Fault::None).then_some((12, live as u8, power)),
+            "{fault:?}"
+        );
+        if fault != Fault::None {
+            ring.clear();
+            return;
+        }
+        // The original HF24 check only inspects physical blocks in the
+        // unchanged synthetic session. The production measurement never opens them.
+        assert!(prior.report(i * N).is_some());
+        let preceding = ring.read(prior, LEASE).unwrap();
+        assert_eq!(preceding.len(), i * N * 2);
+        for (j, block) in preceding.as_chunks::<{ N * 2 }>().0.iter().enumerate() {
+            assert!(
+                block
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|v| i16::from_le_bytes(*v) == j as i16 + 1)
+            );
+        }
+        let last = Totals::default().append(channels, N).unwrap();
+        let physical = ring.read(last, LEASE).unwrap();
+        assert!(physical[..N] == mark.to_le_bytes().repeat(N / 2));
+        assert!(physical[N..] == (-mark - 101).to_le_bytes().repeat(N / 2));
+        let rounded = prior.append(channels, N).unwrap();
+        assert!(rounded.report(expected.samples.len()).is_none());
+        // The 7000 ms endpoint alone spans 88 physical blocks. Earlier
+        // durations fit in 87 but the rounded interval is always wrong.
+        assert_eq!(ring.read(rounded, LEASE).is_some(), prefix < 25);
+        ring.clear();
+        assert!(ring.read(last, LEASE).is_none());
+        return;
+    }
+    panic!("missing terminal half frame");
 }
