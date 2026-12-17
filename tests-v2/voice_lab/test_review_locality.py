@@ -123,6 +123,8 @@ def test_block_thresholds_are_inclusive_except_for_rpc_budget():
         (("rw6_block", "affinity"), 48),
         (("rw6_block", "backend"), "int8"),
         (("rw6_block", "calls", 4, "peak_kib"), 11),
+        (("rw6_block", "warmup", "wall_ns"), None),
+        (("rw6_block", "calls", 0, "wall_ns"), "100"),
         (("rw6_block", "calls", 1, "pcm_sha256"), "1" * 64),
         (("rw6_block", "calls", 1, "text"), prior.SECRET),
         (("unexpected",), prior.SECRET),
@@ -176,6 +178,9 @@ def test_frozen_replay_runs_no_worker_and_rejects_fully_resealed_edits(
     assert captured.err.splitlines() == [f"RW13_PLAN {PIN}"] + [
         f"RW13_DONE {i}" for i in range(1, 13)
     ]
+    assert run.parse(raw)["records"][0]["rw6_block"]["warmup"]["text_sha256"] == sha(
+        f"{prior.SECRET}16".encode()
+    )
     assert prior.SECRET.encode() not in raw
     assert path.stat().st_mode & 0o777 == 0o600
     assert not run.parse(raw)["production_authorized_by_report"]
@@ -207,3 +212,156 @@ def test_failed_close_cannot_publish(monkeypatch, tmp_path):
     with pytest.raises(Invalid, match="rw13_drift"):
         run.run(root, root / "local.json")
     assert not list(root.iterdir())
+
+
+def test_an_output_created_during_execution_is_never_replaced(
+    monkeypatch, tmp_path, capsys
+):
+    root = tmp_path.resolve()
+    path = root / "local.json"
+    other = b"other output"
+    setup_run(monkeypatch, lambda: path.write_bytes(other))
+    monkeypatch.setattr(sys, "argv", ["rw13", str(root), str(path)])
+    assert run.main() == 1
+    assert capsys.readouterr().out == ""
+    assert list(root.iterdir()) == [path] and path.read_bytes() == other
+
+
+def test_delta_joins_unequal_durations_by_crop_not_position():
+    refs = [dict(index=i, **prior.usage(3000 + 1000 * i)) for i in range(3)]
+    calls = [
+        dict(
+            row,
+            wall_ns=row["wall_ns"] - faster * 10**6,
+            cpu_ns=row["cpu_ns"] + extra * 10**6,
+        )
+        for row, faster, extra in zip(refs, (3, 5, 1), (10, 200, 30), strict=True)
+    ]
+    assert score.delta(calls[::-1], refs) == {
+        "faster": 3,
+        "same": 0,
+        "slower": 0,
+        "wall_ms": {"p50": -3, "p95": -1, "maximum": -1},
+        "cpu_ms": {"p50": 30, "p95": 200, "maximum": 200},
+    }
+
+
+def test_control_reports_absolute_limits_separately_from_parity_drift(records):
+    calls = records[5]["rw6_block"]["calls"]
+    for c in calls:
+        c.update(prior.usage(4200))
+    assert score.limits(calls, calls, True) == []
+    for c in calls:
+        c.update(prior.usage(4201))
+    calls[0].update(prior.usage(18_000), cpu_ns=18_000 * 5 * 10**6)
+    reseal(records, 5)
+    result = summarize(records)
+    assert result["free"]["vetoes"] == ["5_median", "5_budget", "5_cores"]
+    # RW13 reports absolute limits of the free control. Only output drift
+    # invalidates both alternatives. Their paired limits are still applied.
+    for arm in ("local", "spread"):
+        assert not result[arm]["vetoes"]
+        assert result[arm]["passes"][1]["reference"] == 5
+
+
+@pytest.mark.parametrize("part", ["load", "warmup", "calls"])
+def test_internal_measurement_timeout_checks_every_stage(records, part):
+    perf = records[1]["rw6_block"]
+    call = perf["calls"][8] if part == "calls" else perf[part]
+    call["wall_ns"] = 1200 * 10**9
+    reseal(records, 1)
+    score.validate(records[1], 1, prior.GRID, PIN)
+    call["wall_ns"] += 1
+    reseal(records, 1)
+    with pytest.raises(Invalid, match="^rw13_measurement$"):
+        score.validate(records[1], 1, prior.GRID, PIN)
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("mode", "rw13_seal"),
+        ("absent", "rw13_seal"),
+        ("symlink", "rw13_seal"),
+        ("hardlink", "rw13_seal"),
+        ("fifo", "rw13_seal"),
+        ("directory", "rw13_seal"),
+        ("malformed", "rw13_replay"),
+        ("list", "rw13_replay"),
+        ("missing", "rw13_replay"),
+        ("null", "rw13_replay"),
+        ("duplicate", "rw13_replay"),
+    ],
+)
+def test_cold_replay_rejects_invalid_file_or_document(
+    tmp_path, monkeypatch, fault, reason
+):
+    import os
+
+    root = tmp_path.resolve()
+    path = root / "report.json"
+    setup_run(monkeypatch, lambda: pytest.fail("rechecked an invalid document"))
+    monkeypatch.setattr(run, "launch", lambda *_: pytest.fail("inferred during verify"))
+    data = {
+        "malformed": b"{",
+        "list": b"[]",
+        "null": b"null",
+        "duplicate": b'{"records":[],"records":[]}',
+    }.get(fault, encode({}))
+    if fault == "directory":
+        path.mkdir()
+    elif fault == "fifo":
+        os.mkfifo(path)
+    elif fault in ("symlink", "hardlink"):
+        real = root / "other.json"
+        real.write_bytes(data)
+        (os.symlink if fault == "symlink" else os.link)(real, path)
+    elif fault != "absent":
+        path.write_bytes(data)
+    if fault != "absent":
+        path.chmod(0o644 if fault == "mode" else 0o600)
+    try:
+        with pytest.raises(Invalid, match=f"^{reason}$"):
+            run.run(root, path, verify=sha(data))
+    finally:
+        if fault == "directory":
+            path.chmod(0o700)
+
+
+@pytest.mark.parametrize("when", ["first", "closing"])
+def test_mode_check_is_bound_to_the_inode_read_and_rechecked(
+    tmp_path, monkeypatch, when
+):
+    root = tmp_path.resolve()
+    path = root / "report.json"
+    setup_run(monkeypatch, lambda: None)
+    pin = run.run(root, path)
+    read = inp.rw6.sm._Files.read
+
+    def change(self, path, requested):
+        # Previous code checked 0600 before acquiring any identity.
+        path.chmod(0o644)
+        return read(self, path, requested)
+
+    if when == "first":
+        monkeypatch.setattr(inp.rw6.sm._Files, "read", change)
+    else:
+        setup_run(monkeypatch, lambda: path.chmod(0o644))
+    with pytest.raises(Invalid, match="^rw13_seal$"):
+        run.run(root, path, verify=pin)
+
+
+@pytest.mark.parametrize(
+    "code", [Invalid("rw13_drift"), Invalid(prior.SECRET), ValueError(prior.SECRET)]
+)
+def test_failed_cli_reports_only_closed_reasons(tmp_path, monkeypatch, capsys, code):
+    def fail(*a, **kw):
+        raise code
+
+    monkeypatch.setattr(run, "run", fail)
+    monkeypatch.setattr(sys, "argv", ["rw13", str(tmp_path), str(tmp_path / "a.json")])
+    assert run.main() == 1
+    assert capsys.readouterr() == (
+        "",
+        "RW13 rw13_drift\n" if code.args[0] == "rw13_drift" else "RW13 unavailable\n",
+    )

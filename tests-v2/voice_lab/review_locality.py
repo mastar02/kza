@@ -34,12 +34,17 @@ class Audit:
         rows = self.process.threads()
         tids = {row.id for row in rows}
         require(len(tids) == len(rows) and self.process.pid in tids, "rw13_threads")
-        for tid in tids:
-            require(
-                os.getpriority(os.PRIO_PROCESS, tid) == 13
-                and os.sched_getaffinity(tid) == self.allowed,
-                "rw13_thread_policy",
-            )
+        try:
+            for tid in tids:
+                require(
+                    os.getpriority(os.PRIO_PROCESS, tid) == 13
+                    and os.sched_getaffinity(tid) == self.allowed,
+                    "rw13_thread_policy",
+                )
+        except OSError:
+            # A task lost between enumeration and the policy read is not
+            # an audited thread. Do not skip it or retry a different sample.
+            raise exp.Invalid("rw13_thread_policy") from None
         self.checks.append(len(rows))
         return rows
 
@@ -82,10 +87,21 @@ def child(directory, n, pin):
     )
     meter = Audit(psutil.Process(), mask)
     models = root / "assets/models"
-    model, usage = rw6.measure(
-        meter, lambda: review.review_loader(str(models), offline=True)()
-    )
+    loaded = None
+
+    def load():
+        # Keep ownership even if the final thread or RSS audit inside
+        # rw6.measure fails before the helper can return its value.
+        nonlocal loaded
+        try:
+            loaded = review.review_loader(str(models), offline=True)()
+        except review._UnsupportedBackend:
+            # The pinned loader releases the rejected backend itself.
+            raise exp.Invalid("rw13_backend") from None
+        return loaded
+
     try:
+        model, usage = rw6.measure(meter, load)
         backend = model.model.compute_type
         require(
             model.model.device == "cpu" and backend in ("int8", "int8_float32"),
@@ -101,7 +117,9 @@ def child(directory, n, pin):
         )
         perf = dict(
             ordinal=spec["rw6_ordinal"],
-            threads=4,
+            # Configured CT2 cpu_threads in the pinned review_loader.
+            # checked_threads separately counts observed process tasks.
+            threads=inp.rw6.RUNS[spec["rw6_ordinal"]],
             nice=meter.process.nice(),
             affinity=len(os.sched_getaffinity(0)),
             backend=backend,
@@ -112,35 +130,52 @@ def child(directory, n, pin):
         record = score.receipt(n, pin, perf, mask, meter.checks)
         score.validate(record, n, plan["rw6"]["grid"], pin)
     finally:
-        model.model.unload_model()
+        if loaded is not None:
+            loaded.model.unload_model()
     recheck()
     sys.stdout.buffer.write(encode(record))
+
+
+def _object(raw, reason):
+    try:
+        value = parse(raw.decode("utf-8"))
+        require(encode(value) == raw, reason)
+        return value
+    except (exp.Invalid, ValueError, RecursionError):
+        raise exp.Invalid(reason) from None
 
 
 def launch(root, n, pin):
     env = {k: v for k, v in exp.environment().items() if not k.startswith(boot.STRIP)}
     env.update(boot.FIXED)
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-S",
-            str(exp.LAB / "review_locality_boot.py"),
-            str(root),
-            str(n),
-            pin,
-        ],
-        cwd=exp.LAB,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        timeout=1200,
-        check=True,
-    )
-    record = parse(proc.stdout)
-    require(encode(record) == proc.stdout, "rw13_output")
-    return record
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-S",
+                str(exp.LAB / "review_locality_boot.py"),
+                str(root),
+                str(n),
+                pin,
+            ],
+            cwd=exp.LAB,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=1200,
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise exp.Invalid("rw13_timeout") from None
+    except subprocess.CalledProcessError as error:
+        raise exp.Invalid(
+            boot.FAILURES.get(error.returncode, "rw13_child_exit")
+        ) from None
+    except OSError:
+        raise exp.Invalid("rw13_spawn") from None
+    return _object(proc.stdout, "rw13_output")
 
 
 def report(plan, pin, records):
@@ -155,36 +190,58 @@ def report(plan, pin, records):
 
 
 def parent():
-    require(
-        sys.platform == "linux"
-        and os.sched_getaffinity(0) == set(boot.FREE)
-        and os.getpriority(os.PRIO_PROCESS, 0) <= 13,
-        "rw13_parent",
-    )
+    try:
+        require(
+            sys.platform == "linux"
+            and os.sched_getaffinity(0) == set(boot.FREE)
+            and os.getpriority(os.PRIO_PROCESS, 0) <= 13,
+            "rw13_parent",
+        )
+    except OSError:
+        raise exp.Invalid("rw13_parent") from None
+
+
+class _Reports(inp.rw6.sm._Files):
+    """Check 0600 on the same identity used by every read and final audit."""
+
+    def bind(self, path, pin):
+        entry = super().bind(path, pin)
+        require(stat.S_IMODE(entry.st_mode) == 0o600, "rw13_seal")
+        return entry
+
+
+def _sealed(output, pin):
+    require(type(pin) is str and re.fullmatch("[0-9a-f]{64}", pin), "rw13_seal")
+    files = _Reports()
+    try:
+        return files, files.read(output, pin)
+    except (OSError, exp.Invalid):
+        raise exp.Invalid("rw13_seal") from None
 
 
 def run(root, output, *, verify=None, preflight=False):
     require(
         output.parent == root
-        and output == exp.outside(output)
         and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}\.json", output.name)
-        and (verify is not None or not os.path.lexists(output)),
+        and (
+            verify is not None
+            or (not os.path.lexists(output) and output == exp.outside(output))
+        ),
         "rw13_location",
     )
     parent()
     plan, _, recheck, pin = inp.bind(root)
     if verify is not None:
-        require(
-            re.fullmatch("[0-9a-f]{64}", verify)
-            and stat.S_IMODE(output.lstat().st_mode) == 0o600,
-            "rw13_seal",
-        )
-        files = inp.rw6.sm._Files()
-        raw = files.read(output, verify)
-        expected = report(plan, pin, parse(raw)["records"])
+        files, raw = _sealed(output, verify)
+        document = _object(raw, "rw13_replay")
+        require("records" in document, "rw13_replay")
+        expected = report(plan, pin, document["records"])
         require(raw == encode(expected), "rw13_replay")
         recheck()
-        files.verify()
+        try:
+            files.verify()
+        except (OSError, exp.Invalid):
+            raise exp.Invalid("rw13_seal") from None
         return verify
     if preflight:
         recheck()
@@ -214,7 +271,22 @@ def main():
     try:
         pin = run(**vars(args))
     except exp.Invalid as error:
-        print("RW13", str(error), file=sys.stderr)
+        known = {
+            *boot.FAILURES.values(),
+            "rw13_location",
+            "rw13_seal",
+            "rw13_replay",
+            "rw13_parent",
+            "rw13_timeout",
+            "rw13_spawn",
+            "rw13_child_exit",
+        }
+        reason = error.args[0] if len(error.args) == 1 else None
+        print(
+            "RW13",
+            reason if type(reason) is str and reason in known else "unavailable",
+            file=sys.stderr,
+        )
         return 1
     except Exception:
         print("RW13 unavailable", file=sys.stderr)

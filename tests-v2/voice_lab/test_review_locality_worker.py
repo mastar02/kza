@@ -1,6 +1,7 @@
 """Exercise Linux-only contracts on doubles. Never change test-process policy."""
 
 import io
+import subprocess
 import sys
 from itertools import count
 from types import SimpleNamespace as Obj
@@ -226,9 +227,21 @@ def test_check_every_thread_not_just_the_leader_or_cpu_count(monkeypatch):
     assert audit.checks == [2]
 
 
-@pytest.mark.parametrize("n", [0, 4, 6, 9])
+@pytest.mark.parametrize(
+    "n,fault",
+    [
+        (0, None),
+        (4, None),
+        (6, None),
+        (9, None),
+        (1, "backend"),
+        (1, "post_load"),
+        (1, "warmup"),
+        (1, "decode"),
+    ],
+)
 def test_real_loader_measure_and_decoder_contract_without_model(
-    monkeypatch, tmp_path, n
+    monkeypatch, tmp_path, n, fault
 ):
     monkeypatch.syspath_prepend(str(inp.rw6.WORKER))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
@@ -242,6 +255,11 @@ def test_real_loader_measure_and_decoder_contract_without_model(
     log = []
     mask = boot.job(n)["cpus"]
     proc = process(monkeypatch, mask)
+    observed = {0: 49, 9: 1}.get(n, 2)
+    proc.threads = lambda: [
+        Obj(id=i, user_time=0, system_time=0)
+        for i in range(proc.pid, proc.pid + observed)
+    ]
     plan = {"rw6": prior.PLAN}
     pin = sha(encode(plan))
 
@@ -258,14 +276,23 @@ def test_real_loader_measure_and_decoder_contract_without_model(
         return Obj(
             model=Obj(
                 device="cpu",
-                compute_type="int8",
+                compute_type="float32" if fault == "backend" else "int8",
                 unload_model=lambda: log.append("unload"),
             )
         )
 
+    if fault == "post_load":
+        # The final thread read in RW6.measure happens after construction
+        # and before that helper returns the model to its caller.
+        app.os.getpriority = lambda _, tid: 12 if log else 13
+
     def transcribe(model, pcm, opts, name):
         assert opts == whisper_slot.TranscribeOptions("es", 1, False, None, None)
         log.append(int(pcm[0] * 32))
+        if fault == "warmup":
+            raise RuntimeError(prior.SECRET)
+        if fault == "decode" and log[-1] == 7:
+            name = "wrong"
         return Obj(
             model_id=name,
             text=prior.SECRET,
@@ -292,12 +319,30 @@ def test_real_loader_measure_and_decoder_contract_without_model(
             thread_time_ns=count(step=2_000_000).__next__,
         ),
     )
+    if fault is not None:
+        expected = {
+            "backend": "rw13_backend",
+            "post_load": "rw13_thread_policy",
+            "decode": "rw6_decode",
+            "warmup": prior.SECRET,
+        }[fault]
+        with pytest.raises(
+            RuntimeError if fault == "warmup" else Invalid, match=f"^{expected}$"
+        ):
+            app.child(str(tmp_path), n, pin)
+        assert log[0] == "load" and log[-1] == "unload" and log.count("unload") == 1
+        assert "seal" not in log and not stream.getvalue()
+        return
     app.child(str(tmp_path), n, pin)
     raw = stream.getvalue()
     record = app.parse(raw)
     assert prior.SECRET.encode() not in raw
     score.validate(record, n, prior.GRID, pin)
-    assert record["checked_threads"] == [2] * 36
+    # The process samples count every observed task, not the configured
+    # four CT2 inference threads checked separately in fake_model above.
+    assert record["rw6_block"]["threads"] == 4
+    assert record["checked_threads"] == [observed] * 36
+    assert record["rw6_block"]["warmup"]["text_sha256"] == sha(prior.SECRET.encode())
     assert record["allowed"] == mask
     indices = list(range(16))
     assert log == [
@@ -307,3 +352,134 @@ def test_real_loader_measure_and_decoder_contract_without_model(
         "unload",
         "seal",
     ]
+
+
+@pytest.mark.parametrize(
+    "case", ["good", "nice", "restricted", "other_cpu", "mac", "gone"]
+)
+def test_parent_requires_the_exact_cpu_set_and_never_raises_priority(monkeypatch, case):
+    def cpus(pid):
+        assert pid == 0
+        if case == "gone":
+            raise ProcessLookupError(prior.SECRET)
+        if case == "other_cpu":
+            return set(range(1, 49))
+        return set(range(47 if case == "restricted" else 48))
+
+    monkeypatch.setattr(
+        app,
+        "os",
+        Obj(
+            sched_getaffinity=cpus,
+            PRIO_PROCESS=0,
+            getpriority=lambda *_: 14 if case == "nice" else 13,
+        ),
+    )
+    monkeypatch.setattr(
+        app, "sys", Obj(platform="darwin" if case == "mac" else "linux")
+    )
+    if case == "good":
+        assert app.parent() is None
+        return
+    with pytest.raises(Invalid, match="^rw13_parent$"):
+        app.parent()
+
+
+def test_observed_thread_disappearing_aborts_instead_of_skipping_it(monkeypatch):
+    proc = process(monkeypatch, [1, 2, 3, 4])
+    audit = app.Audit(proc, [1, 2, 3, 4])
+
+    def policy(tid):
+        if tid == 42:
+            raise ProcessLookupError(prior.SECRET)
+        return {1, 2, 3, 4}
+
+    app.os.sched_getaffinity = policy
+    with pytest.raises(Invalid, match="^rw13_thread_policy$"):
+        audit.threads()
+    assert not audit.checks
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "rw13_startup",
+        "rw13_priority",
+        "rw13_mask",
+        "rw13_backend",
+        "rw13_options",
+        "rw13_import",
+        "rw13_plan",
+        "rw13_thread_policy",
+        "rw6_decode",
+        prior.SECRET,
+    ],
+)
+def test_worker_returns_only_a_closed_exit_code_to_launcher(
+    monkeypatch, tmp_path, capsys, reason
+):
+    def failure():
+        raise RuntimeError(reason)
+
+    monkeypatch.setattr(boot, "main", failure)
+    status = boot.entry()
+    assert type(status) is int and 0 < status < 126
+
+    def died(cmd, **kwargs):
+        assert kwargs["check"] and kwargs["stderr"] == subprocess.DEVNULL
+        raise subprocess.CalledProcessError(
+            status, cmd, output=prior.SECRET.encode(), stderr=prior.SECRET.encode()
+        )
+
+    monkeypatch.setattr(app.subprocess, "run", died)
+    with pytest.raises(Invalid) as err:
+        app.launch(tmp_path, 1, prior.PIN)
+    assert err.value.args == (
+        ("rw13_child_exit" if reason == prior.SECRET else reason),
+    )
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "fault, reason",
+    [
+        ("timeout", "rw13_timeout"),
+        ("missing", "rw13_spawn"),
+        ("garbage", "rw13_output"),
+        ("nonobject", "rw13_output"),
+    ],
+)
+def test_launcher_discards_untrusted_diagnostics(
+    monkeypatch, tmp_path, capsys, fault, reason
+):
+    def fail(cmd, **kw):
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(
+                cmd, kw["timeout"], output=prior.SECRET.encode()
+            )
+        if fault == "missing":
+            raise FileNotFoundError(prior.SECRET)
+        return Obj(stdout=b"[]\n" if fault == "nonobject" else prior.SECRET.encode())
+
+    monkeypatch.setattr(app.subprocess, "run", fail)
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        app.launch(tmp_path, 1, prior.PIN)
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("problem", ["missing", "not_number"])
+def test_topology_fails_closed_on_unreadable_or_nonnumeric_id(
+    monkeypatch, tmp_path, problem
+):
+    values = system(monkeypatch, tmp_path)
+
+    def read(path):
+        if path.name == "core_id":
+            if problem == "missing":
+                raise FileNotFoundError(prior.SECRET)
+            return prior.SECRET
+        return values[path]
+
+    monkeypatch.setattr(inp, "read", read)
+    with pytest.raises(Invalid, match="^rw13_sysfs$"):
+        inp.topology()

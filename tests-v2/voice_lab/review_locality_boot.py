@@ -79,5 +79,35 @@ def main():
     child(root, n, pin)
 
 
+# No diagnostic stream crosses the worker boundary. Parent and child use
+# this same sealed table. Other failures (including signals) stay opaque.
+FAILURES = dict(
+    enumerate(
+        """
+    rw13_startup rw13_priority rw13_mask rw13_child rw13_process
+    rw13_threads rw13_thread_policy rw13_backend rw13_options rw13_import
+    rw13_plan rw13_sysfs rw13_host rw13_cpulist rw13_cpu_range
+    rw13_duplicate_cpu rw13_inventory rw13_smt rw13_cache rw13_l3 rw13_package
+    rw13_protocol rw13_reference rw13_drift rw13_plan_changed rw13_measurement
+    rw13_receipt rw13_settings rw13_binding rw13_output rw13_count
+    rw6_decode rw6_scores rw6_read rw6_usage rw6_block rw6_changed rw6_seals
+""".split(),
+        start=64,
+    )
+)
+
+
+def entry():
+    try:
+        main()
+    except Exception as error:
+        if len(error.args) == 1 and type(error.args[0]) is str:
+            for code, reason in FAILURES.items():
+                if error.args[0] == reason:
+                    return code
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(entry())

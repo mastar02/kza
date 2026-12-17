@@ -40,6 +40,14 @@ def read(path):
 
 
 def topology():
+    try:
+        return _topology()
+    except (OSError, ValueError):
+        # Missing CPUs, unreadable sysfs or malformed numeric identifiers.
+        raise exp.Invalid("rw13_sysfs") from None
+
+
+def _topology():
     require(sys.platform == "linux" and platform.machine() == "x86_64", "rw13_host")
     online = cpulist(read(SYSFS / "online"))
     require(

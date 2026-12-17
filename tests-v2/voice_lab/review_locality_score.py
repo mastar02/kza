@@ -2,7 +2,7 @@
 
 import review_locality_boot as boot
 import review_perf_score as rw6
-from experiment import require
+from experiment import Invalid, require
 from verifier_io import encode, sha
 
 ARMS = ("free", "local", "spread")
@@ -23,7 +23,12 @@ def validate(record, n, grid, pin):
     spec = boot.job(n)
     require(type(record) is dict and "rw6_block" in record, "rw13_receipt")
     perf = record["rw6_block"]
-    rw6.validate(perf, spec["rw6_ordinal"], grid)
+    try:
+        rw6.validate(perf, spec["rw6_ordinal"], grid)
+    except TypeError:
+        # Frozen RW6 compares worker_ms to wall_ns // 1_000_000 before
+        # checking the latter's type. Reject a malformed timer here.
+        raise Invalid("rw13_receipt") from None
     require(
         perf["threads"] == 4
         and perf["nice"] == 13
