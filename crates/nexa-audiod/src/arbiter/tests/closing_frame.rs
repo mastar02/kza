@@ -8,6 +8,7 @@ use crate::endpoint::{
     PostWakeEndpoint,
 };
 
+mod ar17;
 mod grid;
 
 const LONG: &str = "escritorio";
