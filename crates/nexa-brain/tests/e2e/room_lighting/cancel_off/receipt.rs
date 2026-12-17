@@ -3,6 +3,9 @@
 //! not establish its effect. Only a question about the same lamp needs
 //! to wait for the receipt. The test orders events without elapsed sleeps.
 
+#[path = "receipt/interrupt.rs"]
+mod interrupt;
+
 use super::*;
 use std::sync::mpsc::Sender;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
