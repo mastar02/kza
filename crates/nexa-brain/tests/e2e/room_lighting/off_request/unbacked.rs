@@ -219,3 +219,5 @@ async fn only_a_confirmed_local_off_can_report_the_positive_control() -> Result 
 
 #[path = "unbacked/desk.rs"]
 mod desk;
+#[path = "unbacked/spoken.rs"]
+mod spoken;
