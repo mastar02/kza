@@ -511,10 +511,33 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
     await page.setViewportSize({ width, height: 840 })
     await expect(cards.last()).toBeVisible()
     expect(await levels.evaluate(node => {
-      const parts = [node, ...node.querySelectorAll('summary, table, th, td, .measure, dl, dt, dd, .signal-bands p, .signal-bands svg')]
+      const parts = [node, ...node.querySelectorAll('summary, table, th, td, .measure, dl, dt, dd, .signal-bands p')]
       return parts.every(el => {
         const box = el.getBoundingClientRect()
         return box.left >= 0 && box.right <= window.innerWidth && el.scrollWidth <= el.clientWidth
+      })
+    })).toBe(true)
+    // SVG scroll metrics can be zero even when painted. Check the actual
+    // track and fill in each cell, plus the line boxes of the number and %.
+    expect(await bands.locator('dd').evaluateAll(cells => {
+      if (cells.length !== 4) return false
+      const tracks = cells.map(cell => cell.querySelector('svg')!)
+      const width = tracks[0]!.getBoundingClientRect().width
+      return cells.every((cell, i) => {
+        const svg = tracks[i]!
+        const box = cell.getBoundingClientRect()
+        const track = svg.getBoundingClientRect()
+        const fill = svg.querySelector('rect')!.getBoundingClientRect()
+        const label = document.createRange()
+        label.setStartAfter(svg)
+        label.setEnd(cell, cell.childNodes.length)
+        const text = [...label.getClientRects()].filter(r => r.width > 0)
+        return track.width > 0 && track.height > 0 && Math.abs(track.width - width) < 1 &&
+          track.left >= box.left - 0.5 && track.right <= box.right + 0.5 &&
+          Math.abs(fill.width - (i === 3 ? track.width : 0)) < 0.5 &&
+          label.toString().trim() === (i === 3 ? '100 %' : '0 %') && text.length > 0 &&
+          text.every(r => r.left >= track.right - 0.5 && r.right <= box.right + 0.5 &&
+            Math.abs(r.top - text[0]!.top) < 1)
       })
     })).toBe(true)
   }

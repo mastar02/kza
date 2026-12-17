@@ -35,6 +35,18 @@ describe('SB1 private energy bands', () => {
     for (const flags of [null, true, { ...privateReviewDetails, extra: true }]) expect(() => decode(flags)).toThrow()
   })
 
+  it.each(profiles)('rejects unsolicited bands in a later %s reading on the legacy path', key => {
+    const page = (add: object) => [sample, { ...sample, index: 1, channels: wire.channels,
+      signal_trials: { ...sample.signal_trials, [key]: { ...done, replay, levels: { ...levels, ...add } } },
+    }]
+    const legacy = (add: object) => privatePage(page(add), 'fixture', 'revision', 0).rows
+    expect(legacy({})).toEqual(read(...page({})))
+    expect(read(...page({ bands }))[0]!.signal_trials![key]!.levels?.bands).toEqual(bands)
+    for (const add of [{ bands }, { signal_bands: true }]) {
+      expect(() => legacy(add)).toThrow('Unexpected private activity')
+    }
+  })
+
   it.each(profiles)('copies %s values without requiring a transcript, windows or voice detection', key => {
     for (const result of [done, { ...missing, failure: 'quality', quality: 8 }]) {
       const trial = { ...full, ...result }
@@ -52,8 +64,12 @@ describe('SB1 private energy bands', () => {
     expect(read(entry({ ...full, levels: { ...tiny, bands } }))[0]!.signal_trials!.neutral.levels?.bands).toEqual(bands)
     const silent = { ...tiny, peak_abs: 0, zeros: 32000, zero_run: 32000 }
     expect(read(entry({ ...full, levels: silent }))[0]!.signal_trials!.neutral.levels).toEqual(silent)
-    for (const bad of [silent, { ...tiny, peak_abs: 0 }, { ...silent, peak_abs: 1 }]) {
-      expect(() => read(entry({ ...full, levels: { ...bad, bands } }))).toThrow()
+    // Only the additional partition is invalid. The silent levels themselves are valid.
+    expect(() => read(entry({ ...full, levels: { ...silent, bands } }))).toThrow()
+    // DC contributes energy. A missing measurement is also allowed on this same signal.
+    const dc = { ...levels, rms_floor: 2048, bias_abs: 2048, repeat_frames: 24 }
+    for (const data of [dc, { ...dc, bands: [100, 0, 0, 0] }]) {
+      expect(read(entry({ ...full, levels: data }))[0]!.signal_trials!.neutral.levels).toEqual(data)
     }
     for (const duration_ms of [1, 79, 6960, 7000]) {
       const data = { ...levels, samples: duration_ms * 16, bands: [0, 0, 0, 100] }
@@ -81,23 +97,59 @@ describe('SB1 private energy bands', () => {
     ]) expect(() => read(entry(full), { ...entry(trial), index: 1 })).toThrow()
   })
 
-  it.each(['bands', 'signal_bands'])('closes every location except the negotiated levels field for %s', key => {
-    const ordinary = { id: 'synthetic', text: key, extra: [{ blocks: 25, samples: 32000 }] }
+  it.each(['bands', 'signal_bands'])('rejects misplaced %s in otherwise valid nested objects', key => {
     const inject = { [key]: key === 'bands' ? bands : true }
+    const metadata = { extra: [{ detail: [{ text: key, samples: 32000 }] }] }
+    const ordinary = { id: 'synthetic', ...metadata }
     expect(() => assertPublicCaptures([ordinary])).not.toThrow()
     expect(() => assertPublicCaptures([ordinary, { ...ordinary, ...inject }])).toThrow()
     expect(() => assertPublicCaptures([{ ...ordinary, extra: [{ detail: [inject] }] }])).toThrow()
-    const row = entry(full)
-    for (const bad of [
-      { ...row, ...inject }, { ...row, extra: [{ detail: [inject] }] },
-      { ...row, channels: { ...wire.channels, ...inject } },
-      { ...row, evaluation: { ...row.evaluation, ...inject } },
-      { ...row, signal_trials: { ...row.signal_trials, ...inject } },
-      entry({ ...full, ...inject }), entry({ ...full, guess: { ...done.guess, ...inject } }),
-      entry({ ...full, replay: { ...replay, ...inject } }), entry({ ...full, levels: { ...full.levels, extra: [inject] } }),
-      entry({ ...full, trial_voice: { frames: 25, voiced: 0, strong: 0, longest: 0, ...inject } }),
-    ]) expect(() => read(row, { ...bad, index: 1 })).toThrow()
-    if (key === 'signal_bands') expect(() => read(entry({ ...full, levels: { ...levels, ...inject } }))).toThrow()
+
+    const windows = { blocks: 120, quiet: 0, strong: 120, near_full: 0, gap_runs: 0, gap_blocks: 0, max_gap: 0 }
+    const trial_voice = { frames: 30, voiced: 12, strong: 5, longest: 3,
+      bounds: { first: 2, last: 24, first_strong: 4, last_strong: 9 } }
+    const phase = { blocks: 120, both_quiet: 0, live_quiet_other_strong: 0, other_quiet_live_strong: 0,
+      live_gap: 0, other_gap: 0 }
+    const paired_windows = { aligned: phase, shifted: { ...phase, blocks: 119 } }
+    const channel_timing = { strong_at_zero: 2, confident_halves: 2, contrast: {
+      ticks_10ms: 0, live_zero: 0, live_corrected: 0, other_zero: 0, other_corrected: 0,
+    } }
+    const neutral = { ...full, levels: { ...full.levels, samples: 38400, windows }, trial_voice }
+    const other = structuredClone({ ...neutral, paired_windows, channel_timing })
+    const row = structuredClone({ ...sample, ...metadata, index: 1, duration_ms: 2400,
+      channels: { ...wire.channels, frames: 30, zero_frames: [0, 0], clipped_samples: [0, 0] },
+      signal_trials: { ...sample.signal_trials, neutral, other_neutral: other },
+    })
+    const pair = row.signal_trials.other_neutral
+    const base = row.signal_trials.neutral
+    const first = entry(full)
+    const control = read(first, row)
+    expect(control).toHaveLength(2)
+    expect(control[0]!.signal_trials).toEqual(row.signal_trials)
+    const locations: Record<string, object> = {
+      row, metadata: row.extra[0]!.detail[0]!, channels: row.channels, evaluation: row.evaluation,
+      signal_trials: row.signal_trials, neutral: base, guess: base.guess, replay: base.replay,
+      windows: base.levels.windows, trial_voice: base.trial_voice, bounds: base.trial_voice.bounds,
+      paired_windows: pair.paired_windows, aligned: pair.paired_windows.aligned, shifted: pair.paired_windows.shifted,
+      channel_timing: pair.channel_timing, contrast: pair.channel_timing.contrast,
+    }
+    if (key === 'signal_bands') locations.levels = base.levels
+    for (const [name, target] of Object.entries(locations)) {
+      expect(Object.hasOwn(target, key), name).toBe(false)
+      Object.assign(target, inject)
+      expect(() => read(first, row), name).toThrow()
+      Reflect.deleteProperty(target, key)
+    }
+    expect(read(first, row)).toEqual(control)
+
+    // turn_signals is a request flag, never a response container. Exercise
+    // both real TS48 shapes with exactly one unexpected field in each.
+    for (const source of turns.response.rows) {
+      const turn = structuredClone({ ...source, room_id: 'fixture', index: 1 })
+      expect(read(first, turn)[0]!.kind).toBe(source.kind)
+      Object.assign(turn.signal_trials.neutral.levels.windows, inject)
+      expect(() => read(first, turn), source.kind).toThrow()
+    }
   })
 
   it('bounds a full page to 22 extra JSON bytes per variant and rejects one bad final profile', () => {

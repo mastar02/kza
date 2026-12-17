@@ -1,4 +1,5 @@
 import { mount, tick, unmount } from 'svelte'
+import { fromStore, writable } from 'svelte/store'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { privatePage, privateReviewDetails, type ClipLevels } from '../src/lib/privateReview'
 import { Session } from '../src/lib/session'
@@ -180,6 +181,7 @@ describe('clip levels in private transcripts', () => {
       expect(cards[1]?.textContent).toContain('Cero digital')
       expect(cards[2]?.textContent).toContain('Sin medición por banda')
       expect(cards[3]?.textContent).toContain('Señal muy tenue')
+      for (const card of cards.slice(0, 3)) expect(card.textContent).not.toContain('Señal muy tenue')
       for (const card of [cards[0]!, cards[3]!]) {
         expect(card.querySelector('dl')?.getAttribute('aria-label')).toBe(card.querySelector('strong')!.textContent)
         expect([...card.querySelectorAll('dt')].map(x => x.textContent)).toEqual([
@@ -205,6 +207,37 @@ describe('clip levels in private transcripts', () => {
       await unmount(view)
     }
     expect(target.textContent).toBe('')
+  })
+
+  it('keeps bands closed across new receipts even when the room, revision and row index are reused', async () => {
+    const make = (bands?: number[]) => privatePage([{ ...row, signal_trials: {
+      ...row.signal_trials, neutral: { ...trial, levels: bands ? { ...active, bands } : active },
+    } }], 'fixture', 'revision', 0, privateReviewDetails)
+    const pages = writable(make([73, 12, 10, 5]))
+    const current = fromStore(pages)
+    const target = document.createElement('div')
+    const view = mount(PrivateTranscripts, {
+      target, props: { get page() { return current.current }, busy: false, load() {}, close() {} },
+    })
+    try {
+      const previous = await openBands(await openLevels(target))
+      expect(previous.textContent).toContain('73 %')
+      pages.set(make())
+      await tick()
+      expect(target.contains(previous)).toBe(false)
+      expect((await openLevels(target)).querySelector('.signal-bands')).toBeNull()
+      pages.set(make([11, 12, 16, 61]))
+      await tick()
+      const next = await openBands(await openLevels(target))
+      expect(next.textContent).toContain('61 %')
+      expect(next.textContent).not.toContain('73 %')
+      pages.set(make([73, 12, 10, 5]))
+      await tick()
+      expect(target.contains(next)).toBe(false)
+      expect((await openLevels(target)).querySelector('.signal-bands[open], .signal-bands dd')).toBeNull()
+    } finally {
+      await unmount(view)
+    }
   })
 
   it('compares activity only on request and keeps a missing reading distinct from zero', async () => {
@@ -634,6 +667,9 @@ describe('private measurements are retired with the page', () => {
     ['profiles', 'bands', 'Perfil de prueba'], ['captures', 'signal_bands', 'Captura 1'],
     ['groups', 'bands', 'Grupo 1'], ['preview', 'signal_bands', 'Vista de prueba'],
     ['transcript', 'bands', 'Texto de prueba'],
+    ['profiles', 'signal_bands', 'Perfil de prueba'], ['captures', 'bands', 'Captura 1'],
+    ['groups', 'signal_bands', 'Grupo 1'], ['preview', 'bands', 'Vista de prueba'],
+    ['transcript', 'signal_bands', 'Texto de prueba'],
   ] as const)('retires %s and rejects the entire receipt on nested %s', async (scope, key, visible) => {
     const id = '2'.repeat(32)
     const data: Record<PublicView, object[]> = {
@@ -643,10 +679,16 @@ describe('private measurements are retired with the page', () => {
       preview: [{ id, transcript: 'Vista de prueba', transcript_scope: 'preview' }],
       transcript: [{ id, transcript: 'Texto de prueba', transcript_scope: 'preview' }],
     }
+    // Accept identical containers and row counts first. In the second receipt
+    // change only a key in the last row, or in the sole review sample.
+    const reading = scope === 'preview' || scope === 'transcript'
+    const metadata: Record<string, unknown> = { note: 'Dato público' }
+    const item = { ...data[scope][0], detail: [metadata] }
+    if (reading) data[scope] = [item]
+    else data[scope].push({ ...item, id: '3'.repeat(32) })
     const { target, reads, issued, acknowledged, dispose } = await openReader(undefined, data)
     try {
       const analysis = scope === 'groups' || scope === 'preview'
-      const reading = scope === 'preview' || scope === 'transcript'
       clickButton(target, analysis ? 'Consultar grupos' : 'Volver a perfiles')
       await vi.waitFor(() => expect(target.textContent).toContain(analysis ? 'Grupo 1' : 'Captura 1'))
       if (reading || scope === 'captures') clickButton(target, 'Leer')
@@ -658,11 +700,7 @@ describe('private measurements are retired with the page', () => {
         clickButton(target, analysis ? 'Cerrar texto' : 'Cerrar muestra')
         await tick()
       }
-      // For lists, keep one valid row before the bad one. Samples always have exactly one row.
-      const value = key === 'bands' ? [6, 17, 44, 33] : key === 'signal_bands' ? true : { note: 'Dato reservado' }
-      const extra = { detail: [{ [key]: value }] }
-      if (reading) data[scope] = [{ ...data[scope][0], ...extra, transcript: 'Dato reservado' }]
-      else data[scope].push({ ...data[scope][0], id: '3'.repeat(32), ...extra })
+      metadata[key] = key === 'bands' ? [6, 17, 44, 33] : key === 'signal_bands' ? true : { note: 'Dato reservado' }
       clickButton(target, reading ? 'Leer' : analysis ? 'Consultar grupos' : 'Actualizar voces')
       await vi.waitFor(() => expect(target.querySelector('[role=alert]')?.textContent)
         .toBe('No se pudo verificar la respuesta del servidor.'))
