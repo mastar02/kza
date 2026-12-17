@@ -239,6 +239,7 @@ struct RejectedVoice {
     slot_winner: Option<String>,
     nearby: bool,
     intersected: bool,
+    earlier_cap: bool,
 }
 
 impl RejectedVoice {
@@ -465,6 +466,26 @@ impl Claim {
             .map(|c| c.room_id.as_str())
     }
 
+    /// Queue stamps date the last sample. Require the whole next trigger
+    /// frame beyond the capped run, even though only part of the final
+    /// block may have been recorded. Count W0 separately from the cap.
+    fn cap_precedes(&self, trigger: Instant) -> bool {
+        let frame = frame_duration(FRAME_SAMPLES);
+        let cap = crate::endpoint::MAX_CAPTURE;
+        self.measured.is_some_and(|run| {
+            run.no_lead
+                && u128::from(run.frames) == 1 + cap.as_nanos().div_ceil(frame.as_nanos())
+                && run.arrived.saturating_duration_since(self.capture.trigger) >= cap
+                && trigger.saturating_duration_since(run.arrived) >= frame
+        })
+    }
+
+    // Separation is directional. A missing stamp, voiced lead or incomplete
+    // run in the later room cannot lift the existing two-room veto.
+    fn separate_pair(&self, peer: &RejectedVoice, end: FrameTime) -> bool {
+        self.peers == 1 && peer.earlier_cap && self.measured.is_some_and(|run| run.ends_at(end))
+    }
+
     fn note_rejected_voice(&mut self, other: &Self) {
         // A queued final decision can run after an unrelated new trigger.
         // For a larger election require a direct intersection of observed
@@ -503,14 +524,16 @@ impl Claim {
             }
             return;
         }
+        let nearby = pair && close_starts(self, other);
         self.rejected_voice = Some(RejectedVoice {
             room: other.room_id.clone(),
             level,
             wins_tie,
             #[cfg(feature = "voice-lab")]
             slot_winner: slot_wins.then(|| other.room_id.clone()),
-            nearby: pair && close_starts(self, other),
+            nearby,
             intersected,
+            earlier_cap: pair && !nearby && other.cap_precedes(self.capture.trigger),
         });
     }
 
@@ -1107,6 +1130,7 @@ impl WakeArbiter {
         } else if let Some(room) = current.voice_veto(contenders.clone()) {
             (room.to_owned(), None, false)
         } else if let Some(peer) = &current.rejected_voice
+            && !current.separate_pair(peer, time)
             && let Some(room) = peer.veto(&current)
         {
             // The final voice can still overtake a withdrawn leader. Only
