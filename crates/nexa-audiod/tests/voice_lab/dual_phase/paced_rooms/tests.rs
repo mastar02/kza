@@ -215,3 +215,81 @@ fn missing_ack_is_not_reported_as_a_drop() {
     mic.wake.as_mut().unwrap().selected = 1;
     room_report(&mic, &Meter::default(), 1, 0);
 }
+
+// Use the existing secondary_commit timing (source frames 21, 24 and 37),
+// but trigger through the real 11/10 view rather than injecting a bank score.
+struct ViewTrigger {
+    active: bool,
+    calls: usize,
+}
+
+impl WakeEngine for ViewTrigger {
+    fn reset(&mut self) {
+        self.calls = 0;
+    }
+
+    fn wake_score(&mut self, _: &[f32]) -> Result<f32, AudioError> {
+        self.calls += 1;
+        Ok(if self.active && self.calls == 24 {
+            0.81
+        } else {
+            0.
+        })
+    }
+}
+
+struct CheckPadding(Arc<[f32]>);
+
+impl ShadowStt for CheckPadding {
+    fn additional_only(&self) -> bool {
+        true
+    }
+
+    fn transcribe(&mut self, samples: &[f32]) -> Result<String, AudioError> {
+        let pad = 4 * FRAME_SAMPLES;
+        assert_eq!(samples.len(), self.0.len() + 2 * pad);
+        assert!(
+            samples[..pad]
+                .iter()
+                .chain(&samples[samples.len() - pad..])
+                .all(|&v| v == 0.)
+        );
+        assert!(samples[pad..samples.len() - pad] == *self.0);
+        Ok("verified".into())
+    }
+}
+
+#[tokio::test]
+async fn secondary_can_arrive_after_the_final_frame_without_extending_its_pcm() {
+    let models = std::array::from_fn(|i| {
+        let mut opened = 0;
+        Models::new(i, Voice::default(), || {
+            opened += 1;
+            ViewTrigger {
+                active: i == 0 && opened == 2,
+                calls: 0,
+            }
+        })
+    });
+    let mut desk = vec![0.001; 38 * FRAME_SAMPLES];
+    desk[4 * FRAME_SAMPLES..29 * FRAME_SAMPLES].fill(0.125);
+    let mut waves: Waves = std::array::from_fn(|_| vec![0.; desk.len()].into());
+    waves[0] = desk.into();
+    let verifier = Arc::new(SharedShadow::new(CheckPadding(waves[0].clone())));
+    let result = run_rooms(&models, &verifier, waves).await;
+    let clips = result["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 1);
+    let clip = &clips[0];
+    assert_eq!(clip["room"], 0);
+    assert_eq!(clip["kind"], 5);
+    assert_eq!(clip["start"], 0);
+    assert_eq!(clip["end"], 38 * FRAME_SAMPLES);
+    assert_eq!(clip["shadow"], "verified");
+    // 25 * 80 ms until opening, then the real 1,500 ms priority window.
+    assert!(clip["received_us"].as_u64().unwrap() >= 3_500_000);
+    let desk = &result["rooms"][0];
+    assert_eq!(desk["frames"], 38);
+    assert_eq!(desk["selected"], 1);
+    assert_eq!(desk["published"], 1);
+    assert_eq!(desk["dropped"], 0);
+}
