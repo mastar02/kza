@@ -184,6 +184,23 @@ def test_refuse_to_raise_priority_or_start_from_wrong_state(monkeypatch):
         assert not events
 
 
+@pytest.mark.parametrize(
+    "call", ["listdir", "getpriority", "nice", "sched_setaffinity"]
+)
+def test_failed_startup_syscall_stops_before_site_without_diagnostics(
+    monkeypatch, capsys, call
+):
+    events = startup(monkeypatch, 1, 12)
+
+    def fail(*args):
+        raise PermissionError(prior.SECRET)
+
+    monkeypatch.setattr(boot.os, call, fail)
+    assert boot.entry() == 1
+    assert "site" not in events
+    assert capsys.readouterr() == ("", "")
+
+
 def test_parent_uses_fresh_offline_interpreter_and_filters_openmp(
     monkeypatch, tmp_path
 ):
@@ -284,13 +301,17 @@ def test_failed_thread_enumeration_never_records_a_scan(monkeypatch, error):
         (1, "backend"),
         (1, "post_load"),
         (1, "post_load_and_unload"),
+        (1, "post_load_and_exit"),
         (1, "unload"),
+        (1, "unload_exit"),
+        (1, "memory"),
+        (1, "nice"),
         (1, "warmup"),
         (1, "decode"),
     ],
 )
 def test_real_loader_measure_and_decoder_contract_without_model(
-    monkeypatch, tmp_path, n, fault
+    monkeypatch, tmp_path, capsys, n, fault
 ):
     monkeypatch.syspath_prepend(str(inp.rw6.WORKER))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
@@ -312,10 +333,18 @@ def test_real_loader_measure_and_decoder_contract_without_model(
     plan = {"rw6": prior.PLAN}
     pin = sha(encode(plan))
 
+    def fail_measurement():
+        log.append(fault)
+        raise ProcessError(prior.SECRET)
+
     def unload():
+        if fault == "unload_exit":
+            log.append(fault)
         log.append("unload")
         if fault in ("unload", "post_load_and_unload"):
             raise RuntimeError(prior.SECRET)
+        if fault in ("unload_exit", "post_load_and_exit"):
+            raise SystemExit(0)
 
     def fake_model(path, **opts):
         assert path == str(model)
@@ -327,6 +356,10 @@ def test_real_loader_measure_and_decoder_contract_without_model(
             local_files_only=True,
         )
         log.append("load")
+        if fault == "memory":
+            proc.memory_info = fail_measurement
+        if fault == "nice":
+            proc.nice = fail_measurement
         return Obj(
             model=Obj(
                 device="cpu",
@@ -335,7 +368,7 @@ def test_real_loader_measure_and_decoder_contract_without_model(
             )
         )
 
-    if fault in ("post_load", "post_load_and_unload"):
+    if fault in ("post_load", "post_load_and_unload", "post_load_and_exit"):
         # The final thread read in RW6.measure happens after construction
         # and before that helper returns the model to its caller.
         app.os.getpriority = lambda _, tid: 12 if log else 13
@@ -376,19 +409,31 @@ def test_real_loader_measure_and_decoder_contract_without_model(
         ),
     )
     if fault is not None:
-        expected = {
-            "backend": "rw13_backend",
-            "post_load": "rw13_thread_policy",
-            "post_load_and_unload": "rw13_thread_policy",
-            "unload": prior.SECRET,
-            "decode": "rw6_decode",
-            "warmup": prior.SECRET,
-        }[fault]
-        with pytest.raises(
-            RuntimeError if fault in ("warmup", "unload") else Invalid,
-            match=f"^{expected}$",
-        ):
-            app.child(str(tmp_path), n, pin)
+        if fault in ("unload_exit", "memory", "nice"):
+            # These errors have no dedicated status. Even SystemExit(0)
+            # during cleanup must produce a closed, non-successful worker.
+            child = app.child
+            startup(monkeypatch, n, 13)
+            monkeypatch.setattr(app, "child", child)
+            boot.sys.argv = ["boot", str(tmp_path), str(n), pin]
+            assert boot.entry() == 1
+            assert log[-2:] == [fault, "unload"]
+            assert capsys.readouterr() == ("", "")
+        else:
+            expected = {
+                "backend": "rw13_backend",
+                "post_load": "rw13_thread_policy",
+                "post_load_and_unload": "rw13_thread_policy",
+                "post_load_and_exit": "rw13_thread_policy",
+                "unload": prior.SECRET,
+                "decode": "rw6_decode",
+                "warmup": prior.SECRET,
+            }[fault]
+            with pytest.raises(
+                RuntimeError if fault in ("warmup", "unload") else Invalid,
+                match=f"^{expected}$",
+            ):
+                app.child(str(tmp_path), n, pin)
         assert log[0] == "load" and log[-1] == "unload" and log.count("unload") == 1
         assert "seal" not in log and not stream.getvalue()
         return

@@ -158,6 +158,68 @@ def test_invalid_input_timer_does_not_hide_an_unrelated_validator_error(
         score.validate(fixture(1), 1, prior.GRID, PIN)
 
 
+@pytest.mark.parametrize("phase", ["warmup", "last"])
+@pytest.mark.parametrize(
+    "field,bad,reason",
+    [
+        ("wall_ns", True, "rw13_receipt"),
+        ("wall_ns", 4e9, "rw13_receipt"),
+        ("worker_ms", True, "rw6_read"),
+        ("worker_ms", None, "rw6_read"),
+        ("worker_ms", "100", "rw6_read"),
+    ],
+)
+def test_timer_types_are_checked_before_wall_division(
+    records, phase, field, bad, reason
+):
+    block = records[1]["rw6_block"]
+    read = block["warmup"] if phase == "warmup" else block["calls"][-1]
+    read[field] = bad
+    reseal(records, 1)
+    with pytest.raises(Invalid) as error:
+        score.validate(records[1], 1, prior.GRID, PIN)
+    assert error.value.args == (reason,)
+
+
+@pytest.mark.parametrize(
+    "shape", ["valid", "missing", "null", "empty", "short", "long"]
+)
+def test_malformed_warmup_with_mixed_faults_preserves_the_closed_cli_reason(
+    tmp_path, monkeypatch, capsys, records, shape
+):
+    # RW6 rejects the shape of calls before indexing or timing any read.
+    # Only a full block reaches the division protected by RW13.
+    doc = run.report(PLAN, PIN, records)
+    block = doc["records"][1]["rw6_block"]
+    block["warmup"]["wall_ns"] = prior.SECRET
+    if shape == "missing":
+        del block["calls"]
+    elif shape == "null":
+        block["calls"] = None
+    elif shape == "empty":
+        block["calls"] = []
+    elif shape in ("short", "long"):
+        block["calls"][0]["wall_ns"] = None
+        if shape == "short":
+            block["calls"].pop()
+        else:
+            block["calls"].append(block["calls"][-1])
+    reseal(doc["records"], 1)
+    root = tmp_path.resolve()
+    path = root / "report.json"
+    raw = encode(doc)
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    setup_run(monkeypatch, lambda: pytest.fail("rechecked an invalid receipt"))
+    monkeypatch.setattr(run, "launch", lambda *_: pytest.fail("inferred during verify"))
+    monkeypatch.setattr(
+        sys, "argv", ["rw13", str(root), str(path), "--verify", sha(raw)]
+    )
+    assert run.main() == 1
+    reason = "rw13_receipt" if shape == "valid" else "rw6_block"
+    assert capsys.readouterr() == ("", f"RW13 {reason}\n")
+
+
 @pytest.mark.parametrize("key", ["load", "calls", "warmup"])
 def test_incomplete_rw6_objects_keep_their_original_rejection(records, key):
     perf = records[1]["rw6_block"]
@@ -380,24 +442,45 @@ def test_recursion_exhausted_in_decoder_is_a_closed_error(monkeypatch, reason):
 
 
 @pytest.mark.parametrize(
-    "pin", ["", "0" * 63, "f" * 65, "A" * 64, "g" * 64, False, "0" * 64]
+    "pin,read_expected",
+    [
+        ("", False),
+        ("0" * 63, False),
+        ("f" * 65, False),
+        (sha(encode({})).upper(), False),
+        (sha(encode({})) + "\n", False),
+        ("g" * 64, False),
+        (False, False),
+        ("0" * 64, True),
+    ],
 )
 def test_verify_requires_the_external_lowercase_digest_before_parsing(
-    tmp_path, monkeypatch, pin
+    tmp_path, monkeypatch, pin, read_expected
 ):
     root = tmp_path.resolve()
     path = root / "report.json"
     path.write_bytes(encode({}))
     path.chmod(0o600)
     setup_run(monkeypatch, lambda: pytest.fail("unexpected recheck"))
+    reads = []
+    original = run._Reports.read
+
+    def observed(self, file, digest):
+        reads.append((file, digest))
+        return original(self, file, digest)
+
+    monkeypatch.setattr(run._Reports, "read", observed)
     monkeypatch.setattr(
         run, "_object", lambda *_: pytest.fail("parsed an unsealed file")
     )
     with pytest.raises(Invalid, match="^rw13_seal$"):
         run.run(root, path, verify=pin)
+    # Invalid syntax must not reach the report. A valid but wrong hash
+    # must fail the actual byte comparison, still before any JSON decoding.
+    assert reads == ([(path, pin)] if read_expected else [])
 
 
-@pytest.mark.parametrize("kind", ["git", "alias"])
+@pytest.mark.parametrize("kind", ["git", "ancestor", "alias"])
 def test_both_rw6_and_the_report_reject_untrusted_verify_roots(
     tmp_path, monkeypatch, kind
 ):
@@ -407,6 +490,8 @@ def test_both_rw6_and_the_report_reject_untrusted_verify_roots(
     if kind == "alias":
         root = real.parent / "alias"
         root.symlink_to(real, target_is_directory=True)
+    elif kind == "ancestor":
+        (root.parent / ".git").mkdir()
     else:
         (root / ".git").touch()
     output = root / "report.json"
@@ -472,6 +557,7 @@ def test_mode_check_is_bound_to_the_inode_read_and_rechecked(
     "code",
     [
         Invalid("rw13_drift"),
+        Invalid("rw13_mode"),
         Invalid("rw13_drift", prior.SECRET),
         Invalid(prior.SECRET),
         ValueError(prior.SECRET),
@@ -486,7 +572,8 @@ def test_failed_cli_reports_only_closed_reasons(tmp_path, monkeypatch, capsys, c
     monkeypatch.setattr(run, "run", fail)
     monkeypatch.setattr(sys, "argv", ["rw13", str(tmp_path), str(tmp_path / "a.json")])
     assert run.main() == 1
-    assert capsys.readouterr() == (
-        "",
-        "RW13 rw13_drift\n" if code.args == ("rw13_drift",) else "RW13 unavailable\n",
-    )
+    expected = {
+        ("rw13_drift",): "rw13_drift",
+        ("rw13_mode",): "rw13_mode",
+    }.get(code.args, "unavailable")
+    assert capsys.readouterr() == ("", f"RW13 {expected}\n")
