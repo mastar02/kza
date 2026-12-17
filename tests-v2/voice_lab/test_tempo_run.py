@@ -55,7 +55,12 @@ def bank(tmp_path, monkeypatch):
         assert rows == data.rows and list(readings) == [0, 2, 3]
         for i, expected in indices.items():
             assert readings[i] == dict(neutral=expected, expand="expand", late="late")
-        return dict(production_authorized_by_report=False, n=len(rows))
+        return dict(
+            production_authorized_by_report=False,
+            synthetic_only=True,
+            independent_validation=False,
+            n=len(rows),
+        )
 
     monkeypatch.setattr(t, "source", lambda _: {"test": True})
     monkeypatch.setattr(t.fa.si, "weights", lambda _: {"weights": True})
@@ -207,19 +212,42 @@ def test_anomalies(bank, fault, code):
 
 
 @pytest.mark.parametrize(
-    "how", ["gpu", "approval", "late", "error", "foreign", "prior", "mode", "changed"]
+    "how,expected",
+    [
+        ("gpu", "ac8_failed"),
+        ("approval", "ac8_verdict"),
+        ("claims", "ac8_verdict"),
+        ("late", "ac8_copy"),
+        ("error", "ac8_failed"),
+        ("foreign", "ac8_target"),
+        ("prior", "ac8_signals"),
+        ("mode", "ac8_mode"),
+        ("changed", "ac8_drift"),
+    ],
 )
-def test_closed_and_opaque_failure(bank, monkeypatch, capsys, how):
+def test_closed_and_opaque_failure(bank, monkeypatch, capsys, how, expected):
     a = [str(bank.root), LABEL, "--signals", bank.pin]
 
     def boom(*_):
+        print("private-canary")
+        print("private-canary", file=sys.stderr)
         raise SystemExit("private-canary")
 
     if how == "gpu":
         monkeypatch.setattr(t, "decoder", boom)
     if how == "approval":
         monkeypatch.setattr(
-            t, "comparison", lambda *_: dict(production_authorized_by_report=True)
+            t,
+            "comparison",
+            lambda *_: dict(
+                production_authorized_by_report=True,
+                synthetic_only=True,
+                independent_validation=False,
+            ),
+        )
+    if how == "claims":
+        monkeypatch.setattr(
+            t, "comparison", lambda *_: dict(production_authorized_by_report=False)
         )
     if how == "late":
         monkeypatch.setattr(sys.modules["tempo_late"], "render", lambda x: (x, 0))
@@ -242,7 +270,7 @@ def test_closed_and_opaque_failure(bank, monkeypatch, capsys, how):
     out, err = capsys.readouterr()
     lines = err.splitlines()
     assert lines[:-1] in ([], ["forward 0"])
-    assert out == "" and lines[-1] in t.PUBLIC | {"ac8_failed"}
+    assert out == "" and lines[-1] == expected
     assert not list(bank.root.iterdir())
     if how in ("foreign", "mode", "prior", "late"):
         assert not bank.calls
@@ -256,9 +284,19 @@ def test_verify_requires_recomputable_pcm(bank, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "fault", ["mutable", "negative_zero", "misaligned", "out_of_range", "rounding"]
+    "fault,code",
+    [
+        ("mutable", "ac8_pcm"),
+        ("negative_zero", "ac8_pcm"),
+        ("short", "ac8_length"),
+        ("subview", "ac8_pcm"),
+        ("out_of_range", "invalid_input_pcm"),
+        ("rounding", "not_pcm16"),
+    ],
 )
-def test_worker_signal_is_canonical_before_any_inference(bank, monkeypatch, fault):
+def test_worker_signal_is_canonical_before_any_inference(
+    bank, monkeypatch, fault, code
+):
     raw = signal().copy()
     if fault == "negative_zero":
         raw[0] = -0.0
@@ -266,11 +304,13 @@ def test_worker_signal_is_canonical_before_any_inference(bank, monkeypatch, faul
         raw[0] = 1.0
     elif fault == "rounding":
         raw[0] = 0.1
-    elif fault == "misaligned":
+    elif fault == "short":
         raw = raw[1:]
-    if fault != "mutable":
+    if fault == "subview":
+        raw = np.frombuffer(b"\0" + raw.tobytes(), "<f4", offset=1)
+    elif fault != "mutable":
         raw = np.frombuffer(raw.tobytes(), "<f4")
     monkeypatch.setattr(sys.modules["tempo_late"], "render", lambda x: (raw, 0))
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match=f"^{code}$"):
         t.run(bank.root, LABEL, signals=bank.pin)
     assert not bank.calls and not bank.path.exists()

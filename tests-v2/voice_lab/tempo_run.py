@@ -7,7 +7,7 @@ import re
 import resource
 import sys
 import time
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import activity_pcm as pcm
@@ -42,7 +42,7 @@ def decoder(root):
     return lambda x: fa._invoke(model, slot, x, "000")[0]["text"]
 
 
-def acquire(data, indices, recognize):
+def acquire(data, indices, recognize, progress):
     calls, samples, passes = 0, [], {}
     for name in tape.PASSES:
         passes[name] = rows = []
@@ -50,7 +50,7 @@ def acquire(data, indices, recognize):
             if calls % counters.EVERY == 0:
                 samples.append(ac5.sample(calls))
             if calls % 150 == 0:
-                print(name, calls, file=sys.stderr, flush=True)
+                print(name, calls, file=progress, flush=True)
             cpu = time.process_time_ns()
             start = time.perf_counter_ns()
             y, limited = rec.render(data.pcm[i], profile)
@@ -73,10 +73,11 @@ def acquire(data, indices, recognize):
 def collect(root, data, indices):
     start = time.perf_counter_ns()
     cpu = time.process_time_ns()
-    with redirect_stdout(sys.stderr):
+    progress = sys.stderr
+    with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
         recognize = decoder(root)
         loading = time.perf_counter_ns() - start
-        passes, samples = acquire(data, indices, recognize)
+        passes, samples = acquire(data, indices, recognize, progress)
     return (
         passes,
         samples,
@@ -98,7 +99,13 @@ def comparison(rows, readings):
 def report(origin, data, indices, pin, observations, samples, usage):
     readings, stats = rec.validate(data, indices, pin, observations, samples, usage)
     summary = comparison(data.rows, readings)
-    require(summary.get("production_authorized_by_report") is False, "ac8_verdict")
+    require(
+        type(summary) is dict
+        and summary.get("production_authorized_by_report") is False
+        and summary.get("synthetic_only") is True
+        and summary.get("independent_validation") is False,
+        "ac8_verdict",
+    )
     return encode(
         dict(
             schema="nexa-ac8-synthetic-v1",
@@ -149,6 +156,7 @@ def run(root, label, *, signals=None, verify=None, preflight=False):
             and fa.si.weights(root) == stamps
             and data.keys == closing.keys
             and encode(data.rows) == encode(closing.rows)
+            # inventory rebuilds the PCM digests and checks them against keys.
             and pcm.inventory(data) == indices == pcm.inventory(closing),
             "ac8_drift",
         )
@@ -182,7 +190,7 @@ def run(root, label, *, signals=None, verify=None, preflight=False):
 
 PUBLIC = frozenset(
     """
-ac8_protocol ac8_blas ac8_mode ac8_target ac8_signals ac8_passes ac8_schedule ac8_pcm
+ac8_protocol ac8_blas ac8_mode ac8_target ac8_signals ac8_passes ac8_schedule ac8_pcm ac8_profile
 ac8_identity ac8_repeat ac8_digest ac8_text ac8_length ac8_row ac8_usage ac8_size
 ac8_mutation ac8_drift ac8_recompute ac8_verdict ac8_copy ac8_records ac8_published ac8_score
 ac5_samples ac5_measurement ac5_inventory ac5_pcm ac5_protocol
