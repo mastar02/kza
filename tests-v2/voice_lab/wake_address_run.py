@@ -70,7 +70,8 @@ def result(root, torch, idx, held):
     engine = score.front.engine(root)
 
     def judge(arm, x):
-        return fit.model.classify(torch, *nets[arm], x)
+        params, net = nets[arm]
+        return fit.model.classify(torch, net, params, x)
 
     report, cost = score.measure_calls(engine, rows, exposures, judge, idx == 2)
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

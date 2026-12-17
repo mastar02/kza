@@ -120,6 +120,41 @@ def test_fail_instead_of_dropping_rows(monkeypatch):
         s.measure_calls(None, rows, set(), judge, False)
 
 
+def test_transfer_reads_same_parameter_order_as_fit(tmp_path, monkeypatch):
+    # Exercise the production adapter between _inspect, verified and measure_calls.
+    torch = object()
+    params, net, x = object(), object(), object()
+    observed = []
+
+    def classify(t, model, norm, features):
+        assert (t, model, norm, features) == (torch, net, params, x)
+        observed.append(True)
+        return 0.99
+
+    monkeypatch.setattr(run.fit.model, "restore", lambda *_: (params, net))
+    monkeypatch.setattr(run.fit.model, "classify", classify)
+    monkeypatch.setattr(run.fit.data, "internal", lambda split, fn: fn(x))
+    pair, _ = run.fit._inspect(torch, None, b"flat", [])
+    monkeypatch.setattr(
+        run.fit, "verified", lambda *a, **k: ({k: pair for k in s.ARMS}, set())
+    )
+    monkeypatch.setattr(s, "inputs", lambda *_: ([], None))
+    monkeypatch.setattr(s.front, "engine", lambda *_: None)
+
+    class Complete(Exception):
+        pass
+
+    def calls(engine, rows, exposures, judge, reverse):
+        for arm in s.ARMS:
+            assert judge(arm, x) == 0.99
+        raise Complete
+
+    monkeypatch.setattr(s, "measure_calls", calls)
+    with pytest.raises(Complete):
+        run.result(tmp_path, torch, 1, "a" * 64)
+    assert len(observed) == 1 + len(s.ARMS)
+
+
 def report(i):
     cost = {
         k: dict(n=1536 if k == "vad" else 1534, p50=0.5, p95=0.9, p99=1.0)
