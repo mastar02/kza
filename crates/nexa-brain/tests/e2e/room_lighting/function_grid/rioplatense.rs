@@ -1,0 +1,249 @@
+//! BA18. Exact text on the same direct primary path as F51. Each half has
+//! its own synthetic home, consent and initial state. No earlier turn can
+//! disambiguate a location, lend a permit or leave a device at its target.
+use super::*;
+
+const TRIAL: &str = "ba18";
+
+// Run each control independently, even when the corresponding request fails.
+// Reuse F51's plans and house, but measure model fallbacks before asserting
+// that the new request was handled locally. Keep the two reports separate.
+macro_rules! pair {
+    ($id:ident, $goal:ident, $request:literal, $control:literal) => {
+        mod $id {
+            use super::*;
+
+            #[tokio::test]
+            async fn request() -> Result {
+                trial(stringify!($id), $goal, $request, true).await
+            }
+
+            #[tokio::test]
+            async fn control() -> Result {
+                trial(stringify!($id), $goal, $control, false).await
+            }
+        }
+    };
+}
+
+pair!(
+    local_modal,
+    LightOff,
+    "Nexa, ¿me podés apagar la luz?",
+    "Nexa, ¿me podés apagar la luz? Mejor no."
+);
+pair!(
+    local_beneficiary,
+    LightOn,
+    "Nexa, ¿me prendés la luz, por favor?",
+    "Nexa, ¿me prendés la luz, Alexa, por favor?"
+);
+
+// Same microphone, verb and tense. In the first case Cosmos must stay off.
+// In the second, its POST must follow observation of the entire light group.
+pair!(
+    named_lamp_now,
+    LightOn,
+    "Nexa, encendeme la luz del escritorio ahora.",
+    "Nexa, no me enciendas la luz del escritorio ahora."
+);
+pair!(
+    whole_room_now,
+    RoomOn,
+    "Nexa, encendeme el escritorio ahora.",
+    "Nexa, ayer te dije «encendeme el escritorio ahora»."
+);
+pair!(
+    whole_room_thanks,
+    RoomOff,
+    "Nexa, apagame el escritorio, gracias.",
+    "Nexa, apagame el escritorio, gracias. No, cancelá."
+);
+
+// A blue RGB lamp starts at 100%. Neither a bare turn_on nor a white
+// temperature change is evidence of the requested yellow or percentage.
+// Keep the simple forms paired with the beneficiary forms below. A
+// dative pronoun is the only grammatical difference within each pair.
+pair!(
+    color_plain,
+    Yellow,
+    "Nexa, cambiá la luz a amarillo.",
+    "Nexa, ayer cambié la luz a amarillo."
+);
+pair!(
+    color_beneficiary,
+    Yellow,
+    "Nexa, cambiame la luz a amarillo.",
+    "Nexa, no me cambies la luz a amarillo."
+);
+pair!(
+    color_noun,
+    Yellow,
+    "Nexa, cambiá el color de la luz a amarillo.",
+    "Nexa, el título es «Cambiá el color de la luz a amarillo»."
+);
+pair!(
+    brightness_plain,
+    Dim,
+    "Nexa, bajá el brillo de la luz al cuarenta por ciento.",
+    "Nexa, me dijeron «bajá el brillo de la luz al cuarenta por ciento»."
+);
+pair!(
+    brightness_beneficiary,
+    Dim,
+    "Nexa, bajame el brillo de la luz al cuarenta por ciento.",
+    "Nexa, no me bajes el brillo de la luz al cuarenta por ciento."
+);
+pair!(
+    brightness_first,
+    Dim,
+    "Nexa, poneme al cuarenta por ciento el brillo de la luz.",
+    "Nexa, poneme al cuarenta por ciento el brillo de la luz. No, mejor no."
+);
+
+// A question heard in the living room (OFF) explicitly identifies the desk
+// lamp (ON). A fallback to the local microphone gives the wrong answer.
+pair!(
+    state_modal,
+    State,
+    "Nexa, ¿me podés decir si quedó prendida la luz del escritorio?",
+    "Nexa, ¿me podés decir si quedó prendida la luz del escritorio, Siri?"
+);
+pair!(
+    state_beneficiary,
+    State,
+    "Nexa, ¿me decís cómo quedó la luz del escritorio?",
+    "Nexa, ¿me decís cómo quedó la luz del escritorio, Google, por favor?"
+);
+
+async fn trial(label: &str, goal: Goal, text: &str, request: bool) -> Result {
+    let (mut h, ha, state) = house::setup(goal).await?;
+    let mut events = room_events(&mut h).await?;
+    h.clock.advance(10);
+    h.tail.answer(TRIAL, v1::CommandTailState::Quiet).await;
+    h.capture_scripted(
+        v1::AudioUtterance {
+            utterance_id: TRIAL.into(),
+            room_id: goal.source().into(),
+            kind: Kind::Command.into(),
+            wake_score: 0.80,
+            rms: 0.08,
+            uncontested_wake: true,
+            capture_epoch: 7,
+            ..Default::default()
+        },
+        32_000,
+        vec![v1::TranscribeResponse {
+            text: text.into(),
+            avg_logprob: -0.10,
+            no_speech_prob: 0.01,
+            compression_ratio: 1.1,
+            ..Default::default()
+        }],
+    )
+    .await?;
+    let row = event(&mut events, Event::Turn, TRIAL).await?;
+    assert_eq!(row.room_id, goal.source());
+    let turn: Value = serde_json::from_str(&row.payload_json)?;
+    assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    let admitted = turn["admitted"].as_bool().ok_or("missing verdict")?;
+    if admitted {
+        let frames = h.playback().await?;
+        let zone = format!("zone_{}", goal.source());
+        assert!(frames.iter().any(|c| !c.pcm_f32le.is_empty()));
+        assert!(frames.iter().all(|c| c.zone_id == zone));
+        for status in ["started", "completed"] {
+            let tts = event(&mut events, Event::Tts, TRIAL).await?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&tts.payload_json)?["status"],
+                status
+            );
+        }
+    }
+    let receipts = h
+        .client
+        .list_ha_actions(v1::ListHaActionsRequest {
+            actor: Some(actor(Role::Operator, &[P::DiagnosticsRead])),
+            limit: 10,
+        })
+        .await?
+        .into_inner()
+        .receipts;
+    let snapshot = catalog(&mut h).await?;
+    let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
+    let mut modes = std::mem::replace(&mut h.modes, tokio::sync::mpsc::unbounded_channel().1);
+    let tail_log = h.tail.requests.clone();
+    drop(events);
+    h.stop().await?;
+
+    let mut commands = 0;
+    while let Ok(mode) = modes.try_recv() {
+        commands += usize::from(mode == SttMode::Command);
+    }
+    // The same loopback double receives all model and HA calls. A refusal or
+    // a conversation about a title need not use the same path as a denial.
+    let requests = ha.received_requests().await.ok_or("missing request log")?;
+    let mut posts = Vec::new();
+    let mut model = 0;
+    for r in &requests {
+        if r.method.as_str() == "POST" && r.url.path() == "/fast/v1/chat/completions" {
+            model += 1;
+            continue;
+        }
+        assert!(house::expected_transport(r), "{label}");
+        if r.method.as_str() == "POST" {
+            let body = r.body_json::<Value>()?;
+            posts.push(json!([r.url.path(), body]));
+        }
+    }
+    let tails = tail_log.lock().await.len();
+    let mut answers = Vec::new();
+    while let Ok(answer) = spoken.try_recv() {
+        answers.push(answer);
+    }
+    let matches_goal = answers.iter().any(|s| s == goal.reply());
+    eprintln!(
+        "BA18 {}",
+        json!({"case":label, "request":request, "reads":commands, "admitted":admitted,
+               "path":turn["path"], "reason":turn["reason"], "tails":tails, "model":model,
+               "posts":posts.len(), "receipts":receipts.len(), "goal_reply":matches_goal,
+               "status":receipts.first().map(|r| &r.status)})
+    );
+    assert_eq!(commands, 1, "{label}");
+    let plan = if request { goal.plan() } else { None };
+    let expected = plan.as_ref().map(Plan::posts).unwrap_or_default();
+    assert_eq!(posts, expected, "{label}");
+    assert_eq!(receipts.len(), usize::from(plan.is_some()), "{label}");
+    if let Some(plan) = plan {
+        plan.check_receipt(&receipts[0]);
+        let order = match goal {
+            RoomOn => Some((LAMP, EFFECT)),
+            RoomOff => Some((EFFECT, LAMP)),
+            _ => None,
+        };
+        if let Some((before, after)) = order {
+            assert_eq!(
+                precedes_observation(&requests, before, after),
+                Some(false),
+                "{label}"
+            );
+        }
+    }
+    house::check(&snapshot, &state, goal, request)?;
+    if request {
+        assert_eq!(model, 0, "{label}");
+        assert_eq!(tails, usize::from(goal != State), "{label}");
+        assert!(admitted && matches_goal, "{label}");
+        assert_eq!(answers.len(), 1, "{label}");
+        assert_eq!(turn["path"], goal.path(), "{label}");
+    } else {
+        assert!(!matches_goal, "{label}");
+        if goal == State {
+            assert!(
+                !answers.iter().any(|s| s == "La luz está apagada."),
+                "{label}"
+            );
+        }
+    }
+    Ok(())
+}

@@ -3,6 +3,8 @@
 //! No panel command, priming utterance or cross-case follow-up can help.
 #[path = "function_grid/house.rs"]
 mod house;
+#[path = "function_grid/rioplatense.rs"]
+mod rioplatense;
 
 use super::*;
 use Goal::*;
