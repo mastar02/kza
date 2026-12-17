@@ -43,6 +43,7 @@ mod onset_debt;
 mod prefix_time;
 #[cfg(test)]
 mod probe_queue;
+pub(crate) mod reset;
 #[cfg(feature = "voice-lab")]
 pub use lab_probe::LabProbeRearm;
 #[cfg(feature = "voice-lab")]
@@ -2419,9 +2420,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             || follow_up_window_open
             || follow_up_segment_active;
         let active_low = watchdog.at_floor();
+        let origin = frame_stamp.map(|bound| FrameOrigin {
+            index: ambient_clock.frame,
+            bound,
+            channels: channels.and_then(|frame| frame.classify(speech, echo)),
+        });
+        let live_window = reset::LiveWindow::at(&preroll, frame, origin);
         let observe_primary = move |step| {
             if let Some((permit, bit)) = measured {
-                permit.finish_frame(
+                permit.finish_observation(
                     frame_stamp,
                     score,
                     bit,
@@ -2432,6 +2439,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                             frame.floor(active_low),
                             frame.with_private_activity(speech, echo),
                             source,
+                            live_window,
                         )
                     }),
                 );
@@ -2440,11 +2448,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if speaking || follow_up_window_open || follow_up_segment_active {
             incomplete.exclude_through(ambient_clock.frame);
         }
-        let origin = frame_stamp.map(|bound| FrameOrigin {
-            index: ambient_clock.frame,
-            bound,
-            channels: channels.and_then(|frame| frame.classify(speech, echo)),
-        });
         // Passive LP3 evidence only. Sample exclusions before a new primary
         // can retire a provisional recording or consume a delivery receipt.
         let onset_level = if onset.active() || score >= *wake_threshold {

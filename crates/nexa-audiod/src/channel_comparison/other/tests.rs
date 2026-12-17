@@ -3,6 +3,9 @@
 use super::*;
 use crate::ring::{CaptureConsumer, CaptureProducer, PushError, StereoSnapshot, capture_ring};
 
+mod hf20;
+mod overlap;
+
 const LEASE: u64 = 41;
 const DEMAND: Option<u64> = Some(12);
 const N: usize = FRAME_SAMPLES;
@@ -147,7 +150,18 @@ fn revoke_rekey_renew_and_expire_never_resurrect_an_old_partial_or_lease() {
     ring.clear();
     {
         let s = ring.0.state.lock().unwrap();
-        assert!(s.slots.is_empty() && s.window.is_none() && s.key.iter().all(|&v| v == 0));
+        assert!(s.slots.is_empty() && s.window.is_none() && s.key.is_none());
+        assert!(
+            ring.0
+                .live
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .key
+                .upgrade()
+                .is_none()
+        );
     }
     assert!(!ring.grant(LEASE) && ring.read(t, LEASE).is_none());
     assert!(ring.grant(42));

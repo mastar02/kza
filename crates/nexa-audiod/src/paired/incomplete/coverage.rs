@@ -4,7 +4,7 @@ use super::super::{Hub, Witness};
 use super::{AmbientStamp, Arc, Duration, Mutex, Permit, Registration, Weak, watch};
 use crate::channel_comparison::{Floor, Frame, Totals};
 use crate::grpc::AmbientDemand;
-use crate::runtime::PrimaryStep;
+use crate::runtime::{PrimaryStep, reset::LiveWindow};
 use nexa_proto::v1::{CaptureControlStatus, PrivateWakeCoverage};
 
 mod floor;
@@ -109,6 +109,7 @@ pub(super) struct Meter {
     quiet: u8,
     starts: starts::Meter,
     floor: floor::Meter,
+    reset: Option<Arc<std::sync::OnceLock<peer::CompletedReset>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -193,6 +194,9 @@ impl Meter {
                 ..Self::default()
             };
         }
+        // A new generation or horizon above discards the old ticket first.
+        // Only the owner collecting this frame can advance the current block.
+        self.collect_reset();
         if !self.contiguous(p) {
             self.floor.gap();
             self.warm = 0;
@@ -280,6 +284,7 @@ impl PrivateProbe {
         self.finish_frame(stamp, primary, probe, PrimaryStep::Idle, false, None);
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_frame(
         self,
         stamp: Option<AmbientStamp>,
@@ -288,6 +293,25 @@ impl PrivateProbe {
         step: PrimaryStep,
         low: bool,
         floor: Option<(Floor, Frame, &Registration)>,
+    ) {
+        self.finish_observation(
+            stamp,
+            primary,
+            probe,
+            step,
+            low,
+            floor.map(|(a, b, c)| (a, b, c, None)),
+        );
+    }
+
+    pub(crate) fn finish_observation(
+        self,
+        stamp: Option<AmbientStamp>,
+        primary: f32,
+        probe: Option<bool>,
+        step: PrimaryStep,
+        low: bool,
+        floor: Option<(Floor, Frame, &Registration, Option<LiveWindow<'_>>)>,
     ) {
         let Some(actual) = stamp else { return };
         let expected = self.position.bound;
@@ -302,15 +326,15 @@ impl PrivateProbe {
             return;
         };
         let pair = probe.filter(|_| self.ready).map(|p| (primary >= 0.40, p));
-        let observation =
-            floor.map(|(level, frame, source)| (level, source.hub.peer.is_some().then_some(frame)));
+        let observation = floor
+            .map(|(level, frame, source, _)| (level, source.hub.peer.is_some().then_some(frame)));
         let interval = meter.measure(self.generation, self.position, pair, step, low, observation);
         // Resolve before releasing the meter. A later capture or the end
         // of this block must not shift the evidence used for a slow peer.
         let live = interval.and_then(|(band, _)| meter.floor.live_in(band));
         drop(meter);
-        if let (Some((band, totals)), Some((_, _, source))) = (interval, floor) {
-            source.try_peer(self, band, totals, live);
+        if let (Some((band, totals)), Some((_, _, source, window))) = (interval, floor) {
+            source.try_peer(self, band, totals, live, window);
         }
     }
 }

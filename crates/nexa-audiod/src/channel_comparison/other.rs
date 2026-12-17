@@ -10,9 +10,13 @@ use ring::{
     aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, Tag, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use super::{FRAME_SAMPLES, Frame, Totals};
+
+mod credential;
+use credential::{Access, Credential, View};
+mod live;
 
 const CAPACITY: usize = 150;
 const MAX_CLIP: u32 = 87;
@@ -23,7 +27,7 @@ const STEP: u64 = FRAME_SAMPLES as u64;
 
 // Opaque, process-local coordinates. Changing source, demand, key or
 // continuity creates a different incarnation even at the same sample index.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Span {
     incarnation: NonZeroU64,
     end: u64,
@@ -56,13 +60,17 @@ impl Block {
         ((self.span.end / STEP) % CAPACITY as u64) as usize
     }
 
-    fn aad(self) -> Aad<[u8; 25]> {
+    fn coordinates(self) -> [u8; 25] {
         let mut bytes = [0; 25];
         bytes[..8].copy_from_slice(&self.span.incarnation.get().to_le_bytes());
         bytes[8..16].copy_from_slice(&self.span.end.to_le_bytes());
         bytes[16..24].copy_from_slice(&self.generation.to_le_bytes());
         bytes[24] = self.live;
-        Aad::from(bytes)
+        bytes
+    }
+
+    fn aad(self) -> Aad<[u8; 25]> {
+        Aad::from(self.coordinates())
     }
 }
 
@@ -134,11 +142,20 @@ pub(crate) struct Ticket {
     earliest: Instant,
 }
 
+/// HF20. Only the worker owning this value can attempt to open it once.
+/// No key, reader handle, cloning or debug representation travels with it.
+pub(crate) struct SealedLive {
+    issued: Clock,
+    counter: u64,
+    tag: Tag,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
 #[derive(Default)]
 struct State {
     // A revoked/expired opaque lease remains spent, even on a late refresh.
     lease: u64,
-    key: Zeroizing<[u8; 32]>,
+    key: Option<Arc<Credential>>,
     counter: u64,
     window: Option<(Instant, Clock)>,
     slots: Vec<Slot>,
@@ -147,9 +164,12 @@ struct State {
 impl State {
     fn discard(&mut self) {
         self.window = None;
-        // This can run on the producer when a lease has expired. Erase
-        // the only long-lived key and drop encrypted slots in constant time.
-        self.key.zeroize();
+        // Revocation is visible to any operation already in progress.
+        // The only long-lived strong handle is here. A synchronous AEAD
+        // borrower drops its handle before returning, never in a queue.
+        if let Some(key) = self.key.take() {
+            key.retire();
+        }
         self.slots.clear();
     }
 
@@ -164,10 +184,15 @@ impl State {
         }
     }
 
+    // One sequence per key for peer fragments (zero nonce prefix).
+    // Once claimed, a nonce stays spent even if the operation fails.
+    fn next_counter(&mut self) -> Option<u64> {
+        self.counter = self.counter.checked_add(1)?;
+        Some(self.counter)
+    }
+
     fn cipher(&self) -> Option<LessSafeKey> {
-        Some(LessSafeKey::new(
-            UnboundKey::new(&CHACHA20_POLY1305, &*self.key).ok()?,
-        ))
+        self.key.as_ref()?.cipher()
     }
 }
 
@@ -176,6 +201,7 @@ struct Inner {
     attached: AtomicBool,
     incarnation: AtomicU64,
     state: Mutex<State>,
+    live: Mutex<Option<View>>,
 }
 
 #[derive(Clone, Default)]
@@ -244,22 +270,26 @@ impl OtherRing {
                     *slot = Slot::empty();
                 }
             }
+            state.publish(&self.0.live);
             return true;
         }
         state.discard();
         self.invalidate();
         state.lease = lease;
-        if self.incarnation().is_none()
-            || state.slots.try_reserve_exact(CAPACITY).is_err()
-            || SystemRandom::new().fill(&mut *state.key).is_err()
-        {
+        if self.incarnation().is_none() || state.slots.try_reserve_exact(CAPACITY).is_err() {
             state.discard();
             return false;
         }
+        let Some(key) = Credential::fresh() else {
+            state.discard();
+            return false;
+        };
+        state.key = Some(key);
         state.counter = 0;
         state.slots.resize_with(CAPACITY, Slot::empty);
         let now = Clock::now();
         state.window = Some((now.monotonic, now));
+        state.publish(&self.0.live);
         true
     }
 
@@ -314,8 +344,7 @@ impl OtherRing {
         };
         let key = state.cipher()?;
         // One nonce per *fragment*, including a re-sealed partial frame.
-        let count = state.counter.checked_add(1)?;
-        state.counter = count;
+        let count = state.next_counter()?;
         let slot = state.slots.get_mut(block.index())?;
         let mut bytes = Zeroizing::new([0; BYTES]);
         let earliest = if offset == 0 {
