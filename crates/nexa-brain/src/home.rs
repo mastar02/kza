@@ -533,6 +533,12 @@ impl Brain {
                 .lighting_granted(&action, HomeOrigin::DirectVoice)
                 .then_some(action);
         }
+        // In this installation the bare desk means the group and Cosmos.
+        // Losing the explicit binding cannot turn that request into one
+        // for only the default lamp, even if both leaves are still granted.
+        if command.room_only && room == "escritorio" {
+            return None;
+        }
         let entity_id = if command.domain == D::Scene {
             let id = scene_target(&self.config.ha_controls, &target, source_room)?;
             // A restricted scene carries its spoken room. An unrelated
