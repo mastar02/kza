@@ -688,6 +688,7 @@ mod reliability_tests {
             raw_pairs: None,
             mixed_voice: None,
             voice_pairs: None,
+            reset_pairs: None,
             runs: 2,
         };
         let hf4 = PrivateWakeCoverage {
@@ -785,6 +786,26 @@ mod reliability_tests {
             }),
             ..pc1
         };
+        let hf20 = PrivateWakeCoverage {
+            channel_floor: hf18.channel_floor.map(|counts| PrivateChannelFloor {
+                reset_pairs: Some(nexa_proto::v1::PrivateResetPairs {
+                    early: Some(nexa_proto::v1::PrivateResetMatch {
+                        quiet: Some(nexa_proto::v1::PrivateResetCell {
+                            known: 1,
+                            peer_known: 1,
+                            active: 1,
+                            both: 1,
+                        }),
+                        brief: Some(Default::default()),
+                        sustained: Some(Default::default()),
+                    }),
+                    sustained: Some(Default::default()),
+                    soft: Some(Default::default()),
+                }),
+                ..counts
+            }),
+            ..pc1
+        };
         // Even an upstream response with all extensions must stay private.
         let with_starts = |counts: PrivateWakeCoverage| PrivateWakeCoverage {
             starts: pc2.starts,
@@ -801,6 +822,7 @@ mod reliability_tests {
             hf12,
             hf16,
             hf18,
+            hf20,
             with_starts(hf4),
             with_starts(hf5),
             with_starts(hf6),
@@ -809,6 +831,7 @@ mod reliability_tests {
             with_starts(hf12),
             with_starts(hf16),
             with_starts(hf18),
+            with_starts(hf20),
         ] {
             row.private_coverage = Some(counts);
             assert_eq!(public(row.clone())?, ordinary);
