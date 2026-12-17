@@ -406,6 +406,12 @@ def test_historical_rejects_noncanonical_root_and_mixed_fixtures(tmp_path, monke
     root = tmp_path.resolve()
     with pytest.raises(Invalid, match="^sc2_root$"):
         b.historical(root / "missing", "ks2")
+    existing = root / "real"
+    existing.mkdir()
+    alias = root / "alias"
+    alias.symlink_to(existing, target_is_directory=True)
+    with pytest.raises(Invalid, match="^sc2_root$"):
+        b.historical(alias, "ks2")
     monkeypatch.setattr(b.tr, "_frozen", lambda *args: pytest.fail("opened capture"))
     a = b.aux_tempo.FIXTURES["ks2"]
     monkeypatch.setitem(b.aux_tempo.FIXTURES, "ks2", b.aux_tempo.FIXTURES["lq1"])
@@ -434,14 +440,14 @@ def test_observation_keys_must_be_real_nonnegative_in_range_ordinals(
         b.rebind(*args)
 
 
-def test_refuse_extra_first_read_fields_instead_of_dropping_them(fixture):
+@pytest.mark.parametrize("arm,slot", [("cur", 0), ("h90", 1)])
+def test_refuse_extra_first_read_fields_instead_of_dropping_them(fixture, arm, slot):
     args, _ = fixture
     data, _, (cases, streams, columns), _ = args
     _, slots = b.bridge_reserves.bind(cases, streams, columns)
-    for arm, slot in (("cur", 0), ("h90", 1)):
-        slots[arm][next(iter(cases)), slot]["reads"][0]["unexpected"] = 0
-        columns[arm] = b"".join(map(encode, slots[arm].values()))
-        data.meta["banks"]["ks2"]["columns_sha256"][arm] = sha(columns[arm])
+    slots[arm][next(iter(cases)), slot]["reads"][0]["unexpected"] = 0
+    columns[arm] = b"".join(map(encode, slots[arm].values()))
+    data.meta["banks"]["ks2"]["columns_sha256"][arm] = sha(columns[arm])
     with pytest.raises(Invalid, match="^invalid_turbo_evidence$"):
         b.rebind(*args)
 
