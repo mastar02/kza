@@ -166,6 +166,7 @@ def _extend(root, monkeypatch):
 
 NATIVE = "crates/nexa-audiod/src/"
 COVERAGE = "paired/incomplete/coverage.rs"
+HF20_COVERAGE = "b474d3c37d69afa63bc0901a2509c0237978fe1ed65bcf05208a4630b32f485f"
 FLOOR = "paired/incomplete/coverage/floor.rs"
 PEER = "paired/incomplete/coverage/peer.rs"
 WATCHDOG = "signal_watchdog.rs"
@@ -263,20 +264,18 @@ def _references():
         },
         queued,
     )
-    yield (
-        "hf20",
-        {},
-        (
-            *queued,
-            "paired.rs",
-            "paired/incomplete.rs",
-            "runtime/reset.rs",
-            "channel_comparison/reset.rs",
-            "channel_comparison/other.rs",
-            "channel_comparison/other/live.rs",
-            "channel_comparison/other/credential.rs",
-        ),
+    reset = (
+        *queued,
+        "paired.rs",
+        "paired/incomplete.rs",
+        "runtime/reset.rs",
+        "channel_comparison/reset.rs",
+        "channel_comparison/other.rs",
+        "channel_comparison/other/live.rs",
+        "channel_comparison/other/credential.rs",
     )
+    yield "8a5ccc40", {COVERAGE: HF20_COVERAGE}, reset
+    yield "166c7fc6", {}, reset
 
 
 @pytest.mark.parametrize(
@@ -315,9 +314,11 @@ def test_new_floor_requires_all_the_paired_s16_sources(
                 "6457b81d92a196e27ba6c5a955f607cb858fca58ec0024ed9fd02b5bffe6d875"
             )
     elif not overlay:
-        # The HF20 producer changed coverage, floor and worker together.
-        # No single-file rollback can yield a different valid base here.
+        # HF21 only changed coverage. Restoring that one known digest
+        # reconstructs the complete, independently tested HF20 producer.
         wrong.update(old[target] for _, old, _ in _references() if target in old)
+        if target == COVERAGE:
+            wrong.discard(HF20_COVERAGE)
     for replacement in sorted(wrong - {info[key]}):
         pins[root / key] = replacement
         with pytest.raises(Invalid, match=code):

@@ -74,6 +74,8 @@ QUEUE_FILES = {
 # Bind the pre-roll, S16 reassembly, grant and both sides of the encrypted
 # ring together. The synthetic HF6 schedule cannot measure worker pressure.
 RESET_BASE = "53389083282a18f1a47cb89fea23c071b8a71f08e2cbe9f49ee7a2e60f4884eb"
+# 166c7fc6. HF21 counts permission checks against the grant deadline.
+RECHECK_BASE = "d9287948e4b98618faeeeb080b08daf0330a2297dd16cebe6f0402d2f349a194"
 RESET_FILES = {
     **QUEUE_FILES,
     "paired.rs": "186ec6cde60d1840d556d7599e7c2f5d91209aa32f019d61c57e1517afc15133",
@@ -127,6 +129,7 @@ def _source():
         LIVE_BASE: LIVE_FILES,
         QUEUE_BASE: QUEUE_FILES,
         RESET_BASE: RESET_FILES,
+        RECHECK_BASE: RESET_FILES,
     }
     if signature in additions:
         files = additions[signature]
