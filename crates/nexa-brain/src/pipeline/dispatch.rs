@@ -879,6 +879,31 @@ impl Brain {
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
             routed.decision.reason = Some("local_light_courtesy".into());
         }
+        // Additional spoken forms must never extend the grammar used by
+        // model proposals or follow-ups. If the exact phrase is recognized
+        // but lacks evidence, do not ask a model to act in its place.
+        let setting = if matches!(routed.route, Route::SlowLlm) {
+            nexa_nlu::grammar::direct_light_setting(&routed.decision.normalized_text, Some(room))
+        } else {
+            None
+        };
+        let explicit_setting = setting.is_some();
+        let mut setting_denied = false;
+        if let Some(command) = setting {
+            if independent
+                && addressed
+                && trusted
+                && !ambiguous_source
+                && self.direct_setting_allowed(utterance, &command)
+            {
+                routed.earcon_eligible = false;
+                routed.route = Route::Domotics(command);
+                routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
+                routed.decision.reason = Some("direct_light_setting".into());
+            } else {
+                setting_denied = true;
+            }
+        }
         let tied_color = ambiguous_source
             && direct_command
             && trusted
@@ -952,7 +977,7 @@ impl Brain {
             "matched"
         });
         if independent && trusted && addressed && !ambiguous_source {
-            self.route_finished_room(utterance, &mut routed);
+            self.route_room_closing(utterance, &mut routed);
         }
         let room_lighting = self.room_lighting_utterance(&routed);
         let polite_room = room_lighting == Some(false)
@@ -1043,6 +1068,7 @@ impl Brain {
         let private_turn = multi_rate
             || modal_lights
             || local_courtesy
+            || explicit_setting
             || room_prompt
             || private_query
             || light_followup
@@ -1153,6 +1179,8 @@ impl Brain {
             Some("stale_voice_stream")
         } else if multi_rate_denied {
             Some("unverified_multi_rate_wake")
+        } else if setting_denied {
+            Some("unverified_light_setting")
         } else if color_denied && !(room_prompt && tied_color) {
             Some("unverified_light_color")
         } else if clarify_denied {
@@ -1223,10 +1251,12 @@ impl Brain {
         let mut admitted_route =
             admitted && !matches!(routed.route, Route::Rejected) && silent_drop_reason.is_none();
         let compound_clarification = admitted_route && self.check_compound(&mut routed, room);
+        let indirect_read = self.router.indirect_light_request(&routed);
         // This deadline only restricts a future model proposal. Display-only
         // paths, explicit state questions and refusals need no quiet period.
         let mut model_window = (admitted_route
             && matches!(routed.route, Route::SlowLlm)
+            && !indirect_read
             && !multi_rate
             && !private_unnamed
             && !split
@@ -1316,12 +1346,15 @@ impl Brain {
             notice
         };
         let now_ms = self.now();
-        self.review
-            .annotate(utterance, &stt.text, admitted_route, now_ms);
+        if !indirect_read {
+            self.review
+                .annotate(utterance, &stt.text, admitted_route, now_ms);
+        }
         // Padding calibration is narrower than private transcript review. Only a direct,
         // addressed home request is eligible. Never enqueue ambient, follow-up,
         // fallback, LLM, negative, unverified or conflicting transcripts.
         if admitted_route
+            && !indirect_read
             && addressed
             && trusted
             && !private_turn
@@ -1369,6 +1402,15 @@ impl Brain {
             routed.route = read;
             routed.decision.path = path;
             routed.decision.reason = Some("named_local_read".into());
+        } else if admitted_route && indirect_read {
+            silent_drop_reason = Some("unverified_light_state");
+            admitted_route = false;
+        }
+        if indirect_read {
+            // The conditional exception must never become a model guess.
+            // Record only its final local-read decision, including vetoes.
+            self.review
+                .annotate(utterance, &stt.text, admitted_route, self.now());
         }
         let path = routed.decision.path.as_str_name();
         let reminder_veto = !admitted

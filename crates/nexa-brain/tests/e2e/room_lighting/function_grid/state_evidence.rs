@@ -1,0 +1,239 @@
+//! BA18-S. An indirect state question must never become a yes/no guess.
+//! Keep the microphone in the living room and the target in the study.
+//! Synthetic capture, separate loopback servers for HA and the local model.
+use super::*;
+
+const ASK: &str = "Nexa, ¿me podés decir si quedó prendida la luz del escritorio?";
+const MODEL: &str = "/fast/v1/chat/completions";
+const TRAP: &str = "Sí.";
+const OFF: &str = "La luz está apagada.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Case {
+    Chat,
+    Strong,
+    Inverted,
+    Agreed,
+    ConfiguredEmpty,
+    Weak,
+    LowWake,
+    Contested,
+    OtherRoom,
+    Quoted,
+    Unsupported,
+    Cut,
+}
+
+impl Case {
+    fn verifier(self) -> Option<&'static str> {
+        match self {
+            Self::Agreed => Some(ASK),
+            Self::ConfiguredEmpty => Some(""),
+            Self::OtherRoom => Some("Nexa, ¿me podés decir si quedó prendida la luz del living?"),
+            // Same tokens, incompatible surface. Mere token agreement must not suffice.
+            Self::Quoted => {
+                Some("Nexa, ¿me podés decir si quedó «prendida» la luz del escritorio?")
+            }
+            Self::Unsupported => Some("…"),
+            _ => None,
+        }
+    }
+}
+
+async fn trial(case: Case) -> Result {
+    // The harmless chat control proves this trap is really callable. Keep
+    // it off the HA server, whose generic POST handler rejects unknown paths.
+    let model = MockServer::start().await;
+    let decision = json!({"action":null,"confidence":1.0,"reply":TRAP});
+    let delta = json!({"choices":[{"delta":{"content":decision.to_string()}}]});
+    Mock::given(method("POST"))
+        .and(path(MODEL))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("data: {delta}\n\ndata: [DONE]\n\n")),
+        )
+        .mount(&model)
+        .await;
+    // Dim starts with desk OFF and living ON. This makes a guessed "yes"
+    // false even if the model happens to know the microphone room's state.
+    let initial = if case == Case::Inverted { State } else { Dim };
+    let verifier = case.verifier();
+    let (mut h, ha, state) = house::setup_with(initial, |cfg| {
+        cfg.core.llm.fast_router_url = format!("{}/fast/v1", model.uri());
+        cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", model.uri());
+        cfg.core.audio.wake_threshold = 0.40;
+        if verifier.is_some() {
+            cfg.core.audio.parakeet_model = "stt/verifier".into();
+        }
+    })
+    .await?;
+    assert!(!h.config.core.llm.cloud_consent);
+    assert_eq!(
+        !h.config.core.audio.parakeet_model.is_empty(),
+        verifier.is_some()
+    );
+    let mut events = room_events(&mut h).await?;
+    h.clock.advance(10);
+    h.tail.answer(ID, v1::CommandTailState::Quiet).await;
+    let shadow = verifier.unwrap_or_default();
+    if case == Case::Quoted {
+        use nexa_nlu::normalize::words;
+        assert_eq!(words(shadow), words(ASK));
+    }
+    let text = if case == Case::Chat {
+        "Nexa, contame algo sobre trenes"
+    } else {
+        ASK
+    };
+    h.capture_scripted(
+        v1::AudioUtterance {
+            utterance_id: ID.into(),
+            room_id: State.source().into(),
+            kind: Kind::Command.into(),
+            wake_score: if case == Case::LowWake { 0.50 } else { 0.80 },
+            rms: 0.08,
+            uncontested_wake: case != Case::Contested,
+            leading_speech_cut: case == Case::Cut,
+            capture_epoch: 7,
+            parakeet_shadow_text: shadow.into(),
+            parakeet_latency_ms: if shadow.is_empty() { 0 } else { 80 },
+            ..Default::default()
+        },
+        32_000,
+        vec![v1::TranscribeResponse {
+            text: text.into(),
+            avg_logprob: if case == Case::Weak { -1.30 } else { -0.10 },
+            no_speech_prob: 0.01,
+            compression_ratio: 1.1,
+            ..Default::default()
+        }],
+    )
+    .await?;
+    let row = event(&mut events, Event::Turn, ID).await?;
+    assert_eq!(row.room_id, State.source());
+    let turn: Value = serde_json::from_str(&row.payload_json)?;
+    let admitted = turn["admitted"].as_bool().ok_or("missing verdict")?;
+    if admitted {
+        let chunks = h.playback().await?;
+        assert!(chunks.iter().any(|c| !c.pcm_f32le.is_empty()));
+        assert!(chunks.iter().all(|c| c.zone_id == "zone_living"));
+        for status in ["started", "completed"] {
+            let tts = event(&mut events, Event::Tts, ID).await?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&tts.payload_json)?["status"],
+                status
+            );
+        }
+    } else {
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    }
+    let receipts = h
+        .client
+        .list_ha_actions(v1::ListHaActionsRequest {
+            actor: Some(actor(Role::Operator, &[P::DiagnosticsRead])),
+            limit: 10,
+        })
+        .await?
+        .into_inner()
+        .receipts;
+    let snapshot = catalog(&mut h).await?;
+    let tails = h.tail.requests.clone();
+    let mut modes = std::mem::replace(&mut h.modes, tokio::sync::mpsc::unbounded_channel().1);
+    let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
+    let mut played = std::mem::replace(&mut h.played, tokio::sync::mpsc::unbounded_channel().1);
+    drop(events);
+    h.stop().await?;
+
+    let reply = spoken.try_recv().ok();
+    assert!(spoken.try_recv().is_err() && played.try_recv().is_err());
+    assert_eq!(reply.is_some(), admitted);
+    let mut reads = 0;
+    while let Ok(mode) = modes.try_recv() {
+        reads += usize::from(mode == SttMode::Command);
+    }
+    assert_eq!(reads, 1);
+    assert!(tails.lock().await.is_empty());
+    assert!(receipts.is_empty());
+    house::check(&snapshot, &state, initial, false)?;
+    let requests = ha.received_requests().await.ok_or("missing HA inventory")?;
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.method.as_str() == "GET" && house::expected_transport(r))
+    );
+    let calls = model
+        .received_requests()
+        .await
+        .ok_or("missing model inventory")?;
+    assert!(
+        calls.iter().all(|r| r.method.as_str() == "POST"
+            && r.url.path() == MODEL
+            && r.url.query().is_none())
+    );
+    let reply = reply.as_deref();
+    let expected = if initial == State { State.reply() } else { OFF };
+    eprintln!(
+        "BA18S case={case:?} admitted={admitted} path={} reason={} model={} guessed={} matches_state={}",
+        turn["path"],
+        turn["reason"],
+        calls.len(),
+        reply == Some(TRAP),
+        reply == Some(expected)
+    );
+    assert_eq!(calls.len(), usize::from(case == Case::Chat));
+    if case == Case::Chat {
+        assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
+        assert_eq!(reply, Some(TRAP));
+    } else if matches!(case, Case::Strong | Case::Inverted | Case::Agreed)
+        || (case == Case::ConfiguredEmpty && reply == Some(expected))
+    {
+        // Absence of an optional verifier can still permit a primary read.
+        assert!(admitted);
+        assert_eq!(turn["path"], State.path());
+        assert_eq!(turn["reason"], "named_local_read");
+        assert_eq!(reply, Some(expected));
+    } else {
+        assert_ne!(turn["reason"], "named_local_read");
+        assert!(matches!(
+            reply,
+            None | Some("No pude verificar el estado. No hice cambios.")
+        ));
+        if case == Case::Cut {
+            assert!(!admitted);
+            assert_eq!(turn["reason"], "preceding_speech_cut");
+        }
+    }
+    Ok(())
+}
+
+macro_rules! check_case {
+    ($name:ident, $case:ident) => {
+        #[tokio::test]
+        async fn $name() -> Result {
+            trial(Case::$case).await
+        }
+    };
+}
+
+check_case!(chat_control_exposes_the_synthetic_yes, Chat);
+check_case!(desk_off_despite_living_on, Strong);
+check_case!(same_question_tracks_inverted_states, Inverted);
+check_case!(agreeing_verifier_supports_the_same_local_read, Agreed);
+check_case!(
+    optional_verifier_without_a_reading_never_invokes_chat,
+    ConfiguredEmpty
+);
+check_case!(weak_primary_cannot_guess_the_state, Weak);
+check_case!(below_the_local_read_floor_cannot_guess_the_state, LowWake);
+check_case!(contested_wake_cannot_guess_the_state, Contested);
+check_case!(contradictory_room_cannot_guess_the_state, OtherRoom);
+check_case!(
+    quoted_verifier_with_same_tokens_cannot_guess_the_state,
+    Quoted
+);
+check_case!(
+    unsupported_verifier_surface_cannot_guess_the_state,
+    Unsupported
+);
+check_case!(cut_context_stays_silent, Cut);

@@ -2,6 +2,7 @@
 
 use crate::normalize::{strip_head, words};
 
+pub use explicit_settings::{direct_light_color, direct_light_setting};
 pub use guards::InferredActionLimit;
 pub(crate) use guards::{
     has_deferral_time, inferred_action_limit, inferred_home_command, negative_light_switch,
@@ -16,6 +17,7 @@ pub(crate) use rooms::ROOM_PREPS;
 
 use rooms::ROOMS;
 
+mod explicit_settings;
 mod guards;
 mod lexicon;
 mod light;

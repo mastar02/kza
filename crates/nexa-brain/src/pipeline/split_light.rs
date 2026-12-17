@@ -66,6 +66,13 @@ fn color_request(turn: &RoutedTurn, source: Option<&str>) -> Option<HomeCommand>
         return None;
     }
     let (verb, rest) = folded.split_once(' ')?;
+    // The two additional word orders require a complete, addressed match.
+    // Never use them to recover a colour request from a chat fallback.
+    if let Route::Domotics(parsed) = &turn.route
+        && let Some(cmd) = grammar::direct_light_color(text, source)
+    {
+        return (parsed == &cmd).then_some(cmd);
+    }
     let noun_first = [
         "la luz ",
         "las luces ",
@@ -300,6 +307,34 @@ fn local_verb(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
     if frame.is_empty() != unknown_room || !local_scope(scope, frame.is_empty()) {
         return None;
     }
+    requested_switch(frame, word, question)
+}
+
+/// With no deictic or named destination, require both an actual question
+/// and a first-person beneficiary. "¿Podés apagar la luz?" on its own can
+/// also be about capabilities. Leave that distinction to the existing path.
+fn local_question(text: &str) -> Option<(&str, Operation)> {
+    let body = text
+        .strip_prefix("nexa, ")
+        .or_else(|| text.strip_prefix("nexa "))?
+        .strip_suffix('?')?;
+    let body = body.strip_prefix('¿').unwrap_or(body);
+    if body.contains(['.', '!', '¿', '?']) {
+        return None;
+    }
+    let lead = without_terminal_courtesy(body).strip_suffix(" la luz")?;
+    let (frame, word) = lead.rsplit_once(' ')?;
+    if frame.is_empty() {
+        return None;
+    }
+    requested_switch(frame, word, true)
+}
+
+fn requested_switch<'a>(
+    frame: &str,
+    word: &'a str,
+    question: bool,
+) -> Option<(&'a str, Operation)> {
     let verb = match frame {
         "" if !question => word.strip_suffix("me").unwrap_or(word),
         "me" => word.strip_suffix('s')?,
@@ -342,6 +377,27 @@ fn plural_imperative(text: &str) -> Option<(String, Operation)> {
 }
 
 impl Brain {
+    /// A complete primary phrase, one destination and its exact permission.
+    pub(super) fn direct_setting_allowed(&self, u: &AudioUtterance, command: &HomeCommand) -> bool {
+        let room = u.room_id.as_str();
+        u.kind() == nexa_proto::v1::UtteranceKind::Command
+            && u.uncontested_wake
+            && !u.ambiguous_source
+            && !u.continues_segment
+            && !u.leading_speech_cut
+            && u.follow_up_of.is_empty()
+            && (LOCAL_FLOOR..=1.0).contains(&u.wake_score)
+            && self.config.core.audio.parakeet_model.is_empty()
+            && u.parakeet_shadow_text.is_empty()
+            && u.parakeet_latency_ms == 0
+            && command.room.as_deref() == Some(room)
+            && self
+                .resolve_voice_action(command, room)
+                .is_some_and(|action| {
+                    self.unique_light(&action, room) && self.allow_home(&action).is_ok()
+                })
+    }
+
     /// A single switch in the uniquely identified room, independently
     /// resolved by both the surface check and the ordinary device grammar.
     pub(super) fn courteous_light(
@@ -391,7 +447,10 @@ impl Brain {
                 && !unknown_room
                 && !ordinary_shadow
                 && u.parakeet_latency_ms == 0
-                && let Some((core, op)) = plural_imperative(text)
+                && let Some((core, op)) = plural_imperative(text).or_else(|| {
+                    let (verb, op) = local_question(text)?;
+                    Some((format!("{verb} la luz"), op))
+                })
             {
                 canonical = core;
                 (canonical.as_str(), op)

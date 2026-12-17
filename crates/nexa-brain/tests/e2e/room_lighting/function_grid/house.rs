@@ -172,6 +172,16 @@ pub(super) fn check(
     goal: Goal,
     after: bool,
 ) -> Result {
+    check_with(snapshot, state, goal, after, true)
+}
+
+pub(super) fn check_with(
+    snapshot: &v1::HomeCatalogSnapshot,
+    state: &Shared,
+    goal: Goal,
+    after: bool,
+    virtual_room: bool,
+) -> Result {
     let mut expected = House::initial(goal);
     if after {
         match goal {
@@ -219,7 +229,11 @@ pub(super) fn check(
         } else {
             "mixed"
         };
-    states.push((ROOM, room));
+    if virtual_room {
+        states.push((ROOM, room));
+    } else {
+        assert!(!snapshot.entities.iter().any(|e| e.entity_id == ROOM));
+    }
     for (id, value) in states {
         let Some(entity) = snapshot.entities.iter().find(|e| e.entity_id == id) else {
             return Err(format!("missing fixture {id}").into());
@@ -235,6 +249,21 @@ pub(super) fn check(
 }
 
 pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
+    setup_with(goal, |_| {}).await
+}
+
+pub(super) async fn setup_with(
+    goal: Goal,
+    change: impl FnOnce(&mut nexa_config::LoadedBundle),
+) -> Result<(Harness, MockServer, Shared)> {
+    setup_with_mode(goal, change, true).await
+}
+
+pub(super) async fn setup_with_mode(
+    goal: Goal,
+    change: impl FnOnce(&mut nexa_config::LoadedBundle),
+    private: bool,
+) -> Result<(Harness, MockServer, Shared)> {
     let ha = MockServer::start().await;
     let initial = House::initial(goal);
     let state = Arc::new(Mutex::new(initial));
@@ -319,9 +348,13 @@ pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
                 color_temp_kelvin: None,
             }],
         );
+        change(cfg);
     })
     .await?;
-    private_review::private_mode(&mut h, true).await?;
+    // A fresh fixture starts in Legacy. Pausing private review would select Guests.
+    if private {
+        private_review::private_mode(&mut h, true).await?;
+    }
     let before = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let current = catalog(&mut h).await?;
@@ -332,6 +365,12 @@ pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
         }
     })
     .await??;
-    check(&before, &state, goal, false)?;
+    check_with(
+        &before,
+        &state,
+        goal,
+        false,
+        h.config.ha_controls.lighting_for("escritorio").is_some(),
+    )?;
     Ok((h, ha, state))
 }

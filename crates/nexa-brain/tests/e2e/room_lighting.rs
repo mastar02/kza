@@ -23,6 +23,8 @@ mod paired_room;
 mod punctuation;
 #[path = "room_lighting/stream_end.rs"]
 mod stream_end;
+#[path = "room_lighting/unsafe_fallback.rs"]
+mod unsafe_fallback;
 
 #[path = "room_lighting/followup_rooms.rs"]
 mod followup_rooms;

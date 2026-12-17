@@ -3,6 +3,10 @@
 //! No panel command, priming utterance or cross-case follow-up can help.
 #[path = "function_grid/house.rs"]
 mod house;
+#[path = "function_grid/rioplatense.rs"]
+mod rioplatense;
+#[path = "function_grid/state_evidence.rs"]
+mod state_evidence;
 
 use super::*;
 use Goal::*;
@@ -556,3 +560,6 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
     assert!(spoken.try_recv().is_err(), "extra answer for {label}");
     Ok(())
 }
+
+#[path = "function_grid/setting_turns.rs"]
+mod setting_turns;
