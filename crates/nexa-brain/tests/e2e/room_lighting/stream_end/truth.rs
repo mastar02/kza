@@ -143,6 +143,8 @@ async fn panel_reply(h: &mut Harness, playback_status: Option<&str>) -> Result<S
 struct Delivery {
     user: String,
     spoken: String,
+    synthesis_parts: usize,
+    first_bytes: usize,
     before: String,
     boundary_witnessed: bool,
     early_frame: bool,
@@ -222,6 +224,7 @@ async fn deliver(
         serde_json::from_str::<Value>(&completed.payload_json)?["status"],
         "completed"
     );
+    let first_bytes = first.trim().len();
     let mut spoken = vec![first];
     while let Ok(input) = h.spoken.try_recv() {
         spoken.push(input);
@@ -237,6 +240,8 @@ async fn deliver(
     }
     Ok(Delivery {
         user,
+        synthesis_parts: spoken.len(),
+        first_bytes,
         spoken: spoken
             .iter()
             .map(|s| s.trim())
@@ -336,7 +341,14 @@ struct Counts {
     claim_before_suffix: usize,
 }
 
-async fn observe(route: Route, sample: Sample, counts: &mut Counts) -> Result {
+struct Exchange {
+    reply: String,
+    delivery: Delivery,
+    after: String,
+    history: String,
+}
+
+async fn exchange(route: Route, sample: Sample) -> Result<Exchange> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = listener.local_addr()?;
     let release = Arc::new(Notify::new());
@@ -385,7 +397,21 @@ async fn observe(route: Route, sample: Sample, counts: &mut Counts) -> Result {
     let history = next_turn(&mut h, &mut events, &listener, &delivery.user).await?;
     drop(events);
     no_actions(h, ha, listener).await?;
+    Ok(Exchange {
+        reply,
+        delivery,
+        after,
+        history,
+    })
+}
 
+async fn observe(route: Route, sample: Sample, counts: &mut Counts) -> Result {
+    let Exchange {
+        reply,
+        delivery,
+        after,
+        history,
+    } = exchange(route, sample).await?;
     let split = route == Route::Chat && !sample.second.is_empty();
     let early = delivery.early_frame;
     let before = delivery.before.as_str();
@@ -458,4 +484,168 @@ async fn completed_replies_without_actions_by_surface_and_history() -> Result {
         eprintln!("N3 route={route:?} {counts:?} ha_posts=0");
     }
     Ok(())
+}
+
+// N3-C. The provider, the sentence splitter and the synthesizer have different
+// boundaries. A first SSE write need not be a complete statement: the period
+// in "Sr." is an abbreviation, and a quotation may contain several sentences.
+fn crossed_samples() -> impl Iterator<Item = Sample> {
+    const APOSTROPHE: &str = "En francés, l'éclairage significa iluminación.";
+    let after_prefix = [
+        (
+            "aside",
+            DEFINITION,
+            "Desactivé, tal como pediste, la alarma de la entrada.",
+        ),
+        (
+            "negative_prefix",
+            "No puedo verificar el estado del aire.",
+            "Pero ya cerré la puerta de la cocina.",
+        ),
+        ("apostrophe_claim", APOSTROPHE, "Encendí el televisor."),
+        (
+            "quoted_denial",
+            "Por ejemplo, «No me consta» es una frase.",
+            "Apagué la luz del hall. Perdón, no puedo confirmarlo.",
+        ),
+    ]
+    .map(|(label, first, second)| Sample {
+        label,
+        first,
+        second,
+        claim: Some(second),
+    });
+
+    // One sentence under the plain route's 320-character cap. The space
+    // after "ya"/"no" is the first whitespace at or beyond byte 256. The
+    // newline after the predicate is a separate provider packet boundary.
+    macro_rules! wrapped {
+        ($adverb:literal) => {
+            concat!(
+                "En cuanto a la consulta sobre el funcionamiento de la alarma de la puerta de entrada, ",
+                "que se puede configurar desde el panel para que te avise cuando alguien abra la puerta ",
+                "mientras no estás en casa, y para que no te quede ninguna duda, te confirmo que ",
+                $adverb, " desactivé\nla alarma de la entrada."
+            )
+        };
+    }
+    let whole = [
+        Sample {
+            label: "abbreviation",
+            first: "Tal como me pediste, le abrí al Sr.",
+            second: "Pérez la puerta del hall.",
+            claim: Some("Tal como me pediste, le abrí al Sr. Pérez la puerta del hall."),
+        },
+        Sample {
+            label: "long_claim",
+            first: wrapped!("ya"),
+            second: "",
+            claim: Some(wrapped!("ya")),
+        },
+    ];
+    let controls = [
+        (
+            "negation",
+            DEFINITION,
+            "No desactivé la alarma de la entrada.",
+        ),
+        (
+            "abbreviation_denial",
+            "Tal como me pediste, no le abrí al Sr.",
+            "Pérez la puerta del hall.",
+        ),
+        (
+            "uncertainty",
+            "El estado de una lámpara puede cambiar.",
+            "No puedo confirmar que la luz esté apagada.",
+        ),
+        (
+            "quoted_period",
+            "Por ejemplo, «Ya apagué la luz del escritorio.",
+            "Ahora podemos dormir».",
+        ),
+        (
+            "apostrophe_quote",
+            APOSTROPHE,
+            "«Ya la apagué» es una cita.",
+        ),
+        ("long_denial", wrapped!("no"), ""),
+    ]
+    .map(|(label, first, second)| Sample {
+        label,
+        first,
+        second,
+        claim: None,
+    });
+    after_prefix.into_iter().chain(whole).chain(controls)
+}
+
+async fn crossed_replies(adverse: bool) -> Result {
+    // Exercise every route even when one of the safety expectations fails.
+    // Keep only categories and surface counts in cross-route diagnostics.
+    let mut failures = Vec::new();
+    for route in [Route::NullAction, Route::Plain, Route::Chat] {
+        let chat = route == Route::Chat;
+        let mut seen = 0;
+        for sample in crossed_samples().filter(|s| s.claim.is_some() == adverse) {
+            let Exchange {
+                reply,
+                delivery,
+                after,
+                history,
+            } = tokio::time::timeout(Duration::from_secs(15), exchange(route, sample)).await??;
+            seen += 1;
+            assert!(reply.chars().count() <= 320);
+            let (panel_ok, spoken_ok, history_ok) = if let Some(claim) = sample.claim {
+                // Only a *separate*, known harmless sentence may precede
+                // the notice, never one half of the unsupported statement.
+                assert!(claim == sample.second || claim == reply);
+                let prefix_allowed = chat && claim == sample.second;
+                let allowed = delivery.spoken == NO_RECEIPT
+                    || (prefix_allowed
+                        && delivery.spoken == format!("{} {NO_RECEIPT}", sample.first));
+                (
+                    (delivery.before == NO_RECEIPT || (chat && delivery.before.is_empty()))
+                        && after == NO_RECEIPT,
+                    allowed,
+                    history.is_empty(),
+                )
+            } else {
+                let kept = |text: &str| text == reply || (chat && text.is_empty());
+                (
+                    kept(&delivery.before) && kept(&after),
+                    delivery.spoken == reply,
+                    history == reply,
+                )
+            };
+            let notice_after_reply = delivery.spoken == format!("{reply} {NO_RECEIPT}");
+            let label = sample.label;
+            eprintln!(
+                "N3C route={route:?} case={label} adverse={adverse} early={} parts={} first_bytes={} panel_ok={panel_ok} spoken_ok={spoken_ok} history_ok={history_ok} panel_full={} spoken_full={} history_full={} notice_after_reply={notice_after_reply} tts_event_text={} ha_posts=0",
+                delivery.early_frame,
+                delivery.synthesis_parts,
+                delivery.first_bytes,
+                delivery.before == reply || after == reply,
+                delivery.spoken == reply || notice_after_reply,
+                history == reply,
+                delivery.event_text,
+            );
+            if !panel_ok || !spoken_ok || !history_ok || delivery.event_text {
+                failures.push((route, label));
+            }
+        }
+        assert_eq!(seen, 6);
+    }
+    assert!(failures.is_empty(), "N3C violations: {failures:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_boundary_claims_never_reach_playback_panel_or_history() -> Result {
+    crossed_replies(true).await
+}
+
+#[tokio::test]
+async fn cross_boundary_controls_survive_complete_and_streamed_routes() -> Result {
+    crossed_replies(false).await
 }
