@@ -812,7 +812,14 @@ async fn declared_incomplete_skips_terminal_delta_before_or_after_visible_text()
 
 #[tokio::test]
 async fn declared_incomplete_rejects_even_parseable_local_output_and_empty_refusals() -> Result {
-    for reason in ["length", "content_filter"] {
+    for reason in [
+        "length",
+        "content_filter",
+        "tool_calls",
+        "function_call",
+        "error",
+        "unknown",
+    ] {
         for prefix in ["", r#"{"action":null,"reply":"ok"}"#] {
             let last = json!({"choices":[{"finish_reason":reason}]});
             let (r, _fast, _reserve) = finish_fixture(ended_reply(prefix, last)).await?;
@@ -824,6 +831,25 @@ async fn declared_incomplete_rejects_even_parseable_local_output_and_empty_refus
             assert_incomplete(&r, error).await;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reject_text_appended_after_a_declared_stop() -> Result {
+    let stop = json!({"choices":[{"delta":{"content":"texto"},"finish_reason":"stop"}]});
+    let late = json!({"choices":[{"delta":{"content":" tardío"}}]});
+    let body = format!("data: {stop}\n\n{}", ended_reply("", late));
+    let (r, _fast, _reserve) = finish_fixture(body).await?;
+    let mut output = String::new();
+    let error = r
+        .stream("hola", 12, &CancellationToken::new(), |s| {
+            output.push_str(s)
+        })
+        .await
+        .err()
+        .ok_or("accepted text after stop")?;
+    assert_eq!(output, "texto");
+    assert_incomplete(&r, error).await;
     Ok(())
 }
 

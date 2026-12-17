@@ -543,7 +543,13 @@ mod tests {
             state.record_exchange("living", "blank", "", "only reply");
             let entries = state.chat_turns("living");
             assert_eq!(entries.len(), capacity / 2 * 2);
-            for (pair, id) in entries.chunks_exact(2).rev().zip(["four", "three", "two"]) {
+            for (pair, id) in entries
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .rev()
+                .zip(["four", "three", "two"])
+            {
                 assert_eq!(pair[0].role, "user");
                 assert_eq!(pair[0].content, id);
                 assert_eq!(pair[1].role, "assistant");
