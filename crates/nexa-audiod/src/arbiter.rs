@@ -13,6 +13,10 @@ use crate::dsp::{FRAME_SAMPLES, frame_duration};
 
 mod delivery;
 #[cfg(feature = "voice-lab")]
+mod prefix_guard_lab;
+#[cfg(feature = "voice-lab")]
+mod prefix_watch;
+#[cfg(feature = "voice-lab")]
 mod room_veto_lab;
 #[cfg(feature = "voice-lab")]
 mod secondary_lab;
@@ -439,6 +443,8 @@ impl Claim {
 #[derive(Debug, Default)]
 struct State {
     #[cfg(feature = "voice-lab")]
+    prefix: Option<prefix_watch::Watch>,
+    #[cfg(feature = "voice-lab")]
     scene: Option<room_veto_lab::Scene>,
     #[cfg(feature = "voice-lab")]
     secondary: Option<secondary_lab::Election>,
@@ -616,6 +622,8 @@ pub struct WakeClaim {
 #[derive(Debug)]
 pub(crate) struct QuietProof {
     #[cfg(feature = "voice-lab")]
+    prefix_token: Option<u64>,
+    #[cfg(feature = "voice-lab")]
     entry: Option<u64>,
     arbiter: WakeArbiter,
     generation: u64,
@@ -663,6 +671,11 @@ impl WakeArbiter {
             return None;
         }
         Some(QuietProof {
+            #[cfg(feature = "voice-lab")]
+            prefix_token: match &state.prefix {
+                Some(watch) => Some(watch.ledger.token()?),
+                None => None,
+            },
             #[cfg(feature = "voice-lab")]
             entry: None,
             arbiter: self.clone(),
