@@ -272,6 +272,7 @@ struct SourceTrace {
     rejected: usize,
     winner_voiced: bool,
     tied: bool,
+    unfinished_lead: bool,
 }
 
 impl SourceTrace {
@@ -290,6 +291,8 @@ impl SourceTrace {
             "peer_rejected"
         } else if self.unvoiced != 0 {
             "peer_unvoiced"
+        } else if self.unfinished_lead {
+            "unfinished_lead"
         } else if self.tied {
             "voice_tie"
         } else {
@@ -364,8 +367,35 @@ impl Claim {
             rejected: usize::from(self.observed_rejections),
             winner_voiced: self.sustained_voice > 0.,
             tied: self.sustained_voice == strongest,
+            unfinished_lead: false,
         };
         (SourceEvidence { alone, ambiguous }, trace)
+    }
+
+    /// Only restrict localization *after* the winner is final. In particular
+    /// this cannot satisfy the ambiguity precondition in disjoint_silence.
+    /// An unfinished peer can already have two voiced frames whose lower
+    /// level would remove the lead if the next frame sustained it. Until
+    /// then the pair cannot rank audio, win a reserve or grant a room.
+    fn publication_source<'a>(
+        &self,
+        mut active: impl Iterator<Item = &'a Self> + Clone,
+    ) -> (SourceEvidence, SourceTrace) {
+        let (mut source, mut trace) = self.source(active.clone());
+        if !source.alone
+            && !source.ambiguous
+            && active.any(|other| {
+                let [first, last] = other.last_voice;
+                let pending = first.min(last);
+                other.completed_at.is_none()
+                    && pending > other.sustained_voice
+                    && !Group::clear_lead(self.sustained_voice, pending)
+            })
+        {
+            source.ambiguous = true;
+            trace.unfinished_lead = true;
+        }
+        (source, trace)
     }
 
     /// Peak energy is a fallback for missing speech evidence. It must not
@@ -990,7 +1020,7 @@ impl WakeArbiter {
         {
             (room.clone(), None, true)
         } else {
-            let (source, trace) = current.source(contenders);
+            let (source, trace) = current.publication_source(contenders);
             #[cfg(feature = "voice-lab")]
             let restricted = state.scene.as_ref().map_or(source, |s| {
                 s.restrict(&current.room_id, current.capture.trigger, source)
@@ -1282,6 +1312,7 @@ mod tests {
     use super::*;
 
     mod arrival;
+    mod closing_frame;
     mod localization;
     mod range_matrix;
     mod retrigger;

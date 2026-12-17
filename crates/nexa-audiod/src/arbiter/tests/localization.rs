@@ -130,6 +130,28 @@ fn partial_voice() {
 }
 
 isolated_test!(
+    an_unfinished_peer_only_reports_the_cause_and_counts,
+    unfinished_lead
+);
+fn unfinished_lead() {
+    for (initial, label) in [(0.02, "unfinished_lead"), (0.07, "narrow_lead")] {
+        let rows = capture(Level::INFO, |arb, t| {
+            let lead = voiced(arb, "source_marker", t, 0.08);
+            let peer = voiced(arb, "other_marker", t, initial);
+            for level in [0.12, 0.11] {
+                peer.observe_frame(level, 0.91, 0.01);
+            }
+            winner(lead, t, false, true);
+            assert!(matches!(
+                peer.finish(0.12, t),
+                ArbitrationOutcome::Yielded { .. }
+            ));
+        });
+        assert_eq!(rows, [expect("INFO", label, [1, 1, 0, 0, 0])]);
+    }
+}
+
+isolated_test!(
     only_normal_ambiguous_wins_appear_at_info_and_no_voice_levels_escape,
     event_levels
 );
