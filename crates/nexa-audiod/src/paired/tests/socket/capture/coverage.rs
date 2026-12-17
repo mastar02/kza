@@ -77,7 +77,9 @@ pub(super) async fn view(
         .private_coverage
 }
 
-const MODES: [&str; 8] = ["pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12"];
+const MODES: [&str; 9] = [
+    "pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12", "hf16",
+];
 
 pub(super) async fn verify_absent(service: &Service, socket: &UnixStream) {
     for mode in MODES {
@@ -127,7 +129,7 @@ pub(super) async fn verify_views(service: &Service, socket: &UnixStream) {
             ..report
         })
     );
-    for mode in ["hf5", "hf6", "hf9", "hf10", "hf12"] {
+    for mode in ["hf5", "hf6", "hf9", "hf10", "hf12", "hf16"] {
         assert!(view(service, owner(), &[mode]).await.is_none());
     }
     verify_headers(service, socket).await;
@@ -155,6 +157,37 @@ pub(super) async fn verify_views(service: &Service, socket: &UnixStream) {
 pub(super) async fn verify_headers(service: &Service, socket: &UnixStream) {
     let owner = || Some(socket.connect_info());
     assert!(view(service, owner(), &[]).await.is_none());
+    // These checks run with a complete private block and a live listener,
+    // both on the mono service and on each orientation of the stereo source.
+    let hf12 = view(service, owner(), &["hf12"]).await;
+    let hf16 = view(service, owner(), &["hf16"]).await;
+    if service.paired.as_ref().unwrap().peer.is_some() {
+        let previous = hf12.unwrap();
+        let mut extended = hf16.unwrap();
+        assert!(
+            extended
+                .channel_floor
+                .as_mut()
+                .unwrap()
+                .mixed_voice
+                .take()
+                .is_some()
+        );
+        assert_eq!(extended, previous);
+        for mode in MODES.into_iter().filter(|mode| *mode != "hf16") {
+            let legacy = view(service, owner(), &[mode]).await.unwrap();
+            assert!(
+                legacy
+                    .channel_floor
+                    .and_then(|floor| floor.mixed_voice)
+                    .is_none(),
+                "{mode}"
+            );
+        }
+    } else {
+        assert!(hf12.is_none());
+        assert!(hf16.is_none());
+    }
     for mode in MODES {
         let mut missing = socket.connect_info();
         missing.peer_cred = None;
@@ -201,6 +234,12 @@ pub(super) async fn verify_headers(service: &Service, socket: &UnixStream) {
         "hf10,hf12",
         "hf12,hf10",
         "hf12,hf12",
+        "HF16",
+        " hf16",
+        "hf16 ",
+        "hf12,hf16",
+        "hf16,hf12",
+        "hf16,hf16",
     ] {
         assert!(
             view(service, owner(), &[invalid]).await.is_none(),
@@ -208,7 +247,7 @@ pub(super) async fn verify_headers(service: &Service, socket: &UnixStream) {
         );
     }
     let values = [
-        "pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12", "other",
+        "pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12", "hf16", "other",
     ];
     for one in values {
         for two in values {
