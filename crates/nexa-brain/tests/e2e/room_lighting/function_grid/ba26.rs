@@ -344,3 +344,21 @@ case!(
 // The individual lamp still works under the same grants in unbound_lamp.
 case!(unbound_off, OFF, RoomOff, Unbound, NoPlan);
 case!(unbound_on, ON, RoomOn, Unbound, NoPlan);
+
+// Only the explicit canonical room differs from the local beneficiary
+// requests. The matching imperatives prove that naming it is unambiguous
+// and that the speaker can switch that exact lamp in both directions.
+case!(
+    named_request_off,
+    "Nexa, ¿me apagás la luz del escritorio?",
+    LightOff,
+    Office,
+    Act
+);
+case!(
+    named_request_on,
+    "Nexa, ¿me prendés la luz del escritorio?",
+    LightOn,
+    Office,
+    Act
+);
