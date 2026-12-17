@@ -365,13 +365,24 @@ fn local_verb(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
 fn local_question(text: &str, room: &str) -> Option<(String, Operation)> {
     let body = text
         .strip_prefix("nexa, ")
-        .or_else(|| text.strip_prefix("nexa "))?
+        .or_else(|| text.strip_prefix("nexa "))
+        .or_else(|| text.strip_prefix("nexa. "))?
         .strip_suffix('?')?;
+    // Only a comma-delimited courtesy may precede the question. Never
+    // peel both ends or strip punctuation from inside the request.
+    let opening = body
+        .strip_prefix("por favor, ")
+        .or_else(|| body.strip_prefix("porfa, "));
+    let body = opening.unwrap_or(body);
     let body = body.strip_prefix('¿').unwrap_or(body);
     if body.contains(['.', '!', '¿', '?']) {
         return None;
     }
-    let (lead, suffix) = without_terminal_courtesy(body).split_once(" la luz")?;
+    let request = without_terminal_courtesy(body);
+    if opening.is_some() && request != body {
+        return None;
+    }
+    let (lead, suffix) = request.split_once(" la luz")?;
     if !suffix.is_empty() && !Brain::names_source_room(suffix.strip_prefix(' ')?, room) {
         return None;
     }
@@ -1005,6 +1016,63 @@ mod tests {
         turn.route = Route::Rejected;
         turn.decision.reason = Some(grammar::GrammarBlock::UnknownRoom.code().into());
         assert!(Brain::local_switch_candidate(&u, &turn, false).is_none());
+    }
+
+    #[test]
+    fn ba28_wake_pause_and_opening_courtesy_keep_the_named_room() {
+        let engine = RouterEngine::default();
+        let u = primary("escritorio");
+        for (text, expected) in [
+            (
+                "Nexa. ¿Me apagás la luz del escritorio, por favor?",
+                Operation::Off,
+            ),
+            (
+                "Nexa, porfa, ¿me prendés la luz del escritorio?",
+                Operation::On,
+            ),
+        ] {
+            let turn = engine.route(
+                text,
+                RouteContext {
+                    acoustic_wake: true,
+                    source_room: Some(&u.room_id),
+                    wake_score: u.wake_score,
+                    ..Default::default()
+                },
+            );
+            let command = Brain::local_switch_candidate(&u, &turn, false)
+                .unwrap_or_else(|| panic!("expected complete named request {text}"));
+            assert_eq!(command.operation, expected);
+            assert_eq!(command.target, "del escritorio");
+            assert_eq!(command.room.as_deref(), Some("escritorio"));
+            assert!(Brain::local_switch_candidate(&primary("living"), &turn, false).is_none());
+            let mut ambiguous = u.clone();
+            ambiguous.ambiguous_source = true;
+            assert!(Brain::local_switch_candidate(&ambiguous, &turn, false).is_none());
+        }
+    }
+
+    #[test]
+    fn ba28_question_has_one_recipient_one_clause_and_at_most_one_courtesy() {
+        for text in [
+            "nexas. ¿me apagás la luz?",
+            "nexa. alexa, ¿me apagás la luz?",
+            "nexa, por favor, ¿me apagás la luz, alexa?",
+            "nexa, por favor, ¿le apagás la luz?",
+            "nexa, por favor, ¿apagá la luz?",
+            "nexa. ¿me apagó la luz?",
+            "nexa, porfa, ¿no me apagás la luz?",
+            "nexa, porfa, ¿me apagás la luz o la del hall?",
+            "nexa. ¿me apagás la luz? ¿me prendés la luz?",
+            "nexa, por favor, ¿me apagás la luz",
+            "nexa, por favor, ¿me apagás la luz, porfa?",
+            "nexa. por favor, porfa, ¿me apagás la luz?",
+            "nexa. ¿me apagás la luz, por favor, porfa?",
+            "nexa. ¿me apagás la luz, por favor.?",
+        ] {
+            assert!(local_question(text, "escritorio").is_none(), "{text}");
+        }
     }
 
     #[test]
