@@ -1,7 +1,7 @@
 //! Optional, reviewed room lighting. Only the panel exposes a virtual root.
 //! The LLM, schedules and raw HA entity lists never receive that capability.
 
-use super::{Brain, action_reply, confirmed_effect, hints};
+use super::{Brain, HomeOrigin, action_reply, confirmed_effect, hints};
 use nexa_ha::{EffectIntent, LightGroupView, Operation, StateFrame};
 use nexa_nlu::{
     grammar::{self, HomeCommand},
@@ -272,8 +272,9 @@ impl Brain {
             && self.resolve_voice_action(command, room).is_some()
     }
 
-    pub(super) fn lighting_granted(&self, action: &EffectIntent) -> bool {
-        matches!(action.operation, Operation::TurnOn | Operation::TurnOff)
+    pub(super) fn lighting_granted(&self, action: &EffectIntent, origin: HomeOrigin) -> bool {
+        matches!(origin, HomeOrigin::Panel | HomeOrigin::DirectVoice)
+            && matches!(action.operation, Operation::TurnOn | Operation::TurnOff)
             && action
                 .entity_id
                 .strip_prefix("nexa_room.")
@@ -285,6 +286,12 @@ impl Brain {
                             self.configured_room(id)
                                 .and_then(|r| r.default_light.as_ref())
                                 == Some(&pair.light_group)
+                                && (matches!(origin, HomeOrigin::Panel)
+                                    || !self.shared_room_default(
+                                        grammar::Domain::Light,
+                                        id,
+                                        &pair.light_group,
+                                    ))
                         })
                 })
     }

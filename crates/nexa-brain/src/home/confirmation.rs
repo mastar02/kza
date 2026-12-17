@@ -181,6 +181,9 @@ fn describe(domain: Domain, location: &str, operation: &Operation) -> Option<Str
 }
 
 #[cfg(test)]
+mod shared_defaults;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use nexa_proto::v1::HomeEffectReceipt;

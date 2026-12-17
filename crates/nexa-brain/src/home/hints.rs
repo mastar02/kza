@@ -96,7 +96,8 @@ impl Brain {
         };
         let action = self.resolve_voice_action(&command, source)?;
         (action.entity_id == entity.entity_id
-            && (self.lighting_granted(&action) || self.allow_home(&action).is_ok()))
+            && (self.lighting_granted(&action, super::HomeOrigin::DirectVoice)
+                || self.allow_home(&action).is_ok()))
         .then_some(phrase)
     }
 }

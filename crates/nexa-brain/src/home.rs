@@ -267,9 +267,7 @@ impl Brain {
         // Virtual roots are deliberately outside the raw HA allowlist.
         // New call sites must state the origin at this single submission gate.
         if action.entity_id.starts_with("nexa_room.") {
-            if !matches!(origin, HomeOrigin::Panel | HomeOrigin::DirectVoice)
-                || !self.lighting_granted(&action)
-            {
+            if !self.lighting_granted(&action, origin) {
                 return Err(Status::permission_denied(
                     "room lighting requires an authorized direct request",
                 ));
@@ -487,13 +485,6 @@ impl Brain {
             O::ActivateScene => Operation::ActivateScene,
             O::MediaPlay | O::MediaPause | O::MediaNext => return None,
         };
-        if self.is_room_lighting(command) {
-            let action = EffectIntent {
-                entity_id: format!("nexa_room.{}", command.room.as_deref()?),
-                operation,
-            };
-            return self.lighting_granted(&action).then_some(action);
-        }
         let prefix = match command.domain {
             D::Light => "light",
             D::Climate => "climate",
@@ -508,14 +499,40 @@ impl Brain {
         };
         let target = words(&command.target);
         let target_id = format!("{prefix}.{}", target.replace(' ', "_"));
-        let room_target = target.is_empty()
-            || [
-                "de la ", "de el ", "del ", "de ", "en la ", "en el ", "en ", "a la ", "al ",
-            ]
-            .iter()
-            .find_map(|prefix| target.strip_prefix(prefix))
-            .or(Some(target.as_str()))
-            .is_some_and(|name| grammar::canonical_room(name) == Some(room) || name == words(room));
+        let name = [
+            "de la ", "de el ", "del ", "de ", "en la ", "en el ", "en ", "a la ", "al ",
+        ]
+        .iter()
+        .find_map(|prefix| target.strip_prefix(prefix))
+        .unwrap_or(&target);
+        let room_target =
+            target.is_empty() || grammar::canonical_room(name) == Some(room) || name == words(room);
+        // A grammar alias may also be a distinct configured microphone or
+        // spoken room. Do not let "oficina" select another room's default
+        // or expand its Cosmos plan. Never substitute a new destination.
+        let alias = if target.is_empty() { source_room } else { name };
+        if command.domain != D::Scene
+            && room_target
+            && alias != room
+            && grammar::canonical_room(&words(alias)) == Some(room)
+            && let Some(actual) = self.configured_room(alias)
+            && (self
+                .configured_room(room)
+                .is_none_or(|r| r.room_id != actual.room_id)
+                || self.room_device(command.domain, &actual.room_id)
+                    != self.room_device(command.domain, room))
+        {
+            return None;
+        }
+        if self.is_room_lighting(command) {
+            let action = EffectIntent {
+                entity_id: format!("nexa_room.{room}"),
+                operation,
+            };
+            return self
+                .lighting_granted(&action, HomeOrigin::DirectVoice)
+                .then_some(action);
+        }
         let entity_id = if command.domain == D::Scene {
             let id = scene_target(&self.config.ha_controls, &target, source_room)?;
             // A restricted scene carries its spoken room. An unrelated
