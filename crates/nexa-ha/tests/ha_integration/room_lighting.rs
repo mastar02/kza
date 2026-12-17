@@ -230,8 +230,8 @@ async fn both_ws_updates_release_cosmos_once_without_timer_or_point_reads() {
 
 #[tokio::test]
 async fn uncertain_cosmos_stop_cannot_dispatch_either_lamp_or_repeat_the_stop() {
-    for status in [503, 200] {
-        paused(async {
+    paused(async {
+        for status in [503, 200] {
             let house = House::with_status(false, 60, status).await;
             // In the 200 case the fake accepted the POST but the reply never
             // reached the caller. Keep the connection held past its HTTP timeout.
@@ -264,9 +264,9 @@ async fn uncertain_cosmos_stop_cannot_dispatch_either_lamp_or_repeat_the_stop() 
                 receipt
             );
             house.sent(&[COSMOS]).await;
-        })
-        .await;
-    }
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -323,8 +323,8 @@ async fn late_ws_during_point_reads_can_release_cosmos_but_cannot_freeze_the_fir
 
 #[tokio::test]
 async fn each_dependent_preflight_rechecks_the_stop_membership_deadline_and_epoch() {
-    for case in ["resumed", "second", "membership", "timeout", "epoch"] {
-        paused(async {
+    paused(async {
+        for case in ["resumed", "second", "membership", "timeout", "epoch"] {
             let mut house = House::start(true, if case == "epoch" { 1 } else { 60 }).await;
             let pending = house.submit(Operation::TurnOff);
             house.sent(&[COSMOS]).await;
@@ -393,7 +393,7 @@ async fn each_dependent_preflight_rechecks_the_stop_membership_deadline_and_epoc
                 receipt
             );
             house.sent(sent).await;
-        })
-        .await;
-    }
+        }
+    })
+    .await;
 }
