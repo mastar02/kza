@@ -293,3 +293,6 @@ async fn secondary_can_arrive_after_the_final_frame_without_extending_its_pcm() 
     assert_eq!(desk["published"], 1);
     assert_eq!(desk["dropped"], 0);
 }
+
+#[path = "tests/clash.rs"]
+mod clash;
