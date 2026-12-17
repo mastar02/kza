@@ -4,6 +4,8 @@
 mod audio;
 #[path = "followup_rooms/explicit.rs"]
 mod explicit;
+#[path = "followup_rooms/literal_context.rs"]
+mod literal_context;
 
 use super::*;
 use nexa_household::Clock;
