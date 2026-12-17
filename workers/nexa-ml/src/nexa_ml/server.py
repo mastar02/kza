@@ -29,6 +29,7 @@ from google.protobuf.unknown_fields import UnknownFieldSet
 
 from nexa_ml.audio import WHISPER_SAMPLE_RATE, decode_pcm_f32le
 from nexa_ml.embed_slot import EMBED_SLOT_ID
+from nexa_ml.literal_probe import LiteralReading
 from nexa_ml.notify import SdNotifier
 from nexa_ml.observability import InferenceTiming
 from nexa_ml.pb import common_pb2, ml_pb2, ml_pb2_grpc
@@ -44,7 +45,7 @@ from nexa_ml.slot import (
 from nexa_ml.speaker_slot import MIN_SPEAKER_SECONDS, SPEAKER_SLOT_ID
 from nexa_ml.trial_voice import Activity
 from nexa_ml.tts_slot import TTS_SLOT_ID
-from nexa_ml.wake_replay import RECIPE, Peaks, RatePeaks
+from nexa_ml.wake_replay import valid_base, valid_rates
 from nexa_ml.whisper_slot import COMMAND_SLOT_ID, SharedWhisperAmbient, TranscribeOptions
 
 logger = logging.getLogger(__name__)
@@ -105,10 +106,6 @@ def _trial_options(
     return _TRIAL_OPTIONS
 
 
-def _valid_peak(peak: float, frame: int, last: int) -> bool:
-    return type(peak) is float and 0.0 <= peak <= 1.0 and type(frame) is int and 1 <= frame <= last
-
-
 def _valid_activity(voice: Activity, samples: int) -> bool:
     return type(voice) is Activity and voice.valid_counts() and voice.frames == samples // 1280
 
@@ -120,16 +117,12 @@ def _write_replay(
     *,
     include_rates: bool,
     include_voice: bool = False,
+    include_literal: bool = False,
 ) -> None:
-    # Scored source blocks include the tail but not the 30-block warm-up.
-    frames = (samples + 1279) // 1280 + 10
+    if replay.revoked is not None and replay.revoked.is_set():
+        return
     base = replay.result
-    if (
-        type(base) is not Peaks
-        or base.recipe != RECIPE
-        or not _valid_peak(base.primary_peak, base.primary_frame, frames)
-        or not _valid_peak(base.probe_peak, base.probe_frame, frames)
-    ):
+    if not valid_base(base, samples):
         raise ValueError
     response.wake_replay.CopyFrom(ml_pb2.WakeReplay(**asdict(base)))
     if include_voice:
@@ -154,13 +147,28 @@ def _write_replay(
     rates = replay.rates
     if not include_rates or rates is None:
         return
-    if (
-        type(rates) is not RatePeaks
-        or not _valid_peak(rates.peak_11, rates.frame_11, frames * 11 // 10)
-        or not _valid_peak(rates.peak_12, rates.frame_12, frames * 12 // 10)
-    ):
+    if not valid_rates(rates, samples):
         raise ValueError
     response.wake_replay.rates.CopyFrom(ml_pb2.WakeRates(recipe="oww-tempo-v1", **asdict(rates)))
+    # Neither an old request nor an optional result owns permission to
+    # publish this field. Absence is different from an explicit abstention.
+    if not include_literal or replay.revoked is None or replay.revoked.is_set():
+        return
+    value = replay.literal
+    if value is None:
+        return
+    if not (
+        type(value) is LiteralReading
+        and type(value.samples) is int
+        and 5120 <= value.samples == samples <= 112000
+        and type(value.label) is int
+        and 0 <= value.label <= 4
+        and type(value.band) is int
+        and 0 <= value.band <= 3
+        and bool(value.label) == bool(value.band)
+    ):
+        raise ValueError
+    response.wake_replay.literal_probe.CopyFrom(ml_pb2.LiteralProbe(recipe="char-es-wn9-v1", **asdict(value)))
 
 
 def _role_name(value: int) -> str:
@@ -311,6 +319,10 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
         async with self._observe(context, "Transcribe") as obs:
             if request.include_wake_rates and request.mode != ml_pb2.STT_MODE_REVIEW:
                 raise InvalidInputError("wake rates require REVIEW")
+            if request.include_literal_probe and (
+                not request.include_wake_rates or self._rt.config.offline is not True
+            ):
+                raise InvalidInputError("literal probe requires offline REVIEW with rates")
             max_seconds = self._rt.config.max_audio_seconds
             trial = request.mode == ml_pb2.STT_MODE_SIGNAL_TRIAL
             if request.include_trial_voice and not trial:
@@ -367,7 +379,12 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                     # The completion callback retains only this RPC's one-way event.
                     revoked = threading.Event()
                     context.add_done_callback(lambda _: revoked.set())
-                    replay = ReplayRequest(remaining, include_rates=True, revoked=revoked)
+                    replay = ReplayRequest(
+                        remaining,
+                        include_rates=True,
+                        revoked=revoked,
+                        include_literal=request.include_literal_probe,
+                    )
                 else:
                     replay = ReplayRequest(remaining)
                 try:
@@ -419,6 +436,7 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                         len(audio),
                         include_rates=request.include_wake_rates,
                         include_voice=trial and request.include_trial_voice,
+                        include_literal=request.include_literal_probe,
                     )
                 except (AttributeError, OverflowError, TypeError, ValueError):
                     # Keep the text even during a mixed-version rollout.

@@ -53,6 +53,31 @@ class RatePeaks:
     frame_12: int
 
 
+def _valid_peak(peak: float, frame: int, last: int) -> bool:
+    return type(peak) is float and 0.0 <= peak <= 1.0 and type(frame) is int and 1 <= frame <= last
+
+
+def valid_base(base: Peaks | None, samples: int) -> bool:
+    # Scored source blocks include the tail, never the warm-up.
+    frames = (samples + _FRAME - 1) // _FRAME + _TAIL
+    return (
+        type(base) is Peaks
+        and type(base.recipe) is str
+        and base.recipe == RECIPE
+        and _valid_peak(base.primary_peak, base.primary_frame, frames)
+        and _valid_peak(base.probe_peak, base.probe_frame, frames)
+    )
+
+
+def valid_rates(rates: RatePeaks | None, samples: int) -> bool:
+    frames = (samples + _FRAME - 1) // _FRAME + _TAIL
+    return (
+        type(rates) is RatePeaks
+        and _valid_peak(rates.peak_11, rates.frame_11, frames * 11 // 10)
+        and _valid_peak(rates.peak_12, rates.frame_12, frames * 12 // 10)
+    )
+
+
 class _Stopped(Exception):
     """Cancellation is not a loader failure."""
 

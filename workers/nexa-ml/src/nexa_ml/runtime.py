@@ -10,6 +10,7 @@ from typing import Any
 from nexa_ml import __version__
 from nexa_ml.config import MlConfig
 from nexa_ml.embed_slot import EMBED_SLOT_ID, EmbedSlot, sentence_transformer_loader
+from nexa_ml.literal_probe import LiteralProbe
 from nexa_ml.offline import enforce_offline_env
 from nexa_ml.review import ReviewWhisper, review_loader
 from nexa_ml.slot import ExecutorKind, InvalidInputError, ModelSlot, SlotSnapshot, SlotState
@@ -110,7 +111,10 @@ class MlRuntime:
         self.config = config
         wake = WakeReplay(config.paths_models_dir) if config.offline and config.paths_models_dir else None
         voice = TrialVoice(config.paths_models_dir) if config.offline and config.paths_models_dir else None
-        self.review = ReviewWhisper(loaders.review_stt, wake, voice)
+        # Optional immutable model resources. The worker never downloads or
+        # writes them. No request can supply a filesystem location.
+        literal = LiteralProbe("/var/lib/nexa/.cache/nexa/private-literal-v1") if wake is not None else None
+        self.review = ReviewWhisper(loaders.review_stt, wake, voice, literal=literal)
         self._clock = clock
         self._started = clock()
         mp = config.max_pending
