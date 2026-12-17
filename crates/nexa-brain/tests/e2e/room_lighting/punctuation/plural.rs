@@ -222,6 +222,10 @@ async fn finish(mut h: Harness, admitted: bool, label: &str) -> Result<String> {
 }
 
 async fn routing(h: &mut Harness) -> Result<Value> {
+    find_route(h).await?.ok_or_else(|| "missing turn".into())
+}
+
+async fn find_route(h: &mut Harness) -> Result<Option<Value>> {
     let snapshot = h
         .client
         .list_conversations(v1::ListConversationsRequest {
@@ -233,9 +237,9 @@ async fn routing(h: &mut Harness) -> Result<Value> {
         .into_inner();
     let rows: Vec<Value> = serde_json::from_str(&snapshot.payload_json)?;
     let mut matching = rows.iter().filter(|row| row["conversation_id"] == ID);
-    let row = matching.next().ok_or("missing turn")?;
+    let row = matching.next();
     assert!(matching.next().is_none(), "duplicate turn");
-    Ok(row["routing"].clone())
+    Ok(row.map(|r| r["routing"].clone()))
 }
 
 async fn scripted_trial(text: &str, on: bool, case: &str) -> Result<Trial> {
@@ -504,20 +508,17 @@ async fn local_response(h: &mut Harness, events: &mut Events, text: &str) -> Res
             state
         );
     }
-    let route = routing(h).await?;
     if text == ADJECTIVE {
-        // This clarification must not even solicit the proposal.
-        assert!(route["executed_status"].is_null());
-        assert!(route["executed_entity"].is_null());
-        assert!(route["executed_operation"].is_null());
-        assert_eq!(route["reply"], REPEAT);
-    } else {
-        // Check the actual denial in history, separately from the mock's text.
-        assert_eq!(route["executed_status"], "denied_action", "{text} {route}");
-        assert_eq!(route["executed_entity"], LIGHT);
-        assert_eq!(route["executed_operation"], "turn_off");
-        assert_eq!(route["reply"], DENIED);
+        // A private clarification must not appear in ordinary history.
+        // The caller checks the actual speech, posts and every receipt.
+        assert!(find_route(h).await?.is_none());
+        return Ok(());
     }
+    let route = routing(h).await?;
+    assert_eq!(route["executed_status"], "denied_action", "{text} {route}");
+    assert_eq!(route["executed_entity"], LIGHT);
+    assert_eq!(route["executed_operation"], "turn_off");
+    assert_eq!(route["reply"], DENIED);
     assert_eq!(route["playback_status"], "completed");
     Ok(())
 }
@@ -569,6 +570,8 @@ async fn an_actionable_model_reply_never_completes_the_verb_or_restores_a_veto()
         } else if text == ADJECTIVE {
             assert_eq!(verdict["path"], "PATH_TYPE_FAST_DOMOTICS");
             assert_eq!(verdict["reason"], "weak_named_fragment");
+            assert!(verdict["transcript"].is_null() && verdict["normalized"].is_null());
+            assert!(verdict["executed_status"].is_null() && verdict["executed_entity"].is_null());
             local_response(&mut h, &mut events, text).await?;
             &["light/turn_on"]
         } else {
