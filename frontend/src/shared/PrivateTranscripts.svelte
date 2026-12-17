@@ -50,6 +50,7 @@
   class TrialPanel {
     open = $state(false)
     phraseOpen = $state(false)
+    capOpen = $state(false)
   }
   const groups = $derived.by(() => {
     const seen = new Set<number>()
@@ -344,6 +345,24 @@
       {#if row.kind === 'incomplete'}
         <p class="notice"><strong>No se envió a ejecución.</strong>
           El detector de actividad de voz (VAD) registró {evaluation.vad_voice_ms} ms de voz en este tramo.</p>
+        {#if evaluation.cap_levels}
+          {@const cap = evaluation.cap_levels}
+          <details class="cap-levels" bind:open={entry.trials.capOpen}>
+            <summary>Nivel de todo el recorte</summary>
+            {#if entry.trials.capOpen}
+              <dl>
+                {#each [cap.ch0_dbfs, cap.ch1_dbfs] as db, channel}
+                  <div>
+                    <dt>Canal {channel}{#if channel === cap.live}{' · '}<strong>activo</strong>{/if}</dt>
+                    <dd>{db === null ? 'cero digital' : db + ' dBFS'}</dd>
+                  </div>
+                {/each}
+              </dl>
+              <p class="muted replay-note">Ambos niveles incluyen los últimos 40 ms.
+                Esta medición no confirma que haya voz, no compara transcripciones ni cambia el canal activo.</p>
+            {/if}
+          </details>
+        {/if}
       {:else if evaluation.possible_miss}
         <p class="notice"><strong>Posible activación perdida.</strong> Se leyó «Nexa» al inicio sin un intento simultáneo
           en ninguna sala. Puede ser una mención durante la charla.</p>
@@ -505,7 +524,11 @@
   .detector { display: grid; gap: .2rem; font-size: .86rem }
   .compact { grid-template-columns: repeat(auto-fit, minmax(min(9rem, 100%), 1fr)) }
   .compact .detector { align-content: start; font-variant-numeric: tabular-nums; gap: .1rem; padding: .4rem .5rem }
-  .literal-probe summary { cursor: pointer; padding-block: .35rem; min-block-size: 2.4rem }
+  .literal-probe summary, .cap-levels summary { cursor: pointer; padding-block: .35rem; min-block-size: 2.4rem }
+  .cap-levels dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); gap: .5rem; margin-block: .4rem }
+  .cap-levels dl > div { padding: .45rem .65rem; background: var(--raised); border-radius: .4rem }
+  .cap-levels dt { font-size: .86rem }
+  .cap-levels dd { font-variant-numeric: tabular-nums }
   .replay-note { font-size: .86rem }
   table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: .84rem; font-variant-numeric: tabular-nums }
   th, td { padding: .35rem .15rem; border-bottom: 1px solid var(--line); text-align: right }

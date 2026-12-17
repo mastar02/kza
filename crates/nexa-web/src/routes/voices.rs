@@ -330,6 +330,9 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
 // Protect the measurements as well as their enclosing keys. Ordinary
 // projections may include arbitrary nested fields from an upstream service.
 const PRIVATE_KEYS: &[&str] = &[
+    "cap_levels",
+    "ch0_dbfs",
+    "ch1_dbfs",
     "literal_probe",
     "command_origin",
     "acoustic_only",
