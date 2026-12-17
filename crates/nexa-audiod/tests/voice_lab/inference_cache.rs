@@ -17,7 +17,10 @@ use ring::digest::{Context, SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{LabProbeRearm, RawWake};
+use super::{
+    LabProbeRearm, RawWake,
+    live_screen::{Audit, Trial},
+};
 
 const FORMAT: &str = "nexa-synthetic-inference-v1";
 // The ordinary cache accepts arbitrary heads. The subordinate and guard
@@ -29,7 +32,11 @@ const PAIRS: (&str, usize) = (
     360,
 );
 const PAIRS_CACHE: &str = "5993dd541b13ab696db18cf366fa00f1ccc54da513bf1bc412b5fdf6af87217c";
-const BANKS: [(&str, usize); 11] = [
+const ADDRESSED: (&str, usize) = (
+    "44f21b682cc3f2bfa4d59a0a6354276092737caab9b622905e32c32f369e5dcf",
+    1152,
+);
+const BANKS: [(&str, usize); 12] = [
     (
         "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
         348,
@@ -78,6 +85,8 @@ const BANKS: [(&str, usize); 11] = [
         "657dc9b9ef2a62dfc8d090669558528c0953ca038d9953c8db49813754277e2b",
         640,
     ),
+    // BA15: 72 paired scripts, four voices and four acoustic profiles.
+    ADDRESSED,
 ];
 // Pre-registered caches. A stored probe is fine, a requested one is not.
 const GUARD_CACHES: [(&str, &str); 3] = [
@@ -604,6 +613,7 @@ pub(super) struct Cache {
     cadence: Vec<Value>,
     follows: Option<Vec<Value>>,
     rearms: Option<Vec<Value>>,
+    screen: Option<Audit>,
     path: PathBuf,
     report: PathBuf,
     assets: Assets,
@@ -700,12 +710,23 @@ fn policy(
 
 impl Cache {
     pub(super) fn configure_rearm(&mut self, flag: &std::ffi::OsStr, subordinate: bool) {
+        assert!(self.screen.is_none());
         require_rearm(flag, subordinate, &self.request, self.loaded.as_deref());
         self.rearms = Some(Vec::with_capacity(self.count));
     }
 
-    pub(super) fn rearm(&self) -> Option<Arc<LabProbeRearm>> {
-        self.rearms.as_ref().map(|_| Arc::default())
+    pub(super) fn configure_screen(&mut self, flag: &std::ffi::OsStr, subordinate: bool) {
+        assert!(self.rearms.is_none() && self.follows.is_none() && self.screen.is_none());
+        assert_eq!(self.processed, 0);
+        require_screen(subordinate, &self.request, self.loaded.as_deref());
+        self.screen = Some(Audit::new(flag));
+    }
+
+    pub(super) fn probe_trial(&self) -> Option<Trial> {
+        self.rearms
+            .as_ref()
+            .map(|_| Trial::Rearm(Arc::default()))
+            .or_else(|| self.screen.as_ref().map(Audit::start))
     }
 
     pub(super) fn configure_guard_pressure(
@@ -828,6 +849,7 @@ impl Cache {
             cadence: Vec::new(),
             follows,
             rearms: None,
+            screen: None,
             capture: Vec::new(),
             wall_ms: 0.,
             lookup_ms: 0.,
@@ -859,7 +881,7 @@ impl Cache {
         cursor: Cursor,
         result: &Value,
         follows: Option<Follows>,
-        rearm: Option<Arc<LabProbeRearm>>,
+        trial: Option<Trial>,
     ) {
         let (wave, ms, lookup_ms) = cursor.finish();
         assert_eq!(result["id"], wave.signal.id);
@@ -878,13 +900,15 @@ impl Cache {
         if let (Some(reports), Some(log)) = (&mut self.follows, follows) {
             reports.push(log.finish(result));
         }
-        assert_eq!(self.rearms.is_some(), rearm.is_some());
-        if let (Some(cases), Some(trial)) = (&mut self.rearms, rearm) {
-            cases.push(rearm_event(
+        match (&mut self.rearms, &mut self.screen, trial) {
+            (Some(cases), None, Some(Trial::Rearm(trial))) => cases.push(rearm_event(
                 &wave.signal.id,
                 wave.scores.len(),
                 trial.frames(),
-            ));
+            )),
+            (None, Some(audit), Some(Trial::Screen(trial))) => audit.record(result, trial.counts()),
+            (None, None, None) => (),
+            _ => panic!("probe policy changed while replaying"),
         }
         if self.loaded.is_none() {
             self.data.waves.push_back(wave);
@@ -939,6 +963,9 @@ impl Cache {
         if let Some(cases) = self.rearms {
             report_rearm(&mut report, cases);
         }
+        if let Some(audit) = self.screen {
+            audit.finish(&mut report);
+        }
         if let Some(cases) = self.follows {
             assert_eq!(cases.len(), self.count);
             report["follow_report"] = json!({
@@ -949,6 +976,40 @@ impl Cache {
         out.sync_all().unwrap();
         publish(&self.report, &serde_json::to_vec_pretty(&report).unwrap());
     }
+}
+
+// BA14 only. The adapter hashes changed. On all 156,963 frames the four
+// probabilities were bit-identical to BA1 (live_cache::proof). Keep these
+// native timings separate from the registered guard/rearm campaigns.
+const SCREEN_CACHES: [(&str, &str); 3] = [
+    (
+        BANKS[0].0,
+        "958d42f787414da4ffbe967e5040d96792f855f4635ec885022795e2f7901829",
+    ),
+    (
+        BANKS[1].0,
+        "7556360a12ba85cf1fa732f35f5ed54e80a8f204dfd53dab3417edb0ee966b53",
+    ),
+    (
+        BANKS[2].0,
+        "0ef7747630107e31d4acb2d13abe657a69176f3cdd6e71cb83c1343e830b839d",
+    ),
+];
+
+// BA15 is a separate, newly synthesized set with one native acquisition.
+// Do not extend the BA14 bit-equivalence claim or the rearm inventory to it.
+const ADDRESSED_CACHE: &str = "ff3e79cdf014ed208e81896783df4c7ebf6ea6348c5d4f80a8b106b095084167";
+
+fn require_screen(subordinate: bool, key: &Key, loaded: Option<&str>) {
+    assert!(
+        subordinate
+            && key.subordinate_heads()
+            && loaded.is_some_and(|pin| {
+                SCREEN_CACHES.contains(&(key.manifest.as_str(), pin))
+                    || (key.manifest == ADDRESSED.0 && pin == ADDRESSED_CACHE)
+            }),
+        "screen requires both subordinate heads and a registered BA14 or BA15 read cache"
+    );
 }
 
 #[cfg(test)]

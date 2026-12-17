@@ -1,0 +1,215 @@
+//! BA14. Use the actual probe permit, verifier queue, election and test subscriber.
+#![allow(clippy::unwrap_used)]
+
+use super::{Result as Submission, baseline};
+use crate::capture_seal::{CaptureControl, CaptureState};
+use crate::hw::{amp::Ma1260, simulation::Simulation};
+use crate::runtime::*;
+use futures_util::FutureExt;
+use nexa_config::Ma1260Connection;
+use nexa_proto::v1::{
+    Empty, SubscribeUtterancesRequest, audio_service_server::AudioService as AudioRpc,
+};
+use tokio_stream::StreamExt;
+use tonic::Request;
+
+const ROOM: &str = "lab";
+const HIT: &str = "  exact synthetic match. ";
+const MISS: &str = "  exact synthetic match. More words.";
+
+fn literal(text: &str) -> bool {
+    text == HIT
+}
+
+fn unexpected(_: &str) -> bool {
+    panic!("only a verified probe may reach the screen")
+}
+
+struct Reply(&'static str);
+
+impl ShadowStt for Reply {
+    fn transcribe(&mut self, _: &[f32]) -> Result<String, AudioError> {
+        Ok(self.0.to_owned())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Probe,
+    Revoked,
+    Superseded,
+    NoSubscriber,
+    Contested,
+    WrongEpoch,
+    Tempo,
+    Primary,
+}
+
+async fn run(case: Case, text: &'static str, screen: Option<Arc<LabProbeScreen>>, sent: bool) {
+    let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
+    control.acknowledge_resumed(0).unwrap();
+    let service = AudioService::new(
+        Arc::new(Mutex::new(control)),
+        Ma1260::new(Ma1260Connection::Simulation),
+        Simulation,
+        [],
+    )
+    .unwrap();
+    service
+        .update_microphone(MicrophoneRoomStatus {
+            room_id: ROOM.into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let (_stop, shutdown) = watch::channel(false);
+    let gate = CaptureGate {
+        control: service.capture_controller(),
+        status: service.capture_status_receiver(),
+        room_closed: shutdown.clone(),
+        shutdown,
+    };
+    let epoch = gate.epoch().unwrap();
+    let mut stream = if case == Case::NoSubscriber {
+        None
+    } else {
+        Some(
+            service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+                .await
+                .unwrap()
+                .into_inner(),
+        )
+    };
+
+    let Submission {
+        mut rec, mut probe, ..
+    } = baseline();
+    let end = rec.sample_span.unwrap().1.index;
+    rec.lab_screen = screen;
+    // The accelerated fixture has future timestamps. Use a mature proof
+    // and a real lab election to detect a reservation made before a veto.
+    let arbiter = WakeArbiter::synthetic_secondary();
+    let at = Instant::now() - Duration::from_secs(2);
+    let mut proof = arbiter.quiet_proof(at, Duration::ZERO).unwrap();
+    proof.enter_secondary(ROOM, at, 0.01, [0.04; 3].into_iter());
+    let capture_epoch = epoch + u64::from(case == Case::WrongEpoch);
+    rec.quiet_proof = Some(proof.with_capture(FrameTime::new(at, at).in_epoch(capture_epoch)));
+    match case {
+        Case::Revoked => probe.veto(),
+        Case::Contested => {
+            let mut peer = arbiter.quiet_proof(at, Duration::ZERO).unwrap();
+            peer.enter_secondary("peer", at, 0.01, [0.04; 3].into_iter());
+        }
+        Case::Superseded => drop(arbiter.begin("peer", at, 0.8, 0.04)),
+        // Intentionally keep the identical score, text, and installed
+        // screen to prove that the missing permit means ordinary routing.
+        Case::Tempo => rec.lab_permit = None,
+        Case::Primary => {
+            rec.kind = UtteranceKind::Command;
+            rec.lab_permit = None;
+            rec.quiet_proof = None;
+        }
+        _ => (),
+    }
+    let kind = rec.kind;
+    let shadow = SharedShadow::new(Reply(text));
+    let delivered = SecondaryDelivery::default();
+    let (sender, pending) = mpsc::channel(1);
+    sender.try_send(rec).unwrap();
+    let publish = publish_utterances(&service, &shadow, pending, &delivered, gate, epoch, ROOM);
+    tokio::select! {
+        biased;
+        () = publish => panic!("publisher stopped with an open queue"),
+        () = async {
+            loop {
+                let snapshot = service.get_microphones(Request::new(Empty {})).await.unwrap().into_inner();
+                if let Some(w) = &snapshot.microphones[0].wake && w.published + w.dropped > 0 {
+                    assert_eq!((w.published, w.dropped), (u64::from(sent), u64::from(!sent)));
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        } => (),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing terminal event"),
+    }
+    assert_eq!(
+        delivered.0.load(Ordering::Acquire),
+        if sent && case != Case::Primary {
+            end
+        } else {
+            0
+        }
+    );
+    if let Some(receiver) = stream.as_mut() {
+        if sent {
+            let msg = receiver.next().now_or_never().unwrap().unwrap().unwrap();
+            assert_eq!(msg.kind(), kind);
+            assert_eq!(msg.parakeet_shadow_text, text);
+        }
+        assert!(receiver.next().now_or_never().is_none());
+    }
+    if case == Case::Probe {
+        let mut peer = arbiter.quiet_proof(at, Duration::ZERO).unwrap();
+        peer.enter_secondary("peer", at, 0.01, [0.1; 3].into_iter());
+        let stronger = peer.secondary_publication_for("peer", at + Duration::from_secs(2));
+        assert_eq!(stronger, (!sent).then_some(false));
+    }
+}
+
+#[tokio::test]
+async fn enforcement_vetoes_before_reservation_and_observation_keeps_the_full_reading() {
+    run(Case::Probe, MISS, None, true).await;
+    for enforce in [false, true] {
+        for text in [HIT, MISS] {
+            let screen = Arc::new(LabProbeScreen::new(literal, enforce));
+            assert_eq!(screen.counts(), [0; 4]);
+            let matched = text == HIT;
+            let sent = !enforce || matched;
+            run(Case::Probe, text, Some(screen.clone()), sent).await;
+            assert_eq!(
+                screen.counts(),
+                [
+                    1,
+                    u64::from(matched),
+                    u64::from(sent),
+                    u64::from(matched && sent)
+                ]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_or_superseded_probes_and_blank_verification_never_reach_the_predicate() {
+    for enforce in [false, true] {
+        for (case, text) in [
+            (Case::Revoked, HIT),
+            (Case::Superseded, HIT),
+            (Case::Probe, " \t\n"),
+        ] {
+            let screen = Arc::new(LabProbeScreen::new(unexpected, enforce));
+            run(case, text, Some(screen.clone()), false).await;
+            assert_eq!(screen.counts(), [0; 4]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn matching_cannot_override_delivery_failure_or_claim_a_publication() {
+    for enforce in [false, true] {
+        for case in [Case::Contested, Case::NoSubscriber, Case::WrongEpoch] {
+            let screen = Arc::new(LabProbeScreen::new(literal, enforce));
+            run(case, HIT, Some(screen.clone()), false).await;
+            assert_eq!(screen.counts(), [1, 1, 0, 0]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn primary_and_ordinary_tempo_keep_the_same_route_without_a_probe_permit() {
+    for case in [Case::Tempo, Case::Primary] {
+        let screen = Arc::new(LabProbeScreen::new(unexpected, true));
+        run(case, MISS, Some(screen.clone()), true).await;
+        assert_eq!(screen.counts(), [0; 4]);
+    }
+}

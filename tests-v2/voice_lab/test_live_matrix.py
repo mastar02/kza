@@ -1,0 +1,254 @@
+"""BA14 matrix on invented bytes. Never spawns a process or reaches a real service."""
+
+from contextlib import contextmanager
+from copy import deepcopy
+from itertools import product
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from experiment import Invalid
+import live_matrix as trial
+
+
+def test_every_arm_in_each_condition_and_exact_reverse():
+    grid = trial.order()
+    assert len(grid) == len(set(grid)) == 72
+    assert grid[0] == ("forward", "off_off", "silent", "current")
+    assert grid[35] == ("forward", "on_on", "turn_off", "veto")
+    assert [row[1:] for row in grid[:36]] == [row[1:] for row in grid[36:][::-1]]
+    assert set(grid) == set(
+        product(
+            ("forward", "reverse"),
+            ("off_off", "off_on", "on_off", "on_on"),
+            ("silent", "turn_on", "turn_off"),
+            ("current", "observe", "veto"),
+        )
+    )
+    a, b = trial._files(grid)
+    assert len(set(a.values()) | set(b.values())) == 75
+
+
+def test_only_the_effective_shadow_clock_can_change_in_a_read(monkeypatch):
+    checked = []
+    monkeypatch.setattr(
+        trial.ba, "_read", lambda row, event, clip: checked.append((row, event, clip))
+    )
+    items = [dict(id="key", clip=0, shadow_ms=22, reads=[{"text": "test-only"}])]
+    events = dict(skip=dict(clips=[]), key=dict(clips=[dict(shadow_ms=37)]))
+    before = deepcopy((items, events))
+    out = trial._column(items, events)
+    assert out == [items[0] | dict(shadow_ms=37)]
+    assert (items, events) == before
+    assert checked == [(out[0], events["key"], events["key"]["clips"][0])]
+    for edits in [dict(clip=False), dict(id="skip"), dict(shadow_ms=True)]:
+        with pytest.raises(Invalid, match="matrix_slot"):
+            trial._column([items[0] | edits], events)
+    for empty in ([], items * 2):
+        with pytest.raises(Invalid, match="matrix_slots"):
+            trial._column(empty, events)
+
+
+def test_checkout_requires_a_pinned_identity_and_no_modifications(
+    monkeypatch, tmp_path
+):
+    def answer(modified, commit):
+        def git(args, **kwargs):
+            assert args[0] == "git" and kwargs["cwd"] == tmp_path
+            return SimpleNamespace(
+                stdout={
+                    "--show-toplevel": str(tmp_path).encode() + b"\n",
+                    "HEAD": commit.encode() + b"\n",
+                    "--untracked-files=all": modified,
+                }[args[-1]]
+            )
+
+        monkeypatch.setattr(trial.subprocess, "run", git)
+
+    allowed = trial.BRAIN["50"]
+    answer(b"", allowed)
+    trial._brain(tmp_path, allowed)
+    for pin in ("f" * 40, trial.BRAIN["49"]):
+        with pytest.raises(Invalid, match="matrix_brain"):
+            trial._brain(tmp_path, pin)
+    answer(b"?? extra", allowed)
+    with pytest.raises(Invalid, match="matrix_brain"):
+        trial._brain(tmp_path, allowed)
+
+
+@pytest.fixture
+def synthetic(monkeypatch, tmp_path):
+    root = tmp_path / "lab"
+    root.mkdir(mode=0o700)
+    batches = {
+        k: ({}, {}, {a: [dict(arm=a)] for a in trial.ARMS}) for k in trial.ba.GRID
+    }
+    monkeypatch.setattr(trial, "_brain", lambda *args: None)
+    monkeypatch.setattr(trial, "_source", lambda: dict(seal="test"))
+    monkeypatch.setattr(trial, "columns", lambda r: (batches, ["internal_control"]))
+    calls = []
+
+    @contextmanager
+    def pending(home, out):
+        assert home == root
+        folder = root / "staging"
+        folder.mkdir(mode=0o700)
+        yield folder
+        assert not out.exists()
+        folder.rename(out)
+
+    monkeypatch.setattr(trial.stage, "pending", pending)
+
+    def run(brain, src, dest, initial, mode):
+        row = json.loads(src.read_bytes())
+        assert dest.parent == src.parent and not dest.exists()
+        calls.append((initial, mode, row["arm"]))
+        trial.publish(dest, trial.encode([row["arm"], initial, mode]))
+
+    def check(col, raw, initial, mode):
+        assert json.loads(raw) == [json.loads(col)["arm"], initial, mode]
+        return [dict(trial=True)]
+
+    def compare(col, a, b, initial, mode):
+        assert check(col, a, initial, mode) == check(col, b, initial, mode)
+        return dict(n=1, divergent=0)
+
+    def score(*args, **kw):
+        assert args[-1] == {arm: [dict(trial=True)] for arm in trial.ARMS}
+        return dict(
+            synthetic_only=True,
+            independent_validation=False,
+            production_authorized_by_report=False,
+            physical_actions_measured=False,
+            arms={
+                arm: dict(requests=dict(first_full_hit=int(arm == "veto")))
+                for arm in trial.ARMS
+            },
+            paired=dict(veto_vs_current=dict(blocked_by=[])),
+        )
+
+    monkeypatch.setattr(trial.executor, "trial", run)
+    monkeypatch.setattr(trial.repeat, "checked", check)
+    monkeypatch.setattr(trial.repeat, "compare", compare)
+    monkeypatch.setattr(trial.effects, "summarize", score)
+    return root, calls
+
+
+def test_complete_schedule_uses_fresh_outputs_and_replay_never_dispatches(synthetic):
+    root, calls = synthetic
+    pin = trial.run(root, "50", "tune", brain=root)
+    assert calls == [key[1:] for key in trial.order()]
+    folder = root / "ba14-house-50-tune"
+    assert len(list(folder.iterdir())) == 76
+    report = json.loads((folder / "index.json").read_bytes())
+    assert report["brain"] == trial.BRAIN["50"]
+    assert report["blockers"] == ["internal_control"]
+    assert report["production_authorized_by_report"] is False
+    assert report["outcome"]["divergent"] == 0
+    assert report["outcome"]["measurements"]["on_off"]["silent"]["reverse"] is None
+    assert trial.run(root, "50", "tune", verify=pin) == pin
+    with pytest.raises(Invalid, match="matrix_existing"):
+        trial.run(root, "50", "tune", brain=root)
+    assert len(calls) == 72
+    (folder / "reverse-on_on-turn_on-current.jsonl").write_bytes(b"{}\n")
+    with pytest.raises(Invalid, match="ac7_seal"):
+        trial.run(root, "50", "tune", verify=pin)
+
+
+@pytest.mark.parametrize("what", ["column", "foreign", "index", "report", "reused"])
+def test_replay_requires_the_exact_inventory_and_pins(synthetic, what):
+    root, calls = synthetic
+    pin = trial.run(root, "49", "holdout", brain=root)
+    folder = root / "ba14-house-49-holdout"
+    if what == "column":
+        (folder / "input-veto.jsonl").write_bytes(b"bad")
+    elif what == "foreign":
+        (folder / "other").touch()
+    elif what == "index":
+        pin = "1" * 64
+    elif what == "reused":
+        (root / "extra").hardlink_to(folder / "input-current.jsonl")
+    else:
+        path = folder / "index.json"
+        edited = trial.encode(json.loads(path.read_bytes()) | dict(blockers=[]))
+        path.write_bytes(edited)
+        pin = trial.sha(edited)
+    with pytest.raises(Invalid):
+        trial.run(root, "49", "holdout", verify=pin)
+    assert len(calls) == 72
+
+
+def test_failed_trial_is_never_committed(synthetic, monkeypatch):
+    root, calls = synthetic
+    original = trial.executor.trial
+
+    def fail(*args):
+        if len(calls) == 38:
+            raise Invalid("incomplete")
+        original(*args)
+
+    monkeypatch.setattr(trial.executor, "trial", fail)
+    with pytest.raises(Invalid, match="incomplete"):
+        trial.run(root, "49", "guard", brain=root)
+    assert len(calls) == 38 and not (root / "ba14-house-49-guard").exists()
+
+
+def test_only_one_drift_or_one_risk_vetoes_the_experiment(synthetic, monkeypatch):
+    root, _ = synthetic
+    check = trial.repeat.compare
+    score = trial.effects.summarize
+    n = 0
+
+    def drift(*args):
+        nonlocal n
+        n += 1
+        return check(*args) | dict(divergent=int(n == 36))
+
+    def risk(*args, **kw):
+        result = score(*args, **kw)
+        if kw["initial"] == "on_on" and kw["profile"] == "turn_off":
+            result["paired"]["veto_vs_current"]["blocked_by"] = ["risk_duplicate"]
+        if kw["initial"] == "on_off" and kw["profile"] == "silent":
+            result["arms"]["veto"]["requests"]["first_full_hit"] = 0
+        return result
+
+    monkeypatch.setattr(trial.repeat, "compare", drift)
+    monkeypatch.setattr(trial.effects, "summarize", risk)
+    trial.run(root, "50", "tune", brain=root)
+    results = json.loads((root / "ba14-house-50-tune/index.json").read_bytes())
+    assert results["outcome"]["divergent"] == 1
+    assert results["blockers"] == [
+        "internal_control",
+        "no_primary_gain",
+        "repeat_receipt",
+        "risk_duplicate",
+    ]
+
+
+def test_invalid_modes_never_launch(synthetic):
+    root, calls = synthetic
+    for version, split, args in [
+        ("50", "tune", {}),
+        ("50", "tune", dict(brain=root, verify="a" * 64)),
+        ("51", "holdout", dict(brain=root)),
+        ("49", "blind", dict(brain=root)),
+        ("50", "tune", dict(verify="")),
+    ]:
+        with pytest.raises(Invalid):
+            trial.run(root, version, split, **args)
+    assert not calls
+
+
+def test_cli_uses_only_a_closed_error_code(synthetic, monkeypatch, capsys):
+    root, calls = synthetic
+    monkeypatch.setattr(trial.resource, "setrlimit", lambda *args: None)
+
+    def fail(*args, **kw):
+        raise ValueError("test-fixture")
+
+    monkeypatch.setattr(trial, "run", fail)
+    assert trial.main([str(root), "50", "guard", "--verify", "f" * 64]) == 1
+    stream = capsys.readouterr()
+    assert not stream.out and stream.err == "ba14_matrix_failed\n"
+    assert not calls

@@ -35,12 +35,16 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_probe;
+#[cfg(feature = "voice-lab")]
+mod lab_screen;
 mod onset_debt;
 mod prefix_time;
 #[cfg(test)]
 mod probe_queue;
 #[cfg(feature = "voice-lab")]
 pub use lab_probe::LabProbeRearm;
+#[cfg(feature = "voice-lab")]
+pub use lab_screen::LabProbeScreen;
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
@@ -520,6 +524,8 @@ struct RoomProcessor<V, W> {
     lab_guard_rejections: u8,
     #[cfg(feature = "voice-lab")]
     lab_rearm: Option<Arc<LabProbeRearm>>,
+    #[cfg(feature = "voice-lab")]
+    lab_screen: Option<Arc<LabProbeScreen>>,
     follow_up_window: Duration,
     arbiter: WakeArbiter,
 }
@@ -552,6 +558,8 @@ where
                 lab_guard_rejections: 0,
                 #[cfg(feature = "voice-lab")]
                 lab_rearm: None,
+                #[cfg(feature = "voice-lab")]
+                lab_screen: None,
                 follow_up_window: FOLLOW_UP_WINDOW,
                 arbiter: WakeArbiter::default(),
             },
@@ -582,6 +590,14 @@ where
     #[must_use]
     pub fn with_lab_probe_rearm(mut self, report: Arc<LabProbeRearm>) -> Self {
         self.processor.lab_rearm = Some(report);
+        self
+    }
+
+    /// Observe or veto an existing subordinate proposal in this synthetic stream.
+    #[cfg(feature = "voice-lab")]
+    #[must_use]
+    pub fn with_lab_probe_screen(mut self, screen: Arc<LabProbeScreen>) -> Self {
+        self.processor.lab_screen = Some(screen);
         self
     }
 
@@ -1389,6 +1405,8 @@ struct Recording {
     #[cfg(feature = "voice-lab")]
     lab_permit: Option<std::sync::Weak<()>>,
     #[cfg(feature = "voice-lab")]
+    lab_screen: Option<Arc<LabProbeScreen>>,
+    #[cfg(feature = "voice-lab")]
     lab_outstanding: Option<Arc<()>>,
     time: u64,
     sample_span: Option<(AmbientStamp, FrameOrigin)>,
@@ -1418,6 +1436,8 @@ impl Recording {
             quiet_proof: None,
             #[cfg(feature = "voice-lab")]
             lab_permit: None,
+            #[cfg(feature = "voice-lab")]
+            lab_screen: None,
             #[cfg(feature = "voice-lab")]
             lab_outstanding: None,
             time: unix_ms(),
@@ -2037,6 +2057,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         lab_guard_rejections,
         #[cfg(feature = "voice-lab")]
         lab_rearm,
+        #[cfg(feature = "voice-lab")]
+        lab_screen,
         follow_up_window,
         arbiter,
     } = processor;
@@ -2447,7 +2469,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         };
         let available = veto.is_none();
         #[cfg(feature = "voice-lab")]
-        if let Some(recording) = probe.step(lab_probe::Frame {
+        if let Some(mut recording) = probe.step(lab_probe::Frame {
             available: available
                 && provisional.is_none()
                 && *wake_threshold == 0.40
@@ -2469,6 +2491,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             guard: &guard,
             tails: &tails,
         }) {
+            recording.lab_screen.clone_from(lab_screen);
             onset.clear();
             service.record_wake(&room.room_id, WakeEvent::Detected);
             service.record_wake(&room.room_id, WakeEvent::Selected);
@@ -3210,6 +3233,8 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 String::new()
             }
         };
+        #[cfg(feature = "voice-lab")]
+        let mut screened = None;
         let mut verified = None;
         if verify {
             #[cfg(feature = "voice-lab")]
@@ -3239,6 +3264,19 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             if let Some(cause) = veto {
                 service.drop_command(room_id, cause);
                 continue;
+            }
+            // resolve() already requires nonblank text. Check the subordinate
+            // permit, never the score or the shared MultiRateWake label. Even
+            // the optional lab election below may consume a reservation.
+            #[cfg(feature = "voice-lab")]
+            if recording.lab_permit.is_some()
+                && let Some(screen) = recording.lab_screen.take()
+            {
+                let Some(checked) = screen.check(&text) else {
+                    service.drop_command(room_id, WakeDrop::LabLiteralVeto);
+                    continue;
+                };
+                screened = Some(checked);
             }
             #[cfg(feature = "voice-lab")]
             let Some(alone) = proof.secondary_publication_for(room_id, Instant::now()) else {
@@ -3270,6 +3308,10 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 Ok(true) => {
                     if let Some(end) = secondary_end {
                         delivered.0.store(end, Ordering::Release);
+                    }
+                    #[cfg(feature = "voice-lab")]
+                    if let Some(checked) = screened {
+                        checked.published();
                     }
                 }
                 Ok(false) => (),
