@@ -13,9 +13,9 @@ import raw_pairs_cross as raw
 from raw_pairs_cross import _varint as varint
 
 PINS = {
-    "validator": "889d4c91dd5a46334d11c06390253a68f191033f62f96e8417ed8fd993059760",
-    "schema": "091438f1ed22cd4e36dace830e008bb833bc845846673d807a2fa8b80ffe2840",
-    "reader": "33ebb97a7592433bd385135b612f1b38492367f1581ee47ac2d1f1661d171321",
+    "validator": "d3288ff8d1bc699b2ca6773dd32a1b41f2720a615616feaef2e273aa2aa9fb3f",
+    "schema": "788aeed79e8456276b1715d6041c9002c9cf1d92277208fb41e543c276021019",
+    "reader": "480f63de48e9f160cd31235e3fd427b7944e7a604a04d8bd598e30197aa31dcc",
 }
 # Outer scalar counters, then floor scalars, then fields 8..13 in wire
 # order. No optional fields are omitted except starts, absent in this mode.
@@ -32,7 +32,11 @@ fn main() {
         let mut numbers=line.split_ascii_whitespace().map(|s| s.parse::<u64>().unwrap());
         let block = CONSTRUCT;
         assert!(numbers.next().is_none());
-        let allowed = project_coverage(block,"hf16").is_some();
+        let projected = project_coverage(block,"hf16");
+        // Every row contains exactly the requested fields and no starts.
+        // A positive verdict must preserve the complete block.
+        if let Some(returned) = projected { assert!(returned == block); }
+        let allowed = projected.is_some();
         out.write_all(if allowed { b"1" } else { b"0" }).unwrap();
     }
     out.flush().unwrap();
@@ -40,8 +44,12 @@ fn main() {
 """
 
 
-def _sources(*, voice_pairs=False):
-    if type(voice_pairs) is not bool:
+def _sources(*, voice_pairs=False, reset_pairs=False):
+    if (
+        type(voice_pairs) is not bool
+        or type(reset_pairs) is not bool
+        or (voice_pairs and reset_pairs)
+    ):
         raise ValueError("mode")
     reader, _ = raw._sources()
     g = raw.GRPC.read_bytes()
@@ -66,7 +74,7 @@ def _sources(*, voice_pairs=False):
         if [int(t) for _, _, t in info] != list(range(1, len(info) + 1)):
             raise ValueError("tags")
         structs[name] = info
-        code += "#[derive(Clone,Copy)] pub struct " + name + "{"
+        code += "#[derive(Clone,Copy,PartialEq)] pub struct " + name + "{"
         for typ, key, _ in info:
             ty = {"uint64": "u64", "PrivateWakeStarts": "Option<()>"}.get(
                 typ, "Option<" + typ + ">"
@@ -81,7 +89,9 @@ def _sources(*, voice_pairs=False):
             return "None"
         fields = []
         for typ, key, _ in structs[name]:
-            if typ == "PrivateVoicePairs" and not voice_pairs:
+            if (typ == "PrivateVoicePairs" and not (voice_pairs or reset_pairs)) or (
+                typ == "PrivateResetPairs" and not reset_pairs
+            ):
                 fields.append(key + ": None")
                 continue
             value = build(typ)
@@ -91,11 +101,12 @@ def _sources(*, voice_pairs=False):
         return name + "{" + ",".join(fields) + "}"
 
     block = build("PrivateWakeCoverage")
-    if block.count("numbers.next()") != SIZE + (24 if voice_pairs else 0):
+    extra = 60 if reset_pairs else 24 if voice_pairs else 0
+    if block.count("numbers.next()") != SIZE + extra:
         raise ValueError("size")
     harness = _HARNESS.replace("CONSTRUCT", block)
-    if voice_pairs:
-        harness = harness.replace('"hf16"', '"hf18"')
+    if voice_pairs or reset_pairs:
+        harness = harness.replace('"hf16"', '"hf20"' if reset_pairs else '"hf18"')
     return reader, (code + "}}" + harness).encode() + body
 
 

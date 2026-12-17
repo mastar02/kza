@@ -25,7 +25,7 @@ PROTO = ROOT / "crates/nexa-proto/proto/nexa/v1/audio.proto"
 PINS = {
     "validator": "e7e3ce8904a2ace3ab8daf6a7d23cb1f5a224550f20695c8fdb8b2397e7d83dd",
     "schema": "b7b3fd6ae1d860c47f8f2c4bab65b01c9c0e8e5bbab3005afc7e5e56dbfdae38",
-    "reader": "33ebb97a7592433bd385135b612f1b38492367f1581ee47ac2d1f1661d171321",
+    "reader": "480f63de48e9f160cd31235e3fd427b7944e7a604a04d8bd598e30197aa31dcc",
 }
 MAX = 2**64 - 1
 
