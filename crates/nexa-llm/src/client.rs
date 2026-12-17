@@ -110,7 +110,7 @@ pub enum LlmError {
     Http(#[from] reqwest::Error),
     #[error("invalid or incomplete completion stream")]
     Protocol,
-    /// A declared model limit or filter ends this request without retry or cooldown.
+    /// An invalid text completion ends this request without retry or cooldown.
     #[error("provider ended completion early")]
     Incomplete,
     #[error("no available endpoint")]
@@ -338,6 +338,7 @@ impl OpenAiClient {
             tokio::pin!(events);
             let mut stripper = ThinkTagStripper::default();
             let mut tokens = None;
+            let mut stopped = false;
             loop {
                 let event = if first_token.load(Ordering::Relaxed) {
                     events.next().await
@@ -370,14 +371,14 @@ impl OpenAiClient {
                 let Some(choice) = frame.choices.into_iter().next() else {
                     continue;
                 };
-                // The terminal frame may carry text itself. Reject it before
-                // exposing that delta or flushing a pending tag on [DONE].
-                if matches!(
-                    choice.finish_reason.as_deref(),
-                    Some("length" | "content_filter")
-                ) {
+                // This client requests text, never tools or intermediate
+                // actions. Older servers can omit the reason. If supplied,
+                // only stop closes a complete text answer. Usage frames have
+                // no choices and may still precede the required [DONE].
+                if stopped || !matches!(choice.finish_reason.as_deref(), None | Some("stop")) {
                     return Err(LlmError::Incomplete);
                 }
+                stopped = choice.finish_reason.is_some();
                 if let Some(delta) = choice
                     .delta
                     .and_then(|delta| delta.content)
