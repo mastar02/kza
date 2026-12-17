@@ -14,6 +14,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{FRAME_SAMPLES, Frame, Totals};
 
+mod live;
+
 const CAPACITY: usize = 150;
 const MAX_CLIP: u32 = 87;
 const TTL: Duration = Duration::from_secs(3);
@@ -56,13 +58,17 @@ impl Block {
         ((self.span.end / STEP) % CAPACITY as u64) as usize
     }
 
-    fn aad(self) -> Aad<[u8; 25]> {
+    fn coordinates(self) -> [u8; 25] {
         let mut bytes = [0; 25];
         bytes[..8].copy_from_slice(&self.span.incarnation.get().to_le_bytes());
         bytes[8..16].copy_from_slice(&self.span.end.to_le_bytes());
         bytes[16..24].copy_from_slice(&self.generation.to_le_bytes());
         bytes[24] = self.live;
-        Aad::from(bytes)
+        bytes
+    }
+
+    fn aad(self) -> Aad<[u8; 25]> {
+        Aad::from(self.coordinates())
     }
 }
 
@@ -134,6 +140,15 @@ pub(crate) struct Ticket {
     earliest: Instant,
 }
 
+/// HF20. Only the worker owning this value can attempt to open it once.
+/// No key, reader handle, cloning or debug representation travels with it.
+pub(crate) struct SealedLive {
+    issued: Clock,
+    counter: u64,
+    tag: Tag,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
 #[derive(Default)]
 struct State {
     // A revoked/expired opaque lease remains spent, even on a late refresh.
@@ -162,6 +177,13 @@ impl State {
             self.discard();
             None
         }
+    }
+
+    // One sequence per key, shared by peer fragments and live windows.
+    // Once claimed, a nonce stays spent even if the operation fails.
+    fn next_counter(&mut self) -> Option<u64> {
+        self.counter = self.counter.checked_add(1)?;
+        Some(self.counter)
     }
 
     fn cipher(&self) -> Option<LessSafeKey> {
@@ -314,8 +336,7 @@ impl OtherRing {
         };
         let key = state.cipher()?;
         // One nonce per *fragment*, including a re-sealed partial frame.
-        let count = state.counter.checked_add(1)?;
-        state.counter = count;
+        let count = state.next_counter()?;
         let slot = state.slots.get_mut(block.index())?;
         let mut bytes = Zeroizing::new([0; BYTES]);
         let earliest = if offset == 0 {

@@ -3,6 +3,8 @@
 use super::*;
 use crate::ring::{CaptureConsumer, CaptureProducer, PushError, StereoSnapshot, capture_ring};
 
+mod hf20;
+
 const LEASE: u64 = 41;
 const DEMAND: Option<u64> = Some(12);
 const N: usize = FRAME_SAMPLES;
