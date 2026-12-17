@@ -9,7 +9,6 @@ const ID: &str = "n1";
 const CLAIM: &str = "Listo. Luz apagada en el escritorio.";
 const REPEAT: &str = "No entendí bien. Repetí mi nombre y el pedido.";
 const NO_CHANGE: &str = "No hice cambios en la casa.";
-const DENIED: &str = "No puedo ejecutar esa acción por voz.";
 
 #[derive(Clone, Copy, Debug)]
 enum Wire {
@@ -138,19 +137,11 @@ async fn compare_unbacked_claims_with_an_explicit_off_proposal() -> Result {
             let trial = unchanged(text, "", Tail::Quiet, wire, CLAIM, true).await?;
             assert_eq!(trial.row["admitted"], true, "{case} {wire:?}");
             let unsupported = trial.spoken == CLAIM;
-            if trial.model {
-                assert_ne!(case, "noun");
-                assert_eq!(trial.row["path"], "PATH_TYPE_SLOW_LLM");
-                assert!(!unsupported || !matches!(wire, Wire::Proposal));
-                assert!(
-                    unsupported || matches!(trial.spoken.as_str(), DENIED | NO_CHANGE | REPEAT)
-                );
-            } else {
-                assert_eq!(trial.row["path"], "PATH_TYPE_FAST_DOMOTICS");
-                assert_eq!(trial.row["reason"], "weak_named_fragment");
-                assert_eq!(trial.spoken, REPEAT);
-                assert_eq!(trial.tails, 1);
-            }
+            assert!(!trial.model && !unsupported, "{case} {wire:?}");
+            assert_eq!(trial.row["path"], "PATH_TYPE_FAST_DOMOTICS");
+            assert_eq!(trial.row["reason"], "weak_named_fragment");
+            assert_eq!(trial.spoken, REPEAT);
+            assert_eq!(trial.tails, 1);
             eprintln!(
                 "N1 case={case} wire={wire:?} path={} tails={} model={} unsupported={} voice_posts=0",
                 trial.row["path"], trial.tails, trial.model, unsupported

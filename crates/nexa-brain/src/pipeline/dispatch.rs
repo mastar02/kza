@@ -931,15 +931,19 @@ impl Brain {
             && !ring_open
             && (!matches!(routed.route, Route::SlowLlm)
                 || permits_weak_repeat(utterance, &stt.text));
-        // Keep the existing weak-fragment decision. A bare noun that would
-        // otherwise go to chat can only ask for a complete new command.
-        let bare_light = !fragment
+        // Never let a model confirm a switch on the strength of an
+        // unresolved phrase. Keep all existing weak-fragment decisions.
+        let unresolved = if !fragment
             && utterance.kind() == UtteranceKind::Command
             && admitted
             && matches!(routed.route, Route::SlowLlm)
             && name == Address::Nexa
-            && super::reread::bare_light(&routed.decision.normalized_text);
-        if bare_light {
+        {
+            super::reread::unresolved_light(&routed.decision.normalized_text)
+        } else {
+            None
+        };
+        if unresolved.is_some() {
             let prompt = nexa_nlu::grammar::HomeClarification::LightVerb;
             routed.route = Route::HomeClarification(prompt);
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
@@ -951,10 +955,12 @@ impl Brain {
         let clarify = matches!(routed.route, Route::HomeClarification(_));
         // Token agreement alone would erase a secondary question or quote.
         let secondary = &utterance.parakeet_shadow_text;
-        let invalid_noun = bare_light
-            && (utterance.continues_segment
+        let invalid_noun = unresolved.is_some_and(|body| {
+            utterance.continues_segment
                 || (!secondary.is_empty()
-                    && !super::reread::bare_light(&normalize_utterance(secondary))));
+                    && super::reread::unresolved_light(&normalize_utterance(secondary))
+                        != Some(body))
+        });
         let clarify_denied =
             invalid_noun || (clarify && !(direct_command && addressed && trusted && !multi_rate));
         // The negation was rejected by the gate. A fresh independently
