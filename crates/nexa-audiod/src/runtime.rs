@@ -2321,12 +2321,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     tracing::warn!(room_id = %room.room_id, reason = signal.reason(),
                         frames = RUN_FRAMES, busy, "XVF3800 frozen input detected");
                 }
-                if check.on_frozen(
+                if let Some(pending) = check.on_capture(
                     signal,
                     !busy && reboot_limiter.available(Instant::now()),
-                    consumer.between_live_frames(),
+                    &mut consumer,
+                    &frame,
                 ) && gate.epoch() == Some(epoch)
-                    && consumer.between_live_frames()
+                    && consumer.live_at(pending)
                 {
                     return Ok(ProcessExit::Frozen(signal));
                 }

@@ -7,6 +7,8 @@ use crate::ring::capture_ring_with_frames;
 use tokio::sync::Notify;
 use tokio::time::advance;
 
+mod backlog;
+
 #[derive(Default)]
 struct Pins {
     release: Notify,

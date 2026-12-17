@@ -299,9 +299,38 @@ impl CaptureConsumer {
     /// A GPIO result must not outrun a newer sample, capture gap or EOF.
     /// Do not take the discontinuity flag away from the regular read loop.
     pub(crate) fn between_live_frames(&self) -> bool {
-        !self.signal.producer_closed.load(Ordering::Acquire)
+        self.live_at(0)
+    }
+
+    /// The only consumer holds the read cursor still during a recovery
+    /// decision. Without a read, any new write increases this count.
+    pub(crate) fn live_at(&self, pending: usize) -> bool {
+        self.pending_samples() == pending
+            && !self.signal.producer_closed.load(Ordering::Acquire)
             && !self.signal.discontinuity.load(Ordering::Acquire)
-            && self.pending_samples() == 0
+    }
+
+    /// Inspect a fixed snapshot without consuming a sample, timestamp,
+    /// stereo measurement or wakeup. A partial period never proves a freeze.
+    pub(crate) fn repeats_through_tail(
+        &mut self,
+        frame: &[f32; FRAME_SAMPLES],
+        pending: usize,
+    ) -> bool {
+        if !pending.is_multiple_of(FRAME_SAMPLES) || !self.live_at(pending) {
+            return false;
+        }
+        if pending == 0 {
+            return true;
+        }
+        let Ok(chunk) = self.ring.read_chunk(pending) else {
+            return false;
+        };
+        let (head, tail) = chunk.as_slices();
+        head.iter()
+            .chain(tail)
+            .zip(frame.iter().cycle())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
     /// A reported XRUN or dropped write can lie anywhere in the backlog.
