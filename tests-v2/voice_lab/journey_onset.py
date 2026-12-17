@@ -259,7 +259,20 @@ def series(root, cases, batches) -> dict:
                     key not in records and item["case"] == cases[key], "fj_onset_key"
                 )
                 records[key] = _wave(root, row, item)
-        return _report(cases, records)
+        # A valid acquisition can represent only a fraction of this cohort.
+        # Neither a tally nor a matching digest alone establishes coverage.
+        cohort = next(iter(conditions))[0]
+        population = {key for key, c in cases.items() if c["cohort"] == cohort}
+        require(records.keys() <= population, "fj_onset_cohort")
+        result = _report(cases, records)
+        result["population"] = dict(
+            cohort=cohort,
+            expected=len(population),
+            observed=len(records),
+            missing=len(population) - len(records),
+            complete=records.keys() == population,
+        )
+        return result
     except (
         Invalid,
         LookupError,

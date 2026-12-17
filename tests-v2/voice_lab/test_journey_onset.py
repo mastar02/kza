@@ -388,6 +388,17 @@ def test_canonical_digest_privacy_and_partition_invariance(bank):
     r = jo.series(ROOT, bank[0], [a, b])
     assert r == jo.series(ROOT, bank[0], [b, a]) == jo.analyze(ROOT, bank[0], rows, asr)
     assert r["onset"]["n"] == r["by_goal"]["f02"]["n"] == 2
+    arm = bank[0][OFF]["cohort"]
+    expected = sum(c["cohort"] == arm for c in bank[0].values())
+    assert expected in (80, 142)
+    for report, count in ((r, 2), (jo.analyze(ROOT, bank[0], *a), 1)):
+        assert report["population"] == dict(
+            cohort=arm,
+            expected=expected,
+            observed=count,
+            missing=expected - count,
+            complete=False,
+        )
     for key, value in r.items():
         if key.startswith("by_"):
             assert sum(v["n"] for v in value.values()) == 2
