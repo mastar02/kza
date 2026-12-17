@@ -77,7 +77,7 @@ pub(super) async fn view(
         .private_coverage
 }
 
-const MODES: [&str; 7] = ["pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10"];
+const MODES: [&str; 8] = ["pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12"];
 
 pub(super) async fn verify_absent(service: &Service, socket: &UnixStream) {
     for mode in MODES {
@@ -127,7 +127,7 @@ pub(super) async fn verify_views(service: &Service, socket: &UnixStream) {
             ..report
         })
     );
-    for mode in ["hf5", "hf6", "hf9", "hf10"] {
+    for mode in ["hf5", "hf6", "hf9", "hf10", "hf12"] {
         assert!(view(service, owner(), &[mode]).await.is_none());
     }
     verify_headers(service, socket).await;
@@ -195,13 +195,21 @@ pub(super) async fn verify_headers(service: &Service, socket: &UnixStream) {
         "hf9,hf10",
         "hf10,hf9",
         "hf10,hf10",
+        "HF12",
+        " hf12",
+        "hf12 ",
+        "hf10,hf12",
+        "hf12,hf10",
+        "hf12,hf12",
     ] {
         assert!(
             view(service, owner(), &[invalid]).await.is_none(),
             "{invalid}"
         );
     }
-    let values = ["pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "other"];
+    let values = [
+        "pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12", "other",
+    ];
     for one in values {
         for two in values {
             assert!(

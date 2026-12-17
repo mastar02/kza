@@ -89,6 +89,20 @@ impl CaptureSource for Stereo {
             for pair in &mut stereo {
                 pair[1 - live] = peer;
             }
+            // These synthetic markers occur outside any peer VAD
+            // interval. Each complete prefix block has zero mean.
+            let varying = match peer {
+                -512 => 1,
+                -160 => 2,
+                -1 => 3,
+                -513 => 4,
+                _ => 0,
+            };
+            for (i, pair) in stereo[..320 * varying].iter_mut().enumerate() {
+                if i % 2 == 0 {
+                    pair[1 - live] = -peer;
+                }
+            }
             stereo[N - 1][live] = last;
             let mut mono = [0.; N];
             mono[N - 1] = f32::from(last) / 32768.;
@@ -114,6 +128,13 @@ pub(super) async fn through(
         let next = (n + 8).min(end);
         for i in n..next {
             let input = match i {
+                // No change to the run lengths, HF9 soft classifications
+                // or the eight early, one sustained and 17 soft windows.
+                151 => Some((0, -512)),
+                152 => Some((1, -160)),
+                153 => Some((1, 0)),
+                154 => Some((1, -1)),
+                174 => Some((2, -513)),
                 100..=173 | 175..=248 | 251 | 254..=327 | 329..=402 => {
                     // Mark the end of each early interval with a unique sample.
                     let marker = matches!(i, 124 | 149 | 199 | 224 | 278 | 303 | 353 | 378);

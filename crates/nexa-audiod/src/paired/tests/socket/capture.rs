@@ -245,6 +245,34 @@ async fn run(trial: Trial) {
         let mut latest = coverage::view(&service, Some(witness.connect_info()), &["hf10"])
             .await
             .unwrap();
+        let mut paired = coverage::view(&service, Some(witness.connect_info()), &["hf12"])
+            .await
+            .unwrap();
+        // The constant peer is often strong by RMS but contributes
+        // no AC. Only the four alternating markers vary. The one
+        // truncated pair counts on neither side of this comparison.
+        assert_eq!(
+            paired.channel_floor.as_mut().unwrap().raw_pairs.take(),
+            Some(nexa_proto::v1::PrivateRawPairs {
+                live_zero: 1,
+                live_unit: 299,
+                peer_zero: 1,
+                peer_unit: 3,
+                both_floor: 4,
+                mismatch: 0,
+                live_varying: 748,
+                live_raised: 0,
+                live_strong: 0,
+                peer_varying: 1 + 2 + 3 + 4,
+                peer_raised: 1 + 2 + 4,
+                peer_strong: 1 + 4,
+                during_floor_varying: 1 + 2 + 3,
+                during_floor_raised: 1 + 2,
+                during_floor_strong: 1,
+                during_zero_varying: 1,
+            })
+        );
+        assert_eq!(paired, latest);
         assert_eq!(
             latest.channel_floor.as_mut().unwrap().soft_voice.take(),
             Some(nexa_proto::v1::PrivatePeerVoice {
@@ -300,7 +328,7 @@ async fn run(trial: Trial) {
         // Check the grant immediately before revoking the listener, so
         // expiry during the negative stream checks cannot explain absence.
         assert!(
-            coverage::view(&service, Some(witness.connect_info()), &["hf10"])
+            coverage::view(&service, Some(witness.connect_info()), &["hf12"])
                 .await
                 .is_some()
         );
