@@ -240,6 +240,7 @@ async fn absent_peer_exposes_the_same_clip_from_each_history() {
             };
             let stable = single(false).await;
             let stale = single(true).await;
+            assert_eq!(stable.room_id, ROOMS[1 - speaker]);
             assert_eq!(stale.room_id, stable.room_id);
             assert!(stale.pcm_f32le == stable.pcm_f32le);
             assert!(!stale.ambiguous_source && !stable.ambiguous_source);
@@ -278,12 +279,10 @@ async fn both_stationary_contrasts_keep_a_clear_speaker_in_either_room() {
 // the known speaker or preserve the utterance with an ambiguous origin.
 #[tokio::test(start_paused = true)]
 async fn the_step_cannot_give_the_distant_microphone_a_clear_origin() {
-    let (_, _, wrong) = matrix(Change::Step, true).await;
-    assert_eq!(wrong, 0);
+    assert_eq!(matrix(Change::Step, true).await, (0, 8, 0));
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_ramp_cannot_give_the_distant_microphone_a_clear_origin() {
-    let (_, _, wrong) = matrix(Change::Ramp, true).await;
-    assert_eq!(wrong, 0);
+    assert_eq!(matrix(Change::Ramp, true).await, (0, 8, 0));
 }

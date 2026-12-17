@@ -81,9 +81,10 @@ fn track(gain: i32, ratio: i32, history: History) -> Track {
             *level = rms;
         }
     }
+    let (floor, source_scale) = noise.floor_and_source_scale();
     Track {
-        floor: noise.floor(),
-        source_scale: noise.source_scale(noise.floor()),
+        floor,
+        source_scale,
         voice: levels[1],
         quiet: levels[0],
         final_rms: frame_rms(&clip),
@@ -294,23 +295,65 @@ fn a_threefold_ramp_before_the_command_must_not_relabel_its_origin() {
 #[test]
 fn scale_needs_a_full_increase_and_one_quiet_frame_releases_it() {
     let mut noise = NoiseFloorTracker::default();
+    for _ in 0..125 {
+        noise.observe(0.);
+        let (floor, scale) = noise.floor_and_source_scale();
+        assert!(floor >= crate::dsp::NOISE_FLOOR_MIN);
+        assert_eq!(scale, 1.);
+    }
     let base = 0.003;
+    for _ in 0..125 {
+        noise.observe(base);
+    }
     let step = base * std::f32::consts::SQRT_2;
+    noise.observe(step.next_down());
     // The thirty-one latest observations cannot certify the step.
     for _ in 0..31 {
         noise.observe(step);
     }
-    assert_eq!(noise.source_scale(base), 1.);
+    assert_eq!(noise.floor_and_source_scale(), (base, 1.));
     noise.observe(f32::NAN);
     noise.observe(-base);
-    assert_eq!(noise.source_scale(base), 1.);
+    assert_eq!(noise.floor_and_source_scale(), (base, 1.));
     noise.observe(step);
-    assert_eq!(noise.source_scale(base), base / step);
-    assert_eq!(noise.source_scale(base.next_up()), 1.);
-    let old = noise.floor();
+    assert_eq!(noise.floor_and_source_scale(), (base, base / step));
     noise.observe(0.);
-    assert_eq!(noise.source_scale(base), 1.);
-    assert_eq!(noise.floor(), old);
+    assert_eq!(noise.floor_and_source_scale(), (base, 1.));
+}
+
+#[test]
+fn recent_floor_can_only_remove_a_clear_origin_and_cannot_hide_a_tie() {
+    let arb = WakeArbiter::default();
+    let now = Instant::now();
+    let _a = arb.begin("living", now, 0.7, 0.03);
+    let _b = arb.begin("hall", now, 0.8, 0.03);
+    let mut state = arb.state.lock().unwrap();
+    let [a, b] = state.claims.as_mut_slice() else {
+        panic!("two claims")
+    };
+    for scale in [0.125, 0.5, 0.9, 1.] {
+        a.source_scale = scale;
+        for i in 0..=32 {
+            a.sustained_voice = i as f32;
+            for j in 0..=32 {
+                b.sustained_voice = j as f32;
+                let baseline = a.source(std::iter::once(&*b)).0;
+                let (current, trace) = a.publication_source(std::iter::once(&*b));
+                assert!(!current.alone);
+                assert!(!baseline.ambiguous || current.ambiguous);
+                assert_eq!(
+                    current.ambiguous,
+                    !Group::clear_lead(i as f32 * scale, j as f32)
+                );
+                assert_eq!(
+                    trace.unstable_floor,
+                    !baseline.ambiguous && current.ambiguous
+                );
+                assert_eq!(trace.tied, i == j);
+                assert!(!trace.tied || !trace.unstable_floor);
+            }
+        }
+    }
 }
 
 #[test]

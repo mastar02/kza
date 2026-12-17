@@ -62,10 +62,13 @@ impl NoiseFloorTracker {
     /// Require that even the quietest of 32 recent idle observations has at
     /// least twice the old power. These need not be consecutive in wall time.
     /// A burst or lower recent floor cannot increase a contender's rank.
-    pub(crate) fn source_scale(&self, floor: f32) -> f32 {
+    pub(crate) fn floor_and_source_scale(&self) -> (f32, f32) {
         const RECENT: usize = 32;
+        // Clamp the shared estimate here, even on an all-zero input. A
+        // caller cannot supply a denominator from a different tracker.
+        let floor = self.floor();
         if self.history.len() < RECENT {
-            return 1.;
+            return (floor, 1.);
         }
         let lower = self
             .history
@@ -75,9 +78,9 @@ impl NoiseFloorTracker {
             .copied()
             .fold(NOISE_FLOOR_MAX, f32::min);
         if lower >= floor * std::f32::consts::SQRT_2 {
-            floor / lower
+            (floor, floor / lower)
         } else {
-            1.
+            (floor, 1.)
         }
     }
 
