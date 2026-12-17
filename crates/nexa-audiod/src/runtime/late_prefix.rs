@@ -82,6 +82,7 @@ impl History {
             return None;
         }
         // Quiet leading frames already in the base crop count here too.
+        let begin = start.checked_sub(EXTRA)?;
         let first = frames.iter().position(|(_, voice, _)| *voice)?;
         if !(start..start + EXTRA).contains(&first)
             || self.levels[first..first + 3] != [Level::Strong; 3]
@@ -90,7 +91,6 @@ impl History {
         {
             return None;
         }
-        let begin = start.checked_sub(EXTRA)?;
         let mut margin = Box::new(Margin {
             pcm: Zeroizing::new(Vec::with_capacity(EXTRA * FRAME_SAMPLES)),
             start: frames[begin].2?.bound,

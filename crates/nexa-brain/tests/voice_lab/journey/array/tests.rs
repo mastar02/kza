@@ -125,6 +125,7 @@ impl ShadowStt for Count {
 
 fn fixture() -> Sessions<Voice, Trigger, Count> {
     Sessions {
+        prefix: Prefix::Original,
         rooms: std::array::from_fn(|i| {
             Models::new(
                 Voice::default(),
@@ -135,6 +136,15 @@ fn fixture() -> Sessions<Voice, Trigger, Count> {
         verifier: Arc::new(Mutex::new(Count::default())),
         serial: tokio::sync::Mutex::new(()),
     }
+}
+
+#[cfg(feature = "journey-late-prefix")]
+#[test]
+fn margin_never_labels_a_reference_row() {
+    let mut lab = fixture();
+    assert_eq!(lab.prefix.schema(), "nexa-synthetic-journey-r1");
+    lab.prefix = Prefix::Margin;
+    assert_eq!(lab.prefix.schema(), "nexa-synthetic-journey-lp5-b-r1");
 }
 
 // Use real time for RoomPipeline. Its resets and model jobs run off the

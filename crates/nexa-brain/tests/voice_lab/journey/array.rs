@@ -90,7 +90,25 @@ impl<V, W: WakeEngine> Models<V, W> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Prefix {
+    Original,
+    #[cfg(feature = "journey-late-prefix")]
+    Margin,
+}
+
+impl Prefix {
+    fn schema(self) -> &'static str {
+        match self {
+            Self::Original => "nexa-synthetic-journey-r1",
+            #[cfg(feature = "journey-late-prefix")]
+            Self::Margin => "nexa-synthetic-journey-lp5-b-r1",
+        }
+    }
+}
+
 struct Sessions<V, W, S> {
+    prefix: Prefix,
     rooms: [Models<V, W>; 4],
     verifier: Arc<Mutex<S>>,
     serial: tokio::sync::Mutex<()>,
@@ -100,7 +118,7 @@ pub(super) struct Rig(Sessions<Silero, OpenWakeWord, Parakeet>);
 
 impl Rig {
     // The launcher authenticates the assets and initializes CPU ORT.
-    pub(super) fn open(models: &Path) -> LabResult<Self> {
+    pub(super) fn open(models: &Path, prefix: Prefix) -> LabResult<Self> {
         let open = |desk: bool| -> Result<_, AudioError> {
             let vad = Silero::open(&models.join("vad/silero_vad.onnx"))?;
             let wake = || OpenWakeWord::open(&models.join("wakeword/nexa.onnx"));
@@ -110,10 +128,15 @@ impl Rig {
         };
         let verifier = Parakeet::open(&models.join("stt/nemo-parakeet-tdt-0.6b-v3"))?;
         Ok(Self(Sessions {
+            prefix,
             rooms: [open(true)?, open(false)?, open(false)?, open(false)?],
             verifier: Arc::new(Mutex::new(verifier)),
             serial: tokio::sync::Mutex::new(()),
         }))
+    }
+
+    pub(super) fn schema(&self) -> &'static str {
+        self.0.prefix.schema()
     }
 
     pub(super) async fn play(&self, service: Arc<Service>, waves: Waves) -> LabResult<Value> {
@@ -241,6 +264,11 @@ impl<V: VadEngine + 'static, W: WakeEngine + 'static, S: ShadowStt + 'static> Se
                 THRESHOLD,
             )
             .with_arbiter(arbiter.clone());
+            #[cfg(feature = "journey-late-prefix")]
+            let pipe = match self.prefix {
+                Prefix::Original => pipe,
+                Prefix::Margin => pipe.with_lab_late_prefix(),
+            };
             workers.spawn(pipe.run(service.clone(), shadow.clone(), shutdown.clone()));
         }
         drop(shadow);

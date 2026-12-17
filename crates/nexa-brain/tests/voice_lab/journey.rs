@@ -256,7 +256,7 @@ async fn run(source: &Source, rig: &Rig, case: &Case) -> Result<Value> {
         spoken.push(part);
     }
     Ok(json!({
-        "schema":"nexa-synthetic-journey-r1", "case":case,
+        "schema":rig.schema(), "case":case,
         "origin_ms":origin, "offset_ms":offset, "end_ms":clock_ms,
         "consent_continuous":still_valid, "drain_timeout":drain_timeout,
         "audio":audio, "events":trace.finish()?,
@@ -268,10 +268,21 @@ async fn run(source: &Source, rig: &Rig, case: &Case) -> Result<Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "FJ1-R, locally verified synthetic audio and temporary ASR only"]
 async fn live_synthetic_house() -> Result {
+    acquire(array::Prefix::Original).await
+}
+
+#[cfg(feature = "journey-late-prefix")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "LP5-B, locally verified synthetic audio and temporary ASR only"]
+async fn live_synthetic_margin() -> Result {
+    acquire(array::Prefix::Margin).await
+}
+
+async fn acquire(prefix: array::Prefix) -> Result {
     let source = Source::open()?;
     let models = source.models()?;
     nexa_audiod::hw::onnx::init_cpu()?;
-    let rig = Rig::open(&models)?;
+    let rig = Rig::open(&models, prefix)?;
     let mut out = source.output()?;
     for (i, case) in source.rows.iter().enumerate() {
         let row = timeout(Duration::from_secs(55), run(&source, &rig, case)).await??;

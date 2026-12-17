@@ -11,6 +11,8 @@ workspace = true
 [features]
 # Only the opt-in synthetic integration test links the native CPU recognizers.
 journey-lab = ["nexa-audiod/hardware"]
+# Same synthetic FJ1 test executable, two explicit ignored tests. No service entry point.
+journey-late-prefix = ["journey-lab", "nexa-audiod/voice-lab"]
 
 [dependencies]
 nexa-config.workspace = true
