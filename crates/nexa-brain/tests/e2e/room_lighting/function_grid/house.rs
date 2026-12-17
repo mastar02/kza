@@ -163,6 +163,14 @@ pub(super) fn check(
     ];
     if let Some(second) = expected.second {
         states.push((SECOND, power(second)));
+        // The virtual room compares its three observed leaves. It can be
+        // mixed even when HA's own group display has become indeterminate.
+        let room = if observed_desk == second && second == expected.cosmos {
+            power(second)
+        } else {
+            "mixed"
+        };
+        states.push((ROOM, room));
     }
     for (id, value) in states {
         let Some(entity) = snapshot.entities.iter().find(|e| e.entity_id == id) else {
