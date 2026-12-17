@@ -52,6 +52,8 @@ message TranscribeRequest {
   bool include_wake_rates = 8;
   // Only for the current private SIGNAL_TRIAL, never a live VAD score.
   bool include_trial_voice = 9;
+  // Private REVIEW only, after wake replay and both rates. Never live evidence.
+  bool include_literal_probe = 10;
 }
 
 message TranscribeResponse {
@@ -78,6 +80,17 @@ message WakeReplay {
   WakeRates rates = 6;
   // Private SIGNAL_TRIAL only. A cold measurement over this exact rendering.
   TrialVoice trial_voice = 7;
+  // Optional, same private mono REVIEW clip. No text or series of logits.
+  LiteralProbe literal_probe = 8;
+}
+
+// A comparison only. Do not use it for intent, admission, destination or
+// consent. Absence means unmeasured. Two explicit zeros mean abstention.
+message LiteralProbe {
+  string recipe = 1; // "char-es-wn9-v1"
+  optional uint32 samples = 2; // original 16 kHz mono, 5120..112000
+  optional uint32 label = 3; // 1/2 light on/off, 3/4 desk on/off or 0
+  optional uint32 band = 4; // 1/2/3 CTC mass >=1e-4/1e-2/1e-1 and >4x rivals, or 0
 }
 
 // Only complete 80 ms frames from the original crop. No padding, frame

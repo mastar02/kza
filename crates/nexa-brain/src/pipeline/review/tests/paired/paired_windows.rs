@@ -20,6 +20,7 @@ fn replay() -> TranscribeResponse {
         no_speech_prob: 0.03,
         wake_replay: Some(WakeReplay {
             trial_voice: None,
+            literal_probe: None,
             rates: None,
             recipe: "oww-p12-v1".into(),
             primary_peak: Some(0.0),

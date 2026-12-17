@@ -476,6 +476,7 @@ fn request(pcm_f32le: Vec<u8>, language: &str) -> TranscribeRequest {
     TranscribeRequest {
         include_wake_rates: false,
         include_trial_voice: false,
+        include_literal_probe: false,
         pcm_f32le,
         sample_rate: 16_000,
         language: language.to_owned(),
