@@ -18,7 +18,7 @@ use crate::Brain;
 use super::{Turn, dispatch::ModelActionWindow};
 
 mod unsupported;
-use unsupported::claims_home_change;
+use unsupported::{claims_home_change, pending_context};
 
 const VOICE_MAX_TOKENS: u32 = 120;
 const HOME_ROUTER_MAX_TOKENS: u32 = 140;
@@ -123,6 +123,21 @@ fn possible_echo(request_without_name: &str, segment: &str) -> bool {
     }
     let spoken = words(segment);
     !spoken.is_empty() && request_without_name.starts_with(without_name(&spoken))
+}
+
+// Up to 40 complete segments can be submitted synchronously before TTS
+// polls the channel (1024 / 25). Each extra part consumes at least 256
+// more bytes. Keep the exceptional long tail for review at EOF, when we
+// can await the consumer instead of sending a burst or rescanning 32 KiB.
+const SPEECH_QUEUE: usize = 64;
+const STREAM_PREFIX_BYTES: usize = 1024;
+const MIN_SENTENCE_BYTES: usize = 25;
+
+fn stream_boundary(reply: &str, segment: &str) -> bool {
+    reply.len() <= STREAM_PREFIX_BYTES
+        && segment.len() >= MIN_SENTENCE_BYTES
+        && segment.ends_with(['.', '!', '?'])
+        && !pending_context(segment)
 }
 
 /// Chunk only *after* checking the sentence. A space, a provider packet or
@@ -721,7 +736,7 @@ impl Brain {
         });
         let has_local_context =
             local_prompt.is_some() || local_system_prompt.is_some() || !history.is_empty();
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(SPEECH_QUEUE);
         let cancel = turn.lease.cancel.child_token();
         let generate = async {
             let mut segment = String::new();
@@ -752,13 +767,15 @@ impl Brain {
                 for character in chunk.chars() {
                     segment.push(character);
                     reply_buf.push(character);
-                    if matches!(character, '.' | '!' | '?') && segment.len() > 24 {
+                    if stream_boundary(reply_buf, segment) {
                         if !*started && possible_echo(request, segment) {
                             continue;
                         }
                         // Inspect only the prefix available at this boundary.
                         // A later correction cannot unsay a false success.
-                        if claims_home_change(segment) {
+                        if claims_home_change(segment)
+                            || (*started && claims_home_change(reply_buf))
+                        {
                             withheld = true;
                             return;
                         }
@@ -974,6 +991,46 @@ mod tests {
         assert!(!possible_echo(request, "Las aves migran en primavera."));
         assert!(!possible_echo(request, " ... "));
         assert!(!possible_echo(&"a".repeat(1500), &"a".repeat(1024)));
+    }
+
+    #[test]
+    fn synchronous_speech_never_outgrows_the_queue_even_without_a_consumer() {
+        let (tx, _rx) = mpsc::channel(SPEECH_QUEUE);
+        let sentence = format!("{}.", "a".repeat(MIN_SENTENCE_BYTES - 1));
+        let mut reply = String::new();
+        let mut segment = String::new();
+        let mut emitted = 0;
+        for c in sentence.repeat(1200).chars() {
+            reply.push(c);
+            segment.push(c);
+            if stream_boundary(&reply, &segment) {
+                for part in speech_parts(&segment) {
+                    tx.try_send(part.to_string()).expect("bounded prefix");
+                    emitted += part.len();
+                }
+                segment.clear();
+            }
+        }
+        assert_eq!(
+            emitted,
+            STREAM_PREFIX_BYTES / sentence.len() * sentence.len()
+        );
+        assert_eq!(emitted + segment.len(), reply.len());
+        assert!(segment.len() > STREAM_PREFIX_BYTES);
+        assert_eq!(speech_parts(&segment).collect::<String>(), segment);
+    }
+
+    #[test]
+    fn uncertain_punctuation_is_not_a_speech_boundary() {
+        for s in [
+            "El informe que preparó la Sra.",
+            "Por ejemplo, «Ya apagué la luz del escritorio.",
+            "Una explicación útil, pero incompleta\n",
+        ] {
+            assert!(!stream_boundary(s, s));
+        }
+        let complete = "Por ejemplo, «Ya apagué la luz del escritorio. Ahora podemos dormir».";
+        assert!(stream_boundary(complete, complete));
     }
 
     #[test]
