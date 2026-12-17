@@ -13,6 +13,7 @@ mod ar18;
 mod ar19;
 mod ar20;
 mod ar24;
+mod ar25;
 mod grid;
 
 const LONG: &str = "escritorio";
