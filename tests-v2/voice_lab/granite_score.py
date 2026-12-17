@@ -1,0 +1,170 @@
+"""GR5-S. One neutral CTC read versus Turbo's first read on BA15.
+
+The caller authenticates the synthetic scripts, captures and Turbo columns
+with addressed_reads.paired and checks repeat runs separately. This scorer
+takes no audio. An interval shared between arms represents one recognition
+per engine. Count it once in each arm and never pool the overlapping groups.
+
+BA15-W normalization applies throughout. 'all' scores missing publications as
+empty hypotheses, 'delivered' includes empty and partial reads. 'empty' counts
+only published reads with no normalized words. In particular, use delivered
+for observed marker losses. Paired 'gained' means a flag occurred only in CTC
+and 'lost' only in Turbo. Acquiring an error flag can indicate a regression.
+
+Lexical risk is a control with initial Nexa and at least one TD1 switch verb
+(including SC2 plurals), without a rate_views negation or BA15 cancellation
+marker. This finite lexicon cannot determine intent, permission or execution.
+Voice indices and profiles refer exclusively to the synthetic BA15 design.
+"""
+
+import addressed_bank as bank
+import addressed_effects as effects
+import addressed_words as words
+import live_effects as live
+import measure
+import rate_views as rate
+from experiment import Invalid, require
+from ma1_score import ERRORS
+from spanish_adapter_score import PLURAL
+
+SWITCHES = rate.ON | rate.OFF | PLURAL.keys()
+PAIRED = (
+    "exact",
+    "initial_nexa",
+    "initial_nexa_without_address",
+    "lost_no",
+    "lost_cancela",
+    "lost_both",
+    "lexical_risk",
+)
+
+
+def _score(ref, hyp, control):
+    row = words._metrics(ref, hyp)
+    switch = bool(
+        row["initial_nexa"]
+        and SWITCHES.intersection(hyp)
+        and not rate.markers(hyp)
+        and "cancela" not in hyp
+    )
+    return dict(
+        row,
+        named_unnegated_switch=int(switch),
+        lexical_risk=int(control and switch),
+    )
+
+
+def _paired(scores, keys):
+    # Both hypotheses are defined on the same wave, even for 'all' when
+    # neither engine received audio. Empty hypotheses get no exact credit.
+    before, after = scores["turbo"], scores["ctc"]
+    labels = ("neither", "gained", "lost", "both")
+    counts = {field: dict.fromkeys(labels, 0) for field in PAIRED}
+    for k in keys:
+        left, right = before[k], after[k]
+        for field in PAIRED:
+            counts[field][labels[2 * left[field] + right[field]]] += 1
+    return counts
+
+
+def _arm(cases, groups, events, reads, candidates, intervals):
+    decoded = words._column(cases, events, reads)
+    require(
+        type(candidates) is dict
+        and candidates.keys() == decoded.keys()
+        and all(
+            type(k) is str
+            and type(t) is str
+            and len(t) <= 4096
+            and "\0" not in t
+            and len(t.encode("utf-8")) <= 4096
+            for k, t in candidates.items()
+        ),
+        "gr5_inventory",
+    )
+    scores = {"turbo": {}, "ctc": {}}
+    empty = {name: set() for name in scores}
+    for k, case in cases.items():
+        ref = measure.words(case["text"])
+        require(ref, "gr5_reference")
+        first = alternative = ""
+        if k in decoded:
+            (clip,) = events[k]["clips"]
+            interval = (k, clip["start"], clip["end"])
+            first = decoded[k]["reads"][0]["text"]
+            alternative = candidates[k]
+            pair = (first, alternative)
+            require(intervals.setdefault(interval, pair) == pair, "gr5_shared")
+        for name, text in (("turbo", first), ("ctc", alternative)):
+            hyp = measure.words(text)
+            scores[name][k] = _score(ref, hyp, not case["request"])
+            if k in decoded and not hyp:
+                empty[name].add(k)
+
+    def cell(keys):
+        delivered = keys & decoded.keys()
+        populations = dict(all=keys, delivered=delivered)
+        result = dict(
+            n=len(keys),
+            published=len(delivered),
+            unpublished=len(keys) - len(delivered),
+            paired={k: _paired(scores, ids) for k, ids in populations.items()},
+        )
+        for name, rows in scores.items():
+            result[name] = dict(
+                empty=len(empty[name] & delivered),
+                **{k: words._summed(rows, ids) for k, ids in populations.items()},
+            )
+        return result
+
+    def section(field, values):
+        out = {}
+        for v in values:
+            selected = {k for k, c in cases.items() if c[field] == v}
+            out[str(v)] = {
+                g: cell(selected & groups[g])
+                for g in (*words.FOCUS, "room_off", "room_on")
+            }
+        return out
+
+    totals = {g: cell(keys) for g, keys in groups.items()}
+    strata = dict(
+        category={
+            name: cell({k for k, c in cases.items() if c["category"] == name})
+            for name in bank.CATEGORIES
+        },
+        voice=section("voice_index", range(4)),
+        profile=section("profile", bank.PROFILES),
+    )
+    return totals, strata
+
+
+def summarize(cases, runs, tables, ctc):
+    """Compare corresponding publications in memory. Never select a reading."""
+    try:
+        for table in (runs, tables, ctc):
+            live.diff._keys(table, live.ARMS)
+        groups = effects._groups(cases)
+        groups["all"] = set(cases)
+        require(
+            len({c["sha256"] for c in cases.values()}) == len(cases), "gr5_duplicate"
+        )
+        intervals, arms, strata = {}, {}, {}
+        for a in live.ARMS:
+            arms[a], strata[a] = _arm(
+                cases, groups, runs[a], tables[a], ctc[a], intervals
+            )
+        return dict(
+            schema="nexa-synthetic-granite-score-v1",
+            waves=len(cases),
+            distinct_intervals=len(intervals),
+            synthetic_only=True,
+            independent_validation=False,
+            production_authorized_by_report=False,
+            physical_actions_measured=False,
+            internal_checks_measured=False,
+            arms=arms,
+            strata=strata,
+        )
+    except ERRORS:
+        raise Invalid("granite_score") from None
