@@ -77,3 +77,30 @@ Tampoco se considera mejora si no hay ganancias en ajuste y primera
 reserva. Un veto no impide examinar la causa. Las pruebas individuales
 no permiten inferir la precisión en una conversación continua, con
 cuatro habitaciones en competencia ni con voces de la casa.
+
+## Actualización del sello del adaptador antes del contraste
+
+El primer intento con la fuente `c302d292` rechazó en la primera onda
+las tres huellas de código de la caché BA1. El formato y los modelos no
+bastan para declarar compatibilidad. Tampoco se permite escribir una
+caché con el filtro experimental activo. Mantener ambos rechazos.
+
+Para este ensayo se permite recalcular una vez sin filtro con
+`NEXA_LAB_CACHE_WRITE`, banco completo, pesos y tasas originales y P12
+subordinada. Sellar por separado cada salida nativa, el ejecutable,
+los adaptadores, modelos, biblioteca, manifiestos y las cachés viejas y
+nuevas. Antes de habilitar la lectura de un segundo juego de sellos en
+BA14, exigir para cada banco la misma secuencia de ondas, huellas de
+PCM, WAV y cuadros y **los mismos bits** de Silero, detector primario,
+banco de ritmos y P12 por cuadro. Admitir cambios únicamente en los
+tres identificadores de fuente del adaptador y en el tiempo de cálculo
+`native_wake_ms`, que debe seguir siendo finito y no negativo. Validar
+las nuevas huellas frente a los archivos de la compilación y las antiguas
+contra las entradas registradas, sin editar ningún archivo de caché.
+
+Si difieren las señales o las inferencias, suspender la comparación con
+BA7 hasta explicar la diferencia. Si coinciden, fijar las tres nuevas
+huellas sólo en la prueba BA14, repetir los tres brazos siempre sobre
+ese único juego y verificar también la entrega nativa de la recaptura
+contra el brazo de observación. Un desvío se informa e impide inferir
+una mejora. Las otras pruebas con sellos anteriores no se amplían.
