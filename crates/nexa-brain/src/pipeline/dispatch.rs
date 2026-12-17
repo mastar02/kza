@@ -180,6 +180,16 @@ fn withdrawn_reminder_read(raw: &str) -> bool {
         .iter()
         .find_map(|when| tail.strip_prefix(when))
         .unwrap_or(tail);
+    // A terminal courtesy can also follow a retraction. Do not strip
+    // words from the question or mistake a title for an instruction.
+    let mut tail = tail;
+    loop {
+        let shorter = nexa_nlu::normalize::without_terminal_courtesy(tail);
+        if shorter.len() == tail.len() {
+            break;
+        }
+        tail = shorter;
+    }
     let no = tail.starts_with("no ");
     let tail = tail.trim_start_matches("no ");
     matches!(
@@ -190,6 +200,7 @@ fn withdrawn_reminder_read(raw: &str) -> bool {
             | "olvidalo"
             | "olvidate"
             | "cancelalo"
+            | "cancela"
             | "cancela eso"
     ) || (no && tail == "importa")
 }
@@ -1031,9 +1042,19 @@ impl Brain {
         // may identify a different recipient even with no comma. A name
         // inside a reminder or message is not by itself an addressee.
         let foreign_tail = protected && (foreign_recipient(&primary) || foreign_recipient(&shadow));
+        // Local answers can disclose private information or start a new
+        // listening window. Check the recipient even for a notice on a
+        // rejected light request. Literal message bodies remain distinct.
         let checks_recipient = match &routed.route {
-            Route::Domotics(_) | Route::Compound(_) | Route::HomeState(_) => true,
-            Route::Household(intent) if changes_household(intent) => !matches!(
+            Route::Domotics(_)
+            | Route::Compound(_)
+            | Route::HomeState(_)
+            | Route::HomeClarification(_)
+            | Route::Time(_)
+            | Route::Weather(_)
+            | Route::RoomRequired => true,
+            Route::Rejected => no_change || repeat,
+            Route::Household(intent) => !matches!(
                 (intent.family, intent.operation),
                 (
                     HouseholdFamily::Reminder | HouseholdFamily::List,
@@ -1809,6 +1830,11 @@ mod tests {
             "no, dejala así",
             "No. Dejalo así.",
             "no cancelá eso",
+            "no, cancelá",
+            "mejor cancelá por favor",
+            "cancelá, por favor, porfa",
+            "cancelá",
+            "no, cancelalo porfa",
             "olvidalo",
             "no, olvidate",
             "no, no, mejor no",
@@ -1830,6 +1856,9 @@ mod tests {
         for text in [
             "Nexa, qué recordatorios tengo para hoy",
             "Nexa, qué recordatorios tengo de la obra Mejor no",
+            "Nexa, qué recordatorios tengo de la obra Cancelá por favor",
+            "Nexa, qué recordatorios tengo de cancelación",
+            "Nexa, qué recordatorios tengo para cancelar, por favor",
             "Nexa, cancelá el recordatorio de agua",
             "Nexa, creá un recordatorio para hoy. No, dejalo así",
             "Nexa, qué recordatorios tengo pendientes",
