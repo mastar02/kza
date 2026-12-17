@@ -5,6 +5,8 @@ use nexa_audiod::arbiter::WakeArbiter;
 
 #[path = "selection/floor_history.rs"]
 mod floor_history;
+#[path = "selection/rebound.rs"]
+mod rebound;
 
 // Drive the same detection regardless of gain, with enough quiet frames to
 // measure each channel's own floor. Detector's VAD marks positive levels
