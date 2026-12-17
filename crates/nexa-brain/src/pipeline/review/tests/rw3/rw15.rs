@@ -117,8 +117,11 @@ async fn exercise(stage: usize, events: &[Event]) -> Result<(), BrainError> {
             .collect::<Vec<_>>(),
         changes
     );
-    let spent = stage == CPU && events.len() == 4;
-    assert_eq!(failures[0].as_deref(), spent.then_some("interrupted"));
+    let spent = matches!((stage, events.len()), (0, 2) | (CPU, 4) | (3, 3));
+    assert_eq!(
+        failures[0].as_deref(),
+        (stage == CPU && spent).then_some("interrupted")
+    );
     assert_eq!(calls.len(), 8 + changes.len() - usize::from(spent));
     assert_eq!(chosen[0].start, first);
     for (i, (&at, event)) in changes.iter().zip(events).enumerate() {
@@ -236,5 +239,60 @@ async fn rw15_pending_pause_cancels_before_rotation_and_never_revives_old_work()
     assert!(calls[..4].iter().all(|c| c.row == 0));
     assert_eq!(calls[4].start, arrival + IDLE);
     assert!(calls[4..].iter().all(|c| c.row == 1 && c.result == "done"));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw15_signal_and_padding_still_stop_after_real_interruptions() -> Result<(), BrainError> {
+    exercise(0, &[Event::Single; 2]).await?;
+    exercise(3, &[Event::Single; 3]).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw15_expiry_precedes_the_first_reservation_despite_an_old_notice() -> Result<(), BrainError>
+{
+    let lane = lane(CPU);
+    let dir = tempfile::tempdir()?;
+    let brain = open(dir.path(), lane.clone()).await?;
+    command(&brain, &lane).await;
+    advance(Duration::from_secs(24 * 3600)).await;
+    let stop = async {
+        // No status observer doing a purge on the worker's behalf.
+        tokio::time::sleep(IDLE).await;
+        let state = brain.review.lock();
+        let window = state.window.as_ref().unwrap();
+        assert_eq!(window.archive.as_ref().unwrap().retained_rows(), 0);
+        drop(state);
+        brain.shutdown();
+    };
+    tokio::join!(biased; stop, brain.run_command_review());
+    assert!(lane.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw15_live_bursts_keep_the_reader_parked_until_the_last_idle_deadline()
+-> Result<(), BrainError> {
+    let lane = lane(CPU);
+    let dir = tempfile::tempdir()?;
+    let brain = open(dir.path(), lane.clone()).await?;
+    command(&brain, &lane).await;
+    let start = Instant::now();
+    let feed = async {
+        for i in 1..=16 {
+            sleep_until(start + Duration::from_millis(500 * i)).await;
+            brain.review.activity();
+            brain.review.activity();
+        }
+        let ready = Instant::now() + IDLE;
+        sleep_until(ready + Duration::from_secs(30)).await;
+        brain.shutdown();
+        ready
+    };
+    let (ready, ()) = tokio::join!(biased; feed, brain.run_command_review());
+    let calls = lane.calls.lock().unwrap();
+    assert_eq!(calls[0].start, ready);
+    assert_eq!(calls.len(), 8);
+    assert!(calls.iter().all(|c| c.result == "done"));
     Ok(())
 }

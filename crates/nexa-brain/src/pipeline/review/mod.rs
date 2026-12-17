@@ -820,12 +820,24 @@ impl From<Trial> for Work {
 }
 
 impl Review {
+    #[cfg(test)]
     fn schedule(
         &self,
         now: u64,
         language: &str,
         occupied: bool,
         after: Instant,
+    ) -> (Duration, Option<(String, Work)>) {
+        self.schedule_if(now, language, occupied, after, || true)
+    }
+
+    fn schedule_if(
+        &self,
+        now: u64,
+        language: &str,
+        occupied: bool,
+        after: Instant,
+        arm: impl FnOnce() -> bool,
     ) -> (Duration, Option<(String, Work)>) {
         let mut state = self.lock();
         if !state.stable() {
@@ -864,7 +876,10 @@ impl Review {
                 None,
             );
         }
-        if wait <= ACTIVE_RPC {
+        // next_work reserves the slot and charges the attempt. Check for
+        // earlier notifications under this same lock, after purging but
+        // before opening audio or changing any queue or retry counters.
+        if wait <= ACTIVE_RPC || !arm() {
             return (idle, None);
         }
         let job = window.next_work(language, now, expiry);
@@ -975,16 +990,28 @@ impl Brain {
         let mut after = Instant::now();
         loop {
             let changed = self.review.change.notified();
+            tokio::pin!(changed);
             let busy = self.active.pending_admissions()
                 || self.review.scope.iter().any(|room| self.active.busy(room));
-            let (wait, trial) =
-                self.review
-                    .schedule(self.now(), &self.config.core.nlu.language, busy, after);
+            // A burst may wake the previous RPC AND leave one permit.
+            // If already notified, recheck activity without reserving work.
+            // Otherwise keep the very same waiter armed through dispatch.
+            let (wait, trial) = self.review.schedule_if(
+                self.now(),
+                &self.config.core.nlu.language,
+                busy,
+                after,
+                || !changed.as_mut().enable(),
+            );
             let Some((generation, job)) = trial else {
                 tokio::select! {
                     biased;
                     _ = self.shutdown.cancelled() => break,
-                    _ = changed => continue,
+                    _ = changed => {
+                        // Remain cooperative even under continuous notices.
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                     _ = self.review.incomplete_ready.notified() => continue,
                     _ = tokio::time::sleep(wait) => continue,
                 }
