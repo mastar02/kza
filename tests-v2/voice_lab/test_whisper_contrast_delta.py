@@ -138,6 +138,15 @@ def test_malformed_reading_fails_in_either_ledger(tiny, slot, edit, side):
         compare(tape(both["current"]), tape(both["history"]), tiny, Tokenizer())
 
 
+@pytest.mark.parametrize("side", ["current", "history"])
+@pytest.mark.parametrize("field", ["tokens", "cpu_ns", "wall_ns"])
+def test_absent_field_is_controlled_rejection_even_in_last_slot(tiny, field, side):
+    both = dict(current=slots(), history=slots())
+    del both[side][-1][field]
+    with pytest.raises(Invalid):
+        compare(tape(both["current"]), tape(both["history"]), tiny, Tokenizer())
+
+
 def test_real_scores_keep_net_zero_exposure_and_exclude_a_repaired_loss(labels):
     # Reuse synthetic grid labels only. Two controls appear twice each.
     def publish(i, row, *_):
