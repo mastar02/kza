@@ -67,3 +67,59 @@ picos, etiquetas por ventana, PCM ni rutas de usuario. La verificación
 con el SHA externo vuelve a autenticar las entradas y reconstruye las
 métricas sin abrir un socket ni ejecutar un modelo. Las comparaciones
 en memoria sólo se pueden auditar con otra corrida independiente.
+
+## Ejecución local
+
+El protocolo anterior quedó fijado en `56e0d435`. Usar el checkout
+integrado con el servidor WN10 y los bindings Python regenerados, como
+usuario de laboratorio en Linux x86_64. Se necesita el mismo entorno
+de WN10-R (Python 3.13.18, NumPy 2.5.5, ORT 1.32.0), gRPC y el
+reconocedor local. El lector no ejecuta Git. Vincula por separado el
+productor original y las huellas de las fuentes que ejecutan WN10-D.
+
+`L` es la carpeta absoluta 0700 fuera de Git con `wn10-synthetic/`, los
+dos lotes `wn9-ctc1/` y `wn9-ctc2/`, los dos recibos `wn10-review1.json`
+y `wn10-review2.json` y los pesos ya comprobados. Usar las sumas externas
+del índice sintético y de los dos recibos originales, en ese orden. Bajo
+`assets/` se comprueban `char/`, `models/whisper-large-v3/`,
+`models/wakeword/`, `models/vad/silero_vad.onnx` y
+`review-models/probe-12.onnx`. El VAD sólo se verifica por la procedencia
+anterior. No se carga ni se solicita al trabajador.
+
+Desde la raíz del checkout, con el entorno Python seleccionado y las
+variables de entrada fijadas por separado, ejecutar en Bash.
+
+```bash
+export PYTHONPATH="$PWD/workers/nexa-ml/src" PYTHONDONTWRITEBYTECODE=1
+export CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+args=("$L" --inputs "$INPUT_SHA" --reviews "$REVIEW1_SHA" "$REVIEW2_SHA")
+python tests-v2/voice_lab/private_literal_rpc.py "${args[@]}"
+```
+
+El comando crea sólo `$L/wn10-rpc.json` en 0600, se niega a sustituir
+un archivo y muestra únicamente su SHA-256. Guardar la suma por
+separado. Para reconstruir el informe con ese mismo entorno y un valor
+externo de `RPC_SHA`, ejecutar el comando siguiente.
+
+```bash
+python tests-v2/voice_lab/private_literal_rpc.py "${args[@]}" --verify "$RPC_SHA"
+```
+
+La salida exitosa indica integridad del ensayo. Consultar `all_equal`
+para la paridad estricta. `startup` presenta el primer par, `series` los
+28 pares posteriores y `by` sus cortes por banco, orden y clase de WN10-R.
+Cada partición tiene su propio denominador. Los tres cortes se superponen.
+Los indicadores `same` separan igualdad, cambio y comparación imposible.
+La salida del evaluador nativo (`native_returned`) puede no llegar al
+cliente. `literal.match` indica entrega del mismo par de enteros que en
+WN10-R, mientras que `parity` además exige todo el contrato y los plazos.
+
+En `costs_ms`, el tiempo de RPC incluye todos los intentos. Los demás
+percentiles usan sólo relojes disponibles y cada diferencia usa los
+dos extremos del mismo par. `complete_costs_ms` limita el cálculo a
+pares con paridad completa. `native_cold_ms` y `native_warm_ms` clasifican
+cada llamada por la presencia real de una sesión al entrar. El tiempo
+nativo contabiliza hasta el retorno aunque haya vencido el RPC. El
+reloj del replay tiene resolución de milisegundos enteros. La variación
+de los tiempos incluye carga y planificación compartidas de la máquina.
