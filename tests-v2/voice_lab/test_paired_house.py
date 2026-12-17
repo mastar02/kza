@@ -395,3 +395,32 @@ def test_reloading_cannot_empty_the_first_batch_evidence_just_before_sealing(lab
         create(lab)
     assert lab.loads == 2 and len(lab.scores) == 1
     assert not list(lab.root.iterdir())
+
+
+@pytest.mark.parametrize("replacement", [{}, {"count": 4}])
+def test_a_reused_score_buffer_cannot_publish_an_empty_or_changed_outcome(
+    lab, replacement
+):
+    # Unlike evidence, the score is computed only once. Copying it before
+    # reloading or aborting on mutation both preserve the contract.
+    load = lab.load
+    result = {}
+
+    def score(after):
+        result["count"] = len(after)
+        return result
+
+    def refresh():
+        result.clear()
+        result.update(replacement)
+        return load()
+
+    lab.load, lab.score = refresh, score
+    try:
+        seal = create(lab)
+    except Invalid as e:
+        assert str(e) == "paired_house"
+        assert lab.loads == 2 and not list(lab.root.iterdir())
+    else:
+        index = stage.locked(lab.out / "index.json", seal)
+        assert stage.record(index, "index")["outcome"] == {"count": len(PLAN)}
