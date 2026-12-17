@@ -249,9 +249,11 @@ impl Meter {
         .then_some(())
     }
 
-    // Return pending now and occupied anywhere in the interval. No lock,
-    // wait, retry or allocation. The supplied clock allows adversarial tests
-    // to deterministically interleave a complete write during a read.
+    /// Return pending now and occupied anywhere in the interval. Each
+    /// successful observation calls `now` once, between the two SeqCst
+    /// word loads in Ledger::read. PC8 samples the delivery inside that
+    /// bracket. A changed word invalidates the interval even if both ends
+    /// had zero pending tickets. No lock, wait, retry or allocation here.
     pub(crate) fn observe(
         &mut self,
         frame: u64,
