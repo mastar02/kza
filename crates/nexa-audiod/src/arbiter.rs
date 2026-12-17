@@ -232,7 +232,23 @@ struct RejectedVoice {
     room: String,
     level: f32,
     wins_tie: bool,
+    #[cfg(feature = "voice-lab")]
+    slot_wins: Option<bool>,
     nearby: bool,
+}
+
+impl RejectedVoice {
+    fn wins_tie(&self, _current: &Claim) -> bool {
+        // A synthetic barrier can still invalidate the matching PCM after
+        // the other endpoint has gone away. Real rooms use ordinary order.
+        #[cfg(feature = "voice-lab")]
+        if let Some(wins) = self.slot_wins
+            && _current.identical_input()
+        {
+            return wins;
+        }
+        self.wins_tie
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -340,10 +356,10 @@ impl SourceTrace {
 }
 
 impl Claim {
-    fn tiebreak(&self, other: &Self) -> std::cmp::Ordering {
+    fn tiebreak(&self, other: &Self, _sustained: bool) -> std::cmp::Ordering {
         self.wake_score.total_cmp(&other.wake_score).then_with(|| {
             #[cfg(feature = "voice-lab")]
-            if let Some(order) = self.same_frame_rank(other) {
+            if _sustained && let Some(order) = self.same_frame_rank(other) {
                 return order;
             }
             other.id.cmp(&self.id)
@@ -910,7 +926,9 @@ impl WakeArbiter {
                         candidate.rejected_voice = Some(RejectedVoice {
                             room: withdrawn.room_id.clone(),
                             level: withdrawn.sustained_voice,
-                            wins_tie: withdrawn.tiebreak(candidate).is_gt(),
+                            wins_tie: withdrawn.tiebreak(candidate, false).is_gt(),
+                            #[cfg(feature = "voice-lab")]
+                            slot_wins: withdrawn.retired_slot_order(candidate),
                             nearby: close_starts(candidate, &withdrawn),
                         });
                     }
@@ -997,7 +1015,7 @@ impl WakeArbiter {
             a.won
                 .cmp(&b.won)
                 .then_with(|| level(a).total_cmp(&level(b)))
-                .then_with(|| a.tiebreak(b))
+                .then_with(|| a.tiebreak(b, sustained))
         };
         let better = state
             .group
@@ -1041,7 +1059,7 @@ impl WakeArbiter {
             && current.peers == 1
             && current.sustained_voice > 0.
             && (peer.level > current.sustained_voice
-                || (peer.level == current.sustained_voice && peer.wins_tie))
+                || (peer.level == current.sustained_voice && peer.wins_tie(&current)))
         {
             // Compare the final voice, not the level at withdrawal. A transient
             // cannot turn a losing pair into an ordinary win by closing last.

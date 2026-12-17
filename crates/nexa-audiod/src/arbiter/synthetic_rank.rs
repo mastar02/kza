@@ -196,17 +196,32 @@ impl State {
 }
 
 impl Claim {
-    pub(super) fn same_frame_rank(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    pub(super) fn identical_input(&self) -> bool {
+        self.trial.as_ref().is_some_and(|e| e.identical)
+    }
+
+    // Remember the potential order even when one last voiced frame is
+    // outstanding. It is consulted only for equal, positive final levels.
+    pub(super) fn retired_slot_order(&self, other: &Self) -> Option<bool> {
+        if self.wake_score.total_cmp(&other.wake_score).is_ne() {
+            return None;
+        }
+        self.slot_order(other).map(std::cmp::Ordering::is_gt)
+    }
+
+    fn slot_order(&self, other: &Self) -> Option<std::cmp::Ordering> {
         let a = self.trial.as_ref()?;
         let b = other.trial.as_ref()?;
-        // The caller has already compared prior wins, level and wake score.
-        (a.identical
-            && b.identical
-            && a.started == b.started
-            && a.slot != b.slot
-            && self.sustained_voice > 0.
-            && self.sustained_voice == other.sustained_voice)
+        (a.identical && b.identical && a.started == b.started && a.slot != b.slot)
             .then(|| b.slot.cmp(&a.slot))
+    }
+
+    pub(super) fn same_frame_rank(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        if self.sustained_voice > 0. && self.sustained_voice == other.sustained_voice {
+            self.slot_order(other)
+        } else {
+            None
+        }
     }
 
     pub(super) fn note_tie(&mut self, other: &Self) {
