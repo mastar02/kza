@@ -268,6 +268,8 @@ def _references():
         {},
         (
             *queued,
+            "paired.rs",
+            "paired/incomplete.rs",
             "runtime/reset.rs",
             "channel_comparison/reset.rs",
             "channel_comparison/other.rs",
