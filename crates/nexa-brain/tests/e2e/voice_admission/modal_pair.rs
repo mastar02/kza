@@ -420,7 +420,8 @@ fn expected_history(
             turn[field].is_null()
                 || turn[field].as_str().is_some_and(|s| !s.is_empty()
                     && s.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')),
+            "unexpected event value in {field}: {}", turn[field]
         );
     }
     let mut routing = json!({
