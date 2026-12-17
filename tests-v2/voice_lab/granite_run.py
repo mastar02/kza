@@ -1,10 +1,10 @@
-"""GR5. Infer from sealed publications and verify both passes."""
+"""GR5, GB52 and VX52. Infer from sealed publications and verify both passes."""
 
+from functools import partial
 import os
-
-import addressed_run as acquisition
 import re
 
+import addressed_run as acquisition
 import granite_cpu as cpu
 import granite_inputs as inputs
 import granite_score as score
@@ -16,6 +16,18 @@ from hybrid_run import encode, sha
 
 REPORT = "index.json"
 ROWS = "readings.json"
+READERS = {
+    "ctc": ("gr5", "nexa-ctc-paired-readings-v1"),
+    "seq": ("gb52", "nexa-seq-paired-readings-v1"),
+    "vx": ("vx52", "nexa-voxtral-paired-readings-v1"),
+}
+
+
+def _kind(seq, vx):
+    require(
+        type(seq) is bool and type(vx) is bool and not (seq and vx), "granite_modes"
+    )
+    return "vx" if vx else "seq" if seq else "ctc"
 
 
 def validate(bank, data, decoder, engine=cpu):
@@ -86,7 +98,8 @@ def costs(rows):
     )
 
 
-def compare(bank, passes, *, seq=False):
+def compare(bank, passes, *, seq=False, vx=False):
+    kind = _kind(seq, vx)
     first, second = (passes[name] for name in tape.PASSES)
     divergent = {
         field: sum(first[i][field] != second[i][field] for i in first)
@@ -99,7 +112,7 @@ def compare(bank, passes, *, seq=False):
             a: {k: result[i]["text"] for k, i in slots.items()}
             for a, slots in bank.slots.items()
         }
-        report = score.summarize(*bank.batch, text, kind="seq" if seq else "ctc")
+        report = score.summarize(*bank.batch, text, kind=kind)
         require(report["distinct_intervals"] == len(bank.keys), "gr5_index")
         summaries[name] = report
     # Never use the better pass. The forward pass is the primary, even
@@ -154,23 +167,22 @@ def read(root, folder, pin):
     return body, raw
 
 
-def execute(root, label, verify=None, *, seq=False):
-    # Keep distinct namespaces and schemas. A report cannot select its own
-    # processor or pass as a reading from the other family.
+def execute(root, label, verify=None, *, seq=False, vx=False):
+    # Only the caller selects a fixed reader. Neither the label nor a saved
+    # report can load code or choose an asset path.
+    key, schema = READERS[_kind(seq, vx)]
+    require(re.fullmatch(key + r"-[a-z0-9]{1,24}", label), key + "_label")
     if seq:
         import granite_seq as reader
 
-        key = "gb52"
-        schema = "nexa-seq-paired-readings-v1"
+        origin = partial(inputs.source, seq=reader)
+    elif vx:
+        import voxtral_realtime as reader
 
-        def origin():
-            return inputs.source(seq=reader)
+        origin = partial(inputs.source, vx=reader)
     else:
-        key = "gr5"
-        schema = "nexa-ctc-paired-readings-v1"
         reader = cpu
         origin = inputs.source
-    require(re.fullmatch(key + r"-[a-z0-9]{1,24}", label), key + "_label")
     folder = root / label
     stage.private(root, folder=True)
     require(
@@ -206,7 +218,7 @@ def execute(root, label, verify=None, *, seq=False):
             config=config,
             load=data["load"],
             readings_sha256=sha(raw),
-            **compare(bank, passes, seq=seq),
+            **compare(bank, passes, seq=seq, vx=vx),
         )
     )
     require(
