@@ -39,29 +39,36 @@ pub(super) fn missing_room(turn: &RoutedTurn) -> bool {
     )
 }
 
-/// A complete noun phrase or an unresolved modifier, never an instruction.
-/// Keep punctuation inside the request: a quote, question or second phrase
-/// cannot supply a missing verb. The returned surface is only for agreement
-/// between two readings before asking for a complete new request.
-pub(super) fn unresolved_light(text: &str) -> Option<&str> {
+fn fragment_body(text: &str) -> Option<&str> {
     let address = text.strip_prefix("nexa")?;
     let body = if let Some(after) = address.strip_prefix([',', '.']) {
         after.strip_prefix(' ').unwrap_or(after)
     } else {
         address.strip_prefix(' ')?
     };
-    let body = body.strip_suffix('.').unwrap_or(body);
-    // An isolated "a" before a room predicate leaves the request
-    // unresolved. Keep the entire surface for the second reading. Do not
-    // join pieces, remove the preposition or suggest a switch direction.
-    if let Some(room) = body
-        .strip_prefix("a para ")
-        .or_else(|| body.strip_prefix("a apagar "))
-        && matches!(
-            room,
-            "el escritorio" | "el living" | "el hall" | "la cocina"
-        )
-    {
+    Some(body.strip_suffix('.').unwrap_or(body))
+}
+
+// An isolated "a" before a room predicate leaves the request unresolved.
+// Never join pieces, remove the preposition or suggest a switch direction.
+fn room_fragment(body: &str) -> bool {
+    matches!(
+        body.strip_prefix("a para ")
+            .or_else(|| body.strip_prefix("a apagar ")),
+        Some("el escritorio" | "el living" | "el hall" | "la cocina")
+    )
+}
+
+/// A continuation cannot borrow a wake to elicit even a local repeat.
+pub(super) fn unresolved_room_followup(text: &str) -> bool {
+    fragment_body(text).is_some_and(room_fragment)
+}
+
+/// Keep punctuation inside the request. The whole surface must agree
+/// between readings before asking for a complete new request.
+pub(super) fn unresolved_light(text: &str) -> Option<&str> {
+    let body = fragment_body(text)?;
+    if room_fragment(body) {
         return Some(body);
     }
     // "Pagá" may be about a bill. Neither that nor a split word or

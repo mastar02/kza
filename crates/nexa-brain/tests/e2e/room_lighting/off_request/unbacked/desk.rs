@@ -188,56 +188,68 @@ async fn definitions_billing_and_light_status_are_not_desk_fragments() -> Result
     Ok(())
 }
 
+async fn after_clock(text: &str, reply: &str) -> Result<(Value, Option<String>, Vec<String>)> {
+    let (mut h, ha, mut events) = lit_desk().await?;
+    script(&ha, Wire::Null, reply).await;
+    h.capture_clip("Nexa, ¿qué hora es?", primary(&h, "clock", ""))
+        .await?;
+    let first = turn(&mut events, "clock").await?;
+    assert_eq!(first["admitted"], true);
+    assert_eq!(first["path"], "PATH_TYPE_FAST_TIME");
+    receive(&mut h.spoken).await?;
+    h.playback().await?;
+    for status in ["started", "completed"] {
+        let msg = event(&mut events, Event::Tts, "clock").await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&msg.payload_json)?["status"],
+            status
+        );
+    }
+    // Same epoch, live parent, no new acoustic wake. Expiration before
+    // transcription would not produce a Turn and cannot pass this test.
+    assert!(h.config.core.household.voice_choice_window_s > 3);
+    h.clock.advance(3);
+    h.capture_clip(
+        text,
+        v1::AudioUtterance {
+            utterance_id: ID.into(),
+            room_id: "escritorio".into(),
+            kind: Kind::FollowUp.into(),
+            follow_up_of: "clock".into(),
+            capture_epoch: 7,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let row = turn(&mut events, ID).await?;
+    assert_eq!(row["kind"], Kind::FollowUp.as_str_name());
+    let response = if row["admitted"] == true {
+        let speech = receive(&mut h.spoken).await?;
+        h.playback().await?;
+        Some(speech)
+    } else {
+        None
+    };
+    assert!(h.tail.requests.lock().await.is_empty());
+    let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
+    drop(events);
+    h.stop().await?;
+    let posts = sent(&ha).await;
+    assert!(spoken.try_recv().is_err());
+    Ok((row, response, posts))
+}
+
 #[tokio::test]
 async fn a_clock_window_cannot_turn_an_unresolved_room_into_a_model_reply() -> Result {
     const FALSE_REPLY: &str = "La orden se ejecutó correctamente.";
-    for text in [SPLIT, INFINITIVE] {
-        let (mut h, ha, mut events) = lit_desk().await?;
-        script(&ha, Wire::Null, FALSE_REPLY).await;
-        h.capture_clip("Nexa, ¿qué hora es?", primary(&h, "clock", ""))
-            .await?;
-        let first = turn(&mut events, "clock").await?;
-        assert_eq!(first["admitted"], true);
-        assert_eq!(first["path"], "PATH_TYPE_FAST_TIME");
-        receive(&mut h.spoken).await?;
-        h.playback().await?;
-        for status in ["started", "completed"] {
-            let msg = event(&mut events, Event::Tts, "clock").await?;
-            assert_eq!(
-                serde_json::from_str::<Value>(&msg.payload_json)?["status"],
-                status
-            );
-        }
-        // Same epoch, live parent, no new acoustic wake. Expiration before
-        // transcription would not produce a Turn and cannot pass this test.
-        assert!(h.config.core.household.voice_choice_window_s > 3);
-        h.clock.advance(3);
-        h.capture_clip(
-            text,
-            v1::AudioUtterance {
-                utterance_id: ID.into(),
-                room_id: "escritorio".into(),
-                kind: Kind::FollowUp.into(),
-                follow_up_of: "clock".into(),
-                capture_epoch: 7,
-                ..Default::default()
-            },
-        )
-        .await?;
-        let row = turn(&mut events, ID).await?;
-        assert_eq!(row["kind"], Kind::FollowUp.as_str_name());
-        let response = if row["admitted"] == true {
-            let speech = receive(&mut h.spoken).await?;
-            h.playback().await?;
-            Some(speech)
-        } else {
-            None
-        };
-        assert!(h.tail.requests.lock().await.is_empty());
-        let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
-        drop(events);
-        h.stop().await?;
-        let posts = sent(&ha).await;
+    for text in [
+        SPLIT,
+        INFINITIVE,
+        "Nexa, a para la cocina.",
+        "Nexa, a apagar el living.",
+        "Nexa, a apagar el hall.",
+    ] {
+        let (row, response, posts) = after_clock(text, FALSE_REPLY).await?;
         assert_eq!(
             row["admitted"],
             false,
@@ -245,8 +257,59 @@ async fn a_clock_window_cannot_turn_an_unresolved_room_into_a_model_reply() -> R
             posts == ["light/turn_on", MODEL],
             response.as_deref() == Some(FALSE_REPLY)
         );
-        assert!(spoken.try_recv().is_err());
+        assert_eq!(row["reason"], "unverified_light_followup");
+        assert!(row["transcript"].is_null() && row["normalized"].is_null());
+        assert!(response.is_none());
         assert_eq!(posts, ["light/turn_on"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_clock_window_still_allows_chat_and_never_overrides_a_prohibition() -> Result {
+    const ANSWER: &str = "Es una mesa de trabajo.";
+    let (chat, response, posts) = after_clock("Nexa, ¿qué es un escritorio?", ANSWER).await?;
+    assert_eq!(chat["admitted"], true);
+    assert_eq!(chat["path"], "PATH_TYPE_SLOW_LLM");
+    assert_eq!(response.as_deref(), Some(ANSWER));
+    assert_eq!(posts, ["light/turn_on", MODEL]);
+    let (denied, response, posts) = after_clock("Nexa, no apagues el escritorio.", CLAIM).await?;
+    assert_eq!(denied["admitted"], false);
+    assert_eq!(denied["reason"], "non_immediate:negation");
+    assert!(response.is_none());
+    assert_eq!(posts, ["light/turn_on"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_explicit_prohibition_keeps_its_own_notice_and_no_action() -> Result {
+    for room in ["el escritorio", "la cocina", "el hall", "el living"] {
+        let text = format!("Nexa, no apagues {room}.");
+        let trial = unchanged(&text, "", Tail::Unspecified, Wire::Proposal, CLAIM, true).await?;
+        assert_eq!(trial.row["admitted"], false);
+        assert_eq!(trial.row["reason"], "non_immediate:negation");
+        assert_eq!(trial.spoken, NO_CHANGE);
+        assert_eq!(trial.tails, 0);
+        assert!(!trial.model);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unresolved_room_on_the_second_reading_never_confirms_an_off() -> Result {
+    for shadow in [SPLIT, INFINITIVE] {
+        let trial = unchanged(
+            "Nexa, apagá el escritorio.",
+            shadow,
+            Tail::Quiet,
+            Wire::Null,
+            CLAIM,
+            false,
+        )
+        .await?;
+        assert_eq!(trial.row["admitted"], false);
+        assert!(!trial.model);
+        assert_eq!(trial.tails, 0);
     }
     Ok(())
 }

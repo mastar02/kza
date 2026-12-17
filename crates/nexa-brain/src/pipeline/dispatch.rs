@@ -1196,6 +1196,11 @@ impl Brain {
             && matches!(previous, Previous::Light(_))
             && matches!(routed.route, Route::SlowLlm)
             && super::followup::veto_named_light_chat(&stt.text, room);
+        // Only a fresh command can receive the local clarification. A
+        // general follow-up after a question must not fall through to chat.
+        let vetoed_room_chat = follow_up
+            && matches!(routed.route, Route::SlowLlm)
+            && super::reread::unresolved_room_followup(&routed.decision.normalized_text);
         let wake_gate = if unverified_stop {
             Some("unverified_ring_stop")
         } else if split && !verified_split {
@@ -1234,7 +1239,7 @@ impl Brain {
             Some("unverified_recovery")
         } else if restricted && self.active.busy(room) {
             Some("busy_recovery")
-        } else if (light_attempt && !light_followup) || vetoed_light_chat {
+        } else if (light_attempt && !light_followup) || vetoed_light_chat || vetoed_room_chat {
             Some("unverified_light_followup")
         } else if (unverified_wake && !private_turn) || wake_gate.is_some() {
             Some("unverified_wake")

@@ -239,6 +239,7 @@ async fn unresolved_room_prompts_are_private_and_never_grant_a_second_command() 
         ),
         ("Nexa, a para la cocina.", ""),
         ("Nexa, a apagar el living", ""),
+        ("Nexa, a para el hall", "Nexa, a para el hall."),
     ] {
         probe(text, shadow, Signal::Clear, Some(REPEAT)).await?;
     }
