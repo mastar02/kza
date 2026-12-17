@@ -279,12 +279,12 @@ def _fake_cargo(monkeypatch, invoke):
 def test_request_only_exact_cargo_harness(monkeypatch, root, mode):
     monkeypatch.setenv("NEXA_LAB_SUGGESTION", "turn_off")
     monkeypatch.setenv("NEXA_LAB_FAKE", "bad")
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(root / "target-other"))
     allowed = dict(
         HOME=str(root),
         PATH="/synthetic/bin",
         RUSTUP_HOME=str(root / "rustup"),
         CARGO_HOME=str(root / "cargo"),
-        CARGO_TARGET_DIR=str(root / "target-other"),
         CARGO_PROFILE_TEST_DEBUG="0",
         CARGO_PROFILE_DEV_DEBUG="0",
         CARGO_INCREMENTAL="0",
@@ -340,6 +340,7 @@ def test_request_only_exact_cargo_harness(monkeypatch, root, mode):
             expected["NEXA_LAB_SUGGESTION"] = mode
         assert env == expected
         assert kw["cwd"] == root
+        assert kw["env"]["CARGO_TARGET_DIR"] == str(root / "target")
         assert allowed.items() <= kw["env"].items()
         assert not set(rejected).intersection(kw["env"])
         return subprocess.CompletedProcess(argv, 0, OK)

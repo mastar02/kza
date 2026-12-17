@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -98,18 +99,42 @@ def order(which):
     return grid if which == "forward" else grid[::-1]
 
 
+def _target(brain):
+    # Different Brain snapshots can reuse stale bindings from a shared target.
+    # Check Cargo's build roots every time, including a warm second pass.
+    target = brain / "target"
+    debug = target / "debug"
+    try:
+        require(brain.resolve(strict=True) == brain and brain.is_dir(), "ac7_brain")
+        for directory in (
+            target,
+            target / "tmp",
+            debug,
+            debug / ".fingerprint",
+            debug / "deps",
+            debug / "build",
+            debug / "incremental",
+        ):
+            # An absent directory is normal before Cargo's first run. lstat
+            # distinguishes that case from a dangling or redirected link.
+            with suppress(FileNotFoundError):
+                require(stat.S_ISDIR(directory.lstat().st_mode), "ac7_brain")
+    except (OSError, RuntimeError, ValueError):
+        raise exp.Invalid("ac7_brain") from None
+    return str(target)
+
+
 def trial(brain, src, output, initial, mode):
     env = _environment(
         "CARGO_HOME",
         "RUSTUP_HOME",
-        "CARGO_TARGET_DIR",
         "CARGO_BUILD_JOBS",
         "CARGO_PROFILE_TEST_DEBUG",
         "CARGO_PROFILE_DEV_DEBUG",
         "CARGO_INCREMENTAL",
     )
-    env.setdefault("CARGO_TARGET_DIR", str(brain / "target"))
     env.update(
+        CARGO_TARGET_DIR=_target(brain),
         NEXA_LAB_INITIAL=initial,
         NEXA_LAB_CONCURRENCY="4",
         NEXA_LAB_DECISIONS=str(src),
