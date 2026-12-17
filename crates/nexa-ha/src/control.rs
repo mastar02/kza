@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod confirmation;
+mod room_lighting;
 use confirmation::{Confirmation, Dispatch, EntityVersion};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -438,6 +439,17 @@ impl ServiceInner {
         plan: &EffectPlan,
         epoch: u64,
     ) -> (ActionStatus, Vec<EffectReceipt>, Health) {
+        let sequence = match room_lighting::Sequence::prepare(self, plan, epoch) {
+            Ok(sequence) => sequence,
+            Err(reason) => {
+                return (
+                    ActionStatus::NotSent(reason),
+                    Vec::new(),
+                    Health::Unobserved,
+                );
+            }
+        };
+        let room_deadline = sequence.as_ref().map(|room| room.deadline);
         let celsius = if plan
             .leaves
             .iter()
@@ -456,14 +468,27 @@ impl ServiceInner {
         } else {
             false
         };
-        let versions = match self.preflight_plan(plan, celsius).await {
+        let preflight = self.preflight_plan(plan, celsius);
+        let checked = if let Some(room) = &sequence {
+            tokio::time::timeout_at(room.deadline, preflight)
+                .await
+                .unwrap_or_else(|_| Err(room.blocked()))
+        } else {
+            preflight.await
+        };
+        let versions = match checked {
             Ok(versions) => versions,
             Err((reason, health)) => return (ActionStatus::NotSent(reason), Vec::new(), health),
         };
         let mut effects = Vec::with_capacity(plan.leaves.len());
         let mut dispatched = Vec::with_capacity(plan.leaves.len());
         for (intent, prior) in plan.leaves.iter().zip(versions) {
-            let (status, health) = match self.preflight_leaf(intent, celsius).await {
+            let checked = if let Some(room) = &sequence {
+                room.preflight(intent, &dispatched, &mut effects).await
+            } else {
+                self.preflight_leaf(intent, celsius).await
+            };
+            let (status, health) = match checked {
                 Ok(_) if !self.client.frame().permits_epoch(epoch) => (
                     ActionStatus::NotSent(NotSentReason::AccessDenied),
                     Health::Unobserved,
@@ -503,6 +528,12 @@ impl ServiceInner {
                     health
                 };
                 // Report the untouched remainder, without sending it or retrying the failure.
+                let skipped = match status {
+                    ActionStatus::NotSent(
+                        NotSentReason::StateUnverified | NotSentReason::AccessDenied,
+                    ) if sequence.is_some() => status,
+                    _ => ActionStatus::NotSent(NotSentReason::PriorFailure),
+                };
                 effects.extend(
                     plan.leaves
                         .iter()
@@ -510,19 +541,23 @@ impl ServiceInner {
                         .map(|leaf| EffectReceipt {
                             entity_id: leaf.entity_id.clone(),
                             operation: leaf.operation.name(),
-                            status: ActionStatus::NotSent(NotSentReason::PriorFailure),
+                            status: skipped,
                         }),
                 );
                 if self.confirmation.is_some() {
                     Confirmation::new(&self.client, plan, &dispatched, epoch)
-                        .refresh_partial(&mut effects);
+                        .refresh_partial(&mut effects, room_deadline);
                 }
                 return (overall, effects, health);
             }
         }
-        if let Some(timeout) = self.confirmation
+        let deadline = room_deadline.or_else(|| {
+            self.confirmation
+                .and_then(|t| Instant::now().checked_add(t))
+        });
+        if let Some(deadline) = deadline
             && Confirmation::new(&self.client, plan, &dispatched, epoch)
-                .wait(&mut effects, timeout)
+                .wait_until(&mut effects, deadline)
                 .await
         {
             return (ActionStatus::Confirmed, effects, Health::Healthy);
@@ -665,6 +700,7 @@ mod tests {
     fn completing_overlapping_reservations_reclaims_only_finished_lanes() {
         let plan = |ids: &[&str]| EffectPlan {
             references: Default::default(),
+            room_boundary: None,
             leaves: ids
                 .iter()
                 .map(|id| EffectIntent {

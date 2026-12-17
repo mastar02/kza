@@ -89,8 +89,15 @@ impl<'a> Confirmation<'a> {
 
     // A partial dispatch can use observations already received. Never
     // schedule point reads for an interrupted or rejected plan.
-    pub(super) fn refresh_partial(&self, effects: &mut [EffectReceipt]) {
-        self.refresh(effects, None);
+    pub(super) fn refresh_partial(&self, effects: &mut [EffectReceipt], deadline: Option<Instant>) {
+        self.refresh(effects, deadline);
+    }
+
+    /// The dependent leaf may have waited on an HTTP preflight since the
+    /// prerequisite was confirmed. Require a single coherent frame again.
+    pub(super) fn confirmed_now(&self, effects: &mut [EffectReceipt], deadline: Instant) -> bool {
+        matches!(self.refresh(effects, Some(deadline)), Progress::Complete)
+            && Instant::now() < deadline
     }
 
     // Re-evaluate every leaf against one frame, including at timeout. A
@@ -223,9 +230,15 @@ impl<'a> Confirmation<'a> {
         });
     }
 
-    pub(super) async fn wait(&self, effects: &mut [EffectReceipt], timeout: Duration) -> bool {
+    pub(super) async fn wait_until(
+        &self,
+        effects: &mut [EffectReceipt],
+        deadline: Instant,
+    ) -> bool {
         if self.dispatched.is_empty()
-            || self.dispatched.len() != self.plan.leaves.len()
+            || self.dispatched.len() != effects.len()
+            || (self.dispatched.len() != self.plan.leaves.len()
+                && self.plan.room_boundary != Some(self.dispatched.len()))
             || self
                 .plan
                 .leaves
@@ -234,14 +247,18 @@ impl<'a> Confirmation<'a> {
         {
             return false;
         }
-        let start = Instant::now();
-        let Some(deadline) = start.checked_add(timeout) else {
-            return false;
+        let read_at = deadline.min(Instant::now() + STREAM_GRACE);
+        // A final pass still validates every effect against the same frame.
+        // Prefix reads already ran and may not be issued a second time.
+        let first_pending = if self.dispatched.len() == self.plan.leaves.len() {
+            self.plan.room_boundary.unwrap_or(0)
+        } else {
+            0
         };
         let mut updates = self.client.inner.published.subscribe();
         // Plans already contain at most one leaf per entity. No spawned
         // tasks outlive this deadline or hold the FIFO lanes past it.
-        let mut reads = stream::iter(0..self.plan.leaves.len())
+        let mut reads = stream::iter(first_pending..self.dispatched.len())
             .map(|index| self.read_pending(index, deadline))
             .buffer_unordered(READS_PER_PLAN)
             // Coalesce only results already available in this poll.
@@ -260,7 +277,7 @@ impl<'a> Confirmation<'a> {
             tokio::select! {
                 _ = sleep_until(deadline) => {},
                 update = updates.changed() => if update.is_err() { return false; },
-                _ = sleep_until(start + STREAM_GRACE.min(timeout)), if !started_reads => started_reads = true,
+                _ = sleep_until(read_at), if !started_reads => started_reads = true,
                 result = reads.next(), if started_reads && !finished_reads => match result {
                     Some(points) => self.publish_reads(points, deadline),
                     None => finished_reads = true,
