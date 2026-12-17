@@ -125,6 +125,27 @@ fn possible_echo(request_without_name: &str, segment: &str) -> bool {
     !spoken.is_empty() && request_without_name.starts_with(without_name(&spoken))
 }
 
+/// Chunk only *after* checking the sentence. A space, a provider packet or
+/// a line wrap may separate a predicate from its object or negation.
+fn speech_parts(mut checked: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if checked.is_empty() {
+            return None;
+        }
+        let limit = checked.floor_char_boundary(1024);
+        let cut = checked[..limit]
+            .char_indices()
+            .find_map(|(i, c)| {
+                let end = i + c.len_utf8();
+                (end >= 256 && c.is_whitespace()).then_some(end)
+            })
+            .unwrap_or(limit);
+        let (part, rest) = checked.split_at(cut);
+        checked = rest;
+        Some(part)
+    })
+}
+
 fn parse_llm_home_decision(raw: &str) -> Option<LlmHomeDecision> {
     let clean = strip_json_fences(raw);
     if let Ok(parsed) = serde_json::from_str::<LlmHomeDecision>(clean) {
@@ -731,28 +752,25 @@ impl Brain {
                 for character in chunk.chars() {
                     segment.push(character);
                     reply_buf.push(character);
-                    if (matches!(character, '.' | '!' | '?' | '\n') && segment.len() > 24)
-                        || segment.len() >= 256 && character.is_whitespace()
-                        || segment.len() >= 1024
-                    {
+                    if matches!(character, '.' | '!' | '?') && segment.len() > 24 {
                         if !*started && possible_echo(request, segment) {
                             continue;
                         }
                         // Inspect only the prefix available at this boundary.
                         // A later correction cannot unsay a false success.
-                        if claims_home_change(segment)
-                            || (*started && claims_home_change(reply_buf))
-                        {
+                        if claims_home_change(segment) {
                             withheld = true;
                             return;
                         }
-                        let value = std::mem::take(segment);
-                        if tx.try_send(value).is_err() {
-                            *truncated = true;
-                            cancel.cancel();
-                            return;
+                        for part in speech_parts(segment) {
+                            if tx.try_send(part.to_owned()).is_err() {
+                                *truncated = true;
+                                cancel.cancel();
+                                return;
+                            }
+                            *started = true;
                         }
-                        *started = true;
+                        segment.clear();
                     }
                 }
             };
@@ -812,9 +830,8 @@ impl Brain {
                 segment.clear();
                 reply_buf.clear();
             }
-            if result.is_ok()
-                && !truncated
-                && !cancel.is_cancelled()
+            let complete = result.is_ok() && !truncated && !cancel.is_cancelled();
+            if complete
                 && (withheld || claims_home_change(&segment) || claims_home_change(&reply_buf))
             {
                 // Discard the untrusted exchange, including any prefix, from
@@ -825,16 +842,18 @@ impl Brain {
                 tx.send(WITHOUT_RECEIPT.into())
                     .await
                     .map_err(|_| Status::cancelled("speech stopped"))?;
-            } else if !segment.trim().is_empty() && !truncated && !cancel.is_cancelled() {
+            } else if complete && !segment.trim().is_empty() {
                 if !started && answer(text, &segment) != segment {
                     segment = REPHRASE.into();
                     reply_buf.clone_from(&segment);
                     self.events
                         .update_turn(conversation, json!({"reply": REPHRASE}));
                 }
-                tx.send(segment)
-                    .await
-                    .map_err(|_| Status::cancelled("speech stopped"))?;
+                for part in speech_parts(&segment) {
+                    tx.send(part.to_owned())
+                        .await
+                        .map_err(|_| Status::cancelled("speech stopped"))?;
+                }
             } else if !started && result.is_err() && !cancel.is_cancelled() {
                 self.events
                     .update_turn(conversation, json!({"reply": GENERATION_FAILED}));
@@ -955,6 +974,21 @@ mod tests {
         assert!(!possible_echo(request, "Las aves migran en primavera."));
         assert!(!possible_echo(request, " ... "));
         assert!(!possible_echo(&"a".repeat(1500), &"a".repeat(1024)));
+    }
+
+    #[test]
+    fn speech_chunks_preserve_utf8_and_transport_bounds_after_review() {
+        assert_eq!(speech_parts("").count(), 0);
+        for text in [
+            "Último tren del día.".to_owned(),
+            "Una explicación legítima. ".repeat(74),
+            "🛤".repeat(344),
+            format!("{} Está todo bien.", "a".repeat(1023)),
+        ] {
+            let parts: Vec<_> = speech_parts(&text).collect();
+            assert!(parts.iter().all(|p| !p.is_empty() && p.len() <= 1024));
+            assert_eq!(parts.concat(), text);
+        }
     }
 
     #[test]
