@@ -330,7 +330,7 @@ fn check_sealed_cap(prefix: usize, live: usize, fault: Fault) {
         assert!(reviewed.pcm == expected.samples);
         assert_eq!(reviewed.pcm.as_ptr(), a.clip.samples.as_ptr());
         assert_eq!(
-            reviewed.energy,
+            reviewed.energy.as_ref().map(|v| v.reading()),
             (fault == Fault::None).then_some((12, live as u8, power)),
             "{fault:?}"
         );

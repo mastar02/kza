@@ -30,6 +30,10 @@ impl Scope {
         Self { listener, state }
     }
 
+    pub(super) fn witnesses(&self, state: &watch::Receiver<CaptureControlStatus>) -> bool {
+        self.state.same_channel(state) && self.listener.live()
+    }
+
     fn live(&self, epoch: u64) -> bool {
         let running = {
             let state = self.state.borrow();
@@ -74,7 +78,7 @@ impl Tap {
         }
     }
 
-    fn read(&self) -> Option<Weak<Permit>> {
+    pub(super) fn read(&self) -> Option<Weak<Permit>> {
         Some(self.0.try_lock().ok()?.clone())
     }
 }

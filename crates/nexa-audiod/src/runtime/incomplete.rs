@@ -63,6 +63,7 @@ impl Boundary {
             captured: recording.time,
             vad_voice_ms,
             pcm: &recording.samples,
+            audience: None,
             energy: None,
         })
     }
@@ -112,20 +113,15 @@ impl Rejected<'_> {
     /// Only a previously accepted private diagnostic can receive totals.
     /// Missing stereo evidence never changes the original mono observation.
     pub(super) fn with_cap(mut self, cap: Option<Tail>, clock: &AmbientClock) -> Self {
-        self.energy = cap.and_then(|end| {
-            if self.id != end.id
-                || end.index != clock.frame
-                || clock.generation != Some(end.prefix.generation)
-                || clock.demand.has_changed().ok()?
-            {
-                return None;
-            }
-            end.prefix.capped_energy(
-                end.last,
-                end.samples,
-                self.pcm.len().checked_sub(end.samples)?,
-            )
-        });
+        self.energy = None;
+        if let Some(end) = cap
+            && self.id == end.id
+            && end.index == clock.frame
+            && clock.generation == Some(end.prefix.generation)
+            && matches!(clock.demand.has_changed(), Ok(false))
+        {
+            self.measure(end.prefix, end.last, end.samples);
+        }
         self
     }
 }
