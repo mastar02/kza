@@ -61,7 +61,11 @@ async fn first_permission(width: u32, between: bool) -> (u32, Vec<(u32, u128)>) 
                 check.clear();
             } else {
                 assert_eq!(frozen, Some(FrozenSignal::Zeros));
-                let permitted = check.on_frozen(FrozenSignal::Zeros, true);
+                let permitted = check.on_frozen(
+                    FrozenSignal::Zeros,
+                    true,
+                    !between || rx.between_live_frames(),
+                );
                 if check.task.is_empty() {
                     if let Some((issued, at)) = pending.take() {
                         calls.push((issued, at.elapsed().as_millis()));
@@ -100,8 +104,11 @@ async fn first_permission(width: u32, between: bool) -> (u32, Vec<(u32, u128)>) 
 async fn prompt_and_three_frame_processing_consume_a_fresh_positive() {
     for between in [false, true] {
         assert_eq!(first_permission(1, between).await, (76, vec![(75, 80)]));
-        assert_eq!(first_permission(3, between).await, (76, vec![(75, 238)]));
     }
+    assert_eq!(first_permission(3, false).await, (76, vec![(75, 238)]));
+    // The candidate checks the two newer frames before using a still
+    // valid positive. Neither frame is itself the GPIO time origin.
+    assert_eq!(first_permission(3, true).await, (78, vec![(75, 240)]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -130,7 +137,7 @@ async fn an_idle_gap_after_corroboration_can_use_the_same_gpio_result() {
     // A five-frame burst ends exactly on 75. No self-authorization:
     // first check expires, then a normal retry may use its corroboration.
     let (frame, calls) = first_permission(5, true).await;
-    assert_eq!(calls[0], (75, 396));
+    assert_eq!(calls[0], (75, 400));
     assert_eq!(calls.len(), 2);
     assert!(frame > calls[1].0 && frame < 160);
     assert_eq!(calls[1].1, 20);
@@ -145,14 +152,14 @@ async fn completion_cannot_create_or_extend_a_freeze_proof() {
     ] {
         let probe = Arc::new(Pins::default());
         let mut check = FreezeCheck::new(Some(probe.clone()));
-        assert!(!check.on_frozen(FrozenSignal::Repeated, true));
+        assert!(!check.on_frozen(FrozenSignal::Repeated, true, true));
         assert_eq!(FreezeCheck::completed(Some(&mut check)).await, None);
-        assert!(!check.on_frozen(FrozenSignal::Repeated, true));
+        assert!(!check.on_frozen(FrozenSignal::Repeated, true, true));
         advance(Duration::from_millis(delay)).await;
         probe.release.notify_one();
         assert_eq!(FreezeCheck::completed(Some(&mut check)).await, expected);
         assert_eq!(FreezeCheck::completed(Some(&mut check)).await, None);
-        assert!(!check.on_frozen(FrozenSignal::Repeated, true));
+        assert!(!check.on_frozen(FrozenSignal::Repeated, true, true));
         assert!(check.task.is_empty());
     }
 }

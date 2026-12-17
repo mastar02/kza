@@ -92,8 +92,21 @@ impl FreezeCheck {
     /// The block starting a GPIO check can never authorize its own retirement.
     /// Once a second identical block has arrived, listen for the reply during
     /// the gap before the next block as well as polling it on complete frames.
-    pub(crate) fn on_frozen(&mut self, signal: FrozenSignal, idle: bool) -> bool {
+    pub(crate) fn on_frozen(
+        &mut self,
+        signal: FrozenSignal,
+        idle: bool,
+        at_frontier: bool,
+    ) -> bool {
         let checking = !self.task.is_empty();
+        if checking && idle && !at_frontier {
+            // Do not consume a completed read while newer PCM, EOF or a
+            // discontinuity is pending. Keep the *original* age bound.
+            // Another complete frozen frame may corroborate this check,
+            // whereas a partial read must never carry a previous proof.
+            self.corroborated = None;
+            return false;
+        }
         let permitted = self.permitted(idle);
         self.corroborated = (checking && !self.task.is_empty()).then_some(signal);
         permitted
