@@ -1,4 +1,4 @@
-"""WN10-D. Paired private CPU REVIEW on one temporary Unix socket, synthetic inputs only."""
+"""WN10-J. Measure cold, request-bound preparation and paired synthetic REVIEW."""
 
 import asyncio
 import logging
@@ -19,23 +19,38 @@ import private_literal_rpc_score as score
 import profile_stage as store
 import signal_rpc as sr
 from nexa_ml import offline, review
-from nexa_ml.literal_probe import LiteralProbe
+from nexa_ml.review_literal import ReviewLiteralProbe
 
 
 def receipt(replica):
-    require(type(replica) is int and replica in (1, 2, 3), "rpc_replica")
-    return f"wn10-rpc-h{replica}.json"
+    require(type(replica) is int and replica in score.REPLICAS, "rpc_replica")
+    return f"wn10-rpc-j{replica}.json"
 
 
-class ClockedProbe(LiteralProbe):
-    """Time the real evaluator including cold load. Retain neither arguments nor result."""
+class ClockedProbe(ReviewLiteralProbe):
+    """Observe cold preparation separately, never preload or retain an input."""
 
     def __init__(self, path):
         super().__init__(path)
+        self.preparations = []
         self.times = []
 
+    def prepare(self, *, stop):
+        warm = self.ready
+        if warm:
+            return super().prepare(stop=stop)
+        start = time.perf_counter_ns()
+        result = False
+        try:
+            result = super().prepare(stop=stop)
+            return result
+        finally:
+            self.preparations.append(
+                (start, time.perf_counter_ns(), warm, self.ready, result is True)
+            )
+
     def evaluate(self, pcm, *, stop):
-        warm = self._session is not None
+        warm = self.ready
         start = time.perf_counter_ns()
         result = None
         try:
@@ -47,7 +62,7 @@ class ClockedProbe(LiteralProbe):
                     start,
                     time.perf_counter_ns(),
                     warm,
-                    self._session is not None,
+                    self.ready,
                     result is not None,
                 )
             )
@@ -147,7 +162,7 @@ async def exercise(stub, samples, replica=1):
     return windows, rows
 
 
-def attach(windows, rows, native, logs):
+def attach(windows, rows, native, logs, preparations=()):
     """Match starts, never completions. A late native return still belongs to the old RPC."""
     for lo, hi, i, arm in windows:
         c = rows[i][arm]
@@ -155,19 +170,21 @@ def attach(windows, rows, native, logs):
             if c["status"] == "ok" and lo <= stamp - elapsed * 1_000_000 <= stamp <= hi:
                 require(c["replay"] is None, "rpc_ambiguous_clock")
                 c["replay"] = dict(status=code, ms=ms)
-    for start, end, warm, loaded, returned in native:
-        match = [(i, arm, hi) for lo, hi, i, arm in windows if lo <= start < hi]
-        require(len(match) == 1, "rpc_unattributed_probe")
-        i, arm, cutoff = match[0]
-        c = rows[i][arm]
-        require(c["native"] is None, "rpc_duplicate_probe")
-        c["native"] = dict(
-            ns=end - start,
-            warm=warm,
-            loaded=loaded,
-            returned=returned,
-            late=end > cutoff,
-        )
+    for field, timings in (("prepare", preparations), ("native", native)):
+        for start, end, warm, loaded, returned in timings:
+            match = [(i, arm, lo, hi) for lo, hi, i, arm in windows if lo <= start < hi]
+            require(len(match) == 1, "rpc_unattributed_probe")
+            i, arm, origin, cutoff = match[0]
+            c = rows[i][arm]
+            require(c[field] is None, "rpc_duplicate_probe")
+            c[field] = dict(
+                offset_ns=start - origin,
+                ns=end - start,
+                warm=warm,
+                loaded=loaded,
+                returned=returned,
+                late=end > cutoff,
+            )
     return rows
 
 
@@ -207,7 +224,7 @@ async def worker(root, samples, replica=1):
             runtime.close()
         finally:
             await runtime.review.wait_closed()
-    return attach(windows, rows, probe.times, handler.events)
+    return attach(windows, rows, probe.times, handler.events, probe.preparations)
 
 
 def run(root, inputs_pin, reviews, verify=None, *, replica=1):
@@ -243,7 +260,7 @@ def main(argv=None):
     p.add_argument("root", type=Path)
     p.add_argument("--inputs", required=True)
     p.add_argument("--reviews", nargs=2, required=True)
-    p.add_argument("--replica", type=int, choices=(1, 2, 3), required=True)
+    p.add_argument("--replica", type=int, choices=score.REPLICAS, required=True)
     p.add_argument("--verify")
     args = p.parse_args(argv)
     try:
