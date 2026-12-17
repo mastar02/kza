@@ -18,15 +18,18 @@ fn policy() -> ControlPolicy {
     policy_except(None)
 }
 
-fn policy_except(omit: Option<&str>) -> ControlPolicy {
+fn policy_except(restricted: Option<(&str, &[&str])>) -> ControlPolicy {
     let mut rules = HaControlPolicyConfig::default();
     for id in [A, B, GROUP, COSMOS] {
-        if omit == Some(id) {
-            continue;
+        let actions: &[&str] = match restricted {
+            Some((target, allowed)) if target == id => allowed,
+            _ => &["turn_on", "turn_off"],
+        };
+        if !actions.is_empty() {
+            rules
+                .entities
+                .insert(id.into(), actions.iter().map(|&op| op.into()).collect());
         }
-        rules
-            .entities
-            .insert(id.into(), vec!["turn_on".into(), "turn_off".into()]);
     }
     let members = vec![A.to_owned(), B.to_owned()];
     rules.groups.insert(GROUP.into(), members.clone());
@@ -56,6 +59,7 @@ struct House {
     ha: HaClient,
     control: ControlService,
     deny: Arc<AtomicBool>,
+    omit_group: Arc<AtomicBool>,
     tick: u64,
 }
 
@@ -68,6 +72,8 @@ impl House {
         let mut origin = HaOrigin::start().await;
         let deny = Arc::new(AtomicBool::new(false));
         let blocked = deny.clone();
+        let omit_group = Arc::new(AtomicBool::new(false));
+        let omit = omit_group.clone();
         let revision = AtomicUsize::new(0);
         let group = json!({"entity_id":[A,B]});
         // All start OFF. Even an already-satisfied stop needs a NEW
@@ -92,12 +98,13 @@ impl House {
                 }
                 let mut attrs = group.clone();
                 attrs["revision"] = json!(revision.fetch_add(1, Ordering::SeqCst) + 1);
-                response(200).set_body_json([
+                let rows = [
                     entity(GROUP, "off", attrs),
                     entity(A, "off", json!({})),
                     entity(B, "off", json!({})),
                     entity(COSMOS, "off", json!({})),
-                ])
+                ];
+                response(200).set_body_json(&rows[usize::from(omit.load(Ordering::SeqCst))..])
             })
             .mount(&origin.http)
             .await;
@@ -131,6 +138,7 @@ impl House {
             ha,
             control,
             deny,
+            omit_group,
             tick: 0,
         }
     }
@@ -144,6 +152,8 @@ impl House {
     async fn sent(&self, action: &str, ids: &[&str]) {
         // Inspect every POST, including attempts that missed a registered
         // mock. A correct entity alone does not establish the requested action.
+        // Tokio is frozen even while this future keeps yielding.
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
         loop {
             let trace = self.origin.http.received_requests().await.expect("trace");
             let posts = trace
@@ -166,8 +176,23 @@ impl House {
                 }
                 break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for {action} POSTs: saw {} of {}",
+                posts.len(),
+                ids.len()
+            );
             tokio::task::yield_now().await;
         }
+    }
+
+    async fn no_point_reads(&self) {
+        let trace = self.origin.http.received_requests().await.expect("trace");
+        assert!(
+            trace
+                .iter()
+                .all(|r| r.method.as_str() != "GET" || r.url.path() == "/api/states")
+        );
     }
 
     async fn publish(&mut self, id: &str, state: &str, tag: u64) {
@@ -181,7 +206,7 @@ impl House {
             self.ha
                 .frame()
                 .entity(id, Instant::now())
-                .is_ok_and(|e| e.attributes().get("tag") == Some(&json!(tag)))
+                .is_ok_and(|e| e.state() == state && e.attributes().get("tag") == Some(&json!(tag)))
         })
         .await;
     }
@@ -253,23 +278,29 @@ async fn unavailable_observation_stops_only_the_explicit_room_before_dispatch() 
 
 #[tokio::test]
 async fn missing_any_grant_blocks_the_entire_room_in_either_direction() {
+    const RESTRICTED: [&[&str]; 3] = [&[], &["turn_on"], &["turn_off"]];
     paused(async {
         let house = House::start(false, 60).await;
-        for omit in [A, B, GROUP, COSMOS] {
-            let service = ControlService::with_confirmation(
-                house.ha.clone(),
-                policy_except(Some(omit)),
-                LIMIT,
-            );
-            for op in [Operation::TurnOn, Operation::TurnOff] {
-                let request = req(op.name(), ROOM, op);
-                let receipt = service.execute(request).await.expect("receipt");
-                assert_eq!(
-                    receipt.status,
-                    ActionStatus::NotSent(NotSentReason::Policy(PlanError::Denied)),
-                    "{omit}"
+        for id in [A, B, GROUP, COSMOS] {
+            for allowed in RESTRICTED {
+                let service = ControlService::with_confirmation(
+                    house.ha.clone(),
+                    policy_except(Some((id, allowed))),
+                    LIMIT,
                 );
-                assert!(receipt.effects.is_empty());
+                // The room requires a complete pair of grants on every
+                // entity, even on the side that still has the requested grant.
+                for op in [Operation::TurnOn, Operation::TurnOff] {
+                    let request = req(op.name(), ROOM, op);
+                    let receipt = service.execute(request).await.expect("receipt");
+                    assert_eq!(
+                        receipt.status,
+                        ActionStatus::NotSent(NotSentReason::Policy(PlanError::Denied)),
+                        "{id} {allowed:?} {}",
+                        receipt.operation
+                    );
+                    assert!(receipt.effects.is_empty());
+                }
             }
         }
         house.sent("turn_off", &[]).await;
@@ -301,12 +332,7 @@ async fn both_ws_updates_release_cosmos_once_without_timer_or_point_reads() {
             receipt
         );
         house.sent("turn_on", &[A, B, COSMOS]).await;
-        let trace = house.origin.http.received_requests().await.expect("trace");
-        assert!(
-            trace
-                .iter()
-                .all(|r| r.method.as_str() != "GET" || r.url.path() == "/api/states")
-        );
+        house.no_point_reads().await;
     })
     .await;
 }
@@ -355,18 +381,85 @@ async fn b_alone_never_starts_cosmos_even_at_the_deadline() {
     .await;
 }
 
-#[tokio::test]
-async fn changed_group_at_the_dispatch_tick_cannot_confirm_the_prefix() {
-    paused(async {
+// Hold the final reply of phase one. This makes the first frame seen by
+// Confirmation contain BOTH the invalid group and fresh, matching leaves.
+// A rejection from a second preflight alone must not pass these tests.
+async fn hold_prefix(house: &House, op: &Operation) -> (PendingReceipt, oneshot::Sender<()>) {
+    let start = Instant::now();
+    let on = *op == Operation::TurnOn;
+    let route = if on {
+        "/api/services/light/turn_on"
+    } else {
+        "/api/services/switch/turn_off"
+    };
+    // A and B share a route. Register both gates before either can run.
+    let first = on.then(|| house.origin.hold_next(route));
+    let (arrived, release) = house.origin.hold_next(route);
+    let pending = house.submit(op.clone());
+    if let Some((seen, resume)) = first {
+        seen.await.expect("first light POST");
+        resume.send(()).expect("first light reply");
+    }
+    arrived.await.expect("last prefix POST");
+    house
+        .sent(op.name(), if on { &[A, B] } else { &[COSMOS] })
+        .await;
+    assert_eq!(Instant::now(), start);
+    (pending, release)
+}
+
+async fn assert_blocked(
+    mut house: House,
+    op: Operation,
+    (pending, release): (PendingReceipt, oneshot::Sender<()>),
+    reason: NotSentReason,
+) {
+    let accepted = ActionStatus::Accepted;
+    let blocked = ActionStatus::NotSent(reason);
+    let dispatch_tick = Instant::now();
+    let (ids, expected): (&[&str], _) = if op == Operation::TurnOn {
+        house.publish(A, "on", 1).await;
+        house.publish(B, "on", 2).await;
+        (&[A, B], [accepted, accepted, blocked])
+    } else {
+        house.publish(COSMOS, "off", 1).await;
+        let skipped = if reason == NotSentReason::StateUnverified {
+            blocked
+        } else {
+            ActionStatus::NotSent(NotSentReason::PriorFailure)
+        };
+        (&[COSMOS], [accepted, blocked, skipped])
+    };
+    // The replacement shared the dispatch tick, but each matching leaf
+    // must be strictly newer to exercise the group veto in isolation.
+    assert_eq!(
+        dispatch_tick.elapsed(),
+        Duration::from_millis(ids.len() as u64)
+    );
+    release.send(()).expect("held service reply");
+    let receipt = pending.wait().await.expect("partial");
+    assert_eq!(receipt.status, ActionStatus::Partial);
+    effects(&receipt, op.name(), expected);
+    house.sent(op.name(), ids).await;
+    assert_eq!(
+        house.submit(op.clone()).wait().await.expect("replay"),
+        receipt
+    );
+    house.sent(op.name(), ids).await;
+    house.no_point_reads().await;
+}
+
+async fn group_delta_at_dispatch(state: &str, members: [&str; 2], reason: NotSentReason) {
+    for op in [Operation::TurnOn, Operation::TurnOff] {
         let mut house = House::start(false, 60).await;
-        let pending = house.submit(Operation::TurnOn);
-        house.sent("turn_on", &[A, B]).await;
+        let start = Instant::now();
+        let held = hold_prefix(&house, &op).await;
         // A WS change can be published after dispatch yet carry the same
         // monotonic instant. Keep Tokio frozen until the new frame is visible.
         delta(
             &mut house.ws,
             GROUP,
-            entity(GROUP, "off", json!({"entity_id":[A,"light.foreign"]})),
+            entity(GROUP, state, json!({"entity_id":members})),
         )
         .await;
         wait_for(|| {
@@ -374,24 +467,63 @@ async fn changed_group_at_the_dispatch_tick_cannot_confirm_the_prefix() {
                 .ha
                 .frame()
                 .entity(GROUP, Instant::now())
-                .is_ok_and(|e| e.attributes()["entity_id"][1] == "light.foreign")
+                .is_ok_and(|e| e.state() == state && e.attributes()["entity_id"] == json!(members))
         })
         .await;
-        // Matching lamp reports do not repair a revoked group membership.
-        house.publish(A, "on", 1).await;
-        house.publish(B, "on", 2).await;
-        let receipt = pending.wait().await.expect("partial");
-        assert_eq!(receipt.status, ActionStatus::Partial);
-        house.sent("turn_on", &[A, B]).await;
-        effects(
-            &receipt,
-            "turn_on",
-            [
-                ActionStatus::Accepted,
-                ActionStatus::Accepted,
-                ActionStatus::NotSent(NotSentReason::Policy(PlanError::MembershipChanged)),
-            ],
-        );
+        assert_eq!(Instant::now(), start);
+        assert_blocked(house, op, held, reason).await;
+    }
+}
+
+#[tokio::test]
+async fn changed_group_at_the_dispatch_tick_cannot_confirm_the_prefix() {
+    paused(group_delta_at_dispatch(
+        "off",
+        [A, "light.foreign"],
+        NotSentReason::Policy(PlanError::MembershipChanged),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn unavailable_group_at_the_dispatch_tick_cannot_confirm_the_prefix() {
+    paused(group_delta_at_dispatch(
+        "unavailable",
+        [A, B],
+        NotSentReason::Unavailable,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn group_missing_from_an_earlier_snapshot_cannot_confirm_the_prefix() {
+    paused(async {
+        for op in [Operation::TurnOn, Operation::TurnOff] {
+            let house = House::start(false, 1).await;
+            // No WS deletion and no post-dispatch snapshot: removed() is
+            // false. Exercise the missing reference itself in observable().
+            house.omit_group.store(true, Ordering::SeqCst);
+            let (arrived, resume) = house.origin.hold_next("/api/states");
+            time::advance(Duration::from_millis(1001)).await;
+            arrived.await.expect("refresh in flight");
+            let snapshot = Instant::now();
+            time::advance(Duration::from_millis(1)).await;
+            let start = Instant::now();
+            assert!(frame_has(&house.ha, GROUP, "off"));
+            let held = hold_prefix(&house, &op).await;
+            resume.send(()).expect("snapshot still in flight");
+            wait_for(|| {
+                matches!(
+                    house.ha.frame().entity(GROUP, Instant::now()),
+                    Err(StateReadError::Missing)
+                )
+            })
+            .await;
+            assert_eq!(Instant::now(), start);
+            assert!(snapshot < start);
+            assert_eq!(house.ha.frame().snapshot_age(start), Some(start - snapshot));
+            assert_blocked(house, op, held, NotSentReason::StateUnverified).await;
+        }
     })
     .await;
 }
@@ -490,6 +622,7 @@ async fn late_dependent_post_cannot_extend_the_budget_or_be_replayed() {
                 receipt
             );
             house.sent(op.name(), sent).await;
+            house.no_point_reads().await;
         }
     })
     .await;
