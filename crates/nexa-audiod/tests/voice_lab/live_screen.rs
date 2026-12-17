@@ -87,6 +87,44 @@ mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
 
+    #[test]
+    #[ignore = "requires exactly the synthetic BA7 decision table from live_parity.rows() on stdin"]
+    fn compare_frozen_python_decisions() {
+        use ring::digest::{SHA256, digest};
+        use std::fmt::Write as _;
+        use std::io::Read;
+
+        let mut raw = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(3_021_427)
+            .read_to_end(&mut raw)
+            .unwrap();
+        assert_eq!(raw.len(), 3_021_426);
+        let mut sha = String::with_capacity(64);
+        for byte in digest(&SHA256, &raw).as_ref() {
+            write!(&mut sha, "{byte:02x}").unwrap();
+        }
+        assert_eq!(
+            sha,
+            "8420aea5dc4ed61a070cf3b395ea23f585a7ca727d8bf639e1be9ab5210f8559"
+        );
+        let corpus: Vec<(&str, Option<&str>)> = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(corpus.len(), 56_011);
+        let mut accepted = 0;
+        for (index, (shadow, target)) in corpus.into_iter().enumerate() {
+            assert!(shadow.len() <= 1024);
+            assert_eq!(live_words::literal(shadow), target, "literal at {index}");
+            assert_eq!(
+                live_words::accepts(shadow),
+                target.is_some(),
+                "filter at {index}"
+            );
+            accepted += usize::from(target.is_some());
+        }
+        assert_eq!(accepted, 33_201);
+    }
+
     fn sample(kind: UtteranceKind, text: &str) -> Value {
         json!({"id":"artificial", "dropped":0, "clips":[{"shadow":text,"kind":kind as i32}]})
     }
