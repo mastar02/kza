@@ -15,22 +15,17 @@ const COSMOS: &str = "switch.taller_cosmos";
 const LIMIT: Duration = Duration::from_secs(4);
 
 fn policy() -> ControlPolicy {
-    policy_except(None)
+    policy_with(|_| {})
 }
 
-fn policy_except(restricted: Option<(&str, &[&str])>) -> ControlPolicy {
+fn policy_with(restrict: impl FnOnce(&mut HaControlPolicyConfig)) -> ControlPolicy {
     let mut rules = HaControlPolicyConfig::default();
     for id in [A, B, GROUP, COSMOS] {
-        let actions: &[&str] = match restricted {
-            Some((target, allowed)) if target == id => allowed,
-            _ => &["turn_on", "turn_off"],
-        };
-        if !actions.is_empty() {
-            rules
-                .entities
-                .insert(id.into(), actions.iter().map(|&op| op.into()).collect());
-        }
+        rules
+            .entities
+            .insert(id.into(), vec!["turn_on".into(), "turn_off".into()]);
     }
+    restrict(&mut rules);
     let members = vec![A.to_owned(), B.to_owned()];
     rules.groups.insert(GROUP.into(), members.clone());
     rules.room_lighting.insert(
@@ -98,13 +93,12 @@ impl House {
                 }
                 let mut attrs = group.clone();
                 attrs["revision"] = json!(revision.fetch_add(1, Ordering::SeqCst) + 1);
-                let rows = [
-                    entity(GROUP, "off", attrs),
-                    entity(A, "off", json!({})),
-                    entity(B, "off", json!({})),
-                    entity(COSMOS, "off", json!({})),
-                ];
-                response(200).set_body_json(&rows[usize::from(omit.load(Ordering::SeqCst))..])
+                let mut rows = Vec::with_capacity(4);
+                if !omit.load(Ordering::SeqCst) {
+                    rows.push(entity(GROUP, "off", attrs));
+                }
+                rows.extend([A, B, COSMOS].map(|id| entity(id, "off", json!({}))));
+                response(200).set_body_json(rows)
             })
             .mount(&origin.http)
             .await;
@@ -186,24 +180,15 @@ impl House {
         }
     }
 
-    async fn snapshot_count(&self) -> usize {
-        self.origin
-            .http
-            .received_requests()
-            .await
-            .expect("trace")
-            .iter()
-            .filter(|r| r.method == "GET" && r.url.path() == "/api/states")
-            .count()
-    }
-
-    async fn no_point_reads(&self) {
+    async fn only_snapshots(&self, expected: usize) {
         let trace = self.origin.http.received_requests().await.expect("trace");
-        assert!(
-            trace
-                .iter()
-                .all(|r| r.method.as_str() != "GET" || r.url.path() == "/api/states")
-        );
+        let mut count = 0;
+        for request in trace.iter().filter(|r| r.method == "GET") {
+            assert_eq!(request.url.path(), "/api/states");
+            assert_eq!(request.url.query(), None);
+            count += 1;
+        }
+        assert_eq!(count, expected);
     }
 
     async fn publish(&mut self, id: &str, state: &str, tag: u64) {
@@ -289,16 +274,31 @@ async fn unavailable_observation_stops_only_the_explicit_room_before_dispatch() 
 
 #[tokio::test]
 async fn missing_any_grant_blocks_the_entire_room_in_either_direction() {
-    const RESTRICTED: [&[&str]; 3] = [&[], &["turn_on"], &["turn_off"]];
+    // Direct construction exercises the policy even for inputs the config
+    // loader rejects, e.g. an explicit empty list or unsupported operation.
+    const RESTRICTED: [Option<&[&str]>; 7] = [
+        None,
+        Some(&[]),
+        Some(&["turn_on"]),
+        Some(&["turn_off"]),
+        Some(&["turn_on", "turn_on"]),
+        Some(&["turn_off", "turn_off"]),
+        Some(&["turn_on", "toggle"]),
+    ];
     paused(async {
         let house = House::start(false, 60).await;
         for id in [A, B, GROUP, COSMOS] {
             for allowed in RESTRICTED {
-                let service = ControlService::with_confirmation(
-                    house.ha.clone(),
-                    policy_except(Some((id, allowed))),
-                    LIMIT,
-                );
+                let restricted = policy_with(|rules| {
+                    assert!(rules.entities.remove(id).is_some(), "unknown fixture {id}");
+                    if let Some(actions) = allowed {
+                        rules
+                            .entities
+                            .insert(id.into(), actions.iter().map(|&op| op.into()).collect());
+                    }
+                });
+                let service =
+                    ControlService::with_confirmation(house.ha.clone(), restricted, LIMIT);
                 // The room requires a complete pair of grants on every
                 // entity, even on the side that still has the requested grant.
                 for op in [Operation::TurnOn, Operation::TurnOff] {
@@ -315,6 +315,7 @@ async fn missing_any_grant_blocks_the_entire_room_in_either_direction() {
             }
         }
         house.sent("turn_off", &[]).await;
+        house.only_snapshots(2).await;
     })
     .await;
 }
@@ -343,7 +344,7 @@ async fn both_ws_updates_release_cosmos_once_without_timer_or_point_reads() {
             receipt
         );
         house.sent("turn_on", &[A, B, COSMOS]).await;
-        house.no_point_reads().await;
+        house.only_snapshots(2).await;
     })
     .await;
 }
@@ -392,10 +393,8 @@ async fn b_alone_never_starts_cosmos_even_at_the_deadline() {
     .await;
 }
 
-// Hold the final reply of phase one. This makes the first frame seen by
-// Confirmation contain BOTH the invalid group and fresh, matching leaves.
-// A rejection from a second preflight alone is insufficient evidence:
-// assert_blocked also checks that every dispatched leaf remains Accepted.
+// Hold the final reply of phase one until the chosen group frame and all
+// matching prefix observations are visible together to Confirmation.
 async fn hold_prefix(house: &House, op: &Operation) -> (PendingReceipt, oneshot::Sender<()>) {
     let start = Instant::now();
     let on = *op == Operation::TurnOn;
@@ -410,6 +409,7 @@ async fn hold_prefix(house: &House, op: &Operation) -> (PendingReceipt, oneshot:
     let pending = house.submit(op.clone());
     if let Some((seen, resume)) = first {
         seen.await.expect("first light POST");
+        house.sent(op.name(), &[A]).await;
         resume.send(()).expect("first light reply");
     }
     arrived.await.expect("last prefix POST");
@@ -420,45 +420,52 @@ async fn hold_prefix(house: &House, op: &Operation) -> (PendingReceipt, oneshot:
     (pending, release)
 }
 
+// Every leaf must be newer than its dispatch, even when its state was
+// already correct. The positive control uses the same ticks and gates.
+async fn matching_prefix(house: &mut House, op: &Operation) -> &'static [&'static str] {
+    if *op == Operation::TurnOn {
+        house.publish(A, "on", 1).await;
+        house.publish(B, "on", 2).await;
+        &[A, B]
+    } else {
+        house.publish(COSMOS, "off", 1).await;
+        &[COSMOS]
+    }
+}
+
 async fn assert_blocked(
     mut house: House,
     op: Operation,
     (pending, release): (PendingReceipt, oneshot::Sender<()>),
     reason: NotSentReason,
+    snapshots: usize,
 ) {
     let accepted = ActionStatus::Accepted;
     let blocked = ActionStatus::NotSent(reason);
     let dispatch_tick = Instant::now();
-    let previous = house.snapshot_count().await;
-    let (ids, expected): (&[&str], _) = if op == Operation::TurnOn {
-        house.publish(A, "on", 1).await;
-        house.publish(B, "on", 2).await;
-        (&[A, B], [accepted, accepted, blocked])
+    house.only_snapshots(snapshots).await;
+    let ids = matching_prefix(&mut house, &op).await;
+    let expected = if op == Operation::TurnOn {
+        [accepted, accepted, blocked]
     } else {
-        house.publish(COSMOS, "off", 1).await;
-        // StateUnverified applies to the whole room, whereas a specific
-        // unavailable prerequisite leaves the rest skipped as PriorFailure.
+        // The room sequence propagates StateUnverified to every skipped
+        // effect. A membership or availability failure applies to the next
+        // effect only, with PriorFailure on the remaining lamp.
         let skipped = if reason == NotSentReason::StateUnverified {
             blocked
         } else {
             ActionStatus::NotSent(NotSentReason::PriorFailure)
         };
-        (&[COSMOS], [accepted, blocked, skipped])
+        [accepted, blocked, skipped]
     };
-    // The replacement shared the dispatch tick, but each matching leaf
-    // must be strictly newer to exercise the group veto in isolation.
-    assert_eq!(
-        dispatch_tick.elapsed(),
-        Duration::from_millis(ids.len() as u64)
-    );
+    let elapsed = Duration::from_millis(ids.len() as u64);
+    assert_eq!(dispatch_tick.elapsed(), elapsed);
     release.send(()).expect("held service reply");
     let receipt = pending.wait().await.expect("partial");
-    assert_eq!(
-        dispatch_tick.elapsed(),
-        Duration::from_millis(ids.len() as u64)
-    );
-    assert_eq!(house.snapshot_count().await, previous);
+    assert_eq!(dispatch_tick.elapsed(), elapsed);
     assert_eq!(receipt.status, ActionStatus::Partial);
+    // refresh_partial rechecks the prefix after a failed preflight. Assert
+    // that its matching leaves are still Accepted, never Confirmed.
     effects(&receipt, op.name(), expected);
     house.sent(op.name(), ids).await;
     assert_eq!(
@@ -466,7 +473,31 @@ async fn assert_blocked(
         receipt
     );
     house.sent(op.name(), ids).await;
-    house.no_point_reads().await;
+    house.only_snapshots(snapshots).await;
+    assert_eq!(dispatch_tick.elapsed(), elapsed);
+}
+
+async fn same_tick_group(house: &mut House, state: &str, members: [&str; 2]) {
+    // Tag the frame so an unchanged group cannot satisfy the barrier with
+    // its startup snapshot. Keep Tokio frozen until the WS delta is visible.
+    delta(
+        &mut house.ws,
+        GROUP,
+        entity(GROUP, state, json!({"entity_id":members, "tag":7})),
+    )
+    .await;
+    wait_for(|| {
+        house
+            .ha
+            .frame()
+            .entity(GROUP, Instant::now())
+            .is_ok_and(|e| {
+                e.state() == state
+                    && e.attributes()["entity_id"] == json!(members)
+                    && e.attributes().get("tag") == Some(&json!(7))
+            })
+    })
+    .await;
 }
 
 async fn group_delta_at_dispatch(state: &str, members: [&str; 2], reason: NotSentReason) {
@@ -474,25 +505,43 @@ async fn group_delta_at_dispatch(state: &str, members: [&str; 2], reason: NotSen
         let mut house = House::start(false, 60).await;
         let start = Instant::now();
         let held = hold_prefix(&house, &op).await;
-        // A WS change can be published after dispatch yet carry the same
-        // monotonic instant. Keep Tokio frozen until the new frame is visible.
-        delta(
-            &mut house.ws,
-            GROUP,
-            entity(GROUP, state, json!({"entity_id":members})),
-        )
-        .await;
-        wait_for(|| {
-            house
-                .ha
-                .frame()
-                .entity(GROUP, Instant::now())
-                .is_ok_and(|e| e.state() == state && e.attributes()["entity_id"] == json!(members))
-        })
-        .await;
+        same_tick_group(&mut house, state, members).await;
         assert_eq!(Instant::now(), start);
-        assert_blocked(house, op, held, reason).await;
+        assert_blocked(house, op, held, reason, 2).await;
     }
+}
+
+#[tokio::test]
+async fn valid_group_at_the_dispatch_tick_confirms_the_same_prefix() {
+    paused(async {
+        for op in [Operation::TurnOn, Operation::TurnOff] {
+            let mut house = House::start(false, 60).await;
+            let start = Instant::now();
+            let (pending, release) = hold_prefix(&house, &op).await;
+            same_tick_group(&mut house, "off", [A, B]).await;
+            assert_eq!(Instant::now(), start);
+            let ids = matching_prefix(&mut house, &op).await;
+            assert_eq!(start.elapsed(), Duration::from_millis(ids.len() as u64));
+            house.sent(op.name(), ids).await;
+            release.send(()).expect("held service reply");
+            let on = op == Operation::TurnOn;
+            let order = if on { [A, B, COSMOS] } else { [COSMOS, A, B] };
+            house.sent(op.name(), &order).await;
+            if on {
+                house.publish(COSMOS, "on", 3).await;
+            } else {
+                house.publish(A, "off", 2).await;
+                house.publish(B, "off", 3).await;
+            }
+            let receipt = pending.wait().await.expect("receipt");
+            assert_eq!(start.elapsed(), Duration::from_millis(3));
+            assert_eq!(receipt.status, ActionStatus::Confirmed);
+            effects(&receipt, op.name(), [ActionStatus::Confirmed; 3]);
+            house.sent(op.name(), &order).await;
+            house.only_snapshots(2).await;
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -542,7 +591,9 @@ async fn group_missing_from_an_earlier_snapshot_cannot_confirm_the_prefix() {
             assert_eq!(Instant::now(), start);
             assert!(snapshot < start);
             assert_eq!(house.ha.frame().snapshot_age(start), Some(start - snapshot));
-            assert_blocked(house, op, held, NotSentReason::StateUnverified).await;
+            house.omit_group.store(false, Ordering::SeqCst);
+            // Exactly the two startup snapshots and the held refresh.
+            assert_blocked(house, op, held, NotSentReason::StateUnverified, 3).await;
         }
     })
     .await;
@@ -642,7 +693,7 @@ async fn late_dependent_post_cannot_extend_the_budget_or_be_replayed() {
                 receipt
             );
             house.sent(op.name(), sent).await;
-            house.no_point_reads().await;
+            house.only_snapshots(2).await;
         }
     })
     .await;
