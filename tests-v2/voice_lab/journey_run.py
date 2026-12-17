@@ -118,7 +118,7 @@ def _decode(cases, data, receipts, reads):
     # never passed to locked() as its optional digest.
     pins = {OUTPUTS[0]: sha(receipts), OUTPUTS[1]: sha(reads)}
     require(data == encode(dict(fixed, native=perf, files=pins)), "fj_origin")
-    observations = src.rows(receipts, order)
+    observations = src.rows(receipts, order, test=fixed["binary"]["test"])
     calls = storage.record(reads, "fj_asr")
     require(reads == encode(calls), "fj_asr")
     check_calls(calls)
@@ -151,11 +151,15 @@ def verified(root, folder, pin, cases=None):
         data = storage.locked(folder / OUTPUTS[-1], pin)
         if cases is None:
             cases = src.bank(root)
-        result = _decode(
+        cases, rows, calls, index = _decode(
             cases, data, *(storage.locked(folder / k) for k in OUTPUTS[:2])
         )
         require(_stamp(root, folder) == before, "fj_changed")
-        return result
+        # Scorers accept r1 only. Keep the authenticated B bytes and its test
+        # identity unchanged, adapting the in-memory view only after replay.
+        if index["binary"]["test"] == src.MARGIN_TEST:
+            rows = [dict(r, schema=src.SCHEMA) for r in rows]
+        return cases, rows, calls, index
 
 
 DONE = re.compile(
@@ -164,15 +168,16 @@ DONE = re.compile(
 )
 
 
-async def native(binary, runtime, env, count):
+async def native(binary, runtime, env, count, *, test=src.TEST):
     require(type(count) is int and 1 <= count <= 80, "fj_batch")
+    src.wire_schema(test)
     t = time.perf_counter_ns()
     start = resource.getrusage(resource.RUSAGE_CHILDREN)
     child = await asyncio.create_subprocess_exec(
         str(binary),
         "--ignored",
         "--exact",
-        src.TEST,
+        test,
         "--test-threads=1",
         "--nocapture",
         stdin=asyncio.subprocess.DEVNULL,
@@ -238,7 +243,7 @@ async def native(binary, runtime, env, count):
     )
 
 
-async def measure(root, binary, order):
+async def measure(root, binary, order, *, test=src.TEST):
     import journey_asr
 
     with tempfile.TemporaryDirectory(prefix="fj1-", dir="/tmp") as tmp:
@@ -248,7 +253,7 @@ async def measure(root, binary, order):
             data = encode(order)
             storage.publish(runtime / "input.json", data)
             env = src.environment(root, runtime, sha(data))
-            perf = await native(binary, runtime, env, len(order))
+            perf = await native(binary, runtime, env, len(order), test=test)
             async with asyncio.timeout(20):
                 while True:
                     calls = service.snapshot()
@@ -262,11 +267,15 @@ async def measure(root, binary, order):
             "fj_runtime",
         )
         raw = storage.locked(runtime / "receipts.jsonl")
-        src.rows(raw, order)
+        src.rows(raw, order, test=test)
         return perf, raw, encode(calls)
 
 
-async def run(root, out, wt, binary, revision, pin, options, *, preflight=False):
+async def run(
+    root, out, wt, binary, revision, pin, options, *, preflight=False, late_prefix=False
+):
+    require(type(late_prefix) is bool, "fj_binary_args")
+    test = src.MARGIN_TEST if late_prefix else src.TEST
     require(
         isinstance(root, Path)
         and isinstance(out, Path)
@@ -280,7 +289,8 @@ async def run(root, out, wt, binary, revision, pin, options, *, preflight=False)
         cases = src.bank(root)
         order = src.schedule(cases, options)
         src.native_assets(root)
-        target = src.target(wt, binary, revision, pin)
+        target = src.target(wt, binary, revision, pin, test=test)
+        require(target["test"] == test, "fj_binary")
         return cases, order, src.identity(source(), target, options, order)
 
     with _evidence():
@@ -288,7 +298,7 @@ async def run(root, out, wt, binary, revision, pin, options, *, preflight=False)
         original = encode(index)
         if preflight:
             return sha(original)
-        perf, raw, reads = await measure(root, binary, order)
+        perf, raw, reads = await measure(root, binary, order, test=test)
         require(original == encode(index) == encode(attest()[2]), "fj_changed")
         require(sha(encode(order)) == index["schedule"], "fj_changed")
         files = {OUTPUTS[0]: raw, OUTPUTS[1]: reads}
@@ -331,6 +341,11 @@ def main():
     p.add_argument("--model", choices=src.MODELS, default="silent")
     p.add_argument("--fault", choices=src.FAULTS, default="none")
     p.add_argument("--preflight", action="store_true")
+    p.add_argument(
+        "--late-prefix",
+        action="store_true",
+        help="Usar sólo la prueba sintética B de LP5",
+    )
     p.add_argument("--verify")
     args = p.parse_args()
     try:
@@ -340,6 +355,7 @@ def main():
         if args.verify is not None:
             require(
                 not args.preflight
+                and not args.late_prefix
                 and options == src.DEFAULTS
                 and all(
                     x is None for x in (args.wt, args.binary, args.revision, args.pin)
@@ -363,6 +379,7 @@ def main():
                         args.pin,
                         options,
                         preflight=args.preflight,
+                        late_prefix=args.late_prefix,
                     )
                 )
             )

@@ -17,6 +17,9 @@ import profile_stage as storage
 MATRIX = "51e384d8b23f6bce0794729e4febe66f0ec7bc0679df901ee62ac0d572c77d6d"
 ASSETS = "44fa430a1f83fe453e65848fd15c3dccdda70f5aaf36cda7fcd98e0e0a9d2ed8"
 TEST = "journey::live_synthetic_house"
+MARGIN_TEST = "journey::live_synthetic_margin"
+SCHEMA = "nexa-synthetic-journey-r1"
+MARGIN_SCHEMA = "nexa-synthetic-journey-lp5-b-r1"
 SCENES = ("solo", "delayed", "tie")
 FAULTS = ("none", "reject_first", "ignore_first")
 MODELS = ("silent", "turn_on", "turn_off")
@@ -141,7 +144,14 @@ def git(wt, *args):
         raise exp.Invalid("fj_checkout") from None
 
 
-def target(wt: Path, binary: Path, revision: str, pin: str):
+def wire_schema(test):
+    """Closed correspondence between an exact libtest name and every raw row."""
+    require(type(test) is str and test in (TEST, MARGIN_TEST), "fj_binary")
+    return MARGIN_SCHEMA if test == MARGIN_TEST else SCHEMA
+
+
+def target(wt: Path, binary: Path, revision: str, pin: str, *, test=TEST):
+    wire_schema(test)
     require(
         provenance.revision(revision) and provenance.digest(pin),
         "fj_binary_pin",
@@ -177,7 +187,7 @@ def target(wt: Path, binary: Path, revision: str, pin: str):
         and Path(git(wt, "rev-parse", "--show-toplevel")) == wt,
         "fj_checkout",
     )
-    return dict(git=revision, sha256=pin, test=TEST, path=relative)
+    return dict(git=revision, sha256=pin, test=test, path=relative)
 
 
 def environment(root, runtime, pin):
@@ -196,7 +206,8 @@ def environment(root, runtime, pin):
     )
 
 
-def rows(raw, order):
+def rows(raw, order, *, test=TEST):
+    schema = wire_schema(test)
     require(
         type(raw) is bytes
         and 0 < len(raw) <= storage.LIMIT
@@ -215,7 +226,7 @@ def rows(raw, order):
         and all(
             type(r) is dict
             and r.keys() == fields
-            and r["schema"] == "nexa-synthetic-journey-r1"
+            and r["schema"] == schema
             and encode(r["case"]) == encode(c)
             and type(r["origin_ms"]) is type(r["end_ms"]) is type(r["offset_ms"]) is int
             and 0 < r["origin_ms"] <= r["end_ms"] < 2**64
@@ -255,7 +266,11 @@ def rows(raw, order):
 
 def identity(source, target_info, options, order):
     provenance.source(source)
-    provenance.binary(target_info, TEST)
+    require(type(target_info) is dict, "fj_binary")
+    test = target_info.get("test")
+    wire_schema(test)
+    provenance.binary(target_info, test)
+    require(test == TEST or source["git"] != provenance.PRODUCER, "fj_producer")
     return dict(
         schema="nexa-synthetic-fj1-acquisition-v1",
         source=source,

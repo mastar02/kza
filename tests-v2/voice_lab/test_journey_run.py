@@ -207,19 +207,35 @@ def fake(tmp_path, monkeypatch):
     cases = bank(2)
     order = src.schedule(cases, opts)
     raw = b"".join(encode(row(o)) for o in order)
+    margin = b"".join(
+        encode(dict(row(o), schema="nexa-synthetic-journey-lp5-b-r1")) for o in order
+    )
     script = (
         b"""#!/bin/sh
 set -eu
+test "$#" = 5
 test "$1" = '--ignored'
 test "$2" = '--exact'
-test "$3" = 'journey::live_synthetic_house'
+test "$4" = '--test-threads=1'
+test "$5" = '--nocapture'
 test "$NEXA_FJ_RUN" = "$PWD"
 test -f input.json
 umask 077
+case "$3" in
+journey::live_synthetic_house)
 cat > receipts.jsonl <<'OBS'
 """
         + raw
         + b"""OBS
+;;
+journey::live_synthetic_margin)
+cat > receipts.jsonl <<'OBS'
+"""
+        + margin
+        + b"""OBS
+;;
+*) exit 7 ;;
+esac
 echo canary
 echo 'test result: ok. 1 passed; 0 failed;'
 """
@@ -445,8 +461,8 @@ async def test_resealed_outputs_and_genuine_failed_attempts(fake):
 async def test_no_publication_for_malformed_or_mutated_measurement(fake, monkeypatch):
     measure = run.measure
 
-    async def broken(root, binary, order):
-        perf, raw, reads = await measure(root, binary, order)
+    async def broken(root, binary, order, *, test):
+        perf, raw, reads = await measure(root, binary, order, test=test)
         return dict(perf, cpu_sys_s=float("nan")), raw, reads
 
     monkeypatch.setattr(run, "measure", broken)
@@ -454,8 +470,8 @@ async def test_no_publication_for_malformed_or_mutated_measurement(fake, monkeyp
         await run.run(*fake)
     assert not fake[1].exists()
 
-    async def mutated(root, binary, order):
-        result = await measure(root, binary, order)
+    async def mutated(root, binary, order, *, test):
+        result = await measure(root, binary, order, test=test)
         # Same requested cases but changed options in the original mutable map.
         fake[-1]["initial"] = "off_off"
         return result
@@ -540,3 +556,149 @@ def test_cli_does_not_echo_internal_diagnostics(monkeypatch, capsys):
         assert run.main() == 1
         expected = "fj_drain" if error.args == ("fj_drain",) else "fj_failure"
         assert capsys.readouterr() == ("", expected + "\n")
+
+
+def test_lp5_cli_one_binary_two_separate_authenticated_wire_formats(
+    fake, monkeypatch, capsys
+):
+    root, out, wt, binary, git, pin, opts = fake
+    monkeypatch.setattr(os, "umask", lambda _: None)
+    monkeypatch.setattr(run.resource, "setrlimit", lambda *_: None)
+    monkeypatch.setenv("NEXA_FJ_LATE_PREFIX", "1")
+    args = ["--wt", str(wt), "--binary", str(binary), "--revision", git, "--pin", pin]
+
+    def cli(folder, *extra):
+        monkeypatch.setattr(
+            run.sys, "argv", ["journey_run.py", str(root), str(folder), *extra]
+        )
+        assert run.main() == 0
+        stdout, stderr = capsys.readouterr()
+        assert stderr == "" and provenance.digest(stdout.strip())
+        return stdout.strip()
+
+    expected = src.schedule(bank(2), opts)
+    a = cli(out, *args, "--preflight")
+    b = cli(out, *args, "--late-prefix", "--preflight")
+    assert a != b and not out.exists()
+    assert "NEXA_FJ_LATE_PREFIX" not in src.environment(root, root, pin)
+    for folder, selector, test, schema, pre in (
+        (out, [], "journey::live_synthetic_house", "nexa-synthetic-journey-r1", a),
+        (
+            root / "fj1-b",
+            ["--late-prefix"],
+            "journey::live_synthetic_margin",
+            "nexa-synthetic-journey-lp5-b-r1",
+            b,
+        ),
+    ):
+        seal = cli(folder, *args, *selector)
+        path = folder / "receipts.jsonl"
+        raw = path.read_bytes()
+        assert raw == b"".join(encode(dict(row(c), schema=schema)) for c in expected)
+        assert cli(folder, "--verify", seal) == seal
+        _, rows, calls, index = run.verified(root, folder, seal)
+        assert rows == [row(c) for c in expected] and calls == registry()
+        assert index["binary"] == dict(src.target(wt, binary, git, pin), test=test)
+        assert index["options"] == opts and index["files"][path.name] == sha(raw)
+        fixed = {k: v for k, v in index.items() if k not in ("native", "files")}
+        assert sha(encode(fixed)) == pre and sha(encode(index)) == seal
+        assert all(r["schema"] == schema for r in src.rows(raw, expected, test=test))
+        rows[0]["schema"] = "canary"
+        assert path.read_bytes() == raw
+        monkeypatch.setattr(
+            run.sys,
+            "argv",
+            [
+                "journey_run.py",
+                str(root),
+                str(folder),
+                "--verify",
+                seal,
+                "--late-prefix",
+            ],
+        )
+        assert run.main() == 1 and capsys.readouterr() == ("", "fj_verify_mode\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [False, True])
+async def test_no_relabelling_or_mixing_even_after_resealing(fake, late):
+    root, out, *_ = fake
+    seal = await run.run(*fake, late_prefix=late)
+    _, rows, _, index = run.verified(root, out, seal)
+    current, other = (
+        (src.MARGIN_TEST, src.TEST) if late else (src.TEST, src.MARGIN_TEST)
+    )
+    assert index["binary"]["test"] == current
+    schema, unexpected = map(src.wire_schema, (current, other))
+    good = [dict(r, schema=schema) for r in rows]
+    wrong = [dict(r, schema=unexpected) for r in rows]
+    for label, data in (
+        (current, wrong),
+        (current, [good[0], wrong[1]]),
+        (current, [wrong[0], good[1]]),
+        (other, good),
+        (current + "-suffix", good),
+        (None, good),
+        (True, good),
+    ):
+        raw = b"".join(map(encode, data))
+        index["binary"]["test"] = label
+        index["files"]["receipts.jsonl"] = sha(raw)
+        encoded = encode(index)
+        (out / "receipts.jsonl").write_bytes(raw)
+        (out / "index.json").write_bytes(encoded)
+        with pytest.raises(Invalid):
+            run.verified(root, out, sha(encoded))
+
+
+@pytest.mark.asyncio
+async def test_well_formed_historical_source_cannot_attest_margin(fake, monkeypatch):
+    root, out, *_ = fake
+    # Simulate an otherwise completely recognized historical source and
+    # historical ASR. Only its inability to emit LP5 should exclude it.
+    historical = source(provenance.PRODUCER)
+    monkeypatch.setattr(provenance, "SOURCE", sha(encode(historical)))
+    monkeypatch.setattr(
+        provenance, "WORKER", sha(encode(registry()["identity"]["sources"]))
+    )
+    monkeypatch.setattr(run, "source", lambda: historical)
+    with pytest.raises(Invalid, match="fj_producer"):
+        await run.run(*fake, late_prefix=True, preflight=True)
+    assert not out.exists()
+    seal = await run.run(*fake)
+    _, rows, _, index = run.verified(root, out, seal)
+    assert index["binary"]["test"] == src.TEST
+    index["binary"]["test"] = src.MARGIN_TEST
+    raw = b"".join(encode(dict(r, schema=src.MARGIN_SCHEMA)) for r in rows)
+    index["files"]["receipts.jsonl"] = sha(raw)
+    encoded = encode(index)
+    (out / "index.json").write_bytes(encoded)
+    (out / "receipts.jsonl").write_bytes(raw)
+    with pytest.raises(Invalid, match="fj_producer"):
+        run.verified(root, out, sha(encoded))
+
+
+@pytest.mark.asyncio
+async def test_reject_unbound_name_and_schema_before_publication(fake, monkeypatch):
+    root, out, wt, binary, *_ = fake
+    with pytest.raises(Invalid, match="fj_binary"):
+        await run.native(binary, root, {}, 2, test="journey::live_synthetic")
+    with pytest.raises(Invalid, match="fj_binary_args"):
+        await run.run(*fake, late_prefix=1)
+    before = binary.read_bytes()
+    binary.write_bytes(before.replace(src.MARGIN_SCHEMA.encode(), src.SCHEMA.encode()))
+    drifted = (*fake[:5], sha(binary.read_bytes()), fake[-1])
+    with pytest.raises(Invalid, match="fj_alignment"):
+        await run.run(*drifted, late_prefix=True)
+    assert not out.exists()
+    binary.write_bytes(before)
+    target = src.target
+
+    def switched(*args, **kwargs):
+        return dict(target(*args, **kwargs), test=src.TEST)
+
+    monkeypatch.setattr(src, "target", switched)
+    with pytest.raises(Invalid, match="fj_binary"):
+        await run.run(*fake, preflight=True, late_prefix=True)
+    assert not out.exists()
