@@ -630,22 +630,47 @@ _HF4_FLOOR = dict.fromkeys(range(1, len(_FLOOR) + 1), 0)
 _HF5_FLOOR = {**_HF4_FLOOR, 8: 2}
 _HF6_FLOOR = {**_HF5_FLOOR, 9: 2}
 _HF9_FLOOR = {**_HF6_FLOOR, 10: 2}
+_HF10_FLOOR = {**_HF9_FLOOR, 11: 2}
 _FLOOR_WIRES = {
     "hf4": _HF4_FLOOR,
     "hf5": _HF5_FLOOR,
     "hf6": _HF6_FLOOR,
     "hf9": _HF9_FLOOR,
-    "hf10": {**_HF9_FLOOR, 11: 2},
+    "hf10": _HF10_FLOOR,
+    "hf12": {**_HF10_FLOOR, 12: 2},
 }
 _PEER_VOICE = ("opportunities", "assessed", "speech_like")
 _SOFT_PAIRS = ("soft_frames", "soft_peer_raised", "soft_peer_strong")
 _PEER_WIRES = dict.fromkeys((1, 2, 3), 0)
+_RAW_PAIRS = (
+    "live_zero",
+    "live_unit",
+    "peer_zero",
+    "peer_unit",
+    "both_floor",
+    "mismatch",
+    "live_varying",
+    "live_raised",
+    "live_strong",
+    "peer_varying",
+    "peer_raised",
+    "peer_strong",
+    "during_floor_varying",
+    "during_floor_raised",
+    "during_floor_strong",
+    "during_zero_varying",
+)
+_RAW_WIRES = dict.fromkeys(range(1, len(_RAW_PAIRS) + 1), 0)
 
 
-def _coverage_version(starts, floor, peer_voice, early_voice, soft, soft_voice=False):
-    modes = (starts, floor, peer_voice, early_voice, soft, soft_voice)
+def _coverage_version(
+    starts, floor, peer_voice, early_voice, soft, soft_voice=False, raw_pairs=False
+):
+    modes = (starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs)
     if any(type(flag) is not bool for flag in modes) or sum(modes) > 1:
         raise ValueError()
+    if raw_pairs:
+        return "hf12"
     if soft_voice:
         return "hf10"
     if soft:
@@ -683,11 +708,67 @@ def _peer_counts(data, lower, upper, names=_PEER_VOICE):
     return dict(zip(names, counts, strict=True))
 
 
+def _raw_pair_counts(data, paired, low):
+    row = singular(fields(data, _RAW_WIRES))
+    counts = [number(row.get(tag, 0)) for tag in _RAW_WIRES]
+    live_zero, live_unit, peer_zero, peer_unit, both, mismatch = counts[:6]
+    live = live_zero + live_unit
+    peer = peer_zero + peer_unit
+    # Raw live floor and the existing low flag need not coincide. Their
+    # symmetric difference determines an integer intersection.
+    if (
+        max(live, peer) > paired
+        or not max(0, live + peer - paired) <= both <= min(live, peer)
+        or not abs(live - low) <= mismatch <= min(live + low, 2 * paired - live - low)
+        or (live + low - mismatch) % 2
+    ):
+        raise ValueError()
+
+    def check(triplet, can_vary, can_rise):
+        varying, raised, strong = triplet
+        if (
+            not 0 <= strong <= raised <= varying <= 4 * can_vary
+            or raised > 4 * can_rise
+        ):
+            raise ValueError()
+
+    check(counts[6:9], paired - live_zero, paired - live)
+    total = counts[9:12]
+    check(total, paired - peer_zero, paired - peer)
+    # The peer contributes four subblocks per frame, partitioned by the
+    # live channel's raw floor. Peer unit frames may vary but cannot rise.
+    during = counts[12:15]
+    outside = [n - part for n, part in zip(total, during, strict=True)]
+    check(during, live, live - both)
+    check(outside, paired - live, paired - live - (peer - both))
+    on_zero = counts[15]
+    on_unit = during[0] - on_zero
+    if on_zero > 4 * live_zero or not 0 <= on_unit <= 4 * live_unit:
+        raise ValueError()
+
+    # Necessary constraints only. Each live partition uses distinct frames.
+    # Bound how many peer-zero frames could have occurred on the live floor.
+    outside_needed = (outside[0] + 3) // 4
+    inside_needed = (on_zero + 3) // 4 + (on_unit + 3) // 4
+    least = max(0, both - peer_unit, peer_zero + outside_needed - (paired - live))
+    most = min(both, peer_zero, live - inside_needed)
+    if least > most:
+        raise ValueError()
+
+    # Only live - both frames can rise. To maximize raised subblocks, pack
+    # full frames first, then the larger remainder from either partition.
+    # The triplet bounds already cover zero or two extra slots.
+    full = on_zero // 4 + on_unit // 4
+    if live - both == full + 1 and during[1] > 4 * full + max(on_zero % 4, on_unit % 4):
+        raise ValueError()
+    return {"raw_" + k: v for k, v in zip(_RAW_PAIRS, counts, strict=True)}
+
+
 def _floor_counts(data, n, version):
     wires = _FLOOR_WIRES[version]
     row = singular(fields(data, wires))
     # Every extension is a required message for its projection, even when
-    # all three scalar counters are zero and its wire payload is empty.
+    # all scalar counters are zero and its wire payload is empty.
     if not (wires.keys() - _HF4_FLOOR.keys()) <= row.keys():
         raise ValueError()
     counts = [number(row.get(tag, 0)) for tag in _HF4_FLOOR]
@@ -728,6 +809,8 @@ def _floor_counts(data, n, version):
         # is not a prerequisite for assessing a window of 25 soft pairs.
         voice = _peer_counts(row[11], 0, result["soft_frames"] // 25)
         result.update(("soft_" + key, value) for key, value in voice.items())
+    if 12 in row:
+        result.update(_raw_pair_counts(row[12], paired, low))
     return result
 
 
@@ -740,9 +823,10 @@ def coverage_block(
     early_voice=False,
     soft=False,
     soft_voice=False,
+    raw_pairs=False,
 ):
     version = _coverage_version(
-        starts, floor, peer_voice, early_voice, soft, soft_voice
+        starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs
     )
     floor = version in _FLOOR_WIRES
     wires = _HF4_COVERAGE if floor else _PC2_COVERAGE if starts else None
@@ -783,9 +867,10 @@ def coverage_snapshot(
     early_voice=False,
     soft=False,
     soft_voice=False,
+    raw_pairs=False,
 ):
     version = _coverage_version(
-        starts, floor, peer_voice, early_voice, soft, soft_voice
+        starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs
     )
     strict = version != "pc1"
     has_floor = version in _FLOOR_WIRES
@@ -833,6 +918,7 @@ def coverage_snapshot(
                 early_voice=early_voice,
                 soft=soft,
                 soft_voice=soft_voice,
+                raw_pairs=raw_pairs,
             )
             if has_floor and block["measured_frames"] > number(data.get(6, 0)):
                 raise ValueError()
@@ -852,9 +938,12 @@ def private_coverage(
     early_voice=False,
     soft=False,
     soft_voice=False,
+    raw_pairs=False,
 ):
     try:
-        _coverage_version(starts, floor, peer_voice, early_voice, soft, soft_voice)
+        _coverage_version(
+            starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs
+        )
         with connect("audio") as audio:
             result = coverage_snapshot(
                 audio,
@@ -864,6 +953,7 @@ def private_coverage(
                 early_voice=early_voice,
                 soft=soft,
                 soft_voice=soft_voice,
+                raw_pairs=raw_pairs,
             )
     except Exception:
         # RPC failures and malformed payloads must not disclose their content.
@@ -894,6 +984,7 @@ if __name__ == "__main__":
             ["private-early-voice"],
             ["private-soft"],
             ["private-soft-voice"],
+            ["private-raw-pairs"],
         ):
             raise SystemExit(1) from None
         raise
@@ -917,6 +1008,8 @@ if __name__ == "__main__":
         raise SystemExit(private_coverage(client, soft=True))
     if sys.argv[1:] == ["private-soft-voice"]:
         raise SystemExit(private_coverage(client, soft_voice=True))
+    if sys.argv[1:] == ["private-raw-pairs"]:
+        raise SystemExit(private_coverage(client, raw_pairs=True))
     if sys.argv[1:] == ["human"]:
         with client("audio") as channel:
             print(datetime.now(timezone.utc).isoformat(timespec="seconds"))
