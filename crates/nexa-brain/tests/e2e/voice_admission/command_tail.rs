@@ -194,7 +194,9 @@ async fn a_repeat_notice_and_split_verbs_still_require_the_end_of_speech() -> Re
 
 #[tokio::test]
 async fn a_quiet_reply_check_is_never_an_action_permit() -> Result {
-    let broken = "a para el escritorio";
+    // A split verb still triggers only the reply check. The proposed
+    // effect even matches the device and room of the intact request.
+    let broken = "enc endé la luz";
     let request = "¿podés por favor encender la luz?";
     let cases = [(broken, "turn_on", 0.99), (request, "turn_on", 0.99)];
     let (mut h, ha, llm) = suggested_living_actions(&cases).await?;

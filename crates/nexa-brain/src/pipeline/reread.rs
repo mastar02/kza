@@ -51,6 +51,19 @@ pub(super) fn unresolved_light(text: &str) -> Option<&str> {
         address.strip_prefix(' ')?
     };
     let body = body.strip_suffix('.').unwrap_or(body);
+    // An isolated "a" before a room predicate leaves the request
+    // unresolved. Keep the entire surface for the second reading. Do not
+    // join pieces, remove the preposition or suggest a switch direction.
+    if let Some(room) = body
+        .strip_prefix("a para ")
+        .or_else(|| body.strip_prefix("a apagar "))
+        && matches!(
+            room,
+            "el escritorio" | "el living" | "el hall" | "la cocina"
+        )
+    {
+        return Some(body);
+    }
     // "Pagá" may be about a bill. Neither that nor a split word or
     // adjective is evidence of a switch. Never join them into a verb.
     let noun = [
@@ -243,6 +256,40 @@ mod tests {
             "nexa, apagá la luz",
         ] {
             assert_eq!(unresolved_light(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn room_fragments_require_the_entire_surface_and_preserve_each_modifier() {
+        for target in ["el escritorio", "el living", "el hall", "la cocina"] {
+            for lead in ["a para", "a apagar"] {
+                let body = format!("{lead} {target}");
+                for address in ["nexa ", "nexa, ", "nexa.", "nexa,"] {
+                    let text = format!("{address}{body}.");
+                    assert_eq!(unresolved_light(&text), Some(body.as_str()));
+                }
+            }
+        }
+        for text in [
+            "a apagar el escritorio",
+            "nexo, a apagar el escritorio",
+            "nexa, a parar el escritorio",
+            "nexa, a pagar el escritorio",
+            "nexa, a pagá el escritorio",
+            "nexa, ¿cómo se paga el escritorio?",
+            "nexa, a para el escritorio que tengo en casa",
+            "nexa, a para la oficina",
+            "nexa, a apagar la luz del escritorio",
+            "nexa, a apagar el escritorio, no",
+            "nexa, no voy a apagar el escritorio",
+            "nexa, a apagar el escritorio y prendé la luz",
+            "nexa, a apagar el escritorio. prendé la luz",
+            "nexa, ¿a apagar el escritorio?",
+            "nexa, «a para el escritorio»",
+            "nexa, a, apagar el escritorio",
+            "nexa, apagá el escritorio",
+        ] {
+            assert_eq!(unresolved_light(text), None, "{text}");
         }
     }
 
