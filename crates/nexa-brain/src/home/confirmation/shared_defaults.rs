@@ -348,6 +348,17 @@ async fn explicit_lamp_uses_its_own_id_even_when_two_rooms_would_default_to_it()
     })
     .await?;
     let b = &h.brain;
+    assert_eq!(b.lamp_with_two_owners("cocina", "escritorio"), Some(BULB));
+    assert_eq!(b.lamp_with_two_owners("escritorio", "cocina"), Some(BULB));
+    for (first, second) in [
+        ("cocina", "cocina"),
+        ("cocina", "oficina"),
+        ("cocina", "living"),
+        ("escritorio", ""),
+        ("cocina", "Escritorio"),
+    ] {
+        assert_eq!(b.lamp_with_two_owners(first, second), None);
+    }
     assert_eq!(resolve(b, "escritorio", LOCAL), None);
     assert_eq!(
         would_submit(b, "escritorio", "Nexa, apagá la lámpara de pie."),
@@ -355,6 +366,36 @@ async fn explicit_lamp_uses_its_own_id_even_when_two_rooms_would_default_to_it()
     );
     assert!(!b.local_light_switch(&off(BULB), "escritorio"));
     assert_eq!(confirmed_off(b, BULB), "Listo.");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_third_inferred_default_cannot_be_authorized_by_naming_two_rooms() -> TestResult {
+    for inferred in [true, false] {
+        let h = house(|cfg| {
+            let light = if inferred {
+                "light.cuarto"
+            } else {
+                "light.taller"
+            };
+            for key in ["escritorio", "cocina"] {
+                room(cfg, key).default_light = Some(light.into());
+            }
+            if !inferred {
+                let workshop = room(cfg, "living");
+                workshop.room_id = "taller".into();
+                workshop.name = "Taller".into();
+                workshop.default_light = None;
+            }
+            grant(cfg, light);
+        })
+        .await?;
+        let b = &h.brain;
+        assert!(b.lamp_with_two_owners("escritorio", "cocina").is_none());
+        assert!(b.lamp_with_two_owners("cocina", "escritorio").is_none());
+        assert!(resolve(b, "cocina", LOCAL).is_none());
+        assert!(resolve(b, "escritorio", LOCAL).is_none());
+    }
     Ok(())
 }
 

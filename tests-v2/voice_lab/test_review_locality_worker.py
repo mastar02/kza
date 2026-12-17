@@ -44,8 +44,33 @@ def system(monkeypatch, tmp_path):
     return values
 
 
+@pytest.fixture
+def historical_review(monkeypatch):
+    # RW13 measures the pre-WN10 worker (review.py at ea1c8c80). Give
+    # the simulated Linux host that one historical fingerprint. Neither
+    # the real runner nor any other dependency may accept a substitute.
+    worker = inp.rw6.WORKER / "nexa_ml" / "review.py"
+    old = "74fa81af96339a9d5b71d01aed36dc28b66fe888882d07c5dafe36ab9845c8b3"
+    assert inp.FROZEN["review.py"] == old
+    digest = inp.exp.digest
+    monkeypatch.setattr(
+        inp.exp, "digest", lambda path: old if path == worker else digest(path)
+    )
+    return worker
+
+
+def test_new_review_worker_cannot_reuse_the_prior_locality_experiment(monkeypatch):
+    worker = inp.rw6.WORKER / "nexa_ml" / "review.py"
+    assert inp.exp.digest(worker) != inp.FROZEN["review.py"]
+    monkeypatch.setattr(
+        inp, "topology", lambda: pytest.fail("worker must be checked first")
+    )
+    with pytest.raises(Invalid, match="^rw13_reference$"):
+        inp.provenance()
+
+
 def test_linux_topology_checked_on_every_logical_cpu_and_at_close(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, historical_review
 ):
     values = system(monkeypatch, tmp_path)
     layout = inp.topology()
@@ -61,6 +86,15 @@ def test_linux_topology_checked_on_every_logical_cpu_and_at_close(
     )
     assert len(plan["jobs"]) == 12
     recheck()
+    with monkeypatch.context() as drift:
+        digest = inp.exp.digest
+        drift.setattr(
+            inp.exp,
+            "digest",
+            lambda path: "x" if path == historical_review else digest(path),
+        )
+        with pytest.raises(Invalid, match="^rw13_reference$"):
+            recheck()
     for suffix, bad in (
         ("online", "0-46"),
         ("cpu47/topology/thread_siblings_list", "23,46"),
@@ -103,14 +137,17 @@ def test_sysfs_keeps_distinct_cpulist_failures(tmp_path, monkeypatch, value, exp
         inp.topology()
 
 
-def test_protocol_and_worker_hashes_are_checked_before_any_loader(monkeypatch):
+@pytest.mark.parametrize("name", ["REVIEW_LOCALITY.md", *inp.FROZEN])
+def test_protocol_and_worker_hashes_are_checked_before_any_loader(
+    monkeypatch, historical_review, name
+):
     digest = inp.exp.digest
-    for name in ["REVIEW_LOCALITY.md", "review_perf_score.py", "review.py"]:
-        monkeypatch.setattr(
-            inp.exp, "digest", lambda path: "x" if path.name == name else digest(path)
-        )
-        with pytest.raises(Invalid, match="rw13_(protocol|reference)"):
-            inp.provenance()
+    monkeypatch.setattr(
+        inp.exp, "digest", lambda path: "x" if path.name == name else digest(path)
+    )
+    reason = "protocol" if name == "REVIEW_LOCALITY.md" else "reference"
+    with pytest.raises(Invalid, match=f"^rw13_{reason}$"):
+        inp.provenance()
 
 
 def startup(monkeypatch, n, nice):

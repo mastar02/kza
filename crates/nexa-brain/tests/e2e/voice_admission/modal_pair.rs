@@ -1170,3 +1170,6 @@ async fn a_complete_quiet_tail_is_required_for_the_whole_plan() -> Result {
     }
     Ok(())
 }
+
+#[path = "modal_pair/joint_destination.rs"]
+mod joint_destination;

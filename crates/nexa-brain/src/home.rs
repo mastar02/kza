@@ -580,8 +580,37 @@ impl Brain {
     /// outside it and defaults inferred without a microphone. An alias for the
     /// same configured room is not another destination.
     fn shared_room_default(&self, domain: grammar::Domain, room: &str, entity: &str) -> bool {
+        self.default_elsewhere(domain, [room], entity)
+    }
+
+    /// A single-room command must still fail closed on any shared default.
+    /// A compound can prove it explicitly addressed *both* owners of a
+    /// light, but never an inferred owner, alias or hidden third room.
+    pub(crate) fn lamp_with_two_owners(&self, first: &str, second: &str) -> Option<&str> {
+        if first == second {
+            return None;
+        }
+        let explicit = |id: &str| {
+            self.configured_room(id)
+                .filter(|r| r.room_id == id)?
+                .default_light
+                .as_deref()
+        };
+        let entity = explicit(first)?;
+        (entity.starts_with("light.")
+            && entity == explicit(second)?
+            && !self.default_elsewhere(grammar::Domain::Light, [first, second], entity))
+        .then_some(entity)
+    }
+
+    fn default_elsewhere<const N: usize>(
+        &self,
+        domain: grammar::Domain,
+        rooms: [&str; N],
+        entity: &str,
+    ) -> bool {
         let identity = |key: &str| self.configured_room(key).map(|r| r.room_id.as_str());
-        let target = identity(room).unwrap_or(room);
+        let owners = rooms.map(|room| identity(room).unwrap_or(room));
         self.config
             .rooms
             .rooms
@@ -589,7 +618,7 @@ impl Brain {
             .map(|r| r.room_id.as_str())
             .chain(hints::LOCATIONS.iter().map(|&(key, _)| key))
             .any(|other| {
-                identity(other).unwrap_or(other) != target
+                !owners.contains(&identity(other).unwrap_or(other))
                     && self.room_device(domain, other).as_deref() == Some(entity)
             })
     }
