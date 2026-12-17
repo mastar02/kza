@@ -26,10 +26,12 @@ describe('SB1 private energy bands', () => {
     const decode = (flags: unknown) =>
       privatePage([entry(full)], 'fixture', 'revision', 0, flags as typeof privateReviewDetails)
     expect(decode({ ...privateReviewDetails }).rows).toEqual(read(entry(full)))
+    const { cap_levels: _, literal_probe: __, ...bandsOnly } = privateReviewDetails
+    expect(decode(bandsOnly).rows).toEqual(read(entry(full)))
     for (const key of Object.keys(privateReviewDetails)) {
       const partial = { ...privateReviewDetails }
       Reflect.deleteProperty(partial, key)
-      if (key === 'literal_probe') expect(decode(partial).rows).toEqual(read(entry(full)))
+      if (key === 'cap_levels') expect(decode(partial).rows).toEqual(read(entry(full)))
       else expect(() => decode(partial), key).toThrow()
       for (const value of [null, false, 1, 'true']) expect(() => decode({ ...partial, [key]: value }), key).toThrow()
     }
