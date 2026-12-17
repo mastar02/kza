@@ -19,6 +19,8 @@ const MARKER: &str = "sensitive synthetic payload";
 type Service = AudioService<Ma1260, Simulation>;
 
 mod drop_counts;
+#[cfg(feature = "voice-lab")]
+mod prefix_faults;
 
 #[derive(Default, Clone)]
 struct Log(Arc<Mutex<Vec<u8>>>);
