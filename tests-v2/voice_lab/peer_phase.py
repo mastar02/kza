@@ -45,6 +45,14 @@ RAW_FILES = {
     "channel_comparison/s16.rs": "3b8e3251b541db51b5711a8fe834c30f4c4da435c58e469054ad35dbe682ae3a",
     "paired/incomplete/coverage/floor/raw.rs": "9633e35d3b3406610a9d14335c258a3a772cac1404f656ef85dae4f1e77acd35",
 }
+# 7a7a93a8. HF16 reads only unspent suffixes across band boundaries.
+# Replaying HF6 cannot validate concurrent use of this additional reader.
+MIXED_BASE = "f2e990e9799b05a6b4e783ecc0977c2203143aaa105006e98055e24b8bbc9334"
+MIXED_FILES = {
+    **RAW_FILES,
+    "channel_comparison.rs": "f866b14c2410eae46338bdb68095a19b010fb9f500aec6096cc0e1a2f748211e",
+    "paired/incomplete/coverage/floor/mixed.rs": "0fdb76b822c26f7520b635d583eedb28dc8b66d07487bcf8b47e492363040340",
+}
 ORT = "1.24.3"
 ITEMS = {
     0: "on",
@@ -79,8 +87,9 @@ def _source():
     paths.extend([exp.LAB / "peer_voice.py", exp.LAB / "PEER_VOICE.md"])
     baseline = {p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in paths}
     signature = sha(encode(baseline))
-    if signature == RAW_BASE:
-        for relative, pin in RAW_FILES.items():
+    if signature in (RAW_BASE, MIXED_BASE):
+        files = MIXED_FILES if signature == MIXED_BASE else RAW_FILES
+        for relative, pin in files.items():
             path = base / relative
             require(
                 path.is_file() and not path.is_symlink() and exp.digest(path) == pin,

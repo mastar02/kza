@@ -1,0 +1,199 @@
+"""HF16-D. Compare project_coverage and the reader on complete synthetic blocks.
+
+Linux only, no services. As in HF12-D, exercise the exact native functions on
+pinned counter declarations. This is not an alternative wire decoder.
+"""
+
+import json
+import re
+import subprocess
+import sys
+
+import raw_pairs_cross as raw
+from raw_pairs_cross import _varint as varint
+
+PINS = {
+    "validator": "acef78bddb32bbacbecc408a70f8cc3fa104a6e44c7d662c65a1f2911920b01e",
+    "schema": "2d5473c498dde38e66bd0f4543936bb9695aea1d1b365418108bb41292da6487",
+    "reader": "e0544edb1b74e2ce342d05391fe0a28b3f161958454f164873e393d87692a03c",
+}
+# Outer scalar counters, then floor scalars, then fields 8..13 in wire
+# order. No optional fields are omitted except starts, absent in this mode.
+WIDTHS = (10, 7, 3, 3, 3, 3, 16, 3)
+SIZE = sum(WIDTHS)
+
+_HARNESS = """
+use nexa_proto::v1::*;
+fn main() {
+    use std::io::{self, BufRead, Write};
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    for line in io::stdin().lock().lines() {
+        let line=line.unwrap();
+        let mut numbers=line.split_ascii_whitespace().map(|s| s.parse::<u64>().unwrap());
+        let block = CONSTRUCT;
+        assert!(numbers.next().is_none());
+        let allowed = project_coverage(block,"hf16").is_some();
+        out.write_all(if allowed { b"1" } else { b"0" }).unwrap();
+    }
+    out.flush().unwrap();
+}
+"""
+
+
+def _sources():
+    reader, _ = raw._sources()
+    g = raw.GRPC.read_bytes()
+    body = g[g.index(b"fn valid_raw_pairs(") : g.index(b"fn millis_u32(")]
+    p = raw.PROTO.read_bytes()
+    schema = p[
+        p.index(b"message PrivateWakeCoverage {") : p.index(
+            b"\n}", p.index(b"message PrivatePeerVoice {")
+        )
+        + 2
+    ]
+    if (
+        raw._sha(body) != PINS["validator"]
+        or raw._sha(schema) != PINS["schema"]
+        or raw._sha(raw.WATCH.read_bytes()) != PINS["reader"]
+    ):
+        raise ValueError("pin")
+    structs = {}
+    code = "mod nexa_proto { pub mod v1 {"
+    for name, fields in re.findall(r"message (\w+) \{([^}]+)\}", schema.decode()):
+        info = re.findall(r"(\w+) (\w+) = (\d+);", fields)
+        if [int(t) for _, _, t in info] != list(range(1, len(info) + 1)):
+            raise ValueError("tags")
+        structs[name] = info
+        code += "#[derive(Clone,Copy)] pub struct " + name + "{"
+        for typ, key, _ in info:
+            ty = {"uint64": "u64", "PrivateWakeStarts": "Option<()>"}.get(
+                typ, "Option<" + typ + ">"
+            )
+            code += "pub " + key + ": " + ty + ","
+        code += "}"
+
+    def build(name):
+        if name == "uint64":
+            return "numbers.next().unwrap()"
+        if name == "PrivateWakeStarts":
+            return "None"
+        fields = []
+        for typ, key, _ in structs[name]:
+            value = build(typ)
+            if typ not in ("uint64", "PrivateWakeStarts"):
+                value = "Some(" + value + ")"
+            fields.append(key + ": " + value)
+        return name + "{" + ",".join(fields) + "}"
+
+    block = build("PrivateWakeCoverage")
+    if block.count("numbers.next()") != SIZE:
+        raise ValueError("size")
+    return reader, (code + "}}" + _HARNESS.replace("CONSTRUCT", block)).encode() + body
+
+
+def _scalars(values):
+    return b"".join(
+        varint(tag << 3) + varint(v) for tag, v in enumerate(values, 1) if v
+    )
+
+
+def _message(tag, data):
+    return varint((tag << 3) | 2) + varint(len(data)) + data
+
+
+def _accepted(reader, row):
+    if len(row) != SIZE:
+        raise ValueError("size")
+    start = 0
+    chunks = []
+    for width in WIDTHS:
+        chunks.append(_scalars(row[start : start + width]))
+        start += width
+    floor = chunks[1] + b"".join(_message(i, b) for i, b in enumerate(chunks[2:], 8))
+    try:
+        result = reader["coverage_block"](
+            chunks[0] + _message(12, floor), mixed_voice=True
+        )
+    except ValueError:
+        return False
+    keys = ["mixed_" + k for k in reader["_PEER_VOICE"]]
+    if tuple(result[k] for k in keys) != row[-3:]:
+        raise ValueError("order")
+    return True
+
+
+def _row(low, soft, opportunities, assessed=0, positive=0):
+    # A 100-frame run yields 26 sustained pairs and two windows per
+    # floor band. Mixed evidence cannot borrow from any of those four,
+    # or from the two soft windows, even though none was assessed.
+    return (
+        750,
+        3,
+        3,
+        0,
+        1,
+        1,
+        1,
+        0,
+        0,
+        1,  # a joint group can have no simultaneous frames
+        150 + low + soft,
+        100 + low,
+        26,
+        10,
+        12,
+        11,
+        1,
+        2,
+        0,
+        0,
+        2,
+        0,
+        0,
+        50 + soft,
+        25,
+        15,
+        2,
+        0,
+        0,
+        100 + low,
+        *([0] * 15),
+        opportunities,
+        assessed,
+        positive,
+    )
+
+
+def _cases():
+    for low in range(52):
+        for soft in range(52):
+            n = min(low, soft, (low + soft) // 25)
+            for op in range(n + 2):
+                yield "budget", _row(low, soft, op, op, op), op <= n
+            yield "assessed", _row(low, soft, n, n + 1), False
+            yield "positive", _row(low, soft, n, n, n + 1), False
+    for low, soft in [(0, 0), (1, 24), (24, 1), (51, 49), (100, 500), (600, 0)]:
+        n = min(low, soft, (low + soft) // 25)
+        row = _row(low, soft, n)
+        for k, v in enumerate(row):
+            for mutation in sorted(
+                {0, 1, 24, 25, 74, 75, 749, 750, 751, 269250, 270000, v + 1, raw.MAX}
+            ):
+                if mutation != v:
+                    yield "one_change", row[:k] + (mutation,) + row[k + 1 :], None
+
+
+def main():
+    try:
+        if len(sys.argv) != 1:
+            raise ValueError("arguments")
+        report = raw._measure(list(_cases()), *_sources(), accept=_accepted, pins=PINS)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+        print("HF16-D failed", file=sys.stderr)
+        return 2
+    print(json.dumps(report, sort_keys=True))
+    return int(not report["ok"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
