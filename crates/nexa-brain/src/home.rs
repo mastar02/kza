@@ -529,7 +529,11 @@ impl Brain {
         } else if !room_target {
             target_id
         } else {
-            self.room_device(command.domain, room)?
+            let id = self.room_device(command.domain, room)?;
+            if command.domain == D::Light && self.shared_room_default(D::Light, room, &id) {
+                return None;
+            }
+            id
         };
         Some(EffectIntent {
             entity_id,
@@ -546,6 +550,24 @@ impl Brain {
                 rooms
                     .iter()
                     .find(|candidate| words(&candidate.name) == words(room))
+            })
+    }
+
+    /// The spoken location list is not an inventory. Include configured rooms
+    /// outside it and defaults inferred without a microphone. An alias for the
+    /// same configured room is not another destination.
+    fn shared_room_default(&self, domain: grammar::Domain, room: &str, entity: &str) -> bool {
+        let identity = |key: &str| self.configured_room(key).map(|r| r.room_id.as_str());
+        let target = identity(room).unwrap_or(room);
+        self.config
+            .rooms
+            .rooms
+            .iter()
+            .map(|r| r.room_id.as_str())
+            .chain(hints::LOCATIONS.iter().map(|&(key, _)| key))
+            .any(|other| {
+                identity(other).unwrap_or(other) != target
+                    && self.room_device(domain, other).as_deref() == Some(entity)
             })
     }
 

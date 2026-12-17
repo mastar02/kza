@@ -71,7 +71,8 @@ impl Brain {
             .copied()
             .filter(|&(room, _)| self.room_device(domain, room).as_deref() == Some(entity));
         let first = matches.next()?;
-        matches.next().is_none().then_some(first)
+        (matches.next().is_none() && !self.shared_room_default(domain, first.0, entity))
+            .then_some(first)
     }
 }
 
