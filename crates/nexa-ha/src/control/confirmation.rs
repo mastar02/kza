@@ -74,16 +74,23 @@ impl<'a> Confirmation<'a> {
         let Some(started) = self.dispatched.first().map(|d| d.at) else {
             return false;
         };
+        // A RoomLighting plan requires a live group in the very frame used
+        // to confirm its leaves. A replacement can share the dispatch tick.
+        // Other plans can still rely on their original point preflight.
+        let room = self.plan.room_boundary.is_some();
         self.client.inner.sync_slot.available_permits() == 0
             && frame.permits_epoch(self.epoch)
             && frame.snapshot_age(now).is_some()
             && self.plan.references.iter().all(|(id, reference)| {
                 !removed(frame, id, started)
-                    && frame.entries.get(id).is_none_or(|entry| {
-                        entry.as_of <= started
-                            || (entry.state.state() != "unavailable"
-                                && reference.validate(&entry.state).is_ok())
-                    })
+                    && match frame.entries.get(id) {
+                        None => !room,
+                        Some(entry) if !room && entry.as_of <= started => true,
+                        Some(entry) => {
+                            entry.state.state() != "unavailable"
+                                && reference.validate(&entry.state).is_ok()
+                        }
+                    }
             })
     }
 
