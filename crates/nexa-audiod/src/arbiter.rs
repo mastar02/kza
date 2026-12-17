@@ -236,22 +236,26 @@ struct RejectedVoice {
     level: f32,
     wins_tie: bool,
     #[cfg(feature = "voice-lab")]
-    slot_wins: Option<bool>,
+    slot_winner: Option<String>,
     nearby: bool,
     intersected: bool,
 }
 
 impl RejectedVoice {
-    fn wins_tie(&self, _current: &Claim) -> bool {
+    fn veto(&self, current: &Claim) -> Option<&str> {
+        if (current.peers != 1 && !self.intersected) || current.sustained_voice <= 0. {
+            return None;
+        }
+        if self.level != current.sustained_voice {
+            return (self.level > current.sustained_voice).then_some(self.room.as_str());
+        }
         // A synthetic barrier can still invalidate the matching PCM after
         // the other endpoint has gone away. Real rooms use ordinary order.
         #[cfg(feature = "voice-lab")]
-        if let Some(wins) = self.slot_wins
-            && _current.identical_input()
-        {
-            return wins;
+        if current.identical_input() {
+            return self.slot_winner.as_deref();
         }
-        self.wins_tie
+        self.wins_tie.then_some(self.room.as_str())
     }
 }
 
@@ -477,12 +481,26 @@ impl Claim {
         }
         let level = other.sustained_voice;
         let wins_tie = other.tiebreak(self, false).is_gt();
-        // A pair-only witness cannot displace a direct one. Of equally
-        // strong rejections keep one that would have beaten this claim.
-        if let Some(prior) = &self.rejected_voice
+        #[cfg(feature = "voice-lab")]
+        let slot_wins =
+            self.identical_input() && other.retired_slot_order(self).unwrap_or(wins_tie);
+        // Another rejection requires another peer, so a pair-only witness
+        // has already expired. For equally strong direct voices keep a veto
+        // in each applicable order. The two witnesses need not be the same.
+        if let Some(prior) = &mut self.rejected_voice
             && prior.intersected
-            && (prior.level > level || (prior.level == level && (prior.wins_tie || !wins_tie)))
+            && prior.level >= level
         {
+            if prior.level == level {
+                if !prior.wins_tie && wins_tie {
+                    prior.room.clone_from(&other.room_id);
+                    prior.wins_tie = true;
+                }
+                #[cfg(feature = "voice-lab")]
+                if prior.slot_winner.is_none() && slot_wins {
+                    prior.slot_winner = Some(other.room_id.clone());
+                }
+            }
             return;
         }
         self.rejected_voice = Some(RejectedVoice {
@@ -490,7 +508,7 @@ impl Claim {
             level,
             wins_tie,
             #[cfg(feature = "voice-lab")]
-            slot_wins: other.retired_slot_order(self),
+            slot_winner: slot_wins.then(|| other.room_id.clone()),
             nearby: pair && close_starts(self, other),
             intersected,
         });
@@ -1089,14 +1107,11 @@ impl WakeArbiter {
         } else if let Some(room) = current.voice_veto(contenders.clone()) {
             (room.to_owned(), None, false)
         } else if let Some(peer) = &current.rejected_voice
-            && (current.peers == 1 || peer.intersected)
-            && current.sustained_voice > 0.
-            && (peer.level > current.sustained_voice
-                || (peer.level == current.sustained_voice && peer.wins_tie(&current)))
+            && let Some(room) = peer.veto(&current)
         {
             // The final voice can still overtake a withdrawn leader. Only
             // a pair can use this rejection for restricted recovery.
-            (peer.room.clone(), None, peer.nearby)
+            (room.to_owned(), None, peer.nearby)
         } else if let Some((peak, room)) = vetoes.strongest_except(&current.room_id)
             && *peak >= current.peak_rms
             && !current.disjoint_silence(*peak, time, contenders.clone())
