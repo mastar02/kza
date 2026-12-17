@@ -10,6 +10,7 @@ import pytest
 import arrival_stress as app
 import arrival_stress_probe as probe
 import arrival_stress_signals as s
+import sherpa_inputs
 from experiment import Invalid
 from verifier_io import encode, sha
 
@@ -161,7 +162,7 @@ def test_misaligned_clock_can_be_consistent_about_the_wrong_origin_in_every_orde
             assert row["guard"]["pairs"] == [None, None, None, 160, 320, 160]
 
 
-def test_summary_rejects_each_risk_alone_and_distinguishes_support(monkeypatch):
+def test_summary_rejects_origin_errors_unsupported_votes_and_any_loss(monkeypatch):
     # A subset with every stratum. Only the first ordering is needed to test
     # accounting. The signed-edge and drift tests exercise all 24 orderings.
     monkeypatch.setattr(probe, "ORDERS", probe.ORDERS[:1])
@@ -186,8 +187,8 @@ def test_summary_rejects_each_risk_alone_and_distinguishes_support(monkeypatch):
     outside = measure(s.Scene("edge", (0, 64, 799, 802)))
     shifted = measure(s.Scene("clock", period=113, seed=17, shift=192))
     # Counterfactual controls for the scorer only. Keeping the alias avoids
-    # a coverage loss, but is an unsupported vote. Losing a supported vote
-    # also rejects independently, even in the absence of other risks.
+    # a coverage loss, but is an unsupported vote. Both kinds of loss reject
+    # via lost_votes. lost_supported is a diagnostic subset of that count.
     kept = dict(outside, guard=outside["base"], vetoes=[0] * 6)
     lost = measure(s.Scene("edge", (0, 64, 799, 798)))
     lost["guard"] = probe.original._decision([None, *lost["base"]["pairs"][1:]])
@@ -237,10 +238,15 @@ def test_disagreement_before_veto_or_after_reordering_invalidates_estimate(monke
 
 
 @pytest.mark.parametrize(
-    ("field", "code"), [("winner", "pr8b_new_vote"), ("residual", "pr8b_sign")]
+    ("scene", "field", "code"),
+    [
+        (s.Scene("control"), "winner", "pr8b_new_vote"),
+        (s.Scene("control", None, control="silence"), "winner", "pr8b_new_vote"),
+        (s.Scene("control"), "residual", "pr8b_sign"),
+    ],
 )
 def test_guard_cannot_switch_the_winner_or_falsify_the_restored_decision(
-    monkeypatch, field, code
+    monkeypatch, scene, field, code
 ):
     real = probe.guarded
 
@@ -251,11 +257,11 @@ def test_guard_cannot_switch_the_winner_or_falsify_the_restored_decision(
 
     monkeypatch.setattr(probe, "guarded", changed)
     with pytest.raises(Invalid, match=f"^{code}$"):
-        probe.evaluate(s.channels(s.Scene("control")), 0)
+        probe.evaluate(s.channels(scene), 0)
 
 
 def test_short_cli_fixture_rechecks_seal_input_result_and_cost_without_retiming(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, capsys
 ):
     # Generate the registered input fingerprints, then shrink both axes
     # only for the file-integrity test. Permutations are tested above.
@@ -271,12 +277,18 @@ def test_short_cli_fixture_rechecks_seal_input_result_and_cost_without_retiming(
     monkeypatch.setattr(app.score, "ORDERS", frozen["orders"])
     out = tmp_path.resolve() / "short.json"
     assert app.run(out, preflight=True) == sha(encode(frozen)) and not out.exists()
-    pin = app.run(out)
+    assert app.main([str(out)]) == 0
     raw = out.read_bytes()
-    assert pin == sha(raw) and out.stat().st_mode & 0o777 == 0o600
+    pin = sha(raw)
+    assert capsys.readouterr() == (
+        pin + "\n",
+        "PR8B_PLAN " + sha(encode(frozen)) + "\n",
+    )
+    assert out.stat().st_mode & 0o777 == 0o600
     assert not app.parse(raw)["production_authorized_by_report"]
     monkeypatch.setattr(probe, "perf_counter_ns", lambda: pytest.fail("retimed"))
-    assert app.run(out, verify=pin) == pin
+    assert app.main([str(out), "--verify", pin]) == 0
+    assert capsys.readouterr() == (pin + "\n", "")
     with pytest.raises(Invalid, match="^pr8b_seal$"):
         app.run(out, verify="0" * 64)
     with pytest.raises(Invalid, match="^pr8b_location$"):
@@ -317,6 +329,36 @@ def test_short_cli_fixture_rechecks_seal_input_result_and_cost_without_retiming(
 def target(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "plan", lambda: {"scenes": []})
     return tmp_path.resolve() / "canary-private.json"
+
+
+@pytest.mark.parametrize("args", [[], ["--preflight"], ["--verify", "0" * 64]])
+def test_git_boundary_precedes_any_leaf_existence_probe(
+    target, monkeypatch, capsys, args
+):
+    repo = target.parent / "synthetic"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / "existing.json").write_bytes(b"{}")
+    (repo / "link.json").symlink_to(target)
+    monkeypatch.setattr(app.os.path, "lexists", lambda _: pytest.fail("leaf probed"))
+    for name in ("existing.json", "missing.json", "link.json"):
+        assert app.main([str(repo / name), *args]) == 1
+        assert capsys.readouterr() == ("", "PR8B path_inside_git\n")
+
+
+@pytest.mark.parametrize("options", [{}, {"preflight": True}, {"verify": "0" * 64}])
+def test_aliases_and_embedded_nul_are_invalid_locations_in_every_mode(target, options):
+    alias = target.parent / "alias"
+    alias.symlink_to(target.parent, target_is_directory=True)
+    folder = target.parent / "subdir"
+    folder.mkdir()
+    for directory in (
+        alias,
+        folder / "..",
+        target.parent / "a\x00b",
+    ):
+        with pytest.raises(Invalid, match="^pr8b_location$"):
+            app.run(directory / target.name, **options)
 
 
 def test_verify_needs_one_regular_private_file_and_an_exact_pin(target):
@@ -364,10 +406,13 @@ def test_malformed_json_with_a_matching_seal_is_rejected(target, raw):
 @pytest.mark.parametrize(
     ("patch", "code"),
     [
+        (None, "pr8b_plan"),
+        ({"plan_sha256": 1, "rows": [{}]}, "pr8b_plan"),
         ({"plan_sha256": "0" * 64, "rows": [{}]}, "pr8b_plan"),
         ({}, "pr8b_plan"),
         ({"rows": None}, "pr8b_plan"),
         ({"rows": []}, "pr8b_inventory"),
+        ({"rows": [{}, {}]}, "pr8b_inventory"),
         ({"rows": [None]}, "pr8b_inventory"),
         ({"rows": [{}]}, "pr8b_inventory"),
         ({"rows": [{"elapsed_ns": False}]}, "pr8b_cost"),
@@ -376,8 +421,20 @@ def test_malformed_json_with_a_matching_seal_is_rejected(target, raw):
 def test_missing_or_malformed_inventory_is_rejected_before_replay(
     target, monkeypatch, patch, code
 ):
-    monkeypatch.setattr(s, "scenes", lambda: (s.Scene("control"),))
-    raw = encode({"plan_sha256": sha(encode(app.plan())), **patch})
+    scene = s.Scene("control")
+    monkeypatch.setattr(s, "scenes", lambda: (scene,))
+    monkeypatch.setattr(
+        app, "plan", lambda: {"scenes": [{"sha256": s.hashes(s.channels(scene))}]}
+    )
+    monkeypatch.setattr(
+        probe, "evaluate", lambda *args, **kwargs: pytest.fail("replayed")
+    )
+    doc = (
+        {"rows": [{}]}
+        if patch is None
+        else {"plan_sha256": sha(encode(app.plan())), **patch}
+    )
+    raw = encode(doc)
     target.write_bytes(raw)
     target.chmod(0o600)
     with pytest.raises(Invalid, match=f"^{code}$"):
@@ -385,43 +442,95 @@ def test_missing_or_malformed_inventory_is_rejected_before_replay(
 
 
 @pytest.mark.parametrize("phase", ["open", "replay"])
-def test_same_bytes_on_another_inode_cannot_replace_the_original(
-    target, monkeypatch, phase
+@pytest.mark.parametrize("change", ["inode", "permissions", "link"])
+def test_no_replacement_or_private_mode_change_even_with_identical_contents(
+    target, monkeypatch, phase, change
 ):
     doc = dict(plan_sha256=sha(encode(app.plan())), rows=[])
     raw = encode(doc)
     other = target.with_name("swap.json")
-    for path in (target, other):
-        path.write_bytes(raw)
-        path.chmod(0o600)
+    target.write_bytes(raw)
+    target.chmod(0o600)
     real_read = app._Files.read
+    changed = False
+    if change != "inode":
+        # Simulate metadata changes within one ctime tick. Permissions and
+        # link count must be enforced even when the stamp cannot distinguish them.
+        stamp = sherpa_inputs._stamp
+        monkeypatch.setattr(sherpa_inputs, "_stamp", lambda st: stamp(st)[:-1])
+
+    def mutate():
+        nonlocal changed
+        if change == "inode":
+            other.write_bytes(raw)
+            other.chmod(0o600)
+            other.replace(target)
+        elif change == "permissions":
+            target.chmod(0o644)
+        else:
+            other.hardlink_to(target)
+        changed = True
 
     def read(self, path, pin):
-        if phase == "open" and other.exists():
-            other.replace(target)
+        if phase == "open" and not changed:
+            mutate()
         return real_read(self, path, pin)
 
     def replay(*args):
         if phase == "replay":
-            other.replace(target)
+            mutate()
         return doc
 
     monkeypatch.setattr(app._Files, "read", read)
     monkeypatch.setattr(app, "report", replay)
     with pytest.raises(Invalid, match="^pr8b_seal$"):
         app.run(target, verify=sha(raw))
-    assert not other.exists()
+    assert changed
 
 
 def test_changed_plan_never_publishes_and_modes_are_exclusive(target, monkeypatch):
-    with pytest.raises(Invalid, match="^pr8b_mode$"):
-        app.run(target, preflight=True, verify="0" * 64)
+    for opts in (
+        dict(preflight=True, verify="0" * 64),
+        dict(preflight=1),
+        dict(preflight=None),
+    ):
+        with pytest.raises(Invalid, match="^pr8b_mode$"):
+            app.run(target, **opts)
     plans = iter(({"scenes": []}, {"scenes": [{}]}))
     monkeypatch.setattr(app, "plan", lambda: next(plans))
     monkeypatch.setattr(app, "report", lambda bound: {})
     with pytest.raises(Invalid, match="^pr8b_changed$"):
         app.run(target)
     assert not target.exists()
+
+
+def test_changed_plan_also_fails_after_an_exact_replay(target, monkeypatch):
+    first = app.plan()
+    doc = dict(plan_sha256=sha(encode(first)), rows=[])
+    raw = encode(doc)
+    target.write_bytes(raw)
+    target.chmod(0o600)
+    plans = iter((first, {"scenes": [{}]}))
+    monkeypatch.setattr(app, "plan", lambda: next(plans))
+    monkeypatch.setattr(app, "report", lambda *args: doc)
+    with pytest.raises(Invalid, match="^pr8b_changed$"):
+        app.run(target, verify=sha(raw))
+
+
+@pytest.mark.parametrize("code", ["dirty_checkout", "unknown_checkout"])
+def test_checkout_error_during_replay_is_not_a_seal_failure(
+    target, monkeypatch, capsys, code
+):
+    raw = encode({})
+    target.write_bytes(raw)
+    target.chmod(0o600)
+
+    def checkout_failure():
+        raise Invalid(code)
+
+    monkeypatch.setattr(app, "plan", checkout_failure)
+    assert app.main([str(target), "--verify", sha(raw)]) == 1
+    assert capsys.readouterr() == ("", f"PR8B {code}\n")
 
 
 def test_cli_shows_only_digests_or_closed_reason_codes(target, monkeypatch, capsys):
@@ -434,11 +543,26 @@ def test_cli_shows_only_digests_or_closed_reason_codes(target, monkeypatch, caps
     target.chmod(0o600)
     assert app.main([path, "--verify", sha(target.read_bytes())]) == 1
     assert capsys.readouterr() == ("", "PR8B pr8b_json\n")
+    monkeypatch.setattr(app.sys, "argv", [path])
+    for args in (
+        [],
+        [path, "--canary-private"],
+        [path, "--preflight", "--verify", path],
+    ):
+        with pytest.raises(SystemExit) as exit_code:
+            app.main(args)
+        assert exit_code.value.code == 2
+        output = capsys.readouterr()
+        assert not output.out and output.err and "canary-private" not in output.err
     with pytest.raises(SystemExit) as exit_code:
-        app.main([path, "--canary-private"])
-    assert exit_code.value.code == 2
+        app.main([path, "--help"])
+    assert exit_code.value.code == 0
     output = capsys.readouterr()
-    assert not output.out and output.err and "canary-private" not in output.err
+    assert (
+        not output.err
+        and "--verify" in output.out
+        and "canary-private" not in output.out
+    )
 
     for error in (
         Invalid("pr8b_plan " + path),

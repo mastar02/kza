@@ -111,25 +111,46 @@ def _sealed(output, pin):
         entry = files.bind(output, pin)
         require(stat.S_IMODE(entry.st_mode) == 0o600, "pr8b_seal")
         raw = files.read(output, pin)
-    except (OSError, exp.Invalid):
+    except (OSError, RuntimeError, ValueError, exp.Invalid):
         raise exp.Invalid("pr8b_seal") from None
     yield raw
     try:
         files.verify()
-    except (OSError, exp.Invalid):
+        # _Files pins ctime. Also check permissions explicitly on filesystems
+        # where consecutive metadata changes can share the same timestamp.
+        require(stat.S_IMODE(files.bind(output, pin).st_mode) == 0o600, "pr8b_seal")
+    except (OSError, RuntimeError, ValueError, exp.Invalid):
         raise exp.Invalid("pr8b_seal") from None
+
+
+def _location(output, *, creating):
+    require(
+        isinstance(output, Path)
+        and output.is_absolute()
+        and "\x00" not in str(output)
+        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}\.json", output.name),
+        "pr8b_location",
+    )
+    try:
+        # Check the directory before probing the leaf. A forbidden directory
+        # must give the same result even when the leaf is a link out of Git.
+        require(output.parent == exp.outside(output.parent), "pr8b_location")
+        if creating:
+            require(
+                output == exp.outside(output)
+                and output.parent.is_dir()
+                and not os.path.lexists(output),
+                "pr8b_location",
+            )
+    except (OSError, RuntimeError, ValueError):
+        raise exp.Invalid("pr8b_location") from None
 
 
 def run(output, *, preflight=False, verify=None):
     require(
         type(preflight) is bool and not (preflight and verify is not None), "pr8b_mode"
     )
-    require(
-        isinstance(output, Path)
-        and output.is_absolute()
-        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}\.json", output.name),
-        "pr8b_location",
-    )
+    _location(output, creating=verify is None)
     if verify is not None:
         with _sealed(output, verify) as raw:
             try:
@@ -145,12 +166,6 @@ def run(output, *, preflight=False, verify=None):
             require(encode(report(bound, doc["rows"])) == raw, "pr8b_replay")
             require(sha(encode(plan())) == pin, "pr8b_changed")
         return verify
-    require(
-        not os.path.lexists(output)
-        and output.parent.is_dir()
-        and output == exp.outside(output),
-        "pr8b_location",
-    )
     bound = plan()
     pin = sha(encode(bound))
     if preflight:
@@ -163,7 +178,7 @@ def run(output, *, preflight=False, verify=None):
 
 
 def main(argv=None):
-    p = exp.Parser(description=__doc__, allow_abbrev=False)
+    p = exp.Parser(prog="arrival_stress.py", description=__doc__, allow_abbrev=False)
     p.add_argument("output", type=Path)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true")
