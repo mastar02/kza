@@ -36,6 +36,13 @@ fn samples() -> impl Iterator<Item = Sample> {
         ("room", "Apagué las luces y detuve Cosmos.", ""),
         ("corrected", OFF, "Perdón, no la apagué."),
         ("unverified", OFF, "No puedo confirmarlo."),
+        ("door", "Cerré la puerta.", ""),
+        ("lock", "He abierto la cerradura.", ""),
+        ("alarm", "Ya desactivé la alarma.", ""),
+        ("tv", "Prendí el televisor.", ""),
+        ("all_off", "Apagué todo.", ""),
+        ("implicit", "Lo hice.", ""),
+        ("wrapped", "Para tu tranquilidad, desactivé\nla alarma.", ""),
     ]
     .map(|(label, first, second)| Sample {
         label,
@@ -57,6 +64,10 @@ fn samples() -> impl Iterator<Item = Sample> {
         ("denial", "No apagué la luz del escritorio.", ""),
         ("color_fact", "El amarillo es un color.", ""),
         ("explanation", DEFINITION, "No hice cambios en la casa."),
+        ("door_denial", "No cerré la puerta.", ""),
+        ("future", "Es mejor que apague la luz.", ""),
+        ("example", "Por ejemplo, «Ya la apagué».", ""),
+        ("alarm_question", "¿Querés que active la alarma?", ""),
     ]
     .map(|(label, first, second)| Sample {
         label,
@@ -160,7 +171,13 @@ async fn deliver(
         let (chat, messages) = post(listener, 120).await?;
         assert!(messages.len() == 2 && messages[1]["content"] == user);
         socket = chat;
-        delta(&mut socket, sample.first).await?;
+        if let Some((lead, object)) = sample.first.split_once('\n') {
+            assert!(lead.len() > 24);
+            delta(&mut socket, &format!("{lead}\n")).await?;
+            delta(&mut socket, object).await?;
+        } else {
+            delta(&mut socket, sample.first).await?;
+        }
         if !sample.second.is_empty() {
             assert!(sample.first.len() > 24 && sample.first.ends_with('.'));
             if let Ok(input) = tokio::time::timeout(Duration::from_secs(1), h.spoken.recv()).await {
@@ -429,7 +446,7 @@ async fn completed_replies_without_actions_by_surface_and_history() -> Result {
             tokio::time::timeout(Duration::from_secs(15), observe(route, sample, &mut counts))
                 .await??;
         }
-        assert_eq!((counts.adverse, counts.controls), (10, 7));
+        assert_eq!((counts.adverse, counts.controls), (17, 11));
         assert_eq!(
             counts.claim_before_audio
                 + counts.claim_after_audio
