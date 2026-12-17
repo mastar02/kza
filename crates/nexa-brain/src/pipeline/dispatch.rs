@@ -176,7 +176,15 @@ fn reminder_read(route: &Route) -> bool {
 fn withdrawn_reminder_read(raw: &str) -> bool {
     let normalized = words(raw);
     let body = normalized.strip_prefix("nexa ").unwrap_or(&normalized);
-    let Some(rest) = body.strip_prefix("que recordatorios tengo ") else {
+    let body = strip_read_courtesies(body);
+    // Match only the complete request. An arbitrary title before
+    // "mejor no" is not evidence that the speaker changed their mind.
+    let Some(rest) = body
+        .strip_prefix("que recordatorios tengo ")
+        .or_else(|| body.strip_prefix("leeme los recordatorios "))
+        .or_else(|| body.strip_prefix("lee los recordatorios "))
+        .or_else(|| body.strip_prefix("leeme mis recordatorios "))
+    else {
         return false;
     };
     let tail = rest.strip_prefix("pendientes ").unwrap_or(rest);
@@ -184,7 +192,17 @@ fn withdrawn_reminder_read(raw: &str) -> bool {
         .iter()
         .find_map(|when| tail.strip_prefix(when))
         .unwrap_or(tail);
-    withdrawal(without_courtesies(tail))
+    withdrawal(without_courtesies(strip_read_courtesies(tail)))
+}
+
+fn strip_read_courtesies(mut text: &str) -> &str {
+    while let Some(rest) = text
+        .strip_prefix("por favor ")
+        .or_else(|| text.strip_prefix("porfa "))
+    {
+        text = rest;
+    }
+    text
 }
 
 fn withdrawal(tail: &str) -> bool {
@@ -1873,6 +1891,8 @@ mod tests {
             "mejor dejalo así",
             "no, dejá",
             "cancelalo",
+            "por favor, mejor no",
+            "porfa, cancelá por favor",
         ] {
             assert!(withdrawn_reminder_read(&format!(
                 "Nexa, ¿qué recordatorios tengo pendientes? {suffix}"
@@ -1883,11 +1903,16 @@ mod tests {
             assert!(withdrawn_reminder_read(&format!(
                 "Nexa, qué recordatorios tengo para hoy. {suffix}"
             )));
+            assert!(withdrawn_reminder_read(&format!(
+                "Nexa, por favor, leeme mis recordatorios. {suffix}"
+            )));
         }
         for text in [
             "Nexa, qué recordatorios tengo para hoy",
             "Nexa, qué recordatorios tengo de la obra Mejor no",
             "Nexa, qué recordatorios tengo de la obra Cancelá por favor",
+            "Nexa leeme los recordatorios de la obra Mejor No",
+            "Nexa lee los recordatorios de Cancelá por favor",
             "Nexa, qué recordatorios tengo de cancelación",
             "Nexa, qué recordatorios tengo para cancelar, por favor",
             "Nexa, cancelá el recordatorio de agua",

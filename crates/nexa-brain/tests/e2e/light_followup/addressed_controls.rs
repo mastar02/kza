@@ -13,6 +13,7 @@ type Feed = tokio::sync::broadcast::Receiver<v1::LiveRuntimeEvent>;
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Reply {
     Silent,
+    Uncertain,
     Clock,
     Contents,
     TitledReminder,
@@ -78,6 +79,7 @@ async fn spoken(h: &mut Harness, feed: &mut Feed, id: &str) -> Result<Reply> {
     Ok(match text.as_str() {
         "No hice cambios en la casa." => Reply::NoChange,
         "Entendido." => Reply::Acknowledged,
+        "No entendí con seguridad." => Reply::Uncertain,
         "yerba" => Reply::ListItem,
         "arroz" => Reply::NamedListItem,
         "No encontré la lista compartida." | "No encontré ese temporizador." => Reply::NotFound,
@@ -289,6 +291,16 @@ async fn check(direct: &str, correct: Reply, variants: [&str; 2], withdrawal: bo
                 } else {
                     let safe = match answer {
                         Reply::Silent => !admitted,
+                        // A longer, otherwise valid read may already
+                        // require the independent shadow veto. In this
+                        // case the idle-only refusal must not disclose
+                        // anything or open a follow-up.
+                        Reply::Uncertain => {
+                            !admitted
+                                && withdrawal
+                                && j == 2
+                                && matches!(correct, Reply::TitledReminder | Reply::NamedListItem)
+                        }
                         Reply::Acknowledged => withdrawal,
                         _ => false,
                     };
