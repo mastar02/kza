@@ -41,6 +41,10 @@ enum Case {
     FollowUp,
     Tie,
     BelowFloor,
+    BelowByOneUlp,
+    AtFloor,
+    ConfiguredVerifier,
+    LatencyWithoutText,
     Cut,
     Continued,
     Unknown,
@@ -116,7 +120,7 @@ async fn probe(case: Case) -> Result {
             if case == NoPlan {
                 cfg.ha_controls.room_lighting.remove(DESK);
             }
-            if matches!(case, FailedVerifier | Opposite) {
+            if matches!(case, FailedVerifier | Opposite | ConfiguredVerifier) {
                 cfg.core.audio.parakeet_model = "stt/verifier".into();
             }
             if case == Secondary {
@@ -183,6 +187,8 @@ async fn probe(case: Case) -> Result {
         wake_score: match case {
             FollowUp => 0.0,
             BelowFloor => 0.59,
+            BelowByOneUlp => f32::from_bits(0.60f32.to_bits() - 1),
+            AtFloor => 0.60,
             _ => 0.8,
         },
         rms: 0.08,
@@ -198,7 +204,10 @@ async fn probe(case: Case) -> Result {
         Secondary => packet.parakeet_shadow_text = text.into(),
         _ => (),
     }
-    if matches!(case, FailedVerifier | Opposite | Secondary) {
+    if matches!(
+        case,
+        FailedVerifier | Opposite | Secondary | LatencyWithoutText
+    ) {
         packet.parakeet_latency_ms = 80;
     }
     h.capture_scripted(
@@ -246,7 +255,7 @@ async fn probe(case: Case) -> Result {
             (case == Proposal).then_some("denied_action")
         );
     }
-    if matches!(case, Fresh | Tie) {
+    if matches!(case, Fresh | AtFloor | Tie) {
         // A verified local courtesy or a room prompt must not lend a new
         // one-shot permit. A child must expire *before* its STT call.
         h.clock.advance(3);
@@ -320,7 +329,7 @@ async fn probe(case: Case) -> Result {
                 .iter()
                 .all(|t| t.utterance_id == TEST && t.room_id == DESK && t.capture_epoch == 7)
     );
-    let changed = case == Fresh;
+    let changed = matches!(case, Fresh | AtFloor);
     house::check_with(&snapshot, &state, initial, changed, case != NoPlan)?;
     let plan = if changed { LightOff.plan() } else { None };
     assert_eq!(posts, plan.as_ref().map(Plan::posts).unwrap_or_default());
@@ -329,7 +338,9 @@ async fn probe(case: Case) -> Result {
         plan.check_receipt(&receipts[0]);
     }
     match case {
-        Fresh => {
+        Fresh | AtFloor => {
+            assert!(admitted);
+            assert_eq!(turn["reason"], "medial_light_switch");
             assert_eq!(turn["path"], LightOff.path());
             assert_eq!(reply.as_deref(), Some(LightOff.reply()));
             assert_eq!(tails.len(), 1);
@@ -357,15 +368,17 @@ async fn probe(case: Case) -> Result {
                 }
             );
         }
-        _ => assert!(matches!(
-            reply.as_deref(),
-            None | Some(
-                "Repetí mi nombre y el pedido con la habitación."
-                    | "No entendí bien. Repetí mi nombre y el pedido."
-                    | "No hice cambios en la casa."
-                    | "No puedo ejecutar esa acción por voz."
-            )
-        )),
+        Secondary => {
+            assert!(!admitted);
+            assert_eq!(turn["reason"], "unverified_multi_rate_wake");
+        }
+        NoPlan | Tie | FollowUp | BelowFloor | BelowByOneUlp | FailedVerifier | Opposite
+        | ConfiguredVerifier | LatencyWithoutText => {
+            assert!(!admitted);
+            assert_eq!(turn["reason"], "unverified_medial_switch");
+            assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
+            assert!(tails.is_empty() && reply.is_none());
+        }
     }
     Ok(())
 }
@@ -384,6 +397,16 @@ check_case!(remote_state_cannot_retarget_a_fresh_switch, Fresh);
 check_case!(remote_state_cannot_authorize_a_continuation, FollowUp);
 check_case!(tied_microphone_cannot_choose_the_room, Tie);
 check_case!(below_local_switch_floor, BelowFloor);
+check_case!(local_switch_floor_is_inclusive, AtFloor);
+check_case!(next_value_below_floor_is_ineligible, BelowByOneUlp);
+check_case!(
+    unreported_verifier_does_not_make_a_single_read_independent,
+    ConfiguredVerifier
+);
+check_case!(
+    verifier_time_is_evidence_of_another_read,
+    LatencyWithoutText
+);
 check_case!(missing_prefix_vetoes_the_command, Cut);
 check_case!(late_voice_vetoes_the_switch, Continued);
 check_case!(unobserved_tail_vetoes_the_plan, Unknown);
