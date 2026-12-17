@@ -147,6 +147,8 @@ struct Levels {
     x4_limit: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     windows: Option<Windows>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bands: Option<[u8; 4]>,
 }
 
 // Aggregate counts across complete 20 ms blocks. No positions or time series.
@@ -192,7 +194,7 @@ impl Windows {
 }
 
 impl Levels {
-    fn valid(&self, duration_ms: u32) -> bool {
+    fn valid(&self, duration_ms: u32, panel: Panel) -> bool {
         if !(1..=112_000).contains(&self.samples)
             || duration_ms.checked_mul(16) != Some(self.samples)
             || self.zeros > self.samples
@@ -221,6 +223,14 @@ impl Levels {
             && self.repeat_frames <= (self.samples / 1280).saturating_sub(1)
             && (self.repeat_frames == 0 || self.repeat_frames < nonzero)
             && self.windows.as_ref().is_none_or(|windows| windows.valid(self))
+            // An isolated, tiny sample can have a zero RMS floor. Require
+            // energy, not a VAD vote. The unsigned sum bounds each bin too.
+            && self.bands.is_none_or(|bands| {
+                panel == Panel::SignalBands
+                    && self.peak_abs > 0
+                    && nonzero > 0
+                    && bands.into_iter().map(u16::from).sum::<u16>() == 100
+            })
     }
 }
 
@@ -247,9 +257,11 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
                         .get("contrast")
                         .is_some_and(|v| v.is_null() || v.is_object())
             })
-            || reading
-                .get("levels")
-                .is_some_and(|l| !l.is_object() || l.get("windows").is_some_and(|w| !w.is_object()))
+            || reading.get("levels").is_some_and(|l| {
+                !l.is_object()
+                    || l.get("windows").is_some_and(|w| !w.is_object())
+                    || l.get("bands").is_some_and(|b| !b.is_array())
+            })
             || !reading
                 .get("guess")
                 .is_some_and(|g| g.is_null() || g.is_object())
@@ -337,10 +349,10 @@ impl Reading {
             || self
                 .levels
                 .as_ref()
-                .is_some_and(|levels| self.replay.is_none() || !levels.valid(duration_ms))
+                .is_some_and(|levels| self.replay.is_none() || !levels.valid(duration_ms, panel))
             || self.trial_voice.as_ref().is_some_and(|voice| {
                 !panel.supports_trial_voice()
-                    || (voice.bounds.is_some() && panel != Panel::VoiceBounds)
+                    || (voice.bounds.is_some() && !panel.supports_voice_bounds())
                     || self
                         .levels
                         .as_ref()
@@ -375,6 +387,7 @@ mod tests {
     mod channel_timing;
     mod levels;
     mod paired_windows;
+    mod signal_bands;
     mod trial_voice;
     mod turn_signals;
     mod voice_bounds;
@@ -552,12 +565,20 @@ mod tests {
             super::Panel::TrialVoice,
             super::Panel::TurnSignals,
             super::Panel::VoiceBounds,
+            super::Panel::SignalBands,
         ] {
             if panel == super::Panel::VoiceBounds {
                 for row in full["rows"].as_array_mut().unwrap() {
                     for trial in row["signal_trials"].as_object_mut().unwrap().values_mut() {
                         trial["trial_voice"]["bounds"] =
                             json!({"first":1,"last":25,"first_strong":1,"last_strong":25});
+                    }
+                }
+            }
+            if panel == super::Panel::SignalBands {
+                for row in full["rows"].as_array_mut().unwrap() {
+                    for trial in row["signal_trials"].as_object_mut().unwrap().values_mut() {
+                        trial["levels"]["bands"] = json!([25, 25, 25, 25]);
                     }
                 }
             }

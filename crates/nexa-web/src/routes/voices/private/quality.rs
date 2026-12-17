@@ -1,7 +1,7 @@
 //! RC1. Reject unrequested, out-of-context and malformed indicators before projection.
 use super::{Panel, Value, json, page_for_panel, query, take_panel};
 
-const CAPABILITIES: [&str; 9] = [
+const CAPABILITIES: [&str; 10] = [
     "ambient_signals",
     "signal_windows",
     "paired_windows",
@@ -11,8 +11,9 @@ const CAPABILITIES: [&str; 9] = [
     "trial_voice",
     "turn_signals",
     "voice_bounds",
+    "signal_bands",
 ];
-const PANELS: [Panel; 10] = [
+const PANELS: [Panel; 11] = [
     Panel::Legacy,
     Panel::Ambient,
     Panel::Windows,
@@ -23,6 +24,7 @@ const PANELS: [Panel; 10] = [
     Panel::TrialVoice,
     Panel::TurnSignals,
     Panel::VoiceBounds,
+    Panel::SignalBands,
 ];
 const VIEWS: [&str; 4] = ["neutral", "peak", "hp100", "other_neutral"];
 
@@ -71,10 +73,16 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
             assert!(take_panel(&mut bad).is_err());
         }
     }
-    for key in ["trial_voice", "turn_signals", "voice_bounds"] {
+    for key in [
+        "trial_voice",
+        "turn_signals",
+        "voice_bounds",
+        "signal_bands",
+        "bands",
+    ] {
         let mut nested = complete.clone();
         nested["room_id"] = json!({(key):true});
-        assert_eq!(take_panel(&mut nested).ok(), Some(Panel::VoiceBounds));
+        assert_eq!(take_panel(&mut nested).ok(), Some(Panel::SignalBands));
         assert!(query(&nested).is_err());
     }
     let mut unknown = bare;
@@ -147,6 +155,7 @@ fn quality_indicators_are_optional_and_only_exposed_to_the_asking_client() {
                         | Panel::TrialVoice
                         | Panel::TurnSignals
                         | Panel::VoiceBounds
+                        | Panel::SignalBands
                 )
                 .then_some(doc.clone())
             );
