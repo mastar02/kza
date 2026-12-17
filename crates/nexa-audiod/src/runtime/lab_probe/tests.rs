@@ -1,6 +1,8 @@
 use super::*;
 use crate::command_tail::CommandTails;
 
+mod screen;
+
 const CROSS: u64 = 39;
 const DETECTION: u64 = 47;
 

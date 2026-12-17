@@ -109,6 +109,8 @@ pub(crate) enum WakeDrop {
     LabPermitExpired,
     #[cfg(feature = "voice-lab")]
     LabSecondaryYield,
+    #[cfg(feature = "voice-lab")]
+    LabLiteralVeto,
     InvalidProof,
     PlaybackActive,
     PlaybackState,
@@ -188,6 +190,13 @@ impl WakeDrop {
                 "secondary_publication",
                 "lab_secondary_yield",
                 "lab wake withheld at the shared secondary election"
+            ),
+            #[cfg(feature = "voice-lab")]
+            Self::LabLiteralVeto => report!(
+                info,
+                "secondary_publication",
+                "lab_literal_veto",
+                "lab probe withheld by literal screen"
             ),
             #[cfg(feature = "voice-lab")]
             Self::LabPermitExpired => report!(
