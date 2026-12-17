@@ -23,7 +23,7 @@ from hybrid_run import encode, sha
 from ma1_score import ERRORS
 
 INDEX = "index.json"
-SUITES = {"ba16": "51", "sfw2": "50", "ba22": "52"}
+SUITES = {"ba16": "51", "sfw2": "50", "ba22": "52", "ba23": "52f"}
 NAME = r"[a-z0-9][a-z0-9_-]{0,63}"
 FILE = re.compile(NAME + r"\.jsonl")
 PIN = re.compile("[0-9a-f]{64}")

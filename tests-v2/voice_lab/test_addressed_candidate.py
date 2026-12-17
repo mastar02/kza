@@ -33,12 +33,18 @@ def source(driver, monkeypatch):
     return t
 
 
-def test_from_previous_release_to_new_binary_and_replay(source, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("suite", "revision", "flags"),
+    [("ba22", "52", []), ("ba23", "52f", ["--corrected"])],
+)
+def test_from_previous_release_to_new_binary_and_replay(
+    source, monkeypatch, capsys, suite, revision, flags
+):
     s = source
-    out = s.root / "ba22-1"
+    out = s.root / (suite + "-1")
 
     def execute(brain, version, src, dest, pin, initial, mode):
-        assert version == "52" and brain == s.brain
+        assert version == revision and brain == s.brain
         assert src.read_bytes() == (s.out / src.name).read_bytes()
         assert pin == sha(src.read_bytes())
         s.calls.append((dest.name, src.name, initial, mode))
@@ -47,29 +53,33 @@ def test_from_previous_release_to_new_binary_and_replay(source, monkeypatch, cap
         return sha(body)
 
     monkeypatch.setattr(target.house.frozen, "execute", execute)
-    args = [str(s.root), str(out)]
+    plain = [str(s.root), str(out)]
+    args = plain + flags
     assert target.main(args + ["--brain", str(s.brain)]) == 0
     raw = (out / "index.json").read_bytes()
     assert capsys.readouterr().out == sha(raw) + "\n"
     m = json.loads(raw)
     assert tuple(s.calls) == small._schedule()
-    assert m["version"] == "52" and m["suite"] == "ba22"
-    assert m["simulation"] == target.identity("52")
+    assert m["version"] == revision and m["suite"] == suite
+    assert m["simulation"] == target.identity(revision)
     assert m["evidence"]["baseline"] == target.BASELINE
     assert m["evidence"]["baseline_git"] == target.identity("51")["commit"]
     assert m["outcome"]["blockers"] == small.BLOCKS
     assert m["outcome"]["comparison"]["distinct_waves"]["semantic"] == 0
     assert "addressed_candidate.py" in m["dependencies"]
     s.forbid()
+    other = [] if flags else ["--corrected"]
+    assert target.main(plain + other + ["--verify", sha(raw)]) == 1
+    assert "_comparison_failed" in capsys.readouterr().err
     assert target.main(args + ["--verify", sha(raw)]) == 0
     assert capsys.readouterr().out == sha(raw) + "\n"
     assert target.main(args + ["--verify", sha(raw), "--producer", "b" * 40]) == 1
-    assert capsys.readouterr().err == "ba22_comparison_failed\n"
+    assert capsys.readouterr().err == suite + "_comparison_failed\n"
     assert target.main(args + ["--verify", sha(raw), "--producer", small.SOURCE]) == 0
     assert capsys.readouterr().out == sha(raw) + "\n"
     small._write(out / small.LAST, b"{}")
     assert target.main(args + ["--verify", sha(raw)]) == 1
-    assert capsys.readouterr().err == "ba22_comparison_failed\n"
+    assert capsys.readouterr().err == suite + "_comparison_failed\n"
 
 
 @pytest.mark.parametrize(

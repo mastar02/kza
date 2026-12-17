@@ -1,4 +1,4 @@
-"""BA22. Replay the sealed BA16 deliveries through the .52 synthetic house."""
+"""BA22 and BA23. Replay BA16 before and after the last .52 changes."""
 
 import argparse
 from pathlib import Path
@@ -81,14 +81,20 @@ def main(argv=None):
     modes.add_argument("--brain", type=Path)
     modes.add_argument("--verify")
     p.add_argument("--producer")
+    p.add_argument(
+        "--corrected",
+        action="store_true",
+        help="use only the corrected BA23 executable",
+    )
     a = p.parse_args(argv)
+    suite, version = ("ba23", "52f") if a.corrected else ("ba22", "52")
     try:
         print(
             house.run(
                 a.root,
                 a.out,
-                "ba22",
-                "52",
+                suite,
+                version,
                 lambda: load(a.root),
                 ("addressed_candidate.py", *prior.DEPS),
                 brain=a.brain,
@@ -97,7 +103,7 @@ def main(argv=None):
             )
         )
     except Invalid:
-        print("ba22_comparison_failed", file=sys.stderr)
+        print(suite + "_comparison_failed", file=sys.stderr)
         return 1
     return 0
 

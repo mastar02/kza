@@ -38,6 +38,10 @@ PINS = {
         "7f4d90b84826350a6aa24f90d0b39f28c55950d4",
         "2b0c201ba98aa8f81ae18d76002023258205674c406e1b98adf2c291fe326c54",
     ),
+    "52f": (
+        "f42fff3ef2b84c0deec251d3bf26b48b73b7b632",
+        "9c05c1b87026f6af42468e7fdfcfc1b72b88478c847659cb223d6d772f60ad03",
+    ),
 }
 
 

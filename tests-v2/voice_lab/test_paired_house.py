@@ -88,7 +88,12 @@ def sealed(t, monkeypatch):
 
 @pytest.mark.parametrize(
     "suite,version,name",
-    [("ba16", "51", "ba16-r1"), ("sfw2", "50", "sfw2-h1"), ("ba22", "52", "ba22-r1")],
+    [
+        ("ba16", "51", "ba16-r1"),
+        ("sfw2", "50", "sfw2-h1"),
+        ("ba22", "52", "ba22-r1"),
+        ("ba23", "52f", "ba23-r1"),
+    ],
 )
 def test_launch_then_verify_exact_private_bundle_without_relaunch(
     lab, monkeypatch, suite, version, name
@@ -135,6 +140,9 @@ def test_launch_then_verify_exact_private_bundle_without_relaunch(
         ("unknown", "51"),
         ("ba16", 51),
         ("ba22", "51"),
+        ("ba23", "52"),
+        ("ba22", "52f"),
+        ("ba23", "51"),
         ("ba16", "52"),
         ("ba22", 52),
     ],
