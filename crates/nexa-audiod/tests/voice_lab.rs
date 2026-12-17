@@ -57,6 +57,10 @@ mod ambient;
 mod delayed_probe;
 
 #[cfg(feature = "voice-lab")]
+#[path = "voice_lab/dual_phase.rs"]
+mod dual_phase;
+
+#[cfg(feature = "voice-lab")]
 #[path = "voice_lab/probe_input.rs"]
 mod probe_input;
 
@@ -318,7 +322,7 @@ impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
     }
 }
 
-struct Lab {
+struct Lab<W = Wake> {
     #[cfg(feature = "voice-lab")]
     guard_rejections: u8,
     #[cfg(feature = "voice-lab")]
@@ -326,7 +330,7 @@ struct Lab {
     #[cfg(feature = "voice-lab")]
     probe_delay_ms: u64,
     vad: Arc<Mutex<Silero>>,
-    wake: Arc<Mutex<Wake>>,
+    wake: Arc<Mutex<W>>,
     probe: Option<(Arc<Mutex<OpenWakeWord>>, f32)>,
     verifier: Arc<SharedShadow<Verifier>>,
     threshold: f32,
@@ -353,7 +357,7 @@ fn room() -> RoomDefinition {
     }
 }
 
-impl Lab {
+impl<W: WakeEngine + 'static> Lab<W> {
     async fn replay(
         &self,
         pcm: Arc<[f32]>,
@@ -776,6 +780,13 @@ fn synthetic_parakeet() {
     }
     assert!(n > 0);
     assert!(capture.is_none_or(|mut lines| lines.next().is_none()));
+}
+
+#[cfg(feature = "voice-lab")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "SF-W2 requires sealed synthetic MA1 and local CPU models, no hardware access"]
+async fn synthetic_dual_phase() {
+    dual_phase::run().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
