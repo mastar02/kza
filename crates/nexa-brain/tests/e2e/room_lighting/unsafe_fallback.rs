@@ -4,6 +4,9 @@
 //! ON/OFF fallback here; F51 separately exercises an RGB-capable lamp.
 use super::*;
 
+#[path = "unsafe_fallback/withdrawn.rs"]
+mod withdrawn;
+
 const MODEL: &str = "/fast/v1/chat/completions";
 const DESK: &str = "escritorio";
 const ID: &str = "ba18-r";
@@ -62,33 +65,24 @@ async fn script(ha: &MockServer, op: &str) {
         .await;
 }
 
-async fn check(label: &str, text: &str, op: &str, expected: Expected) -> Result {
-    assert!(matches!(op, "turn_on" | "turn_off"));
-    let on = op == "turn_on";
-    let change = expected != Expected::Unchanged;
-    let (mut h, ha) = setup_fixture(Mode::Healthy, false, 1, true).await?;
-    private_review::private_mode(&mut h, true).await?;
-    // Both devices start opposite the offered action. A mistaken expansion
-    // from the lamp to the whole room would visibly move Cosmos as well.
-    let mut posts = Vec::new();
-    if !on {
-        let seed = h
-            .client
-            .execute_home_action(panel("seed", "turn_on"))
-            .await?
-            .into_inner();
-        assert_eq!(seed.status, "confirmed");
-        posts.push(json!(["/api/services/light/turn_on", {"entity_id":LAMP}]));
-        posts.push(json!(["/api/services/switch/turn_on", {"entity_id":EFFECT}]));
-    }
-    lighting(&mut h, !on, !on).await?;
-    script(&ha, op).await;
-    let mut events = room_events(&mut h).await?;
+struct Evidence {
+    turn: Value,
+    admitted: bool,
+    receipts: Vec<v1::HomeActionReceipt>,
+    records: Vec<Value>,
+}
+
+async fn command(
+    h: &mut Harness,
+    events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
+    id: &str,
+    text: &str,
+) -> Result<Evidence> {
     h.clock.advance(10);
-    h.tail.answer(ID, v1::CommandTailState::Quiet).await;
+    h.tail.answer(id, v1::CommandTailState::Quiet).await;
     h.capture_scripted(
         v1::AudioUtterance {
-            utterance_id: ID.into(),
+            utterance_id: id.into(),
             room_id: DESK.into(),
             kind: Kind::Command.into(),
             wake_score: 0.95,
@@ -107,7 +101,7 @@ async fn check(label: &str, text: &str, op: &str, expected: Expected) -> Result 
         }],
     )
     .await?;
-    let row = event(&mut events, Event::Turn, ID).await?;
+    let row = event(events, Event::Turn, id).await?;
     assert_eq!(row.room_id, DESK);
     let turn: Value = serde_json::from_str(&row.payload_json)?;
     let admitted = turn["admitted"].as_bool().ok_or("missing verdict")?;
@@ -117,7 +111,7 @@ async fn check(label: &str, text: &str, op: &str, expected: Expected) -> Result 
         assert!(frames.iter().any(|c| !c.pcm_f32le.is_empty()));
         assert!(frames.iter().all(|c| c.zone_id == "zone_escritorio"));
         for status in ["started", "completed"] {
-            let tts = event(&mut events, Event::Tts, ID).await?;
+            let tts = event(events, Event::Tts, id).await?;
             assert_eq!(
                 serde_json::from_str::<Value>(&tts.payload_json)?["status"],
                 status
@@ -145,6 +139,42 @@ async fn check(label: &str, text: &str, op: &str, expected: Expected) -> Result 
         .await?
         .into_inner();
     let records: Vec<Value> = serde_json::from_str(&history.payload_json)?;
+    Ok(Evidence {
+        turn,
+        admitted,
+        receipts,
+        records,
+    })
+}
+
+async fn check(label: &str, text: &str, op: &str, expected: Expected) -> Result {
+    assert!(matches!(op, "turn_on" | "turn_off"));
+    let on = op == "turn_on";
+    let change = expected != Expected::Unchanged;
+    let (mut h, ha) = setup_fixture(Mode::Healthy, false, 1, true).await?;
+    private_review::private_mode(&mut h, true).await?;
+    // Both devices start opposite the offered action. A mistaken expansion
+    // from the lamp to the whole room would visibly move Cosmos as well.
+    let mut posts = Vec::new();
+    if !on {
+        let seed = h
+            .client
+            .execute_home_action(panel("seed", "turn_on"))
+            .await?
+            .into_inner();
+        assert_eq!(seed.status, "confirmed");
+        posts.push(json!(["/api/services/light/turn_on", {"entity_id":LAMP}]));
+        posts.push(json!(["/api/services/switch/turn_on", {"entity_id":EFFECT}]));
+    }
+    lighting(&mut h, !on, !on).await?;
+    script(&ha, op).await;
+    let mut events = room_events(&mut h).await?;
+    let Evidence {
+        turn,
+        admitted,
+        receipts,
+        records,
+    } = command(&mut h, &mut events, ID, text).await?;
     let tails = h.tail.requests.lock().await.len();
     let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
     lighting(&mut h, if change { on } else { !on }, !on).await?;
