@@ -382,15 +382,21 @@ async fn assert_history_permissions(h: &mut Harness) -> Result {
     // A forged conversation grant outside the operator role must fail
     // for both RPCs, even when the operator can see a preview.
     let forged = actor(Role::Home, &[P::ConversationsRead]);
-    let denied = h
-        .client
-        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
-            actor: Some(forged.clone()),
-        })
-        .await
-        .err()
-        .ok_or("live events accepted an out-of-role grant")?;
-    assert_eq!(denied.code(), Code::PermissionDenied);
+    for (reader, expected) in [
+        (Some(forged.clone()), Code::PermissionDenied),
+        (None, Code::Unauthenticated),
+        (Some(actor(Role::Operator, &[])), Code::PermissionDenied),
+    ] {
+        let denied = h
+            .client
+            .subscribe_live_events(v1::SubscribeLiveEventsRequest { actor: reader })
+            .await
+            .err()
+            .ok_or("live events accepted a missing or out-of-role grant")?;
+        assert_eq!(denied.code(), expected);
+    }
+    // DiagnosticsRead may subscribe to its own event stream. It does
+    // not grant any access to the conversation history.
     for (reader, expected) in [
         (Some(forged), Code::PermissionDenied),
         (None, Code::Unauthenticated),
