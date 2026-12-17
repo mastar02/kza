@@ -1,0 +1,79 @@
+# AC9 · Comparación acústica privada sin abrir las lecturas
+
+**Estado** `proposed` · 17 de diciembre de 2026 UTC, base `2cc0eb6f`.
+Fijado antes de implementar. Este diagnóstico ya cuenta con las energías
+de dos canales y los ensayos de hasta cuatro perfiles. No lee ni copia
+audio, texto, identidad de hablante o respuestas de la casa. No añade
+estado a las filas ni modifica su vigencia. No pide mediciones nuevas.
+Sólo se usa dentro de KZA con la revisión privada habilitada.
+
+## Qué se mide
+
+1. Comparar el cociente de las potencias de voz y de fondo **de la misma
+   toma**, con las clases que asignó el detector activo. No es SNR
+   físico. Si faltan metadatos de los canales el resultado es `missing`.
+   Si alguna clase tiene cero cuadros, `unclassified`. Si hay cuadros
+   de ambas clases pero alguna energía es cero, `zero`. En el resto
+   comparar en u128 los productos voz del activo por fondo del otro y
+   voz del otro por fondo del activo, sin dividir ni redondear. Publicar
+   sólo `live`, `other` o `equal`. Los recuentos de cuadros se cancelan.
+   Una toma, un voto. Las sumas de energía entre tomas pueden invertir
+   la preferencia de cada una. Probar ese caso y ambos canales activos.
+2. Cada perfil se representa con exactamente tres claves. `trial_state`
+   distingue `absent`, `pending`, `done` y `unavailable`. El estado
+   es el del intento guardado, sin verificar ni descifrar su texto.
+   `trial_signal` distingue `none` (sin repetición del detector),
+   `detector` (repetición sin niveles), `levels` (niveles sin VAD),
+   `quiet` (cero cuadros positivos del VAD), `brief` (algún positivo y
+   racha fuerte menor de tres cuadros) y `sustained` (racha de al menos
+   tres cuadros fuertes). `trial_margin` distingue `unknown` sin niveles,
+   `rail` con extremo digital, `below_two` si se excedería el rango
+   duplicando, `below_four` si sólo se excedería al cuadruplicar y
+   `four` si no se excedería en ninguno. Usar los contadores existentes
+   de cada perfil, con esa precedencia. No implica que convenga amplificar.
+3. El perfil ausente o pendiente exige `none`. En los estados terminales
+   puede haber medidas incluso si se rechazó el texto. Corresponde
+   `unknown` si y sólo si la señal es `none` o `detector`. Las entradas
+   de `trial_coverage` son siempre cuatro y en ese orden fijo, neutral,
+   otro neutral, pico y pasaaltos de 100 Hz. El otro sólo se permite en
+   `command` con contraste distinto de `missing`. `pair_available` vale
+   verdadero sólo si la proyección de la serie podría mostrar las
+   ventanas del par, con dos mediciones válidas y duración adecuada.
+   No deducir una causa de una ausencia ni contarla como silencio.
+
+## Transporte
+
+Añadir la capacidad explícita `acoustic_only: true` al final de la secuencia
+privada completa, después de `signal_bands`. Es una vista alternativa
+de `private_review`, con la misma sala, revisión, actor, permisos, canal
+en vivo, caducidad, purga, paginación y comprobaciones antes y después.
+Una consulta incompleta, antigua, posicional, pública o por URL no puede
+activar esta proyección. No hay alarma, reproducción ni permiso nuevo.
+Omitir la capacidad mantiene el contrato anterior byte a byte.
+
+Brain entrega un objeto sólo con `rows`. Cada fila es un objeto con
+exactamente estas claves. `room_id`, `index`, `older`, `at_ms`, `expires_at`,
+`kind` usan las mismas reglas que la página privada. `channel_contrast`
+es el código del punto 1, `trial_coverage` la lista del punto 3 y
+`pair_available` el booleano. Ningún objeto admite representación
+posicional, claves extra o valores nulos. No hay vista previa de texto.
+Web valida el esquema cerrado, la consulta y los límites de la página
+antes de proyectar. Elimina `at_ms` y `room_id` al devolver las filas.
+Una medición del par exige `command` y niveles en los dos primeros
+perfiles. Con serie, los tres perfiles propios existen juntos. Sólo
+`incomplete` puede tener ensayos sin información de canales. No publicar
+estas claves en respuestas ordinarias ni en otras páginas. No se agrega
+la capacidad a la interfaz habitual.
+
+## Aceptación
+
+Contrastar en Linux con casos sintéticos. Probar inversión del canal,
+límites, cero, ausencia de clases, fallo de lectura con niveles, contraste
+exacto, contención o ausencia de par, perfiles pendientes, operación
+sin abrir sellos, expiración, pausa, rotación y capacidad completa.
+Rechazar datos malformados incluso en las últimas filas. No alterar el
+archivo al consultar excepto la purga ordinaria. El cliente técnico sólo
+puede emitir sumas por sala y tipo de captura en la ventana vigente.
+No emitir índices, horarios individuales ni consultas, no escribir
+archivos y no mezclar páginas si cambia la autorización o el inventario.
+Separar los fallos de medición de lo que ocurre en la ruta de voz.
