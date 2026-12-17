@@ -119,7 +119,11 @@ impl Drop for Running<'_> {
 
 #[tonic::async_trait]
 impl MlClient for Lane {
-    async fn transcribe(&self, request: TranscribeRequest) -> Result<TranscribeResponse, Status> {
+    async fn transcribe(
+        &self,
+        mut request: TranscribeRequest,
+    ) -> Result<TranscribeResponse, Status> {
+        let pcm = Zeroizing::new(std::mem::take(&mut request.pcm_f32le));
         let stage = match request.mode() {
             SttMode::Command => 0,
             SttMode::Ambient => 1,
@@ -132,7 +136,8 @@ impl MlClient for Lane {
             request.include_trial_voice,
             request.mode() == nexa_proto::v1::SttMode::SignalTrial
         );
-        let samples = request.pcm_f32le.len() / 4;
+        let samples = pcm.len() / 4;
+        drop(pcm);
         drop(request);
         let mut matches = self
             .clips
@@ -362,6 +367,12 @@ async fn simulate(
     signal: u64,
     residual: bool,
 ) -> Result<Run, BrainError> {
+    // The unmodified consumer clocks the outer start, not the nested one.
+    // Reject unsupported calendars before any admission, never use future
+    // service times to select a job. metrics::verify checks interruptions too.
+    if overlap::enabled() {
+        assert!(Duration::from_millis(cpu) >= 2 * MIN_GAP, "RW12 CPU budget");
+    }
     let lane = Arc::new(Lane {
         clips,
         cost: [215, 215, cpu, signal],

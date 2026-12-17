@@ -6,6 +6,7 @@ use crate::pipeline::review::tests::request_state;
 enum Stop {
     Live,
     Tie,
+    StartedTie,
     Pause,
     Purge,
 }
@@ -27,7 +28,11 @@ async fn witness(stop: Stop) -> Result<u64, BrainError> {
     advance(Duration::from_secs(10)).await;
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
-    let stop_at = at(if stop == Stop::Tie { 11_000 } else { 11_100 });
+    let stop_at = at(if matches!(stop, Stop::Tie | Stop::StartedTie) {
+        11_000
+    } else {
+        11_100
+    });
     let feed = async {
         for tick in 0..=4 {
             sleep_until(start + Duration::from_secs(tick)).await;
@@ -41,6 +46,12 @@ async fn witness(stop: Stop) -> Result<u64, BrainError> {
         sleep_until(stop_at).await;
         match stop {
             Stop::Live | Stop::Tie => review.activity(),
+            Stop::StartedTie => {
+                // Let the opportunity win the poll, not the clock tick.
+                tokio::task::yield_now().await;
+                assert_eq!(Instant::now(), stop_at);
+                review.activity();
+            }
             Stop::Pause => {
                 let status = review
                     .configure(request_state(false, ""), brain.clock.clone())
@@ -61,7 +72,18 @@ async fn witness(stop: Stop) -> Result<u64, BrainError> {
             assert!(state.window.is_none());
         } else {
             let mut out = CommandReviewStatus::default();
-            state.window.as_ref().unwrap().summarize(&mut out);
+            let window = state.window.as_ref().unwrap();
+            window.summarize(&mut out);
+            if overlap::enabled() && matches!(stop, Stop::Live | Stop::StartedTie) {
+                let row = lane.calls.lock().unwrap()[6].row;
+                assert!(
+                    window
+                        .archive
+                        .as_ref()
+                        .unwrap()
+                        .rw12_requeued(row as u64 + 1)
+                );
+            }
             assert_eq!((out.comparison_completed, out.comparison_failed), (0, 0));
             let prior = if stop == Stop::Purge { 0 } else { 5 };
             assert_eq!((out.rechecked, out.recheck_failed), (prior, 0));
@@ -107,4 +129,17 @@ pub(super) async fn check() -> Result<[u64; 2], BrainError> {
         }
     }
     Ok(live)
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw12_tie_after_dispatch_keeps_the_entire_gpu_reservation() -> Result<(), BrainError> {
+    assert_eq!(witness(Stop::StartedTie).await?, 0);
+    assert_eq!(overlap::candidate(witness(Stop::StartedTie)).await?, 215);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "RW12 CPU budget")]
+async fn rw12_rejects_calendars_that_cannot_guarantee_start_spacing() {
+    let _ = overlap::candidate(simulate(pressure(), 256, 1999, SIGNAL_MS[0], true)).await;
 }
