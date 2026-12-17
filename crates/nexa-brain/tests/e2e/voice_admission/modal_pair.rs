@@ -24,6 +24,12 @@ enum Session {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Projection {
+    Redacted,
+    OperatorPreview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Signal {
     Clear,
     SharedLamp,
@@ -56,7 +62,12 @@ struct Observation {
 }
 
 async fn exercise(primary: &str, shadow: &str, signal: Signal) -> Result<Observation> {
-    exercise_in(primary, shadow, signal, Session::Review).await
+    let projection = if primary == ORDER {
+        Projection::OperatorPreview
+    } else {
+        Projection::Redacted
+    };
+    exercise_in(primary, shadow, signal, Session::Review, projection).await
 }
 
 // Do not skip an event to find the one we wanted. This harness has a
@@ -84,8 +95,11 @@ async fn exercise_in(
     shadow: &str,
     signal: Signal,
     session: Session,
+    projection: Projection,
 ) -> Result<Observation> {
     const EPOCH: u64 = 7;
+    // Select the privacy assertion before the model, event or reply can influence it.
+    let preview = projection == Projection::OperatorPreview;
     let ha = MockServer::start().await;
     for entity in [HALL, LIVING] {
         Mock::given(method("GET"))
@@ -164,17 +178,14 @@ async fn exercise_in(
             private_review::private_mode(&mut h, false).await?;
         }
     }
+    let mut published = h.brain.events.subscribe();
     let mut events = h
         .client
         .subscribe_live_events(v1::SubscribeLiveEventsRequest {
-            actor: Some(actor(
-                Role::Operator,
-                &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
-            )),
+            actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
         })
         .await?
         .into_inner();
-    let mut published = h.brain.events.subscribe();
     let tail = match signal {
         Signal::Continued => Tail::Continued,
         Signal::Unknown => Tail::Unspecified,
@@ -230,7 +241,10 @@ async fn exercise_in(
         }],
     )
     .await?;
-    if signal != Signal::UnconfiguredMultiRate && wake_score >= h.config.core.audio.wake_threshold {
+    if signal != Signal::UnconfiguredMultiRate {
+        // Even the 0.59 control is an acoustic wake. It fails the additional
+        // 0.60 modal floor only after the primary has been transcribed.
+        assert!(wake_score >= h.config.core.audio.wake_threshold);
         let wake = next_event(&mut events, &mut published, Event::Wake).await?;
         let payload: Value = serde_json::from_str(&wake.payload_json)?;
         assert_eq!(payload, json!({"event":"acoustic_wake"}));
@@ -239,8 +253,18 @@ async fn exercise_in(
     let turn: Value = serde_json::from_str(&initial.payload_json)?;
     let admitted = turn["admitted"].as_bool().ok_or("missing verdict")?;
     if signal == Signal::UnconfiguredMultiRate {
+        // Only this input is rejected before STT, with the short event schema.
+        assert_eq!(
+            turn,
+            json!({
+                "kind": Kind::MultiRateWake.as_str_name(),
+                "admitted": false,
+                "reason": "multi_rate_not_configured",
+            })
+        );
         assert_eq!(h.modes.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     } else {
+        assert_ne!(turn["reason"], "multi_rate_not_configured");
         assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
     }
     let answer = if admitted {
@@ -266,19 +290,20 @@ async fn exercise_in(
     };
     assert_history_permissions(&mut h).await?;
     let before = conversations(&mut h).await?;
-    let preview =
-        admitted && (primary == ORDER || matches!(answer.as_deref(), Some(NO_CHANGE | DENIED)));
+    if signal == Signal::UnconfiguredMultiRate {
+        assert!(answer.is_none());
+        assert_eq!(before, json!([]));
+    } else {
+        assert_eq!(
+            before,
+            expected_history(&initial, &turn, kind, primary, answer.as_deref(), preview)
+        );
+    }
+    // Only test the closed window for a private modal, clarification or
+    // rejection. Ordinary admitted imperatives and chat are out of scope.
     if !preview {
         absent_words(&turn, primary, shadow);
         absent_words(&before, primary, shadow);
-    }
-    assert_eq!(
-        before,
-        expected_history(&initial, &turn, kind, primary, answer.as_deref(), preview)
-    );
-    // Ordinary imperatives and legacy chat have their own window rules.
-    // A private modal or its clarification cannot open one, even in Review.
-    if !preview && (admitted || session != Session::Review) {
         // The scripted fixture does not infer the parent. Supply its exact
         // ID and epoch so a mismatched parent cannot hide an open window.
         h.capture_clip(
@@ -314,19 +339,14 @@ async fn exercise_in(
             played.recv().await.is_none(),
             "unexpected playback: {primary}"
         );
-        // Only an enabled review may start idle comparisons later. A
-        // second Command would consume the script even if it then failed.
-        while let Some(mode) = modes.recv().await {
-            assert!(
-                session == Session::Review
-                    && signal != Signal::UnconfiguredMultiRate
-                    && matches!(
-                        mode,
-                        SttMode::Ambient | SttMode::Review | SttMode::SignalTrial
-                    ),
-                "unexpected recognition: {mode:?} for {primary}"
-            );
-        }
+        // The harness clock never advances after consent. The scripted
+        // crop starts four seconds before consent; the follow-up has no
+        // start bound. Neither is eligible for idle review in this fixture.
+        assert_eq!(
+            modes.recv().await,
+            None,
+            "unexpected recognition: {primary}"
+        );
     })
     .await?;
     assert!(
@@ -359,7 +379,20 @@ async fn exercise_in(
 }
 
 async fn assert_history_permissions(h: &mut Harness) -> Result {
+    // A forged conversation grant outside the operator role must fail
+    // for both RPCs, even when the operator can see a preview.
+    let forged = actor(Role::Home, &[P::ConversationsRead]);
+    let denied = h
+        .client
+        .subscribe_live_events(v1::SubscribeLiveEventsRequest {
+            actor: Some(forged.clone()),
+        })
+        .await
+        .err()
+        .ok_or("live events accepted an out-of-role grant")?;
+    assert_eq!(denied.code(), Code::PermissionDenied);
     for (reader, expected) in [
+        (Some(forged), Code::PermissionDenied),
         (None, Code::Unauthenticated),
         (Some(actor(Role::Operator, &[])), Code::PermissionDenied),
         (
@@ -403,11 +436,6 @@ fn expected_history(
     answer: Option<&str>,
     preview: bool,
 ) -> Value {
-    if kind == Kind::MultiRateWake && turn["reason"] == "multi_rate_not_configured" {
-        // The exact pre-STT event is checked separately below.
-        assert!(answer.is_none());
-        return json!([]);
-    }
     assert!(turn["avg_logprob"].is_number() && turn["compression_ratio"].is_number());
     assert!(
         turn["path"]
@@ -481,7 +509,8 @@ fn expected_history(
                 json!({"entity_id":HALL, "operation":"turn_off", "status":"accepted", "detail":""});
             let on = json!({"entity_id":LIVING, "operation":"turn_on", "status":"accepted", "detail":""});
             let actions = match answer {
-                "Mandé la orden." => vec![on],
+                // Both rooms explicitly map to LIVING only in this control.
+                "Mandé la orden." if turn["reason"] == "duplicate_effect_collapsed" => vec![on],
                 "Mandé la orden. Mandé la orden." if primary == REVERSE => vec![on, off],
                 "Mandé la orden. Mandé la orden." => vec![off, on],
                 _ => panic!("unexpected modal reply"),
@@ -502,30 +531,44 @@ fn expected_history(
 }
 
 fn contains_private_words(value: &Value, primary: &str, shadow: &str) -> bool {
-    // These words are distinctive in the fixtures and never occur as
-    // authorized operation codes, entity names, room IDs or diagnostics.
-    // The address and room labels alone would be ambiguous sentinels.
-    let observed = words(&value.to_string().replace('_', " "));
+    // Work with decoded keys and strings. JSON escapes for controls such
+    // as a leading newline would otherwise turn "luz" into the word "nluz".
+    fn collect(value: &Value, out: &mut String) {
+        match value {
+            Value::Object(map) => {
+                for (key, entry) in map {
+                    out.push(' ');
+                    out.push_str(key);
+                    collect(entry, out);
+                }
+            }
+            Value::Array(items) => {
+                for entry in items {
+                    collect(entry, out);
+                }
+            }
+            Value::String(text) => {
+                out.push(' ');
+                out.push_str(text);
+            }
+            _ => {}
+        }
+    }
+
+    let mut decoded = String::new();
+    collect(value, &mut decoded);
+    let observed = words(&decoded.replace('_', " "));
+    // Spanish fragments are distinctive in these synthetic fixtures, even
+    // inside a concatenated field name. Room and entity labels are not.
     [primary, shadow, FOLLOWUP].iter().any(|text| {
         let needle = words(text);
-        !needle.is_empty()
-            && (observed.contains(&needle)
-                || needle.split_whitespace().any(|word| {
-                    matches!(
-                        word,
-                        "podes"
-                            | "podrias"
-                            | "apagar"
-                            | "pagar"
-                            | "encender"
-                            | "prender"
-                            | "apaga"
-                            | "prende"
-                            | "luz"
-                            | "luces"
-                    ) && observed.split_whitespace().any(|found| found == word)
-                }))
-    })
+        !needle.is_empty() && observed.contains(&needle)
+    }) || [
+        "podes", "podrias", "puedes", "pude", "apag", "pagar", "encend", "enciend", "prend", "luz",
+        "luces",
+    ]
+    .iter()
+    .any(|&fragment| observed.contains(fragment))
 }
 
 fn absent_words(value: &Value, primary: &str, shadow: &str) {
@@ -543,6 +586,12 @@ fn private_sentinels_cover_either_clause_shadow_and_followup() {
         "luz la prendER",
         "apagar_la_luz",
         "APAGÁ",
+        "\nluz",
+        "\tpuedes",
+        "\rencendé",
+        "\0apagame",
+        "apagarLuz",
+        "prendió",
     ] {
         let leak = json!([{"routing":{"hidden":[fragment]}}]);
         assert!(
@@ -550,8 +599,21 @@ fn private_sentinels_cover_either_clause_shadow_and_followup() {
             "{fragment}"
         );
     }
+    // None of these words is a fixture marker. A search of serialized JSON
+    // would merge the escape letters with the tokens and miss this reading.
+    assert!(contains_private_words(
+        &json!({"routing":[{"detail":"frase\tsintética\nreservada"}]}),
+        "",
+        "frase sintética reservada",
+    ));
+    assert!(contains_private_words(
+        &json!({"routing":[{"apagarLuz":false}]}),
+        REQUEST,
+        REVERSE,
+    ));
     absent_words(
-        &json!({"room_id":"living", "entity_id":HALL, "operation":"turn_off"}),
+        &json!({"room_id":"living", "entity_id":HALL, "operation":"turn_off",
+            "reason":"unverified_modal_lights","kind":"UTTERANCE_KIND_MULTI_RATE_WAKE"}),
         REQUEST,
         REVERSE,
     );
@@ -622,7 +684,12 @@ async fn no_effect_in(
     session: Session,
     permitted: Option<&str>,
 ) -> Result<Observation> {
-    let got = exercise_in(primary, shadow, signal, session).await?;
+    let projection = if matches!(permitted, Some(NO_CHANGE | DENIED)) {
+        Projection::OperatorPreview
+    } else {
+        Projection::Redacted
+    };
+    let got = exercise_in(primary, shadow, signal, session, projection).await?;
     assert!(
         got.sent.is_empty(),
         "{primary} / {shadow} {signal:?}: {got:?}"
@@ -667,18 +734,7 @@ async fn no_effect_in(
             _ => panic!("unknown negative control"),
         }
     } else {
-        if signal == Signal::UnconfiguredMultiRate {
-            // Rejected before STT. In the configured control the shadow
-            // is injected by the fixture, only the primary STT is called.
-            assert_eq!(
-                got.turn,
-                json!({
-                    "kind": Kind::MultiRateWake.as_str_name(),
-                    "admitted": false,
-                    "reason": "multi_rate_not_configured",
-                })
-            );
-        } else {
+        if signal != Signal::UnconfiguredMultiRate {
             redacted(&got.turn);
         }
         assert!(
@@ -698,7 +754,14 @@ async fn no_effect_in(
 #[tokio::test]
 async fn guest_and_legacy_modes_never_bypass_verification_or_grant_followup() -> Result {
     for session in [Session::Guest, Session::Legacy] {
-        let got = exercise_in(REQUEST, REQUEST, Signal::Clear, session).await?;
+        let got = exercise_in(
+            REQUEST,
+            REQUEST,
+            Signal::Clear,
+            session,
+            Projection::Redacted,
+        )
+        .await?;
         redacted(&got.turn);
         assert_eq!(
             got.turn["path"], "PATH_TYPE_COMPOUND",
@@ -728,7 +791,7 @@ async fn guest_and_legacy_modes_never_bypass_verification_or_grant_followup() ->
             (Signal::WeakWake, REQUEST, "unverified_modal_lights"),
             (Signal::Contested, REQUEST, "unverified_modal_lights"),
         ] {
-            let got = exercise_in(REQUEST, shadow, signal, session).await?;
+            let got = exercise_in(REQUEST, shadow, signal, session, Projection::Redacted).await?;
             assert_eq!(
                 got.turn["admitted"], false,
                 "{session:?} {signal:?}: {got:?}"
@@ -774,8 +837,8 @@ async fn private_clarifications_and_tail_vetoes_never_grant_followup_outside_rev
 
 #[tokio::test]
 async fn ordinary_chat_still_refuses_both_model_proposals_outside_review() -> Result {
-    // These pre-existing routes retain the operator preview and their
-    // own conversational window policy, unlike the private modal path.
+    // Assert the existing operator preview and denial. This control
+    // makes no assertion about ordinary chat continuation windows.
     for session in [Session::Guest, Session::Legacy] {
         for (text, answer) in [
             (
