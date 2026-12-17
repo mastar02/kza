@@ -1435,6 +1435,7 @@ mod tests {
 
     mod arrival;
     mod closing_frame;
+    mod floor_history;
     mod localization;
     mod range_matrix;
     mod retrigger;
