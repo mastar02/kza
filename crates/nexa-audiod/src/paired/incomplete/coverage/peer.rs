@@ -31,6 +31,16 @@ impl super::Meter {
 }
 
 impl PrivateProbe {
+    fn current_pair(&self, owner: &super::Witness, ring: &OtherRing, totals: &Totals) -> bool {
+        // A control writer can hold a watch borrow while validity is
+        // checked. Re-read source identity and charge the time spent
+        // checking consent before accepting a vote or another operation.
+        self.active()
+            && owner.live()
+            && ring.still_current(totals)
+            && self.position.bound.at.elapsed() < DEADLINE
+    }
+
     /// This is the only copy of the active interval. Seal before scheduling,
     /// while the pre-roll and the grant are both still in the caller's scope.
     fn seal_window(
@@ -82,12 +92,10 @@ impl PrivateProbe {
 impl Registration {
     fn peer_source(&self, probe: &PrivateProbe) -> Option<(OtherRing, u64)> {
         let grant = probe.permit()?;
-        let rooms = self.hub.sources.try_lock().ok()?;
-        let source = rooms.get(&self.room)?;
-        let lease = source.lease?;
+        let source = grant.source.upgrade()?;
+        let lease = source.lease;
         (Arc::ptr_eq(&self.identity, &source.identity)
-            && grant.grant.capture_epoch == Some(source.epoch)
-            && lease.epoch == source.epoch
+            && grant.grant.capture_epoch == Some(lease.epoch)
             && lease.nonce == grant.grant.session.as_slice()
             && lease.since == grant.grant.since_unix_ms)
             .then(|| (source.ring.clone(), lease.number))
@@ -119,22 +127,14 @@ impl Registration {
         let snapshot = if band != Band::Mixed && live.is_some() {
             window.and_then(|w| {
                 probe.seal_window(w, &ring, totals, lease, &|| {
-                    owner.live()
-                        && probe.position.bound.at.elapsed() < DEADLINE
-                        && probe.active()
-                        && ring.still_current(&totals)
+                    probe.current_pair(&owner, &ring, &totals)
                 })
             })
         } else {
             None
         };
         *slot = Some(tokio::task::spawn_blocking(move || {
-            let valid = || {
-                owner.live()
-                    && probe.position.bound.at.elapsed() < DEADLINE
-                    && probe.active()
-                    && ring.still_current(&totals)
-            };
+            let valid = || probe.current_pair(&owner, &ring, &totals);
             if !valid() {
                 return;
             }

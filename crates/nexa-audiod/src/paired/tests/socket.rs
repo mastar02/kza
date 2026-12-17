@@ -131,7 +131,7 @@ async fn real_uds_bridges_only_the_witnessed_epoch_and_revokes_on_each_disconnec
                 .is_err()
         );
         let slot = hub.sources.lock().unwrap()[ROOM].ring.clone();
-        let lease = hub.sources.lock().unwrap()[ROOM].lease.unwrap();
+        let lease = hub.sources.lock().unwrap()[ROOM].current_lease().unwrap();
         match close {
             0 => drop(subscription),
             1 => {
