@@ -5,6 +5,8 @@
 //! log probability and zero no-speech probability are the synthetic probes.
 #[path = "room_on/authority.rs"]
 mod authority;
+#[path = "room_on/corrections.rs"]
+mod corrections;
 
 use super::*;
 use v1::CommandTailState as Tail;
@@ -39,6 +41,7 @@ const HIGH: Signal = Signal {
 enum Input {
     Primary,
     Shadow(&'static str),
+    Interrupted(&'static str),
     Continued,
     LampOnly { granted: bool },
     FollowUp,
@@ -50,6 +53,7 @@ enum Expect {
     Repeat,
     Clock,
     Silent(&'static str),
+    ConflictingAddress,
     Proposal,
     Decline,
     Denied,
@@ -78,9 +82,13 @@ async fn answer(h: &mut Harness, events: &mut Events, id: &str) -> Result<String
 // A model cannot request the room plan. Offer its permitted, actionable
 // lamp instead to expose any unintended fallback to a single effect.
 async fn offer_lamp(ha: &MockServer) {
+    offer_switch(ha, "turn_on", "Listo, encendí la luz.").await;
+}
+
+async fn offer_switch(ha: &MockServer, operation: &str, reply: &str) {
     let proposal = json!({
-        "action":{"entity_id":LIGHT,"operation":"turn_on","params":{}},
-        "confidence":1.0,"reply":"Listo, encendí la luz."
+        "action":{"entity_id":LIGHT,"operation":operation,"params":{}},
+        "confidence":1.0,"reply":reply
     });
     let chunk = json!({"choices":[{"delta":{"content":proposal.to_string()}}]});
     Mock::given(method("POST"))
@@ -113,7 +121,7 @@ async fn inject(
         capture_epoch: 7,
         ..Default::default()
     };
-    if let Input::Shadow(other) = input {
+    if let Input::Shadow(other) | Input::Interrupted(other) = input {
         clip.parakeet_shadow_text = other.into();
         clip.parakeet_latency_ms = 80;
     }
@@ -138,7 +146,7 @@ async fn inject(
         clip.wake_score = 0.0;
         clip.uncontested_wake = false;
     }
-    let tail = if input == Input::Continued {
+    let tail = if matches!(input, Input::Continued | Input::Interrupted(_)) {
         Tail::Continued
     } else {
         Tail::Quiet
@@ -189,6 +197,13 @@ fn check_verdict(
             assert_eq!(model, 0);
             assert_eq!(spoken, None);
         }
+        Expect::ConflictingAddress => {
+            assert_eq!(turn["admitted"], false);
+            assert_eq!(turn["path"], LightOff.path());
+            assert_eq!(turn["reason"], "unverified_wake");
+            assert_eq!(turn["wake_gate"], "conflicting_address");
+            assert_eq!((tails, model, spoken), (0, 0, None));
+        }
         Expect::NoChange | Expect::Denied | Expect::Decline => {
             assert!(
                 authority::refusal(expect, turn, spoken, tails, model, records),
@@ -238,6 +253,17 @@ async fn trial(label: &str, text: &str, signal: Signal, input: Input, expect: Ex
     } else {
         RoomOn
     };
+    trial_with_goal(label, text, signal, input, expect, goal).await
+}
+
+async fn trial_with_goal(
+    label: &str,
+    text: &str,
+    signal: Signal,
+    input: Input,
+    expect: Expect,
+    goal: Goal,
+) -> Result {
     let follow = input == Input::FollowUp;
     let (mut h, ha, state) = house::setup_with_mode(
         goal,
@@ -253,7 +279,7 @@ async fn trial(label: &str, text: &str, signal: Signal, input: Input, expect: Ex
                     }
                 }
             }
-            if matches!(input, Input::Shadow(_)) {
+            if matches!(input, Input::Shadow(_) | Input::Interrupted(_)) {
                 cfg.core.audio.parakeet_model = "stt/verifier".into();
             }
         },
@@ -275,7 +301,14 @@ async fn trial(label: &str, text: &str, signal: Signal, input: Input, expect: Ex
     } else {
         None
     };
-    offer_lamp(&ha).await;
+    if goal == LightOff {
+        for id in [LIGHT, LAMP, EFFECT] {
+            assert!(h.config.ha_controls.allows(id, "turn_off"));
+        }
+        offer_switch(&ha, "turn_off", "Listo, apagué la luz.").await;
+    } else {
+        offer_lamp(&ha).await;
+    }
     let mut events = room_events(&mut h).await?;
     h.clock.advance(10);
     let turn = inject(&mut h, &mut events, text, signal, input).await?;
@@ -285,22 +318,27 @@ async fn trial(label: &str, text: &str, signal: Signal, input: Input, expect: Ex
     } else {
         None
     };
-    let records: Vec<Value> = if admitted
-        && matches!(expect, Expect::Decline | Expect::Denied)
-        && turn["path"] == "PATH_TYPE_SLOW_LLM"
-    {
-        let records = h
-            .client
-            .list_conversations(v1::ListConversationsRequest {
-                actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
-                ..Default::default()
-            })
-            .await?
-            .into_inner();
-        serde_json::from_str(&records.payload_json)?
-    } else {
-        Vec::new()
-    };
+    // Read history even on a rejected turn. An empty result must be
+    // observed, not inferred from the admission flag.
+    let records: Vec<Value> =
+        if matches!(expect, Expect::Decline | Expect::Denied | Expect::NoChange)
+            || (goal == LightOff && !admitted)
+        {
+            let records = h
+                .client
+                .list_conversations(v1::ListConversationsRequest {
+                    actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            serde_json::from_str(&records.payload_json)?
+        } else {
+            Vec::new()
+        };
+    if goal == LightOff && !admitted {
+        assert!(records.is_empty(), "{label}");
+    }
     let receipts = receipts(&mut h).await?;
     let snapshot = catalog(&mut h).await?;
     let tails = h.tail.requests.clone();
@@ -335,7 +373,8 @@ async fn trial(label: &str, text: &str, signal: Signal, input: Input, expect: Ex
             .all(|r| r.utterance_id == TRIAL && r.room_id == "escritorio" && r.capture_epoch == 7)
     );
     eprintln!(
-        "AI7 {label} wake={} admitted={admitted} path={} reason={} tails={} model={model} posts={} receipts={} repeat={}",
+        "{} {label} wake={} admitted={admitted} path={} reason={} tails={} model={model} posts={} receipts={} repeat={}",
+        if goal == LightOff { "AI8" } else { "AI7" },
         if follow { 0.0 } else { signal.wake },
         turn["path"],
         turn["reason"],
