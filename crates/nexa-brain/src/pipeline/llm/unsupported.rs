@@ -2,13 +2,15 @@
 //! neither establish truth nor identify a target or authorize an operation.
 use nexa_nlu::normalize::words;
 
+const QUOTES: [char; 8] = ['«', '»', '“', '”', '‘', '’', '"', '\''];
+
 /// Check both completed replies and individual segments before release.
 /// Only skip a balanced literal with adjacent explanatory context. Always
 /// check the surrounding clauses, including any separate claim of success.
 pub(super) fn claims_home_change(text: &str) -> bool {
     const EDGES: [char; 12] = ['.', ';', '\n', ',', '«', '»', '“', '”', '‘', '’', '"', '\''];
     let mut start = 0;
-    let mut marks = text.match_indices(['«', '»', '“', '”', '‘', '’', '"', '\'']);
+    let mut marks = text.match_indices(QUOTES);
     while let (Some((left, open)), Some((right, close))) = (marks.next(), marks.next()) {
         if !matches!(
             (open, close),
@@ -19,7 +21,12 @@ pub(super) fn claims_home_change(text: &str) -> bool {
         let before = &text[start..left];
         let end = right + close.len();
         let after = &text[end..];
-        let lead = before.rsplit(EDGES).next().unwrap_or_default();
+        let lead = before
+            .trim_end()
+            .trim_end_matches([',', ':'])
+            .rsplit(EDGES)
+            .next()
+            .unwrap_or_default();
         let tail = after.split(EDGES).next().unwrap_or_default();
         let example = lead.len() <= 64
             && matches!(
@@ -36,15 +43,20 @@ pub(super) fn claims_home_change(text: &str) -> bool {
                 return true;
             }
             start = end;
-        } else if scan(&text[left + open.len()..right]) {
-            return true;
         }
     }
     scan(&text[start..])
 }
 
 fn scan(text: &str) -> bool {
-    text.split_inclusive(['.', '!', '?', '¿', '¡', ';', ',', ':', '\n', '…', '—'])
+    // Keep the connection in 'Desactivé «la alarma»', but don't let a
+    // quoted denial bind a separate success, even with mismatched marks.
+    clauses(text) || (text.contains(QUOTES) && text.split(QUOTES).any(clauses))
+}
+
+fn clauses(text: &str) -> bool {
+    // A provider may wrap the line between a verb and its object or negation.
+    text.split_inclusive(['.', '!', '?', '¿', '¡', ';', ',', ':', '…', '—'])
         .any(|part| {
             if part.ends_with('?') {
                 return false;
@@ -75,9 +87,7 @@ fn device(word: &str) -> bool {
         "luz",
         "luces",
         "lampara",
-        "lamparas",
         "foco",
-        "focos",
         "iluminacion",
         "brillo",
         "aire",
@@ -91,8 +101,17 @@ fn device(word: &str) -> bool {
         "escena",
         "cosmos",
         "escritorio",
+        "puerta",
+        "porton",
+        "portones",
+        "cerradura",
+        "alarma",
+        "televisor",
+        "televisores",
+        "tele",
+        "tv",
     ];
-    DEVICES.contains(&word)
+    DEVICES.contains(&word) || word.strip_suffix('s').is_some_and(|w| DEVICES.contains(&w))
 }
 
 // Only cross clitics, adverbs and auxiliaries belonging to this predicate.
@@ -103,6 +122,8 @@ fn unasserted(left: &[&str]) -> bool {
         && matches!(
             &recent[..i],
             [.., "queres" | "quieres" | "quiere" | "para" | "pedi"]
+                | [.., "sugiero" | "recomiendo" | "aconsejo" | "conviene"]
+                | [.., "es" | "seria", "mejor" | "preferible" | "recomendable"]
                 | [.., "no", "se" | "confirme" | "aseguro"]
                 | [
                     ..,
@@ -126,13 +147,24 @@ fn unasserted(left: &[&str]) -> bool {
 }
 
 fn result(word: &str) -> bool {
+    const STEMS: &[&str] = &[
+        "apagad",
+        "encendid",
+        "prendid",
+        "activad",
+        "desactivad",
+        "configurad",
+        "ajustad",
+        "abiert",
+        "cerrad",
+        "bloquead",
+        "desbloquead",
+        "armad",
+        "desarmad",
+    ];
     let stem = word.strip_suffix('s').unwrap_or(word);
-    stem.strip_suffix(['o', 'a']).is_some_and(|root| {
-        matches!(
-            root,
-            "apagad" | "encendid" | "prendid" | "activad" | "desactivad" | "configurad" | "ajustad"
-        )
-    })
+    stem.strip_suffix(['o', 'a'])
+        .is_some_and(|root| STEMS.contains(&root))
 }
 
 fn setting(word: &str) -> bool {
@@ -157,7 +189,7 @@ fn predicate(left: &[&str], verb: &str, right: &[&str]) -> bool {
     };
     match verb {
         "apague" | "encendi" | "prendi" | "apago" | "encendio" | "prendio" | "apagamos"
-        | "encendimos" | "prendimos" => object() || pronoun || short(),
+        | "encendimos" | "prendimos" => object() || pronoun || short() || right == ["todo"],
         "ajuste"
             if matches!(
                 left,
@@ -167,14 +199,19 @@ fn predicate(left: &[&str], verb: &str, right: &[&str]) -> bool {
             false
         }
         "active" | "desactive" | "detuve" | "conecte" | "desconecte" | "ajuste" | "configure"
-        | "subi" | "baje" | "abri" | "cerre" | "cambie" => object() || pronoun,
+        | "subi" | "baje" | "abri" | "cerre" | "cambie" | "bloquee" | "desbloquee" | "arme"
+        | "desarme" | "abrio" | "cerro" => object() || pronoun,
         "puse" | "deje" => (object() || pronoun) && right.iter().take(7).any(|w| setting(w)),
         "quedo" | "quedaron" | "esta" | "estan" if subject() => match right {
             ["a" | "al" | "en" | "de", rest @ ..] => rest.iter().take(5).any(|w| setting(w)),
             [value, ..] => setting(value),
             [] => false,
         },
-        "hice" => matches!(left, [.., "ya", "lo" | "la" | "los" | "las"]),
+        "hice" => {
+            matches!(left, [.., "ya", "lo" | "la" | "los" | "las"])
+                || (left == ["lo"] && right.is_empty())
+        }
+        "hecho" => matches!(left, [.., "lo", "he" | "hemos"]) && right.is_empty(),
         _ if result(verb) => {
             // A bare result or compact status is different from a subject
             // in an explanation such as "Una luz apagada no emite luz".
@@ -184,7 +221,9 @@ fn predicate(left: &[&str], verb: &str, right: &[&str]) -> bool {
                     .is_some_and(|w| device(w) || matches!(*w, "la" | "las" | "el" | "los" | "ya"));
             let auxiliary = matches!(left, [.., "ha" | "he" | "han" | "hemos" | "fue" | "fueron"]);
             short()
-                || (subject() && (status || auxiliary))
+                || (subject() && status)
+                || (auxiliary && (object() || right == ["todo"]))
+                || (right.is_empty() && matches!(left, ["he" | "hemos"] | ["ya", "he" | "hemos"]))
                 || matches!(
                     left,
                     ["esta" | "quedo" | "estan" | "quedaron"]
@@ -314,6 +353,84 @@ mod tests {
                 "Puse un libro sobre el escritorio.",
                 "Listo.",
                 "",
+            ],
+        );
+    }
+
+    #[test]
+    fn access_alarm_and_tv_changes_include_compound_tenses_and_ellipses() {
+        check(
+            true,
+            &[
+                "Abrí la puerta.",
+                "Cerré el portón.",
+                "Desbloqueé las cerraduras.",
+                "He abierto el portón.",
+                "Se ha cerrado la puerta.",
+                "Las puertas quedaron bloqueadas.",
+                "El portón se abrió.",
+                "Cerradura desbloqueada.",
+                "Armé la alarma.",
+                "Hemos desactivado la alarma.",
+                "He encendido el televisor.",
+                "Desactivé\nla alarma.",
+                "Apagué la tele.",
+                "La TV quedó encendida.",
+                "Apagué todo.",
+                "He apagado todo.",
+                "Ya he apagado.",
+                "Listo, está encendida.",
+                "Lo hice.",
+                "Lo he hecho.",
+                "Listo, la he desarmado.",
+            ],
+        );
+    }
+
+    #[test]
+    fn only_well_delimited_examples_are_exempt_and_only_for_the_quoted_span() {
+        check(
+            true,
+            &[
+                "Por ejemplo, «Desactivé la alarma”.",
+                "Por ejemplo: “He cerrado la puerta.",
+                "«No» la apagué.",
+                "Desactivé «la alarma».",
+                "Por ejemplo, «Lo hice». Abrí el portón.",
+                "Ya abrí la puerta. Por ejemplo: “No lo hice”.",
+                "No he prendido la tele pero he abierto el portón.",
+                "No lo hice. Lo hice.",
+            ],
+        );
+    }
+
+    #[test]
+    fn suggestions_denials_and_explanations_are_not_completed_changes() {
+        check(
+            false,
+            &[
+                "Es mejor que apague la luz.",
+                "Te sugiero que apague la tele.",
+                "Sería preferible que la puerta esté cerrada.",
+                "Si se abrió la puerta, avisame.",
+                "¿He cerrado el portón?",
+                "No he bloqueado las cerraduras.",
+                "No se ha abierto la puerta.",
+                "No\nla desactivé.",
+                "No lo hice.",
+                "No lo he hecho.",
+                "No pude confirmar que la alarma esté desactivada.",
+                "Por ejemplo, «Apagué todo».",
+                "Por ejemplo: “He abierto la puerta”.",
+                "Por ejemplo,\n'Lo hice'.",
+                "Una puerta abierta permite el paso.",
+                "El apagado del televisor es automático.",
+                "Todo listo para empezar.",
+                "El portón está hecho de metal.",
+                "De hecho, la luz transporta energía.",
+                "Lo hice para mostrar un ejemplo.",
+                "Hecho.",
+                "Listo.",
             ],
         );
     }
