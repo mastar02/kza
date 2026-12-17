@@ -386,6 +386,13 @@ def test_receipt_cells_cannot_replace_each_other(bound, data, fault):
         ("blockers", [True]),
         ("requests", 319),
         ("controls", 321),
+        # Guard the scorer boundary independently of the current producer,
+        # which builds these counts and veto codes from a frozen MA1 grid.
+        pytest.param("requests", 320.0, id="scorer-float-requests"),
+        pytest.param("controls", 320.0, id="scorer-float-controls"),
+        pytest.param("actions", 0, id="scorer-actions"),
+        pytest.param("queries", 320, id="scorer-queries"),
+        pytest.param("blockers", ["not a valid code"], id="scorer-free-text"),
     ],
 )
 def test_house_scope_and_population_are_checked_before_output(
