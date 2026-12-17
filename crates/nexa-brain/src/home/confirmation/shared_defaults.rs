@@ -524,7 +524,15 @@ async fn one_configured_alias_cannot_redirect_a_local_device_of_another_domain()
     let b = &h.brain;
     let cooling = "Nexa, apagá el aire.";
     assert_eq!(resolve(b, "oficina", cooling), None);
-    assert_eq!(resolve(b, "escritorio", cooling), Some(off("climate.desk")));
+    assert_eq!(
+        resolve(b, "escritorio", cooling),
+        Some(EffectIntent {
+            entity_id: "climate.desk".into(),
+            operation: Operation::SetHvacMode {
+                hvac_mode: HvacMode::Off
+            },
+        })
+    );
     let mut cover = command(b, "oficina", LOCAL);
     cover.domain = Domain::Cover;
     cover.operation = nexa_nlu::grammar::Operation::CloseCover;
