@@ -187,3 +187,66 @@ async fn definitions_billing_and_light_status_are_not_desk_fragments() -> Result
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_clock_window_cannot_turn_an_unresolved_room_into_a_model_reply() -> Result {
+    const FALSE_REPLY: &str = "La orden se ejecutó correctamente.";
+    for text in [SPLIT, INFINITIVE] {
+        let (mut h, ha, mut events) = lit_desk().await?;
+        script(&ha, Wire::Null, FALSE_REPLY).await;
+        h.capture_clip("Nexa, ¿qué hora es?", primary(&h, "clock", ""))
+            .await?;
+        let first = turn(&mut events, "clock").await?;
+        assert_eq!(first["admitted"], true);
+        assert_eq!(first["path"], "PATH_TYPE_FAST_TIME");
+        receive(&mut h.spoken).await?;
+        h.playback().await?;
+        for status in ["started", "completed"] {
+            let msg = event(&mut events, Event::Tts, "clock").await?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&msg.payload_json)?["status"],
+                status
+            );
+        }
+        // Same epoch, live parent, no new acoustic wake. Expiration before
+        // transcription would not produce a Turn and cannot pass this test.
+        assert!(h.config.core.household.voice_choice_window_s > 3);
+        h.clock.advance(3);
+        h.capture_clip(
+            text,
+            v1::AudioUtterance {
+                utterance_id: ID.into(),
+                room_id: "escritorio".into(),
+                kind: Kind::FollowUp.into(),
+                follow_up_of: "clock".into(),
+                capture_epoch: 7,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let row = turn(&mut events, ID).await?;
+        assert_eq!(row["kind"], Kind::FollowUp.as_str_name());
+        let response = if row["admitted"] == true {
+            let speech = receive(&mut h.spoken).await?;
+            h.playback().await?;
+            Some(speech)
+        } else {
+            None
+        };
+        assert!(h.tail.requests.lock().await.is_empty());
+        let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
+        drop(events);
+        h.stop().await?;
+        let posts = sent(&ha).await;
+        assert_eq!(
+            row["admitted"],
+            false,
+            "model={} unsupported={}",
+            posts == ["light/turn_on", MODEL],
+            response.as_deref() == Some(FALSE_REPLY)
+        );
+        assert!(spoken.try_recv().is_err());
+        assert_eq!(posts, ["light/turn_on"]);
+    }
+    Ok(())
+}
