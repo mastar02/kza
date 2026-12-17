@@ -38,7 +38,12 @@ impl VoiceTimes {
     /// conversation in the same buffer must not move a later phrase back.
     /// Secondary delivery may have consumed a prefix before the trigger.
     pub(super) fn take(&mut self, retained: usize) -> Option<(Instant, Instant)> {
-        let marks = std::mem::take(&mut self.0);
+        std::mem::take(self).retained(retained)
+    }
+
+    // Provisional captures leave the same evidence available to the primary.
+    pub(super) fn retained(&self, retained: usize) -> Option<(Instant, Instant)> {
+        let marks = &self.0;
         let start = marks[PREROLL_MIN_VOICED_FRAMES - 1]?;
         (start.age <= retained).then_some((start.arrived, marks[0]?.arrived))
     }

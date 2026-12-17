@@ -2350,7 +2350,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         tails.frame(speech, rms, speaking);
         let observed = AmbientStamp::now();
         let now = observed.at;
-        let frame_time = FrameTime::captured(now, queued_at, arrived);
+        let frame_time = FrameTime::captured(now, queued_at, arrived).in_epoch(epoch);
         frame_stats.observe(guard.observed_state(now), speech);
         let frame_stamp = ambient_clock.finish_frame(&consumer, observed);
         // Record one decision for the current frame, not a prediction from
@@ -2588,7 +2588,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
             }
         }
-        if let Some((mut endpoint, mut recording, claim)) = current.take() {
+        if let Some((mut endpoint, mut recording, mut claim)) = current.take() {
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());
             recording.append_stamped(&frame[..used], origin);
@@ -2612,6 +2612,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             } else if decision.dispatches() {
                 recording.endpoint = Some(endpoint.telemetry());
                 let final_rms = recording.decision_rms();
+                claim.settle_delivery(frame_time).await;
                 let (decision, reserve, source) =
                     claim.finish_capture(final_rms, frame_time, !speaking);
                 if let Some(hold) = reserve {
@@ -2837,8 +2838,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         // opens a continuation. Loss of the optional verifier is harmless.
         let mut secondary_frame = false;
         if let Some((mut endpoint, mut recording)) = provisional.take() {
-            #[cfg(feature = "voice-lab")]
-            if let Some(proof) = &recording.quiet_proof {
+            if let Some(proof) = &mut recording.quiet_proof {
+                proof.capture_to(arrived);
+                #[cfg(feature = "voice-lab")]
                 proof.extend_secondary(arrived);
             }
             secondary_frame = true;
@@ -2885,7 +2887,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 ambient_clock.frame,
                 secondary.submitted_through,
             );
-            rec.quiet_proof = Some(proof);
+            rec.quiet_proof =
+                Some(proof.with_capture(frame_time.with_preroll(voice_times.retained(kept))));
             rec.onset_samples = kept.saturating_sub(WAKE_PREROLL_FRAMES) * FRAME_SAMPLES;
             for (prior, _, stamp) in preroll.range(start..) {
                 rec.append_stamped(prior, *stamp);
@@ -3070,7 +3073,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             if *room_closed || *gate.shutdown.borrow() {
                 return Ok(ProcessExit::Stopped);
             }
-            match service.publish_for_demand(Some(generation), utterance, None) {
+            match service.publish_for_demand(Some(generation), utterance, None, None) {
                 Ok(true) => {
                     if capped {
                         ambient_cooldown = None;
@@ -3206,6 +3209,7 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 String::new()
             }
         };
+        let mut verified = None;
         if verify {
             #[cfg(feature = "voice-lab")]
             if recording
@@ -3246,6 +3250,7 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             // The verification worker publishes in order. If the earlier
             // turn failed, it cannot excuse an omitted introduction.
             recording.confirm_secondary_prefix(delivered);
+            verified = Some(proof);
         }
         let secondary_end = recording
             .sample_span
@@ -3260,7 +3265,7 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
         let room_closed = gate.room_closed.borrow();
         // The service checks the epoch and sends under the committed ingress gate.
         if !*room_closed && !*gate.shutdown.borrow() {
-            match service.publish_for_demand(generation, utterance, totals) {
+            match service.publish_for_demand(generation, utterance, totals, verified) {
                 Ok(true) => {
                     if let Some(end) = secondary_end {
                         delivered.0.store(end, Ordering::Release);
