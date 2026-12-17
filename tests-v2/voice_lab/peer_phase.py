@@ -33,6 +33,9 @@ BASES = {
 # the VAD. In this version the native floor comparison was factored out,
 # so pin its implementation too, as a single inseparable pair of hashes.
 SOFT_BASE = "f8503a22d862d7a63005a9c36b518c3e827e81965667d127a77da9ffa29b1a86"
+# c6656dab. HF10 reuses the same reader for a disjoint band. This replay
+# measures the HF6 inputs only. It cannot measure contention between bands.
+SOFT_VOICE_BASE = "b75d380e9bd5c710fe01c18adaeeeebe00d64d4b709a99a156c874251aa959c8"
 SOFT_CHANNEL = "dc28b4fed137df2fe945439d5e195f84ec0a980cf653ab252ee5e55cb1b4278e"
 ORT = "1.24.3"
 ITEMS = {
@@ -68,7 +71,7 @@ def _source():
     paths.extend([exp.LAB / "peer_voice.py", exp.LAB / "PEER_VOICE.md"])
     baseline = {p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in paths}
     signature = sha(encode(baseline))
-    if signature == SOFT_BASE:
+    if signature in (SOFT_BASE, SOFT_VOICE_BASE):
         channel = base / "channel_comparison.rs"
         key = channel.relative_to(exp.ROOT).as_posix()
         baseline[key] = exp.digest(channel)
