@@ -31,17 +31,30 @@ def test_control_has_no_wait_and_matches_the_same_wave_in_either_order(sample):
         assert all_rows["waits"] == all_rows["delayed"] == 0
 
 
-@pytest.mark.parametrize("n", [None, False, 1.0, "0", -1, 2**64])
+@pytest.mark.parametrize("n", [None, False, True, 1.0, "0", -1, 2, 2**64])
 def test_invalid_waits_do_not_look_like_a_clear_prefix(sample, n):
     with pytest.raises(Invalid):
         compare(sample, lambda g: g["reverse"][0].update(prefix_waits=n))
 
 
 def test_even_one_wait_is_visible_before_percentiles(sample):
-    out = compare(sample, lambda g: g["reverse"][0].update(prefix_waits=2))
+    out = compare(sample, lambda g: g["reverse"][0].update(prefix_waits=1))
     assert out["blocked_by"] == ["reverse_unexpected_wait"]
-    assert out["paired"]["reverse"]["all"]["waits"] == 2
+    assert out["paired"]["reverse"]["all"]["waits"] == 1
     assert out["paired"]["reverse"]["all"]["delayed"] == 1
+
+
+def test_reverse_waits_use_the_original_wave_for_each_cohort(sample):
+    def change(g):
+        # Original cases 20 and 22 are both in the four SF2 losses.
+        for i in (-21, -23):
+            g["reverse"][i].update(prefix_waits=1)
+
+    out = compare(sample, change)
+    rows = out["paired"]["reverse"]
+    assert rows["sf2_losses"]["waits"] == rows["sf2_losses"]["delayed"] == 2
+    assert rows["other"]["waits"] == rows["other"]["delayed"] == 0
+    assert out["paired"]["forward"]["all"]["waits"] == 0
 
 
 @pytest.mark.parametrize(

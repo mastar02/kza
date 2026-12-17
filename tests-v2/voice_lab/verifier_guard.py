@@ -41,6 +41,13 @@ def summarize(events, ledgers, guarded):
             rows = vt._read(raw, waves, order, 4)
             if order == "reverse":
                 waits.reverse()
+            require(
+                all(
+                    n <= sum(room["selected"] for room in row["rooms"])
+                    for n, row in zip(waits, rows, strict=True)
+                ),
+                "vt4_waits",
+            )
             one = vt._read(ledgers[order, 1], waves, order, 1)
             four = vt._read(ledgers[order, 4], waves, order, 4)
             if any(waits):
