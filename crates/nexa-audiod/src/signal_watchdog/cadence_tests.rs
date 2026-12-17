@@ -28,7 +28,7 @@ impl DspProbe for Pins {
 
 // Return first permission frame and each (request frame, age at consumption in ms).
 // Frame numbers are one-based. No busy turn, budget veto, playback or ring loss.
-async fn first_permission(width: u32) -> (u32, Vec<(u32, u128)>) {
+async fn first_permission(width: u32, between: bool) -> (u32, Vec<(u32, u128)>) {
     let pins = Arc::new(Pins::default());
     let mut check = FreezeCheck::new(Some(pins.clone()));
     let mut watchdog = SignalWatchdog::default();
@@ -61,7 +61,7 @@ async fn first_permission(width: u32) -> (u32, Vec<(u32, u128)>) {
                 check.clear();
             } else {
                 assert_eq!(frozen, Some(FrozenSignal::Zeros));
-                let permitted = check.permitted(true);
+                let permitted = check.on_frozen(FrozenSignal::Zeros, true);
                 if check.task.is_empty() {
                     if let Some((issued, at)) = pending.take() {
                         calls.push((issued, at.elapsed().as_millis()));
@@ -83,6 +83,14 @@ async fn first_permission(width: u32) -> (u32, Vec<(u32, u128)>) {
             pins.release.notify_one();
             pins.answered.notified().await;
             assert_eq!(Instant::now(), due);
+            if between && let Some(signal) = FreezeCheck::completed(Some(&mut check)).await {
+                assert!(rx.between_live_frames());
+                assert_eq!(signal, FrozenSignal::Zeros);
+                let (issued, at) = pending.take().unwrap();
+                assert!(issued < produced);
+                calls.push((issued, at.elapsed().as_millis()));
+                return (produced, calls);
+            }
         }
     }
     panic!("no permission after restoring normal processing");
@@ -90,15 +98,17 @@ async fn first_permission(width: u32) -> (u32, Vec<(u32, u128)>) {
 
 #[tokio::test(start_paused = true)]
 async fn prompt_and_three_frame_processing_consume_a_fresh_positive() {
-    assert_eq!(first_permission(1).await, (76, vec![(75, 80)]));
-    assert_eq!(first_permission(3).await, (76, vec![(75, 238)]));
+    for between in [false, true] {
+        assert_eq!(first_permission(1, between).await, (76, vec![(75, 80)]));
+        assert_eq!(first_permission(3, between).await, (76, vec![(75, 238)]));
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn four_frame_processing_loses_every_positive_and_keeps_backoff_on_resume() {
     // Only the first processing pass of the next batch can collect the
     // successful probe. All six results during batching are then too old.
-    let (frame, calls) = first_permission(4).await;
+    let (frame, calls) = first_permission(4, false).await;
     assert_eq!(
         calls,
         [
@@ -112,4 +122,53 @@ async fn four_frame_processing_loses_every_positive_and_keeps_backoff_on_resume(
         ]
     );
     assert_eq!(frame, 2523);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_gap_after_corroboration_can_use_the_same_gpio_result() {
+    assert_eq!(first_permission(4, true).await, (76, vec![(75, 20)]));
+    // A five-frame burst ends exactly on 75. No self-authorization:
+    // first check expires, then a normal retry may use its corroboration.
+    let (frame, calls) = first_permission(5, true).await;
+    assert_eq!(calls[0], (75, 396));
+    assert_eq!(calls.len(), 2);
+    assert!(frame > calls[1].0 && frame < 160);
+    assert_eq!(calls[1].1, 20);
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_cannot_create_or_extend_a_freeze_proof() {
+    for (delay, expected) in [
+        (249, Some(FrozenSignal::Repeated)),
+        (250, None),
+        (251, None),
+    ] {
+        let probe = Arc::new(Pins::default());
+        let mut check = FreezeCheck::new(Some(probe.clone()));
+        assert!(!check.on_frozen(FrozenSignal::Repeated, true));
+        assert_eq!(FreezeCheck::completed(Some(&mut check)).await, None);
+        assert!(!check.on_frozen(FrozenSignal::Repeated, true));
+        advance(Duration::from_millis(delay)).await;
+        probe.release.notify_one();
+        assert_eq!(FreezeCheck::completed(Some(&mut check)).await, expected);
+        assert_eq!(FreezeCheck::completed(Some(&mut check)).await, None);
+        assert!(!check.on_frozen(FrozenSignal::Repeated, true));
+        assert!(check.task.is_empty());
+    }
+}
+
+#[test]
+fn unread_data_gap_and_eof_all_precede_hardware_recovery() {
+    let (mut tx, mut rx) = capture_ring_with_frames(24);
+    assert!(rx.between_live_frames());
+    tx.try_push(&[0.]).unwrap();
+    assert!(!rx.between_live_frames());
+    assert_eq!(rx.try_read(&mut [0.]), 1);
+    assert!(rx.between_live_frames());
+    tx.mark_discontinuity();
+    assert!(!rx.between_live_frames());
+    assert_eq!(rx.discard_if_discontinuous().unwrap(), Some(0));
+    assert!(rx.between_live_frames());
+    drop(tx);
+    assert!(!rx.between_live_frames());
 }

@@ -296,6 +296,14 @@ impl CaptureConsumer {
         self.ring.slots()
     }
 
+    /// A GPIO result must not outrun a newer sample, capture gap or EOF.
+    /// Do not take the discontinuity flag away from the regular read loop.
+    pub(crate) fn between_live_frames(&self) -> bool {
+        !self.signal.producer_closed.load(Ordering::Acquire)
+            && !self.signal.discontinuity.load(Ordering::Acquire)
+            && self.pending_samples() == 0
+    }
+
     /// A reported XRUN or dropped write can lie anywhere in the backlog.
     /// Retire exactly the observed queue, never chase the live producer.
     /// The caller also discards its partially assembled frame.
