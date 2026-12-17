@@ -1005,7 +1005,9 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let choices = request.metadata().get_all("x-nexa-probe-coverage");
         let mut modes = choices.iter();
         let mode = modes.next().and_then(|v| v.to_str().ok());
-        if let Some(mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9" | "hf10" | "hf12")) = mode
+        if let Some(
+            mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9" | "hf10" | "hf12" | "hf16"),
+        ) = mode
             && modes.next().is_none()
             && request
                 .extensions()
@@ -1412,9 +1414,101 @@ fn valid_raw_pairs(floor: &nexa_proto::v1::PrivateChannelFloor) -> bool {
     inside[1] <= capacity
 }
 
+// HF16 must also pass the reader's closed-block and crossing checks.
+// Widen all arithmetic before combining counters, even on malformed input.
+fn valid_hf16_block(c: &PrivateWakeCoverage) -> bool {
+    let [frames, primary, probe, both] = [
+        c.measured_frames,
+        c.primary_frames,
+        c.probe_frames,
+        c.both_frames,
+    ]
+    .map(u128::from);
+    let left = u128::from(c.primary_alone) + u128::from(c.censored_primary);
+    let right = u128::from(c.probe_alone) + u128::from(c.censored_probe);
+    let joint = u128::from(c.together) + u128::from(c.censored_both);
+    (750..270_000).contains(&frames)
+        && frames.is_multiple_of(750)
+        && both <= primary.min(probe)
+        && primary + probe <= frames + both
+        && left + both <= primary
+        && right + both <= probe
+        && left + joint <= primary
+        && right + joint <= probe
+}
+
+fn valid_mixed_voice(floor: &nexa_proto::v1::PrivateChannelFloor) -> bool {
+    let (Some(peer), Some(early), Some(soft), Some(soft_voice), Some(mixed)) = (
+        floor.peer_voice,
+        floor.early_voice,
+        floor.soft,
+        floor.soft_voice,
+        floor.mixed_voice,
+    ) else {
+        return false;
+    };
+    if [peer, early, soft_voice, mixed]
+        .iter()
+        .any(|v| v.assessed > v.opportunities || v.speech_like > v.assessed)
+    {
+        return false;
+    }
+    let [low, sustained, runs, quiet, raised, late, first, soft_count] = [
+        floor.low_frames,
+        floor.sustained,
+        floor.runs,
+        floor.peer_quiet,
+        floor.peer_raised,
+        peer.opportunities,
+        early.opportunities,
+        soft_voice.opportunities,
+    ]
+    .map(u128::from);
+
+    // Each run reaching frame 75 contributes two early opportunities.
+    // Shorter runs may spend more, even if the worker was unavailable.
+    let Some(short) = low.checked_sub(sustained + 74 * runs) else {
+        return false;
+    };
+    if runs > sustained
+        || (sustained > 0 && runs == 0)
+        || quiet + raised > sustained
+        || floor.peer_strong > floor.peer_raised
+        || late < runs.max(sustained.div_ceil(25))
+        || late > runs + (sustained - runs) / 25
+        || first < 2 * runs
+        || first > 2 * runs + short / 25
+    {
+        return false;
+    }
+
+    // Every mixed window spends at least one frame of each band, and 25
+    // in total. Use the live floor flag, which may differ from the S16 flag.
+    let Some(f) = low.checked_sub(25 * (late + first)) else {
+        return false;
+    };
+    let Some(s) = u128::from(soft.frames).checked_sub(25 * soft_count) else {
+        return false;
+    };
+    u128::from(mixed.opportunities) <= f.min(s).min((f + s) / 25)
+}
+
 // Only project the requested extension of the shared private block.
 // An explicit empty peer message witnesses a measurement with zero opportunities.
 fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<PrivateWakeCoverage> {
+    // Validate the extension only on opt-in, then apply the complete HF12
+    // projection unchanged. Older views never see or depend on this field.
+    let mode = if mode == "hf16" {
+        if !valid_hf16_block(&counts) || !valid_mixed_voice(counts.channel_floor.as_ref()?) {
+            return None;
+        }
+        "hf12"
+    } else {
+        if let Some(floor) = &mut counts.channel_floor {
+            floor.mixed_voice = None;
+        }
+        mode
+    };
     if mode != "pc2" {
         counts.starts = None;
     }
@@ -1485,6 +1579,8 @@ mod tests {
     use crate::capture_seal::{CaptureControl, CaptureState};
     use crate::hw::{amp::Ma1260, simulation::Simulation};
     use nexa_config::Ma1260Connection;
+
+    mod hf16;
 
     #[test]
     fn peer_voice_requires_an_explicit_hf5_view_and_measurement() {
