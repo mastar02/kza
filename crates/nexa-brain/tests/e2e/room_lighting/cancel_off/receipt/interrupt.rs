@@ -28,6 +28,12 @@ async fn playing(h: &mut Harness) -> Result<String> {
 }
 
 async fn run(at: At) -> Result {
+    tokio::time::timeout(Duration::from_secs(15), check_interruption(at))
+        .await
+        .map_err(|_| format!("interruption did not complete at {at:?}"))?
+}
+
+async fn check_interruption(at: At) -> Result {
     let (ack, wait) = oneshot::channel();
     let (mut h, ha) = setup_with_audio(
         Mode::Healthy,
@@ -128,7 +134,8 @@ async fn run(at: At) -> Result {
     assert!(!cancelled.barge_in_token.is_empty());
     if at == At::BeforeSubmit {
         assert_ne!(Some(&cancelled.barge_in_token), old_token.as_ref());
-        ack.send(()).map_err(|_| "first cancel timed out")?;
+        ack.send(())
+            .map_err(|_| "first cancellation receiver closed")?;
     } else if at == At::DuringReply {
         assert_eq!(Some(&cancelled.barge_in_token), old_token.as_ref());
     }
@@ -220,6 +227,10 @@ async fn check_turns(h: &mut Harness, at: At) -> Result {
         assert_eq!(routing["playback_status"], play);
         if at == At::BeforeSubmit && id == "on" {
             assert!(routing["actions"].is_null() && routing["executed_status"].is_null());
+            assert!(
+                routing["executed_operation"].is_null() && routing["executed_entity"].is_null()
+            );
+            assert!(receipts.iter().all(|r| r.operation != op));
             continue;
         }
         assert_eq!(routing["actions"].as_array().map(Vec::len), Some(1));

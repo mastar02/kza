@@ -83,29 +83,38 @@ async fn live_chat() -> Result {
         ..direct(&h, "off", "")
     };
     h.capture_clip(OFF, off.clone()).await?;
-    while !h
-        .tail
-        .requests
-        .lock()
-        .await
-        .iter()
-        .any(|r| r.utterance_id == "off")
-    {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !h
+            .tail
+            .requests
+            .lock()
+            .await
+            .iter()
+            .any(|r| r.utterance_id == "off")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| "missing quiet check for off")?;
     // A replay of the same capture arrives while the first is pending.
     h.capture_clip(OFF, off).await?;
-    while !h
-        .client
-        .get_health(v1::Empty {})
-        .await?
-        .into_inner()
-        .detail
-        .split("; ")
-        .any(|v| v == "duplicate_captures=1")
-    {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !h
+            .client
+            .get_health(v1::Empty {})
+            .await?
+            .into_inner()
+            .detail
+            .split("; ")
+            .any(|v| v == "duplicate_captures=1")
+        {
+            tokio::task::yield_now().await;
+        }
+        Result::Ok(())
+    })
+    .await
+    .map_err(|_| "duplicate capture was not recognized")??;
     // A recognized transcript alone must not stop playback or submit a
     // command. This third frame arrives *inside* the pending Quiet RPC.
     assert_eq!(
@@ -145,7 +154,7 @@ async fn live_chat() -> Result {
     assert_ne!(frames[0].barge_in_token, owner);
     assert_eq!(frames[1].barge_in_token, frames[0].barge_in_token);
     assert!(!frames[0].pcm_f32le.is_empty() && frames[1].is_final);
-    let tails = h.tail.requests.lock().await;
+    let tails = h.tail.requests.lock().await.clone();
     assert_eq!(
         tails
             .iter()
@@ -158,7 +167,6 @@ async fn live_chat() -> Result {
             .iter()
             .all(|r| r.room_id == "escritorio" && r.capture_epoch == 7)
     );
-    drop(tails);
 
     check_conversations(&mut h).await?;
 
