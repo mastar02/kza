@@ -15,7 +15,9 @@ root receipts and their leaf statuses.
 
 Unknown strings collapse into fixed categories. No transcript, utterance ID,
 receipt ID, device name, raw timestamp or free-text digest leaves this module.
-A stable-wave change is a diagnostic, not a new release gate or dispatch rule.
+In comparisons across builds, route changes are diagnostic. On repetitions
+of the same binary, even a hidden route change is evidence of instability
+and journey_pair rejects the comparison. Nothing here authorizes dispatch.
 """
 
 from collections import Counter, defaultdict

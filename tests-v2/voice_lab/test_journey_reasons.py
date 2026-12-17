@@ -116,6 +116,42 @@ def test_opposite_hidden_model_moves_without_net_gain(cases):
     assert branches["digest"] == result["digest"] == sha(encode(result["waves"]))
 
 
+def test_pair_build_preserves_raw_oracle_and_vetoes_hidden_instability(
+    tmp_path, cases, monkeypatch
+):
+    import json
+    import journey_pair as pair
+
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    key = "tune-0-005-1"
+    first = _series(cases, _fragment(cases, ACTION, True), _fragment(cases, key))
+    second = _series(cases, _fragment(cases, key, True), _fragment(cases, ACTION))
+
+    def partial(folder, population, specs):
+        assert folder == root and population == cases
+        readings = first if specs == ["a"] else second
+        meta = dict(
+            binary="same",
+            options={"order": "forward"},
+            acquisitions=[{"pin": sha(encode(specs))}],
+        )
+        return meta, {k: v["bits"] for k, v in readings.items()}, readings
+
+    monkeypatch.setattr(pair.inputs, "bank", lambda _: cases)
+    monkeypatch.setattr(pair.journey_run, "source", lambda: {"git": "c" * 40})
+    monkeypatch.setattr(pair, "_series", partial)
+    result = json.loads(pair.build(root, ["a"], ["b"]))
+    assert result["schema"] == "nexa-synthetic-fj2-pair-v2"
+    assert result["synthetic_only"] and not result["production_authorized_by_report"]
+    assert result["delta"]["changed"] == 0
+    assert result["routes"]["hidden_changes"] == 2
+    assert result["routes"]["repeat_divergence"]
+    assert result["repetition"] and result["discard"]
+    assert "repeat_divergence" in result["blockers"]
+    assert len(result["routes"]["waves"]) == 2
+
+
 def test_identical_and_original_oracle_are_preserved(cases):
     raw = [_raw(cases, k) for k in (ACTION, TIME, "holdout-0-013-0", "holdout-0-014-0")]
     original = deepcopy(raw)
