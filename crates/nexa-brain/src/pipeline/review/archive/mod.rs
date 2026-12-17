@@ -120,6 +120,30 @@ impl Segment {
         })
     }
 
+    // PX3 describes the stored publication only. In particular, secondary
+    // captures cannot be classified as cut from the primary's trigger.
+    fn command_origin(&self, paired: bool) -> Option<&'static str> {
+        use UtteranceKind as K;
+        match (self.kind, self.origin) {
+            (Source::Published(K::Command), "direct" | "ambiguous") => Some(self.origin),
+            (Source::Published(K::Command), "cut")
+            | (Source::Published(K::MultiRateWake), "secondary")
+                if !paired
+                    && self
+                        .signals
+                        .as_deref()
+                        .is_none_or(signal_trials::Series::live_only) =>
+            {
+                Some(self.origin)
+            }
+            (Source::Published(K::Ambient), "ambient")
+            | (Source::Published(K::RecoveredCommand), "recovered")
+            | (Source::Published(K::FollowUp), "follow_up")
+            | (Source::Incomplete { .. }, "incomplete") => Some("not_command"),
+            _ => None,
+        }
+    }
+
     fn show_trials(&self, kind: &str, detail: Detail) -> bool {
         let turn = matches!(
             self.kind,
@@ -1021,6 +1045,7 @@ impl Archive {
         room_id: &str,
         before: u64,
         now: u64,
+        command_origin: bool,
     ) -> Option<Value> {
         let mut rows = Vec::new();
         let mut candidates = self
@@ -1036,13 +1061,17 @@ impl Archive {
             }
             let (coverage, pair_available) = signal_trials::acoustic_coverage(row)?;
             let last = rows.len() + 1 == MAX_PAGE;
-            rows.push(json!({
+            let mut item = json!({
                 "room_id":room_id, "index":row.index, "kind":kind, "at_ms":row.at,
                 "expires_at":row.page_expiry(now), "older":last && candidates.peek().is_some(),
                 "channel_contrast":row.channels.as_ref().map_or("missing", channels::Paired::contrast),
                 "rounding_contrast":row.channels.as_ref().map_or("missing", channels::Paired::rounding_contrast),
                 "trial_coverage":coverage, "pair_available":pair_available,
-            }));
+            });
+            if command_origin {
+                item["command_origin"] = json!(row.command_origin(pair_available)?);
+            }
+            rows.push(item);
             if last {
                 break;
             }

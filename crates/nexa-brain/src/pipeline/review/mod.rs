@@ -524,6 +524,8 @@ struct PageRequest {
     signal_bands: bool,
     #[serde(default, deserialize_with = "explicit_detail")]
     acoustic_only: bool,
+    #[serde(default, deserialize_with = "explicit_detail")]
+    command_origin: bool,
 }
 
 fn explicit_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -727,6 +729,7 @@ impl Review {
             || (q.voice_bounds && !q.turn_signals)
             || (q.signal_bands && !q.voice_bounds)
             || (q.acoustic_only && !q.signal_bands)
+            || (q.command_origin && !q.acoustic_only)
         {
             return Err(invalid());
         }
@@ -763,7 +766,7 @@ impl Review {
         // Select the projection before opening any text. Never construct
         // a transcript page and strip fields afterwards.
         let mut page = if q.acoustic_only {
-            archive.acoustic_page(room, &q.room_id, q.before, now)
+            archive.acoustic_page(room, &q.room_id, q.before, now, q.command_origin)
         } else {
             archive.private_page(room, &q.room_id, q.before, now, detail)
         }
