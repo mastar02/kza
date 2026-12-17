@@ -848,20 +848,27 @@ impl Review {
         let wait = expiry
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(15));
+        // The civil label cutoff can retire the earliest scheduling
+        // constraint. Re-evaluate the whole queue at that instant, even
+        // if no new audio arrives. Keep the reservation deadline intact.
+        let idle = window
+            .archive
+            .as_ref()
+            .map_or(wait, |a| a.idle_wait(now, wait));
         if occupied {
-            return (wait.min(MIN_GAP), None);
+            return (idle.min(MIN_GAP), None);
         }
         if ready > Instant::now() {
             return (
-                wait.min(ready.saturating_duration_since(Instant::now())),
+                idle.min(ready.saturating_duration_since(Instant::now())),
                 None,
             );
         }
         if wait <= ACTIVE_RPC {
-            return (wait, None);
+            return (idle, None);
         }
         let job = window.next_work(language, now, expiry);
-        (wait, job.map(|job| (generation, job)))
+        (idle, job.map(|job| (generation, job)))
     }
 
     fn signal_current(

@@ -187,6 +187,12 @@ struct Talk {
     centers: Sealed,
 }
 
+// On a backwards clock step the independent monotonic deadline still
+// applies. Subtracting elapsed time also avoids overflow near u64::MAX.
+fn label_remaining(now: u64, last_at: u64) -> Duration {
+    MINUTE.saturating_sub(Duration::from_millis(now.saturating_sub(last_at)))
+}
+
 pub(in crate::pipeline) struct Speech<'a> {
     pub text: &'a str,
     pub vector: &'a [f32],
@@ -268,6 +274,15 @@ impl Archive {
         self.rows.len()
     }
 
+    /// A label is stamped near the start of its segment, before ingestion.
+    /// Its civil cutoff can free a parked comparison several seconds before
+    /// fresh_until. Limit only an idle sleep, never grant a new work budget.
+    pub(super) fn idle_wait(&self, now: u64, limit: Duration) -> Duration {
+        self.talks
+            .values()
+            .fold(limit, |wait, t| wait.min(label_remaining(now, t.last_at)))
+    }
+
     #[cfg(test)]
     pub(super) fn rw7_running(&self, now: u64) -> bool {
         // The vault checks row and label deadlines. Also honor the civil
@@ -278,7 +293,7 @@ impl Archive {
             && self
                 .talks
                 .values()
-                .all(|t| now.saturating_sub(t.last_at) < 60_000)
+                .all(|t| !label_remaining(now, t.last_at).is_zero())
             && self.erased.iter().all(|(until, _)| *until > Instant::now())
     }
 
@@ -294,7 +309,7 @@ impl Archive {
         let before = self.rows.len();
         let clock = Instant::now();
         self.talks
-            .retain(|_, t| t.fresh_until > clock && now.saturating_sub(t.last_at) < 60_000);
+            .retain(|_, t| t.fresh_until > clock && !label_remaining(now, t.last_at).is_zero());
         self.erased.retain(|(until, _)| *until > clock);
         self.rows.retain(|row| {
             let keep = row.deadline > clock && row.until > now;

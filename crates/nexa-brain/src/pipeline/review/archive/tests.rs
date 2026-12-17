@@ -38,6 +38,66 @@ fn speech(vector: &[f32]) -> Speech<'_> {
     }
 }
 
+#[test]
+fn rw14_civil_clock_is_bounded_without_changing_the_age_limit() {
+    for last in [0, 1, 65_000, u64::MAX - 59_999, u64::MAX] {
+        for now in [
+            0,
+            last.saturating_sub(1),
+            last,
+            last.saturating_add(59_999),
+            last.saturating_add(60_000),
+            u64::MAX,
+        ] {
+            let left = label_remaining(now, last);
+            assert!(left <= MINUTE);
+            assert_eq!(!left.is_zero(), now.saturating_sub(last) < 60_000);
+            if now < last {
+                assert_eq!(left, MINUTE);
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw14_earliest_civil_label_wakes_a_parked_queue_without_shortening_an_rpc() {
+    let Some(mut archive) = Archive::new() else {
+        panic!("archive")
+    };
+    let mut vector = [0.; 192];
+    vector[2] = 1.;
+    let bound = Duration::from_secs(15);
+    let first = Instant::now();
+    assert_eq!(archive.idle_wait(66_000, bound), bound);
+    for (i, at) in [(0, 16_000), (1, 10_000)] {
+        let u = clip(i, at, K::Ambient);
+        assert!(archive.insert(i as usize, 1000, &u, at + 1_500, Some(speech(&vector))));
+    }
+    assert_eq!(archive.talks.len(), 2);
+    assert_eq!(
+        archive.idle_wait(66_000, bound),
+        Duration::from_millis(4_000)
+    );
+    assert_eq!(archive.idle_wait(69_999, bound), Duration::from_millis(1));
+    assert_eq!(
+        archive.idle_wait(69_998, Duration::from_millis(1)),
+        Duration::from_millis(1)
+    );
+    assert_eq!(archive.idle_wait(70_000, bound), Duration::ZERO);
+    assert_eq!(archive.next_deadline(69_999, first), Some(first + MINUTE));
+    assert!(!archive.purge(70_000));
+    assert_eq!(archive.talks.len(), 1);
+    assert_eq!(
+        archive.idle_wait(70_000, bound),
+        Duration::from_millis(6_000)
+    );
+    assert_eq!(archive.idle_wait(1, bound), bound);
+    tokio::time::advance(MINUTE).await;
+    assert!(!archive.purge(1));
+    assert!(archive.talks.is_empty());
+    assert_eq!(archive.retained_rows(), 2);
+}
+
 fn response(text: &str) -> TranscribeResponse {
     TranscribeResponse {
         text: text.to_owned(),
