@@ -520,6 +520,8 @@ struct PageRequest {
     turn_signals: bool,
     #[serde(default, deserialize_with = "explicit_detail")]
     voice_bounds: bool,
+    #[serde(default, deserialize_with = "explicit_detail")]
+    signal_bands: bool,
 }
 
 fn explicit_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -721,10 +723,13 @@ impl Review {
             || (q.trial_voice && !q.channel_timing)
             || (q.turn_signals && !q.trial_voice)
             || (q.voice_bounds && !q.turn_signals)
+            || (q.signal_bands && !q.voice_bounds)
         {
             return Err(invalid());
         }
-        let detail = if q.voice_bounds {
+        let detail = if q.signal_bands {
+            archive::Detail::SignalBands
+        } else if q.voice_bounds {
             archive::Detail::VoiceBounds
         } else if q.turn_signals {
             archive::Detail::TurnSignals

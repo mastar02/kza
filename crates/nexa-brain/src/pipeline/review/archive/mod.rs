@@ -48,6 +48,7 @@ pub(super) enum Detail {
     TrialVoice,
     TurnSignals,
     VoiceBounds,
+    SignalBands,
 }
 
 // Internal correlation only. The caller additionally binds the authorization

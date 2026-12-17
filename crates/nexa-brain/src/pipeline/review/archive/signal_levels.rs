@@ -1,6 +1,7 @@
 //! Aggregate digital levels. No raw samples, time series or fingerprints
 //! leave this pass. It runs on the private review worker, off the live path.
 
+mod bands;
 mod paired;
 
 pub(super) use paired::PairMeasurement;
@@ -68,9 +69,21 @@ pub(super) struct Levels {
     x2_limit: u32,
     x4_limit: u32,
     windows: Windows,
+    // Never part of a legacy card. Only the private, negotiated projection
+    // may copy this aggregate into its JSON response.
+    #[serde(skip)]
+    pub(super) bands: Option<[u8; 4]>,
 }
 
 impl Levels {
+    pub(super) fn for_trial(pcm: &[u8]) -> Option<Self> {
+        let mut stats = Self::measure(pcm)?;
+        if stats.peak_abs > 0 && stats.zeros < stats.samples {
+            stats.bands = bands::measure(pcm);
+        }
+        Some(stats)
+    }
+
     /// A strong block at RMS >= .006 needs a peak of at least
     /// ceil(.006 * 32768) and a nonzero sample of its own.
     pub(super) fn permits_strong(&self, blocks: u32) -> bool {

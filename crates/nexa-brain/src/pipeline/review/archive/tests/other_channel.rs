@@ -3,6 +3,7 @@
 
 mod paired_windows;
 mod quality;
+mod signal_bands;
 mod turn_signals;
 mod voice_bounds;
 

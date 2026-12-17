@@ -146,7 +146,7 @@ fn replay(r: &TranscribeResponse, duration: u32) -> Option<Replay> {
 }
 
 impl Ticket {
-    /// Do the two DSP passes outside the consent lock. Drop the decrypted
+    /// Do the DSP passes outside the consent lock. Drop the decrypted
     /// source before transferring ownership of the single result to ML.
     pub(in crate::pipeline::review) fn prepare(&mut self, input: &mut TranscribeRequest) -> bool {
         self.levels = None;
@@ -160,7 +160,7 @@ impl Ticket {
         };
         // Measure after filtering and before the model sees the signal.
         // A missing observation never changes the submitted samples.
-        self.levels = Levels::measure(&rendered);
+        self.levels = Levels::for_trial(&rendered);
         input.pcm_f32le = rendered;
         true
     }
@@ -322,6 +322,11 @@ impl Series {
                 card[label]["replay"] = json!(replay);
                 if let Some(levels) = &view.levels {
                     card[label]["levels"] = json!(levels);
+                    if detail >= super::Detail::SignalBands
+                        && let Some(bands) = levels.bands
+                    {
+                        card[label]["levels"]["bands"] = json!(bands);
+                    }
                     if detail >= super::Detail::TrialVoice
                         && let Some(voice) = &view.voice
                     {

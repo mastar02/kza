@@ -1,4 +1,5 @@
 //! TS48. One synthetic exchange checked by Brain, the Web route and the panel.
+mod signal_bands;
 use super::*;
 use nexa_proto::v1::TrialVoice;
 
@@ -245,11 +246,13 @@ async fn voice_bounds_are_revoked_on_pause_and_do_not_follow_a_new_consent_revis
     stage_turn(&r, UtteranceKind::RecoveredCommand, true);
     let mut body = exchange()["request"].take();
     body["voice_bounds"] = json!(true);
+    body["signal_bands"] = json!(true);
     body["revision"] = json!(r.status(AT).await.revision);
     let prior = body.to_string();
     let read = |s: &str| r.transcript_page(s, AT);
     let denied = |s: &str| assert_eq!(read(s).unwrap_err().code(), tonic::Code::FailedPrecondition);
     let visible: Value = serde_json::from_str(&read(&prior).unwrap()).unwrap();
+    assert!(visible["rows"][0]["signal_trials"]["neutral"]["levels"]["bands"].is_array());
     assert_eq!(
         visible["rows"][0]["signal_trials"]["neutral"]["trial_voice"]["bounds"],
         json!({"first":1,"last":1,"first_strong":1,"last_strong":1})
