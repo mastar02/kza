@@ -33,9 +33,11 @@ pub(super) const LIMIT_MIB: u32 = 768;
 const MAX_ROWS: usize = 8192;
 const MAX_TEXT: usize = 4096;
 // Already charged to each row, separately from PCM and the three text
-// budgets. Include their four AEAD tags and the optional sealed WN10 pair.
+// budgets. Include their four AEAD tags, the optional sealed WN10 pair
+// and the three-byte HF25 observation with its own authentication tag.
 const ROW_OVERHEAD: usize = 1024;
-const _: () = assert!(size_of::<Segment>() + 4 * 16 + (2 + 16) <= ROW_OVERHEAD);
+const CAP_BYTES: usize = 3 + 16;
+const _: () = assert!(size_of::<Segment>() + 4 * 16 + (2 + 16) + CAP_BYTES <= ROW_OVERHEAD);
 const MINUTE: Duration = Duration::from_secs(60);
 const LIFETIME: Duration = Duration::from_secs(MAX_HOURS as u64 * 3600 - 60);
 const NEWEST_UNIX_MS: u64 = 45_000;
@@ -55,6 +57,7 @@ pub(super) enum Detail {
     VoiceBounds,
     SignalBands,
     LiteralProbe,
+    CapLevels,
 }
 
 // Internal correlation only. The caller additionally binds the authorization
@@ -98,6 +101,7 @@ struct Segment {
     changed: bool,
     comparison: comparison::Comparison,
     channels: Option<channels::Paired>,
+    cap_levels: Option<Zeroizing<Sealed>>,
     signals: Option<Box<signal_trials::Series>>,
     session: Option<u64>,
     voice: Option<u8>,
@@ -616,6 +620,7 @@ impl Archive {
             changed: false,
             comparison: comparison::Comparison::new(),
             channels,
+            cap_levels: None,
             signals,
             session: None,
             voice: None,
@@ -1145,7 +1150,7 @@ impl Archive {
                 item["evaluation"]["replay"] = json!(replay);
                 if let Some(rates) = &row.comparison.rate_replay {
                     item["evaluation"]["rate_replay"] = json!(rates);
-                    if detail == Detail::LiteralProbe
+                    if detail >= Detail::LiteralProbe
                         && let Some(pair) =
                             row.comparison.literal(&self.cipher, row.index, row.room)
                     {
@@ -1158,6 +1163,9 @@ impl Archive {
             }
             if let Source::Incomplete { vad_voice_ms } = row.kind {
                 item["evaluation"]["vad_voice_ms"] = json!(vad_voice_ms);
+                if detail == Detail::CapLevels && row.cap_levels.is_some() {
+                    item["evaluation"]["cap_levels"] = row.read_cap_levels(&self.cipher)?;
+                }
             }
             if let Some(status) = row.primary_status {
                 item["evaluation"]["primary_status"] = json!(status);

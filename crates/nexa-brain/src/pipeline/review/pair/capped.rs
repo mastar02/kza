@@ -81,13 +81,13 @@ impl Session {
         // Authentication consumes the room's slot even on a bad tag.
         // Expand the exact S16 bytes outside the review mutex. Both
         // temporary buffers are wiped regardless of the outcome.
-        let Some(pcm) = batch
-            .keys
-            .open(&mut msg)
-            .and_then(|bytes| super::archive::expand_s16(&bytes))
-        else {
+        let Some(opened) = batch.keys.open_with_levels(&mut msg) else {
             return false;
         };
+        let Some(pcm) = super::archive::expand_s16(&opened.pcm) else {
+            return false;
+        };
+        drop(opened.pcm);
         let Some(room) = self.owner.scope.iter().position(|r| *r == msg.room_id) else {
             return false;
         };
@@ -100,7 +100,14 @@ impl Session {
             return false;
         };
         let before = archive.retained_rows();
-        let added = archive.insert_incomplete(room, self.grant.since_unix_ms, &msg, &pcm, checked);
+        let added = archive.insert_capped(
+            room,
+            self.grant.since_unix_ms,
+            &msg,
+            &pcm,
+            opened.levels.as_deref(),
+            checked,
+        );
         // Under this lock the insertion purges expired rows and appends
         // at most one. Even a rejected insertion can have purged a row.
         if archive.retained_rows() < before + usize::from(added) {

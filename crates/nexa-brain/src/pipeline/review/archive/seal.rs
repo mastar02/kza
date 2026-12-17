@@ -20,6 +20,7 @@ pub(super) enum Part {
     OtherAudio,
     OtherNeutral,
     LiteralProbe,
+    CapLevels,
 }
 
 pub(super) struct Cipher {
@@ -142,6 +143,7 @@ mod tests {
             Part::Alternative,
             Part::Centers,
             Part::LiteralProbe,
+            Part::CapLevels,
         ];
         for (i, part) in parts.iter().copied().enumerate() {
             let mut blob = key.seal(9, 2, part, b"synthetic").unwrap();
