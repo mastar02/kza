@@ -9,6 +9,7 @@ use crate::endpoint::{
 };
 
 mod ar17;
+mod ar18;
 mod grid;
 
 const LONG: &str = "escritorio";
