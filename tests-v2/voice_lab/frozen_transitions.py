@@ -135,6 +135,20 @@ def execute(brain, version, src, dest, pin, initial, mode):
         )
         parent = stage.private(src.parent, folder=True)
         column = stage.locked(src, pin)
+        reads = proof.records(column, canonical=True)
+        require(
+            all(
+                r["schema"] == "nexa-synthetic-v1"
+                and type(r["id"]) is str
+                and r["id"]
+                and type(r["clip"]) is int
+                and r["clip"] >= 0
+                for r in reads
+            ),
+            "tr1p_input",
+        )
+        keys = [(r["id"], r["clip"]) for r in reads]
+        require(len(set(keys)) == len(keys), "tr1p_duplicate")
         program, before = check(brain, version)
         _invoke(brain, program, src, dest, initial, mode)
         _, after = check(brain, version)
@@ -146,7 +160,7 @@ def execute(brain, version, src, dest, pin, initial, mode):
         )
         raw = stage.locked(dest)
         records = proof.records(raw, False)
-        require(len(records) == column.count(b"\n"), "tr1p_size")
+        require(len(records) == len(keys), "tr1p_size")
         proof.bind_receipts(column, records, proof.MODES[mode])
         require(
             all(
@@ -156,6 +170,10 @@ def execute(brain, version, src, dest, pin, initial, mode):
             ),
             "tr1p_initial",
         )
+        # A batch digest does not identify the clip within the batch.
+        # Reuse the scorer's exact, typed state and ordered slot checks.
+        slots = trial.ep._slots(raw, keys)
+        tr._project(slots, initial, (4, proof.MODES[mode]))
         return sha(raw)
     except (
         OSError,

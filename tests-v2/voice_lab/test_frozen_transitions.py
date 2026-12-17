@@ -474,3 +474,26 @@ def test_entire_initial_state_must_match_fixed_house(lab, field, value, reason):
     with pytest.raises(Invalid):
         execute(lab)
     assert len(lab.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("id", ""),
+        ("id", True),
+        ("clip", False),
+        ("clip", -1),
+        ("schema", "unknown"),
+        ("id", None),
+    ],
+)
+def test_invalid_source_slot_rejected_before_process(lab, field, value):
+    rows = ft.proof.records(lab.src.read_bytes(), True)
+    rows[1][field] = rows[0]["id"] if value is None else value
+    body = b"".join(map(encode, rows))
+    private(lab.src, body)
+    lab.pin = sha(body)
+    with pytest.raises(Invalid, match="^tr1p_(input|duplicate)$"):
+        execute(lab)
+    assert lab.commands == []
+    assert not lab.dest.exists()
