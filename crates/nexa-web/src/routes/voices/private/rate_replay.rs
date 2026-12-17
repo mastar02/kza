@@ -1,4 +1,6 @@
 //! RW2. Synthetic third-pass measurements, independent of the signal trials.
+mod literal_probe;
+
 use super::{Panel, RateReplay, Value, json, page_for_panel, query, take_panel};
 
 const PANELS: [Panel; 5] = [
@@ -208,8 +210,7 @@ fn round_up_the_source_before_rounding_down_emitted_frames() {
     reject(&measured(12001));
 }
 
-#[test]
-fn only_third_comparisons_can_carry_rate_replays() {
+fn incomplete() -> Value {
     let mut row: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../frontend/tests/privateIncomplete.json"
@@ -220,6 +221,13 @@ fn only_third_comparisons_can_carry_rate_replays() {
     row["evaluation"]["replay"] = evaluation["replay"].clone();
     row["evaluation"]["rate_replay"] = evaluation["rate_replay"].clone();
     row["signal_trials"]["neutral"]["replay"] = evaluation["replay"].clone();
+    row
+}
+
+#[test]
+fn only_third_comparisons_can_carry_rate_replays() {
+    let row = incomplete();
+    let evaluation = &row["evaluation"];
     assert_eq!(project(&row, Panel::Rates), Some(json!({"rows":[row]})));
     for path in [
         "",

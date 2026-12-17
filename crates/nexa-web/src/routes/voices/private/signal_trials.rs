@@ -226,7 +226,7 @@ impl Levels {
             // An isolated, tiny sample can have a zero RMS floor. Require
             // energy, not a VAD vote. The unsigned sum bounds each bin too.
             && self.bands.is_none_or(|bands| {
-                panel == Panel::SignalBands
+                panel.supports_signal_bands()
                     && self.peak_abs > 0
                     && nonzero > 0
                     && bands.into_iter().map(u16::from).sum::<u16>() == 100
@@ -566,6 +566,7 @@ mod tests {
             super::Panel::TurnSignals,
             super::Panel::VoiceBounds,
             super::Panel::SignalBands,
+            super::Panel::LiteralProbe,
         ] {
             if panel == super::Panel::VoiceBounds {
                 for row in full["rows"].as_array_mut().unwrap() {
@@ -580,6 +581,11 @@ mod tests {
                     for trial in row["signal_trials"].as_object_mut().unwrap().values_mut() {
                         trial["levels"]["bands"] = json!([25, 25, 25, 25]);
                     }
+                }
+            }
+            if panel == super::Panel::LiteralProbe {
+                for row in full["rows"].as_array_mut().unwrap() {
+                    row["evaluation"]["literal_probe"] = json!({"label":4,"band":3});
                 }
             }
             let projected = super::super::page_for_panel(full.clone(), &room, 0, 80, panel)

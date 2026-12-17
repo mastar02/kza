@@ -46,6 +46,35 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
                 body[*key] = json!(true);
             }
         }
+        // The literal branch has exactly one admissible prefix. Exercise it
+        // against all subsets, including both incompatible acoustic options.
+        let mut literal = body.clone();
+        literal["literal_probe"] = json!(true);
+        if mask == (1 << 10) - 1 {
+            for bad in [
+                Value::Null,
+                json!(false),
+                json!(1),
+                json!("true"),
+                json!({}),
+                json!([true]),
+            ] {
+                let mut invalid = literal.clone();
+                invalid["literal_probe"] = bad;
+                assert!(take_panel(&mut invalid).is_err());
+            }
+            assert_eq!(take_panel(&mut literal).ok(), Some(Panel::LiteralProbe));
+            assert_eq!(literal, bare);
+            assert!(query(&literal).is_ok());
+            let mut expected = bare.clone();
+            for key in &CAPABILITIES[4..10] {
+                expected[*key] = json!(true);
+            }
+            expected["literal_probe"] = json!(true);
+            assert_eq!(Panel::LiteralProbe.rpc(&literal), expected.to_string());
+        } else {
+            assert!(take_panel(&mut literal).is_err());
+        }
         let Ok(panel) = take_panel(&mut body) else {
             assert!(!(mask + 1).is_power_of_two());
             continue;

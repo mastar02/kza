@@ -194,8 +194,20 @@ fn acoustic_is_disjoint_from_every_text_page_and_omits_room_and_time() {
         project(projection(doc.to_string()).unwrap()).ok(),
         Some(expected)
     );
-    for reader in PANELS {
+    for reader in PANELS.into_iter().chain([Panel::LiteralProbe]) {
         assert!(page_for_panel(doc.clone(), "fixture", 0, 80, reader).is_err());
+    }
+    for panel in [Panel::AcousticOnly, Panel::CommandOrigin] {
+        let mut valid = doc.clone();
+        if panel == Panel::CommandOrigin {
+            valid["rows"][0]["command_origin"] = json!("direct");
+        }
+        assert!(page_for_panel(valid.clone(), "fixture", 0, 80, panel).is_ok());
+        for path in ["/rows/0", "/rows/0/trial_coverage/0"] {
+            let mut leak = valid.clone();
+            leak.pointer_mut(path).unwrap()["literal_probe"] = json!({"label":1,"band":2});
+            assert!(page_for_panel(leak, "fixture", 0, 80, panel).is_err());
+        }
     }
     // The strict wire decoder rejects a duplicate key before projection,
     // including when its name is spelled with a JSON escape.
