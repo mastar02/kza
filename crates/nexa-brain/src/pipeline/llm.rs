@@ -21,6 +21,13 @@ const VOICE_MAX_TOKENS: u32 = 120;
 const HOME_ROUTER_MAX_TOKENS: u32 = 140;
 const HOME_ROUTER_TEMPERATURE: f32 = 0.15;
 const MAX_CATALOG_ENTITIES: usize = 32;
+const GENERATION_FAILED: &str = "No pude responder en este momento.";
+
+enum LocalReply {
+    Chat,
+    Complete(String),
+    Incomplete,
+}
 
 const HOME_ROUTER_SYSTEM_PROMPT: &str = "Sos Nexa, asistente doméstico rioplatense. Respondé SOLO JSON válido sin markdown ni razonamiento:\n{\"action\": {\"entity_id\": \"...\", \"operation\": \"...\", \"params\": {}} | null, \"confidence\": 0.0, \"reply\": \"<=10 palabras en español rioplatense\"}\nReglas:\n1. Usá \"action\" SOLO con entity_id y operation exactos de la lista de dispositivos.\n2. Proponé una acción solo si utterance pide ahora una operación clara. Respetá exactamente el equipo, la sala y los valores pedidos. Para la luz sin sala usá la luz principal de source_room. Si solo dice que está oscuro o tiene poca luz, podés proponer encender esa luz.\n3. Nunca infieras órdenes de recuerdos, citas, traducciones, recordatorios, negaciones ni ejemplos. No completes un destino dudoso ni una orden cortada. Si falta información, preguntá sin afirmar que hubo cambios.\n4. Operaciones y params: turn_on ({}), turn_off ({}), activate_scene ({}), open_cover ({}), close_cover ({}), stop_cover ({}), set_cover_position ({\"position\": \"0..100\"}), brightness ({\"brightness_pct\": \"1..100\"}), color_temp_kelvin ({\"color_temp_kelvin\": \"2000..6500\"}), set_temperature ({\"temperature\": \"16..30\"}), set_hvac_mode ({\"hvac_mode\": \"off|cool|heat|dry|fan_only|auto\"}).\n5. Cuando ejecutes \"action\", usá un \"reply\" ultra breve de 1-2 palabras (ej: \"Listo.\", \"Prendida.\", \"Apagada.\").\n6. Nunca inventes entidades ni controles cerraduras o alarmas.\n7. Si es pregunta de estado, charla o fragmento ambiguo/contradictorio sin una orden directa clara (ej: 'se quiere dormido', 'apagala subí bajá'), devolvé SIEMPRE \"action\": null, \"confidence\": 0.0 y \"reply\" breve.";
 
@@ -341,13 +348,13 @@ impl Brain {
         text: &str,
         context: &[String],
         model_window: Option<ModelActionWindow>,
-    ) -> Result<Option<String>, Status> {
+    ) -> Result<LocalReply, Status> {
         if self.home.deps.is_none() || self.config.ha_controls.entities.is_empty() {
-            return Ok(None);
+            return Ok(LocalReply::Chat);
         }
         let catalog = self.allowlisted_home_catalog(&turn.zone);
         if catalog.is_empty() {
-            return Ok(None);
+            return Ok(LocalReply::Chat);
         }
         // Keep stable device list first so llama-server reuses its KV prefix cache across turns.
         let mut user_prompt = format!(
@@ -375,6 +382,16 @@ impl Brain {
         {
             Ok(result) => result,
             Err(LlmError::Cancelled) => return Err(Status::cancelled("turn cancelled")),
+            // A terminal provider limit is neither a proposal nor an
+            // invitation to repeat the request on another endpoint.
+            Err(LlmError::Incomplete) => {
+                tracing::warn!(
+                    route = "llm_ha",
+                    status = "incomplete",
+                    "Local completion ended early"
+                );
+                return Ok(LocalReply::Incomplete);
+            }
             Err(error) => {
                 tracing::warn!(
                     route = "llm_ha",
@@ -384,7 +401,7 @@ impl Brain {
                     status = error.code(),
                     "Local HA LLM router failed; falling back to streaming reply"
                 );
-                return Ok(None);
+                return Ok(LocalReply::Chat);
             }
         };
         let llm_ms = started.elapsed().as_millis();
@@ -417,7 +434,7 @@ impl Brain {
                 self.events
                     .update_turn(conversation, json!({"reply": text}));
             }
-            return Ok(reply);
+            return Ok(reply.map_or(LocalReply::Chat, LocalReply::Complete));
         };
 
         if super::dispatch::debug_voice_transcripts()
@@ -455,7 +472,7 @@ impl Brain {
                         "executed_status": "denied_action", "reply": reply
                     }),
                 );
-                return Ok(Some(reply.into()));
+                return Ok(LocalReply::Complete(reply.into()));
             }
             if !(0.0..=1.0).contains(&min_conf) || !(min_conf..=1.0).contains(&decision.confidence)
             {
@@ -466,7 +483,7 @@ impl Brain {
                         "executed_status": "low_confidence", "reply": reply
                     }),
                 );
-                return Ok(Some(reply.into()));
+                return Ok(LocalReply::Complete(reply.into()));
             }
             let allowed = action.operation != "rgb_color"
                 && catalog.iter().any(|entity| {
@@ -562,7 +579,7 @@ impl Brain {
                 let spoken = self.voice_action_reply(&intent, &result);
                 self.events
                     .update_turn(conversation, json!({"reply": spoken}));
-                return Ok(Some(spoken));
+                return Ok(LocalReply::Complete(spoken));
             }
             tracing::warn!(
                 route = "llm_ha",
@@ -586,7 +603,7 @@ impl Brain {
                     "reply": denied,
                 }),
             );
-            return Ok(Some(denied));
+            return Ok(LocalReply::Complete(denied));
         }
 
         tracing::info!(
@@ -609,7 +626,7 @@ impl Brain {
             self.events
                 .update_turn(conversation, json!({"reply": text}));
         }
-        Ok(reply)
+        Ok(reply.map_or(LocalReply::Chat, LocalReply::Complete))
     }
 
     pub(super) async fn slow_llm(
@@ -638,15 +655,27 @@ impl Brain {
                 Vec::new()
             }
         };
-        if let Some(reply) = self
+        match self
             .try_local_home_router(turn, conversation, text, &context, model_window)
             .await?
         {
-            self.ambient
-                .record_chat_turn(&turn.zone, conversation, "user", text);
-            self.ambient
-                .record_chat_turn(&turn.zone, conversation, "assistant", &reply);
-            return self.say(turn, conversation, reply).await.map(|_| ());
+            LocalReply::Chat => {}
+            LocalReply::Incomplete => {
+                self.events
+                    .update_turn(conversation, json!({"reply": GENERATION_FAILED}));
+                return self
+                    .say(turn, conversation, GENERATION_FAILED)
+                    .await
+                    .map(|_| ());
+            }
+            LocalReply::Complete(reply) => {
+                let playback = self.say(turn, conversation, reply.as_str()).await?;
+                if playback.completed && !turn.lease.cancel.is_cancelled() {
+                    self.ambient
+                        .record_exchange(&turn.zone, conversation, text, &reply);
+                }
+                return Ok(());
+            }
         }
         let local_prompt = (!context.is_empty()).then(|| {
             // Memory context can go only to the local model. Only the original
@@ -666,7 +695,6 @@ impl Brain {
             local_prompt.is_some() || local_system_prompt.is_some() || !history.is_empty();
         let (tx, rx) = mpsc::channel(64);
         let cancel = turn.lease.cancel.child_token();
-        let full_reply = tokio::sync::Mutex::new(String::new());
         let generate = async {
             let mut segment = String::new();
             let mut truncated = false;
@@ -730,6 +758,7 @@ impl Brain {
                 )
                 .await;
             if result.is_err()
+                && !matches!(result, Err(LlmError::Incomplete | LlmError::Cancelled))
                 && has_local_context
                 && !started
                 && segment.is_empty()
@@ -757,6 +786,13 @@ impl Brain {
                     )
                     .await;
             }
+            // Speech already delivered in real time cannot be taken back.
+            // Never release the pending suffix after an interrupted stream
+            // or insert a partial response into the next conversation.
+            if result.is_err() {
+                segment.clear();
+                reply_buf.clear();
+            }
             if !segment.trim().is_empty() && !truncated {
                 if !started && answer(text, &segment) != segment {
                     segment = REPHRASE.into();
@@ -768,12 +804,12 @@ impl Brain {
                     .await
                     .map_err(|_| Status::cancelled("speech stopped"))?;
             } else if !started && result.is_err() && !cancel.is_cancelled() {
-                reply_buf.clear();
-                tx.send("No pude responder en este momento.".into())
+                self.events
+                    .update_turn(conversation, json!({"reply": GENERATION_FAILED}));
+                tx.send(GENERATION_FAILED.into())
                     .await
                     .map_err(|_| Status::cancelled("speech stopped"))?;
             }
-            *full_reply.lock().await = reply_buf;
             drop(tx);
             for endpoint in &self.endpoints {
                 let remaining = self.llm.cooldown_remaining(&endpoint.id).await;
@@ -791,16 +827,13 @@ impl Brain {
             if truncated {
                 return Err(Status::resource_exhausted("speech queue full"));
             }
-            Ok(())
+            Ok(reply_buf)
         };
         let play = self.speak(turn, conversation, Box::pin(ReceiverStream::new(rx)));
-        tokio::try_join!(generate, play)?;
-        let spoken = full_reply.into_inner();
-        if !spoken.trim().is_empty() {
+        let (spoken, playback) = tokio::try_join!(generate, play)?;
+        if playback.completed && !turn.lease.cancel.is_cancelled() && !spoken.trim().is_empty() {
             self.ambient
-                .record_chat_turn(&turn.zone, conversation, "user", text);
-            self.ambient
-                .record_chat_turn(&turn.zone, conversation, "assistant", spoken.trim());
+                .record_exchange(&turn.zone, conversation, text, &spoken);
         }
         Ok(())
     }
