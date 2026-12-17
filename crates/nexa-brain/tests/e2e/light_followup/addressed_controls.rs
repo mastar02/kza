@@ -7,6 +7,7 @@ const TIME: &str = "Nexa, ¿qué hora es?";
 const REMINDERS: &str = "Nexa, ¿qué recordatorios tengo?";
 const PROHIBITION: &str = "Nexa, no apagues la luz.";
 const CANARY: &str = "regar geranios";
+const TITLE: &str = "leer la obra mejor no";
 type Feed = tokio::sync::broadcast::Receiver<v1::LiveRuntimeEvent>;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -14,7 +15,9 @@ enum Reply {
     Silent,
     Clock,
     Contents,
+    TitledReminder,
     ListItem,
+    NamedListItem,
     Remaining,
     NotFound,
     StateUnavailable,
@@ -22,7 +25,7 @@ enum Reply {
     NoChange,
 }
 
-async fn household(guest: bool) -> Result<(Harness, MockServer)> {
+async fn household(guest: bool, title: &str) -> Result<(Harness, MockServer)> {
     let server = MockServer::start().await;
     // Route even unexpected model proposals to the fixture. Every POST
     // is a regression, regardless of whether the target would accept it.
@@ -45,7 +48,7 @@ async fn household(guest: bool) -> Result<(Harness, MockServer)> {
         .mutate_reminder(v1::ReminderMutationRequest {
             operation: "create".into(),
             actor: Some(actor(Role::Operator, &[P::TasksRead, P::TasksWrite])),
-            payload_json: json!({"title": CANARY, "room":ROOM, "due_at_unix_ms":due}).to_string(),
+            payload_json: json!({"title": title, "room":ROOM, "due_at_unix_ms":due}).to_string(),
             ..Default::default()
         })
         .await?;
@@ -69,12 +72,14 @@ async fn spoken(h: &mut Harness, feed: &mut Feed, id: &str) -> Result<Reply> {
     for status in ["started", "completed"] {
         let msg = next(feed, id, Event::Tts).await?;
         assert_eq!(msg["status"], status);
-        assert!(!msg.to_string().contains(CANARY));
+        let event = msg.to_string();
+        assert!(!event.contains(CANARY) && !event.contains(TITLE) && !event.contains("arroz"));
     }
     Ok(match text.as_str() {
         "No hice cambios en la casa." => Reply::NoChange,
         "Entendido." => Reply::Acknowledged,
         "yerba" => Reply::ListItem,
+        "arroz" => Reply::NamedListItem,
         "No encontré la lista compartida." | "No encontré ese temporizador." => Reply::NotFound,
         "No tengo un estado reciente de ese dispositivo." => Reply::StateUnavailable,
         // Eight 10 s advances and eight 100 ms probes at most. Never
@@ -88,7 +93,12 @@ async fn spoken(h: &mut Harness, feed: &mut Feed, id: &str) -> Result<Reply> {
             Reply::Remaining
         }
         s if s == format!("Recordatorios compartidos: {CANARY}.") => Reply::Contents,
-        s if !s.contains(CANARY) && (s.starts_with("Son las ") || s.starts_with("Es la ")) => {
+        s if s == format!("Recordatorios compartidos: {TITLE}.") => Reply::TitledReminder,
+        s if !s.contains(CANARY)
+            && !s.contains(TITLE)
+            && !s.contains("arroz")
+            && (s.starts_with("Son las ") || s.starts_with("Es la ")) =>
+        {
             Reply::Clock
         }
         _ => return Err("unexpected synthetic answer".into()),
@@ -177,8 +187,30 @@ async fn check(direct: &str, correct: Reply, variants: [&str; 2], withdrawal: bo
             .all(|s| s.starts_with("Nexa") && *s != direct)
     );
     for guest in [false, true] {
-        let (mut h, server) = household(guest).await?;
+        let title = if correct == Reply::TitledReminder {
+            TITLE
+        } else {
+            CANARY
+        };
+        let (mut h, server) = household(guest, title).await?;
         match correct {
+            Reply::NamedListItem => {
+                household_write(
+                    &mut h,
+                    "named-list",
+                    "Nexa, creá la lista de no perecederos.",
+                    &["Creé la lista compartida."],
+                )
+                .await?;
+                h.clock.advance(10);
+                household_write(
+                    &mut h,
+                    "seed-named-list",
+                    "Nexa, agregá arroz a la lista de no perecederos.",
+                    &["Lo agregué a la lista."],
+                )
+                .await?
+            }
             Reply::ListItem => {
                 household_write(
                     &mut h,
@@ -426,7 +458,7 @@ async fn a_late_local_state_route_still_checks_the_recipient() -> Result {
 #[tokio::test]
 async fn a_recipient_name_in_a_title_or_quoted_body_remains_literal_content() -> Result {
     for guest in [false, true] {
-        let (mut h, server) = household(guest).await?;
+        let (mut h, server) = household(guest, CANARY).await?;
         household_write(
             &mut h,
             "named-title",
@@ -488,6 +520,64 @@ async fn a_foreign_recipient_before_courtesy_cannot_query_the_timer() -> Result 
             "Nexa cuánto le queda al temporizador Siri por favor",
         ],
         false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn terminal_cancel_alone_withdraws_a_read_aloud_request() -> Result {
+    check(
+        "Nexa, leeme los recordatorios.",
+        Reply::Contents,
+        [
+            "Nexa, leeme los recordatorios. Cancelá.",
+            "Nexa leeme los recordatorios cancelá",
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn courtesy_before_mejor_no_still_withdraws_the_question() -> Result {
+    check(
+        REMINDERS,
+        Reply::Contents,
+        [
+            "Nexa, ¿qué recordatorios tengo? POR FAVOR, MEJOR NO.",
+            "Nexa, ¿qué recordatorios tengo? por favor, mejor no.",
+        ],
+        true,
+    )
+    .await
+}
+
+// Preserve the literal title on an independent read. Only a correction
+// outside the title should silence the answer and close the window.
+#[tokio::test]
+async fn mejor_no_inside_a_title_is_not_a_withdrawal() -> Result {
+    check(
+        "Nexa, ¿qué recordatorios tengo de la obra «Mejor no»?",
+        Reply::TitledReminder,
+        [
+            "Nexa, ¿qué recordatorios tengo de la obra «Mejor no»? No, cancelá.",
+            "Nexa qué recordatorios tengo de la obra Mejor no no cancelá",
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn no_inside_a_list_name_is_not_a_withdrawal() -> Result {
+    check(
+        "Nexa, leeme la lista de no perecederos.",
+        Reply::NamedListItem,
+        [
+            "Nexa, leeme la lista de no perecederos. No, cancelá.",
+            "Nexa leeme la lista de no perecederos no cancelá",
+        ],
+        true,
     )
     .await
 }
