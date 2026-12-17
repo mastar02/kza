@@ -15,6 +15,7 @@ fn sha256(bytes: &[u8]) -> Result<String, std::fmt::Error> {
 }
 
 mod context;
+mod reset;
 
 struct Grid {
     pcm: Vec<u8>,
