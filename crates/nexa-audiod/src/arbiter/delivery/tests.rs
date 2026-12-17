@@ -98,6 +98,20 @@ fn a_send_is_not_a_vote_and_a_failed_send_spends_nothing() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_verifier_and_the_commit_recheck_share_the_same_deadline() {
+    let arb = WakeArbiter::default();
+    let t = tokio::time::Instant::now().into_std();
+    let p = secondary(&arb, t);
+    let end = p.through();
+    assert!(p.send_if_current("a", EPOCH, || Ok::<_, ()>(1)).is_none());
+    tokio::time::sleep_until(end.into()).await;
+    assert_eq!(
+        secondary(&arb, t).send_if_current("a", EPOCH, || Ok::<_, ()>(1)),
+        Some(Ok(1))
+    );
+}
+
 #[test]
 fn only_the_original_capture_and_its_voiced_prefix_count() {
     for (trigger, last, prefix, expected) in [

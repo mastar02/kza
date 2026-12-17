@@ -199,7 +199,9 @@ impl QuietProof {
         epoch: u64,
         send: impl FnOnce() -> Result<T, E>,
     ) -> Option<Result<T, E>> {
-        let reservation = self.reserve(room, epoch, Instant::now())?;
+        // The verifier waits until through() on Tokio's clock. Recheck
+        // against that same clock, including when timers are virtual.
+        let reservation = self.reserve(room, epoch, tokio::time::Instant::now().into_std())?;
         let sent = send();
         if sent.is_ok() {
             reservation.0.send_replace(Outcome::Sent);
