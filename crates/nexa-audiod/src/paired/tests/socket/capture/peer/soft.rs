@@ -55,58 +55,88 @@ async fn four_rooms_can_hold_one_soft_read_each_and_only_close_complete_blocks()
     }
 }
 
-#[tokio::test]
-async fn only_granted_rooms_offer_soft_reads_even_with_the_same_listener_and_demand() {
-    let [mut allowed, mut omitted] = InputFrames::install([(ROOM, 512), ("cocina", 513)]);
-    let grant = allowed.open_for(7, vec![ROOM.into()]);
-    let demand = omitted.demand.subscribe();
-    let bound = prior(0);
-    allowed.frames(32 + 725, false, bound);
-    allowed.feed(25, Some(2), bound);
-    let gate = allowed.gate().await;
-    // Same clock, warm-up, soft level and block boundary. Registration and
-    // ordinary stereo capture are live, but this room has no private lease.
-    for i in 0..32 + 750 {
-        assert!(omitted.probe(bound, &demand).is_none());
-        if i >= 32 + 725 {
-            assert!(
-                omitted
-                    .stereo(2)
-                    .soft_peer(crate::channel_comparison::Floor::Above)
-                    .is_some()
-            );
-        }
-    }
+fn reader_id(input: &InputFrames) -> Option<tokio::task::Id> {
+    input
+        .source
+        .peer_job
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(tokio::task::JoinHandle::id)
+}
+
+fn assert_excluded(input: &mut InputFrames, previous: Option<tokio::task::Id>) {
+    // joined() can leave a finished handle installed. Even a new worker
+    // that exits before entering the callback would replace that handle.
+    input.no_entry();
+    assert_eq!(reader_id(input), previous);
+    let hub = &input.source.hub;
+    let room = &input.source.room;
+    assert!(hub.coverage(room, 0, GENERATION).is_none());
+    let rooms = hub.sources.lock().unwrap();
+    let source = &rooms[room];
+    assert!(source.lease.is_none());
+    assert!(source.incomplete.latest().is_none());
+    assert!(source.ring.snapshot(0).is_none());
+}
+
+async fn one_room_only(
+    allowed: &mut InputFrames,
+    excluded: &mut InputFrames,
+    nonce: u8,
+    speech: bool,
+) {
+    use crate::channel_comparison::Floor;
+
+    let previous = reader_id(excluded);
+    let _grant = allowed.open_for(nonce, vec![allowed.source.room.clone()]);
+    let demand = excluded.demand.subscribe();
+    assert_excluded(excluded, previous);
     assert!(
-        omitted.source.hub.sources.lock().unwrap()["cocina"]
-            .lease
-            .is_none()
-    );
-    assert!(
-        omitted
+        allowed
             .source
             .hub
-            .coverage("cocina", 0, GENERATION)
+            .coverage(&allowed.source.room, 0, GENERATION)
             .is_none()
     );
-    assert!(omitted.source.peer_job.lock().unwrap().is_none());
-    omitted.no_entry();
-    assert!(gate.step(Some(true)).await);
+
+    let bound = prior(0);
+    allowed.frames(32 + 725, false, bound);
+    for _ in 0..32 + 725 {
+        assert!(excluded.probe(bound, &demand).is_none());
+    }
+    // Deliver the same eligible streak through both capture rings. Check
+    // every probe, including the frame that would trigger an opportunity.
+    for _ in 0..25 {
+        let bound = prior(0);
+        let pair = excluded.stereo(2);
+        assert_eq!(pair.soft_peer(pair.floor(false)), Some(Floor::StrongPeer));
+        assert!(excluded.probe(bound, &demand).is_none());
+        allowed.feed(1, Some(2), bound);
+    }
+    let gate = allowed.gate().await;
+    assert_excluded(excluded, previous);
+    assert!(gate.step(Some(speech)).await);
     allowed.joined().await;
     allowed.report(750, [0; 3], [0; 3], [1, 0, 0]);
-    drop(grant);
 
-    // Grant the previously omitted source, without replacing either mic.
-    let _next = omitted.open_for(8, vec!["cocina".into()]);
-    assert!(allowed.source.hub.coverage(ROOM, 0, GENERATION).is_none());
-    omitted.frames(32 + 725, false, prior(0));
-    omitted.feed(25, Some(2), prior(0));
-    let gate = omitted.gate().await;
-    assert!(gate.step(Some(true)).await);
-    omitted.joined().await;
-    omitted.frames(750, false, prior(0));
-    omitted.report(1500, [0; 3], [0; 3], [1, 1, 1]);
-    allowed.no_entry();
+    let bound = prior(0);
+    allowed.frames(750, false, bound);
+    for _ in 0..750 {
+        assert!(excluded.probe(bound, &demand).is_none());
+    }
+    allowed.report(1500, [0; 3], [0; 3], [1, 1, u64::from(speech)]);
+    assert_excluded(excluded, previous);
+}
+
+#[tokio::test]
+async fn only_granted_rooms_offer_soft_reads_even_with_the_same_listener_and_demand() {
+    let [mut living, mut kitchen] = InputFrames::install([(ROOM, 512), ("cocina", 513)]);
+    one_room_only(&mut living, &mut kitchen, 7, true).await;
+    one_room_only(&mut kitchen, &mut living, 8, true).await;
+    // Same registration and demand, new grant. Neither the old positive
+    // assessment nor the excluded streak may enter this room's new totals.
+    one_room_only(&mut living, &mut kitchen, 9, false).await;
 }
 
 #[tokio::test]
