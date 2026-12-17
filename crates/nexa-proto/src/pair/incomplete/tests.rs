@@ -1,6 +1,168 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 
+#[test]
+fn measured_s16_is_sliced_at_the_same_half_frame_in_both_orientations() {
+    for prefix in 1..=25 {
+        let samples = signal(prefix * 80 + 5000);
+        let sum: u64 = (0..samples.len())
+            .map(|n| u64::from((n as i16).unsigned_abs()).pow(2))
+            .sum();
+        let mut g = grant();
+        g.cap_levels = true;
+        let mut keys = issue(&mut g).unwrap();
+        for live in [0, 1] {
+            let mut energies = [0, 0];
+            energies[live] = sum;
+            let mut pkt = seal_with_levels(
+                &g,
+                meta(ROOMS[live]),
+                &samples,
+                Some((live as u8, energies)),
+            )
+            .unwrap();
+            assert_eq!(pkt.body.len(), samples.len() * 2 + 3 + 16);
+            assert!(pkt.encoded_len() + 20 < 224 * 1024);
+            assert_eq!(format!("{pkt:?}"), "[private review]");
+            let mut retry = pkt.clone();
+            let result = keys.open_with_levels(&mut pkt).unwrap();
+            assert_eq!(format!("{result:#?}"), "[private review]");
+            assert!(pkt.body.is_empty());
+            let energy = result.levels.unwrap();
+            assert_eq!(energy[0], live as u8);
+            assert_eq!(energy[live + 1], level(sum, samples.len() as u32).unwrap());
+            assert_eq!(energy[2 - live], 0);
+            assert_eq!(result.pcm.len(), samples.len() * 2);
+            assert!(
+                result
+                    .pcm
+                    .chunks_exact(2)
+                    .enumerate()
+                    .all(|(n, b)| b == (n as i16).to_le_bytes())
+            );
+            assert!(keys.open_with_levels(&mut retry).is_none());
+        }
+    }
+}
+
+#[test]
+fn full_scale_quiet_and_single_lsb_have_distinct_codes() {
+    let n = 112_000;
+    assert_eq!(level(1, n), Some(142));
+    assert_eq!(level(0, n), Some(0));
+    assert_eq!(level(112_000 << 30, n), Some(1));
+    assert_eq!(level(112_000 << 28, n), Some(7));
+    assert_eq!(level(112_000 << 26, n), Some(13));
+    assert_eq!(level((112_000 << 30) + 1, n), None);
+    assert_eq!(level(u64::MAX, n), None);
+    assert_eq!(level(1, 0), None);
+    let mut g = grant();
+    g.cap_levels = true;
+    let mut keys = issue(&mut g).unwrap();
+    let mut pcm = vec![0.; n as usize];
+    for (index, (sample, total, other, levels)) in [
+        (0., 0, 0, [0, 0, 0]),
+        (-1., 112_000 << 30, 1, [0, 1, 142]),
+        (0.5, 112_000 << 28, 112_000 << 26, [0, 7, 13]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pcm.fill(sample);
+        let mut packet =
+            seal_with_levels(&g, meta(ROOMS[index]), &pcm, Some((0, [total, other]))).unwrap();
+        let opened = keys.open_with_levels(&mut packet).unwrap();
+        assert_eq!(*opened.levels.unwrap(), levels);
+    }
+}
+
+#[test]
+fn legacy_or_missing_or_inconsistent_levels_keep_the_exact_mono_eligible() {
+    let samples = vec![0.; 81_280];
+    for (negotiated, diagnostic) in [
+        (false, Some((0, [0, 1]))),
+        (true, None),
+        (true, Some((2, [0, 0]))),
+        (true, Some((1, [0, 1]))),
+        (true, Some((0, [0, u64::MAX]))),
+    ] {
+        let mut g = grant();
+        g.cap_levels = negotiated;
+        let mut keys = issue(&mut g).unwrap();
+        let mut packet = seal_with_levels(&g, meta(ROOMS[0]), &samples, diagnostic).unwrap();
+        assert_eq!(packet.body.len(), samples.len() * 2 + 16);
+        let opened = keys.open_with_levels(&mut packet).unwrap();
+        assert!(opened.levels.is_none());
+        assert_eq!(opened.pcm.len(), samples.len() * 2);
+        assert!(opened.pcm.iter().all(|&v| v == 0));
+    }
+}
+
+#[test]
+fn an_unnegotiated_or_tampered_measurement_never_survives() {
+    let samples = vec![0.; 81_280];
+    for (sent, received, mono) in [
+        (true, false, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
+        let mut g = grant();
+        g.cap_levels = received;
+        let mut keys = issue(&mut g).unwrap();
+        let mut sender = g.clone();
+        sender.cap_levels = sent;
+        let mut packet = seal_with_levels(
+            &sender,
+            meta(ROOMS[0]),
+            &samples,
+            (!mono).then_some((1, [0, 0])),
+        )
+        .unwrap();
+        assert!(keys.open_with_levels(&mut packet).is_none());
+        assert!(packet.body.is_empty());
+    }
+    let mut g = grant();
+    g.cap_levels = true;
+    let mut keys = issue(&mut g).unwrap();
+    for (i, room) in ROOMS.into_iter().enumerate() {
+        let mut packet = seal_with_levels(&g, meta(room), &samples, Some((0, [0, 0]))).unwrap();
+        let mut retry = packet.clone();
+        match i {
+            0 => packet.body[samples.len() * 2 + 1] ^= 1,
+            1 => packet.body.push(0),
+            2 => packet.body.truncate(samples.len() * 2 + 16),
+            _ => packet.body[0] ^= 1,
+        }
+        assert!(keys.open_with_levels(&mut packet).is_none());
+        assert!(keys.open(&mut retry).is_none());
+    }
+}
+
+#[test]
+fn expected_grant_bytes_without_negotiation_and_opaque_debug_with_it() {
+    let mut g = grant();
+    let mut keys = issue(&mut g).unwrap();
+    let legacy = g.encode_to_vec();
+    g.cap_levels = true;
+    let advertised = g.encode_to_vec();
+    assert!(advertised.starts_with(&legacy));
+    assert!(!ReviewGrant::decode(legacy.as_slice()).unwrap().cap_levels);
+    assert!(
+        ReviewGrant::decode(advertised.as_slice())
+            .unwrap()
+            .cap_levels
+    );
+    assert_eq!(format!("{g:?}"), "[private review]");
+    let mut packet = seal(&g, meta(ROOMS[0]), &signal(5080)).unwrap();
+    assert!(keys.open(&mut packet).is_none());
+    let mut g = grant();
+    g.cap_levels = true;
+    let mut keys = issue(&mut g).unwrap();
+    let mut measured =
+        seal_with_levels(&g, meta(ROOMS[1]), &vec![0.; 81_280], Some((1, [1, 0]))).unwrap();
+    assert_eq!(keys.open(&mut measured).unwrap().len(), 81_280 * 2);
+}
+
 fn grant() -> ReviewGrant {
     ReviewGrant {
         session: vec![9; 16],

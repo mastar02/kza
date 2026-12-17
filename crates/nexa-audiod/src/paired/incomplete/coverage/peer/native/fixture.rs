@@ -39,6 +39,7 @@ pub(super) fn open(hub: &Hub, rooms: usize) -> impl Send + 'static + use<> {
         issued_at_unix_ms: opened.unix_ms,
         since_unix_ms: opened.unix_ms - 1,
         incomplete_keys: Vec::new(),
+        cap_levels: false,
     };
     let keys = nexa_proto::pair::incomplete::issue(&mut permit).unwrap();
     window.refresh_at(permit, opened.unix_ms, opened).unwrap();

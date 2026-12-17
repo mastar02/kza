@@ -128,6 +128,7 @@ impl Hub {
         tx.try_send(ReviewFrame {
             body: Some(Frame::Hello(ReviewHello {
                 capture_epoch: Some(epoch),
+                cap_levels: true,
             })),
         })
         .ok()?;

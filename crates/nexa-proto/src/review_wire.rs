@@ -44,6 +44,7 @@ mod tests {
         for epoch in [None, Some(0), Some(42)] {
             let hello = ReviewHello {
                 capture_epoch: epoch,
+                cap_levels: false,
             };
             assert_eq!(hello.encode_to_vec().is_empty(), epoch.is_none());
             check(hello)?;
@@ -57,6 +58,7 @@ mod tests {
                 since_unix_ms: 41,
                 room_ids: vec!["fixture".into()],
                 incomplete_keys: vec![vec![7; 32]],
+                cap_levels: true,
             };
             check(grant.clone())?;
             check(ReviewDirective {

@@ -92,7 +92,8 @@ impl ReviewIngress for Ingress {
         let mut session = brain
             .review
             .pair_session(epoch, brain.now(), ambient)
-            .ok_or_else(unavailable)?;
+            .ok_or_else(unavailable)?
+            .with_cap_levels(hello.cap_levels);
         let revoked = session.cancelled.clone();
         let stop = brain.shutdown_token();
         let output = async_stream::stream! {
