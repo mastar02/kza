@@ -1,6 +1,8 @@
 //! Exercise the real audio subscription, admission, routing, HA and playback
 //! receipts. Both state reads and service calls are confined to Wiremock.
 use super::*;
+#[path = "light_followup/addressed_controls.rs"]
+mod addressed_controls;
 #[path = "light_followup/authority.rs"]
 mod authority;
 #[path = "light_followup/prohibitions.rs"]
