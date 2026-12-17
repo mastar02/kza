@@ -54,6 +54,10 @@ def _acquisition(root, cases, right, producer, reader, *, repeat=0, initial="pri
             row, asr = _trial_for(cases, case["id"], right)
             if repeat == 2 and case["id"] == OTHER:
                 row["speech"] = ["No puedo confirmar ese cambio."]
+            if repeat == 4 and case["id"] == OTHER:
+                # An FJ1 bit outside the FJ4 axes. Never rely on FJ4 alone.
+                pub = next(e for e in row["events"] if e["event"] == "publication")
+                pub["body"]["ambiguous"] = True
             rows.append(row)
             calls.extend(asr["calls"])
         data = b"".join(map(encode, rows))
@@ -178,12 +182,15 @@ def test_crossed_effects_and_hidden_replies_survive_full_cli_replay(series, caps
 
 
 @pytest.mark.parametrize(
-    "damage", ["short", "extra", "swap", "duplicate", "pin", "path", "gap", "cross"]
+    "damage",
+    ["empty", "short", "extra", "swap", "duplicate", "pin", "path", "gap", "cross"],
 )
 def test_only_13_disjoint_direct_batches_in_order(series, damage):
     root, _, left, right = series
     bad = left.copy()
-    if damage == "short":
+    if damage == "empty":
+        bad.clear()
+    elif damage == "short":
         bad.pop()
     elif damage == "extra":
         bad.append(bad[-1])
@@ -267,8 +274,14 @@ def test_altered_outcome_is_not_a_second_oracle(series, monkeypatch):
         p._series(root, cases, p._specs(root, left))
 
 
-@pytest.mark.parametrize("repeat", [1, 2])
-def test_repetition_requires_fj4_as_well_as_bit_and_route_parity(series, repeat):
+@pytest.mark.parametrize(
+    "repeat,bits,fj4",
+    [(1, 0, 0), (2, 0, 1), (4, 1, 0)],
+    ids=["identical", "response_only", "ambiguity_bit_only"],
+)
+def test_repetition_requires_fj4_as_well_as_bit_and_route_parity(
+    series, repeat, bits, fj4
+):
     root, cases, left, _ = series
     right = _acquisition(
         root,
@@ -279,9 +292,10 @@ def test_repetition_requires_fj4_as_well_as_bit_and_route_parity(series, repeat)
         repeat=repeat,
     )
     result = json.loads(p.build(root, left, right))
-    assert result["repetition"] and result["fj2"]["total"]["changed"] == 0
-    assert result["fj4_only_changes"] == result["total"]["changed"] == repeat - 1
-    assert ("repeat_divergence" in result["blockers"]) is (repeat == 2)
+    assert result["repetition"]
+    assert result["fj1"]["changed"] == result["fj2"]["total"]["changed"] == bits
+    assert result["fj4_only_changes"] == result["total"]["changed"] == fj4
+    assert ("repeat_divergence" in result["blockers"]) is bool(bits or fj4)
     # The identical run still had a real simulated service effect in a control.
     assert result["discard"] and "accidental" in result["blockers"]
 
@@ -352,3 +366,81 @@ def test_same_result_but_distinct_protocol_is_not_a_valid_comparison(series):
     )
     with pytest.raises(Invalid, match="fj_pair_condition"):
         p.build(root, left, override)
+
+
+def test_forward_cohort_classifies_each_observation_once(series, monkeypatch):
+    root, cases, left, _ = series
+    seen = []
+    wave = p.risk._wave
+    readings = p.reasons.series
+    sizes = []
+
+    def derived(cases, rows, items):
+        sizes.append(len(rows))
+        return readings(cases, rows, items)
+
+    def counted(case, *args):
+        seen.append(case["id"])
+        return wave(case, *args)
+
+    monkeypatch.setattr(p.risk, "_wave", counted)
+    monkeypatch.setattr(p.reasons, "series", derived)
+    p._series(root, cases, p._specs(root, left))
+    assert sizes == [982]
+    assert len(seen) == len(set(seen)) == 982
+
+
+def test_verify_requires_a_complete_sealed_report_before_replay(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    monkeypatch.setattr(
+        p,
+        "build",
+        lambda *_: pytest.fail("read inputs despite missing or invalid report"),
+    )
+    pin = sha(b"one")
+    for name in ["absent", "empty", "wrong", "extra"]:
+        out = root / ("fj4-risk-" + name)
+        if name != "absent":
+            out.mkdir(mode=0o700)
+        if name in ("wrong", "extra"):
+            (out / p.REPORT).write_bytes(b"two" if name == "wrong" else b"one")
+            (out / p.REPORT).chmod(0o600)
+        if name == "extra":
+            (out / "other").touch()
+        with pytest.raises(Invalid):
+            p.publish(root, name, [], [], pin)
+
+
+def test_verify_rechecks_seal_after_replay(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    monkeypatch.setattr(p, "build", lambda *_: b"one")
+    pin = p.publish(root, "late", [], [])
+
+    def changed(*_):
+        (root / "fj4-risk-late" / p.REPORT).write_bytes(b"other")
+        return b"one"
+
+    monkeypatch.setattr(p, "build", changed)
+    with pytest.raises(Invalid):
+        p.publish(root, "late", [], [], pin)
+
+
+@pytest.mark.parametrize("option", ["unknown", "before", "after", "verify"])
+def test_invalid_options_and_repetitions_never_echo_or_open_batches(
+    series, monkeypatch, capsys, option
+):
+    root, _, left, right = series
+    args = [str(root), "cli", "--before", *left, "--after", *right]
+    args += {
+        "unknown": ["--" + CANARY],
+        "before": ["--before", *([CANARY] * 13)],
+        "after": ["--after", *([CANARY] * 13)],
+        "verify": ["--verify", CANARY, "--verify", CANARY],
+    }[option]
+    monkeypatch.setattr(p.run, "verified", lambda *_: pytest.fail("opened batch"))
+    assert p.main(args) == 2
+    out, err = capsys.readouterr()
+    assert not out and CANARY not in err and err.endswith("fj4_pair_failure\n")
+    assert not (root / "fj4-risk-cli").exists()

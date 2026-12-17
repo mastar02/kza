@@ -311,6 +311,39 @@ def _tables(waves):
     )
 
 
+def _classify(cases, rows, items):
+    """Derive the aligned FJ2 readings, FJ4 waves and marginals in one pass."""
+    require(type(cases) is dict and len(cases) == 1204, "fj4_cases")
+    matrix, info = fj._matrix(list(cases.values()))
+    require(
+        matrix == cases and info["matrix_sha256"] == journey_inputs.MATRIX,
+        "fj4_matrix",
+    )
+    derived = reasons.series(cases, rows, items)
+    keys = list(derived)
+    controls = {k: c["control"] for k, c in cases.items() if c["cohort"] == "control"}
+    ordered = [k for k in controls if k in derived]
+    require(keys == ordered or keys == ordered[::-1], "fj4_inventory")
+    condition = {k: v for k, v in rows[0]["case"].items() if k != "id"}
+    waves = {}
+    for key, row, item in zip(keys, rows, items, strict=True):
+        _match(row["case"], dict(condition, id=key))
+        waves[key] = _wave(cases[key], row, item, derived[key])
+    missing = _hist(g for k, g in controls.items() if k not in derived)
+    report = dict(
+        schema="nexa-synthetic-journey-risk-v1",
+        **journey_score._SCOPES,
+        condition=condition,
+        expected=len(controls),
+        observed=len(waves),
+        missing=sum(missing.values()),
+        missing_by_control=missing,
+        inventory_complete=not missing,
+        **_tables(list(waves.values())),
+    )
+    return derived, waves, report
+
+
 def summarize(cases, rows, items, readings):
     """Analyze one nonempty, possibly partial, already sealed control series.
 
@@ -319,39 +352,11 @@ def summarize(cases, rows, items, readings):
     stay separate. A missing wave has no contribution to an observed cell.
     """
     try:
-        require(type(cases) is dict and len(cases) == 1204, "fj4_cases")
-        matrix, info = fj._matrix(list(cases.values()))
-        require(
-            matrix == cases and info["matrix_sha256"] == journey_inputs.MATRIX,
-            "fj4_matrix",
-        )
         reasons._bits(readings)
-        derived = reasons.series(cases, rows, items)
+        derived, _, report = _classify(cases, rows, items)
         _match(readings, derived)
-        keys = list(derived)
-        require(keys == list(readings), "fj4_order")
-        controls = {
-            k: c["control"] for k, c in cases.items() if c["cohort"] == "control"
-        }
-        ordered = [k for k in controls if k in derived]
-        require(keys == ordered or keys == ordered[::-1], "fj4_inventory")
-        condition = {k: v for k, v in rows[0]["case"].items() if k != "id"}
-        waves = []
-        for key, row, item in zip(keys, rows, items, strict=True):
-            _match(row["case"], dict(condition, id=key))
-            waves.append(_wave(cases[key], row, item, derived[key]))
-        missing = _hist(g for k, g in controls.items() if k not in derived)
-        return dict(
-            schema="nexa-synthetic-journey-risk-v1",
-            **journey_score._SCOPES,
-            condition=condition,
-            expected=len(controls),
-            observed=len(waves),
-            missing=sum(missing.values()),
-            missing_by_control=missing,
-            inventory_complete=not missing,
-            **_tables(waves),
-        )
+        require(list(derived) == list(readings), "fj4_order")
+        return report
     except (
         Invalid,
         LookupError,
