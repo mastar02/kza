@@ -192,7 +192,7 @@ fn actual_seal_accepts_reclassified_history_but_both_channel_totals_must_agree()
     let mut history = Totals::default();
     let mut meter = Totals::default();
     let mut bytes = Zeroizing::new(vec![0; 25 * BYTES]);
-    for (i, out) in bytes.chunks_exact_mut(BYTES).enumerate() {
+    for (i, out) in bytes.as_chunks_mut::<BYTES>().0.iter_mut().enumerate() {
         let (frame, pcm) = source.frame(1, [i as i16; N]);
         let activity = if i % 2 == 0 { 0.8 } else { 0.1 };
         let stamp = present(frame.classify(activity, false));
@@ -205,7 +205,7 @@ fn actual_seal_accepts_reclassified_history_but_both_channel_totals_must_agree()
     assert!(history.same_reset_span(meter) && meter.same_reset_span(history));
     let sealed: SealedLive = present(source.ring.seal_live(history, LEASE, bytes));
     let decoded = present(source.ring.open_live(meter, LEASE, sealed));
-    for (i, chunk) in decoded.chunks_exact(BYTES).enumerate() {
+    for (i, chunk) in decoded.as_chunks::<BYTES>().0.iter().enumerate() {
         assert!(chunk == (i as i16).to_le_bytes().repeat(N));
     }
     for bad in [

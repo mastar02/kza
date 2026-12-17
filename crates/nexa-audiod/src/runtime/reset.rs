@@ -7,6 +7,11 @@ use crate::dsp::FRAME_SAMPLES;
 use crate::paired::Position;
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod fixture;
+#[cfg(test)]
+pub(crate) use fixture::ResetFixture;
+
 const FRAMES: usize = 25;
 const BYTES: usize = FRAME_SAMPLES * 2;
 const _: () = assert!(WAKE_LOOKBACK_FRAMES + 1 == FRAMES);
@@ -60,7 +65,7 @@ impl<'a> LiveWindow<'a> {
             .iter()
             .map(|(pcm, _, stamp)| (pcm, *stamp))
             .chain(std::iter::once((self.current, Some(self.end))));
-        for ((pcm, stamp), out) in sequence.zip(encoded.chunks_exact_mut(BYTES)) {
+        for ((pcm, stamp), out) in sequence.zip(encoded.as_chunks_mut::<BYTES>().0.iter_mut()) {
             let current = stamp?;
             let bound = current.bound;
             index = index.checked_add(1)?;
