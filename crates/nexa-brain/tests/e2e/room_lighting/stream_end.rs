@@ -1,6 +1,9 @@
 //! N2. Observe exactly what reaches synthetic playback and the *next*
 //! local chat request. Only confirmed, complete answers may enter chat.
 //! ShortDone tests transport completeness independently of truthfulness.
+#[path = "stream_end/truth.rs"]
+mod truth;
+
 use super::*;
 use nexa_brain::clients::{AudioClient, StreamOf, UdsAudio};
 use tokio::net::{TcpListener, TcpStream};
@@ -139,14 +142,13 @@ async fn terminal(mut socket: TcpStream, reason: &str, content: Option<&str>) ->
     Ok(())
 }
 
-async fn question(
+async fn open_question(
     h: &Harness,
     events: &mut Events,
     listener: &TcpListener,
     id: &str,
     text: &str,
-    answer: HomeAnswer,
-) -> Result<String> {
+) -> Result<(TcpStream, String)> {
     let mut clip = multi_rate_clip(h, id, "");
     clip.kind = Kind::Command.into();
     clip.wake_score = 0.95;
@@ -154,7 +156,7 @@ async fn question(
     let row: Value = serde_json::from_str(&event(events, Event::Turn, id).await?.payload_json)?;
     assert_eq!(row["admitted"], true);
     assert_eq!(row["path"], "PATH_TYPE_SLOW_LLM");
-    let (mut socket, home) = post(listener, 140).await?;
+    let (socket, home) = post(listener, 140).await?;
     assert_eq!(home.len(), 2);
     let prompt = home[1]["content"].as_str().ok_or("missing home prompt")?;
     let (catalog, utterance) = prompt
@@ -163,6 +165,18 @@ async fn question(
     assert!(catalog.ends_with("source_room: escritorio"));
     assert!(catalog.contains(LIGHT));
     assert_eq!(utterance, text.to_lowercase());
+    Ok((socket, utterance.to_owned()))
+}
+
+async fn question(
+    h: &Harness,
+    events: &mut Events,
+    listener: &TcpListener,
+    id: &str,
+    text: &str,
+    answer: HomeAnswer,
+) -> Result<String> {
+    let (mut socket, utterance) = open_question(h, events, listener, id, text).await?;
     let response = match answer {
         HomeAnswer::Cut(reason) => {
             let action = json!({
@@ -170,14 +184,14 @@ async fn question(
                 "confidence":1.0, "reply":LONG,
             });
             terminal(socket, reason, Some(&action.to_string())).await?;
-            return Ok(utterance.to_owned());
+            return Ok(utterance);
         }
         HomeAnswer::Chat => json!({}),
         HomeAnswer::Reply(text) => json!({"action":null,"confidence":0.0,"reply":text}),
     };
     delta(&mut socket, &response.to_string()).await?;
     done(socket).await?;
-    Ok(utterance.to_owned())
+    Ok(utterance)
 }
 
 // Each scripted POST has its own connection. Expose a retry immediately,
