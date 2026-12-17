@@ -167,24 +167,37 @@ async fn listen(
         }
     };
     trace.record("feed_end", Value::Null);
+    let drain_timeout = drain(trace, events, stream).await?;
+    Ok((report, drain_timeout))
+}
+
+async fn drain(
+    trace: &Trace,
+    mut events: Events,
+    mut stream: impl futures_util::Stream<
+        Item = std::result::Result<v1::LiveRuntimeEvent, tonic::Status>,
+    > + Unpin,
+) -> Result<bool> {
     let deadline = Instant::now() + Duration::from_secs(7);
     let mut grace = Instant::now() + Duration::from_millis(275);
     loop {
         let now = Instant::now();
-        let complete = events.observed(&trace.commands()?);
-        if complete && now >= grace {
-            return Ok((report, false));
-        }
         if now >= deadline {
-            return Ok((report, true));
+            return Ok(true);
         }
-        let by = if complete {
+        // Replies neither restart the stream grace nor extend the deadline.
+        // After grace, wait for a real event rather than polling a past timer.
+        if now >= grace && trace.drained(&events)? {
+            return Ok(false);
+        }
+        let by = if now < grace {
             grace.min(deadline)
         } else {
             deadline
         };
         tokio::select! {
             _ = sleep_until(by)=>{},
+            _ = trace.reply(), if now >= grace => {},
             next = stream.next()=>{
                 let ev=next.ok_or("disconnected at drain")??;
                 if matches!(ev.kind(), Event::Turn|Event::Tts|Event::Wake) {
@@ -326,4 +339,212 @@ fn completion_needs_a_matching_response_and_every_turn() -> Result {
     assert!(!events.observed(&[first, "b".to_owned()]));
     assert_eq!(trace.finish()?.len(), 5);
     Ok(())
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use tokio::time::sleep;
+
+    // No more stream events after a completed turn. Only the instrumented
+    // service calls can make progress. This clock is independent of the
+    // host timestamps in the trace.
+    async fn observe(trace: &Trace) -> Result<(bool, Instant)> {
+        let mut events = Events::default();
+        for (kind, body) in [
+            (Event::Turn, json!({"admitted":true})),
+            (Event::Tts, json!({"status":"completed"})),
+        ] {
+            events.note(
+                trace,
+                v1::LiveRuntimeEvent {
+                    conversation_id: "a".into(),
+                    kind: kind.into(),
+                    payload_json: body.to_string(),
+                    ..Default::default()
+                },
+            )?;
+        }
+        let expired = drain(trace, events, futures_util::stream::pending()).await?;
+        Ok((expired, Instant::now()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_or_early_reply_keeps_original_grace() -> Result {
+        for early in [false, true] {
+            let trace = Trace::default();
+            let (result, grace) = tokio::join!(observe(&trace), async {
+                let by = Instant::now() + Duration::from_millis(275);
+                if early {
+                    let start = trace.record("asr", json!({"samples":56320}));
+                    sleep(Duration::from_millis(100)).await;
+                    trace.record("asr_end", json!({"start":start}));
+                }
+                sleep_until(by).await;
+                Instant::now()
+            });
+            assert_eq!(result?, (false, grace));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_padding_after_turn_without_another_stream_event() -> Result {
+        let trace = Trace::default();
+        let start = trace.record("asr", json!({"samples":56320}));
+        let (result, end) = tokio::join!(observe(&trace), async {
+            sleep(Duration::from_millis(430)).await;
+            trace.record("asr_end", json!({"start":start}));
+            Instant::now()
+        });
+        assert_eq!(result?, (false, end));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_rpc_cancelled_by_server_keeps_its_error() -> Result {
+        let trace = Trace::default();
+        let cancelled = tonic::Code::Cancelled as i32;
+        let (result, end) = tokio::join!(observe(&trace), async {
+            sleep(Duration::from_millis(225)).await;
+            let start = trace.record("asr", json!({"samples":56320}));
+            sleep(Duration::from_millis(225)).await;
+            trace.record("asr_end", json!({"start":start,"error":cancelled}));
+            Instant::now()
+        });
+        assert_eq!(result?, (false, end));
+        let rows = trace.finish()?;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3]["body"], json!({"start":2,"error":cancelled}));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reversed_replies_wait_for_the_last_tail() -> Result {
+        let trace = Trace::default();
+        let tail = trace.record("tail", json!({}));
+        let asr = trace.record("asr", json!({}));
+        let (result, end) = tokio::join!(observe(&trace), async {
+            sleep(Duration::from_millis(300)).await;
+            trace.record("asr_end", json!({"start":asr}));
+            sleep(Duration::from_millis(120)).await;
+            trace.record("tail_end", json!({"start":tail,"state":1,"error":null}));
+            Instant::now()
+        });
+        assert_eq!(result?, (false, end));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_rpc_times_out_at_original_deadline_without_fabricating_a_reply() -> Result {
+        let trace = Trace::default();
+        let (result, deadline, ()) = tokio::join!(
+            observe(&trace),
+            async {
+                sleep(Duration::from_secs(7)).await;
+                Instant::now()
+            },
+            async {
+                sleep(Duration::from_millis(200)).await;
+                let lost = timeout(Duration::from_millis(120), async {
+                    trace.record("asr", json!({"samples":56320}));
+                    std::future::pending::<()>().await;
+                })
+                .await;
+                assert!(lost.is_err());
+            }
+        );
+        assert_eq!(result?, (true, deadline));
+        let rows = trace.finish()?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["event"], "asr");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replies_between_snapshot_and_wait_are_observable() -> Result {
+        let trace = Trace::default();
+        let events = Events::default();
+        let a = trace.record("asr", json!({}));
+        let b = trace.record("asr", json!({}));
+        assert!(!trace.drained(&events)?);
+        for start in [b, a] {
+            trace.record("asr_end", json!({"start":start}));
+        }
+        // A single coalesced permit is enough to recheck both references.
+        timeout(Duration::from_millis(10), trace.reply()).await?;
+        assert!(trace.drained(&events)?);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_reference_cannot_cancel_out_another_call() -> Result {
+        for (kind, body) in [
+            ("asr_end", json!({"start":0})),  // duplicate
+            ("tail_end", json!({"start":1})), // wrong RPC
+            ("asr_end", json!({"start":4})),  // unknown start
+            ("asr_end", json!({})),
+        ] {
+            let trace = Trace::default();
+            let first = trace.record("asr", json!({}));
+            trace.record("asr", json!({}));
+            trace.record("asr_end", json!({"start":first}));
+            assert!(!trace.drained(&Events::default())?);
+            trace.record(kind, body);
+            assert!(trace.drained(&Events::default()).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_during_rpc_preserves_stream_grace() -> Result {
+        let trace = Trace::default();
+        let start = trace.record("asr", json!({}));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+        let ((result, stopped), grace) = tokio::join!(
+            async {
+                (
+                    drain(&trace, Events::default(), stream).await,
+                    Instant::now(),
+                )
+            },
+            async {
+                sleep(Duration::from_millis(320)).await;
+                assert!(
+                    tx.send(Ok(v1::LiveRuntimeEvent {
+                        kind: Event::Wake.into(),
+                        payload_json: "{}".into(),
+                        ..Default::default()
+                    }))
+                    .is_ok()
+                );
+                let by = Instant::now() + Duration::from_millis(275);
+                sleep(Duration::from_millis(80)).await;
+                trace.record("asr_end", json!({"start":start}));
+                sleep_until(by).await;
+                Instant::now()
+            }
+        );
+        assert!(!result?);
+        assert_eq!(stopped, grace);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_wins_even_if_reply_is_now_available() -> Result {
+        let trace = Trace::default();
+        let start = trace.record("asr", json!({}));
+        let (at_deadline, result) = tokio::join!(
+            biased;
+            async {
+                sleep(Duration::from_secs(7)).await;
+                trace.record("asr_end", json!({"start":start}));
+                Instant::now()
+            },
+            observe(&trace)
+        );
+        assert_eq!(result?, (true, at_deadline));
+        Ok(())
+    }
 }

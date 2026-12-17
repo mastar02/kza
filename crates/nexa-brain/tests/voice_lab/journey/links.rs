@@ -6,6 +6,7 @@ use futures_util::StreamExt;
 use nexa_brain::clients::{AudioClient, MlClient, StreamOf, UdsAudio, UdsMl};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -22,6 +23,7 @@ type Response<T> = std::result::Result<T, Status>;
 pub(super) struct Trace {
     origin: OnceLock<(Instant, i64)>,
     rows: Mutex<Vec<Value>>,
+    replies: tokio::sync::Notify,
     active: AtomicUsize,
     commands: Mutex<Vec<String>>,
 }
@@ -56,6 +58,12 @@ impl Trace {
             .get()
             .map(|(start, _)| start.elapsed().as_micros());
         rows.push(json!({"event":kind,"us":us,"body":body}));
+        drop(rows);
+        if matches!(kind, "asr_end" | "tail_end") {
+            // One listener. A reply between its snapshot and select! leaves
+            // a permit. Coalesced notifications are safe: we check all rows.
+            self.replies.notify_one();
+        }
         id
     }
 
@@ -64,12 +72,43 @@ impl Trace {
         Ok(rows.clone())
     }
 
-    pub(super) fn commands(&self) -> Result<Vec<String>> {
-        Ok(self
+    pub(super) async fn reply(&self) {
+        self.replies.notified().await;
+    }
+
+    // Check publications and already emitted RPCs in one snapshot. The log
+    // is bounded. An explicit error completes a call, but dropping the future
+    // leaves its start unmatched all the way to the drain deadline.
+    pub(super) fn drained(&self, events: &super::Events) -> Result<bool> {
+        let commands = self
             .commands
             .lock()
-            .map_err(|_| "invalid list of publications")?
-            .clone())
+            .map_err(|_| "invalid list of publications")?;
+        if !events.observed(&commands) {
+            return Ok(false);
+        }
+        let rows = self.rows.lock().map_err(|_| "poisoned journey log")?;
+        let mut pending = HashSet::new();
+        for (i, row) in rows.iter().enumerate() {
+            match row["event"].as_str() {
+                Some("asr") => {
+                    pending.insert((i as u64, "asr_end"));
+                }
+                Some("tail") => {
+                    pending.insert((i as u64, "tail_end"));
+                }
+                Some(kind @ ("asr_end" | "tail_end")) => {
+                    let start = row["body"]["start"]
+                        .as_u64()
+                        .ok_or("missing RPC reference")?;
+                    if !pending.remove(&(start, kind)) {
+                        return Err("unmatched journey RPC reply".into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(pending.is_empty())
     }
 
     fn inbound(&self, mut u: v1::AudioUtterance) -> Result<v1::AudioUtterance> {
