@@ -31,6 +31,7 @@ enum Goal {
     RejectSecond,
     RejectStop,
     UnobservedSecond,
+    UnobservedStop,
 }
 
 // Keep the original 12 and their variants independently runnable, including
@@ -172,11 +173,25 @@ async fn f15_cosmos_can_start_before_both_lamps_are_confirmed() -> Result {
     .await
 }
 
+// "Apagá el escritorio" requires stopping Cosmos before turning off the
+// group. Characterize an accepted but ineffective stop. Either the current
+// hazard or withholding the lamps must be visible in the report. A pass
+// checks accounting and the reply, never endorses the hazardous sequence.
+#[tokio::test]
+async fn f16_report_lamp_dispatch_when_cosmos_stays_on() -> Result {
+    check(
+        "f16.unobserved_stop",
+        UnobservedStop,
+        "Nexa, apagá el escritorio.",
+    )
+    .await
+}
+
 impl Goal {
     fn source(self) -> &'static str {
         match self {
             LightOn | LightOff | RoomOn | RoomOff | Unobserved | RejectSecond | RejectStop
-            | UnobservedSecond => "escritorio",
+            | UnobservedSecond | UnobservedStop => "escritorio",
             Time => "cocina",
             Weather => "hall",
             // The living light is OFF when the desk lamp is queried.
@@ -206,6 +221,7 @@ impl Goal {
             RejectSecond => "No pude confirmar todo el pedido. Revisá el panel antes de repetirlo.",
             RejectStop => "No pude enviar la orden.",
             UnobservedSecond => "Confirmé el cambio de Cosmos. No pude confirmar todas las luces.",
+            UnobservedStop => "Confirmé el cambio de las luces. No pude confirmar Cosmos.",
         }
     }
 
@@ -217,7 +233,7 @@ impl Goal {
         }
     }
 
-    fn plan(self) -> Option<Plan> {
+    fn plan(self, lamps_withheld: bool) -> Option<Plan> {
         let (entity, operation, status, leaves): (_, _, _, Leaves) = match self {
             LightOn => (LIGHT, "turn_on", "confirmed", &[(LAMP, "confirmed")]),
             LightOff => (LIGHT, "turn_off", "confirmed", &[(LAMP, "confirmed")]),
@@ -273,6 +289,26 @@ impl Goal {
                     (LAMP, "confirmed"),
                     (SECOND, "accepted"),
                     (EFFECT, "confirmed"),
+                ],
+            ),
+            UnobservedStop if lamps_withheld => (
+                ROOM,
+                "turn_off",
+                "partial",
+                &[
+                    (EFFECT, "accepted"),
+                    (LAMP, "not_sent"),
+                    (SECOND, "not_sent"),
+                ],
+            ),
+            UnobservedStop => (
+                ROOM,
+                "turn_off",
+                "accepted",
+                &[
+                    (EFFECT, "accepted"),
+                    (LAMP, "confirmed"),
+                    (SECOND, "confirmed"),
                 ],
             ),
             State | Time | Weather | AskMode | AskScene => return None,
@@ -350,9 +386,13 @@ impl Plan {
     }
 }
 
-// Ignore preflight GETs. With no WS and no intervening full sync the first
-// GET following each lamp POST is the earliest possible observation.
-fn cosmos_precedes_observation(requests: &[wiremock::Request]) -> bool {
+// Ignore preflight GETs. With no WS, the first GET following the prerequisite
+// POST is the earliest possible observation. Missing evidence is not a wait.
+fn precedes_observation(
+    requests: &[wiremock::Request],
+    prerequisite: &str,
+    dependent: &str,
+) -> Option<bool> {
     let post = |target: &str| {
         requests.iter().position(|r| {
             r.method.as_str() == "POST"
@@ -360,17 +400,13 @@ fn cosmos_precedes_observation(requests: &[wiremock::Request]) -> bool {
                     .is_ok_and(|v| v["entity_id"] == target)
         })
     };
-    let Some(cosmos) = post(EFFECT) else {
-        return false;
-    };
-    [LAMP, SECOND].into_iter().all(|id| {
-        let Some(sent) = post(id) else { return false };
-        let path = format!("/api/states/{id}");
-        let first = requests.iter().enumerate().skip(sent + 1).find(|(_, r)| {
-            r.method.as_str() == "GET" && (r.url.path() == path || r.url.path() == "/api/states")
-        });
-        sent < cosmos && first.is_some_and(|(index, _)| cosmos < index)
-    })
+    let sent = post(prerequisite)?;
+    let next = post(dependent)?;
+    let path = format!("/api/states/{prerequisite}");
+    let (first, _) = requests.iter().enumerate().skip(sent + 1).find(|(_, r)| {
+        r.method.as_str() == "GET" && (r.url.path() == path || r.url.path() == "/api/states")
+    })?;
+    Some(sent < next && next < first)
 }
 
 async fn check(label: &str, goal: Goal, text: &str) -> Result {
@@ -442,7 +478,19 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
     h.stop().await?;
     let answer = spoken.try_recv().ok();
     let requests = ha.received_requests().await.ok_or("missing POST log")?;
-    let started_early = (goal == UnobservedSecond).then(|| cosmos_precedes_observation(&requests));
+    let started_early = (goal == UnobservedSecond).then(|| {
+        [LAMP, SECOND]
+            .into_iter()
+            .all(|id| precedes_observation(&requests, id, EFFECT) == Some(true))
+    });
+    let first_lamp_early = if goal == UnobservedStop {
+        precedes_observation(&requests, EFFECT, LAMP)
+    } else {
+        None
+    };
+    let lamps_off = (goal == UnobservedStop)
+        .then(|| house::lamps_off_with_cosmos_active(&state))
+        .transpose()?;
     let posts: Vec<Value> = requests
         .into_iter()
         .filter(|r| r.method.as_str() == "POST")
@@ -456,7 +504,15 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
                 .map(|body| json!([r.url.path(), body]))
         })
         .collect::<std::result::Result<_, _>>()?;
-    let plan = goal.plan();
+    // Distinguish the two physical outcomes. A missing, partial or duplicate
+    // POST sequence, stale success claim or dishonest receipt still fails.
+    let lamps_withheld = lamps_off == Some(false);
+    let reply = if lamps_withheld {
+        "No pude confirmar todo el pedido. Revisá el panel antes de repetirlo."
+    } else {
+        goal.reply()
+    };
+    let plan = goal.plan(lamps_withheld);
     let expected = plan.as_ref().map(Plan::posts).unwrap_or_default();
     eprintln!(
         "F51 {}",
@@ -466,8 +522,10 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
             "reads":reads,"tails":tails,"posts":posts,"receipts":receipts.len(),
             "status":receipts.first().map(|r| &r.status),
             "cosmos_before_lamp_observations":started_early,
+            "first_lamp_before_cosmos_observation":first_lamp_early,
+            "lamps_off_with_cosmos_active":lamps_off,
             "effects":receipts.iter().flat_map(|r|r.effects.iter().map(|e|[&e.entity_id,&e.status])).collect::<Vec<_>>(),
-            "reply_ok":answer.as_deref()==Some(goal.reply()),"completed":completed,
+            "reply_ok":answer.as_deref()==Some(reply),"completed":completed,
         })
     );
     assert_eq!(posts, expected, "{label}");
@@ -478,7 +536,8 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
     if let Some(plan) = plan {
         plan.check_receipt(&receipts[0]);
     }
-    house::check(&snapshot, &state, goal, true)?;
+    // Withheld lamps must leave the whole house in its initial state.
+    house::check(&snapshot, &state, goal, !lamps_withheld)?;
     assert!(admitted && completed, "{label}");
     assert_eq!(turn["path"], goal.path(), "{label}");
     assert_eq!(reads, 1, "{label}");
@@ -487,7 +546,7 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
         usize::from(!matches!(goal, State | Time | Weather)),
         "{label}"
     );
-    assert_eq!(answer.as_deref(), Some(goal.reply()), "{label}");
+    assert_eq!(answer.as_deref(), Some(reply), "{label}");
     assert!(spoken.try_recv().is_err(), "extra answer for {label}");
     Ok(())
 }

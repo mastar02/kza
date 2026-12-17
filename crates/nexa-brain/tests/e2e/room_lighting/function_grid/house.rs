@@ -25,10 +25,16 @@ fn power(on: bool) -> &'static str {
 impl House {
     fn initial(goal: Goal) -> Self {
         Self {
-            desk: matches!(goal, LightOff | RoomOff | State | RejectStop),
-            second: matches!(goal, RejectSecond | RejectStop | UnobservedSecond)
-                .then_some(goal == RejectStop),
-            cosmos: matches!(goal, LightOff | RoomOff | RejectStop),
+            desk: matches!(
+                goal,
+                LightOff | RoomOff | State | RejectStop | UnobservedStop
+            ),
+            second: match goal {
+                RejectSecond | UnobservedSecond => Some(false),
+                RejectStop | UnobservedStop => Some(true),
+                _ => None,
+            },
+            cosmos: matches!(goal, LightOff | RoomOff | RejectStop | UnobservedStop),
             living: if matches!(goal, Dim | Yellow) { 255 } else { 0 },
             yellow: false,
             cool: false,
@@ -120,6 +126,13 @@ impl House {
 
 type Shared = Arc<Mutex<House>>;
 
+// Measure the simulated devices themselves, independently of the receipts,
+// the requests log and the (possibly stale) catalog.
+pub(super) fn lamps_off_with_cosmos_active(state: &Shared) -> Result<bool> {
+    let actual = state.lock().map_err(|_| "poisoned house")?;
+    Ok(actual.cosmos && !actual.desk && actual.second == Some(false))
+}
+
 pub(super) fn check(
     snapshot: &v1::HomeCatalogSnapshot,
     state: &Shared,
@@ -131,6 +144,10 @@ pub(super) fn check(
         match goal {
             LightOn | RejectSecond => expected.desk = true,
             LightOff => expected.desk = false,
+            UnobservedStop => {
+                expected.desk = false;
+                expected.second = Some(false);
+            }
             RoomOn | RoomOff | UnobservedSecond => {
                 expected.desk = goal != RoomOff;
                 expected.cosmos = expected.desk;
@@ -204,6 +221,7 @@ pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
         RejectSecond => Some((SECOND, 400)),
         RejectStop => Some((EFFECT, 400)),
         UnobservedSecond => Some((SECOND, 200)),
+        UnobservedStop => Some((EFFECT, 200)),
         _ => None,
     };
     Mock::given(method("POST"))
