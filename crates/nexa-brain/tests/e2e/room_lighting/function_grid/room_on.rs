@@ -522,3 +522,6 @@ async fn a_real_clock_followup_is_not_a_new_room_wake() -> Result {
     trial("time", "Qué hora es", HIGH, Input::FollowUp, Expect::Clock).await?;
     trial("follow", PLAIN, HIGH, Input::FollowUp, UNVERIFIED).await
 }
+
+#[path = "ba26.rs"]
+mod ba26;
