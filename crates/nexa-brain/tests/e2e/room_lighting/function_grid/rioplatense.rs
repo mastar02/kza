@@ -131,6 +131,15 @@ pair!(
 
 async fn trial(label: &str, goal: Goal, text: &str, request: bool, evidence: Evidence) -> Result {
     let (mut h, ha, state) = house::setup_with(goal, |cfg| evidence.configure(goal, cfg)).await?;
+    let virtual_room = match evidence {
+        Evidence::Shared => false,
+        Evidence::NoGrant if matches!(goal, LightOn | LightOff) => false,
+        _ => true,
+    };
+    assert_eq!(
+        h.config.ha_controls.lighting_for("escritorio").is_some(),
+        virtual_room
+    );
     let mut events = room_events(&mut h).await?;
     h.clock.advance(10);
     h.tail.answer(TRIAL, v1::CommandTailState::Quiet).await;
@@ -247,7 +256,7 @@ async fn trial(label: &str, goal: Goal, text: &str, request: bool, evidence: Evi
             );
         }
     }
-    house::check(&snapshot, &state, goal, request)?;
+    house::check_with(&snapshot, &state, goal, request, virtual_room)?;
     if request {
         assert_eq!(model, 0, "{label}");
         assert_eq!(tails, usize::from(goal != State), "{label}");

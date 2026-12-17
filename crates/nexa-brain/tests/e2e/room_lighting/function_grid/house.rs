@@ -172,6 +172,16 @@ pub(super) fn check(
     goal: Goal,
     after: bool,
 ) -> Result {
+    check_with(snapshot, state, goal, after, true)
+}
+
+pub(super) fn check_with(
+    snapshot: &v1::HomeCatalogSnapshot,
+    state: &Shared,
+    goal: Goal,
+    after: bool,
+    virtual_room: bool,
+) -> Result {
     let mut expected = House::initial(goal);
     if after {
         match goal {
@@ -219,7 +229,11 @@ pub(super) fn check(
         } else {
             "mixed"
         };
-    states.push((ROOM, room));
+    if virtual_room {
+        states.push((ROOM, room));
+    } else {
+        assert!(!snapshot.entities.iter().any(|e| e.entity_id == ROOM));
+    }
     for (id, value) in states {
         let Some(entity) = snapshot.entities.iter().find(|e| e.entity_id == id) else {
             return Err(format!("missing fixture {id}").into());
@@ -340,6 +354,12 @@ pub(super) async fn setup_with(
         }
     })
     .await??;
-    check(&before, &state, goal, false)?;
+    check_with(
+        &before,
+        &state,
+        goal,
+        false,
+        h.config.ha_controls.lighting_for("escritorio").is_some(),
+    )?;
     Ok((h, ha, state))
 }
