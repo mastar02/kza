@@ -426,9 +426,7 @@ fn plural_imperative(text: &str) -> Option<(String, Operation)> {
 }
 
 impl Brain {
-    /// A complete primary phrase, one destination and its exact permission.
-    pub(super) fn direct_setting_allowed(&self, u: &AudioUtterance, command: &HomeCommand) -> bool {
-        let room = u.room_id.as_str();
+    fn direct_light_evidence(&self, u: &AudioUtterance, command: &HomeCommand) -> bool {
         u.kind() == nexa_proto::v1::UtteranceKind::Command
             && u.uncontested_wake
             && !u.ambiguous_source
@@ -439,12 +437,35 @@ impl Brain {
             && self.config.core.audio.parakeet_model.is_empty()
             && u.parakeet_shadow_text.is_empty()
             && u.parakeet_latency_ms == 0
-            && command.room.as_deref() == Some(room)
+            && command.room.as_deref() == Some(u.room_id.as_str())
+    }
+
+    /// A complete primary phrase, one destination and its exact permission.
+    pub(super) fn direct_setting_allowed(&self, u: &AudioUtterance, command: &HomeCommand) -> bool {
+        let room = u.room_id.as_str();
+        self.direct_light_evidence(u, command)
             && self
                 .resolve_voice_action(command, room)
                 .is_some_and(|action| {
                     self.unique_light(&action, room) && self.allow_home(&action).is_ok()
                 })
+    }
+
+    pub(super) fn medial_switch_allowed(&self, u: &AudioUtterance, command: &HomeCommand) -> bool {
+        if !self.direct_light_evidence(u, command) {
+            return false;
+        }
+        // Without the configured room plan, the ordinary resolution of a
+        // room name may yield the default lamp. Do not accept that fallback.
+        if command.room_only && !self.is_room_lighting(command) {
+            return false;
+        }
+        let room = u.room_id.as_str();
+        self.resolve_voice_action(command, room)
+            .is_some_and(|action| {
+                command.room_only
+                    || (self.local_light_switch(&action, room) && self.allow_home(&action).is_ok())
+            })
     }
 
     /// A single switch in the uniquely identified room, independently

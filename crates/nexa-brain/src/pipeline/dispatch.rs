@@ -913,24 +913,37 @@ impl Brain {
         // Additional spoken forms must never extend the grammar used by
         // model proposals or follow-ups. If the exact phrase is recognized
         // but lacks evidence, do not ask a model to act in its place.
-        let setting = if matches!(routed.route, Route::SlowLlm) {
+        let switch = Self::medial_switch(&routed, room);
+        let medial = switch.is_some();
+        let setting = if !medial && matches!(routed.route, Route::SlowLlm) {
             nexa_nlu::grammar::direct_light_setting(&routed.decision.normalized_text, Some(room))
         } else {
             None
         };
-        let explicit_setting = setting.is_some();
+        let explicit_setting = medial || setting.is_some();
         let mut setting_denied = false;
-        if let Some(command) = setting {
+        if let Some(command) = switch.or(setting) {
             if independent
                 && addressed
                 && trusted
                 && !ambiguous_source
-                && self.direct_setting_allowed(utterance, &command)
+                && if medial {
+                    self.medial_switch_allowed(utterance, &command)
+                } else {
+                    self.direct_setting_allowed(utterance, &command)
+                }
             {
                 routed.earcon_eligible = false;
                 routed.route = Route::Domotics(command);
                 routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
-                routed.decision.reason = Some("direct_light_setting".into());
+                routed.decision.reason = Some(
+                    if medial {
+                        "medial_light_switch"
+                    } else {
+                        "direct_light_setting"
+                    }
+                    .into(),
+                );
             } else {
                 setting_denied = true;
             }
@@ -1015,7 +1028,11 @@ impl Brain {
             && addressed
             && !ambiguous_source
             && (independent || (multi_rate && !multi_rate_denied))
-            && self.courteous_room_form(utterance, &routed);
+            && if medial {
+                independent && !setting_denied && self.medial_room_agrees(&routed, room)
+            } else {
+                self.courteous_room_form(utterance, &routed)
+            };
         let room_denied = room_lighting.is_some()
             && !((room_lighting == Some(true) || polite_room)
                 && direct_command
@@ -1221,7 +1238,11 @@ impl Brain {
         } else if multi_rate_denied {
             Some("unverified_multi_rate_wake")
         } else if setting_denied {
-            Some("unverified_light_setting")
+            Some(if medial {
+                "unverified_medial_switch"
+            } else {
+                "unverified_light_setting"
+            })
         } else if color_denied && !(room_prompt && tied_color) {
             Some("unverified_light_color")
         } else if clarify_denied {
