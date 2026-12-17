@@ -322,3 +322,39 @@ fn only_a_fresh_command_can_take_an_early_long_slot_from_a_short_backlog() {
             .all(|&(fresh, selected, shorts)| selected == fresh || shorts == 5)
     );
 }
+
+#[test]
+fn rw16_oldest_ambient_variant_has_a_turn_even_with_two_contested_rotations() {
+    let mut a = Archive::new().unwrap();
+    trials::insert(&mut a, &trials::paired(1, K::Ambient));
+    assert_eq!(step(&mut a), Some((1, SttMode::SignalTrial)));
+    // Isolate actual signal grants. Admit and qualify a later row before
+    // every grant. Both original/variant and foreground/background rotations
+    // remain contested. There is no claim about elapsed time or RPC retries.
+    let mut positions = Vec::new();
+    for slot in 1..=28 {
+        let kind = if slot % 4 == 0 {
+            K::Ambient
+        } else {
+            K::Command
+        };
+        let id = slot + 1;
+        let u = trials::paired(id, kind);
+        let talk = (kind == K::Ambient).then(|| speech(&[]));
+        assert!(a.insert(0, 1_000, &u, NOW, talk));
+        assert_eq!(a.next("es").unwrap().0, id);
+        a.finish(id, Err(Failure::Quality));
+        assert_eq!(a.comparison(NOW).unwrap().0, id);
+        a.finish_comparison(id, Err(Failure::Quality));
+        let (winner, mode) = step(&mut a).unwrap();
+        assert_eq!(mode, SttMode::SignalTrial);
+        let row = a.rows.iter().find(|r| r.index == winner).unwrap();
+        assert_eq!(row.session.is_some(), slot % 4 == 0);
+        if winner == 1 {
+            positions.push(slot);
+        }
+    }
+    // The first neutral already charged one original. Two more precede
+    // peak. Three new originals can then precede hp100, but never four.
+    assert_eq!(positions, [12, 28]);
+}
