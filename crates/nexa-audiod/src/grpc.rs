@@ -1007,7 +1007,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let mode = modes.next().and_then(|v| v.to_str().ok());
         if let Some(
             mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9" | "hf10" | "hf12" | "hf16"
-            | "hf18"),
+            | "hf18" | "hf20"),
         ) = mode
             && modes.next().is_none()
             && request
@@ -1521,11 +1521,65 @@ fn valid_voice_match(
     .all(|(total, with_peer)| 0 <= with_peer && with_peer <= total)
 }
 
+// HF20 splits each HF18 peer column by positive, negative and absent
+// reset. Widen before subtraction so no missing assessment becomes quiet.
+fn valid_reset_cell(n: u64, p: u64, cell: &nexa_proto::v1::PrivateResetCell) -> bool {
+    let [total, positive, known, peer, active, both] =
+        [n, p, cell.known, cell.peer_known, cell.active, cell.both].map(i128::from);
+    [
+        both,
+        active - both,
+        peer - both,
+        known - active - peer + both,
+        positive - peer,
+        total - positive - known + peer,
+    ]
+    .into_iter()
+    .all(|count| count >= 0)
+}
+
+fn valid_reset_match(
+    live: &nexa_proto::v1::PrivateVoiceMatch,
+    reset: &nexa_proto::v1::PrivateResetMatch,
+) -> bool {
+    let rest = |n: u64, quiet, sustained| n.checked_sub(quiet)?.checked_sub(sustained);
+    let (Some(brief), Some(peer_brief)) = (
+        rest(live.known, live.quiet, live.sustained),
+        rest(live.peer_known, live.peer_quiet, live.both),
+    ) else {
+        return false;
+    };
+    [
+        (live.quiet, live.peer_quiet, reset.quiet.as_ref()),
+        (brief, peer_brief, reset.brief.as_ref()),
+        (live.sustained, live.both, reset.sustained.as_ref()),
+    ]
+    .into_iter()
+    .all(|(n, p, cell)| cell.is_some_and(|c| valid_reset_cell(n, p, c)))
+}
+
 // Only project the requested extension of the shared private block.
 // An explicit empty peer message witnesses a measurement with zero opportunities.
 fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<PrivateWakeCoverage> {
     // Each opt-in requires its full predecessor. Strip newer fields without
     // validating them when an older view was requested.
+    let mode = if mode == "hf20" {
+        let f = counts.channel_floor.as_ref()?;
+        let p = f.voice_pairs.as_ref()?;
+        let r = f.reset_pairs.as_ref()?;
+        if !valid_reset_match(p.early.as_ref()?, r.early.as_ref()?)
+            || !valid_reset_match(p.sustained.as_ref()?, r.sustained.as_ref()?)
+            || !valid_reset_match(p.soft.as_ref()?, r.soft.as_ref()?)
+        {
+            return None;
+        }
+        "hf18"
+    } else {
+        if let Some(floor) = &mut counts.channel_floor {
+            floor.reset_pairs = None;
+        }
+        mode
+    };
     if mode == "hf18" {
         let f = counts.channel_floor.as_ref()?;
         let p = f.voice_pairs.as_ref()?;
@@ -1623,6 +1677,7 @@ mod tests {
 
     mod hf16;
     mod hf18;
+    mod hf20;
 
     #[test]
     fn peer_voice_requires_an_explicit_hf5_view_and_measurement() {
