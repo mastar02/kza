@@ -321,7 +321,7 @@ async fn valid_plan_requires_explicit_unique_defaults_and_only_the_room_shorthan
     assert_eq!(resolve(b, "cocina", REMOTE), Some(off(GROUP)));
     let scope = off("nexa_room.escritorio");
     assert_eq!(resolve(b, "escritorio", ROOM), Some(scope.clone()));
-    assert!(b.lighting_granted(&scope));
+    assert!(b.lighting_granted(&scope, crate::home::HomeOrigin::DirectVoice));
     assert_eq!(would_submit(b, "escritorio", ROOM), Some(scope.clone()));
     assert!(b.allow_home(&scope).is_err());
     let mut duplicate = b.config.rooms.clone();
