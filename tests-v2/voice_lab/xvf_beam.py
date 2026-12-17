@@ -53,13 +53,21 @@ def _resolve(config):
 
 
 def _once(device, resource, command, fmt):
-    # Unlike the general inventory, busy is a failed observation. Never retry.
+    # Firmware 2.0.6 can defer the value (64) on the first correctly
+    # sized reply. A busy control (68), short read or USB error still aborts.
     length = 1 + struct.calcsize(fmt)
     _sleep(0.120)
-    packet = device.ctrl_transfer(
-        0xC0, 0, 0x80 | command, resource, length, timeout=250
-    )
-    if len(packet) != length or packet[0] != 0:
+    for attempt in range(3):
+        if attempt:
+            _sleep(0.012)
+        packet = device.ctrl_transfer(
+            0xC0, 0, 0x80 | command, resource, length, timeout=250
+        )
+        if len(packet) != length or packet[0] not in (0, 64):
+            raise ValueError
+        if packet[0] == 0:
+            break
+    else:
         raise ValueError
     values = struct.unpack(fmt, bytes(packet[1:]))
     if not all(map(math.isfinite, values)):

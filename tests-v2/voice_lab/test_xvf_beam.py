@@ -183,7 +183,7 @@ def test_discovery_failures_are_closed(lab, monkeypatch, failure):
         (1, b"\0" + struct.pack("<4f", 1, 2, -0.1, 4)),
         (1, b"\0" + struct.pack("<4f", 1, 2, 3, float("nan"))),
         (1, b"\0" + struct.pack("<4f", float("inf"), 2, 3, 4)),
-        (2, b"\x40" + bytes(4)),
+        (2, b"\x44" + bytes(4)),
         (2, bytes(5)),
         (2, b"\0" + struct.pack("<f", -1)),
         (2, b"\0" + struct.pack("<f", float("nan"))),
@@ -212,6 +212,27 @@ def test_a_caught_failure_invalidates_prior_samples_and_future_reads(lab):
             read()
     assert not err.value.args
     assert lab.calls == [0.12, _VERSION] + [0.12, _ENERGY, 0.12, _GAIN] * 2 + ["closed"]
+
+
+@pytest.mark.parametrize("step", [0, 1, 2])
+@pytest.mark.parametrize("pending", [1, 2, 3])
+def test_only_complete_deferred_replies_may_repeat_the_same_read(lab, step, pending):
+    # Discard the entire padded response, even when its bytes look like f32.
+    retry = b"\x40" + b"\xff" * (len(_GOOD[step]) - 1)
+    lab.selected.responses = [*_GOOD[:step], *[retry] * pending, *_GOOD[step:]]
+    command = (_VERSION, _ENERGY, _GAIN)[step]
+    normal = [0.12, _VERSION, 0.12, _ENERGY, 0.12, _GAIN]
+    stop = 2 * (step + 1)
+    if pending == 3:
+        with pytest.raises(ValueError), xvf_beam.desk(lab.config) as read:
+            read()
+        assert lab.calls == normal[:stop] + [0.012, command] * 2 + ["closed"]
+    else:
+        with xvf_beam.desk(lab.config) as read:
+            assert read() == ((0.0, 2**-20, 0.5, 14.0), 32.0)
+        assert lab.calls == normal[:stop] + [0.012, command] * pending + normal[
+            stop:
+        ] + ["closed"]
 
 
 def test_permission_revocation_in_caller_releases_without_read(lab):
