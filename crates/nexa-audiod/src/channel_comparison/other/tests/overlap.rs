@@ -117,7 +117,7 @@ fn reset_pressure_preserves_tickets_and_every_fragment_of_the_next_peer_window()
     assert_eq!(expected.len(), WINDOWS * FRAMES * N * 2);
     for (interval, bytes) in intervals
         .into_iter()
-        .zip(expected.chunks_exact(FRAMES * N * 2))
+        .zip(expected.as_chunks::<{ FRAMES * N * 2 }>().0)
     {
         let peer = ring.read(interval, LEASE).unwrap();
         assert!(peer.as_slice() == bytes);
