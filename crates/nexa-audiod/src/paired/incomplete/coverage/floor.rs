@@ -1,4 +1,4 @@
-//! HF4. Only totals in a complete grant-bound coverage block can be read.
+//! HF4–HF10. Only totals in a complete grant-bound coverage block can be read.
 use super::Floor;
 use crate::channel_comparison::{Frame, Totals};
 use crate::dsp::FRAME_SAMPLES;
@@ -6,11 +6,12 @@ use crate::signal_watchdog::RUN_FRAMES;
 use nexa_proto::v1::{PrivateChannelFloor, PrivatePeerVoice};
 
 /// Travel with the authenticated span. By completion the live streak may
-/// have ended or crossed the boundary between the two counters.
+/// have ended or moved to a different band.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Band {
     Early,
     Sustained,
+    Soft,
 }
 
 impl Band {
@@ -18,6 +19,7 @@ impl Band {
         match self {
             Self::Early => &mut totals.early_voice,
             Self::Sustained => &mut totals.peer_voice,
+            Self::Soft => &mut totals.soft_voice,
         }
     }
 }
@@ -25,6 +27,7 @@ impl Band {
 #[derive(Default)]
 pub(super) struct Meter {
     consecutive: usize,
+    soft_consecutive: usize,
     pub(super) totals: PrivateChannelFloor,
     batch: Option<Totals>,
 }
@@ -42,48 +45,67 @@ impl Meter {
         let Some((level, Some(frame))) = pair else {
             // A missing stereo observation is outside paired_frames. In
             // contrast, an admitted pair without HF6 support would give a
-            // partial denominator. Never resume HF9 in that grant's totals.
+            // partial denominator. Never resume HF9/HF10 in those totals.
             if pair.is_some() {
                 self.totals.soft = None;
+                self.totals.soft_voice = None;
             }
+            self.soft_consecutive = 0;
             self.batch = None;
             return None;
         };
         // A valid pair and a configured peer distinguish a measured zero
-        // in both bands from absence of the diagnostic.
+        // in each band from absence of the diagnostic.
         self.totals.peer_voice.get_or_insert_default();
         self.totals.early_voice.get_or_insert_default();
-        self.observe_soft(level, frame);
-        if self.consecutive == 0 {
-            self.batch = None;
-            return None;
-        }
-        if (self.consecutive - 1).is_multiple_of(LEN) {
+        // The first pair in either band overwrites any unfinished batch
+        // of the other band. HF9 alone decides soft membership.
+        let (band, position) = if self.observe_soft(level, frame) {
+            self.soft_consecutive = self.soft_consecutive.saturating_add(1);
+            (Band::Soft, self.soft_consecutive)
+        } else {
+            self.soft_consecutive = 0;
+            if self.consecutive == 0 {
+                self.batch = None;
+                return None;
+            }
+            let band = if self.consecutive < RUN_FRAMES {
+                Band::Early
+            } else {
+                Band::Sustained
+            };
+            (band, self.consecutive)
+        };
+        if (position - 1).is_multiple_of(LEN) {
             self.batch = Some(Totals::default());
         }
         self.batch = self
             .batch
             .and_then(|batch| batch.append(frame, FRAME_SAMPLES));
-        if !self.consecutive.is_multiple_of(LEN) {
+        if band == Band::Soft && self.batch.is_none() {
+            // A mixed live channel or generation inside the same measured
+            // run cannot certify HF10. Missing ciphertext alone, in contrast,
+            // preserves the frame totals and still costs an opportunity.
+            self.totals.soft_voice = None;
+            self.soft_consecutive = 0;
+            return None;
+        }
+        if !position.is_multiple_of(LEN) {
             return None;
         }
         // Include expired or unavailable spans in the denominator, even
         // when the worker is busy. Absence of an assessment is not silence.
-        let band = if self.consecutive < RUN_FRAMES {
-            Band::Early
-        } else {
-            Band::Sustained
-        };
         let voice = band.counter(&mut self.totals).as_mut()?;
         voice.opportunities = voice.opportunities.saturating_add(1);
         Some((band, self.batch.take()?))
     }
 
-    // The frame's existing sums suffice. Never start a peer assessment,
-    // retain a span or affect the low-frame run from this measurement.
-    fn observe_soft(&mut self, level: Floor, frame: Frame) {
+    // Update HF9 even if the HF10 series has become unavailable. Neither
+    // the level nor the inferred activity of the peer selects a window.
+    fn observe_soft(&mut self, level: Floor, frame: Frame) -> bool {
         if self.totals.paired_frames == 1 {
             self.totals.soft = Some(Default::default());
+            self.totals.soft_voice = Some(Default::default());
         }
         if let Some(soft) = &mut self.totals.soft
             && let Some(peer) = frame.soft_peer(level)
@@ -95,7 +117,9 @@ impl Meter {
             if peer == Floor::StrongPeer {
                 soft.peer_strong = soft.peer_strong.saturating_add(1);
             }
+            return self.totals.soft_voice.is_some();
         }
+        false
     }
 
     // Only interval() may count a pair. A discontinuity can break the
@@ -109,6 +133,7 @@ impl Meter {
             // Discontinuities can arrive directly from the coverage meter.
             self.batch = None;
             self.consecutive = 0;
+            self.soft_consecutive = 0;
             return;
         };
         let t = &mut self.totals;
@@ -172,6 +197,7 @@ mod tests {
                     peer_voice: None,
                     early_voice: None,
                     soft: None,
+                    soft_voice: None,
                 }
             );
             m.observe(None);
@@ -230,6 +256,7 @@ mod tests {
     fn counters_do_not_wrap() {
         let mut m = Meter {
             consecutive: 74,
+            soft_consecutive: 0,
             batch: None,
             totals: PrivateChannelFloor {
                 paired_frames: u64::MAX,
@@ -242,6 +269,7 @@ mod tests {
                 peer_voice: None,
                 early_voice: None,
                 soft: None,
+                soft_voice: None,
             },
         };
         let before = m.totals;
