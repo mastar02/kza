@@ -59,9 +59,11 @@ fn room_fragment(body: &str) -> bool {
     )
 }
 
-/// A continuation cannot borrow a wake to elicit even a local repeat.
+/// A follow-up may omit the name. Match that surface only for this veto,
+/// never to grant a direct clarification or infer a room operation.
 pub(super) fn unresolved_room_followup(text: &str) -> bool {
-    fragment_body(text).is_some_and(room_fragment)
+    let body = fragment_body(text).unwrap_or_else(|| text.strip_suffix('.').unwrap_or(text));
+    room_fragment(body)
 }
 
 /// Keep punctuation inside the request. The whole surface must agree
@@ -271,14 +273,25 @@ mod tests {
         for target in ["el escritorio", "el living", "el hall", "la cocina"] {
             for lead in ["a para", "a apagar"] {
                 let body = format!("{lead} {target}");
+                for bare in [&body, &format!("{body}.")] {
+                    assert!(unresolved_room_followup(bare));
+                    assert_eq!(unresolved_light(bare), None);
+                }
                 for address in ["nexa ", "nexa, ", "nexa.", "nexa,"] {
                     let text = format!("{address}{body}.");
+                    assert!(unresolved_room_followup(&text));
                     assert_eq!(unresolved_light(&text), Some(body.as_str()));
                 }
             }
         }
         for text in [
-            "a apagar el escritorio",
+            "a apagar el escritorio..",
+            "a pagar el escritorio",
+            "¿a apagar el escritorio?",
+            "«a para el escritorio»",
+            "no voy a apagar el escritorio",
+            "a apagar el escritorio, mejor no",
+            "a apagar el escritorio y prender la luz",
             "nexo, a apagar el escritorio",
             "nexa, a parar el escritorio",
             "nexa, a pagar el escritorio",
@@ -296,6 +309,7 @@ mod tests {
             "nexa, a, apagar el escritorio",
             "nexa, apagá el escritorio",
         ] {
+            assert!(!unresolved_room_followup(text), "{text}");
             assert_eq!(unresolved_light(text), None, "{text}");
         }
     }

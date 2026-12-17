@@ -268,16 +268,32 @@ async fn a_clock_window_cannot_turn_an_unresolved_room_into_a_model_reply() -> R
 #[tokio::test]
 async fn a_clock_window_still_allows_chat_and_never_overrides_a_prohibition() -> Result {
     const ANSWER: &str = "Es una mesa de trabajo.";
-    let (chat, response, posts) = after_clock("Nexa, ¿qué es un escritorio?", ANSWER).await?;
-    assert_eq!(chat["admitted"], true);
-    assert_eq!(chat["path"], "PATH_TYPE_SLOW_LLM");
-    assert_eq!(response.as_deref(), Some(ANSWER));
-    assert_eq!(posts, ["light/turn_on", MODEL]);
-    let (denied, response, posts) = after_clock("Nexa, no apagues el escritorio.", CLAIM).await?;
-    assert_eq!(denied["admitted"], false);
-    assert_eq!(denied["reason"], "non_immediate:negation");
-    assert!(response.is_none());
-    assert_eq!(posts, ["light/turn_on"]);
+    for prefix in ["Nexa, ", ""] {
+        let (chat, response, posts) =
+            after_clock(&format!("{prefix}¿qué es un escritorio?"), ANSWER).await?;
+        assert_eq!(chat["admitted"], true);
+        assert_eq!(chat["path"], "PATH_TYPE_SLOW_LLM");
+        assert_eq!(response.as_deref(), Some(ANSWER));
+        assert_eq!(posts, ["light/turn_on", MODEL]);
+        let (denied, response, posts) =
+            after_clock(&format!("{prefix}no apagues el escritorio."), CLAIM).await?;
+        assert_eq!(denied["admitted"], false);
+        assert_eq!(denied["reason"], "non_immediate:negation");
+        assert!(response.is_none());
+        assert_eq!(posts, ["light/turn_on"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bare_room_fragments_cannot_request_a_direct_clarification() -> Result {
+    for text in ["a apagar el escritorio", "a para el escritorio."] {
+        let trial = unchanged(text, "", Tail::Quiet, Wire::Proposal, CLAIM, false).await?;
+        assert_eq!(trial.row["admitted"], false);
+        assert_eq!(trial.row["reason"], "unverified_wake");
+        assert!(!trial.model);
+        assert_eq!(trial.tails, 0);
+    }
     Ok(())
 }
 
