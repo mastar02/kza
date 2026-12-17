@@ -176,6 +176,21 @@ def test_source_rejects_unregistered_native_floor(monkeypatch):
         study._source()
 
 
+def test_hf9_requires_the_exact_channel_floor_even_when_the_meter_is_known(monkeypatch):
+    monkeypatch.setattr(hf, "_source", dict)
+    key = "crates/nexa-audiod/src/channel_comparison.rs"
+    assert study._source()["hf6"][key] == study.SOFT_CHANNEL
+    digest = study.exp.digest
+    previous = "6457b81d92a196e27ba6c5a955f607cb858fca58ec0024ed9fd02b5bffe6d875"
+    monkeypatch.setattr(
+        study.exp,
+        "digest",
+        lambda path: previous if path.name == "channel_comparison.rs" else digest(path),
+    )
+    with pytest.raises(Invalid, match="hf6_channel"):
+        study._source()
+
+
 def test_cli_with_doubles_reuse_and_verified_without_engine(
     request, monkeypatch, capsys
 ):

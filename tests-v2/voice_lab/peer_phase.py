@@ -29,6 +29,11 @@ BASES = {
     "daf6b4178ea79a2902b476ce0282f9175d30816a161c886583271129b6bdc689",  # c1f181c2
     "456a5e8a76eda9b5edaa07812ed06ec219286cf93397e3c2d8b23ba52df9029f",  # e6d39ecb
 }
+# 21c7601c. HF9 counts soft pairs without changing the phase or feeding
+# the VAD. In this version the native floor comparison was factored out,
+# so pin its implementation too, as a single inseparable pair of hashes.
+SOFT_BASE = "f8503a22d862d7a63005a9c36b518c3e827e81965667d127a77da9ffa29b1a86"
+SOFT_CHANNEL = "dc28b4fed137df2fe945439d5e195f84ec0a980cf653ab252ee5e55cb1b4278e"
 ORT = "1.24.3"
 ITEMS = {
     0: "on",
@@ -62,8 +67,15 @@ def _source():
     ]
     paths.extend([exp.LAB / "peer_voice.py", exp.LAB / "PEER_VOICE.md"])
     baseline = {p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in paths}
-    require(sha(encode(baseline)) in BASES, "hf6_hf5")
-    paths.extend(
+    signature = sha(encode(baseline))
+    if signature == SOFT_BASE:
+        channel = base / "channel_comparison.rs"
+        key = channel.relative_to(exp.ROOT).as_posix()
+        baseline[key] = exp.digest(channel)
+        require(baseline[key] == SOFT_CHANNEL, "hf6_channel")
+    else:
+        require(signature in BASES, "hf6_hf5")
+    runners = (
         exp.LAB / n
         for n in (
             "peer_phase.py",
@@ -74,7 +86,9 @@ def _source():
             "speaker_reserve.py",
         )
     )
-    source["hf6"] = {p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in paths}
+    source["hf6"] = baseline | {
+        p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in runners
+    }
     return source
 
 
