@@ -2866,7 +2866,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let disputed =
                 delivered.consume_before(ambient_clock.frame, &mut preroll, &mut prefix_guard);
             service.record_wake(&room.room_id, WakeEvent::Detected);
-            let floor = noise.floor();
+            let (floor, source_scale) = noise.floor_and_source_scale();
             // Endpoint evidence always comes from the original 15-frame window.
             let boundary = preroll.len().saturating_sub(WAKE_PREROLL_FRAMES);
             let start = wake_preroll_start(&preroll, speaking, floor);
@@ -2980,12 +2980,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.append_stamped(&prior, stamp);
             }
             recording.append_stamped(frame, origin);
-            let claim = arbiter.begin_with_lead(
+            let claim = arbiter.begin_with_floor(
                 &room.room_id,
                 frame_time.with_preroll(prefix_at),
                 score,
                 rms.max(voiced_level),
                 lead,
+                source_scale,
             );
             #[cfg(feature = "voice-lab")]
             resolved();
