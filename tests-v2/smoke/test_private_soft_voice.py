@@ -83,6 +83,68 @@ def test_cli_is_exclusive_and_silent_without_transport(monkeypatch, capsys):
     assert capsys.readouterr() == ("", "")
 
 
+def test_cli_rejects_mixed_modes_before_opening_a_transport(monkeypatch, capsys):
+    def reject(*args, **kwargs):
+        pytest.fail("invalid arguments opened a channel")
+
+    transport = SimpleNamespace(insecure_channel=reject)
+    mode = "private-soft-voice"
+    for args in (
+        (mode, "private-soft"),
+        ("private-soft", mode),
+        (mode, mode),
+        ("human", mode),
+        (mode, "human"),
+        (mode, "2", "1"),
+        ("2", "1", mode),
+    ):
+        assert cli(monkeypatch, transport, *args) == 2
+        assert capsys.readouterr() == ("", "")
+
+
+def test_cli_failure_and_partial_snapshot_use_one_local_call(monkeypatch, capsys):
+    from unittest.mock import MagicMock
+
+    for payload, code in (
+        (RuntimeError("private_do_not_return"), 1),
+        (OTHER + mic(more=field(18, HF9)), 1),
+        (OTHER + mic(), 3),
+    ):
+        # Check the call outside the exception-silencing CLI, including on
+        # code 1. An assertion inside a transport double could also return 1.
+        connect = MagicMock()
+        channel = connect.return_value.__enter__.return_value
+        call = channel.unary_unary.return_value
+        if isinstance(payload, Exception):
+            call.side_effect = payload
+        else:
+            call.return_value = payload
+        transport = SimpleNamespace(insecure_channel=connect)
+        assert cli(monkeypatch, transport, "private-soft-voice") == code
+        connect.assert_called_once()
+        assert connect.call_args.args == (
+            f"unix:///run/user/{watch.os.getuid()}/nexa/audio.sock",
+        )
+        channel.unary_unary.assert_called_once_with(
+            "/nexa.v1.AudioService/GetMicrophones"
+        )
+        call.assert_called_once_with(
+            b"",
+            timeout=2,
+            wait_for_ready=False,
+            metadata=(("x-nexa-probe-coverage", "hf10"),),
+        )
+        out, err = capsys.readouterr()
+        assert err == ""
+        if code == 1:
+            assert out == ""
+        else:
+            valid = watch.coverage_block(VALID, soft_voice=True)
+            expected = {name.decode(): valid for name in watch.ROOMS}
+            expected["escritorio"] = None
+            assert out == json.dumps(expected, separators=(",", ":")) + "\n"
+
+
 def test_absent_room_zero_incomplete_and_measured_are_distinct(capsys):
     blocks = (None, hf10(), hf10(floor(1)), VALID)
     payload = b"".join(
@@ -120,6 +182,37 @@ def test_windows_use_only_soft_frames_even_when_the_peer_is_quiet():
                     watch.coverage_block(block, soft_voice=True)
 
 
+@pytest.mark.parametrize(
+    "sustained,early,pairs,soft",
+    [
+        ((2, 0, 0), (4, 4, 4), (75, 1, 0), (3, 3, 3)),
+        ((2, 2, 2), (4, 0, 0), (50, 1, 1), (2, 2, 2)),
+        ((2, 2, 1), (4, 2, 0), (75, 75, 1), (3, 2, 2)),
+        ((2, 1, 0), (4, 4, 3), (582, 582, 582), (23, 0, 0)),
+    ],
+)
+def test_three_voice_bands_are_independent_of_peer_energy(
+    sustained, early, pairs, soft
+):
+    prefix = (
+        COUNTS
+        + field(8, floor(*sustained))
+        + field(9, floor(*early))
+        + field(10, floor(*pairs))
+    )
+    row = watch.coverage_block(hf10(floor(*soft), prefix=prefix), soft_voice=True)
+    for name, expected in (("", sustained), ("early_", early), ("soft_", soft)):
+        assert (
+            tuple(row[name + k] for k in ("opportunities", "assessed", "speech_like"))
+            == expected
+        )
+    assert (
+        row["soft_frames"],
+        row["soft_peer_raised"],
+        row["soft_peer_strong"],
+    ) == pairs
+
+
 def test_empty_submessages_require_every_capability_and_at_least_one_pair():
     def decode(paired, tags):
         data = floor(paired) + b"".join(field(tag, b"") for tag in tags)
@@ -147,14 +240,19 @@ def test_each_capability_is_required_and_wire_types_are_closed(capsys):
         VALID + field(11, b""),
         hf10(n=751),
         hf10(n=270000),
-        hf10(n=123750),
     ]
     for key in PREVIOUS:
         rest = COUNTS + b"".join(field(k, v) for k, v in PREVIOUS.items() if k != key)
         invalid.extend([hf10(prefix=rest), hf10(prefix=rest + field(key, 0))])
     # Keep all tags and valid soft voice counters. An impossible predecessor
     # still invalidates the entire snapshot, even if its own wire type is valid.
-    for key, value in ((8, floor(1)), (9, floor(3)), (10, floor(583))):
+    for key, value in (
+        (8, floor(1)),
+        (9, floor(3)),
+        (10, floor(583)),
+        (10, floor(582, 583)),
+        (10, floor(582, 1, 2)),
+    ):
         bad = {**PREVIOUS, key: value}
         prefix = COUNTS + b"".join(field(k, v) for k, v in bad.items())
         invalid.append(hf10(floor(23, 17, 9), prefix=prefix))
@@ -167,13 +265,48 @@ def test_each_capability_is_required_and_wire_types_are_closed(capsys):
                 hf10(field(tag, b"private_do_not_return")),
             ]
         )
-    invalid.extend(
-        hf10(data) for data in (field(4, 0), bytes((8, 129, 0)), bytes((8, 128)))
-    )
+    invalid.extend(hf10(data) for data in (field(4, 0), bytes((8, 129, 0))))
     for block in invalid:
-        payload = OTHER + mic(more=field(18, block))
-        assert watch.private_coverage(pc_client(payload, "hf10"), soft_voice=True) == 1
+        with pytest.raises(ValueError):
+            watch.coverage_block(block, soft_voice=True)
+        connect = pc_client(OTHER + mic(more=field(18, block)), "hf10")
+        with connect("audio") as channel, pytest.raises(ValueError):
+            watch.coverage_snapshot(channel, soft_voice=True)
+        assert watch.private_coverage(connect, soft_voice=True) == 1
         assert capsys.readouterr() == ("", "")
+
+
+def test_truncated_varint_fails_at_the_reader_and_remains_private(capsys):
+    # A missing continuation byte reaches the end of the wire buffer.
+    # Keep this distinct from a complete but noncanonical varint.
+    block = hf10(bytes((8, 128)))
+    with pytest.raises(IndexError) as error:
+        watch.coverage_block(block, soft_voice=True)
+    assert error.traceback[-1].name == "varint"
+    connect = pc_client(OTHER + mic(more=field(18, block)), "hf10")
+    assert watch.private_coverage(connect, soft_voice=True) == 1
+    assert capsys.readouterr() == ("", "")
+
+
+def test_block_size_is_bounded_again_by_the_rooms_captured_frames(capsys):
+    # Both are legal block lengths. Only the second exceeds this mic's
+    # 123456 captured frames. The other three rooms are unchanged.
+    for n in (123000, 123750):
+        block = hf10(n=n)
+        row = watch.coverage_block(block, soft_voice=True)
+        assert row["measured_frames"] == n
+        connect = pc_client(OTHER + mic(more=field(18, block)), "hf10")
+        with connect("audio") as channel:
+            if n == 123000:
+                assert (
+                    watch.coverage_snapshot(channel, soft_voice=True)["escritorio"]
+                    == row
+                )
+            else:
+                with pytest.raises(ValueError):
+                    watch.coverage_snapshot(channel, soft_voice=True)
+                assert watch.private_coverage(connect, soft_voice=True) == 1
+    assert capsys.readouterr() == ("", "")
 
 
 def test_rpc_failure_or_stale_snapshot_never_prints_partial_results(capsys):
@@ -185,7 +318,11 @@ def test_rpc_failure_or_stale_snapshot_never_prints_partial_results(capsys):
         OTHER + mic(age=2000, more=field(18, VALID)),
         OTHER + mic(state=1, more=field(18, VALID)),
     ):
-        assert watch.private_coverage(pc_client(payload, "hf10"), soft_voice=True) == 1
+        connect = pc_client(payload, "hf10")
+        error = RuntimeError if isinstance(payload, RuntimeError) else ValueError
+        with connect("audio") as channel, pytest.raises(error):
+            watch.coverage_snapshot(channel, soft_voice=True)
+        assert watch.private_coverage(connect, soft_voice=True) == 1
         assert capsys.readouterr() == ("", "")
 
 
