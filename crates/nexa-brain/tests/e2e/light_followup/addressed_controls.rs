@@ -101,7 +101,7 @@ async fn spoken(h: &mut Harness, feed: &mut Feed, id: &str) -> Result<Reply> {
         {
             Reply::Clock
         }
-        _ => return Err("unexpected synthetic answer".into()),
+        _ => panic!("unexpected synthetic answer on {id}: {text:?}"),
     })
 }
 
