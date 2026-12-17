@@ -307,6 +307,34 @@ fn local_verb(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
     if frame.is_empty() != unknown_room || !local_scope(scope, frame.is_empty()) {
         return None;
     }
+    requested_switch(frame, word, question)
+}
+
+/// With no deictic or named destination, require both an actual question
+/// and a first-person beneficiary. "¿Podés apagar la luz?" on its own can
+/// also be about capabilities. Leave that distinction to the existing path.
+fn local_question(text: &str) -> Option<(&str, Operation)> {
+    let body = text
+        .strip_prefix("nexa, ")
+        .or_else(|| text.strip_prefix("nexa "))?
+        .strip_suffix('?')?;
+    let body = body.strip_prefix('¿').unwrap_or(body);
+    if body.contains(['.', '!', '¿', '?']) {
+        return None;
+    }
+    let lead = without_terminal_courtesy(body).strip_suffix(" la luz")?;
+    let (frame, word) = lead.rsplit_once(' ')?;
+    if frame.is_empty() {
+        return None;
+    }
+    requested_switch(frame, word, true)
+}
+
+fn requested_switch<'a>(
+    frame: &str,
+    word: &'a str,
+    question: bool,
+) -> Option<(&'a str, Operation)> {
     let verb = match frame {
         "" if !question => word.strip_suffix("me").unwrap_or(word),
         "me" => word.strip_suffix('s')?,
@@ -398,7 +426,10 @@ impl Brain {
                 && !unknown_room
                 && !ordinary_shadow
                 && u.parakeet_latency_ms == 0
-                && let Some((core, op)) = plural_imperative(text)
+                && let Some((core, op)) = plural_imperative(text).or_else(|| {
+                    let (verb, op) = local_question(text)?;
+                    Some((format!("{verb} la luz"), op))
+                })
             {
                 canonical = core;
                 (canonical.as_str(), op)
