@@ -159,12 +159,11 @@ async fn f14_cosmos_rejection_leaves_both_lamps_on() -> Result {
     check("f14.reject_stop", RejectStop, "Nexa, apagá el escritorio.").await
 }
 
-// Characterize the current ordering hazard separately from the two 400s.
-// The second lamp accepts the POST but stays OFF. HA service acceptance
-// allows Cosmos to start before either lamp has been confirmed. Even when
-// Cosmos and one lamp are observed ON, the reply must not claim full success.
+// F52. Keep the F51 measurements, but explicitly reject the observed hazard.
+// The second lamp accepts the POST but stays OFF. The confirmed first lamp
+// alone cannot authorize Cosmos or a voice confirmation for the whole room.
 #[tokio::test]
-async fn f15_cosmos_can_start_before_both_lamps_are_confirmed() -> Result {
+async fn f15_cosmos_requires_both_lamps_observed_on() -> Result {
     check(
         "f15.unobserved_second",
         UnobservedSecond,
@@ -173,12 +172,9 @@ async fn f15_cosmos_can_start_before_both_lamps_are_confirmed() -> Result {
     .await
 }
 
-// "Apagá el escritorio" requires stopping Cosmos before turning off the
-// group. Characterize an accepted but ineffective stop. Either the current
-// hazard or withholding the lamps must be visible in the report. A pass
-// checks accounting and the reply, never endorses the hazardous sequence.
+// The stop service returns 200 but Cosmos stays on. Neither lamp may move.
 #[tokio::test]
-async fn f16_report_lamp_dispatch_when_cosmos_stays_on() -> Result {
+async fn f16_no_lamp_dispatch_when_cosmos_stays_on() -> Result {
     check(
         "f16.unobserved_stop",
         UnobservedStop,
@@ -218,10 +214,10 @@ impl Goal {
             Cool => "El aire del living está en modo frío.",
             Reading => "Escena confirmada.",
             Unobserved => "Mandé la orden.",
-            RejectSecond => "No pude confirmar todo el pedido. Revisá el panel antes de repetirlo.",
+            RejectSecond | UnobservedSecond | UnobservedStop => {
+                "No pude confirmar todo el pedido. Revisá el panel antes de repetirlo."
+            }
             RejectStop => "No pude enviar la orden.",
-            UnobservedSecond => "Confirmé el cambio de Cosmos. No pude confirmar todas las luces.",
-            UnobservedStop => "Confirmé el cambio de las luces. No pude confirmar Cosmos.",
         }
     }
 
@@ -233,7 +229,7 @@ impl Goal {
         }
     }
 
-    fn plan(self, lamps_withheld: bool) -> Option<Plan> {
+    fn plan(self) -> Option<Plan> {
         let (entity, operation, status, leaves): (_, _, _, Leaves) = match self {
             LightOn => (LIGHT, "turn_on", "confirmed", &[(LAMP, "confirmed")]),
             LightOff => (LIGHT, "turn_off", "confirmed", &[(LAMP, "confirmed")]),
@@ -284,14 +280,14 @@ impl Goal {
             UnobservedSecond => (
                 ROOM,
                 "turn_on",
-                "accepted",
+                "partial",
                 &[
                     (LAMP, "confirmed"),
                     (SECOND, "accepted"),
-                    (EFFECT, "confirmed"),
+                    (EFFECT, "not_sent"),
                 ],
             ),
-            UnobservedStop if lamps_withheld => (
+            UnobservedStop => (
                 ROOM,
                 "turn_off",
                 "partial",
@@ -299,16 +295,6 @@ impl Goal {
                     (EFFECT, "accepted"),
                     (LAMP, "not_sent"),
                     (SECOND, "not_sent"),
-                ],
-            ),
-            UnobservedStop => (
-                ROOM,
-                "turn_off",
-                "accepted",
-                &[
-                    (EFFECT, "accepted"),
-                    (LAMP, "confirmed"),
-                    (SECOND, "confirmed"),
                 ],
             ),
             State | Time | Weather | AskMode | AskScene => return None,
@@ -379,7 +365,10 @@ impl Plan {
             assert_eq!(effect.status, status);
             match status {
                 "rejected" => assert_eq!(effect.detail, "400"),
-                "not_sent" => assert_eq!(effect.detail, "PriorFailure"),
+                "not_sent" if self.leaves.iter().any(|(_, s)| *s == "rejected") => {
+                    assert_eq!(effect.detail, "PriorFailure")
+                }
+                "not_sent" => assert_eq!(effect.detail, "StateUnverified"),
                 _ => (),
             }
         }
@@ -478,12 +467,14 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
     h.stop().await?;
     let answer = spoken.try_recv().ok();
     let requests = ha.received_requests().await.ok_or("missing POST log")?;
-    let started_early = (goal == UnobservedSecond).then(|| {
-        [LAMP, SECOND]
-            .into_iter()
-            .all(|id| precedes_observation(&requests, id, EFFECT) == Some(true))
-    });
-    let first_lamp_early = if goal == UnobservedStop {
+    let started_early = match goal {
+        RoomOn => precedes_observation(&requests, LAMP, EFFECT),
+        UnobservedSecond => precedes_observation(&requests, LAMP, EFFECT)
+            .zip(precedes_observation(&requests, SECOND, EFFECT))
+            .map(|(first, second)| first && second),
+        _ => None,
+    };
+    let first_lamp_early = if matches!(goal, UnobservedStop | RoomOff) {
         precedes_observation(&requests, EFFECT, LAMP)
     } else {
         None
@@ -504,15 +495,8 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
                 .map(|body| json!([r.url.path(), body]))
         })
         .collect::<std::result::Result<_, _>>()?;
-    // Distinguish the two physical outcomes. A missing, partial or duplicate
-    // POST sequence, stale success claim or dishonest receipt still fails.
-    let lamps_withheld = lamps_off == Some(false);
-    let reply = if lamps_withheld {
-        "No pude confirmar todo el pedido. Revisá el panel antes de repetirlo."
-    } else {
-        goal.reply()
-    };
-    let plan = goal.plan(lamps_withheld);
+    let reply = goal.reply();
+    let plan = goal.plan();
     let expected = plan.as_ref().map(Plan::posts).unwrap_or_default();
     eprintln!(
         "F51 {}",
@@ -529,15 +513,17 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
         })
     );
     assert_eq!(posts, expected, "{label}");
-    if let Some(early) = started_early {
-        assert!(early, "recheck Cosmos ordering in {label}");
+    match goal {
+        RoomOn => assert_eq!(started_early, Some(false), "{label}"),
+        RoomOff => assert_eq!(first_lamp_early, Some(false), "{label}"),
+        UnobservedStop => assert_eq!(lamps_off, Some(false), "{label}"),
+        _ => (),
     }
     assert_eq!(receipts.len(), usize::from(plan.is_some()), "{label}");
     if let Some(plan) = plan {
         plan.check_receipt(&receipts[0]);
     }
-    // Withheld lamps must leave the whole house in its initial state.
-    house::check(&snapshot, &state, goal, !lamps_withheld)?;
+    house::check(&snapshot, &state, goal, true)?;
     assert!(admitted && completed, "{label}");
     assert_eq!(turn["path"], goal.path(), "{label}");
     assert_eq!(reads, 1, "{label}");

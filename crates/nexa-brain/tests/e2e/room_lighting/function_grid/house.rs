@@ -142,20 +142,17 @@ pub(super) fn check(
     let mut expected = House::initial(goal);
     if after {
         match goal {
-            LightOn | RejectSecond => expected.desk = true,
+            LightOn | RejectSecond | UnobservedSecond => expected.desk = true,
             LightOff => expected.desk = false,
-            UnobservedStop => {
-                expected.desk = false;
-                expected.second = Some(false);
-            }
-            RoomOn | RoomOff | UnobservedSecond => {
+            RoomOn | RoomOff => {
                 expected.desk = goal != RoomOff;
                 expected.cosmos = expected.desk;
             }
             Dim | Reading => expected.living = 102,
             Yellow => expected.yellow = true,
             Cool => expected.cool = true,
-            State | Time | Weather | AskMode | AskScene | Unobserved | RejectStop => (),
+            State | Time | Weather | AskMode | AskScene | Unobserved | RejectStop
+            | UnobservedStop => (),
         }
     }
     assert_eq!(*state.lock().map_err(|_| "poisoned house")?, expected);
