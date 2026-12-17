@@ -159,6 +159,8 @@ mod tests {
 
     use super::*;
 
+    mod floor;
+
     struct Probe {
         reads: AtomicUsize,
         stalled: bool,
