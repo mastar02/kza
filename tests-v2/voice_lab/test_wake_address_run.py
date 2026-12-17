@@ -22,7 +22,7 @@ def mini():
             when="none",
             result="opportunity",
         )
-        new = dict(**base, item="off", onset=10000, end=56000)
+        new = dict(**base, item="off", onset=10000, end=56000, longer=i == 3)
         rows.extend((("ba15", old, bytes([2 * i])), ("wn4v", new, bytes([2 * i + 1]))))
     return rows
 
@@ -65,6 +65,12 @@ def test_population_arms_and_order(monkeypatch):
     assert orig["wn4v"]["addressed"]["no_vad"] == 1
     assert orig["wn4v"]["total"]["n"] == 6
     assert aug["wn4v"]["by_category"]["quoted"]["detected"] == 1
+    assert aug["wn4v"]["above_eight_seconds"]["n"] == 1
+    assert aug["wn4v"]["above_eight_seconds"]["false_positives"] == 1
+    assert aug["wn4v"]["within_eight_seconds"]["n"] == 5
+    assert aug["wn4v"]["by_voice"]["0"]["false_negatives"] == 1
+    assert aug["wn4v"]["by_item"]["off"]["repeat_pulses"] == 0
+    assert a["augmented_vs_original"]["wn4v"]["by_profile"]["near"]["new_false"] == 1
     rows = mini()
     rows[0][1]["history"] = "published"
     rows[1][1]["onset"] = 20 * 1280
@@ -172,3 +178,39 @@ def test_fresh_computations_verify_pins_and_reject_semantic_changes(
     assert all(a["blockers"] == ["order_changed"] for a in changed["arms"].values())
     with pytest.raises(Invalid, match="wn4_rebuild"):
         run.verify(root, None, pins, "d" * 64)
+
+
+def test_simultaneous_gains_and_losses_do_not_cancel():
+    rows = []
+    for i in range(4):
+        rows.append(
+            dict(
+                original=dict(detected=i % 2 == 0),
+                augmented=dict(detected=i % 2 == 1),
+                voice=0,
+                category="negated" if i < 2 else "confusable",
+                item="forty",
+                profile="room",
+            )
+        )
+    d = s.changes(rows)
+    assert d["total"] == dict(
+        n=4, direct=2, not_addressed=2, new_hit=1, lost_hit=1, new_false=1, lost_false=1
+    )
+    assert d["by_category"]["negated"]["new_false"] == 0
+    assert d["by_category"]["confusable"]["lost_hit"] == 0
+
+
+def test_cli_stops_on_occupied_target_and_requires_held_pin(
+    tmp_path, monkeypatch, capsys
+):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    monkeypatch.setattr(run.fit.base, "runtime", lambda: None)
+    dest = root / run.OUTPUTS[0]
+    dest.write_bytes(b"existing")
+    for pin, why in (("wrong", "wn4_pin"), ("8" * 64, "wn4_occupied")):
+        assert run.main([str(root), "--replica", "1", "--held", pin]) == 2
+        msg = capsys.readouterr()
+        assert msg.err.strip() == why and not msg.out
+        assert dest.read_bytes() == b"existing"

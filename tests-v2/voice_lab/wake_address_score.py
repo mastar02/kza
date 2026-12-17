@@ -44,6 +44,7 @@ def inputs(root, pin, producer):
             item=case.family,
             onset=case.onset,
             end=case.end,
+            longer=case.original_samples > 128000,
         )
         rows.append(("wn4v", row, pcm))
     require(Counter(r[0] for r in rows) == {"ba15": 1152, "wn4v": 384}, "wn4_counts")
@@ -57,6 +58,22 @@ def _counts(group, arm):
     ordinary = sum(r.get("history") == "published" for r in group)
     return dict(
         n=len(group),
+        addressed=sum(r["category"] in DIRECTED for r in group),
+        true_positives=sum(
+            r[arm]["detected"] and r["category"] in DIRECTED for r in group
+        ),
+        false_positives=sum(
+            r[arm]["detected"] and r["category"] not in DIRECTED for r in group
+        ),
+        false_negatives=sum(
+            not r[arm]["detected"] and r["category"] in DIRECTED for r in group
+        ),
+        repeat_pulses=sum(
+            max(0, n - 1)
+            for n in Counter(
+                r["pcm_sha256"] for r in group if r[arm]["detected"]
+            ).values()
+        ),
         no_vad=sum(r["f"] is None for r in group),
         no_window=sum(r[arm]["score"] is None for r in group),
         detected=hits("detected"),
@@ -89,6 +106,7 @@ def _summary(rows, arm, bench):
         requests=tally(requests),
         by_voice=groups("voice"),
         by_profile=groups("profile"),
+        by_item=groups("item"),
         off_request=tally(
             r for r in requests if r["item"] == (0 if bench == "ba15" else "off")
         ),
@@ -97,6 +115,9 @@ def _summary(rows, arm, bench):
         missing = [r for r in requests if r["history"] != "published"]
         out["missing_requests"] = tally(missing)
         out["missing_literal"] = tally(r for r in missing if r["item"] == 0)
+    else:
+        out["above_eight_seconds"] = tally(r for r in rows if r["longer"])
+        out["within_eight_seconds"] = tally(r for r in rows if not r["longer"])
     out["by_request_item"] = {
         str(k): tally(r for r in requests if r["item"] == k)
         for k in sorted({r["item"] for r in requests})
@@ -134,6 +155,41 @@ def summaries(grouped):
             blocked.append("no_clear_missing_literal")
         results[arm] = dict(**details, discard=bool(blocked), blockers=blocked)
     return results
+
+
+def changes(rows):
+    def pair(group):
+        outcomes = Counter()
+        for r in group:
+            direct = r["category"] in DIRECTED
+            left, right = (r[arm]["detected"] for arm in ARMS)
+            outcomes["direct" if direct else "not_addressed"] += 1
+            if left != right:
+                outcomes[
+                    ("new" if right else "lost") + ("_hit" if direct else "_false")
+                ] += 1
+        return dict(
+            n=len(group),
+            **{
+                k: outcomes[k]
+                for k in (
+                    "direct",
+                    "not_addressed",
+                    "new_hit",
+                    "lost_hit",
+                    "new_false",
+                    "lost_false",
+                )
+            },
+        )
+
+    out = dict(total=pair(rows))
+    for key in ("voice", "profile", "item", "category"):
+        groups = defaultdict(list)
+        for row in rows:
+            groups[str(row[key])].append(row)
+        out["by_" + key] = {name: pair(group) for name, group in groups.items()}
+    return out
 
 
 def _quality(rows):
@@ -183,6 +239,7 @@ def measure_calls(engine, rows, exposures, judge, reverse):
     return dict(
         wave_results_sha256=sha(encode(grouped)),
         arms=summaries(grouped),
+        augmented_vs_original={k: changes(v) for k, v in grouped.items()},
         ready=len(rows)
         - sum(
             r["original"]["score"] is None

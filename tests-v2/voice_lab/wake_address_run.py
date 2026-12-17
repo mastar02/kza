@@ -18,7 +18,7 @@ from wake_sequence_run import source as old_source
 
 FIT = "45d86095aa1cdf0226fa41473cfc76e43f35806dceea7419a0aff00d631d3149"
 PRODUCER = "7bb9094da91c415d50a27fea35e9499a446e6534"
-GENERATOR = "2a4637a274ca237a7ab85c536ade76d7966d3d33"
+GENERATOR = "3dee23213f5716f84f08a25214fd53bde2636248"
 OUTPUTS = ("wn4-transfer1.json", "wn4-transfer2.json")
 
 
@@ -86,7 +86,7 @@ def result(root, torch, idx, held):
         "wn4_changed",
     )
     return dict(
-        schema="nexa-synthetic-wn4-transfer-v1",
+        schema="nexa-synthetic-wn4-transfer-v2",
         synthetic_only=True,
         production_authorized=False,
         independent_validation=False,
