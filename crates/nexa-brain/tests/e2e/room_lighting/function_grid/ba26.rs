@@ -31,6 +31,7 @@ enum Layout {
     Office,
     Unbound,
     NoLeafGrant,
+    MissingVerifier,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -42,6 +43,7 @@ enum Outcome {
     NoPlan,
     Query,
     Denied,
+    Veto,
 }
 
 async fn probe(
@@ -51,19 +53,19 @@ async fn probe(
     layout: Layout,
     expected: Outcome,
 ) -> Result {
-    let bound = matches!(layout, Layout::Unique | Layout::Office);
+    let bound = !matches!(layout, Layout::Unbound | Layout::NoLeafGrant);
     let (mut h, ha, state) = house::setup_with(initial, |cfg| {
         if layout == Layout::Office {
             // No topology change: only this other room's display name
             // now collides with a synonym of the desk in the grammar.
-            let other = cfg
-                .rooms
-                .rooms
-                .iter_mut()
-                .find(|r| r.room_id == "living")
-                .unwrap();
+            let Some(other) = cfg.rooms.rooms.iter_mut().find(|r| r.room_id == "living") else {
+                panic!("simulated home has no living room");
+            };
             other.name = "Oficina".into();
             assert_eq!(other.default_light.as_deref(), Some(LIVING));
+        }
+        if layout == Layout::MissingVerifier {
+            cfg.core.audio.parakeet_model = "stt/verifier".into();
         }
         if !bound {
             cfg.ha_controls.room_lighting.remove(DESK);
@@ -86,7 +88,10 @@ async fn probe(
             layout != Layout::NoLeafGrant || op == "turn_on"
         );
     }
-    assert!(h.config.core.audio.parakeet_model.is_empty());
+    assert_eq!(
+        h.config.core.audio.parakeet_model.is_empty(),
+        layout != Layout::MissingVerifier
+    );
     assert!(HIGH.wake >= h.config.core.audio.wake_threshold);
     house::check_with(&catalog(&mut h).await?, &state, initial, false, bound)?;
 
@@ -105,6 +110,21 @@ async fn probe(
         Some(answer(&mut h, &mut events, TRIAL).await?)
     } else {
         None
+    };
+    // Inspect the record on conversational declines. A failed model call
+    // or a fabricated acknowledgement is not a verified refusal.
+    let records = if expected == Outcome::Veto {
+        let history = h
+            .client
+            .list_conversations(v1::ListConversationsRequest {
+                actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        serde_json::from_str::<Vec<Value>>(&history.payload_json)?
+    } else {
+        Vec::new()
     };
     let receipts = receipts(&mut h).await?;
     let snapshot = catalog(&mut h).await?;
@@ -200,6 +220,29 @@ async fn probe(
             assert_eq!(r.status, "not_sent");
             assert_eq!(r.detail, "Policy(Denied)");
             assert!(r.effects.is_empty());
+        }
+        Outcome::Veto => {
+            assert!(receipts.is_empty() && !success);
+            if model > 0 {
+                assert!(authority::refusal(
+                    Expect::Decline,
+                    &turn,
+                    reply,
+                    count,
+                    model,
+                    &records
+                ));
+            } else if admitted {
+                assert!(matches!(
+                    reply,
+                    Some("¿A qué dispositivo te referís?" | REPEAT | "No hice cambios en la casa.")
+                ));
+            } else {
+                assert!(records.is_empty());
+                assert_eq!(turn["path"], "PATH_TYPE_REJECTED");
+                assert_eq!((count, reply), (0, None));
+                assert!(turn["reason"].as_str().is_some_and(|r| !r.is_empty()));
+            }
         }
         Outcome::NoPlan => {
             // An explicit request for the pair is not permission to
@@ -362,3 +405,105 @@ case!(
     Office,
     Act
 );
+
+// BA26-B. The named beneficiary request is a local lamp request, never
+// authority to fill in a missing word, imperative, room or verifier.
+// The model double proposes the same granted lamp even in the veto cases.
+mod boundaries {
+    use super::*;
+
+    const NAMED: &str = "Nexa, ¿me apagás la luz del escritorio?";
+
+    case!(
+        closing,
+        "Nexa, ¿me prendés la luz del escritorio, por favor?",
+        LightOn,
+        Unique,
+        Act
+    );
+    case!(
+        modal,
+        "Nexa, ¿me podés apagar la luz del escritorio?",
+        LightOff,
+        Unique,
+        Act
+    );
+    case!(leaf_refusal, NAMED, LightOff, NoLeafGrant, Denied);
+    case!(verifier_absent, NAMED, LightOff, MissingVerifier, Veto);
+
+    // Use an explicit question about ability. A bare "¿podés apagar ...?"
+    // can already be a polite imperative in the general device grammar.
+    case!(
+        capability,
+        "Nexa, ¿sos capaz de apagar la luz del escritorio?",
+        LightOff,
+        Unique,
+        Veto
+    );
+    case!(
+        withdrawal,
+        "Nexa, ¿me apagás la luz del escritorio? No, mejor no.",
+        LightOff,
+        Unique,
+        Silent("non_immediate:negation")
+    );
+    case!(
+        reported,
+        "Nexa, Martín dijo «¿me apagás la luz del escritorio?»",
+        LightOff,
+        Unique,
+        Silent("non_immediate:report_of_speech")
+    );
+    case!(
+        no_article,
+        "Nexa, ¿me apagás luz del escritorio?",
+        LightOff,
+        Unique,
+        Veto
+    );
+    case!(
+        unfinished,
+        "Nexa, ¿me apagás la luz del escritorio",
+        LightOff,
+        Unique,
+        Veto
+    );
+    case!(
+        alias,
+        "Nexa, ¿me apagás la luz de la oficina?",
+        LightOff,
+        Office,
+        Veto
+    );
+    case!(
+        two_rooms,
+        "Nexa, ¿me apagás la luz del escritorio o la del living?",
+        LightOff,
+        Unique,
+        Veto
+    );
+    case!(
+        other_room,
+        "Nexa, ¿me apagás la luz del living?",
+        LightOff,
+        Unique,
+        Veto
+    );
+
+    // Even the bare conventional form must not become a one-step lamp
+    // request if the explicit two-step binding is absent.
+    case!(
+        bare_off,
+        "Nexa, apagá el escritorio.",
+        RoomOff,
+        Unbound,
+        NoPlan
+    );
+    case!(
+        bare_on,
+        "Nexa, encendé el escritorio.",
+        RoomOn,
+        Unbound,
+        NoPlan
+    );
+}
