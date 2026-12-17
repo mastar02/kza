@@ -36,6 +36,49 @@ fn candidate() -> WakeArbiter {
     WakeArbiter::synthetic_stable_rank(ROOMS)
 }
 
+// Simulate a final frame that arrives after the other room withdraws. The
+// trial compares equal streams only through the frame currently available.
+// Its synthetic slot priority must not outlive that evidence, or be lost if
+// the third voiced observation is still queued in one of the rooms.
+fn late_tie(ready: bool, stays_equal: bool) -> (ArbitrationOutcome, bool) {
+    let arb = candidate();
+    arb.synthetic_rank_frame(0, true);
+    let t = Instant::now();
+    let first = arb.begin(ROOMS[1], t, 0.74, 0.20);
+    let retired = voiced(&arb, ROOMS[0], t, 0.05);
+    for _ in 0..2 {
+        first.observe_frame(0.05, 0.88, 0.01);
+    }
+    if ready {
+        first.observe_frame(0.05, 0.88, 0.01);
+    }
+    retired.reject_endpoint();
+    arb.synthetic_rank_frame(1, stays_equal);
+    if !ready {
+        first.observe_frame(0.05, 0.88, 0.01);
+    }
+    let (outcome, reserve, source) =
+        first.finish_capture(0.05, t + Duration::from_millis(400), true);
+    if outcome == ArbitrationOutcome::Won {
+        assert_eq!(source, AMBIGUOUS);
+    }
+    (outcome, reserve.is_some())
+}
+
+#[test]
+fn a_retired_synthetic_tie_waits_for_the_final_sustained_level() {
+    let expected = late_tie(true, true);
+    assert!(expected.1 && matches!(expected.0, ArbitrationOutcome::Yielded { .. }));
+    assert_eq!(late_tie(false, true), expected);
+}
+
+#[test]
+fn a_retired_synthetic_tie_cannot_outlive_identical_input() {
+    for ready in [false, true] {
+        assert_eq!(late_tie(ready, false), (ArbitrationOutcome::Won, false));
+    }
+}
+
 fn gain(arb: WakeArbiter, order: [usize; 4], closing_rms: f32) -> Vec<(usize, SourceEvidence)> {
     arb.synthetic_rank_frame(0, false);
     let at = Instant::now();
