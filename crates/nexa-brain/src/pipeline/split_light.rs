@@ -66,6 +66,13 @@ fn color_request(turn: &RoutedTurn, source: Option<&str>) -> Option<HomeCommand>
         return None;
     }
     let (verb, rest) = folded.split_once(' ')?;
+    // The two additional word orders require a complete, addressed match.
+    // Never use them to recover a colour request from a chat fallback.
+    if let Route::Domotics(parsed) = &turn.route
+        && let Some(cmd) = grammar::direct_light_color(text, source)
+    {
+        return (parsed == &cmd).then_some(cmd);
+    }
     let noun_first = [
         "la luz ",
         "las luces ",
