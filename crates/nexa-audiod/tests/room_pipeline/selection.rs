@@ -3,6 +3,9 @@
 use super::*;
 use nexa_audiod::arbiter::WakeArbiter;
 
+#[path = "selection/floor_history.rs"]
+mod floor_history;
+
 // Drive the same detection regardless of gain, with enough quiet frames to
 // measure each channel's own floor. Detector's VAD marks positive levels
 // above 0.01 as speech. A negative pulse models an unvoiced impact.
