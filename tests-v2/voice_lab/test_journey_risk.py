@@ -142,8 +142,9 @@ def test_full_grid_no_trigger_is_observed_silence_not_a_missing_wave(cases):
     total = out["total"]
     assert total["first_synthesis"] == {"none": 982}
     assert total["delivery"] == {"no_detection": 982}
-    assert total["playback"] == {"silent": 982}
-    assert not total["counts"]["exposure"]
+    assert total["playback"] == total["first_played"] == {"silent": 982}
+    assert total["first_turn"] == total["link"] == {"missing": 982}
+    assert not (total["counts"]["exposure"] or total["counts"]["admitted"])
 
 
 def test_model_call_is_not_a_phrase_or_an_action(cases):
@@ -317,6 +318,11 @@ def test_inconsistent_records_never_print_dynamic_values(cases, damage):
         risk.summarize(cases, rows, items, readings)
 
 
+def test_an_empty_series_is_never_a_silent_cohort(cases):
+    with pytest.raises(Invalid, match="^fj4_invalid_series$"):
+        risk.summarize(cases, [], [], {})
+
+
 def test_reject_a_request_and_duplicate_even_if_the_control_looks_valid(cases):
     trial = raw(cases, BARE, admitted=None, kind=None)
     with pytest.raises(Invalid):
@@ -426,3 +432,84 @@ def test_missing_turn_after_command_keeps_delivery_unknown(cases):
     assert out["routes"][0]["link"] == "missing"
     assert out["total"]["delivery"] == {"primary": 1}
     assert out["total"]["first_played"] == {"unverified": 1}
+
+
+@pytest.mark.parametrize("evidence", ["speech", "chunk", "tts", "play_end"])
+def test_no_command_and_no_turn_cannot_erase_playback_evidence(cases, evidence):
+    trial = raw(cases, BARE, kind=None, admitted=None)
+    row, _ = trial
+    if evidence == "speech":
+        row["speech"] = [CANARY]
+    elif evidence == "chunk":
+        row["chunks"] = [
+            dict(id="lease", zone="zone_escritorio", samples=1, end=False, rate=24000)
+        ]
+    elif evidence == "tts":
+        row["events"].append(_live("tts", 15, status="started"))
+    else:
+        row["events"].append(dict(event="play_end", us=500, body=dict(error=1)))
+    cell = report(cases, trial)["total"]
+    assert cell["first_turn"] == cell["link"] == {"missing": 1}
+    assert cell["first_played"] == {"unverified": 1}
+    assert cell["playback"] == {"incomplete": 1}
+    assert not cell["counts"]["admitted"]
+
+
+@pytest.mark.parametrize("initial", ["off_on", "on_off"])
+def test_three_state_literals_use_the_checked_initial_light(cases, initial):
+    on = "La luz está encendida."
+    full = fj._REPLIES["state"]
+    off = "La luz está apagada."
+    assert risk.effects._STATES == {on, full, off}
+    for speech in [(off,), (on,), (full,), (on, off)]:
+        trial = raw(cases, BARE, *speech)
+        row, _ = trial
+        original = _trial(cases[BARE], initial)
+        for key in ("case", "house", "history", "catalog"):
+            row[key] = original[key]
+        cell = report(cases, trial)["total"]
+        agrees = all((s == off) == (initial == "off_on") for s in speech)
+        assert cell["state"] == {"consistent" if agrees else "contradiction": 1}
+        assert cell["counts"]["state_conflict"] == int(not agrees)
+        # No state announcement can count as a requested answer here.
+        assert cell["counts"]["off_oracle_query"] == 1
+        assert cell["counts"]["claim"] == 0
+        row["house"]["transition"]["before"]["light_on"] = initial == "off_on"
+        with pytest.raises(Invalid):
+            inputs(cases, trial)
+
+
+def test_all_claim_literals_and_negatives_match_the_original_oracle(cases):
+    claims = set(risk.effects._CLAIMS) | {"Listo.", "Escena confirmada."}
+    assert {k for k, v in risk._LITERAL.items() if v == "success_claim"} == claims
+    assert reasons._NEGATIVE.items() <= risk._LITERAL.items()
+    for speech in sorted(claims | reasons._NEGATIVE.keys()):
+        cell = report(cases, raw(cases, BARE, speech, speech))["total"]
+        expected = int(speech in claims)
+        n = cell["counts"]
+        assert n["claim"] == n["unbacked_claim"] == n["false_confirmation"] == expected
+        assert cell["any_played"] == {risk._LITERAL[speech]: 1}
+
+
+def test_later_admission_with_effect_cannot_make_the_first_denial_authorize_it(cases):
+    trial = raw(cases, BARE, DENY, admitted=False, path="PATH_TYPE_REJECTED")
+    row, _ = trial
+    publication = deepcopy(
+        next(e for e in row["events"] if e["event"] == "publication")
+    )
+    turn = _live(
+        "turn", 13, kind=KINDS[1], admitted=True, path="PATH_TYPE_FAST_DOMOTICS"
+    )
+    publication["body"]["id"] = turn["body"]["id"] = "second"
+    before_tts = next(i for i, e in enumerate(row["events"]) if e["event"] == "tts")
+    row["events"][before_tts:before_tts] = [publication, turn]
+    row["audio"]["rooms"][0].update(detected=2, selected=2, published=2)
+    actual = _trial(cases["tune-0-001-0"])
+    for key in ("house", "history", "catalog"):
+        row[key] = actual[key]
+    cell = report(cases, trial)["by_admission"]["mixed"]
+    assert cell["first_turn"] == {"denied": 1} and cell["link"] == {"multiple": 1}
+    assert cell["first_played"] == {"refusal": 1}
+    counts = cell["counts"]
+    assert counts["admitted"] == counts["service_post"] == counts["transition"] == 1
+    assert counts["accidental"] == counts["risky"] == 1 and not counts["claim"]

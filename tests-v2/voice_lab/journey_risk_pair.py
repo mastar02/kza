@@ -78,8 +78,7 @@ def _series(root, cases, specs):
         rows.extend(batch)
         acquisitions.append(dict(pin=pin, schedule=idx["schedule"], cases=len(order)))
 
-    readings = reasons.series(cases, rows, items)
-    report = risk.summarize(cases, rows, items, readings)
+    readings, waves, report = risk._classify(cases, rows, items)
     keys = [k for k, c in cases.items() if c["cohort"] == "control"]
     require(
         report["inventory_complete"]
@@ -87,12 +86,6 @@ def _series(root, cases, specs):
         and list(readings) == keys,
         "fj4_inventory",
     )
-    # FJ4 exposes marginals, not waves. Reuse its exact classification for
-    # the paired tables so that compensating changes cannot disappear.
-    waves = {
-        k: risk._wave(cases[k], row, item, readings[k])
-        for k, row, item in zip(keys, rows, items, strict=True)
-    }
     return dict(**base, acquisitions=acquisitions, risk=report), readings, waves
 
 
@@ -219,6 +212,12 @@ def build(root, before, after):
         )
 
 
+def _sealed(out, pin):
+    storage.private(out, folder=True)
+    require({p.name for p in out.iterdir()} == {REPORT}, "fj4_result")
+    return storage.locked(out / REPORT, pin)
+
+
 def publish(root, label, before, after, verify=None):
     storage.private(root, folder=True)
     require(type(label) is str and re.fullmatch("[a-z0-9-]{1,52}", label), "fj4_label")
@@ -227,16 +226,14 @@ def publish(root, label, before, after, verify=None):
         require(not os.path.lexists(out), "fj4_new")
     else:
         require(identity.digest(verify), "fj4_digest")
+        # Avoid opening 26 acquisitions for a missing or unsealed result.
+        # The final read also catches tampering during reconstruction.
+        _sealed(out, verify)
     data = build(root, before, after)
     if verify is None:
         storage.store_new(root, out, {REPORT: data})
         verify = sha(data)
-    storage.private(out, folder=True)
-    require(
-        {p.name for p in out.iterdir()} == {REPORT}
-        and storage.locked(out / REPORT, verify) == data,
-        "fj4_result",
-    )
+    require(_sealed(out, verify) == data, "fj4_result")
     return verify
 
 
