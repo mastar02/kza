@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import stat
 import subprocess
 
 import experiment as exp
 import function_journey as fj
+import journey_identity as provenance
 from experiment import require
 from hybrid_run import encode, sha
 import profile_stage as storage
@@ -38,10 +38,22 @@ SMOKE = ("tune-0-000-0", "tune-0-012-0", "tune-0-017-0", "tune-0-005-0")
 
 
 def schedule(cases, options):
-    require(options.keys() == DEFAULTS.keys(), "fj_options")
+    require(type(options) is dict and options.keys() == DEFAULTS.keys(), "fj_options")
+    require(
+        type(cases) is dict
+        and all(
+            type(k) is str
+            and type(c) is dict
+            and c.get("cohort") in ARMS[:3]
+            and c.get("initial") in INITIALS[1:]
+            for k, c in cases.items()
+        ),
+        "fj_cases",
+    )
     arm, n = options["arm"], options["batch"]
     require(
-        arm in ARMS
+        all(type(options[k]) is str for k in DEFAULTS if k != "batch")
+        and arm in ARMS
         and options["scene"] in SCENES
         and options["fault"] in FAULTS
         and options["model"] in MODELS
@@ -91,34 +103,53 @@ def native_assets(root):
     # runtime, Parakeet and the original MA1 manifest. We use BA1 waves only.
     manifest = root / "rc47ma1b1" / "inputs.sha"
     raw = storage.locked(manifest, ASSETS)
+    require(raw.isascii(), "fj_assets")
     pairs = [line.split("  ") for line in raw.decode("ascii").splitlines()]
-    require(len(pairs) == 13 and len({name for _, name in pairs}) == 13, "fj_assets")
+    require(
+        len(pairs) == 13
+        and all(len(r) == 2 for r in pairs)
+        and len({root / name for _, name in pairs}) == 13,
+        "fj_assets",
+    )
     for pin, name in pairs:
         path = root / name
         require(
-            path.resolve() == path and path.is_file() and exp.digest(path) == pin,
+            provenance.digest(pin)
+            and path.is_relative_to(root)
+            and ".." not in Path(name).parts
+            and path.resolve() == path
+            and path.is_file()
+            and exp.digest(path) == pin,
             "fj_asset",
         )
     return ASSETS
 
 
 def git(wt, *args):
-    return (
-        subprocess.run(
-            ["git", "-C", str(wt), *args], check=True, capture_output=True, timeout=60
+    try:
+        return (
+            subprocess.run(
+                ["git", "-C", str(wt), *args],
+                check=True,
+                capture_output=True,
+                timeout=60,
+            )
+            .stdout.decode("utf-8")
+            .strip()
         )
-        .stdout.decode("utf-8")
-        .strip()
-    )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise exp.Invalid("fj_checkout") from None
 
 
 def target(wt: Path, binary: Path, revision: str, pin: str):
     require(
-        re.fullmatch("[a-f0-9]{40}", revision) and re.fullmatch("[a-f0-9]{64}", pin),
+        provenance.revision(revision) and provenance.digest(pin),
         "fj_binary_pin",
     )
     require(
-        wt.is_absolute()
+        isinstance(wt, Path)
+        and isinstance(binary, Path)
+        and wt.is_absolute()
         and wt.resolve() == wt
         and binary.resolve() == binary
         and binary.is_relative_to(wt)
@@ -127,17 +158,15 @@ def target(wt: Path, binary: Path, revision: str, pin: str):
     )
     relative = binary.relative_to(wt).as_posix()
     require(
-        re.fullmatch(
-            r"target/release/(?:deps|build/nexa-brain/[0-9a-f]{16}/out)/voice_lab-[0-9a-f]{16}",
-            relative,
-        ),
+        provenance.RELEASE.fullmatch(relative),
         "fj_release_test",
     )
+    require(binary.is_file(), "fj_binary")
     mode = binary.stat()
     require(
         stat.S_ISREG(mode.st_mode)
         and mode.st_uid == os.getuid()
-        and stat.S_IMODE(mode.st_mode) & 0o022 == 0
+        and stat.S_IMODE(mode.st_mode) & 0o6022 == 0
         and os.access(binary, os.X_OK)
         and exp.digest(binary) == pin,
         "fj_binary",
@@ -168,16 +197,52 @@ def environment(root, runtime, pin):
 
 
 def rows(raw, order):
-    result = [storage.record(line, "fj_observation") for line in raw.splitlines()]
+    require(
+        type(raw) is bytes
+        and 0 < len(raw) <= storage.LIMIT
+        and raw.endswith(b"\n")
+        and type(order) is list
+        and 1 <= len(order) <= 80
+        and raw.count(b"\n") == len(order),
+        "fj_alignment",
+    )
+    result = [storage.record(line, "fj_observation") for line in raw[:-1].split(b"\n")]
+    fields = set(
+        "schema case origin_ms offset_ms end_ms consent_continuous drain_timeout audio events speech chunks history catalog house".split()
+    )
     require(
         len(result) == len(order)
         and all(
             type(r) is dict
-            and r.get("schema") == "nexa-synthetic-journey-r1"
-            and encode(r.get("case")) == encode(c)
-            and type(r.get("events")) is list
-            and type(r.get("chunks")) is list
-            and type(r.get("speech")) is list
+            and r.keys() == fields
+            and r["schema"] == "nexa-synthetic-journey-r1"
+            and encode(r["case"]) == encode(c)
+            and type(r["origin_ms"]) is type(r["end_ms"]) is type(r["offset_ms"]) is int
+            and 0 < r["origin_ms"] <= r["end_ms"] < 2**64
+            and -(2**63) <= r["offset_ms"] < 2**63
+            and type(r["consent_continuous"]) is type(r["drain_timeout"]) is bool
+            and type(r["events"]) is list
+            and len(r["events"]) <= 2048
+            and all(
+                type(e) is dict
+                and e.keys() == {"event", "us", "body"}
+                and type(e["event"]) is str
+                and (e["us"] is None or (type(e["us"]) is int and 0 <= e["us"] < 2**64))
+                for e in r["events"]
+            )
+            and type(r["chunks"]) is list
+            and all(
+                type(part) is dict
+                and part.keys() == {"id", "zone", "samples", "end", "rate"}
+                and type(part["id"]) is type(part["zone"]) is str
+                and type(part["samples"]) is type(part["rate"]) is int
+                and 0 <= part["samples"] < 2**64
+                and 0 <= part["rate"] < 2**32
+                and type(part["end"]) is bool
+                for part in r["chunks"]
+            )
+            and type(r["speech"]) is list
+            and all(type(x) is str for x in r["speech"])
             and all(
                 type(r.get(k)) is dict for k in ("house", "history", "audio", "catalog")
             )
@@ -189,6 +254,8 @@ def rows(raw, order):
 
 
 def identity(source, target_info, options, order):
+    provenance.source(source)
+    provenance.binary(target_info, TEST)
     return dict(
         schema="nexa-synthetic-fj1-acquisition-v1",
         source=source,
