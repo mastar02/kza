@@ -77,7 +77,7 @@ pub(super) async fn view(
         .private_coverage
 }
 
-const MODES: [&str; 6] = ["pc1", "pc2", "hf4", "hf5", "hf6", "hf9"];
+const MODES: [&str; 8] = ["pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12"];
 
 pub(super) async fn verify_absent(service: &Service, socket: &UnixStream) {
     for mode in MODES {
@@ -127,7 +127,7 @@ pub(super) async fn verify_views(service: &Service, socket: &UnixStream) {
             ..report
         })
     );
-    for mode in ["hf5", "hf6", "hf9"] {
+    for mode in ["hf5", "hf6", "hf9", "hf10", "hf12"] {
         assert!(view(service, owner(), &[mode]).await.is_none());
     }
     verify_headers(service, socket).await;
@@ -165,16 +165,51 @@ pub(super) async fn verify_headers(service: &Service, socket: &UnixStream) {
         assert!(view(service, None, &[mode]).await.is_none(), "{mode}");
     }
     for invalid in [
-        "", "other", "HF4", "hf4 ", " hf4", "hf4,pc1", "pc2,hf4", "hf4,hf4", "HF5", "hf5 ", " hf5",
-        "hf5,hf4", "pc2,hf5", "hf5,hf5", "HF6", "hf6 ", " hf6", "hf5,hf6", "hf6,hf6", "HF9",
-        " hf9", "hf9 ", "hf6,hf9", "hf9,hf9",
+        "",
+        "other",
+        "HF4",
+        "hf4 ",
+        " hf4",
+        "hf4,pc1",
+        "pc2,hf4",
+        "hf4,hf4",
+        "HF5",
+        "hf5 ",
+        " hf5",
+        "hf5,hf4",
+        "pc2,hf5",
+        "hf5,hf5",
+        "HF6",
+        "hf6 ",
+        " hf6",
+        "hf5,hf6",
+        "hf6,hf6",
+        "HF9",
+        " hf9",
+        "hf9 ",
+        "hf6,hf9",
+        "hf9,hf9",
+        "HF10",
+        " hf10",
+        "hf10 ",
+        "hf9,hf10",
+        "hf10,hf9",
+        "hf10,hf10",
+        "HF12",
+        " hf12",
+        "hf12 ",
+        "hf10,hf12",
+        "hf12,hf10",
+        "hf12,hf12",
     ] {
         assert!(
             view(service, owner(), &[invalid]).await.is_none(),
             "{invalid}"
         );
     }
-    let values = ["pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "other"];
+    let values = [
+        "pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12", "other",
+    ];
     for one in values {
         for two in values {
             assert!(

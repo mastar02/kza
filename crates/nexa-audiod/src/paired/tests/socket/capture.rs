@@ -84,28 +84,13 @@ enum Trial {
 async fn run(trial: Trial) {
     let measure = matches!(trial, Trial::Mono);
     let mut service = service();
-    let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::new(floor::Reads::default());
     if let Trial::Stereo(live) = trial {
         let called = observed.clone();
         let hub = Arc::get_mut(&mut service).unwrap().paired.as_mut().unwrap();
         hub.peer = Some(Arc::new(move |pcm, valid| {
-            // Only the fifth window ends on frame 75 of a run. The others
-            // end on 25 or 50. Check every sample before returning a bit.
             assert!(valid());
-            assert_eq!(pcm.len(), 25 * N * 2);
-            let window = called.load(std::sync::atomic::Ordering::Acquire);
-            let last = [124_i16, 149, 199, 224, 1, 278, 303, 353, 378][window];
-            for (i, raw) in pcm.as_chunks::<{ 2 * N }>().0.iter().enumerate() {
-                let level = if i == 24 { last } else { 512 };
-                assert!(
-                    raw.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .all(|pair| *pair == level.to_le_bytes())
-                );
-            }
-            called.fetch_add(1, std::sync::atomic::Ordering::Release);
-            Some(if window == 4 { live == 0 } else { live == 1 })
+            Some(called.assess(pcm, live))
         }));
     }
     let hub = service.paired.as_ref().unwrap();
@@ -213,20 +198,30 @@ async fn run(trial: Trial) {
     let renewed = unix_ms();
     until(|| unix_ms() > renewed).await;
     if let Some(pairs) = stereo {
-        // Let the accelerated producer reach each opportunity without
-        // running ahead of the worker. Only this fixture serializes the
-        // blocking pool, so the barrier also waits for the bit to commit.
+        // At most two frames precede the first post-grant boundary, then
+        // 32 warm-up frames. Exactly two soft windows fit before index 100.
+        floor::through(&service, &pairs, 2).await;
+        for (i, end) in [75, 100].into_iter().enumerate() {
+            floor::through(&service, &pairs, end).await;
+            observed.barrier(0, i + 1).await;
+        }
         for (i, end) in [125, 150, 200, 225, 250, 279, 304, 354, 379]
             .into_iter()
             .enumerate()
         {
             floor::through(&service, &pairs, end).await;
-            until(|| observed.load(std::sync::atomic::Ordering::Acquire) == i + 1).await;
-            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            observed.barrier(i + 1, 2).await;
         }
         floor::through(&service, &pairs, 420).await;
         coverage::verify_absent(&service, &witness).await;
         let _next = renew().await;
+        // Renewal in the first 25-frame tail window must keep its prefix.
+        // The 15th ends at 778, the 16th at 803, on opposite sides of the
+        // first closed block. Two later reads must not change that block.
+        for i in 1..=17 {
+            floor::through(&service, &pairs, 403 + 25 * i).await;
+            observed.barrier(9, 2 + i as usize).await;
+        }
         floor::through(&service, &pairs, 840).await;
         floor::verify(&service, &witness).await;
         let legacy = coverage::view(&service, Some(witness.connect_info()), &["hf5"])
@@ -234,6 +229,7 @@ async fn run(trial: Trial) {
             .unwrap();
         let voice = legacy.channel_floor.unwrap().peer_voice.unwrap();
         assert!(legacy.channel_floor.unwrap().early_voice.is_none());
+        assert!(legacy.channel_floor.unwrap().soft_voice.is_none());
         assert_eq!(voice.opportunities, 1);
         assert_eq!(voice.assessed, 1);
         assert_eq!(
@@ -246,8 +242,52 @@ async fn run(trial: Trial) {
         let mut soft = coverage::view(&service, Some(witness.connect_info()), &["hf9"])
             .await
             .unwrap();
+        let mut latest = coverage::view(&service, Some(witness.connect_info()), &["hf10"])
+            .await
+            .unwrap();
+        let mut paired = coverage::view(&service, Some(witness.connect_info()), &["hf12"])
+            .await
+            .unwrap();
+        // The constant peer is often strong by RMS but contributes
+        // no AC. Only the four alternating markers vary. The one
+        // truncated pair counts on neither side of this comparison.
+        assert_eq!(
+            paired.channel_floor.as_mut().unwrap().raw_pairs.take(),
+            Some(nexa_proto::v1::PrivateRawPairs {
+                live_zero: 1,
+                live_unit: 299,
+                peer_zero: 1,
+                peer_unit: 3,
+                both_floor: 4,
+                mismatch: 0,
+                live_varying: 748,
+                live_raised: 0,
+                live_strong: 0,
+                peer_varying: 1 + 2 + 3 + 4,
+                peer_raised: 1 + 2 + 4,
+                peer_strong: 1 + 4,
+                during_floor_varying: 1 + 2 + 3,
+                during_floor_raised: 1 + 2,
+                during_floor_strong: 1,
+                during_zero_varying: 1,
+            })
+        );
+        assert_eq!(paired, latest);
+        assert_eq!(
+            latest.channel_floor.as_mut().unwrap().soft_voice.take(),
+            Some(nexa_proto::v1::PrivatePeerVoice {
+                opportunities: 17,
+                assessed: 17,
+                speech_like: if matches!(trial, Trial::Stereo(0)) {
+                    9
+                } else {
+                    8
+                },
+            })
+        );
+        assert_eq!(latest, soft);
         // Of 750 measured frames one lost stereo and 300 were at floor.
-        // All 449 others have one 2 LSB sample and a 512 LSB peer.
+        // All 449 others have one 2 LSB sample and a strong peer.
         assert_eq!(
             soft.channel_floor.as_mut().unwrap().soft.take(),
             Some(nexa_proto::v1::PrivateSoftPairs {
@@ -274,11 +314,23 @@ async fn run(trial: Trial) {
             }
         );
         assert_eq!(full, legacy);
-        assert_eq!(observed.load(std::sync::atomic::Ordering::Acquire), 9);
+        assert_eq!(observed.counts(), (9, 19));
+        assert!(
+            timeout(Duration::from_millis(40), stream.message())
+                .await
+                .is_err()
+        );
         assert!(
             timeout(Duration::from_millis(40), public.next())
                 .await
                 .is_err()
+        );
+        // Check the grant immediately before revoking the listener, so
+        // expiry during the negative stream checks cannot explain absence.
+        assert!(
+            coverage::view(&service, Some(witness.connect_info()), &["hf12"])
+                .await
+                .is_some()
         );
         drop(public);
         coverage::verify_absent(&service, &witness).await;

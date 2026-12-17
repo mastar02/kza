@@ -133,7 +133,7 @@ message PrivateWakeCoverage {
   uint64 censored_both = 10;
   // Only under pc2, never on the original pc1 projection.
   PrivateWakeStarts starts = 11;
-  // Only with hf4, hf5, hf6 or hf9, never returned with starts or on a public projection.
+  // Only with a private floor mode, never with starts or on a public projection.
   PrivateChannelFloor channel_floor = 12;
 }
 
@@ -147,9 +147,35 @@ message PrivateChannelFloor {
   uint64 peer_raised = 5;    // Among sustained, peer RMS >= 0.004.
   uint64 peer_strong = 6;    // Subset of peer_raised, RMS >= 0.012.
   uint64 runs = 7;           // Number of 75th frames within this grant.
-  PrivatePeerVoice peer_voice = 8; // hf5, hf6 and hf9. Low frames 75, 100, 125, ... per run.
-  PrivatePeerVoice early_voice = 9; // hf6 and hf9. Low frames 25 and 50 per run.
-  PrivateSoftPairs soft = 10; // hf9 only. Disjoint from low_frames.
+  PrivatePeerVoice peer_voice = 8; // hf5 and later. Low frames 75, 100, 125, ... per run.
+  PrivatePeerVoice early_voice = 9; // hf6 and later. Low frames 25 and 50 per run.
+  PrivateSoftPairs soft = 10; // hf9 and later. Disjoint from low_frames.
+  PrivatePeerVoice soft_voice = 11; // hf10 and later. Soft frames 25, 50, 75, ... per run.
+  PrivateRawPairs raw_pairs = 12; // hf12 only. Absent without complete S16 coverage.
+}
+
+// Aggregates only. Same paired_frames as PrivateChannelFloor. Unit means
+// at least one magnitude of 1 and none larger, excluding all-zero frames.
+message PrivateRawPairs {
+  uint64 live_zero = 1;
+  uint64 live_unit = 2;
+  uint64 peer_zero = 3;
+  uint64 peer_unit = 4;
+  uint64 both_floor = 5; // Both channels zero or unit in the same 80 ms frame.
+  uint64 mismatch = 6; // Active S16 floor flag disagrees with the float watchdog.
+  // Counts of 20 ms blocks after subtracting the mean of each block.
+  // RMS > 0, >= 0.004, >= 0.012 respectively. No speech attribution.
+  uint64 live_varying = 7;
+  uint64 live_raised = 8;
+  uint64 live_strong = 9;
+  uint64 peer_varying = 10;
+  uint64 peer_raised = 11;
+  uint64 peer_strong = 12;
+  // The same peer counts during live_zero or live_unit frames.
+  uint64 during_floor_varying = 13;
+  uint64 during_floor_raised = 14;
+  uint64 during_floor_strong = 15;
+  uint64 during_zero_varying = 16; // Subset of 13 during live_zero only.
 }
 
 // Simultaneous 80 ms pairs, without inference or speech attribution.

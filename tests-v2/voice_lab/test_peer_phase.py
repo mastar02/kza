@@ -176,9 +176,26 @@ def test_source_rejects_unregistered_native_floor(monkeypatch):
         study._source()
 
 
-def test_hf9_requires_the_exact_channel_floor_even_when_the_meter_is_known(monkeypatch):
+@pytest.mark.parametrize(
+    "floor",
+    [
+        "a7acba444a7ce6dcd2eadf4cbdb70957a8598e9c980fe28460d17c5286583714",
+        "633627e9e33cf7ea70206bc2e5d566d26b07980ca043b5365a4563c76d2508e1",
+    ],
+)
+def test_soft_counter_requires_the_exact_channel_floor(monkeypatch, floor):
     monkeypatch.setattr(hf, "_source", dict)
     key = "crates/nexa-audiod/src/channel_comparison.rs"
+    original = study.exp.digest
+    monkeypatch.setattr(
+        study.exp,
+        "digest",
+        lambda path: {
+            "floor.rs": floor,
+            "channel_comparison.rs": study.SOFT_CHANNEL,
+        }.get(path.name)
+        or original(path),
+    )
     assert study._source()["hf6"][key] == study.SOFT_CHANNEL
     digest = study.exp.digest
     previous = "6457b81d92a196e27ba6c5a955f607cb858fca58ec0024ed9fd02b5bffe6d875"
@@ -188,6 +205,23 @@ def test_hf9_requires_the_exact_channel_floor_even_when_the_meter_is_known(monke
         lambda path: previous if path.name == "channel_comparison.rs" else digest(path),
     )
     with pytest.raises(Invalid, match="hf6_channel"):
+        study._source()
+
+
+@pytest.mark.parametrize("target", tuple(study.RAW_FILES))
+def test_new_floor_requires_all_the_paired_s16_sources(monkeypatch, target):
+    monkeypatch.setattr(hf, "_source", dict)
+    base = study.exp.ROOT / "crates/nexa-audiod/src"
+    info = study._source()["hf6"]
+    for name, pin in study.RAW_FILES.items():
+        assert info["crates/nexa-audiod/src/" + name] == pin
+    digest = study.exp.digest
+    monkeypatch.setattr(
+        study.exp,
+        "digest",
+        lambda p: study.SOFT_CHANNEL if p == base / target else digest(p),
+    )
+    with pytest.raises(Invalid, match="hf6_raw"):
         study._source()
 
 
