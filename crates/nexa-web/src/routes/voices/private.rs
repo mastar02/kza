@@ -31,6 +31,7 @@ pub(super) enum Panel {
     TrialVoice,
     TurnSignals,
     VoiceBounds,
+    SignalBands,
 }
 
 impl Panel {
@@ -47,7 +48,11 @@ impl Panel {
     }
 
     fn supports_turn_signals(self) -> bool {
-        matches!(self, Self::TurnSignals | Self::VoiceBounds)
+        self == Self::TurnSignals || self.supports_voice_bounds()
+    }
+
+    fn supports_voice_bounds(self) -> bool {
+        matches!(self, Self::VoiceBounds | Self::SignalBands)
     }
 
     /// The four original capabilities only affect the Web projection.
@@ -67,8 +72,11 @@ impl Panel {
         if self.supports_turn_signals() {
             body["turn_signals"] = json!(true);
         }
-        if self == Self::VoiceBounds {
+        if self.supports_voice_bounds() {
             body["voice_bounds"] = json!(true);
+        }
+        if self == Self::SignalBands {
+            body["signal_bands"] = json!(true);
         }
         body.to_string()
     }
@@ -89,6 +97,7 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
         ("trial_voice", Panel::TrialVoice),
         ("turn_signals", Panel::TurnSignals),
         ("voice_bounds", Panel::VoiceBounds),
+        ("signal_bands", Panel::SignalBands),
     ] {
         match fields.remove(name) {
             None => complete = false,
@@ -756,12 +765,17 @@ mod tests {
         turns["turn_signals"] = json!(true);
         let mut bounds = turns.clone();
         bounds["voice_bounds"] = json!(true);
+        let mut bands = bounds.clone();
+        bands["signal_bands"] = json!(true);
+        assert!(authorize_query(&actor, false, &bands).is_err());
+        assert_eq!(take_panel(&mut bands).ok(), Some(Panel::SignalBands));
         assert!(authorize_query(&actor, false, &bounds).is_err());
         assert_eq!(take_panel(&mut bounds).ok(), Some(Panel::VoiceBounds));
         assert!(authorize_query(&actor, false, &turns).is_err());
         assert_eq!(take_panel(&mut turns).ok(), Some(Panel::TurnSignals));
         assert!(authorize_query(&actor, false, &full).is_err());
         assert_eq!(take_panel(&mut full).ok(), Some(Panel::TrialVoice));
+        assert_eq!(bands, bounds);
         assert_eq!(bounds, turns);
         assert_eq!(turns, full);
         assert!(authorize_query(&actor, false, &req).is_err());
