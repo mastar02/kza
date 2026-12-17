@@ -243,15 +243,17 @@ def result(root, torch, i, pins):
     )
 
 
+def _receipt(r, i):
+    require(type(r) is dict and {"performance", "rss_kib"} <= r.keys(), "wn9r_record")
+    require(type(r.get("replica")) is int and r["replica"] == i, "wn9r_replica")
+    _cost(r["performance"], r["rss_kib"])
+
+
 def _compare(reports):
     require(type(reports) is list and len(reports) == 2, "wn9r_length")
     evidence = []
     for i, r in enumerate(reports, 1):
-        require(
-            type(r) is dict and type(r.get("replica")) is int and r["replica"] == i,
-            "wn9r_replica",
-        )
-        _cost(r["performance"], r["rss_kib"])
+        _receipt(r, i)
         evidence.append(
             encode(
                 {
@@ -273,7 +275,7 @@ def verify(root, torch, pins, proofs):
     for i, (path, pin) in enumerate(paths, 1):
         raw = store.locked(path, pin)
         r = store.record(raw, "wn9r_record")
-        _cost(r["performance"], r["rss_kib"])
+        _receipt(r, i)
         expected = result(root, torch, i, pins)
         expected.update(performance=r["performance"], rss_kib=r["rss_kib"])
         require(encode(expected) == raw, "wn9r_rebuild")

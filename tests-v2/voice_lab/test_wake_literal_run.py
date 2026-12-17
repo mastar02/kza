@@ -233,6 +233,14 @@ def test_order_divergence(fault, why):
         run._compare(rows)
 
 
+@pytest.mark.parametrize("field", ["rss_kib", "performance"])
+def test_incomplete_receipts(field):
+    bad = report(1)
+    del bad[field]
+    with pytest.raises(Invalid, match="wn9r_record"):
+        run._compare([bad, report(2)])
+
+
 def test_rebuild(tmp_path, monkeypatch, capsys):
     root = tmp_path.resolve()
     root.chmod(0o700)

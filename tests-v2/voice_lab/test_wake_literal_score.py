@@ -161,10 +161,18 @@ def test_individual_losses_survive_equal_net_counts_and_repeated_votes(grid):
     assert t["agreement_opposite"] == t["agreement_missing"] == 0
 
 
-def test_case_and_row_permutation_is_not_a_measurement(grid):
+@pytest.mark.parametrize("change", ["cases", "journey_rows"])
+def test_case_and_row_permutation_is_not_a_measurement(grid, change):
     bank, *_ = grid
-    a, b = list(bank.cases)[:2]
-    bank.cases[a], bank.cases[b] = bank.cases[b], bank.cases[a]
+    assert (
+        score.summarize(*grid)["rules"]["agreement"]["ba15"]["total"][
+            "agreement_missing"
+        ]
+        == 0
+    )
+    data = getattr(bank, change)
+    a, b = list(data)[:2] if change == "cases" else (0, 1)
+    data[a], data[b] = data[b], data[a]
     with pytest.raises(Invalid, match="wn9_score_invalid"):
         score.summarize(*grid)
 
