@@ -17,6 +17,40 @@ mini = reserve.mini
 GRID = r.ma.ma.grid
 LABEL = "rc52sf2n1a"
 GIT = "3" * 40
+
+
+def test_native_is_bound_to_the_recorded_producer_not_the_current_checkout(monkeypatch):
+    def source(command, **kwargs):
+        assert command == [
+            "git",
+            "--no-replace-objects",
+            "cat-file",
+            "blob",
+            r.PRODUCER + ":crates/nexa-audiod/tests/voice_lab/dual_phase.rs",
+        ]
+        assert kwargs["cwd"] == r.exp.ROOT and kwargs["check"]
+        assert kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
+        assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == ""
+        return SimpleNamespace(stdout=b"synthetic producer")
+
+    monkeypatch.setattr(
+        r, "subprocess", SimpleNamespace(**{**vars(r.subprocess), "run": source})
+    )
+    assert r._producer_digest() == sha(b"synthetic producer")
+
+
+@pytest.mark.parametrize("fault", [OSError, r.subprocess.SubprocessError])
+def test_missing_producer_cannot_fall_back_to_a_reader_checkout(monkeypatch, fault):
+    def missing(*_args, **_kw):
+        raise fault("private detail")
+
+    monkeypatch.setattr(
+        r, "subprocess", SimpleNamespace(**{**vars(r.subprocess), "run": missing})
+    )
+    with pytest.raises(Invalid, match="^sfw2_protocol$"):
+        r._producer_digest()
+
+
 READY = [3200, 46, 10]
 
 
@@ -56,6 +90,10 @@ def no_engine(*args, **kwargs):
 @pytest.fixture
 def lab(mini, monkeypatch):
     root, bank = mini
+    # Keep miniature archives usable outside a Git clone. Freeze the fake
+    # producer before any mutation of the reader's expected digest.
+    actual = r.NATIVE
+    monkeypatch.setattr(r, "_producer_digest", lambda: actual)
     root.chmod(0o700)
     # Reuse the artificial source double only. Verify all eight waveforms,
     # the recipe, digests, native order, trace, clip positions and report.

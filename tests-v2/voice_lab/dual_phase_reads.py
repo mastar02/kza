@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 import dual_phase_events as phase
@@ -111,6 +113,27 @@ def captures(root, label, pin):
     return bank, cases, passes, meta
 
 
+def _producer_digest():
+    # SF-W2 was recorded before verifier_cpu and paced_rooms were added.
+    # Bind the producer to its own immutable tree, never to the reader's
+    # current Rust sources. Offline archives must include the producer.
+    name = f"{PRODUCER}:crates/nexa-audiod/tests/voice_lab/dual_phase.rs"
+    try:
+        source = subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", "blob", name],
+            cwd=exp.ROOT,
+            check=True,
+            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+            timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise Invalid("sfw2_protocol") from None
+    return sha(source)
+
+
 def _context(order, meta):
     result = ep.context("ma1", dict(order=order, capture=meta))
     result["schema"] = "nexa-synthetic-dual-phase-reads-v1"
@@ -133,13 +156,15 @@ def _context(order, meta):
         "experiment.py",
     )
     result["dependencies"].update({name: exp.digest(exp.LAB / name) for name in paths})
-    native = exp.ROOT / "crates/nexa-audiod/tests/voice_lab/dual_phase.rs"
     require(
         result["dependencies"]["DUAL_PHASE.md"] == PLAN
-        and exp.digest(native) == NATIVE,
+        and _producer_digest() == NATIVE,
         "sfw2_protocol",
     )
     result["dependencies"]["dual_phase.rs"] = NATIVE
+    result["dependencies"]["reader/dual_phase.rs"] = exp.digest(
+        exp.ROOT / "crates/nexa-audiod/tests/voice_lab/dual_phase.rs"
+    )
     return result
 
 
