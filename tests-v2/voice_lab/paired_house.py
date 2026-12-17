@@ -209,9 +209,11 @@ def run(
             require(
                 type(outcome) is dict
                 and outcome
+                and {k: sha(body) for k, body in bodies.items()} == pins
+                and encode(prepare()[1]) == frozen_context
                 and encode(_context(suite, version, batch, dependencies, producer))
                 == frozen_context
-                and encode(prepare()[1]) == frozen_context,
+                and encode(context) == frozen_context,
                 "pair_drift",
             )
             data = encode(dict(**context, output_sha256=pins, outcome=outcome))
