@@ -87,7 +87,8 @@ def sealed(t, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "suite,version,name", [("ba16", "51", "ba16-r1"), ("sfw2", "50", "sfw2-h1")]
+    "suite,version,name",
+    [("ba16", "51", "ba16-r1"), ("sfw2", "50", "sfw2-h1"), ("ba22", "52", "ba22-r1")],
 )
 def test_launch_then_verify_exact_private_bundle_without_relaunch(
     lab, monkeypatch, suite, version, name
@@ -127,7 +128,16 @@ def test_launch_then_verify_exact_private_bundle_without_relaunch(
 
 
 @pytest.mark.parametrize(
-    "suite,version", [("ba16", "50"), ("sfw2", "51"), ("unknown", "51"), ("ba16", 51)]
+    "suite,version",
+    [
+        ("ba16", "50"),
+        ("sfw2", "51"),
+        ("unknown", "51"),
+        ("ba16", 51),
+        ("ba22", "51"),
+        ("ba16", "52"),
+        ("ba22", 52),
+    ],
 )
 def test_unregistered_campaign_or_wrong_snapshot_before_execution(lab, suite, version):
     with pytest.raises(Invalid):

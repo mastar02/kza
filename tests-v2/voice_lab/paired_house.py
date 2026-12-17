@@ -1,6 +1,6 @@
 """Shared writer and independent verifier for pinned TR1-P comparisons.
 
-Only two synthetic suites can submit a previously authenticated plan. Each
+Only pinned synthetic suites can submit a previously authenticated plan. Each
 suite binds the recipe, the recordings and the scoring policy. This module
 checks the exact schedule, launch results and late changes before publication.
 """
@@ -23,7 +23,7 @@ from hybrid_run import encode, sha
 from ma1_score import ERRORS
 
 INDEX = "index.json"
-SUITES = {"ba16": "51", "sfw2": "50"}
+SUITES = {"ba16": "51", "sfw2": "50", "ba22": "52"}
 NAME = r"[a-z0-9][a-z0-9_-]{0,63}"
 FILE = re.compile(NAME + r"\.jsonl")
 PIN = re.compile("[0-9a-f]{64}")

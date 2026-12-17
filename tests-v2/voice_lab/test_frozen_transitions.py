@@ -34,10 +34,14 @@ PINS = {
         "9a1ed0ce21d9a3e451208f095e9d61223107e376",
         "fa8bf751f23313c9f47bd2cf1c01cc066518b9fc986e4cbb8d05163d843b5e39",
     ),
+    "52": (
+        "7f4d90b84826350a6aa24f90d0b39f28c55950d4",
+        "2b0c201ba98aa8f81ae18d76002023258205674c406e1b98adf2c291fe326c54",
+    ),
 }
 
 
-def test_only_two_frozen_binary_identities():
+def test_only_frozen_binary_identities():
     assert ft.PROGRAM == Path(
         "target/debug/build/nexa-brain/20fd2add1bb02302/out/voice_lab-20fd2add1bb02302"
     )
@@ -46,7 +50,7 @@ def test_only_two_frozen_binary_identities():
         assert ft.identity(version) == dict(
             commit=commit, executable=executable, test=TEST, concurrency=4
         )
-    for invalid in (50, True, None, "050", "52", "51\n"):
+    for invalid in (50, True, None, "050", "53", "51\n"):
         with pytest.raises(Invalid, match="^tr1p_version$"):
             ft.identity(invalid)
 
@@ -141,7 +145,7 @@ def execute(t):
     return ft.execute(t.brain, t.version, t.src, t.dest, t.pin, t.initial, t.mode)
 
 
-@pytest.mark.parametrize("version", ["50", "51"])
+@pytest.mark.parametrize("version", sorted(PINS))
 @pytest.mark.parametrize("initial", ["off_off", "on_off", "off_on", "on_on"])
 @pytest.mark.parametrize("mode", ["silent", "turn_on", "turn_off"])
 def test_exact_test_command_isolated_environment_and_both_source_checks(

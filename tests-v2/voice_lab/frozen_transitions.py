@@ -1,4 +1,4 @@
-"""TR1-P. Only the two pinned synthetic transition test executables on Linux.
+"""TR1-P. Only the pinned synthetic transition test executables on Linux.
 
 This launcher does not compile a target, select arbitrary tests or accept any
 real home connection. A caller must authenticate its synthetic input contract
@@ -32,6 +32,10 @@ TARGETS = {
     "51": (
         "9a1ed0ce21d9a3e451208f095e9d61223107e376",
         "fa8bf751f23313c9f47bd2cf1c01cc066518b9fc986e4cbb8d05163d843b5e39",
+    ),
+    "52": (
+        "7f4d90b84826350a6aa24f90d0b39f28c55950d4",
+        "2b0c201ba98aa8f81ae18d76002023258205674c406e1b98adf2c291fe326c54",
     ),
 }
 TEST = "synthetic_voice_transitions"
