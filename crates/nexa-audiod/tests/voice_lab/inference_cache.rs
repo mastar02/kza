@@ -32,7 +32,11 @@ const PAIRS: (&str, usize) = (
     360,
 );
 const PAIRS_CACHE: &str = "5993dd541b13ab696db18cf366fa00f1ccc54da513bf1bc412b5fdf6af87217c";
-const BANKS: [(&str, usize); 11] = [
+const ADDRESSED: (&str, usize) = (
+    "44f21b682cc3f2bfa4d59a0a6354276092737caab9b622905e32c32f369e5dcf",
+    1152,
+);
+const BANKS: [(&str, usize); 12] = [
     (
         "c315012268bfa3b014e7b42d47a7cb5fdcb8eb1d76ed1c1765dd8e04694778da",
         348,
@@ -81,6 +85,8 @@ const BANKS: [(&str, usize); 11] = [
         "657dc9b9ef2a62dfc8d090669558528c0953ca038d9953c8db49813754277e2b",
         640,
     ),
+    // BA15: 72 paired scripts, four voices and four acoustic profiles.
+    ADDRESSED,
 ];
 // Pre-registered caches. A stored probe is fine, a requested one is not.
 const GUARD_CACHES: [(&str, &str); 3] = [
