@@ -3,6 +3,7 @@
 //! No pressure, speech recognizer, device, Brain admission or physical action.
 
 use super::*;
+use futures_util::FutureExt;
 use nexa_audiod::traits::DisabledShadow;
 use nexa_proto::v1::{AudioUtterance, CommandTailState, WaitForCommandTailRequest};
 
@@ -16,6 +17,7 @@ enum Change {
     Overlap,
     Between,
     Inside,
+    Queued,
     Lost,
     Reopen,
 }
@@ -86,7 +88,34 @@ fn push(writer: &mut CaptureProducer, level: i16, n: usize) {
         .unwrap();
 }
 
+type Review = <AudioService<Ma1260, Simulation> as AudioRpc>::SubscribeUtterancesStream;
+
+async fn renew(
+    service: &AudioService<Ma1260, Simulation>,
+    writer: &CaptureProducer,
+    previous: Review,
+) -> Review {
+    let generation = writer.comparison_generation().unwrap();
+    drop(previous);
+    let next = subscribe(service, true).await;
+    while writer
+        .comparison_generation()
+        .is_none_or(|g| g == generation)
+    {
+        tokio::task::yield_now().await;
+    }
+    next
+}
+
 async fn run(change: Change, at: usize, first_vad: usize) -> AudioUtterance {
+    with_history(&[(at, change)], first_vad, &[]).await
+}
+
+async fn with_history(
+    changes: &[(usize, Change)],
+    first_vad: usize,
+    prior: &[i16],
+) -> AudioUtterance {
     let (_, service) = services();
     let mut commands = subscribe(&service, false).await;
     let mut review = subscribe(&service, true).await;
@@ -111,9 +140,17 @@ async fn run(change: Change, at: usize, first_vad: usize) -> AudioUtterance {
     let mut writer = sessions.recv().await.unwrap();
     assert_eq!(seen.recv().await, Some(None));
     let start = writer.comparison_generation().unwrap();
+    // By W0 these samples are outside the 24-frame mono ring.
+    // Their VAD bits can still veto a clipped quotation.
+    for &level in prior {
+        push(&mut writer, level, FRAME_SAMPLES);
+        assert_eq!(seen.recv().await, Some(Some(level)));
+    }
+    let mut queued = false;
     for i in 0..END {
         let level = sample(i, first_vad);
-        if i == at {
+        if let Some(&(_, change)) = changes.iter().find(|&&(at, _)| i == at) {
+            assert!(!queued);
             // After the preceding block's inference, exactly one period is
             // already in the ring or in the consumer's partially filled frame.
             let n = if change == Change::Between { 0 } else { PERIOD };
@@ -127,12 +164,8 @@ async fn run(change: Change, at: usize, first_vad: usize) -> AudioUtterance {
                     drop(review);
                     review = next;
                 }
-                Change::Inside | Change::Between => {
-                    drop(review);
-                    review = subscribe(&service, true).await;
-                    while writer.comparison_generation().is_none_or(|g| g == start) {
-                        tokio::task::yield_now().await;
-                    }
+                Change::Inside | Change::Between | Change::Queued => {
+                    review = renew(&service, &writer, review).await;
                 }
                 Change::Lost => writer.mark_discontinuity(),
                 Change::Reopen => {
@@ -143,17 +176,35 @@ async fn run(change: Change, at: usize, first_vad: usize) -> AudioUtterance {
                 }
             }
             push(&mut writer, level, FRAME_SAMPLES - n);
+            if change == Change::Queued {
+                // Single-threaded executor. Queue the next whole frame before
+                // yielding. The biased demand branch gets the second renewal
+                // with both the rest of this frame and its successor pending.
+                push(&mut writer, sample(i + 1, first_vad), FRAME_SAMPLES);
+                queued = true;
+                assert!(matches!(
+                    seen.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+                review = renew(&service, &writer, review).await;
+            }
             if change == Change::Lost {
                 assert_eq!(seen.recv().await, Some(None));
                 continue;
             }
-        } else {
+        } else if !std::mem::take(&mut queued) {
             push(&mut writer, level, FRAME_SAMPLES);
         }
         assert_eq!(seen.recv().await, Some(Some(level)));
     }
-    let changed = matches!(change, Change::Inside | Change::Between);
-    assert_eq!(writer.comparison_generation().unwrap() != start, changed);
+    let renewed = changes
+        .iter()
+        .copied()
+        .rfind(|(_, change)| matches!(change, Change::Inside | Change::Between | Change::Queued));
+    assert_eq!(
+        writer.comparison_generation().unwrap() != start,
+        renewed.is_some()
+    );
     let u = commands.next().await.unwrap().unwrap();
     let rich = review.next().await.unwrap().unwrap();
     // Exercise the real tail check, rather than infer its verdict from
@@ -184,7 +235,12 @@ async fn run(change: Change, at: usize, first_vad: usize) -> AudioUtterance {
     );
     stop.send_replace(true);
     worker.await.unwrap().unwrap();
+    // Check both streams after the writer stops, not just the wake counters.
+    assert!(commands.next().now_or_never().is_none());
+    assert!(review.next().now_or_never().is_none());
     assert_eq!(rich.utterance_id, u.utterance_id);
+    assert_eq!(rich.leading_speech_cut, u.leading_speech_cut);
+    assert_eq!(rich.audio_start_bound_unix_ms, u.audio_start_bound_unix_ms);
     assert!(rich.pcm_f32le == u.pcm_f32le);
     assert!(u.channels.is_none());
     assert_eq!(u.kind(), UtteranceKind::Command);
@@ -205,16 +261,19 @@ async fn run(change: Change, at: usize, first_vad: usize) -> AudioUtterance {
             .to_le_bytes()
             .repeat(FRAME_SAMPLES)
     })));
-    if changed && first <= at {
-        assert!(rich.channels.is_none());
-        if change == Change::Inside {
-            assert_eq!(u.audio_start_bound_unix_ms, 0);
+    if let Some((at, change)) = renewed {
+        let through = at + usize::from(change == Change::Queued);
+        if first <= through {
+            assert!(rich.channels.is_none());
+            if change != Change::Between {
+                assert_eq!(u.audio_start_bound_unix_ms, 0);
+            }
         }
-    } else if !changed {
+    } else {
         assert!(rich.channels.is_some());
     }
     println!(
-        "HF27 {change:?} at={at} vad={first_vad} first={first} kept={} cut={} paired={} bound={}",
+        "HF27 {changes:?} vad={first_vad} first={first} kept={} cut={} paired={} bound={}",
         W0 - first,
         u.leading_speech_cut,
         rich.channels.is_some(),
@@ -288,6 +347,73 @@ async fn the_same_voiced_onset_does_not_become_a_clipped_clause_on_renewal() {
         let other = run(Change::Inside, 7, 4).await;
         assert_eq!(clean.leading_speech_cut, other.leading_speech_cut);
         assert!(clean.pcm_f32le == other.pcm_f32le);
+    })
+    .await
+    .unwrap();
+}
+
+// The pause straddles the start of the kept prefix. Count it relative to
+// the first VAD hit, including the two loud, unvoiced bridge frames for 21.
+async fn preceding(vad: usize, kept: usize, voice: usize, gap: usize, cut: bool) {
+    let mut prior = vec![8192; voice];
+    prior.extend(std::iter::repeat_n(32, gap - vad));
+    let stable = with_history(&[(7, Change::Stable)], vad, &prior).await;
+    assert_eq!(
+        stable.pcm_f32le.len(),
+        (kept + END - W0) * FRAME_SAMPLES * 4
+    );
+    assert_ne!(stable.audio_start_bound_unix_ms, 0);
+    assert_eq!(stable.leading_speech_cut, cut, "stable {voice} {gap}");
+    for change in [Change::Inside, Change::Queued] {
+        let u = with_history(&[(7, change)], vad, &prior).await;
+        assert!(stable.pcm_f32le == u.pcm_f32le, "{change:?} {voice} {gap}");
+        assert_eq!(u.leading_speech_cut, cut, "{change:?} {voice} {gap}");
+        assert_eq!(u.audio_start_bound_unix_ms, 0);
+    }
+}
+
+#[tokio::test]
+async fn renewed_full_prefix_retains_a_connected_speech_veto_only_below_eight_quiet_frames() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Exactly three previous voice decisions cannot also prove a clause.
+        preceding(4, 24, 3, 7, true).await;
+        preceding(4, 24, 3, 8, false).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn renewed_bridge_and_full_prefix_keep_the_preceding_clause_until_its_real_expiry() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // At 31 frames only the four-voice clause can cause this veto.
+        for (vad, kept) in [(9, 21), (4, 24)] {
+            preceding(vad, kept, 4, 31, true).await;
+            preceding(vad, kept, 4, 32, false).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_real_source_break_after_renewal_still_retires_every_older_sample() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // With continuous audio the three preceding frames veto this clip.
+        // Reconnect and ring loss each reset both the history and detector.
+        // Compare each against the same real break without a reader change.
+        let prior = [8192; 3];
+        let intact = with_history(&[(7, Change::Queued)], 4, &prior).await;
+        assert!(intact.leading_speech_cut);
+        for fault in [Change::Lost, Change::Reopen] {
+            let plain = with_history(&[(11, fault)], 4, &prior).await;
+            let renewed = with_history(&[(7, Change::Queued), (11, fault)], 4, &prior).await;
+            let kept = (END - 12) * FRAME_SAMPLES * 4;
+            assert_eq!(plain.pcm_f32le.len(), kept);
+            assert!(plain.pcm_f32le == renewed.pcm_f32le);
+            assert!(intact.pcm_f32le.ends_with(&renewed.pcm_f32le));
+            assert_eq!(plain.leading_speech_cut, renewed.leading_speech_cut);
+        }
     })
     .await
     .unwrap();
