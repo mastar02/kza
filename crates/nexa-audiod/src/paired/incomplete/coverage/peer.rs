@@ -216,3 +216,6 @@ impl Registration {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+mod native;
