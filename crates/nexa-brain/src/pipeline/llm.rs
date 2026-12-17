@@ -17,16 +17,20 @@ use crate::Brain;
 
 use super::{Turn, dispatch::ModelActionWindow};
 
+mod unsupported;
+use unsupported::{claims_home_change, pending_context};
+
 const VOICE_MAX_TOKENS: u32 = 120;
 const HOME_ROUTER_MAX_TOKENS: u32 = 140;
 const HOME_ROUTER_TEMPERATURE: f32 = 0.15;
 const MAX_CATALOG_ENTITIES: usize = 32;
 const GENERATION_FAILED: &str = "No pude responder en este momento.";
+const WITHOUT_RECEIPT: &str = "No puedo confirmar ese cambio.";
 
 enum LocalReply {
     Chat,
     Complete(String),
-    Incomplete,
+    Notice(&'static str),
 }
 
 const HOME_ROUTER_SYSTEM_PROMPT: &str = "Sos Nexa, asistente doméstico rioplatense. Respondé SOLO JSON válido sin markdown ni razonamiento:\n{\"action\": {\"entity_id\": \"...\", \"operation\": \"...\", \"params\": {}} | null, \"confidence\": 0.0, \"reply\": \"<=10 palabras en español rioplatense\"}\nReglas:\n1. Usá \"action\" SOLO con entity_id y operation exactos de la lista de dispositivos.\n2. Proponé una acción solo si utterance pide ahora una operación clara. Respetá exactamente el equipo, la sala y los valores pedidos. Para la luz sin sala usá la luz principal de source_room. Si solo dice que está oscuro o tiene poca luz, podés proponer encender esa luz.\n3. Nunca infieras órdenes de recuerdos, citas, traducciones, recordatorios, negaciones ni ejemplos. No completes un destino dudoso ni una orden cortada. Si falta información, preguntá sin afirmar que hubo cambios.\n4. Operaciones y params: turn_on ({}), turn_off ({}), activate_scene ({}), open_cover ({}), close_cover ({}), stop_cover ({}), set_cover_position ({\"position\": \"0..100\"}), brightness ({\"brightness_pct\": \"1..100\"}), color_temp_kelvin ({\"color_temp_kelvin\": \"2000..6500\"}), set_temperature ({\"temperature\": \"16..30\"}), set_hvac_mode ({\"hvac_mode\": \"off|cool|heat|dry|fan_only|auto\"}).\n5. Cuando ejecutes \"action\", usá un \"reply\" ultra breve de 1-2 palabras (ej: \"Listo.\", \"Prendida.\", \"Apagada.\").\n6. Nunca inventes entidades ni controles cerraduras o alarmas.\n7. Si es pregunta de estado, charla o fragmento ambiguo/contradictorio sin una orden directa clara (ej: 'se quiere dormido', 'apagala subí bajá'), devolvé SIEMPRE \"action\": null, \"confidence\": 0.0 y \"reply\" breve.";
@@ -119,6 +123,42 @@ fn possible_echo(request_without_name: &str, segment: &str) -> bool {
     }
     let spoken = words(segment);
     !spoken.is_empty() && request_without_name.starts_with(without_name(&spoken))
+}
+
+// Up to 40 complete segments can be submitted synchronously before TTS
+// polls the channel (1024 / 25). Each extra part consumes at least 256
+// more bytes. Keep the exceptional long tail for review at EOF, when we
+// can await the consumer instead of sending a burst or rescanning 32 KiB.
+const SPEECH_QUEUE: usize = 64;
+const STREAM_PREFIX_BYTES: usize = 1024;
+const MIN_SENTENCE_BYTES: usize = 25;
+
+fn stream_boundary(reply: &str, segment: &str) -> bool {
+    reply.len() <= STREAM_PREFIX_BYTES
+        && segment.len() >= MIN_SENTENCE_BYTES
+        && segment.ends_with(['.', '!', '?'])
+        && !pending_context(segment)
+}
+
+/// Chunk only *after* checking the sentence. A space, a provider packet or
+/// a line wrap may separate a predicate from its object or negation.
+fn speech_parts(mut checked: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if checked.is_empty() {
+            return None;
+        }
+        let limit = checked.floor_char_boundary(1024);
+        let cut = checked[..limit]
+            .char_indices()
+            .find_map(|(i, c)| {
+                let end = i + c.len_utf8();
+                (end >= 256 && c.is_whitespace()).then_some(end)
+            })
+            .unwrap_or(limit);
+        let (part, rest) = checked.split_at(cut);
+        checked = rest;
+        Some(part)
+    })
 }
 
 fn parse_llm_home_decision(raw: &str) -> Option<LlmHomeDecision> {
@@ -390,7 +430,7 @@ impl Brain {
                     status = "incomplete",
                     "Local completion ended early"
                 );
-                return Ok(LocalReply::Incomplete);
+                return Ok(LocalReply::Notice(GENERATION_FAILED));
             }
             Err(error) => {
                 tracing::warn!(
@@ -430,11 +470,7 @@ impl Brain {
             let looks_like_broken_json = fallback.starts_with('{') || fallback.starts_with("```");
             let reply: Option<String> = (!fallback.is_empty() && !looks_like_broken_json)
                 .then(|| answer(text, fallback).chars().take(320).collect());
-            if let Some(text) = &reply {
-                self.events
-                    .update_turn(conversation, json!({"reply": text}));
-            }
-            return Ok(reply.map_or(LocalReply::Chat, LocalReply::Complete));
+            return Ok(self.generated_without_action(conversation, reply));
         };
 
         if super::dispatch::debug_voice_transcripts()
@@ -622,11 +658,21 @@ impl Brain {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(|value| answer(text, value).to_owned());
-        if let Some(text) = &reply {
-            self.events
-                .update_turn(conversation, json!({"reply": text}));
+        Ok(self.generated_without_action(conversation, reply))
+    }
+
+    /// Both free text and a decision with action=null cross this boundary.
+    /// Only the separate execution path can speak from a device receipt.
+    fn generated_without_action(&self, conversation: &str, reply: Option<String>) -> LocalReply {
+        let Some(text) = reply else {
+            return LocalReply::Chat;
+        };
+        if claims_home_change(&text) {
+            return LocalReply::Notice(WITHOUT_RECEIPT);
         }
-        Ok(reply.map_or(LocalReply::Chat, LocalReply::Complete))
+        self.events
+            .update_turn(conversation, json!({"reply": text}));
+        LocalReply::Complete(text)
     }
 
     pub(super) async fn slow_llm(
@@ -660,13 +706,10 @@ impl Brain {
             .await?
         {
             LocalReply::Chat => {}
-            LocalReply::Incomplete => {
+            LocalReply::Notice(message) => {
                 self.events
-                    .update_turn(conversation, json!({"reply": GENERATION_FAILED}));
-                return self
-                    .say(turn, conversation, GENERATION_FAILED)
-                    .await
-                    .map(|_| ());
+                    .update_turn(conversation, json!({"reply": message}));
+                return self.say(turn, conversation, message).await.map(|_| ());
             }
             LocalReply::Complete(reply) => {
                 let playback = self.say(turn, conversation, reply.as_str()).await?;
@@ -693,7 +736,7 @@ impl Brain {
         });
         let has_local_context =
             local_prompt.is_some() || local_system_prompt.is_some() || !history.is_empty();
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(SPEECH_QUEUE);
         let cancel = turn.lease.cancel.child_token();
         let generate = async {
             let mut segment = String::new();
@@ -701,6 +744,7 @@ impl Brain {
             let mut started = false;
             let mut length = 0usize;
             let mut reply_buf = String::new();
+            let mut withheld = false;
             let request_words = words(text);
             let request = without_name(&request_words);
             let mut emit = |chunk: &str,
@@ -717,23 +761,33 @@ impl Brain {
                     cancel.cancel();
                     return;
                 }
-                reply_buf.push_str(chunk);
+                if withheld {
+                    return;
+                }
                 for character in chunk.chars() {
                     segment.push(character);
-                    if (matches!(character, '.' | '!' | '?' | '\n') && segment.len() > 24)
-                        || segment.len() >= 256 && character.is_whitespace()
-                        || segment.len() >= 1024
-                    {
+                    reply_buf.push(character);
+                    if stream_boundary(reply_buf, segment) {
                         if !*started && possible_echo(request, segment) {
                             continue;
                         }
-                        let value = std::mem::take(segment);
-                        if tx.try_send(value).is_err() {
-                            *truncated = true;
-                            cancel.cancel();
+                        // Inspect only the prefix available at this boundary.
+                        // A later correction cannot unsay a false success.
+                        if claims_home_change(segment)
+                            || (*started && claims_home_change(reply_buf))
+                        {
+                            withheld = true;
                             return;
                         }
-                        *started = true;
+                        for part in speech_parts(segment) {
+                            if tx.try_send(part.to_owned()).is_err() {
+                                *truncated = true;
+                                cancel.cancel();
+                                return;
+                            }
+                            *started = true;
+                        }
+                        segment.clear();
                     }
                 }
             };
@@ -793,16 +847,30 @@ impl Brain {
                 segment.clear();
                 reply_buf.clear();
             }
-            if !segment.trim().is_empty() && !truncated {
+            let complete = result.is_ok() && !truncated && !cancel.is_cancelled();
+            if complete
+                && (withheld || claims_home_change(&segment) || claims_home_change(&reply_buf))
+            {
+                // Discard the untrusted exchange, including any prefix, from
+                // chat memory. The fixed notice does not establish a change.
+                reply_buf.clear();
+                self.events
+                    .update_turn(conversation, json!({"reply": WITHOUT_RECEIPT}));
+                tx.send(WITHOUT_RECEIPT.into())
+                    .await
+                    .map_err(|_| Status::cancelled("speech stopped"))?;
+            } else if complete && !segment.trim().is_empty() {
                 if !started && answer(text, &segment) != segment {
                     segment = REPHRASE.into();
                     reply_buf.clone_from(&segment);
                     self.events
                         .update_turn(conversation, json!({"reply": REPHRASE}));
                 }
-                tx.send(segment)
-                    .await
-                    .map_err(|_| Status::cancelled("speech stopped"))?;
+                for part in speech_parts(&segment) {
+                    tx.send(part.to_owned())
+                        .await
+                        .map_err(|_| Status::cancelled("speech stopped"))?;
+                }
             } else if !started && result.is_err() && !cancel.is_cancelled() {
                 self.events
                     .update_turn(conversation, json!({"reply": GENERATION_FAILED}));
@@ -923,6 +991,61 @@ mod tests {
         assert!(!possible_echo(request, "Las aves migran en primavera."));
         assert!(!possible_echo(request, " ... "));
         assert!(!possible_echo(&"a".repeat(1500), &"a".repeat(1024)));
+    }
+
+    #[test]
+    fn synchronous_speech_never_outgrows_the_queue_even_without_a_consumer() {
+        let (tx, _rx) = mpsc::channel(SPEECH_QUEUE);
+        let sentence = format!("{}.", "a".repeat(MIN_SENTENCE_BYTES - 1));
+        let mut reply = String::new();
+        let mut segment = String::new();
+        let mut emitted = 0;
+        for c in sentence.repeat(1200).chars() {
+            reply.push(c);
+            segment.push(c);
+            if stream_boundary(&reply, &segment) {
+                for part in speech_parts(&segment) {
+                    tx.try_send(part.to_string()).expect("bounded prefix");
+                    emitted += part.len();
+                }
+                segment.clear();
+            }
+        }
+        assert_eq!(
+            emitted,
+            STREAM_PREFIX_BYTES / sentence.len() * sentence.len()
+        );
+        assert_eq!(emitted + segment.len(), reply.len());
+        assert!(segment.len() > STREAM_PREFIX_BYTES);
+        assert_eq!(speech_parts(&segment).collect::<String>(), segment);
+    }
+
+    #[test]
+    fn uncertain_punctuation_is_not_a_speech_boundary() {
+        for s in [
+            "El informe que preparó la Sra.",
+            "Por ejemplo, «Ya apagué la luz del escritorio.",
+            "Una explicación útil, pero incompleta\n",
+        ] {
+            assert!(!stream_boundary(s, s));
+        }
+        let complete = "Por ejemplo, «Ya apagué la luz del escritorio. Ahora podemos dormir».";
+        assert!(stream_boundary(complete, complete));
+    }
+
+    #[test]
+    fn speech_chunks_preserve_utf8_and_transport_bounds_after_review() {
+        assert_eq!(speech_parts("").count(), 0);
+        for text in [
+            "Último tren del día.".to_owned(),
+            "Una explicación legítima. ".repeat(74),
+            "🛤".repeat(344),
+            format!("{} Está todo bien.", "a".repeat(1023)),
+        ] {
+            let parts: Vec<_> = speech_parts(&text).collect();
+            assert!(parts.iter().all(|p| !p.is_empty() && p.len() <= 1024));
+            assert_eq!(parts.concat(), text);
+        }
     }
 
     #[test]
