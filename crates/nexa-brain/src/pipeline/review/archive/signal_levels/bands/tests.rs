@@ -203,7 +203,16 @@ fn direct_dft_agrees_for_both_partial_hops_and_nonuniform_power() {
 
 #[test]
 fn boundary_tones_peak_in_the_upper_band_and_survive_sign_and_gain() {
-    for (bin, band) in [(0, 0), (4, 1), (32, 2), (128, 3), (256, 3)] {
+    for (bin, band) in [
+        (0, 0),
+        (3, 0),
+        (4, 1),
+        (31, 1),
+        (32, 2),
+        (127, 2),
+        (128, 3),
+        (256, 3),
+    ] {
         let tone: Vec<_> = (0..16_384)
             .map(|i| (8192.0 * (TAU * (bin * i) as f64 / 512.0).cos()).round() as i16)
             .collect();
@@ -215,6 +224,16 @@ fn boundary_tones_peak_in_the_upper_band_and_survive_sign_and_gain() {
         let inverted: Vec<_> = tone.iter().map(|x| -2 * x).collect();
         assert_eq!(measure(&encode(&inverted)), Some(parts));
     }
+}
+
+#[test]
+fn full_negative_rail_uses_every_sample_without_integer_overflow() {
+    let pcm = encode(&vec![i16::MIN; MAX_SAMPLES]);
+    let levels = Levels::for_trial(&pcm).expect("negative rail");
+    assert_eq!(levels.rails, MAX_SAMPLES as u32);
+    assert_eq!(levels.bands, Some([100, 0, 0, 0]));
+    let (raw, _) = pcm.as_chunks::<4>();
+    assert_eq!(expected_energy(raw), Some(N as f64 * MAX_SAMPLES as f64));
 }
 
 #[test]

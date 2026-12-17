@@ -36,7 +36,9 @@ fn sb1_pinned_bank() {
     let manifest = exact(&mut reader, RECORDS * WIDTH);
     assert!(hash(&manifest) == SEAL, "unexpected SB1 manifest");
     let mut rows = Vec::with_capacity(RECORDS * 3);
-    for item in manifest.chunks_exact(WIDTH) {
+    let (records, tail) = manifest.as_chunks::<WIDTH>();
+    assert!(tail.is_empty());
+    for item in records {
         let (n, expected) = item.split_at(4);
         let samples = u32::from_le_bytes(n.try_into().expect("width")) as usize;
         assert!((1..=super::MAX_SAMPLES).contains(&samples));
