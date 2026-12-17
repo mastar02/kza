@@ -21,6 +21,8 @@ mod off_request;
 mod paired_room;
 #[path = "room_lighting/punctuation.rs"]
 mod punctuation;
+#[path = "room_lighting/stream_end.rs"]
+mod stream_end;
 
 #[path = "room_lighting/followup_rooms.rs"]
 mod followup_rooms;
