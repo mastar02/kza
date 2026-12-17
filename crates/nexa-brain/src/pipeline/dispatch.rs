@@ -108,19 +108,23 @@ fn other_assistant(word: &str) -> bool {
     (word != "nexa" && is_wake_variant(word)) || matches!(word, "siri" | "google" | "nexus")
 }
 
-fn foreign_recipient(mut text: &str) -> bool {
-    // The household parser accepts repeated courtesy endings. Check the
-    // recipient underneath them in the primary and any secondary reading.
+// Both readings have already been folded with words(). Remove terminal
+// courtesies only for vetoes, never to recognize a new instruction.
+fn without_courtesies(mut text: &str) -> &str {
     loop {
         let shorter = nexa_nlu::normalize::without_terminal_courtesy(text);
         if shorter.len() == text.len() {
-            return text
-                .split_whitespace()
-                .next_back()
-                .is_some_and(other_assistant);
+            return text;
         }
         text = shorter;
     }
+}
+
+fn foreign_recipient(text: &str) -> bool {
+    without_courtesies(text)
+        .split_whitespace()
+        .next_back()
+        .is_some_and(other_assistant)
 }
 
 // Read-only household intents can disclose lists, reminders, calendar
@@ -180,16 +184,10 @@ fn withdrawn_reminder_read(raw: &str) -> bool {
         .iter()
         .find_map(|when| tail.strip_prefix(when))
         .unwrap_or(tail);
-    // A terminal courtesy can also follow a retraction. Do not strip
-    // words from the question or mistake a title for an instruction.
-    let mut tail = tail;
-    loop {
-        let shorter = nexa_nlu::normalize::without_terminal_courtesy(tail);
-        if shorter.len() == tail.len() {
-            break;
-        }
-        tail = shorter;
-    }
+    withdrawal(without_courtesies(tail))
+}
+
+fn withdrawal(tail: &str) -> bool {
     let no = tail.starts_with("no ");
     let tail = tail.trim_start_matches("no ");
     matches!(
@@ -203,6 +201,25 @@ fn withdrawn_reminder_read(raw: &str) -> bool {
             | "cancela"
             | "cancela eso"
     ) || (no && tail == "importa")
+}
+
+// Only called for a typed read. A short headline can bypass the normal
+// shadow veto, and an arbitrary suffix may be treated as a list or timer
+// label. A clear correction in either reading vetoes the reply, even when
+// the first reading only contained the question. Never strip the suffix
+// and execute a reinterpreted command.
+fn withdrawn_query(route: &Route, primary: &str, shadow: &str) -> bool {
+    if !matches!(route, Route::Household(i) if i.operation == HouseholdOperation::Query) {
+        return false;
+    }
+    [primary, shadow].into_iter().any(|text| {
+        let text = without_courtesies(text);
+        // Do not turn a title such as "Mejor no" into a cancellation.
+        // For an arbitrary label require an explicit negative correction.
+        text.rsplit_once(" no ")
+            .is_some_and(|(head, _)| withdrawal(&text[head.len() + 1..]))
+            || (reminder_read(route) && withdrawn_reminder_read(text))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1053,6 +1070,17 @@ impl Brain {
             | Route::Time(_)
             | Route::Weather(_)
             | Route::RoomRequired => true,
+            // Keep the original route during admission. Some state and
+            // clock questions are only resolved just before answering.
+            Route::SlowLlm if foreign_tail => {
+                self.router
+                    .home_state_query(&routed, query_source)
+                    .is_some()
+                    || self
+                        .router
+                        .requested_local_read(&routed, secondary)
+                        .is_some()
+            }
             Route::Rejected => no_change || repeat,
             Route::Household(intent) => !matches!(
                 (intent.family, intent.operation),
@@ -1256,12 +1284,15 @@ impl Brain {
         let withdrawn = admitted_route
             && !restricted
             && notice.is_none()
-            && reminder_read(&routed.route)
-            && (withdrawn_reminder_read(&stt.text)
-                || withdrawn_reminder_read(&utterance.parakeet_shadow_text));
+            && withdrawn_query(&routed.route, &primary, &shadow);
         let private_turn = private_turn || withdrawn;
         let notice = if withdrawn {
-            routed.decision.reason = Some("withdrawn_reminder_read".into());
+            let reason = if reminder_read(&routed.route) {
+                "withdrawn_reminder_read"
+            } else {
+                "withdrawn_household_query"
+            };
+            routed.decision.reason = Some(reason.into());
             Some("Entendido.")
         } else {
             notice
