@@ -17,6 +17,7 @@ use crate::{Brain, home::VoiceOrigin};
 
 use super::{
     Turn,
+    compound::JointLamp,
     followup::{LightTurn, Previous, WindowKind},
     pending_light::{Arrival, Stamp},
 };
@@ -506,6 +507,7 @@ pub(super) enum VoiceStart {
 
 pub(super) struct PreparedVoice {
     routed: RoutedTurn,
+    joint: Option<Box<JointLamp>>,
     transcript: String,
     admitted: bool,
     private_turn: bool,
@@ -1325,7 +1327,12 @@ impl Brain {
         }
         let mut admitted_route =
             admitted && !matches!(routed.route, Route::Rejected) && silent_drop_reason.is_none();
-        let compound_clarification = admitted_route && self.check_compound(&mut routed, room);
+        let checked = if admitted_route {
+            self.check_compound(&mut routed, room)
+        } else {
+            Ok(None)
+        };
+        let compound_clarification = checked.is_err();
         let indirect_read = self.router.indirect_light_request(&routed);
         // This deadline only restricts a future model proposal. Display-only
         // paths, explicit state questions and refusals need no quiet period.
@@ -1610,6 +1617,7 @@ impl Brain {
         }
         let prepared = PreparedVoice {
             routed,
+            joint: checked.ok().flatten(),
             transcript: stt.text,
             admitted,
             private_turn,
@@ -1657,7 +1665,14 @@ impl Brain {
             Route::RefusalOnly => "No puedo ejecutar esa acción por voz.".into(),
             Route::Domotics(command) => {
                 let (text, confirmed) = self
-                    .voice_action(&command, room, conversation, prepared.origin, Some(turn))
+                    .voice_action(
+                        &command,
+                        room,
+                        conversation,
+                        prepared.origin,
+                        Some(turn),
+                        None,
+                    )
                     .await;
                 if let Some(ticket) = turn.owned_switch() {
                     ticket.finish_without_send();
@@ -1697,6 +1712,7 @@ impl Brain {
             }
             Route::Compound(intent) => {
                 let mut answers = Vec::new();
+                let mut joint = prepared.joint;
                 for part in intent.parts {
                     if part.security_refusal {
                         answers.push(crate::tasks::SECURITY_REFUSAL.into());
@@ -1708,6 +1724,7 @@ impl Brain {
                                 conversation,
                                 VoiceOrigin::Command,
                                 None,
+                                joint.take(),
                             )
                             .await
                             .0,
@@ -1841,9 +1858,14 @@ impl Brain {
         conversation: &str,
         origin: VoiceOrigin,
         turn: Option<&Turn>,
+        joint: Option<Box<JointLamp>>,
     ) -> (String, Option<ConfirmedLight>) {
         let started = Instant::now();
-        let Some(action) = self.resolve_voice_action(command, room) else {
+        let resolved = match joint {
+            Some(pair) => pair.into_effect(command),
+            None => self.resolve_voice_action(command, room),
+        };
+        let Some(action) = resolved else {
             tracing::info!(route = "ha", room_id = %room, utterance_id = %conversation,
                 latency_ms = started.elapsed().as_millis(), status = "unresolved", "Voice route executed");
             self.events
@@ -2051,6 +2073,7 @@ mod tests {
         let router = RouterEngine::default();
         let mut prepared = PreparedVoice {
             routed: router.route(text, context),
+            joint: None,
             transcript: text.into(),
             admitted: true,
             private_turn: false,

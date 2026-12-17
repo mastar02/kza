@@ -5,10 +5,24 @@ use crate::{
 };
 use nexa_ha::{EffectIntent, HvacMode, Operation};
 use nexa_nlu::{
+    grammar::{Domain, HomeCommand, Operation as Verb, Slots},
     household::{HouseholdIntent, HouseholdOperation},
     router_engine::{Route, RoutedTurn},
 };
 use nexa_proto::v1::PathType;
+
+/// An exact pair was checked as a unit. It cannot make either room's
+/// default unambiguous for direct commands, retries or model proposals.
+pub(super) struct JointLamp {
+    first: HomeCommand,
+    effect: EffectIntent,
+}
+
+impl JointLamp {
+    pub(super) fn into_effect(self, command: &HomeCommand) -> Option<EffectIntent> {
+        (self.first == *command).then_some(self.effect)
+    }
+}
 
 fn overlaps(a: &EffectIntent, b: &EffectIntent) -> bool {
     use Operation::{SetHvacMode, SetTemperature};
@@ -23,12 +37,16 @@ fn overlaps(a: &EffectIntent, b: &EffectIntent) -> bool {
 }
 
 impl Brain {
-    /// Return true when the only permitted outcome is a clarification.
+    /// Return Err when the only permitted outcome is a clarification.
     /// Keep the original compound route for repeats, so that collapsing an
     /// echo cannot create a directly addressed single-device permission.
-    pub(super) fn check_compound(&self, turn: &mut RoutedTurn, room: &str) -> bool {
+    pub(super) fn check_compound(
+        &self,
+        turn: &mut RoutedTurn,
+        room: &str,
+    ) -> Result<Option<Box<JointLamp>>, ()> {
         let Route::Compound(intent) = &mut turn.route else {
-            return false;
+            return Ok(None);
         };
         if intent
             .parts
@@ -37,15 +55,28 @@ impl Brain {
             .count()
             < 2
         {
-            return false;
+            return Ok(None);
         }
         let security = intent.parts.iter().any(|part| part.security_refusal);
+        if let Some(result) = self.joint_lamp(intent) {
+            return match result {
+                Ok(pair) => {
+                    intent.parts.truncate(1);
+                    turn.decision.reason = Some("duplicate_effect_collapsed".into());
+                    Ok(Some(Box::new(pair)))
+                }
+                Err(reason) => {
+                    Self::clarify_compound(turn, reason);
+                    Err(())
+                }
+            };
+        }
         match self.check_device_parts(intent, room) {
             Ok(collapsed) => {
                 if collapsed {
                     turn.decision.reason = Some("duplicate_effect_collapsed".into());
                 }
-                false
+                Ok(None)
             }
             Err(reason) => {
                 let reason = if security {
@@ -54,9 +85,63 @@ impl Brain {
                     reason
                 };
                 Self::clarify_compound(turn, reason);
-                true
+                Err(())
             }
         }
+    }
+
+    /// Only the fully corroborated modal grammar admits this shape. Check
+    /// both leaf grants before classifying a collision. Opposite switches
+    /// require clarification even if one clause used the local default.
+    fn joint_lamp(&self, intent: &HouseholdIntent) -> Option<Result<JointLamp, &'static str>> {
+        let [left, right] = intent.parts.as_slice() else {
+            return None;
+        };
+        if !intent.is_modal_light_pair()
+            || intent.operation != HouseholdOperation::Execute
+            || [left, right]
+                .iter()
+                .any(|p| p.security_refusal || p.intent.is_some())
+        {
+            return None;
+        }
+        let (a, b) = (left.command.as_ref()?, right.command.as_ref()?);
+        let (first, second) = (a.room.as_deref()?, b.room.as_deref()?);
+        let entity = self.lamp_with_two_owners(first, second)?;
+        let switch = |cmd: &HomeCommand| {
+            if cmd.domain != Domain::Light || cmd.room_only || cmd.slots != Slots::default() {
+                return None;
+            }
+            let operation = match cmd.operation {
+                Verb::On => Operation::TurnOn,
+                Verb::Off => Operation::TurnOff,
+                _ => return None,
+            };
+            Some(EffectIntent {
+                entity_id: entity.to_owned(),
+                operation,
+            })
+        };
+        let (effect, other) = (switch(a)?, switch(b)?);
+        let Some(home) = self.home.deps.as_ref() else {
+            return Some(Err(HOME_UNAVAILABLE));
+        };
+        if [&effect, &other].iter().any(|root| {
+            self.allow_home(root).is_err() || home.control.preview_effects(root).is_err()
+        }) {
+            return Some(Err(UNVERIFIED_EFFECTS));
+        }
+        if effect != other {
+            return Some(Err(OVERLAPPING_EFFECTS));
+        }
+        if !Self::names_source_room(&a.target, first) || !Self::names_source_room(&b.target, second)
+        {
+            return Some(Err(UNVERIFIED_EFFECTS));
+        }
+        Some(Ok(JointLamp {
+            first: a.clone(),
+            effect,
+        }))
     }
 
     pub(super) fn clarify_compound(turn: &mut RoutedTurn, reason: &'static str) {
