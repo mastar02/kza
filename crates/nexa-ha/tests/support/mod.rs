@@ -79,6 +79,13 @@ impl StateSync {
         let client = client.clone();
         Self(tokio::spawn(async move { client.run_state_sync().await }))
     }
+
+    /// Wait for the synchronizer to give back its slot before testing a
+    /// disconnected control path. Abort alone only schedules cancellation.
+    pub async fn stop(mut self) {
+        self.0.abort();
+        assert!((&mut self.0).await.is_err_and(|e| e.is_cancelled()));
+    }
 }
 
 impl Drop for StateSync {

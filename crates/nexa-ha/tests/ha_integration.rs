@@ -2,6 +2,8 @@
 
 #[path = "ha_integration/confirmation.rs"]
 mod confirmation;
+#[path = "ha_integration/room_lighting.rs"]
+mod room_lighting;
 mod support;
 
 use std::{

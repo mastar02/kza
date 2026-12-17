@@ -164,12 +164,15 @@ impl ControlPolicy {
                 Operation::TurnOff => [&pair.cosmos_switch, &pair.light_group],
                 _ => return Err(PlanError::Denied),
             };
-            for id in order {
+            for (phase, id) in order.into_iter().enumerate() {
                 let effect = EffectIntent {
                     entity_id: id.clone(),
                     operation: root.operation.clone(),
                 };
                 self.expand(&effect, &mut plan, &mut Vec::new(), &mut visits)?;
+                if phase == 0 {
+                    plan.room_boundary = Some(plan.leaves.len());
+                }
             }
         } else if root.operation == Operation::ActivateScene {
             self.authorize(root)?;
@@ -310,6 +313,9 @@ pub enum PlanError {
 pub(crate) struct EffectPlan {
     pub references: BTreeMap<String, Reference>,
     pub leaves: Vec<EffectIntent>,
+    /// Only a reviewed RoomLighting pair has an ordered dependency. The
+    /// complete prefix of this length must be observed before the suffix.
+    pub room_boundary: Option<usize>,
 }
 
 pub(crate) struct Reference {
@@ -387,6 +393,10 @@ mod tests {
             (Operation::TurnOff, [effect, "light.a", "light.b"]),
         ] {
             let plan = policy.plan(&request(op.clone())).unwrap();
+            assert_eq!(
+                plan.room_boundary,
+                Some(if op == Operation::TurnOn { 2 } else { 1 })
+            );
             assert_eq!(plan.references.keys().collect::<Vec<_>>(), [group]);
             assert_eq!(
                 plan.leaves
@@ -396,6 +406,11 @@ mod tests {
                 expected
             );
             assert!(plan.leaves.iter().all(|e| e.operation == op));
+        }
+        for id in [group, effect] {
+            let mut plain = request(Operation::TurnOn);
+            plain.entity_id = id.into();
+            assert_eq!(policy.plan(&plain).unwrap().room_boundary, None);
         }
         assert!(policy.plan(&request(Operation::ActivateScene)).is_err());
         let on = request(Operation::TurnOn);

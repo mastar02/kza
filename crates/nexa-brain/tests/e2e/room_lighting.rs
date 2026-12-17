@@ -7,6 +7,8 @@ mod cancel_off;
 mod ambiguous_source;
 #[path = "room_lighting/direct_wishes.rs"]
 mod direct_wishes;
+#[path = "room_lighting/function_grid.rs"]
+mod function_grid;
 #[path = "room_lighting/local_off.rs"]
 mod local_off;
 #[path = "room_lighting/multi_rate_queries.rs"]
