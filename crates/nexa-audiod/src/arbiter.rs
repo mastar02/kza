@@ -1282,6 +1282,7 @@ mod tests {
     use super::*;
 
     mod arrival;
+    mod closing_frame;
     mod localization;
     mod range_matrix;
     mod retrigger;
