@@ -51,24 +51,9 @@ fn queued(arb: &WakeArbiter, room: usize, time: FrameTime, rms: f32, raised: boo
     }
 }
 
-// A and B have ongoing low speech from #0. All microphones directly
-// observe seven common voiced frames #48..54. A settles at #62 while B
-// still hears low speech. C/D drain a 15-frame queue (<24 frames, <2 s).
-// Only the order at #63 and the final processing lag of C/D vary.
-fn run(
-    order: &[usize],
-    reverse_close: bool,
-    exit: ExitAt63,
-    held: f32,
-    copy: f32,
-    raised: bool,
-) -> Choice {
-    let arb = WakeArbiter::default();
-    let t = Instant::now();
-    let at = |ms| t + Duration::from_millis(ms);
-    let stamp = |frame, ms| FrameTime::new(at(ms), at(frame * 80)).in_epoch(7);
-    let mut b = Mic::open(&arb, ROOMS[B], stamp(0, 1), LOW);
-    let mut a = Mic::open(&arb, ROOMS[A], stamp(0, 2), LOW);
+fn hold(arb: &WakeArbiter, stamp: impl Fn(u64, u64) -> FrameTime, held: f32) -> (PendingWake, Mic) {
+    let mut b = Mic::open(arb, ROOMS[B], stamp(0, 1), LOW);
+    let mut a = Mic::open(arb, ROOMS[A], stamp(0, 2), LOW);
     for n in 1..=62 {
         let shared = (48..=54).contains(&n);
         b.step(
@@ -92,6 +77,26 @@ fn run(
     assert_eq!(outcome, yielded_to(ROOMS[B]));
     assert_eq!(source, SourceEvidence::default());
     let pending = pending.expect("A must have a complete recording held behind B");
+    (pending, b)
+}
+
+// A and B have ongoing low speech from #0. All microphones directly
+// observe seven common voiced frames #48..54. A settles at #62 while B
+// still hears low speech. C/D drain a 15-frame queue (<24 frames, <2 s).
+// Only the order at #63 and the final processing lag of C/D vary.
+fn run(
+    order: &[usize],
+    reverse_close: bool,
+    exit: ExitAt63,
+    held: f32,
+    copy: f32,
+    raised: bool,
+) -> Choice {
+    let arb = WakeArbiter::default();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let stamp = |frame, ms| FrameTime::new(at(ms), at(frame * 80)).in_epoch(7);
+    let (pending, b) = hold(&arb, stamp, held);
     let mut b = Some(b);
     let mut poll = None;
     let mut active = Vec::new();
@@ -277,4 +282,72 @@ fn rejected_blocker_still_prevents_a_clear_origin_for_the_same_voiced_frames() {
     let stable = unearned(ExitAt63::Cap, 0.02, 0.06, false);
     let raised = unearned(ExitAt63::Cap, 0.02, 0.20, true);
     assert_eq!([stable, raised], [0, 0]);
+}
+
+#[test]
+fn a_late_trigger_needs_no_processing_backlog_to_share_the_standby_voice() {
+    // C detects at #63 itself. The ordinary 15-frame prefix contains
+    // #48..54 and then eight quiet frames. Only the latest three voice
+    // marks establish overlap, with no voice immediately before W0.
+    for exit in [ExitAt63::Cap, ExitAt63::Gap] {
+        let arb = WakeArbiter::default();
+        let t = Instant::now();
+        let at = |n, delay| t + Duration::from_millis(n * 80 + delay);
+        let (pending, mut b) = hold(
+            &arb,
+            |n, ms| FrameTime::new(at(0, ms), at(n, 0)).in_epoch(7),
+            0.09,
+        );
+        let stamp = |n: u64, ms| FrameTime::new(at(n, ms), at(n, 0)).in_epoch(7);
+        if exit == ExitAt63::Cap {
+            b.step(stamp(63, 1), LOW, IncompleteAtMax);
+            b.claim.reject_endpoint();
+        } else {
+            drop(b);
+        }
+        let w0 = stamp(63, 2);
+        let endpoint = PostWakeEndpoint::with_preroll_speech(BACKGROUND.0, true);
+        let opening = w0.with_preroll(Some((at(52, 0), at(54, 0))));
+        let claim = arb.begin_with_lead(ROOMS[C], opening, 0.8, BACKGROUND.0, [0.; 2]);
+        claim.observe_frame_at(
+            BACKGROUND.0,
+            BACKGROUND.1,
+            endpoint.level_threshold(),
+            Some(w0),
+        );
+        let mut levels = vec![MEDIUM.0; 7];
+        levels.resize(16, BACKGROUND.0);
+        let mut c = Mic {
+            endpoint,
+            claim,
+            levels,
+        };
+        assert!(matches!(
+            pending.poll(at(63, 3), false),
+            Some(ArbitrationOutcome::Yielded { .. })
+        ));
+        for n in 64..=78 {
+            c.step(
+                stamp(n, 2),
+                BACKGROUND,
+                if n == 78 { Complete } else { Listening },
+            );
+        }
+        let (out, reserve, source) = c.finish(stamp(78, 2));
+        assert!(reserve.is_none());
+        assert_ne!(out, ArbitrationOutcome::Expired);
+        if exit == ExitAt63::Cap {
+            assert_eq!(out, ArbitrationOutcome::Won);
+        }
+        if out == ArbitrationOutcome::Won {
+            assert_eq!(
+                source,
+                SourceEvidence {
+                    alone: false,
+                    ambiguous: true
+                },
+                "{exit:?}"
+            );
+        }
+    }
 }
