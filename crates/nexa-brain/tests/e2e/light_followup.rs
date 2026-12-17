@@ -638,6 +638,22 @@ async fn an_unbound_desk_consumes_the_followup_without_operating_the_lamp() -> R
         wait_for_expired_followup(&mut h).await?;
         assert!(h.queries.try_recv().is_err());
         assert!(h.spoken.try_recv().is_err());
+        let history = h
+            .client
+            .list_conversations(v1::ListConversationsRequest {
+                actor: Some(actor(
+                    Role::Operator,
+                    &[P::AdminManage, P::DiagnosticsRead, P::ConversationsRead],
+                )),
+                ..Default::default()
+            })
+            .await?
+            .into_inner()
+            .payload_json;
+        assert!(history.contains("executed_status"));
+        let lower = history.to_lowercase();
+        assert!(!lower.contains("prendé el escritorio"));
+        assert!(!lower.contains("prende el escritorio"));
         h.stop().await?;
         assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
     }
@@ -663,7 +679,7 @@ async fn explicit_light_switches_reach_the_same_office_entity_without_a_secondar
         h.clock.advance(1);
     }
     // The same room has a permitted lamp, but no configured Cosmos plan.
-    // Neither a fresh wake nor the preceding confirmations can replace it.
+    // The direct request after three lamp confirmations must ask for a target.
     h.capture_from(
         "escritorio",
         "unbound",
