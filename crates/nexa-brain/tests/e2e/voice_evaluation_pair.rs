@@ -27,7 +27,7 @@ struct Link {
     incoming: tonic::Streaming<ReviewDirective>,
 }
 
-async fn exchange(h: &Harness, epoch: Option<u64>) -> Result<Link> {
+async fn exchange(h: &Harness, epoch: Option<u64>, cap_levels: bool) -> Result<Link> {
     let socket = h.config.core.paths.runtime_dir.join("brain.sock");
     let mut client = ReviewIngressClient::new(channel(&socket));
     let (outgoing, frames) = mpsc::channel(2);
@@ -36,7 +36,7 @@ async fn exchange(h: &Harness, epoch: Option<u64>) -> Result<Link> {
         .try_send(ReviewFrame {
             body: Some(Frame::Hello(ReviewHello {
                 capture_epoch: epoch,
-                cap_levels: false,
+                cap_levels,
             })),
         })
         .map_err(|_| tonic::Status::internal("fixture greeting"))?;
@@ -48,7 +48,11 @@ async fn exchange(h: &Harness, epoch: Option<u64>) -> Result<Link> {
 }
 
 async fn denied(h: &Harness, epoch: Option<u64>) -> Result {
-    let response = timeout(WAIT, exchange(h, epoch)).await?;
+    denied_with_levels(h, epoch, false).await
+}
+
+async fn denied_with_levels(h: &Harness, epoch: Option<u64>, cap_levels: bool) -> Result {
+    let response = timeout(WAIT, exchange(h, epoch, cap_levels)).await?;
     let error = response.err().ok_or("unexpected paired stream")?;
     assert_eq!(
         error
@@ -61,11 +65,16 @@ async fn denied(h: &Harness, epoch: Option<u64>) -> Result {
 
 impl Link {
     async fn open(h: &Harness) -> Result<(Self, ReviewGrant)> {
-        let mut link = timeout(WAIT, exchange(h, BOOT)).await??;
+        Self::open_with_levels(h, false).await
+    }
+
+    async fn open_with_levels(h: &Harness, cap_levels: bool) -> Result<(Self, ReviewGrant)> {
+        let mut link = timeout(WAIT, exchange(h, BOOT, cap_levels)).await??;
         let Some(Directive::Grant(grant)) = link.next().await? else {
             return Err("grant required before fetch".into());
         };
         assert_eq!(grant.capture_epoch, BOOT);
+        assert_eq!(grant.cap_levels, cap_levels);
         assert_eq!(grant.issued_at_unix_ms, u64::try_from(h.clock.now())?);
         assert_eq!(grant.since_unix_ms, grant.issued_at_unix_ms);
         assert_eq!(grant.room_ids, ["cocina", "escritorio", "hall", "living"]);
