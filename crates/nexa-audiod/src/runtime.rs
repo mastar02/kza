@@ -39,6 +39,8 @@ mod lab_probe;
 mod lab_screen;
 #[cfg(feature = "voice-lab")]
 mod lab_verifier;
+#[cfg(feature = "voice-lab")]
+mod late_prefix;
 mod onset_debt;
 mod prefix_time;
 #[cfg(test)]
@@ -526,6 +528,8 @@ struct RoomProcessor<V, W> {
     #[cfg(feature = "voice-lab")]
     lab_settle_ms: u64,
     #[cfg(feature = "voice-lab")]
+    lab_late_prefix: bool,
+    #[cfg(feature = "voice-lab")]
     lab_guard_rejections: u8,
     #[cfg(feature = "voice-lab")]
     lab_rearm: Option<Arc<LabProbeRearm>>,
@@ -560,6 +564,8 @@ where
                 #[cfg(feature = "voice-lab")]
                 lab_settle_ms: 0,
                 #[cfg(feature = "voice-lab")]
+                lab_late_prefix: false,
+                #[cfg(feature = "voice-lab")]
                 lab_guard_rejections: 0,
                 #[cfg(feature = "voice-lab")]
                 lab_rearm: None,
@@ -569,6 +575,14 @@ where
                 arbiter: WakeArbiter::default(),
             },
         }
+    }
+
+    /// LP5: opt into extra transcription context on a guest-free synthetic stream only.
+    #[cfg(feature = "voice-lab")]
+    #[must_use]
+    pub fn with_lab_late_prefix(mut self) -> Self {
+        self.processor.lab_late_prefix = true;
+        self
     }
 
     /// Select the end-of-speech experiment for this synthetic pipeline only.
@@ -1413,6 +1427,8 @@ struct Recording {
     lab_screen: Option<Arc<LabProbeScreen>>,
     #[cfg(feature = "voice-lab")]
     lab_outstanding: Option<Arc<()>>,
+    #[cfg(feature = "voice-lab")]
+    lab_margin: Option<Box<late_prefix::Margin>>,
     time: u64,
     sample_span: Option<(AmbientStamp, FrameOrigin)>,
     channels: Option<channel_comparison::Totals>,
@@ -1445,6 +1461,8 @@ impl Recording {
             lab_screen: None,
             #[cfg(feature = "voice-lab")]
             lab_outstanding: None,
+            #[cfg(feature = "voice-lab")]
+            lab_margin: None,
             time: unix_ms(),
             sample_span: None,
             channels: Some(channel_comparison::Totals::default()),
@@ -1461,6 +1479,14 @@ impl Recording {
     // Track the whole capture, including the prefix excluded from RMS. A
     // missing stamp, even on a later trimmed tail, rules out review.
     fn append_stamped(&mut self, samples: &[f32], mut origin: Option<FrameOrigin>) {
+        #[cfg(feature = "voice-lab")]
+        if let Some(margin) = self.lab_margin.as_mut()
+            && origin
+                .and_then(|frame| margin.extend(frame, samples.len()))
+                .is_none()
+        {
+            self.lab_margin = None;
+        }
         // The stamp is a copy. Keep only timing in sample_span while
         // rolling history owns its original until it is consumed or purged.
         let frame = origin.as_mut().and_then(|stamp| stamp.channels.take());
@@ -2059,6 +2085,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         #[cfg(feature = "voice-lab")]
         lab_settle_ms,
         #[cfg(feature = "voice-lab")]
+        lab_late_prefix,
+        #[cfg(feature = "voice-lab")]
         lab_guard_rejections,
         #[cfg(feature = "voice-lab")]
         lab_rearm,
@@ -2103,6 +2131,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut incomplete = incomplete::Boundary::default();
     let mut onset = onset_debt::Tracker::default();
+    #[cfg(feature = "voice-lab")]
+    let mut margin = lab_late_prefix.then(late_prefix::History::default);
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
     let mut ambient_cooldown: Option<AmbientCooldown> = None;
@@ -2127,6 +2157,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             biased;
             _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
             Ok(()) = ambient_clock.demand.changed() => {
+                #[cfg(feature = "voice-lab")]
+                if let Some(history) = &mut margin {
+                    *history = late_prefix::History::default();
+                }
                 let next = ambient_clock.demand.borrow_and_update().generation();
                 if next != ambient_clock.generation {
                     onset.clear();
@@ -2143,6 +2177,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         stamp.channels = None;
                     }
                     if let Some((_, clip, _)) = &mut current {
+                        #[cfg(feature = "voice-lab")]
+                        { clip.lab_margin = None; }
                         clip.channels = None;
                     }
                     if let Some((_, clip)) = &mut standby {
@@ -2448,6 +2484,33 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if speaking || follow_up_window_open || follow_up_segment_active {
             incomplete.exclude_through(ambient_clock.frame);
         }
+        #[cfg(feature = "voice-lab")]
+        if let Some(history) = margin.as_mut() {
+            // Sample before cancellation, polling a standby or consuming a
+            // secondary receipt. No substitution for a missing arrival.
+            let clear = !speaking
+                && !follow_up_window_open
+                && !follow_up_segment_active
+                && interrupted.stream.is_none()
+                && interrupted.frames.is_empty()
+                && provisional.is_none()
+                && standby.is_none()
+                && secondary.pending.is_none()
+                && delivered.0.load(Ordering::Acquire) == 0
+                && matches!(ambient_clock.demand.has_changed(), Ok(false))
+                && !onset.active()
+                && lab_score.is_none();
+            if !history.observe(
+                ambient_clock.span,
+                queued_at.filter(|at| clear && *at <= now),
+                origin,
+                speech,
+                rms,
+            ) && let Some((_, recording, _)) = &mut current
+            {
+                recording.lab_margin = None;
+            }
+        }
         // Passive LP3 evidence only. Sample exclusions before a new primary
         // can retire a provisional recording or consume a delivery receipt.
         let onset_level = if onset.active() || score >= *wake_threshold {
@@ -2695,6 +2758,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 if let Some(hold) = reserve {
                     // Observe from the original endpoint, not from the later rescue.
                     tails.begin(recording.id);
+                    #[cfg(feature = "voice-lab")]
+                    {
+                        recording.lab_margin = None;
+                    }
                     standby = Some((hold, recording));
                     continue;
                 }
@@ -2841,6 +2908,24 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 let kept = preroll.len() - start;
                 recording.leading_speech_cut = prefix_guard.clipped_speech(kept);
                 recording.disputed_tail_cut = disputed.clipped_tail(kept);
+                #[cfg(feature = "voice-lab")]
+                if let Some(history) = &margin
+                    && !recording.clipped_prefix()
+                    && secondary.submitted_through.is_none_or(|end| {
+                        preroll
+                            .front()
+                            .and_then(|f| f.2)
+                            .is_some_and(|first| first.index > end)
+                    })
+                {
+                    recording.lab_margin = history.prepare(
+                        &preroll,
+                        start,
+                        prefix_guard,
+                        disputed,
+                        &ambient_clock.demand,
+                    );
+                }
             }
             prefix_guard = PrefixGuard::default();
             tracing::info!(
@@ -3281,6 +3366,12 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 continue;
             }
         };
+        #[cfg(feature = "voice-lab")]
+        if let Some(margin) = recording.lab_margin.take()
+            && delivered.0.load(Ordering::Acquire) == 0
+        {
+            margin.apply(&mut recording, AmbientStamp::now());
+        }
         recording.log_endpoint(
             room_id,
             EndpointDecision::Complete,
