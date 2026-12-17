@@ -86,7 +86,7 @@ fn two_retired_ties_keep_the_correct_room_for_each_final_order() {
             let arb = candidate();
             arb.synthetic_rank_frame(0, true);
             let t = Instant::now();
-            let at = |n| {
+            let at = |n: u64| {
                 let time = t + Duration::from_millis(n * 80);
                 FrameTime::new(time, time)
             };
