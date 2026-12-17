@@ -3,6 +3,9 @@
 use super::*;
 use ring::digest::Context;
 
+#[path = "verifier_cpu/bursts.rs"]
+mod bursts;
+
 const CAPTURE: &str = "sfw2-rc52sf2n1a-forward-single.jsonl";
 const PIN: &str = "51e5dc0f60afd4d542e96c816ddf3566f45b826a25325a362c1d256683e9fb5f";
 const CLIPS: usize = 129;
@@ -64,10 +67,14 @@ fn inputs(root: &Path, verifier: &Path) -> Vec<u8> {
 }
 
 fn output(root: &Path, out: &Path) -> (u64, u64) {
+    destination_for(root, out, "vp3-")
+}
+
+fn destination_for(root: &Path, out: &Path, prefix: &str) -> (u64, u64) {
     let identity = private(root);
     let name = out.file_name().unwrap().to_str().unwrap();
     let label = name
-        .strip_prefix("vp3-")
+        .strip_prefix(prefix)
         .and_then(|s| s.strip_suffix(".jsonl"))
         .unwrap();
     assert!(
@@ -210,15 +217,36 @@ fn settings(threads: &str, reverse: Option<&std::ffi::OsStr>) -> Option<(usize, 
 }
 
 pub(crate) fn run() {
+    replay(false);
+}
+
+pub(crate) fn run_bursts() {
+    replay(true);
+}
+
+fn replay(burst: bool) {
     assert!(!env::vars_os().any(|(key, _)| key.as_bytes().starts_with(b"NEXA_LAB_")));
-    let root = PathBuf::from(env::var_os("NEXA_VP3_ROOT").unwrap());
-    let out = PathBuf::from(env::var_os("NEXA_VP3_OUT").unwrap());
+    let (name, other) = if burst {
+        ("VT2", b"NEXA_VP3_")
+    } else {
+        ("VP3", b"NEXA_VT2_")
+    };
+    assert!(!env::vars_os().any(|(key, _)| key.as_bytes().starts_with(other)));
+    let root = PathBuf::from(env::var_os(format!("NEXA_{name}_ROOT")).unwrap());
+    let out = PathBuf::from(env::var_os(format!("NEXA_{name}_OUT")).unwrap());
     let (threads, reverse) = settings(
-        &env::var("NEXA_VP3_THREADS").unwrap(),
-        env::var_os("NEXA_VP3_REVERSE").as_deref(),
+        &env::var(format!("NEXA_{name}_THREADS")).unwrap(),
+        env::var_os(format!("NEXA_{name}_REVERSE")).as_deref(),
     )
     .unwrap();
-    let identity = output(&root, &out);
+    let check = || {
+        if burst {
+            destination_for(&root, &out, "vt2-")
+        } else {
+            output(&root, &out)
+        }
+    };
+    let identity = check();
     let bank = root.join("ma1-bank-a");
     let source = private(&bank);
     let cases = inventory(&bank);
@@ -228,18 +256,30 @@ pub(crate) fn run() {
     init_cpu().unwrap();
     let data = {
         let mut model = Parakeet::lab_encoder_threads(&verifier, threads).unwrap();
-        measure(&mut model, crops, threads, reverse).unwrap()
+        if burst {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(bursts::measure(model, crops, threads, reverse))
+                .unwrap()
+        } else {
+            measure(&mut model, crops, threads, reverse).unwrap()
+        }
     };
-    assert_eq!(std::str::from_utf8(&data).unwrap().lines().count(), CLIPS);
+    assert_eq!(
+        std::str::from_utf8(&data).unwrap().lines().count(),
+        if burst { CLIPS + 3 } else { CLIPS }
+    );
 
-    assert_eq!(output(&root, &out), identity);
+    assert_eq!(check(), identity);
     let mut tmp = tempfile::NamedTempFile::new_in(&root).unwrap();
     assert_eq!(tmp.as_file().metadata().unwrap().mode() & 0o777, 0o600);
     tmp.write_all(&data).unwrap();
     tmp.as_file().sync_all().unwrap();
     inputs(&root, &verifier);
     recheck(&bank, source);
-    assert_eq!(output(&root, &out), identity);
+    assert_eq!(check(), identity);
     tmp.persist_noclobber(out).unwrap();
 }
 

@@ -708,6 +708,13 @@ fn synthetic_verifier_cpu() {
 
 #[cfg(feature = "voice-lab")]
 #[test]
+#[ignore = "VT2, four simultaneous synthetic calls to a single offline verifier"]
+fn synthetic_verifier_bursts() {
+    dual_phase::verifier_cpu::run_bursts();
+}
+
+#[cfg(feature = "voice-lab")]
+#[test]
 #[ignore = "VP2, CPU verifier on pinned synthetic H90 crops only"]
 fn synthetic_verifier_phase() {
     reject_quiet_trigger();
