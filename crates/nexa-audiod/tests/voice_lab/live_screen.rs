@@ -109,10 +109,12 @@ mod tests {
             sha,
             "8420aea5dc4ed61a070cf3b395ea23f585a7ca727d8bf639e1be9ab5210f8559"
         );
-        let corpus: Vec<(&str, Option<&str>)> = serde_json::from_slice(&raw).unwrap();
+        // Escaped controls in the negative cases need an owned string.
+        let corpus: Vec<(String, Option<String>)> = serde_json::from_slice(&raw).unwrap();
         assert_eq!(corpus.len(), 56_011);
         let mut accepted = 0;
         for (index, (shadow, target)) in corpus.into_iter().enumerate() {
+            let (shadow, target) = (shadow.as_str(), target.as_deref());
             assert!(shadow.len() <= 1024);
             assert_eq!(live_words::literal(shadow), target, "literal at {index}");
             assert_eq!(
