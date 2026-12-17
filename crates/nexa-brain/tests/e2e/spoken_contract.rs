@@ -20,6 +20,9 @@ enum Feedback {
     Requested,
     StillCooling,
     SceneAtHalf,
+    FortyWithStalePercent,
+    HalfWithRequestedPercent,
+    PercentOnly,
 }
 
 async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
@@ -32,7 +35,17 @@ async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
         .respond_with(move |r: &wiremock::Request| {
             let value = brightness.load(Ordering::SeqCst);
             let power = if value == 0 { "off" } else { "on" };
-            let attrs = json!({"supported_color_modes":["brightness"],"brightness":value});
+            let mut attrs = json!({"supported_color_modes":["brightness"],"brightness":value});
+            if value != 0 {
+                match feedback {
+                    Feedback::FortyWithStalePercent => attrs["brightness_pct"] = json!(70),
+                    Feedback::HalfWithRequestedPercent => attrs["brightness_pct"] = json!(40),
+                    Feedback::PercentOnly => {
+                        attrs = json!({"supported_color_modes":["brightness"],"brightness_pct":60});
+                    }
+                    _ => (),
+                }
+            }
             let mut group = attrs.clone();
             group["entity_id"] = json!([LAMP]);
             let air = if mode.load(Ordering::SeqCst) {
@@ -69,10 +82,9 @@ async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
         .await;
     for (pct, raw) in [(40, 102), (80, 204)] {
         let level = level.clone();
-        let observed = if pct == 80 && feedback == Feedback::SceneAtHalf {
-            128
-        } else {
-            raw
+        let observed = match (pct, feedback) {
+            (80, Feedback::SceneAtHalf) | (40, Feedback::HalfWithRequestedPercent) => 128,
+            _ => raw,
         };
         Mock::given(method("POST"))
             .and(path("/api/services/light/turn_on"))
@@ -305,6 +317,10 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
                     (feedback, action),
                     (Feedback::StillCooling, Change::ClimateOff)
                         | (Feedback::SceneAtHalf, Change::Reading)
+                        | (
+                            Feedback::HalfWithRequestedPercent | Feedback::PercentOnly,
+                            Change::Forty
+                        )
                 ) {
                     action.verify(r, "accepted");
                     verify_reread(&ha, &r.effects[0].entity_id).await?;
@@ -320,10 +336,90 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
         assert_eq!(posts(&ha).await?, sent, "{text}");
         assert!(h.queries.try_recv().is_err(), "{text}");
     }
+    let expected = match feedback {
+        Feedback::FortyWithStalePercent => Some(40),
+        Feedback::HalfWithRequestedPercent => Some(50),
+        Feedback::PercentOnly => Some(60),
+        _ => None,
+    };
+    if let Some(level) = expected {
+        let view = h
+            .client
+            .get_home_catalog(v1::GetHomeCatalogRequest {
+                actor: Some(actor(Role::Home, &[P::HomeRead])),
+            })
+            .await?
+            .into_inner();
+        assert!(!view.stale);
+        for id in [LIGHT, LAMP] {
+            let row = view
+                .entities
+                .iter()
+                .find(|e| e.entity_id == id)
+                .ok_or("missing light")?;
+            assert!(row.available && row.state == "on", "{id}");
+            assert_eq!(row.brightness_pct, Some(level), "{id}");
+        }
+    }
     drop(events);
     h.stop().await?;
     assert_eq!(posts(&ha).await?, sent);
     Ok(())
+}
+
+// F53. The action receipt and the answer to a later, independent state
+// question must agree with the same post-dispatch native observation.
+async fn compare_level(feedback: Feedback, answer: &str, observed: &str) -> Result {
+    run_with(
+        feedback,
+        &[
+            (
+                DESK,
+                "Nexa, poné la luz al 40 por ciento.",
+                HOME,
+                answer,
+                Some(Change::Forty),
+            ),
+            (
+                "hall",
+                "Nexa, ¿cómo está la luz del escritorio?",
+                HOME,
+                observed,
+                None,
+            ),
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_confirmed_level_overrides_a_stale_percentage_in_voice_and_panel() -> Result {
+    compare_level(
+        Feedback::FortyWithStalePercent,
+        "En el escritorio, la luz está al 40 por ciento.",
+        "La luz está encendida al 40 por ciento.",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_echoed_request_cannot_hide_a_different_native_level() -> Result {
+    compare_level(
+        Feedback::HalfWithRequestedPercent,
+        "Mandé la orden.",
+        "La luz está encendida al 50 por ciento.",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_percentage_only_is_displayable_but_does_not_confirm_the_action() -> Result {
+    compare_level(
+        Feedback::PercentOnly,
+        "Mandé la orden.",
+        "La luz está encendida al 60 por ciento.",
+    )
+    .await
 }
 
 #[tokio::test]
