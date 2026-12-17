@@ -14,6 +14,8 @@ use nexa_proto::v1::{
 use tokio::time::Instant;
 use tonic::Status;
 
+mod medial;
+
 /// Only the display state changes. Keep the parent's metadata, limits and
 /// grants. Never report its old dimmer/temperature after a member update.
 pub(super) fn project_group(
