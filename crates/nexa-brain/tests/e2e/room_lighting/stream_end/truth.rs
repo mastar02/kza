@@ -6,6 +6,8 @@ use tokio::sync::Notify;
 
 #[path = "truth/orders.rs"]
 mod orders;
+#[path = "truth/topics.rs"]
+mod topics;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Route {
@@ -185,7 +187,7 @@ async fn deliver(
             delta(&mut socket, sample.first).await?;
         }
         if !sample.second.is_empty() {
-            assert!(sample.first.len() > 24 && sample.first.ends_with('.'));
+            assert!(sample.first.len() > 24 && sample.first.ends_with(['.', '?']));
             if let Ok(input) = tokio::time::timeout(Duration::from_secs(1), h.spoken.recv()).await {
                 early = Some(input.ok_or("synthesis channel closed")?);
             }
