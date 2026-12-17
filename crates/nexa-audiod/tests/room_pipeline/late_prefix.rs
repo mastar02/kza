@@ -11,11 +11,31 @@ const BODY: f32 = 0.0625;
 const UNKNOWN: f32 = -0.0025;
 const BORDER: f32 = -0.0015;
 
-struct Scores;
+const BANK: f32 = -0.03125;
+const FAINT_VOICE: f32 = -0.003;
+
+#[derive(Default)]
+struct Scores {
+    extra: f32,
+}
+
+struct ShadowLength(Arc<AtomicUsize>);
+
+impl ShadowStt for ShadowLength {
+    fn transcribe(&mut self, samples: &[f32]) -> Result<String, AudioError> {
+        self.0.store(samples.len(), Ordering::Relaxed);
+        Ok(String::new())
+    }
+}
 
 impl WakeEngine for Scores {
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        self.extra = if samples[0] == BANK { 0.95 } else { 0. };
         Ok(if samples[0] == TRIGGER { 0.9 } else { 0. })
+    }
+
+    fn additional_score(&self) -> Option<f32> {
+        Some(self.extra)
     }
 }
 
@@ -24,7 +44,8 @@ impl VadEngine for Scores {
         Ok(match samples[0] {
             UNKNOWN => f32::NAN,
             BORDER => 0.20,
-            WORD | BODY | TRIGGER => 0.9,
+            FAINT_VOICE => 0.35,
+            WORD | BODY | TRIGGER | BANK => 0.9,
             WEAK => 0.13,
             _ => 0.01,
         })
@@ -38,12 +59,11 @@ fn onset() -> [f32; 24] {
     levels
 }
 
-// Red fixture: both arms use the unchanged pipeline until the opt-in exists.
-fn candidate<T>(pipeline: T) -> T {
-    pipeline
+async fn trial(history: &[f32], enabled: bool, kept: usize, marked: bool) {
+    capture(history, enabled, kept, marked, [BODY; 6]).await;
 }
 
-async fn trial(history: &[f32], enabled: bool, kept: usize, marked: bool) {
+async fn capture(history: &[f32], enabled: bool, kept: usize, marked: bool, body: [f32; 6]) {
     let (_, service) = services();
     let mut events = service
         .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
@@ -52,20 +72,27 @@ async fn trial(history: &[f32], enabled: bool, kept: usize, marked: bool) {
         .into_inner();
     let (tx, source) = mpsc::channel(16);
     let (stop, shutdown) = watch::channel(false);
-    let pipeline = RoomPipeline::new(&room("living"), FrameSource(source), Scores, Scores, 0.40);
+    let pipeline = RoomPipeline::new(
+        &room("living"),
+        FrameSource(source),
+        Scores::default(),
+        Scores::default(),
+        0.40,
+    );
     let pipeline = if enabled {
-        candidate(pipeline)
+        pipeline.with_lab_late_prefix()
     } else {
         pipeline
     };
+    let observed = Arc::new(AtomicUsize::new(0));
     let task = tokio::spawn(pipeline.run(
         service.clone(),
-        Arc::new(SharedShadow::new(SilentShadowStub)),
+        Arc::new(SharedShadow::new(ShadowLength(observed.clone()))),
         shutdown,
     ));
     let mut input = history.to_vec();
     input.push(TRIGGER);
-    input.extend([BODY; 6]);
+    input.extend(body);
     let end = input.len() + 8;
     input.extend([BACKGROUND; 12]);
     let clip = tokio::time::timeout(Duration::from_secs(5), async {
@@ -99,6 +126,11 @@ async fn trial(history: &[f32], enabled: bool, kept: usize, marked: bool) {
     assert_eq!(clip.leading_speech_cut, marked);
     assert!(clip.audio_start_bound_unix_ms > 0);
     assert!(clip.audio_start_bound_unix_ms <= clip.captured_at_unix_ms);
+    let baseline = if kept >= 20 { 20 } else { 15 };
+    assert_eq!(
+        observed.load(Ordering::Relaxed),
+        (end - history.len() + baseline) * FRAME_SAMPLES
+    );
     let expected: Vec<_> = input[history.len() - kept..end]
         .iter()
         .flat_map(|&level| std::iter::repeat_n(level, FRAME_SAMPLES))
@@ -149,6 +181,7 @@ async fn no_margin_across_uncertain_quiet_or_a_detached_weak_syllable() {
         (17, UNKNOWN),
         (11, BACKGROUND),
         (5, WORD),
+        (6, FAINT_VOICE),
     ] {
         let mut history = onset();
         history[index] = level;
@@ -167,4 +200,24 @@ async fn a_marked_introduction_outside_the_pcm_ring_stays_marked_at_the_old_cut(
     for enabled in [false, true] {
         trial(&history, enabled, 15, true).await;
     }
+}
+
+#[tokio::test]
+async fn preserve_the_original_if_a_bank_timer_is_cancelled_or_vad_fails_after_the_wake() {
+    // Same voiced histories. Only the extra score one frame before W0 differs.
+    let mut history = onset();
+    history[23] = BANK;
+    trial(&history, true, 15, false).await;
+    let mut body = [BODY; 6];
+    body[2] = UNKNOWN;
+    capture(&onset(), true, 15, false, body).await;
+}
+
+#[tokio::test]
+async fn the_first_voice_must_be_within_four_retained_frames() {
+    let mut history = onset();
+    history[9..12].fill(BACKGROUND);
+    trial(&history, true, 19, false).await;
+    history[12] = BACKGROUND;
+    trial(&history, true, 15, false).await;
 }
