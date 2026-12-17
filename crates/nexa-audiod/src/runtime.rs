@@ -37,6 +37,8 @@ mod incomplete;
 mod lab_probe;
 #[cfg(feature = "voice-lab")]
 mod lab_screen;
+#[cfg(feature = "voice-lab")]
+mod lab_verifier;
 mod onset_debt;
 mod prefix_time;
 #[cfg(test)]
@@ -45,6 +47,8 @@ mod probe_queue;
 pub use lab_probe::LabProbeRearm;
 #[cfg(feature = "voice-lab")]
 pub use lab_screen::LabProbeScreen;
+#[cfg(feature = "voice-lab")]
+pub use lab_verifier::LabBurst;
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
@@ -2070,6 +2074,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     );
     reset_room_models(inference).await?;
 
+    #[cfg(feature = "voice-lab")]
+    let prefix_progress = arbiter.prefix_progress(&room.room_id, epoch);
     let mut noise = NoiseFloorTracker::default();
     #[cfg(feature = "voice-lab")]
     let observe_room = arbiter.room_veto_enabled();
@@ -2172,6 +2178,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // transport failure, never as an endpoint rejection that would
             // release a competing room's reserve. Keep guard/cooldown state.
             tails.gap();
+            #[cfg(feature = "voice-lab")]
+            if let Some(progress) = &prefix_progress {
+                progress.invalidate();
+            }
             onset.clear();
             #[cfg(feature = "voice-lab")]
             probe.veto();
@@ -2548,6 +2558,18 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         } else {
             true
         };
+        // A peer can exclude this frame only once it can no longer
+        // register a new primary. No use of the read-time fallback.
+        #[cfg(feature = "voice-lab")]
+        let resolved = || {
+            if let Some(progress) = &prefix_progress {
+                progress.resolved(queued_at, (PREROLL_VAD_THRESHOLD..=1.).contains(&speech));
+            }
+        };
+        #[cfg(feature = "voice-lab")]
+        if !wake {
+            resolved();
+        }
         let mut stopped = false;
         if let Some(view) = monitored {
             let evidence = Evidence {
@@ -2842,6 +2864,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 rms.max(voiced_level),
                 lead,
             );
+            #[cfg(feature = "voice-lab")]
+            resolved();
             claim.observe_frame_at(rms, speech, endpoint.level_threshold(), Some(frame_time));
             onset.opened(
                 onset_level,
@@ -3164,6 +3188,17 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
         };
         let verify = recording.kind == UtteranceKind::MultiRateWake;
         let inference = shadow.resolve(gate.clone(), epoch, recording);
+        #[cfg(feature = "voice-lab")]
+        let inference = async {
+            let result = inference.await;
+            if verify
+                && let Ok(Some(reply)) = &result
+                && let Some(proof) = &reply.recording.quiet_proof
+            {
+                proof.wait_prefix(room_id, epoch).await;
+            }
+            result
+        };
         let result = if verify {
             tokio::select! {
                 biased;

@@ -188,6 +188,10 @@ impl QuietProof {
         if state.next_id != self.generation {
             return None;
         }
+        #[cfg(feature = "voice-lab")]
+        if !self.prefix_ready(&state, room, epoch, span.last, now) {
+            return None;
+        }
         state.deliveries.reserve(room, epoch, now, span)
     }
 

@@ -701,6 +701,34 @@ fn synthetic_replay_reference() {
 
 #[cfg(feature = "voice-lab")]
 #[test]
+#[ignore = "VT1, one CPU encoder setting per process on pinned synthetic SF-W2 clips"]
+fn synthetic_verifier_cpu() {
+    dual_phase::verifier_cpu::run();
+}
+
+#[cfg(feature = "voice-lab")]
+#[test]
+#[ignore = "VT2, four simultaneous synthetic calls to a single offline verifier"]
+fn synthetic_verifier_bursts() {
+    dual_phase::verifier_cpu::run_bursts();
+}
+
+#[cfg(feature = "voice-lab")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "VT3, one multi-rate room with three simultaneous primary capture pipelines"]
+async fn synthetic_verifier_rooms() {
+    dual_phase::verifier_cpu::room_load::run(false).await;
+}
+
+#[cfg(feature = "voice-lab")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "VT4-C, unchanged VT3 waves and primary models with the guarded synthetic arbiter"]
+async fn synthetic_verifier_guarded_rooms() {
+    dual_phase::verifier_cpu::room_load::run(true).await;
+}
+
+#[cfg(feature = "voice-lab")]
+#[test]
 #[ignore = "VP2, CPU verifier on pinned synthetic H90 crops only"]
 fn synthetic_verifier_phase() {
     reject_quiet_trigger();

@@ -11,6 +11,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+#[path = "dual_phase/paced_rooms.rs"]
+mod paced_rooms;
+#[path = "dual_phase/verifier_cpu.rs"]
+pub(super) mod verifier_cpu;
+
 // WakeBank has one model type for all slots. Its unused primary slot on
 // the shifted side must not open a model or supply a score to the pipeline.
 struct Slot<W>(Option<W>);
@@ -124,14 +129,18 @@ const ASSETS: [(&str, &str); 5] = [
 ];
 
 fn sha(bytes: &[u8]) -> String {
+    hex(digest(&SHA256, bytes).as_ref())
+}
+
+fn hex(hash: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
-    for byte in digest(&SHA256, bytes).as_ref() {
+    for byte in hash {
         write!(hex, "{byte:02x}").unwrap();
     }
     hex
 }
 
-fn checked(path: &Path, pin: &str, cap: u64) -> Vec<u8> {
+fn bounded(path: &Path, cap: u64) -> (std::io::Take<File>, u64) {
     assert!(path.symlink_metadata().unwrap().is_file());
     assert!(path.canonicalize().unwrap().as_os_str() == path.as_os_str());
     let file = OpenOptions::new()
@@ -142,9 +151,14 @@ fn checked(path: &Path, pin: &str, cap: u64) -> Vec<u8> {
     let stat = file.metadata().unwrap();
     assert!(stat.is_file() && stat.len() <= cap);
     assert!(stat.uid() == geteuid().as_raw() && stat.nlink() == 1);
-    let mut data = Vec::with_capacity(stat.len() as usize);
-    file.take(stat.len() + 1).read_to_end(&mut data).unwrap();
-    assert_eq!(data.len() as u64, stat.len());
+    (file.take(stat.len() + 1), stat.len())
+}
+
+fn checked(path: &Path, pin: &str, cap: u64) -> Vec<u8> {
+    let (mut file, len) = bounded(path, cap);
+    let mut data = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut data).unwrap();
+    assert_eq!(data.len() as u64, len);
     assert!(sha(&data) == pin, "unexpected SF-W2 input");
     data
 }
@@ -305,16 +319,20 @@ pub(super) async fn run() {
     assert_eq!(count, COUNT);
     tmp.as_file().sync_all().unwrap();
     assets(&root);
-    assert_eq!(private(&bank), source);
-    for case in inventory(&bank) {
+    recheck(&bank, source);
+    assert_eq!(destination(&root, &out), identity);
+    tmp.persist_noclobber(out).unwrap();
+}
+
+fn recheck(bank: &Path, source: (u64, u64)) {
+    assert_eq!(private(bank), source);
+    for case in inventory(bank) {
         checked(
             &bank.join(format!("{}.wav", case.id)),
             &case.sha256,
             1 << 20,
         );
     }
-    assert_eq!(destination(&root, &out), identity);
-    tmp.persist_noclobber(out).unwrap();
 }
 
 #[cfg(test)]
