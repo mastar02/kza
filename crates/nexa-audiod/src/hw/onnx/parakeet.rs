@@ -29,6 +29,40 @@ impl Parakeet {
     /// Supply the NeMo 128-bin preprocessor, encoder, decoder-joint and vocabulary
     /// in the configured model directory.
     pub fn open(dir: &Path) -> Result<Self, AudioError> {
+        Self::with_encoder(dir, session)
+    }
+
+    /// VT1: use the ordinary front end and decoder. Only the two synthetic
+    /// multi-threaded CPU arms change the encoder's session options.
+    #[cfg(feature = "voice-lab")]
+    #[doc(hidden)]
+    pub fn lab_encoder_threads(dir: &Path, threads: usize) -> Result<Self, AudioError> {
+        match threads {
+            1 => Self::open(dir),
+            2 | 4 => Self::with_encoder(dir, |path| {
+                Session::builder()
+                    .map_err(adapter)?
+                    .with_execution_providers([super::CPU::default().build().error_on_failure()])
+                    .map_err(adapter)?
+                    .with_intra_threads(threads)
+                    .map_err(adapter)?
+                    .with_inter_threads(1)
+                    .map_err(adapter)?
+                    .with_intra_op_spinning(false)
+                    .map_err(adapter)?
+                    .with_inter_op_spinning(false)
+                    .map_err(adapter)?
+                    .commit_from_file(path)
+                    .map_err(adapter)
+            }),
+            _ => Err(AudioError::Rejected),
+        }
+    }
+
+    fn with_encoder(
+        dir: &Path,
+        open_encoder: impl FnOnce(&Path) -> Result<Session, AudioError>,
+    ) -> Result<Self, AudioError> {
         let features = session(&dir.join("nemo128.onnx"))?;
         let full_precision = dir.join("encoder-model.onnx").is_file()
             && dir.join("decoder_joint-model.onnx").is_file();
@@ -37,7 +71,7 @@ impl Parakeet {
         } else {
             ".int8.onnx"
         };
-        let encoder = session(&dir.join(format!("encoder-model{suffix}")))?;
+        let encoder = open_encoder(&dir.join(format!("encoder-model{suffix}")))?;
         let decoder = session(&dir.join(format!("decoder_joint-model{suffix}")))?;
         let vocabulary = read_vocab(&dir.join("vocab.txt"))?;
         let blank = vocabulary

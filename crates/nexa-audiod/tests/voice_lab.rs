@@ -701,6 +701,13 @@ fn synthetic_replay_reference() {
 
 #[cfg(feature = "voice-lab")]
 #[test]
+#[ignore = "VT1, one CPU encoder setting per process on pinned synthetic SF-W2 clips"]
+fn synthetic_verifier_cpu() {
+    dual_phase::verifier_cpu::run();
+}
+
+#[cfg(feature = "voice-lab")]
+#[test]
 #[ignore = "VP2, CPU verifier on pinned synthetic H90 crops only"]
 fn synthetic_verifier_phase() {
     reject_quiet_trigger();
