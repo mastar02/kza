@@ -54,6 +54,7 @@ struct Row<'a> {
     expires_at: u64,
     kind: &'a str,
     channel_contrast: &'a str,
+    rounding_contrast: &'a str,
     #[serde(borrow)]
     trial_coverage: [Trial<'a>; 4],
     pair_available: bool,
@@ -61,9 +62,15 @@ struct Row<'a> {
 
 impl Row<'_> {
     fn valid(&self) -> bool {
-        let channels = match self.channel_contrast {
-            "missing" => false,
-            "unclassified" | "zero" | "live" | "other" | "equal" => true,
+        // The S16 bound may withhold the observed sign, never reverse it
+        // or break a tie. Neither indicator depends on trial availability.
+        let channels = match (self.channel_contrast, self.rounding_contrast) {
+            ("missing", "missing") => false,
+            ("unclassified", "unclassified")
+            | ("zero", "zero")
+            | ("live", "live")
+            | ("other", "other")
+            | ("live" | "other" | "equal", "clipped" | "indeterminate") => true,
             _ => return false,
         };
         let [live, other, peak, hp100] = &self.trial_coverage;

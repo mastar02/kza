@@ -332,6 +332,7 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
 const PRIVATE_KEYS: &[&str] = &[
     "acoustic_only",
     "channel_contrast",
+    "rounding_contrast",
     "trial_coverage",
     "pair_available",
     "trial_state",
@@ -507,6 +508,7 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
     for key in [
         "acoustic_only",
         "channel_contrast",
+        "rounding_contrast",
         "trial_coverage",
         "pair_available",
         "trial_state",
@@ -546,6 +548,7 @@ fn only_private_capture_pages_can_project_signal_levels() {
     for field in [
         "acoustic_only",
         "channel_contrast",
+        "rounding_contrast",
         "trial_coverage",
         "pair_available",
         "trial_state",
