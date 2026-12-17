@@ -103,6 +103,27 @@ MARGIN_FILES = {
     "prefix_guard.rs": "112640540ad8128fd2d042825e31e54ef4fa1dcd4120dd2414e5d919d601a1d4",
     "prefix_guard/causes.rs": "5c13e632ca4bb1dcdc9c9a577a11fd55fb25089455e443d657532478b67c10c2",
 }
+# 090db91b. HF25 binds the exact half-frame measurement to a private
+# grant. Its cap-only trailer and the new watch checks must belong to
+# the same producer. HF6 still evaluates synthetic HF5 windows only.
+CAPPED_BASE = "c5b470b1bfc1d9b9546266524ae1fd4696c5f9ba6c85646a26a7fd4e6583078a"
+CAPPED_FILES = {
+    **MARGIN_FILES,
+    "channel_comparison.rs": "327b2b154a8debf0afee843a6625003c35b721d6308d91e02898e333d33997dd",
+    "channel_comparison/other.rs": "8f53752034835f75c603025f81c311fd72b94ceb37091d43029980376d8b2bd1",
+    "channel_comparison/s16.rs": "a9d6c920f142919c6424f8f038608377b866060d154aee9635d9fb5e93aa1e4d",
+    "paired.rs": "8a7beba7c81d15017e4466285b4295cf5515dfd024aa7597d22d8bdf14020d35",
+    "paired/incomplete.rs": "0fe8250952dbb228444e1a37b79469a4c22734ba022302addfbf4a7b5f7f73f7",
+    "paired/incomplete/levels.rs": "9d5943264bd661d48650a484658e3336eeca372777b16e6941b3d4993ede446e",
+    "paired/transport.rs": "1d6d14a9545b9b985732ba3925bb45de0a327de180dc0822a9ba7cbcee2e8d3e",
+    "runtime.rs": "08a68c9eaa54e52ce69911aa6272c831bea06d87f5d8e451fbfdd3a8a88c22b3",
+    "runtime/incomplete.rs": "64c49863a5d29a44f1e66585d6d91bc585c05b81d394a98b8004054b9f8bfbc4",
+}
+CAPPED_WIRE = {
+    "crates/nexa-proto/proto/nexa/v1/review_ingress.proto": "7082c64a5fe0cf130d1d04b783b7954fd6b8513b14c9dda3c463ee560c415078",
+    "crates/nexa-proto/src/pair/incomplete.rs": "17f6d240c40bf8184a3c64e6b06631c78464b6695314aa25ff96e097a6ce9cd4",
+    "crates/nexa-proto/src/review_wire.rs": "966f9df1e29847a4fa057ea697e41ef870a628b6b79f2fa463b4cddcb09e827d",
+}
 ORT = "1.24.3"
 ITEMS = {
     0: "on",
@@ -135,6 +156,7 @@ def _source():
         )
     ]
     paths.extend([exp.LAB / "peer_voice.py", exp.LAB / "PEER_VOICE.md"])
+    require(all(p.is_file() and not p.is_symlink() for p in paths), "hf6_hf5")
     baseline = {p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in paths}
     signature = sha(encode(baseline))
     additions = {
@@ -144,6 +166,7 @@ def _source():
         QUEUE_BASE: QUEUE_FILES,
         RESET_BASE: RESET_FILES,
         RECHECK_BASE: RESET_FILES,
+        CAPPED_BASE: CAPPED_FILES,
     }
     if signature in additions:
         files = additions[signature]
@@ -152,8 +175,10 @@ def _source():
             require(runtime.is_file() and not runtime.is_symlink(), "hf6_raw")
             if exp.digest(runtime) == MARGIN_FILES["runtime.rs"]:
                 files = MARGIN_FILES
-        for relative, pin in files.items():
-            path = base / relative
+        expected = {base / name: pin for name, pin in files.items()}
+        if signature == CAPPED_BASE:
+            expected.update({exp.ROOT / name: pin for name, pin in CAPPED_WIRE.items()})
+        for path, pin in expected.items():
             require(
                 path.is_file() and not path.is_symlink() and exp.digest(path) == pin,
                 "hf6_raw",
