@@ -5,6 +5,8 @@
 mod house;
 #[path = "function_grid/rioplatense.rs"]
 mod rioplatense;
+#[path = "function_grid/state_evidence.rs"]
+mod state_evidence;
 
 use super::*;
 use Goal::*;
