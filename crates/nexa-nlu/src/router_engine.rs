@@ -281,6 +281,16 @@ impl RouterEngine {
         )
     }
 
+    /// This narrow exception to the conditional gate has one permissible
+    /// answer source. A missing or conflicting second reading can bar the
+    /// answer, but cannot turn it back into an ordinary chat question.
+    pub fn indirect_light_request(&self, turn: &RoutedTurn) -> bool {
+        matches!(turn.route, Route::SlowLlm)
+            && self
+                .indirect_light(&turn.decision.normalized_text)
+                .is_some()
+    }
+
     /// Last read-only resolution for an already admitted ordinary turn.
     /// Keep this separate from route(), recovery and unnamed state queries.
     pub fn requested_local_read(

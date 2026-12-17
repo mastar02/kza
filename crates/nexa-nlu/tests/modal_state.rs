@@ -35,6 +35,7 @@ fn check_read(router: &RouterEngine, text: &str, room: &str) {
     assert_eq!(turn.decision.normalized_text, normalize_utterance(text));
     assert_eq!(turn.decision.path, PathType::SlowLlm);
     assert_eq!(turn.route, Route::SlowLlm);
+    assert!(router.indirect_light_request(&turn), "{text}");
     assert!(router.home_state_query(&turn, "living").is_none());
     assert!(router.explicit_state_question(&turn).is_none());
     let expected = Some((
