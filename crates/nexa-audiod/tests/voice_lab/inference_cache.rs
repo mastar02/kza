@@ -996,12 +996,19 @@ const SCREEN_CACHES: [(&str, &str); 3] = [
     ),
 ];
 
+// BA15 is a separate, newly synthesized set with one native acquisition.
+// Do not extend the BA14 bit-equivalence claim or the rearm inventory to it.
+const ADDRESSED_CACHE: &str = "ff3e79cdf014ed208e81896783df4c7ebf6ea6348c5d4f80a8b106b095084167";
+
 fn require_screen(subordinate: bool, key: &Key, loaded: Option<&str>) {
     assert!(
         subordinate
             && key.subordinate_heads()
-            && loaded.is_some_and(|pin| SCREEN_CACHES.contains(&(key.manifest.as_str(), pin))),
-        "BA14 requires a subordinate probe and a bit-verified BA1 read cache"
+            && loaded.is_some_and(|pin| {
+                SCREEN_CACHES.contains(&(key.manifest.as_str(), pin))
+                    || (key.manifest == ADDRESSED.0 && pin == ADDRESSED_CACHE)
+            }),
+        "screen requires both subordinate heads and a registered BA14 or BA15 read cache"
     );
 }
 
