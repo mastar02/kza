@@ -1,6 +1,7 @@
 //! RW3. Exercise the actual private review consumer on Tokio's paused clock.
 mod metrics;
 mod overlap;
+mod rw14;
 mod rw4;
 pub(in crate::pipeline::review) mod rw5;
 pub(in crate::pipeline::review) mod rw7;
