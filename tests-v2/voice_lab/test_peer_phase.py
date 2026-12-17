@@ -164,6 +164,21 @@ def _extend(root, monkeypatch):
     )
 
 
+def legacy_readers(monkeypatch):
+    """Reconstruct the complete HF16 reference before varying one component."""
+    base = study.exp.ROOT / "crates/nexa-audiod/src"
+    old = {
+        "paired/incomplete/coverage.rs": "de68cfbfa6580322739239452ddc405063ac0977718d8c20fc158fab90dc4b29",
+        "paired/incomplete/coverage/floor.rs": "5fc67656b42c5c4c22f31ca08aa44a917a0496747107b46392eecf61b8531684",
+        "paired/incomplete/coverage/peer.rs": "f8df96dac502b0ace04ad3c24e425890d6194286f7814a66bb781471bc9191e8",
+        "signal_watchdog.rs": "3ba32f99bc888f4ccb08a9c31432700b0a6e424894f1b83775330d0fb60c3c5f",
+        "channel_comparison.rs": study.MIXED_FILES["channel_comparison.rs"],
+    }
+    pins = {base / key: value for key, value in old.items()}
+    digest = study.exp.digest
+    monkeypatch.setattr(study.exp, "digest", lambda p: pins.get(p) or digest(p))
+
+
 def test_source_rejects_unregistered_native_floor(monkeypatch):
     monkeypatch.setattr(hf, "_source", dict)
     digest = study.exp.digest
@@ -184,6 +199,7 @@ def test_source_rejects_unregistered_native_floor(monkeypatch):
     ],
 )
 def test_soft_counter_requires_the_exact_channel_floor(monkeypatch, floor):
+    legacy_readers(monkeypatch)
     monkeypatch.setattr(hf, "_source", dict)
     key = "crates/nexa-audiod/src/channel_comparison.rs"
     original = study.exp.digest
@@ -208,12 +224,18 @@ def test_soft_counter_requires_the_exact_channel_floor(monkeypatch, floor):
         study._source()
 
 
-@pytest.mark.parametrize("target", tuple(study.MIXED_FILES))
-def test_new_floor_requires_all_the_paired_s16_sources(monkeypatch, target):
+@pytest.mark.parametrize(
+    "legacy,target",
+    [(False, k) for k in study.LIVE_FILES] + [(True, k) for k in study.MIXED_FILES],
+)
+def test_new_floor_requires_all_the_paired_s16_sources(monkeypatch, legacy, target):
+    if legacy:
+        legacy_readers(monkeypatch)
+    expected = study.MIXED_FILES if legacy else study.LIVE_FILES
     monkeypatch.setattr(hf, "_source", dict)
     base = study.exp.ROOT / "crates/nexa-audiod/src"
     info = study._source()["hf6"]
-    for name, pin in study.MIXED_FILES.items():
+    for name, pin in expected.items():
         assert info["crates/nexa-audiod/src/" + name] == pin
     digest = study.exp.digest
     monkeypatch.setattr(
@@ -226,6 +248,7 @@ def test_new_floor_requires_all_the_paired_s16_sources(monkeypatch, target):
 
 
 def test_hf12_floor_cannot_mix_old_and_new_readers(monkeypatch):
+    legacy_readers(monkeypatch)
     monkeypatch.setattr(hf, "_source", dict)
     digest = study.exp.digest
     old = "34c04d793202960c6e22f68ba1fe6aa54f37105715861d4a810aa3c7bce858c3"

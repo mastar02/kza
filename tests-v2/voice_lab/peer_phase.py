@@ -53,6 +53,15 @@ MIXED_FILES = {
     "channel_comparison.rs": "f866b14c2410eae46338bdb68095a19b010fb9f500aec6096cc0e1a2f748211e",
     "paired/incomplete/coverage/floor/mixed.rs": "0fdb76b822c26f7520b635d583eedb28dc8b66d07487bcf8b47e492363040340",
 }
+# 1ba8b501. The warm live VAD is attached in the capture loop. Pin both
+# the exact source of the observation and its 25-frame classification.
+LIVE_BASE = "a08e5fda093555cc66e19757122a933a5b2a8fd78d796ffff3c68224a2bc892a"
+LIVE_FILES = {
+    **MIXED_FILES,
+    "channel_comparison.rs": "19b189a9049f2c0c8d8019cef3f92c466908032c8ff0d65298422d9bce952eec",
+    "paired/incomplete/coverage/floor/activity.rs": "9765128ff55f946350eb96cd8dfda6d19e78cb76561e9438c9d2b189f355443d",
+    "runtime.rs": "3f2ffd18e7f1d0e157e9ddb72e13a0576458b01f639dd2a99f62d077d9b48883",
+}
 ORT = "1.24.3"
 ITEMS = {
     0: "on",
@@ -87,8 +96,9 @@ def _source():
     paths.extend([exp.LAB / "peer_voice.py", exp.LAB / "PEER_VOICE.md"])
     baseline = {p.relative_to(exp.ROOT).as_posix(): exp.digest(p) for p in paths}
     signature = sha(encode(baseline))
-    if signature in (RAW_BASE, MIXED_BASE):
-        files = MIXED_FILES if signature == MIXED_BASE else RAW_FILES
+    additions = {RAW_BASE: RAW_FILES, MIXED_BASE: MIXED_FILES, LIVE_BASE: LIVE_FILES}
+    if signature in additions:
+        files = additions[signature]
         for relative, pin in files.items():
             path = base / relative
             require(
