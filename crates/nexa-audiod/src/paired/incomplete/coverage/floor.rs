@@ -1,10 +1,12 @@
-//! HF4–HF16. Only totals in a complete grant-bound coverage block can be read.
+//! HF4–HF18. Only totals in a complete grant-bound coverage block can be read.
 use super::Floor;
 use crate::channel_comparison::{Frame, Totals};
 use crate::dsp::FRAME_SAMPLES;
 use crate::signal_watchdog::RUN_FRAMES;
 use nexa_proto::v1::{PrivateChannelFloor, PrivatePeerVoice};
 
+mod activity;
+pub(super) use activity::Activity;
 mod mixed;
 mod raw;
 
@@ -38,9 +40,14 @@ pub(super) struct Meter {
     pub(super) totals: PrivateChannelFloor,
     batch: Option<Totals>,
     edge: mixed::Edge,
+    recent: activity::Recent,
 }
 
 impl Meter {
+    pub(super) fn live_in(&self, band: Band) -> Option<Activity> {
+        self.recent.activity(band)
+    }
+
     /// No PCM here. Retain only the authenticated span of the most recent
     /// non-overlapping 25-frame interval within this uninterrupted run.
     pub(super) fn interval(
@@ -58,19 +65,24 @@ impl Meter {
                 self.totals.soft_voice = None;
                 self.totals.raw_pairs = None;
                 self.totals.mixed_voice = None;
+                self.totals.voice_pairs = None;
                 self.edge.clear();
             }
+            self.recent = activity::Recent::default();
             self.soft_consecutive = 0;
             self.batch = None;
             return None;
         };
         // Account for every admitted pair before either band selects a window.
         raw::observe(&mut self.totals, frame.s16(level));
+        self.recent.push(frame.private_activity);
         if self.totals.paired_frames == 1 {
             self.totals.mixed_voice = Some(Default::default());
+            self.totals.voice_pairs = Some(activity::empty());
         }
         if self.totals.raw_pairs.is_none() {
             self.totals.mixed_voice = None;
+            self.totals.voice_pairs = None;
             self.edge.clear();
         }
         // A valid pair and a configured peer distinguish a measured zero
@@ -159,6 +171,7 @@ impl Meter {
     fn observe(&mut self, pair: Option<Floor>) {
         let Some(level) = pair else {
             // Discontinuities can arrive directly from the coverage meter.
+            self.recent = activity::Recent::default();
             self.batch = None;
             self.consecutive = 0;
             self.soft_consecutive = 0;
@@ -229,6 +242,7 @@ mod tests {
                     soft_voice: None,
                     raw_pairs: None,
                     mixed_voice: None,
+                    voice_pairs: None,
                 }
             );
             m.observe(None);
@@ -290,6 +304,7 @@ mod tests {
             soft_consecutive: 0,
             batch: None,
             edge: mixed::Edge::default(),
+            recent: activity::Recent::default(),
             totals: PrivateChannelFloor {
                 paired_frames: u64::MAX,
                 low_frames: u64::MAX,
@@ -304,6 +319,7 @@ mod tests {
                 soft_voice: None,
                 raw_pairs: None,
                 mixed_voice: None,
+                voice_pairs: None,
             },
         };
         let before = m.totals;

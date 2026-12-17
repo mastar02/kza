@@ -99,6 +99,7 @@ fn hf12_missing_raw_is_sticky_without_changing_any_window_or_voice_counts() {
             if i >= missing {
                 expected.raw_pairs = None;
                 expected.mixed_voice = None;
+                expected.voice_pairs = None;
             }
             assert_eq!(m.totals, expected);
         }

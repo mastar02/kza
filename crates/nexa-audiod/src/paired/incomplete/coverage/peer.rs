@@ -21,7 +21,13 @@ impl Registration {
             .then(|| (source.ring.clone(), lease.number))
     }
 
-    pub(super) fn try_peer(&self, probe: PrivateProbe, band: Band, totals: Totals) {
+    pub(super) fn try_peer(
+        &self,
+        probe: PrivateProbe,
+        band: Band,
+        totals: Totals,
+        live: Option<super::floor::Activity>,
+    ) {
         let Some(check) = self.hub.peer.clone() else {
             return;
         };
@@ -75,6 +81,9 @@ impl Registration {
             {
                 counts.assessed += 1;
                 counts.speech_like += u64::from(speech);
+                if let Some(activity) = live {
+                    activity.update(&mut meter.floor.totals, band, speech);
+                }
             }
             // Never mutate a closed snapshot. If this window ended the
             // block, its result can first appear in the next full block.

@@ -2403,9 +2403,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     bit,
                     step,
                     quiet_level(occupied, speech, rms),
-                    channels
-                        .zip(registration)
-                        .map(|(frame, source)| (frame.floor(active_low), frame, source)),
+                    channels.zip(registration).map(|(frame, source)| {
+                        (
+                            frame.floor(active_low),
+                            frame.with_private_activity(speech, echo),
+                            source,
+                        )
+                    }),
                 );
             }
         };
