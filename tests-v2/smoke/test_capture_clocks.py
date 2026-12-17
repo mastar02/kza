@@ -297,7 +297,7 @@ def test_fixed_window_and_percentiles():
         w.fit(list(range(150)), [0] * 149)
 
 
-def setup_observation(monkeypatch, fail=None, reading=None):
+def setup_observation(monkeypatch, fail=None, reading=None, *, read_ns=1000):
     now = BASE + w.SECOND
     order = []
 
@@ -308,7 +308,7 @@ def setup_observation(monkeypatch, fail=None, reading=None):
         def read_text(self):
             nonlocal now
             count = (now - BASE) // w.SAMPLE_NS
-            now += 3_000_000 if fail == "round" else 1000
+            now += 3_000_000 if fail == "round" else read_ns
             order.append(self.room)
             index = (len(order) - 1) // 4
             return raw(count) if reading is None else reading(self.room, index, count)
@@ -354,6 +354,28 @@ def test_observe_outputs_only_aggregates(monkeypatch, capsys):
         ]
     )
     s = json.loads(report.out)
+    assert set(s) == set(
+        "schema rounds seconds nominal_hz trigger_spread_ns start_lateness_ns "
+        "round_ns production_authorized_by_report rooms pairs counter_anomaly".split()
+    )
+    curve = set(
+        "span_ns rate_ppm projected_7s_us first_ns last_ns change_ns absolute_error_ns".split()
+    )
+    room_fields = curve | set(
+        "hw_delta app_delta read_ns delay_frames available_frames nonadvancing "
+        "app_nonadvancing delay_below_available counter_alerts hw_jump_steps "
+        "app_jump_steps pointer_rereads max_reread_skew_frames".split()
+    )
+    for pair in s["pairs"].values():
+        assert set(pair) == curve | {"max_spacing_ns", "counter_anomaly"}
+    for room in s["rooms"].values():
+        assert set(room) == room_fields
+    for row in (s, *s["rooms"].values(), *s["pairs"].values()):
+        for key, values in row.items():
+            if key in {"rooms", "pairs"} or not isinstance(values, dict):
+                continue
+            assert set(values) == {"p50", "p95", "p99", "max"}
+            assert all(type(value) is int for value in values.values())
     assert {D.owner, str(D.owner), BASE, str(BASE), "2000000.000000000"}.isdisjoint(
         scalars(s)
     )
@@ -553,6 +575,54 @@ def test_mismatch_cannot_hide_a_fault(monkeypatch, capsys, fault, reason, reads)
     assert w.main(["30"]) == 1 and len(attempts) == reads
     result = capsys.readouterr()
     assert not result.out and result.err == f"PR9 {reason}\n"
+
+
+def test_mismatches_counted_separately_in_one_round_and_later(monkeypatch):
+    # Two rooms disagree in the first round. One repeats later with greater
+    # skew. The three discarded values must leave no trace in the fit.
+    seen = dict.fromkeys(w.ROOMS, 0)
+
+    def reading(room, _index, count):
+        seen[room] += 1
+        skew = {("living", 1): 16, ("hall", 1): -64, ("living", 9): 320}.get(
+            (room, seen[room])
+        )
+        if skew is not None:
+            return raw(count, avail=80 + skew, delay=640)
+        return raw(count)
+
+    order = setup_observation(monkeypatch, reading=reading)
+    result = w.observe(30)
+    assert len(order) == 607 and result["round_ns"]["max"] == 6000
+    assert result["counter_anomaly"] is False
+    for room, row in result["rooms"].items():
+        assert (row["pointer_rereads"], row["max_reread_skew_frames"]) == {
+            "living": (2, 320),
+            "hall": (1, 64),
+        }.get(room, (0, 0))
+        assert row["delay_frames"]["max"] == 96
+        assert row["available_frames"]["max"] == 80
+
+
+@pytest.mark.parametrize("cost", [2_000_000, 2_000_001])
+def test_round_budget_includes_the_discarded_read(monkeypatch, cost, capsys):
+    attempted = False
+
+    def reading(room, _index, count):
+        nonlocal attempted
+        if room == "hall" and not attempted:
+            attempted = True
+            return raw(count, avail=64)
+        return raw(count)
+
+    order = setup_observation(monkeypatch, reading=reading, read_ns=cost)
+    if cost == 2_000_000:
+        assert w.observe(30)["round_ns"]["max"] == 10_000_000
+        assert len(order) == 605
+    else:
+        assert w.main(["30"]) == 1 and len(order) == 5
+        result = capsys.readouterr()
+        assert not result.out and result.err == "PR9 round\n"
 
 
 def test_cli_errors_are_discrete(monkeypatch, capsys):
