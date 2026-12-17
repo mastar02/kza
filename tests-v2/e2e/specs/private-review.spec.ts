@@ -433,7 +433,9 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
     const replay = { primary_peak: 0.5, probe_peak: 0.95, primary_ms: 80, probe_ms: 480 }
     const done = { status: 'done', text: row.text, guess: row.evaluation.first, replay }
     // Alternating S16 endpoints, quiet second channel and a legacy reading with no levels.
-    expect(route.request().postDataJSON()?.signal_windows).toBe(true)
+    expect(route.request().postDataJSON()).toMatchObject({
+      signal_windows: true, trial_voice: true, turn_signals: true, voice_bounds: true, signal_bands: true,
+    })
     const samples = 32000
     const loud = { blocks: 100, quiet: 0, strong: 100, near_full: 100, gap_runs: 0, gap_blocks: 0, max_gap: 0 }
     const quiet = { ...loud, quiet: 100, strong: 0, near_full: 0 }
@@ -446,7 +448,7 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
     row.channels = { live_channel: 0, frames: 25, voice_frames: 12, background_frames: 8,
       power_ratio_db: [0, null], clipped_samples: [samples, 0], zero_frames: [0, 25] }
     row.signal_trials = {
-      neutral: { ...done, levels: { ...full, windows: loud } },
+      neutral: { ...done, levels: { ...full, windows: loud, bands: [0, 0, 0, 100] } },
       other_neutral: { status: 'unavailable', failure: 'empty', text: null, guess: null,
         replay: { ...replay, primary_peak: 0, probe_peak: 0 }, levels: { ...silent, windows: quiet } },
       peak: { ...done, levels: { ...full, peak_abs: 24576, rms_floor: 24575, near_full: 0, rails: 0 } },
@@ -460,8 +462,10 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
   const table = levels.getByRole('table', { name: /Señal antes de transcribir.*32\.000 muestras/ })
   const windows = levels.locator('details.windows')
   const windowSummary = windows.locator('summary')
-  const extra = levels.locator('details.technical:not(.windows) > summary')
-  const cards = levels.locator('details.technical:not(.windows) dl')
+  const bands = levels.locator('details.signal-bands')
+  const breakdown = bands.locator('summary')
+  const extra = levels.locator('details.technical:not(.windows, .signal-bands) > summary')
+  const cards = levels.locator('details.technical:not(.windows, .signal-bands) dl')
   await expect(summary).toHaveText('Niveles del recorte · 3 de 4 variantes')
   await expect(levels.locator('table, dl')).toHaveCount(0)
   const extraRequests = watchExtraRequests(page)
@@ -478,6 +482,15 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
   await expect(table.getByRole('row').filter({ hasText: 'Pasaaltos' })).toContainText('Sin medición')
   await expect(levels).toContainText('Toca un extremo digital')
   await expect(levels.locator('audio, video, a, button, form, .outcome')).toHaveCount(0)
+  await page.keyboard.press('Tab')
+  await expect(breakdown).toBeFocused()
+  await expect(breakdown).toHaveText('Energía por banda de frecuencia · 1 de 4 variantes')
+  await expect(bands.locator('dl, svg')).toHaveCount(0)
+  await page.keyboard.press('Space')
+  await expect(bands.locator('dd')).toHaveText(['0 %', '0 %', '0 %', '100 %'])
+  await expect(bands.locator('dt').last()).toHaveText('4.000 a 8.000 Hz')
+  await expect(bands.getByText('Sin medición por banda')).toHaveCount(2)
+  await expect(bands).toContainText('Cero digital')
   await page.keyboard.press('Tab')
   await expect(windowSummary).toBeFocused()
   await expect(windowSummary).toHaveText('Bloques de 20 ms · 2 de 4 variantes')
@@ -498,10 +511,33 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
     await page.setViewportSize({ width, height: 840 })
     await expect(cards.last()).toBeVisible()
     expect(await levels.evaluate(node => {
-      const parts = [node, ...node.querySelectorAll('summary, table, th, td, .measure, dl, dt, dd')]
+      const parts = [node, ...node.querySelectorAll('summary, table, th, td, .measure, dl, dt, dd, .signal-bands p')]
       return parts.every(el => {
         const box = el.getBoundingClientRect()
         return box.left >= 0 && box.right <= window.innerWidth && el.scrollWidth <= el.clientWidth
+      })
+    })).toBe(true)
+    // SVG scroll metrics can be zero even when painted. Check the actual
+    // track and fill in each cell, plus the line boxes of the number and %.
+    expect(await bands.locator('dd').evaluateAll(cells => {
+      if (cells.length !== 4) return false
+      const tracks = cells.map(cell => cell.querySelector('svg')!)
+      const width = tracks[0]!.getBoundingClientRect().width
+      return cells.every((cell, i) => {
+        const svg = tracks[i]!
+        const box = cell.getBoundingClientRect()
+        const track = svg.getBoundingClientRect()
+        const fill = svg.querySelector('rect')!.getBoundingClientRect()
+        const label = document.createRange()
+        label.setStartAfter(svg)
+        label.setEnd(cell, cell.childNodes.length)
+        const text = [...label.getClientRects()].filter(r => r.width > 0)
+        return track.width > 0 && track.height > 0 && Math.abs(track.width - width) < 1 &&
+          track.left >= box.left - 0.5 && track.right <= box.right + 0.5 &&
+          Math.abs(fill.width - (i === 3 ? track.width : 0)) < 0.5 &&
+          label.toString().trim() === (i === 3 ? '100 %' : '0 %') && text.length > 0 &&
+          text.every(r => r.left >= track.right - 0.5 && r.right <= box.right + 0.5 &&
+            Math.abs(r.top - text[0]!.top) < 1)
       })
     })).toBe(true)
   }
@@ -514,13 +550,14 @@ test('Contrasta niveles privados con teclado, sin otra consulta ni desbordes', a
   await summary.click()
   await expect(table).toBeVisible()
   await expect(windows.locator('dl')).toHaveCount(0)
+  await expect(bands.locator('dl, svg')).toHaveCount(0)
   await expect(cards.first()).toBeHidden()
   await extra.click()
   await expect(cards.first()).toBeVisible()
   await expect(display.locator('.signal-pairs')).toHaveCount(1)
   await display.getByRole('button', { name: 'Ocultar transcripciones' }).click()
   await expect(display).toHaveCount(0)
-  await expect(page.locator('.signal-levels, .signal-pairs')).toHaveCount(0)
+  await expect(page.locator('.signal-levels, .signal-pairs, .signal-bands')).toHaveCount(0)
   await expect(page.getByText('Toca un extremo digital')).toHaveCount(0)
   expect(reads).toBe(1)
   expect(extraRequests).toEqual([])
