@@ -380,50 +380,133 @@ fn hf10_incomplete_support_or_mixed_live_input_cannot_report_a_zero() {
     }
 }
 
+fn check_soft_window(
+    (band, totals): (floor::Band, Totals),
+    generation: u64,
+    live: usize,
+    active: u64,
+    peer: u64,
+) {
+    assert_eq!(band, floor::Band::Soft);
+    assert_eq!(totals.generation, generation);
+    let window = totals.report(25 * N).unwrap();
+    assert_eq!(window.live_channel, Some(live as u32));
+    assert_eq!(window.energy[live], active.pow(2) * 25 * N as u64);
+    assert_eq!(window.energy[1 - live], peer.pow(2) * 25 * N as u64);
+}
+
+#[test]
+fn hf10_only_homogeneous_windows_survive_a_raw_switch_at_either_edge() {
+    let first = sample(0, [2; N], 0);
+    // Bypass the registration, reader and demand checks deliberately. This
+    // layer sees no epoch. A forged input at 25 or 50 spoils its batch and
+    // the whole series. At 26 or 51 it starts a separate, homogeneous batch.
+    for (generation, live) in [(5, 1), (6, 0)] {
+        let next = stereo_at(generation, live, [131; N], [394; N]);
+        for (before, expected, complete) in [
+            (24, &[][..], false),
+            (25, &[25, 50, 75][..], true),
+            (49, &[25][..], false),
+            (50, &[25, 50, 75][..], true),
+        ] {
+            let mut m = floor::Meter::default();
+            for i in 1..=75 {
+                let p = if i <= before { first } else { next };
+                let batch = m.interval(Some((p.level, Some(p.frame))));
+                assert_eq!(
+                    batch.is_some(),
+                    expected.contains(&i),
+                    "cut {before}, frame {i}"
+                );
+                if let Some(window) = batch {
+                    if i <= before {
+                        check_soft_window(window, 5, 0, 2, 0);
+                    } else {
+                        check_soft_window(window, generation, live, 131, 394);
+                    }
+                }
+                if !complete && i > before {
+                    assert!(m.totals.soft_voice.is_none());
+                }
+            }
+            assert_eq!(m.totals.soft.unwrap().frames, 75);
+            assert_eq!(
+                m.totals.soft_voice,
+                if complete { unassessed(3) } else { None }
+            );
+            assert_eq!(opportunities(m.totals), (0, 0));
+        }
+    }
+}
+
 #[test]
 fn hf10_gaps_and_generation_changes_require_a_fresh_window() {
-    let input = |generation| {
-        let p = stereo_at(generation, 1, [2; N], [0; N]);
-        Some((p.level, Some(p.frame)))
-    };
-    for cut in ["stereo", "detector", "ordinal", "span", "generation"] {
+    let first = sample(1, [2; N], 0);
+    for (cut, before, old_windows) in [
+        ("stereo", 49, 1),
+        ("detector", 49, 1),
+        ("ordinal", 49, 1),
+        ("span", 24, 0),
+        ("span", 25, 1),
+        ("span", 49, 1),
+        ("span", 50, 2),
+        ("generation", 24, 0),
+        ("generation", 25, 1),
+        ("generation", 49, 1),
+        ("generation", 50, 2),
+    ] {
         let mut m = Meter::default();
         let mut pos = point(0);
         let mut generation = 5;
-        let frame = input(generation);
+        let frame = Some((first.level, Some(first.frame)));
         let next = |m: &mut Meter, pos: &mut Position, generation, pair, floor| {
             pos.number += 1;
             m.measure(generation, *pos, pair, PrimaryStep::Idle, false, floor)
-                .map(|(band, _)| band)
         };
         let pair = Some((false, false));
-        for i in 1..=u64::from(WARM) + 49 {
-            let expected = (i == u64::from(WARM) + 25).then_some(floor::Band::Soft);
-            assert_eq!(next(&mut m, &mut pos, generation, pair, frame), expected);
+        for i in 1..=u64::from(WARM) + before {
+            let batch = next(&mut m, &mut pos, generation, pair, frame);
+            assert_eq!(
+                batch.is_some(),
+                matches!(i.saturating_sub(u64::from(WARM)), 25 | 50)
+            );
+            if let Some(window) = batch {
+                check_soft_window(window, 5, 1, 2, 0);
+            }
         }
+        assert_eq!(m.floor.totals.soft_voice, unassessed(old_windows));
         match cut {
-            "stereo" => assert_eq!(next(&mut m, &mut pos, generation, pair, None), None),
-            "detector" => assert_eq!(next(&mut m, &mut pos, generation, None, frame), None),
+            "stereo" => assert!(next(&mut m, &mut pos, generation, pair, None).is_none()),
+            "detector" => assert!(next(&mut m, &mut pos, generation, None, frame).is_none()),
             "ordinal" => pos.number += 1,
             "span" => pos.span += 1,
             "generation" => generation += 1,
             _ => unreachable!(),
         }
-        let frame = input(generation);
+        // A real change of demand resets the entire meter, even exactly
+        // between batches. A gap in the same grant preserves earlier counts.
+        let second = stereo_at(generation, 1, [131; N], [394; N]);
+        let frame = Some((second.level, Some(second.frame)));
         let warm = if cut == "stereo" { 0 } else { WARM };
         for i in 1..=warm + 25 {
-            let expected = (i == warm + 25).then_some(floor::Band::Soft);
+            let batch = next(&mut m, &mut pos, generation, pair, frame);
             assert_eq!(
-                next(&mut m, &mut pos, generation, pair, frame),
-                expected,
-                "{cut} {i}"
+                batch.is_some(),
+                i == warm + 25,
+                "{cut} after {before} at {i}"
             );
+            if let Some(window) = batch {
+                check_soft_window(window, generation, 1, 131, 394);
+            }
         }
         let old = cut != "generation";
-        assert_eq!(m.floor.totals.soft_voice, unassessed(1 + u64::from(old)));
+        assert_eq!(
+            m.floor.totals.soft_voice,
+            unassessed(1 + if old { old_windows } else { 0 })
+        );
         assert_eq!(
             m.floor.totals.soft.unwrap().frames,
-            if old { 74 } else { 25 }
+            if old { before + 25 } else { 25 }
         );
         assert!(m.closed.is_none());
     }
@@ -458,4 +541,95 @@ fn hf10_a_lost_capability_invalidates_only_future_snapshots_in_the_grant() {
     assert!(final_counts.soft_voice.is_none());
     assert!(final_counts.soft.is_none());
     assert_eq!(opportunities(final_counts), (0, 0));
+}
+
+#[test]
+fn hf10_losing_support_keeps_early_and_sustained_windows_in_the_closed_block() {
+    use floor::Band::{Early, Soft, Sustained};
+
+    let low = sample(0, [1; N], 394);
+    let soft = sample(0, [2; N], 0);
+    let switched = sample(1, [2; N], 0);
+    for fault in [None, Some(switched.frame)] {
+        let mut m = Meter::default();
+        let mut p = point(0);
+        for _ in 0..WARM {
+            p.number += 1;
+            m.advance(5, p, None);
+        }
+        // Two 100-frame low runs bracket the failure. One soft window
+        // was already eligible before HF10 became unavailable.
+        for i in 1..=BLOCK {
+            p.number += 1;
+            let observation = match i {
+                1..=100 | 151..=250 => (low.level, Some(low.frame)),
+                150 => (soft.level, fault),
+                _ => (soft.level, Some(soft.frame)),
+            };
+            // PC2 observes a primary start inside the first soft window.
+            // The start and its quiet flag do not filter stereo observations.
+            let step = if i == 124 {
+                PrimaryStep::Started
+            } else {
+                PrimaryStep::Idle
+            };
+            let sent = m.measure(
+                5,
+                p,
+                Some((i == 124, false)),
+                step,
+                i <= 124,
+                Some(observation),
+            );
+            let expected = match i {
+                25 | 50 | 175 | 200 => Some(Early),
+                75 | 100 | 225 | 250 => Some(Sustained),
+                125 => Some(Soft),
+                _ => None,
+            };
+            assert_eq!(sent.map(|(band, _)| band), expected, "frame {i}");
+            if i == 125 {
+                assert_eq!(m.floor.totals.soft_voice, unassessed(1));
+            }
+            if i >= 150 {
+                // A late callback can no longer find this band.
+                assert!(Soft.counter(&mut m.floor.totals).is_none());
+            }
+        }
+        let closed = m.closed.unwrap();
+        assert_eq!(closed.measured_frames, BLOCK);
+        assert_eq!(closed.starts.unwrap().quiet_observed, 1);
+        let total = closed.channel_floor.unwrap();
+        assert_eq!(total.paired_frames, BLOCK);
+        assert_eq!(
+            (total.low_frames, total.sustained, total.runs),
+            (200, 52, 2)
+        );
+        assert_eq!((total.peer_raised, total.peer_strong), (52, 52));
+        assert_eq!(total.early_voice, unassessed(4));
+        assert_eq!(total.peer_voice, unassessed(4));
+        assert!(total.soft_voice.is_none());
+        assert_eq!(total.soft.map(|s| s.frames), fault.map(|_| 550));
+    }
+}
+
+#[test]
+fn hf10_soft_opportunities_saturate_without_spending_a_different_band() {
+    let p = sample(0, [2; N], 0);
+    let mut m = floor::Meter::default();
+    for i in 1..=50 {
+        let sent = m.interval(Some((p.level, Some(p.frame))));
+        assert_eq!(
+            sent.map(|(band, _)| band),
+            matches!(i, 25 | 50).then_some(floor::Band::Soft)
+        );
+        if i == 1 {
+            assert_eq!(m.totals.soft_voice, unassessed(0));
+            m.totals.soft_voice = unassessed(u64::MAX - 1);
+        }
+        let expected = if i < 25 { u64::MAX - 1 } else { u64::MAX };
+        assert_eq!(m.totals.soft_voice, unassessed(expected));
+    }
+    assert_eq!(opportunities(m.totals), (0, 0));
+    assert_eq!(m.totals.soft.unwrap().frames, 50);
 }
