@@ -2014,6 +2014,50 @@ y [las mediciones de 2.5.46](../research/2026-12-15-nexa-laboratorio-de-voz.md#m
    de rollback de KZA a la versión verificada anterior. Al volver a
    2.5.46 se pierde también el veto nuevo de relatos.
 
+### Comparación por toma, lecturas de seguimiento y planes con dudas
+
+**Estado** `proposed` · 16 de diciembre de 2026 UTC · Nexa 2.5.48.
+
+1. Con visitas, pausar el diagnóstico privado. Antes de detener servicios,
+   consultar en KZA los inventarios, las tres colas de trabajo y la vigencia.
+   Dejar terminar las comparaciones autorizadas que sigan pendientes.
+   Los reinicios borran las claves. No intentar restaurarlas ni sustituir
+   muestras perdidas por conversaciones posteriores.
+2. En la revisión privada distinguir pedido, toma incompleta, captura
+   recuperada, seguimiento y conversación. Identificar recorte, duración,
+   micrófono y, cuando esté disponible, par de canales. No deducir la
+   posición de la persona sólo por el micrófono. Contrastar el nivel
+   de fondo, el de voz, la cantidad de muestras al límite y cualquier
+   intervalo sin señal. Comparar la actividad por cuadro y la primera
+   detección del nombre con las lecturas de texto por separado.
+3. Para un pedido directo, revisar canal activo sin ajuste, normalizado
+   por pico y filtrado a 100 Hz, además del otro canal cuando existe.
+   Los dos ajustes apuntan al 75 % del máximo y limitan la ganancia a
+   cuatro veces. En seguimientos y recuperaciones sólo se reevalúa el
+   canal activo, con las dos opciones de detalle activas. Falta de
+   evidencia, silencio y fracaso técnico son resultados distintos.
+4. Usar **Comparar con una frase conocida** sólo si la referencia se
+   conoce independientemente. Incluye «Nexa, apagá la luz». No elegir
+   la lectura que mejor encaje como referencia. El panel calcula en el
+   navegador sustituciones, omisiones e inserciones. WER puede superar
+   100 %. Una lectura sin palabras se deja sin puntuar. La selección se
+   descarta al cerrar y no se usa para modificar el reconocedor.
+5. Si había un pedido directo, comparar la propuesta de cada lectura
+   con la casa ficticia. Los turnos recuperados y ambientales no obtienen
+   rutas nuevas de ejecución. La ausencia de simulación no indica que
+   una luz estuviera apagada. Para diagnosticar lo que ocurrió en vivo
+   exigir evidencia del destino, la solicitud y la confirmación del estado.
+   No volver a enviar un pedido histórico a la casa.
+6. Ante un plan de luces con preguntas, discurso citado o modos mezclados,
+   revisar también la lectura de contraste. Si el arbitraje deja la sala
+   ambigua, no fijar el destino local por el pico de señal. Ejecutar las
+   regresiones con dobles antes de cambiar estos criterios. Para revertir,
+   conservar la versión anterior, las verificaciones del paquete y el
+   registro de configuración. Recordar el riesgo de las citas en un plan
+   compuesto al considerar la vuelta a 2.5.47.
+
+[Mediciones, límites y sellos de 2.5.48](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2548).
+
 ### Cuando el pedido termina antes de la frase
 
 **Estado** `proposed` · 2026-12-15 · Nexa 2.5.25. Una cita, una negación
