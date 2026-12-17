@@ -18,6 +18,7 @@ import numpy as np
 from nexa_ml.literal_probe import LiteralProbe, LiteralReading
 from nexa_ml.observability import InferenceTiming
 from nexa_ml.offline import OfflineViolationError, assert_offline_effective, reject_remote_source
+from nexa_ml.review_literal import ReviewLiteralProbe
 from nexa_ml.slot import InvalidInputError, ResourceExhaustedError, SlotUnavailableError
 from nexa_ml.trial_voice import Activity, TrialVoice
 from nexa_ml.wake_replay import Peaks, RatePeaks, WakeReplay, valid_base, valid_rates
@@ -34,9 +35,10 @@ _DRAIN_WARN_S = 7.0
 _REPLAY_MAX_S = 2.0
 _TRIAL_REPLAY_MAX_S = 0.350
 _TRIAL_VOICE_MAX_S = 0.080
-# Cold model validation plus inference exceeded 900 ms in WN10-D. The
-# elapsed base and rate views still count against the same two seconds.
-_LITERAL_MAX_S = 1.600
+_LITERAL_MAX_S = 0.900
+_PREPARE_MAX_S = 1.600
+# Leave nine seconds for the primary CPU decode, both views and response margin.
+_DECODE_RESERVE_S = 9.0
 _REPLY_MARGIN_S = 0.1
 _OPTIONS = TranscribeOptions(language="es", beam_size=1, vad_filter=False, initial_prompt=None, hotwords=None)
 
@@ -179,6 +181,45 @@ class ReviewWhisper:
             else:
                 work.native.add_done_callback(lambda _: self._permit.release())
 
+    async def _prepare_literal(self, work: _Operation, replay: ReplayRequest, samples: int) -> bool:
+        probe = self._literal
+        if not isinstance(probe, ReviewLiteralProbe) or probe.ready:
+            return True
+        revoked = replay.revoked
+        if (
+            self._closed
+            or self._executor is None
+            or self._wake is None
+            or not 5120 <= samples <= 112000
+            or replay.include_literal is not True
+            or replay.include_voice is not False
+            or replay.include_rates is not True
+            or revoked is None
+            or revoked.is_set()
+        ):
+            return False
+        remaining = replay.remaining()
+        reserve = _PREPARE_MAX_S + _DECODE_RESERVE_S + _REPLAY_MAX_S + _REPLY_MARGIN_S
+        if remaining is None or not remaining >= reserve:
+            return False
+
+        # Only model bytes on the serial, low-priority lane. This is part
+        # of the RPC deadline. Never pass the request or its PCM to the loader.
+        deadline = time.monotonic() + _PREPARE_MAX_S
+        stopped = threading.Event()
+
+        def stop() -> bool:
+            return self._closed or stopped.is_set() or revoked.is_set() or time.monotonic() >= deadline
+
+        try:
+            work.native = self._executor.submit(probe.prepare, stop=stop)
+            ready = await asyncio.shield(asyncio.wrap_future(work.native))
+            return ready is True and probe.ready and not stop()
+        except Exception:  # Preserve the ordinary read after optional setup failure.
+            return False
+        finally:
+            stopped.set()
+
     async def transcribe(
         self,
         audio: np.ndarray,
@@ -198,6 +239,14 @@ class ReviewWhisper:
                 await asyncio.shield(asyncio.wrap_future(work.native))
             if self._closed or self._model is None:
                 raise SlotUnavailableError("review unavailable")
+            prepared = False
+            if replay is not None and replay.include_literal is True:
+                prepared = await self._prepare_literal(work, replay, len(audio))
+                if self._closed:
+                    raise SlotUnavailableError("review closed")
+                if replay.revoked is not None and replay.revoked.is_set():
+                    replay.status = "cancelled"
+                    raise SlotUnavailableError("review revoked")
             infer = timing.wrap(
                 REVIEW_SLOT_ID, lambda model: transcribe_blocking(model, audio, opts, REVIEW_MODEL_ID)
             )
@@ -212,7 +261,12 @@ class ReviewWhisper:
                 raise SlotUnavailableError("review inference failed") from None
             if replay is not None and self._wake is not None and not self._closed:
                 await self._replay(
-                    work, audio, replay, _REPLAY_MAX_S, include_rates=replay.include_rates is True
+                    work,
+                    audio,
+                    replay,
+                    _REPLAY_MAX_S,
+                    include_rates=replay.include_rates is True,
+                    prepared=prepared,
                 )
             return result
 
@@ -241,6 +295,7 @@ class ReviewWhisper:
         *,
         include_rates: bool = False,
         include_voice: bool = False,
+        prepared: bool = False,
     ) -> None:
         stopped = threading.Event()
         revoked = replay.revoked
@@ -320,7 +375,8 @@ class ReviewWhisper:
                 if len(views) == 2 and (remaining is None or remaining > _REPLY_MARGIN_S):
                     rates = RatePeaks(*views[0], *views[1])
                     if (
-                        replay.include_literal is True
+                        prepared
+                        and replay.include_literal is True
                         and replay.include_voice is False
                         and revoked is not None
                         and self._literal is not None
