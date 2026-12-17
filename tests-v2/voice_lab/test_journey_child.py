@@ -125,9 +125,7 @@ async def invoke(case, out=b"", err=OK, *, test=child.src.TEST, count=8):
 
 def test_parallel_accounting_is_per_pid_and_digest_includes_stderr(rig, capsys):
     cases = ("busy", "memory", "quick", "other")
-    inputs = [
-        case.encode() + b"\r\nFJ1 complete 8\nFJ1 complete 88\n" for case in cases
-    ]
+    inputs = [case.encode() + b"\r\nFJ1 complete 8\n" for case in cases]
 
     async def run():
         async with asyncio.timeout(6):
@@ -175,6 +173,7 @@ def test_exact_stream_limits(rig, capsys):
         ("forged", b"canary ", OK, "fj_native"),
         ("malformed", OK + b" canary\n", OK, "fj_native"),
         ("duplicate", OK + b"\n", OK, "fj_native"),
+        ("overshoot", b"FJ1 complete 9\n", OK, "fj_native"),
         ("excess", b"x" * 4096 + b"\n", OK, "fj_stdout"),
         ("lines", b"\n" * 512, OK, "fj_stdout"),
         ("flood", b"", b"", "fj_stdout"),

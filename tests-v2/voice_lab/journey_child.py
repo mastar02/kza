@@ -34,7 +34,8 @@ async def _output(pipe, count):
             progress = re.fullmatch(rb"FJ1 complete ([1-9][0-9]?)", token)
             if progress:
                 done = int(progress[1])
-                if done <= count and done % 8 == 0:
+                require(done <= count, "fj_native")
+                if done % 8 == 0:
                     print("journey", done, file=sys.stderr, flush=True)
     except (ValueError, asyncio.LimitOverrunError):
         raise Invalid("fj_stdout") from None
@@ -76,12 +77,13 @@ async def _abort(child):
         except (ProcessLookupError, PermissionError):
             pass
 
-    deadline = asyncio.get_running_loop().time() + 5
+    # SIGKILL has already been delivered. Keep ownership through wait4 even
+    # if the kernel takes time to finish the child. The outer campaign owns
+    # the hard stop, not an independent timer that can abandon the PID here.
     cancelled = False
     while True:
         try:
-            async with asyncio.timeout_at(deadline):
-                await _reap(child)
+            await _reap(child)
             break
         except asyncio.CancelledError:
             # A second cancellation must not abandon a waitable child.

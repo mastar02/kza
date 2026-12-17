@@ -56,10 +56,10 @@ def rig(monkeypatch, tmp_path):
 
     @asynccontextmanager
     async def watch():
-        yield ["safe"]
+        yield [dict(elapsed_ns=50), dict(at_ns=252)]
 
     def validate(samples):
-        if samples != ["safe"]:
+        if samples != [dict(elapsed_ns=50), dict(at_ns=252)]:
             raise Invalid("invalid")
 
     @asynccontextmanager
@@ -190,6 +190,7 @@ async def test_shared_slot_distinct_houses_exact_bytes_and_cold_replay(rig):
         "server",
         "launch",
         "same",
+        "span",
     ],
 )
 async def test_even_a_resealed_cross_lane_mismatch_fails(rig, bad):
@@ -240,6 +241,8 @@ async def test_even_a_resealed_cross_lane_mismatch_fails(rig, bad):
             body["binary"]["test"] = src.MARGIN_TEST
         elif bad == "native":
             body["binary"]["sha256"] = "d" * 64
+        elif bad == "span":
+            body["native"]["wall_ns"] += 1
         index.write_bytes(encode(body))
         meta["indices"]["af"] = sha(index.read_bytes())
     doc.write_bytes(encode(meta))
@@ -313,6 +316,52 @@ async def test_failure_cancels_all_other_consumers(rig, monkeypatch):
     assert set(cancelled) == set(rig.paths[1:]) and len(cancelled) == 3
     assert rig.opened == rig.close and not rig.out.exists()
     assert not any(p.exists() for p in rig.paths)
+
+
+@pytest.mark.asyncio
+async def test_drain_timeout_cleans_the_whole_batch(rig, monkeypatch):
+    monkeypatch.setattr(q, "DRAIN_SECONDS", 0.001)
+    with pytest.raises(Invalid, match="^fj_drain$"):
+        await q.run(*rig.args)
+    assert rig.opened == rig.close and not rig.out.exists()
+    assert len(rig.running) == 4 and not any(p.exists() for p in rig.paths)
+
+
+def test_shutdown_cancels_at_an_await_without_losing_ownership(
+    rig, monkeypatch, capsys
+):
+    argv = [
+        "pool",
+        str(rig.root),
+        str(rig.out),
+        "--wt",
+        "x",
+        "--binary",
+        "y",
+        "--batch",
+        "0",
+        "--arm",
+        "reference",
+    ]
+    monkeypatch.setattr(q.resource, "setrlimit", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", argv)
+    called = []
+
+    def remember(loop, sig, handler):
+        assert sig == q.signal.SIGTERM
+        called.append(handler)
+
+    monkeypatch.setattr(asyncio.SelectorEventLoop, "add_signal_handler", remember)
+    monkeypatch.setattr(
+        asyncio.SelectorEventLoop, "remove_signal_handler", lambda *_: True
+    )
+
+    async def cancel(*args, **kwargs):
+        called[0]()
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(q, "run", cancel)
+    assert q.main() == 143 and capsys.readouterr().err == "lp5_interrupted\n"
 
 
 def test_verify_never_executes_and_rejects_options(rig, monkeypatch, capsys):

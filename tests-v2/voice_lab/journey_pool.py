@@ -26,6 +26,7 @@ NATIVE = "3a6093fedb40e308401b08ed462a601244026e51"
 BINARY = "1df3aaf2caf5566b87c2f5dd45a286ecc58391e0c2336fa53b522d3d3790593f"
 ENGINE = "93c7150e39ae15ac8d4160168c92c5a3fdf3ffdb79b12a30caed5351a3310a7d"
 REPORT = "bundle.json"
+DRAIN_SECONDS = 20
 LANES = ("af", "bf", "br", "ar")
 FIRST = {"variant": 0, "reference": 2, "control": 3, "wiring": 0}
 REQUIRED = {"journey_pool.py", "journey_child.py", "journey_gauge.py"}
@@ -151,6 +152,12 @@ def _check_tree(root, out, pin, cases):
             data == encode(_bundle(arm, batch, plan, pins, meta["samples"])),
             "lp5_bundle",
         )
+        # A valid but truncated monitor log must not masquerade as coverage.
+        require(
+            meta["samples"][-1]["at_ns"] - meta["samples"][0]["elapsed_ns"]
+            >= load_ns + max(i["native"]["wall_ns"] for _, _, i in lanes.values()),
+            "lp5_span",
+        )
         require(_stamp(out) == before, "lp5_changed")
         return meta, lanes
 
@@ -186,15 +193,18 @@ async def _clients(root, binary, orders):
                 tasks[name] = group.create_task(
                     child.native(binary, path, env, len(orders[name]), test=_test(name))
                 )
-        async with asyncio.timeout(20):
-            while True:
-                reads = {k: s.snapshot() for k, s in services.items()}
-                if all(
-                    not c["inflight"] and not c["counts"]["pending"]
-                    for c in reads.values()
-                ):
-                    break
-                await asyncio.sleep(0.05)
+        try:
+            async with asyncio.timeout(DRAIN_SECONDS):
+                while True:
+                    reads = {k: s.snapshot() for k, s in services.items()}
+                    if all(
+                        not c["inflight"] and not c["counts"]["pending"]
+                        for c in reads.values()
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
+        except TimeoutError:
+            raise exp.Invalid("fj_drain") from None
         result = {}
         for name, (path, fd, data) in inputs.items():
             require(
@@ -249,6 +259,17 @@ async def run(root, out, wt, binary, arm, batch, *, preflight=False):
     return _publish(root, out, cases, arm, batch, plan, samples, result)
 
 
+async def _acquire(root, out, fields, preflight):
+    # Deliver termination only at a cancellation point, never in the middle
+    # of spawning a Popen or collecting its wait4 result.
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    try:
+        return await run(root, out, *fields, preflight=preflight)
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
 def main():
     p = exp.Parser(allow_abbrev=False)
     p.add_argument("root", type=Path)
@@ -270,10 +291,11 @@ def main():
             print(args.verify)
         else:
             require(all(v is not None for v in fields), "lp5_mode")
-            print(
-                asyncio.run(run(args.root, args.out, *fields, preflight=args.preflight))
-            )
-    except (Exception, KeyboardInterrupt, SystemExit, asyncio.CancelledError) as exc:
+            print(asyncio.run(_acquire(args.root, args.out, fields, args.preflight)))
+    except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+        print("lp5_interrupted", file=sys.stderr)
+        return 130 if isinstance(exc, KeyboardInterrupt) else 143
+    except (Exception, SystemExit) as exc:
         diagnostic = "lp5_failure"
         if (
             type(exc) is exp.Invalid
@@ -295,6 +317,12 @@ def main():
                     "lp5_new",
                     "lp5_files",
                     "lp5_mix",
+                    "lp5_span",
+                    "fj_gauge_budget",
+                    "fj_gauge_changed",
+                    "fj_gauge_time",
+                    "fj_gauge_unavailable",
+                    "fj_gauge_interrupted",
                 }
             )
         ):
@@ -305,5 +333,4 @@ def main():
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, exp.terminate)
     sys.exit(main())
