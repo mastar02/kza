@@ -273,3 +273,17 @@ async fn both_stationary_contrasts_keep_a_clear_speaker_in_either_room() {
         assert_eq!(matrix(change, false).await, (8, 0, 0));
     }
 }
+
+// Every run must still publish exactly one intact primary. Either select
+// the known speaker or preserve the utterance with an ambiguous origin.
+#[tokio::test(start_paused = true)]
+async fn the_step_cannot_give_the_distant_microphone_a_clear_origin() {
+    let (_, _, wrong) = matrix(Change::Step, true).await;
+    assert_eq!(wrong, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_ramp_cannot_give_the_distant_microphone_a_clear_origin() {
+    let (_, _, wrong) = matrix(Change::Ramp, true).await;
+    assert_eq!(wrong, 0);
+}
