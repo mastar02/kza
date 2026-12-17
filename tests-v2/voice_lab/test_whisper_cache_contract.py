@@ -350,3 +350,22 @@ def test_inventory_rechecks_original_unpadded_overlap_and_labels(
     why = "sc2_training_seal" if fault == "label" else "sc2_pcm_overlap"
     with pytest.raises(Invalid, match=f"^{why}$"):
         wc.inventory(root)
+
+
+def test_cli_absent_dependency_keeps_failure_discrete(tmp_path, monkeypatch, capsys):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    out = root / "wla-enc1"
+
+    def missing(package):
+        raise wc.fa.metadata.PackageNotFoundError("synthetic-diagnostic")
+
+    monkeypatch.setattr(
+        wc.exp, "version", lambda args: "" if args[1] == "status" else GIT
+    )
+    monkeypatch.setattr(wc.fa.si, "weights", lambda _: ("sealed",))
+    monkeypatch.setattr(wc.fa.metadata, "version", missing)
+    monkeypatch.setattr(wc.fa, "_model", forbid)
+    assert wc.main([str(root), str(out)]) == 1
+    assert capsys.readouterr() == ("", "wla1_cache_failed\n")
+    assert not list(root.iterdir())
