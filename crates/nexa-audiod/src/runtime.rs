@@ -2164,6 +2164,23 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             read = tokio::time::timeout_at(deadline, consumer.read_comparing(&mut frame[filled..], compare)) => {
                 read.map_err(|error| unavailable("read capture frame", error))?
             }
+            // A burst may finish before the pin read, then leave the consumer
+            // waiting longer than its 250 ms validity. Never wait *on* GPIO:
+            // new samples, timeouts, consent and shutdown all take priority.
+            Some(signal) = FreezeCheck::completed(freeze_check.as_mut()), if filled == 0 => {
+                if !capture_busy.load(Ordering::Acquire)
+                    && current.is_none() && standby.is_none() && provisional.is_none()
+                    && continuation.is_none_or(|(until, _)| Instant::now() >= until)
+                    && !matches!(&non_wake, Some(s) if s.recording.kind == UtteranceKind::FollowUp)
+                    && matches!(service.playback_frame(&zone), Ok(None))
+                    && reboot_limiter.available(Instant::now())
+                    && gate.epoch() == Some(epoch)
+                    && consumer.between_live_frames()
+                {
+                    return Ok(ProcessExit::Frozen(signal));
+                }
+                continue;
+            }
         };
         if count == 0 {
             return Ok(ProcessExit::Stopped);
@@ -2304,7 +2321,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     tracing::warn!(room_id = %room.room_id, reason = signal.reason(),
                         frames = RUN_FRAMES, busy, "XVF3800 frozen input detected");
                 }
-                if check.permitted(!busy && reboot_limiter.available(Instant::now())) {
+                if check.on_frozen(
+                    signal,
+                    !busy && reboot_limiter.available(Instant::now()),
+                    consumer.between_live_frames(),
+                ) && gate.epoch() == Some(epoch)
+                    && consumer.between_live_frames()
+                {
                     return Ok(ProcessExit::Frozen(signal));
                 }
             } else {

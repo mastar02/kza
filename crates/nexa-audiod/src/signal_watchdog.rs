@@ -68,6 +68,7 @@ pub(crate) struct FreezeCheck {
     probe: Option<Arc<dyn DspProbe>>,
     retry: RecoveryBackoff,
     task: JoinSet<Option<Instant>>,
+    corroborated: Option<FrozenSignal>,
 }
 
 impl FreezeCheck {
@@ -76,17 +77,56 @@ impl FreezeCheck {
             probe,
             retry: RecoveryBackoff::default(),
             task: JoinSet::new(),
+            corroborated: None,
         }
     }
 
     pub(crate) fn clear(&mut self) {
+        self.corroborated = None;
         self.retry = RecoveryBackoff::default();
         if !self.task.is_empty() {
             self.task = JoinSet::new();
         }
     }
 
-    pub(crate) fn permitted(&mut self, idle: bool) -> bool {
+    /// The block starting a GPIO check can never authorize its own retirement.
+    /// Once a second identical block has arrived, listen for the reply during
+    /// the gap before the next block as well as polling it on complete frames.
+    pub(crate) fn on_frozen(
+        &mut self,
+        signal: FrozenSignal,
+        idle: bool,
+        at_frontier: bool,
+    ) -> bool {
+        let checking = !self.task.is_empty();
+        if checking && idle && !at_frontier {
+            // Do not consume a completed read while newer PCM, EOF or a
+            // discontinuity is pending. Keep the *original* age bound.
+            // Another complete frozen frame may corroborate this check,
+            // whereas a partial read must never carry a previous proof.
+            self.corroborated = None;
+            return false;
+        }
+        let permitted = self.permitted(idle);
+        self.corroborated = (checking && !self.task.is_empty()).then_some(signal);
+        permitted
+    }
+
+    fn fresh(result: Result<Option<Instant>, tokio::task::JoinError>) -> bool {
+        matches!(result, Ok(Some(at)) if at.elapsed() < Duration::from_millis(250))
+    }
+
+    /// Cancellation-safe in the PCM select. A read, closure or consent change
+    /// can win without taking an entry from the JoinSet.
+    pub(crate) async fn completed(check: Option<&mut Self>) -> Option<FrozenSignal> {
+        let check = check?;
+        let signal = check.corroborated?;
+        let result = check.task.join_next().await?;
+        check.corroborated = None;
+        Self::fresh(result).then_some(signal)
+    }
+
+    fn permitted(&mut self, idle: bool) -> bool {
         if !idle {
             // Even a completed read must be discarded across a busy turn.
             // Keep the cooldown so toggling busy cannot drive USB traffic.
@@ -96,7 +136,7 @@ impl FreezeCheck {
             return false;
         }
         if let Some(result) = self.task.try_join_next() {
-            return matches!(result, Ok(Some(at)) if at.elapsed() < Duration::from_millis(250));
+            return Self::fresh(result);
         }
         if self.task.is_empty()
             && self.retry.ready()
@@ -419,3 +459,6 @@ mod tests {
 
 #[cfg(test)]
 mod repetition_tests;
+
+#[cfg(test)]
+mod cadence_tests;

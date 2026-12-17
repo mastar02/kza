@@ -3,6 +3,9 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
+#[path = "watchdog/held_read.rs"]
+mod held_read;
+
 #[derive(Default)]
 pub(super) struct Events {
     starts: AtomicUsize,
@@ -11,6 +14,7 @@ pub(super) struct Events {
     allow_recovery: AtomicBool,
     pub(super) checks: AtomicUsize,
     veto_first: AtomicUsize,
+    held: Mutex<Option<held_read::Pins>>,
     attempts: Mutex<Vec<tokio::time::Instant>>,
 }
 
@@ -31,6 +35,10 @@ impl DspProbe for Events {
 
     async fn unmuted_for_recovery(&self) -> bool {
         self.checks.fetch_add(1, Ordering::Relaxed);
+        let held = self.held.lock().unwrap().take();
+        if let Some(pins) = held {
+            pins.answer().await;
+        }
         self.allow_recovery.load(Ordering::Relaxed)
     }
 }
@@ -84,6 +92,7 @@ impl<S: CaptureSource> CaptureSource for Mic<S> {
 #[derive(Debug, Copy, Clone)]
 enum Wave {
     Dc(f32),
+    Fragment(f32, usize),
     Repeated,
     Quiet,
     Clipping,
@@ -92,7 +101,7 @@ enum Wave {
 impl Wave {
     fn frame(self, i: usize) -> [f32; FRAME_SAMPLES] {
         let mut block = match self {
-            Self::Dc(value) => return [value; FRAME_SAMPLES],
+            Self::Dc(value) | Self::Fragment(value, _) => return [value; FRAME_SAMPLES],
             Self::Repeated => return std::array::from_fn(|j| (j % 13) as f32 * 0.001 - 0.006),
             Self::Quiet => [0.; FRAME_SAMPLES],
             Self::Clipping => std::array::from_fn(|j| if j % 17 < 9 { 0.999 } else { -1. }),
@@ -120,6 +129,11 @@ impl CaptureSource for Frames {
             let (wave, frames) = input.ok_or(AudioError::Unavailable)?;
             for i in 0..frames {
                 let block = wave.frame(i);
+                if let Wave::Fragment(_, samples) = wave {
+                    assert!((1..FRAME_SAMPLES).contains(&samples));
+                    producer.try_push(&block[..samples]).unwrap();
+                    continue;
+                }
                 // Different boundaries in successive frames, with a
                 // one-sample tail and wraparound of the SPSC queue.
                 for chunk in block.chunks(if i.is_multiple_of(2) { 319 } else { 1279 }) {
