@@ -166,9 +166,22 @@ def _reading(root, case, row, intervals, js, index, pub, flags):
         return None, False
     first = None
     verified = True
-    if len(js) > 2:
-        verified = False
-        flags.add("extra_rpc")
+    # Review::request is also used in Vault::job. A confirmed light
+    # can generate both private silence profiles after playback. Bind
+    # each set of samples, and never substitute them for a live read.
+    turn = next(
+        (
+            i
+            for i, event in enumerate(events)
+            if event["event"] == "turn"
+            and "admitted" in event["body"]["value"]
+            and pub is not None
+            and event["body"]["id"] == pub["id"]
+        ),
+        None,
+    )
+    padded_after = []
+    live = 0
     for attempt, j in enumerate(js):
         begin, end = j["start"], j["finish"]
         if not j["paired"]:
@@ -184,15 +197,25 @@ def _reading(root, case, row, intervals, js, index, pub, flags):
                 start["body"][k] == pub[k] for k in ("pcm_sha256", "rate", "samples")
             )
         )
-        if (
+        padded = (
             not same
-            and attempt == 1
+            and attempt > 0
             and pub is not None
             and index < begin
             and _padded(root, case, row["case"], pub, intervals[index], start["body"])
-        ):
+        )
+        if padded:
             same = True
             flags.add("padded_reread")
+        if turn is not None and begin > turn:
+            if padded and start["us"] - events[index]["us"] >= 5_000_000:
+                padded_after.append(start["body"]["samples"] - pub["samples"])
+                flags.add("post_turn_padding")
+            else:
+                verified = False
+                flags.add("unexpected_after_turn")
+        else:
+            live += 1
         if not same:
             flags.add("asr_other_clip")
             verified = False
@@ -214,6 +237,9 @@ def _reading(root, case, row, intervals, js, index, pub, flags):
             flags.add("negation_lost")
         if first["cancel_lost"]:
             flags.add("cancel_lost")
+    if live > 2 or padded_after not in ([], [2560], [2560, 5120]):
+        verified = False
+        flags.add("extra_rpc")
     return first, verified and first is not None and not first["empty"]
 
 

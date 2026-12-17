@@ -185,3 +185,49 @@ def test_later_call_cannot_supply_first_missing(probe):
 def test_control_negation_and_retraction_are_preserved():
     r = sig._words({"text": "Nexa no prendas, cancelá"}, {"text": "Nexa prendé"})
     assert r["negation_lost"] and r["cancel_lost"] and not r["exact"]
+
+
+@pytest.mark.parametrize(
+    "offsets,delay,ok",
+    [
+        ([160, 320], 5_000_000, True),
+        ([160], 5_000_001, True),
+        ([320, 160], 5_000_000, False),
+        ([160, 320], 4_999_999, False),
+        ([160, 160], 5_000_000, False),
+        ([160, 320, 160], 5_000_000, False),
+        ([0], 5_000_000, False),
+        ([80], 5_000_000, False),
+    ],
+)
+def test_post_turn_silence_is_a_distinct_measurement(probe, offsets, delay, ok):
+    check, events, joins, _, _, x = probe
+    events[0]["body"]["id"] = "first"
+    events.append(
+        dict(event="turn", body=dict(id="first", value={"admitted": True}), us=120000)
+    )
+    for i, pad in enumerate(offsets):
+        raw = bytes(pad * 64) + x.tobytes()
+        when = events[0]["us"] + delay + i * 1_000_000
+        start = len(events)
+        events.append(
+            dict(
+                events[1],
+                us=when,
+                body=dict(
+                    events[1]["body"],
+                    samples=len(raw) // 4,
+                    pcm_sha256=sha256(raw).hexdigest(),
+                ),
+            )
+        )
+        events.append(dict(events[2], us=when + 200000))
+        joins.append(dict(start=start, finish=start + 1, paired=True))
+    result = check()
+    assert result["complete"] == ok
+    assert result["primary_read"]["rpc_ms"] == 110
+    assert result["command_n"] == 1 and result["calls"] == 1 + len(offsets)
+    if ok:
+        assert "post_turn_padding" in result["reasons"]
+        joins[0]["paired"] = False
+        assert check()["primary_read"] is None and not check()["complete"]
