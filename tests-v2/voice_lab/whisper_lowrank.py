@@ -112,15 +112,23 @@ def runtime():
     return torch
 
 
+def valid_script(ids):
+    return (
+        type(ids) is tuple
+        and len(PREFIX) + 1 < len(ids) <= len(PREFIX) + LIMIT
+        and all(type(k) is int for k in ids)
+        and ids[: len(PREFIX)] == PREFIX
+        and ids[-1:] == (END,)
+        and all(0 <= k < END for k in ids[len(PREFIX) : -1])
+    )
+
+
 def script(tokenizer, text):
     require(type(text) is str and text.strip() == text and text, "wla1_text")
     body = " " + text
     ids = tuple(tokenizer(body)["input_ids"])
     require(
-        ids[: len(PREFIX)] == PREFIX
-        and ids[-1:] == (END,)
-        and len(PREFIX) + 1 < len(ids) <= len(PREFIX) + LIMIT
-        and all(type(k) is int and 0 <= k < END for k in ids[len(PREFIX) : -1])
+        valid_script(ids)
         and tokenizer.decode(ids[len(PREFIX) : -1], clean_up_tokenization_spaces=False)
         == body,
         "wla1_target",
@@ -133,13 +141,7 @@ def teaching(torch, targets, reject):
     require(
         0 < len(targets) == len(reject)
         and all(type(k) is bool for k in reject)
-        and all(
-            len(PREFIX) + 1 < len(seq) <= len(PREFIX) + LIMIT
-            and seq[: len(PREFIX)] == PREFIX
-            and seq[-1:] == (END,)
-            and all(type(k) is int and 0 <= k < END for k in seq[len(PREFIX) : -1])
-            for seq in targets
-        ),
+        and all(map(valid_script, targets)),
         "wla1_batch",
     )
     n = max(map(len, targets)) - 1
@@ -177,6 +179,13 @@ class Adapter:
         self.active = False
         self.params = []
         self.handles = []
+        try:
+            self._attach(torch, decoder)
+        except BaseException:
+            self.remove()
+            raise
+
+    def _attach(self, torch, decoder):
         generator = torch.Generator(device="cpu").manual_seed(SEED)
         require(len(decoder.layers) == LAYERS, "wla1_layers")
         for layer in decoder.layers:
@@ -187,6 +196,7 @@ class Adapter:
                     and linear.weight.shape == (D, D)
                     and not linear.weight.requires_grad
                     and linear.weight.device.type == "cpu"
+                    and (linear.bias is None or not linear.bias.requires_grad)
                     and linear.weight.dtype == torch.bfloat16,
                     "wla1_linear",
                 )
