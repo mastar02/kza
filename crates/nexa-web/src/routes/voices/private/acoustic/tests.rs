@@ -6,6 +6,44 @@ use super::super::{PAGE, Panel, SAFE_INTEGER, page_for_panel, quality::PANELS};
 use super::{BAD_UPSTREAM, Result, Value, json};
 use crate::routes::voices::projection;
 
+#[test]
+fn acoustic_only_round_trip_from_two_authenticated_synthetic_brain_rows() {
+    use super::super::take_panel;
+    let mut wire: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests-v2/voice_lab/acoustic_only_wire.json"
+    )))
+    .unwrap();
+    let mut request = wire["request"].clone();
+    for name in [
+        "ambient_signals",
+        "signal_windows",
+        "paired_windows",
+        "rate_replay",
+    ] {
+        request[name] = json!(true);
+    }
+    let which = take_panel(&mut request).unwrap();
+    assert_eq!(which, Panel::AcousticOnly);
+    assert_eq!(
+        serde_json::from_str::<Value>(&which.rpc(&request)).unwrap(),
+        wire["request"]
+    );
+    let raw = wire["response"].take();
+    let mut out = raw.clone();
+    for item in out["rows"].as_array_mut().unwrap() {
+        let fields = item.as_object_mut().unwrap();
+        fields.remove("room_id").unwrap();
+        fields.remove("at_ms").unwrap();
+    }
+    let doc = projection(raw.to_string()).unwrap();
+    assert_eq!(
+        page_for_panel(doc.clone(), "living", 0, 14, which).unwrap(),
+        out
+    );
+    assert!(page_for_panel(doc, "living", 0, 14, Panel::SignalBands).is_err());
+}
+
 fn trial(state: &str, signal: &str, margin: &str) -> Value {
     json!({"trial_state":state, "trial_signal":signal, "trial_margin":margin})
 }
