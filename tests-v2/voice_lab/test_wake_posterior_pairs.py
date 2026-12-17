@@ -273,6 +273,7 @@ def test_early_decision_uses_actual_frame_and_first_of_both_ordinary_heads(ledge
     (
         "pcm",
         "trace",
+        "decision",
         "history",
         "original",
         "augmented",
@@ -295,6 +296,11 @@ def test_individually_valid_results_with_any_shared_evidence_drift_raise(
             held["pcm_sha256"] = "f" * 64
         case "trace":
             ba["trace"]["voiced"] += 1
+        case "decision":
+            # Both windows still close and pass their own verification.
+            # Timing an improvement against a different endpoint is invalid.
+            for key in ("last", "close", "end", "decision", "consumed"):
+                ba["trace"][key] += 1
         case "history":
             ba["history"] = "detected_only"
         case "original" | "augmented":

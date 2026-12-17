@@ -190,3 +190,73 @@ def test_ineligible_errors_have_constant_messages(tmp_path, monkeypatch, capsys)
     assert fit.main([str(tmp_path), "--cache", *C, "--replica", "1"]) == 2
     out = capsys.readouterr()
     assert not out.out and out.err == "wn6f_failed\n"
+
+
+def test_cli_checks_evidence_before_reporting(tmp_path, monkeypatch, capsys):
+    root, _ = fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(fit.cache.old.base, "runtime", lambda: "cpu")
+    pin = fit.run("cpu", root, C, 1)
+    assert capsys.readouterr().err == "WN6 usable 7344 540\n"
+    args = [str(root), "--cache", *C]
+    for option in (["--producer", GIT, "--replica", "1"], ["--verify", pin]):
+        assert fit.main(args + option) == 2
+        assert capsys.readouterr().err == "wn6f_args\n"
+    verify = args + ["--verify", pin, "--producer", GIT]
+    assert fit.main(verify) == 2
+    assert not capsys.readouterr().out
+    assert fit.run("cpu", root, C, 2) == pin
+    assert fit.main(verify) == 0
+    assert capsys.readouterr().out == pin + "\n"
+
+
+@pytest.mark.parametrize("which", ["first", "second", "source"])
+def test_recheck_pins_on_both_cache_directories(tmp_path, monkeypatch, which):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    values = (b"first", b"second")
+    receipts = tuple(sha(v) for v in values)
+    for name, body in zip(fit.cache.BINS, values, strict=True):
+        folder = root / name
+        folder.mkdir(mode=0o700)
+        p = folder / fit.cache.REPORT
+        p.write_bytes(body)
+        p.chmod(0o600)
+    observed = []
+    monkeypatch.setattr(fit.cache, "upstream", lambda root: observed.append("inputs"))
+    monkeypatch.setattr(fit.cache, "paths", lambda root: observed.append("models"))
+    source = fit.source()
+    fit._unchanged(root, receipts, source)
+    assert observed == ["inputs", "models"]
+    if which == "source":
+        source["fit"] = "a" * 64
+    else:
+        (root / fit.cache.BINS[int(which == "second")] / fit.cache.REPORT).write_bytes(
+            b"changed"
+        )
+    with pytest.raises(
+        Invalid, match="wn6f_changed" if which == "source" else "ac7_seal"
+    ):
+        fit._unchanged(root, receipts, source)
+
+
+def test_changed_checkout_prevents_publication(tmp_path, monkeypatch):
+    root, _ = fixture(tmp_path, monkeypatch)
+    revisions = iter((GIT, "c" * 40))
+    monkeypatch.setattr(fit.exp, "source", lambda: {"git": next(revisions)})
+    with pytest.raises(Invalid, match="wn6f_revision"):
+        fit.run("cpu", root, C, 1)
+    assert not (root / fit.OUTPUTS[0]).exists()
+
+
+def test_second_pair_check_catches_change_during_scoring(tmp_path, monkeypatch):
+    root, _ = fixture(tmp_path, monkeypatch)
+    pin = fit.run("cpu", root, C, 1)
+    assert fit.run("cpu", root, C, 2) == pin
+
+    def changed(*_):
+        output = root / fit.OUTPUTS[1] / fit.BLOB
+        output.write_bytes(bytes([2]) * fit.model.SIZE)
+
+    monkeypatch.setattr(fit, "_unchanged", changed)
+    with pytest.raises(Invalid, match="ac7_seal"):
+        fit.verified("cpu", root, C, pin, GIT)
