@@ -95,8 +95,10 @@ fn hf12_missing_raw_is_sticky_without_changing_any_window_or_voice_counts() {
             assert_eq!(band(observed), band(baseline));
             let mut expected = control.totals;
             assert!(expected.raw_pairs.is_some());
+            assert!(expected.mixed_voice.is_some());
             if i >= missing {
                 expected.raw_pairs = None;
+                expected.mixed_voice = None;
             }
             assert_eq!(m.totals, expected);
         }

@@ -208,12 +208,12 @@ def test_soft_counter_requires_the_exact_channel_floor(monkeypatch, floor):
         study._source()
 
 
-@pytest.mark.parametrize("target", tuple(study.RAW_FILES))
+@pytest.mark.parametrize("target", tuple(study.MIXED_FILES))
 def test_new_floor_requires_all_the_paired_s16_sources(monkeypatch, target):
     monkeypatch.setattr(hf, "_source", dict)
     base = study.exp.ROOT / "crates/nexa-audiod/src"
     info = study._source()["hf6"]
-    for name, pin in study.RAW_FILES.items():
+    for name, pin in study.MIXED_FILES.items():
         assert info["crates/nexa-audiod/src/" + name] == pin
     digest = study.exp.digest
     monkeypatch.setattr(
@@ -223,6 +223,28 @@ def test_new_floor_requires_all_the_paired_s16_sources(monkeypatch, target):
     )
     with pytest.raises(Invalid, match="hf6_raw"):
         study._source()
+
+
+def test_hf12_floor_cannot_mix_old_and_new_readers(monkeypatch):
+    monkeypatch.setattr(hf, "_source", dict)
+    digest = study.exp.digest
+    old = "34c04d793202960c6e22f68ba1fe6aa54f37105715861d4a810aa3c7bce858c3"
+    monkeypatch.setattr(
+        study.exp, "digest", lambda p: old if p.name == "floor.rs" else digest(p)
+    )
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+    channel = study.RAW_FILES["channel_comparison.rs"]
+    monkeypatch.setattr(
+        study.exp,
+        "digest",
+        lambda p: {"floor.rs": old, "channel_comparison.rs": channel}.get(p.name)
+        or digest(p),
+    )
+    info = study._source()["hf6"]
+    for name, pin in study.RAW_FILES.items():
+        assert info["crates/nexa-audiod/src/" + name] == pin
+    assert not any(k.endswith("/mixed.rs") for k in info)
 
 
 def test_cli_with_doubles_reuse_and_verified_without_engine(

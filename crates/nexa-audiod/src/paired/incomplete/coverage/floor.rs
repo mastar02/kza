@@ -1,11 +1,14 @@
-//! HF4–HF12. Only totals in a complete grant-bound coverage block can be read.
+//! HF4–HF16. Only totals in a complete grant-bound coverage block can be read.
 use super::Floor;
 use crate::channel_comparison::{Frame, Totals};
 use crate::dsp::FRAME_SAMPLES;
 use crate::signal_watchdog::RUN_FRAMES;
 use nexa_proto::v1::{PrivateChannelFloor, PrivatePeerVoice};
 
+mod mixed;
 mod raw;
+
+const LEN: usize = 25;
 
 /// Travel with the authenticated span. By completion the live streak may
 /// have ended or moved to a different band.
@@ -14,6 +17,7 @@ pub(super) enum Band {
     Early,
     Sustained,
     Soft,
+    Mixed,
 }
 
 impl Band {
@@ -22,6 +26,7 @@ impl Band {
             Self::Early => &mut totals.early_voice,
             Self::Sustained => &mut totals.peer_voice,
             Self::Soft => &mut totals.soft_voice,
+            Self::Mixed => &mut totals.mixed_voice,
         }
     }
 }
@@ -32,6 +37,7 @@ pub(super) struct Meter {
     soft_consecutive: usize,
     pub(super) totals: PrivateChannelFloor,
     batch: Option<Totals>,
+    edge: mixed::Edge,
 }
 
 impl Meter {
@@ -41,7 +47,6 @@ impl Meter {
         &mut self,
         pair: Option<(Floor, Option<Frame>)>,
     ) -> Option<(Band, Totals)> {
-        const LEN: usize = 25;
         const _: () = assert!(RUN_FRAMES == 3 * LEN);
         self.observe(pair.map(|(level, _)| level));
         let Some((level, Some(frame))) = pair else {
@@ -52,6 +57,8 @@ impl Meter {
                 self.totals.soft = None;
                 self.totals.soft_voice = None;
                 self.totals.raw_pairs = None;
+                self.totals.mixed_voice = None;
+                self.edge.clear();
             }
             self.soft_consecutive = 0;
             self.batch = None;
@@ -59,6 +66,13 @@ impl Meter {
         };
         // Account for every admitted pair before either band selects a window.
         raw::observe(&mut self.totals, frame.s16(level));
+        if self.totals.paired_frames == 1 {
+            self.totals.mixed_voice = Some(Default::default());
+        }
+        if self.totals.raw_pairs.is_none() {
+            self.totals.mixed_voice = None;
+            self.edge.clear();
+        }
         // A valid pair and a configured peer distinguish a measured zero
         // in each band from absence of the diagnostic.
         self.totals.peer_voice.get_or_insert_default();
@@ -72,6 +86,7 @@ impl Meter {
             self.soft_consecutive = 0;
             if self.consecutive == 0 {
                 self.batch = None;
+                self.edge.clear();
                 return None;
             }
             let band = if self.consecutive < RUN_FRAMES {
@@ -92,12 +107,20 @@ impl Meter {
             // run cannot certify HF10. Missing ciphertext alone, in contrast,
             // preserves the frame totals and still costs an opportunity.
             self.totals.soft_voice = None;
+            self.totals.mixed_voice = None;
+            self.edge.clear();
             self.soft_consecutive = 0;
             return None;
         }
         if !position.is_multiple_of(LEN) {
-            return None;
+            return self
+                .edge
+                .observe(&mut self.totals, frame, position == 1)
+                .map(|totals| (Band::Mixed, totals));
         }
+        // A homogeneous window always wins. Retire all older evidence,
+        // even if the reader is busy or its ciphertext is not available.
+        self.edge.clear();
         // Include expired or unavailable spans in the denominator, even
         // when the worker is busy. Absence of an assessment is not silence.
         let voice = band.counter(&mut self.totals).as_mut()?;
@@ -139,6 +162,7 @@ impl Meter {
             self.batch = None;
             self.consecutive = 0;
             self.soft_consecutive = 0;
+            self.edge.clear();
             return;
         };
         let t = &mut self.totals;
@@ -204,6 +228,7 @@ mod tests {
                     soft: None,
                     soft_voice: None,
                     raw_pairs: None,
+                    mixed_voice: None,
                 }
             );
             m.observe(None);
@@ -264,6 +289,7 @@ mod tests {
             consecutive: 74,
             soft_consecutive: 0,
             batch: None,
+            edge: mixed::Edge::default(),
             totals: PrivateChannelFloor {
                 paired_frames: u64::MAX,
                 low_frames: u64::MAX,
@@ -277,6 +303,7 @@ mod tests {
                 soft: None,
                 soft_voice: None,
                 raw_pairs: None,
+                mixed_voice: None,
             },
         };
         let before = m.totals;

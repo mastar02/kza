@@ -10,6 +10,7 @@ type Pair = Option<(i16, i16)>;
 pub(super) struct Reads {
     low: AtomicUsize,
     soft: AtomicUsize,
+    mixed: AtomicUsize,
 }
 
 impl Reads {
@@ -18,7 +19,32 @@ impl Reads {
     // frame has its own level, so a shifted or repeated read is observable.
     pub(super) fn assess(&self, pcm: &[u8], live: u8) -> bool {
         assert_eq!(pcm.len(), 25 * N * 2);
-        let soft = i16::from_le_bytes(*pcm.last_chunk().unwrap()) >= 512;
+        let last = i16::from_le_bytes(*pcm.last_chunk().unwrap());
+        if last == -513 {
+            // Original S16, frames 150..=174, including the quiet markers
+            // at 151..=154 and the last soft frame. Exclude witness 175.
+            for (i, raw) in pcm.as_chunks::<{ 2 * N }>().0.iter().enumerate() {
+                let (value, varying) = match i {
+                    1 => (-512_i16, 320),
+                    2 => (-160, 640),
+                    3 => (0, 0),
+                    4 => (-1, 960),
+                    24 => (-513, 1280),
+                    _ => (512, 0),
+                };
+                for (j, s) in raw.as_chunks::<2>().0.iter().enumerate() {
+                    let expected = if j < varying && j % 2 == 0 {
+                        -value
+                    } else {
+                        value
+                    };
+                    assert_eq!(*s, expected.to_le_bytes());
+                }
+            }
+            assert_eq!(self.mixed.fetch_add(1, Ordering::Release), 0);
+            return live == 0;
+        }
+        let soft = last >= 512;
         let counter = if soft { &self.soft } else { &self.low };
         let window = counter.load(Ordering::Acquire);
         for (i, raw) in pcm.as_chunks::<{ 2 * N }>().0.iter().enumerate() {
@@ -59,6 +85,11 @@ impl Reads {
         until(|| self.counts() == (low, soft)).await;
         tokio::task::spawn_blocking(|| ()).await.unwrap();
     }
+
+    pub(super) async fn mixed_barrier(&self) {
+        until(|| self.mixed.load(Ordering::Acquire) == 1).await;
+        self.barrier(2, 2).await;
+    }
 }
 
 pub(super) struct Stereo(pub(super) u8, pub(super) mpsc::Receiver<Pair>);
@@ -89,8 +120,8 @@ impl CaptureSource for Stereo {
             for pair in &mut stereo {
                 pair[1 - live] = peer;
             }
-            // These synthetic markers occur outside any peer VAD
-            // interval. Each complete prefix block has zero mean.
+            // The synthetic markers occur only in the mixed interval.
+            // Each complete prefix block has zero mean.
             let varying = match peer {
                 -512 => 1,
                 -160 => 2,
@@ -181,6 +212,7 @@ pub(super) async fn verify(service: &AudioService<Ma1260, Simulation>, socket: &
                 soft: None,
                 soft_voice: None,
                 raw_pairs: None,
+                mixed_voice: None,
                 runs: 1,
             }),
             ..common

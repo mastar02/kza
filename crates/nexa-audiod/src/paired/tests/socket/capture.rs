@@ -211,6 +211,10 @@ async fn run(trial: Trial) {
         {
             floor::through(&service, &pairs, end).await;
             observed.barrier(i + 1, 2).await;
+            if end == 150 {
+                floor::through(&service, &pairs, 176).await;
+                observed.mixed_barrier().await;
+            }
         }
         floor::through(&service, &pairs, 420).await;
         coverage::verify_absent(&service, &witness).await;
@@ -248,6 +252,18 @@ async fn run(trial: Trial) {
         let mut paired = coverage::view(&service, Some(witness.connect_info()), &["hf12"])
             .await
             .unwrap();
+        let mut mixed = coverage::view(&service, Some(witness.connect_info()), &["hf16"])
+            .await
+            .unwrap();
+        assert_eq!(
+            mixed.channel_floor.as_mut().unwrap().mixed_voice.take(),
+            Some(nexa_proto::v1::PrivatePeerVoice {
+                opportunities: 1,
+                assessed: 1,
+                speech_like: u64::from(matches!(trial, Trial::Stereo(0))),
+            })
+        );
+        assert_eq!(mixed, paired);
         // The constant peer is often strong by RMS but contributes
         // no AC. Only the four alternating markers vary. The one
         // truncated pair counts on neither side of this comparison.

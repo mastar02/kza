@@ -25,7 +25,7 @@ PROTO = ROOT / "crates/nexa-proto/proto/nexa/v1/audio.proto"
 PINS = {
     "validator": "e7e3ce8904a2ace3ab8daf6a7d23cb1f5a224550f20695c8fdb8b2397e7d83dd",
     "schema": "b7b3fd6ae1d860c47f8f2c4bab65b01c9c0e8e5bbab3005afc7e5e56dbfdae38",
-    "reader": "3700c396018680f007109978e2c71e587cdf081950787ddef39c4bcb4aceb544",
+    "reader": "e0544edb1b74e2ce342d05391fe0a28b3f161958454f164873e393d87692a03c",
 }
 MAX = 2**64 - 1
 
@@ -254,7 +254,7 @@ def _accepted(reader, row):
     return True
 
 
-def _measure(cases, reader, source):
+def _measure(cases, reader, source, *, accept=_accepted, pins=PINS):
     payload = "".join(" ".join(map(str, row)) + "\n" for _, row, _ in cases).encode()
     rust = _native(source, payload)
     if len(rust) != len(cases) or not set(rust) <= set(b"01"):
@@ -262,7 +262,7 @@ def _measure(cases, reader, source):
     groups = {}
     python = bytearray()
     for (group, row, expected), bit in zip(cases, rust, strict=True):
-        accepted = _accepted(reader, row)
+        accepted = accept(reader, row)
         python.append(48 + accepted)
         counts = groups.setdefault(
             group, dict(accepted=0, rejected=0, differences=0, errors=0)
@@ -272,7 +272,7 @@ def _measure(cases, reader, source):
         counts["errors"] += expected is not None and expected != accepted
     unique = len({row for _, row, _ in cases})
     return dict(
-        pins=PINS,
+        pins=pins,
         harness=_sha(source),
         cases=len(cases),
         unique=unique,
