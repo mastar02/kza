@@ -68,11 +68,8 @@ impl Trace {
         self.count.load(Ordering::SeqCst)
     }
 
-    fn inbound(&self, mut u: v1::AudioUtterance) -> Response<v1::AudioUtterance> {
-        let &(_, delta) = self
-            .origin
-            .get()
-            .ok_or_else(|| Status::failed_precondition("no clock"))?;
+    fn inbound(&self, mut u: v1::AudioUtterance) -> Result<v1::AudioUtterance> {
+        let &(_, delta) = self.origin.get().ok_or("no clock")?;
         if !matches!(
             u.kind(),
             v1::UtteranceKind::Ambient | v1::UtteranceKind::FollowUp
@@ -99,13 +96,13 @@ impl Trace {
 
 // Zero is the sentinel for missing evidence. A translation may not invent
 // evidence, wrap an age, or turn a known timestamp into the zero sentinel.
-fn shifted(ms: u64, delta: i64) -> Response<u64> {
+fn shifted(ms: u64, delta: i64) -> Result<u64> {
     if ms == 0 {
         return Ok(0);
     }
     ms.checked_add_signed(delta)
         .filter(|&n| n != 0)
-        .ok_or_else(|| Status::out_of_range("impossible fixture timestamp"))
+        .ok_or_else(|| "impossible fixture timestamp".into())
 }
 
 struct Active(Arc<Trace>, bool);
@@ -128,7 +125,7 @@ pub(super) struct Audio {
 #[tonic::async_trait]
 impl AudioClient for Audio {
     async fn subscribe(&self, ambient: bool) -> Response<StreamOf<Response<v1::AudioUtterance>>> {
-        let stream = self
+        let mut stream = self
             .service
             .subscribe_utterances(Request::new(v1::SubscribeUtterancesRequest {
                 include_ambient: ambient,
@@ -140,12 +137,20 @@ impl AudioClient for Audio {
             self.trace.active.fetch_add(1, Ordering::SeqCst);
         }
         self.trace.record("subscribe", json!(ambient));
-        Ok(Box::pin(stream.map(move |received| {
-            let active = &guard;
-            received.and_then(|u| active.0.inbound(u)).inspect_err(|e| {
-                active.0.record("audio_error", json!(e.code() as i32));
-            })
-        })))
+        Ok(Box::pin(async_stream::stream! {
+            let active = guard;
+            while let Some(received) = stream.next().await {
+                let packet = match received {
+                    Ok(u) => active.0.inbound(u)
+                        .map_err(|_|Status::out_of_range("invalid journey timestamp")),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = &packet {
+                    active.0.record("audio_error",json!(e.code() as i32));
+                }
+                yield packet;
+            }
+        }))
     }
 
     async fn wait_for_command_tail(
