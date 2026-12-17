@@ -443,6 +443,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn f53_color_and_brightness_must_match_in_one_observation() -> Result<(), serde_json::Error> {
+        let level = Brightness::Percent(40);
+        let dim = Operation::Brightness { brightness: level };
+        let yellow = Operation::RgbColor {
+            rgb_color: [255, 255, 0],
+            brightness: Some(level),
+        };
+        let state = |mode: &str, color: Value, native: Option<Value>| {
+            let mut attributes = json!({
+                "supported_color_modes":["rgb","xy","color_temp"],
+                "color_mode":mode, "rgb_color":color, "brightness_pct":40
+            });
+            if let Some(value) = native {
+                attributes["brightness"] = value;
+            }
+            serde_json::from_value::<EntityState>(json!({
+                "entity_id":"light.fixture", "state":"on", "attributes":attributes
+            }))
+        };
+        // The alias always echoes the request. It is not evidence of a
+        // matching native level, even on a lamp reporting the right color.
+        for raw in 0..=u8::MAX {
+            let seen = state("rgb", json!([255, 255, 0]), Some(json!(raw)))?;
+            let matches = (101..=103).contains(&raw);
+            assert_eq!(dim.observed(&seen), matches, "{raw}");
+            assert_eq!(yellow.observed(&seen), matches, "{raw}");
+            // Same independent rounding oracle as the catalog test. Zero
+            // requests a power-off, never an ON lamp rounded down to 0 %.
+            let displayed = (100.0 * f64::from(raw) / 255.0).round() as u8;
+            for pct in 0..=100 {
+                let request = Operation::Brightness {
+                    brightness: Brightness::Percent(pct),
+                };
+                assert_eq!(
+                    request.observed(&seen),
+                    pct > 0 && pct == displayed,
+                    "{raw} -> {pct}"
+                );
+            }
+        }
+        for invalid in [
+            None,
+            Some(json!(null)),
+            Some(json!(-1)),
+            Some(json!(256)),
+            // Even an integral float is not the native u8 wire type.
+            Some(json!(102.0)),
+            Some(json!(102.4)),
+            Some(json!("102")),
+            Some(json!(true)),
+        ] {
+            let seen = state("rgb", json!([255, 255, 0]), invalid)?;
+            assert!(!dim.observed(&seen));
+            assert!(!yellow.observed(&seen));
+        }
+        for (mode, color, matches) in [
+            ("xy", json!([252, 255, 3]), true),
+            ("xy", json!([251, 255, 3]), false),
+            ("xy", json!([252, 255, 4]), false),
+            ("rgb", json!([255, 255, 1]), false),
+            ("color_temp", json!([255, 255, 0]), false),
+            ("rgb", Value::Null, false),
+        ] {
+            let seen = state(mode, color, Some(json!(102)))?;
+            assert!(dim.observed(&seen));
+            assert_eq!(yellow.observed(&seen), matches);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rgb_requires_a_real_color_mode_and_matching_observation() -> Result<(), serde_json::Error> {
         let operation = Operation::RgbColor {
             rgb_color: [255, 255, 0],

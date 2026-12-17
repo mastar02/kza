@@ -851,16 +851,29 @@ fn extract_entity_attrs(
         };
     };
 
-    let brightness_pct = attrs
-        .get("brightness_pct")
-        .and_then(as_u32_rounded)
-        .map(|v| v.min(100))
-        .or_else(|| {
-            attrs
-                .get("brightness")
-                .and_then(Value::as_f64)
-                .map(|b| ((b * 100.0) / 255.0).round().clamp(0.0, 100.0) as u32)
-        });
+    let brightness_pct = match (domain, attrs.get("brightness")) {
+        // Match nexa_ha::Operation::observed. A conflicting percentage
+        // cannot override a native byte or hide a malformed observation.
+        ("light", Some(native)) => native
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .map(|raw| (u32::from(raw) * 100 + 127) / 255),
+        // Display-only compatibility for lights that omit the raw level.
+        ("light", None) => attrs
+            .get("brightness_pct")
+            .and_then(Value::as_f64)
+            .filter(|pct| (0.0..=100.0).contains(pct))
+            .map(|pct| pct.round() as u32),
+        (_, native) => attrs
+            .get("brightness_pct")
+            .and_then(as_u32_rounded)
+            .map(|v| v.min(100))
+            .or_else(|| {
+                native
+                    .and_then(Value::as_f64)
+                    .map(|b| ((b * 100.0) / 255.0).round().clamp(0.0, 100.0) as u32)
+            }),
+    };
 
     let color_temp_kelvin = attrs
         .get("color_temp_kelvin")
@@ -1216,6 +1229,59 @@ mod tests {
     use nexa_config::{HaControlPolicyConfig, RoomDefinition, RoomsConfig, XvfTuning};
     use nexa_ha::StateFrame;
     use std::time::Duration;
+
+    #[test]
+    fn f53_display_matches_native_rounding_and_rejects_invalid_values()
+    -> Result<(), serde_json::Error> {
+        let project = |attrs: Value| -> Result<Option<u32>, serde_json::Error> {
+            let state = serde_json::from_value(json!({
+                "entity_id":"light.fixture", "state":"on", "attributes":attrs
+            }))?;
+            Ok(extract_entity_attrs("light", &[], Some(&state)).brightness_pct)
+        };
+        for native in 0..=u8::MAX {
+            let expected = (100.0 * f64::from(native) / 255.0).round() as u32;
+            assert_eq!(
+                project(json!({"brightness":native,"brightness_pct":99}))?,
+                Some(expected),
+                "{native}"
+            );
+        }
+        for raw in [
+            json!(-1),
+            json!(256),
+            // Match the u8 deserializer used for action observations.
+            json!(102.0),
+            json!(102.4),
+            json!("102"),
+            json!(null),
+            json!(true),
+        ] {
+            assert_eq!(
+                project(json!({"brightness":raw, "brightness_pct":40}))?,
+                None
+            );
+        }
+        for alias in [
+            json!(-1),
+            json!(100.1),
+            json!(150),
+            json!("40"),
+            json!(null),
+            json!(true),
+        ] {
+            assert_eq!(project(json!({"brightness_pct":alias}))?, None);
+        }
+        assert_eq!(project(json!({}))?, None);
+        assert_eq!(project(json!({"brightness_pct":0}))?, Some(0));
+        assert_eq!(project(json!({"brightness_pct":100}))?, Some(100));
+        assert_eq!(project(json!({"brightness_pct":39.6}))?, Some(40));
+        assert_eq!(
+            project(json!({"brightness":102,"brightness_pct":"bad"}))?,
+            Some(40)
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_room_qualified_recovery_cannot_activate_a_global_scene_with_a_similar_slug() {

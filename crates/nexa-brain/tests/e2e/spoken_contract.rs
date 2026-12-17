@@ -1,6 +1,8 @@
 //! Ordinary single-wake commands with a live, simulated HA state feed. A
 //! successful HTTP response alone is insufficient for a spoken confirmation.
 use super::*;
+#[path = "spoken_contract/rgb_feedback.rs"]
+mod rgb_feedback;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -20,6 +22,11 @@ enum Feedback {
     Requested,
     StillCooling,
     SceneAtHalf,
+    FortyWithStalePercent,
+    HalfWithRequestedPercent,
+    PercentOnly(u8),
+    CorruptLevel,
+    FloatLevel,
 }
 
 async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
@@ -32,7 +39,26 @@ async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
         .respond_with(move |r: &wiremock::Request| {
             let value = brightness.load(Ordering::SeqCst);
             let power = if value == 0 { "off" } else { "on" };
-            let attrs = json!({"supported_color_modes":["brightness"],"brightness":value});
+            let mut attrs = json!({"supported_color_modes":["brightness"],"brightness":value});
+            if value != 0 {
+                match feedback {
+                    Feedback::FortyWithStalePercent => attrs["brightness_pct"] = json!(70),
+                    Feedback::HalfWithRequestedPercent => attrs["brightness_pct"] = json!(40),
+                    Feedback::PercentOnly(pct) => {
+                        attrs =
+                            json!({"supported_color_modes":["brightness"],"brightness_pct":pct});
+                    }
+                    Feedback::CorruptLevel | Feedback::FloatLevel => {
+                        attrs["brightness"] = if feedback == Feedback::FloatLevel {
+                            json!(102.0)
+                        } else {
+                            json!(256)
+                        };
+                        attrs["brightness_pct"] = json!(40);
+                    }
+                    _ => (),
+                }
+            }
             let mut group = attrs.clone();
             group["entity_id"] = json!([LAMP]);
             let air = if mode.load(Ordering::SeqCst) {
@@ -69,10 +95,9 @@ async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
         .await;
     for (pct, raw) in [(40, 102), (80, 204)] {
         let level = level.clone();
-        let observed = if pct == 80 && feedback == Feedback::SceneAtHalf {
-            128
-        } else {
-            raw
+        let observed = match (pct, feedback) {
+            (80, Feedback::SceneAtHalf) | (40, Feedback::HalfWithRequestedPercent) => 128,
+            _ => raw,
         };
         Mock::given(method("POST"))
             .and(path("/api/services/light/turn_on"))
@@ -134,7 +159,12 @@ async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
         );
     })
     .await?;
-    private_review::private_mode(&mut h, true).await?;
+    ready(&mut h).await?;
+    Ok((h, ha))
+}
+
+async fn ready(h: &mut Harness) -> Result {
+    private_review::private_mode(h, true).await?;
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let view = h
@@ -151,7 +181,7 @@ async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
         }
     })
     .await??;
-    Ok((h, ha))
+    Ok(())
 }
 
 async fn posts(ha: &MockServer) -> Result<Vec<Value>> {
@@ -228,12 +258,8 @@ async fn verify_reread(ha: &MockServer, entity: &str) -> Result {
     Ok(())
 }
 
-/// Every sequence starts with the lights and climate off. Each mutation
-/// must add its own receipt. Subsequent queries must preserve that history.
-async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
-    let (mut h, ha) = office(feedback).await?;
-    let mut events = h
-        .client
+async fn subscribe(h: &mut Harness) -> Result<tonic::Streaming<v1::LiveRuntimeEvent>> {
+    Ok(h.client
         .subscribe_live_events(v1::SubscribeLiveEventsRequest {
             actor: Some(actor(
                 Role::Operator,
@@ -241,7 +267,14 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
             )),
         })
         .await?
-        .into_inner();
+        .into_inner())
+}
+
+/// Every sequence starts with the lights and climate off. Each mutation
+/// must add its own receipt. Subsequent queries must preserve that history.
+async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
+    let (mut h, ha) = office(feedback).await?;
+    let mut events = subscribe(&mut h).await?;
     let mut history: Vec<v1::HomeActionReceipt> = Vec::new();
     let mut sent = vec![];
     for (i, &(source, text, path, answer_or_reason, change)) in steps.iter().enumerate() {
@@ -305,6 +338,13 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
                     (feedback, action),
                     (Feedback::StillCooling, Change::ClimateOff)
                         | (Feedback::SceneAtHalf, Change::Reading)
+                        | (
+                            Feedback::HalfWithRequestedPercent
+                                | Feedback::PercentOnly(_)
+                                | Feedback::CorruptLevel
+                                | Feedback::FloatLevel,
+                            Change::Forty
+                        )
                 ) {
                     action.verify(r, "accepted");
                     verify_reread(&ha, &r.effects[0].entity_id).await?;
@@ -320,10 +360,126 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
         assert_eq!(posts(&ha).await?, sent, "{text}");
         assert!(h.queries.try_recv().is_err(), "{text}");
     }
+    let expected = match feedback {
+        Feedback::FortyWithStalePercent => Some(Some(40)),
+        Feedback::HalfWithRequestedPercent => Some(Some(50)),
+        Feedback::PercentOnly(pct) => Some(Some(u32::from(pct))),
+        Feedback::CorruptLevel | Feedback::FloatLevel => Some(None),
+        _ => None,
+    };
+    if let Some(level) = expected {
+        check_levels(&mut h, &[(LIGHT, level), (LAMP, level)]).await?;
+    }
     drop(events);
     h.stop().await?;
     assert_eq!(posts(&ha).await?, sent);
     Ok(())
+}
+
+async fn check_levels(h: &mut Harness, expected: &[(&str, Option<u32>)]) -> Result {
+    let view = h
+        .client
+        .get_home_catalog(v1::GetHomeCatalogRequest {
+            actor: Some(actor(Role::Home, &[P::HomeRead])),
+        })
+        .await?
+        .into_inner();
+    assert!(!view.stale);
+    for &(id, level) in expected {
+        let row = view
+            .entities
+            .iter()
+            .find(|e| e.entity_id == id)
+            .ok_or("missing light")?;
+        assert!(row.available && row.state == "on", "{id}");
+        assert_eq!(row.brightness_pct, level, "{id}");
+    }
+    Ok(())
+}
+
+// F53. The action receipt and the answer to a later, independent state
+// question must agree with the same post-dispatch native observation.
+async fn compare_level(feedback: Feedback, answer: &str, observed: &str) -> Result {
+    run_with(
+        feedback,
+        &[
+            (
+                DESK,
+                "Nexa, poné la luz al 40 por ciento.",
+                HOME,
+                answer,
+                Some(Change::Forty),
+            ),
+            (
+                "hall",
+                "Nexa, ¿cómo está la luz del escritorio?",
+                HOME,
+                observed,
+                None,
+            ),
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_confirmed_level_overrides_a_stale_percentage_in_voice_and_panel() -> Result {
+    compare_level(
+        Feedback::FortyWithStalePercent,
+        "En el escritorio, la luz está al 40 por ciento.",
+        "La luz está encendida al 40 por ciento.",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_echoed_request_cannot_hide_a_different_native_level() -> Result {
+    compare_level(
+        Feedback::HalfWithRequestedPercent,
+        "Mandé la orden.",
+        "La luz está encendida al 50 por ciento.",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_bad_native_level_cannot_promote_the_echoed_percentage() -> Result {
+    compare_level(
+        Feedback::CorruptLevel,
+        "Mandé la orden.",
+        "La luz está encendida.",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_float_is_not_a_native_byte_even_when_integral() -> Result {
+    compare_level(
+        Feedback::FloatLevel,
+        "Mandé la orden.",
+        "La luz está encendida.",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_matching_percentage_alone_can_answer_but_cannot_confirm() -> Result {
+    compare_level(
+        Feedback::PercentOnly(40),
+        "Mandé la orden.",
+        "La luz está encendida al 40 por ciento.",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_percentage_only_is_displayable_but_does_not_confirm_the_action() -> Result {
+    compare_level(
+        Feedback::PercentOnly(60),
+        "Mandé la orden.",
+        "La luz está encendida al 60 por ciento.",
+    )
+    .await
 }
 
 #[tokio::test]
