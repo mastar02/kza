@@ -1,5 +1,6 @@
 //! RC1. Reject unrequested, out-of-context and malformed indicators before projection.
 use super::{Panel, Value, json, page_for_panel, query, take_panel};
+use crate::routes::voices::filter_capture_query;
 
 const CAPABILITIES: [&str; 10] = [
     "ambient_signals",
@@ -13,7 +14,7 @@ const CAPABILITIES: [&str; 10] = [
     "voice_bounds",
     "signal_bands",
 ];
-const PANELS: [Panel; 11] = [
+pub(super) const PANELS: [Panel; 11] = [
     Panel::Legacy,
     Panel::Ambient,
     Panel::Windows,
@@ -73,6 +74,31 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
             assert!(take_panel(&mut bad).is_err());
         }
     }
+    // Private queries accept only scalar fields. An object in room_id
+    // tests the type check, not detection of a private key at depth.
+    let mut malformed = complete.clone();
+    malformed["room_id"] = json!({"fixture":true});
+    assert_eq!(take_panel(&mut malformed).ok(), Some(Panel::SignalBands));
+    assert!(query(&malformed).is_err());
+    let mut unrecognized = complete;
+    unrecognized["bands"] = json!([100, 0, 0, 0]);
+    assert_eq!(take_panel(&mut unrecognized).ok(), Some(Panel::SignalBands));
+    assert!(query(&unrecognized).is_err());
+    let mut unknown = bare;
+    unknown["second_quality"] = json!(1);
+    assert!(take_panel(&mut unknown).is_ok());
+    assert!(query(&unknown).is_err());
+}
+
+#[test]
+fn ordinary_filters_reject_private_keys_even_in_otherwise_ignored_metadata() {
+    // Unlike the private query, the ordinary filter accepts arbitrary
+    // metadata here. Change just the key, keeping its value and nesting.
+    let plain = json!({"room_id":"fixture", "extra":[{"diagnostic":true}]});
+    assert_eq!(
+        filter_capture_query(&plain).ok(),
+        Some(json!({"room_id":"fixture"}))
+    );
     for key in [
         "trial_voice",
         "turn_signals",
@@ -80,15 +106,10 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
         "signal_bands",
         "bands",
     ] {
-        let mut nested = complete.clone();
-        nested["room_id"] = json!({(key):true});
-        assert_eq!(take_panel(&mut nested).ok(), Some(Panel::SignalBands));
-        assert!(query(&nested).is_err());
+        let mut nested = plain.clone();
+        nested["extra"][0] = json!({(key):true});
+        assert!(filter_capture_query(&nested).is_err(), "{key}");
     }
-    let mut unknown = bare;
-    unknown["second_quality"] = json!(1);
-    assert!(take_panel(&mut unknown).is_ok());
-    assert!(query(&unknown).is_err());
 }
 
 #[allow(clippy::unwrap_used)]
