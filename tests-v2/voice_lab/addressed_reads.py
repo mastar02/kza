@@ -211,7 +211,9 @@ def _unchanged(root, native, replay, identity, stamps):
     require(stamps == after and binder.same(identity, again), "ba15_drift")
 
 
-def run(root: Path, native, replay, direction, *, preflight=False, verify=None):
+def run(
+    root: Path, native, replay, direction, *, preflight=False, verify=None, header=None
+):
     """Preflight produces only a digest. Verify never creates files or loads ASR."""
     require(
         type(preflight) is bool and not (preflight and verify is not None), "ba15_mode"
@@ -221,6 +223,8 @@ def run(root: Path, native, replay, direction, *, preflight=False, verify=None):
     if verify is None:
         require(not os.path.lexists(dest), "ba15_existing")
     data, identity, stamps = origin(root, native, replay)
+    if header is not None:
+        require(not preflight and sha(encode(identity)) == header, "ba15_header")
     if preflight:
         _unchanged(root, native, replay, identity, stamps)
         return sha(encode(identity))

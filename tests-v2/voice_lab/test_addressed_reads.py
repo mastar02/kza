@@ -147,6 +147,14 @@ def test_reading_drift_blocks_even_if_every_wave_is_still_present(lab):
     assert prior == ["asr_repeat", "internal_control"]
 
 
+def test_another_preflight_is_rejected_before_inference(lab):
+    header = reader.run(*lab.args, "forward", preflight=True)
+    lab.checkout["git"] = "8" * 40
+    with pytest.raises(Invalid, match="ba15_header"):
+        reader.run(*lab.args, "forward", header=header)
+    assert not lab.calls and not lab.directions
+
+
 def test_native_capture_mismatch_is_preserved(lab):
     lab.capture["native_observe"]["reverse"]["different_waves"] = 1
     *_, prior = reader.paired(*lab.args, _both(lab))
