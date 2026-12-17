@@ -216,3 +216,6 @@ async fn only_a_confirmed_local_off_can_report_the_positive_control() -> Result 
     let row = turn(&mut events, ID).await?;
     confirmed_off(h, ha, events, row).await
 }
+
+#[path = "unbacked/desk.rs"]
+mod desk;

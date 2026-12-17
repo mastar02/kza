@@ -39,18 +39,38 @@ pub(super) fn missing_room(turn: &RoutedTurn) -> bool {
     )
 }
 
-/// A complete noun phrase or an unresolved modifier, never an instruction.
-/// Keep punctuation inside the request: a quote, question or second phrase
-/// cannot supply a missing verb. The returned surface is only for agreement
-/// between two readings before asking for a complete new request.
-pub(super) fn unresolved_light(text: &str) -> Option<&str> {
+fn fragment_body(text: &str) -> Option<&str> {
     let address = text.strip_prefix("nexa")?;
     let body = if let Some(after) = address.strip_prefix([',', '.']) {
         after.strip_prefix(' ').unwrap_or(after)
     } else {
         address.strip_prefix(' ')?
     };
-    let body = body.strip_suffix('.').unwrap_or(body);
+    Some(body.strip_suffix('.').unwrap_or(body))
+}
+
+// An isolated "a" before a room predicate leaves the request unresolved.
+// Never join pieces, remove the preposition or suggest a switch direction.
+fn room_fragment(body: &str) -> bool {
+    matches!(
+        body.strip_prefix("a para ")
+            .or_else(|| body.strip_prefix("a apagar ")),
+        Some("el escritorio" | "el living" | "el hall" | "la cocina")
+    )
+}
+
+/// A continuation cannot borrow a wake to elicit even a local repeat.
+pub(super) fn unresolved_room_followup(text: &str) -> bool {
+    fragment_body(text).is_some_and(room_fragment)
+}
+
+/// Keep punctuation inside the request. The whole surface must agree
+/// between readings before asking for a complete new request.
+pub(super) fn unresolved_light(text: &str) -> Option<&str> {
+    let body = fragment_body(text)?;
+    if room_fragment(body) {
+        return Some(body);
+    }
     // "Pagá" may be about a bill. Neither that nor a split word or
     // adjective is evidence of a switch. Never join them into a verb.
     let noun = [
@@ -243,6 +263,40 @@ mod tests {
             "nexa, apagá la luz",
         ] {
             assert_eq!(unresolved_light(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn room_fragments_require_the_entire_surface_and_preserve_each_modifier() {
+        for target in ["el escritorio", "el living", "el hall", "la cocina"] {
+            for lead in ["a para", "a apagar"] {
+                let body = format!("{lead} {target}");
+                for address in ["nexa ", "nexa, ", "nexa.", "nexa,"] {
+                    let text = format!("{address}{body}.");
+                    assert_eq!(unresolved_light(&text), Some(body.as_str()));
+                }
+            }
+        }
+        for text in [
+            "a apagar el escritorio",
+            "nexo, a apagar el escritorio",
+            "nexa, a parar el escritorio",
+            "nexa, a pagar el escritorio",
+            "nexa, a pagá el escritorio",
+            "nexa, ¿cómo se paga el escritorio?",
+            "nexa, a para el escritorio que tengo en casa",
+            "nexa, a para la oficina",
+            "nexa, a apagar la luz del escritorio",
+            "nexa, a apagar el escritorio, no",
+            "nexa, no voy a apagar el escritorio",
+            "nexa, a apagar el escritorio y prendé la luz",
+            "nexa, a apagar el escritorio. prendé la luz",
+            "nexa, ¿a apagar el escritorio?",
+            "nexa, «a para el escritorio»",
+            "nexa, a, apagar el escritorio",
+            "nexa, apagá el escritorio",
+        ] {
+            assert_eq!(unresolved_light(text), None, "{text}");
         }
     }
 

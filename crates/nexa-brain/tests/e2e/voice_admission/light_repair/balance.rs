@@ -228,3 +228,49 @@ async fn questions_about_payment_or_a_light_still_reach_conversation() -> Result
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn unresolved_room_prompts_are_private_and_never_grant_a_second_command() -> Result {
+    for (text, shadow) in [
+        ("Nexa, a para el escritorio", "Nexa. A para el escritorio."),
+        (
+            "Nexa, a apagar el escritorio.",
+            "Nexa,a apagar el escritorio",
+        ),
+        ("Nexa, a para la cocina.", ""),
+        ("Nexa, a apagar el living", ""),
+        ("Nexa, a para el hall", "Nexa, a para el hall."),
+    ] {
+        probe(text, shadow, Signal::Clear, Some(REPEAT)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_reading_cannot_complete_or_contradict_a_room_fragment() -> Result {
+    let text = "Nexa, a apagar el escritorio.";
+    for shadow in [
+        "Nexa, a para el escritorio.",
+        "Nexa, a pagar el escritorio.",
+        "Nexa, a apagar el living.",
+        "Nexa, apagá el escritorio.",
+        "Nexa, prendé el escritorio.",
+        "Nexa, no apagues el escritorio.",
+        "Nexa, a apagar el escritorio y prendé la luz.",
+        "Nexa, ¿a apagar el escritorio?",
+        "Nexa, «a apagar el escritorio».",
+        "...",
+    ] {
+        probe(text, shadow, Signal::Clear, None).await?;
+    }
+    let split = "Nexa, a para el escritorio.";
+    for signal in [
+        Signal::Cut,
+        Signal::Segment,
+        Signal::LateSpeech,
+        Signal::UnknownTail,
+    ] {
+        probe(split, split, signal, None).await?;
+    }
+    Ok(())
+}
