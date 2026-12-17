@@ -32,6 +32,9 @@ FREQUENCIES = (
 )
 FIXED = 152
 ARCHIVE = 975 * 2
+LEVELS = ("native", "quiet")
+PROFILES = ("neutral", "peak", "hp100")
+MAX_SAMPLES = 112_000
 HEADER = struct.Struct("<I32s")
 SEAL = "1f2c71e11f70589e42837a695b6217c4f6751b758ccd6bc8d227e3394fd2f854"
 
@@ -55,25 +58,51 @@ def fixtures():
 
 
 def bank(root):
+    """SC2 authenticates the synthetic KS2/LQ1/MA1 manifests and traces.
+
+    AC5 binds the grid, PCM hashes and distinct publication indices before
+    rendering. SB1's additional seal covers their ordered S16 renderings.
+    """
+    require(type(ac.LEVELS) is tuple and ac.LEVELS == LEVELS, "sb1_levels")
     data = source.evaluation(root)
     indices = ac.inventory(data)
-    require(len(indices) == 975, "sb1_inventory")
+    require(type(indices) is dict and len(indices) == 975, "sb1_inventory")
     yield from fixtures()
     for i in sorted(indices):
-        for level in ac.LEVELS:
+        for level in LEVELS:
             neutral = ac.variant(data.pcm[i], level, "neutral")
-            yield (neutral * 32768).astype("<i2")
+            yield units(neutral)
 
 
-def record(x):
+def _shape(x, dtype):
     require(
         type(x) is np.ndarray
         and x.ndim == 1
-        and 1 <= len(x) <= 112000
-        and x.dtype == np.dtype("<i2")
+        and 1 <= len(x) <= MAX_SAMPLES
+        and x.dtype == np.dtype(dtype)
+        and x.dtype.metadata is None
         and x.flags.c_contiguous,
         "sb1_signal",
     )
+
+
+def units(x):
+    """Invert S16/32768 exactly. Reject overflow before casting and compare bits."""
+    _shape(x, "<f4")
+    require(
+        np.isfinite(x).all() and x.min() >= -1 and x.max() <= 32767 / 32768,
+        "sb1_units",
+    )
+    scale = np.float32(32768)
+    result = np.rint(x * scale).astype("<i2")
+    restored = result.astype("<f4") / scale
+    # Equality of floats alone would let -0.0 masquerade as a PCM16 zero.
+    require(np.array_equal(restored.view("<u4"), x.view("<u4")), "sb1_units")
+    return result
+
+
+def record(x):
+    _shape(x, "<i2")
     return HEADER.pack(len(x), hashlib.sha256(x).digest())
 
 
@@ -99,6 +128,11 @@ def spectrum(x):
     parts = np.add.reduceat(power, [0, 4, 32, 128])
     signal = np.sum(np.square(x, dtype=np.int64))
     require(abs(parts.sum() / (512 * signal) - 1) < 1e-11, "sb1_parseval")
+    return _distribute(parts)
+
+
+def _distribute(parts):
+    """Break equal fractional remainders by the lower band index."""
     quota = parts * (100 / parts.sum())
     numbers = np.floor(quota).astype(int)
     residual = 100 - int(numbers.sum())

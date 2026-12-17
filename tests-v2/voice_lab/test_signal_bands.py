@@ -1,7 +1,9 @@
 """SB1 shape, accounting, independent reference and fail-closed examples."""
 
 import hashlib
+import inspect
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -87,10 +89,260 @@ def test_schema_does_not_coerce_values_or_missing_measurements():
 
 
 def test_native_receipt_count_and_uniqueness():
+    row = [sb.digest(np.ones(16000, dtype="<f4") / 2), [100, 0, 0, 0]]
     line = (
-        verify.MARK + json.dumps([[]] * (3 * (sb.ARCHIVE + sb.FIXED))).encode() + b"\n"
+        verify.MARK + json.dumps([row] * 6306, separators=(",", ":")).encode() + b"\n"
     )
     assert len(verify.extract(line)) == 6306
+    signed = line.replace(b"[100,0,", b"[100,-0,", 1)
+    assert signed != line
+    with pytest.raises(Invalid, match="^sb1_points$"):
+        verify.extract(signed)
     for invalid in (b"", line + line, verify.MARK + b"[]", verify.MARK + b"null"):
         with pytest.raises(Invalid):
             verify.extract(invalid)
+    for n in (6305, 6307):
+        with pytest.raises(Invalid, match="^sb1_rows$"):
+            verify.extract(verify.MARK + json.dumps([[]] * n).encode())
+    for raw in (b"{", b"[] trailing", b"\xff"):
+        with pytest.raises(Invalid, match="^sb1_receipt$"):
+            verify.extract(verify.MARK + raw)
+
+
+def test_fractional_ties_go_to_the_lower_band_first():
+    assert sb._distribute(np.array([1.0, 1, 1, 5])) == [13, 13, 12, 62]
+    assert sb._distribute(np.array([0.0, 1, 1, 1])) == [0, 34, 33, 33]
+
+
+def test_matching_hash_cannot_authorize_a_different_pcm_representation():
+    sample = np.full(16000, 0.5, dtype="<f4")
+    tagged = np.dtype("<f4", metadata={"tag": 1})
+    for bad in (
+        sample.astype("<f8"),
+        sample.astype(">f4"),
+        sample.view(tagged),
+        sample.reshape(1, -1),
+        sample[::2],
+        sample[:0],
+        np.zeros(112001, dtype="<f4"),
+    ):
+        row = [hashlib.sha256(bad.tobytes()).hexdigest(), [100, 0, 0, 0]]
+        with pytest.raises(Invalid, match="^sb1_signal$"):
+            verify.validate(row, bad)
+    for bad in (
+        0.1,
+        -0.0,
+        1,
+        -1.1,
+        np.nan,
+        np.inf,
+        -np.inf,
+        np.nextafter(np.float32(1), np.float32(0)),
+    ):
+        x = np.array([bad], dtype="<f4")
+        with np.errstate(all="raise"), pytest.raises(Invalid, match="^sb1_units$"):
+            verify.validate([sb.digest(x), None], x)
+    rails = np.arange(-32768, 32768, dtype="<i2")
+    assert np.array_equal(sb.units(rails.astype("<f4") / np.float32(32768)), rails)
+    for row in (None, {}, (), [1], [1, 2, 3], (sb.digest(sample), [100, 0, 0, 0])):
+        with pytest.raises(Invalid, match="^sb1_schema$"):
+            verify.validate(row, sample)
+
+
+def test_bank_requires_inventory_and_checks_each_variant_before_narrowing(monkeypatch):
+    data = SimpleNamespace(pcm=tuple(range(975)))
+    monkeypatch.setattr(sb.source, "evaluation", lambda root: data)
+    monkeypatch.setattr(sb, "fixtures", lambda: ())
+    # The real AC5 verifier must still reject an unsealed external object.
+    with pytest.raises(Invalid, match="^ac5_inventory$"):
+        next(sb.bank(None))
+    monkeypatch.setattr(sb.ac, "inventory", lambda _: dict.fromkeys(range(974)))
+    with pytest.raises(Invalid, match="^sb1_inventory$"):
+        next(sb.bank(None))
+    monkeypatch.setattr(sb.ac, "inventory", lambda _: dict.fromkeys(reversed(data.pcm)))
+    calls = []
+
+    def variant(index, level, profile):
+        calls.append((index, level, profile))
+        return np.array([1 / 32768 if index == 0 else 1.0], dtype="<f4")
+
+    monkeypatch.setattr(sb.ac, "variant", variant)
+    gen = sb.bank(None)
+    for _ in range(2):
+        assert next(gen).tolist() == [1]
+    with pytest.raises(Invalid, match="^sb1_units$"):
+        next(gen)
+    assert calls == [
+        (0, "native", "neutral"),
+        (0, "quiet", "neutral"),
+        (1, "native", "neutral"),
+    ]
+    monkeypatch.setattr(sb.ac, "LEVELS", ("quiet", "native"))
+    with pytest.raises(Invalid, match="^sb1_levels$"):
+        next(sb.bank(None))
+
+
+@pytest.fixture
+def tiny(monkeypatch):
+    """Use real cardinalities, one two-sample impulse and one-sample silences."""
+    silence = np.zeros(1, dtype="<i2")
+    bank = (np.array([1000, 0], dtype="<i2"),) + (silence,) * 2101
+    monkeypatch.setattr(sb, "bank", lambda root: iter(bank))
+    monkeypatch.setattr(sb, "SEAL", sb.digest(sb.manifest(bank)))
+    monkeypatch.setattr(
+        verify,
+        "subprocess",
+        SimpleNamespace(run=lambda *a, **k: pytest.fail("unexpected child")),
+    )
+    rows = [
+        [sb.digest(np.array(samples, dtype="<f4") / 32768), bands]
+        for samples, bands in [
+            ([1000, 0], [1, 11, 38, 50]),
+            ([4000, 0], [1, 11, 38, 50]),
+            ([3923, -151], [1, 10, 36, 53]),
+        ]
+    ]
+    return bank, rows + [[sb.digest(np.zeros(1, dtype="<f4")), None]] * 6303
+
+
+def test_native_rejects_changed_stdin_before_starting_a_process(tiny, monkeypatch):
+    bank, _ = tiny
+    packet = verify.inputs(bank)
+    pos = sb.HEADER.size * len(bank)
+    for bad, code in [
+        (packet[: pos - 1], "sb1_size"),
+        (b"\x00" + packet[1:], "sb1_table"),
+        (packet[:-1], "sb1_payload"),
+        (packet + b"\x00", "sb1_payload"),
+        (packet[:-1] + b"\x01", "sb1_payload"),
+    ]:
+        with pytest.raises(Invalid, match=f"^{code}$"):
+            verify.native(bad)
+    # Re-sign a toy header so neither seal nor record hash masks the length check.
+    for n in (0, 112001):
+        raw = bytes(n * 2)
+        table = (
+            sb.HEADER.pack(n, hashlib.sha256(raw).digest())
+            + packet[sb.HEADER.size : pos]
+        )
+        monkeypatch.setattr(sb, "SEAL", sb.digest(table))
+        with pytest.raises(Invalid, match="^sb1_payload$"):
+            verify.native(table + raw + packet[pos + 4 :])
+
+
+def test_full_count_and_private_aggregate_with_fake_child(tiny, monkeypatch, capsys):
+    bank, rows = tiny
+    encoded = json.dumps(rows, separators=(",", ":")).encode() + b"\n"
+    child = SimpleNamespace(
+        returncode=0, stdout=b"noise\n" + verify.MARK + encoded, stderr=b"canary"
+    )
+    calls = []
+
+    def run(cmd, **kwargs):
+        assert cmd[:5] == ["cargo", "test", "--release", "--offline", "--locked"]
+        assert cmd[-6:] == [
+            verify.TEST,
+            "--",
+            "--ignored",
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ]
+        assert kwargs["input"] == verify.inputs(bank)
+        assert kwargs["capture_output"] and kwargs["timeout"] == 600
+        calls.append(True)
+        return child
+
+    monkeypatch.setattr(verify.subprocess, "run", run)
+    monkeypatch.setattr(verify.sys, "argv", ["verify", "canary"])
+    assert verify.main() == 0
+    printed = capsys.readouterr()
+    expected = dict(
+        schema="nexa-sb1-numpy-v1",
+        synthetic_only=True,
+        production_authorized_by_report=False,
+        numpy="2.5.5",
+        manifest_sha256=sb.SEAL,
+        rows_sha256=hashlib.sha256(encoded).hexdigest(),
+        fixed=152,
+        cuts=975,
+        checked=6306,
+        absent=6303,
+    )
+    assert (
+        printed.out
+        == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    assert printed.err == ""
+    for status in (101, False):
+        child.returncode = status
+        assert verify.main() == 1
+        assert capsys.readouterr() == ("", "sb1_rust\n")
+    assert len(calls) == 3
+
+
+def test_recheck_counts_profiles_order_and_late_mutation(tiny, monkeypatch):
+    bank, rows = tiny
+    for profiles in [
+        ("neutral", "hp100", "peak"),
+        (*sb.PROFILES, "extra"),
+        sb.PROFILES[:-1],
+    ]:
+        monkeypatch.setattr(sb.ac, "PROFILES", profiles)
+        with pytest.raises(Invalid, match="^sb1_profiles$"):
+            verify.measure(None)
+    monkeypatch.setattr(sb.ac, "PROFILES", sb.PROFILES)
+    for bad, code in [
+        (rows[1:], "sb1_rows"),
+        (rows + rows[:1], "sb1_rows"),
+        ([rows[1], rows[0], *rows[2:]], "sb1_pcm"),
+        ([[rows[0][0], None], *rows[1:]], "sb1_result"),
+    ]:
+        monkeypatch.setattr(verify, "native", lambda packet, value=bad: value)
+        with pytest.raises(Invalid, match=f"^{code}$"):
+            verify.measure(None)
+
+    def changed_after_sealing(packet):
+        bank[0].fill(0)
+        rows[:3] = [[sb.digest(np.zeros(2, dtype="<f4")), None]] * 3
+        return rows
+
+    monkeypatch.setattr(verify, "native", changed_after_sealing)
+    with pytest.raises(Invalid, match="^sb1_recheck$"):
+        verify.measure(None)
+
+
+def test_numpy_pin_is_checked_before_loading_inputs(monkeypatch):
+    monkeypatch.setattr(verify, "np", SimpleNamespace(__version__="other"))
+    monkeypatch.setattr(sb, "bank", lambda root: pytest.fail("unexpected read"))
+    with pytest.raises(Invalid, match="^sb1_numpy$"):
+        verify.measure(None)
+
+
+def test_cli_rejects_unexpected_arguments_optimization_and_error_details(
+    monkeypatch, capsys
+):
+    monkeypatch.setattr(verify, "measure", lambda root: pytest.fail("unexpected read"))
+    for argv in (["verify"], ["verify", "canary", "extra"]):
+        monkeypatch.setattr(verify.sys, "argv", argv)
+        assert verify.main() == 1
+        assert capsys.readouterr() == ("", "sb1_argument\n")
+    monkeypatch.setattr(verify.sys, "argv", ["verify", "canary"])
+    optimized = vars(verify).copy()
+    exec(
+        compile(inspect.getsource(verify.main), "<sb1>", "exec", optimize=1), optimized
+    )
+    assert optimized["main"]() == 1
+    assert capsys.readouterr() == ("", "sb1_argument\n")
+    for cause in (
+        Invalid("sb1_pcm canary"),
+        Invalid("sb1_canary"),
+        IndexError("canary"),
+    ):
+
+        def fail(root, error=cause):
+            raise error
+
+        monkeypatch.setattr(verify, "measure", fail)
+        assert verify.main() == 1
+        assert capsys.readouterr() == ("", "sb1_failed\n")
