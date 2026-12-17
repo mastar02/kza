@@ -1,4 +1,4 @@
-"""AC9. Compare retained signal pairs via the authorized local panel.
+"""AC9 and optional PX3. Compare retained signal pairs via the authorized local panel.
 
 The caller provides a live authenticated /ws/voices connection and the
 loopback GET/POST adapter. No credentials, filenames, captures, or text
@@ -14,6 +14,7 @@ import uuid
 
 ROOMS = ("escritorio", "living", "cocina", "hall")
 KINDS = ("command", "conversation", "incomplete", "recovered", "follow_up")
+ORIGINS = ("direct", "ambiguous", "cut", "secondary")
 CONTRAST = ("missing", "unclassified", "zero", "equal", "live", "other")
 PROFILES = ("neutral", "other_neutral", "peak", "hp100")
 SIGNALS = ("none", "detector", "levels", "quiet", "brief", "sustained")
@@ -89,6 +90,20 @@ def _profile(raw, name, counts):
     return state != "absent", signal
 
 
+def _group(row):
+    # The requested projection fixes the exact field set for the entire scan.
+    kind = row["kind"]
+    if "command_origin" not in row:
+        return kind
+    origin = row["command_origin"]
+    _need(type(origin) is str)
+    if kind != "command":
+        _need(origin == "not_command")
+        return kind
+    _need(origin in ORIGINS)
+    return "command_" + origin
+
+
 def _measure(row, counts):
     contrast = row["channel_contrast"]
     kind = row["kind"]
@@ -108,6 +123,8 @@ def _measure(row, counts):
     (live, base), (other, peer), (peak, _), (hp, _) = values
     _need(live == peak == hp)
     _need(not other or (live and kind == "command" and contrast != "missing"))
+    if row.get("command_origin") in ("cut", "secondary"):
+        _need(not other and not pair)
     if kind == "incomplete":
         _need(live and contrast == "missing")
     elif contrast == "missing":
@@ -176,7 +193,21 @@ def _time(x):
 
 
 class _Scan:
-    def __init__(self, window, live, deliveries):
+    def __init__(self, window, live, deliveries, command_origin):
+        self.flags = FLAGS
+        self.fields = {
+            "index",
+            "kind",
+            "expires_at",
+            "older",
+            "channel_contrast",
+            "rounding_contrast",
+            "trial_coverage",
+            "pair_available",
+        }
+        if command_origin:
+            self.flags = (*FLAGS, "command_origin")
+            self.fields.add("command_origin")
         self.window = window
         self.live = live
         self.deliveries = deliveries
@@ -227,19 +258,7 @@ class _Scan:
         _need(type(rows) is list and 1 <= len(rows) <= PAGE)
         previous = cursor or UPPER
         for pos, row in enumerate(rows, 1):
-            _need(
-                row.keys()
-                == {
-                    "index",
-                    "kind",
-                    "expires_at",
-                    "older",
-                    "channel_contrast",
-                    "rounding_contrast",
-                    "trial_coverage",
-                    "pair_available",
-                }
-            )
+            _need(row.keys() == self.fields)
             k, exp, kind, more = (
                 row["index"],
                 row["expires_at"],
@@ -259,7 +278,7 @@ class _Scan:
             self.seen.add(k)
             previous = k
             self.sessions += int(kind == "conversation")
-            _measure(row, self.counts[room].setdefault(kind, Counter()))
+            _measure(row, self.counts[room].setdefault(_group(row), Counter()))
             # Expiry projected from the minimum of two clocks can round
             # down by a second on the second read. Check both, hash neither.
             signed = {key: v for key, v in row.items() if key != "expires_at"}
@@ -276,7 +295,7 @@ class _Scan:
                     room_id=room,
                     before=cursor,
                     revision=revision,
-                    **dict.fromkeys(FLAGS, True),
+                    **dict.fromkeys(self.flags, True),
                 )
                 receipt, cursor = self._page(api(q, self.live), room, cursor, clock())
                 _need(clock() < self.expires)
@@ -293,15 +312,26 @@ class _Scan:
         return self.tape.digest(), self.expires, self.counts
 
 
-def collect(api, ws, *, clock=time.time, monotonic=time.monotonic):
-    """Two matching inventory scans over the same permission and connection."""
+def collect(
+    api, ws, *, command_origin=False, clock=time.time, monotonic=time.monotonic
+):
+    """Two matching inventory scans over the same permission and connection.
+
+    With command_origin=True, require PX3 on every row and split only
+    commands into the observed origin groups. Never retry a weaker projection.
+    """
     try:
+        _need(type(command_origin) is bool)
         begin, started = clock(), monotonic()
         window = _status(api())
         live = _open(ws)
         deliveries = set()
-        first, end, _ = _Scan(window, live, deliveries).read(api, ws, clock)
-        second, deadline, counts = _Scan(window, live, deliveries).read(api, ws, clock)
+
+        def scan():
+            return _Scan(window, live, deliveries, command_origin).read(api, ws, clock)
+
+        first, end, _ = scan()
+        second, deadline, counts = scan()
         now = clock()
         elapsed = monotonic() - started
         _need(

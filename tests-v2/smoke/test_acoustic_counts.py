@@ -1,5 +1,6 @@
-"""AC9. Entirely fake in-memory transport and synthetic acoustic rows."""
+"""AC9 and PX3. Entirely fake in-memory transport and synthetic acoustic rows."""
 
+from collections import Counter
 from copy import deepcopy
 from importlib.util import spec_from_file_location, module_from_spec
 import json
@@ -61,7 +62,8 @@ def envelope(request):
 
 
 class Local:
-    def __init__(self, *extra):
+    def __init__(self, *extra, origins=False):
+        self.flags = (*ac.FLAGS, "command_origin") if origins else ac.FLAGS
         self.status = dict(
             revision=CANARY,
             enabled=True,
@@ -74,6 +76,10 @@ class Local:
         )
         self.ws = Socket()
         self.rows = [*extra, row(), row(2)]
+        if origins:
+            for r in self.rows:
+                r.setdefault("command_origin", "not_command")
+        self.by_room = {"living": self.rows}
         self.counter = 0
         self.requests = []
         self.alter = lambda x: None
@@ -83,17 +89,17 @@ class Local:
             self.counter += 1
             return dict(self.status)
         assert connection == LIVE
-        assert query.keys() == {"room_id", "revision", "before", "view", *ac.FLAGS}
+        assert tuple(query) == ("view", "room_id", "before", "revision", *self.flags)
         assert query["view"] == "private_review" and query["revision"] == CANARY
-        assert all(query[k] is True for k in ac.FLAGS)
+        assert all(query[k] is True for k in self.flags)
         room = query["room_id"]
         assert room in ac.ROOMS
         self.requests.append((room, query["before"]))
-        rows = (
-            [r for r in self.rows if r["index"] < (query["before"] or ac.UPPER)]
-            if room == "living"
-            else []
-        )
+        rows = [
+            r
+            for r in self.by_room.get(room, ())
+            if r["index"] < (query["before"] or ac.UPPER)
+        ]
         snap = None
         if rows:
             batch = deepcopy(rows[:24])
@@ -435,3 +441,216 @@ def test_reset_lost_pong_and_clock_drift_cancel_even_after_receipts():
         iterator = iter((0, elapsed))
         with pytest.raises(ac.Changed):
             Local().read(monotonic=iterator.__next__)
+
+
+def command(index, origin):
+    return row() | dict(index=index, kind="command", command_origin=origin)
+
+
+def test_px3_projects_each_command_once_and_preserves_all_ac9_denominators():
+    assert ac.FLAGS == (
+        "ambient_signals",
+        "signal_windows",
+        "paired_windows",
+        "rate_replay",
+        "quality_reasons",
+        "channel_timing",
+        "trial_voice",
+        "turn_signals",
+        "voice_bounds",
+        "signal_bands",
+        "acoustic_only",
+    )
+    origins = ("direct", "ambiguous", "cut", "secondary")
+    entries = [command(k, origins[k % 4]) for k in range(28, 4, -1)]
+    for r in entries:
+        if r["command_origin"] in ("direct", "ambiguous"):
+            r["trial_coverage"][1] = view("sustained", "rail")
+            r["pair_available"] = r["index"] % 8 < 4
+    entries += [
+        row() | dict(index=4, kind="conversation"),
+        row()
+        | dict(
+            index=3,
+            kind="incomplete",
+            channel_contrast="missing",
+            rounding_contrast="missing",
+        ),
+    ]
+    legacy = Local(
+        *[{k: v for k, v in r.items() if k != "command_origin"} for r in entries]
+    )
+    lab = Local(*entries, origins=True)
+    for source in (legacy, lab):
+        source.status.update(saved_requests=27, saved_segments=1)
+    old = legacy.read()
+    new = lab.read(command_origin=True)
+    assert lab.requests == legacy.requests
+    assert [i for room, i in lab.requests if room == "living"] == [0, 5] * 2
+    assert len(lab.ws.sent) == 6 and lab.counter == 3
+    assert all(not new[room] for room in ac.ROOMS if room != "living")
+    groups = new["living"]
+    merged = Counter()
+    for origin in origins:
+        group = groups["command_" + origin]
+        assert group["clips"] == 6
+        if origin in ("direct", "ambiguous"):
+            assert group["other_neutral_compared"] == 6
+            assert group["paired"] == group["both_levels_without_pair"] == 3
+        else:
+            assert group["other_neutral_state_absent"] == 6
+        merged.update(group)
+    assert dict(merged) == dict(old["living"]["command"])
+    rest = {"follow_up", "recovered", "conversation", "incomplete"}
+    assert set(groups) == rest | {"command_" + name for name in origins}
+    for name in rest:
+        assert groups[name] == old["living"][name]
+    assert CANARY not in json.dumps(new)
+
+
+def test_px3_is_opt_in_and_only_returns_origins_seen_in_the_room():
+    legacy = row() | dict(index=3, kind="command")
+    assert Local(legacy).read() == Local(legacy).read(command_origin=False)
+    origins = {
+        "escritorio": "cut",
+        "living": "secondary",
+        "cocina": "ambiguous",
+        "hall": "direct",
+    }
+    lab = Local(
+        *(command(k, tag) for k, tag in enumerate(origins.values(), 3)), origins=True
+    )
+    lab.by_room = {room: [lab.rows[i]] for i, room in enumerate(origins)}
+    lab.by_room["living"].extend(lab.rows[-2:])
+    counts = lab.read(command_origin=True)
+    for room, tag in origins.items():
+        expected = {"command_" + tag}
+        if room == "living":
+            expected.update(("recovered", "follow_up"))
+        assert set(counts[room]) == expected
+
+
+@pytest.mark.parametrize("option", [0, 1, None, "true", [], {}])
+def test_px3_non_boolean_option_never_opens_a_scan(option):
+    lab = Local()
+    with pytest.raises(ac.Changed):
+        lab.read(command_origin=option)
+    assert not lab.counter and not lab.requests and not lab.ws.sent
+
+
+@pytest.mark.parametrize("requested", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_px3_rejects_the_wrong_projection_or_mixed_rows(requested, mixed):
+    lab = Local(origins=requested)
+    for r in lab.rows[-1:] if mixed else lab.rows:
+        if requested:
+            del r["command_origin"]
+        else:
+            r["command_origin"] = "not_command"
+    with pytest.raises(ac.Changed):
+        lab.read(command_origin=requested)
+    assert len(lab.requests) == 2 and len(lab.ws.sent) == 2
+
+
+@pytest.mark.parametrize(
+    "kind,bad",
+    [
+        ("command", "not_command"),
+        ("command", CANARY),
+        ("command", None),
+        ("command", 1),
+        ("command", ["direct"]),
+        ("command", {"text": CANARY}),
+        ("follow_up", "direct"),
+        ("recovered", "ambiguous"),
+        ("conversation", "cut"),
+        ("incomplete", "secondary"),
+    ],
+)
+def test_px3_closed_origin_by_kind(kind, bad, capsys):
+    lab = Local(command(3, bad), origins=True)
+    lab.rows[0]["kind"] = kind
+    if kind == "conversation":
+        lab.status.update(saved_segments=1, saved_requests=2)
+    if kind == "incomplete":
+        lab.rows[0].update(channel_contrast="missing", rounding_contrast="missing")
+    with pytest.raises(ac.Changed) as failure:
+        lab.read(command_origin=True)
+    assert len(lab.requests) == 2 and len(lab.ws.sent) == 2
+    assert not failure.value.args and capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("origin", ["cut", "secondary"])
+@pytest.mark.parametrize(
+    "state,paired",
+    [
+        ("pending", False),
+        ("unavailable", False),
+        ("done", False),
+        ("done", True),
+        ("absent", True),
+    ],
+)
+def test_px3_forbids_even_an_unfinished_other_view_or_a_pair(origin, state, paired):
+    r = command(3, origin)
+    r["trial_coverage"][1] = (
+        view("quiet") if state == "done" else view("none", "unknown", state)
+    )
+    r["pair_available"] = paired
+    lab = Local(r, origins=True)
+    with pytest.raises(ac.Changed):
+        lab.read(command_origin=True)
+    assert len(lab.requests) == 2 and len(lab.ws.sent) == 2
+
+
+def test_px3_swapping_origins_alone_breaks_confirmation_even_at_equal_totals():
+    lab = Local(command(4, "ambiguous"), command(3, "direct"), origins=True)
+
+    def swap(reply):
+        if lab.counter == 2:
+            a, b = reply["snapshot"]["rows"][:2]
+            a["command_origin"], b["command_origin"] = (
+                b["command_origin"],
+                a["command_origin"],
+            )
+
+    lab.alter = swap
+    with pytest.raises(ac.Changed):
+        lab.read(command_origin=True)
+    assert lab.counter == 3 and len(lab.requests) == 8 and len(lab.ws.sent) == 4
+
+
+@pytest.mark.parametrize(
+    "issue", ["expiry", "pause", "grant", "rotation", "evaluation", "coverage", "text"]
+)
+def test_px3_second_scan_cannot_bypass_existing_guards(issue, capsys):
+    lab = Local(command(3, "secondary"), origins=True)
+
+    def damage(reply):
+        if lab.counter == 2:
+            r = reply["snapshot"]["rows"][0]
+            if issue == "expiry":
+                r["expires_at"] = 14
+            elif issue == "pause":
+                lab.status["enabled"] = False
+            elif issue == "grant":
+                lab.status["private_mode"] = False
+            elif issue == "evaluation":
+                lab.status["voice_evaluation_only"] = True
+            elif issue == "rotation":
+                lab.status["revision"] = "replacement"
+            elif issue == "coverage":
+                r["trial_coverage"].pop()
+            elif issue == "text":
+                r["text"] = CANARY
+
+    lab.alter = damage
+    with pytest.raises(ac.Changed) as failure:
+        lab.read(command_origin=True)
+    if issue in ("expiry", "coverage", "text"):
+        # Invalid page rejected before sending a second receipt.
+        assert lab.counter == 2 and len(lab.requests) == 6 and len(lab.ws.sent) == 3
+    else:
+        # Permission checked again even with all receipts acknowledged.
+        assert lab.counter == 3 and len(lab.requests) == 8 and len(lab.ws.sent) == 4
+    assert not failure.value.args and capsys.readouterr() == ("", "")
