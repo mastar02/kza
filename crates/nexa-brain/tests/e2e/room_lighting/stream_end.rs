@@ -1,6 +1,7 @@
 //! N2. Observe exactly what reaches synthetic playback and the *next*
 //! local chat request. Only confirmed, complete answers may enter chat.
-//! ShortDone tests transport completeness independently of truthfulness.
+//! ShortDone isolates transport with a harmless reply. The truth module
+//! tests the same completed transport with unsupported claims.
 #[path = "stream_end/truth.rs"]
 mod truth;
 
@@ -377,7 +378,7 @@ async fn script(
     if case == Case::SentEof {
         // The first phrase must reach the simulated player BEFORE the
         // disconnect. A second, short clause has no sentence boundary.
-        assert_eq!(receive(&mut h.spoken).await?, LONG);
+        assert_eq!(receive(&mut h.spoken).await?, ANSWER);
         let frame = receive(&mut h.played).await?;
         assert!(!frame.is_final && !frame.pcm_f32le.is_empty());
     }
@@ -435,8 +436,9 @@ async fn probe(case: Case) -> Result {
     )
     .await?;
     let reply = match case {
-        Case::ShortDone | Case::ShortEof | Case::LengthDone => SHORT.to_owned(),
-        Case::SentEof => format!("{LONG}{REST}"),
+        Case::ShortDone => "Es energía".to_owned(),
+        Case::ShortEof | Case::LengthDone => SHORT.to_owned(),
+        Case::SentEof => format!("{ANSWER}{REST}"),
         _ => ANSWER.to_owned(),
     };
     if matches!(home, HomeAnswer::Chat) {

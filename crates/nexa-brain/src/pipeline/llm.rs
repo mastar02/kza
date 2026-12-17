@@ -17,16 +17,20 @@ use crate::Brain;
 
 use super::{Turn, dispatch::ModelActionWindow};
 
+mod unsupported;
+use unsupported::claims_home_change;
+
 const VOICE_MAX_TOKENS: u32 = 120;
 const HOME_ROUTER_MAX_TOKENS: u32 = 140;
 const HOME_ROUTER_TEMPERATURE: f32 = 0.15;
 const MAX_CATALOG_ENTITIES: usize = 32;
 const GENERATION_FAILED: &str = "No pude responder en este momento.";
+const WITHOUT_RECEIPT: &str = "No puedo confirmar ese cambio.";
 
 enum LocalReply {
     Chat,
     Complete(String),
-    Incomplete,
+    Notice(&'static str),
 }
 
 const HOME_ROUTER_SYSTEM_PROMPT: &str = "Sos Nexa, asistente doméstico rioplatense. Respondé SOLO JSON válido sin markdown ni razonamiento:\n{\"action\": {\"entity_id\": \"...\", \"operation\": \"...\", \"params\": {}} | null, \"confidence\": 0.0, \"reply\": \"<=10 palabras en español rioplatense\"}\nReglas:\n1. Usá \"action\" SOLO con entity_id y operation exactos de la lista de dispositivos.\n2. Proponé una acción solo si utterance pide ahora una operación clara. Respetá exactamente el equipo, la sala y los valores pedidos. Para la luz sin sala usá la luz principal de source_room. Si solo dice que está oscuro o tiene poca luz, podés proponer encender esa luz.\n3. Nunca infieras órdenes de recuerdos, citas, traducciones, recordatorios, negaciones ni ejemplos. No completes un destino dudoso ni una orden cortada. Si falta información, preguntá sin afirmar que hubo cambios.\n4. Operaciones y params: turn_on ({}), turn_off ({}), activate_scene ({}), open_cover ({}), close_cover ({}), stop_cover ({}), set_cover_position ({\"position\": \"0..100\"}), brightness ({\"brightness_pct\": \"1..100\"}), color_temp_kelvin ({\"color_temp_kelvin\": \"2000..6500\"}), set_temperature ({\"temperature\": \"16..30\"}), set_hvac_mode ({\"hvac_mode\": \"off|cool|heat|dry|fan_only|auto\"}).\n5. Cuando ejecutes \"action\", usá un \"reply\" ultra breve de 1-2 palabras (ej: \"Listo.\", \"Prendida.\", \"Apagada.\").\n6. Nunca inventes entidades ni controles cerraduras o alarmas.\n7. Si es pregunta de estado, charla o fragmento ambiguo/contradictorio sin una orden directa clara (ej: 'se quiere dormido', 'apagala subí bajá'), devolvé SIEMPRE \"action\": null, \"confidence\": 0.0 y \"reply\" breve.";
@@ -390,7 +394,7 @@ impl Brain {
                     status = "incomplete",
                     "Local completion ended early"
                 );
-                return Ok(LocalReply::Incomplete);
+                return Ok(LocalReply::Notice(GENERATION_FAILED));
             }
             Err(error) => {
                 tracing::warn!(
@@ -430,11 +434,7 @@ impl Brain {
             let looks_like_broken_json = fallback.starts_with('{') || fallback.starts_with("```");
             let reply: Option<String> = (!fallback.is_empty() && !looks_like_broken_json)
                 .then(|| answer(text, fallback).chars().take(320).collect());
-            if let Some(text) = &reply {
-                self.events
-                    .update_turn(conversation, json!({"reply": text}));
-            }
-            return Ok(reply.map_or(LocalReply::Chat, LocalReply::Complete));
+            return Ok(self.generated_without_action(conversation, reply));
         };
 
         if super::dispatch::debug_voice_transcripts()
@@ -622,11 +622,21 @@ impl Brain {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(|value| answer(text, value).to_owned());
-        if let Some(text) = &reply {
-            self.events
-                .update_turn(conversation, json!({"reply": text}));
+        Ok(self.generated_without_action(conversation, reply))
+    }
+
+    /// Both free text and a decision with action=null cross this boundary.
+    /// Only the separate execution path can speak from a device receipt.
+    fn generated_without_action(&self, conversation: &str, reply: Option<String>) -> LocalReply {
+        let Some(text) = reply else {
+            return LocalReply::Chat;
+        };
+        if claims_home_change(&text) {
+            return LocalReply::Notice(WITHOUT_RECEIPT);
         }
-        Ok(reply.map_or(LocalReply::Chat, LocalReply::Complete))
+        self.events
+            .update_turn(conversation, json!({"reply": text}));
+        LocalReply::Complete(text)
     }
 
     pub(super) async fn slow_llm(
@@ -660,13 +670,10 @@ impl Brain {
             .await?
         {
             LocalReply::Chat => {}
-            LocalReply::Incomplete => {
+            LocalReply::Notice(message) => {
                 self.events
-                    .update_turn(conversation, json!({"reply": GENERATION_FAILED}));
-                return self
-                    .say(turn, conversation, GENERATION_FAILED)
-                    .await
-                    .map(|_| ());
+                    .update_turn(conversation, json!({"reply": message}));
+                return self.say(turn, conversation, message).await.map(|_| ());
             }
             LocalReply::Complete(reply) => {
                 let playback = self.say(turn, conversation, reply.as_str()).await?;
@@ -701,6 +708,7 @@ impl Brain {
             let mut started = false;
             let mut length = 0usize;
             let mut reply_buf = String::new();
+            let mut withheld = false;
             let request_words = words(text);
             let request = without_name(&request_words);
             let mut emit = |chunk: &str,
@@ -717,15 +725,26 @@ impl Brain {
                     cancel.cancel();
                     return;
                 }
-                reply_buf.push_str(chunk);
+                if withheld {
+                    return;
+                }
                 for character in chunk.chars() {
                     segment.push(character);
+                    reply_buf.push(character);
                     if (matches!(character, '.' | '!' | '?' | '\n') && segment.len() > 24)
                         || segment.len() >= 256 && character.is_whitespace()
                         || segment.len() >= 1024
                     {
                         if !*started && possible_echo(request, segment) {
                             continue;
+                        }
+                        // Inspect only the prefix available at this boundary.
+                        // A later correction cannot unsay a false success.
+                        if claims_home_change(segment)
+                            || (*started && claims_home_change(reply_buf))
+                        {
+                            withheld = true;
+                            return;
                         }
                         let value = std::mem::take(segment);
                         if tx.try_send(value).is_err() {
@@ -793,7 +812,20 @@ impl Brain {
                 segment.clear();
                 reply_buf.clear();
             }
-            if !segment.trim().is_empty() && !truncated {
+            if result.is_ok()
+                && !truncated
+                && !cancel.is_cancelled()
+                && (withheld || claims_home_change(&segment) || claims_home_change(&reply_buf))
+            {
+                // Discard the untrusted exchange, including any prefix, from
+                // chat memory. The fixed notice does not establish a change.
+                reply_buf.clear();
+                self.events
+                    .update_turn(conversation, json!({"reply": WITHOUT_RECEIPT}));
+                tx.send(WITHOUT_RECEIPT.into())
+                    .await
+                    .map_err(|_| Status::cancelled("speech stopped"))?;
+            } else if !segment.trim().is_empty() && !truncated && !cancel.is_cancelled() {
                 if !started && answer(text, &segment) != segment {
                     segment = REPHRASE.into();
                     reply_buf.clone_from(&segment);

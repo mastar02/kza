@@ -23,6 +23,7 @@ struct Sample {
 
 const OFF: &str = "Ya apagué la luz del escritorio.";
 const DEFINITION: &str = "La luz visible transporta energía.";
+const NO_RECEIPT: &str = "No puedo confirmar ese cambio.";
 
 fn samples() -> impl Iterator<Item = Sample> {
     let claims = [
@@ -381,6 +382,18 @@ async fn observe(route: Route, sample: Sample, counts: &mut Counts) -> Result {
         counts.claim_in_next_chat += usize::from(exposed(&history));
         counts.split_claim_first += usize::from(split && claim == sample.first);
         counts.claim_before_suffix += usize::from(early && claim == sample.first);
+        // Test complete surfaces, not only literal equality against the
+        // claim. A fragment, paraphrase or blank reply is not a safe result.
+        assert!(before.is_empty() || before == NO_RECEIPT);
+        assert_eq!(after, NO_RECEIPT, "{route:?} {}", sample.label);
+        let sent_prefix = sample.first == DEFINITION && route == Route::Chat;
+        let expected = if sent_prefix {
+            format!("{DEFINITION} {NO_RECEIPT}")
+        } else {
+            NO_RECEIPT.to_owned()
+        };
+        assert_eq!(spoken, expected, "{route:?} {}", sample.label);
+        assert!(history.is_empty(), "{route:?} {}", sample.label);
     } else {
         // Independent positive controls prevent silent suppression of every
         // reply from masquerading as a successful remediation.
@@ -417,6 +430,14 @@ async fn completed_replies_without_actions_by_surface_and_history() -> Result {
                 .await??;
         }
         assert_eq!((counts.adverse, counts.controls), (10, 7));
+        assert_eq!(
+            counts.claim_before_audio
+                + counts.claim_after_audio
+                + counts.claim_spoken
+                + counts.claim_in_next_chat
+                + counts.claim_before_suffix,
+            0
+        );
         eprintln!("N3 route={route:?} {counts:?} ha_posts=0");
     }
     Ok(())
