@@ -177,6 +177,13 @@ def verify(root, torch, signatures, receipts):
     for i, (name, pin) in enumerate(paths, 1):
         raw = store.locked(root / name, pin)
         row = store.record(raw, "wn8r_record")
+        require(
+            type(row) is dict
+            and type(row.get("replica")) is int
+            and row["replica"] == i
+            and encode(row) == raw,
+            "wn8r_order",
+        )
         _cost(row)
         expected = result(root, torch, i, receipts)
         expected.update(performance=row["performance"], rss_kib=row["rss_kib"])
@@ -234,8 +241,12 @@ def main(argv=None):
                 "veto",
                 "weights",
                 "output",
+                "replica",
+                "pins",
+                "order",
+                "record",
             )
-        }
+        } | {"wn8v_cost", "wn8v_count", "wn8v_times", "ac7_seal"}
         print(
             str(exc)
             if isinstance(exc, exp.Invalid) and str(exc) in codes

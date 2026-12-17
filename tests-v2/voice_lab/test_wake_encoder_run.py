@@ -182,6 +182,7 @@ def test_recovery_recomputes_even_sealed_rows(scene, case):
         Invalid,
         match={
             "timing": "wn8v_times",
+            "order": "wn8r_order",
             "rss": "wn8r_memory",
             "file": "ac7_seal",
             "swap": "ac7_seal",
@@ -207,3 +208,37 @@ def test_hidden_probability_drift_and_veto_union(scene):
     b["science"]["journey"]["discard"] = True
     with pytest.raises(Invalid, match="wn8r_veto"):
         run.compare([a, b])
+
+
+@pytest.mark.parametrize(
+    "exc,reason",
+    [
+        (Invalid("wn8r_order"), "wn8r_order"),
+        (Invalid("wn8v_times"), "wn8v_times"),
+        (Invalid("ac7_seal"), "ac7_seal"),
+        (Invalid("wn8r_not_a_public_label"), "wn8r_failed"),
+        (RuntimeError("wn8r_order"), "wn8r_failed"),
+        (OSError("private path"), "wn8r_failed"),
+    ],
+)
+def test_cli_closed_diagnostics(scene, monkeypatch, capsys, exc, reason):
+    def fail(*_):
+        raise exc
+
+    monkeypatch.setattr(run.os, "umask", lambda *_: None)
+    monkeypatch.setattr(run.fit.base.base, "runtime", lambda: "cpu")
+    monkeypatch.setattr(run, "result", fail)
+    args = [
+        str(scene.root),
+        "--replica",
+        "1",
+        "--train",
+        *INPUTS["train"],
+        "--transfer",
+        *INPUTS["transfer"],
+        "--weights",
+        INPUTS["weights"],
+    ]
+    assert run.main(args) == 2
+    assert capsys.readouterr() == ("", reason + "\n")
+    assert not list(scene.root.iterdir())
