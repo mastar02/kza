@@ -36,6 +36,90 @@ fn candidate() -> WakeArbiter {
     WakeArbiter::synthetic_stable_rank(ROOMS)
 }
 
+// Simulate a final frame that arrives after the other room withdraws. The
+// trial compares equal streams only through the frame currently available.
+// Its synthetic slot priority must not outlive that evidence, or be lost if
+// the third voiced observation is still queued in one of the rooms.
+fn late_tie(ready: bool, stays_equal: bool) -> (ArbitrationOutcome, bool) {
+    let arb = candidate();
+    arb.synthetic_rank_frame(0, true);
+    let t = Instant::now();
+    let first = arb.begin(ROOMS[1], t, 0.74, 0.20);
+    let retired = voiced(&arb, ROOMS[0], t, 0.05);
+    for _ in 0..2 {
+        first.observe_frame(0.05, 0.88, 0.01);
+    }
+    if ready {
+        first.observe_frame(0.05, 0.88, 0.01);
+    }
+    retired.reject_endpoint();
+    arb.synthetic_rank_frame(1, stays_equal);
+    if !ready {
+        first.observe_frame(0.05, 0.88, 0.01);
+    }
+    let (outcome, reserve, source) =
+        first.finish_capture(0.05, t + Duration::from_millis(400), true);
+    if outcome == ArbitrationOutcome::Won {
+        assert_eq!(source, AMBIGUOUS);
+    }
+    (outcome, reserve.is_some())
+}
+
+#[test]
+fn a_retired_synthetic_tie_waits_for_the_final_sustained_level() {
+    let expected = late_tie(true, true);
+    assert!(expected.1 && matches!(expected.0, ArbitrationOutcome::Yielded { .. }));
+    assert_eq!(late_tie(false, true), expected);
+}
+
+#[test]
+fn a_retired_synthetic_tie_cannot_outlive_identical_input() {
+    for ready in [false, true] {
+        assert_eq!(late_tie(ready, false), (ArbitrationOutcome::Won, false));
+    }
+}
+
+#[test]
+fn two_retired_ties_keep_the_correct_room_for_each_final_order() {
+    for reverse in [false, true] {
+        for identical in [false, true] {
+            let arb = candidate();
+            arb.synthetic_rank_frame(0, true);
+            let t = Instant::now();
+            let at = |n: u64| {
+                let time = t + Duration::from_millis(n * 80);
+                FrameTime::new(time, time)
+            };
+            let begin = |i: usize| arb.begin_with_lead(ROOMS[i], at(0), 0.74, 0.05, [0.; 2]);
+            // Arrival would prefer cocina. Equal synthetic PCM prefers
+            // escritorio. Neither of them may be replaced by living.
+            let c = begin(2);
+            let a = begin(1);
+            let b = begin(0);
+            for n in 0..3 {
+                for claim in [&a, &b, &c] {
+                    claim.observe_frame_at(0.05, 0.88, 0.01, Some(at(n)));
+                }
+            }
+            for peer in if reverse { [c, b] } else { [b, c] } {
+                peer.reject_endpoint();
+            }
+            arb.synthetic_rank_frame(1, identical);
+            a.observe_frame_at(0.13, 0.02, 0.01, Some(at(3)));
+            let (outcome, pending, source) = a.finish_capture(0.13, at(3), true);
+            let selected = ROOMS[if identical { 0 } else { 2 }];
+            assert_eq!(
+                outcome,
+                ArbitrationOutcome::Yielded {
+                    winner_room: selected.to_owned()
+                }
+            );
+            assert!(pending.is_none());
+            assert_eq!(source, SourceEvidence::default());
+        }
+    }
+}
+
 fn gain(arb: WakeArbiter, order: [usize; 4], closing_rms: f32) -> Vec<(usize, SourceEvidence)> {
     arb.synthetic_rank_frame(0, false);
     let at = Instant::now();
