@@ -9,11 +9,16 @@
 //! on rejected turns. Only the caller knows the intended action and order.
 //! Optional NEXA_LAB_SUGGESTION=turn_on|turn_off simulates a local model
 //! proposing the same authorized target regardless of the recognized words.
+//! The separate opt-in FJ1-R journey also runs native capture over pinned
+//! synthetic PCM with a dedicated local test recognizer.
 
 #[path = "voice_lab/courtesy.rs"]
 mod courtesy;
 #[path = "voice_lab/ea3_exact.rs"]
 mod ea3_exact;
+#[cfg(all(target_os = "linux", feature = "journey-lab"))]
+#[path = "voice_lab/journey.rs"]
+mod journey;
 #[path = "voice_lab/local_controls.rs"]
 mod local_controls;
 #[path = "voice_lab/session.rs"]

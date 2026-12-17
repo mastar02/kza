@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Only the opt-in synthetic integration test links the native CPU recognizers.
+journey-lab = ["nexa-audiod/hardware"]
+
 [dependencies]
 nexa-config.workspace = true
 nexa-ha.workspace = true
@@ -35,6 +39,7 @@ tracing-subscriber.workspace = true
 zeroize = "1.9"
 
 [dev-dependencies]
+nexa-audiod = { path = "../nexa-audiod" }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 wiremock = "0.6"
