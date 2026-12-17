@@ -1,4 +1,4 @@
-"""WN10-D. Reduce each pair in RAM, then rebuild only closed observations."""
+"""WN10-J. Reduce each pair in RAM, then rebuild only closed observations."""
 
 from collections import Counter, defaultdict
 import math
@@ -22,6 +22,8 @@ REPLAY = (
 )
 LITERAL = ("missing", "invalid", "match", "changed_label", "changed_band")
 RPC_NS = 18_000_000_000
+REPLICAS = (1, 2, 3, 4)
+PREPARE_NS = 1_600_000_000
 NATIVE_NS = 900_000_000
 REPLAY_MS = 2000
 
@@ -120,7 +122,12 @@ def reduce_pair(sample, calls):
         status, elapsed, message = calls[arm]
         payload, temporary[arm] = _response(message, sample)
         row[arm] = dict(
-            status=status, rpc_ns=elapsed, payload=payload, replay=None, native=None
+            status=status,
+            rpc_ns=elapsed,
+            payload=payload,
+            replay=None,
+            prepare=None,
+            native=None,
         )
     a, b = temporary.values()
     row["same"] = {
@@ -139,8 +146,8 @@ def _int(n, low=0):
 
 
 def _validate(call):
-    _shape(call, "status rpc_ns payload replay native")
-    p, replay, native = (call[k] for k in ("payload", "replay", "native"))
+    _shape(call, "status rpc_ns payload replay prepare native")
+    p, replay = call["payload"], call["replay"]
     require(
         call["status"] in RPC
         and (call["status"] == "ok") == (p is not None)
@@ -153,14 +160,19 @@ def _validate(call):
             replay["status"] in REPLAY and (replay["ms"] is None or _int(replay["ms"])),
             "rpc_replay",
         )
-    if native is not None:
-        _shape(native, "ns warm loaded returned late")
+    for clock in (call["prepare"], call["native"]):
+        if clock is None:
+            continue
+        _shape(clock, "offset_ns ns warm loaded returned late")
         require(
-            _int(native["ns"], 1)
+            _int(clock["ns"], 1)
+            and _int(clock["offset_ns"])
+            and clock["offset_ns"] < call["rpc_ns"]
             and all(
-                type(native[k]) is bool for k in ("warm", "loaded", "returned", "late")
+                type(clock[k]) is bool for k in ("warm", "loaded", "returned", "late")
             )
-            and (native["loaded"] or not (native["warm"] or native["returned"])),
+            and clock["late"] == (clock["offset_ns"] + clock["ns"] > call["rpc_ns"])
+            and (clock["loaded"] or not (clock["warm"] or clock["returned"])),
             "rpc_native",
         )
     if p is not None:
@@ -191,7 +203,32 @@ def _timely(call):
     )
 
 
-def _parity(row):
+def _included(call, *, startup):
+    """Use lower bounds for the server's truncated integer millisecond clocks."""
+    prep = call["prepare"]
+    native = call["native"]
+    if startup != (prep is not None):
+        return False
+    earliest = 0
+    if prep is not None:
+        if (
+            prep["warm"]
+            or not prep["returned"]
+            or prep["late"]
+            or prep["ns"] >= PREPARE_NS
+        ):
+            return False
+        earliest = prep["offset_ns"] + prep["ns"]
+    earliest += call["payload"]["model_ms"] * 1_000_000
+    replay_ms = call["replay"]["ms"]
+    if earliest + replay_ms * 1_000_000 > call["rpc_ns"]:
+        return False
+    return native is None or (
+        native["offset_ns"] >= earliest and native["ns"] < (replay_ms + 1) * 1_000_000
+    )
+
+
+def _parity(row, *, startup=False):
     _shape(row, "A B same")
     a, b, same = row["A"], row["B"], row["same"]
     _validate(a)
@@ -206,9 +243,12 @@ def _parity(row):
         and _timely(a)
         and _timely(b)
         and a["native"] is None
+        and _included(a, startup=False)
+        and _included(b, startup=startup)
         and a["payload"]["literal"] == "missing"
         and b["payload"]["literal"] == "match"
         and clock is not None
+        and clock["warm"]
         and clock["returned"]
         and not clock["late"]
         and clock["ns"] < NATIVE_NS
@@ -240,6 +280,7 @@ def _timings(rows):
 
 def _arm(calls):
     replies = [c["payload"] for c in calls if c["payload"] is not None]
+    prep = [c["prepare"] for c in calls if c["prepare"] is not None]
     native = [c["native"] for c in calls if c["native"] is not None]
     clocks = [c["replay"] for c in calls if c["replay"] is not None]
 
@@ -265,6 +306,12 @@ def _arm(calls):
             k: dict(Counter(p[k] for p in replies))
             for k in ("base", "rates", "literal")
         },
+        preparations=len(prep),
+        prepare_ms=_cost(c["ns"] / 1e6 for c in prep),
+        prepare_over=sum(c["ns"] >= PREPARE_NS for c in prep),
+        prepare_late=sum(c["late"] for c in prep),
+        prepare_loaded=sum(c["loaded"] for c in prep),
+        prepare_returned=sum(c["returned"] for c in prep),
         evaluations=len(native),
         native_cold_ms=_cost(c["ns"] / 1e6 for c in native if not c["warm"]),
         native_warm_ms=_cost(c["ns"] / 1e6 for c in native if c["warm"]),
@@ -294,18 +341,23 @@ def _summary(pairs):
     )
 
 
-def agenda(samples):
-    require(len(samples) == COUNT, "rpc_schedule")
-    return [(samples[0], "AB")] + [
+def agenda(samples, replica=1):
+    require(
+        len(samples) == COUNT and type(replica) is int and replica in REPLICAS,
+        "rpc_schedule",
+    )
+    first = max(samples, key=lambda s: s.samples) if replica in (3, 4) else samples[0]
+    return [(first, "BA" if replica == 4 else "AB")] + [
         (s, "BA" if i % 2 else "AB") for i, s in enumerate(samples)
     ]
 
 
-def report(identity, samples, rows):
+def report(identity, samples, rows, replica=1):
     require(type(rows) is list and len(rows) == COUNT + 1, "rpc_rows")
-    pairs = [(_parity(row), row) for row in rows]
+    pairs = [(_parity(row, startup=i == 0), row) for i, row in enumerate(rows)]
     by = defaultdict(list)
-    for (sample, order), pair in zip(agenda(samples)[1:], pairs[1:], strict=True):
+    schedule = agenda(samples, replica)
+    for (sample, order), pair in zip(schedule[1:], pairs[1:], strict=True):
         for key in (
             sample.bank,
             order,
@@ -315,19 +367,29 @@ def report(identity, samples, rows):
         ):
             by[key].append(pair)
     return dict(
-        schema="wn10-review-uds-v1",
+        schema="wn10-review-uds-prepare-v1",
+        replica=replica,
+        startup_samples=schedule[0][0].samples,
+        startup_order=schedule[0][1],
         identity=identity,
         synthetic_only=True,
         production_authorized=False,
         physical_actions_measured=False,
         independent_validation=False,
         all_equal=all(ok for ok, _ in pairs),
-        budget_ms=dict(rpc=18000, replay=2000, reply_margin=100, literal=900),
+        budget_ms=dict(
+            rpc=RPC_NS // 1_000_000,
+            replay=REPLAY_MS,
+            reply_margin=100,
+            prepare=PREPARE_NS // 1_000_000,
+            literal=NATIVE_NS // 1_000_000,
+        ),
         clip_ms=dict(
             shortest=min(s.samples for s in samples) / 16,
             longest=max(s.samples for s in samples) / 16,
             **_cost(s.samples / 16 for s in samples),
         ),
+        overall=_summary(pairs),
         startup=_summary(pairs[:1]),
         series=_summary(pairs[1:]),
         by={k: _summary(v) for k, v in by.items()},

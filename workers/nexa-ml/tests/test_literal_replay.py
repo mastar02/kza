@@ -162,6 +162,9 @@ def grant(remaining=lambda: 9):
     ("cost", "left", "wait", "late"),
     [
         (0.125, 9, 0.900, False),
+        (0.125, 9, 0.900, True),
+        (0.125, 1.225, 0.900, False),
+        (0.125, 1.225, 0.900, True),
         (0.5, 9, 0.5, False),
         (0.25, 0.225, 0.125, False),
         (0.25, 0.1, None, False),
