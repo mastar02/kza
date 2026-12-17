@@ -164,129 +164,162 @@ def _extend(root, monkeypatch):
     )
 
 
-def legacy_readers(monkeypatch):
-    """Reconstruct the complete HF16 reference before varying one component."""
-    base = study.exp.ROOT / "crates/nexa-audiod/src"
-    old = {
-        "paired/incomplete/coverage.rs": "de68cfbfa6580322739239452ddc405063ac0977718d8c20fc158fab90dc4b29",
-        "paired/incomplete/coverage/floor.rs": "5fc67656b42c5c4c22f31ca08aa44a917a0496747107b46392eecf61b8531684",
-        "paired/incomplete/coverage/peer.rs": "f8df96dac502b0ace04ad3c24e425890d6194286f7814a66bb781471bc9191e8",
-        "signal_watchdog.rs": "3ba32f99bc888f4ccb08a9c31432700b0a6e424894f1b83775330d0fb60c3c5f",
-        "channel_comparison.rs": study.MIXED_FILES["channel_comparison.rs"],
+NATIVE = "crates/nexa-audiod/src/"
+COVERAGE = "paired/incomplete/coverage.rs"
+FLOOR = "paired/incomplete/coverage/floor.rs"
+PEER = "paired/incomplete/coverage/peer.rs"
+WATCHDOG = "signal_watchdog.rs"
+CHANNEL = "channel_comparison.rs"
+CORE = (COVERAGE, FLOOR, PEER, WATCHDOG, "hw/onnx/peer.rs")
+HF5_DOCUMENTS = ("tests-v2/voice_lab/peer_voice.py", "tests-v2/voice_lab/PEER_VOICE.md")
+
+
+def _references():
+    """Hashes from git show at each revision, independent of the allowlist.
+
+    Overlay only files differing from the current producer. Reconstruct the
+    complete signed inventory before corrupting any single digest.
+    """
+    first = {
+        COVERAGE: "941978f2c3eae251f6252af685411da61b643af24111aeba392ee7ba59ceca96",
+        FLOOR: "1c3a4a5e77ed29790d93792f0db6ecbbf274c1811c9945dfddf86cebb382f728",
+        PEER: "82d34f04ac358335fe1ceade0ecf59bc6d68549ccc869e1cbac0993d1ca3020b",
+        WATCHDOG: "3ba32f99bc888f4ccb08a9c31432700b0a6e424894f1b83775330d0fb60c3c5f",
     }
-    pins = {base / key: value for key, value in old.items()}
-    digest = study.exp.digest
-    monkeypatch.setattr(study.exp, "digest", lambda p: pins.get(p) or digest(p))
-
-
-def test_source_rejects_unregistered_native_floor(monkeypatch):
-    monkeypatch.setattr(hf, "_source", dict)
-    digest = study.exp.digest
-
-    def replaced(path):
-        return "a" * 64 if path.name == "floor.rs" else digest(path)
-
-    monkeypatch.setattr(study.exp, "digest", replaced)
-    with pytest.raises(Invalid, match="hf6_hf5"):
-        study._source()
+    yield "d4f916d7", first, ()
+    early = {
+        **first,
+        COVERAGE: "b44b4b436ee9506148f9f1db03308bf7ece6ef54b095e12dde5d39517b78c003",
+        FLOOR: "758eee4265996e40ef174343d24951aecb6fda2f98edfa343417f6c3f75d431e",
+        PEER: "f8df96dac502b0ace04ad3c24e425890d6194286f7814a66bb781471bc9191e8",
+    }
+    yield "c1f181c2", early, ()
+    yield (
+        "e6d39ecb",
+        {
+            **early,
+            COVERAGE: "5e5d190a22213644f991efb79d8a17c7efebe90d08670d49b1d67654f643a926",
+        },
+        (),
+    )
+    soft = {
+        **early,
+        COVERAGE: "de68cfbfa6580322739239452ddc405063ac0977718d8c20fc158fab90dc4b29",
+        FLOOR: "a7acba444a7ce6dcd2eadf4cbdb70957a8598e9c980fe28460d17c5286583714",
+        CHANNEL: "dc28b4fed137df2fe945439d5e195f84ec0a980cf653ab252ee5e55cb1b4278e",
+    }
+    yield "21c7601c", soft, (CHANNEL,)
+    yield (
+        "c6656dab",
+        {
+            **soft,
+            FLOOR: "633627e9e33cf7ea70206bc2e5d566d26b07980ca043b5365a4563c76d2508e1",
+        },
+        (CHANNEL,),
+    )
+    raw = (
+        CHANNEL,
+        "channel_comparison/s16.rs",
+        "paired/incomplete/coverage/floor/raw.rs",
+    )
+    yield (
+        "812fd75d",
+        {
+            **soft,
+            FLOOR: "34c04d793202960c6e22f68ba1fe6aa54f37105715861d4a810aa3c7bce858c3",
+            CHANNEL: "54cc870042da6f530adbb87a7c57999968939d3dbeb544f34b06a58c14b3bf05",
+        },
+        raw,
+    )
+    mixed = (*raw, "paired/incomplete/coverage/floor/mixed.rs")
+    yield (
+        "7a7a93a8",
+        {
+            **soft,
+            FLOOR: "5fc67656b42c5c4c22f31ca08aa44a917a0496747107b46392eecf61b8531684",
+            CHANNEL: "f866b14c2410eae46338bdb68095a19b010fb9f500aec6096cc0e1a2f748211e",
+        },
+        mixed,
+    )
+    activity = "paired/incomplete/coverage/floor/activity.rs"
+    live = (*mixed, activity, "runtime.rs")
+    continuous = {
+        COVERAGE: "bed4bd458f2b0ecc5b63f5bef6a4ca4737aa82b8197496aa75dbcde50ee5f34e",
+        FLOOR: "4d12c8bf6dc06ace60c89cef244d5ed32c1486efe434f439fa04f0ef339058bc",
+        PEER: "9fee24528ac52cf8383ffb5ed7c71123f26c37da82a69eeea51415904a638620",
+        WATCHDOG: "3e12674f560daa3db5b568b42aff19f63b9672e431c4d2cc838c50624646b26d",
+        CHANNEL: "19b189a9049f2c0c8d8019cef3f92c466908032c8ff0d65298422d9bce952eec",
+        activity: "9765128ff55f946350eb96cd8dfda6d19e78cb76561e9438c9d2b189f355443d",
+        "runtime.rs": "3f2ffd18e7f1d0e157e9ddb72e13a0576458b01f639dd2a99f62d077d9b48883",
+    }
+    yield "1ba8b501", continuous, live
+    queued = (*live, "ring.rs")
+    yield (
+        "1553dd2a",
+        {
+            **continuous,
+            WATCHDOG: "73288793f7481263ce6b7c89272a327d9e910531b75e95bc4d2389cd1767d84c",
+            "runtime.rs": "74fb8cfed3e6b9818cd55b090fe1ca52c95de30905d2a6dd454add0e1f91dd49",
+        },
+        queued,
+    )
+    yield (
+        "hf20",
+        {},
+        (
+            *queued,
+            "runtime/reset.rs",
+            "channel_comparison/reset.rs",
+            "channel_comparison/other.rs",
+            "channel_comparison/other/live.rs",
+            "channel_comparison/other/credential.rs",
+        ),
+    )
 
 
 @pytest.mark.parametrize(
-    "floor",
+    "overlay,extra,target",
     [
-        "a7acba444a7ce6dcd2eadf4cbdb70957a8598e9c980fe28460d17c5286583714",
-        "633627e9e33cf7ea70206bc2e5d566d26b07980ca043b5365a4563c76d2508e1",
+        pytest.param(overlay, extra, target, id=f"{ref}-{target}")
+        for ref, overlay, extra in _references()
+        for target in (*CORE, *HF5_DOCUMENTS, *extra)
     ],
 )
-def test_soft_counter_requires_the_exact_channel_floor(monkeypatch, floor):
-    legacy_readers(monkeypatch)
+def test_new_floor_requires_all_the_paired_s16_sources(
+    monkeypatch, overlay, extra, target
+):
     monkeypatch.setattr(hf, "_source", dict)
-    key = "crates/nexa-audiod/src/channel_comparison.rs"
+    root = study.exp.ROOT
     original = study.exp.digest
-    monkeypatch.setattr(
-        study.exp,
-        "digest",
-        lambda path: {
-            "floor.rs": floor,
-            "channel_comparison.rs": study.SOFT_CHANNEL,
-        }.get(path.name)
-        or original(path),
-    )
-    assert study._source()["hf6"][key] == study.SOFT_CHANNEL
-    digest = study.exp.digest
-    previous = "6457b81d92a196e27ba6c5a955f607cb858fca58ec0024ed9fd02b5bffe6d875"
-    monkeypatch.setattr(
-        study.exp,
-        "digest",
-        lambda path: previous if path.name == "channel_comparison.rs" else digest(path),
-    )
-    with pytest.raises(Invalid, match="hf6_channel"):
-        study._source()
-
-
-@pytest.mark.parametrize(
-    "version,target",
-    [
-        (v, k)
-        for v, files in [
-            (16, study.MIXED_FILES),
-            (18, study.LIVE_FILES),
-            (19, study.QUEUE_FILES),
-        ]
-        for k in files
-    ],
-)
-def test_new_floor_requires_all_the_paired_s16_sources(monkeypatch, version, target):
-    if version == 16:
-        legacy_readers(monkeypatch)
-    elif version == 18:
-        old = {
-            "signal_watchdog.rs": "3e12674f560daa3db5b568b42aff19f63b9672e431c4d2cc838c50624646b26d",
-            "runtime.rs": study.LIVE_FILES["runtime.rs"],
-        }
-        actual = study.exp.digest
-        monkeypatch.setattr(
-            study.exp, "digest", lambda path: old.get(path.name) or actual(path)
-        )
-    expected = {16: study.MIXED_FILES, 18: study.LIVE_FILES, 19: study.QUEUE_FILES}[
-        version
-    ]
-    monkeypatch.setattr(hf, "_source", dict)
-    base = study.exp.ROOT / "crates/nexa-audiod/src"
+    pins = {root / NATIVE / key: value for key, value in overlay.items()}
+    monkeypatch.setattr(study.exp, "digest", lambda p: pins.get(p) or original(p))
     info = study._source()["hf6"]
-    for name, pin in expected.items():
-        assert info["crates/nexa-audiod/src/" + name] == pin
-    digest = study.exp.digest
-    monkeypatch.setattr(
-        study.exp,
-        "digest",
-        lambda p: study.SOFT_CHANNEL if p == base / target else digest(p),
-    )
-    with pytest.raises(Invalid, match="hf6_raw"):
-        study._source()
+    actual = {k for k in info if k.startswith(NATIVE) or k in HF5_DOCUMENTS}
+    expected = {NATIVE + path for path in (*CORE, *extra)} | set(HF5_DOCUMENTS)
+    assert actual == expected
+    assert all(info[k] == study.exp.digest(root / k) for k in expected)
 
-
-def test_hf12_floor_cannot_mix_old_and_new_readers(monkeypatch):
-    legacy_readers(monkeypatch)
-    monkeypatch.setattr(hf, "_source", dict)
-    digest = study.exp.digest
-    old = "34c04d793202960c6e22f68ba1fe6aa54f37105715861d4a810aa3c7bce858c3"
-    monkeypatch.setattr(
-        study.exp, "digest", lambda p: old if p.name == "floor.rs" else digest(p)
-    )
-    with pytest.raises(Invalid, match="hf6_raw"):
-        study._source()
-    channel = study.RAW_FILES["channel_comparison.rs"]
-    monkeypatch.setattr(
-        study.exp,
-        "digest",
-        lambda p: {"floor.rs": old, "channel_comparison.rs": channel}.get(p.name)
-        or digest(p),
-    )
-    info = study._source()["hf6"]
-    for name, pin in study.RAW_FILES.items():
-        assert info["crates/nexa-audiod/src/" + name] == pin
-    assert not any(k.endswith("/mixed.rs") for k in info)
+    key = target if target in HF5_DOCUMENTS else NATIVE + target
+    wrong = {sha(b"unregistered")}
+    code = "hf6_hf5"
+    if target in extra:
+        code = "hf6_channel" if extra == (CHANNEL,) else "hf6_raw"
+        # Also try every other registered version of this component,
+        # including the current file in the historical inventories.
+        wrong.add(original(root / key))
+        wrong.update(old[target] for _, old, _ in _references() if target in old)
+        if target == CHANNEL:
+            wrong.add(
+                "6457b81d92a196e27ba6c5a955f607cb858fca58ec0024ed9fd02b5bffe6d875"
+            )
+    elif not overlay:
+        # The HF20 producer changed coverage, floor and worker together.
+        # No single-file rollback can yield a different valid base here.
+        wrong.update(old[target] for _, old, _ in _references() if target in old)
+    for replacement in sorted(wrong - {info[key]}):
+        pins[root / key] = replacement
+        with pytest.raises(Invalid, match=code):
+            study._source()
 
 
 def test_cli_with_doubles_reuse_and_verified_without_engine(
