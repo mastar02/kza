@@ -5,6 +5,8 @@ use ring::digest::Context;
 
 #[path = "verifier_cpu/bursts.rs"]
 mod bursts;
+#[path = "verifier_cpu/room_load.rs"]
+pub(crate) mod room_load;
 
 const CAPTURE: &str = "sfw2-rc52sf2n1a-forward-single.jsonl";
 const PIN: &str = "51e5dc0f60afd4d542e96c816ddf3566f45b826a25325a362c1d256683e9fb5f";

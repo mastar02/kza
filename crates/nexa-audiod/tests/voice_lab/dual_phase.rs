@@ -11,6 +11,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+#[path = "dual_phase/paced_rooms.rs"]
+mod paced_rooms;
 #[path = "dual_phase/verifier_cpu.rs"]
 pub(super) mod verifier_cpu;
 

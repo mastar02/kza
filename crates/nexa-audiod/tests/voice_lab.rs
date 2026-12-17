@@ -714,6 +714,13 @@ fn synthetic_verifier_bursts() {
 }
 
 #[cfg(feature = "voice-lab")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "VT3, one multi-rate room with three simultaneous primary capture pipelines"]
+async fn synthetic_verifier_rooms() {
+    dual_phase::verifier_cpu::room_load::run().await;
+}
+
+#[cfg(feature = "voice-lab")]
 #[test]
 #[ignore = "VP2, CPU verifier on pinned synthetic H90 crops only"]
 fn synthetic_verifier_phase() {
