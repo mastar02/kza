@@ -42,6 +42,29 @@ Sólo se usa dentro de KZA con la revisión privada habilitada.
    ventanas del par, con dos mediciones válidas y duración adecuada.
    No deducir una causa de una ausencia ni contarla como silencio.
 
+## Efecto del redondeo en el contraste
+
+AC10 se aplica antes de desplegar esta vista. Conserva la clasificación
+original y le agrega una comprobación independiente en cada recorte.
+Para una clase de `n` muestras y suma de cuadrados `E`, el intervalo de
+RMS previo a un redondeo ideal a S16 va de `max(0, √(E/n) − 0,5)` a
+`√(E/n) + 0,5` en unidades del último bit. Es una cota por desigualdad
+triangular. Se expande hacia afuera con 32 bits fraccionarios. Se cruzan
+los extremos opuestos de voz y fondo de ambos canales, sin dividir por
+energía tenue. La desigualdad debe ser estricta.
+
+- `missing`, `unclassified` y `zero` se repiten sin intentar el contraste.
+- Con ambas clases y energía positiva, una muestra de magnitud al menos
+  32.441 en cualquier parte del recorte da `clipped`. Advierte cercanía
+  al límite. No demuestra recorte analógico ni digital.
+- Sólo se devuelve `live` u `other` si el signo se conserva en todo el
+  intervalo. En caso contrario, incluso en empate, se usa `indeterminate`.
+  El cálculo es conservador porque desconoce cada muestra individual.
+
+La máscara de voz sigue siendo la del canal activo. Esta medida no
+compensa ese sesgo ni identifica el procesamiento interno del XVF3800.
+No selecciona un micrófono y nunca autoriza una orden.
+
 ## Transporte
 
 Añadir la capacidad explícita `acoustic_only: true` al final de la secuencia
@@ -55,7 +78,8 @@ Omitir la capacidad mantiene el contrato anterior byte a byte.
 Brain entrega un objeto sólo con `rows`. Cada fila es un objeto con
 exactamente estas claves. `room_id`, `index`, `older`, `at_ms`, `expires_at`,
 `kind` usan las mismas reglas que la página privada. `channel_contrast`
-es el código del punto 1, `trial_coverage` la lista del punto 3 y
+es el código del punto 1, `rounding_contrast` el resultado de AC10,
+`trial_coverage` la lista del punto 3 y
 `pair_available` el booleano. Ningún objeto admite representación
 posicional, claves extra o valores nulos. No hay vista previa de texto.
 Web valida el esquema cerrado, la consulta y los límites de la página

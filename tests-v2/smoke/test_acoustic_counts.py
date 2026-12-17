@@ -128,6 +128,7 @@ def test_scans_two_identical_inventories_and_emits_only_summary():
     )
     a, b = (counts["living"][k] for k in ("follow_up", "recovered"))
     assert a["clips"] == a["contrast_unclassified"] == b["clips"] == 1
+    assert a["rounding_unclassified"] == b["rounding_unclassified"] == 1
     assert a["peak_margin_four"] == b["peak_margin_below_four"] == 1
     assert (
         b["neutral_signal_brief"]
@@ -163,9 +164,56 @@ def test_scans_two_identical_inventories_and_emits_only_summary():
         assert value not in output
 
 
+@pytest.mark.parametrize(
+    "contrast,valid",
+    [
+        ("missing", {"missing"}),
+        ("unclassified", {"unclassified"}),
+        ("zero", {"zero"}),
+        ("equal", {"indeterminate", "clipped"}),
+        ("live", {"live", "indeterminate", "clipped"}),
+        ("other", {"other", "indeterminate", "clipped"}),
+    ],
+)
+def test_rounding_cannot_reverse_the_contrast_or_fill_in_missing_observations(
+    contrast, valid
+):
+    for bound in (*ac.CONTRAST, "indeterminate", "clipped", True, None, {}, CANARY):
+        first = row() | dict(channel_contrast=contrast, rounding_contrast=bound)
+        if contrast == "missing":
+            first["trial_coverage"] = [view("none", "unknown", "absent")] * 4
+        lab = Local()
+        lab.rows[0] = first
+        if type(bound) is str and bound in valid:
+            result = lab.read()["living"][first["kind"]]
+            assert result["rounding_" + bound] == 1
+        else:
+            with pytest.raises(ac.Changed):
+                lab.read()
+
+
+def test_a_different_but_valid_bound_on_the_same_crop_invalidates_counts():
+    lab = Local()
+    lab.rows[0].update(channel_contrast="other", rounding_contrast="other")
+
+    def revise(reply):
+        if len(lab.requests) > 4 and reply["snapshot"] is not None:
+            reply["snapshot"]["rows"][0]["rounding_contrast"] = "indeterminate"
+
+    lab.alter = revise
+    with pytest.raises(ac.Changed):
+        lab.read()
+
+
 def test_multiple_pages_preserve_all_crops_without_treating_a_gap_as_silence():
     extra = [
-        row() | dict(index=i, kind="command", channel_contrast="other")
+        row()
+        | dict(
+            index=i,
+            kind="command",
+            channel_contrast="other",
+            rounding_contrast="other" if i % 2 else "indeterminate",
+        )
         for i in range(51, 2, -1)
     ]
     for i, x in enumerate(extra):
@@ -177,6 +225,7 @@ def test_multiple_pages_preserve_all_crops_without_treating_a_gap_as_silence():
     lab = Local(*extra)
     group = lab.read()["living"]["command"]
     assert group["clips"] == 49 and group["other_neutral_compared"] == 48
+    assert group["rounding_other"] == 25 and group["rounding_indeterminate"] == 24
     assert (
         group["other_neutral_gain_sustained"]
         == group["other_neutral_margin_rail"]
@@ -337,6 +386,7 @@ def test_damaged_or_changed_second_page_never_returns_partial_counts(issue, caps
             page["rows"][0]["index"] = 25
         if issue == "different":
             r["channel_contrast"] = "live"
+            r["rounding_contrast"] = "live"
         if issue == "removed":
             lab.status["enabled"] = False
         if issue == "receipt":
@@ -361,6 +411,7 @@ def test_damaged_or_changed_second_page_never_returns_partial_counts(issue, caps
             t[0] = view("none", "unknown", "absent")
         if issue == "missing_card":
             r["channel_contrast"] = "missing"
+            r["rounding_contrast"] = "missing"
         if issue == "time":
             page["expires_at"] = True
 

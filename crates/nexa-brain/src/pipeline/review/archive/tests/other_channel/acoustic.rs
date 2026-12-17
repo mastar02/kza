@@ -41,6 +41,7 @@ fn simpson_contrast_follows_each_crop_and_the_active_channel() {
         assert_eq!(doc["rows"].as_array().unwrap().len(), 2);
         for row in doc["rows"].as_array().unwrap() {
             assert_eq!(row["channel_contrast"], expected);
+            assert_eq!(row["rounding_contrast"], "indeterminate");
         }
         let (mut pooled, _) = pair(3, live, 4);
         pooled.channels = Some(totals(live as u32, 2, [416, 901], [101, 101]));
@@ -48,6 +49,33 @@ fn simpson_contrast_follows_each_crop_and_the_active_channel() {
             channels::Paired::validated(&pooled).unwrap().contrast(),
             if live == 0 { "other" } else { "live" }
         );
+    }
+}
+
+#[test]
+fn an_individual_contrast_can_survive_rounding_or_be_near_the_rail() {
+    for (live, sign) in [(0, "live"), (1, "other")] {
+        let mut a = Archive::new().unwrap();
+        let (mut u, _) = pair(1, live, 2);
+        let power = |n: u64| (FRAME as u64) * n * n;
+        u.channels = Some(totals(
+            live as u32,
+            1,
+            [power(512); 2],
+            [power(16), power(32)],
+        ));
+        assert!(a.insert(0, 1_000, &u, NOW, None));
+        let (mut second, _) = pair(2, live, 2);
+        let mut near = totals(live as u32, 1, [power(32_767); 2], [power(16), power(32)]);
+        near.clipped_samples.fill(FRAME as u32);
+        second.channels = Some(near);
+        assert!(a.insert(0, 1_000, &second, NOW, None));
+        let page = acoustic(&a);
+        for i in 0..2 {
+            assert_eq!(page["rows"][i]["channel_contrast"], sign);
+        }
+        assert_eq!(page["rows"][0]["rounding_contrast"], "clipped");
+        assert_eq!(page["rows"][1]["rounding_contrast"], sign);
     }
 }
 
@@ -164,6 +192,7 @@ async fn acoustic_coverage_survives_rejected_text_but_needs_the_actual_pair_meas
         let expected = json!({"rows":[{
             "room_id":"living","index":1,"at_ms":12_000,"expires_at":a.rows[0].until/1000,
             "kind":"command","older":false,"channel_contrast":"unclassified",
+            "rounding_contrast":"unclassified",
             "pair_available":measured,"trial_coverage":[
                 trial("unavailable","sustained","four"),
                 trial("done","brief","rail"),
@@ -257,6 +286,7 @@ fn only_incomplete_can_keep_pending_trials_without_channel_metadata() {
     let row = &acoustic(&a)["rows"][0];
     assert_eq!(row["kind"], "incomplete");
     assert_eq!(row["channel_contrast"], "missing");
+    assert_eq!(row["rounding_contrast"], "missing");
     assert_eq!(
         row["trial_coverage"],
         json!([pending, absent, pending, pending])
@@ -284,6 +314,10 @@ fn only_incomplete_can_keep_pending_trials_without_channel_metadata() {
             assert_eq!(
                 row["channel_contrast"],
                 if channels { "equal" } else { "missing" }
+            );
+            assert_eq!(
+                row["rounding_contrast"],
+                if channels { "indeterminate" } else { "missing" }
             );
             let own = if channels { &pending } else { &absent };
             assert_eq!(row["trial_coverage"], json!([own, absent, own, own]));
@@ -349,7 +383,12 @@ async fn acoustic_cursor_room_and_both_clocks_match_the_full_private_page() {
             for key in ["room_id", "index", "kind", "older", "at_ms", "expires_at"] {
                 assert_eq!(row[key], full[key]);
             }
-            for key in ["channel_contrast", "trial_coverage", "pair_available"] {
+            for key in [
+                "channel_contrast",
+                "rounding_contrast",
+                "trial_coverage",
+                "pair_available",
+            ] {
                 assert!(full.get(key).is_none());
             }
         }

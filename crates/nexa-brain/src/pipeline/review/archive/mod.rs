@@ -1024,6 +1024,7 @@ impl Archive {
                 "room_id":room_id, "index":row.index, "kind":kind, "at_ms":row.at,
                 "expires_at":row.page_expiry(now), "older":last && candidates.peek().is_some(),
                 "channel_contrast":row.channels.as_ref().map_or("missing", channels::Paired::contrast),
+                "rounding_contrast":row.channels.as_ref().map_or("missing", channels::Paired::rounding_contrast),
                 "trial_coverage":coverage, "pair_available":pair_available,
             }));
             if last {

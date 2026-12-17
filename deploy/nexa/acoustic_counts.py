@@ -94,6 +94,14 @@ def _measure(row, counts):
     kind = row["kind"]
     pair = row["pair_available"]
     _need(contrast in CONTRAST and kind in KINDS and type(pair) is bool)
+    bound = row["rounding_contrast"]
+    if contrast in ("missing", "unclassified", "zero"):
+        _need(bound == contrast)
+    else:
+        _need(
+            bound in ("clipped", "indeterminate")
+            or (contrast in ("live", "other") and bound == contrast)
+        )
     views = row["trial_coverage"]
     _need(type(views) is list and len(views) == 4)
     values = [_profile(v, p, counts) for v, p in zip(views, PROFILES, strict=True)]
@@ -108,6 +116,7 @@ def _measure(row, counts):
     _need(not pair or measured)
     counts["clips"] += 1
     counts["contrast_" + contrast] += 1
+    counts["rounding_" + bound] += 1
     if measured:
         counts["both_levels"] += 1
         counts["paired" if pair else "both_levels_without_pair"] += 1
@@ -226,6 +235,7 @@ class _Scan:
                     "expires_at",
                     "older",
                     "channel_contrast",
+                    "rounding_contrast",
                     "trial_coverage",
                     "pair_available",
                 }

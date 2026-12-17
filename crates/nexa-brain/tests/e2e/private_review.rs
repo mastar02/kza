@@ -130,6 +130,7 @@ async fn acoustic_query(
                 json!({"rows":[{
                     "room_id":room,"kind":kind,"index":index,"at_ms":at,
                     "expires_at":expires,"older":false,"channel_contrast":"missing",
+                    "rounding_contrast":"missing",
                     "pair_available":false,"trial_coverage":[absent,absent,absent,absent]
                 }]})
             );

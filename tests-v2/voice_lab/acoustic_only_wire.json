@@ -22,6 +22,7 @@
         "expires_at": 86351,
         "older": false,
         "channel_contrast": "unclassified",
+        "rounding_contrast": "unclassified",
         "pair_available": false,
         "trial_coverage": [
           {
@@ -54,6 +55,7 @@
         "expires_at": 86350,
         "older": false,
         "channel_contrast": "unclassified",
+        "rounding_contrast": "unclassified",
         "pair_available": false,
         "trial_coverage": [
           {

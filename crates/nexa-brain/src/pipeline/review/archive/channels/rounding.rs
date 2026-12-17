@@ -98,6 +98,10 @@ mod tests {
     #[test]
     fn missing_class_zero_energy_and_near_limit_have_distinct_diagnostics() {
         let both = [[16; 2]; 2];
+        let rail = [[32_768; 2]; 2];
+        let zero = [[0; 2]; 2];
+        assert_eq!(pair(rail, zero, [1, 0]).rounding_contrast(), "unclassified");
+        assert_eq!(pair(rail, zero, [1, 1]).rounding_contrast(), "zero");
         for frames in [[1, 0], [0, 1]] {
             assert_eq!(pair(both, both, frames).rounding_contrast(), "unclassified");
         }
@@ -155,6 +159,7 @@ mod tests {
             |[a, b]: Codes| (2 * a).saturating_sub(1).pow(2) + (2 * b).saturating_sub(1).pow(2);
         let high = |[a, b]: Codes| (2 * a + 1).pow(2) + (2 * b + 1).pow(2);
         // 15^4 combinations, excluding only the all-zero pair in each slot.
+        let (mut stable, mut deferred) = (0, 0);
         for mut index in 0..15_u64.pow(4) {
             let codes: [Codes; 4] = std::array::from_fn(|_| {
                 let digit = index % 15 + 1;
@@ -170,9 +175,14 @@ mod tests {
                 "indeterminate"
             };
             let result = pair([a, b], [c, d], [1, 2]).rounding_contrast();
+            stable += usize::from(result != "indeterminate");
+            deferred += usize::from(result == "indeterminate" && exact != result);
             if result != "indeterminate" || codes.iter().all(|[x, y]| x == y) {
                 assert_eq!(result, exact, "{codes:?}");
             }
         }
+        // Independent enumeration with the per-sample extrema above.
+        // Avoid a vacuous green test if all nonconstant pairs abstain.
+        assert_eq!((stable, deferred), (7454, 2336));
     }
 }
