@@ -57,25 +57,20 @@ fn absolute_percent(text: &str) -> bool {
     matches!(value, Some(1..=100))
 }
 
-pub(super) fn parse(text: &str, core: &str, source: Option<&str>) -> GrammarMatch {
-    // Do not trust a stripped suffix, discarded addressee or wake alias.
-    if addressed(text) != Some(core) {
-        return GrammarMatch::Unclaimed;
+/// Only for the direct, independently verified voice route. Never enable
+/// additional actions in the ordinary router, follow-ups or suggestions.
+pub fn direct_light_setting(text: &str, source: Option<&str>) -> Option<HomeCommand> {
+    let core = addressed(text)?;
+    let (verb, tail) = setting(core)?;
+    if !matches!(super::parse_core(core, source), GrammarMatch::Unclaimed) {
+        return None;
     }
-    let Some((verb, tail)) = setting(core) else {
-        return GrammarMatch::Unclaimed;
-    };
     let tail = fold(tail);
-    let slots = match light::light(Some(verb), "luz", &tail) {
-        Ok(Some((Operation::SetLight, "", slots))) => slots,
-        Err(reason) => return GrammarMatch::Blocked(reason),
-        _ => return GrammarMatch::Unclaimed,
+    let (Operation::SetLight, "", slots) = light::light(Some(verb), "luz", &tail).ok()?? else {
+        return None;
     };
-    let room = match rooms::resolve_room("", source, Domain::Light, "luz") {
-        Ok(room) => room,
-        Err(reason) => return GrammarMatch::Blocked(reason),
-    };
-    GrammarMatch::Command(HomeCommand {
+    let room = rooms::resolve_room("", source, Domain::Light, "luz").ok()?;
+    Some(HomeCommand {
         domain: Domain::Light,
         operation: Operation::SetLight,
         target: String::new(),
@@ -92,9 +87,7 @@ pub fn direct_light_color(normalized_text: &str, source_room: Option<&str>) -> O
     let (Verb::Set, "a amarillo") = setting(core)? else {
         return None;
     };
-    let GrammarMatch::Command(cmd) = super::parse_direct(normalized_text, core, source_room) else {
-        return None;
-    };
+    let cmd = direct_light_setting(normalized_text, source_room)?;
     (cmd.domain == Domain::Light
         && cmd.operation == Operation::SetLight
         && cmd.target.is_empty()
@@ -108,7 +101,7 @@ pub fn direct_light_color(normalized_text: &str, source_room: Option<&str>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grammar::{Slots, inferred_home_command, parse_core, parse_direct};
+    use crate::grammar::{Slots, inferred_home_command, parse_core};
     use crate::normalize::{normalize_utterance, strip_normalized_head};
 
     const YELLOW: [&str; 2] = [
@@ -120,10 +113,8 @@ mod tests {
         "poneme al cuarenta por ciento el brillo de la luz",
     ];
 
-    fn direct(text: &str, source: Option<&str>) -> GrammarMatch {
-        let normalized = normalize_utterance(text);
-        let core = strip_normalized_head(&normalized, &[]);
-        parse_direct(&normalized, &core, source)
+    fn direct(text: &str, source: Option<&str>) -> Option<HomeCommand> {
+        direct_light_setting(&normalize_utterance(text), source)
     }
 
     #[test]
@@ -161,11 +152,7 @@ mod tests {
                 );
                 for body in forms {
                     let text = format!("Nexa, {body}.");
-                    assert_eq!(
-                        direct(&text, source),
-                        GrammarMatch::Command(expected.clone()),
-                        "{text}"
-                    );
+                    assert_eq!(direct(&text, source), Some(expected.clone()), "{text}");
                     assert_eq!(
                         direct_light_color(&normalize_utterance(&text), source),
                         slots.rgb_color.map(|_| expected.clone()),
@@ -193,7 +180,7 @@ mod tests {
                 format!("Nexa bajame el brillo de la luz al {spoken}!"),
                 format!("Nexa, poneme al {spoken} el brillo de la luz."),
             ] {
-                let GrammarMatch::Command(command) = direct(&text, Some("hall")) else {
+                let Some(command) = direct(&text, Some("hall")) else {
                     panic!("missing setting: {text}");
                 };
                 assert_eq!(command.operation, Operation::SetLight);
@@ -219,7 +206,7 @@ mod tests {
         let core = strip_normalized_head(&normalized, &[]);
         let prior = parse_core(&core, source);
         assert!(!matches!(prior, GrammarMatch::Command(_)), "{text}");
-        assert_eq!(parse_direct(&normalized, &core, source), prior, "{text}");
+        assert_eq!(direct_light_setting(&normalized, source), None, "{text}");
         assert_eq!(direct_light_color(&normalized, source), None, "{text}");
         assert_eq!(inferred_home_command(text, &[], "living"), None, "{text}");
     }

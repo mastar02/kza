@@ -704,7 +704,7 @@ impl RouterEngine {
                 weak_wake,
             )
         } else {
-            match grammar::parse_direct(&normalized_text, &core, context.source_room) {
+            match grammar::parse_core(&core, context.source_room) {
                 GrammarMatch::Command(cmd) if cmd.domain == Domain::MediaPlayer => {
                     (PathType::FastHousehold, Route::Media(cmd), None, weak_wake)
                 }

@@ -54,7 +54,7 @@ impl Brain {
         ) && self.unique_light(action, room)
     }
 
-    fn unique_light(&self, action: &EffectIntent, room: &str) -> bool {
+    pub(crate) fn unique_light(&self, action: &EffectIntent, room: &str) -> bool {
         action.entity_id.starts_with("light.")
             && self
                 .unique_destination(Domain::Light, &action.entity_id)

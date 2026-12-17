@@ -377,6 +377,27 @@ fn plural_imperative(text: &str) -> Option<(String, Operation)> {
 }
 
 impl Brain {
+    /// A complete primary phrase, one destination and its exact permission.
+    pub(super) fn direct_setting_allowed(&self, u: &AudioUtterance, command: &HomeCommand) -> bool {
+        let room = u.room_id.as_str();
+        u.kind() == nexa_proto::v1::UtteranceKind::Command
+            && u.uncontested_wake
+            && !u.ambiguous_source
+            && !u.continues_segment
+            && !u.leading_speech_cut
+            && u.follow_up_of.is_empty()
+            && (LOCAL_FLOOR..=1.0).contains(&u.wake_score)
+            && self.config.core.audio.parakeet_model.is_empty()
+            && u.parakeet_shadow_text.is_empty()
+            && u.parakeet_latency_ms == 0
+            && command.room.as_deref() == Some(room)
+            && self
+                .resolve_voice_action(command, room)
+                .is_some_and(|action| {
+                    self.unique_light(&action, room) && self.allow_home(&action).is_ok()
+                })
+    }
+
     /// A single switch in the uniquely identified room, independently
     /// resolved by both the surface check and the ordinary device grammar.
     pub(super) fn courteous_light(
