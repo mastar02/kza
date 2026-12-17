@@ -851,16 +851,29 @@ fn extract_entity_attrs(
         };
     };
 
-    let brightness_pct = attrs
-        .get("brightness_pct")
-        .and_then(as_u32_rounded)
-        .map(|v| v.min(100))
-        .or_else(|| {
-            attrs
-                .get("brightness")
-                .and_then(Value::as_f64)
-                .map(|b| ((b * 100.0) / 255.0).round().clamp(0.0, 100.0) as u32)
-        });
+    let brightness_pct = match (domain, attrs.get("brightness")) {
+        // Match nexa_ha::Operation::observed. A conflicting percentage
+        // cannot override a native byte or hide a malformed observation.
+        ("light", Some(native)) => native
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .map(|raw| (u32::from(raw) * 100 + 127) / 255),
+        // Display-only compatibility for lights that omit the raw level.
+        ("light", None) => attrs
+            .get("brightness_pct")
+            .and_then(Value::as_f64)
+            .filter(|pct| (0.0..=100.0).contains(pct))
+            .map(|pct| pct.round() as u32),
+        (_, native) => attrs
+            .get("brightness_pct")
+            .and_then(as_u32_rounded)
+            .map(|v| v.min(100))
+            .or_else(|| {
+                native
+                    .and_then(Value::as_f64)
+                    .map(|b| ((b * 100.0) / 255.0).round().clamp(0.0, 100.0) as u32)
+            }),
+    };
 
     let color_temp_kelvin = attrs
         .get("color_temp_kelvin")
