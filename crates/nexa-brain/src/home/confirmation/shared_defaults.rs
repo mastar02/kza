@@ -448,3 +448,79 @@ async fn room_plan_cannot_expand_a_group_another_configured_room_uses_implicitly
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn conflicting_spoken_alias_never_overrides_a_distinct_configured_id() -> TestResult {
+    let h = house(|cfg| {
+        plan(cfg);
+        let office = room(cfg, "living");
+        office.room_id = "oficina".into();
+        office.name = "Oficina".into();
+        office.default_light = Some("light.estudio_sur".into());
+        grant(cfg, "light.estudio_sur");
+    })
+    .await?;
+    let b = &h.brain;
+    assert_eq!(would_submit(b, "escritorio", LOCAL), Some(off(GROUP)));
+    assert_eq!(would_submit(b, "oficina", REMOTE), Some(off(GROUP)));
+    assert_eq!(
+        would_submit(b, "oficina", ROOM),
+        Some(off("nexa_room.escritorio"))
+    );
+    assert_eq!(
+        would_submit(b, "cocina", "Nexa, apagá la luz de la oficina."),
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflicting_spoken_alias_cannot_expand_another_rooms_plan() -> TestResult {
+    let h = house(|cfg| {
+        plan(cfg);
+        let office = room(cfg, "living");
+        office.room_id = "oficina".into();
+        office.name = "Oficina".into();
+        office.default_light = Some("light.otro".into());
+        grant(cfg, "light.otro");
+    })
+    .await?;
+    let b = &h.brain;
+    assert_eq!(
+        would_submit(b, "cocina", ROOM),
+        Some(off("nexa_room.escritorio"))
+    );
+    assert_eq!(would_submit(b, "cocina", "Nexa, apagá la oficina."), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_group_is_still_explicitly_addressable_in_the_panel_only() -> TestResult {
+    use crate::home::HomeOrigin;
+    let h = house(|cfg| {
+        plan(cfg);
+        let other = room(cfg, "living");
+        other.room_id = "grupo_escritorio".into();
+        other.name = "Taller".into();
+        other.default_light = None;
+    })
+    .await?;
+    let submit = |origin| {
+        h.brain
+            .submit_home("synthetic".into(), off("nexa_room.escritorio"), origin)
+            .err()
+            .map(|e| e.code())
+    };
+    // The missing dependency proves we reached the existing gate without
+    // ever creating a service client. No new grants are introduced.
+    assert_eq!(submit(HomeOrigin::Panel), Some(Code::Unavailable));
+    for denied in [
+        HomeOrigin::LanguageModel,
+        HomeOrigin::Scheduled,
+        HomeOrigin::DirectColor,
+        HomeOrigin::DirectVoice,
+    ] {
+        assert_eq!(submit(denied), Some(Code::PermissionDenied));
+    }
+    Ok(())
+}
