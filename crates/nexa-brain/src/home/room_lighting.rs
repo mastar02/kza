@@ -55,6 +55,15 @@ fn location(room: &str) -> Option<&'static str> {
 
 const FINISHED_ROOM: &str = "finished_room_off";
 
+fn room_switch(verb: &str) -> Option<grammar::Operation> {
+    match verb {
+        "prende" | "prendé" | "prendeme" | "préndeme" | "encende" | "encendé" | "encendeme"
+        | "encéndeme" | "enciende" => Some(grammar::Operation::On),
+        "apaga" | "apagá" | "apagame" | "apágame" => Some(grammar::Operation::Off),
+        _ => None,
+    }
+}
+
 /// Recognize the complete statement, including both separators and the
 /// first-person past tense. "Termine" without the accent is ambiguous.
 fn finished_request<'a>(text: &'a str, place: &str) -> Option<&'a str> {
@@ -75,7 +84,11 @@ impl Brain {
     /// Permit a single closing courtesy or immediate-time qualifier on a
     /// primary, room-local imperative. Never remove them in a proposal from
     /// the model, a follow-up, a second room or a partially heard command.
-    fn plan_closing<'a>(&self, u: &AudioUtterance, text: &'a str) -> Option<&'a str> {
+    fn plan_closing<'a>(
+        &self,
+        u: &AudioUtterance,
+        text: &'a str,
+    ) -> Option<(&'a str, grammar::Operation)> {
         if u.kind() != UtteranceKind::Command
             || !self.config.core.audio.parakeet_model.is_empty()
             || !u.parakeet_shadow_text.is_empty()
@@ -97,7 +110,7 @@ impl Brain {
             .strip_suffix(", gracias")
             .or_else(|| end.strip_suffix(" ahora"))?;
         let (verb, target) = core.split_once(' ')?;
-        (!verb.is_empty() && target == location(&u.room_id)?).then_some(core)
+        (target == location(&u.room_id)?).then_some((core, room_switch(verb)?))
     }
 
     /// Only reconsider an unclaimed, independently admitted direct request.
@@ -113,17 +126,17 @@ impl Brain {
             && u.follow_up_of.is_empty()
             && u.parakeet_shadow_text.is_empty()
             && let Some(place) = location(room)
-            && let Some((core, reason)) = finished_request(&turn.decision.normalized_text, place)
-                .map(|core| (core, FINISHED_ROOM))
-                .or_else(|| {
-                    self.plan_closing(u, &turn.decision.normalized_text)
-                        .map(|core| (core, "direct_room_closing"))
-                })
+            && let Some((core, operation, reason)) =
+                finished_request(&turn.decision.normalized_text, place)
+                    .map(|core| (core, grammar::Operation::Off, FINISHED_ROOM))
+                    .or_else(|| {
+                        self.plan_closing(u, &turn.decision.normalized_text)
+                            .map(|(core, operation)| (core, operation, "direct_room_closing"))
+                    })
             && let grammar::GrammarMatch::Command(cmd) =
                 grammar::CommandGrammar::default().parse(core, Some(room))
             && self.is_room_lighting(&cmd)
-            && (cmd.operation == grammar::Operation::Off
-                || (reason != FINISHED_ROOM && cmd.operation == grammar::Operation::On))
+            && cmd.operation == operation
             && cmd.room.as_deref() == Some(room)
         {
             turn.earcon_eligible = false;
@@ -241,7 +254,7 @@ impl Brain {
             .into_iter()
             .find_map(|prefix| end.strip_prefix(prefix));
         let core = leading
-            .or_else(|| self.plan_closing(u, text))
+            .or_else(|| self.plan_closing(u, text).map(|(core, _)| core))
             .unwrap_or_else(|| without_terminal_courtesy(body));
         if core == body {
             return false;
@@ -253,24 +266,7 @@ impl Brain {
         // named lamp only. Do not extend that shortcut to the room plan.
         location(room) == Some(target)
             && !(leading.is_some() && verb.ends_with("me"))
-            && matches!(
-                (command.operation, verb),
-                (
-                    grammar::Operation::On,
-                    "prende"
-                        | "prendé"
-                        | "prendeme"
-                        | "préndeme"
-                        | "encende"
-                        | "encendé"
-                        | "encendeme"
-                        | "encéndeme"
-                        | "enciende"
-                ) | (
-                    grammar::Operation::Off,
-                    "apaga" | "apagá" | "apagame" | "apágame"
-                )
-            )
+            && room_switch(verb) == Some(command.operation)
             && self.resolve_voice_action(command, room).is_some()
     }
 
@@ -410,6 +406,24 @@ impl Brain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_verb_alone_licenses_neither_a_prefix_nor_a_shared_stem() {
+        for text in [
+            "aprende",
+            "apagar",
+            "apaga,",
+            "¡encendé",
+            "apagáme",
+            "sí",
+            "apagad",
+            "encendería",
+        ] {
+            assert_eq!(room_switch(text), None, "{text}");
+        }
+        assert_eq!(room_switch("encendeme"), Some(grammar::Operation::On));
+        assert_eq!(room_switch("apagame"), Some(grammar::Operation::Off));
+    }
 
     #[test]
     fn display_keeps_only_common_values_and_never_changes_the_group_grants() {

@@ -1346,37 +1346,15 @@ impl Brain {
             notice
         };
         let now_ms = self.now();
-        // Resolve the named surface while the original route and receipt
-        // context are intact. Do not mark an unsupported state guess as
-        // admitted in the private review or send it to either chat model.
-        let named_read = if admitted_route
-            && matches!(routed.route, Route::SlowLlm)
-            && direct_command
-            && trusted
-            && addressed
-            && !restricted
-            && !ambiguous_source
-            && utterance.uncontested_wake
-            && !utterance.continues_segment
-            && utterance.wake_score >= LOCAL_STATE_WAKE_FLOOR
-            && let Some(answer) = self.router.requested_local_read(&routed, secondary)
-            && self.active.followups.generation() == generation
-            && recovery_evidence(utterance, &stt, self.now())
-        {
-            Some(answer)
-        } else {
-            None
-        };
-        if admitted_route && indirect_read && named_read.is_none() {
-            silent_drop_reason = Some("unverified_light_state");
-            admitted_route = false;
+        if !indirect_read {
+            self.review
+                .annotate(utterance, &stt.text, admitted_route, now_ms);
         }
-        self.review
-            .annotate(utterance, &stt.text, admitted_route, now_ms);
         // Padding calibration is narrower than private transcript review. Only a direct,
         // addressed home request is eligible. Never enqueue ambient, follow-up,
         // fallback, LLM, negative, unverified or conflicting transcripts.
         if admitted_route
+            && !indirect_read
             && addressed
             && trusted
             && !private_turn
@@ -1405,12 +1383,34 @@ impl Brain {
             routed.route = Route::HomeState(query);
             routed.decision.path = nexa_proto::v1::PathType::FastDomotics;
             routed.decision.reason = Some("local_home_state_query".into());
-        } else if admitted_route && let Some((path, read)) = named_read {
+        } else if admitted_route
+            && matches!(routed.route, Route::SlowLlm)
+            && direct_command
+            && trusted
+            && addressed
+            && !restricted
+            && !ambiguous_source
+            && utterance.uncontested_wake
+            && !utterance.continues_segment
+            && utterance.wake_score >= LOCAL_STATE_WAKE_FLOOR
+            && let Some((path, read)) = self.router.requested_local_read(&routed, secondary)
+            && self.active.followups.generation() == generation
+            && recovery_evidence(utterance, &stt, self.now())
+        {
             // No model proposal may survive conversion to a local answer.
             model_window = None;
             routed.route = read;
             routed.decision.path = path;
             routed.decision.reason = Some("named_local_read".into());
+        } else if admitted_route && indirect_read {
+            silent_drop_reason = Some("unverified_light_state");
+            admitted_route = false;
+        }
+        if indirect_read {
+            // The conditional exception must never become a model guess.
+            // Record only its final local-read decision, including vetoes.
+            self.review
+                .annotate(utterance, &stt.text, admitted_route, self.now());
         }
         let path = routed.decision.path.as_str_name();
         let reminder_veto = !admitted
