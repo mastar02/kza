@@ -56,3 +56,8 @@ case!(
     NoChange
 );
 case!(unverified_on, FRONTED, LightOn, MissingVerifier, Veto);
+
+// Same house, wake and beneficiary as comma_off and closing_on. Only
+// punctuation after the name or the position of "por favor" changes.
+case!(pause_off, PAUSED, LightOff, Unique, Act);
+case!(opening_on, FRONTED, LightOn, Unique, Act);
