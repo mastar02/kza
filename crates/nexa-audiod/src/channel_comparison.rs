@@ -3,9 +3,10 @@
 //! invalidates only diagnostics, never the live mono path.
 
 mod other;
+mod reset;
 pub(crate) mod s16;
 use other::Span;
-pub(crate) use other::{OtherRing, Ticket};
+pub(crate) use other::{OtherRing, SealedLive, Ticket};
 
 use nexa_proto::v1::ChannelComparison;
 use rtrb::{Consumer, Producer, RingBuffer};

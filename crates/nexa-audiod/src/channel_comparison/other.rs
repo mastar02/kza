@@ -25,7 +25,7 @@ const STEP: u64 = FRAME_SAMPLES as u64;
 
 // Opaque, process-local coordinates. Changing source, demand, key or
 // continuity creates a different incarnation even at the same sample index.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Span {
     incarnation: NonZeroU64,
     end: u64,
