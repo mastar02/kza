@@ -51,6 +51,14 @@ son ceros medidos, los ausentes invalidan la proyección. No reenviar
 el campo a vistas previas, ordinarias o públicas. El lector local
 devuelve `reset_<banda>_<fila>_<contador>` con los nombres del proto.
 
+Para medir la cobertura en `soft`, dividir la suma de
+`reset_soft_<fila>_known` de las tres filas por `pair_soft_known`.
+Si el denominador es cero, la cobertura queda indeterminada.
+`pair_soft_peer_known` y `reset_soft_<fila>_peer_known` cuentan sólo
+positivos del canal alternativo dentro de su total. Dos lecturas sin
+voz detectada suman uno en `known` y cero en `peer_known`, `active` y
+`both` de esa fila. Sin resultado del reinicio, los cuatro quedan iguales.
+
 Sean `N,P` el total y los positivos del segundo canal en la misma fila
 de HF18. Para la fila intermedia restar las dos filas extremas del
 total conocido, tanto para el total como para los positivos. Para cada
