@@ -17,18 +17,30 @@ const PREEMPHASIS: f32 = 0.94;
 
 type RetiredOutput = Arc<OnceLock<VecDeque<f32>>>;
 
-#[derive(Clone, Default)]
-pub(crate) struct EchoReference {
+/// The unique owner of a playback's output and decimation state.
+#[derive(Default)]
+pub(crate) struct EchoWriter {
     history: VecDeque<f32>,
-    // A snapshot freezes the current frame's evidence. Only its stream's
-    // owner can supply the last writes to the two post-playback checks.
     retired: RetiredOutput,
     sum: f32,
     count: usize,
     previous: f32,
 }
 
-impl EchoReference {
+/// Read-only evidence for a capture frame, frozen before inference.
+pub(crate) struct EchoReference {
+    history: VecDeque<f32>,
+    retired: RetiredOutput,
+}
+
+impl EchoWriter {
+    pub(crate) fn snapshot(&self) -> EchoReference {
+        EchoReference {
+            history: self.history.clone(),
+            retired: Arc::clone(&self.retired),
+        }
+    }
+
     pub(crate) fn push(&mut self, output: &[f32]) {
         for &value in output {
             self.sum += value.clamp(-1.0, 1.0);
@@ -45,14 +57,20 @@ impl EchoReference {
             }
         }
     }
+}
 
-    pub(crate) fn retire(self) {
-        let result = self.retired.set(self.history);
+impl Drop for EchoWriter {
+    fn drop(&mut self) {
+        // Only the writer can hand off the final output. Dropping a snapshot
+        // during inference cannot freeze the history or omit a later packet.
+        let result = self.retired.set(std::mem::take(&mut self.history));
         debug_assert!(result.is_ok());
     }
+}
 
+impl EchoReference {
     /// Run on the inference worker, after releasing the playback registry.
-    pub(crate) fn matches(&self, frame: &[f32; FRAME_SAMPLES]) -> bool {
+    fn matches(&self, frame: &[f32; FRAME_SAMPLES]) -> bool {
         Self::matches_history(&self.history, frame)
     }
 
@@ -156,51 +174,72 @@ mod tests {
 
     #[test]
     fn compares_only_recent_output_across_uneven_chunks_at_different_rates() {
-        let mut reference = EchoReference::default();
+        let mut writer = EchoWriter::default();
         let out = white(13, 4_000);
         let pcm: Vec<_> = out.iter().flat_map(|x| [*x; 6]).collect();
         for chunk in pcm.chunks(241) {
-            reference.push(chunk);
+            writer.push(chunk);
         }
+        let reference = writer.snapshot();
         assert_eq!(reference.history.len(), HISTORY);
         let frame = |w: &[f32]| std::array::from_fn(|i| -0.09 * w[i / 4]);
         assert!(reference.matches(&frame(&out[2_100..])));
         assert!(!reference.matches(&frame(&out)));
         assert!(!reference.matches(&frame(&white(22, 320))));
         assert!(!reference.matches(&[0.0; FRAME_SAMPLES]));
-        assert!(!EchoReference::default().matches(&frame(&out[2_100..])));
+        assert!(
+            !EchoWriter::default()
+                .snapshot()
+                .matches(&frame(&out[2_100..]))
+        );
+    }
+
+    #[test]
+    fn discarded_snapshots_cannot_seal_or_change_a_live_reference() {
+        let mut writer = EchoWriter::default();
+        writer.push(&[0.03; OUTPUT_STEP]);
+        let first = writer.snapshot();
+        drop(writer.snapshot());
+        writer.push(&[0.10; OUTPUT_STEP]);
+        let last = writer.snapshot();
+        assert_eq!((first.history.len(), last.history.len()), (1, 2));
+        assert!(first.retired.get().is_none());
+        drop(writer);
+        assert_eq!(first.retired.get(), Some(&last.history));
+        assert_eq!(first.history.len(), 1);
     }
 
     #[test]
     fn residual_echo_expires_and_cannot_cross_a_replacement() {
         let mut tail = EchoTail::default();
-        let mut reference = EchoReference::default();
+        let mut writer = EchoWriter::default();
         let out = white(73, 320);
         for v in &out {
-            reference.push(&[*v; 6]);
+            writer.push(&[*v; 6]);
         }
         let mic = std::array::from_fn(|i| out[i / 4]);
-        let snapshot = reference.clone();
+        let snapshot = writer.snapshot();
         assert!(tail.matches(Some(&snapshot), &mic));
-        reference.retire();
+        drop(writer);
         assert!(tail.matches(None, &mic));
         assert!(tail.matches(None, &mic));
         assert!(!tail.matches(None, &mic));
         assert!(tail.matches(Some(&snapshot), &mic));
-        let successor = EchoReference::default();
-        assert!(!tail.matches(Some(&successor), &mic));
-        successor.retire();
+        let successor = EchoWriter::default();
+        assert!(!tail.matches(Some(&successor.snapshot()), &mic));
+        drop(successor);
         assert!(!tail.matches(None, &mic));
     }
 
     #[test]
     fn a_distinct_louder_voice_is_not_an_echo() {
-        let mut reference = EchoReference::default();
+        let mut writer = EchoWriter::default();
         let out = white(45, 320);
         let voice = white(91, 320);
         for v in &out {
-            reference.push(&[*v; 6]);
+            writer.push(&[*v; 6]);
         }
+        let reference = writer.snapshot();
         let mix = |factor: f32| std::array::from_fn(|i| 0.1 * (out[i / 4] + factor * voice[i / 4]));
         assert!(reference.matches(&mix(0.20)));
         assert!(!reference.matches(&mix(3.0)));
