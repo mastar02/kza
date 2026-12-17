@@ -2,6 +2,7 @@
 //! This is a veto for likely echo, not acoustic echo cancellation or speaker ID.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 
 use crate::dsp::FRAME_SAMPLES;
 
@@ -14,9 +15,14 @@ const INPUT_STEP: usize = 4;
 const CORRELATION: f32 = 0.54;
 const PREEMPHASIS: f32 = 0.94;
 
+type RetiredOutput = Arc<OnceLock<VecDeque<f32>>>;
+
 #[derive(Clone, Default)]
 pub(crate) struct EchoReference {
     history: VecDeque<f32>,
+    // A snapshot freezes the current frame's evidence. Only its stream's
+    // owner can supply the last writes to the two post-playback checks.
+    retired: RetiredOutput,
     sum: f32,
     count: usize,
     previous: f32,
@@ -40,11 +46,20 @@ impl EchoReference {
         }
     }
 
+    pub(crate) fn retire(self) {
+        let result = self.retired.set(self.history);
+        debug_assert!(result.is_ok());
+    }
+
     /// Run on the inference worker, after releasing the playback registry.
     pub(crate) fn matches(&self, frame: &[f32; FRAME_SAMPLES]) -> bool {
+        Self::matches_history(&self.history, frame)
+    }
+
+    fn matches_history(history: &VecDeque<f32>, frame: &[f32; FRAME_SAMPLES]) -> bool {
         let mut reference = [0.0; HISTORY];
-        let start = HISTORY - self.history.len();
-        let (a, b) = self.history.as_slices();
+        let start = HISTORY - history.len();
+        let (a, b) = history.as_slices();
         reference[start..start + a.len()].copy_from_slice(a);
         reference[start + a.len()..].copy_from_slice(b);
 
@@ -83,7 +98,7 @@ impl EchoReference {
 /// successor, carry its speech history, or open a new turn on matching echo.
 #[derive(Default)]
 pub(crate) struct EchoTail {
-    last: Option<EchoReference>,
+    last: Option<RetiredOutput>,
     remaining: usize,
 }
 
@@ -94,14 +109,16 @@ impl EchoTail {
         frame: &[f32; FRAME_SAMPLES],
     ) -> bool {
         if let Some(reference) = active {
-            self.last = Some(reference.clone());
+            self.last = Some(Arc::clone(&reference.retired));
             self.remaining = 2;
             return reference.matches(frame);
         }
         let Some(reference) = self.last.as_ref() else {
             return false;
         };
-        let echo = reference.matches(frame);
+        let echo = reference
+            .get()
+            .is_some_and(|history| EchoReference::matches_history(history, frame));
         self.remaining -= 1;
         if self.remaining == 0 {
             self.last = None;
@@ -163,12 +180,16 @@ mod tests {
             reference.push(&[*v; 6]);
         }
         let mic = std::array::from_fn(|i| out[i / 4]);
-        assert!(tail.matches(Some(&reference), &mic));
+        let snapshot = reference.clone();
+        assert!(tail.matches(Some(&snapshot), &mic));
+        reference.retire();
         assert!(tail.matches(None, &mic));
         assert!(tail.matches(None, &mic));
         assert!(!tail.matches(None, &mic));
-        assert!(tail.matches(Some(&reference), &mic));
-        assert!(!tail.matches(Some(&EchoReference::default()), &mic));
+        assert!(tail.matches(Some(&snapshot), &mic));
+        let successor = EchoReference::default();
+        assert!(!tail.matches(Some(&successor), &mic));
+        successor.retire();
         assert!(!tail.matches(None, &mic));
     }
 
