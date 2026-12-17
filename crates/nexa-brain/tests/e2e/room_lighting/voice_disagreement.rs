@@ -292,3 +292,24 @@ async fn courtesy_alone_should_not_silence_a_request_for_the_missing_room() -> R
     // adds only a terminal courtesy. No room, verb or target may be supplied.
     trial(OFF, POLITE, true, true, Tail::Quiet, Expect::Ask).await
 }
+
+#[tokio::test]
+async fn a_courtesy_in_either_reading_can_only_ask_on_a_quiet_ending() -> Result {
+    for (primary, shadow) in [
+        (POLITE, OFF),
+        ("Nexa, prendé la luz.", "Nexa, prendé la luz, por favor."),
+        ("Nexa, encendé la luz.", "Nexa, encendé la luz porfa."),
+    ] {
+        trial(primary, shadow, true, false, Tail::Quiet, Expect::Ask).await?;
+        trial(
+            primary,
+            shadow,
+            true,
+            false,
+            Tail::Continued,
+            Expect::Silent("speech_continued"),
+        )
+        .await?;
+    }
+    Ok(())
+}
