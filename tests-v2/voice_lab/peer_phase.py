@@ -70,6 +70,21 @@ QUEUE_FILES = {
     "runtime.rs": "74fb8cfed3e6b9818cd55b090fe1ca52c95de30905d2a6dd454add0e1f91dd49",
     "ring.rs": "c44b23cb5e3cb35f270cf4d661905e4e3c8696cdb6be55d551705fcd3c1d9d0b",
 }
+# 39da5090. HF20 compares a second reset on the same homogeneous interval.
+# Bind the pre-roll, S16 reassembly, grant and both sides of the encrypted
+# ring together. The synthetic HF6 schedule cannot measure worker pressure.
+RESET_BASE = "872f9d41b9f459e6f7f00ef9a18c1fd2c0c3e996746c6eaf65bf687cff9b0925"
+RESET_FILES = {
+    **QUEUE_FILES,
+    "channel_comparison.rs": "2b9534ddfabc3f42f5e1591fbf8d621a0b5d73d88e2548d57192f90ef5cd70d2",
+    "channel_comparison/reset.rs": "d5acb94332fc5fb2bf6c785a76052e8f310bb48635fb96e41e53fccc2573f1c7",
+    "channel_comparison/other.rs": "52e9c2469840b8a41bd80b152d12e958bfb9ca117373db5380e1a9ea5a0e60cc",
+    "channel_comparison/other/live.rs": "4c1b8d2fce9fd5490f4c4af3442a229dca519d1d5b399f8b6b36f4dffe8e4152",
+    "channel_comparison/other/credential.rs": "f1e2a93989fe539ebf5a703780ed8b9e9ae0fb0f200bc41bb21f3bdb9ad0cf2c",
+    "paired/incomplete/coverage/floor/activity.rs": "46a5b85e8f5504240fb6a1752616136139a4d89694746fb66b45ef13c8a0ab14",
+    "runtime.rs": "73746599bb0d31d1f302989c2d4d62cbd588ae6d0c5ac8e9d87752a03563695c",
+    "runtime/reset.rs": "4bd7002a55e20fa0dbaad87fbe52b9c732fd6413380167ea386b8736aae9eb1a",
+}
 ORT = "1.24.3"
 ITEMS = {
     0: "on",
@@ -109,6 +124,7 @@ def _source():
         MIXED_BASE: MIXED_FILES,
         LIVE_BASE: LIVE_FILES,
         QUEUE_BASE: QUEUE_FILES,
+        RESET_BASE: RESET_FILES,
     }
     if signature in additions:
         files = additions[signature]
