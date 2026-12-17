@@ -235,6 +235,13 @@ pub(super) fn check(
 }
 
 pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
+    setup_with(goal, |_| {}).await
+}
+
+pub(super) async fn setup_with(
+    goal: Goal,
+    change: impl FnOnce(&mut nexa_config::LoadedBundle),
+) -> Result<(Harness, MockServer, Shared)> {
     let ha = MockServer::start().await;
     let initial = House::initial(goal);
     let state = Arc::new(Mutex::new(initial));
@@ -319,6 +326,7 @@ pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
                 color_temp_kelvin: None,
             }],
         );
+        change(cfg);
     })
     .await?;
     private_review::private_mode(&mut h, true).await?;

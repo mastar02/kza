@@ -3,6 +3,10 @@
 //! disambiguate a location, lend a permit or leave a device at its target.
 use super::*;
 
+#[path = "rioplatense/evidence.rs"]
+mod evidence;
+use evidence::Evidence;
+
 const TRIAL: &str = "ba18";
 
 // Run each control independently, even when the corresponding request fails.
@@ -13,14 +17,23 @@ macro_rules! pair {
         mod $id {
             use super::*;
 
+            pub(super) const PHRASE: (Goal, &str) = ($goal, $request);
+
             #[tokio::test]
             async fn request() -> Result {
-                trial(stringify!($id), $goal, $request, true).await
+                trial(
+                    stringify!($id),
+                    PHRASE.0,
+                    PHRASE.1,
+                    true,
+                    Evidence::Reference,
+                )
+                .await
             }
 
             #[tokio::test]
             async fn control() -> Result {
-                trial(stringify!($id), $goal, $control, false).await
+                trial(stringify!($id), $goal, $control, false, Evidence::Reference).await
             }
         }
     };
@@ -116,32 +129,30 @@ pair!(
     "Nexa, ¿me decís cómo quedó la luz del escritorio, Google, por favor?"
 );
 
-async fn trial(label: &str, goal: Goal, text: &str, request: bool) -> Result {
-    let (mut h, ha, state) = house::setup(goal).await?;
+async fn trial(label: &str, goal: Goal, text: &str, request: bool, evidence: Evidence) -> Result {
+    let (mut h, ha, state) = house::setup_with(goal, |cfg| evidence.configure(goal, cfg)).await?;
     let mut events = room_events(&mut h).await?;
     h.clock.advance(10);
     h.tail.answer(TRIAL, v1::CommandTailState::Quiet).await;
-    h.capture_scripted(
-        v1::AudioUtterance {
-            utterance_id: TRIAL.into(),
-            room_id: goal.source().into(),
-            kind: Kind::Command.into(),
-            wake_score: 0.80,
-            rms: 0.08,
-            uncontested_wake: true,
-            capture_epoch: 7,
-            ..Default::default()
-        },
-        32_000,
-        vec![v1::TranscribeResponse {
-            text: text.into(),
-            avg_logprob: -0.10,
-            no_speech_prob: 0.01,
-            compression_ratio: 1.1,
-            ..Default::default()
-        }],
-    )
-    .await?;
+    let mut packet = v1::AudioUtterance {
+        utterance_id: TRIAL.into(),
+        room_id: goal.source().into(),
+        kind: Kind::Command.into(),
+        wake_score: 0.80,
+        rms: 0.08,
+        uncontested_wake: true,
+        capture_epoch: 7,
+        ..Default::default()
+    };
+    let mut read = v1::TranscribeResponse {
+        text: text.into(),
+        avg_logprob: -0.10,
+        no_speech_prob: 0.01,
+        compression_ratio: 1.1,
+        ..Default::default()
+    };
+    evidence.perturb(&mut packet, &mut read);
+    h.capture_scripted(packet, 32_000, vec![read]).await?;
     let row = event(&mut events, Event::Turn, TRIAL).await?;
     assert_eq!(row.room_id, goal.source());
     let turn: Value = serde_json::from_str(&row.payload_json)?;
