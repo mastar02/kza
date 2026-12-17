@@ -9,7 +9,12 @@ pub(super) fn verify(
 ) -> Vec<Option<String>> {
     for pair in calls.windows(2) {
         assert!(pair[1].start >= pair[0].start + rw5::minimum());
-        assert!(pair[1].start >= pair[0].end);
+        if !overlap::enabled() {
+            assert!(pair[1].start >= pair[0].end);
+        }
+    }
+    if overlap::enabled() {
+        overlap::verify(calls);
     }
     for c in calls {
         assert!(c.start >= arrivals[c.row]);

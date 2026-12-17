@@ -78,7 +78,7 @@ fn group(run: &Run, keep: impl Fn(&Clip) -> bool) -> Value {
 }
 
 pub(super) fn summary(run: &Run) -> Value {
-    let last = run.calls.last().unwrap().end;
+    let last = run.calls.iter().map(|c| c.end).max().unwrap();
     let mut out = json!({
         "last_end_ms": (last - run.arrivals[0]).as_millis(),
         "drain_ms": last.saturating_duration_since(run.cutoff).as_millis(),

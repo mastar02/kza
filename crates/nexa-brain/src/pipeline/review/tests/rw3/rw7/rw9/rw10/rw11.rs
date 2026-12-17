@@ -1,4 +1,5 @@
 //! RW11-V. New calendars for the unchanged RW10 rule. No extra exception.
+mod rw12;
 use super::*;
 
 const CPU_MS: [u64; 2] = [4573, 6553];
