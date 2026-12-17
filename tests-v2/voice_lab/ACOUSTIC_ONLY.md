@@ -27,9 +27,10 @@ Sólo se usa dentro de KZA con la revisión privada habilitada.
    `quiet` (cero cuadros positivos del VAD), `brief` (algún positivo y
    racha fuerte menor de tres cuadros) y `sustained` (racha de al menos
    tres cuadros fuertes). `trial_margin` distingue `unknown` sin niveles,
-   `rail` con extremo digital, `below_two` si se excedería el rango
-   duplicando, `below_four` si sólo se excedería al cuadruplicar y
-   `four` si no se excedería en ninguno. Usar los contadores existentes
+   `rail` con extremo digital, `below_two` si se alcanzaría la magnitud
+   32.768 duplicando, `below_four` si sólo se alcanzaría al cuadruplicar
+   y `four` si no se alcanzaría en ninguno. El entero −32.768 todavía se
+   puede representar en S16. Usar los contadores existentes
    de cada perfil, con esa precedencia. No implica que convenga amplificar.
 3. El perfil ausente o pendiente exige `none`. En los estados terminales
    puede haber medidas incluso si se rechazó el texto. Corresponde

@@ -65,6 +65,58 @@ async fn fetch(
     Ok(h.client.query_voice_captures(request).await?.into_inner())
 }
 
+async fn acoustic_query(h: &mut Harness, revision: &str) -> Result<v1::VoiceCaptureQueryRequest> {
+    let mut v: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests-v2/voice_lab/acoustic_only_wire.json"
+    )))?;
+    let mut request = query(revision, "living");
+    v["request"]["revision"] = json!(revision);
+    request.query_json = v["request"].to_string();
+
+    for permission in [
+        P::AdminManage,
+        P::ConversationsRead,
+        P::VoicesRead,
+        P::VoicesReview,
+    ] {
+        let mut denied = request.clone();
+        denied
+            .actor
+            .as_mut()
+            .ok_or("missing actor")?
+            .permissions
+            .retain(|p| *p != permission as i32);
+        assert_eq!(
+            fetch(h, denied).await.err().map(|s| s.code()),
+            Some(Code::PermissionDenied)
+        );
+    }
+    let reply = fetch(h, request.clone()).await?;
+    let body: Value = serde_json::from_str(&reply.payload_json)?;
+    let items = body["rows"].as_array().ok_or("missing acoustic rows")?;
+    assert_eq!(items.len(), 1);
+    let row = items[0].as_object().ok_or("expected an acoustic row")?;
+    assert_eq!(row.len(), 9);
+    for key in [
+        "index",
+        "at_ms",
+        "room_id",
+        "kind",
+        "expires_at",
+        "older",
+        "channel_contrast",
+        "pair_available",
+        "trial_coverage",
+    ] {
+        assert!(row.contains_key(key));
+    }
+    assert_eq!(row["kind"], "command");
+    assert_eq!(row["room_id"], "living");
+    assert_eq!(row["trial_coverage"].as_array().map(Vec::len), Some(4));
+    Ok(request)
+}
+
 pub(super) async fn assert_closed(h: &mut Harness, revision: &str) {
     assert_eq!(
         fetch(h, query(revision, "living"))
@@ -233,6 +285,7 @@ async fn local_speech_attempts_anonymous_conversations_and_guest_pause_across_ud
         assert_eq!(receive(&mut h.modes).await?, SttMode::Review);
     }
     assert!(h.modes.try_recv().is_err());
+    let acoustic = acoustic_query(&mut h, &active.revision).await?;
     let live = page(&mut h, &active.revision, "living").await?;
     assert_eq!(live["rows"][0]["text"], "Una frase sin nombre");
     assert_eq!(live["rows"][0]["alternative"], "Nexa, poné la luz amarilla");
@@ -293,6 +346,10 @@ async fn local_speech_attempts_anonymous_conversations_and_guest_pause_across_ud
         .await?
         .into_inner();
     assert!(!paused.enabled && paused.private_mode && !paused.persistence_failed);
+    assert_eq!(
+        fetch(&mut h, acoustic).await.err().map(|s| s.code()),
+        Some(Code::FailedPrecondition)
+    );
     assert_eq!(paused.comparison_completed, 0);
     assert_eq!(paused.comparison_changed, 0);
     assert_eq!(paused.possible_wake_misses, 0);
