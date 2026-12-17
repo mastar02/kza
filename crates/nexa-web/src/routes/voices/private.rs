@@ -34,9 +34,14 @@ pub(super) enum Panel {
     VoiceBounds,
     SignalBands,
     AcousticOnly,
+    CommandOrigin,
 }
 
 impl Panel {
+    fn acoustic(self) -> bool {
+        matches!(self, Self::AcousticOnly | Self::CommandOrigin)
+    }
+
     fn supports_quality(self) -> bool {
         self == Self::Quality || self.supports_timing()
     }
@@ -54,10 +59,7 @@ impl Panel {
     }
 
     fn supports_voice_bounds(self) -> bool {
-        matches!(
-            self,
-            Self::VoiceBounds | Self::SignalBands | Self::AcousticOnly
-        )
+        self.acoustic() || matches!(self, Self::VoiceBounds | Self::SignalBands)
     }
 
     /// The four original capabilities only affect the Web projection.
@@ -80,11 +82,14 @@ impl Panel {
         if self.supports_voice_bounds() {
             body["voice_bounds"] = json!(true);
         }
-        if matches!(self, Self::SignalBands | Self::AcousticOnly) {
+        if self.acoustic() || self == Self::SignalBands {
             body["signal_bands"] = json!(true);
         }
-        if self == Self::AcousticOnly {
+        if self.acoustic() {
             body["acoustic_only"] = json!(true);
+        }
+        if self == Self::CommandOrigin {
+            body["command_origin"] = json!(true);
         }
         body.to_string()
     }
@@ -107,6 +112,7 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
         ("voice_bounds", Panel::VoiceBounds),
         ("signal_bands", Panel::SignalBands),
         ("acoustic_only", Panel::AcousticOnly),
+        ("command_origin", Panel::CommandOrigin),
     ] {
         match fields.remove(name) {
             None => complete = false,
@@ -612,7 +618,7 @@ pub(super) fn page_for_panel(
     panel: Panel,
 ) -> Result<Value> {
     let fields = doc.as_object().ok_or(BAD_UPSTREAM)?;
-    if panel == Panel::AcousticOnly && fields.len() != 1 {
+    if panel.acoustic() && fields.len() != 1 {
         return Err(BAD_UPSTREAM);
     }
     if fields.iter().any(|(key, value)| {
@@ -632,8 +638,8 @@ pub(super) fn page_for_panel(
         before: if before == 0 { SAFE_INTEGER } else { before },
         count: 0,
     };
-    if panel == Panel::AcousticOnly {
-        return acoustic::page(raw, cursor);
+    if panel.acoustic() {
+        return acoustic::page(raw, cursor, panel == Panel::CommandOrigin);
     }
     let mut rows: Vec<Row> = serde::Deserialize::deserialize(raw).map_err(|_| BAD_UPSTREAM)?;
     for (i, row) in rows.iter().enumerate() {
