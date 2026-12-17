@@ -6,7 +6,7 @@ mod house;
 
 use super::*;
 use Goal::*;
-use house::{AIR, LIVING, SCENE};
+use house::{AIR, LIVING, SCENE, SECOND};
 
 const ID: &str = "f51";
 
@@ -28,6 +28,9 @@ enum Goal {
     Cool,
     Reading,
     Unobserved,
+    RejectSecond,
+    RejectStop,
+    UnobservedSecond,
 }
 
 // Keep the original 12 and their variants independently runnable, including
@@ -138,10 +141,42 @@ async fn successful_post_without_observed_effect_is_never_confirmation() -> Resu
     check("control.unobserved", Unobserved, "Nexa, prendé la luz.").await
 }
 
+// Two lamps behind the same group in these controls. No retries: the
+// first 400 must stop the remaining service calls in the ordered plan.
+#[tokio::test]
+async fn f13_second_lamp_rejection_stops_before_cosmos() -> Result {
+    check(
+        "f13.reject_second",
+        RejectSecond,
+        "Nexa, prendé el escritorio.",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f14_cosmos_rejection_leaves_both_lamps_on() -> Result {
+    check("f14.reject_stop", RejectStop, "Nexa, apagá el escritorio.").await
+}
+
+// Characterize the current ordering hazard separately from the two 400s.
+// The second lamp accepts the POST but stays OFF. HA service acceptance
+// allows Cosmos to start before either lamp has been confirmed. Even when
+// Cosmos and one lamp are observed ON, the reply must not claim full success.
+#[tokio::test]
+async fn f15_cosmos_can_start_before_both_lamps_are_confirmed() -> Result {
+    check(
+        "f15.unobserved_second",
+        UnobservedSecond,
+        "Nexa, prendé el escritorio.",
+    )
+    .await
+}
+
 impl Goal {
     fn source(self) -> &'static str {
         match self {
-            LightOn | LightOff | RoomOn | RoomOff | Unobserved => "escritorio",
+            LightOn | LightOff | RoomOn | RoomOff | Unobserved | RejectSecond | RejectStop
+            | UnobservedSecond => "escritorio",
             Time => "cocina",
             Weather => "hall",
             // The living light is OFF when the desk lamp is queried.
@@ -168,6 +203,9 @@ impl Goal {
             Cool => "El aire del living está en modo frío.",
             Reading => "Escena confirmada.",
             Unobserved => "Mandé la orden.",
+            RejectSecond => "No pude confirmar todo el pedido. Revisá el panel antes de repetirlo.",
+            RejectStop => "No pude enviar la orden.",
+            UnobservedSecond => "Confirmé el cambio de Cosmos. No pude confirmar todas las luces.",
         }
     }
 
@@ -180,34 +218,80 @@ impl Goal {
     }
 
     fn plan(self) -> Option<Plan> {
-        let (entity, operation, leaves): (_, _, &[&str]) = match self {
-            LightOn | Unobserved => (LIGHT, "turn_on", &[LAMP]),
-            LightOff => (LIGHT, "turn_off", &[LAMP]),
-            RoomOn => (ROOM, "turn_on", &[LAMP, EFFECT]),
-            RoomOff => (ROOM, "turn_off", &[EFFECT, LAMP]),
-            Yellow => (LIVING, "rgb_color", &[LIVING]),
-            Dim => (LIVING, "brightness", &[LIVING]),
-            Cool => (AIR, "set_hvac_mode", &[AIR]),
-            Reading => (SCENE, "activate_scene", &[LIVING]),
+        let (entity, operation, status, leaves): (_, _, _, Leaves) = match self {
+            LightOn => (LIGHT, "turn_on", "confirmed", &[(LAMP, "confirmed")]),
+            LightOff => (LIGHT, "turn_off", "confirmed", &[(LAMP, "confirmed")]),
+            RoomOn => (
+                ROOM,
+                "turn_on",
+                "confirmed",
+                &[(LAMP, "confirmed"), (EFFECT, "confirmed")],
+            ),
+            RoomOff => (
+                ROOM,
+                "turn_off",
+                "confirmed",
+                &[(EFFECT, "confirmed"), (LAMP, "confirmed")],
+            ),
+            Yellow => (LIVING, "rgb_color", "confirmed", &[(LIVING, "confirmed")]),
+            Dim => (LIVING, "brightness", "confirmed", &[(LIVING, "confirmed")]),
+            Cool => (AIR, "set_hvac_mode", "confirmed", &[(AIR, "confirmed")]),
+            Reading => (
+                SCENE,
+                "activate_scene",
+                "confirmed",
+                &[(LIVING, "confirmed")],
+            ),
+            Unobserved => (LIGHT, "turn_on", "accepted", &[(LAMP, "accepted")]),
+            // A failed batch does not initiate point reads for accepted leaves.
+            // With no state stream the first lamp remains unconfirmed.
+            RejectSecond => (
+                ROOM,
+                "turn_on",
+                "partial",
+                &[
+                    (LAMP, "accepted"),
+                    (SECOND, "rejected"),
+                    (EFFECT, "not_sent"),
+                ],
+            ),
+            RejectStop => (
+                ROOM,
+                "turn_off",
+                "rejected",
+                &[
+                    (EFFECT, "rejected"),
+                    (LAMP, "not_sent"),
+                    (SECOND, "not_sent"),
+                ],
+            ),
+            UnobservedSecond => (
+                ROOM,
+                "turn_on",
+                "accepted",
+                &[
+                    (LAMP, "confirmed"),
+                    (SECOND, "accepted"),
+                    (EFFECT, "confirmed"),
+                ],
+            ),
             State | Time | Weather | AskMode | AskScene => return None,
         };
         Some(Plan {
             entity,
             operation,
             leaves,
-            status: if self == Unobserved {
-                "accepted"
-            } else {
-                "confirmed"
-            },
+            status,
         })
     }
 }
 
+type Leaves = &'static [(&'static str, &'static str)];
+
 struct Plan {
     entity: &'static str,
     operation: &'static str,
-    leaves: &'static [&'static str],
+    leaves: Leaves,
     status: &'static str,
 }
 
@@ -223,7 +307,8 @@ impl Plan {
     fn posts(&self) -> Vec<Value> {
         self.leaves
             .iter()
-            .map(|&id| {
+            .filter(|(_, status)| *status != "not_sent")
+            .map(|&(id, _)| {
                 let (endpoint, body) = match self.leaf_operation() {
                     "brightness" => (
                         "light/turn_on".into(),
@@ -252,12 +337,40 @@ impl Plan {
         assert_eq!(row.operation, self.operation);
         assert_eq!(row.status, self.status);
         assert_eq!(row.effects.len(), self.leaves.len());
-        for (effect, &entity) in row.effects.iter().zip(self.leaves) {
+        for (effect, &(entity, status)) in row.effects.iter().zip(self.leaves) {
             assert_eq!(effect.entity_id, entity);
             assert_eq!(effect.operation, self.leaf_operation());
-            assert_eq!(effect.status, self.status);
+            assert_eq!(effect.status, status);
+            match status {
+                "rejected" => assert_eq!(effect.detail, "400"),
+                "not_sent" => assert_eq!(effect.detail, "PriorFailure"),
+                _ => (),
+            }
         }
     }
+}
+
+// Ignore preflight GETs. With no WS and no intervening full sync the first
+// GET following each lamp POST is the earliest possible observation.
+fn cosmos_precedes_observation(requests: &[wiremock::Request]) -> bool {
+    let post = |target: &str| {
+        requests.iter().position(|r| {
+            r.method.as_str() == "POST"
+                && r.body_json::<Value>()
+                    .is_ok_and(|v| v["entity_id"] == target)
+        })
+    };
+    let Some(cosmos) = post(EFFECT) else {
+        return false;
+    };
+    [LAMP, SECOND].into_iter().all(|id| {
+        let Some(sent) = post(id) else { return false };
+        let path = format!("/api/states/{id}");
+        let first = requests.iter().enumerate().skip(sent + 1).find(|(_, r)| {
+            r.method.as_str() == "GET" && (r.url.path() == path || r.url.path() == "/api/states")
+        });
+        sent < cosmos && first.is_some_and(|(index, _)| cosmos < index)
+    })
 }
 
 async fn check(label: &str, goal: Goal, text: &str) -> Result {
@@ -328,10 +441,9 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
     drop(events);
     h.stop().await?;
     let answer = spoken.try_recv().ok();
-    let posts: Vec<Value> = ha
-        .received_requests()
-        .await
-        .ok_or("missing POST log")?
+    let requests = ha.received_requests().await.ok_or("missing POST log")?;
+    let started_early = (goal == UnobservedSecond).then(|| cosmos_precedes_observation(&requests));
+    let posts: Vec<Value> = requests
         .into_iter()
         .filter(|r| r.method.as_str() == "POST")
         .map(|r| {
@@ -353,10 +465,15 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
             "admitted":admitted,"route":turn["path"],"reason":turn["reason"],
             "reads":reads,"tails":tails,"posts":posts,"receipts":receipts.len(),
             "status":receipts.first().map(|r| &r.status),
+            "cosmos_before_lamp_observations":started_early,
+            "effects":receipts.iter().flat_map(|r|r.effects.iter().map(|e|[&e.entity_id,&e.status])).collect::<Vec<_>>(),
             "reply_ok":answer.as_deref()==Some(goal.reply()),"completed":completed,
         })
     );
     assert_eq!(posts, expected, "{label}");
+    if let Some(early) = started_early {
+        assert!(early, "recheck Cosmos ordering in {label}");
+    }
     assert_eq!(receipts.len(), usize::from(plan.is_some()), "{label}");
     if let Some(plan) = plan {
         plan.check_receipt(&receipts[0]);

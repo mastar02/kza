@@ -6,10 +6,12 @@ use std::sync::Mutex;
 pub(super) const LIVING: &str = "light.grupo_living";
 pub(super) const AIR: &str = "climate.aire_living";
 pub(super) const SCENE: &str = "scene.living_lectura";
+pub(super) const SECOND: &str = "light.fixture_second";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct House {
     desk: bool,
+    second: Option<bool>,
     cosmos: bool,
     living: u8,
     yellow: bool,
@@ -23,12 +25,22 @@ fn power(on: bool) -> &'static str {
 impl House {
     fn initial(goal: Goal) -> Self {
         Self {
-            desk: matches!(goal, LightOff | RoomOff | State),
-            cosmos: matches!(goal, LightOff | RoomOff),
+            desk: matches!(goal, LightOff | RoomOff | State | RejectStop),
+            second: matches!(goal, RejectSecond | RejectStop | UnobservedSecond)
+                .then_some(goal == RejectStop),
+            cosmos: matches!(goal, LightOff | RoomOff | RejectStop),
             living: if matches!(goal, Dim | Yellow) { 255 } else { 0 },
             yellow: false,
             cool: false,
         }
+    }
+
+    fn members(self) -> Vec<&'static str> {
+        let mut members = vec![LAMP];
+        if self.second.is_some() {
+            members.push(SECOND);
+        }
+        members
     }
 
     fn get(self, path: &str) -> ResponseTemplate {
@@ -37,8 +49,8 @@ impl House {
         } else {
             [0, 0, 255]
         };
-        let rows = [
-            json!({"entity_id":LIGHT,"state":power(self.desk),"attributes":{"entity_id":[LAMP]}}),
+        let mut rows = vec![
+            json!({"entity_id":LIGHT,"state":power(self.desk || self.second == Some(true)),"attributes":{"entity_id":self.members()}}),
             json!({"entity_id":LAMP,"state":power(self.desk),"attributes":{}}),
             json!({"entity_id":EFFECT,"state":power(self.cosmos),"attributes":{}}),
             json!({"entity_id":LIVING,"state":power(self.living!=0),"attributes":{
@@ -51,6 +63,9 @@ impl House {
             json!({"entity_id":SCENE,"state":"unknown","attributes":{"entity_id":[LIVING]}}),
             json!({"entity_id":"weather.fixture","state":"sunny","attributes":{"temperature":21,"humidity":55}}),
         ];
+        if let Some(on) = self.second {
+            rows.push(json!({"entity_id":SECOND,"state":power(on),"attributes":{}}));
+        }
         let response = ResponseTemplate::new(200);
         match path {
             "/api/config" => response.set_body_json(json!({"unit_system":{"temperature":"°C"}})),
@@ -65,13 +80,25 @@ impl House {
         }
     }
 
-    fn post(&mut self, req: &wiremock::Request) -> ResponseTemplate {
+    fn post(&mut self, req: &wiremock::Request, fault: Option<(&str, u16)>) -> ResponseTemplate {
         let Ok(args) = req.body_json::<Value>() else {
             return ResponseTemplate::new(400);
         };
+        // The affected device never changes, even when its service accepts.
+        if let Some((target, status)) = fault
+            && args["entity_id"] == target
+        {
+            return ResponseTemplate::new(status).set_body_json(json!([]));
+        }
         match (req.url.path(), args["entity_id"].as_str()) {
             ("/api/services/light/turn_on", Some(LAMP)) => self.desk = true,
             ("/api/services/light/turn_off", Some(LAMP)) => self.desk = false,
+            ("/api/services/light/turn_on", Some(SECOND)) if self.second.is_some() => {
+                self.second = Some(true)
+            }
+            ("/api/services/light/turn_off", Some(SECOND)) if self.second.is_some() => {
+                self.second = Some(false)
+            }
             ("/api/services/switch/turn_on", Some(EFFECT)) => self.cosmos = true,
             ("/api/services/switch/turn_off", Some(EFFECT)) => self.cosmos = false,
             ("/api/services/light/turn_on", Some(LIVING)) if args["brightness_pct"] == 40 => {
@@ -102,35 +129,47 @@ pub(super) fn check(
     let mut expected = House::initial(goal);
     if after {
         match goal {
-            LightOn => expected.desk = true,
+            LightOn | RejectSecond => expected.desk = true,
             LightOff => expected.desk = false,
-            RoomOn | RoomOff => {
-                expected.desk = goal == RoomOn;
+            RoomOn | RoomOff | UnobservedSecond => {
+                expected.desk = goal != RoomOff;
                 expected.cosmos = expected.desk;
             }
             Dim | Reading => expected.living = 102,
             Yellow => expected.yellow = true,
             Cool => expected.cool = true,
-            State | Time | Weather | AskMode | AskScene | Unobserved => (),
+            State | Time | Weather | AskMode | AskScene | Unobserved | RejectStop => (),
         }
     }
     assert_eq!(*state.lock().map_err(|_| "poisoned house")?, expected);
     assert!(!snapshot.stale);
-    for (id, value) in [
-        (LIGHT, power(expected.desk)),
-        (LAMP, power(expected.desk)),
+    // Without WS, a failed plan leaves the first lamp's accepted change
+    // unobserved. With two differing point reads the group is unknown.
+    let observed_desk = expected.desk && !(after && goal == RejectSecond);
+    let mixed = after && goal == UnobservedSecond;
+    let mut states = vec![
+        (
+            LIGHT,
+            if mixed {
+                "unknown"
+            } else {
+                power(observed_desk)
+            },
+        ),
+        (LAMP, power(observed_desk)),
         (EFFECT, power(expected.cosmos)),
         (LIVING, power(expected.living != 0)),
         (AIR, if expected.cool { "cool" } else { "off" }),
-    ] {
-        let Some(entity) = snapshot
-            .entities
-            .iter()
-            .find(|e| e.entity_id == id && e.available)
-        else {
+    ];
+    if let Some(second) = expected.second {
+        states.push((SECOND, power(second)));
+    }
+    for (id, value) in states {
+        let Some(entity) = snapshot.entities.iter().find(|e| e.entity_id == id) else {
             return Err(format!("missing fixture {id}").into());
         };
         assert_eq!(entity.state, value, "{goal:?} {id}");
+        assert_eq!(entity.available, value != "unknown", "{goal:?} {id}");
         if id == LIVING && expected.living != 0 {
             let percent = if expected.living == 102 { 40 } else { 100 };
             assert_eq!(entity.brightness_pct, Some(percent));
@@ -141,7 +180,8 @@ pub(super) fn check(
 
 pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
     let ha = MockServer::start().await;
-    let state = Arc::new(Mutex::new(House::initial(goal)));
+    let initial = House::initial(goal);
+    let state = Arc::new(Mutex::new(initial));
     let view = state.clone();
     Mock::given(method("GET"))
         .respond_with(move |req: &wiremock::Request| {
@@ -151,18 +191,19 @@ pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
         .mount(&ha)
         .await;
     let updates = state.clone();
+    let fault = match goal {
+        Unobserved => Some((LAMP, 200)),
+        RejectSecond => Some((SECOND, 400)),
+        RejectStop => Some((EFFECT, 400)),
+        UnobservedSecond => Some((SECOND, 200)),
+        _ => None,
+    };
     Mock::given(method("POST"))
         .respond_with(move |req: &wiremock::Request| {
             let Ok(mut next) = updates.lock() else {
                 return ResponseTemplate::new(500);
             };
-            if goal == Unobserved {
-                // Return success, but the physical simulator never changes.
-                let mut detached = *next;
-                detached.post(req)
-            } else {
-                next.post(req)
-            }
+            next.post(req, fault)
         })
         .mount(&ha)
         .await;
@@ -185,12 +226,16 @@ pub(super) async fn setup(goal: Goal) -> Result<(Harness, MockServer, Shared)> {
         }
         let grants = &mut cfg.ha_controls;
         *grants = Default::default();
-        for id in [LIGHT, LAMP, EFFECT] {
+        let members = initial.members();
+        for id in [LIGHT, EFFECT].into_iter().chain(members.iter().copied()) {
             grants
                 .entities
                 .insert(id.into(), vec!["turn_on".into(), "turn_off".into()]);
         }
-        grants.groups.insert(LIGHT.into(), vec![LAMP.into()]);
+        grants.groups.insert(
+            LIGHT.into(),
+            members.into_iter().map(String::from).collect(),
+        );
         grants.room_lighting.insert(
             "escritorio".into(),
             nexa_config::RoomLightingConfig {
