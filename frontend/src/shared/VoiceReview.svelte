@@ -2,7 +2,7 @@
   import { onMount, tick, untrack } from 'svelte'
   import ConversationAnalysis from './ConversationAnalysis.svelte'
   import PrivateTranscripts from './PrivateTranscripts.svelte'
-  import { assertPublicCaptures, privatePage, type PrivatePage } from '../lib/privateReview'
+  import { assertPublicCaptures, privatePage, privateReviewDetails, type PrivatePage } from '../lib/privateReview'
   import { analysisFrom, type VoiceAnalysis } from '../lib/voiceAnalysis'
   import { Resource, rows, text } from '../lib/resource.svelte'
   import { SampleMedia, fingerprint, mediaRetired, sampleFrom } from '../lib/media'
@@ -210,12 +210,10 @@
       }
       await client.read('voices:captures', '/api/voices/captures/query', {
         permissions: privatePermissions, method: 'POST', verifyIdentity: true,
-        body: { view: 'private_review', room_id: target, revision, before,
-          ambient_signals: true, signal_windows: true, paired_windows: true, rate_replay: true,
-          quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true, voice_bounds: true },
+        body: { view: 'private_review', room_id: target, revision, before, ...privateReviewDetails },
       }, items => {
         if (epoch !== generation || !canReadPrivate || document.hidden) throw new Error('Review closed')
-        return privatePage(items, target, revision, before)
+        return privatePage(items, target, revision, before, privateReviewDetails)
       })
       if (epoch !== generation || !client?.ready) return
       if (stagedPage) {

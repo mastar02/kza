@@ -64,8 +64,9 @@ const pairedFields = ['both_quiet', 'live_quiet_other_strong', 'other_quiet_live
 const phaseKeys = ['blocks', ...pairedFields] as const
 const trialVoiceKeys = ['frames', 'voiced', 'strong', 'longest'] as const
 const boundKeys = ['first', 'last', 'first_strong', 'last_strong'] as const
+const bandFields = new Set(['signal_bands', 'bands'])
 const privateTrialFields = new Set(['signal_trials', 'turn_signals', 'trial_voice', ...trialVoiceKeys,
-  'voice_bounds', 'bounds', ...boundKeys])
+  'voice_bounds', 'bounds', ...boundKeys, ...bandFields])
 type TrialVoice = Record<typeof trialVoiceKeys[number], number> & {
   bounds?: Record<typeof boundKeys[number], number>
 }
@@ -78,7 +79,10 @@ type ChannelTiming = Record<typeof voteKeys[number], number> & {
   contrast: (Record<typeof contrastKeys[number], number> & { ticks_10ms: number }) | null
 }
 export type ClipWindows = Record<typeof windowKeys[number], number>
-export type ClipLevels = Record<typeof levelKeys[number], number> & { windows?: ClipWindows }
+export type ClipLevels = Record<typeof levelKeys[number], number> & {
+  windows?: ClipWindows
+  bands?: [number, number, number, number]
+}
 // RC1. Bits 1, 2 and 4 may occur together. Code 8 is exclusive.
 export type QualityCode = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8
 type ReplayFailure = 'empty' | 'quality' | 'storage'
@@ -195,7 +199,7 @@ function clipLevels(value: unknown, duration: number): ClipLevels {
   const bad = () => new Error('Invalid private clip levels')
   const input = record(value)
   if (!input) throw bad()
-  const { windows, ...r } = input
+  const { windows, bands, ...r } = input
   if (!hasCounts(r, levelKeys)) throw bad()
   const { samples, peak_abs: peak, rms_floor: rms, bias_abs: bias, zeros, zero_run: run,
     repeat_frames: repeats, near_full: near, rails, x2_limit: x2, x4_limit: x4 } = r
@@ -210,7 +214,16 @@ function clipLevels(value: unknown, duration: number): ClipLevels {
       (rails > 0 && peak < 32767) || (peak === 32768 && rails === 0) ||
       repeats > Math.max(0, Math.floor(samples / 1280) - 1) ||
       (repeats > 0 && nonzero < repeats + 1)) throw bad()
-  return Object.hasOwn(input, 'windows') ? { ...r, windows: clipWindows(windows, r) } : r
+  const result: ClipLevels = r
+  if (Object.hasOwn(input, 'windows')) result.windows = clipWindows(windows, r)
+  if (Object.hasOwn(input, 'bands')) {
+    // Rounding the RMS down to zero does not imply digital silence.
+    if (!peak || !nonzero || !Array.isArray(bands) || bands.length !== 4 || Object.keys(bands).length !== 4 ||
+        ![0, 1, 2, 3].every(i => Object.hasOwn(bands, i) && count(bands[i]) && !Object.is(bands[i], -0) &&
+          bands[i] <= 100) || bands[0] + bands[1] + bands[2] + bands[3] !== 100) throw bad()
+    result.bands = [bands[0], bands[1], bands[2], bands[3]]
+  }
+  return result
 }
 
 function trialVoice(value: unknown, levels: ClipLevels): TrialVoice {
@@ -788,8 +801,20 @@ export function assertPublicCaptures(items: readonly unknown[]) {
   rejectTrialFields(items, nonPublicFields)
 }
 
-export function privatePage(items: readonly unknown[], room: string, revision: string, before: number): PrivatePage {
+// One private request and one matching decoder. Earlier callers have no
+// permission to receive band measurements, even in an otherwise valid trial.
+export const privateReviewDetails = Object.freeze({
+  ambient_signals: true, signal_windows: true, paired_windows: true, rate_replay: true,
+  quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true,
+  voice_bounds: true, signal_bands: true,
+})
+
+export function privatePage(items: readonly unknown[], room: string, revision: string, before: number,
+  details?: typeof privateReviewDetails): PrivatePage {
   if (!room || !revision || items.length > 24 || !Number.isSafeInteger(before) || before < 0) throw new Error('Invalid page')
+  if (details === undefined) rejectTrialFields(items, bandFields)
+  else if (!record(details) || !exact(details, Object.keys(privateReviewDetails)) ||
+    !Object.values(details).every(flag => flag === true)) throw new Error('Invalid private capabilities')
   let cursor = before || Number.MAX_SAFE_INTEGER
   let older = 0
   const rows = items.map((item, i): PrivateRow => {
