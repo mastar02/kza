@@ -229,6 +229,53 @@ async fn both_ws_updates_release_cosmos_once_without_timer_or_point_reads() {
 }
 
 #[tokio::test]
+async fn changed_group_at_the_dispatch_tick_cannot_confirm_the_prefix() {
+    paused(async {
+        let mut house = House::start(false, 60).await;
+        let pending = house.submit(Operation::TurnOn);
+        house.sent(&[A, B]).await;
+        // A WS change can be published after dispatch yet carry the same
+        // monotonic instant. Keep Tokio frozen until the new frame is visible.
+        delta(
+            &mut house.ws,
+            GROUP,
+            entity(GROUP, "off", json!({"entity_id":[A,"light.foreign"]})),
+        )
+        .await;
+        wait_for(|| {
+            house
+                .ha
+                .frame()
+                .entity(GROUP, Instant::now())
+                .is_ok_and(|e| e.attributes()["entity_id"][1] == "light.foreign")
+        })
+        .await;
+        // Matching lamp reports do not repair a revoked group membership.
+        house.publish(A, "on", 1).await;
+        house.publish(B, "on", 2).await;
+        let receipt = pending.wait().await.expect("partial");
+        assert_eq!(receipt.status, ActionStatus::Partial);
+        house.sent(&[A, B]).await;
+        assert_eq!(
+            receipt
+                .effects
+                .iter()
+                .map(|e| (e.entity_id.as_str(), e.status))
+                .collect::<Vec<_>>(),
+            [
+                (A, ActionStatus::Accepted),
+                (B, ActionStatus::Accepted),
+                (
+                    COSMOS,
+                    ActionStatus::NotSent(NotSentReason::Policy(PlanError::MembershipChanged))
+                ),
+            ]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn uncertain_cosmos_stop_cannot_dispatch_either_lamp_or_repeat_the_stop() {
     paused(async {
         for status in [503, 200] {
