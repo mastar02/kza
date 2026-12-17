@@ -6,7 +6,7 @@ import granite_cpu as cpu
 from experiment import Invalid, require
 from hybrid_run import encode, sha
 
-PLAN = "a6c3eafb5470acd9238e6f611af25360e301c100e8baea3f998c753a3384c521"
+PLAN = "eeb35eb13c3e6bc461e185b37c38128df76037b56d6362f7315c67e0abd9f406"
 MODEL = "ibm-granite/granite-speech-5.0-2b"
 REVISION = "cf467f6cc2698739019113bc71739c4663b81d80"
 VOCAB = 100353
@@ -70,7 +70,8 @@ def processor(path):
     tok = proc.tokenizer
     require(
         type(proc).__name__ == "GraniteSpeechProcessor"
-        and proc.feature_extractor.sampling_rate == 16000
+        and proc.audio_processor.sampling_rate == 16000
+        and min(tok.all_special_ids) >= PAD
         and len(tok) == VOCAB
         and tok.pad_token_id == PAD
         and tok.eos_token_id == EOS

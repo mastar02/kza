@@ -21,8 +21,10 @@ acciones.
   hilos de CPU y uno de interoperabilidad. Generación voraz sin muestreo,
   tope de 96 tokens incluyendo el final. Se comprueba el prefijo íntegro,
   cada máximo sobre logits finitos y el final único en la última posición.
-  El texto completo se comprueba dos veces. Respuestas truncadas y tokens
-  de control inesperados cuentan como errores, sin rescate ni reintentos.
+  Se cotejan las vistas individual y por lote del mismo tokenizador.
+  Los resultados truncados o con símbolos reservados antes del final
+  cuentan como errores, sin rescate ni reintentos. Una discrepancia
+  estructural en el prefijo, la forma o el máximo invalida la corrida.
 * Se reutiliza el análisis emparejado de GR5, con la primera pasada
   como principal. El campo `seq` en el comparador designa
   la lectura candidata. El identificador del esquema, la revisión,

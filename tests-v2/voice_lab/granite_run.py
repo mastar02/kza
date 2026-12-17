@@ -170,7 +170,7 @@ def execute(root, label, verify=None, *, seq=False):
         schema = "nexa-ctc-paired-readings-v1"
         reader = cpu
         origin = inputs.source
-    require(re.fullmatch(key + r"-[a-z0-9]{1,24}", label), "gr5_label")
+    require(re.fullmatch(key + r"-[a-z0-9]{1,24}", label), key + "_label")
     folder = root / label
     stage.private(root, folder=True)
     require(
