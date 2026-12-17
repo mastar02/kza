@@ -412,11 +412,16 @@ impl Archive {
     /// Only a row that finished its own two earlier passes may enter here.
     /// Let other clips proceed when the ML queue or live audio interrupts us.
     pub(super) fn next_signal(&mut self, now: u64, expiry: Instant) -> Option<Work> {
-        let until = now.checked_add(ACTIVE_RPC.as_millis() as u64)?;
-        let deadline = Instant::now() + ACTIVE_RPC;
-        if expiry <= deadline {
+        let clock = Instant::now();
+        if expiry <= clock + ACTIVE_RPC {
             return None;
         }
+        // Signal trials are visible only on private pages. Skip a row
+        // already outside their margin on either clock. A different row
+        // still has the ordinary RPC budget before the shared expiry.
+        let margin = ACTIVE_RPC.max(super::PAGE_MARGIN);
+        let until = now.checked_add(margin.as_millis() as u64)?;
+        let deadline = clock + margin;
         // Keep the higher-level read/compare cadence. Within a signal
         // slot, favor requests (including incomplete captures) 3:1 over
         // conversations, with a separate original/variant rotation in
