@@ -173,9 +173,9 @@ impl QuietProof {
         self
     }
 
-    pub(crate) fn capture_to(&mut self, last: Instant) {
+    pub(crate) fn extend_capture(&mut self, frame: FrameTime) {
         if let Some((_, span)) = &mut self.capture {
-            span.last = span.last.max(last);
+            span.last = span.last.max(frame.arrived);
         }
     }
 

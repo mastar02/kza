@@ -68,6 +68,7 @@ impl Wave<'_> {
                 channels: None,
             }),
             observed,
+            time: observed.at.into(),
             arbiter: &self.arbiter,
             guard: &self.guard,
             tails: &self.tails,

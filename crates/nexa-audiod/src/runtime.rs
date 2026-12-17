@@ -2464,6 +2464,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             prefix: prefix_guard,
             origin,
             observed,
+            time: frame_time.with_preroll(voice_times.retained(preroll.len())),
             arbiter,
             guard: &guard,
             tails: &tails,
@@ -2839,7 +2840,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let mut secondary_frame = false;
         if let Some((mut endpoint, mut recording)) = provisional.take() {
             if let Some(proof) = &mut recording.quiet_proof {
-                proof.capture_to(arrived);
+                proof.extend_capture(frame_time);
                 #[cfg(feature = "voice-lab")]
                 proof.extend_secondary(arrived);
             }

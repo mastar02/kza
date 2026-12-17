@@ -16,7 +16,7 @@ fn secondary(arb: &WakeArbiter, t: Instant) -> QuietProof {
         .quiet_proof(t + Duration::from_secs(2), Duration::ZERO)
         .unwrap()
         .with_capture(frame(t, 2000));
-    proof.capture_to(t + Duration::from_millis(2200));
+    proof.extend_capture(frame(t, 2200));
     proof
 }
 
