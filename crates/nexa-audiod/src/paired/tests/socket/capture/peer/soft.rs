@@ -234,11 +234,19 @@ async fn expired_soft_span_is_counted_and_partial_runs_do_not_join() {
     input.feed(25, Some(2), aged);
     input.joined().await;
     // Break a soft streak with a low frame, a frame above 0.004 full
-    // scale, then a missing pair. Only the last 25 should be read.
-    for interruption in [Some(1), Some(132), None] {
-        input.feed(24, Some(2), prior(0));
-        input.feed(1, interruption, prior(0));
-    }
+    // scale, then a missing pair. Only the last 25 make a soft read.
+    // The second transition closes the preceding 24 soft + one low
+    // as a separate mixed read. Neither interval borrows from the other.
+    input.feed(24, Some(2), prior(0));
+    input.feed(1, Some(1), prior(0));
+    input.feed(1, Some(2), prior(0));
+    let mixed = input.gate().await;
+    assert!(mixed.step(Some(false)).await);
+    input.joined().await;
+    input.feed(23, Some(2), prior(0));
+    input.feed(1, Some(132), prior(0));
+    input.feed(24, Some(2), prior(0));
+    input.feed(1, None, prior(0));
     input.feed(25, Some(2), prior(0));
     let gate = input.gate().await;
     assert!(gate.step(Some(true)).await);
@@ -247,6 +255,14 @@ async fn expired_soft_span_is_counted_and_partial_runs_do_not_join() {
     let floor = input.report(750, [0; 3], [0; 3], [2, 1, 1]);
     assert_eq!((floor.paired_frames, floor.low_frames), (124, 1));
     assert_eq!(floor.soft.unwrap().frames, 122);
+    assert_eq!(
+        floor.mixed_voice,
+        Some(PrivatePeerVoice {
+            opportunities: 1,
+            assessed: 1,
+            speech_like: 0,
+        })
+    );
 }
 
 #[tokio::test]

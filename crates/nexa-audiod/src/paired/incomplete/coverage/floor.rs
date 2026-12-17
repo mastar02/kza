@@ -58,6 +58,7 @@ impl Meter {
                 self.totals.soft_voice = None;
                 self.totals.raw_pairs = None;
                 self.totals.mixed_voice = None;
+                self.edge.clear();
             }
             self.soft_consecutive = 0;
             self.batch = None;
