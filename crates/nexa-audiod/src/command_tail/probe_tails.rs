@@ -141,7 +141,7 @@ impl Drop for Ticket {
 }
 
 #[derive(Debug)]
-pub(super) struct Meter {
+pub(crate) struct Meter {
     ledger: Arc<Ledger>,
     capture: watch::Receiver<CaptureControlStatus>,
     closed: watch::Receiver<bool>,
@@ -152,7 +152,7 @@ pub(super) struct Meter {
 impl CommandTails {
     // The ordinary open() has no capture source. Only this test setup can
     // establish it, before the monitor is handed to any writer or observer.
-    pub(super) fn open_metered(
+    pub(crate) fn open_metered(
         &self,
         name: &str,
         epoch: u64,
@@ -208,7 +208,7 @@ impl CommandTails {
 impl Meter {
     /// One setup before sampling. Use the actual monitor owner, not an
     /// inferred identity based on room name, epoch or a client's request.
-    pub(super) fn attach(
+    pub(crate) fn attach(
         monitor: &Monitor<'_>,
         capture: watch::Receiver<CaptureControlStatus>,
     ) -> Option<Self> {
@@ -252,7 +252,7 @@ impl Meter {
     // Return pending now and occupied anywhere in the interval. No lock,
     // wait, retry or allocation. The supplied clock allows adversarial tests
     // to deterministically interleave a complete write during a read.
-    pub(super) fn observe(
+    pub(crate) fn observe(
         &mut self,
         frame: u64,
         now: impl FnOnce() -> Instant,
