@@ -186,6 +186,17 @@ impl House {
         }
     }
 
+    async fn snapshot_count(&self) -> usize {
+        self.origin
+            .http
+            .received_requests()
+            .await
+            .expect("trace")
+            .iter()
+            .filter(|r| r.method == "GET" && r.url.path() == "/api/states")
+            .count()
+    }
+
     async fn no_point_reads(&self) {
         let trace = self.origin.http.received_requests().await.expect("trace");
         assert!(
@@ -383,7 +394,8 @@ async fn b_alone_never_starts_cosmos_even_at_the_deadline() {
 
 // Hold the final reply of phase one. This makes the first frame seen by
 // Confirmation contain BOTH the invalid group and fresh, matching leaves.
-// A rejection from a second preflight alone must not pass these tests.
+// A rejection from a second preflight alone is insufficient evidence:
+// assert_blocked also checks that every dispatched leaf remains Accepted.
 async fn hold_prefix(house: &House, op: &Operation) -> (PendingReceipt, oneshot::Sender<()>) {
     let start = Instant::now();
     let on = *op == Operation::TurnOn;
@@ -417,12 +429,15 @@ async fn assert_blocked(
     let accepted = ActionStatus::Accepted;
     let blocked = ActionStatus::NotSent(reason);
     let dispatch_tick = Instant::now();
+    let previous = house.snapshot_count().await;
     let (ids, expected): (&[&str], _) = if op == Operation::TurnOn {
         house.publish(A, "on", 1).await;
         house.publish(B, "on", 2).await;
         (&[A, B], [accepted, accepted, blocked])
     } else {
         house.publish(COSMOS, "off", 1).await;
+        // StateUnverified applies to the whole room, whereas a specific
+        // unavailable prerequisite leaves the rest skipped as PriorFailure.
         let skipped = if reason == NotSentReason::StateUnverified {
             blocked
         } else {
@@ -438,6 +453,11 @@ async fn assert_blocked(
     );
     release.send(()).expect("held service reply");
     let receipt = pending.wait().await.expect("partial");
+    assert_eq!(
+        dispatch_tick.elapsed(),
+        Duration::from_millis(ids.len() as u64)
+    );
+    assert_eq!(house.snapshot_count().await, previous);
     assert_eq!(receipt.status, ActionStatus::Partial);
     effects(&receipt, op.name(), expected);
     house.sent(op.name(), ids).await;
