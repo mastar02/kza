@@ -14,6 +14,7 @@ from hybrid_run import encode, sha
 import journey_delta
 import journey_identity
 import journey_inputs as inputs
+import journey_reasons
 import journey_run
 import journey_score
 import journey_times
@@ -94,7 +95,16 @@ def _series(root, cases, specs):
     perf = journey_times.summarize(
         rows, [x["clock"] for x in items], [x["signal"] for x in items]
     )
-    return dict(**base, acquisitions=records, counts=stats, performance=perf), bits
+    readings = journey_reasons.series(cases, rows, items)
+    require(
+        encode(bits) == encode({k: v["bits"] for k, v in readings.items()}),
+        "fj_pair_alignment",
+    )
+    return (
+        dict(**base, acquisitions=records, counts=stats, performance=perf),
+        bits,
+        readings,
+    )
 
 
 def _match(left, right, delta):
@@ -118,20 +128,40 @@ def _match(left, right, delta):
     )
 
 
+def _routes(cases, a, b, delta, left, right):
+    decision = _match(a, b, delta)
+    reasons = journey_reasons.compare(
+        cases, left, right, repetition=decision["repetition"]
+    )
+    item = reasons["total"]
+    require(
+        item["n"] == delta["n"]
+        and item["bits_changed"] == delta["changed"]
+        and item["changed"] == item["bits_changed"] + item["hidden_changes"],
+        "fj_pair_changes",
+    )
+    if reasons["repeat_divergence"]:
+        decision.update(
+            discard=True,
+            blockers=sorted(set(decision["blockers"]) | {"repeat_divergence"}),
+        )
+    return decision, reasons
+
+
 def build(root, before, after):
     storage.private(root, folder=True)
     src = journey_run.source()
     cases = inputs.bank(root)
-    a, bits = _series(root, cases, before)
-    b, other = _series(root, cases, after)
+    a, bits, left = _series(root, cases, before)
+    b, other, right = _series(root, cases, after)
     delta = journey_delta.compare(cases, bits, other)
-    decision = _match(a, b, delta)
+    decision, reasons = _routes(cases, a, b, delta, left, right)
     require(
         cases == inputs.bank(root) and journey_run.source() == src, "fj_pair_changed"
     )
     return encode(
         dict(
-            schema="nexa-synthetic-fj1-pair-v1",
+            schema="nexa-synthetic-fj2-pair-v2",
             **journey_score._SCOPES,
             **decision,
             source=src["git"],
@@ -144,6 +174,7 @@ def build(root, before, after):
             before=a,
             after=b,
             delta=delta,
+            routes=reasons,
         )
     )
 

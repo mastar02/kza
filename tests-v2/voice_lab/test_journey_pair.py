@@ -131,8 +131,13 @@ def test_population_and_order_cannot_be_inferred_from_successes(tmp_path, monkey
     monkeypatch.setattr(p.journey_score, "summarize", lambda c, m: ({}, {}))
     monkeypatch.setattr(p.journey_times, "summarize", lambda r, c, s: dict(n=len(r)))
     specs = [f"s{i}=" + str(i) * 64 for i in (0, 1)]
-    report, _ = p._series(tmp_path, cases, specs)
+    monkeypatch.setattr(p.journey_reasons, "series", lambda c, r, m: {})
+    report, _, _ = p._series(tmp_path, cases, specs)
     assert report["performance"]["n"] == 2
+    with monkeypatch.context() as bad:
+        bad.setattr(p.journey_reasons, "series", lambda *a: {"a": {"bits": {}}})
+        with pytest.raises(Invalid, match="fj_pair_alignment"):
+            p._series(tmp_path, cases, specs)
     for others in (specs[:1], specs[::-1], specs[:1] * 2, specs + specs[:1]):
         with pytest.raises(Invalid):
             p._series(tmp_path, cases, others)
@@ -141,6 +146,32 @@ def test_population_and_order_cannot_be_inferred_from_successes(tmp_path, monkey
     monkeypatch.setattr(p.journey_score, "analyze", lambda *args: [])
     with pytest.raises(Invalid):
         p._series(tmp_path, cases, specs)
+
+
+def test_hidden_route_change_is_also_a_repeat_divergence(monkeypatch):
+    a, b = _pair()[:2]
+    d = dict(n=2, changed=0, blockers=[])
+    totals = dict(n=2, changed=2, bits_changed=0, hidden_changes=2)
+
+    def pair(c, x, y, *, repetition):
+        assert (x, y) == ("L", "R")
+        return dict(total=totals, repeat_divergence=repetition)
+
+    monkeypatch.setattr(p.journey_reasons, "compare", pair)
+
+    def check():
+        return p._routes({}, a, b, d, "L", "R")
+
+    decision, routes = check()
+    assert not decision["discard"] and routes["total"]["hidden_changes"] == 2
+    b.update(binary=a["binary"], sha256=a["sha256"])
+    decision, _ = check()
+    assert decision["discard"] and decision["blockers"] == ["repeat_divergence"]
+    d.update(blockers=["risky"])
+    assert check()[0]["blockers"] == ["repeat_divergence", "risky"]
+    totals.update(bits_changed=1, hidden_changes=1)
+    with pytest.raises(Invalid, match="fj_pair_changes"):
+        check()
 
 
 def test_publish_is_immutable_and_rebuilds(tmp_path, monkeypatch):
