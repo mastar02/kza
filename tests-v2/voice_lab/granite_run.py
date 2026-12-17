@@ -18,7 +18,7 @@ REPORT = "index.json"
 ROWS = "readings.json"
 
 
-def validate(bank, data, decoder):
+def validate(bank, data, decoder, engine=cpu):
     require(
         type(data) is dict
         and set(data) == {"load", "records"}
@@ -66,7 +66,7 @@ def validate(bank, data, decoder):
                 (row["status"] == "error" and row["tokens"] == [] and row["text"] == "")
                 or (
                     row["status"] == "ok"
-                    and cpu.decode(decoder, row["tokens"], row["samples"])
+                    and engine.decode(decoder, row["tokens"], row["samples"])
                     == row["text"]
                 ),
                 "gr5_replay",
@@ -86,7 +86,7 @@ def costs(rows):
     )
 
 
-def compare(bank, passes):
+def compare(bank, passes, *, seq=False):
     first, second = (passes[name] for name in tape.PASSES)
     divergent = {
         field: sum(first[i][field] != second[i][field] for i in first)
@@ -99,7 +99,7 @@ def compare(bank, passes):
             a: {k: result[i]["text"] for k, i in slots.items()}
             for a, slots in bank.slots.items()
         }
-        report = score.summarize(*bank.batch, text)
+        report = score.summarize(*bank.batch, text, kind="seq" if seq else "ctc")
         require(report["distinct_intervals"] == len(bank.keys), "gr5_index")
         summaries[name] = report
     # Never use the better pass. The forward pass is the primary, even
@@ -154,8 +154,23 @@ def read(root, folder, pin):
     return body, raw
 
 
-def execute(root, label, verify=None):
-    require(re.fullmatch(r"gr5-[a-z0-9]{1,24}", label), "gr5_label")
+def execute(root, label, verify=None, *, seq=False):
+    # Keep distinct namespaces and schemas. A report cannot select its own
+    # processor or pass as a reading from the other family.
+    if seq:
+        import granite_seq as reader
+
+        key = "gb52"
+        schema = "nexa-seq-paired-readings-v1"
+
+        def origin():
+            return inputs.source(seq=reader)
+    else:
+        key = "gr5"
+        schema = "nexa-ctc-paired-readings-v1"
+        reader = cpu
+        origin = inputs.source
+    require(re.fullmatch(key + r"-[a-z0-9]{1,24}", label), "gr5_label")
     folder = root / label
     stage.private(root, folder=True)
     require(
@@ -163,13 +178,13 @@ def execute(root, label, verify=None):
         or (type(verify) is str and acquisition.HEX.fullmatch(verify)),
         "gr5_new",
     )
-    source = inputs.source()
-    model = root / "assets" / "gr5"
-    config = cpu.contract(model)
+    source = origin()
+    model = root / "assets" / key
+    config = reader.contract(model)
     bank = inputs.inventory(root)
     if verify is None:
         before = tape.start()
-        engine = cpu.Reader(model)
+        engine = reader.Reader(model)
         data = dict(load=tape.elapsed(before), records=tape.collect(bank, engine))
         raw = encode(data)
         decoder = engine.processor
@@ -177,11 +192,11 @@ def execute(root, label, verify=None):
         _, raw = read(root, folder, verify)
         data = stage.record(raw, "gr5_data")
         require(encode(data) == raw, "gr5_format")
-        decoder = cpu.processor(model)
-    passes = validate(bank, data, decoder)
+        decoder = reader.processor(model)
+    passes = validate(bank, data, decoder, reader)
     body = encode(
         dict(
-            schema="nexa-ctc-paired-readings-v1",
+            schema=schema,
             synthetic_only=True,
             production_authorized_by_report=False,
             independent_validation=False,
@@ -191,11 +206,11 @@ def execute(root, label, verify=None):
             config=config,
             load=data["load"],
             readings_sha256=sha(raw),
-            **compare(bank, passes),
+            **compare(bank, passes, seq=seq),
         )
     )
     require(
-        cpu.contract(model) == config and inputs.source() == source,
+        reader.contract(model) == config and origin() == source,
         "gr5_source_changed",
     )
     pin = sha(body)

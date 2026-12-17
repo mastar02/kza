@@ -52,10 +52,11 @@ FRONTEND = {
 }
 
 
-def files(path):
+def files(path, weights=None):
+    weights = WEIGHTS if weights is None else weights
     before = private(path, folder=True)
-    require({p.name for p in path.iterdir()} == set(WEIGHTS), "gr5_assets")
-    for name, pin in WEIGHTS.items():
+    require({p.name for p in path.iterdir()} == set(weights), "gr5_assets")
+    for name, pin in weights.items():
         asset = path / name
         first = private(asset)
         require(
@@ -69,10 +70,10 @@ def files(path):
         and before.st_ctime_ns == path.lstat().st_ctime_ns,
         "gr5_folder_changed",
     )
-    return sha(encode(WEIGHTS))
+    return sha(encode(weights))
 
 
-def contract(path):
+def check_environment(frontend):
     require(
         platform.system() == "Linux"
         and platform.machine() == "x86_64"
@@ -83,12 +84,16 @@ def contract(path):
         "gr5_environment",
     )
     wheel = metadata.distribution("transformers")
-    for name, pin in FRONTEND.items():
+    for name, pin in frontend.items():
         source = Path(wheel.locate_file("transformers/models/" + name))
         require(
             source.is_file() and not source.is_symlink() and exp.digest(source) == pin,
             "gr5_frontend",
         )
+
+
+def contract(path):
+    check_environment(FRONTEND)
     return dict(
         model=MODEL,
         revision=REVISION,

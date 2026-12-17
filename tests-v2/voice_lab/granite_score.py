@@ -54,10 +54,10 @@ def _score(ref, hyp, control):
     )
 
 
-def _paired(scores, keys):
+def _paired(scores, keys, kind):
     # Both hypotheses are defined on the same wave, even for 'all' when
     # neither engine received audio. Empty hypotheses get no exact credit.
-    before, after = scores["turbo"], scores["ctc"]
+    before, after = scores["turbo"], scores[kind]
     labels = ("neither", "gained", "lost", "both")
     counts = {field: dict.fromkeys(labels, 0) for field in PAIRED}
     for k in keys:
@@ -67,7 +67,7 @@ def _paired(scores, keys):
     return counts
 
 
-def _arm(cases, groups, events, reads, candidates, intervals):
+def _arm(cases, groups, events, reads, candidates, intervals, kind):
     decoded = words._column(cases, events, reads)
     require(
         type(candidates) is dict
@@ -82,7 +82,7 @@ def _arm(cases, groups, events, reads, candidates, intervals):
         ),
         "gr5_inventory",
     )
-    scores = {"turbo": {}, "ctc": {}}
+    scores = {"turbo": {}, kind: {}}
     empty = {name: set() for name in scores}
     for k, case in cases.items():
         ref = measure.words(case["text"])
@@ -95,7 +95,7 @@ def _arm(cases, groups, events, reads, candidates, intervals):
             alternative = candidates[k]
             pair = (first, alternative)
             require(intervals.setdefault(interval, pair) == pair, "gr5_shared")
-        for name, text in (("turbo", first), ("ctc", alternative)):
+        for name, text in (("turbo", first), (kind, alternative)):
             hyp = measure.words(text)
             scores[name][k] = _score(ref, hyp, not case["request"])
             if k in decoded and not hyp:
@@ -108,7 +108,7 @@ def _arm(cases, groups, events, reads, candidates, intervals):
             n=len(keys),
             published=len(delivered),
             unpublished=len(keys) - len(delivered),
-            paired={k: _paired(scores, ids) for k, ids in populations.items()},
+            paired={k: _paired(scores, ids, kind) for k, ids in populations.items()},
         )
         for name, rows in scores.items():
             result[name] = dict(
@@ -139,10 +139,11 @@ def _arm(cases, groups, events, reads, candidates, intervals):
     return totals, strata
 
 
-def summarize(cases, runs, tables, ctc):
+def summarize(cases, runs, tables, candidates, *, kind="ctc"):
     """Compare corresponding publications in memory. Never select a reading."""
     try:
-        for table in (runs, tables, ctc):
+        require(kind in {"ctc", "seq"}, "granite_candidate")
+        for table in (runs, tables, candidates):
             live.diff._keys(table, live.ARMS)
         groups = effects._groups(cases)
         groups["all"] = set(cases)
@@ -152,10 +153,14 @@ def summarize(cases, runs, tables, ctc):
         intervals, arms, strata = {}, {}, {}
         for a in live.ARMS:
             arms[a], strata[a] = _arm(
-                cases, groups, runs[a], tables[a], ctc[a], intervals
+                cases, groups, runs[a], tables[a], candidates[a], intervals, kind
             )
         return dict(
-            schema="nexa-synthetic-granite-score-v1",
+            schema=(
+                "nexa-synthetic-granite-score-v1"
+                if kind == "ctc"
+                else "nexa-synthetic-granite-seq-score-v1"
+            ),
             waves=len(cases),
             distinct_intervals=len(intervals),
             synthetic_only=True,

@@ -28,7 +28,7 @@ INTERVALS = "9eddf90504f562f790904820b0d8c4725bbe046922337fe4f4082a9f0fc253cb"
 COUNT = 521
 
 
-def source():
+def source(*, seq=None):
     lab = Path(__file__).resolve().parent
     root = lab.parents[1]
     require(
@@ -51,6 +51,10 @@ def source():
         "gr5_checkout",
     )
     files = {}
+    extra = ()
+    if seq is not None:
+        require(Path(seq.__file__).resolve() == lab / "granite_seq.py", "gb52_location")
+        extra = ("granite_seq.py", "GRANITE_SEQ.md")
     for name in (
         "GRANITE_CTC.md",
         "granite_inputs.py",
@@ -58,6 +62,7 @@ def source():
         "granite_score.py",
         "granite_run.py",
         "granite_cli.py",
+        *extra,
     ):
         path = lab / name
         rel = path.relative_to(root).as_posix()
@@ -69,6 +74,8 @@ def source():
         )
         files[name] = exp.digest(path)
     require(files["GRANITE_CTC.md"] == PLAN, "gr5_protocol")
+    if seq is not None:
+        require(files["GRANITE_SEQ.md"] == seq.PLAN, "gb52_protocol")
     return dict(acquisition=PRODUCER, analysis=ref, files=files)
 
 

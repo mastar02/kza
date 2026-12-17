@@ -64,6 +64,21 @@ def report(batch):
     return lab.summarize(*batch)
 
 
+def test_seq_keeps_the_same_denominators_and_labels_every_nested_candidate(
+    batch, report
+):
+    def rename(x):
+        if isinstance(x, dict):
+            return {("seq" if k == "ctc" else k): rename(v) for k, v in x.items()}
+        return x
+
+    expected = rename(report)
+    expected["schema"] = "nexa-synthetic-granite-seq-score-v1"
+    assert lab.summarize(*batch, kind="seq") == expected
+    with pytest.raises(Invalid):
+        lab.summarize(*batch, kind="turbo")
+
+
 def test_exact_gains_do_not_hide_losses_and_wer_weights_missing_clips(report):
     literal = report["arms"]["current"]["off_literal"]
     assert (literal["n"], literal["published"], literal["unpublished"]) == (16, 4, 12)
