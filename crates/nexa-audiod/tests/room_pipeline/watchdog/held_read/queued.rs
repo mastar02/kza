@@ -151,3 +151,6 @@ async fn ready_reply_can_recover_after_76_when_the_ring_is_empty() {
 async fn ready_reply_still_recovers_after_consuming_queued_identical_pcm() {
     exercise_queue(Tail::StillFrozen).await;
 }
+
+#[path = "queued/pressure.rs"]
+mod pressure;
