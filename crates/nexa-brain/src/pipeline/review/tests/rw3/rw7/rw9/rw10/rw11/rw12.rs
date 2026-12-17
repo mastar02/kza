@@ -26,7 +26,9 @@ fn reserved(c: &Call) -> Instant {
 fn gpu_remaining(calls: &[Call], at: Instant) -> u64 {
     calls
         .iter()
-        .filter(|c| c.stage != CPU && c.start < at)
+        // Only review RPCs enter this trace. If a review started in
+        // the same tick as a live arrival, count its whole reservation.
+        .filter(|c| c.stage != CPU && c.result != "busy" && c.start <= at)
         .map(|c| reserved(c).saturating_duration_since(at).as_millis() as u64)
         .max()
         .unwrap_or(0)
