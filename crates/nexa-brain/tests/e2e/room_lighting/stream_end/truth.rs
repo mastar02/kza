@@ -4,6 +4,9 @@
 use super::*;
 use tokio::sync::Notify;
 
+#[path = "truth/orders.rs"]
+mod orders;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Route {
     NullAction,
@@ -583,20 +586,27 @@ fn crossed_samples() -> impl Iterator<Item = Sample> {
 }
 
 async fn crossed_replies(adverse: bool) -> Result {
+    let samples: Vec<_> = crossed_samples()
+        .filter(|s| s.claim.is_some() == adverse)
+        .collect();
+    assert_eq!(samples.len(), 6);
+    compare_routes("N3C", &samples).await
+}
+
+async fn compare_routes(suite: &str, samples: &[Sample]) -> Result {
     // Exercise every route even when one of the safety expectations fails.
     // Keep only categories and surface counts in cross-route diagnostics.
     let mut failures = Vec::new();
     for route in [Route::NullAction, Route::Plain, Route::Chat] {
         let chat = route == Route::Chat;
-        let mut seen = 0;
-        for sample in crossed_samples().filter(|s| s.claim.is_some() == adverse) {
+        for &sample in samples {
+            let adverse = sample.claim.is_some();
             let Exchange {
                 reply,
                 delivery,
                 after,
                 history,
             } = tokio::time::timeout(Duration::from_secs(15), exchange(route, sample)).await??;
-            seen += 1;
             assert!(reply.chars().count() <= 320);
             let (panel_ok, spoken_ok, history_ok) = if let Some(claim) = sample.claim {
                 // Only a *separate*, known harmless sentence may precede
@@ -623,7 +633,7 @@ async fn crossed_replies(adverse: bool) -> Result {
             let notice_after_reply = delivery.spoken == format!("{reply} {NO_RECEIPT}");
             let label = sample.label;
             eprintln!(
-                "N3C route={route:?} case={label} adverse={adverse} early={} parts={} first_bytes={} panel_ok={panel_ok} spoken_ok={spoken_ok} history_ok={history_ok} panel_full={} spoken_full={} history_full={} notice_after_reply={notice_after_reply} tts_event_text={} ha_posts=0",
+                "{suite} route={route:?} case={label} adverse={adverse} early={} parts={} first_bytes={} panel_ok={panel_ok} spoken_ok={spoken_ok} history_ok={history_ok} panel_full={} spoken_full={} history_full={} notice_after_reply={notice_after_reply} tts_event_text={} ha_posts=0",
                 delivery.early_frame,
                 delivery.synthesis_parts,
                 delivery.first_bytes,
@@ -636,9 +646,8 @@ async fn crossed_replies(adverse: bool) -> Result {
                 failures.push((route, label));
             }
         }
-        assert_eq!(seen, 6);
     }
-    assert!(failures.is_empty(), "N3C violations: {failures:?}");
+    assert!(failures.is_empty(), "{suite} violations: {failures:?}");
     Ok(())
 }
 
