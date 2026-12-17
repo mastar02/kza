@@ -127,6 +127,7 @@ def processor(path):
 def decode(proc, ids, samples):
     require(
         type(ids) is list
+        and type(samples) is int
         and 0 < len(ids) <= 250
         and len(ids) * STEP == samples
         and all(type(t) is int and 0 <= t < VOCAB for t in ids),
@@ -203,7 +204,10 @@ class Reader:
             require(
                 result.logits.shape == (1, len(pcm) // STEP, VOCAB)
                 and torch.isfinite(result.logits).all()
-                and result.sequences.shape == (1, len(pcm) // STEP),
+                and result.sequences.shape == (1, len(pcm) // STEP)
+                # A single, frame-aligned clip has no right-hand padding.
+                # Verify all emitted choices before decoding the CTC path.
+                and torch.equal(result.sequences, result.logits.argmax(dim=-1)),
                 "gr5_output",
             )
             ids = result.sequences[0].tolist()
