@@ -1,6 +1,8 @@
 //! Private clips discarded before live transcription at the duration limit.
 #![allow(clippy::unwrap_used)]
 
+mod cap_levels;
+
 use super::{Value, json, page};
 
 fn sample() -> Value {
@@ -213,5 +215,17 @@ fn incomplete_replay_and_private_page_limits_include_partial_last_frame() {
     let projected = page(doc.clone(), "fixture", 0, 80).ok().unwrap();
     assert!(doc == projected);
     assert!((24 * 2 * 4096 * 6..2 * 1024 * 1024).contains(&projected.to_string().len()));
-    assert!(page(doc, "fixture", 0, 100).is_err());
+    assert!(page(doc.clone(), "fixture", 0, 100).is_err());
+
+    let mut capped = doc;
+    for row in capped["rows"].as_array_mut().unwrap() {
+        row["evaluation"]["rate_replay"] =
+            json!({"peak_11":1.0,"frame_11":1,"peak_12":1.0,"frame_12":1});
+        row["evaluation"]["literal_probe"] = json!({"label":4,"band":3});
+        row["evaluation"]["cap_levels"] = json!({"live":0,"ch0_dbfs":-141,"ch1_dbfs":-141});
+    }
+    let projection =
+        super::page_for_panel(capped.clone(), "fixture", 0, 80, super::Panel::CapLevels).ok();
+    assert!(projection == Some(capped.clone()));
+    assert!(capped.to_string().len() < 2 * 1024 * 1024);
 }
