@@ -63,6 +63,10 @@ def test_from_previous_release_to_new_binary_and_replay(source, monkeypatch, cap
     s.forbid()
     assert target.main(args + ["--verify", sha(raw)]) == 0
     assert capsys.readouterr().out == sha(raw) + "\n"
+    assert target.main(args + ["--verify", sha(raw), "--producer", "b" * 40]) == 1
+    assert capsys.readouterr().err == "ba22_comparison_failed\n"
+    assert target.main(args + ["--verify", sha(raw), "--producer", small.SOURCE]) == 0
+    assert capsys.readouterr().out == sha(raw) + "\n"
     small._write(out / small.LAST, b"{}")
     assert target.main(args + ["--verify", sha(raw)]) == 1
     assert capsys.readouterr().err == "ba22_comparison_failed\n"
@@ -109,5 +113,32 @@ def test_reject_invalid_baseline_even_with_matching_external_pin(
     raw = encode(r)
     small._write(index, raw)
     monkeypatch.setattr(target, "BASELINE", sha(raw))
-    with pytest.raises(Invalid):
+    error = {
+        "column": "ac7_seal",
+        "receipt": "ac7_seal",
+        "blocker": "ba22_receipts",
+        "exposure": "ba22_receipts",
+    }.get(fault, "ba22_origin")
+    with pytest.raises(Invalid, match=f"^{error}$"):
         target.load(source.root)
+
+
+def test_baseline_external_pin_checked_before_evidence(source):
+    path = source.out / "index.json"
+    small._write(path, path.read_bytes() + b" ")
+    with pytest.raises(Invalid, match="^ac7_seal$"):
+        target.load(source.root)
+
+
+def test_reference_and_test_binary_are_fixed():
+    assert (
+        target.BASELINE
+        == "542742d9fac90ee01fd083e9c79f6dcbf5d5df6be8a9aa89ebffea781eca6664"
+    )
+    assert target.PRODUCER == "ab4f2965c2ab9583a2555e4c57eba4fa71462c62"
+    assert target.identity("52") == {
+        "commit": "7f4d90b84826350a6aa24f90d0b39f28c55950d4",
+        "executable": "2b0c201ba98aa8f81ae18d76002023258205674c406e1b98adf2c291fe326c54",
+        "concurrency": 4,
+        "test": "synthetic_voice_transitions",
+    }
